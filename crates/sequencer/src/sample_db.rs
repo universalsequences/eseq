@@ -173,6 +173,44 @@ pub struct TagFacet {
     pub selected: bool,
 }
 
+/// The order the browser lists samples in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SampleSort {
+    #[default]
+    NameAscending,
+    NameDescending,
+    /// Most recently added to the index first.
+    Newest,
+    Oldest,
+}
+
+impl SampleSort {
+    /// The browser's name for the order; anything unknown is by name.
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "name-desc" => Self::NameDescending,
+            "added-desc" => Self::Newest,
+            "added" => Self::Oldest,
+            _ => Self::NameAscending,
+        }
+    }
+
+    pub fn by_name(self) -> bool {
+        matches!(self, Self::NameAscending | Self::NameDescending)
+    }
+
+    // `id` breaks ties in `added_at`: a rebuilt index stamps every row with
+    // the rebuild's second, and ids still follow the order rows went in.
+    fn order_by(self) -> &'static str {
+        match self {
+            Self::NameAscending => " ORDER BY LOWER(COALESCE(NULLIF(s.title, ''), s.hash)), s.hash",
+            Self::NameDescending => " ORDER BY LOWER(COALESCE(NULLIF(s.title, ''), s.hash)) DESC, s.hash DESC",
+            Self::Newest => " ORDER BY s.added_at DESC, s.id DESC",
+            Self::Oldest => " ORDER BY s.added_at, s.id",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SampleDb {
     conn: Connection,
@@ -456,7 +494,7 @@ impl SampleDb {
         include_tags: &[&str],
         text: Option<&str>,
     ) -> Result<Vec<SampleRow>> {
-        self.query_samples_for_browser_with_limit(include_tags, text, &[], None)
+        self.query_samples_for_browser_with_limit(include_tags, text, &[], None, SampleSort::default())
     }
 
     pub fn query_samples_for_browser_limited(
@@ -465,7 +503,7 @@ impl SampleDb {
         text: Option<&str>,
         max_samples: usize,
     ) -> Result<Vec<SampleRow>> {
-        self.query_samples_for_browser_with_limit(include_tags, text, &[], Some(max_samples))
+        self.query_samples_for_browser_with_limit(include_tags, text, &[], Some(max_samples), SampleSort::default())
     }
 
     pub fn query_samples_for_browser_with_origins(
@@ -475,7 +513,18 @@ impl SampleDb {
         text: Option<&str>,
         max_samples: usize,
     ) -> Result<Vec<SampleRow>> {
-        self.query_samples_for_browser_with_limit(include_tags, text, origins, Some(max_samples))
+        self.query_samples_for_browser_sorted(include_tags, origins, text, max_samples, SampleSort::default())
+    }
+
+    pub fn query_samples_for_browser_sorted(
+        &self,
+        include_tags: &[&str],
+        origins: &[&str],
+        text: Option<&str>,
+        max_samples: usize,
+        sort: SampleSort,
+    ) -> Result<Vec<SampleRow>> {
+        self.query_samples_for_browser_with_limit(include_tags, text, origins, Some(max_samples), sort)
     }
 
     fn query_samples_for_browser_with_limit(
@@ -484,6 +533,7 @@ impl SampleDb {
         text: Option<&str>,
         origins: &[&str],
         max_samples: Option<usize>,
+        sort: SampleSort,
     ) -> Result<Vec<SampleRow>> {
         let mut sql = String::from(
             "SELECT s.id, s.hash, s.title, s.favorited \
@@ -492,7 +542,7 @@ impl SampleDb {
         let mut values = Vec::new();
         append_browser_sample_filter(&mut sql, &mut values, include_tags, text);
         append_origin_filter(&mut sql, &mut values, origins);
-        sql.push_str(" ORDER BY LOWER(COALESCE(NULLIF(s.title, ''), s.hash)), s.hash");
+        sql.push_str(sort.order_by());
         if let Some(max_samples) = max_samples {
             sql.push_str(" LIMIT ");
             sql.push_str(&max_samples.to_string());

@@ -7973,8 +7973,8 @@ fn document_metal_seq_natives(runtime: &mut Runtime) {
         ),
         (
             "seq-sample-browser",
-            "(seq-sample-browser query selected-tags [selected-origins])",
-            "Request an asynchronous sample search and return its latest completed tag facets and flat list. Reactive readers update when the current search completes.",
+            "(seq-sample-browser query selected-tags [selected-origins] [sort])",
+            "Request an asynchronous sample search and return its latest completed tag facets and flat list, ordered by sort (\"name\", \"name-desc\", \"added\", \"added-desc\"; by name when absent). Reactive readers update when the current search completes.",
         ),
         (
             "seq-sample-packs",

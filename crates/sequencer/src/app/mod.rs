@@ -62,6 +62,7 @@ pub mod project_import;
 #[cfg(test)]
 mod launch_benchmark;
 pub mod rack_grooves;
+pub mod rack_chop;
 pub mod rack_pad_variants;
 mod rack_sequencers;
 mod rack_swap;

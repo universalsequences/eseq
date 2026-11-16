@@ -12,13 +12,9 @@ This chapter covers the library first, then finding, importing and loading sampl
 
 ## The sample library
 
-The library is a database of samples, each with a title, a set of **tags** and an **origin**. When a sample is added, eseq stores its own WAV copy of the audio and identifies it by a hash of the file's contents. The same file can therefore never be added twice, and the original file on disk is left alone.
+The library is a database of samples, each with a title and a set of **tags**. When a sample is added, eseq stores its own WAV copy of the audio and identifies it by a hash of the file's contents. The same file can therefore never be added twice, and the original file on disk is left alone.
 
-The origin says where a sample came from:
-
-- **Factory**: the samples that ship with eseq.
-- **Yours**: samples you imported.
-- A package name: samples installed by a package other than the factory one.
+The samples that ship with eseq and the ones you import are one library; the browser does not tell them apart. Samples installed by another package can be filtered by that package's name.
 
 The factory library is the **universalsequences/factory-samples** package, which is built into the app and available offline from the first launch. It holds 76 samples from three collections:
 
@@ -32,16 +28,20 @@ A sample whose audio file cannot be found is still listed, marked **Unavailable*
 
 Show the browser with the browser button at the left end of the transport, or with **View > Show Browser**, then click **Samples**.
 
-The list stays empty until you narrow it. It shows **Choose a tag or search samples.** until you type in the search field or click a tag or origin chip. Clicking **Factory** alone lists every factory sample.
+The list shows the whole library until you narrow it, by typing in the search field or by clicking chips in the filter drawers above the list. Each drawer has a title row; click it to open or close the drawer. A closed drawer still shows the chips that are selected in it.
 
-- **Tag chips.** Before a filter is applied, the chip area offers up to 16 common tags, such as kick and snare. Clicking a chip selects it. Selected tags combine, so kick and 808 together list only the samples that carry both. Once a filter is active, the chip area shows up to 32 tags that occur alongside the current selection, which lets you narrow step by step.
-- **Origin chips.** **Factory**, **Yours** and any package names appear above the tags. Selecting one restricts the list to that origin.
+- **Packs.** One chip per pack (see below). Closed until you open it.
+- **Source.** **Regions** (samples saved from a range of another sample) and the name of any package that installed samples.
+- **Tags.** Before a filter is applied, the drawer offers up to 16 common tags, such as kick and snare. Clicking a chip selects it. Selected tags combine, so kick and 808 together list only the samples that carry both. Once a filter is active, the drawer shows up to 32 tags that occur alongside the current selection, which lets you narrow step by step.
 - **Search.** Text matches sample titles and tag names. Typing a search clears the selected tags, and clicking a tag clears the search.
-- **Clear.** This button appears while any chip is selected and deselects all of them.
 
-A search returns at most 2,000 samples. With a large library, add a tag to find the rest.
+While any chip is selected, a results bar sits between the drawers and the list. It shows the number of results and filters, and its **Clear** button deselects every chip.
 
-![The Samples tab: origin chips and tag chips above the results list, with the preview strip at the bottom.](images/sample-browser.png)
+The list's header names its order. Click it to flip the direction. The **•••** button at its right end chooses between **Name** and **Date Added**; Date Added starts with the newest samples first.
+
+The list holds at most 2,000 samples. With a large library, add a tag or a search to find the rest.
+
+![The Samples tab: the filter drawers above the sortable results list.](images/sample-browser.png)
 
 The **preview strip** below the list shows the waveform of the sample under the cursor. The headphone button at its left switches automatic preview on or off, and it starts off. While it is on, the preview plays each sample once as you land on it, whether by clicking or with the arrow keys. The preview plays outside the tracks, so the sequencer is not affected.
 

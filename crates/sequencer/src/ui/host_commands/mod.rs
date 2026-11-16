@@ -43,6 +43,7 @@ pub(crate) mod rack_kinds;
 pub(crate) mod rack_grooves;
 pub(crate) mod factory_promote;
 pub(crate) mod resample;
+pub(crate) mod chop_to_pads;
 pub(crate) mod sample_region;
 mod routing;
 mod sample_import;

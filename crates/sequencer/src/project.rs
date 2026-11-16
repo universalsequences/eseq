@@ -145,6 +145,41 @@ pub struct ProjectSoundPreset {
     pub metadata: ProjectSoundMetadata,
     pub track: ProjectTrack,
     pub rack: ProjectRackTrackPattern,
+    /// The track's voice settings (gate, envelope, polyphony). Absent in
+    /// Sounds saved before they travelled; loading one of those leaves the
+    /// target track's settings alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<ProjectSoundVoice>,
+}
+
+/// The device-shaped track params a Sound carries: how the track voices a
+/// note, as opposed to its mix (volume, sends) or its sequence (steps,
+/// swing), which stay with the project.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectSoundVoice {
+    pub gate: bool,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub polyphonic: bool,
+    pub max_polyphony: usize,
+    #[serde(default)]
+    pub mono_trigger: crate::sequencer::MonoTrigger,
+    #[serde(default)]
+    pub voice_priority: crate::sequencer::VoicePriority,
+}
+
+impl From<&ProjectTrackParams> for ProjectSoundVoice {
+    fn from(params: &ProjectTrackParams) -> Self {
+        Self {
+            gate: params.gate,
+            attack_ms: params.attack_ms,
+            release_ms: params.release_ms,
+            polyphonic: params.polyphonic,
+            max_polyphony: params.max_polyphony,
+            mono_trigger: params.mono_trigger,
+            voice_priority: params.voice_priority,
+        }
+    }
 }
 
 /// A drum-rack **kit** (`docs/drum-rack-v2-spec.md`, "Polish"): the rack's own
@@ -353,6 +388,8 @@ pub struct ProjectKitPadVariant {
     pub role: Option<PadRole>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub values: BTreeMap<String, f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chop: Option<u16>,
 }
 
 impl ProjectKitPadVariant {
@@ -363,6 +400,7 @@ impl ProjectKitPadVariant {
             name: pad.name.clone(),
             role: pad.role,
             values: pad.values.clone(),
+            chop: pad.chop,
         }
     }
 
@@ -374,6 +412,7 @@ impl ProjectKitPadVariant {
             variant: self.variant,
             name: self.name.clone(),
             values: self.values.clone(),
+            chop: self.chop,
         }
     }
 }
@@ -1879,6 +1918,12 @@ pub struct ProjectRackPad {
     /// reordering; a name the instrument lacks is kept but ignored.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub values: BTreeMap<String, f32>,
+    /// 1-based ordinal of this pad within its member's chop layout
+    /// (docs/rack-pad-variants-spec.md §11): the pad was laid by "Chop to
+    /// pads" and a re-chop rewrites its `start`/`end`. `None` on a hand-made
+    /// variant and on the plain pad. Unique per member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chop: Option<u16>,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -1895,6 +1940,7 @@ impl ProjectRackPad {
             variant: 0,
             name: None,
             values: BTreeMap::new(),
+            chop: None,
         }
     }
 
@@ -1907,6 +1953,7 @@ impl ProjectRackPad {
             variant,
             name: None,
             values: BTreeMap::new(),
+            chop: None,
         }
     }
 
@@ -1995,6 +2042,17 @@ impl ProjectRackConfig {
         self.pads
             .iter()
             .filter(move |pad| pad.member == member && !pad.is_plain())
+    }
+
+    /// The member's chop pads (§11), in chop order.
+    pub fn chop_pads_of(&self, member: usize) -> Vec<&ProjectRackPad> {
+        let mut pads: Vec<&ProjectRackPad> = self
+            .pads
+            .iter()
+            .filter(|pad| pad.member == member && pad.chop.is_some())
+            .collect();
+        pads.sort_by_key(|pad| pad.chop);
+        pads
     }
 
     /// The id a new variant of `member` gets: one past its highest, so an
@@ -2169,6 +2227,19 @@ impl ProjectRackConfig {
         }
         for pad_index in orphans.into_iter().rev() {
             self.remove_pad(pad_index);
+        }
+
+        // Chop marks (§11.3): only variants carry one and `(member, chop)`
+        // is unique. A pad that breaks either keeps playing as a hand-made
+        // variant; only the mark goes.
+        let mut seen_chops: Vec<(usize, u16)> = Vec::new();
+        for pad in &mut self.pads {
+            let Some(chop) = pad.chop else { continue };
+            if pad.is_plain() || chop == 0 || seen_chops.contains(&(pad.member, chop)) {
+                pad.chop = None;
+            } else {
+                seen_chops.push((pad.member, chop));
+            }
         }
     }
 }
@@ -6384,6 +6455,25 @@ mod tests {
     }
 
     #[test]
+    fn rack_sanitize_clears_chop_marks_on_plain_pads_and_duplicates() {
+        let mut rack = ProjectRackConfig::default();
+        let chop = |note: i32, variant: u32, chop: u16| ProjectRackPad {
+            chop: Some(chop),
+            ..ProjectRackPad::new_variant(DRUM_RACK_FIRST_PAD_NOTE + note, 0, variant)
+        };
+        rack.push_pad(chop(0, 0, 1));
+        rack.push_pad(chop(1, 1, 1));
+        rack.push_pad(chop(2, 2, 1));
+        rack.push_pad(chop(3, 3, 2));
+        rack.sanitize(1);
+        let marks: Vec<Option<u16>> = rack.pads.iter().map(|pad| pad.chop).collect();
+        assert_eq!(marks, vec![None, Some(1), None, Some(2)]);
+        assert_eq!(rack.pads.len(), 4, "a bad mark never drops the pad");
+        let order: Vec<u32> = rack.chop_pads_of(0).iter().map(|pad| pad.variant).collect();
+        assert_eq!(order, vec![1, 3]);
+    }
+
+    #[test]
     fn rack_member_removal_drops_its_variants_and_shifts_later_members() {
         let mut rack = ProjectRackConfig::default();
         rack.push_pad(ProjectRackPad::new(DRUM_RACK_FIRST_PAD_NOTE, 0));
@@ -8307,6 +8397,7 @@ mod tests {
                     sample_name: Some("pad".to_string()),
                 }],
             },
+            voice: None,
         };
         let json = serde_json::to_string(&sound).expect("serialize Sound preset");
         let restored: ProjectSoundPreset =
@@ -8349,6 +8440,7 @@ mod tests {
                 routing: ProjectRackRouting::Broadcast,
                 slots: Vec::new(),
             },
+            voice: None,
         };
         let kit = ProjectKitPreset {
             version: project_file_version(),
@@ -8628,6 +8720,7 @@ mod tests {
                 routing: ProjectRackRouting::Broadcast,
                 slots: Vec::new(),
             },
+            voice: None,
         };
 
         let path =

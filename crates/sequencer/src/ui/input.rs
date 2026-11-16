@@ -2005,6 +2005,17 @@ pub(crate) fn held_note_for_source(
         .any(|note| note.source == source)
 }
 
+thread_local! {
+    /// The armed rack's pad the last live note hit, until the event loop
+    /// takes it: the open `pads` tab follows the pad being played.
+    static PLAYED_RACK_PAD: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The pad note a live key or MIDI note just played on the armed rack, once.
+pub(crate) fn take_played_rack_pad() -> Option<i32> {
+    PLAYED_RACK_PAD.with(|played| played.take())
+}
+
 /// Source-agnostic live note-on: sounds `pitch` at `velocity` on every armed
 /// track and the armed rack's matching pad, and remembers the press under
 /// `source` for its release. Musical typing and hardware MIDI both enter
@@ -2053,6 +2064,7 @@ fn live_note_on(
     if let Some((track, variant)) =
         armed_rack_pad_target(&app.groups, *armed_rack.lock().unwrap(), pad_note)
     {
+        PLAYED_RACK_PAD.with(|played| played.set(Some(pad_note.round() as i32)));
         if !targets.iter().any(|t| t.track == track) {
             targets.push(LiveNoteTarget {
                 track,

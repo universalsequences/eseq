@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eseqlisp::vm::Value;
 
-use sequencer::sample_db::{SampleDb, SampleRow, TagFacet};
+use sequencer::sample_db::{SampleDb, SampleRow, SampleSort, TagFacet};
 use sequencer::app;
 
 use super::current_custom_instrument_name;
@@ -132,12 +132,16 @@ pub(crate) fn build_sample_tree_node(dir: &std::path::Path) -> Vec<SampleTreeNod
 
 fn sample_origin_label(origin: &str) -> &str {
     match origin {
-        "user" => "Yours",
         sequencer::sample_db::REGION_METHOD => "Regions",
         _ if origin.starts_with(sequencer::sample_db::SAMPLE_FILTER_PREFIX) => "Original",
-        "factory" | sequencer::package_samples::FACTORY_SAMPLES_ORIGIN => "Factory",
         _ => origin.strip_prefix("pkg:").unwrap_or(origin),
     }
+}
+
+/// The shipped library and the user's own imports are one list in the
+/// browser: neither is offered as a source filter.
+fn sample_origin_is_a_source(origin: &str) -> bool {
+    !matches!(origin, "user" | "factory" | sequencer::package_samples::FACTORY_SAMPLES_ORIGIN)
 }
 
 pub(crate) fn sample_tree_nodes_to_value(items: &[SampleTreeNode]) -> Value {
@@ -163,19 +167,13 @@ pub(crate) fn sample_tree_nodes_to_value(items: &[SampleTreeNode]) -> Value {
                         Rc::new(RefCell::new(sample_tree_nodes_to_value(&item.children))),
                     );
                 }
-                if !item.origins.is_empty() || !item.available {
-                    let mut badges = item
-                        .origins
-                        .iter()
-                        .map(|origin| sample_origin_label(origin).to_string())
-                        .collect::<Vec<_>>();
-                    if !item.available {
-                        badges.push("Unavailable".to_string());
-                    }
+                if !item.available {
                     map.insert(
                         "detail".to_string(),
-                        Rc::new(RefCell::new(Value::String(badges.join(" · ")))),
+                        Rc::new(RefCell::new(Value::String("Unavailable".to_string()))),
                     );
+                }
+                if !item.origins.is_empty() {
                     map.insert(
                         "origins".to_string(),
                         Rc::new(RefCell::new(list_value(
@@ -231,13 +229,24 @@ pub(crate) fn build_sample_browser_value_from_db(
     build_sample_browser_value_with_origins_from_db(db, query, selected_tags, &[])
 }
 
+#[cfg(test)]
+fn build_sorted_sample_browser_value_from_db(
+    db: &SampleDb,
+    query: &str,
+    selected_tags: &[&str],
+    sort: SampleSort,
+) -> rusqlite::Result<Value> {
+    query_sample_browser(db, query, selected_tags, &[], sort).map(SampleBrowserData::into_value)
+}
+
 pub(crate) fn build_sample_browser_value_with_origins_from_db(
     db: &SampleDb,
     query: &str,
     selected_tags: &[&str],
     selected_origins: &[&str],
 ) -> rusqlite::Result<Value> {
-    query_sample_browser(db, query, selected_tags, selected_origins).map(SampleBrowserData::into_value)
+    query_sample_browser(db, query, selected_tags, selected_origins, SampleSort::default())
+        .map(SampleBrowserData::into_value)
 }
 
 // Only owned, Send data crosses the worker boundary. Lisp Values contain
@@ -279,6 +288,7 @@ fn query_sample_browser(
     query: &str,
     selected_tags: &[&str],
     selected_origins: &[&str],
+    sort: SampleSort,
 ) -> rusqlite::Result<SampleBrowserData> {
     let query = query.trim();
     let has_active_filter = !query.is_empty()
@@ -294,22 +304,22 @@ fn query_sample_browser(
     } else {
         default_sample_tag_facets(db, 16)?
     };
-    let items = if has_active_filter {
-        let rows = db.query_samples_for_browser_with_origins(
-            selected_tags,
-            selected_origins,
-            (!query.is_empty()).then_some(query),
-            SAMPLE_BROWSER_MAX_RESULTS,
-        )?;
-        sample_rows_to_tree_nodes(rows, false)
-    } else {
-        Vec::new()
-    };
+    // Unfiltered, the list is the whole library (up to the cap) in the
+    // chosen order, so "newest first" answers "what did I just import".
+    let rows = db.query_samples_for_browser_sorted(
+        selected_tags,
+        selected_origins,
+        (!query.is_empty()).then_some(query),
+        SAMPLE_BROWSER_MAX_RESULTS,
+        sort,
+    )?;
+    let items = sample_rows_to_flat_nodes(rows, sort);
     let selected_origin_names: HashSet<_> = selected_origins
         .iter()
         .map(|origin| origin.to_lowercase())
         .collect();
     let mut origins = db.list_origins()?;
+    origins.retain(|origin| sample_origin_is_a_source(&origin.name));
     for origin in &mut origins {
         origin.selected = selected_origin_names.contains(&origin.name.to_lowercase());
     }
@@ -335,11 +345,13 @@ struct SampleBrowserRequest {
     query: String,
     selected_tags: Vec<String>,
     selected_origins: Vec<String>,
+    sort: SampleSort,
 }
 
 impl SampleBrowserRequest {
-    fn new(query: &str, selected_tags: &[&str], selected_origins: &[&str]) -> Self {
+    fn new(query: &str, selected_tags: &[&str], selected_origins: &[&str], sort: SampleSort) -> Self {
         Self {
+            sort,
             query: query.trim().to_string(),
             selected_tags: selected_tags
                 .iter()
@@ -389,10 +401,15 @@ pub(crate) fn register_sample_browser_native(
         let query = match args.first() { Some(Value::String(s)) => s.as_str(), _ => "" };
         let tags = super::natives::value_string_list(args.get(1));
         let origins = super::natives::value_string_list(args.get(2));
-        browser.borrow_mut().query_with_origins(
+        let sort = match args.get(3) {
+            Some(Value::String(sort)) => SampleSort::parse(sort),
+            _ => SampleSort::default(),
+        };
+        browser.borrow_mut().query_sorted(
             query,
             &tags.iter().map(String::as_str).collect::<Vec<_>>(),
             &origins.iter().map(String::as_str).collect::<Vec<_>>(),
+            sort,
         )
     });
 }
@@ -421,6 +438,7 @@ impl DebouncedSampleBrowser {
         Self::with_query(debounce, move |request| {
             query_sample_browser(
                 &db, &request.query, &request.selected_tag_refs(), &request.selected_origin_refs(),
+                request.sort,
             ).map_err(|error| error.to_string())
         })
     }
@@ -467,7 +485,17 @@ impl DebouncedSampleBrowser {
         selected_tags: &[&str],
         selected_origins: &[&str],
     ) -> Result<Value, String> {
-        self.query_at(query, selected_tags, selected_origins, Instant::now())
+        self.query_sorted(query, selected_tags, selected_origins, SampleSort::default())
+    }
+
+    pub(crate) fn query_sorted(
+        &mut self,
+        query: &str,
+        selected_tags: &[&str],
+        selected_origins: &[&str],
+        sort: SampleSort,
+    ) -> Result<Value, String> {
+        self.query_at(query, selected_tags, selected_origins, sort, Instant::now())
     }
 
     pub(crate) fn poll_ready(&mut self) -> Result<bool, String> {
@@ -495,9 +523,10 @@ impl DebouncedSampleBrowser {
         query: &str,
         selected_tags: &[&str],
         selected_origins: &[&str],
+        sort: SampleSort,
         now: Instant,
     ) -> Result<Value, String> {
-        let request = SampleBrowserRequest::new(query, selected_tags, selected_origins);
+        let request = SampleBrowserRequest::new(query, selected_tags, selected_origins, sort);
         if self.last_requested.as_ref() != Some(&request) {
             let text_edit = self.last_requested.as_ref().is_some_and(|previous|
                 previous.query != request.query && !request.query.is_empty());
@@ -568,29 +597,42 @@ const DEFAULT_SAMPLE_BROWSER_TAGS: &[&str] = &[
     "vocals", "fx", "808", "909", "misc",
 ];
 
+/// The browser's flat list. Rows arrive in `sort` order from SQL; by name
+/// they are ordered again on the cleaned display title, which is what shows.
+fn sample_rows_to_flat_nodes(rows: Vec<SampleRow>, sort: SampleSort) -> Vec<SampleTreeNode> {
+    if sort.by_name() {
+        let mut nodes = sample_rows_to_tree_nodes(rows, false);
+        if sort == SampleSort::NameDescending {
+            nodes.reverse();
+        }
+        return nodes;
+    }
+    rows.into_iter().map(sample_row_to_leaf).map(|(_, node)| node).collect()
+}
+
+fn sample_row_to_leaf(row: SampleRow) -> (String, SampleTreeNode) {
+    let label = row
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(&row.hash)
+        .to_string();
+    let category = primary_category(&row.tags);
+    let node = SampleTreeNode {
+        label_lower: label.to_lowercase(),
+        label,
+        path: Some(format!("samples/{}.wav", row.hash)),
+        origins: row.origins,
+        available: row.available,
+        children: Vec::new(),
+    };
+    (category.to_string(), node)
+}
+
 fn sample_rows_to_tree_nodes(rows: Vec<SampleRow>, grouped: bool) -> Vec<SampleTreeNode> {
-    let mut leaves: Vec<(String, SampleTreeNode)> = rows
-        .into_iter()
-        .map(|row| {
-            let label = row
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .unwrap_or(&row.hash)
-                .to_string();
-            let category = primary_category(&row.tags);
-            let node = SampleTreeNode {
-                label_lower: label.to_lowercase(),
-                label,
-                path: Some(format!("samples/{}.wav", row.hash)),
-                origins: row.origins,
-                available: row.available,
-                children: Vec::new(),
-            };
-            (category.to_string(), node)
-        })
-        .collect();
+    let mut leaves: Vec<(String, SampleTreeNode)> =
+        rows.into_iter().map(sample_row_to_leaf).collect();
 
     leaves.sort_by(|a, b| {
         a.1.label_lower
@@ -2458,6 +2500,49 @@ mod tests {
         assert_eq!(items.len(), 2);
     }
 
+    #[test]
+    fn db_sample_browser_lists_the_library_in_the_chosen_order() {
+        let db = sample_browser_db();
+        let labels = |sort| sample_browser_item_labels(
+            &build_sorted_sample_browser_value_from_db(&db, "", &[], sort).expect("browser"));
+        assert_eq!(labels(SampleSort::NameAscending), vec!["Kick 808", "Kick 909", "Snare"]);
+        assert_eq!(labels(SampleSort::NameDescending), vec!["Snare", "Kick 909", "Kick 808"]);
+        // Added in one second, so insertion order decides.
+        assert_eq!(labels(SampleSort::Oldest), vec!["Kick 808", "Kick 909", "Snare"]);
+        assert_eq!(labels(SampleSort::Newest), vec!["Snare", "Kick 909", "Kick 808"]);
+        db.connection()
+            .execute("UPDATE samples SET added_at = added_at + 60 WHERE hash = 'aaa111'", [])
+            .expect("touch");
+        assert_eq!(labels(SampleSort::Newest), vec!["Kick 808", "Snare", "Kick 909"]);
+        assert_eq!(SampleSort::parse("added-desc"), SampleSort::Newest);
+        assert_eq!(SampleSort::parse("anything else"), SampleSort::NameAscending);
+    }
+
+    #[test]
+    fn sample_browser_offers_no_factory_or_user_source() {
+        let db = sample_browser_db();
+        for (hash, origin) in [("aaa111", "user"), ("bbb222", "factory"), ("ccc333", "pkg:acid.tools")] {
+            db.connection()
+                .execute(
+                    "INSERT INTO sample_provenance(sample_id, origin) \
+                     SELECT id, ?2 FROM samples WHERE hash = ?1",
+                    rusqlite::params![hash, origin],
+                )
+                .expect("provenance");
+        }
+        let data = query_sample_browser(&db, "", &[], &[], SampleSort::default()).expect("browser");
+        let sources: Vec<&str> = data.origins.iter().map(|origin| origin.name.as_str()).collect();
+        assert_eq!(sources, vec!["pkg:acid.tools"]);
+        // The row badge names no origin; only an unavailable file is flagged.
+        let Value::List(items) = sample_tree_nodes_to_value(&data.items) else { panic!("list") };
+        for item in &items {
+            let Value::Map(item) = &*item.borrow() else { panic!("map") };
+            if let Some(detail) = item.get("detail") {
+                assert_eq!(*detail.borrow(), Value::String("Unavailable".to_string()));
+            }
+        }
+    }
+
     fn settle_sample_browser(browser: &mut DebouncedSampleBrowser) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(5);
         while browser.is_pending() {
@@ -2476,10 +2561,11 @@ mod tests {
         // Neither of these edits may start until the debounce deadline. A
         // tag change replaces them immediately, without querying either one.
         let later = Instant::now() + Duration::from_secs(60);
-        browser.query_at("k", &[], &[], later).unwrap();
-        browser.query_at("ki", &[], &[], later).unwrap();
+        browser.query_at("k", &[], &[], SampleSort::default(), later).unwrap();
+        browser.query_at("ki", &[], &[], SampleSort::default(), later).unwrap();
         assert!(!browser.poll_ready().unwrap());
-        assert!(sample_browser_item_labels(&browser.cached_value).is_empty());
+        // Still the unfiltered listing: the whole library.
+        assert_eq!(sample_browser_item_labels(&browser.cached_value), vec!["Kick 808", "Kick 909", "Snare"]);
         browser.query("", &["kick"]).unwrap();
         settle_sample_browser(&mut browser).unwrap();
         assert_eq!(sample_browser_item_labels(&browser.cached_value), vec!["Kick 808", "Kick 909"]);
@@ -2491,7 +2577,8 @@ mod tests {
         browser.query("", &[]).unwrap();
         settle_sample_browser(&mut browser).unwrap();
         let pending = browser.query("ki", &[]).unwrap();
-        assert!(sample_browser_item_labels(&pending).is_empty());
+        assert_eq!(sample_browser_item_labels(&pending), vec!["Kick 808", "Kick 909", "Snare"],
+            "the unfiltered listing shows until the search completes");
         settle_sample_browser(&mut browser).unwrap();
         assert_eq!(sample_browser_item_labels(&browser.query("ki", &[]).unwrap()),
             vec!["Kick 808", "Kick 909"]);

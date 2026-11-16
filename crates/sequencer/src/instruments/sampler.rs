@@ -135,7 +135,18 @@ const STATE_WARP_FADE_BASE: usize = 121; // Beats fade voices, WARP_FADE_WIDTH e
 const WARP_FADE_WIDTH: usize = 5; // pos, dir, gain, remaining, total
 const STATE_WARP_FADE_END: usize =
     STATE_WARP_FADE_BASE + crate::instruments::beats_warp::FADE_VOICES * WARP_FADE_WIDTH;
-const STATE_TIMELINE_COUNT: usize = STATE_WARP_FADE_END;
+// Source positions are `f64` while processing and live in the f32 state as
+// a (nearest f32, remainder) pair; see `load_frames`. These are the
+// remainders. The first slot of each pair keeps its historical index, so
+// readers that only want an approximate position are unaffected.
+const STATE_PLAYHEAD_LO: usize = STATE_WARP_FADE_END;
+const STATE_RETRIGGER_PLAYHEAD_LO: usize = STATE_PLAYHEAD_LO + 1;
+const STATE_LAST_READ_HEAD_LO: usize = STATE_PLAYHEAD_LO + 2;
+const STATE_WARP_SEG_START_LO: usize = STATE_PLAYHEAD_LO + 3;
+const STATE_WARP_NEXT_BOUNDARY_LO: usize = STATE_PLAYHEAD_LO + 4;
+const STATE_WARP_FADE_POS_LO_BASE: usize = STATE_PLAYHEAD_LO + 5; // one per fade voice
+const STATE_TIMELINE_COUNT: usize =
+    STATE_WARP_FADE_POS_LO_BASE + crate::instruments::beats_warp::FADE_VOICES;
 const STATE_TIMELINE_BASE: usize = STATE_TIMELINE_COUNT + 1;
 const TIMELINE_EVENT_WIDTH: usize = 3 + GBE_AUX_CAP;
 const TIMELINE_FRAME: usize = 0;
@@ -292,12 +303,38 @@ const ALL_MOD_LANES: [(usize, usize); SAMPLER_MOD_LANES_PER_PARAM * 6] = [
     MOD_END_LANES[3],
 ];
 
+/// Read a source position (frames) stored by `store_frames`.
+///
+/// An `f32` frame index runs out of sub-frame precision a few minutes into a
+/// long sample: past 2^23 frames (190 s at 44.1 kHz) it holds whole frames
+/// only, so a playhead advanced by `2^(transpose/12)` snaps to an integer
+/// rate and a half-speed one never moves. Positions are therefore `f64` in
+/// the DSP and split over two f32 slots: the nearest f32 and what it missed.
+///
+/// A zero in the first slot is always the whole value. Trigger and reset
+/// paths write only that slot (`STATE_PLAYHEAD = 0.0`), so its remainder may
+/// be stale then; `store_frames` itself never leaves a non-zero remainder
+/// beside a zero.
+unsafe fn load_frames(s: *const f32, hi: usize, lo: usize) -> f64 {
+    let coarse = *s.add(hi);
+    if coarse == 0.0 {
+        return 0.0;
+    }
+    coarse as f64 + *s.add(lo) as f64
+}
+
+unsafe fn store_frames(s: *mut f32, hi: usize, lo: usize, frames: f64) {
+    let coarse = frames as f32;
+    *s.add(hi) = coarse;
+    *s.add(lo) = if coarse == 0.0 { 0.0 } else { (frames - coarse as f64) as f32 };
+}
+
 unsafe fn load_beats_warp(s: *const f32) -> BeatsWarp {
     let mut fades = [FadeVoice::default(); crate::instruments::beats_warp::FADE_VOICES];
     for (i, fade) in fades.iter_mut().enumerate() {
         let base = STATE_WARP_FADE_BASE + i * WARP_FADE_WIDTH;
         *fade = FadeVoice {
-            pos: *s.add(base),
+            pos: load_frames(s, base, STATE_WARP_FADE_POS_LO_BASE + i),
             dir: *s.add(base + 1),
             gain: *s.add(base + 2),
             remaining: *s.add(base + 3),
@@ -306,12 +343,12 @@ unsafe fn load_beats_warp(s: *const f32) -> BeatsWarp {
     }
     BeatsWarp {
         timeline: *s.add(STATE_WARP_TIMELINE) as f64 + *s.add(STATE_WARP_TIMELINE_FRAC) as f64,
-        pos: *s.add(STATE_PLAYHEAD),
+        pos: load_frames(s, STATE_PLAYHEAD, STATE_PLAYHEAD_LO),
         dir: (*s.add(STATE_WARP_VOICE_DIR)).clamp(-1.0, 1.0),
         fade_in_remaining: *s.add(STATE_WARP_FADE_IN_REMAINING),
         fade_in_total: *s.add(STATE_WARP_FADE_IN_TOTAL),
-        seg_start: *s.add(STATE_WARP_SEG_START),
-        next_boundary: *s.add(STATE_WARP_NEXT_BOUNDARY),
+        seg_start: load_frames(s, STATE_WARP_SEG_START, STATE_WARP_SEG_START_LO),
+        next_boundary: load_frames(s, STATE_WARP_NEXT_BOUNDARY, STATE_WARP_NEXT_BOUNDARY_LO),
         ratio: *s.add(STATE_WARP_BEATS_RATIO),
         fades,
         ending: *s.add(STATE_WARP_ENDING) > 0.5,
@@ -328,13 +365,13 @@ unsafe fn store_beats_warp(s: *mut f32, warp: &BeatsWarp) {
     *s.add(STATE_WARP_VOICE_DIR) = warp.dir;
     *s.add(STATE_WARP_FADE_IN_REMAINING) = warp.fade_in_remaining;
     *s.add(STATE_WARP_FADE_IN_TOTAL) = warp.fade_in_total;
-    *s.add(STATE_WARP_SEG_START) = warp.seg_start;
-    *s.add(STATE_WARP_NEXT_BOUNDARY) = warp.next_boundary;
+    store_frames(s, STATE_WARP_SEG_START, STATE_WARP_SEG_START_LO, warp.seg_start);
+    store_frames(s, STATE_WARP_NEXT_BOUNDARY, STATE_WARP_NEXT_BOUNDARY_LO, warp.next_boundary);
     *s.add(STATE_WARP_BEATS_RATIO) = warp.ratio;
     *s.add(STATE_WARP_ENDING) = if warp.ending { 1.0 } else { 0.0 };
     for (i, fade) in warp.fades.iter().enumerate() {
         let base = STATE_WARP_FADE_BASE + i * WARP_FADE_WIDTH;
-        *s.add(base) = fade.pos;
+        store_frames(s, base, STATE_WARP_FADE_POS_LO_BASE + i, fade.pos);
         *s.add(base + 1) = fade.dir;
         *s.add(base + 2) = fade.gain;
         *s.add(base + 3) = fade.remaining;
@@ -392,16 +429,16 @@ fn retrigger_tail_gain(remaining_samples: f32, total_samples: f32) -> f32 {
 }
 
 fn advance_retrigger_playhead(
-    playhead: f32,
+    playhead: f64,
     direction: f32,
     step: f32,
     start_sample: usize,
     end_sample: usize,
     loop_mode: i32,
-) -> (f32, f32, bool) {
-    let start = start_sample as f32;
-    let end = end_sample as f32;
-    let mut next_playhead = playhead + step * direction;
+) -> (f64, f32, bool) {
+    let start = start_sample as f64;
+    let end = end_sample as f64;
+    let mut next_playhead = playhead + (step * direction) as f64;
     let mut next_direction = direction;
     let past_forward = next_playhead >= end;
     let past_reverse = next_playhead < start;
@@ -414,7 +451,7 @@ fn advance_retrigger_playhead(
         if loop_mode == 3 {
             next_direction = -next_direction;
             next_playhead = if past_forward {
-                end_sample.saturating_sub(1) as f32
+                end_sample.saturating_sub(1) as f64
             } else {
                 start
             };
@@ -426,7 +463,7 @@ fn advance_retrigger_playhead(
             next_playhead = start + (next_playhead - start).rem_euclid(len);
         }
         (
-            next_playhead.clamp(start, end_sample.saturating_sub(1) as f32),
+            next_playhead.clamp(start, end_sample.saturating_sub(1) as f64),
             next_direction,
             true,
         )
@@ -846,6 +883,9 @@ unsafe extern "C" fn sampler_init(
         *s.add(STATE_SOURCE_SAMPLE_RATE) = (*init.add(1)).max(1.0);
     }
     *s.add(STATE_PLAYHEAD) = 0.0;
+    *s.add(STATE_PLAYHEAD_LO) = 0.0;
+    *s.add(STATE_RETRIGGER_PLAYHEAD_LO) = 0.0;
+    *s.add(STATE_LAST_READ_HEAD_LO) = 0.0;
     *s.add(STATE_PLAYING) = 0.0;
     *s.add(STATE_GAIN) = 0.8;
     *s.add(STATE_VELOCITY) = 1.0;
@@ -927,7 +967,7 @@ unsafe fn sampler_process_segment(
 ) {
     let s = state as *mut f32;
     let buffer_id = (*s.add(STATE_BUFFER_ID)) as usize;
-    let mut playhead = *s.add(STATE_PLAYHEAD);
+    let mut playhead = load_frames(s, STATE_PLAYHEAD, STATE_PLAYHEAD_LO);
     let gain = *s.add(STATE_GAIN);
     let velocity = *s.add(STATE_VELOCITY);
     let speed = (*s.add(STATE_SPEED)).clamp(SPEED_MIN, SPEED_MAX);
@@ -945,13 +985,14 @@ unsafe fn sampler_process_segment(
     let mut retrigger_out_l = *s.add(STATE_RETRIGGER_OUT_L);
     let mut retrigger_out_r = *s.add(STATE_RETRIGGER_OUT_R);
     let mut last_env_amp = *s.add(STATE_LAST_ENV_AMP);
-    let mut retrigger_playhead = *s.add(STATE_RETRIGGER_PLAYHEAD);
+    let mut retrigger_playhead =
+        load_frames(s, STATE_RETRIGGER_PLAYHEAD, STATE_RETRIGGER_PLAYHEAD_LO);
     let mut retrigger_direction = *s.add(STATE_RETRIGGER_DIRECTION);
     let mut retrigger_amp = *s.add(STATE_RETRIGGER_AMP);
     let mut retrigger_sr_phase = *s.add(STATE_RETRIGGER_SR_PHASE);
     let mut retrigger_sr_held_l = *s.add(STATE_RETRIGGER_SR_HELD_L);
     let mut retrigger_sr_held_r = *s.add(STATE_RETRIGGER_SR_HELD_R);
-    let mut last_read_head = *s.add(STATE_LAST_READ_HEAD);
+    let mut last_read_head = load_frames(s, STATE_LAST_READ_HEAD, STATE_LAST_READ_HEAD_LO);
     let mut retrigger_fade_remaining = *s.add(STATE_RETRIGGER_FADE_REMAINING);
     let base_start_point = (*s.add(STATE_START_POINT)).clamp(0.0, 1.0);
     let base_end_point = (*s.add(STATE_END_POINT)).clamp(0.0, 1.0);
@@ -1072,19 +1113,23 @@ unsafe fn sampler_process_segment(
     let warp_onsets: &[u32] = onset_table
         .map(|table| table.onsets_frames.as_slice())
         .unwrap_or(&[]);
-    let next_seg_boundary = |after_src: f32| -> f32 {
+    let next_seg_boundary = |after_src: f64| -> f64 {
         crate::instruments::warp_grid::next_segment_boundary(
-            after_src as f64,
+            after_src,
             warp_anchor,
             warp_sample_bpm as f64,
             source_sample_rate as f64,
             warp_preserve,
             warp_onsets,
-        ) as f32
+        )
     };
+    // Region bounds as positions (see `load_frames` for why `f64`).
+    let start_f = start_sample as f64;
+    let end_f = end_sample as f64;
+    let last_f = end_sample.saturating_sub(1) as f64;
     let beats_block = BeatsBlock {
-        start: start_sample as f32,
-        end: end_sample as f32,
+        start: start_f,
+        end: end_f,
         host_sample_rate: sample_rate,
         src_per_host,
         target_ratio: warp_target_ratio,
@@ -1107,12 +1152,12 @@ unsafe fn sampler_process_segment(
         let old_sr_held_r = sr_held_r;
         play_direction = if reverse { -1.0 } else { 1.0 };
         playhead = if reverse {
-            (end_sample.saturating_sub(1)) as f32
+            last_f
         } else {
-            start_sample as f32
+            start_f
         };
         if warp_active {
-            playhead = start_sample as f32;
+            playhead = start_f;
             beats.reset(playhead, warp_target_ratio, next_seg_boundary);
         }
         // A new note starts at its own pitch, not gliding from the last one.
@@ -1126,7 +1171,7 @@ unsafe fn sampler_process_segment(
             retrigger_out_l = last_out_l;
             retrigger_out_r = last_out_r;
             retrigger_playhead =
-                old_read_head.clamp(start_sample as f32, end_sample.saturating_sub(1) as f32);
+                old_read_head.clamp(start_f, last_f);
             retrigger_direction = old_play_direction;
             retrigger_amp = last_env_amp.max(0.0);
             retrigger_sr_phase = old_sr_phase;
@@ -1149,7 +1194,7 @@ unsafe fn sampler_process_segment(
         // Warp switched on mid-note (or the region moved out from under the
         // timeline): pick up from where the voice is, with no jump.
         if beats.is_stale(&beats_block) {
-            let from = playhead.clamp(start_sample as f32, (end_sample.saturating_sub(1)) as f32);
+            let from = playhead.clamp(start_f, last_f);
             beats.reset(from, warp_target_ratio, next_seg_boundary);
         }
         // Sample BPM / preserve may have moved the grid. The ratio itself is
@@ -1185,26 +1230,26 @@ unsafe fn sampler_process_segment(
             warp_ratio += (warp_target_ratio - warp_ratio) * repitch_ratio_coeff;
         }
         // Beats owns its own region wrap/end (crossfaded) inside `beats.tick`.
-        let past_forward = !warp_active && playhead >= end_sample as f32;
-        let past_reverse = !warp_active && playhead < start_sample as f32;
+        let past_forward = !warp_active && playhead >= end_f;
+        let past_reverse = !warp_active && playhead < start_f;
         if (past_forward || past_reverse) && (loop_mode == 2 || loop_mode == 3) {
             if loop_mode == 3 {
                 play_direction = -play_direction;
                 playhead = if past_forward {
-                    (end_sample.saturating_sub(1)) as f32
+                    last_f
                 } else {
-                    start_sample as f32
+                    start_f
                 };
             } else if play_direction >= 0.0 {
-                playhead = start_sample as f32 + (playhead - end_sample as f32);
+                playhead = start_f + (playhead - end_f);
             } else {
                 playhead =
-                    (end_sample.saturating_sub(1)) as f32 - ((start_sample as f32) - playhead);
+                    last_f - (start_f - playhead);
             }
         }
 
         // Past end of sample region (and not wrapped by a loop): stop
-        if !warp_active && (playhead >= end_sample as f32 || playhead < start_sample as f32) {
+        if !warp_active && (playhead >= end_f || playhead < start_f) {
             *out0.add(i) = 0.0;
             *out1.add(i) = 0.0;
             env_phase = ENV_IDLE;
@@ -1240,7 +1285,7 @@ unsafe fn sampler_process_segment(
 
         if env_phase == ENV_SUSTAIN {
             // Beats: the musical position decides when the one-shot ends.
-            let env_position = if warp_active { beats.timeline as f32 } else { playhead };
+            let env_position = if warp_active { beats.timeline } else { playhead };
             if gate_samples <= 0.0 && loop_mode != 0 {
                 // Explicit note-off (keyboard release)
                 env_phase = ENV_RELEASE;
@@ -1257,8 +1302,8 @@ unsafe fn sampler_process_segment(
                 env_phase = ENV_RELEASE;
                 release_level = env_level;
             } else if loop_mode == 0
-                && ((play_direction >= 0.0 && env_position >= (end_sample as f32 - eff_release))
-                    || (play_direction < 0.0 && env_position <= (start_sample as f32 + eff_release)))
+                && ((play_direction >= 0.0 && env_position >= end_f - eff_release as f64)
+                    || (play_direction < 0.0 && env_position <= start_f + eff_release as f64))
             {
                 // Auto-release near end of sample (gate off = play full sample)
                 env_phase = ENV_RELEASE;
@@ -1326,25 +1371,26 @@ unsafe fn sampler_process_segment(
             sample_l = out.left;
             sample_r = out.right;
         } else {
-            read_head = (playhead + scrub_frames)
-                .clamp(start_sample as f32, (end_sample.saturating_sub(1)) as f32);
+            read_head = (playhead + scrub_frames as f64)
+                .clamp(start_f, last_f);
             (sample_l, sample_r) =
                 read_interpolated(sample_data, sample_len, channel_count, read_head);
         }
         if !warp_active && loop_mode == 2 && loop_xfade > 0.0 {
-            let fade_pos = if play_direction >= 0.0 {
-                (end_sample as f32 - playhead) / loop_xfade
+            let xfade = loop_xfade as f64;
+            let fade_pos = (if play_direction >= 0.0 {
+                (end_f - playhead) / xfade
             } else {
-                (playhead - start_sample as f32) / loop_xfade
-            };
+                (playhead - start_f) / xfade
+            }) as f32;
             if fade_pos <= 1.0 {
                 let target_head = if play_direction >= 0.0 {
-                    start_sample as f32 + (loop_xfade - (end_sample as f32 - playhead))
+                    start_f + (xfade - (end_f - playhead))
                 } else {
-                    (end_sample.saturating_sub(1)) as f32
-                        - (loop_xfade - (playhead - start_sample as f32))
+                    last_f
+                        - (xfade - (playhead - start_f))
                 }
-                .clamp(start_sample as f32, (end_sample.saturating_sub(1)) as f32);
+                .clamp(start_f, last_f);
                 let (wrapped_l, wrapped_r) =
                     read_interpolated(sample_data, sample_len, channel_count, target_head);
                 let mix = (1.0 - fade_pos.clamp(0.0, 1.0)).clamp(0.0, 1.0);
@@ -1367,7 +1413,7 @@ unsafe fn sampler_process_segment(
         let mut tail_r = 0.0;
         if retrigger_fade_remaining > 0.0 && retrigger_amp > 0.0 {
             let tail_in_region =
-                retrigger_playhead >= start_sample as f32 && retrigger_playhead < end_sample as f32;
+                retrigger_playhead >= start_f && retrigger_playhead < end_f;
             let (mut raw_tail_l, mut raw_tail_r) = if tail_in_region {
                 read_interpolated(sample_data, sample_len, channel_count, retrigger_playhead)
             } else {
@@ -1421,7 +1467,7 @@ unsafe fn sampler_process_segment(
         last_read_head = read_head;
 
         if !warp_active {
-            playhead += scrub_rate
+            let advance = scrub_rate
                 * if warp_repitch {
                     // Re-pitch: fold the tempo ratio into the resample rate so
                     // pitch rides with tempo (tape-style). No segmentation.
@@ -1429,12 +1475,13 @@ unsafe fn sampler_process_segment(
                 } else {
                     playback_step * play_direction
                 };
+            playhead += advance as f64;
         }
         gate_counter += 1.0; // real-time counter (1 per sample, independent of transpose/speed)
     }
 
     // Write back persistent state
-    *s.add(STATE_PLAYHEAD) = playhead;
+    store_frames(s, STATE_PLAYHEAD, STATE_PLAYHEAD_LO, playhead);
     *s.add(STATE_ENV_PHASE) = env_phase;
     *s.add(STATE_ENV_LEVEL) = env_level;
     *s.add(STATE_RELEASE_LEVEL) = release_level;
@@ -1444,7 +1491,12 @@ unsafe fn sampler_process_segment(
     *s.add(STATE_RETRIGGER_OUT_L) = retrigger_out_l;
     *s.add(STATE_RETRIGGER_OUT_R) = retrigger_out_r;
     *s.add(STATE_LAST_ENV_AMP) = last_env_amp;
-    *s.add(STATE_RETRIGGER_PLAYHEAD) = retrigger_playhead;
+    store_frames(
+        s,
+        STATE_RETRIGGER_PLAYHEAD,
+        STATE_RETRIGGER_PLAYHEAD_LO,
+        retrigger_playhead,
+    );
     *s.add(STATE_RETRIGGER_DIRECTION) = retrigger_direction;
     *s.add(STATE_RETRIGGER_AMP) = retrigger_amp;
     *s.add(STATE_RETRIGGER_SR_PHASE) = retrigger_sr_phase;
@@ -1464,7 +1516,7 @@ unsafe fn sampler_process_segment(
         *s.add(STATE_WARP_BEATS_RATIO) = 0.0;
     }
     scrub.store(s);
-    *s.add(STATE_LAST_READ_HEAD) = last_read_head;
+    store_frames(s, STATE_LAST_READ_HEAD, STATE_LAST_READ_HEAD_LO, last_read_head);
 }
 
 unsafe extern "C" fn sampler_begin_event_slice(
@@ -1942,6 +1994,77 @@ mod tests {
         assert!(active);
         assert_eq!(direction, 1.0);
         assert_eq!(playhead, 103.0);
+    }
+
+    /// Rising zero crossings in one second of a 441 Hz sine, played from four
+    /// minutes into a long buffer at `transpose` semitones.
+    fn pitch_deep_into_long_sample(sample: &mut [f32], transpose: f32) -> usize {
+        const SR: usize = 44_100;
+        let mut state = vec![0.0_f32; SAMPLER_STATE_SIZE];
+        let initial = [0.0_f32, SR as f32];
+        unsafe {
+            sampler_init(
+                state.as_mut_ptr() as *mut c_void,
+                SR as std::ffi::c_int,
+                512,
+                initial.as_ptr() as *const c_void,
+            );
+        }
+        state[STATE_PLAYING] = 1.0;
+        state[STATE_PLAYHEAD] = 0.0;
+        state[STATE_GAIN] = 1.0;
+        state[STATE_VELOCITY] = 1.0;
+        state[STATE_GATE_SAMPLES] = f32::MAX;
+        state[super::STATE_TRANSPOSE] = transpose;
+        state[STATE_START_POINT] = (240 * SR) as f32 / sample.len() as f32;
+        state[STATE_END_POINT] = 1.0;
+
+        let desc = [BufferDesc {
+            buffer: sample.as_mut_ptr(),
+            size: sample.len() as _,
+            channel_count: 1,
+        }];
+        let inputs: [*mut f32; 0] = [];
+        let mut rendered = Vec::with_capacity(SR);
+        let mut left = [0.0_f32; 512];
+        let mut right = [0.0_f32; 512];
+        while rendered.len() < SR {
+            let outputs = [left.as_mut_ptr(), right.as_mut_ptr()];
+            unsafe {
+                sampler_process(
+                    inputs.as_ptr(),
+                    outputs.as_ptr(),
+                    512,
+                    state.as_mut_ptr() as *mut c_void,
+                    desc.as_ptr() as *mut c_void,
+                );
+            }
+            rendered.extend_from_slice(&left);
+        }
+        rendered.truncate(SR);
+        rendered.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count()
+    }
+
+    #[test]
+    fn transpose_keeps_its_pitch_minutes_into_a_long_sample() {
+        // Four minutes in, an f32 playhead holds whole frames only: every
+        // step from 2^(-11/12) to 2^(7/12) rounded to 1 frame (so transposes
+        // 0..5 sounded identical) and the octave-down step of 0.5 rounded to
+        // 0, freezing the voice on one sample.
+        const SR: f64 = 44_100.0;
+        const HZ: f64 = 441.0;
+        let mut sample: Vec<f32> = (0..272 * 44_100)
+            .map(|i| (std::f64::consts::TAU * HZ * i as f64 / SR).sin() as f32)
+            .collect();
+
+        for transpose in [0.0_f32, 1.0, 5.0, 12.0, -1.0, -12.0] {
+            let expected = HZ * 2.0_f64.powf(transpose as f64 / 12.0);
+            let heard = pitch_deep_into_long_sample(&mut sample, transpose) as f64;
+            assert!(
+                (heard - expected).abs() <= 2.0,
+                "transpose {transpose}: heard {heard} Hz, expected {expected:.1} Hz"
+            );
+        }
     }
 
     #[test]

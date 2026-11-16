@@ -344,6 +344,10 @@ struct TimelineView {
     /// (docs/arrangement-region-editing-spec.md 4.3), so a drag always selects
     /// whole grid cells. Default off: the piano roll keeps raw pointer times.
     marquee_snap_to_grid: bool,
+    /// `:marquee-snap :item-start` — a marquee pressed on an item (its hover
+    /// zone included) is anchored at that item's start rather than at the
+    /// pointer, so a crop can begin exactly on a note.
+    marquee_snap_to_item_start: bool,
     snap_floor: bool,
     resize_snap_floor: bool,
     min_duration: Option<f64>,
@@ -625,6 +629,7 @@ waveform, {:curve ({:offset :value})} an automation curve, both 0..1). The visib
 zoom clamped to :zoom-min-duration..:zoom-max-duration); bind them to reactive \
 fields to scroll several lanes together. :playhead-time and :cursor-time draw \
 lines; :time-ruler (dict :mode :bars-beats :beats-per-bar 4) or :seconds labels \
+(:mode :tempo :origin T :bpm N grids a seconds axis on that tempo from T) \
 the header (:header-height, default 1). :content-length draws a draggable loop \
 end. :tool is :pointer (default), :draw, :erase, :marquee, :pan or :scrub; :snap \
 is the step grid (:snap-mode :floor, :resize-snap :grid, :move-snap-mode \
@@ -1263,6 +1268,22 @@ fn item_from_value(item: Value) -> Option<TimelineItem> {
     get_items(&HashMap::from([("items".to_string(), list_value(vec![item]))])).into_iter().next()
 }
 
+const SIDEBAR_LABEL_INSET: f32 = 0.12;
+const SIDEBAR_LABEL_FONT_SIZE: f32 = 10.5;
+
+/// A lane label cut to the sidebar's width with an ellipsis, so a long name
+/// stops at the gutter's edge instead of running under the lane's items.
+fn sidebar_label_fitted(label: &str, max_width: f32, cell_w: f32) -> String {
+    let width = |text: &str| super::dropdown::render_text_width_cells(text, SIDEBAR_LABEL_FONT_SIZE, cell_w);
+    if label.is_empty() || width(label) <= max_width {
+        return label.to_string();
+    }
+    let budget = max_width - width("…");
+    let kept = super::dropdown::truncate_text_to_width(label, budget, SIDEBAR_LABEL_FONT_SIZE, cell_w);
+    let kept = kept.trim_end();
+    if kept.is_empty() { String::new() } else { format!("{kept}…") }
+}
+
 /// A preview item's see-through tint.
 fn ghost_tint(color: crate::backend::Color) -> crate::backend::Color {
     crate::backend::Color { a: 0.5, ..color }
@@ -1550,16 +1571,20 @@ fn build_primitives(
                 height: lane_height,
                 color: sidebar_bg,
             }));
-            let label = lane.label.as_deref().unwrap_or("");
+            let label = sidebar_label_fitted(
+                lane.label.as_deref().unwrap_or(""),
+                view.sidebar_width - 2.0 * SIDEBAR_LABEL_INSET,
+                viewport.cell_w,
+            );
             if !label.is_empty() {
                 primitives.push(GpuPrimitive::ProportionalText(
                     GpuProportionalTextPrimitive {
                         row: row_start + ((lane_height - 1.0).max(0.0) * 0.5) - 0.02,
-                        col: rect.col + 0.12,
+                        col: rect.col + SIDEBAR_LABEL_INSET,
                         align_width: 0.0,
                         h_align: 0.0,
-                        text: label.to_string(),
-                        font_size: 10.5,
+                        text: label,
+                        font_size: SIDEBAR_LABEL_FONT_SIZE,
                         scale: 1.0,
                         fg: lane.label_fg.unwrap_or(theme::FG()),
                         bg: sidebar_bg,
@@ -3074,6 +3099,10 @@ impl TimelineView {
                 props.get("marquee-snap"),
                 Some(Value::Keyword(mode)) | Some(Value::String(mode)) if mode == "grid"
             ),
+            marquee_snap_to_item_start: matches!(
+                props.get("marquee-snap"),
+                Some(Value::Keyword(mode)) | Some(Value::String(mode)) if mode == "item-start"
+            ),
             snap_floor: matches!(
                 props.get("snap-mode"),
                 Some(Value::Keyword(mode)) | Some(Value::String(mode)) if mode == "floor"
@@ -4252,12 +4281,28 @@ impl TimelineView {
                 ("time", Value::Number(current_time)),
                 ("lane", Value::Number(current_lane as f64)),
             ])),
-            TimelineTool::Marquee => Some(map_value(vec![
-                ("kind", keyword(":marquee")),
-                ("time", Value::Number(current_marquee_time)),
-                ("lane", Value::Number(current_lane as f64)),
-                ("row", Value::Number(local_row as f64)),
-            ])),
+            TimelineTool::Marquee => {
+                let mut gesture = vec![
+                    ("kind", keyword(":marquee")),
+                    ("lane", Value::Number(current_lane as f64)),
+                    ("row", Value::Number(local_row as f64)),
+                ];
+                match &hit {
+                    HitRegion::ItemBody { item }
+                    | HitRegion::ItemEdgeEnd { item }
+                    | HitRegion::ItemEdgeStart { item }
+                    | HitRegion::ItemTitleBar { item }
+                        if self.marquee_snap_to_item_start =>
+                    {
+                        // The anchor is the item's start; the press itself is
+                        // kept to tell a click from a drag.
+                        gesture.push(("time", Value::Number(item.start)));
+                        gesture.push(("press-time", Value::Number(current_marquee_time)));
+                    }
+                    _ => gesture.push(("time", Value::Number(current_marquee_time))),
+                }
+                Some(map_value(gesture))
+            }
             TimelineTool::Pan => Some(map_value(vec![
                 ("kind", keyword(":pan")),
                 ("time", Value::Number(current_time)),
@@ -4613,6 +4658,9 @@ impl TimelineView {
                 let start_time = as_number(gesture.get("time")?)?;
                 let start_lane = as_number(gesture.get("lane")?)? as usize;
                 let row_delta = marquee_row_delta(&gesture, local_row);
+                if marquee_item_start_click(&gesture, current_marquee_time) {
+                    return None;
+                }
                 if (start_time - current_marquee_time).abs() < f64::EPSILON
                     && start_lane == current_lane
                     && row_delta == 0.0
@@ -4896,6 +4944,14 @@ impl TimelineView {
                 // as lane 0 -> lane 0, so without this a straight-down region
                 // sweep would read as a plain click (region spec 4.2/4.4).
                 let row_delta = marquee_row_delta(&gesture, local_row);
+                // A click on an item under `:marquee-snap :item-start` parks
+                // the cursor on that item's start.
+                if marquee_item_start_click(&gesture, current_marquee_time) {
+                    return Some(action_map(vec![
+                        ("type", keyword(":set-cursor")),
+                        ("time", Value::Number(start_time)),
+                    ]));
+                }
                 if (start_time - current_marquee_time).abs() < f64::EPSILON
                     && start_lane == current_lane
                     && row_delta == 0.0
@@ -5189,6 +5245,13 @@ impl TimelineView {
 
 /// Whether a `:marquee` gesture began on a clip body rather than empty lane
 /// background (docs/arrangement-region-editing-spec.md 3.1).
+/// An item-start-snapped marquee whose pointer has not left the column it
+/// was pressed on: a click on the item, not a span from its start.
+fn marquee_item_start_click(gesture: &HashMap<String, Value>, current_time: f64) -> bool {
+    gesture.get("press-time").and_then(as_number)
+        .is_some_and(|press| (press - current_time).abs() < f64::EPSILON)
+}
+
 fn marquee_from_item_body(gesture: &HashMap<String, Value>) -> bool {
     matches!(gesture.get("origin"), Some(Value::Keyword(origin)) if origin == "item-body")
 }
@@ -5765,6 +5828,16 @@ fn get_time_ruler(map: &HashMap<String, Value>) -> Option<TimeRuler> {
     let mode = map.get("mode").and_then(as_string)?;
     match mode.as_str() {
         "seconds" => Some(TimeRuler { mode: TimeRulerMode::Seconds }),
+        "tempo" => {
+            let bpm = map.get("bpm").and_then(as_number).filter(|bpm| bpm.is_finite() && *bpm > 0.0)?;
+            Some(TimeRuler {
+                mode: TimeRulerMode::Tempo {
+                    origin: map.get("origin").and_then(as_number).filter(|t| t.is_finite()).unwrap_or(0.0),
+                    beat: 60.0 / bpm,
+                    beats_per_bar: map.get("beats-per-bar").and_then(as_number).unwrap_or(4.0).max(1.0) as i64,
+                },
+            })
+        }
         "bars-beats" => Some(TimeRuler {
             mode: TimeRulerMode::BarsBeats {
                 beats_per_bar: map
@@ -9635,6 +9708,53 @@ mod tests {
         map.get(key)
             .and_then(|value| as_number(&value.borrow()))
             .unwrap_or_else(|| panic!("action has no numeric :{key}"))
+    }
+
+    /// `:marquee-snap :item-start` (Capture MIDI): a marquee pressed on a
+    /// note starts at the note, wherever on it the pointer landed; a click
+    /// parks the cursor there; a press on empty lane keeps the pointer time.
+    #[test]
+    fn marquee_snap_item_start_anchors_the_span_on_the_pressed_item() {
+        let view = single_lane_marquee_view(vec![
+            ("tool", keyword_value("marquee")),
+            ("marquee-snap", keyword_value("item-start")),
+            (
+                "items",
+                list_value_raw(vec![map_value_raw(vec![
+                    ("id", number_value(7.0)),
+                    ("lane", number_value(0.0)),
+                    ("start", number_value(1.0)),
+                    ("end", number_value(1.25)),
+                ])]),
+            ),
+        ]);
+        // 32 cells per time unit: the note spans cols 32..40.
+        let gesture = view.begin_gesture(37.0, 1.0).expect("marquee gesture");
+        assert!(view.handle_pointer_drag(37.0, 1.0, Some(&gesture)).is_none());
+        let action = view.handle_pointer_drag(96.0, 1.0, Some(&gesture)).expect("marquee action");
+        assert!((action_number(&action, "time-a") - 1.0).abs() < 1e-9);
+        assert!((action_number(&action, "time-b") - 3.0).abs() < 1e-9);
+
+        let click = view.handle_pointer_up(37.0, 1.0, Some(&gesture)).expect("click action");
+        let Value::Map(map) = &click else { panic!("expected action map") };
+        let kind = map.get("type").map(|value| value.borrow().clone());
+        assert!(matches!(&kind, Some(Value::Keyword(kind)) if kind == "set-cursor"), "{kind:?}");
+        assert!((action_number(&click, "time") - 1.0).abs() < 1e-9);
+
+        let empty = view.begin_gesture(80.0, 1.0).expect("marquee gesture");
+        let action = view.handle_pointer_drag(96.0, 1.0, Some(&empty)).expect("marquee action");
+        assert!((action_number(&action, "time-a") - 2.5).abs() < 1e-9);
+    }
+
+    /// A lane label longer than the gutter ends in an ellipsis inside it.
+    #[test]
+    fn sidebar_label_is_cut_to_the_gutter_width() {
+        let width = |text: &str| crate::widget_render::dropdown::render_text_width_cells(text, SIDEBAR_LABEL_FONT_SIZE, 9.0);
+        assert_eq!(sidebar_label_fitted("Kick", 14.0, 9.0), "Kick");
+        let long = "Latent Hat (1078 v1 lite) Morph · v1 D#4";
+        let fitted = sidebar_label_fitted(long, 14.0, 9.0);
+        assert!(fitted.ends_with('…') && fitted.starts_with("Latent Hat"), "{fitted}");
+        assert!(width(&fitted) <= 14.0, "{fitted}");
     }
 
     #[test]

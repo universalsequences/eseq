@@ -145,9 +145,13 @@ One list, three tiers (`editor/palette.rs`):
    substring > in-order subsequence), ranked above everything else; right
    column = key binding (shortest, as glyphs: `⇧⌘P`, `⌃X 2`); the footer
    shows the highlighted entry's signature and first doc line.
-3. **Every other M-x candidate**, matched as a substring of its name only
-   (subsequence matching over thousands of names is noise). `map.field`
-   completions are excluded — they read data, they are not commands.
+3. **Functions**: builtins, key-bound handlers and *documented* callable
+   globals (`:doc`, a docstring, the comment above the definition, or a
+   native's registered docs), matched as a substring of the name only
+   (subsequence matching over thousands of names is noise). Undocumented
+   globals — helpers, generated `custom_ui_*` code — are left to M-x, which
+   stays unfiltered. `map.field` completions are excluded — they read data,
+   they are not commands.
 
 ## 6. Choice stages (phase 4, as built)
 

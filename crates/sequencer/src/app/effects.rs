@@ -7662,6 +7662,71 @@ mod tests {
         graph.process_block();
     }
 
+    /// docs/rack-pad-variants-spec.md §11: laying chops creates one variant
+    /// pad per chop and makes the member mono, as one undo entry; laying
+    /// again re-chops the same pads instead of adding more.
+    #[test]
+    fn chop_to_pads_lays_rechops_and_undoes_as_one_entry() {
+        let graph = TestLiveGraph::new("drum-rack-chop-to-pads-test", 64, 44_100, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        let (group_id, _) = app
+            .create_drum_rack_recorded(Some("Kit".to_string()))
+            .expect("drum rack should be created");
+        let brk = app.graph_controller().add_blank_sampler_track().expect("break track");
+        app.assign_rack_pad_track_recorded(group_id, 36, brk).expect("break pad");
+        let rack_index = app.groups.iter().position(|group| group.id == group_id).expect("rack");
+        let chop_notes = |app: &App| -> Vec<(i32, u32, f32, f32)> {
+            let rack = app.groups[rack_index].rack.as_ref().unwrap();
+            (rack.chop_pads_of(0).iter())
+                .map(|pad| (pad.pad_note, pad.variant, pad.values["start"], pad.values["end"]))
+                .collect()
+        };
+        let poly = |app: &App| app.state.pattern.track_params[brk].is_polyphonic();
+        if !poly(&app) {
+            crate::app::edit::try_apply_command(
+                &mut app,
+                crate::app::AppCommand::ToggleTrackPolyphonic { track: brk },
+            )
+            .expect("start polyphonic");
+        }
+
+        let undo_before = app.history.undo_len();
+        let summary = app
+            .chop_rack_member_to_pads(group_id, brk, &[(0.0, 40.0), (40.0, 100.0)], 36, true)
+            .expect("lay");
+        assert_eq!(summary.notes, vec![37, 38], "the occupied start pad is skipped");
+        assert_eq!(app.history.undo_len(), undo_before + 1, "pads and mono are one entry");
+        assert_eq!(chop_notes(&app), vec![(37, 1, 0.0, 40.0), (38, 2, 40.0, 100.0)]);
+        assert!(!poly(&app), "chops cut each other");
+        assert_eq!(app.groups[rack_index].rack_pad_target(38), Some((brk, 2)));
+        assert_eq!(app.state.rack_pad_variants().len(), 2);
+
+        let summary = app
+            .chop_rack_member_to_pads(group_id, brk, &[(0.0, 10.0), (10.0, 20.0), (20.0, 30.0)], 36, true)
+            .expect("re-chop");
+        assert_eq!((summary.created, summary.removed.len()), (1, 0));
+        assert_eq!(
+            chop_notes(&app),
+            vec![(37, 1, 0.0, 10.0), (38, 2, 10.0, 20.0), (39, 3, 20.0, 30.0)],
+        );
+        assert_eq!(app.history.undo_len(), undo_before + 2);
+
+        app.unlink_rack_pad_chop(group_id, 38).expect("unlink");
+        assert_eq!(chop_notes(&app).len(), 2, "an unlinked pad is a hand-made variant");
+        crate::app::edit::undo(&mut app);
+
+        crate::app::edit::undo(&mut app);
+        assert_eq!(chop_notes(&app), vec![(37, 1, 0.0, 40.0), (38, 2, 40.0, 100.0)]);
+        crate::app::edit::undo(&mut app);
+        assert!(chop_notes(&app).is_empty(), "one undo takes the whole lay back");
+        assert!(poly(&app), "and the member is polyphonic again");
+        assert_eq!(app.groups[rack_index].rack_pad_target(37), None);
+        crate::app::edit::redo(&mut app);
+        assert_eq!(chop_notes(&app).len(), 2);
+        assert!(!poly(&app));
+        graph.process_block();
+    }
+
     #[test]
     fn drum_rack_rejects_duplicate_pad_notes_and_double_booked_members() {
         let graph = TestLiveGraph::new("drum-rack-invariant-test", 64, 44_100, 2);
@@ -9602,6 +9667,96 @@ mod tests {
             "undo puts the pad back on its old note"
         );
         graph.process_block();
+    }
+
+    /// A kit carries each member's variant pads and its voice settings (gate,
+    /// envelope, polyphony): loading it as a new rack and auditioning it onto
+    /// an existing one both bring them back.
+    #[test]
+    fn a_kit_carries_pad_variants_and_member_voice_settings() {
+        let graph = TestLiveGraph::new("drum-rack-kit-variants-voice-test", 64, 44_100, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        let sample = std::path::Path::new("../../content/impulses/lexicon-300-rich-plate.wav");
+        let (group_id, _) = app
+            .create_drum_rack_recorded(Some("Variant Kit".to_string()))
+            .expect("drum rack should be created");
+        let kick = app.graph_controller().add_track(sample).expect("kick track");
+        let hat = app.graph_controller().add_track(sample).expect("hat track");
+        app.assign_rack_pad_track_recorded(group_id, 36, kick).expect("kick pad");
+        app.assign_rack_pad_track_recorded(group_id, 42, hat).expect("hat pad");
+        app.add_rack_pad_variant(group_id, hat, 43).expect("hat variant");
+        app.set_rack_pad_variant_value(group_id, 43, "gain", Some(0.25)).expect("variant value");
+        crate::app::edit::try_apply_command(&mut app, crate::app::AppCommand::ToggleTrackGate { track: hat })
+            .expect("ungate the hat");
+        crate::app::edit::try_apply_command(
+            &mut app,
+            crate::app::AppCommand::SetTrackRelease { track: hat, ms: 120.0 },
+        )
+        .expect("hat release");
+        assert!(!app.state.pattern.track_params[hat].is_gate_on());
+
+        let (kit, _) = app
+            .capture_rack_as_kit(group_id, "Variant Kit", Vec::new(), String::new(), &[])
+            .expect("rack should capture as a kit");
+        assert_eq!(kit.pads[1].variants.len(), 1);
+        let directory = std::env::temp_dir().join(format!(
+            "eseq-kit-variants-voice-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).expect("kit test directory");
+        let path = directory.join("Variant-Kit.kit");
+        std::fs::write(&path, serde_json::to_string(&kit).expect("serialize kit")).expect("write kit");
+
+        let assert_loaded = |app: &App, rack_id: u64, what: &str| {
+            let group = app.groups.iter().find(|group| group.id == rack_id).expect("rack");
+            let rack = group.rack.as_ref().expect("rack config");
+            assert_eq!(rack.pads.len(), 3, "{what}: two plain pads and the variant");
+            let variant = &rack.pads[rack.pad_index_for_note(43).expect("variant pad")];
+            let plain = &rack.pads[rack.pad_index_for_note(42).expect("hat pad")];
+            assert_eq!(variant.variant, 1, "{what}");
+            assert_eq!(variant.member, plain.member, "{what}: the variant plays the hat member");
+            assert_eq!(variant.values.get("gain").copied(), Some(0.25), "{what}");
+            let hat_track = group.rack_pad_track(42).expect("hat member");
+            let kick_track = group.rack_pad_track(36).expect("kick member");
+            assert!(
+                app.state.rack_pad_variants().iter().any(|published| published.track == hat_track),
+                "{what}: the variant is live, not just stored"
+            );
+            let hat_params = &app.state.pattern.track_params[hat_track];
+            assert!(!hat_params.is_gate_on(), "{what}: the hat stays ungated");
+            assert_eq!(hat_params.get_release_ms(), 120.0, "{what}");
+            assert!(app.state.pattern.track_params[kick_track].is_gate_on(), "{what}");
+            hat_track
+        };
+        // Every stored pattern of the member agrees with the live surface.
+        let assert_saved_ungated = |app: &mut App, hat_track: usize, what: &str| {
+            let project = app.capture_project("kit-voice").expect("capture project");
+            for pattern in &project.patterns {
+                assert!(!pattern.track_params[hat_track].gate, "{what}: saved patterns stay ungated");
+            }
+        };
+
+        let (loaded_id, failures) = app.load_kit_as_rack(&path).expect("kit should load");
+        assert!(failures.is_empty(), "kit should load cleanly: {failures:?}");
+        let hat_track = assert_loaded(&app, loaded_id, "new rack");
+        assert_saved_ungated(&mut app, hat_track, "new rack");
+
+        // Auditioning onto an existing rack whose pads are gated again.
+        let loaded_hat = app.groups.iter().find(|group| group.id == loaded_id)
+            .and_then(|group| group.rack_pad_track(42)).expect("loaded hat");
+        crate::app::edit::try_apply_command(
+            &mut app,
+            crate::app::AppCommand::ToggleTrackGate { track: loaded_hat },
+        )
+        .expect("gate the loaded hat again");
+        app.remove_rack_pad_variant(loaded_id, 43).expect("drop the loaded variant");
+        let history_before = app.history.undo_len();
+        app.load_kit_onto_rack(loaded_id, &path).expect("audition");
+        assert_eq!(app.history.undo_len(), history_before + 1, "audition is one undo entry");
+        let hat_track = assert_loaded(&app, loaded_id, "audition");
+        assert_saved_ungated(&mut app, hat_track, "audition");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     /// Drum rack v2 slice 6: a kit is the rack's config plus one Sound per

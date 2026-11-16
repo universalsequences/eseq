@@ -44,14 +44,24 @@
   (sync-end)
   (when retro.playing (audition)))
 
+;; A bar count carried over from an earlier crop (a detected 8-bar groove, a
+;; 16-bar fit of the whole capture) would read a short marquee as hundreds of
+;; BPM. Halve it until the tempo is one a person plays at.
+(def playable-bars (duration bars)
+  (if (and (> bars 1) (= (mod bars 2) 0) (> (/ (* 240 bars) duration) 180))
+    (playable-bars duration (/ bars 2))
+    bars))
+
 ;; A free crop (marquee) picks the whole BPM nearest to its length, doubling
-;; slow phrases, then snaps its end onto that tempo. A drag streams these, so
-;; it stops the preview rather than restarting it on every event.
+;; slow phrases and halving an inherited bar count that would run too fast,
+;; then snaps its end onto that tempo. A drag streams these, so it stops the
+;; preview rather than restarting it on every event.
 (def fit-crop (start end)
   (let ((duration (max 0.001 (- end start))))
     (stop-loop)
     (set! retro-crop.start start)
-    (set! retro-crop.bars (seq-capture-bar-count duration retro-crop.requested-bars))
+    (set! retro-crop.bars
+      (playable-bars duration (seq-capture-bar-count duration retro-crop.requested-bars)))
     (set! retro-crop.bpm (clamp (round (/ (* 240 retro-crop.bars) duration)) 70 999))
     (sync-end)))
 
@@ -91,6 +101,36 @@
   (set! retro-crop.bpm (clamp (round value) 70 999))
   (crop-changed))
 
+;; The nearest note onset strictly before (direction -1) or after (1) the
+;; crop start; nil when there is none. Half a millisecond of slack keeps a
+;; start already sitting on a note from finding that same note again.
+(def adjacent-onset (direction)
+  (let ((from retro-crop.start))
+    (reduce
+      (lambda (best n)
+        (if (and (> (* direction (- n.start from)) 0.0005)
+                 (or (= best nil) (< (* direction (- n.start best)) 0)))
+          n.start
+          best))
+      nil retro.items)))
+
+;; Scroll the roll just far enough to show the crop start.
+(def reveal-start ()
+  (let ((margin (* 0.1 retro-view.duration))
+        (limit (max 0 (- retro.duration retro-view.duration))))
+    (when (< retro-crop.start retro-view.start)
+      (set! retro-view.start (clamp (- retro-crop.start margin) 0 limit)))
+    (when (> retro-crop.start (+ retro-view.start retro-view.duration))
+      (set! retro-view.start
+        (clamp (- retro-crop.start (- retro-view.duration margin)) 0 limit)))))
+
+;; Slide the whole loop onto the previous/next note, keeping bars and tempo.
+(def step-note (direction)
+  (let ((onset (adjacent-onset direction)))
+    (unless (= onset nil)
+      (set-start onset)
+      (reveal-start))))
+
 (def marquee (event)
   (when (> (- event.time-b event.time-a) 0.001)
     (fit-crop (capture-time event.time-a) event.time-b)))
@@ -99,6 +139,8 @@
   (match event.type
     :marquee-select (marquee event)
     :finish-marquee-select (marquee event)
+    ;; A click on a note: the loop starts there, bars and tempo kept.
+    :set-cursor (set-start event.time)
     :scroll-view
     (do
       (unless (= event.view-start nil)
@@ -179,7 +221,11 @@
       (box :key "retrospective-roll-container" :width :fill :flex 1 :height 0
         (timeline :key "retrospective-roll" :width :fill :height :fill
           :focusable true :tool :marquee :sidebar-width 14 :header-height 1.5
-          :time-ruler (dict :mode :seconds) :grid-density 2
+          ;; The grid is the loop's own: bar lines from the crop start at
+          ;; the crop tempo, so moving either marker moves the lines.
+          :time-ruler (dict :mode :tempo :origin retro-crop.start :bpm retro-crop.bpm)
+          ;; A drag begun on a note starts the crop exactly on that note.
+          :marquee-snap :item-start
           :lanes (roll-lanes) :items (roll-items)
           :lane-height retro-view.lane-height :lane-scroll retro-view.lane-scroll
           :view-start retro-view.start :view-duration retro-view.duration
@@ -192,8 +238,17 @@
       (h-stack :width :fill :gap 0.8 :align :center
         (note "Start (s)")
         (number-picker :key "retrospective-start" :value retro-crop.start
-          :min 0 :max retro.duration :step 0.01 :decimals 3 :width 9
+          :min 0 :max retro.duration :step 0.001 :decimals 3 :width 9
+          ;; 5 ms per row of drag (Shift: 50 ms), not the whole capture
+          ;; mapped onto the picker's travel.
+          :drag :relative :drag-step 0.005
           :on-change |value| (set-start value))
+        (button "‹ note" :key "retrospective-prev-note" :variant :ghost
+          :disabled empty
+          :on-click |event| (step-note -1))
+        (button "note ›" :key "retrospective-next-note" :variant :ghost
+          :disabled empty
+          :on-click |event| (step-note 1))
         (note "Bars")
         (number-picker :key "retrospective-bars" :value retro-crop.bars
           :min 1 :max 16 :step 1 :decimals 0 :width 6

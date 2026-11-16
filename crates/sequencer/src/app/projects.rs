@@ -871,6 +871,7 @@ pub(crate) fn sound_preset_from_project(
         },
         track: track_payload,
         rack: rack_payload,
+        voice: pattern.track_params.get(track).map(crate::project::ProjectSoundVoice::from),
     };
     Ok(sound)
 }
@@ -1769,11 +1770,82 @@ impl App {
         }
         let track_id = self.track_registry.id_at(track)
             .ok_or_else(|| format!("Track {} has no stable identity", track + 1))?;
+        let voice = sound.voice;
+        let history_len = self.history.undo_len();
         self.apply_recorded_instrument_binding_mutation(track, "Load Sound", |app| {
             app.load_container_preset_onto_track(track, sound, fallback_name)?;
             app.device_registry.clear_rack_track(track_id);
             Ok(())
-        })
+        })?;
+        if let Some(voice) = voice {
+            self.apply_sound_voice_recorded(track, voice)?;
+            crate::app::edit::squash_history_since(self, history_len, "Load Sound");
+        }
+        Ok(())
+    }
+
+    /// Write a Sound's voice settings onto an existing track through the
+    /// same recorded commands the track panel uses, so they land on the
+    /// entity that owns the track's sound and undo with the load.
+    fn apply_sound_voice_recorded(
+        &mut self,
+        track: usize,
+        voice: crate::project::ProjectSoundVoice,
+    ) -> Result<(), String> {
+        use crate::app::AppCommand as Command;
+        let params = &self.state.pattern.track_params[track];
+        let mut commands = Vec::new();
+        if params.is_gate_on() != voice.gate {
+            commands.push(Command::ToggleTrackGate { track });
+        }
+        if params.is_polyphonic() != voice.polyphonic {
+            commands.push(Command::ToggleTrackPolyphonic { track });
+        }
+        if params.get_max_polyphony() != voice.max_polyphony {
+            commands.push(Command::SetTrackMaxPolyphony { track, value: voice.max_polyphony });
+        }
+        if params.get_attack_ms() != voice.attack_ms {
+            commands.push(Command::SetTrackAttack { track, ms: voice.attack_ms });
+        }
+        if params.get_release_ms() != voice.release_ms {
+            commands.push(Command::SetTrackRelease { track, ms: voice.release_ms });
+        }
+        if params.get_mono_trigger() != voice.mono_trigger {
+            commands.push(Command::SetTrackMonoTrigger { track, mode: voice.mono_trigger });
+        }
+        if params.get_voice_priority() != voice.voice_priority {
+            commands.push(Command::SetTrackVoicePriority { track, priority: voice.voice_priority });
+        }
+        for command in commands {
+            crate::app::edit::try_apply_command(self, command)
+                .map_err(|error| format!("Failed to restore Sound voice settings: {error:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// [`App::apply_sound_voice_recorded`] for a track this load just
+    /// created and has not committed to history yet: every pattern of the
+    /// new track gets the settings, and the track's own creation entry is
+    /// what undoes them.
+    fn apply_sound_voice_to_new_track(&self, track: usize, voice: crate::project::ProjectSoundVoice) {
+        use std::sync::atomic::Ordering;
+        let params = &self.state.pattern.track_params[track];
+        params.gate.store(voice.gate, Ordering::Relaxed);
+        params.polyphonic.store(voice.polyphonic, Ordering::Relaxed);
+        params.set_max_polyphony(voice.max_polyphony);
+        params.set_attack_ms(voice.attack_ms);
+        params.set_release_ms(voice.release_ms);
+        params.set_mono_trigger(voice.mono_trigger);
+        params.set_voice_priority(voice.voice_priority);
+        self.state.update_patch_params_in_all_track_patterns(track, |patch| {
+            patch.gate = voice.gate;
+            patch.polyphonic = voice.polyphonic;
+            patch.max_polyphony = voice.max_polyphony;
+            patch.attack_ms = voice.attack_ms;
+            patch.release_ms = voice.release_ms;
+            patch.mono_trigger = voice.mono_trigger;
+            patch.voice_priority = voice.voice_priority;
+        });
     }
 
     pub fn add_track_from_sound(&mut self, path: &Path) -> Result<usize, String> {
@@ -1796,6 +1868,7 @@ impl App {
         fallback_name: &str,
     ) -> Result<usize, String> {
         let track = self.graph_controller().add_empty_track()?;
+        let voice = sound.voice;
         if let Err(error) = self.load_container_preset_onto_track(track, sound, fallback_name) {
             let rollback = self.graph_controller().delete_track(track);
             return match rollback {
@@ -1804,6 +1877,9 @@ impl App {
                     "{error}; failed to roll back new track: {rollback_error}"
                 )),
             };
+        }
+        if let Some(voice) = voice {
+            self.apply_sound_voice_to_new_track(track, voice);
         }
         Ok(track)
     }
@@ -2327,6 +2403,9 @@ impl App {
         let carries_grooves = kit.carries_grooves();
         let kit_groove = kit.carried_groove();
         let kit_pad_notes: Vec<i32> = kit.pads.iter().map(|pad| pad.pad_note).collect();
+        // Variant pads ride on their member's kit pad; they land once every
+        // plain pad holds its note (a variant never takes a plain pad's).
+        let mut pad_variants = Vec::new();
         for pad in kit.pads {
             let pad_name = if pad.name.trim().is_empty() {
                 format!("Pad {}", pad.pad_note)
@@ -2364,6 +2443,14 @@ impl App {
                     failures.push(format!("{pad_name}: {error}"));
                 }
             }
+            if !pad.variants.is_empty() {
+                pad_variants.push((pad.pad_note, pad.variants));
+            }
+        }
+        if !pad_variants.is_empty() {
+            if let Err(error) = self.install_kit_pad_variants(group_id, &pad_variants) {
+                failures.push(format!("pad variants: {error}"));
+            }
         }
         // Break-kit payload (§7.3). Plain-script sequencer ids are re-derived
         // for THIS rack, every instance gets a fresh id (instance-kinds spec
@@ -2396,6 +2483,51 @@ impl App {
         }
         let ids = id_map.into_iter().map(|(old, rekey)| (old, rekey.id)).collect();
         Ok((group_id, failures, ids))
+    }
+
+    /// Add a loaded kit's variant pads to the new rack `group_id`, each on
+    /// the member its plain pad (keyed by note) landed on. One recorded pad
+    /// map edit. A note or variant id already taken drops that variant
+    /// rather than the load, as loading onto an existing rack does.
+    fn install_kit_pad_variants(
+        &mut self,
+        group_id: u64,
+        pad_variants: &[(i32, Vec<crate::project::ProjectKitPadVariant>)],
+    ) -> Result<(), String> {
+        let before = self.rack_pads_state(group_id)?;
+        let mut rack = crate::project::ProjectRackConfig {
+            pads: before.pads,
+            choke_groups: before.choke_groups,
+            ..Default::default()
+        };
+        let pads_before = rack.pads.len();
+        for (plain_note, variants) in pad_variants {
+            let Some(member) = rack.pad_index_for_note(*plain_note).map(|pad| rack.pads[pad].member)
+            else {
+                continue;
+            };
+            for variant in variants {
+                if variant.variant == 0
+                    || rack.pad_index_for_note(variant.pad_note).is_some()
+                    || rack.pad_index_for_variant(member, variant.variant).is_some()
+                {
+                    continue;
+                }
+                rack.push_pad(variant.to_pad(member));
+            }
+        }
+        if rack.pads.len() == pads_before {
+            return Ok(());
+        }
+        let after = super::history::RackPadsState {
+            pads: rack.pads,
+            choke_groups: rack.choke_groups,
+        };
+        let key = crate::app::history::MergeKey::new(format!("rack-pad-kit-variants:{group_id}"));
+        self.apply_rack_pads_edit(group_id, "Load kit pad variants", key, after)
+            .map_err(|error| format!("{error:?}"))?;
+        crate::app::edit::finish_active_gesture(self);
+        Ok(())
     }
 
     /// A loaded kit's pad chains name the kit file's instance ids as owners

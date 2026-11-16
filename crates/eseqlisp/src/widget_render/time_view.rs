@@ -12,6 +12,11 @@ const MIN_VISIBLE_GRID_SPACING_CELLS: f64 = 6.0;
 const ZOOMED_CELLS_PER_BEAT: f64 = 48.0;
 const ZOOMED_GRID_SUBDIVISION: f64 = 4.0;
 const ZOOMED_MIN_GRID_SPACING_CELLS: f64 = 1.5;
+/// A tempo grid subdivides its beat this far (sixteenths) once there is
+/// room, and keeps its lines closer than a seconds grid: they are the thing
+/// being read, and only bar lines carry labels.
+const TEMPO_GRID_SUBDIVISION: f64 = 4.0;
+const TEMPO_MIN_GRID_SPACING_CELLS: f64 = 3.0;
 
 #[derive(Clone)]
 pub struct TimeRuler {
@@ -22,6 +27,12 @@ pub struct TimeRuler {
 pub enum TimeRulerMode {
     BarsBeats { beats_per_bar: i64 },
     Seconds,
+    /// A seconds axis gridded on a tempo instead of round seconds: a line
+    /// every `beat` seconds counted from `origin` (which need not be a round
+    /// time), bar lines major and numbered from 1 at the origin. For fitting
+    /// a loop to free-played material, where the grid has to follow the
+    /// chosen start and tempo to say anything.
+    Tempo { origin: f64, beat: f64, beats_per_bar: i64 },
 }
 
 #[derive(Clone, Copy)]
@@ -260,6 +271,7 @@ impl TimeViewport {
                 };
                 step / self.grid_density.clamp(1.0, 8.0) / zoomed
             }
+            Some(TimeRulerMode::Tempo { beat, .. }) => beat.max(0.001) / TEMPO_GRID_SUBDIVISION,
             _ => {
                 let cells_per_second = content.width as f64 / self.view_duration.max(0.0001);
                 let step = if cells_per_second >= 200.0 {
@@ -299,6 +311,8 @@ impl TimeViewport {
             && (self.fine_grid || cells_per_time >= ZOOMED_CELLS_PER_BEAT);
         let min_spacing = if zoomed_bars {
             ZOOMED_MIN_GRID_SPACING_CELLS
+        } else if matches!(ruler.map(|r| &r.mode), Some(TimeRulerMode::Tempo { .. })) {
+            TEMPO_MIN_GRID_SPACING_CELLS
         } else {
             MIN_VISIBLE_GRID_SPACING_CELLS
         };
@@ -312,6 +326,10 @@ impl TimeViewport {
         let major_every = match ruler.map(|ruler| &ruler.mode) {
             Some(TimeRulerMode::BarsBeats { beats_per_bar }) => {
                 ((*beats_per_bar).max(1) as f64 / step).round().max(1.0) as i64
+            }
+            // Past one bar per line every line is a bar line.
+            Some(TimeRulerMode::Tempo { beat, beats_per_bar, .. }) => {
+                ((*beats_per_bar).max(1) as f64 * beat.max(0.001) / step).round().max(1.0) as i64
             }
             _ => {
                 (if step < 0.1 {
@@ -342,13 +360,17 @@ impl TimeViewport {
 
         // First mark at or after view_start: a mark before it would clamp to
         // the content's left edge and draw an invented grid line/label there.
-        let start = (self.view_start / step).ceil() as i64;
-        let end = ((self.view_start + self.view_duration) / step).ceil() as i64;
+        let origin = match ruler.map(|r| &r.mode) {
+            Some(TimeRulerMode::Tempo { origin, .. }) => *origin,
+            _ => 0.0,
+        };
+        let start = ((self.view_start - origin) / step).ceil() as i64;
+        let end = ((self.view_start + self.view_duration - origin) / step).ceil() as i64;
         let mut cols = Vec::new();
         let mut last = None;
 
         for index in start..=end {
-            let mark = index as f64 * step;
+            let mark = origin + index as f64 * step;
             if mark < 0.0 {
                 continue;
             }
@@ -380,6 +402,15 @@ impl TimeRuler {
                 } else {
                     Some(format!("{bar}.{beat_in_bar}"))
                 }
+            }
+            TimeRulerMode::Tempo { origin, beat, beats_per_bar } => {
+                if !is_major {
+                    return None;
+                }
+                // Bar 1 starts at the origin; the bar before it is -1.
+                let bar_seconds = beats_per_bar.max(1) as f64 * beat.max(0.001);
+                let bar = ((mark - origin) / bar_seconds).round() as i64;
+                Some(format!("{}", if bar >= 0 { bar + 1 } else { bar }))
             }
             TimeRulerMode::Seconds => {
                 if !is_major {
@@ -628,6 +659,42 @@ mod tests {
             };
             assert_eq!(majors(&doubled), majors(&readable), "{view_duration}: bar lines stay");
         }
+    }
+
+    /// The capture modal's grid: lines sit on the crop's start and tempo, not
+    /// on round seconds, and the bar lines are numbered from the start.
+    #[test]
+    fn tempo_ruler_anchors_bar_lines_on_its_origin() {
+        let viewport = TimeViewport {
+            rect: Rect { row: 0.0, col: 0.0, width: 100.0, height: 8.0 },
+            header_height: 1.0,
+            sidebar_width: 0.0,
+            view_start: 20.0,
+            view_duration: 10.0,
+            zoom_min_duration: 0.1,
+            zoom_max_duration: 30.0,
+            grid_density: 2.0,
+            fine_grid: false,
+            grid_subdivide: 1.0,
+        };
+        // 125 BPM from 21.484 s: a beat is 0.48 s, a bar 1.92 s.
+        let ruler = TimeRuler {
+            mode: TimeRulerMode::Tempo { origin: 21.484, beat: 0.48, beats_per_bar: 4 },
+        };
+        let marks = viewport.visible_grid_marks(Some(&ruler));
+        let majors: Vec<f64> = marks.iter().filter(|m| m.2).map(|m| m.0).collect();
+        assert!(majors.iter().any(|m| (m - 21.484).abs() < 1e-9), "{majors:?}");
+        assert!(majors.iter().any(|m| (m - 23.404).abs() < 1e-9), "{majors:?}");
+        for pair in majors.windows(2) {
+            assert!((pair[1] - pair[0] - 1.92).abs() < 1e-9, "{majors:?}");
+        }
+        // 10 cells per second: beats (4.8 cells) fit, sixteenths do not.
+        assert!((viewport.grid_step(Some(&ruler)) - 0.48).abs() < 1e-9);
+        assert!(marks.iter().all(|m| m.0 >= 20.0));
+        assert_eq!(ruler.label_for_mark(21.484, true).as_deref(), Some("1"));
+        assert_eq!(ruler.label_for_mark(23.404, true).as_deref(), Some("2"));
+        assert_eq!(ruler.label_for_mark(19.564, true).as_deref(), Some("-1"));
+        assert_eq!(ruler.label_for_mark(21.964, false), None);
     }
 
     #[test]

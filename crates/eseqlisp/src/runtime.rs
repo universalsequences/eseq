@@ -4651,6 +4651,18 @@ impl Runtime {
         self.cached_completion_metadata.as_ref()?.get(name).cloned()
     }
 
+    /// Whether `name` carries documentation: a `:doc` slot, a docstring,
+    /// the comment above its definition, or a native's registered docs.
+    pub fn is_documented(&mut self, name: &str) -> bool {
+        if self.cached_completion_metadata.is_none() {
+            self.completion_metadata();
+        }
+        self.cached_completion_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(name))
+            .is_some_and(|metadata| !metadata.docs.trim().is_empty())
+    }
+
     pub fn completion_metadata(&mut self) -> HashMap<String, SymbolMetadata> {
         if let Some(metadata) = &self.cached_completion_metadata {
             return metadata.clone();

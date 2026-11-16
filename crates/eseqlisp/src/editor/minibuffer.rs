@@ -216,17 +216,19 @@ impl Editor {
         names
     }
 
-    /// Builtins, bound handlers and callable globals that are not in
-    /// `commands`, sorted: what the palette offers below the commands.
-    pub(super) fn non_command_mx_names(&self, commands: &std::collections::HashSet<&str>) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .builtins
-            .values()
-            .chain(self.lisp_bindings.values())
-            .cloned()
-            .chain(self.runtime.callable_global_names())
-            .filter(|name| !commands.contains(name.as_str()))
-            .collect();
+    /// What the palette offers below the commands, sorted: builtins and
+    /// bound handlers (a key already runs them), and the callable globals
+    /// that are documented. M-x ([`Self::collect_mx_candidates`]) stays the
+    /// unfiltered list; an undocumented global is a helper or generated
+    /// code, which only buries the palette's matches.
+    pub(super) fn non_command_mx_names(&mut self, commands: &std::collections::HashSet<&str>) -> Vec<String> {
+        let mut names: Vec<String> = self.builtins.values().chain(self.lisp_bindings.values()).cloned().collect();
+        for name in self.runtime.callable_global_names() {
+            if self.runtime.is_documented(&name) {
+                names.push(name);
+            }
+        }
+        names.retain(|name| !commands.contains(name.as_str()));
         names.sort();
         names.dedup();
         names

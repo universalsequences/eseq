@@ -679,6 +679,54 @@ pub(super) fn apply_snapshot_pad_variant(
     }
 }
 
+/// Layer a hit's pad variant over a sampler's trigger params
+/// (docs/rack-pad-variants-spec.md §4.5). A sampler hit carries its values
+/// in `ScheduledSamplerParams`, not in voice params, so the variant lands
+/// here: patch → pad variant → step p-lock, like [`apply_snapshot_pad_variant`]
+/// (which still carries the variant's voice-pushed extras and modulator
+/// values). A variant that sets `start` or `end` pins that edge the way a
+/// step p-lock does, so the pad plays its own cut in slice mode too.
+pub(super) fn apply_pad_variant_to_sampler_params(
+    slot: &EffectSlotSnapshot,
+    variant: &[crate::sequencer::pad_variants::PadVariantParam],
+    step_idx: Option<usize>,
+    params: &mut ScheduledSamplerParams,
+) {
+    for entry in variant {
+        let raw_idx = slot.node_param_idx(entry.param_idx);
+        let identity = raw_idx
+            .and_then(|raw| slot_param_identity(slot.node_id, slot.modulator_node_id, raw));
+        if identity != entry.identity {
+            continue;
+        }
+        let step_locked = match raw_idx {
+            Some(_) => snapshot_step_has_valid_plock(slot, step_idx, entry.param_idx),
+            // A host control (the slice tail) has no node identity: its
+            // authored lock is read directly, as the resolvers read it.
+            None => step_idx.is_some_and(|step| {
+                (slot.plocks.get(step))
+                    .and_then(|row| row.get(entry.param_idx))
+                    .copied()
+                    .flatten()
+                    .is_some()
+            }),
+        };
+        if step_locked {
+            continue;
+        }
+        let applied = params.set_descriptor_param(entry.param_idx, entry.value)
+            || raw_idx.is_some_and(|raw| params.set_state_param(raw as u64, entry.value));
+        if !applied {
+            continue;
+        }
+        match entry.param_idx {
+            crate::instruments::sampler::SLOT_PARAM_START => params.start_point_locked = true,
+            crate::instruments::sampler::SLOT_PARAM_END => params.end_point_locked = true,
+            _ => {}
+        }
+    }
+}
+
 pub(super) fn resolve_live_instrument_defaults(
     state: &SequencerState,
     track_idx: usize,

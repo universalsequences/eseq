@@ -110,13 +110,17 @@
           (preset-search "")
           (revision 0)))
 
-;; The Samples tab: the tag and origin filters, the sample the tree selected
-;; and the one last auditioned, and the shown track and sample the filters
-;; were last reset for (`sync-track-search`).
+;; The Samples tab: the tag and origin filters, the filter drawers that are
+;; open, the list's order ("name", "name-desc", "added", "added-desc": see
+;; `SampleSort::parse`), the sample the tree selected and the one last
+;; auditioned, and the shown track and sample the filters were last reset
+;; for (`sync-track-search`).
 (def-kind sample-pick
   :key ()
   :state ((tags '())
           (origins '())
+          (drawers '("source" "tags"))
+          (sort "name")
           (sample "")
           (auditioned "")
           (shown-track track :default nil)
@@ -182,6 +186,12 @@
   :state ((open false)
           (at :point :default nil)
           (item :any :default nil)))
+
+;; The samples list header's ⋯ menu: what the list is ordered by.
+(def-kind sample-sort-menu
+  :key ()
+  :state ((open false)
+          (at :point :default nil)))
 
 ;; A sample row's context menu: the row, and every pack with whether the
 ;; sample is in it (`seq-sample-packs`), read when the menu opens.
@@ -620,15 +630,19 @@
 (def region-origin-line ()
   (let ((region sample-preview.region))
     (if region
-      (let ((text (str "from " (get region :parent) " · " (get region :span))))
+      (let ((text (str (substring (get region :parent) 0 8) " · " (get region :span))))
         (if (get region :parent-path)
-          (box :key "sample-region-parent" :width :fill :bg :transparent
+          (box :key "sample-region-parent" :width :fill :bg :transparent :height 1.0
             :on-click |x y r| (show-region-parent)
-            (label text :key "sample-region-origin" :bg :transparent :font-size 11
-              :color :white :width :fill :wrap true))
+            (h-stack :gap 0.4
+              (box :width 0.1)
+              (label "from" :font-size 11 :wrap true :color :dim)
+              (label (substring text 0 24) :key "sample-region-origin" :bg :transparent :font-size 11
+                :underline true
+                :color :dim :width :fill :wrap true)))
           (label text :key "sample-region-origin" :bg :transparent :font-size 11
             :color :dim :width :fill :wrap true)))
-      (box :height 0 :width 0))))
+      (box :height 0.0 :width 0))))
 
 (def select-sample (item)
   (let ((path (get item :path)))
@@ -791,10 +805,10 @@
         )
       :color (if selected :fg :dim)
       :border-color (if selected :dim  :none)
-      :height 1.0
+      :height 0.9
       :padding 0.8532
       :font-size 12.0
-      :corner-radius 13
+      :corner-radius 6
       :on-click |x y r| (do 
         (set! browser-view.search "") 
         (toggle-tag name)
@@ -842,11 +856,11 @@
         :mixer-control-bg
         )
       :color (if selected :fg :dim)
-      :border-color (if selected :buffer-bg  :none)
+      :border-color (if selected :dim  :none)
       :height 1.0
       :padding 0.8532
       :font-size 12.0
-      :corner-radius 24
+      :corner-radius 6
       :on-click |x y r| (toggle-origin name))))
 
 (def search-placeholder ()
@@ -1563,14 +1577,123 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                 (get tab :icon)))))))))
 
 (def sample-preview-strip ()
-  (v-stack :width :fill :gap 0.15
-    (preview-strip sample-preview "sample-" :buffer-bg (box :height 0)
-      (lambda () (toggle-auto-preview))
-      :span sample-preview.span)
-    (region-origin-line)))
+  (box 
+    :padding 0.0
+    (v-stack :width :fill :gap 0
+      (if sample-preview.region nil (box :width 1 :height 1 ))        
+      (box 
+        :background-color :mixer-strip-selected-bg   
+        (v-stack :width :fill :gap 0.15
+        (preview-strip sample-preview "sample-" :transparent (box :height 0)
+          (lambda () (toggle-auto-preview))
+          :span sample-preview.span)
+        (region-origin-line))))))
+
+;; ── The samples filters: drawers, the results bar, the list header ──
+
+;; The hairline between the panel's sections.
+(def sample-divider ()
+  (box :width :fill :height 0.10 :background-color :bg))
+
+(def drawer-open? (name)
+  (listed? name sample-pick.drawers))
+
+(def toggle-drawer (name)
+  (set! sample-pick.drawers
+    (if (drawer-open? name)
+      (list-remove sample-pick.drawers name)
+      (append sample-pick.drawers (list name)))))
+
+;; One collapsible group of filter chips under a title row. Closed, it
+;; still shows the chips that are selected, so a filter never hides.
+(def filter-drawer (name title facets chip)
+  (let ((open (drawer-open? name))
+        (shown (if open facets (filter (lambda (facet) (get facet :selected)) facets))))
+    (v-stack :key (str "sample-drawer-" name) :width :fill :gap 0
+      (box :width :fill :padding 0.4
+        (v-stack :width :fill :gap 0.3
+          (label (str title (if open "  ▾" "  ▸"))
+            :key (str "sample-drawer-" name "-title") :width :fill
+            :font-size 12 :color :widget-label-fg :hover-color :fg :wrap false :bg :transparent
+            :on-click (lambda (event) (toggle-drawer name)))
+          (if (> (len shown) 0)
+            (wrap :width :fill :gap 0.2 :row-gap 0.12 :align :center
+              (each (range 0 (len shown)) |i|
+                (chip (nth shown i)))))))
+      (sample-divider))))
+
+(def sample-filter-count ()
+  (+ (len sample-pick.tags) (len sample-pick.origins)))
+
+;; Between the drawers and the list while a filter is on: how many, and the
+;; one place that clears them all.
+(def sample-results-bar (count)
+  (let ((filters (sample-filter-count)))
+    (box :key "sample-results-bar" :width :fill :padding 0.4
+      :background-color :mixer-strip-selected-bg
+      (h-stack :width :fill :gap 0.6 :align :center
+        (label (str count (if (>= count 2000) "+" "") (if (= count 1) " result" " results"))
+          :font-size 11.5 :color :fg :wrap false :bg :transparent)
+        (label (str filters (if (= filters 1) " filter" " filters"))
+          :font-size 11 :color :dim :wrap false :bg :transparent)
+        (box :width 0 :flex 1)
+        (button "Clear"
+          :key "sample-filters-clear"
+          :variant :ghost
+          :height 1.0
+          :padding 0.8
+          :font-size 11
+          :corner-radius 12
+          :background-color :mixer-control-bg
+          :border-color :none
+          :color :fg
+          :on-click |x y r| (clear-sample-filters))))))
+
+(def sample-sort-by-date? ()
+  (or (= sample-pick.sort "added") (= sample-pick.sort "added-desc")))
+
+(def sample-sort-descending? ()
+  (or (= sample-pick.sort "name-desc") (= sample-pick.sort "added-desc")))
+
+;; Clicking the column flips its direction.
+(def flip-sample-sort ()
+  (set! sample-pick.sort
+    (if (= sample-pick.sort "name") "name-desc"
+      (if (= sample-pick.sort "name-desc") "name"
+        (if (= sample-pick.sort "added-desc") "added" "added-desc")))))
+
+(def pick-sample-sort (sort)
+  (set! sample-sort-menu.open false)
+  (set! sample-pick.sort sort))
+
+;; The list's column header: the order's name and direction (click to flip)
+;; and the ⋯ menu that picks what to order by.
+(def sample-list-header ()
+  (box :key "sample-list-header" :width :fill :background-color :bg
+    (h-stack :width :fill :gap 0 :align :center
+      (box :key "sample-sort-direction" :width 0 :flex 1 :padding 0.4
+        :on-click (lambda (event) (flip-sample-sort))
+        (h-stack :width :fill :gap 0 :align :center
+          (label (if (sample-sort-by-date?) "Date Added" "Name")
+            :font-size 11.5 :color :widget-label-fg :hover-color :fg :wrap false :bg :transparent)
+          (box :width 0 :flex 1)
+          (label (if (sample-sort-descending?) "▾" "▴")
+            :font-size 11.5 :color :dim :wrap false :bg :transparent)))
+      (box :key "sample-sort-menu-button" :padding 0.4
+        :on-click (lambda (event) (open-menu! sample-sort-menu event))
+        (label "•••" :font-size 9 :color :dim :hover-color :fg :wrap false :bg :transparent)))))
+
+(def sample-sort-menu-view ()
+  (menu-of sample-sort-menu
+    (menu-item "Name" :key "sample-sort-name"
+      :checked (not (sample-sort-by-date?))
+      :on-select (lambda (e) (pick-sample-sort "name")))
+    (menu-item "Date Added" :key "sample-sort-added"
+      :checked (sample-sort-by-date?)
+      :on-select (lambda (e) (pick-sample-sort "added-desc")))))
 
 (def samples-panel-with-activation (tree-key activation)
-  (let ((listing (seq-sample-browser browser-view.search sample-pick.tags sample-pick.origins)))
+  (let ((listing (seq-sample-browser browser-view.search sample-pick.tags sample-pick.origins sample-pick.sort)))
     (let ((tags (get listing :tags))
         (origins (get listing :origins))
         (packs (if (get listing :packs) (get listing :packs) (list)))
@@ -1579,44 +1702,29 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
       ;; the panel measures against the column's full height, so without it
       ;; a chip filter tall enough to scroll pushed the preview strip below
       ;; the buffer and made the whole sidebar scroll.
-      (v-stack :key "samples-browser-panel" :width :fill :gap 0.35 :flex 1 :shrink 1
-        ;; The filter chips size to their content but shrink (scrolling) once
+      (v-stack :key "samples-browser-panel" :width :fill :gap 0 :flex 1 :shrink 1
+        ;; The drawers size to their content but shrink (scrolling) once
         ;; the results list would drop below its :min-height.
-        (box :key "sample-tag-filter" :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0.35 :shrink 1 :min-height 4
+        (box :key "sample-tag-filter" :width :fill :background-color :buffer-bg :shrink 1 :min-height 4
           (scroll :key "sample-tag-filter-scroll" :width :fill :fit-content true
-            (v-stack :width :fill :gap 0.35
-              (if (or (> (len sample-pick.tags) 0) (> (len sample-pick.origins) 0))
-                (button "Clear"
-                  :variant :ghost
-                  :width :fill
-                  :height 1.35
-                  :border-color :transparent
-                  :font-size 12
-                  :on-click |x y r| (clear-sample-filters)
-                  :color :white))
-              (if (> (len origins) 0)
-                (wrap :width :fill :gap 0.25 :row-gap 0.18 :align :center
-                  (each (range 0 (len origins)) |i|
-                    (origin-chip (nth origins i)))))
-              ;; Packs filter like origins (`pack/<name>`); their own row
-              ;; so curated sets read apart from where samples came from.
+            (v-stack :width :fill :gap 0
+              ;; Packs filter like origins (`pack/<name>`); a drawer of
+              ;; their own, closed until asked for, so curated sets read
+              ;; apart from where samples came from.
               (if (> (len packs) 0)
-                (wrap :key "sample-pack-filter" :width :fill :gap 0.25 :row-gap 0.18 :align :center
-                  (label "Packs" :bg :transparent :font-size 11 :color :dim)
-                  (each (range 0 (len packs)) |i|
-                    (origin-chip (nth packs i)))))
-              (wrap :width :fill :gap 0.20 :row-gap 0.10 :align :center
-                (each (range 0 (len tags)) |i|
-                  (tag-chip (nth tags i)))))))
-        (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
+                (filter-drawer "packs" "Packs" packs origin-chip))
+              (if (> (len origins) 0)
+                (filter-drawer "source" "Source" origins origin-chip))
+              (filter-drawer "tags" "Tags" tags tag-chip))))
+        (if (> (sample-filter-count) 0)
+          (sample-results-bar (len items)))
+        (sample-list-header)
+        (box :width :fill :background-color :buffer-bg :padding 0 :flex 1
           ;; With no results only the empty message needs room, so the
           ;; chips can take the rest instead of scrolling.
-          :min-height (if (= (len items) 0) 3 10)
+          :min-height (if (= (len items) 0) 3 7)
           (if (= (len items) 0)
-            (empty-message
-              (if (and (= browser-view.search "") (= (len sample-pick.tags) 0) (= (len sample-pick.origins) 0))
-                ""
-                "No samples found."))
+            (empty-message "No samples found.")
             (scroll :key "samples-tab-scroll" :width :fill :flex 1
               (tree
                 :key tree-key
@@ -1634,7 +1742,8 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                 :on-modified-activate (lambda (item) (modified-activate-sample item))
                 :on-right-click (lambda (event) (open-sample-menu event))))))
         (sample-preview-strip)
-        (sample-context-menu)))))
+        (sample-context-menu)
+        (sample-sort-menu-view)))))
 
 (def samples-panel ()
   (samples-panel-with-activation
@@ -2323,7 +2432,7 @@ then creates the instance and opens its tab."
 (def tabbed-content ()
   (v-stack :key "tabbed-browser-column" :width :fill :height :fill :gap 0.15 :flex 1
     (search-header)
-    (h-stack :key "tabbed-content" :width :fill :gap 0.5 :flex 1 :align :stretch
+    (h-stack :key "tabbed-content" :width :fill :gap 0.5 :flex 1 :align :stretch 
       (tab-rail)
       (box
         :width 0.2
@@ -2331,7 +2440,7 @@ then creates the instance and opens its tab."
         :background-color :bg
         )
       (box
-        :key "active-tab-panel" :width 0 :flex 1 :padding 0
+        :key "active-tab-panel" :width 0 :flex 1 :padding 0 :height :fill
         (v-stack
           :key "active-tab-column" :width :fill :height :fill :gap 0.15 :flex 1
           (active-tab-panel))))))

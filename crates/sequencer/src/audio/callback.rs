@@ -537,9 +537,24 @@ pub(super) fn render_audio_block(
                 else {
                     continue;
                 };
-                let kb_default =
-                    |param_idx: usize| kb_inst_slot.defaults.get(param_idx).copied().unwrap_or(0.0);
                 let mut kb_sampler_params = resolve_rack_slot_sampler_defaults(kb_inst_slot);
+                let mut kb_instrument_params =
+                    resolve_snapshot_instrument_defaults(&data.scheduler_snapshot, kt.track);
+                // A live pad hit's variant (rack pad variants spec §4.5).
+                if let Some(overlay) = data.scheduler_snapshot.pad_variants.get(kt.track, kt.variant) {
+                    apply_pad_variant_to_sampler_params(
+                        kb_inst_slot,
+                        &overlay.instrument,
+                        None,
+                        &mut kb_sampler_params,
+                    );
+                    apply_snapshot_pad_variant(
+                        kb_inst_slot,
+                        &overlay.instrument,
+                        None,
+                        &mut kb_instrument_params,
+                    );
+                }
                 let mut trigger_transpose = resolved_transpose;
                 if resolve_slice(
                     &data.state,
@@ -561,34 +576,11 @@ pub(super) fn render_audio_block(
                 if voice_lid == 0 {
                     continue;
                 }
-                let kb_instrument_params =
-                    resolve_snapshot_instrument_defaults(&data.scheduler_snapshot, kt.track);
-                let attack_samples = kb_default(0) * data.sample_rate as f32 / 1000.0;
-                let release_samples = kb_default(1) * data.sample_rate as f32 / 1000.0;
+                let kb = kb_sampler_params;
+                let attack_samples = kb.attack_ms * data.sample_rate as f32 / 1000.0;
+                let release_samples = kb.release_ms * data.sample_rate as f32 / 1000.0;
                 let gate_mode = if tp.is_gate_on() { 1.0 } else { 0.0 };
-                let kb_start = kb_sampler_params.start_point;
-                let kb_end = kb_sampler_params.end_point;
-                let kb_enabled = kb_default(4);
-                let kb_reverse = kb_default(5);
-                let kb_loop_mode = kb_default(6);
-                let kb_loop_xfade_samples = kb_default(7) * data.sample_rate as f32 / 1000.0;
-                let kb_sr_hz = kb_default(8);
-                let kb_playback_speed = kb_default(12);
-                let kb_warp_preserve = snapshot_slot_default_node_param_value(
-                    kb_inst_slot,
-                    crate::instruments::sampler::PARAM_WARP_PRESERVE,
-                    crate::instruments::sampler::WARP_PRESERVE_DEFAULT as f32,
-                );
-                let kb_warp_seg_loop_mode = snapshot_slot_default_node_param_value(
-                    kb_inst_slot,
-                    crate::instruments::sampler::PARAM_WARP_SEG_LOOP_MODE,
-                    crate::instruments::sampler::WARP_SEG_LOOP_MODE_DEFAULT as f32,
-                );
-                let kb_warp_seg_envelope = snapshot_slot_default_node_param_value(
-                    kb_inst_slot,
-                    crate::instruments::sampler::PARAM_WARP_SEG_ENVELOPE,
-                    crate::instruments::sampler::WARP_SEG_ENVELOPE_DEFAULT,
-                );
+                let kb_loop_xfade_samples = kb.loop_xfade_ms * data.sample_rate as f32 / 1000.0;
                 let (
                     kb_warp_enabled,
                     kb_warp_mode,
@@ -600,9 +592,9 @@ pub(super) fn render_audio_block(
                 ) = sampler_warp_runtime(
                     &data.state,
                     kt.track,
-                    kb_default(9),
-                    kb_default(10),
-                    kb_default(11),
+                    kb.warp_enabled,
+                    kb.warp_mode,
+                    kb.sample_bpm,
                 );
                 if voice.modulator_id > 0 {
                     let gatepitch_seq = next_event_sequence_from(&mut data.event_seq);
@@ -631,17 +623,17 @@ pub(super) fn render_audio_block(
                         sampler_seq,
                         trigger_transpose,
                         kt.velocity,
-                        kb_playback_speed,
+                        kb.playback_speed,
                         attack_samples,
                         release_samples,
                         gate_mode,
-                        kb_start,
-                        kb_end,
-                        kb_enabled,
-                        kb_reverse,
-                        kb_loop_mode,
+                        kb.start_point,
+                        kb.end_point,
+                        kb.instrument_enabled,
+                        kb.reverse,
+                        kb.loop_mode,
                         kb_loop_xfade_samples,
-                        kb_sr_hz,
+                        kb.sr_hz,
                         kb_warp_enabled,
                         kb_warp_mode,
                         kb_warp_ratio,
@@ -649,10 +641,10 @@ pub(super) fn render_audio_block(
                         kb_warp_project_bpm,
                         kb_warp_ptr_lo,
                         kb_warp_ptr_hi,
-                        kb_warp_preserve,
-                        kb_warp_seg_loop_mode,
-                        kb_warp_seg_envelope,
-                        kb_default(13),
+                        kb.warp_preserve,
+                        kb.warp_seg_loop_mode,
+                        kb.warp_seg_envelope,
+                        kb.scrub,
                     );
                     dispatch_sampler_extra_params_to_voice(
                         data.lg.0,

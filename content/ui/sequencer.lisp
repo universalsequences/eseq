@@ -42,6 +42,7 @@
 (import eseq.retrospective)
 (import eseq.resample)
 (import eseq.sample-region)
+(import eseq.chop-to-pads)
 (import eseq.factory-promote)
 (import eseq.export-song)
 (import eseq.file-dialogs)
@@ -4015,8 +4016,13 @@
 ;; drops the bus selection, which is exactly what swaps the *fx* buffer from
 ;; the rack panel to that member's instrument and effects — in place, without
 ;; touching the workspace layout.
+;; A variant pad opens on the member's pads tab with itself focused
+;; (docs/rack-pad-variants-spec.md §6.2), so its values are the ones shown.
 (def open-pad! (p)
-  (when p (select-track-for-edit p.track)))
+  (when p
+    (select-track-for-edit p.track)
+    (when (> p.variant 0)
+      (eseq.effects.pad-variants/open-pad-in-tab p.note))))
 
 ;; Pad context menu (docs/rack-groove-spec.md, "Pad roles"): Role ▸ with
 ;; "Standard (<inferred>)" first — the role the standard layout gives the
@@ -4322,6 +4328,8 @@
       (eseq.resample/panel))
     (subtree :key "seq-sample-region"
       (eseq.sample-region/panel))
+    (subtree :key "seq-chop-to-pads"
+      (eseq.chop-to-pads/panel))
     (subtree :key "seq-sample-new-pack"
       (eseq.sample-region/new-pack-panel))
     (subtree :key "seq-factory-promote"

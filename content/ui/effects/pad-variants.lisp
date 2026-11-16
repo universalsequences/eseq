@@ -19,7 +19,16 @@
         pads-authoring-pad
         pad-variant-value-of
         pad-variant-rgb
-        pads-tab-panel)
+        pads-tab-panel
+        follow-played-pad
+        open-pad-in-tab
+        ;; the pad page geometry, shared with eseq.chop-to-pads
+        pads-tab-index
+        pad-clamp-pad-page
+        pad-page-of-note
+        pad-cell-note
+        pad-note-label
+        pad-at)
 
 ;; The focused pad (by note, -999: none), the grid page (-99: the page of the
 ;; member's plain pad) and the name being typed (only while `editing`).
@@ -110,6 +119,29 @@
 (def focus! (note)
   (do (set! pad-variant-view.note note)
       (set! pad-variant-view.editing false)))
+
+;; Open the pads tab on the pad at `note` (the rack panel's double-click on
+;; a variant pad, spec §6.2): focused, with the grid on its page. The caller
+;; selects the pad's member track.
+(def open-pad-in-tab (note)
+  (do (focus! note)
+      (set! pad-variant-view.page (pad-page-of-note note))
+      (set! instrument-view.tab pads-tab-index)))
+
+;; A pad was played from the keyboard or a MIDI controller (the host calls
+;; this per hit on the armed rack): with the pads tab open on that pad's
+;; member, focus it, turning the grid to its page when it is off the page
+;; shown. Returns whether anything changed.
+(def follow-played-pad (note)
+  (let ((p (if (pads-tab-active?) (member-pad-at note) nil)))
+    (if (or (= p nil) (= note pad-variant-view.note))
+      false
+      (let ((page (grid-page selection.track.pad)))
+        (do (focus! note)
+            (if (or (< note (pad-cell-note page 12)) (> note (pad-cell-note page 3)))
+              (set! pad-variant-view.page (pad-page-of-note note))
+              nil)
+            true)))))
 
 (def add-variant! (t g note)
   (do (host-command "add-pad-variant"

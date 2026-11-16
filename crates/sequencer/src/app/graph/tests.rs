@@ -5931,6 +5931,7 @@
                     sample_name: Some("plate".to_string()),
                 }],
             },
+            voice: None,
         };
         let sound_path = std::env::temp_dir().join(format!(
             "eseq-sound-swap-{}-{}.sound",
@@ -6065,6 +6066,7 @@
                     sample_name: Some(format!("replacement-{}", slot + 1)),
                 }).collect(),
             },
+            voice: None,
         };
         let sound_path = std::env::temp_dir().join(format!(
             "eseq-sound-rack-history-{}-{}.sound",
@@ -6186,6 +6188,7 @@
                     sample_name: Some("rack sample".to_string()),
                 }],
             },
+            voice: None,
         };
         let sound_path = std::env::temp_dir().join(format!(
             "eseq-sound-rack-over-custom-history-{}.sound",

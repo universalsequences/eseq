@@ -91,7 +91,8 @@ pub fn variant_id(value: f32) -> u32 {
 }
 
 /// Resolve `values` against one instrument slot: unknown names are skipped
-/// (kept in the project, ignored here), values clamp to the param range.
+/// (kept in the project, ignored here), values convert from display to
+/// stored units and clamp to the param range.
 pub fn resolve_slot_values(
     descriptor: &EffectDescriptor,
     slot: &EffectSlotSnapshot,
@@ -119,10 +120,12 @@ pub fn resolve_slot_values(
         let identity = slot.node_param_idx(param_idx).and_then(|raw| {
             ParamNodeId::from_slot_param(slot.node_id, slot.modulator_node_id, raw)
         });
+        // A pad holds what the knob showed (display units, like a p-lock
+        // command's value): a `%` param stored as a ratio is /100 here.
         resolved.push(PadVariantParam {
             param_idx,
             identity,
-            value: value.clamp(lo, hi),
+            value: desc.user_input_to_stored(*value).clamp(lo, hi),
         });
     }
     resolved

@@ -317,6 +317,23 @@ mod tests {
         assert_eq!(drag_to(props, 0.0, 1.0, -1.5), 50.0);
     }
 
+    /// `:drag-snap` snaps a drag to its own grid while the picker keeps its
+    /// finer precision for typed values (a semitone-snapped tuning).
+    #[test]
+    fn drag_snap_lands_drags_on_whole_steps_but_not_typed_values() {
+        let mut props = HashMap::new();
+        props.insert("min".to_string(), Value::Number(-24.0));
+        props.insert("max".to_string(), Value::Number(24.0));
+        props.insert("decimals".to_string(), Value::Number(1.0));
+        let free = drag_to(props.clone(), 0.3, 1.0, 0.2);
+        assert!(free.fract().abs() > 1e-3, "without the snap a drag lands between: {free}");
+        props.insert("drag-snap".to_string(), Value::Number(1.0));
+        let snapped = drag_to(props.clone(), 0.3, 1.0, 0.2);
+        assert_eq!(snapped.fract(), 0.0, "{snapped}");
+        // A typed 0.35 arrives as a plain value event and keeps its cents.
+        assert!((snap_value(&props, 0.35, -24.0, 24.0, quantize_step(&props, 1)) - 0.35).abs() < 1e-6);
+    }
+
     /// A log picker walks normalized position, and `:drag-rows` pins the
     /// full-travel distance regardless of where in the strip the drag began.
     #[test]
@@ -890,6 +907,8 @@ special values, e.g. '((0 \"Off\") (-1 \"inf\")). Drag up or down to change it: 
 dragging up toward the top of the view reaches :max (:drag-rows N pins the \
 travel instead, and :taper \"log\"/\"square\"/\"cube\" bends it); :drag :relative \
 moves :drag-step per row instead (Shift is 10x) with :min/:max open unless given. \
+:drag-snap N snaps a drag to multiples of N while a typed value keeps the picker's \
+own precision (a semitone-snapped tuning that still takes cents); Shift drags freely. \
 When focused, typing digits starts an edit, Enter commits (or starts editing), Esc \
 cancels. :on-change receives one number, already clamped and snapped; \
 :on-release receives no arguments when a drag ends. :mode :slider draws a filled \
@@ -916,6 +935,7 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
             "drag-rows",
             "drag",
             "drag-step",
+            "drag-snap",
             "width",
             "height",
             "font-size",
@@ -1069,7 +1089,15 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
 
                 let (min, max) = picker_bounds(&node.props);
                 let decimals = get_f32_prop(&node.props, "decimals", 2.0) as u32;
+                // `:drag-snap` snaps a drag (not a typed value) to its own,
+                // coarser grid; Shift drags freely.
                 let step = quantize_step(&node.props, decimals);
+                let drag_snap = get_f32_prop(&node.props, "drag-snap", 0.0);
+                let snap = if drag_snap > 0.0 && !modifiers.contains(KeyModifiers::SHIFT) {
+                    Some(drag_snap)
+                } else {
+                    step
+                };
                 let delta_rows = start_row - local_row; // positive = dragging up
 
                 if relative_drag(&node.props) {
@@ -1093,7 +1121,7 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
                         *gesture_list[1].borrow_mut() = Value::Number(local_row as f64);
                         *gesture_list[2].borrow_mut() = Value::Number(rate as f64);
                     }
-                    let new_value = snap_value(&node.props, new_value, min, max, step);
+                    let new_value = snap_value(&node.props, new_value, min, max, snap);
                     return MouseEventOutcome::Dispatch(WidgetEvent::Custom(Value::Number(
                         new_value as f64,
                     )));
@@ -1130,7 +1158,7 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
                     start_t - frac * start_t
                 };
                 let new_value = taper_denormalize(taper, min, max, new_t);
-                let new_value = quantize_value(new_value, min, max, step);
+                let new_value = quantize_value(new_value, min, max, snap);
 
                 MouseEventOutcome::Dispatch(WidgetEvent::Custom(Value::Number(new_value as f64)))
             }

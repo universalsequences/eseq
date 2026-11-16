@@ -85,7 +85,10 @@ pub fn playback_ratio(source_sample_rate: u32, host_sample_rate: f32) -> f64 {
 }
 
 /// Linear-interpolated stereo read at `playhead` frames. Mono buffers read
-/// the same sample on both sides; reads past the end are silence.
+/// the same sample on both sides; reads past the end are silence. The position
+/// is `f64` because an `f32` frame index has no sub-frame precision left a few
+/// minutes into a long sample (whole frames only past 2^23, about 190 s at
+/// 44.1 kHz).
 ///
 /// # Safety
 /// `sample_data` must point at `sample_len * channel_count` readable floats.
@@ -93,10 +96,10 @@ pub unsafe fn read_interpolated(
     sample_data: *mut f32,
     sample_len: usize,
     channel_count: usize,
-    playhead: f32,
+    playhead: f64,
 ) -> (f32, f32) {
     let idx = playhead as usize;
-    let frac = playhead - idx as f32;
+    let frac = (playhead - idx as f64) as f32;
     let sample_index = idx * channel_count;
     let next_sample_index = (idx + 1) * channel_count;
     let s0_l = if idx < sample_len {
@@ -161,7 +164,7 @@ mod tests {
         let mut stereo = vec![0.0, 1.0, 0.5, -0.5, 1.0, 0.25];
         for position in [0.0_f32, 0.25, 1.5, 1.999, 2.0, 2.5] {
             let expected =
-                unsafe { read_interpolated(stereo.as_mut_ptr(), 3, 2, position) };
+                unsafe { read_interpolated(stereo.as_mut_ptr(), 3, 2, position as f64) };
             assert_eq!(read_stereo_at(&stereo, position as f64), expected, "at {position}");
         }
     }

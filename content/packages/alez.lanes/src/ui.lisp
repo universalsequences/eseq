@@ -52,6 +52,7 @@
 (import eseq.retrospective)
 (import eseq.resample)
 (import eseq.sample-region)
+(import eseq.chop-to-pads)
 (import eseq.factory-promote)
 (import eseq.view-kit :refer (nothing color-rgba))
 (import eseq.kinds :refer (selection transport timebase-options take-governed))
@@ -585,7 +586,7 @@
     :width toggle-width :height 0.8 :padding 0 :font-size 9.5
     :border-color :transparent
     :active lit
-    :corner-radius 0
+    :corner-radius 6
     :background-color bg
     :active-background-color lit-bg
     :color fg
@@ -670,7 +671,7 @@
           :on-change (lambda (v) (set-timebase! t v))
           :plock-active (if lock 1 0)
           :badge-color :transparent
-          :corner-radius 0
+          :corner-radius 12
           :chevron-color :gray
           :plock-color-r (pc/param-plock-color-r)
           :plock-color-g (pc/param-plock-color-g)
@@ -715,7 +716,6 @@
             :value t.num-steps :min 1 :max 64 :step 1 :decimals 0
             :border-color :none :font-size 8
             :mode :slider
-            :corner-radius 0
             :on-change (lambda (v) (set-track-steps! t v))
             :width steps-width :height 0.85)
           (timebase-control t)
@@ -723,7 +723,6 @@
             :value #'t.swing :min 50 :max 75 :step 0.5 :decimals 1
             :border-color :none :font-size 8
             :unit "%"
-            :corner-radius 0
             :mode :slider
             :on-change (lambda (v) (set! t.swing v))
             :width swing-width :height 0.85)))
@@ -910,6 +909,7 @@
     (subtree :key "seq-retrospective" (eseq.retrospective/panel))
     (subtree :key "seq-resample" (eseq.resample/panel))
     (subtree :key "seq-sample-region" (eseq.sample-region/panel))
+    (subtree :key "seq-chop-to-pads" (eseq.chop-to-pads/panel))
     (subtree :key "seq-sample-new-pack" (eseq.sample-region/new-pack-panel))
     (subtree :key "seq-factory-promote" (eseq.factory-promote/panel))
     (subtree :key "lanes-ruler-run" (ruler))

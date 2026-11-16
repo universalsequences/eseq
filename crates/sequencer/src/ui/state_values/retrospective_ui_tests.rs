@@ -135,6 +135,45 @@ fn retrospective_modal_derives_the_crop_end_from_bars_and_whole_bpm() {
         "(eseq.retrospective/action (dict :type :finish-marquee-select :time-a 20 :time-b 24.1))").unwrap();
     assert_eq!(eval_number(&mut editor, &crop_field("bars")), 2.0);
     assert_eq!(eval_number(&mut editor, &crop_field("bpm")), 117.0);
+    // A bar count left over from a longer crop does not turn a short marquee
+    // into hundreds of BPM: 16 bars over 4.291 s halves down to 2 at 112.
+    editor.runtime_mut().eval_str(
+        "(eseq.retrospective/apply-guess 0 128 16)
+         (eseq.retrospective/action (dict :type :finish-marquee-select :time-a 24.91 :time-b 29.201))").unwrap();
+    assert_eq!(eval_number(&mut editor, &crop_field("bars")), 2.0);
+    assert_eq!(eval_number(&mut editor, &crop_field("bpm")), 112.0);
+    editor.runtime_mut().eval_str(
+        "(eseq.retrospective/apply-guess 9.263 113 2)
+         (eseq.retrospective/action (dict :type :finish-marquee-select :time-a 20 :time-b 24.1))").unwrap();
+    // The note buttons slide the loop onto the neighbouring onset of any
+    // lane, bars and tempo untouched; a click on a note does the same.
+    for (key, start) in [
+        ("/retrospective-next-note", 20.02),
+        ("/retrospective-next-note", 20.05),
+        ("/retrospective-prev-note", 20.02),
+        ("/retrospective-prev-note", 18.49),
+    ] {
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
+        let layout = editor.widget_layout().unwrap();
+        let button = find_layout_node_by_stable_key_suffix(&layout, key).unwrap();
+        assert_finite_nonzero_rect(button, key);
+        editor.runtime_mut().invoke(button.props["on-click"].clone(), vec![Value::Nil]).unwrap();
+        assert!((eval_number(&mut editor, &crop_field("start")) - start).abs() < 1e-9, "{key} -> {start}");
+        assert_eq!(eval_number(&mut editor, &crop_field("bpm")), 117.0);
+        let end = eval_number(&mut editor, &crop_field("end"));
+        assert!((end - (start + 480.0 / 117.0)).abs() < 1e-9, "{key}: end {end}");
+    }
+    // The roll's grid follows the crop.
+    let layout = editor.widget_layout().unwrap();
+    let roll = find_layout_node_by_stable_key_suffix(&layout, "/retrospective-roll").unwrap();
+    let ruler = format!("{:?}", roll.props["time-ruler"]);
+    assert!(ruler.contains("tempo"), "{ruler}");
+    editor.runtime_mut().eval_str(
+        "(eseq.retrospective/action (dict :type :set-cursor :time 21.48))").unwrap();
+    assert_eq!(eval_number(&mut editor, &crop_field("start")), 21.48);
+    assert_eq!(eval_number(&mut editor, &crop_field("bars")), 2.0);
     eseqlisp::widget_render::clear_overlay();
 }
 

@@ -15,7 +15,8 @@ use super::{
     collect_rack_choke_group_track_releases, collect_rack_choke_group_voice_releases,
     for_each_custom_voice_route_update, free_patch_transport_route_cache_is_fresh,
     free_patch_transport_route_target, instrument_sound_fingerprint,
-    apply_live_pad_variant, key_locked_live_instrument_params, live_key_release_cuts_voice,
+    apply_live_pad_variant, apply_pad_variant_to_sampler_params, key_locked_live_instrument_params,
+    live_key_release_cuts_voice, resolve_rack_slot_sampler_defaults, resolve_rack_slot_sampler_params,
     mix_metronome,
     mute_group_winner_for_block_events, remap_route_after_track_delete,
     resolve_live_instrument_defaults, resolve_live_keyboard_transpose, resolve_slice,
@@ -945,6 +946,57 @@ fn pad_variant_skips_values_whose_param_identity_changed() {
     let mut params = resolve_live_instrument_defaults(&state, 0);
     apply_live_pad_variant(&state, 0, &overlay.instrument, None, &mut params);
     assert_eq!(param_value(&params, 0), Some(100.0));
+}
+
+/// docs/rack-pad-variants-spec.md §4.5: a sampler member's variant lands
+/// on the trigger's host params (its `start`/`end` cut), in stored units,
+/// under a step p-lock; a cut the variant sets is pinned like a p-locked
+/// one so slice mode cannot overwrite it.
+#[test]
+fn pad_variant_cuts_a_sampler_between_its_start_and_end() {
+    let state = SequencerState::new(1, Vec::new());
+    let desc = crate::effects::EffectDescriptor::builtin_sampler();
+    let slot = &state.pattern.instrument_slots[0];
+    slot.apply_descriptor(&desc, 42);
+    slot.set_plock(5, crate::instruments::sampler::SLOT_PARAM_START, 0.1);
+    state.set_scratch_runtime_descriptors(vec![Vec::new()], vec![desc.clone()]);
+    state.set_rack_pad_variants(vec![crate::sequencer::pad_variants::RackPadVariantRuntime {
+        track: 0,
+        variant: 1,
+        // What the panel shows: start and end in percent.
+        values: vec![
+            ("start".to_string(), 25.0),
+            ("end".to_string(), 50.0),
+            ("reverse".to_string(), 1.0),
+            ("slice base".to_string(), -3.0),
+        ],
+    }]);
+    let snapshot = state.publish_scheduler_snapshot();
+    let slot = &snapshot.tracks[0].instrument_slot;
+    let overlay = snapshot.pad_variants.get(0, 1).expect("variant resolved");
+    assert_eq!(overlay.instrument.len(), 4);
+
+    // The plain pad: the whole sample.
+    let plain = resolve_rack_slot_sampler_params(slot, 1);
+    assert_eq!((plain.start_point, plain.end_point), (0.0, 1.0));
+    assert!(!plain.start_point_locked && !plain.end_point_locked);
+
+    let mut hit = resolve_rack_slot_sampler_params(slot, 1);
+    apply_pad_variant_to_sampler_params(slot, &overlay.instrument, Some(1), &mut hit);
+    assert_eq!((hit.start_point, hit.end_point), (0.25, 0.5));
+    assert!(hit.start_point_locked && hit.end_point_locked);
+    assert_eq!(hit.reverse, 1.0);
+    assert_eq!(hit.slice_base, -3.0, "a host control with no node identity");
+
+    // A live pad hit has no step.
+    let mut live = resolve_rack_slot_sampler_defaults(slot);
+    apply_pad_variant_to_sampler_params(slot, &overlay.instrument, None, &mut live);
+    assert_eq!((live.start_point, live.end_point), (0.25, 0.5));
+
+    // Step 5 p-locks start: the p-lock keeps it, the variant still sets end.
+    let mut locked = resolve_rack_slot_sampler_params(slot, 5);
+    apply_pad_variant_to_sampler_params(slot, &overlay.instrument, Some(5), &mut locked);
+    assert_eq!((locked.start_point, locked.end_point), (0.1, 0.5));
 }
 
 #[test]
@@ -2939,7 +2991,7 @@ fn retrig_cancel_preserves_scheduled_triggers_for_later_mute_group_winner() {
                 track_idx: 1,
                 step: 0,
                 gate: 16.0,
-                target: RetrigTarget::Step { transpose: 0.0, velocity: 1.0, speed: 1.0 },
+                target: RetrigTarget::Step { transpose: 0.0, velocity: 1.0, speed: 1.0, variant: 0 },
             }),
         },
     ];
@@ -2953,7 +3005,7 @@ fn retrig_cancel_preserves_scheduled_triggers_for_later_mute_group_winner() {
                 track_idx: 1,
                 step: 0,
                 gate: 16.0,
-                target: RetrigTarget::Step { transpose: 0.0, velocity: 1.0, speed: 1.0 },
+                target: RetrigTarget::Step { transpose: 0.0, velocity: 1.0, speed: 1.0, variant: 0 },
             }),
         },
     ];
@@ -3258,7 +3310,7 @@ fn retrig_infinite_keeps_scheduling_until_the_track_fires_again() {
             track_idx: 2,
             step: 0,
             gate: 128.0,
-            target: RetrigTarget::Step { transpose: 0.0, velocity: 1.0, speed: 1.0 },
+            target: RetrigTarget::Step { transpose: 0.0, velocity: 1.0, speed: 1.0, variant: 0 },
         }),
     }];
     let mut block_events = vec![BlockEvent {
@@ -3269,7 +3321,7 @@ fn retrig_infinite_keeps_scheduling_until_the_track_fires_again() {
             track_idx: 2,
             step: 0,
             gate: 128.0,
-            target: RetrigTarget::Step { transpose: 0.0, velocity: 1.0, speed: 1.0 },
+            target: RetrigTarget::Step { transpose: 0.0, velocity: 1.0, speed: 1.0, variant: 0 },
         }),
     }];
     super::cancel_retrigs_for_track(&mut countdown_events, &mut block_events, 2);
@@ -3327,7 +3379,7 @@ fn retrig_custom_track_refires_the_same_logical_voices() {
     };
     assert_eq!(super::armed_retrig_repeats(3, &empty), 0);
     // Sampler / modulator tracks always arm; they re-allocate from the step.
-    assert_eq!(super::armed_retrig_repeats(3, &RetrigTarget::Step { transpose: 0.0, velocity: 1.0, speed: 1.0 }), 3);
+    assert_eq!(super::armed_retrig_repeats(3, &RetrigTarget::Step { transpose: 0.0, velocity: 1.0, speed: 1.0, variant: 0 }), 3);
 }
 
 #[test]

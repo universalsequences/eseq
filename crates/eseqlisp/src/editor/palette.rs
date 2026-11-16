@@ -7,9 +7,10 @@
 //! pinned); while typing, `:group` sections appear, matches rank by title
 //! and name, sections ordered by their best match; commands matching only
 //! as a subsequence follow every direct match under "Other Matches", and
-//! anything else M-x can run closes under "Functions" (matched as a
-//! substring of its name). A command with `:choices` opens a second stage
-//! that picks its argument — the field shows the command's badge (`Theme`)
+//! bound handlers and documented functions close under "Functions"
+//! (matched as a substring of the name; undocumented globals are M-x
+//! only). A command with `:choices` opens a second stage that picks its
+//! argument — the field shows the command's badge (`Theme`)
 //! and Backspace on an empty field goes back.
 
 use std::collections::{HashMap, HashSet};
@@ -1404,7 +1405,8 @@ mod tests {
                    (def pal-new-track () :doc "Add a track." :command "New Track" :group "Tracks"
                      :shortcut "S-s-t" (set! ran "track"))
                    (def pal-export () :command "Export Song" (set! ran "export"))
-                   (def theme-helper () 1)"#,
+                   (def theme-helper () :doc "A documented helper." 1)
+                   (def theme-internal () 1)"#,
             )
             .unwrap();
         editor
@@ -1503,6 +1505,9 @@ mod tests {
         assert_eq!(all[0], "Change Theme");
         let functions = all.iter().position(|row| row == "# Functions").expect("functions section");
         assert!(all[functions + 1..].iter().any(|row| row == "theme-helper"), "{all:?}");
+        // An undocumented global is M-x only.
+        assert!(!all.iter().any(|row| row == "theme-internal"), "{all:?}");
+        assert!(editor.collect_mx_candidates().iter().any(|name| name == "theme-internal"));
 
         assert!(!all.iter().any(|row| row == "New Track"), "{all:?}");
         assert_eq!(editor.palette_frame().unwrap().selected, Some(0));

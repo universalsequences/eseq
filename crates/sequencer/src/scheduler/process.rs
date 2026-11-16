@@ -2267,33 +2267,7 @@ pub(super) fn apply_sampler_descriptor_param_override(
     param_idx: u64,
     value: f32,
 ) -> bool {
-    match param_idx {
-        0 => params.attack_ms = value,
-        1 => params.release_ms = value,
-        2 => params.start_point = value,
-        3 => params.end_point = value,
-        4 => params.instrument_enabled = value,
-        5 => params.reverse = value,
-        6 => params.loop_mode = value,
-        7 => params.loop_xfade_ms = value,
-        8 => params.sr_hz = value,
-        9 => params.warp_enabled = value,
-        10 => params.warp_mode = value,
-        11 => params.sample_bpm = value,
-        12 => params.playback_speed = value,
-        13 => params.scrub = value,
-        idx if idx == crate::instruments::sampler::SLOT_PARAM_SLICE_MODE as u64 => {
-            params.slice_mode = value;
-        }
-        idx if idx == crate::instruments::sampler::SLOT_PARAM_SLICE_SENSITIVITY as u64 => {
-            params.slice_sensitivity = value;
-        }
-        idx if idx == crate::instruments::sampler::SLOT_PARAM_SLICE_BASE as u64 => {
-            params.slice_base = value;
-        }
-        _ => return false,
-    }
-    true
+    params.set_descriptor_param(param_idx as usize, value)
 }
 
 pub(super) fn apply_sampler_state_param_override(
@@ -2301,31 +2275,7 @@ pub(super) fn apply_sampler_state_param_override(
     node_param_idx: u64,
     value: f32,
 ) -> bool {
-    match node_param_idx {
-        idx if idx == crate::instruments::sampler::PARAM_ATTACK_SAMPLES => params.attack_ms = value,
-        idx if idx == crate::instruments::sampler::PARAM_RELEASE_SAMPLES => params.release_ms = value,
-        idx if idx == crate::instruments::sampler::PARAM_START_POINT => params.start_point = value,
-        idx if idx == crate::instruments::sampler::PARAM_END_POINT => params.end_point = value,
-        idx if idx == crate::instruments::sampler::PARAM_ENABLED => params.instrument_enabled = value,
-        idx if idx == crate::instruments::sampler::PARAM_REVERSE => params.reverse = value,
-        idx if idx == crate::instruments::sampler::PARAM_LOOP_MODE => params.loop_mode = value,
-        idx if idx == crate::instruments::sampler::PARAM_LOOP_XFADE_SAMPLES => params.loop_xfade_ms = value,
-        idx if idx == crate::instruments::sampler::PARAM_SR_HZ => params.sr_hz = value,
-        idx if idx == crate::instruments::sampler::PARAM_WARP_ENABLED => params.warp_enabled = value,
-        idx if idx == crate::instruments::sampler::PARAM_WARP_MODE => params.warp_mode = value,
-        idx if idx == crate::instruments::sampler::PARAM_WARP_SAMPLE_BPM => params.sample_bpm = value,
-        idx if idx == crate::instruments::sampler::PARAM_SPEED => params.playback_speed = value,
-        idx if idx == crate::instruments::sampler::PARAM_SCRUB_OFFSET => params.scrub = value,
-        idx if idx == crate::instruments::sampler::PARAM_WARP_PRESERVE => params.warp_preserve = value,
-        idx if idx == crate::instruments::sampler::PARAM_WARP_SEG_LOOP_MODE => {
-            params.warp_seg_loop_mode = value;
-        }
-        idx if idx == crate::instruments::sampler::PARAM_WARP_SEG_ENVELOPE => {
-            params.warp_seg_envelope = value;
-        }
-        _ => return false,
-    }
-    true
+    params.set_state_param(node_param_idx, value)
 }
 
 pub(super) fn sampler_descriptor_param_index_for_scheduled_param(

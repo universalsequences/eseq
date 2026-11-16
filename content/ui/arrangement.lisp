@@ -33,6 +33,7 @@
 (import eseq.retrospective)
 (import eseq.resample)
 (import eseq.sample-region)
+(import eseq.chop-to-pads)
 (import eseq.factory-promote)
 (import eseq.export-song)
 (import eseq.file-dialogs)
@@ -3683,6 +3684,8 @@
       (eseq.resample/panel))
     (subtree :key "arr-sample-region"
       (eseq.sample-region/panel))
+    (subtree :key "arr-chop-to-pads"
+      (eseq.chop-to-pads/panel))
     (subtree :key "arr-sample-new-pack"
       (eseq.sample-region/new-pack-panel))
     (subtree :key "arr-factory-promote"

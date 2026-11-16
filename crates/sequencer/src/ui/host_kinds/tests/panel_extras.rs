@@ -503,7 +503,7 @@ fn effect_tables_read_the_node_registries_while_observed() {
 // ── sampler media ──────────────────────────────────────────────────────
 
 /// A mono 16-bit WAV of `frames` frames at 44.1 kHz in the temp folder.
-fn wav_fixture(name: &str, frames: usize) -> std::path::PathBuf {
+pub(super) fn wav_fixture(name: &str, frames: usize) -> std::path::PathBuf {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")

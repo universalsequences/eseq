@@ -79,6 +79,7 @@ fn sound(slots: Vec<(ProjectRackTrackSlot, ProjectRackSlotPattern)>) -> ProjectS
             slots: patterns,
             macros: crate::project::default_project_rack_macros(),
         },
+        voice: None,
     }
 }
 

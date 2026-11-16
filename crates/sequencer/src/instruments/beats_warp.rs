@@ -44,7 +44,9 @@ pub const FILL_PINGPONG: i32 = 2;
 /// A voice that was handed off and is fading out.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FadeVoice {
-    pub pos: f32,
+    /// Source frames, `f64`: an `f32` position loses sub-frame steps a few
+    /// minutes into a long sample.
+    pub pos: f64,
     pub dir: f32,
     /// Gain the voice had at hand-off; the fade shape scales it to zero.
     pub gain: f32,
@@ -82,9 +84,9 @@ fn fade_in_shape(remaining: f32, total: f32) -> f32 {
 
 /// Per-block inputs.
 pub struct BeatsBlock {
-    pub start: f32,
+    pub start: f64,
     /// Exclusive region end (source frames).
-    pub end: f32,
+    pub end: f64,
     pub host_sample_rate: f32,
     /// Source frames per host frame at rate 1.
     pub src_per_host: f32,
@@ -115,13 +117,13 @@ pub struct BeatsFrame {
 pub struct BeatsWarp {
     pub timeline: f64,
     /// Current voice read position (source frames, before scrub).
-    pub pos: f32,
+    pub pos: f64,
     /// +1 forward, -1 bouncing back (ping-pong fill), 0 silent (fill off).
     pub dir: f32,
     pub fade_in_remaining: f32,
     pub fade_in_total: f32,
-    pub seg_start: f32,
-    pub next_boundary: f32,
+    pub seg_start: f64,
+    pub next_boundary: f64,
     pub ratio: f32,
     pub fades: [FadeVoice; FADE_VOICES],
     /// Region ended (no loop): the last voice is fading out.
@@ -135,15 +137,15 @@ pub struct BeatsOut {
     pub finished: bool,
     /// Where the current voice read this frame (for the retrigger tail and
     /// the UI playhead).
-    pub read_head: f32,
+    pub read_head: f64,
 }
 
 impl BeatsWarp {
     /// Fresh note (or warp switched on mid-note): start at `pos` with no
     /// crossfade from anything.
-    pub fn reset(&mut self, pos: f32, ratio: f32, next_boundary: impl Fn(f32) -> f32) {
+    pub fn reset(&mut self, pos: f64, ratio: f32, next_boundary: impl Fn(f64) -> f64) {
         *self = Self {
-            timeline: pos as f64,
+            timeline: pos,
             pos,
             dir: 1.0,
             seg_start: pos,
@@ -157,14 +159,14 @@ impl BeatsWarp {
     /// mid-note, region moved under it).
     pub fn is_stale(&self, block: &BeatsBlock) -> bool {
         !self.timeline.is_finite()
-            || self.timeline < block.start as f64 - 1.0
+            || self.timeline < block.start - 1.0
             || self.next_boundary <= self.seg_start
             || self.ratio <= 0.0
     }
 
     /// Re-derive the next boundary from the segment start with this block's
     /// grid (sample BPM / preserve may have moved). Never moves the voice.
-    pub fn refresh_grid(&mut self, next_boundary: impl Fn(f32) -> f32) {
+    pub fn refresh_grid(&mut self, next_boundary: impl Fn(f64) -> f64) {
         self.next_boundary = next_boundary(self.seg_start);
     }
 
@@ -172,8 +174,8 @@ impl BeatsWarp {
         if decay <= 0.001 {
             return 1.0;
         }
-        let len = (self.next_boundary - self.seg_start).max(1.0) as f64;
-        let phase = ((self.timeline - self.seg_start as f64) / len).max(0.0) as f32;
+        let len = (self.next_boundary - self.seg_start).max(1.0);
+        let phase = ((self.timeline - self.seg_start) / len).max(0.0) as f32;
         // Time constant in segment lengths: 4 (barely audible) .. 0.15 (gated).
         let tau = 4.0 + (0.15 - 4.0) * decay.clamp(0.0, 1.0);
         (-phase / tau).exp()
@@ -219,14 +221,14 @@ impl BeatsWarp {
     /// Start the segment holding `timeline`, at or after `from`.
     fn enter_segment(
         &mut self,
-        from: f32,
+        from: f64,
         block: &BeatsBlock,
-        next_boundary: &impl Fn(f32) -> f32,
+        next_boundary: &impl Fn(f64) -> f64,
     ) {
         let mut seg = from;
         let mut next = next_boundary(seg);
         let mut skips = 0;
-        while (next as f64) <= self.timeline && next < block.end && skips < MAX_BOUNDARY_SKIPS {
+        while next <= self.timeline && next < block.end && skips < MAX_BOUNDARY_SKIPS {
             seg = next;
             next = next_boundary(seg);
             skips += 1;
@@ -249,7 +251,8 @@ impl BeatsWarp {
         let seg_len = (content_end - self.seg_start).max(0.0);
         // Crossfade length in source frames; a quarter segment at most so a
         // loop window always holds two crossfades.
-        let xf_src = (FILL_XFADE_SECONDS * block.host_sample_rate * step).min(seg_len * 0.25);
+        let xf_src =
+            ((FILL_XFADE_SECONDS * block.host_sample_rate * step) as f64).min(seg_len * 0.25);
         let loop_start = self.seg_start + 0.5 * seg_len;
 
         if self.dir > 0.0 {
@@ -259,15 +262,15 @@ impl BeatsWarp {
             // If the boundary arrives before the content runs out, it cuts
             // the segment itself; filling would only smear it (ratio >= 1).
             let tl_rate = (self.ratio * block.src_per_host * frame.timeline_mul).max(1e-6) as f64;
-            let frames_to_boundary = (content_end as f64 - self.timeline).max(0.0) / tl_rate;
-            let frames_to_content_end = ((content_end - self.pos).max(0.0) / step) as f64;
+            let frames_to_boundary = (content_end - self.timeline).max(0.0) / tl_rate;
+            let frames_to_content_end = (content_end - self.pos).max(0.0) / step as f64;
             if frames_to_boundary <= frames_to_content_end {
                 return;
             }
         } else if self.pos > loop_start + xf_src {
             return;
         }
-        self.hand_off((xf_src / step).max(1.0), block.decay);
+        self.hand_off(((xf_src / step as f64) as f32).max(1.0), block.decay);
         if self.dir < 0.0 {
             // Bouncing back (ping-pong, or the mode changed mid-bounce):
             // turn forward again at the tail window's start.
@@ -287,24 +290,24 @@ impl BeatsWarp {
         &mut self,
         block: &BeatsBlock,
         frame: &BeatsFrame,
-        next_boundary: &impl Fn(f32) -> f32,
-        read: &impl Fn(f32) -> (f32, f32),
+        next_boundary: &impl Fn(f64) -> f64,
+        read: &impl Fn(f64) -> (f32, f32),
     ) -> BeatsOut {
         self.ratio += (block.target_ratio - self.ratio) * block.ratio_coeff;
 
         // ── Events (before reading, so a hand-off is heard this frame) ──
         if !self.ending {
-            if self.timeline >= block.end as f64 {
+            if self.timeline >= block.end {
                 if block.region_loop && block.end > block.start {
-                    let len = (block.end - block.start) as f64;
-                    self.timeline = block.start as f64 + (self.timeline - block.end as f64) % len;
+                    let len = block.end - block.start;
+                    self.timeline = block.start + (self.timeline - block.end) % len;
                     self.enter_segment(block.start, block, next_boundary);
                 } else {
                     self.hand_off(block.host_sample_rate * FILL_XFADE_SECONDS, block.decay);
                     self.dir = 0.0;
                     self.ending = true;
                 }
-            } else if self.timeline >= self.next_boundary as f64 && self.next_boundary < block.end {
+            } else if self.timeline >= self.next_boundary && self.next_boundary < block.end {
                 let from = self.next_boundary;
                 self.enter_segment(from, block, next_boundary);
             } else {
@@ -313,8 +316,8 @@ impl BeatsWarp {
         }
 
         // ── Mix ──
-        let read_at = |pos: f32| {
-            (pos + frame.scrub_frames).clamp(block.start, (block.end - 1.0).max(block.start))
+        let read_at = |pos: f64| {
+            (pos + frame.scrub_frames as f64).clamp(block.start, (block.end - 1.0).max(block.start))
         };
         let mut left = 0.0;
         let mut right = 0.0;
@@ -336,14 +339,14 @@ impl BeatsWarp {
 
         // ── Advance ──
         if self.dir != 0.0 {
-            self.pos += frame.read_step * self.dir;
+            self.pos += (frame.read_step * self.dir) as f64;
         }
         if self.fade_in_remaining > 0.0 {
             self.fade_in_remaining -= 1.0;
         }
         for fade in &mut self.fades {
             if fade.active() {
-                fade.pos += frame.read_step * fade.dir;
+                fade.pos += (frame.read_step * fade.dir) as f64;
                 fade.remaining -= 1.0;
             }
         }
@@ -365,8 +368,8 @@ impl BeatsWarp {
 mod tests {
     use super::*;
 
-    fn grid(div: f32) -> impl Fn(f32) -> f32 {
-        move |after: f32| ((after / div).floor() + 1.0) * div
+    fn grid(div: f64) -> impl Fn(f64) -> f64 {
+        move |after: f64| ((after / div).floor() + 1.0) * div
     }
 
     fn block(fill: i32, ratio: f32) -> BeatsBlock {
@@ -397,7 +400,7 @@ mod tests {
         let b = block(FILL_LOOP, 1.0);
         let mut warp = BeatsWarp::default();
         warp.reset(0.0, 1.0, &next);
-        let read = |pos: f32| (pos, pos);
+        let read = |pos: f64| (pos as f32, pos as f32);
         for i in 0..2_000 {
             let out = warp.tick(&b, &frame(), &next, &read);
             assert!(
@@ -417,7 +420,7 @@ mod tests {
         let mut warp = BeatsWarp::default();
         warp.reset(0.0, 0.4, &next);
         // Marker: 1.0 inside segment 0, 0.0 elsewhere.
-        let read = |pos: f32| if pos < 250.0 { (1.0, 1.0) } else { (0.0, 0.0) };
+        let read = |pos: f64| if pos < 250.0 { (1.0, 1.0) } else { (0.0, 0.0) };
         for i in 0..620 {
             let out = warp.tick(&b, &frame(), &next, &read);
             // Timeline reaches 250 at host frame 625.
@@ -435,7 +438,7 @@ mod tests {
         let b = block(FILL_LOOP, 1.0);
         let mut warp = BeatsWarp::default();
         warp.reset(0.0, 1.0, &next);
-        let read = |_: f32| (0.0, 0.0);
+        let read = |_: f64| (0.0, 0.0);
         for _ in 0..100 {
             warp.tick(&b, &frame(), &next, &read);
         }

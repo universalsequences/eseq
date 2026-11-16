@@ -36,7 +36,7 @@ thread_local! {
 
 /// Modals are mounted in the step-panel buffers, not the *track* panel or
 /// browser they are opened from.
-fn activate_modal_tile(editor: &mut Editor) {
+pub(super) fn activate_modal_tile(editor: &mut Editor) {
     if !editor.switch_active_tile_to_buffer_named("*arrangement*") {
         editor.switch_active_tile_to_buffer_named("*sequencer*");
     }

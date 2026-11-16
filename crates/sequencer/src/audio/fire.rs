@@ -161,6 +161,31 @@ pub(super) fn fire_resolved(
     if !is_custom && !is_modulator && sampler_lid == 0 {
         return;
     }
+    // A sampler has no per-voice key locks, so its variant lands once, on
+    // the trigger params every voice of this hit shares (spec §4.5).
+    let sampler_variant_extras;
+    let (sampler_params, instrument_params) = match (pad_variant, pad_snapshot.tracks.get(track_idx))
+    {
+        (Some(variant), Some(track)) if !is_custom && !is_modulator => {
+            let mut sampler_params = sampler_params;
+            let mut extras = instrument_params.clone();
+            apply_pad_variant_to_sampler_params(
+                &track.instrument_slot,
+                variant,
+                key_lock_plock_step,
+                &mut sampler_params,
+            );
+            apply_snapshot_pad_variant(
+                &track.instrument_slot,
+                variant,
+                key_lock_plock_step,
+                &mut extras,
+            );
+            sampler_variant_extras = extras;
+            (sampler_params, &sampler_variant_extras)
+        }
+        _ => (sampler_params, instrument_params),
+    };
 
     // Machinedrum RTRG/RTIM (docs/step-retrig-spec.md). `Chop` is no longer
     // consulted here: it fought retrig for the same countdown slot and only
@@ -265,6 +290,7 @@ pub(super) fn fire_resolved(
                 transpose: resolved.transpose,
                 velocity: resolved.velocity,
                 speed: resolved.speed,
+                variant: 0,
             },
         );
         data.state.transport.trigger_flash[track_idx].store(255, Ordering::Relaxed);
@@ -860,6 +886,7 @@ pub(super) fn fire_resolved(
             transpose: resolved.transpose,
             velocity: resolved.velocity,
             speed: resolved.speed,
+            variant: crate::sequencer::pad_variants::variant_id(resolved.variant),
         }
     };
     let retrig_repeats = armed_retrig_repeats(retrig_repeats, &retrig_target);
@@ -1074,82 +1101,91 @@ pub(super) fn dispatch_retrig_event(
     let tp = &data.state.pattern.track_params[track_idx];
     let gate_mode = if tp.is_gate_on() { 1.0 } else { 0.0 };
     let chop_inst_slot = &data.state.pattern.instrument_slots[track_idx];
-    let attack_samples = chop_inst_slot
-        .plocks
-        .get(event.step, 0)
-        .unwrap_or_else(|| chop_inst_slot.defaults.get(0))
-        * data.sample_rate as f32
-        / 1000.0;
-    let release_samples = chop_inst_slot
-        .plocks
-        .get(event.step, 1)
-        .unwrap_or_else(|| chop_inst_slot.defaults.get(1))
-        * data.sample_rate as f32
-        / 1000.0;
-    let chop_start = chop_inst_slot
-        .plocks
-        .get(event.step, 2)
-        .unwrap_or_else(|| chop_inst_slot.defaults.get(2));
-    let chop_end = chop_inst_slot
-        .plocks
-        .get(event.step, 3)
-        .unwrap_or_else(|| chop_inst_slot.defaults.get(3));
-    let chop_reverse = chop_inst_slot
-        .plocks
-        .get(event.step, 5)
-        .unwrap_or_else(|| chop_inst_slot.defaults.get(5));
-    let chop_loop_mode = chop_inst_slot
-        .plocks
-        .get(event.step, 6)
-        .unwrap_or_else(|| chop_inst_slot.defaults.get(6));
-    let chop_loop_xfade_samples = chop_inst_slot
-        .plocks
-        .get(event.step, 7)
-        .unwrap_or_else(|| chop_inst_slot.defaults.get(7))
-        * data.sample_rate as f32
-        / 1000.0;
-    let chop_sr_hz = chop_inst_slot
-        .plocks
-        .get(event.step, 8)
-        .unwrap_or_else(|| chop_inst_slot.defaults.get(8));
-    let chop_warp_enabled = chop_inst_slot
-        .plocks
-        .get(event.step, 9)
-        .unwrap_or_else(|| chop_inst_slot.defaults.get(9));
-    let chop_warp_mode = chop_inst_slot
-        .plocks
-        .get(event.step, 10)
-        .unwrap_or_else(|| chop_inst_slot.defaults.get(10));
-    let chop_sample_bpm = chop_inst_slot
-        .plocks
-        .get(event.step, 11)
-        .unwrap_or_else(|| chop_inst_slot.defaults.get(11));
-    let chop_playback_speed = chop_inst_slot
-        .plocks
-        .get(event.step, 12)
-        .unwrap_or_else(|| chop_inst_slot.defaults.get(12));
-    let chop_scrub = chop_inst_slot
-        .plocks
-        .get(event.step, 13)
-        .unwrap_or_else(|| chop_inst_slot.defaults.get(13));
-    let chop_warp_preserve = live_slot_resolved_node_param_value(
-        chop_inst_slot,
-        event.step,
-        crate::instruments::sampler::PARAM_WARP_PRESERVE,
-        crate::instruments::sampler::WARP_PRESERVE_DEFAULT as f32,
-    );
-    let chop_warp_seg_loop_mode = live_slot_resolved_node_param_value(
-        chop_inst_slot,
-        event.step,
-        crate::instruments::sampler::PARAM_WARP_SEG_LOOP_MODE,
-        crate::instruments::sampler::WARP_SEG_LOOP_MODE_DEFAULT as f32,
-    );
-    let chop_warp_seg_envelope = live_slot_resolved_node_param_value(
-        chop_inst_slot,
-        event.step,
-        crate::instruments::sampler::PARAM_WARP_SEG_ENVELOPE,
-        crate::instruments::sampler::WARP_SEG_ENVELOPE_DEFAULT,
-    );
+    let step_value = |param_idx: usize| {
+        chop_inst_slot
+            .plocks
+            .get(event.step, param_idx)
+            .unwrap_or_else(|| chop_inst_slot.defaults.get(param_idx))
+    };
+    let host_value = |param_idx: usize, default: f32| {
+        if param_idx >= chop_inst_slot.num_params.load(Ordering::Relaxed) as usize {
+            return default;
+        }
+        step_value(param_idx)
+    };
+    let node_value = |node_param_idx: u64, default: f32| {
+        live_slot_resolved_node_param_value(chop_inst_slot, event.step, node_param_idx, default)
+    };
+    let sd = &data.state.pattern.step_data[track_idx];
+    // The resolved values the initial hit played with; step data is the
+    // fallback only for a target that carries none.
+    let (transpose, velocity, speed, variant) = match event.target {
+        RetrigTarget::Step {
+            transpose,
+            velocity,
+            speed,
+            variant,
+        } => (transpose, velocity, speed, variant),
+        _ => (
+            sd.get(event.step, StepParam::Transpose),
+            sd.get(event.step, StepParam::Velocity),
+            sd.get(event.step, StepParam::Speed),
+            0,
+        ),
+    };
+    let mut chop = ScheduledSamplerParams {
+        attack_ms: step_value(0),
+        release_ms: step_value(1),
+        start_point: step_value(2),
+        end_point: step_value(3),
+        instrument_enabled: step_value(4),
+        reverse: step_value(5),
+        loop_mode: step_value(6),
+        loop_xfade_ms: step_value(7),
+        sr_hz: step_value(8),
+        warp_enabled: step_value(9),
+        warp_mode: step_value(10),
+        sample_bpm: step_value(11),
+        playback_speed: step_value(12),
+        scrub: step_value(13),
+        slice_mode: host_value(crate::instruments::sampler::SLOT_PARAM_SLICE_MODE, 0.0),
+        slice_sensitivity: host_value(
+            crate::instruments::sampler::SLOT_PARAM_SLICE_SENSITIVITY,
+            0.5,
+        ),
+        slice_base: host_value(crate::instruments::sampler::SLOT_PARAM_SLICE_BASE, 0.0),
+        start_point_locked: chop_inst_slot.plocks.get(event.step, 2).is_some(),
+        end_point_locked: chop_inst_slot.plocks.get(event.step, 3).is_some(),
+        warp_preserve: node_value(
+            crate::instruments::sampler::PARAM_WARP_PRESERVE,
+            crate::instruments::sampler::WARP_PRESERVE_DEFAULT as f32,
+        ),
+        warp_seg_loop_mode: node_value(
+            crate::instruments::sampler::PARAM_WARP_SEG_LOOP_MODE,
+            crate::instruments::sampler::WARP_SEG_LOOP_MODE_DEFAULT as f32,
+        ),
+        warp_seg_envelope: node_value(
+            crate::instruments::sampler::PARAM_WARP_SEG_ENVELOPE,
+            crate::instruments::sampler::WARP_SEG_ENVELOPE_DEFAULT,
+        ),
+    };
+    // The initial hit's pad variant: every repeat plays the same cut
+    // (docs/rack-pad-variants-spec.md §4.5).
+    let pad_snapshot = Arc::clone(&data.scheduler_snapshot);
+    if let (Some(overlay), Some(track)) = (
+        pad_snapshot.pad_variants.get(track_idx, variant),
+        pad_snapshot.tracks.get(track_idx),
+    ) {
+        apply_pad_variant_to_sampler_params(
+            &track.instrument_slot,
+            &overlay.instrument,
+            Some(event.step),
+            &mut chop,
+        );
+    }
+    let attack_samples = chop.attack_ms * data.sample_rate as f32 / 1000.0;
+    let release_samples = chop.release_ms * data.sample_rate as f32 / 1000.0;
+    let chop_loop_xfade_samples = chop.loop_xfade_ms * data.sample_rate as f32 / 1000.0;
     let (
         chop_warp_enabled,
         chop_warp_mode,
@@ -1161,50 +1197,14 @@ pub(super) fn dispatch_retrig_event(
     ) = sampler_warp_runtime(
         &data.state,
         track_idx,
-        chop_warp_enabled,
-        chop_warp_mode,
-        chop_sample_bpm,
+        chop.warp_enabled,
+        chop.warp_mode,
+        chop.sample_bpm,
     );
     let chop_base_note_offset = f32::from_bits(
         data.state.pattern.instrument_base_note_offsets[track_idx].load(Ordering::Relaxed),
     );
-    let sd = &data.state.pattern.step_data[track_idx];
-    // The resolved values the initial hit played with; step data is the
-    // fallback only for a target that carries none.
-    let (transpose, velocity, speed) = match event.target {
-        RetrigTarget::Step {
-            transpose,
-            velocity,
-            speed,
-        } => (transpose, velocity, speed),
-        _ => (
-            sd.get(event.step, StepParam::Transpose),
-            sd.get(event.step, StepParam::Velocity),
-            sd.get(event.step, StepParam::Speed),
-        ),
-    };
-    let host_value = |param_idx: usize, default: f32| {
-        if param_idx >= chop_inst_slot.num_params.load(Ordering::Relaxed) as usize {
-            return default;
-        }
-        chop_inst_slot
-            .plocks
-            .get(event.step, param_idx)
-            .unwrap_or_else(|| chop_inst_slot.defaults.get(param_idx))
-    };
-    let mut trigger_params = ScheduledSamplerParams {
-        start_point: chop_start,
-        end_point: chop_end,
-        slice_mode: host_value(crate::instruments::sampler::SLOT_PARAM_SLICE_MODE, 0.0),
-        slice_sensitivity: host_value(
-            crate::instruments::sampler::SLOT_PARAM_SLICE_SENSITIVITY,
-            0.5,
-        ),
-        slice_base: host_value(crate::instruments::sampler::SLOT_PARAM_SLICE_BASE, 0.0),
-        start_point_locked: chop_inst_slot.plocks.get(event.step, 2).is_some(),
-        end_point_locked: chop_inst_slot.plocks.get(event.step, 3).is_some(),
-        ..ScheduledSamplerParams::default()
-    };
+    let mut trigger_params = chop;
     let mut trigger_transpose = transpose;
     if resolve_slice(
         &data.state,
@@ -1259,7 +1259,7 @@ pub(super) fn dispatch_retrig_event(
             frame_offset,
             sampler_seq,
             velocity,
-            speed * chop_playback_speed,
+            speed * chop.playback_speed,
             event.gate,
             attack_samples,
             release_samples,
@@ -1267,14 +1267,11 @@ pub(super) fn dispatch_retrig_event(
             trigger_transpose,
             trigger_params.start_point,
             trigger_params.end_point,
-            chop_inst_slot
-                .plocks
-                .get(event.step, 4)
-                .unwrap_or_else(|| chop_inst_slot.defaults.get(4)),
-            chop_reverse,
-            chop_loop_mode,
+            chop.instrument_enabled,
+            chop.reverse,
+            chop.loop_mode,
             chop_loop_xfade_samples,
-            chop_sr_hz,
+            chop.sr_hz,
             chop_warp_enabled,
             chop_warp_mode,
             chop_warp_ratio,
@@ -1282,10 +1279,10 @@ pub(super) fn dispatch_retrig_event(
             chop_warp_project_bpm,
             chop_warp_ptr_lo,
             chop_warp_ptr_hi,
-            chop_warp_preserve,
-            chop_warp_seg_loop_mode,
-            chop_warp_seg_envelope,
-            chop_scrub,
+            chop.warp_preserve,
+            chop.warp_seg_loop_mode,
+            chop.warp_seg_envelope,
+            chop.scrub,
         );
     }
     data.state.transport.trigger_flash[track_idx].store(255, Ordering::Relaxed);

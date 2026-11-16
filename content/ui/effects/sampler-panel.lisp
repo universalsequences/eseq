@@ -8,6 +8,7 @@
 (import eseq.effects.effect-panels :as ep)
 (import eseq.effects.panel-frame :as pf)
 (import eseq.effects.instrument-modulation :as im)
+(import eseq.effects.pad-variants :as pv)
 (import eseq.view-kit :refer (open-menu! menu-of prop-if))
 ;; Mutual import with eseq.effects.instrument-panel (it renders sampler-panel;
 ;; this file routes rack-targeted drops back to it). Load-once terminates the
@@ -52,20 +53,47 @@
   (set! sampler-region-menu.target
     (dict :track (if (pc/instrument-rack-target? inst) (get inst :rack-track) (get inst :track))
           :rack-slot (if (pc/instrument-rack-target? inst) (get inst :rack-slot) -1)
-          :start d.start-time
-          :end d.end-time))
+          :start (sampler-shown-time "start" d d.start-time)
+          :end (sampler-shown-time "end" d d.end-time)
+          :selected sampler-view.selected-slice))
   (open-menu! sampler-region-menu event))
 
 ;; Save Region… keeps the start/end range as a library sample of its own
 ;; (eseq.sample-region).
 (def sampler-region-context-menu ()
-  (menu-of sampler-region-menu
-    (menu-item "Save Region…"
-      :key "sampler-menu-save-region"
-      :on-select (lambda (event)
-        (do
-          (set! sampler-region-menu.open false)
-          (host-command "sample-region-open" sampler-region-menu.target))))))
+  (apply menu-of sampler-region-menu
+    (append
+      (list
+        (menu-item "Save Region…"
+          :key "sampler-menu-save-region"
+          :on-select (lambda (event)
+            (do
+              (set! sampler-region-menu.open false)
+              (host-command "sample-region-open" sampler-region-menu.target)))))
+      ;; Only a drum-rack member has pads to lay its chops on
+      ;; (docs/rack-pad-variants-spec.md §11).
+      (if (and (pv/pads-tab-available?) sampler-region-menu.target
+               (< (get sampler-region-menu.target :rack-slot) 0))
+        (list
+          (menu-item "Chop to Pads…"
+            :key "sampler-menu-chop-to-pads"
+            :on-select (lambda (event)
+              (do
+                (set! sampler-region-menu.open false)
+                (host-command "chop-to-pads-open" sampler-region-menu.target)))))
+        '()))))
+
+;; The same command as a button under the waveform: slice mode has no
+;; context menu (a right-click there belongs to the slice markers), and
+;; slice mode is where chopping starts.
+(def sampler-chop-button (inst)
+  (if (and (pv/pads-tab-available?) (not (pc/instrument-rack-target? inst)))
+    (button "chop to pads" :key "sampler-chop-to-pads"
+      :height 1.0 :padding 0.35 :font-size 9
+      :on-click |x y r| (host-command "chop-to-pads-open"
+        (dict :track (get inst :track) :rack-slot -1
+              :selected sampler-view.selected-slice)))
+    (box :width 0 :height 0)))
 
 (def sampler-reset-view ()
   (set! sampler-view.start 0.0)
@@ -74,11 +102,43 @@
   (set! sampler-view.selected-slice -1)
   (set! sampler-view.active-marker "none"))
 
+;; ── Pad variants (docs/rack-pad-variants-spec.md §6.4) ──
+;; With a variant pad focused on the pads tab, the waveform's range is that
+;; pad's cut: it shows the variant's start/end and a drag writes them to the
+;; variant, leaving the patch (the plain pad) alone.
+
+;; The focused variant pad's value for the sampler param `name` (as the panel
+;; shows it: start/end in percent), or nil. (0 is a value: compare with nil.)
+(def sampler-variant-value (name)
+  (let ((pad (pv/pads-authoring-pad)))
+    (if pad (pv/pad-variant-value-of pad name) nil)))
+
+;; The focused variant's start or end (`name`) in seconds, or nil.
+(def sampler-variant-time (name d)
+  (let ((v (sampler-variant-value name)))
+    (if (= v nil) nil (* (/ v 100) d.sample-duration))))
+
+;; The start or end the waveform shows, in seconds: the focused variant's,
+;; else `fallback`.
+(def sampler-shown-time (name d fallback)
+  (let ((t (sampler-variant-time name d)))
+    (if (= t nil) fallback t)))
+
+(def sampler-set-variant-start-end (pad start-seconds end-seconds duration)
+  (host-command "set-pad-variant-values"
+    (dict :group-id pad.group.gid :note pad.note
+          :params (list "start" "end")
+          :values (list (* 100 (/ start-seconds duration))
+                        (* 100 (/ end-seconds duration))))))
+
 (def sampler-set-start-end (inst start-seconds end-seconds duration)
   (if (> duration 0)
     (let ((updates (list
           (dict :param-idx 2 :value (* 100 (/ start-seconds duration)))
-          (dict :param-idx 3 :value (* 100 (/ end-seconds duration))))))
+          (dict :param-idx 3 :value (* 100 (/ end-seconds duration)))))
+          (pad (pv/pads-authoring-pad)))
+      (if pad
+        (sampler-set-variant-start-end pad start-seconds end-seconds duration)
       (if (pc/instrument-rack-target? inst)
         (host-command
           (if (pc/instrument-key-lock-authoring-active?)
@@ -102,7 +162,7 @@
                 :notes key-lock-view.notes
                 :updates updates
                 :gesture "sampler-range"
-                :label "Set sampler range"))))))
+                :label "Set sampler range")))))))
 
 (def sampler-clamp-start (next-start duration)
   (max 0 (min next-start (max 0 (- duration sampler-view.duration)))))
@@ -226,6 +286,9 @@
           :value (pc/fx-param-value p)
           :noui true
           :min (pc/instrument-param-control-min p) :max (pc/instrument-param-control-max p) :decimals 1
+          ;; Tuning by mouse lands on whole semitones; typing (or a Shift
+          ;; drag) still reaches the cents in between.
+          :drag-snap (if (sampler-base-note-param? p) 1 0)
           :font-size 10.5
           :text-color :dim :edit-color :yellow
           :plock-active (pc/param-plock-active-prop false p)
@@ -467,11 +530,17 @@
 ;; No start/end control in slice mode means no start/end overlay either: the
 ;; markers and selection shading are just the graphical form of the same
 ;; discarded value.
+;; A focused pad variant that sets the edge shows its own (a plain value: the
+;; waveform re-renders as the variant changes); else the sampler's, bound.
 (def sampler-selection-start-prop (slicing d)
-  (if slicing nil #'d.start-time))
+  (if slicing nil
+    (let ((t (sampler-variant-time "start" d)))
+      (if (= t nil) #'d.start-time t))))
 
 (def sampler-selection-end-prop (slicing d)
-  (if slicing nil #'d.end-time))
+  (if slicing nil
+    (let ((t (sampler-variant-time "end" d)))
+      (if (= t nil) #'d.end-time t))))
 
 ;; The sampler's waveform: d's sample (d the sampler device, a track's or a
 ;; rack slot's), its slices and playback window. The picked slice is bound
@@ -532,14 +601,20 @@
                     (sampler-waveform inst d)
                     (box :width 75 :height 4.2 :h-align :center :v-align :center
                       (label "No sample" :font-size 12 :color :dim :bg :transparent)))
-                  (sampler-param-pickers (get inst :synth) inst)))))
+                  (h-stack :gap 0.8 :align :center
+                    (sampler-param-pickers (get inst :synth) inst)
+                    (sampler-chop-button inst))))))
           (sampler-param-knobs (get inst :synth) inst)
           (sampler-region-context-menu))))
-    (if instrument-view.mods-open
-      (h-stack :debug-name "sampler-mods-inline-body" :height :fill :gap 0.45 :align :stretch
-        (im/mod-control-panel inst)
+    (if (pv/pads-tab-active?)
+      (h-stack :debug-name "sampler-pads-inline-body" :height :fill :gap 0.45 :align :stretch
+        (pv/pads-tab-panel inst)
         body)
-      body)))
+      (if instrument-view.mods-open
+        (h-stack :debug-name "sampler-mods-inline-body" :height :fill :gap 0.45 :align :stretch
+          (im/mod-control-panel inst)
+          body)
+        body))))
 
 (def sampler-panel (inst)
   (box :background (pf/panel-surface) :color :instrument-panel-bg :header :fx-panel-header-bg :selected-header :fx-panel-header-selected-bg :selected 0 :padding 0
@@ -561,6 +636,7 @@
           (label "Sampler" :v-align :center :font-size 11 :color :white :bg :transparent)
           (ep/instrument-synth-button)
           (ep/instrument-mods-toggle-button)
+          (ep/instrument-pads-button)
           (box :flex 1 :height 0.15)
           (ip/instrument-polyphony-control)
           (pf/instrument-header-actions-menu inst)

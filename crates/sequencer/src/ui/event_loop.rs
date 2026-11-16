@@ -204,6 +204,23 @@ fn apply_touchpad_scroll_delta(
     }
 }
 
+/// A pad of the armed rack was played live: an open `pads` tab focuses it
+/// (and turns to its page) so its values are the ones shown. The Lisp side
+/// ignores a pad of another member and a closed tab.
+pub(crate) fn follow_played_rack_pad(editor: &mut Editor, note: i32) {
+    let rt = editor.runtime_mut();
+    let Some(follow) = rt.global_value("eseq.effects.pad-variants/follow-played-pad") else {
+        return;
+    };
+    if matches!(rt.invoke(follow, vec![Value::Number(f64::from(note))]), Ok(Some(Value::Bool(true)))) {
+        // `invoke` already ran the dirty reactives; no inline reactive cycle
+        // here, which would cost every note of a roll across pads a relayout
+        // ahead of the next key event.
+        editor.refresh_runtime_side_effects();
+        editor.mark_needs_redraw();
+    }
+}
+
 /// The metal_seq event loop: input polling, gestures, async polling, and
 /// host-command dispatch, ending each iteration in the reactive tick.
 #[allow(clippy::too_many_lines)]
@@ -223,6 +240,9 @@ fn apply_live_note_outcome(
         // any widget focus left by an earlier click (e.g. a number picker),
         // the same way the transport flip does in the reactive tick.
         editor.blur_all_widget_focus();
+    }
+    if let Some(note) = crate::input::take_played_rack_pad() {
+        follow_played_rack_pad(editor, note);
     }
     if outcome.recorded_take() {
         // Take-retargeted notes touch neither the live pattern nor the step

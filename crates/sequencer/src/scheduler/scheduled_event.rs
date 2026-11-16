@@ -169,6 +169,64 @@ pub struct ScheduledSamplerParams {
     pub warp_seg_envelope: f32,
 }
 
+impl ScheduledSamplerParams {
+    /// Write the sampler descriptor param `param_idx` (the index its slot
+    /// defaults, p-locks and pad variants use). False for a param the
+    /// trigger does not carry here (the voice-pushed extras, the modulator).
+    pub fn set_descriptor_param(&mut self, param_idx: usize, value: f32) -> bool {
+        match param_idx {
+            0 => self.attack_ms = value,
+            1 => self.release_ms = value,
+            2 => self.start_point = value,
+            3 => self.end_point = value,
+            4 => self.instrument_enabled = value,
+            5 => self.reverse = value,
+            6 => self.loop_mode = value,
+            7 => self.loop_xfade_ms = value,
+            8 => self.sr_hz = value,
+            9 => self.warp_enabled = value,
+            10 => self.warp_mode = value,
+            11 => self.sample_bpm = value,
+            12 => self.playback_speed = value,
+            13 => self.scrub = value,
+            crate::instruments::sampler::SLOT_PARAM_SLICE_MODE => self.slice_mode = value,
+            crate::instruments::sampler::SLOT_PARAM_SLICE_SENSITIVITY => {
+                self.slice_sensitivity = value;
+            }
+            crate::instruments::sampler::SLOT_PARAM_SLICE_BASE => self.slice_base = value,
+            _ => return false,
+        }
+        true
+    }
+
+    /// Write the param the sampler node holds at state index
+    /// `node_param_idx`. False for a state the trigger does not carry.
+    pub fn set_state_param(&mut self, node_param_idx: u64, value: f32) -> bool {
+        use crate::instruments::sampler as s;
+        match node_param_idx {
+            idx if idx == s::PARAM_ATTACK_SAMPLES => self.attack_ms = value,
+            idx if idx == s::PARAM_RELEASE_SAMPLES => self.release_ms = value,
+            idx if idx == s::PARAM_START_POINT => self.start_point = value,
+            idx if idx == s::PARAM_END_POINT => self.end_point = value,
+            idx if idx == s::PARAM_ENABLED => self.instrument_enabled = value,
+            idx if idx == s::PARAM_REVERSE => self.reverse = value,
+            idx if idx == s::PARAM_LOOP_MODE => self.loop_mode = value,
+            idx if idx == s::PARAM_LOOP_XFADE_SAMPLES => self.loop_xfade_ms = value,
+            idx if idx == s::PARAM_SR_HZ => self.sr_hz = value,
+            idx if idx == s::PARAM_WARP_ENABLED => self.warp_enabled = value,
+            idx if idx == s::PARAM_WARP_MODE => self.warp_mode = value,
+            idx if idx == s::PARAM_WARP_SAMPLE_BPM => self.sample_bpm = value,
+            idx if idx == s::PARAM_SPEED => self.playback_speed = value,
+            idx if idx == s::PARAM_SCRUB_OFFSET => self.scrub = value,
+            idx if idx == s::PARAM_WARP_PRESERVE => self.warp_preserve = value,
+            idx if idx == s::PARAM_WARP_SEG_LOOP_MODE => self.warp_seg_loop_mode = value,
+            idx if idx == s::PARAM_WARP_SEG_ENVELOPE => self.warp_seg_envelope = value,
+            _ => return false,
+        }
+        true
+    }
+}
+
 impl Default for ScheduledSamplerParams {
     fn default() -> Self {
         Self {

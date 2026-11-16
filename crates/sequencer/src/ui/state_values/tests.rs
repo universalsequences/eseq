@@ -2514,12 +2514,6 @@ use panel_kinds_seed::*;
                 "origins",
                 test_list(vec![
                     map_value([
-                        ("name", Value::String("user".to_string())),
-                        ("label", Value::String("Yours".to_string())),
-                        ("count", Value::Number(2.0)),
-                        ("selected", Value::Bool(false)),
-                    ]),
-                    map_value([
                         ("name", Value::String("pkg:acid.tools".to_string())),
                         ("label", Value::String("acid.tools".to_string())),
                         ("count", Value::Number(1.0)),

@@ -24,11 +24,11 @@
   :paint-margin 0.3
   :state (active)
   :shader
-  (let ((badge-col (if (= active 1) :accent (rgba 0.33 0.34 0.36 1.0)))
+  (let ((badge-col (if (= active 1) :accent :mixer-strip-bg))
         (glyph-col (if (= active 1) :bg (rgba 0.66 0.68 0.72 1.0)))
         (band (max (- (abs (- (sqrt (+ (* x x) (* y y))) 0.36)) 0.06) y)))
     (sdf/layer
-      (sdf/fill (sdf/circle 0.72) (material :color badge-col))
+      (sdf/fill (sdf/circle 0.82) (material :color badge-col))
       (sdf/fill band (material :color glyph-col))
       (sdf/fill (sdf/translate -0.36 0.12 (sdf/rounded-rect 0.14 0.34 0.11))
         (material :color glyph-col))
@@ -76,15 +76,15 @@
     (box :key (str prefix "preview-strip") :width :fill :height 1.5
       :background-color bg :corner-radius 8 :padding 0.03
       (h-stack :width :fill :gap 0.35 :align :baseline
-        (box :key (str prefix "preview-headphone") :width 2.3 :height 2.2 :align :center
+        (box :key (str prefix "preview-headphone") :width 2.3 :height 1.5 :align :center
           :on-click |x y r| (on-toggle)
           (preview-headphone-icon :active (if p.auto 1 0)))
-        (box :width 0 :flex 1 :height 2.3
+        (box :width 0 :flex 1 :height 1.5
           (subtree :key (str prefix "preview-wave-" p.path)
             (waveform
-              :height 2
+              :height 1.5
               :header-height 0
-              :bg bg
+              :bg :transparent
               :waveform-color :dim
               :grid-major-color :transparent
               :grid-minor-color :transparent

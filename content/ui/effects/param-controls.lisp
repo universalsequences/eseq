@@ -497,11 +497,32 @@
               (if (seq-has-selection?) "set-instrument-plock" "set-instrument-param"))
             (dict :param-idx (get p :idx) :value v :notes key-lock-view.notes))))))))
 
+;; The focused pad variant when a pick of `label` on p's dropdown belongs to
+;; it: p lists the option, so the variant can hold its index. Else nil.
+(def pad-variant-option-pad (p label)
+  (let ((pad (pv/pads-authoring-pad)))
+    (if (and pad (fx-param-has-idx? p) (get p :options)
+             (not (= (custom-ui-option-index (get p :options) label) nil)))
+      pad
+      nil)))
+
+;; p's value in the focused pad variant, or nil (no variant, or it leaves p
+;; to the patch). (0 is a value: compare with nil.)
+(def pad-variant-param-value (fx p)
+  (let ((pad (if fx nil (pv/pads-authoring-pad))))
+    (if (and pad (fx-param-has-idx? p))
+      (pv/pad-variant-value-of pad (get p :name))
+      nil)))
+
 (def fx-set-instrument-option (p label)
   (do
     (pf/fx-clear-selected-effect)
     (let ((rack-track (get p :rack-track))
-          (rack-slot (get p :rack-slot)))
+          (rack-slot (get p :rack-slot))
+          (pad (pad-variant-option-pad p label)))
+      (if pad
+        ;; an enum's value is its option's index
+        (fx-set-pad-variant-value pad p (custom-ui-option-index (get p :options) label))
       (if (instrument-rack-target? p)
         (host-command
           (if (instrument-key-lock-authoring-active?)
@@ -513,7 +534,7 @@
           (if (instrument-key-lock-authoring-active?)
             "set-instrument-key-lock-option-multi"
             (if (seq-has-selection?) "set-instrument-plock-option" "set-instrument-param-option"))
-          (dict :param-idx (get p :idx) :label label :notes key-lock-view.notes))))))
+          (dict :param-idx (get p :idx) :label label :notes key-lock-view.notes)))))))
 
 (def custom-ui-option-index (options label)
   (nth (filter |idx| (= (nth options idx) label) (range (len options))) 0))
@@ -709,7 +730,9 @@
 ;; param's own value.
 (def fx-param-text-value-for (fx p)
   (let ((options (get p :options)))
-    (if (and options (not fx) (instrument-keys-active?))
+    (if (and options
+             (or (and (not fx) (instrument-keys-active?))
+                 (not (= (pad-variant-param-value fx p) nil))))
       (fx-param-option-at options (fx-param-value-for fx p))
       (let ((prm (dv/param-of fx p)))
         (if (and prm (not (= prm.text "")))
@@ -731,6 +754,8 @@
         (prm (dv/param-of fx p)))
     (if (and prm options
              (not (and (not fx) (instrument-keys-active?)))
+             ;; a pad variant's own pick shows by label, not the patch's value
+             (= (pad-variant-param-value fx p) nil)
              (or (get p :index-options)
                  (and (= prm.type "enum") (= (len options) (len prm.options)))))
       true

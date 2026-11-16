@@ -47,6 +47,9 @@ pub(super) const COMMANDS: &[&str] = &[
     "set-pad-variant-value",
     "set-pad-variant-values",
     "clear-pad-variant-values",
+    // Chop to pads (docs/rack-pad-variants-spec.md §11).
+    "chop-to-pads",
+    "unlink-pad-chop",
 ];
 
 /// The highest choke group a pad takes (the panel offers 1-16).
@@ -98,6 +101,17 @@ enum RackEdit {
         updates: Vec<(String, f32)>,
     },
     ClearVariantValues {
+        group: u64,
+        note: i32,
+    },
+    ChopToPads {
+        group: u64,
+        track: usize,
+        chops: Vec<app::rack_chop::Chop>,
+        note: i32,
+        mono: bool,
+    },
+    UnlinkChop {
         group: u64,
         note: i32,
     },
@@ -170,6 +184,8 @@ impl RackEdit {
             | Self::VariantValue { .. }
             | Self::VariantValues { .. }
             | Self::ClearVariantValues { .. }
+            | Self::ChopToPads { .. }
+            | Self::UnlinkChop { .. }
             | Self::ClipName { .. } => None,
             Self::Amount { forks: false, .. } => Some(RackGrooveEdit::Amount(true)),
             _ => Some(RackGrooveEdit::Structure),
@@ -214,6 +230,21 @@ impl RackEdit {
             }
             Self::ClearVariantValues { group, note } => {
                 return changed(app.clear_rack_pad_variant_values(group, note));
+            }
+            Self::ChopToPads {
+                group,
+                track,
+                chops,
+                note,
+                mono,
+            } => {
+                return app
+                    .chop_rack_member_to_pads(group, track, &chops, note, mono)
+                    .map(|_| true)
+                    .map_err(|error| format!("{error:?}"));
+            }
+            Self::UnlinkChop { group, note } => {
+                return changed(app.unlink_rack_pad_chop(group, note));
             }
             Self::PadNote { group, from, to } => app.set_rack_pad_note_recorded(group, from, to),
             Self::PadChoke { group, note, choke } => {
@@ -317,6 +348,33 @@ fn variant_request(name: &str, app: &app::App, map: &Payload) -> Result<Option<R
             Ok(Some(RackEdit::AddVariant { group, track, note }))
         }
         "remove-pad-variant" => Ok(Some(RackEdit::RemoveVariant { group, note })),
+        "unlink-pad-chop" => Ok(Some(RackEdit::UnlinkChop { group, note })),
+        // :starts and :ends: parallel lists, percent of the sample; :note
+        // the first pad a new chop may take; :mono makes the member mono.
+        "chop-to-pads" => {
+            let track = command_track(app, map)?;
+            let numbers = |key: &str| match map.get(key).map(|value| value.borrow().clone()) {
+                Some(Value::List(items)) => (items.iter())
+                    .map(|item| match &*item.borrow() {
+                        Value::Number(value) => Ok(*value as f32),
+                        _ => Err(format!("{key} holds numbers")),
+                    })
+                    .collect::<Result<Vec<f32>, String>>(),
+                _ => Err(format!("{key} must be a list")),
+            };
+            let (starts, ends) = (numbers("starts")?, numbers("ends")?);
+            if starts.len() != ends.len() {
+                return Err("starts and ends differ in length".to_string());
+            }
+            let mono = map.contains_key("mono") && SetValue::of(map, "mono", "mono").flag()?;
+            Ok(Some(RackEdit::ChopToPads {
+                group,
+                track,
+                chops: starts.into_iter().zip(ends).collect(),
+                note,
+                mono,
+            }))
+        }
         // :params and :values: parallel lists (a custom panel's envelope).
         "set-pad-variant-values" => {
             let list = |key: &str| match map.get(key).map(|value| value.borrow().clone()) {
@@ -582,6 +640,29 @@ fn apply_edit(
     outcome.map(|_| ())
 }
 
+/// Lay `chops` out as variant pads of member `track` (the "Chop to pads"
+/// modal's commit), recorded and landed like the `chop-to-pads` command.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn chop_to_pads(
+    app: &mut app::App,
+    editor: &mut Editor,
+    ctx: &mut LoopCtx<'_>,
+    group: u64,
+    track: usize,
+    chops: Vec<app::rack_chop::Chop>,
+    note: i32,
+    mono: bool,
+) -> Result<(), String> {
+    let edit = RackEdit::ChopToPads {
+        group,
+        track,
+        chops,
+        note,
+        mono,
+    };
+    apply_edit(app, editor, ctx, edit)
+}
+
 /// What setter `name` asks for (`Ok(None)` when the model already is so,
 /// or for a command that is not a setter's).
 fn request(name: &str, payload: &Value, app: &app::App) -> Result<Option<RackEdit>, String> {
@@ -594,7 +675,8 @@ fn request(name: &str, payload: &Value, app: &app::App) -> Result<Option<RackEdi
         "set-groove" => groove_request(app, map),
         "set-pool-groove" => pool_groove_request(app, map),
         "add-pad-variant" | "remove-pad-variant" | "set-pad-variant-value"
-        | "set-pad-variant-values" | "clear-pad-variant-values" => {
+        | "set-pad-variant-values" | "clear-pad-variant-values" | "chop-to-pads"
+        | "unlink-pad-chop" => {
             variant_request(name, app, map)
         }
         _ => Ok(None),

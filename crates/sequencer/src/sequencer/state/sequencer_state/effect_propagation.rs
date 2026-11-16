@@ -232,4 +232,19 @@ impl SequencerState {
         }
         changed
     }
+
+    /// Edit the device-shaped track params of every Patch in `track`'s pool
+    /// (each entity once; take chunks share one).
+    pub fn update_patch_params_in_all_track_patterns(
+        &self,
+        track: usize,
+        update: impl Fn(&mut crate::sequencer::state::sound_entities::PatchParams),
+    ) {
+        let mut scenes = self.pattern.scenes.lock().unwrap();
+        if let Some(pool) = scenes.track_pools.get_mut(track) {
+            for patch in pool.sounds.patches.values_mut().map(Arc::make_mut) {
+                update(&mut patch.params);
+            }
+        }
+    }
 }

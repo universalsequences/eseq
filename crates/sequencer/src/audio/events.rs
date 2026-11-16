@@ -47,6 +47,9 @@ pub(super) enum RetrigTarget {
         transpose: f32,
         velocity: f32,
         speed: f32,
+        /// The pad variant the initial hit played (0: the plain pad), so a
+        /// sampler's repeats play the same cut.
+        variant: u32,
     },
     /// A rack sampler voice, with the initial hit's resolved slice and params.
     RackSampler(RackSamplerRetrig),

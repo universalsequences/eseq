@@ -798,6 +798,21 @@ pub(super) fn fire_live_keyboard_rack_note(
                     continue;
                 }
                 let mut sampler_params = update.sampler_params(slot_idx);
+                let mut instrument_params = instrument_params;
+                if let Some(variant) = slot_variant {
+                    apply_pad_variant_to_sampler_params(
+                        &slot.instrument_slot,
+                        variant,
+                        None,
+                        &mut sampler_params,
+                    );
+                    apply_snapshot_pad_variant(
+                        &slot.instrument_slot,
+                        variant,
+                        None,
+                        &mut instrument_params,
+                    );
+                }
                 let mut trigger_transpose = transpose;
                 if resolve_slice(
                     &data.state,
@@ -1797,7 +1812,16 @@ pub(super) fn fire_rack_resolved(
         }
         let instrument_params = update.instrument_params(slot_idx);
         let sampler_params = if slot.instrument_type == InstrumentType::Sampler {
-            Some(update.sampler_params(slot_idx))
+            let mut sampler_params = update.sampler_params(slot_idx);
+            if let Some(variant) = slot_variant {
+                apply_pad_variant_to_sampler_params(
+                    &slot.instrument_slot,
+                    variant,
+                    key_lock_plock_step,
+                    &mut sampler_params,
+                );
+            }
+            Some(sampler_params)
         } else {
             None
         };
