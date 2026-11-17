@@ -2011,7 +2011,7 @@ mod tests {
                 width: 4.0,
                 height: 1.0,
                 paint_margin: 0.0,
-                animates: false,
+                animates: false, arrays: Vec::new(),
             })
         };
         define(DROPDOWN_FACE_WIDGET, &SURFACE_FACE_STATES);

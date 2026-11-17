@@ -453,6 +453,12 @@ struct GpuState {
     wavetable_pipeline: wgpu::RenderPipeline,
     spectrogram_pipelines: pipelines::LiveSpectrogramPipelines,
     widget_pipelines: HashMap<String, wgpu::RenderPipeline>,
+    /// Widget pipelines whose fragment stage reads array states.
+    array_widgets: HashSet<String>,
+    /// The shared array-state buffer (widget_render/sdf_arrays.rs), its
+    /// capacity in floats, its bind group and the store generation it holds.
+    sdf_arrays: Option<(wgpu::Buffer, usize, wgpu::BindGroup)>,
+    sdf_arrays_uploaded: u64,
     atlas_layout: wgpu::BindGroupLayout,
     storage1_layout: wgpu::BindGroupLayout,
     storage2_layout: wgpu::BindGroupLayout,
@@ -462,7 +468,7 @@ struct GpuState {
 
 impl GpuState {
     fn compile_widget_pipeline(
-        &self,
+        &mut self,
         label: &str,
         vertex_source: Option<&str>,
         fragment_source: &str,
@@ -473,15 +479,61 @@ impl GpuState {
             label,
             vertex_source,
             fragment_source,
+            &self.storage1_layout,
             self.config.format,
         );
         match pollster::block_on(self.device.pop_error_scope()) {
-            None => Some(pipeline),
+            None => {
+                // Only a pipeline that replaces the old one changes what
+                // the widget's draws bind.
+                if pipelines::widget_reads_arrays(fragment_source) {
+                    self.array_widgets.insert(label.to_string());
+                } else {
+                    self.array_widgets.remove(label);
+                }
+                Some(pipeline)
+            }
             Some(error) => {
                 eprintln!("wgpu widget shader compile failed for {label}: {error}");
                 None
             }
         }
+    }
+
+    /// Bring the shared array-state buffer up to date with the store, once
+    /// the frame's primitives are built and before its pass draws them.
+    fn sync_sdf_arrays(&mut self) {
+        use crate::widget_render::sdf_arrays;
+        let generation = sdf_arrays::generation();
+        if self.sdf_arrays.is_some() && self.sdf_arrays_uploaded == generation {
+            return;
+        }
+        sdf_arrays::with_changes(self.sdf_arrays_uploaded, |data, mut changed| {
+            if self.sdf_arrays.as_ref().is_none_or(|(_, capacity, _)| *capacity < data.len()) {
+                changed = 0..data.len();
+                let capacity = (data.len() * 2).next_power_of_two();
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("eseqlisp widget array states"),
+                    size: (capacity * std::mem::size_of::<f32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("eseqlisp widget array states bind group"),
+                    layout: &self.storage1_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    }],
+                });
+                self.sdf_arrays = Some((buffer, capacity, bind_group));
+            }
+            if let Some((buffer, _, _)) = &self.sdf_arrays {
+                let offset = (changed.start * std::mem::size_of::<f32>()) as u64;
+                self.queue.write_buffer(buffer, offset, bytemuck::cast_slice(&data[changed]));
+            }
+        });
+        self.sdf_arrays_uploaded = generation;
     }
 }
 
@@ -2790,6 +2842,8 @@ impl WgpuAppBackend {
         }
         sample.buffer_bytes = bytes.len();
         sample.buffers_created = 0;
+        // The frame's primitives are built: their array states are packed.
+        self.gpu.as_mut().expect("gpu initialized").sync_sdf_arrays();
         let gpu = self.gpu.as_ref().expect("gpu initialized");
         if !bytes.is_empty() {
             let needed = bytes.len() as u64;
@@ -2886,6 +2940,10 @@ impl WgpuAppBackend {
                             continue;
                         };
                         pass.set_pipeline(pipeline);
+                        if gpu.array_widgets.contains(name) {
+                            let Some((_, _, group)) = &gpu.sdf_arrays else { continue };
+                            pass.set_bind_group(0, group, &[]);
+                        }
                     }
                     PipelineRef::Image(path) => {
                         let Some(resource) = self.image_textures.get(path) else {
@@ -3129,6 +3187,9 @@ impl Backend for WgpuAppBackend {
             wavetable_pipeline,
             spectrogram_pipelines,
             widget_pipelines: HashMap::new(),
+            array_widgets: HashSet::new(),
+            sdf_arrays: None,
+            sdf_arrays_uploaded: 0,
             atlas_layout,
             storage1_layout,
             storage2_layout,

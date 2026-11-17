@@ -909,7 +909,7 @@ mod tests {
             name: "retained-shadow".into(), shader_source: String::new(),
             sdf_expr: crate::parser::Expression::Number(0.0), state_uniforms: vec![],
             state: Default::default(), region_count: 0, width: 1.0, height: 1.0,
-            paint_margin: 2.0, animates: false,
+            paint_margin: 2.0, animates: false, arrays: Vec::new(),
         });
         let shadow = node(80901, "retained-shadow", rect(41.0, 0.0, 2.0, 2.0), vec![]);
         let scene = RetainedScene::default().prepare(&shadow, 1, 1, &[], viewport(), rect(0.0, 0.0, 40.0, 20.0));
@@ -931,7 +931,7 @@ mod tests {
             name: "retained-expanded-background".into(), shader_source: String::new(),
             sdf_expr: crate::parser::Expression::Number(0.0), state_uniforms: vec![],
             state: Default::default(), region_count: 0, width: 1.0, height: 1.0,
-            paint_margin: 0.0, animates: false,
+            paint_margin: 0.0, animates: false, arrays: Vec::new(),
         });
         let mut root = node(81001, "box", rect(0.0, 0.0, 20.0, 2.0), vec![
             node(81002, "label", rect(1.0, 8.0, 18.0, 2.0), vec![]),
@@ -952,7 +952,7 @@ mod tests {
             name: "retained-themed-cell".into(), shader_source: String::new(),
             sdf_expr: crate::parser::Expression::Number(0.0), state_uniforms: vec![],
             state: Default::default(), region_count: 0, width: 1.0, height: 1.0,
-            paint_margin: 0.0, animates: false,
+            paint_margin: 0.0, animates: false, arrays: Vec::new(),
         });
         let value = |v| Rc::new(std::cell::RefCell::new(v));
         let set_slot = |slot_value: Value| {
@@ -996,7 +996,7 @@ mod tests {
             name: "retained-scoped-well".into(), shader_source: String::new(),
             sdf_expr: crate::parser::Expression::Number(0.0), state_uniforms: vec![],
             state: Default::default(), region_count: 0, width: 1.0, height: 1.0,
-            paint_margin: 0.0, animates: false,
+            paint_margin: 0.0, animates: false, arrays: Vec::new(),
         });
         let well = |id, x| {
             let mut well = node(id, "box", rect(x, 0.0, 10.0, 4.0), vec![]);
@@ -1146,7 +1146,7 @@ mod tests {
             name: "retained-animated-paint".into(), shader_source: String::new(),
             sdf_expr: crate::parser::Expression::Number(0.0), state_uniforms: vec![],
             state: Default::default(), region_count: 0, width: 1.0, height: 1.0,
-            paint_margin: 0.0, animates: true,
+            paint_margin: 0.0, animates: true, arrays: Vec::new(),
         });
         let mut root = node(87001, "box", rect(0.0, 0.0, 10.0, 10.0), vec![]);
         root.props.insert("background".into(), Value::String("retained-animated-paint".into()));
@@ -1167,7 +1167,7 @@ mod tests {
             name: "retained-mutable-style".into(), shader_source: String::new(),
             sdf_expr: crate::parser::Expression::Number(0.0), state_uniforms: vec![],
             state: Default::default(), region_count: 0, width: 1.0, height: 1.0,
-            paint_margin: 0.0, animates: false,
+            paint_margin: 0.0, animates: false, arrays: Vec::new(),
         });
         let brightness = Rc::new(RefCell::new(Value::Number(1.0)));
         let mut root = node(88001, "box", rect(0.0, 0.0, 10.0, 10.0), vec![]);

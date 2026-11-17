@@ -246,7 +246,7 @@ impl ShaderEmitter {
         None
     }
 
-    fn uint_cast(&self) -> &'static str {
+    pub(super) fn uint_cast(&self) -> &'static str {
         match self.language {
             ShaderLanguage::Metal => "uint",
             ShaderLanguage::Wgsl => "u32",
@@ -489,7 +489,7 @@ fn emit_mesh_uniform_declarations(
 }
 
 
-fn check_arrays(arrays: &[MeshArrayState], state_symbols: &[String]) -> Result<(), CodegenError> {
+pub(super) fn check_arrays(arrays: &[MeshArrayState], state_symbols: &[String]) -> Result<(), CodegenError> {
     let error = |message: String| Err(CodegenError::UnsupportedExpression(message));
     if arrays.len() > MAX_MESH_ARRAYS {
         return error(format!("{} array states, over the {MAX_MESH_ARRAYS} a widget has", arrays.len()));

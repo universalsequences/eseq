@@ -103,18 +103,22 @@ pub fn request_from_props_with_channels(
 }
 
 pub fn collect_scope_requests(layout: &LayoutNode) -> Vec<ScopeRequest> {
-    fn collect(node: &LayoutNode, requests: &mut Vec<ScopeRequest>) {
+    // `fed`: some shader widget feeds an array state from a scope
+    // (widget_render/sdf_arrays.rs).
+    fn collect(node: &LayoutNode, fed: bool, requests: &mut Vec<ScopeRequest>) {
         if node.widget_type == "scope" {
             requests.push(request_from_props(&node.props));
         } else if node.widget_type == "xy-scope" {
             requests.push(request_from_props_with_channels(&node.props, 2));
+        } else if fed && let Some(feeds) = super::sdf_arrays::feed_requests(node) {
+            requests.extend(feeds.scopes);
         }
         for child in &node.children {
-            collect(child, requests);
+            collect(child, fed, requests);
         }
     }
     let mut requests = Vec::new();
-    collect(layout, &mut requests);
+    collect(layout, super::sdf_arrays::any_feeds(), &mut requests);
     requests
 }
 

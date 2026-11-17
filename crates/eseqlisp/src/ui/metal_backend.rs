@@ -2681,6 +2681,7 @@ fragment float4 live_spectrogram_frag(
         image_rotation_states: HashMap<u64, ImageRotationState>,
         /// Mesh widgets' pipelines, geometry and offscreen targets.
         mesh: mesh_pass::MeshPassState,
+        sdf_arrays: sdf_arrays_pass::SdfArraysState,
         stats: RenderStats,
         backend_poll_profile: BackendPollProfile,
         // Winit
@@ -2894,6 +2895,7 @@ fragment float4 live_spectrogram_frag(
                 widget_scene_last_keys: HashMap::new(),
                 image_rotation_states: HashMap::new(),
                 mesh: Default::default(),
+                sdf_arrays: Default::default(),
                 stats: RenderStats::new(),
                 backend_poll_profile: BackendPollProfile::new(),
                 event_loop: None,
@@ -4688,6 +4690,7 @@ fragment float4 live_spectrogram_frag(
             let enc = cmdbuf
                 .renderCommandEncoderWithDescriptor(&render_desc)
                 .ok_or(BackendError::MetalError)?;
+            self.bind_sdf_arrays(&enc);
             set_render_translation(&enc, [0.0, 0.0]);
             let scene_scissor = ScissorRect::full(
                 texture.width().min(u32::MAX as usize) as u32,
@@ -4786,6 +4789,7 @@ fragment float4 live_spectrogram_frag(
                 enc.setScissorRect(mtl_scissor(overlay_scissor));
             }
 
+            self.upload_sdf_arrays();
             enc.endEncoding();
             buffer_frame.submit();
             self.upload_arena.finish_frame(cmdbuf.clone());
@@ -5641,6 +5645,7 @@ fragment float4 live_spectrogram_frag(
             let enc = cmdbuf
                 .renderCommandEncoderWithDescriptor(&desc)
                 .ok_or(BackendError::MetalError)?;
+            self.bind_sdf_arrays(&enc);
             set_render_translation(&enc, [0.0, 0.0]);
             self.upload_arena.begin_frame(&mut self.stats);
             self.prop_text_layout_cache.begin_frame();
@@ -6993,6 +6998,7 @@ fragment float4 live_spectrogram_frag(
                 }
             }
 
+            self.upload_sdf_arrays();
             enc.endEncoding();
             if let Some(drawable) = &drawable {
                 if let (Some(observer), Some(started)) = (&self.presentation_observer, presentation_started) {
@@ -7703,6 +7709,7 @@ fragment float4 live_spectrogram_frag(
             let enc = buf
                 .renderCommandEncoderWithDescriptor(&desc)
                 .ok_or(BackendError::MetalError)?;
+            self.bind_sdf_arrays(&enc);
 
             // Background SDF widgets (behind text)
             for (widget_type, instances) in &primitive_bg_runs {
@@ -7899,6 +7906,7 @@ fragment float4 live_spectrogram_frag(
             let label_bytes = primitive_quads.len() * std::mem::size_of::<Vertex>();
             let widget_bytes = widget_upload_bytes;
 
+            self.upload_sdf_arrays();
             enc.endEncoding();
             buf.presentDrawable(objc2::runtime::ProtocolObject::from_ref(&*drawable));
             buffer_frame.submit();
@@ -10924,6 +10932,7 @@ fragment float4 live_spectrogram_frag(
     }
 
     mod mesh_pass;
+    mod sdf_arrays_pass;
 
     #[cfg(feature = "capture-harness")]
     mod native_host_probe;
@@ -11465,7 +11474,7 @@ fragment float4 live_spectrogram_frag(
                 shader_source: "fragment float4 widget_frag(WidgetVaryings in [[stage_in]]) { return float4(0.8, 0.3, 0.1, 1.0); }".into(),
                 sdf_expr: crate::parser::Expression::Number(0.0), state_uniforms: vec![],
                 state: Default::default(), region_count: 1, width: 8.0, height: 3.0,
-                paint_margin: 0.0, animates: false,
+                paint_margin: 0.0, animates: false, arrays: Vec::new(),
             });
             let value = |v| std::rc::Rc::new(std::cell::RefCell::new(v));
             let mut styled = layout_node("retained-style-test", HashMap::from([
@@ -11968,7 +11977,7 @@ fragment float4 live_spectrogram_frag(
                 shader_source: "fragment float4 widget_frag(WidgetVaryings in [[stage_in]]) { return float4(fract(in.itime * 0.1), 0.3, 0.1, 1.0); }".into(),
                 sdf_expr: crate::parser::Expression::Number(0.0), state_uniforms: vec![],
                 state: Default::default(), region_count: 1, width: 8.0, height: 3.0,
-                paint_margin: 0.0, animates: true,
+                paint_margin: 0.0, animates: true, arrays: Vec::new(),
             });
             let mut tiled = changing_controls_frame(&backend, 640, 480);
             let layout = Arc::make_mut(tiled.tiles[0].frame.widget_layout.as_mut().unwrap());

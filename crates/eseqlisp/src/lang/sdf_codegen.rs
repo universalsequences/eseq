@@ -4,9 +4,14 @@ use crate::vm::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+mod arrays;
 mod geometry;
 mod mesh;
 
+pub use arrays::{
+    SDF_ARRAY_BASE_UNIFORM, SDF_ARRAY_HEADER_FLOATS, SDF_ARRAY_REV_UNIFORM,
+    SDF_ARRAYS_FRAGMENT_BUFFER_INDEX, SDF_ARRAYS_WGSL_BINDING, sdf_array_uniforms,
+};
 pub use mesh::{
     MAX_MESH_ARRAY_FLOATS, MAX_MESH_ARRAYS, MAX_MESH_VARYINGS, MESH_PREAMBLE_MSL,
     MESH_PREAMBLE_WGSL, MeshArrayState, MeshShaderOutput, MeshVarying, mesh_array_offsets,
@@ -119,6 +124,8 @@ struct ShaderEmitter {
     splicing: Vec<String>,
     /// Set while emitting a stage of a mesh widget (`mesh.rs`).
     mesh: Option<mesh::MeshEmit>,
+    /// A 2-D widget's array states (`arrays.rs`): name -> (slot, offset, len).
+    arrays: HashMap<String, (usize, usize, usize)>,
 }
 
 struct MaterialSpec<'a> {
@@ -198,6 +205,7 @@ impl ShaderEmitter {
             next_region_id: 0,
             splicing: Vec::new(),
             mesh: None,
+            arrays: HashMap::new(),
         }
     }
 
@@ -486,6 +494,9 @@ impl ShaderEmitter {
                 if self.mesh.is_some()
                     && let Some(result) = self.emit_mesh_form(head, args)
                 {
+                    return result;
+                }
+                if let Some(result) = self.emit_array_form(head, args) {
                     return result;
                 }
                 match head.as_str() {
@@ -1770,6 +1781,27 @@ pub fn compile_sdf_to_metal_with_state_and_options(
     )
 }
 
+/// A 2-D widget shader with array states (`arrays.rs`): `state_symbols` ends
+/// with [`sdf_array_uniforms`].
+pub fn compile_sdf_to_metal_with_arrays(
+    expr: &Expression,
+    state_symbols: &[String],
+    arrays: &[MeshArrayState],
+    options: SdfShaderOptions,
+) -> Result<SdfShaderOutput, CodegenError> {
+    compile_sdf_to_metal_full(expr, state_symbols, arrays, theme::current(), options)
+}
+
+/// The WGSL counterpart of [`compile_sdf_to_metal_with_arrays`].
+pub fn compile_sdf_to_wgsl_with_arrays(
+    expr: &Expression,
+    state_symbols: &[String],
+    arrays: &[MeshArrayState],
+    options: SdfShaderOptions,
+) -> Result<SdfShaderOutput, CodegenError> {
+    compile_sdf_to_wgsl_full(expr, state_symbols, arrays, theme::current(), options)
+}
+
 /// Same as [`compile_sdf_to_metal_with_state`], but against an explicit theme
 /// instead of the process-global one. Tests use this so a concurrently running
 /// test that swaps the active theme cannot perturb their output.
@@ -1821,6 +1853,16 @@ fn compile_sdf_to_metal_with_state_theme_and_options(
     theme: theme::Theme,
     options: SdfShaderOptions,
 ) -> Result<SdfShaderOutput, CodegenError> {
+    compile_sdf_to_metal_full(expr, state_symbols, &[], theme, options)
+}
+
+fn compile_sdf_to_metal_full(
+    expr: &Expression,
+    state_symbols: &[String],
+    arrays: &[MeshArrayState],
+    theme: theme::Theme,
+    options: SdfShaderOptions,
+) -> Result<SdfShaderOutput, CodegenError> {
     let returns_color = expr_returns_float4(expr);
 
     let mut emitter = ShaderEmitter::metal_with_theme_and_options(
@@ -1828,15 +1870,22 @@ fn compile_sdf_to_metal_with_state_theme_and_options(
         theme,
         options,
     );
+    emitter.arrays = arrays::array_layout(arrays, state_symbols)?;
     let result_expr = emitter.emit_expr(expr)?;
     let region_count = emitter.next_region_id;
 
     let mut shader = String::with_capacity(2048);
-    writeln!(
-        shader,
-        "fragment float4 widget_frag(WidgetVaryings in [[stage_in]])"
-    )
-    .unwrap();
+    if arrays.is_empty() {
+        writeln!(shader, "fragment float4 widget_frag(WidgetVaryings in [[stage_in]])").unwrap();
+    } else {
+        writeln!(
+            shader,
+            "fragment float4 widget_frag(WidgetVaryings in [[stage_in]],\n    \
+             device const float* sdf_arrays [[buffer({})]])",
+            arrays::SDF_ARRAYS_FRAGMENT_BUFFER_INDEX
+        )
+        .unwrap();
+    }
     writeln!(shader, "{{").unwrap();
     writeln!(shader, "    float aspect = in.aspect;").unwrap();
     writeln!(
@@ -1970,12 +2019,23 @@ fn compile_sdf_to_wgsl_with_state_theme_and_options(
     theme: theme::Theme,
     options: SdfShaderOptions,
 ) -> Result<SdfShaderOutput, CodegenError> {
+    compile_sdf_to_wgsl_full(expr, state_symbols, &[], theme, options)
+}
+
+fn compile_sdf_to_wgsl_full(
+    expr: &Expression,
+    state_symbols: &[String],
+    arrays: &[MeshArrayState],
+    theme: theme::Theme,
+    options: SdfShaderOptions,
+) -> Result<SdfShaderOutput, CodegenError> {
     let returns_color = expr_returns_float4(expr);
     let mut emitter = ShaderEmitter::wgsl_with_theme_and_options(
         uniform_layout(state_symbols),
         theme,
         options,
     );
+    emitter.arrays = arrays::array_layout(arrays, state_symbols)?;
     let result_expr = emitter.emit_expr(expr)?;
     let region_count = emitter.next_region_id;
 
@@ -1985,6 +2045,9 @@ fn compile_sdf_to_wgsl_with_state_theme_and_options(
     // `WIDGET_SHADER_PREAMBLE`. Emitting a second copy here would make the
     // assembled module fail to compile on a duplicate struct.
     let mut shader = String::with_capacity(3072);
+    if !arrays.is_empty() {
+        shader.push_str(arrays::SDF_ARRAYS_WGSL_BINDING);
+    }
     writeln!(
         shader,
         "@fragment\nfn widget_frag(input: WidgetVaryings) -> @location(0) vec4<f32> {{"
@@ -2439,21 +2502,79 @@ mod tests {
             }
             return true;
         }
-        let metal = compile_sdf_to_metal_with_state_and_theme(
-            &expanded,
-            &state_symbols,
-            theme::default_theme(),
+        // Array states take two more uniforms, as defwidget gives them.
+        let mut state_symbols = state_symbols;
+        if !widget.arrays.is_empty() {
+            state_symbols.extend(sdf_array_uniforms());
+        }
+        let options = SdfShaderOptions::default();
+        let metal = compile_sdf_to_metal_full(
+            &expanded, &state_symbols, &widget.arrays, theme::default_theme(), options,
         )
         .unwrap_or_else(|error| panic!("MSL codegen failed for {label}: {error}"));
-        let wgsl = compile_sdf_to_wgsl_with_state_and_theme(
-            &expanded,
-            &state_symbols,
-            theme::default_theme(),
+        let wgsl = compile_sdf_to_wgsl_full(
+            &expanded, &state_symbols, &widget.arrays, theme::default_theme(), options,
         )
         .unwrap_or_else(|error| panic!("WGSL codegen failed for {label}: {error}"));
         assert_eq!(metal.region_count, wgsl.region_count, "{label}");
         assert_valid_wgsl(&wgsl.shader_source);
         true
+    }
+
+    #[test]
+    fn a_2d_shader_reads_its_array_states_clamped_from_the_shared_buffer() {
+        let expr = parse_one_expr(
+            "(let ((n (size levels)) (v (levels (floor (* x n))))) (rgba v (marks 1) 0 1))",
+        );
+        let arrays = [
+            MeshArrayState { name: "levels".into(), len: 64 },
+            MeshArrayState { name: "marks".into(), len: 4 },
+        ];
+        let mut state = vec!["gain".to_string()];
+        state.extend(sdf_array_uniforms());
+        let options = SdfShaderOptions::default();
+        let metal = compile_sdf_to_metal_full(&expr, &state, &arrays, theme::default_theme(), options)
+            .unwrap()
+            .shader_source;
+        assert!(metal.contains("device const float* sdf_arrays [[buffer(30)]]"), "{metal}");
+        // levels: past the 8-float header, clamped to its 64 floats.
+        assert!(metal.contains("sdf_arrays[uint(max(sdf_state_sdf_array_base, 0.0)) + 8u + min(uint(max("), "{metal}");
+        assert!(metal.contains(", 63u)]"), "{metal}");
+        // marks follows levels; (size levels) is header slot 0.
+        assert!(metal.contains(" + 72u + min(uint(max(1.0, 0.0)), 3u)]"), "{metal}");
+        assert!(metal.contains("sdf_arrays[uint(max(sdf_state_sdf_array_base, 0.0)) + 0u]"), "{metal}");
+
+        let wgsl = compile_sdf_to_wgsl_full(&expr, &state, &arrays, theme::default_theme(), options)
+            .unwrap()
+            .shader_source;
+        assert!(wgsl.starts_with("@group(0) @binding(0) var<storage, read> sdf_arrays: array<f32>;"));
+        assert_valid_wgsl(&wgsl);
+
+        // A shader without array states declares no buffer.
+        let plain = compile_sdf_to_metal_with_state(&parse_one_expr("(rgba gain 0 0 1)"), &state[..1]).unwrap();
+        assert!(!plain.shader_source.contains("sdf_arrays"));
+    }
+
+    #[test]
+    fn array_state_misuse_is_a_codegen_error() {
+        let arrays = [MeshArrayState { name: "levels".into(), len: 8 }];
+        let state: Vec<String> = sdf_array_uniforms().to_vec();
+        let compile = |source: &str, arrays: &[MeshArrayState], state: &[String]| {
+            compile_sdf_to_metal_full(
+                &parse_one_expr(source), state, arrays, theme::default_theme(), SdfShaderOptions::default(),
+            )
+            .map(|output| output.shader_source)
+        };
+        // Two indices, and an array the widget never declared.
+        assert!(compile("(rgba (levels 1 2) 0 0 1)", &arrays, &state).is_err());
+        assert!(compile("(rgba (other 1) 0 0 1)", &arrays, &state).is_err());
+        // Over the float budget; without the base uniform.
+        let huge = [MeshArrayState { name: "levels".into(), len: MAX_MESH_ARRAY_FLOATS + 1 }];
+        assert!(compile("(rgba (levels 1) 0 0 1)", &huge, &state).is_err());
+        assert!(compile("(rgba (levels 1) 0 0 1)", &arrays, &[]).is_err());
+        // A let binding of the array's name shadows it.
+        let shadowed = compile("(let ((levels 0.5)) (rgba levels 0 0 1))", &arrays, &state).unwrap();
+        assert!(!shadowed.contains("sdf_arrays["), "{shadowed}");
     }
 
     /// Every qualified symbol (`module/name`) in `expression`, quoted or not.

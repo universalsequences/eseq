@@ -214,19 +214,24 @@ Example: (spectrogram :source :master :mode :waterfall :fft-size 2048 :min-db -6
 
 pub fn collect_spectrogram_requests(layout: &LayoutNode) -> Vec<SpectrogramRequest> {
     let mut requests = Vec::new();
-    collect_spectrogram_requests_into(layout, &mut requests);
+    collect_spectrogram_requests_into(layout, super::sdf_arrays::any_feeds(), &mut requests);
     requests
 }
 
-fn collect_spectrogram_requests_into(layout: &LayoutNode, requests: &mut Vec<SpectrogramRequest>) {
+/// `fed`: some shader widget feeds an array state from a spectrum
+/// (widget_render/sdf_arrays.rs).
+fn collect_spectrogram_requests_into(layout: &LayoutNode, fed: bool, requests: &mut Vec<SpectrogramRequest>) {
     let needs_live_spectrum = matches!(layout.widget_type.as_str(), "spectrogram" | "eq8-editor")
         || (layout.widget_type == "phaser-notch"
             && get_f32_prop(&layout.props, "mode", 0.0).round() == 0.0);
-    if needs_live_spectrum && layout.rect.width > 0.0 && layout.rect.height > 0.0 {
+    let visible = layout.rect.width > 0.0 && layout.rect.height > 0.0;
+    if needs_live_spectrum && visible {
         requests.push(request_from_props(&layout.props));
+    } else if fed && visible && let Some(feeds) = super::sdf_arrays::feed_requests(layout) {
+        requests.extend(feeds.spectrograms);
     }
     for child in &layout.children {
-        collect_spectrogram_requests_into(child, requests);
+        collect_spectrogram_requests_into(child, fed, requests);
     }
 }
 

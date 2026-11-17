@@ -782,8 +782,8 @@ mod tests {
         assert_eq!(job.uniforms.array_len[0][0], 3.0);
         assert_eq!(job.uniforms.table_info[..3], [1.0, 1.0, 3.0]);
 
-        // Array states need the vertex stage; a malformed entry is an error.
-        assert!(runtime.eval_str("(defwidget flat-arrays :state ((a :floats 4)) :shader (rgba 1 1 1 1))").is_err());
+        // A malformed entry is an error. (Without :vertex an array state
+        // belongs to a 2-D widget: widget_render/sdf_widget.rs tests.)
         assert!(runtime.eval_str("(defwidget bad-arrays :state ((a :ints 4)) :vertex (out :position (vec4 position 1.0)) :shader (rgba 1 1 1 1))").is_err());
         // Redefined without :vertex it is an ordinary widget again.
         runtime.eval_str("(defwidget test-mesh-face :shader (rgba 1 1 1 1))").expect("redefine");

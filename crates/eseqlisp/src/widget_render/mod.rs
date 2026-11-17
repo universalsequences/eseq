@@ -47,6 +47,7 @@ pub mod roar_shaper;
 pub mod scope;
 pub mod scroll;
 pub mod sexp_slot;
+pub mod sdf_arrays;
 pub mod sdf_widget;
 pub mod sound_glyph;
 pub mod spectrogram;
@@ -4354,7 +4355,7 @@ mod tests {
             width: 1.0,
             height: 1.0,
             paint_margin: 0.0,
-            animates: false,
+            animates: false, arrays: Vec::new(),
         });
 
         assert_ne!(
@@ -5013,7 +5014,7 @@ mod tests {
             width: 1.0,
             height: 1.0,
             paint_margin: 0.0,
-            animates: true,
+            animates: true, arrays: Vec::new(),
         });
         let animated = test_node(
             2,
@@ -5077,7 +5078,7 @@ mod tests {
             width: 1.0,
             height: 1.0,
             paint_margin: 0.0,
-            animates: true,
+            animates: true, arrays: Vec::new(),
         });
         let mut node = LayoutNode {
             widget_id: 1,
@@ -5121,7 +5122,7 @@ mod tests {
             width: 1.0,
             height: 1.0,
             paint_margin: 0.0,
-            animates: true,
+            animates: true, arrays: Vec::new(),
         });
         let node = LayoutNode {
             widget_id: 1,
@@ -5160,7 +5161,7 @@ mod tests {
             width: 1.0,
             height: 1.0,
             paint_margin: 0.0,
-            animates: true,
+            animates: true, arrays: Vec::new(),
         });
         let node = LayoutNode {
             widget_id: 1,

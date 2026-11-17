@@ -354,15 +354,21 @@ pub fn patch_cable_pipeline(
 /// One widget pipeline, assembled the way the Metal backend assembles its MSL:
 /// shared preamble, then the widget's vertex stage (or the default one), then
 /// its fragment stage.
+///
+/// A fragment stage that reads array states ([`widget_reads_arrays`]) gets
+/// `arrays_layout` as group 0: the shared array buffer
+/// (`widget_render/sdf_arrays.rs`).
 pub fn widget_pipeline(
     device: &wgpu::Device,
     label: &str,
     vertex_source: Option<&str>,
     fragment_source: &str,
+    arrays_layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
     let source = wgsl_shaders::widget_shader_module(vertex_source, fragment_source);
     let shader = module(device, label, &source);
+    let layouts = [arrays_layout];
     build(
         device,
         label,
@@ -374,9 +380,15 @@ pub fn widget_pipeline(
             wgpu::VertexStepMode::Instance,
             &WIDGET_ATTRIBUTES,
         )],
-        &[],
+        if widget_reads_arrays(fragment_source) { &layouts } else { &[] },
         format,
     )
+}
+
+/// Whether a widget's fragment source declares the shared array buffer
+/// (the binding `lang::sdf_codegen` emits for a shader with array states).
+pub fn widget_reads_arrays(fragment_source: &str) -> bool {
+    fragment_source.contains(crate::lang::sdf_codegen::SDF_ARRAYS_WGSL_BINDING)
 }
 
 pub fn wavetable_pipeline(

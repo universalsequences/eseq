@@ -28,6 +28,10 @@ pub struct SdfWidgetDef {
     pub height: f32,
     pub paint_margin: f32,
     pub animates: bool,
+    /// Its array states (`(name :floats n)`), fed per instance from the prop
+    /// of that name ([`super::sdf_arrays`]). With any, `state_uniforms` ends
+    /// with [`crate::lang::sdf_codegen::sdf_array_uniforms`].
+    pub arrays: Vec<crate::lang::sdf_codegen::MeshArrayState>,
 }
 
 /// Where an instance field uniform finds its instance.
@@ -653,7 +657,7 @@ pub fn register_inline_shader(
         width: 1.0,
         height: 1.0,
         paint_margin,
-        animates: false,
+        animates: false, arrays: Vec::new(),
     });
 }
 
@@ -1279,7 +1283,18 @@ pub fn sdf_widget_primitives(
     let visual_brightness = visual_style_target_brightness(&node.props, &hit);
     let (visual_scale, visual_ease) =
         visual_scale_anim_uniforms(node.widget_id, &node.props, &hit, viewport.time_seconds);
-    let [uniform_a, uniform_b, uniform_c, uniform_d] = state_uniform_values(&def, &node.props);
+    let mut uniforms = state_uniform_values(&def, &node.props);
+    if !def.arrays.is_empty() {
+        let (base, rev) = super::sdf_arrays::pack_instance(node.widget_id, &def.arrays, &node.props);
+        // The two reserved uniforms end `state_uniforms`.
+        let first = def.state_uniforms.len().saturating_sub(2);
+        for (idx, value) in (first..).zip([base, rev]) {
+            if idx < MAX_SDF_STATE_UNIFORMS {
+                uniforms[idx / 4][idx % 4] = value;
+            }
+        }
+    }
+    let [uniform_a, uniform_b, uniform_c, uniform_d] = uniforms;
 
     vec![GpuPrimitive::WidgetInstance {
         widget_type: widget_type.to_string(),
@@ -1398,7 +1413,7 @@ mod tests {
             width: 1.0,
             height: 1.0,
             paint_margin: 0.0,
-            animates: false,
+            animates: false, arrays: Vec::new(),
         });
         let viewport = WidgetViewport {
             vp_w: 100.0,
@@ -1653,7 +1668,7 @@ mod tests {
             width: 2.8,
             height: 1.4,
             paint_margin: 0.0,
-            animates: false,
+            animates: false, arrays: Vec::new(),
         });
 
         assert_eq!(sdf_widget_hit_test(&node, 1.4, 0.7, 1.0), 0);
@@ -1712,7 +1727,7 @@ mod tests {
             width: 1.0,
             height: 1.0,
             paint_margin: 0.5,
-            animates: false,
+            animates: false, arrays: Vec::new(),
         });
 
         let viewport = WidgetViewport {

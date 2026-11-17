@@ -1366,7 +1366,7 @@ mod tests {
                 width: 4.0,
                 height: 1.0,
                 paint_margin: 0.0,
-                animates: false,
+                animates: false, arrays: Vec::new(),
             })
         };
         define(BEZEL_FACE_WIDGET, BEZEL_FACE_STATES.map(String::from).to_vec());

@@ -496,21 +496,24 @@ fn compile_sdf_for_platform_backend(
     state_symbols: &[String],
     options: crate::lang::sdf_codegen::SdfShaderOptions,
 ) -> Result<crate::lang::sdf_codegen::SdfShaderOutput, crate::lang::sdf_codegen::CodegenError> {
+    compile_sdf_with_arrays_for_platform_backend(expr, state_symbols, &[], options)
+}
+
+/// [`compile_sdf_for_platform_backend`] for a shader that reads `arrays`
+/// (a `defwidget`'s `(name :floats n)` states).
+fn compile_sdf_with_arrays_for_platform_backend(
+    expr: &crate::parser::Expression,
+    state_symbols: &[String],
+    arrays: &[crate::lang::sdf_codegen::MeshArrayState],
+    options: crate::lang::sdf_codegen::SdfShaderOptions,
+) -> Result<crate::lang::sdf_codegen::SdfShaderOutput, crate::lang::sdf_codegen::CodegenError> {
     #[cfg(target_os = "macos")]
     {
-        crate::lang::sdf_codegen::compile_sdf_to_metal_with_state_and_options(
-            expr,
-            state_symbols,
-            options,
-        )
+        crate::lang::sdf_codegen::compile_sdf_to_metal_with_arrays(expr, state_symbols, arrays, options)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        crate::lang::sdf_codegen::compile_sdf_to_wgsl_with_state_and_options(
-            expr,
-            state_symbols,
-            options,
-        )
+        crate::lang::sdf_codegen::compile_sdf_to_wgsl_with_arrays(expr, state_symbols, arrays, options)
     }
 }
 
@@ -594,22 +597,49 @@ fn compile_sdf_value(value: &Value, vm: &mut VM) -> Result<SdfCompileResult, Str
 /// error listing the allocation; so is a bad instance field, and so is a
 /// shader that does not compile (`<widget>: shader error: …`, e.g. a call to
 /// a material macro whose module is not imported).
+///
+/// `arrays` are its `(name :floats n)` states (docs/defwidget-array-states-
+/// spec.md): the shader reads them as `(name i)` and `(size name)`, and they
+/// take two of the uniforms (an instance's place in the shared array buffer).
 fn compile_defwidget_shader(
     widget: &str,
     value: &Value,
     vm: &mut VM,
     state_names: &[String],
+    arrays: &[crate::lang::sdf_codegen::MeshArrayState],
 ) -> Result<(SdfCompileResult, crate::vm::SdfStatePlan), String> {
     let shader_error = |e: String| format!("{widget}: shader error: {e}");
     let expr = crate::lang::sdf_codegen::value_to_expression(value)
         .map_err(|e| shader_error(e.to_string()))?;
     let expanded = expand_sdf_expression(&expr, vm).map_err(shader_error)?;
     let plan = plan_sdf_state(widget, vm, state_names, &expanded)?;
-    let state_symbols = plan.uniforms();
+    let mut state_symbols = plan.uniforms();
+    if !arrays.is_empty() {
+        let reserved = crate::lang::sdf_codegen::sdf_array_uniforms();
+        if let Some(taken) = state_symbols.iter().find(|name| reserved.contains(name)) {
+            return Err(format!("{widget}: {taken} is reserved for array states"));
+        }
+        let budget = crate::widget_render::sdf_widget::MAX_SDF_STATE_UNIFORMS - reserved.len();
+        if state_symbols.len() > budget {
+            return Err(format!(
+                "{widget}: shader state needs {} floats, over the budget of {budget} \
+                 (array states take {} of the {}): {}",
+                state_symbols.len(),
+                reserved.len(),
+                crate::widget_render::sdf_widget::MAX_SDF_STATE_UNIFORMS,
+                state_symbols.join(", ")
+            ));
+        }
+        state_symbols.extend(reserved);
+    }
     let options = crate::lang::sdf_codegen::SdfShaderOptions::from_env().map_err(shader_error)?;
-    let output =
-        compile_expanded_sdf(&expanded, &state_symbols, widget_shader_options(options, widget))
-            .map_err(shader_error)?;
+    let output = compile_sdf_with_arrays_for_platform_backend(
+        &expanded,
+        &state_symbols,
+        arrays,
+        widget_shader_options(options, widget),
+    )
+    .map_err(|e| shader_error(e.to_string()))?;
     Ok((
         SdfCompileResult {
             output,
@@ -819,7 +849,7 @@ pub fn recompile_theme_dependent_sdf_shaders() -> bool {
             continue;
         }
         let options = widget_shader_options(options, &def.name);
-        match compile_sdf_for_platform_backend(&def.sdf_expr, &def.state_uniforms, options) {
+        match compile_sdf_with_arrays_for_platform_backend(&def.sdf_expr, &def.state_uniforms, &def.arrays, options) {
             Ok(output) => {
                 if output.shader_source != def.shader_source {
                     let mut new_def = (*def).clone();
@@ -2128,21 +2158,18 @@ impl Runtime {
                     )));
                     return Value::Nil;
                 }
-                if vertex_val.is_none() && !array_states.is_empty() {
-                    vm.fail_native_call(crate::vm::VMError::Instance(format!(
-                        "{name}: array states (name :floats n) need a :vertex body for now"
-                    )));
-                    return Value::Nil;
-                }
                 // A mesh widget is registered as an SDF widget too, for
                 // layout, events and state props, with a 2-D shader that
                 // paints nothing (its stages are the mesh def's).
+                // A mesh widget's arrays are its mesh def's; a 2-D widget's
+                // are read by its own shader.
+                let flat_arrays = if vertex_val.is_none() { array_states.clone() } else { Vec::new() };
                 let compiled = match &vertex_val {
                     Some(vertex_val) => compile_defwidget_mesh(
                         &name, vertex_val, &shader_val, vm, &widget_state_names, array_states, animates,
                     )
                     .map(|(mesh, plan, stub)| (stub, plan, Some(mesh))),
-                    None => compile_defwidget_shader(&name, &shader_val, vm, &widget_state_names)
+                    None => compile_defwidget_shader(&name, &shader_val, vm, &widget_state_names, &flat_arrays)
                         .map(|(compiled, plan)| (compiled, plan, None)),
                 };
                 let (compiled, plan, mesh) = match compiled {
@@ -2172,6 +2199,7 @@ impl Runtime {
                     height,
                     paint_margin,
                     animates,
+                    arrays: flat_arrays,
                 });
                 match mesh {
                     Some(mesh) => crate::widget_render::mesh_widget::register_mesh_widget(mesh),
@@ -6107,7 +6135,7 @@ mod theme_shader_recompile_tests {
             width: 1.0,
             height: 1.0,
             paint_margin: 0.0,
-            animates: false,
+            animates: false, arrays: Vec::new(),
         });
 
         // Same theme the shader was baked against: nothing to re-emit.
