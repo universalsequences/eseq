@@ -1256,9 +1256,7 @@ mod tests {
         // which the legacy substituting expander could never have reproduced.
         // Record them as named exceptions rather than dropping the audit, so
         // every other checked-in macro stays covered.
-        const DELIBERATELY_PROCEDURAL: [(&str, &str); 5] = [
-            // unrolls a shader body n times (the shader language has no loop)
-            ("content/packages/alez.viz/src/faces.lisp", "each-event"),
+        const DELIBERATELY_PROCEDURAL: [(&str, &str); 4] = [
             ("content/packages/alez.jaki/src/surface.lisp", "jak"),
             ("content/packages/alez.sig/src/surface.lisp", "sig"),
             // like `sig`: gensym'd process/binding names for the shipped body
