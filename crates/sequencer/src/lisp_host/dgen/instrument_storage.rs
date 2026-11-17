@@ -290,6 +290,18 @@ fn instrument_release_index_cache(
 pub fn invalidate_instrument_release_index() {
     instrument_release_index_cache().lock().unwrap().clear();
     resolved_walk_cache().lock().unwrap().clear();
+    INSTRUMENT_RESOLUTION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+static INSTRUMENT_RESOLUTION_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Moves whenever [`invalidate_instrument_release_index`] runs, which is the
+/// signal that an instrument id may resolve differently than before. Callers
+/// that memoize a resolution (misses included, which the resolver itself
+/// never caches) key the memo on this.
+pub fn instrument_resolution_generation() -> u64 {
+    INSTRUMENT_RESOLUTION_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Roots that may hold release manifests: the factory tier, the dev fixture

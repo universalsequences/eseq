@@ -323,6 +323,8 @@ pub(crate) fn register_installed_packages_live(
     ctx: &mut LoopCtx<'_>,
 ) {
     sequencer::app_paths::invalidate_package_catalog_cache();
+    // A bare instrument name may now resolve into (or out of) a package.
+    sequencer::lisp_host::invalidate_instrument_release_index();
     let app_paths = sequencer::app_paths::app_paths();
     let (roots, errors) = app_paths.module_load_roots();
     for error in errors {

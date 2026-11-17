@@ -120,10 +120,40 @@ pub(crate) fn track_instrument_id(app: &app::App, track: usize) -> String {
             .copied()
             .flatten()
             .and_then(|engine_id| app.editor.engine_registry.get(engine_id))
-            .map(|engine| crate::instrument_favorites::canonical_instrument_id(None, &engine.name))
+            .map(|engine| memoized_canonical_instrument_id(&engine.name))
             .unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+/// `canonical_instrument_id(None, name)`, remembered per engine name until
+/// the instrument library changes. The track model re-reads this for every
+/// track on each sync, and a name with no source on disk (an unsaved draft
+/// in the instrument editor) is never cached by the resolver: each read
+/// walked every instrument root twice, which made any knob or fader drag in
+/// the editor crawl.
+fn memoized_canonical_instrument_id(name: &str) -> String {
+    thread_local! {
+        static MEMO: std::cell::RefCell<((u64, u64), std::collections::HashMap<String, String>)> =
+            std::cell::RefCell::new(((0, 0), std::collections::HashMap::new()));
+    }
+    MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let generation = (
+            sequencer::lisp_host::instrument_resolution_generation(),
+            crate::lisp_hot_reload::content_library_epoch(),
+        );
+        if memo.0 != generation {
+            memo.0 = generation;
+            memo.1.clear();
+        }
+        if let Some(id) = memo.1.get(name) {
+            return id.clone();
+        }
+        let id = crate::instrument_favorites::canonical_instrument_id(None, name);
+        memo.1.insert(name.to_string(), id.clone());
+        id
+    })
 }
 
 /// Keep the host's track names cache (`LoopCtx::track_names`) on the
