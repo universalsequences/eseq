@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "engine_name": "Synths/Rebirth 303/",
+  "source_file": "instruments/Synths/Rebirth 303/dsp.lisp",
+  "presets": [
+    {
+      "id": "ReBirth Default",
+      "name": "ReBirth Default",
+      "base_note_offset": 0,
+      "params": {
+        "tune": 0.0,
+        "cutoff": 20.0,
+        "resonance": 90.0,
+        "env_mod": 20.0,
+        "decay": 100.0,
+        "accent": 64.0,
+        "waveform": 0.0,
+        "model": 0.0,
+        "accent_thresh": 0.8,
+        "level": 0.5
+      }
+    },
+    {
+      "id": "Vintage Default",
+      "name": "Vintage Default",
+      "base_note_offset": 0,
+      "params": {
+        "tune": 0.0,
+        "cutoff": 20.0,
+        "resonance": 90.0,
+        "env_mod": 20.0,
+        "decay": 100.0,
+        "accent": 64.0,
+        "waveform": 0.0,
+        "model": 1.0,
+        "accent_thresh": 0.8,
+        "level": 0.5
+      }
+    },
+    {
+      "id": "Squelch",
+      "name": "Squelch",
+      "base_note_offset": 0,
+      "params": {
+        "tune": 0.0,
+        "cutoff": 45.0,
+        "resonance": 118.0,
+        "env_mod": 100.0,
+        "decay": 55.0,
+        "accent": 110.0,
+        "waveform": 0.0,
+        "model": 0.0,
+        "accent_thresh": 0.8,
+        "level": 0.5
+      }
+    },
+    {
+      "id": "Square Bass",
+      "name": "Square Bass",
+      "base_note_offset": 0,
+      "params": {
+        "tune": 0.0,
+        "cutoff": 38.0,
+        "resonance": 70.0,
+        "env_mod": 60.0,
+        "decay": 80.0,
+        "accent": 64.0,
+        "waveform": 1.0,
+        "model": 0.0,
+        "accent_thresh": 0.8,
+        "level": 0.5
+      }
+    },
+    {
+      "id": "Open Saw",
+      "name": "Open Saw",
+      "base_note_offset": 0,
+      "params": {
+        "tune": 0.0,
+        "cutoff": 100.0,
+        "resonance": 40.0,
+        "env_mod": 30.0,
+        "decay": 110.0,
+        "accent": 64.0,
+        "waveform": 0.0,
+        "model": 0.0,
+        "accent_thresh": 0.8,
+        "level": 0.4
+      }
+    },
+    {
+      "id": "Rubber",
+      "name": "Rubber",
+      "base_note_offset": 0,
+      "params": {
+        "tune": 0.0,
+        "cutoff": 12.0,
+        "resonance": 105.0,
+        "env_mod": 75.0,
+        "decay": 30.0,
+        "accent": 127.0,
+        "waveform": 1.0,
+        "model": 1.0,
+        "accent_thresh": 0.8,
+        "level": 0.5
+      }
+    }
+  ]
+}

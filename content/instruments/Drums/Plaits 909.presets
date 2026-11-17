@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "engine_name": "Drums/Plaits 909/",
+  "source_file": "instruments/Drums/Plaits 909/dsp.lisp",
+  "presets": [
+    {
+      "id": "Kick",
+      "name": "Kick",
+      "base_note_offset": 0,
+      "params": {
+        "drum": 0.0,
+        "tone": 0.5,
+        "decay": 0.5,
+        "character": 0.5,
+        "tune": 0.0,
+        "level_db": -6.0
+      }
+    },
+    {
+      "id": "Punchy Kick",
+      "name": "Punchy Kick",
+      "base_note_offset": 0,
+      "params": {
+        "drum": 0.0,
+        "tone": 0.65,
+        "decay": 0.4,
+        "character": 0.75,
+        "tune": 0.0,
+        "level_db": -6.0
+      }
+    },
+    {
+      "id": "Soft Kick",
+      "name": "Soft Kick",
+      "base_note_offset": 0,
+      "params": {
+        "drum": 0.0,
+        "tone": 0.3,
+        "decay": 0.6,
+        "character": 0.2,
+        "tune": 0.0,
+        "level_db": -6.0
+      }
+    },
+    {
+      "id": "Snare",
+      "name": "Snare",
+      "base_note_offset": 0,
+      "params": {
+        "drum": 1.0,
+        "tone": 0.5,
+        "decay": 0.45,
+        "character": 0.6,
+        "tune": 0.0,
+        "level_db": -6.0
+      }
+    },
+    {
+      "id": "Noisy Snare",
+      "name": "Noisy Snare",
+      "base_note_offset": 0,
+      "params": {
+        "drum": 1.0,
+        "tone": 0.4,
+        "decay": 0.5,
+        "character": 0.9,
+        "tune": 0.0,
+        "level_db": -6.0
+      }
+    },
+    {
+      "id": "Closed Hat",
+      "name": "Closed Hat",
+      "base_note_offset": 0,
+      "params": {
+        "drum": 2.0,
+        "tone": 0.7,
+        "decay": 0.15,
+        "character": 0.2,
+        "tune": 0.0,
+        "level_db": -6.0
+      }
+    },
+    {
+      "id": "Open Hat",
+      "name": "Open Hat",
+      "base_note_offset": 0,
+      "params": {
+        "drum": 2.0,
+        "tone": 0.7,
+        "decay": 0.6,
+        "character": 0.2,
+        "tune": 0.0,
+        "level_db": -6.0
+      }
+    }
+  ]
+}

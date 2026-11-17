@@ -18,3 +18,5 @@ python3 tools/gen_modal.py >/dev/null
 python3 tools/gen_additive.py >/dev/null
 python3 tools/gen_chordbank_lisp.py >/dev/null
 python3 tools/assemble.py "$INSTRUMENT" --data-subdir data
+# The Plaits 808 / Plaits 909 drum instruments share the drum engine files.
+python3 tools/assemble_drums.py

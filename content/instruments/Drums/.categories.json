@@ -6,6 +6,7 @@
     {"label": "Claps", "instruments": ["808 Clap", "Digi Clap"]},
     {"label": "Hats & Cymbals", "instruments": ["909 Open Hat", "Digi Cymbal", "Digi Hat", "PM Ride Kit", "VILLAIN Hat"]},
     {"label": "Toms", "instruments": ["808 Tom", "Orbit Tom 66"]},
-    {"label": "Percussion", "instruments": ["PM Bongos", "PM Tabla"]}
+    {"label": "Percussion", "instruments": ["PM Bongos", "PM Tabla"]},
+    {"label": "Kits", "instruments": ["Plaits 808", "Plaits 909"]}
   ]
 }

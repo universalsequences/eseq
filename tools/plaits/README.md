@@ -26,6 +26,8 @@ what is checked in.
   - The block-gate's whole upstream dependency cone must be scalar: no `delay`, and no delay time computed inside a gate.
   - Engines whose feedback loops need delay lines (string, particle, string machine) are marked `;@ungated`. Each one gates its own scalar parts and gets an `active` argument.
 
+- `shell/drums.lisp` + `tools/assemble_drums.py`: the `Drums/Plaits 808` and `Drums/Plaits 909` instruments. They take only the bass drum, snare and hi-hat engine files: 808 calls the OUT (analog) models, 909 the AUX (synthetic) models.
+
 ## Verifying against the original
 
 `ref/plref.cc` renders one original engine or the full `Voice` to raw float frames. Build it with `EURORACK=… ref/build.sh`.
