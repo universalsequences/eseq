@@ -74,6 +74,11 @@ pub enum AppPaths {
         /// `ESEQ_DGEN_TOOLCHAIN_ROOT` override, captured at construction (see
         /// module doc). `None` = the default per-checkout stage.
         dgen_toolchain_override: Option<PathBuf>,
+        /// Where the sample library (index, journal, store, source images)
+        /// lives when it is not under the checkout's `.local/`. Set only for
+        /// test processes (see [`app_paths`]), so a test never opens,
+        /// migrates, or writes the developer's own library.
+        sample_library_override: Option<PathBuf>,
     },
     /// Packaged layout per the parent spec: helper binaries in the platform's
     /// executable directory, staged resources in `contents_resources`, and
@@ -101,6 +106,7 @@ impl AppPaths {
             user_lisp_root,
             dgenlisp_tool_override: None,
             dgen_toolchain_override: None,
+            sample_library_override: None,
         }
     }
 
@@ -343,6 +349,19 @@ impl AppPaths {
             AppPaths::Release {
                 contents_resources, ..
             } => contents_resources.clone(),
+        }
+    }
+
+    /// The directory holding the sample library: `samples.db`, its journal
+    /// and pack list, the `samples/` store, and `sample-assets/`. The user
+    /// data root, except in a test process.
+    fn sample_library_root(&self) -> PathBuf {
+        match self {
+            AppPaths::Dev {
+                sample_library_override: Some(root),
+                ..
+            } => root.clone(),
+            _ => self.user_data_root(),
         }
     }
 
@@ -625,7 +644,7 @@ impl AppPaths {
         self.user_data_root().join("recordings")
     }
     pub fn samples_dir(&self) -> PathBuf {
-        self.user_data_root().join("samples")
+        self.sample_library_root().join("samples")
     }
     /// Content-addressed store of audio-track sources (`<sha256>.wav`):
     /// audio dropped or recorded into a project is copied here, so a project
@@ -634,10 +653,10 @@ impl AppPaths {
         self.user_data_root().join("audio")
     }
     pub fn sample_db_path(&self) -> PathBuf {
-        self.user_data_root().join("samples.db")
+        self.sample_library_root().join("samples.db")
     }
     pub fn sample_facts_path(&self) -> PathBuf {
-        self.user_data_root().join("samples.jsonl")
+        self.sample_library_root().join("samples.jsonl")
     }
 
     /// Resolve the portable sample identity persisted in projects and browser
@@ -670,7 +689,7 @@ impl AppPaths {
         self.user_data_root().join("sounds")
     }
     pub fn sample_assets_dir(&self) -> PathBuf {
-        self.user_data_root().join("sample-assets")
+        self.sample_library_root().join("sample-assets")
     }
     pub fn user_filter_tables_dir(&self) -> PathBuf {
         self.user_data_root().join("filter-tables")
@@ -1259,14 +1278,48 @@ fn configure_eseqlisp_roots(paths: &AppPaths) {
     eseqlisp::hot_reload::set_global_load_fallback_roots(roots);
 }
 
+/// Where a test process keeps its sample library in place of the checkout's
+/// `.local/`: `test-sample-library/` under the Cargo target directory. It is
+/// shared by every test of every run, like `.local/` was, and starts empty
+/// like a fresh checkout's; `cargo clean` removes it. Only the sample library
+/// moves: some tests still read the developer's `.local/instruments`.
+///
+/// A test process is this crate's own unit tests, or anything nextest
+/// launched (it sets `NEXTEST`). An integration test or another crate's test
+/// run with plain `cargo test` is not recognised and still gets `.local/`.
+fn test_sample_library_root(workspace_root: &Path) -> Option<PathBuf> {
+    if !cfg!(test) && std::env::var_os("NEXTEST").is_none() {
+        return None;
+    }
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root.join("target"));
+    let root = target.join("test-sample-library");
+    // `.local/` always exists in a checkout that has run the app; this
+    // stand-in has to be made, or the first test to open the index fails.
+    let _ = std::fs::create_dir_all(&root);
+    Some(root)
+}
+
 /// Process-wide accessor. Startup should call [`init`]; tests and helper tools
 /// retain a dev fallback so existing library-only entry points remain usable.
+/// The fallback keeps tests out of the developer's own data
+/// ([`test_sample_library_root`]); a binary that calls [`init`] is never redirected.
 pub fn app_paths() -> &'static AppPaths {
     APP_PATHS.get_or_init(|| {
         let sequencer_dir = crate::paths::sequencer_dir()
             .unwrap_or_else(|_| PathBuf::from(env!("ESEQ_DEV_MANIFEST_DIR")));
-        let paths = AppPaths::dev_from_env(sequencer_dir, crate::paths::workspace_root())
+        let workspace_root = crate::paths::workspace_root();
+        let test_root = test_sample_library_root(&workspace_root);
+        let mut paths = AppPaths::dev_from_env(sequencer_dir, workspace_root)
             .expect("resolve user Lisp root from HOME or ESEQ_CONFIG_DIR");
+        if let AppPaths::Dev {
+            sample_library_override,
+            ..
+        } = &mut paths
+        {
+            *sample_library_override = test_root;
+        }
         configure_eseqlisp_roots(&paths);
         paths
     })

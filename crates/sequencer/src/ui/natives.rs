@@ -6698,6 +6698,54 @@ pub(crate) fn init_runtime(
             ("end", Value::Number(end)),
         ]))
     });
+    let sample_db_for_source = sample_db.clone();
+    runtime.register_native("seq-sample-source", move |args, _ctx| {
+        let Some(Value::String(path)) = args.first() else { return Ok(Value::Nil) };
+        let Some(hash) = std::path::Path::new(path).file_stem().and_then(|stem| stem.to_str()) else {
+            return Ok(Value::Nil);
+        };
+        crate::browser::sample_sources_value(&sample_db_for_source, hash)
+            .map_err(|error| format!("failed to query the sources of {hash}: {error}"))
+    });
+    let sample_db_for_sources = sample_db.clone();
+    runtime.register_native("seq-sample-sources", move |args, _ctx| {
+        let kind = match args.first() {
+            Some(Value::String(kind)) | Some(Value::Keyword(kind)) => kind.as_str(),
+            _ => "record",
+        };
+        let query = match args.get(1) {
+            Some(Value::String(query)) => query.as_str(),
+            _ => "",
+        };
+        let strings = |index: usize| -> Vec<String> {
+            match args.get(index) {
+                Some(Value::List(items)) => items
+                    .iter()
+                    .filter_map(|item| match &*item.borrow() {
+                        Value::String(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let (tags, origins) = (strings(2), strings(3));
+        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        let origins: Vec<&str> = origins.iter().map(String::as_str).collect();
+        crate::browser::source_listing_value(&sample_db_for_sources, kind, query, &tags, &origins)
+            .map_err(|error| format!("failed to list {kind} sources: {error}"))
+    });
+    let sample_db_for_filter_source = sample_db.clone();
+    runtime.register_native("seq-sample-filter-source", move |args, _ctx| {
+        let Some(Value::String(filter)) = args.first() else { return Ok(Value::Nil) };
+        crate::browser::filter_source_value(&sample_db_for_filter_source, filter)
+            .map_err(|error| format!("failed to describe {filter}: {error}"))
+    });
+    let sample_db_for_kinds = sample_db.clone();
+    runtime.register_native("seq-sample-source-kinds", move |_args, _ctx| {
+        crate::browser::source_kinds_value(&sample_db_for_kinds)
+            .map_err(|error| format!("failed to list source kinds: {error}"))
+    });
     let sample_db_for_packs = sample_db.clone();
     runtime.register_native("seq-sample-packs", move |args, _ctx| {
         let hash = match args.first() {
@@ -7985,6 +8033,26 @@ fn document_metal_seq_natives(runtime: &mut Runtime) {
             "seq-sample-region",
             "(seq-sample-region path)",
             "Where a region sample was cut from: a map of :parent (title), :parent-path (nil once the parent left the library), :parent-hash, :span (display text), :start and :end (seconds); nil for a sample that is not a region.",
+        ),
+        (
+            "seq-sample-source",
+            "(seq-sample-source path)",
+            "What a sample is from: a map of :sources (one per kind, records first; each :uid :kind :line :meta :image :creator :title :year) and :capture (:uid :medium :title :uploader :url :image, or nil). A region reports what the sample it was cut from is from. nil when nothing is known.",
+        ),
+        (
+            "seq-sample-sources",
+            "(seq-sample-sources kind [query] [tags] [origins])",
+            "The sources of a kind (\"record\", \"gear\", \"pack\") that have samples, newest year first: each a source map as in seq-sample-source plus :count. tags and origins narrow it exactly as they narrow seq-sample-browser, counting only the samples that pass; a query keeps a source whose name contains it or that has a sample whose title or tag does.",
+        ),
+        (
+            "seq-sample-filter-source",
+            "(seq-sample-filter-source filter)",
+            "The record or video a \"source/<uid>\" or \"capture/<uid>\" browser filter names: a map of :line, :meta and :image (a path or nil). nil for any other filter.",
+        ),
+        (
+            "seq-sample-source-kinds",
+            "(seq-sample-source-kinds)",
+            "The kinds of source that have samples, records first: each a map of :kind, :label (for display) and :count (sources of that kind).",
         ),
         (
             "seq-sample-tags-for-path",

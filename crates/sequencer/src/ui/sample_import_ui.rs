@@ -21,6 +21,7 @@ use std::rc::Rc;
 
 use eseqlisp::vm::Value;
 use eseqlisp::Runtime;
+use sequencer::import_plan::{apply_plan, plan_import, ImportPlan, PlanSummary};
 use sequencer::sample_db::SampleDb;
 use sequencer::sample_import::{
     import_staged_samples, normalize_tags, stage_paths, ImportSummary, StagedSample,
@@ -51,6 +52,12 @@ pub(crate) struct SampleImportDraft {
     /// Folder names from the dropped roots, offered as one-click batch tags
     /// ("drop a folder of 808s, tag them all 808").
     suggested_tags: Vec<String>,
+    /// Where the recognized files came from (a crate-digger session's
+    /// videos); written with the import. Empty for a plain drop.
+    plan: ImportPlan,
+    /// Gather each recognized session's samples in a pack. On by default: a
+    /// digging session is already a list.
+    packs: bool,
 }
 
 thread_local! {
@@ -61,7 +68,14 @@ impl SampleImportDraft {
     pub(crate) fn from_drop(paths: Vec<PathBuf>, db_path: &Path) -> Result<Self, String> {
         let db = SampleDb::open(db_path)
             .map_err(|error| format!("failed to open {}: {error}", db_path.display()))?;
-        let staged = stage_paths(&paths, &db);
+        let mut staged = stage_paths(&paths, &db);
+        // A recognized source names its recordings better than their files do.
+        let plan = plan_import(&paths, &db);
+        for sample in &mut staged {
+            if let Some(title) = plan.files.get(&sample.source_path).and_then(|file| file.title.clone()) {
+                sample.title = title;
+            }
+        }
         let node_paths = staged
             .iter()
             .map(|sample| node_path_for(&sample.source_path, &paths))
@@ -73,11 +87,15 @@ impl SampleImportDraft {
             &paths
                 .iter()
                 .filter(|path| path.is_dir())
+                // A session folder's name (`crate-mwjfj2hr`) is no tag.
+                .filter(|path| !plan.sessions.iter().any(|session| &session.root == *path))
                 .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
         );
-        Ok(Self::new(staged, node_paths, tag_candidates, suggested_tags))
+        let mut draft = Self::new(staged, node_paths, tag_candidates, suggested_tags);
+        draft.plan = plan;
+        Ok(draft)
     }
 
     pub(crate) fn new(
@@ -96,6 +114,8 @@ impl SampleImportDraft {
             batch_tags: Vec::new(),
             tag_candidates: Vec::new(),
             suggested_tags,
+            plan: ImportPlan::default(),
+            packs: true,
         };
         draft.add_tag_candidates(&tag_candidates);
         draft
@@ -114,15 +134,70 @@ impl SampleImportDraft {
         self.staged[index].tags.clone()
     }
 
-    pub(crate) fn commit(&self, db_path: &Path, sample_dir: &Path) -> Result<ImportSummary, String> {
+    pub(crate) fn commit(
+        &self,
+        db_path: &Path,
+        sample_dir: &Path,
+    ) -> Result<(ImportSummary, PlanSummary), String> {
         let mut db = SampleDb::open(db_path)
             .map_err(|error| format!("failed to open {}: {error}", db_path.display()))?;
-        Ok(import_staged_samples(
-            &self.staged,
-            &self.batch_tags,
-            sample_dir,
-            &mut db,
-        ))
+        let summary = import_staged_samples(&self.staged, &self.batch_tags, sample_dir, &mut db);
+        let in_library: Vec<(PathBuf, String)> = self
+            .linkable()
+            .filter_map(|sample| Some((sample.source_path.clone(), sample.hash.clone()?)))
+            .filter(|(_, hash)| db.contains_sample(hash).unwrap_or(false))
+            .collect();
+        let linked = apply_plan(&self.plan, &in_library, self.packs, sample_dir, &mut db)?;
+        Ok((summary, linked))
+    }
+
+    /// The staged files the plan can say something about: recognized, and
+    /// either importable or already in the library. A sample imported
+    /// earlier without its source gains it by being dropped again.
+    fn linkable(&self) -> impl Iterator<Item = &StagedSample> {
+        self.staged.iter().filter(|sample| {
+            !matches!(sample.status, StagedSampleStatus::Error(_))
+                && self.plan.files.contains_key(&sample.source_path)
+        })
+    }
+
+    fn set_packs(&mut self, packs: bool) -> bool {
+        let changed = self.packs != packs;
+        self.packs = packs;
+        changed
+    }
+
+    /// The recognized sources, for the dialog's "From" section.
+    fn origins_value(&self) -> Value {
+        let text = |value: &Option<String>| value.clone().map(Value::String).unwrap_or(Value::Nil);
+        Value::List(
+            self.plan
+                .captures
+                .iter()
+                .enumerate()
+                .map(|(index, capture)| {
+                    map_from_pairs(vec![
+                        ("index", number(index)),
+                        ("medium", Value::String(capture.medium.clone())),
+                        ("title", text(&capture.title)),
+                        ("uploader", text(&capture.uploader)),
+                        ("url", text(&capture.url)),
+                        (
+                            "image",
+                            capture
+                                .image
+                                .as_ref()
+                                .map(|path| Value::String(path.to_string_lossy().into_owned()))
+                                .unwrap_or(Value::Nil),
+                        ),
+                        ("count", number(self.plan.files_from(index))),
+                        ("known", Value::Bool(capture.known.is_some())),
+                        ("record", text(&capture.known_record)),
+                    ])
+                })
+                .map(|origin| Rc::new(RefCell::new(origin)))
+                .collect(),
+        )
     }
 
     fn ready_count(&self) -> usize {
@@ -312,6 +387,24 @@ impl SampleImportDraft {
             ("ready", number(self.ready_count())),
             ("duplicates", number(self.duplicate_count())),
             ("failed", number(self.failed_count())),
+            ("origins", self.origins_value()),
+            ("linkable", number(self.linkable().count())),
+            ("notes", build_string_list(&self.plan.notes)),
+            (
+                "packs",
+                build_string_list(
+                    &self.plan.sessions.iter().map(|session| session.pack.clone()).fold(
+                        Vec::new(),
+                        |mut packs: Vec<String>, pack| {
+                            if !packs.contains(&pack) {
+                                packs.push(pack);
+                            }
+                            packs
+                        },
+                    ),
+                ),
+            ),
+            ("packs-on", Value::Bool(self.packs)),
             ("batch-tags", build_string_list(&self.batch_tags)),
             (
                 "suggested-tags",
@@ -350,6 +443,13 @@ impl SampleImportDraft {
                 Value::String(sample.source_path.to_string_lossy().into_owned()),
             ),
             ("tags", build_string_list(&sample.tags)),
+            (
+                "origin",
+                self.plan
+                    .files
+                    .get(&sample.source_path)
+                    .map_or(Value::Nil, |file| number(file.capture)),
+            ),
             ("status", Value::String(status.to_string())),
             ("error", Value::String(error)),
         ])
@@ -678,6 +778,12 @@ pub(crate) fn register_sample_import_natives(runtime: &mut Runtime) {
             with_draft_mut(|draft| draft.add_batch_tag(&tag)).unwrap_or(false),
         ))
     });
+    runtime.register_native("seq-sample-import-set-packs", |args, _ctx| {
+        let on = matches!(args.first(), Some(Value::Bool(true)));
+        Ok(Value::Bool(
+            with_draft_mut(|draft| draft.set_packs(on)).unwrap_or(false),
+        ))
+    });
     runtime.register_native("seq-sample-import-remove-batch-tag", |args, _ctx| {
         let tag = arg_string(&args, 0);
         with_draft_mut(|draft| draft.remove_batch_tag(&tag));
@@ -858,6 +964,110 @@ mod tests {
             map_field(&draft.summary_value(), "ready"),
             Value::Number(n) if n == 3.0
         ));
+    }
+
+    /// A crate-digger export: two recordings off one video.
+    fn write_crate(dir: &Path) {
+        std::fs::create_dir_all(dir.join("thumbs")).unwrap();
+        let mut digs = Vec::new();
+        for index in 1..=2i16 {
+            let file = format!("0{index}_A Record 1974 Full Album");
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(dir.join(format!("{file}.wav")), spec).unwrap();
+            for i in 0..64 {
+                writer.write_sample(index * 100 + i).unwrap();
+            }
+            writer.finalize().unwrap();
+            std::fs::write(dir.join(format!("thumbs/{file}.jpg")), b"a jpeg").unwrap();
+            digs.push(serde_json::json!({
+                "index": index,
+                "title": "A Record (1974) [Full Album]",
+                "channel": "Some Uploader",
+                "url": "https://www.youtube.com/watch?v=abcdefghijk",
+                "videoId": "abcdefghijk",
+                "audioFile": format!("{file}.wav"),
+                "thumbnailFile": format!("thumbs/{file}.jpg"),
+            }));
+        }
+        let manifest = serde_json::json!({
+            "session": { "id": "abc", "startedAt": "2026-11-16T15:39:46.143Z" },
+            "digs": digs,
+        });
+        std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_crate_shows_its_video_and_imports_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("crate-abc");
+        write_crate(&session);
+        let db_path = dir.path().join("library/samples.db");
+        let sample_dir = dir.path().join("library/samples");
+        std::fs::create_dir_all(&sample_dir).unwrap();
+
+        let draft = SampleImportDraft::from_drop(vec![session.clone()], &db_path).unwrap();
+        // The recordings take the video's title, not their sanitized file names.
+        assert_eq!(draft.staged[0].title, "A Record (1974) [Full Album]");
+        assert_eq!(draft.staged[1].title, "A Record (1974) [Full Album] (2)");
+
+        let summary = draft.summary_value();
+        let Value::List(origins) = map_field(&summary, "origins") else { panic!("origins is a list") };
+        assert_eq!(origins.len(), 1);
+        let origin = origins[0].borrow().clone();
+        assert_eq!(map_field(&origin, "title"), Value::String("A Record (1974) [Full Album]".into()));
+        assert_eq!(map_field(&origin, "uploader"), Value::String("Some Uploader".into()));
+        assert_eq!(map_field(&origin, "count"), number(2));
+        assert_eq!(map_field(&origin, "known"), Value::Bool(false));
+        assert!(matches!(map_field(&origin, "image"), Value::String(_)));
+        assert_eq!(map_field(&summary, "linkable"), number(2));
+        assert_eq!(list_len(&map_field(&summary, "packs")), 1);
+        assert_eq!(list_len(&map_field(&summary, "suggested-tags")), 0, "the folder's name is no tag");
+        assert_eq!(map_field(&draft.sample_value(1), "origin"), number(0));
+
+        let (imported, linked) = draft.commit(&db_path, &sample_dir).unwrap();
+        assert_eq!((imported.imported, linked.linked, linked.packed), (2, 2, 2));
+        let db = SampleDb::open(&db_path).unwrap();
+        let hash = draft.staged[0].hash.clone().unwrap();
+        let found = db.provenance_for(&hash).unwrap();
+        let capture = found.capture.expect("the sample knows its video");
+        assert_eq!(capture.reference.as_deref(), Some("abcdefghijk"));
+        assert!(capture.thumb_hash.is_some());
+
+        // Dropped again, everything is a duplicate, yet there is still
+        // something to do: the dialog offers to add the source, and says
+        // the video is already known.
+        let again = SampleImportDraft::from_drop(vec![session], &db_path).unwrap();
+        let summary = again.summary_value();
+        assert_eq!(map_field(&summary, "ready"), number(0));
+        assert_eq!(map_field(&summary, "linkable"), number(2));
+        let Value::List(origins) = map_field(&summary, "origins") else { panic!("origins is a list") };
+        assert_eq!(map_field(&origins[0].borrow(), "known"), Value::Bool(true));
+    }
+
+    #[test]
+    fn the_pack_for_a_session_can_be_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("crate-abc");
+        write_crate(&session);
+        let db_path = dir.path().join("library/samples.db");
+        let sample_dir = dir.path().join("library/samples");
+        std::fs::create_dir_all(&sample_dir).unwrap();
+
+        let mut runtime = Runtime::new();
+        register_sample_import_natives(&mut runtime);
+        install_draft(SampleImportDraft::from_drop(vec![session], &db_path).unwrap());
+        assert_eq!(runtime.eval_str("(seq-sample-import-set-packs false)").unwrap(), Some(Value::Bool(true)));
+        let draft = take_draft().unwrap();
+        assert_eq!(map_field(&draft.summary_value(), "packs-on"), Value::Bool(false));
+
+        let (_, linked) = draft.commit(&db_path, &sample_dir).unwrap();
+        assert_eq!((linked.linked, linked.packed), (2, 0));
+        assert!(SampleDb::open(&db_path).unwrap().packs().unwrap().is_empty());
     }
 
     #[test]

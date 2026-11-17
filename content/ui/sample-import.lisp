@@ -192,6 +192,90 @@
     :key key
     :font-size 8.5 :color :dim :bg :transparent))
 
+;; ── From (where the recognized files came from) ──
+;; A dropped crate-digger session names the video each recording was taken
+;; from. The section shows what will be remembered with the samples; it is
+;; absent for a plain folder of files.
+
+(def toggle-packs (summary)
+  (seq-sample-import-set-packs (not (get summary :packs-on)))
+  (bump))
+
+(def medium-name (medium)
+  (if (= medium "youtube") "YouTube" medium))
+
+(def recordings-text (count)
+  (str count " recording" (if (= count 1) "" "s")))
+
+;; (`art`, not `image`: a parameter of that name would shadow the widget.)
+(def origin-card (origin)
+  (let ((key (str "origin-" (get origin :index)))
+        (art (get origin :image))
+        (uploader (get origin :uploader))
+        (record (get origin :record)))
+    (h-stack :key key :width :fill :gap 0.6 :align :center
+      (if art
+        (image :key (str key "-image") :src art :width 7.0 :aspect 1.78 :radius 4)
+        (box :width 0 :height 0 :bg :transparent))
+      ;; :flex, not :width :fill: beside the image, "fill" is the whole row
+      ;; and the text would run out under the section's right edge.
+      (v-stack :flex 1 :gap 0.12
+        (label (or (get origin :title) "(untitled)")
+          :key (str key "-title") :font-size 11 :color :white :bg :transparent :width :fill :wrap true)
+        (label (str (medium-name (get origin :medium))
+                 (if uploader (str " · " uploader) "")
+                 " · " (recordings-text (get origin :count)))
+          :key (str key "-meta") :font-size 9 :color :dim :bg :transparent :width :fill :wrap true)
+        (if record
+          (label (str "Record: " record)
+            :key (str key "-record") :font-size 9 :color (ready-color) :bg :transparent :width :fill :wrap true)
+          (if (get origin :known)
+            (label "Already in your library: these join the samples you have from it."
+              :key (str key "-known") :font-size 9 :color (ready-color) :bg :transparent :width :fill :wrap true)
+            (box :width 0 :height 0 :bg :transparent)))))))
+
+(def packs-row (summary)
+  (let ((packs (get summary :packs))
+        (on (get summary :packs-on)))
+    (if (> (len packs) 0)
+      (h-stack :key "origin-packs" :width :fill :gap 0.4 :align :center
+        (toggle :key "origin-packs-toggle" :value on
+          :on-change (lambda (v) (toggle-packs summary)))
+        (label (if (= (len packs) 1)
+                 (str "Add them to the pack “" (nth packs 0) "”")
+                 (str "Add each session to its own pack (" (len packs) " packs)"))
+          :key "origin-packs-label" :font-size 10 :color (if on :white :dim) :bg :transparent
+          :on-click (lambda (event) (toggle-packs summary))))
+      (box :width 0 :height 0 :bg :transparent))))
+
+(def origins-section (summary)
+  (let ((origins (get summary :origins))
+        (notes (get summary :notes)))
+    (if (> (len origins) 0)
+      (box :key "origins-section" :width :fill :padding 0.4 :corner-radius 8
+        :background-color (section-bg)
+        (v-stack :width :fill :gap 0.4
+          (section-title "origins-title" "From")
+          (label "Each sample remembers where it was recorded from. The browser shows it under the preview and can list everything from the same place."
+            :key "origins-hint" :font-size 8.5 :color :dim :bg :transparent :width :fill :wrap true)
+          (each (range 0 (len origins)) |i|
+            (origin-card (nth origins i)))
+          (each (range 0 (len notes)) |i|
+            (label (nth notes i)
+              :key (str "origin-note-" i) :font-size 9 :color (dup-color) :bg :transparent
+              :width :fill :wrap true))
+          (packs-row summary)))
+      (box :width 0 :height 0 :bg :transparent))))
+
+;; "from <video>" under a single file that has a recognized source.
+(def file-origin-line (entry)
+  (let ((index (get entry :origin)))
+    (if (= index nil)
+      (box :width 0 :height 0 :bg :transparent)
+      (let ((origin (nth (get (seq-sample-import-summary) :origins) index)))
+        (label (str "from " (or (get origin :title) (medium-name (get origin :medium))))
+          :key "file-origin" :font-size 9 :color :dim :bg :transparent :width :fill :wrap true)))))
+
 ;; ── Batch tags (every import) ──
 
 (def add-batch-tag (tag)
@@ -322,6 +406,7 @@
           :key "title-ok"
           :font-size 10 :height 1.35 :padding 0.6
           :on-click |x y r| (commit-title index)))
+      (file-origin-line entry)
       (import-preview-strip)
       (chip-row "file" tags (lambda (tag) (remove-file-tag index tag)))
       (tag-entry "file" import-view.selection-draft
@@ -369,6 +454,7 @@
   (let ((ready (get summary :ready))
       (dups (get summary :duplicates))
       (failed (get summary :failed))
+      (linkable (get summary :linkable))
       (total (get summary :total)))
     (h-stack :key "header" :width :fill :gap 0.5 :align :center
       (label "Import samples"
@@ -397,7 +483,11 @@
         :font-size 11 :height 1.5 :padding 0.8
         :border-color (chip-border)
         :on-click |x y r| (cancel))
-      (button (str "Import " ready)
+      ;; With nothing new to import, a recognized drop still has something
+      ;; to give: the source of samples that arrived earlier without one.
+      (button (if (and (= ready 0) (> linkable 0))
+                (str "Add source to " linkable)
+                (str "Import " ready))
         :key "import"
         :font-size 11 :height 1.5 :padding 0.9
         :on-click |x y r| (commit)))))
@@ -424,6 +514,7 @@
               (import-tree))
             (scroll :key "side-scroll" :flex 1
               (v-stack :width :fill :gap 0.45
+                (origins-section summary)
                 (batch-section summary)
                 (selection-section selection)))))))))
 

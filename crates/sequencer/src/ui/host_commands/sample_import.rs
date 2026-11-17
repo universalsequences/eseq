@@ -24,12 +24,16 @@ pub(super) fn handle(
                 &sequencer::app_paths::app_paths().samples_dir(),
             );
             match summary {
-                Ok(summary) => {
+                Ok((summary, linked)) => {
                     close_import_modal(editor);
-                    editor.show_transient_message(format!(
+                    let mut message = format!(
                         "Imported {} sample(s), skipped {} duplicate(s), {} failed",
                         summary.imported, summary.duplicates, summary.failed
-                    ));
+                    );
+                    if linked.linked > 0 {
+                        message.push_str(&format!("; {} linked to their source", linked.linked));
+                    }
+                    editor.show_transient_message(message);
                     let _ = refresh_sample_browser_buffer(editor);
                 }
                 Err(error) => {

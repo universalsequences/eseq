@@ -31,9 +31,12 @@ Show the browser with the browser button at the left end of the transport, or wi
 The list shows the whole library until you narrow it, by typing in the search field or by clicking chips in the filter drawers above the list. Each drawer has a title row; click it to open or close the drawer. A closed drawer still shows the chips that are selected in it.
 
 - **Packs.** One chip per pack (see below). Closed until you open it.
-- **Source.** **Regions** (samples saved from a range of another sample) and the name of any package that installed samples.
 - **Tags.** Before a filter is applied, the drawer offers up to 16 common tags, such as kick and snare. Clicking a chip selects it. Selected tags combine, so kick and 808 together list only the samples that carry both. Once a filter is active, the drawer shows up to 32 tags that occur alongside the current selection, which lets you narrow step by step.
 - **Search.** Text matches sample titles and tag names. Typing a search clears the selected tags, and clicking a tag clears the search.
+
+Two small icons at the left of the list's header switch between the list and a grid of covers. The covers show every record your samples come from, sized to fill the browser's width: one to a row when it is narrow, more as it widens. A record with no cover shows its name in the empty square. The search field and the tag chips narrow the grid as they narrow the list: with *breaks* selected, only records that have breaks are shown.
+
+Click a cover to open that record. The list shows its samples under a header with the cover and the name, and the tags you had selected stay on. The **‹** arrow in the header goes back to the covers where you left them.
 
 While any chip is selected, a results bar sits between the drawers and the list. It shows the number of results and filters, and its **Clear** button deselects every chip.
 
@@ -44,6 +47,10 @@ The list holds at most 2,000 samples. With a large library, add a tag or a searc
 ![The Samples tab: the filter drawers above the sortable results list.](images/sample-browser.png)
 
 The **preview strip** below the list shows the waveform of the sample under the cursor. The headphone button at its left switches automatic preview on or off, and it starts off. While it is on, the preview plays each sample once as you land on it, whether by clicking or with the arrow keys. The preview plays outside the tracks, so the sequencer is not affected.
+
+When eseq knows where a sample came from, the strip shows it without changing size: the record's cover (or the video's thumbnail) sits at the right end of the waveform, and the line below names the record or video, cut to the width there is. Click the name or the cover to open that record or video, with the same header as from the covers; its **‹** arrow goes back to the full list. For a region, **↖** goes to the sample it was cut from, with the cut marked. For a video, **↗** opens it in your web browser, at the moment the sample was taken when that is known.
+
+The preview strip belongs to the list. It is hidden while the covers are showing, and leaving a record with **‹** clears it.
 
 ## Importing samples
 
@@ -60,6 +67,16 @@ To add your own samples:
 Subfolder names inside a dropped folder become tags automatically. A file in `impulses/prepared/` gets the tag *prepared*, as the figure shows. Tag fields autocomplete from tags already in the library. A typed tag that matches an existing tag, ignoring case, takes the existing spelling, which keeps the tag list free of near-duplicates.
 
 Files that are already in the library are marked and skipped, even when their names differ, because eseq matches them by content. The headphone button in the dialog previews the selected file, as in the browser.
+
+### Importing a crate-digger session
+
+Drop the folder a crate-digger session exported (`crate-…`, holding the recordings, a `thumbs` folder and `manifest.json`) and the dialog gains a **From** section: one line per video, with its thumbnail, title, channel and how many recordings came from it. Importing remembers the video with each sample, which is what the line under the browser's preview shows.
+
+- Each recording is titled with its video's title; a second and third recording of the same video get **(2)** and **(3)**. Edit a title by clicking the file in the tree.
+- **Add them to the pack “Dig …”** gathers the session in a pack named for the day it was recorded. It is on by default; switch it off to import without one.
+- A recording the manifest lists but whose audio file is not in the folder is reported in the section and skipped.
+- If you already imported the recordings without their source, drop the folder again. Nothing is duplicated, and the button reads **Add source to …**: it attaches the video to the samples you have.
+- Dropping a folder that contains several session folders, or some of the audio files out of one, works the same way.
 
 Importing only adds to the library. Nothing is loaded onto a track until you load it. Titles and tags are set in this dialog, and the Samples tab only reads them, so tag a batch carefully before you import it.
 

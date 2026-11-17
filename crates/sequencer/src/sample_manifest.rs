@@ -32,6 +32,10 @@ pub struct PackageSample {
 pub struct PackageSource {
     pub kind: String,
     pub id: String,
+    /// What sort of thing the source is (`pack`, `record`, `gear`); a package
+    /// source is a pack unless it says otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

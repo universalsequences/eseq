@@ -185,6 +185,9 @@ pub fn ingest_package_samples(
             validate_source_id(&origin, &source.id)?;
             db.contribute_source(&origin, source)
                 .map_err(|error| format!("failed to merge source {}: {error}", source.id))?;
+            for asset in &source.assets {
+                store_source_asset(package_dir, sample_dir, asset)?;
+            }
         }
     }
     for line in &lines {
@@ -202,7 +205,37 @@ pub fn ingest_package_samples(
             }
         }
     }
+    db.refresh_effective_sources()
+        .map_err(|error| format!("failed to resolve sources for {origin}: {error}"))?;
     Ok(origin)
+}
+
+/// Copy a package's source image into `sample-assets/` beside the sample
+/// store, under its content hash, where the library reads every image from.
+fn store_source_asset(
+    package_dir: &Path,
+    sample_dir: &Path,
+    asset: &crate::sample_manifest::SourceAsset,
+) -> Result<(), String> {
+    let source = verify_source_asset(package_dir, asset)?;
+    let ext = source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "jpg".to_string());
+    let assets_dir = sample_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(crate::sample_db::ASSETS_DIR);
+    let target = assets_dir.join(format!("{}.{ext}", asset.hash));
+    if target.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&assets_dir)
+        .map_err(|error| format!("failed to create {}: {error}", assets_dir.display()))?;
+    std::fs::copy(&source, &target)
+        .map(|_| ())
+        .map_err(|error| format!("failed to store source asset {}: {error}", target.display()))
 }
 
 pub fn uninstall_package_samples(
@@ -221,7 +254,7 @@ pub fn uninstall_package_samples(
 fn package_ingest_state(db: &SampleDb) -> Result<HashMap<String, String>, String> {
     let mut statement = db
         .connection()
-        .prepare("SELECT origin, manifest_sha256 FROM package_sample_ingest_state")
+        .prepare("SELECT origin, manifest_sha256 FROM package_source_ingest_state")
         .map_err(|error| format!("failed to read package sample ingest state: {error}"))?;
     let rows = statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -230,24 +263,35 @@ fn package_ingest_state(db: &SampleDb) -> Result<HashMap<String, String>, String
         .map_err(|error| format!("failed to read package sample ingest state: {error}"))
 }
 
+/// The tables holding each package's last ingested manifest digest. The
+/// first is the one this build reads. The second is the one builds from
+/// before the provenance schema read: it is kept in step so such a build,
+/// run against this database, sees its packages as unchanged. Left to
+/// re-ingest, it would fail on the source tables it no longer understands and
+/// tear the package's samples out of the store on the way.
+const INGEST_STATE_TABLES: [&str; 2] = ["package_source_ingest_state", "package_sample_ingest_state"];
+
 fn set_package_ingest_state(db: &SampleDb, origin: &str, digest: &str) -> Result<(), String> {
-    db.connection()
-        .execute(
-            "INSERT INTO package_sample_ingest_state(origin, manifest_sha256) VALUES (?, ?) \
-             ON CONFLICT(origin) DO UPDATE SET manifest_sha256 = excluded.manifest_sha256",
-            params![origin, digest],
-        )
-        .map_err(|error| format!("failed to record package sample ingest state: {error}"))?;
+    for table in INGEST_STATE_TABLES {
+        db.connection()
+            .execute(
+                &format!(
+                    "INSERT INTO {table}(origin, manifest_sha256) VALUES (?, ?) \
+                     ON CONFLICT(origin) DO UPDATE SET manifest_sha256 = excluded.manifest_sha256"
+                ),
+                params![origin, digest],
+            )
+            .map_err(|error| format!("failed to record package sample ingest state: {error}"))?;
+    }
     Ok(())
 }
 
 fn delete_package_ingest_state(db: &SampleDb, origin: &str) -> Result<(), String> {
-    db.connection()
-        .execute(
-            "DELETE FROM package_sample_ingest_state WHERE origin = ?",
-            params![origin],
-        )
-        .map_err(|error| format!("failed to remove package sample ingest state: {error}"))?;
+    for table in INGEST_STATE_TABLES {
+        db.connection()
+            .execute(&format!("DELETE FROM {table} WHERE origin = ?"), params![origin])
+            .map_err(|error| format!("failed to remove package sample ingest state: {error}"))?;
+    }
     Ok(())
 }
 
@@ -332,6 +376,7 @@ mod tests {
         lines.push(SampleManifestLine::Source(PackageSource {
             kind: "source".to_string(),
             id: source_id,
+            source_kind: None,
             title: Some("Shared record".to_string()),
             release_title: None,
             contributors: Vec::new(),

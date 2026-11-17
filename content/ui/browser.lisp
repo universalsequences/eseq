@@ -119,7 +119,13 @@
   :key ()
   :state ((tags '())
           (origins '())
-          (drawers '("source" "tags"))
+          (drawers '("tags"))
+          ;; "list", or a source kind ("record", "pack", "gear") whose
+          ;; sources are shown as a grid of covers in place of the list.
+          (view "list")
+          ;; True while the list is showing an album opened from the covers:
+          ;; its header's back arrow then returns to them.
+          (from-covers false)
           (sort "name")
           (sample "")
           (auditioned "")
@@ -140,6 +146,9 @@
           (buffer :any :default false)
           (auto false)
           (region :any :default nil)
+          ;; What the previewed sample is from (`seq-sample-source`): its
+          ;; record, the video it was recorded off, or nil.
+          (source :any :default nil)
           (span :any :default nil)))
 
 ;; The Instruments and Audio FX tabs: the saved-instrument tier filter, the
@@ -605,6 +614,7 @@
   (if (= path sample-preview.path) nil
     (do
       (set! sample-preview.region (if (= path "") nil (seq-sample-region path)))
+      (set! sample-preview.source (if (= path "") nil (seq-sample-source path)))
       (set! sample-preview.span nil)))
   (sync-preview! sample-preview path))
 
@@ -623,26 +633,83 @@
         (set! sample-preview.span (list (get region :start) (get region :end))))
       nil)))
 
-;; "from <parent> · <span>" under the preview of a region; the parent's
-;; name opens it while it is still in the library.
-;; Wraps rather than widening the sidebar: parent titles are long. The
-;; whole line is the click target that previews the parent.
-(def region-origin-line ()
-  (let ((region sample-preview.region))
-    (if region
-      (let ((text (str (substring (get region :parent) 0 8) " · " (get region :span))))
-        (if (get region :parent-path)
-          (box :key "sample-region-parent" :width :fill :bg :transparent :height 1.0
-            :on-click |x y r| (show-region-parent)
-            (h-stack :gap 0.4
-              (box :width 0.1)
-              (label "from" :font-size 11 :wrap true :color :dim)
-              (label (substring text 0 24) :key "sample-region-origin" :bg :transparent :font-size 11
-                :underline true
-                :color :dim :width :fill :wrap true)))
-          (label text :key "sample-region-origin" :bg :transparent :font-size 11
-            :color :dim :width :fill :wrap true)))
-      (box :height 0.0 :width 0))))
+;; Narrow the list to everything from one source or capture: `filter` is
+;; "source/<uid>" or "capture/<uid>", shown as a chip to remove.
+(def show-samples-from (filter)
+  (set! browser-view.search "")
+  (set! sample-pick.tags (list))
+  (set! sample-pick.view "list")
+  (set! sample-pick.from-covers false)
+  (set! sample-pick.origins (list filter)))
+
+;; ── What the previewed sample is from ──
+;; One line under the waveform, always there and always the same height, so
+;; stepping through samples never moves the list above it: the record (or the
+;; video it was recorded off, or a region's parent), the region's span, and
+;; a link to the video. The cover sits at the end of the waveform's own row.
+
+(def preview-source ()
+  (let ((found sample-preview.source))
+    (if (and found (> (len (get found :sources)) 0)) (nth (get found :sources) 0) nil)))
+
+(def preview-capture ()
+  (let ((found sample-preview.source))
+    (if found (get found :capture) nil)))
+
+;; "source/<uid>" or "capture/<uid>" for the previewed sample, else nil.
+(def preview-source-filter ()
+  (let ((source (preview-source)) (capture (preview-capture)))
+    (if source (str "source/" (get source :uid))
+      (if capture (str "capture/" (get capture :uid)) nil))))
+
+;; The name's click: everything from the same record or video, or (a region
+;; from nothing known) its parent.
+(def open-preview-source ()
+  (let ((filter (preview-source-filter)))
+    (if filter (show-samples-from filter) (show-region-parent))))
+
+(def sample-info-line ()
+  (let ((source (preview-source))
+        (capture (preview-capture))
+        (region sample-preview.region))
+    (let ((name (if source (get source :line)
+                  (if capture (or (get capture :title) (get capture :medium))
+                    (if region (get region :parent) ""))))
+          (url (if capture (get capture :url) nil)))
+      ;; A fixed height whether or not there is anything to say.
+      (box :key "sample-info-line" :width :fill :height 0.75 :bg :transparent
+        (h-stack :width :fill :gap 0.4 :align :center
+          (box :width 0.2 :bg :transparent)
+          ;; The name takes the room there is and is cut to it (:truncate):
+          ;; a plain label would push the whole browser wider instead.
+          (if (= name "") (box :width 0 :flex 1 :bg :transparent)
+            (label name
+              :key "sample-info-name" :bg :transparent :font-size 10.5 :color :dim :hover-color :fg
+              :width 0 :flex 1 :truncate true
+              :on-click (lambda (event) (open-preview-source))))
+          ;; A region: go to the sample it was cut from, with the cut marked.
+          (if (and region (get region :parent-path))
+            (label "↖" :key "sample-info-parent" :bg :transparent :font-size 11 :color :dim
+              :hover-color :fg :wrap false
+              :on-click (lambda (event) (show-region-parent)))
+            (box :width 0 :height 0))
+          (if url
+            (label "↗" :key "sample-info-open" :bg :transparent :font-size 11 :color :dim :hover-color :fg
+              :wrap false
+              :on-click (lambda (event) (host-command "open-url" (dict :url url))))
+            (box :width 0 :height 0))
+          (box :width 0.3 :bg :transparent))))))
+
+;; The cover of the previewed sample's record (or its video's thumbnail), the
+;; height of the waveform row it ends. Nothing when there is none.
+(def sample-preview-cover ()
+  (let ((source (preview-source)) (capture (preview-capture)))
+    (let ((art (if source (get source :image) (if capture (get capture :image) nil))))
+      (if art
+        (box :key "sample-preview-cover" :bg :transparent
+          :on-click (lambda (event) (open-preview-source))
+          (image :key "sample-preview-cover-image" :src art :width 2.8 :aspect 1 :radius 3))
+        (box :width 0 :height 0)))))
 
 (def select-sample (item)
   (let ((path (get item :path)))
@@ -1577,17 +1644,15 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                 (get tab :icon)))))))))
 
 (def sample-preview-strip ()
-  (box 
-    :padding 0.0
+  (box :padding 0.0 :background-color :mixer-strip-selected-bg
     (v-stack :width :fill :gap 0
-      (if sample-preview.region nil (box :width 1 :height 1 ))        
-      (box 
-        :background-color :mixer-strip-selected-bg   
-        (v-stack :width :fill :gap 0.15
-        (preview-strip sample-preview "sample-" :transparent (box :height 0)
-          (lambda () (toggle-auto-preview))
-          :span sample-preview.span)
-        (region-origin-line))))))
+      (h-stack :width :fill :gap 0 :align :center
+        (box :width 0 :flex 1 :bg :transparent
+          (preview-strip sample-preview "sample-" :transparent (box :height 0)
+            (lambda () (toggle-auto-preview))
+            :span sample-preview.span))
+        (sample-preview-cover))
+      (sample-info-line))))
 
 ;; ── The samples filters: drawers, the results bar, the list header ──
 
@@ -1627,16 +1692,26 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 
 ;; Between the drawers and the list while a filter is on: how many, and the
 ;; one place that clears them all.
-(def sample-results-bar (count)
-  (let ((filters (sample-filter-count)))
+;; What the filter is, when it is one filter that has a name of its own (a
+;; record, a video, a region's parent): the list has no other place to say
+;; what it has been narrowed to.
+(def named-filter (origins)
+  (let ((chosen (filter (lambda (origin) (get origin :selected)) origins)))
+    (if (and (= (sample-filter-count) 1) (= (len chosen) 1))
+      (get (nth chosen 0) :label)
+      nil)))
+
+(def sample-results-bar (count origins)
+  (let ((filters (sample-filter-count))
+        (named (named-filter origins)))
     (box :key "sample-results-bar" :width :fill :padding 0.4
       :background-color :mixer-strip-selected-bg
       (h-stack :width :fill :gap 0.6 :align :center
         (label (str count (if (>= count 2000) "+" "") (if (= count 1) " result" " results"))
           :font-size 11.5 :color :fg :wrap false :bg :transparent)
-        (label (str filters (if (= filters 1) " filter" " filters"))
-          :font-size 11 :color :dim :wrap false :bg :transparent)
-        (box :width 0 :flex 1)
+        (label (or named (str filters (if (= filters 1) " filter" " filters")))
+          :key "sample-results-filter"
+          :font-size 11 :color :dim :width 0 :flex 1 :truncate true :bg :transparent)
         (button "Clear"
           :key "sample-filters-clear"
           :variant :ghost
@@ -1668,20 +1743,28 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 
 ;; The list's column header: the order's name and direction (click to flip)
 ;; and the ⋯ menu that picks what to order by.
+;; One row: the list/covers switch, then the list's sort controls. The
+;; covers have their own order, so in that view the row is just the switch.
 (def sample-list-header ()
   (box :key "sample-list-header" :width :fill :background-color :bg
     (h-stack :width :fill :gap 0 :align :center
-      (box :key "sample-sort-direction" :width 0 :flex 1 :padding 0.4
-        :on-click (lambda (event) (flip-sample-sort))
-        (h-stack :width :fill :gap 0 :align :center
-          (label (if (sample-sort-by-date?) "Date Added" "Name")
-            :font-size 11.5 :color :widget-label-fg :hover-color :fg :wrap false :bg :transparent)
-          (box :width 0 :flex 1)
-          (label (if (sample-sort-descending?) "▾" "▴")
-            :font-size 11.5 :color :dim :wrap false :bg :transparent)))
-      (box :key "sample-sort-menu-button" :padding 0.4
-        :on-click (lambda (event) (open-menu! sample-sort-menu event))
-        (label "•••" :font-size 9 :color :dim :hover-color :fg :wrap false :bg :transparent)))))
+      (sample-view-switch)
+      (if (= sample-pick.view "list")
+        (box :key "sample-sort-direction" :width 0 :flex 1 :padding 0.4
+          :on-click (lambda (event) (flip-sample-sort))
+          (h-stack :width :fill :gap 0 :align :center
+            (label (if (sample-sort-by-date?) "Date Added" "Name")
+              :font-size 11.5 :color :widget-label-fg :hover-color :fg :wrap false :bg :transparent)
+            (box :width 0 :flex 1)
+            (label (if (sample-sort-descending?) "▾" "▴")
+              :font-size 11.5 :color :dim :wrap false :bg :transparent)))
+        (box :width 0 :flex 1 :padding 0.4
+          (label "Records" :font-size 11.5 :color :widget-label-fg :wrap false :bg :transparent)))
+      (if (= sample-pick.view "list")
+        (box :key "sample-sort-menu-button" :padding 0.4
+          :on-click (lambda (event) (open-menu! sample-sort-menu event))
+          (label "•••" :font-size 9 :color :dim :hover-color :fg :wrap false :bg :transparent))
+        (box :width 0 :height 0)))))
 
 (def sample-sort-menu-view ()
   (menu-of sample-sort-menu
@@ -1691,6 +1774,135 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
     (menu-item "Date Added" :key "sample-sort-added"
       :checked (sample-sort-by-date?)
       :on-select (lambda (e) (pick-sample-sort "added-desc")))))
+
+;; ── Browsing by cover ──
+;; The list can give way to a grid of the sources of one kind (records, by
+;; their covers). A tile lists that source's samples under a header with its
+;; cover; the header's back arrow returns to the grid.
+
+(def pick-sample-view (view)
+  (set! sample-pick.view view))
+
+;; The two view icons are drawn from boxes, not glyphs: three bars for the
+;; list, four squares for the covers. A unit is about 16 px wide and 35 tall,
+;; which is why the heights look small.
+(def view-icon-color (selected)
+  (if selected :fg :dim))
+
+(def list-view-icon (selected)
+  (v-stack :gap 0.1
+    (each (range 0 3) |i|
+      (box :width 0.9 :height 0.1 :background-color (view-icon-color selected)))))
+
+(def cover-view-icon (selected)
+  (v-stack :gap 0.1
+    (each (range 0 2) |row|
+      (h-stack :gap 0.2
+        (each (range 0 2) |col|
+          (box :width 0.35 :height 0.2 :background-color (view-icon-color selected)))))))
+
+(def sample-view-icon (key view icon)
+  (let ((selected (= sample-pick.view view)))
+    (box :key key :padding 0.3 :corner-radius 5
+      :background-color (if selected :mixer-strip-selected-bg :transparent)
+      :on-click (lambda (event) (pick-sample-view view))
+      (icon selected))))
+
+;; List or covers: two small icons at the left of the list's header row.
+(def sample-view-switch ()
+  (h-stack :key "sample-view-switch" :gap 0.1 :align :center
+    (box :width 0.2 :bg :transparent)
+    (sample-view-icon "sample-view-list" "list" (lambda (selected) (list-view-icon selected)))
+    (sample-view-icon "sample-view-covers" "record" (lambda (selected) (cover-view-icon selected)))))
+
+;; A cover's click: that record's samples in the list. The tags stay on, so
+;; "breaks" then a cover gives that record's breaks; the search text goes,
+;; since it may have matched the record's name and not its samples.
+(def open-source-tile (filter)
+  (set! browser-view.search "")
+  (set! sample-pick.view "list")
+  (set! sample-pick.from-covers true)
+  (set! sample-pick.origins (list filter)))
+
+;; ── An opened album ──
+;; While the list is narrowed to one record (or one video), a header over it
+;; shows which: the cover, the name, the year and label. Its arrow goes back,
+;; to the covers when the album was opened from them (they keep their scroll
+;; position), else to the unfiltered list.
+
+(def source-filter? (origin)
+  (or (= (substring origin 0 7) "source/") (= (substring origin 0 8) "capture/")))
+
+;; The source or capture filter in force, or nil.
+(def opened-source-filter ()
+  (let ((found (filter (lambda (origin) (source-filter? origin)) sample-pick.origins)))
+    (if (> (len found) 0) (nth found 0) nil)))
+
+(def close-opened-source ()
+  (let ((opened (opened-source-filter)))
+    ;; The sample that was being previewed belongs to the album being left:
+    ;; it is no longer on screen, so neither is its preview.
+    (set! sample-pick.sample "")
+    (sync-sample-preview "")
+    (set! sample-pick.origins (list-remove sample-pick.origins opened))
+    (if sample-pick.from-covers (set! sample-pick.view "record") nil)
+    (set! sample-pick.from-covers false)))
+
+(def opened-source-header (filter)
+  (let ((source (seq-sample-filter-source filter)))
+    (let ((art (if source (get source :image) nil))
+          (name (if source (get source :line) "(unknown source)"))
+          (meta (if source (get source :meta) "")))
+      (box :key "sample-source-header" :width :fill :padding 0.3
+        :background-color :mixer-strip-selected-bg
+        (h-stack :width :fill :gap 0.5 :align :center
+          (box :key "sample-source-back" :padding 0.3 :corner-radius 5 :bg :transparent
+            :on-click (lambda (event) (close-opened-source))
+            (label "‹" :font-size 18 :color :dim :hover-color :fg :wrap false :bg :transparent))
+          (if art
+            (image :key "sample-source-header-image" :src art :width 3.6 :aspect 1 :radius 4)
+            (box :width 0 :height 0))
+          (v-stack :width 0 :flex 1 :gap 0.1
+            (label name :key "sample-source-header-name"
+              :font-size 12 :color :fg :width :fill :truncate true :bg :transparent)
+            (if (= meta "") (box :width 0 :height 0)
+              (label meta
+                :key "sample-source-header-meta"
+                :font-size 10.5 :color :dim :width :fill :truncate true :bg :transparent))))))))
+
+;; A cover and nothing else: the picture is what is recognized. A record with
+;; no cover shows its name in the empty square, so it can still be told apart.
+(def source-tile (source)
+  (let ((key (str "source-tile-" (get source :uid)))
+        (art (get source :image)))
+    (box :key key :width :fill :bg :transparent
+      :on-click |x y r| (open-source-tile (str "source/" (get source :uid)))
+      (if art
+        (image :key (str key "-image") :src art :width :fill :aspect 1 :radius 4)
+        (box :width :fill :height :fill :padding 0.4 :corner-radius 4
+          :background-color :mixer-control-bg
+          (label (get source :line) :key (str key "-line") :bg :transparent :font-size 11
+            :color :dim :width :fill :wrap true))))))
+
+;; The grid for one kind, narrowed like the list: the search field, the tag
+;; chips and any other filter leave only the records that have such samples.
+;; The covers share the width equally, as many to a row as stay at least
+;; :min-item-width wide: one big cover in a narrow sidebar, two once they fit.
+(def source-grid (kind)
+  (let ((sources (or (seq-sample-sources kind browser-view.search sample-pick.tags sample-pick.origins)
+                   (list))))
+    (if (= (len sources) 0)
+      (empty-message "Nothing found.")
+      (scroll :key "sample-source-grid-scroll" :width :fill :flex 1
+        (box :width :fill :padding 0.3 :bg :transparent
+          (responsive-grid :key "sample-source-grid" :min-columns 1 :max-columns 12
+            :min-item-width 7.5 :gap 0.3
+            ;; Square on screen: a cell is 16 px wide and about 34.7 tall, so
+            ;; a row as tall as it is wide in pixels is 0.46 of its width in
+            ;; cells.
+            :row-aspect 0.46
+            (each (range 0 (len sources)) |i|
+              (source-tile (nth sources i)))))))))
 
 (def samples-panel-with-activation (tree-key activation)
   (let ((listing (seq-sample-browser browser-view.search sample-pick.tags sample-pick.origins sample-pick.sort)))
@@ -1713,16 +1925,18 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
               ;; apart from where samples came from.
               (if (> (len packs) 0)
                 (filter-drawer "packs" "Packs" packs origin-chip))
-              (if (> (len origins) 0)
-                (filter-drawer "source" "Source" origins origin-chip))
               (filter-drawer "tags" "Tags" tags tag-chip))))
-        (if (> (sample-filter-count) 0)
-          (sample-results-bar (len items)))
+        (if (and (= sample-pick.view "list") (> (sample-filter-count) 0))
+          (if (opened-source-filter)
+            (opened-source-header (opened-source-filter))
+            (sample-results-bar (len items) origins)))
         (sample-list-header)
         (box :width :fill :background-color :buffer-bg :padding 0 :flex 1
           ;; With no results only the empty message needs room, so the
           ;; chips can take the rest instead of scrolling.
           :min-height (if (= (len items) 0) 3 7)
+          (if (not (= sample-pick.view "list"))
+            (source-grid sample-pick.view)
           (if (= (len items) 0)
             (empty-message "No samples found.")
             (scroll :key "samples-tab-scroll" :width :fill :flex 1
@@ -1740,8 +1954,10 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                 :on-cursor-change (lambda (item) (select-sample item))
                 :on-activate activation
                 :on-modified-activate (lambda (item) (modified-activate-sample item))
-                :on-right-click (lambda (event) (open-sample-menu event))))))
-        (sample-preview-strip)
+                :on-right-click (lambda (event) (open-sample-menu event)))))))
+        ;; The preview belongs to the list's selection. The covers have no
+        ;; selection, and their room is better spent on covers.
+        (if (= sample-pick.view "list") (sample-preview-strip))
         (sample-context-menu)
         (sample-sort-menu-view)))))
 

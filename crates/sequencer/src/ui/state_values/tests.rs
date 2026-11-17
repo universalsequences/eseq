@@ -2113,6 +2113,18 @@ use panel_kinds_seed::*;
             .register_native("seq-sample-region", |_args, _ctx| Ok(Value::Nil));
         editor
             .runtime_mut()
+            .register_native("seq-sample-source", |_args, _ctx| Ok(Value::Nil));
+        editor
+            .runtime_mut()
+            .register_native("seq-sample-source-kinds", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-sample-filter-source", |_args, _ctx| Ok(Value::Nil));
+        editor
+            .runtime_mut()
+            .register_native("seq-sample-sources", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
             .register_native("seq-project-tree", |_args, _ctx| Ok(test_list(vec![])));
         editor
             .runtime_mut()
@@ -4160,8 +4172,9 @@ use panel_kinds_seed::*;
             .unwrap_or_else(|| panic!("sample tag filter should render; rendered:\n{rendered}"));
         let kick = find_button_with_text(tag_filter, "kick")
             .unwrap_or_else(|| panic!("kick tag chip should render; rendered:\n{rendered}"));
-        let package = find_button_with_text(tag_filter, "acid.tools")
-            .unwrap_or_else(|| panic!("package provenance chip should render; rendered:\n{rendered}"));
+        // Where a sample came from is not a filter drawer: no chip for the
+        // package that installed it.
+        assert!(find_button_with_text(tag_filter, "acid.tools").is_none(), "rendered:\n{rendered}");
 
         assert!(
             tag_filter.rect.width > 1.0 && tag_filter.rect.height > 0.4,
@@ -4174,11 +4187,6 @@ use panel_kinds_seed::*;
             kick.rect
         );
 
-        assert!(
-            package.rect.width > 1.0 && package.rect.height > 0.4,
-            "package provenance chip should have a finite visible rect: {:?}; rendered:\n{rendered}",
-            package.rect
-        );
     }
 
     /// "Export as kit…" (rack-clips spec §7.2): the kit save panel carries a
@@ -4903,6 +4911,182 @@ use panel_kinds_seed::*;
             browser_view_field(&mut editor, "sample-pick", "sample"),
             Value::String("samples/kick.wav".to_string())
         );
+    }
+
+    #[test]
+    fn metal_seq_browser_preview_names_the_record_and_lists_everything_from_it() {
+        let mut editor = browser_editor_on_instrument_tab();
+        editor.runtime_mut().register_native("seq-sample-source", |args, _ctx| {
+            let source = |line: &str| {
+                test_list(vec![map_value([
+                    ("uid", Value::String("user:think".into())),
+                    ("kind", Value::String("record".into())),
+                    ("line", Value::String(line.into())),
+                    ("meta", Value::String("1972 · People".into())),
+                    // A path, so the card builds its image widget too.
+                    ("image", Value::String("/nowhere/cover.jpg".into())),
+                ])])
+            };
+            Ok(match args.first() {
+                Some(Value::String(path)) if path == "samples/chop.wav" => map_value([
+                    ("sources", source("Lyn Collins — Think (About It)")),
+                    ("capture", Value::Nil),
+                ]),
+                Some(Value::String(path)) if path == "samples/dig.wav" => map_value([
+                    ("sources", test_list(vec![])),
+                    ("capture", map_value([
+                        ("uid", Value::String("legacy:youtube/abc".into())),
+                        ("medium", Value::String("youtube".into())),
+                        ("title", Value::String("Brain Sounds (1988)".into())),
+                        ("uploader", Value::String("The Sagegazers".into())),
+                        ("image", Value::Nil),
+                    ])),
+                ]),
+                _ => Value::Nil,
+            })
+        });
+        let eval = |editor: &mut Editor, src: &str| {
+            editor.runtime_mut().eval_str(src).unwrap().unwrap_or(Value::Nil)
+        };
+        let origins = "(let ((p eseq.browser/sample-pick)) (str p.origins))";
+
+        let line = "(eseq.browser/sample-info-line)";
+        let cover = "(eseq.browser/sample-preview-cover)";
+
+        eval(&mut editor, r#"(eseq.browser/select-sample (dict :label "chop" :path "samples/chop.wav"))"#);
+        let shown = format!("{:?}", eval(&mut editor, line));
+        // The name is cut to the room it has by the label itself.
+        assert!(shown.contains("Lyn Collins — Think (About It)") && shown.contains(":truncate true"), "{shown}");
+        assert!(format!("{:?}", eval(&mut editor, cover)).contains("/nowhere/cover.jpg"));
+
+        // The name lists everything from the record, dropping other filters.
+        eval(&mut editor, "(let ((p eseq.browser/sample-pick)) (set! p.origins (list \"region\")))");
+        eval(&mut editor, "(eseq.browser/open-preview-source)");
+        assert_eq!(eval(&mut editor, origins), eval(&mut editor, "(str (list \"source/user:think\"))"));
+
+        // With no record, the video it was recorded off stands in.
+        eval(&mut editor, r#"(eseq.browser/select-sample (dict :label "dig" :path "samples/dig.wav"))"#);
+        let shown = format!("{:?}", eval(&mut editor, line));
+        assert!(shown.contains("Brain Sounds (1988)"), "{shown}");
+        eval(&mut editor, "(eseq.browser/open-preview-source)");
+        assert_eq!(eval(&mut editor, origins), eval(&mut editor, "(str (list \"capture/legacy:youtube/abc\"))"));
+
+        // A sample from nothing known keeps the line, empty, at the same
+        // height: stepping through samples must not move the list.
+        let height = |shown: &str| shown.contains(":height 0.75");
+        assert!(height(&shown));
+        eval(&mut editor, r#"(eseq.browser/select-sample (dict :label "kick" :path "samples/kick.wav"))"#);
+        let shown = format!("{:?}", eval(&mut editor, line));
+        assert!(height(&shown) && !shown.contains("sample-info-name"), "{shown}");
+        assert!(!format!("{:?}", eval(&mut editor, cover)).contains("sample-preview-cover-image"));
+    }
+
+    #[test]
+    fn metal_seq_browser_cover_grid_lists_a_kind_and_a_tile_opens_its_samples() {
+        let mut editor = browser_editor_on_instrument_tab();
+        editor.runtime_mut().register_native("seq-sample-source-kinds", |_args, _ctx| {
+            Ok(test_list(vec![map_value([
+                ("kind", Value::String("record".into())),
+                ("label", Value::String("Records".into())),
+                ("count", Value::Number(2.0)),
+            ])]))
+        });
+        editor.runtime_mut().register_native("seq-sample-sources", |args, _ctx| {
+            let tile = |uid: &str, line: &str, count: f64| {
+                map_value([
+                    ("uid", Value::String(uid.into())),
+                    ("line", Value::String(line.into())),
+                    ("image", Value::String("/nowhere/cover.jpg".into())),
+                    ("year", Value::Number(1972.0)),
+                    ("count", Value::Number(count)),
+                ])
+            };
+            // The search field narrows the grid.
+            Ok(match args.get(1) {
+                Some(Value::String(query)) if query == "think" => {
+                    test_list(vec![tile("user:think", "Lyn Collins — Think (About It)", 1.0)])
+                }
+                _ => test_list(vec![
+                    tile("user:think", "Lyn Collins — Think (About It)", 1.0),
+                    tile("user:benson", "George Benson — In Flight", 32.0),
+                ]),
+            })
+        });
+        let eval = |editor: &mut Editor, src: &str| {
+            editor.runtime_mut().eval_str(src).unwrap().unwrap_or(Value::Nil)
+        };
+        let view = "(let ((p eseq.browser/sample-pick)) p.view)";
+
+        // The switch is two icons in the list's header row, nothing more.
+        let header = format!("{:?}", eval(&mut editor, "(eseq.browser/sample-list-header)"));
+        assert!(header.contains("sample-view-list") && header.contains("sample-view-covers"), "{header}");
+        assert!(header.contains("sample-sort-direction"), "{header}");
+
+        eval(&mut editor, r#"(eseq.browser/pick-sample-view "record")"#);
+        assert_eq!(eval(&mut editor, view), Value::String("record".into()));
+        let grid = format!("{:?}", eval(&mut editor, r#"(eseq.browser/source-grid "record")"#));
+        // A tile is its cover and nothing else: no name, no count.
+        assert!(grid.contains("source-tile-user:think-image") && grid.contains("source-tile-user:benson-image"), "{grid}");
+        assert!(!grid.contains("Lyn Collins") && !grid.contains("32 samples"), "{grid}");
+        // The covers share the width, as many to a row as fit a minimum size.
+        assert!(grid.contains(":type :responsive-grid") && grid.contains(":min-item-width 7.5"), "{grid}");
+
+        eval(&mut editor, "(let ((v eseq.browser/browser-view)) (set! v.search \"think\"))");
+        let grid = format!("{:?}", eval(&mut editor, r#"(eseq.browser/source-grid "record")"#));
+        assert!(!grid.contains("source-tile-user:benson"), "{grid}");
+
+        // A tile lists that record's samples: back to the list, filtered.
+        eval(&mut editor, r#"(eseq.browser/show-samples-from "source/user:benson")"#);
+        assert_eq!(eval(&mut editor, view), Value::String("list".into()));
+        assert_eq!(
+            eval(&mut editor, "(let ((p eseq.browser/sample-pick)) (str p.origins))"),
+            eval(&mut editor, "(str (list \"source/user:benson\"))")
+        );
+        // Opened from the covers, an album has a header with its cover, and
+        // its arrow goes back to the covers. The tags that were on stay on.
+        editor.runtime_mut().register_native("seq-sample-filter-source", |args, _ctx| {
+            Ok(match args.first() {
+                Some(Value::String(filter)) if filter == "source/user:benson" => map_value([
+                    ("line", Value::String("George Benson — In Flight".into())),
+                    ("meta", Value::String("1977 · Warner Bros.".into())),
+                    ("image", Value::String("/nowhere/benson.jpg".into())),
+                ]),
+                _ => Value::Nil,
+            })
+        });
+        eval(&mut editor, "(let ((p eseq.browser/sample-pick)) (set! p.tags (list \"breaks\")))");
+        eval(&mut editor, r#"(eseq.browser/open-source-tile "source/user:benson")"#);
+        assert_eq!(eval(&mut editor, view), Value::String("list".into()));
+        assert_eq!(
+            eval(&mut editor, "(let ((p eseq.browser/sample-pick)) (str p.tags))"),
+            eval(&mut editor, "(str (list \"breaks\"))")
+        );
+        let header = format!(
+            "{:?}",
+            eval(&mut editor, "(eseq.browser/opened-source-header (eseq.browser/opened-source-filter))")
+        );
+        assert!(header.contains("/nowhere/benson.jpg"), "{header}");
+        assert!(header.contains("George Benson — In Flight") && header.contains(":truncate true"), "{header}");
+        assert!(header.contains(":text \"1977 · Warner Bros.\""), "{header}");
+        // A sample previewed inside the album is left behind with it.
+        eval(&mut editor, r#"(eseq.browser/select-sample (dict :label "stab" :path "samples/stab.wav"))"#);
+        eval(&mut editor, "(eseq.browser/close-opened-source)");
+        assert_eq!(eval(&mut editor, view), Value::String("record".into()), "back to the covers");
+        assert_eq!(eval(&mut editor, "(let ((p eseq.browser/sample-preview)) p.path)"), Value::String("".into()));
+        assert_eq!(eval(&mut editor, "(let ((p eseq.browser/sample-pick)) p.sample)"), Value::String("".into()));
+        assert_eq!(eval(&mut editor, "(eseq.browser/opened-source-filter)"), Value::Nil);
+
+        // Opened from a sample's preview line instead, back leaves the list.
+        eval(&mut editor, r#"(eseq.browser/show-samples-from "source/user:benson")"#);
+        eval(&mut editor, "(eseq.browser/close-opened-source)");
+        assert_eq!(eval(&mut editor, view), Value::String("list".into()));
+
+        // In the covers the header drops the list's sort controls.
+        eval(&mut editor, r#"(eseq.browser/pick-sample-view "record")"#);
+        let header = format!("{:?}", eval(&mut editor, "(eseq.browser/sample-list-header)"));
+        assert!(!header.contains("sample-sort-direction"), "{header}");
+        eval(&mut editor, r#"(eseq.browser/pick-sample-view "list")"#);
+        assert_eq!(eval(&mut editor, view), Value::String("list".into()));
     }
 
     #[test]
@@ -12840,6 +13024,18 @@ use panel_kinds_seed::*;
         editor
             .runtime_mut()
             .register_native("seq-sample-region", |_args, _ctx| Ok(Value::Nil));
+        editor
+            .runtime_mut()
+            .register_native("seq-sample-source", |_args, _ctx| Ok(Value::Nil));
+        editor
+            .runtime_mut()
+            .register_native("seq-sample-source-kinds", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-sample-filter-source", |_args, _ctx| Ok(Value::Nil));
+        editor
+            .runtime_mut()
+            .register_native("seq-sample-sources", |_args, _ctx| Ok(test_list(vec![])));
         editor
             .runtime_mut()
             .register_native("seq-project-tree", |_args, _ctx| Ok(test_list(vec![])));

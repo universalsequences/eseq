@@ -238,7 +238,9 @@ A sample from a downloaded pack that the user drops into a crate keeps its
 Replaces `sources`, `source_contributors`, `source_refs`, `source_assets`,
 `sample_origins`, `source_metadata_guesses`, `package_sources`. Several new
 tables reuse old names with new shapes, so the migration first renames the old
-ones to `legacy_*`; §7 reads those and then drops them.
+ones to `legacy_*`; §7 reads those and then drops them. Before renaming it
+writes `samples.db.pre-provenance.bak`, because a build from before this change
+cannot read regions or ingest packages once the tables have moved.
 
 ```sql
 CREATE TABLE sources (             -- resolved row, rewritten from the layers
@@ -299,7 +301,7 @@ CREATE UNIQUE INDEX idx_source_refs_identity
     ON source_refs(provider, ref_kind, ref_value) WHERE identifying = 1;
 
 CREATE TABLE assets (              -- sample-assets/<sha256>.<ext>
-    hash TEXT PRIMARY KEY, mime_type TEXT, width INTEGER, height INTEGER
+    hash TEXT PRIMARY KEY, ext TEXT, mime_type TEXT, width INTEGER, height INTEGER
 );
 CREATE TABLE source_assets (
     source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
@@ -394,6 +396,12 @@ CREATE TABLE crate_members (
 );
 CREATE INDEX idx_crate_members_hash ON crate_members(hash);
 
+CREATE TABLE provenance_uid_aliases (  -- a wire id that converged, §3.3
+    uid TEXT NOT NULL, entity TEXT NOT NULL,   -- 'source' | 'capture'
+    target_id INTEGER NOT NULL,
+    PRIMARY KEY (entity, uid)
+);
+
 CREATE TABLE sample_aliases (      -- old identities, outside the model
     sample_id INTEGER NOT NULL REFERENCES samples(id) ON DELETE CASCADE,
     scheme    TEXT NOT NULL,       -- 'ipfs' for now
@@ -404,6 +412,14 @@ CREATE TABLE sample_aliases (      -- old identities, outside the model
 
 Notes:
 
+- **Which refs identify.** As built, only a Discogs or MusicBrainz `release`
+  ref is identifying. Everything else (a license, a master, a repository
+  revision) is shared by many sources and never merges them. The old schema
+  made every ref globally unique, which would have welded together any two
+  sources under the same license.
+- **A source lives while someone describes or uses it.** Retracting an origin
+  (a package uninstall) deletes a source only when no layer, sample link, or
+  capture still refers to it.
 - **One wide table, not a table per kind.** The record extras are nullable
   columns because they are what gets sorted and range-filtered. Anything a
   future kind needs goes in `extra` until it earns a column.
@@ -632,7 +648,12 @@ What the importer must tolerate:
 - **Repeated videos.** The 124 digs come from 58 videos; the capture is
   upserted by video id.
 
-One change worth making to the extension: store the player's `currentTime` at
+As built (2026-11-16): the importer reads `videoStart` and `videoEnd`, the
+player's position in seconds, from each dig when present, and the extension
+writes them (uncommitted change in the crate-digger checkout). Exports from
+before that have neither and import with no position.
+
+The reasoning for that change: store the player's `currentTime` at
 start and stop. `startedAt` is wall-clock time, so the position inside the
 video is lost today; with it `start_ms`/`end_ms` are real and "open the video
 at this point" works. Exporting a single zip per session would make an export

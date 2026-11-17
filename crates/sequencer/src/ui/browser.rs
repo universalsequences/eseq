@@ -133,9 +133,154 @@ pub(crate) fn build_sample_tree_node(dir: &std::path::Path) -> Vec<SampleTreeNod
 fn sample_origin_label(origin: &str) -> &str {
     match origin {
         sequencer::sample_db::REGION_METHOD => "Regions",
+        "made/freeze" => "Freezes",
+        "made/resample" => "Resamples",
+        "unsourced/record" => "No record",
         _ if origin.starts_with(sequencer::sample_db::SAMPLE_FILTER_PREFIX) => "Original",
         _ => origin.strip_prefix("pkg:").unwrap_or(origin),
     }
+}
+
+/// A source as one line: "Creator — Title", or whichever half it has.
+pub(crate) fn source_line(source: &sequencer::sample_db::SourceRow) -> String {
+    match (source.creator.as_deref(), source.title.as_deref()) {
+        (Some(creator), Some(title)) => format!("{creator} — {title}"),
+        (Some(only), None) | (None, Some(only)) => only.to_string(),
+        (None, None) => "(untitled)".to_string(),
+    }
+}
+
+/// A source for Lisp: `:uid :kind :line :meta :image :creator :title :year`.
+/// `:meta` is the year and label on one line; `:image` is a file path or nil.
+pub(crate) fn source_value(db: &SampleDb, source: &sequencer::sample_db::SourceRow) -> Value {
+    let year = source.original_year.or(source.year);
+    let meta: Vec<String> =
+        year.map(|year| year.to_string()).into_iter().chain(source.label.clone()).collect();
+    let text = |value: &Option<String>| value.clone().map(Value::String).unwrap_or(Value::Nil);
+    map_value([
+        ("uid", Value::String(source.uid.clone())),
+        ("kind", Value::String(source.kind.clone())),
+        ("line", Value::String(source_line(source))),
+        ("meta", Value::String(meta.join(" · "))),
+        ("image", asset_value(db, source.image_hash.as_deref())),
+        ("creator", text(&source.creator)),
+        ("title", text(&source.title)),
+        ("year", year.map(|year| Value::Number(year as f64)).unwrap_or(Value::Nil)),
+    ])
+}
+
+/// Covers are shown small (a preview line, a grid tile), so Lisp is handed
+/// the scaled copy: a grid of full-size covers would hold hundreds of
+/// megabytes of texture.
+const SOURCE_IMAGE_SIZE: u32 = 256;
+
+fn asset_value(db: &SampleDb, hash: Option<&str>) -> Value {
+    hash.and_then(|hash| db.asset_thumbnail_path(hash, SOURCE_IMAGE_SIZE))
+        .map(|path| Value::String(path.to_string_lossy().into_owned()))
+        .unwrap_or(Value::Nil)
+}
+
+/// What a sample is from, for its preview: `:sources` (one per kind, records
+/// first) and `:capture` (`:uid :medium :title :uploader :url :at :image`;
+/// `:at` is the position in the video as "m:ss" when known), or nil when it
+/// is from nothing known.
+pub(crate) fn sample_sources_value(db: &SampleDb, hash: &str) -> rusqlite::Result<Value> {
+    let found = db.provenance_for(hash)?;
+    if found.is_empty() {
+        return Ok(Value::Nil);
+    }
+    let text = |value: &Option<String>| value.clone().map(Value::String).unwrap_or(Value::Nil);
+    let capture = found.capture.as_ref().map_or(Value::Nil, |capture| {
+        let seconds = found.capture_start_ms.map(|ms| ms / 1000);
+        // A YouTube link opens at the moment the sample was taken.
+        let url = match (&capture.url, seconds) {
+            (Some(url), Some(seconds)) if capture.medium == "youtube" => {
+                Some(format!("{url}{}t={seconds}s", if url.contains('?') { '&' } else { '?' }))
+            }
+            (url, _) => url.clone(),
+        };
+        map_value([
+            ("uid", Value::String(capture.uid.clone())),
+            ("medium", Value::String(capture.medium.clone())),
+            ("title", text(&capture.title)),
+            ("uploader", text(&capture.uploader)),
+            ("url", text(&url)),
+            (
+                "at",
+                seconds.map_or(Value::Nil, |seconds| Value::String(format!("{}:{:02}", seconds / 60, seconds % 60))),
+            ),
+            ("image", asset_value(db, capture.thumb_hash.as_deref())),
+        ])
+    });
+    Ok(map_value([
+        ("sources", list_value(found.sources.iter().map(|source| source_value(db, source)))),
+        ("capture", capture),
+    ]))
+}
+
+/// The record or video a `source/<uid>` or `capture/<uid>` filter names, for
+/// the header over its samples: `:line :meta :image`. nil for another filter.
+pub(crate) fn filter_source_value(db: &SampleDb, filter: &str) -> rusqlite::Result<Value> {
+    if let Some(uid) = filter.strip_prefix(sequencer::sample_db::SOURCE_FILTER_PREFIX) {
+        return Ok(db.source(uid)?.map_or(Value::Nil, |source| source_value(db, &source)));
+    }
+    if let Some(uid) = filter.strip_prefix(sequencer::sample_db::CAPTURE_FILTER_PREFIX) {
+        return Ok(db.capture(uid)?.map_or(Value::Nil, |capture| {
+            let medium = if capture.medium == "youtube" { "YouTube".to_string() } else { capture.medium.clone() };
+            let meta = match &capture.uploader {
+                Some(uploader) => format!("{medium} · {uploader}"),
+                None => medium,
+            };
+            map_value([
+                ("uid", Value::String(capture.uid.clone())),
+                ("kind", Value::String("capture".to_string())),
+                ("line", Value::String(capture.title.clone().unwrap_or_else(|| "(untitled)".to_string()))),
+                ("meta", Value::String(meta)),
+                ("image", asset_value(db, capture.thumb_hash.as_deref())),
+            ])
+        }));
+    }
+    Ok(Value::Nil)
+}
+
+/// The kinds of source that have samples: `:kind :label :count`.
+pub(crate) fn source_kinds_value(db: &SampleDb) -> rusqlite::Result<Value> {
+    Ok(list_value(db.source_kinds()?.into_iter().map(|(kind, count)| {
+        let label = match kind.as_str() {
+            "record" => "Records".to_string(),
+            "gear" => "Gear".to_string(),
+            // "Packs" already names the user's own lists in this tab.
+            "pack" => "Sample packs".to_string(),
+            other => other.to_string(),
+        };
+        map_value([
+            ("kind", Value::String(kind)),
+            ("label", Value::String(label)),
+            ("count", Value::Number(count as f64)),
+        ])
+    })))
+}
+
+/// The sources of a kind for the cover grid, each with its `:count`,
+/// narrowed by the same search text, tags and filters as the sample list.
+pub(crate) fn source_listing_value(
+    db: &SampleDb,
+    kind: &str,
+    query: &str,
+    tags: &[&str],
+    origins: &[&str],
+) -> rusqlite::Result<Value> {
+    let listings = db.list_sources_matching(kind, tags, origins, Some(query))?;
+    Ok(list_value(listings.iter().map(|listing| {
+        let Value::Map(mut source) = source_value(db, &listing.source) else {
+            unreachable!("source_value builds a map");
+        };
+        source.insert(
+            "count".to_string(),
+            std::rc::Rc::new(std::cell::RefCell::new(Value::Number(listing.samples as f64))),
+        );
+        Value::Map(source)
+    })))
 }
 
 /// The shipped library and the user's own imports are one list in the
@@ -257,6 +402,9 @@ struct SampleBrowserData {
     /// Packs, named by their `pack/<name>` origin filter.
     packs: Vec<TagFacet>,
     items: Vec<SampleTreeNode>,
+    /// Chip labels for the origins whose name is a wire id (a selected
+    /// `source/…` or `capture/…` filter): the source's or capture's title.
+    origin_labels: HashMap<String, String>,
 }
 
 impl SampleBrowserData {
@@ -265,7 +413,12 @@ impl SampleBrowserData {
             ("tags", tag_facets_to_value(&self.tags)),
             ("origins", list_value(self.origins.iter().map(|origin| map_value([
                 ("name", Value::String(origin.name.clone())),
-                ("label", Value::String(sample_origin_label(&origin.name).to_string())),
+                ("label", Value::String(
+                    self.origin_labels
+                        .get(&origin.name)
+                        .cloned()
+                        .unwrap_or_else(|| sample_origin_label(&origin.name).to_string()),
+                )),
                 ("count", Value::Number(origin.count as f64)),
                 ("selected", Value::Bool(origin.selected)),
             ])))),
@@ -328,6 +481,22 @@ fn query_sample_browser(
     origins.extend(selected_origins.iter()
         .filter(|origin| origin.starts_with(sequencer::sample_db::SAMPLE_FILTER_PREFIX))
         .map(|origin| TagFacet { name: origin.to_string(), count: 1, selected: true }));
+    // Likewise a source or capture filter (set from the preview line or a cover):
+    // a chip named for the record or video, there to be removed.
+    let mut origin_labels = HashMap::new();
+    for origin in selected_origins {
+        let label = if let Some(uid) = origin.strip_prefix(sequencer::sample_db::SOURCE_FILTER_PREFIX) {
+            db.source(uid)?.map(|source| source_line(&source))
+        } else if let Some(uid) = origin.strip_prefix(sequencer::sample_db::CAPTURE_FILTER_PREFIX) {
+            db.capture(uid)?.map(|capture| capture.title.unwrap_or_else(|| "(untitled)".to_string()))
+        } else if origin.starts_with(sequencer::sample_db::UNSOURCED_FILTER_PREFIX) {
+            Some(sample_origin_label(origin).to_string())
+        } else {
+            continue;
+        };
+        origin_labels.insert(origin.to_string(), label.unwrap_or_else(|| "(unknown source)".to_string()));
+        origins.push(TagFacet { name: origin.to_string(), count: items.len(), selected: true });
+    }
     let packs = db
         .packs()?
         .into_iter()
@@ -337,7 +506,7 @@ fn query_sample_browser(
             TagFacet { name, count: pack.samples.len(), selected }
         })
         .collect();
-    Ok(SampleBrowserData { tags, origins, packs, items })
+    Ok(SampleBrowserData { tags, origins, packs, items, origin_labels })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2596,6 +2765,7 @@ mod tests {
             Ok(SampleBrowserData {
                 tags: vec![], origins: vec![], packs: vec![],
                 items: sample_rows_to_tree_nodes(vec![sample("hash", Some(&request.query), &[])], false),
+                origin_labels: HashMap::new(),
             })
         });
         browser.query("old-error", &[]).unwrap();
@@ -2618,7 +2788,7 @@ mod tests {
     fn debounced_sample_browser_reports_current_error_and_recovers() {
         let mut browser = DebouncedSampleBrowser::with_query(Duration::ZERO, move |request| {
             if request.query == "bad" { return Err("query failed".to_string()); }
-            Ok(SampleBrowserData { tags: vec![], origins: vec![], packs: vec![], items: vec![] })
+            Ok(SampleBrowserData { tags: vec![], origins: vec![], packs: vec![], items: vec![], origin_labels: HashMap::new() })
         });
         browser.query("bad", &[]).unwrap();
         assert_eq!(settle_sample_browser(&mut browser), Err("query failed".to_string()));
@@ -2634,7 +2804,7 @@ mod tests {
         let mut browser = DebouncedSampleBrowser::with_query(Duration::ZERO, move |request| {
             started_tx.send(request.query.clone()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            Ok(SampleBrowserData { tags: vec![], origins: vec![], packs: vec![], items: vec![] })
+            Ok(SampleBrowserData { tags: vec![], origins: vec![], packs: vec![], items: vec![], origin_labels: HashMap::new() })
         });
         browser.query("kick", &[]).unwrap();
         assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), "kick");

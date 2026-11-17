@@ -116,6 +116,45 @@ fn node_wrap_enabled(node: &Value) -> bool {
     get_map(node).is_some_and(|props| wrap_enabled(&props))
 }
 
+fn truncate_enabled(props: &HashMap<String, Value>) -> bool {
+    matches!(props.get("truncate"), Some(Value::Bool(true)))
+}
+
+fn node_truncate_enabled(node: &Value) -> bool {
+    get_map(node).is_some_and(|props| truncate_enabled(&props))
+}
+
+/// `text` cut to fit `max_px`, ending in an ellipsis when anything was cut.
+/// `measure` gives a string's width in pixels.
+fn ellipsize(text: &str, max_px: f32, measure: impl Fn(&str) -> f32) -> String {
+    if text.is_empty() || measure(text) <= max_px {
+        return text.to_string();
+    }
+    // Width grows with length, so the longest prefix that fits with its
+    // ellipsis is found by bisection over the character boundaries.
+    let cuts: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+    let (mut low, mut high) = (0, cuts.len() - 1);
+    let mut candidate = String::with_capacity(text.len() + '…'.len_utf8());
+    while low < high {
+        let mid = (low + high + 1) / 2;
+        candidate.clear();
+        candidate.push_str(&text[..cuts[mid]]);
+        candidate.push('…');
+        if measure(&candidate) <= max_px {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    // Trailing space before the ellipsis reads as a gap.
+    let mut fit = text[..cuts[low]].trim_end().to_string();
+    if fit.is_empty() && measure("…") > max_px {
+        return fit;
+    }
+    fit.push('…');
+    fit
+}
+
 fn wrap_text_by_columns(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
@@ -451,6 +490,36 @@ mod tests {
 
 }
 
+#[cfg(test)]
+mod truncate_tests {
+    use super::ellipsize;
+
+    /// Four pixels a character, like the other label tests' font.
+    fn px(text: &str) -> f32 {
+        text.chars().count() as f32 * 4.0
+    }
+
+    #[test]
+    fn text_that_fits_is_left_alone() {
+        assert_eq!(ellipsize("Think", 20.0, px), "Think");
+    }
+
+    #[test]
+    fn text_that_does_not_fit_ends_in_an_ellipsis_within_the_width() {
+        let cut = ellipsize("James Brown - Soul Pride", 48.0, px);
+        assert_eq!(cut, "James Brown…");
+        assert!(px(&cut) <= 48.0);
+        // The space before the cut is dropped, not left hanging.
+        assert_eq!(ellipsize("James Brown - Soul Pride", 52.0, px), "James Brown…");
+    }
+
+    #[test]
+    fn no_room_at_all_draws_nothing() {
+        assert_eq!(ellipsize("Think", 2.0, px), "");
+        assert_eq!(ellipsize("Think", 4.0, px), "…");
+    }
+}
+
 fn tui_render(props: &HashMap<String, Value>, rect: Rect, buf: &mut CellBuffer) {
     let text = match props.get("text") {
         Some(Value::String(s)) => s.clone(),
@@ -527,7 +596,7 @@ impl WidgetDefinition for LabelWidget {
     }
 
     fn size_affecting_props(&self) -> &'static [&'static str] {
-        &["text", "width", "height", "font-size", "wrap", "mono", "bold"]
+        &["text", "width", "height", "font-size", "wrap", "truncate", "mono", "bold"]
     }
 
     fn bindable_props(&self) -> &'static [&'static str] {
@@ -542,7 +611,10 @@ the focus highlight. Without :width it is as wide as its text. A single line \
 centers vertically in its :height; :v-align :start or :end moves it (a :wrap true \
 label starts at the top). :h-align :start (default), :center or :end, or a number \
 0..1, places the text horizontally. :wrap true breaks long text into lines at the \
-available width. Styling: :color, :font-size, :bold true, :mono true, :underline \
+available width. :truncate true keeps one line and cuts text that does not fit the \
+label's width, ending it with an ellipsis; the label then never asks for more width \
+than it is offered, so give it the width to fill (:width 0 :flex 1 in an h-stack). \
+Styling: :color, :font-size, :bold true, :mono true, :underline \
 true, :hover-color, and :active-color (used while :active is true). :on-click, \
 :on-right-click and :on-double-click make it a link; each receives one pointer \
 event map (e.phase, e.x, e.y, e.u, e.v, e.shift, e.cmd, ...). :on-hover is called \
@@ -553,7 +625,7 @@ with true as the pointer enters it and false as it leaves. Example: \
     fn completion_props(&self) -> &'static [&'static str] {
         &[
             "text", "color", "active", "active-color", "hover-color", "bg", "font-size",
-            "width", "height", "wrap", "h-align", "v-align", "underline", "on-click", "mono",
+            "width", "height", "wrap", "truncate", "h-align", "v-align", "underline", "on-click", "mono",
             "bold", "on-right-click", "on-double-click", "on-hover",
         ]
     }
@@ -594,7 +666,14 @@ with true as the pointer enters it and false as it leaves. Example: \
                 // Explicit width is in cell units, convert to pixels.
                 explicit_w * ctx.cell_w
             } else {
-                measurer.measure_text_face_px(&text, font_size, node_text_face(node))
+                let natural = measurer.measure_text_face_px(&text, font_size, node_text_face(node));
+                // A truncating label takes what it is offered and no more:
+                // it is the one label that cannot widen what holds it.
+                if node_truncate_enabled(node) && constraints.max_width.is_finite() {
+                    natural.min(constraints.max_width.max(0.0) * ctx.cell_w)
+                } else {
+                    natural
+                }
             };
             let px_height = measurer.line_height_px(font_size);
             return Some(Size {
@@ -774,6 +853,13 @@ with true as the pointer enters it and false as it leaves. Example: \
             }).unwrap_or_else(|| (
                 wrap_text_by_columns(text, node.rect.width.floor().max(1.0) as usize), 1.0,
             ))
+        } else if truncate_enabled(&node.props) {
+            let max_px = node.rect.width * viewport.cell_w;
+            let line = super::with_render_text_measurer(|measurer| {
+                ellipsize(text, max_px, |candidate| measurer.measure_text_face_px(candidate, font_size, face))
+            })
+            .unwrap_or_else(|| ellipsize(text, node.rect.width, |candidate| candidate.chars().count() as f32));
+            (vec![line], 1.0)
         } else {
             (vec![text.clone()], 1.0)
         };

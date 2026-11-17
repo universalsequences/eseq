@@ -7,6 +7,13 @@ use fs2::FileExt;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Result};
 use serde::{Deserialize, Serialize};
 
+mod provenance;
+
+pub use provenance::legacy::{LegacyConversion, LegacyConversionOptions};
+pub use provenance::read::{SampleSources, SourceListing};
+
+pub use provenance::{CaptureFact, CaptureRow, SourceCredit, SourceFact, SourceImage, SourceRow, SourceTag};
+
 pub const SCHEMA_SQL: &str = r#"
 PRAGMA foreign_keys = ON;
 
@@ -61,74 +68,175 @@ CREATE TABLE IF NOT EXISTS package_sample_ingest_state (
     manifest_sha256 TEXT NOT NULL
 );
 
+-- Which manifest each package was last ingested from, for builds with the
+-- provenance schema. `package_sample_ingest_state` above is still written so
+-- a build from before it sees its packages as unchanged and leaves them be.
+CREATE TABLE IF NOT EXISTS package_source_ingest_state (
+    origin          TEXT PRIMARY KEY,
+    manifest_sha256 TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS user_fact_replay_state (
     singleton   INTEGER PRIMARY KEY CHECK (singleton = 1),
     byte_offset INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS package_sources (
-    origin    TEXT NOT NULL,
-    wire_id   TEXT NOT NULL,
-    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    PRIMARY KEY (origin, wire_id)
-);
-
+-- Provenance (docs/sample-provenance-spec.md §4). `sources` is the resolved
+-- row; `source_layers` holds what each origin said.
 CREATE TABLE IF NOT EXISTS sources (
     id            INTEGER PRIMARY KEY,
+    uid           TEXT NOT NULL UNIQUE,
     kind          TEXT NOT NULL,
+    creator       TEXT,
+    creator_sort  TEXT,
     title         TEXT,
-    release_title TEXT,
-    notes         TEXT,
-    created_at    INTEGER NOT NULL DEFAULT (unixepoch())
+    year          INTEGER,
+    image_hash    TEXT,
+    original_year INTEGER,
+    label         TEXT,
+    catno         TEXT,
+    country       TEXT,
+    format        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sources_kind_year
+    ON sources(kind, COALESCE(original_year, year));
+
+CREATE TABLE IF NOT EXISTS source_layers (
+    source_id     INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    origin        TEXT NOT NULL,
+    creator       TEXT,
+    creator_sort  TEXT,
+    title         TEXT,
+    year          INTEGER,
+    original_year INTEGER,
+    label         TEXT,
+    catno         TEXT,
+    country       TEXT,
+    format        TEXT,
+    extra         TEXT,
+    PRIMARY KEY (source_id, origin)
 );
 
-CREATE TABLE IF NOT EXISTS source_contributors (
-    id        INTEGER PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS source_credits (
     source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    origin    TEXT NOT NULL,
     role      TEXT NOT NULL,
-    name      TEXT NOT NULL,
-    UNIQUE(source_id, role, name)
+    name      TEXT NOT NULL COLLATE NOCASE,
+    position  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (source_id, origin, role, name)
+);
+
+CREATE TABLE IF NOT EXISTS source_tags (
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    origin    TEXT NOT NULL,
+    facet     TEXT NOT NULL,
+    name      TEXT NOT NULL COLLATE NOCASE,
+    PRIMARY KEY (source_id, origin, facet, name)
 );
 
 CREATE TABLE IF NOT EXISTS source_refs (
-    id        INTEGER PRIMARY KEY,
-    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    provider  TEXT NOT NULL,
-    ref_kind  TEXT NOT NULL,
-    ref_value TEXT NOT NULL,
-    url       TEXT,
-    UNIQUE(provider, ref_kind, ref_value)
+    source_id   INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    provider    TEXT NOT NULL,
+    ref_kind    TEXT NOT NULL,
+    ref_value   TEXT NOT NULL,
+    url         TEXT,
+    identifying INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (source_id, provider, ref_kind, ref_value)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_source_refs_identity
+    ON source_refs(provider, ref_kind, ref_value) WHERE identifying = 1;
 
-CREATE INDEX IF NOT EXISTS idx_source_refs_source ON source_refs(source_id);
-
-CREATE TABLE IF NOT EXISTS source_assets (
-    id        INTEGER PRIMARY KEY,
-    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    kind      TEXT NOT NULL,
-    hash      TEXT NOT NULL,
-    path      TEXT NOT NULL,
+-- An image in `sample-assets/<hash>.<ext>`, named by the hash of its bytes.
+CREATE TABLE IF NOT EXISTS assets (
+    hash      TEXT PRIMARY KEY,
+    ext       TEXT,
     mime_type TEXT,
     width     INTEGER,
-    height    INTEGER,
-    UNIQUE(source_id, kind, hash)
+    height    INTEGER
 );
 
-CREATE TABLE IF NOT EXISTS sample_origins (
-    id               INTEGER PRIMARY KEY,
-    dedupe_key       TEXT UNIQUE,
-    sample_id        INTEGER NOT NULL REFERENCES samples(id) ON DELETE CASCADE,
-    source_id        INTEGER REFERENCES sources(id) ON DELETE SET NULL,
-    parent_sample_id INTEGER REFERENCES samples(id) ON DELETE SET NULL,
-    method           TEXT NOT NULL,
-    source_start_ms  INTEGER,
-    source_end_ms    INTEGER,
-    captured_at      INTEGER,
-    notes            TEXT
+CREATE TABLE IF NOT EXISTS source_assets (
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    origin    TEXT NOT NULL,
+    role      TEXT NOT NULL,
+    hash      TEXT NOT NULL REFERENCES assets(hash),
+    position  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (source_id, origin, role, hash)
 );
 
-CREATE INDEX IF NOT EXISTS idx_sample_origins_sample ON sample_origins(sample_id);
-CREATE INDEX IF NOT EXISTS idx_sample_origins_source ON sample_origins(source_id);
+CREATE TABLE IF NOT EXISTS captures (
+    id          INTEGER PRIMARY KEY,
+    uid         TEXT NOT NULL UNIQUE,
+    medium      TEXT NOT NULL,
+    ref         TEXT,
+    url         TEXT,
+    title       TEXT,
+    uploader    TEXT,
+    captured_at INTEGER,
+    thumb_hash  TEXT REFERENCES assets(hash),
+    source_id   INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+    track_title TEXT,
+    track_pos   TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_captures_ref
+    ON captures(medium, ref) WHERE ref IS NOT NULL;
+
+-- A wire id that converged onto another source or capture (spec §3.3).
+CREATE TABLE IF NOT EXISTS provenance_uid_aliases (
+    uid       TEXT NOT NULL,
+    entity    TEXT NOT NULL,
+    target_id INTEGER NOT NULL,
+    PRIMARY KEY (entity, uid)
+);
+
+CREATE TABLE IF NOT EXISTS sample_sources (
+    sample_id   INTEGER NOT NULL REFERENCES samples(id) ON DELETE CASCADE,
+    origin      TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    source_id   INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    track_title TEXT,
+    track_pos   TEXT,
+    PRIMARY KEY (sample_id, origin, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_sample_sources_source ON sample_sources(source_id);
+
+CREATE TABLE IF NOT EXISTS sample_captures (
+    sample_id  INTEGER NOT NULL REFERENCES samples(id) ON DELETE CASCADE,
+    origin     TEXT NOT NULL,
+    capture_id INTEGER NOT NULL REFERENCES captures(id) ON DELETE CASCADE,
+    start_ms   INTEGER,
+    end_ms     INTEGER,
+    PRIMARY KEY (sample_id, origin)
+);
+CREATE INDEX IF NOT EXISTS idx_sample_captures_capture ON sample_captures(capture_id);
+
+CREATE TABLE IF NOT EXISTS sample_derivations (
+    sample_id    INTEGER PRIMARY KEY REFERENCES samples(id) ON DELETE CASCADE,
+    method       TEXT NOT NULL,
+    parent_hash  TEXT,
+    parent_title TEXT,
+    start_frame  INTEGER,
+    end_frame    INTEGER,
+    sample_rate  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_sample_derivations_parent ON sample_derivations(parent_hash);
+
+-- Derived (spec §3.2): one row per source kind, and kind '' for the capture.
+CREATE TABLE IF NOT EXISTS sample_effective (
+    sample_id  INTEGER NOT NULL REFERENCES samples(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,
+    source_id  INTEGER,
+    capture_id INTEGER,
+    PRIMARY KEY (sample_id, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_sample_effective_source ON sample_effective(source_id);
+
+CREATE TABLE IF NOT EXISTS sample_aliases (
+    sample_id INTEGER NOT NULL REFERENCES samples(id) ON DELETE CASCADE,
+    scheme    TEXT NOT NULL,
+    value     TEXT NOT NULL,
+    PRIMARY KEY (scheme, value)
+);
 
 CREATE TABLE IF NOT EXISTS packs (
     id   INTEGER PRIMARY KEY,
@@ -143,17 +251,6 @@ CREATE TABLE IF NOT EXISTS pack_members (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pack_members_hash ON pack_members(hash);
-
-CREATE TABLE IF NOT EXISTS source_metadata_guesses (
-    id         INTEGER PRIMARY KEY,
-    source_id  INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    field      TEXT NOT NULL,
-    value      TEXT NOT NULL,
-    method     TEXT NOT NULL,
-    confidence REAL NOT NULL,
-    accepted   INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(source_id, field, value, method)
-);
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +333,10 @@ struct PacksFile {
     packs: Vec<Pack>,
 }
 
+/// The directory of source images beside `samples.db`, each named
+/// `<sha256 of its bytes>.<ext>`.
+pub const ASSETS_DIR: &str = "sample-assets";
+
 /// The file name of the packs beside `samples.db`.
 pub const PACKS_FILE: &str = "sample-packs.json";
 
@@ -253,12 +354,6 @@ pub struct RegionOrigin {
     pub sample_rate: u32,
 }
 
-impl RegionOrigin {
-    fn ms(&self, frame: u64) -> i64 {
-        (frame as f64 * 1000.0 / f64::from(self.sample_rate.max(1))).round() as i64
-    }
-}
-
 /// A region sample's parent as the library knows it now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegionInfo {
@@ -269,9 +364,19 @@ pub struct RegionInfo {
     pub parent_in_library: bool,
 }
 
-/// The `sample_origins.method` of a region, and the browser's origin facet
-/// that filters to them.
+/// The `sample_derivations.method` of a region, and the browser's origin
+/// facet that filters to them.
 pub const REGION_METHOD: &str = "region";
+
+/// A filter `source/<wire id>` keeps the samples that resolve to that source.
+pub const SOURCE_FILTER_PREFIX: &str = "source/";
+/// A filter `capture/<wire id>` keeps the samples that came through it.
+pub const CAPTURE_FILTER_PREFIX: &str = "capture/";
+/// A filter `unsourced/<kind>` keeps the samples with no source of that kind.
+pub const UNSOURCED_FILTER_PREFIX: &str = "unsourced/";
+/// A filter `made/<method>` keeps the samples derived that way (`freeze`,
+/// `resample`, `region`). Bare `region` is the older spelling of one.
+pub const MADE_FILTER_PREFIX: &str = "made/";
 
 /// An origin filter `pack/<name>` keeps a pack's members.
 pub const PACK_FILTER_PREFIX: &str = "pack/";
@@ -306,6 +411,45 @@ enum UserFact {
     SetTitle {
         hash: String,
         title: Option<String>,
+    },
+    /// A source's facts as the user states them (spec §5.1).
+    Source(SourceFact),
+    Capture(CaptureFact),
+    /// Link `hash` to a source of `source_kind`; a null `source` clears it.
+    SetSource {
+        hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_kind: Option<String>,
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        track_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        track_pos: Option<String>,
+    },
+    /// Link `hash` to a capture; a null `capture` clears it.
+    SetCapture {
+        hash: String,
+        capture: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_ms: Option<i64>,
+    },
+    MergeSource {
+        from: String,
+        into: String,
+    },
+    Alias {
+        hash: String,
+        scheme: String,
+        value: String,
+    },
+    /// The sample was made from another one whose identity is not known (a
+    /// freeze or resample from before parents were recorded). A region
+    /// states its parent on the `sample` fact instead.
+    Derivation {
+        hash: String,
+        method: String,
     },
     /// A fact written by a newer build; replay skips it.
     #[serde(other)]
@@ -385,12 +529,23 @@ impl SampleDb {
             })?
             .collect::<Result<Vec<_>>>()?;
         let regions: i64 = self.conn.query_row(
-            "SELECT COUNT(DISTINCT sample_id) FROM sample_origins WHERE method = ?",
+            "SELECT COUNT(*) FROM sample_derivations WHERE method = ?",
             params![REGION_METHOD],
             |row| row.get(0),
         )?;
         if regions > 0 {
             origins.push(TagFacet { name: REGION_METHOD.to_string(), count: regions as usize, selected: false });
+        }
+        let mut made = self.conn.prepare(
+            "SELECT method, COUNT(*) FROM sample_derivations WHERE method != ? GROUP BY method ORDER BY method",
+        )?;
+        for row in made.query_map(params![REGION_METHOD], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))? {
+            let (method, count) = row?;
+            origins.push(TagFacet {
+                name: format!("{MADE_FILTER_PREFIX}{method}"),
+                count: count.max(0) as usize,
+                selected: false,
+            });
         }
         Ok(origins)
     }
@@ -694,7 +849,7 @@ impl SampleDb {
     }
 
     /// [`Self::insert_sample_with_tags`] for audio cut from another sample:
-    /// also records where it came from (`sample_origins`, method `region`).
+    /// also records where it came from (`sample_derivations`, method `region`).
     pub fn insert_region_sample(
         &mut self,
         hash: &str,
@@ -748,9 +903,12 @@ impl SampleDb {
             insert_tag_contribution(&tx, sample_id, tag, "user")?;
         }
         if let Some(region) = region {
-            insert_region_origin(&tx, sample_id, region)?;
+            provenance::insert_region(&tx, sample_id, region)?;
         }
         tx.commit()?;
+        if region.is_some() {
+            provenance::refresh_effective(&self.conn)?;
+        }
         Ok(true)
     }
 
@@ -858,18 +1016,17 @@ impl SampleDb {
 
     /// Where the sample `hash` was cut from, when it is a region.
     pub fn region_for(&self, hash: &str) -> Result<Option<RegionInfo>> {
-        let notes: Option<String> = self
+        let origin = self
             .conn
             .query_row(
-                "SELECT o.notes FROM sample_origins o JOIN samples s ON s.id = o.sample_id \
-                 WHERE s.hash = ? AND o.method = ? ORDER BY o.id LIMIT 1",
+                "SELECT d.parent_hash, d.parent_title, d.start_frame, d.end_frame, d.sample_rate \
+                 FROM sample_derivations d JOIN samples s ON s.id = d.sample_id \
+                 WHERE s.hash = ? AND d.method = ? AND d.parent_hash IS NOT NULL",
                 params![hash.trim(), REGION_METHOD],
-                |row| row.get(0),
+                provenance::region_from_row,
             )
-            .optional()?
-            .flatten();
-        let Some(origin) = notes.and_then(|notes| serde_json::from_str::<RegionOrigin>(&notes).ok())
-        else {
+            .optional()?;
+        let Some(origin) = origin else {
             return Ok(None);
         };
         let parent: Option<Option<String>> = self
@@ -892,22 +1049,17 @@ impl SampleDb {
     /// `(region hash, origin)`.
     pub fn regions_of(&self, parent_hash: &str) -> Result<Vec<(String, RegionOrigin)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.hash, o.notes FROM sample_origins o JOIN samples s ON s.id = o.sample_id \
-             WHERE o.method = ? ORDER BY o.source_start_ms, s.hash",
+            "SELECT d.parent_hash, d.parent_title, d.start_frame, d.end_frame, d.sample_rate, s.hash \
+             FROM sample_derivations d JOIN samples s ON s.id = d.sample_id \
+             WHERE d.method = ? AND d.parent_hash = ? COLLATE NOCASE \
+             ORDER BY d.start_frame, s.hash",
         )?;
-        let rows = stmt.query_map(params![REGION_METHOD], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
-        let mut regions = Vec::new();
-        for row in rows {
-            let (hash, notes) = row?;
-            if let Some(origin) = notes.and_then(|n| serde_json::from_str::<RegionOrigin>(&n).ok()) {
-                if origin.parent_hash.eq_ignore_ascii_case(parent_hash.trim()) {
-                    regions.push((hash, origin));
-                }
-            }
-        }
-        Ok(regions)
+        let regions = stmt
+            .query_map(params![REGION_METHOD, parent_hash.trim()], |row| {
+                Ok((row.get::<_, String>(5)?, provenance::region_from_row(row)?))
+            })?
+            .collect();
+        regions
     }
 
     pub fn add_tag(&self, hash: &str, tag: &str) -> Result<()> {
@@ -1032,108 +1184,6 @@ impl SampleDb {
         tx.commit()
     }
 
-    pub fn validate_source_merge(
-        &self,
-        source: &crate::sample_manifest::PackageSource,
-    ) -> Result<()> {
-        let mut matched: HashSet<i64> = HashSet::new();
-        for reference in &source.refs {
-            if let Some(id) = self.conn.query_row(
-                "SELECT source_id FROM source_refs WHERE provider = ? AND ref_kind = ? AND ref_value = ?",
-                params![reference.provider, reference.ref_kind, reference.ref_value], |row| row.get(0),
-            ).optional()? { matched.insert(id); }
-        }
-        if matched.len() > 1 {
-            Err(rusqlite::Error::InvalidParameterName(format!(
-                "source {} references multiple existing sources",
-                source.id
-            )))
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn contribute_source(
-        &mut self,
-        origin: &str,
-        source: &crate::sample_manifest::PackageSource,
-    ) -> Result<i64> {
-        self.validate_source_merge(source)?;
-        let mut matched: HashSet<i64> = HashSet::new();
-        for reference in &source.refs {
-            if let Some(id) = self.conn.query_row(
-                "SELECT source_id FROM source_refs WHERE provider = ? AND ref_kind = ? AND ref_value = ?",
-                params![reference.provider, reference.ref_kind, reference.ref_value], |row| row.get(0),
-            ).optional()? { matched.insert(id); }
-        }
-        let tx = self.conn.transaction()?;
-        let source_id = if let Some(id) = matched.into_iter().next() {
-            id
-        } else if let Some(id) = tx
-            .query_row(
-                "SELECT source_id FROM package_sources WHERE origin = ? AND wire_id = ?",
-                params![origin, source.id],
-                |row| row.get(0),
-            )
-            .optional()?
-        {
-            id
-        } else {
-            tx.execute(
-                "INSERT INTO sources(kind, title, release_title) VALUES ('package', ?, ?)",
-                params![source.title, source.release_title],
-            )?;
-            tx.last_insert_rowid()
-        };
-        tx.execute(
-            "INSERT INTO package_sources(origin, wire_id, source_id) VALUES (?, ?, ?) \
-             ON CONFLICT(origin, wire_id) DO UPDATE SET source_id = excluded.source_id",
-            params![origin, source.id, source_id],
-        )?;
-        tx.execute(
-            "UPDATE sources SET title = COALESCE(?, title), release_title = COALESCE(?, release_title) WHERE id = ?",
-            params![source.title, source.release_title, source_id],
-        )?;
-        for contributor in &source.contributors {
-            tx.execute(
-                "INSERT OR IGNORE INTO source_contributors(source_id, role, name) VALUES (?, ?, ?)",
-                params![source_id, contributor.role, contributor.name],
-            )?;
-        }
-        for reference in &source.refs {
-            tx.execute(
-                "INSERT OR IGNORE INTO source_refs(source_id, provider, ref_kind, ref_value, url) VALUES (?, ?, ?, ?, ?)",
-                params![source_id, reference.provider, reference.ref_kind, reference.ref_value, reference.url],
-            )?;
-        }
-        for asset in &source.assets {
-            tx.execute(
-                "INSERT OR IGNORE INTO source_assets(source_id, kind, hash, path, mime_type) VALUES (?, ?, ?, ?, ?)",
-                params![source_id, asset.kind, asset.hash, asset.path, asset.mime_type],
-            )?;
-        }
-        tx.commit()?;
-        Ok(source_id)
-    }
-
-    pub fn associate_package_source(&self, hash: &str, origin: &str, wire_id: &str) -> Result<()> {
-        let Some(sample_id) = self.sample_id(hash)? else {
-            return Ok(());
-        };
-        let source_id: i64 = self.conn.query_row(
-            "SELECT source_id FROM package_sources WHERE origin = ? AND wire_id = ?",
-            params![origin, wire_id],
-            |row| row.get(0),
-        )?;
-        let dedupe = format!("{origin}:{hash}:{wire_id}");
-        self.conn.execute(
-            "INSERT INTO sample_origins(dedupe_key, sample_id, source_id, method) VALUES (?, ?, ?, 'package') \
-             ON CONFLICT(dedupe_key) DO UPDATE SET source_id = excluded.source_id",
-            params![dedupe, sample_id, source_id],
-        )?;
-        Ok(())
-    }
-
     pub fn remove_origin(&mut self, origin: &str, sample_dir: &Path) -> Result<()> {
         let tx = self.conn.transaction()?;
         let sample_ids: Vec<i64> = {
@@ -1144,22 +1194,7 @@ impl SampleDb {
                 .collect::<Result<_>>()?;
             ids
         };
-        let source_ids: Vec<i64> = {
-            let mut stmt =
-                tx.prepare("SELECT DISTINCT source_id FROM package_sources WHERE origin = ?")?;
-            let ids = stmt
-                .query_map(params![origin], |row| row.get(0))?
-                .collect::<Result<_>>()?;
-            ids
-        };
-        tx.execute(
-            "DELETE FROM sample_origins WHERE method = 'package' AND dedupe_key LIKE ? ESCAPE '\\'",
-            params![format!("{}:%", escape_like(origin))],
-        )?;
-        tx.execute(
-            "DELETE FROM package_sources WHERE origin = ?",
-            params![origin],
-        )?;
+        provenance::retract_origin(&tx, origin)?;
         tx.execute(
             "DELETE FROM sample_provenance WHERE origin = ?",
             params![origin],
@@ -1200,14 +1235,7 @@ impl SampleDb {
                 tx.execute("DELETE FROM samples WHERE id = ?", params![sample_id])?;
             }
         }
-        for source_id in source_ids {
-            tx.execute(
-                "DELETE FROM sources WHERE id = ? \
-                 AND NOT EXISTS (SELECT 1 FROM package_sources WHERE source_id = ?) \
-                 AND NOT EXISTS (SELECT 1 FROM sample_origins WHERE source_id = ?)",
-                params![source_id, source_id, source_id],
-            )?;
-        }
+        provenance::refresh_effective(&tx)?;
         tx.commit()?;
         for hash in removed_hashes {
             let _ = fs::remove_file(sample_dir.join(format!("{hash}.wav")));
@@ -1216,13 +1244,24 @@ impl SampleDb {
     }
 
     fn append_user_fact(&self, fact: &UserFact) -> Result<()> {
+        self.append_user_facts(std::slice::from_ref(fact))
+    }
+
+    /// Append `facts` to the journal as one write and one sync.
+    fn append_user_facts(&self, facts: &[UserFact]) -> Result<()> {
         let Some(path) = &self.journal_path else {
             return Ok(());
         };
+        if facts.is_empty() {
+            return Ok(());
+        }
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(sql_io_error)?;
-        let mut encoded = serde_json::to_vec(fact).map_err(sql_json_error)?;
-        encoded.push(b'\n');
+        let mut encoded = Vec::new();
+        for fact in facts {
+            serde_json::to_writer(&mut encoded, fact).map_err(sql_json_error)?;
+            encoded.push(b'\n');
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1239,7 +1278,9 @@ impl SampleDb {
         let Some(path) = &self.journal_path else {
             return Ok(());
         };
-        let tmp = path.with_extension("jsonl.tmp");
+        // Named for this process: several may open a fresh library at once
+        // (a test run does), and each must rename a file that is still there.
+        let tmp = path.with_extension(format!("jsonl.{}.tmp", std::process::id()));
         let file = File::create(&tmp).map_err(sql_io_error)?;
         let mut writer = BufWriter::new(file);
         let mut stmt = self.conn.prepare(
@@ -1327,6 +1368,7 @@ impl SampleDb {
         let mut reader = BufReader::new(file);
         let mut line = String::new();
         let mut line_number = 0usize;
+        let mut applied = 0usize;
         loop {
             line.clear();
             if reader.read_line(&mut line).map_err(sql_io_error)? == 0 {
@@ -1343,6 +1385,19 @@ impl SampleDb {
                 ))
             })?;
             self.apply_user_fact(fact)?;
+            applied += 1;
+        }
+        // Every open comes through here, and most replay nothing. Rebuild the
+        // derived table only when a fact changed its inputs, or when it has
+        // never been built (a database from before the table existed).
+        let unbuilt = || -> Result<bool> {
+            self.conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM sample_effective)", [], |row| row.get(0))
+        };
+        if applied > 0 || unbuilt()? {
+            provenance::refresh_effective(&self.conn)?;
+        }
+        if applied == 0 && reader.stream_position().map_err(sql_io_error)? == offset {
+            return Ok(());
         }
         let replayed_to = reader.stream_position().map_err(sql_io_error)?;
         self.conn.execute(
@@ -1399,7 +1454,7 @@ impl SampleDb {
                     params![favorited as i64, id],
                 )?;
                 if let Some(region) = &region {
-                    insert_region_origin(&self.conn, id, region)?;
+                    provenance::insert_region(&self.conn, id, region)?;
                 }
                 refresh_sample_title(&self.conn, id)?;
             }
@@ -1431,6 +1486,40 @@ impl SampleDb {
                     }
                     refresh_sample_title(&self.conn, id)?;
                 }
+            }
+            // A fact with no wire id names nothing and is skipped.
+            UserFact::Source(fact) => {
+                if !fact.id.trim().is_empty() {
+                    provenance::upsert_source(&self.conn, fact.layer_origin(), &fact)?;
+                }
+            }
+            UserFact::Capture(fact) => {
+                if !fact.id.trim().is_empty() {
+                    provenance::upsert_capture(&self.conn, &fact)?;
+                }
+            }
+            UserFact::SetSource { hash, source_kind, source, track_title, track_pos } => {
+                provenance::link_source(
+                    &self.conn,
+                    &hash,
+                    "user",
+                    source_kind.as_deref(),
+                    source.as_deref(),
+                    track_title.as_deref(),
+                    track_pos.as_deref(),
+                )?;
+            }
+            UserFact::SetCapture { hash, capture, start_ms, end_ms } => {
+                provenance::link_capture(&self.conn, &hash, "user", capture.as_deref(), start_ms, end_ms)?;
+            }
+            UserFact::MergeSource { from, into } => {
+                provenance::merge_source_uids(&self.conn, &from, &into)?;
+            }
+            UserFact::Alias { hash, scheme, value } => {
+                provenance::insert_alias(&self.conn, &hash, &scheme, &value)?;
+            }
+            UserFact::Derivation { hash, method } => {
+                provenance::insert_unparented_derivation(&self.conn, &hash, &method)?;
             }
             UserFact::Unknown => {}
         }
@@ -1500,7 +1589,9 @@ struct QueriedSample {
 
 pub fn initialize_connection(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    provenance::retire_legacy_tables(conn)?;
     conn.execute_batch(SCHEMA_SQL)?;
+    provenance::migrate_from_legacy(conn)?;
     Ok(())
 }
 
@@ -1574,27 +1665,36 @@ fn normalize_fact_tags(tags: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn escape_like(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-}
-
 /// Each origin narrows the rows to samples carrying it. Two are not
 /// provenances: `region` (the samples cut from another one) and
 /// `pack/<name>` (a pack's members).
-fn append_origin_filter(sql: &mut String, values: &mut Vec<String>, origins: &[&str]) {
+pub(crate) fn append_origin_filter(sql: &mut String, values: &mut Vec<String>, origins: &[&str]) {
     for origin in origins
         .iter()
         .map(|origin| origin.trim())
         .filter(|origin| !origin.is_empty())
     {
         if origin == REGION_METHOD {
-            sql.push_str(" AND EXISTS (SELECT 1 FROM sample_origins so_filter WHERE so_filter.sample_id = s.id AND so_filter.method = ?)");
+            sql.push_str(" AND EXISTS (SELECT 1 FROM sample_derivations sd_filter WHERE sd_filter.sample_id = s.id AND sd_filter.method = ?)");
         } else if let Some(hash) = origin.strip_prefix(SAMPLE_FILTER_PREFIX) {
             sql.push_str(" AND s.hash = ?");
             values.push(hash.to_ascii_lowercase());
+            continue;
+        } else if let Some(uid) = origin.strip_prefix(SOURCE_FILTER_PREFIX) {
+            sql.push_str(" AND EXISTS (SELECT 1 FROM sample_effective se_filter JOIN sources so_filter ON so_filter.id = se_filter.source_id WHERE se_filter.sample_id = s.id AND so_filter.uid = ?)");
+            values.push(uid.to_string());
+            continue;
+        } else if let Some(uid) = origin.strip_prefix(CAPTURE_FILTER_PREFIX) {
+            sql.push_str(" AND EXISTS (SELECT 1 FROM sample_effective se_filter JOIN captures c_filter ON c_filter.id = se_filter.capture_id WHERE se_filter.sample_id = s.id AND c_filter.uid = ?)");
+            values.push(uid.to_string());
+            continue;
+        } else if let Some(kind) = origin.strip_prefix(UNSOURCED_FILTER_PREFIX) {
+            sql.push_str(" AND NOT EXISTS (SELECT 1 FROM sample_effective se_filter WHERE se_filter.sample_id = s.id AND se_filter.kind = ? AND se_filter.source_id IS NOT NULL)");
+            values.push(kind.to_string());
+            continue;
+        } else if let Some(method) = origin.strip_prefix(MADE_FILTER_PREFIX) {
+            sql.push_str(" AND EXISTS (SELECT 1 FROM sample_derivations sd_filter WHERE sd_filter.sample_id = s.id AND sd_filter.method = ?)");
+            values.push(method.to_string());
             continue;
         } else if let Some(pack) = origin.strip_prefix(PACK_FILTER_PREFIX) {
             sql.push_str(" AND EXISTS (SELECT 1 FROM pack_members pm_filter JOIN packs p_filter ON p_filter.id = pm_filter.pack_id WHERE pm_filter.hash = s.hash AND p_filter.name = ?)");
@@ -1605,37 +1705,6 @@ fn append_origin_filter(sql: &mut String, values: &mut Vec<String>, origins: &[&
         }
         values.push(origin.to_string());
     }
-}
-
-/// The `sample_origins` row of a region (one per sample: the dedupe key is
-/// the sample's id, so replaying the journal does not duplicate it).
-fn insert_region_origin(conn: &Connection, sample_id: i64, region: &RegionOrigin) -> Result<()> {
-    let parent_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM samples WHERE hash = ?",
-            params![region.parent_hash],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let notes = serde_json::to_string(region).map_err(sql_json_error)?;
-    conn.execute(
-        "INSERT INTO sample_origins(dedupe_key, sample_id, parent_sample_id, method, \
-         source_start_ms, source_end_ms, captured_at, notes) \
-         VALUES (?, ?, ?, ?, ?, ?, unixepoch(), ?) \
-         ON CONFLICT(dedupe_key) DO UPDATE SET parent_sample_id = excluded.parent_sample_id, \
-         source_start_ms = excluded.source_start_ms, source_end_ms = excluded.source_end_ms, \
-         notes = excluded.notes",
-        params![
-            format!("{REGION_METHOD}:{sample_id}"),
-            sample_id,
-            parent_id,
-            REGION_METHOD,
-            region.ms(region.start_frame),
-            region.ms(region.end_frame),
-            notes,
-        ],
-    )?;
-    Ok(())
 }
 
 fn sql_io_error(error: std::io::Error) -> rusqlite::Error {
@@ -1695,7 +1764,7 @@ pub fn unique_sample_path_for_title(title: &str) -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn sqlite_like_contains_pattern(text: &str) -> String {
+pub(crate) fn sqlite_like_contains_pattern(text: &str) -> String {
     let mut pattern = String::with_capacity(text.len() + 2);
     pattern.push('%');
     for ch in text.chars() {
@@ -1711,7 +1780,7 @@ fn sqlite_like_contains_pattern(text: &str) -> String {
     pattern
 }
 
-fn append_browser_sample_filter(
+pub(crate) fn append_browser_sample_filter(
     sql: &mut String,
     values: &mut Vec<String>,
     include_tags: &[&str],

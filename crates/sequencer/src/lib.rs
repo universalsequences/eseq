@@ -99,6 +99,7 @@ pub use runtime::{accumulator, generator, graph, process};
 pub mod package_export;
 pub mod package_install;
 pub mod package_samples;
+pub mod import_plan;
 pub mod sample_db;
 pub mod sample_import;
 pub mod sample_manifest;
