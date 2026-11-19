@@ -140,7 +140,10 @@ def main():
         if r["engine"] in CHECKSUM_EXEMPT:
             continue
         want = ref[r["workload"]]
-        if abs(r["checksum"] - want) > 1e-3 * max(1.0, abs(want)):
+        # Exact: every engine runs the same kernels on the same inputs in a
+        # fixed per-node order, so the sum is bit-identical. A looser bound
+        # once hid a stale-buffer race that moved it in the fifth digit.
+        if r["checksum"] != want:
             bad += 1
             print(f"CHECKSUM MISMATCH {r['engine']} {r['variant']} "
                   f"{r['workload']} t={r['threads']}: {r['checksum']} vs {want}")
