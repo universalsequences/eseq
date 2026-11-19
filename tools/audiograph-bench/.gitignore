@@ -1,0 +1,4 @@
+third_party/
+build/
+results/*.log
+results/smoke.json
