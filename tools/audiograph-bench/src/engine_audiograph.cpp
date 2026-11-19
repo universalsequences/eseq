@@ -44,6 +44,8 @@ int bench_audiograph_dac(LiveGraph *lg);
 int bench_audiograph_node_count(LiveGraph *lg);
 int bench_audiograph_order_count(LiveGraph *lg);
 int bench_audiograph_total_jobs(LiveGraph *lg);
+void bench_audiograph_profile_tick(void);
+void bench_audiograph_profile_report(void);
 }
 
 namespace bench {
@@ -111,9 +113,16 @@ struct Audiograph final : Engine {
     }
   }
 
-  void process(float *out, int n) override { process_next_block(lg, out, n); }
+  bool profile = getenv("AGBENCH_PROFILE") != nullptr;
+  void process(float *out, int n) override {
+    process_next_block(lg, out, n);
+    if (profile)
+      bench_audiograph_profile_tick();
+  }
 
   void shutdown() override {
+    if (profile)
+      bench_audiograph_profile_report();
     if (getenv("AGBENCH_DEBUG"))
       fprintf(stderr, "audiograph: serial plan %d of %d jobs\n",
               bench_audiograph_order_count(lg), bench_audiograph_total_jobs(lg));

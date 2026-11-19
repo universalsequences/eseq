@@ -15,7 +15,7 @@ from collections import defaultdict
 ORDER = [
     ("serial", ""), ("audiograph", ""),
     ("tracktion", "semhyb"), ("tracktion", "lwsem"), ("tracktion", "rt"),
-    ("taskflow", ""), ("rack", ""), ("rack", "rt"),
+    ("supernova", ""), ("ossia", ""), ("taskflow", ""), ("rack", ""), ("rack", "rt"),
 ]
 SHORT = {
     ("serial", ""): "no scheduler (1 thread)",
@@ -23,6 +23,8 @@ SHORT = {
     ("tracktion", "semhyb"): "Tracktion Graph · semHybrid",
     ("tracktion", "lwsem"): "Tracktion Graph · lwSemaphore",
     ("tracktion", "rt"): "Tracktion Graph · realTime",
+    ("supernova", ""): "supernova (SuperCollider)",
+    ("ossia", ""): "libossia (ossia score)",
     ("taskflow", ""): "Taskflow",
     ("rack", ""): "VCV Rack model",
     ("rack", "rt"): "VCV Rack model · RT workers",

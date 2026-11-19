@@ -9,10 +9,15 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 set(TP ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-set(AG ${CMAKE_CURRENT_SOURCE_DIR}/../../crates/sequencer/audiograph)
+# Overridable so an experiment can build against another copy of the sources.
+set(AG ${CMAKE_CURRENT_SOURCE_DIR}/../../crates/sequencer/audiograph CACHE PATH "audiograph sources")
 
 if(NOT EXISTS ${TP}/tracktion_engine/modules/juce/CMakeLists.txt OR
-   NOT EXISTS ${TP}/taskflow/taskflow/taskflow.hpp)
+   NOT EXISTS ${TP}/taskflow/taskflow/taskflow.hpp OR
+   NOT EXISTS ${TP}/supercollider/server/supernova/dsp_thread_queue/dsp_thread.hpp OR
+   NOT EXISTS ${TP}/nova-tt/nova-tt/pause.hpp OR
+   NOT EXISTS ${TP}/libossia/src/ossia/dataflow/exec_pool.hpp OR
+   NOT EXISTS ${TP}/boost/boost_1_88_0/boost/version.hpp)
   message(FATAL_ERROR "third_party is missing: run ./fetch_deps.sh first")
 endif()
 
@@ -25,6 +30,10 @@ add_library(audiograph STATIC
 target_include_directories(audiograph PUBLIC ${AG})
 set_target_properties(audiograph PROPERTIES C_STANDARD 11)
 target_compile_options(audiograph PRIVATE -O2 -pthread -w)
+# For scheduler experiments: extra -D for the audiograph sources only, e.g.
+#   cmake -B build -DAG_EXTRA_DEFS="AUDIOGRAPH_WORKER_EMPTY_SPINS=1024"
+set(AG_EXTRA_DEFS "" CACHE STRING "extra compile definitions for audiograph")
+target_compile_definitions(audiograph PRIVATE ${AG_EXTRA_DEFS})
 
 # --- Tracktion Graph (via JUCE's module system) ------------------------------
 add_subdirectory(${TP}/tracktion_engine/modules/juce juce EXCLUDE_FROM_ALL)
@@ -46,6 +55,43 @@ target_compile_options(agbench PRIVATE -Werror=format)
 # the adapter is compiled the same way.
 set(CMAKE_OBJCXX_STANDARD 20)
 target_include_directories(agbench PRIVATE ${TP}/taskflow)
+
+# supernova and libossia each get their own object library because they need
+# different Boosts: supernova the subset SuperCollider vendors, libossia a
+# full release. SYSTEM: their warnings are not ours to fix.
+add_library(eng_supernova OBJECT src/engine_supernova.cpp)
+target_include_directories(eng_supernova SYSTEM PRIVATE
+  ${TP}/supercollider/server/supernova
+  ${TP}/supercollider/common
+  ${TP}/supercollider/include/common
+  ${TP}/supercollider/external_libraries/boost
+  ${TP}/supercollider/external_libraries/boost_sync/include
+  ${TP}/nova-tt)
+
+# libossia's parallel executor shares a header with its graph classes, which
+# need the whole library. Cut the header where those begin.
+file(READ ${TP}/libossia/src/ossia/dataflow/graph/graph_parallel_impl.hpp OSSIA_PAR)
+string(FIND "${OSSIA_PAR}" "#include <ossia/dataflow/graph/graph_static.hpp>" OSSIA_CUT)
+if(OSSIA_CUT LESS 0)
+  message(FATAL_ERROR "graph_parallel_impl.hpp no longer has the expected split point")
+endif()
+string(SUBSTRING "${OSSIA_PAR}" 0 ${OSSIA_CUT} OSSIA_PAR_HEAD)
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/ossia_gen/ossia_parallel_head.hpp "${OSSIA_PAR_HEAD}")
+
+add_library(eng_ossia OBJECT src/engine_ossia.cpp)
+target_include_directories(eng_ossia PRIVATE src/ossia_shim src)
+target_include_directories(eng_ossia SYSTEM PRIVATE
+  ${CMAKE_CURRENT_BINARY_DIR}/ossia_gen
+  ${TP}/libossia/src
+  ${TP}/concurrentqueue
+  ${TP}/SmallFunction/smallfun/include
+  ${TP}/boost/boost_1_88_0)
+
+foreach(t eng_supernova eng_ossia)
+  target_compile_options(${t} PRIVATE -O3)
+endforeach()
+target_sources(agbench PRIVATE
+  $<TARGET_OBJECTS:eng_supernova> $<TARGET_OBJECTS:eng_ossia>)
 target_compile_definitions(agbench PRIVATE
   JUCE_WEB_BROWSER=0
   JUCE_USE_CURL=0

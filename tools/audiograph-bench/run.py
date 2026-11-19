@@ -29,6 +29,16 @@ ENGINES = [
     ("tracktion", "semhyb", "Tracktion Graph (lightweightSemHybrid pool, Tracktion Engine's choice)"),
     ("tracktion", "lwsem", "Tracktion Graph (lightweightSemaphore pool)"),
     ("tracktion", "rt", "Tracktion Graph (realTime pool, the player's default)"),
+    ("supernova", "", "supernova (SuperCollider's dsp_thread_queue)"),
+    ("ossia", "", "libossia (ossia score's parallel executor)"),
+]
+
+# libossia's pool never has fewer than two workers besides the caller.
+MIN_THREADS = {"ossia": 3}
+
+# Opt-in (--with-taskflow): a general-purpose task library, not an audio
+# engine. Its caller blocks on a future and it misses deadlines here.
+TASKFLOW = [
     ("taskflow", "", "Taskflow"),
 ]
 
@@ -75,6 +85,8 @@ def main():
     ap.add_argument("--name", default=None)
     ap.add_argument("--with-rack", action="store_true",
                     help="also run the (very slow) VCV Rack model")
+    ap.add_argument("--with-taskflow", action="store_true",
+                    help="also run Taskflow (general-purpose, not realtime)")
     ap.add_argument("--engines", default=None,
                     help="comma list of engines to run (default: all)")
     args = ap.parse_args()
@@ -96,7 +108,8 @@ def main():
         return (3000, 300) if mode == "paced" else (3000, 300)
 
     keep = set(args.engines.split(",")) if args.engines else None
-    engines = [x for x in ENGINES + (RACK if args.with_rack else [])
+    engines = [x for x in ENGINES + (TASKFLOW if args.with_taskflow else [])
+               + (RACK if args.with_rack else [])
                if keep is None or x[0] in keep]
     configs = []
     for w in workloads:
@@ -104,7 +117,8 @@ def main():
             configs.append(("serial", "", w, 1, m))
             for (e, v, _) in engines:
                 for t in threads:
-                    configs.append((e, v, w, t, m))
+                    if t >= MIN_THREADS.get(e, 1):
+                        configs.append((e, v, w, t, m))
 
     rows = []
     rng = random.Random(1234)

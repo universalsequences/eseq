@@ -269,6 +269,8 @@ Engine *make_serial();
 Engine *make_audiograph();
 Engine *make_tracktion();
 Engine *make_taskflow();
+Engine *make_supernova();
+Engine *make_ossia();
 Engine *make_rack();
 
 } // namespace bench

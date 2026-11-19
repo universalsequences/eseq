@@ -128,6 +128,10 @@ int main(int argc, char **argv) {
     e = make_tracktion();
   else if (engine == "taskflow")
     e = make_taskflow();
+  else if (engine == "supernova")
+    e = make_supernova();
+  else if (engine == "ossia")
+    e = make_ossia();
   else if (engine == "rack")
     e = make_rack();
   else {

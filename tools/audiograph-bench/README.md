@@ -27,7 +27,9 @@ process's realtime threads compete directly with the ones being measured.
 |---|---|---|
 | `audiograph` | this repo, built with the sequencer crate's `-O2` | per-node atomic pending counts, one bounded lock-free MPMC ready queue, caller helps; workers park on a semaphore |
 | `tracktion` | Tracktion Graph's `LockFreeMultiThreadedNodePlayer` (the engine inside Waveform) | the same family: atomic input counters + lock-free MPMC queue + caller helps; additionally runs a node's last successor inline. Six selectable worker-wait strategies |
-| `taskflow` | Taskflow, a general work-stealing task-graph executor | per-worker deques with stealing. Not audio-specific: the caller blocks on a future |
+| `supernova` | SuperCollider's parallel server: its own `dsp_thread_queue` headers, compiled in | atomic activation counts; a finished node runs its first ready successor itself and pushes the rest onto a lock-free stack. Helpers get one semaphore post per block and busy-wait with a pause back-off inside it |
+| `ossia` | libossia (ossia score): its own parallel executor and worker pool headers, compiled in. 3+ threads only | atomic dependency counts; every ready node goes through one shared lock-free queue, and every submit wakes all sleepers. Caller co-runs. Built to replace cpp-taskflow |
+| `taskflow` (opt-in, `./run.py --with-taskflow`) | Taskflow, a general work-stealing task-graph executor | per-worker deques with stealing. Not an audio engine: the caller blocks on a future, and it misses deadlines here |
 | `rack` (opt-in, `./run.py --with-rack`) | VCV Rack v2's engine loop, ported from `src/engine/Engine.cpp` | no DAG scheduling. Whole patch advances one sample at a time; threads race through a shared module index and meet at two spin barriers per sample; a cable is a one-sample delay |
 | `serial` | nothing — kernels in topological order on one thread | the floor: pure DSP cost |
 
@@ -44,12 +46,10 @@ engines' helpers get, to separate the model's cost from that omission.
 
 - **JUCE `AudioProcessorGraph`** — single-threaded: it flattens the graph to a
   linear list of render ops run on the audio thread.
-- **SuperCollider supernova, JACK2, PipeWire, Ardour** — real parallel audio
-  graph executors, but they are servers/applications whose schedulers are not
-  separable libraries; a comparison would measure IPC or the host, not the
-  scheduler.
-- **libossia** — its parallel graph executor is the same counter-plus-pool
-  pattern on a private task pool; heavy to build standalone.
+- **JACK2, PipeWire, Ardour** — real parallel audio graph executors, but
+  their schedulers are not separable from the server or session (Ardour's
+  works at whole-route granularity); a comparison would measure IPC or the
+  host, not the scheduler.
 - **Faust `-sch`** — compiles one DSP program to a work-stealing task graph.
   It fuses and vectorises the DSP itself, so it cannot run "the same kernels".
 - **Rust (`aetherdsp-core`, `knyst`, `fundsp`, `firewheel`, …)** — single
@@ -76,10 +76,11 @@ engines' helpers get, to separate the model's cost from that omission.
   an IO thread, and creates an **audio workgroup** (`AudioWorkIntervalCreate`)
   that it brackets each block with. audiograph and Tracktion join their
   workers to it through their own public APIs, as they do under a real device;
-  Taskflow's workers are joined by hand so it is not handicapped.
+  supernova's, libossia's and Taskflow's helpers are given the same realtime
+  policy and joined by hand so they are not handicapped.
 - `--threads N` is the total number of threads allowed to run DSP. For
-  engines where the caller helps (audiograph, Tracktion, Rack) that is the
-  caller plus N−1 workers; Taskflow gets N workers because its caller blocks.
+  engines where the caller helps (audiograph, Tracktion, supernova, libossia,
+  Rack) that is the caller plus N−1 workers; Taskflow gets N workers because its caller blocks.
 - One process per configuration, order shuffled per repetition.
 - 3000 timed blocks after 300 warm-up blocks. p50/p99 are medians across
   repetitions, max is the worst block in any repetition.
@@ -94,6 +95,14 @@ engines' helpers get, to separate the model's cost from that omission.
   cost; the `mixer` workload is the closest stand-in.
 - Tracktion Graph is driven through its public `Node` API with a custom node,
   not through a full Tracktion Engine `Edit`.
+- supernova and libossia are represented by their scheduler headers, compiled
+  unmodified, driving this harness's kernels — not by scsynth or score.
+  libossia's node type and thread-setup functions are stand-ins
+  (`src/ossia_shim/`, top of `src/engine_ossia.cpp`).
+- Output checksums must match the serial reference exactly. An earlier 1e-3
+  tolerance hid a stale-buffer race in audiograph (fixed in `5daef0ee3`);
+  the `fm` 8-thread audiograph rows in `results/idle*-paced.json` predate
+  the fix and their checksums differ in the fifth digit.
 - The Rack entry is a port of its engine loop, not Rack. Rack is designed for
   tens of heavyweight per-sample modules; thousands of tiny nodes is far
   outside that regime, and its numbers here say so rather than anything about
@@ -107,7 +116,9 @@ no-scheduler floor moves 5–10% between sessions.
 
 | file | what |
 |---|---|
-| `results/REPORT-idle2.md`, `idle2-paced.json` | **Current numbers** (2026-11-19, quiet machine, 5 repetitions), after the scheduler changes below |
+| `results/REPORT-gap-warm.md`, `gap-warm-paced.json` | All five engines (2026-11-19, 4 repetitions, background load holding the machine in its fast state). Taken BEFORE the precomputed counter reset and the source cursor, so audiograph's `fm` and `chains` rows are slower than the current code |
+| `results/REPORT-engines.md`, `engines-paced.json` | First matrix with supernova and libossia, before any of the second round of changes |
+| `results/REPORT-idle2.md`, `idle2-paced.json` | Three engines only (2026-11-19, quiet machine, 5 repetitions), after the first round of scheduler changes |
 | `results/REPORT-idle.md`, `idle-paced.json`, `idle-flat.json` | Same build an hour earlier while Spotlight was indexing (load average 21–28). Agrees in direction; includes the flat-out matrix |
 | `results/REPORT-baseline.md`, `baseline-*.json` | Before the scheduler changes (2026-11-18) |
 | `results/item{1,3,4}-*.json` | One change at a time, measured on a busy machine; read with `compare.py` |
@@ -125,6 +136,31 @@ The scheduler changes measured here, all in `graph_engine.c`:
 (Item 2, per-worker queues with stealing, and item 5, choosing the worker
 count from measured cost, were not done.)
 
+A second round, against supernova:
+
+- **Deferred worker check-out** — a block returns when its jobs are done; the
+  wait for workers to leave moves to the start of the next block.
+- **128-byte cache lines on Apple Silicon** for the ring and shared counters.
+- **Two-phase callback wait** — a short spin before the audio thread's first
+  park after it last found work.
+- **Precomputed pending reset** — per-node start counts are cached with the
+  scheduling cache instead of derived from every node record each block.
+- **Source cursor** — source nodes are claimed from the source list, not
+  pushed through the ready queue. On `fm` at 8 threads: 533 → 403 µs
+  (supernova 528) and a quarter less CPU.
+
+Measured and rejected: longer worker spins, a flattened successor table,
+per-worker wake semaphores, a LIFO stack in place of the queue.
+
+### The machine has two states
+
+On an otherwise idle Mac, multi-threaded runs of **every** engine are slower
+in the tail (slowest 1% about 25% worse) than when something else is running;
+one-thread runs are unaffected. The likely cause is cores sleeping between
+blocks. Four low-priority `yes > /dev/null` processes pin the fast state.
+Comparisons between builds were made that way; say which state a number was
+taken in.
+
 Against the best Tracktion pool per cell, paced: the median went from
 1.2–1.5× slower on `chains`/`fm` to level or ahead at every thread count but
 one (`mixer` at 2 threads: 1.00 and 1.12 in the two passes), and 0.57–0.89 at
@@ -132,7 +168,8 @@ one (`mixer` at 2 threads: 1.00 and 1.12 in the two passes), and 0.57–0.89 at
 
 ## Licensing
 
-Tracktion Engine, JUCE and VCV Rack are GPLv3 (or commercial).
+Tracktion Engine, JUCE, SuperCollider and VCV Rack are GPLv3 (or commercial);
+libossia is LGPLv3.
 `src/engine_rack.cpp` is derived from Rack's `Engine.cpp` and the binary links
 Tracktion Graph, so this harness is GPLv3 — the same licence as the sequencer
 crate. Nothing here is linked into audiograph or the app.
