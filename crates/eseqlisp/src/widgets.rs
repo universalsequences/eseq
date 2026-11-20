@@ -76,6 +76,7 @@ pub const BUILTIN_WIDGET_NAMES: &[&str] = &[
     "xy-pad",
     "drum-pad",
     "automation-lane",
+    "curve-editor",
     "color-picker",
 ];
 

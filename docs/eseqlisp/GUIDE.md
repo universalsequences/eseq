@@ -361,6 +361,7 @@ grid of numbers is a `matrix`. Do not name a `def` or a parameter after a widget
 | `sexp-slot :on-change` | the whole new value | |
 | `matrix :on-cell-press :on-cell-release` | `row col` | |
 | `adsr-editor :on-change` | one map of the mode's values | `:active` is the dragged handle, false on release |
+| `curve-editor :on-change` | one map `{:kind :index :points}` | kind `:move` `:add` `:remove` `:bend` `:commit`; `:points` is the whole curve as `(x y bend)` lists |
 | `automation-lane scale-editor :on-change` | `kind index value` | kind `:set` `:finish` `:clear` (scale-editor also `:toggle` `:select`) |
 | `piano-keyboard :on-click` | a pointer event map with `:note` | |
 | `timeline :on-action` | one action map with a `:type` | `describe 'timeline` lists them |
@@ -843,7 +844,7 @@ Layout: `v-stack h-stack wrap grid responsive-grid scroll virtual-v-stack box
 modal context-menu tabs`. Controls: `label button badge toggle slider hslider
 vslider knob knob-number number-picker number-label number-list dropdown
 menu-button text-input textbox xy-pad matrix piano-keyboard
-adsr-editor lfo-curve automation-lane sexp-slot color-picker`. Displays:
+adsr-editor curve-editor lfo-curve automation-lane sexp-slot color-picker`. Displays:
 `mixer-meter device-meter scope xy-scope spectrogram waveform linegraph timeline
 image tree`. `describe` each for its props. Instrument panel roots:
 `defsynth-ui defeffect-ui def-midi-fx-ui`.

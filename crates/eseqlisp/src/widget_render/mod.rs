@@ -72,6 +72,7 @@ pub mod xy_pad;
 pub mod drum_pad;
 pub mod color_picker;
 pub mod automation_lane;
+pub mod curve_editor;
 
 pub use focus_decoration::{FocusCornerStyle, FocusDecoration};
 
@@ -1440,6 +1441,7 @@ static WIDGET_DEFINITIONS: &[&dyn WidgetDefinition] = &[
     &drum_pad::DRUM_PAD_WIDGET,
     &color_picker::COLOR_PICKER_WIDGET,
     &automation_lane::AUTOMATION_LANE_WIDGET,
+    &curve_editor::CURVE_EDITOR_WIDGET,
 ];
 
 /// Layout resolves a definition for every node it measures or builds, so
