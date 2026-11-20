@@ -142,6 +142,26 @@ pub const PARAM_RESET_COUNTER: usize = PARAM_TRANSPORT_BAR_PHASE_INC + 1;
 /// later slot's saved values onto the wrong control.
 pub const PARAM_LFO_PHASE_BASE: usize = PARAM_RESET_COUNTER + 1;
 
+/// Keytrack source settings, `KEYTRACK_PARAM_STRIDE` cells per slot at
+/// `PARAM_KEYTRACK_BASE + slot * KEYTRACK_PARAM_STRIDE`: the center note (MIDI
+/// number, where the source sits at its midpoint), the range in semitones
+/// either side of it that reaches full scale, and the response curve. Appended
+/// after the LFO phase params for the same reason those sit after the slot
+/// block: every existing node param index is saved-project contract.
+pub const PARAM_KEYTRACK_BASE: usize = PARAM_LFO_PHASE_BASE + SLOT_COUNT;
+pub const KEYTRACK_PARAM_STRIDE: usize = 3;
+pub const PARAM_KEYTRACK_CENTER: usize = 0;
+pub const PARAM_KEYTRACK_RANGE: usize = 1;
+pub const PARAM_KEYTRACK_CURVE: usize = 2;
+
+pub const KEYTRACK_CENTER_DEFAULT: f32 = 60.0;
+pub const KEYTRACK_RANGE_MIN: f32 = 1.0;
+pub const KEYTRACK_RANGE_MAX: f32 = 64.0;
+pub const KEYTRACK_RANGE_DEFAULT: f32 = 24.0;
+pub const KEYTRACK_CURVE_LINEAR: usize = 0;
+pub const KEYTRACK_CURVE_LOG: usize = 1;
+pub const KEYTRACK_CURVE_EXP: usize = 2;
+
 /// Display tail (eseq-dtx.13). `voice_modulator_process` stores the block's
 /// last output value per slot here so a UI-thread poller can read the live
 /// modulation signal back off the audiograph watchlist and render effective
@@ -149,7 +169,7 @@ pub const PARAM_LFO_PHASE_BASE: usize = PARAM_RESET_COUNTER + 1;
 /// the audio thread — no allocation, no locking, no atomics needed because
 /// the watchlist snapshot is taken between blocks, and a torn read would at
 /// worst show one stale display value.
-pub const STATE_DISPLAY_SLOT_VALUE: usize = PARAM_LFO_PHASE_BASE + SLOT_COUNT;
+pub const STATE_DISPLAY_SLOT_VALUE: usize = PARAM_KEYTRACK_BASE + KEYTRACK_PARAM_STRIDE * SLOT_COUNT;
 
 /// Display tail, second row: the slot's cycle position for the source editor's
 /// waveform marker. LFO slots publish their effective phase (after the phase
@@ -207,6 +227,8 @@ pub const SOURCE_EXT1: usize = 5;
 pub const SOURCE_EXT2: usize = 6;
 pub const SOURCE_EXT3: usize = 7;
 pub const SOURCE_EXT4: usize = 8;
+/// Follows the voice's note; see `keytrack_value`.
+pub const SOURCE_KEYTRACK: usize = 9;
 
 pub const ENV_STAGE_IDLE: f32 = 0.0;
 pub const ENV_STAGE_ATTACK: f32 = 1.0;
@@ -228,6 +250,56 @@ pub fn slot_source_param_idx(slot: usize) -> usize {
 
 pub fn slot_lfo_phase_param_idx(slot: usize) -> usize {
     PARAM_LFO_PHASE_BASE + slot
+}
+
+pub fn slot_keytrack_param_idx(slot: usize, offset: usize) -> usize {
+    PARAM_KEYTRACK_BASE + slot * KEYTRACK_PARAM_STRIDE + offset
+}
+
+/// MIDI note number of a pitch in Hz (A4 = 440 Hz = 69), fractional. `None`
+/// for a pitch that is not a positive finite frequency: an unconnected pitch
+/// input reads as silence.
+pub fn note_from_pitch_hz(pitch_hz: f32) -> Option<f32> {
+    (pitch_hz.is_finite() && pitch_hz > 0.0).then(|| 69.0 + 12.0 * (pitch_hz / 440.0).log2())
+}
+
+/// Keytrack response before the unipolar fold: -1 at `range` semitones below
+/// `center`, 0 at the center note, +1 at `range` above, clamped beyond. The
+/// curve bends the path between: `log` moves fastest next to the center note
+/// (most of the swing within the nearest keys), `exp` slowest (the swing
+/// saved for the extremes).
+pub fn keytrack_bipolar(note: f32, center: f32, range: f32, curve: usize) -> f32 {
+    let x = ((note - center) / range.clamp(KEYTRACK_RANGE_MIN, KEYTRACK_RANGE_MAX)).clamp(-1.0, 1.0);
+    match curve {
+        KEYTRACK_CURVE_LOG => x.signum() * x.abs().sqrt(),
+        KEYTRACK_CURVE_EXP => x * x.abs(),
+        _ => x,
+    }
+}
+
+/// The keytrack source's 0..1 output for a voice pitch: 0.5 at the center
+/// note, like every other bipolar source on the unipolar slot bus. A pitch
+/// that is not a note (see `note_from_pitch_hz`) reads as the center.
+pub fn keytrack_value(pitch_hz: f32, center: f32, range: f32, curve: usize) -> f32 {
+    match note_from_pitch_hz(pitch_hz) {
+        Some(note) => bipolar_to_unipolar(keytrack_bipolar(note, center, range, curve)),
+        None => 0.5,
+    }
+}
+
+/// `keytrack_value` for `slot`'s settings.
+///
+/// # Safety
+/// `s` must point at a kernel state of at least [`KERNEL_STATE_SIZE`] slots.
+pub unsafe fn slot_keytrack_value(s: *const f32, slot: usize, pitch_hz: f32) -> f32 {
+    unsafe {
+        keytrack_value(
+            pitch_hz,
+            *s.add(slot_keytrack_param_idx(slot, PARAM_KEYTRACK_CENTER)),
+            *s.add(slot_keytrack_param_idx(slot, PARAM_KEYTRACK_RANGE)),
+            (*s.add(slot_keytrack_param_idx(slot, PARAM_KEYTRACK_CURVE))).round() as usize,
+        )
+    }
 }
 
 pub fn next_rand(state: &mut u32) -> f32 {
@@ -337,7 +409,7 @@ pub fn synced_phase_from_bar_phase_beats(beats: f32, bar_phase: f32, bar_count: 
 
 pub unsafe fn slot_source(s: *const f32, slot: usize) -> usize {
     let source = (*s.add(slot_source_param_idx(slot))).round() as usize;
-    if source <= SOURCE_EXT4 {
+    if source <= SOURCE_KEYTRACK {
         source
     } else {
         SOURCE_OFF
@@ -388,6 +460,9 @@ pub struct ChunkFrames {
     pub active: [bool; RENDER_CHUNK],
     pub note_on: [bool; RENDER_CHUNK],
     pub gate: [f32; RENDER_CHUNK],
+    /// The block's voice pitch lane in Hz (null when the host has none),
+    /// read by keytrack slots at `start + j` like an ext lane.
+    pub pitch_in: *const f32,
     pub bar_phase: [f32; RENDER_CHUNK],
     pub clock_advancing: [bool; RENDER_CHUNK],
     pub bar_count: [f32; RENDER_CHUNK],
@@ -409,6 +484,7 @@ pub unsafe fn render_frames(
     slot_sources: &[usize; SLOT_COUNT],
     gate_in: *const f32,
     trigger_in: *const f32,
+    pitch_in: *const f32,
     clock: &BlockTransportClock,
     bars: &mut BarTracker,
     prev_gate: &mut f32,
@@ -423,6 +499,7 @@ pub unsafe fn render_frames(
         active: [false; RENDER_CHUNK],
         note_on: [false; RENDER_CHUNK],
         gate: [0.0; RENDER_CHUNK],
+        pitch_in,
         bar_phase: [0.0; RENDER_CHUNK],
         clock_advancing: [false; RENDER_CHUNK],
         bar_count: [0.0; RENDER_CHUNK],
@@ -535,6 +612,25 @@ pub unsafe fn render_slot_block(
             } else {
                 (*ptr.add(start + j)).clamp(0.0, 1.0)
             };
+        }
+        return;
+    }
+    if source == SOURCE_KEYTRACK {
+        // A held note is one pitch for the whole chunk: convert only on change.
+        let pitch_in = frames.pitch_in;
+        let mut last_pitch = f32::NAN;
+        let mut last_value = 0.5;
+        for j in 0..len {
+            if !frames.active[j] {
+                out[j] = 0.0;
+                continue;
+            }
+            let pitch = if pitch_in.is_null() { 0.0 } else { *pitch_in.add(start + j) };
+            if pitch != last_pitch {
+                last_pitch = pitch;
+                last_value = slot_keytrack_value(s, slot, pitch);
+            }
+            out[j] = last_value;
         }
         return;
     }
@@ -841,6 +937,7 @@ pub fn source_type_label(source: usize) -> &'static str {
         SOURCE_EXT2 => "ext2",
         SOURCE_EXT3 => "ext3",
         SOURCE_EXT4 => "ext4",
+        SOURCE_KEYTRACK => "keytrack",
         _ => "off",
     }
 }
@@ -854,6 +951,7 @@ pub fn source_type_name_from_param_name(name: &str) -> Option<&'static str> {
         "env_attack" | "env_decay" | "env_sustain" | "env_release" => Some("env"),
         "rand_rate" | "rand_sync" | "rand_div" | "rand_slew" => Some("rand"),
         "drift_rate" | "drift_sync" | "drift_div" => Some("drift"),
+        "key_center" | "key_range" | "key_curve" => Some("keytrack"),
         _ => None,
     }
 }
@@ -876,6 +974,9 @@ pub fn source_param_display_name(name: &str) -> String {
         "env_sustain" => "sustain",
         "env_release" => "release",
         "rand_slew" => "slew",
+        "key_center" => "center",
+        "key_range" => "range",
+        "key_curve" => "curve",
         other => other,
     }
     .to_string()

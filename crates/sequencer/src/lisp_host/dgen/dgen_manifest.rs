@@ -677,8 +677,14 @@ pub fn instrument_descriptor_from_manifest(
         &manifest.tensors,
         &manifest.tensor_init_data,
     );
-    desc.params
-        .extend(crate::instruments::voice_modulator::ui_param_descriptors());
+    // The keytrack settings were added to the modulator block after projects
+    // had saved this layout, so they go behind the generated lanes below: a
+    // saved slot stays a prefix of the descriptor and restores by position.
+    let (keytrack_params, modulator_params): (Vec<_>, Vec<_>) =
+        crate::instruments::voice_modulator::ui_param_descriptors()
+            .into_iter()
+            .partition(|param| crate::instruments::voice_modulator::is_keytrack_param_name(&param.name));
+    desc.params.extend(modulator_params);
     // A claimed slot's source param is unused (the voice modulator pins it),
     // but a fresh track should still read the source it actually gets.
     for modulator in &manifest.modulators {
@@ -691,6 +697,7 @@ pub fn instrument_descriptor_from_manifest(
 
     append_dgen_modulator_descriptors(&mut desc, manifest);
     append_dgen_modulation_target_params(&mut desc, manifest);
+    desc.params.extend(keytrack_params);
 
     desc
 }

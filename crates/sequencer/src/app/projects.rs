@@ -1081,8 +1081,16 @@ fn project_slot_matches_descriptor_param_layout(
     slot: &project::ProjectEffectSlot,
     desc: &crate::effects::EffectDescriptor,
 ) -> bool {
-    let num_params = desc.params.len();
-    if slot.num_params as usize != num_params
+    // A slot saved before the keytrack settings existed is the descriptor
+    // minus that tail (they are appended behind everything else): the saved
+    // positions still line up and the new settings take their defaults.
+    let num_params = slot.num_params as usize;
+    let only_keytrack_appended = desc.params.get(num_params..).is_some_and(|appended| {
+        appended
+            .iter()
+            .all(|param| crate::instruments::voice_modulator::is_keytrack_param_name(&param.name))
+    });
+    if !only_keytrack_appended
         || slot.defaults.len() < num_params
         || slot.param_node_indices.len() < num_params
         || slot.param_node_spans.len() < num_params
@@ -1096,6 +1104,7 @@ fn project_slot_matches_descriptor_param_layout(
     let mut cell_shift = None;
     desc.params
         .iter()
+        .take(num_params)
         .zip(slot.param_node_indices.iter())
         .zip(slot.param_node_spans.iter())
         .all(|((param, &saved_node_idx), saved_node_span)| {
@@ -7659,6 +7668,59 @@ mod tests {
         assert_eq!(restored.plocks.cell(3, 6).copied(), Some(0.91));
         assert_eq!(restored.plocks.cell(3, 1).copied(), None);
         assert_eq!(restored.plocks.cell(3, 2).copied(), None);
+    }
+
+    #[test]
+    fn custom_instrument_project_restore_keeps_mod_lanes_saved_before_keytrack_settings() {
+        use crate::instruments::voice_modulator as vm;
+        let key_param = |slot: usize, name: &str, default: f32, offset: usize| {
+            test_param(
+                &format!("mod{}_key_{name}", slot + 1),
+                default,
+                vm::MOD_PARAM_BASE + vm::slot_keytrack_param_idx(slot, offset) as u32,
+            )
+        };
+        let desc = crate::effects::EffectDescriptor::new(crate::effects::EffectDescriptorData {
+            name: "test".to_string(),
+            input_channels: 0,
+            output_channels: 2,
+            instrument_modulators: Vec::new(),
+            declared_latency_samples: None,
+            instrument_modulation_targets: Vec::new(),
+            tensor_params: Vec::new(),
+            params: vec![
+                test_param("cutoff", 0.03, 34),
+                test_param("mod1_source", 1.0, vm::MOD_PARAM_BASE + vm::slot_source_param_idx(0) as u32),
+                test_param("mod cutoff slot 1 amt", 0.0, 40),
+                key_param(0, "center", 60.0, vm::PARAM_KEYTRACK_CENTER),
+                key_param(0, "range", 24.0, vm::PARAM_KEYTRACK_RANGE),
+            ],
+        });
+        // Saved by a build whose modulator block had no keytrack settings.
+        let saved = 3;
+        let mut plocks = vec![vec![None; saved]; MAX_STEPS];
+        plocks[5][2] = Some(-0.4);
+        let saved_slot = project::ProjectEffectSlot {
+            num_params: saved as u32,
+            defaults: vec![0.5, 2.0, 0.75],
+            plocks: plocks.into(),
+            plock_param_ids: vec![vec![None; saved]; MAX_STEPS].into(),
+            key_locks: std::collections::BTreeMap::new(),
+            key_lock_param_ids: std::collections::BTreeMap::new(),
+            param_node_indices: desc.params[..saved].iter().map(|param| param.node_param_idx).collect(),
+            param_node_spans: vec![1; saved],
+            tensor_params: Vec::new(),
+            ir: None,
+            table: None,
+            sampler_slice_edits: None,
+        };
+
+        let restored = project_custom_instrument_slot_into_synced_snapshot(saved_slot, &desc, 42, 43);
+
+        assert_eq!(restored.num_params, desc.params.len() as u32);
+        assert_eq!(restored.defaults, vec![0.5, 2.0, 0.75, 60.0, 24.0], "the depth lane survives");
+        assert_eq!(restored.plocks.cell(5, 2).copied(), Some(-0.4));
+        assert_eq!(restored.plocks.cell(5, 3).copied(), None);
     }
 
     #[test]

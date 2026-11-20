@@ -8850,10 +8850,13 @@ impl EffectDescriptor {
         // its hardcoded `SLOT_PARAM_SLICE_*` indices) would shift, which
         // silently made `resolve_slice` read "smooth" as the slice mode and
         // veto every trigger. Hold them back and append them after the tail.
-        let (deferred_mod_params, mod_params): (Vec<_>, Vec<_>) =
+        let (keytrack_mod_params, mod_params): (Vec<_>, Vec<_>) =
             crate::instruments::voice_modulator::ui_param_descriptors()
                 .into_iter()
-                .partition(|param| param.name.ends_with("_lfo_phase"));
+                .partition(|param| crate::instruments::voice_modulator::is_keytrack_param_name(&param.name));
+        let (deferred_mod_params, mod_params): (Vec<_>, Vec<_>) = mod_params
+            .into_iter()
+            .partition(|param| param.name.ends_with("_lfo_phase"));
         params.extend(mod_params);
         let mod_source_labels: Vec<String> = std::iter::once("off".to_string())
             .chain(
@@ -9081,6 +9084,9 @@ impl EffectDescriptor {
                 ui_metadata: None,
             });
         }
+        // Strict extension once more: the keytrack source settings, behind
+        // every position a saved sampler slot already holds.
+        params.extend(keytrack_mod_params);
         Self::new(EffectDescriptorData {
             name: "Sampler".to_string(),
             input_channels: 0,

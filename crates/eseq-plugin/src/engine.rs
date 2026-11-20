@@ -209,6 +209,7 @@ pub struct Engine {
     /// increment, zeroed ext inputs, and the four slot outputs.
     mod_gate: Vec<f32>,
     mod_trigger: Vec<f32>,
+    mod_pitch: Vec<f32>,
     mod_clock_inc: Vec<f32>,
     mod_ext: Vec<f32>,
     mod_out: [Vec<f32>; vm::SLOT_COUNT],
@@ -331,6 +332,7 @@ impl Engine {
             note_counter: 0,
             mod_gate: vec![0.0; max_frames],
             mod_trigger: vec![0.0; max_frames],
+            mod_pitch: vec![0.0; max_frames],
             mod_clock_inc: vec![0.0; max_frames],
             mod_ext: vec![0.0; max_frames],
             mod_out: std::array::from_fn(|_| vec![0.0; max_frames]),
@@ -584,6 +586,7 @@ impl Engine {
                 if voice.trigger_pending {
                     self.mod_trigger[0] = 1.0;
                 }
+                self.mod_pitch[..n].fill(voice.pitch_hz);
                 self.mod_clock_inc[..n].fill(transport.bar_inc as f32);
                 let mut outputs: [*mut f32; vm::SLOT_COUNT] = std::array::from_fn(|i| self.mod_out[i].as_mut_ptr());
                 let ext = self.mod_ext.as_mut_ptr();
@@ -596,6 +599,7 @@ impl Engine {
                         [ext; vm::EXT_INPUT_COUNT],
                         &self.mod_gate,
                         &self.mod_trigger,
+                        &self.mod_pitch,
                         &self.clock,
                         &self.mod_clock_inc,
                         n,
@@ -727,6 +731,7 @@ unsafe fn run_modulator(
     ext_inputs: [*mut f32; vm::EXT_INPUT_COUNT],
     gate: &[f32],
     trigger: &[f32],
+    pitch: &[f32],
     clock: &[f32],
     clock_inc: &[f32],
     n: usize,
@@ -759,6 +764,7 @@ unsafe fn run_modulator(
                 &sources,
                 gate.as_ptr(),
                 trigger.as_ptr(),
+                pitch.as_ptr(),
                 &clock,
                 &mut bars,
                 &mut voice.mod_prev_gate,

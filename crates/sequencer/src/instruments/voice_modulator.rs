@@ -286,13 +286,39 @@ fn sync_labels() -> Vec<String> {
         .collect()
 }
 
-fn source_labels() -> Vec<String> {
-    [
-        "off", "lfo", "env", "rand", "drift", "ext1", "ext2", "ext3", "ext4",
-    ]
-    .iter()
-    .map(|label| label.to_string())
-    .collect()
+/// Source menu, indexed by the saved `SOURCE_*` value. `keytrack` follows the
+/// voice's note, so it is offered only where the modulator has a voice
+/// (`ModulatorHost::Voice`): an effect-chain modulator's pitch input is
+/// unconnected.
+fn source_labels(host: ModulatorHost) -> Vec<String> {
+    let last = match host {
+        ModulatorHost::Voice => SOURCE_KEYTRACK,
+        ModulatorHost::Effect => SOURCE_EXT4,
+    };
+    (SOURCE_OFF..=last).map(|source| source_type_label(source).to_string()).collect()
+}
+
+/// Which graph position a modulator descriptor is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModulatorHost {
+    /// Per-voice, fed gate/pitch/trigger by the voice's gatepitch node.
+    Voice,
+    /// On an effect chain: no gate, no pitch.
+    Effect,
+}
+
+fn keytrack_curve_labels() -> Vec<String> {
+    ["linear", "log", "exp"]
+        .iter()
+        .map(|label| label.to_string())
+        .collect()
+}
+
+/// A keytrack setting (`modN_key_*`). These are appended after every other
+/// modulator param, so descriptors that keep fixed positions behind the
+/// modulator block (the sampler's slice tail) move them to their own end.
+pub fn is_keytrack_param_name(name: &str) -> bool {
+    source_type_name_from_param_name(name) == Some("keytrack")
 }
 
 fn shape_labels() -> Vec<String> {
@@ -439,6 +465,10 @@ where
         *s.add(slot_param_idx(slot, PARAM_DRIFT_RATE)) = 0.00035;
         *s.add(slot_param_idx(slot, PARAM_DRIFT_SYNC)) = 0.0;
         *s.add(slot_param_idx(slot, PARAM_DRIFT_DIV)) = sync_division_index(SyncDivision::Whole);
+
+        *s.add(slot_keytrack_param_idx(slot, PARAM_KEYTRACK_CENTER)) = KEYTRACK_CENTER_DEFAULT;
+        *s.add(slot_keytrack_param_idx(slot, PARAM_KEYTRACK_RANGE)) = KEYTRACK_RANGE_DEFAULT;
+        *s.add(slot_keytrack_param_idx(slot, PARAM_KEYTRACK_CURVE)) = KEYTRACK_CURVE_LINEAR as f32;
     }
 }
 
@@ -477,19 +507,19 @@ fn push_param(
 }
 
 pub fn param_descriptors() -> Vec<ParamDescriptor> {
-    param_descriptors_with_default_source(default_source)
+    param_descriptors_with_default_source(ModulatorHost::Voice, default_source)
 }
 
 pub fn effect_param_descriptors() -> Vec<ParamDescriptor> {
-    param_descriptors_with_default_source(|_| SOURCE_OFF as f32)
+    param_descriptors_with_default_source(ModulatorHost::Effect, |_| SOURCE_OFF as f32)
 }
 
-fn param_descriptors_with_default_source<F>(mut source_for_slot: F) -> Vec<ParamDescriptor>
+fn param_descriptors_with_default_source<F>(host: ModulatorHost, mut source_for_slot: F) -> Vec<ParamDescriptor>
 where
     F: FnMut(usize) -> f32,
 {
     let mut out = Vec::new();
-    let source_labels = source_labels();
+    let source_labels = source_labels(host);
     let sync_div_labels = sync_labels();
     let shape_labels = shape_labels();
 
@@ -499,7 +529,7 @@ where
             &mut out,
             &format!("{prefix}_source"),
             SOURCE_OFF as f32,
-            SOURCE_EXT4 as f32,
+            (source_labels.len() - 1) as f32,
             source_for_slot(slot),
             ParamKind::Enum {
                 labels: source_labels.clone(),
@@ -729,6 +759,51 @@ where
             ParamScaling::Linear,
             slot_lfo_phase_param_idx(slot),
         );
+    }
+
+    // Keytrack settings, voices only (see `source_labels`). Last on purpose:
+    // effect descriptors append their depth lanes right after this block and
+    // restore saved values by position, so the effect layout must not grow.
+    if host == ModulatorHost::Voice {
+        for slot in 0..SLOT_COUNT {
+            let prefix = format!("mod{}", slot + 1);
+            push_param(
+                &mut out,
+                &format!("{prefix}_key_center"),
+                0.0,
+                127.0,
+                KEYTRACK_CENTER_DEFAULT,
+                ParamKind::Continuous {
+                    unit: Some("note".to_string()),
+                },
+                ParamScaling::Linear,
+                slot_keytrack_param_idx(slot, PARAM_KEYTRACK_CENTER),
+            );
+            push_param(
+                &mut out,
+                &format!("{prefix}_key_range"),
+                KEYTRACK_RANGE_MIN,
+                KEYTRACK_RANGE_MAX,
+                KEYTRACK_RANGE_DEFAULT,
+                ParamKind::Continuous {
+                    unit: Some("st".to_string()),
+                },
+                ParamScaling::Linear,
+                slot_keytrack_param_idx(slot, PARAM_KEYTRACK_RANGE),
+            );
+            push_param(
+                &mut out,
+                &format!("{prefix}_key_curve"),
+                0.0,
+                KEYTRACK_CURVE_EXP as f32,
+                KEYTRACK_CURVE_LINEAR as f32,
+                ParamKind::Enum {
+                    labels: keytrack_curve_labels(),
+                },
+                ParamScaling::Linear,
+                slot_keytrack_param_idx(slot, PARAM_KEYTRACK_CURVE),
+            );
+        }
     }
 
     out
@@ -1140,6 +1215,7 @@ unsafe fn render_slot(
     frame: usize,
     gate: f32,
     note_on: bool,
+    pitch_hz: f32,
     sample_rate: f32,
     bpm: f32,
     transport_bar_phase: f32,
@@ -1148,6 +1224,9 @@ unsafe fn render_slot(
 ) -> f32 {
     if source == SOURCE_OFF {
         return 0.0;
+    }
+    if source == SOURCE_KEYTRACK {
+        return slot_keytrack_value(s, slot, pitch_hz);
     }
     if (SOURCE_EXT1..=SOURCE_EXT4).contains(&source) {
         let ext_idx = source - SOURCE_EXT1;
@@ -1334,6 +1413,7 @@ unsafe extern "C" fn voice_modulator_process(
 
     let gate_in = *inp.add(INPUT_GATE);
     let trigger_in = *inp.add(INPUT_TRIGGER);
+    let pitch_in = *inp.add(INPUT_PITCH);
     let transport_bar_phase_in = *inp.add(INPUT_TRANSPORT_BAR_PHASE);
     let transport_bar_phase_inc_in = *inp.add(INPUT_TRANSPORT_BAR_PHASE_INC);
     let ext_inputs = [
@@ -1449,6 +1529,7 @@ unsafe extern "C" fn voice_modulator_process(
         &slot_sources,
         gate_in,
         trigger_in,
+        pitch_in,
         &clock,
         &mut bars,
         &mut prev_gate,
@@ -1486,6 +1567,7 @@ unsafe fn render_frames_reference(
     slot_sources: &[usize; SLOT_COUNT],
     gate_in: *const f32,
     trigger_in: *const f32,
+    pitch_in: *const f32,
     clock: &BlockTransportClock,
     bars: &mut BarTracker,
     prev_gate: &mut f32,
@@ -1525,6 +1607,7 @@ unsafe fn render_frames_reference(
                 i,
                 gate,
                 note_on,
+                if pitch_in.is_null() { 0.0 } else { *pitch_in.add(i) },
                 sample_rate,
                 bpm,
                 transport_bar_phase,
@@ -1690,7 +1773,7 @@ mod tests {
             };
             for slot in 0..SLOT_COUNT {
                 let mut set = |offset: usize, value: f32| state[slot_param_idx(slot, offset)] = value;
-                set(PARAM_SLOT_SOURCE, rng.below(9) as f32);
+                set(PARAM_SLOT_SOURCE, rng.below(10) as f32);
                 set(PARAM_LFO_RATE_HZ, rng.unit() * 25.0);
                 set(PARAM_LFO_SYNC, rng.below(2) as f32);
                 set(PARAM_LFO_DIV, rng.below(divisions) as f32);
@@ -1710,6 +1793,9 @@ mod tests {
                 set(PARAM_DRIFT_SYNC, rng.below(2) as f32);
                 set(PARAM_DRIFT_DIV, rng.below(divisions) as f32);
                 state[slot_lfo_phase_param_idx(slot)] = rng.unit() * 400.0 - 20.0;
+                state[slot_keytrack_param_idx(slot, PARAM_KEYTRACK_CENTER)] = rng.unit() * 127.0;
+                state[slot_keytrack_param_idx(slot, PARAM_KEYTRACK_RANGE)] = rng.unit() * 70.0;
+                state[slot_keytrack_param_idx(slot, PARAM_KEYTRACK_CURVE)] = rng.below(3) as f32;
             }
             state[PARAM_BPM] = 40.0 + rng.unit() * 300.0;
             state[IDX_TRANSPORT_CLOCK_SOURCE] = rng.below(2) as f32;
@@ -1717,6 +1803,7 @@ mod tests {
 
             let mut bar_phase = rng.unit();
             let mut gate = 0.0f32;
+            let mut pitch = 440.0f32;
             for block in 0..40 {
                 let frames = 1 + rng.below(300) as usize;
                 let phase_inc = if rng.below(4) == 0 { 0.0 } else { rng.unit() * 0.002 };
@@ -1734,9 +1821,11 @@ mod tests {
                     // sustain and idle across whole chunks.
                     if rng.below(if trial % 2 == 0 { 40 } else { 1500 }) == 0 {
                         gate = if gate > 0.5 { 0.0 } else { 1.0 };
+                        // A new note, now and then not a pitch at all.
+                        pitch = if rng.below(12) == 0 { 0.0 } else { 20.0 + rng.unit() * 8000.0 };
                     }
                     inputs[INPUT_GATE][i] = gate;
-                    inputs[INPUT_PITCH][i] = 440.0;
+                    inputs[INPUT_PITCH][i] = pitch;
                     inputs[INPUT_VELOCITY][i] = 1.0;
                     inputs[INPUT_TRIGGER][i] =
                         if rng.below(if trial % 2 == 0 { 150 } else { 5000 }) == 0 { 1.0 } else { 0.0 };
@@ -2109,10 +2198,82 @@ mod tests {
                     "ext2".to_string(),
                     "ext3".to_string(),
                     "ext4".to_string(),
+                    "keytrack".to_string(),
                 ]
             ),
             other => panic!("source type should be enum, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn keytrack_params_end_the_voice_block_and_stay_out_of_effect_descriptors() {
+        let params = param_descriptors();
+        let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        let start = names.iter().position(|name| *name == "mod1_key_center").expect("mod1_key_center");
+        assert_eq!(names.len() - start, SLOT_COUNT * KEYTRACK_PARAM_STRIDE, "keytrack params are last");
+        assert_eq!(&names[start..start + 3], &["mod1_key_center", "mod1_key_range", "mod1_key_curve"]);
+        assert_eq!(
+            params[start + 4].node_param_idx,
+            MOD_PARAM_BASE + slot_keytrack_param_idx(1, PARAM_KEYTRACK_RANGE) as u32
+        );
+        assert!(names[start..].iter().all(|name| is_keytrack_param_name(name)));
+        assert!(!is_keytrack_param_name("mod1_lfo_phase"));
+        assert_eq!(source_type_name_from_param_name("mod3_key_range"), Some("keytrack"));
+        assert_eq!(source_param_display_name("mod3_key_range"), "range");
+
+        // An effect modulator has no voice: same layout as before keytrack,
+        // so the depth lanes effects append behind it keep their positions.
+        let effect = effect_param_descriptors();
+        assert_eq!(effect.len(), start);
+        assert!(effect.iter().all(|param| !is_keytrack_param_name(&param.name)));
+        let effect_source = effect.iter().find(|param| param.name == "mod1_source").unwrap();
+        assert_eq!(effect_source.max, SOURCE_EXT4 as f32);
+        match &effect_source.kind {
+            ParamKind::Enum { labels } => assert_eq!(labels.last().map(String::as_str), Some("ext4")),
+            other => panic!("source type should be enum, got {other:?}"),
+        }
+
+        let mut values = params.iter().map(|param| param.default).collect::<Vec<_>>();
+        let source = names.iter().position(|name| *name == "mod2_source").unwrap();
+        values[source] = SOURCE_KEYTRACK as f32;
+        let selected = selected_source_param_indices(&params, |idx, _| values[idx])
+            .into_iter()
+            .map(|idx| params[idx].name.as_str())
+            .collect::<Vec<_>>();
+        for name in ["mod2_key_center", "mod2_key_range", "mod2_key_curve"] {
+            assert!(selected.contains(&name), "{name} shows for a keytrack slot");
+        }
+        assert!(!selected.contains(&"mod1_key_center"), "slot 1 is still an lfo");
+        assert!(!selected.contains(&"mod2_env_attack"));
+    }
+
+    #[test]
+    fn keytrack_source_follows_the_voice_pitch() {
+        let hz = |note: f32| 440.0 * 2f32.powf((note - 69.0) / 12.0);
+        let render = |note_hz: f32, curve: usize| {
+            let mut state = init_state();
+            state[slot_source_param_idx(0)] = SOURCE_KEYTRACK as f32;
+            state[slot_keytrack_param_idx(0, PARAM_KEYTRACK_CENTER)] = 60.0;
+            state[slot_keytrack_param_idx(0, PARAM_KEYTRACK_RANGE)] = 24.0;
+            state[slot_keytrack_param_idx(0, PARAM_KEYTRACK_CURVE)] = curve as f32;
+            let mut inputs: [Vec<f32>; INPUT_COUNT] = std::array::from_fn(|_| vec![0.0; 16]);
+            inputs[INPUT_GATE].fill(1.0);
+            inputs[INPUT_PITCH].fill(note_hz);
+            process_block(&mut state, &inputs, 16, false)[0][15]
+        };
+        let near = |value: f32, want: f32| assert!((value - want).abs() < 1e-3, "{value} vs {want}");
+        near(render(hz(60.0), KEYTRACK_CURVE_LINEAR), 0.5);
+        near(render(hz(72.0), KEYTRACK_CURVE_LINEAR), 0.75);
+        near(render(hz(48.0), KEYTRACK_CURVE_LINEAR), 0.25);
+        near(render(hz(84.0), KEYTRACK_CURVE_LINEAR), 1.0);
+        near(render(hz(120.0), KEYTRACK_CURVE_LINEAR), 1.0);
+        near(render(hz(36.0), KEYTRACK_CURVE_LINEAR), 0.0);
+        // Half the range up: log is past the linear midpoint, exp short of it.
+        near(render(hz(72.0), KEYTRACK_CURVE_LOG), 0.5 + 0.5 * 0.5f32.sqrt());
+        near(render(hz(72.0), KEYTRACK_CURVE_EXP), 0.5 + 0.5 * 0.25);
+        near(render(hz(48.0), KEYTRACK_CURVE_EXP), 0.5 - 0.5 * 0.25);
+        // No pitch on the input (an unconnected port) reads as the center.
+        near(render(0.0, KEYTRACK_CURVE_LINEAR), 0.5);
     }
 
     #[test]
@@ -2508,7 +2669,7 @@ mod tests {
             .position(|name| *name == "mod1_lfo_phase")
             .expect("mod1_lfo_phase");
         assert_eq!(
-            &names[phase_start..],
+            &names[phase_start..phase_start + SLOT_COUNT],
             &["mod1_lfo_phase", "mod2_lfo_phase", "mod3_lfo_phase", "mod4_lfo_phase"],
         );
         assert_eq!(
