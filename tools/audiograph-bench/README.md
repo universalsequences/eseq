@@ -116,8 +116,9 @@ no-scheduler floor moves 5–10% between sessions.
 
 | file | what |
 |---|---|
-| `results/REPORT-eseq-warm.md`, `eseq-warm-paced.json` | **Real-project replay** (2026-11-20, 4 repetitions of 1000 blocks of 512 frames, fast state). See "Replaying a real project" below |
-| `results/REPORT-eseq-idle.md`, `REPORT-eseq-idle2.md`, `eseq-idle*-paced.json` | The same replay on the machine left alone, twice. The first pass overlapped a Time Machine backup |
+| `results/REPORT-eseq-cpf-warm.md`, `eseq-cpf-warm-paced.json` | **Real-project replay, current engine** (2026-11-20, critical-path-first scheduling, 5/7/8 threads, 4 repetitions of 1000 blocks of 512 frames, fast state). See "Replaying a real project" below |
+| `results/REPORT-eseq-warm.md`, `eseq-warm-paced.json` | The same replay before critical-path-first scheduling, at 4/5/8 threads |
+| `results/REPORT-eseq-idle.md`, `REPORT-eseq-idle2.md`, `eseq-idle*-paced.json` | The older replay on the machine left alone, twice. The first pass overlapped a Time Machine backup |
 | `results/REPORT-gap-warm.md`, `gap-warm-paced.json` | All five engines (2026-11-19, 4 repetitions, background load holding the machine in its fast state). Taken BEFORE the precomputed counter reset and the source cursor, so audiograph's `fm` and `chains` rows are slower than the current code |
 | `results/REPORT-engines.md`, `engines-paced.json` | First matrix with supernova and libossia, before any of the second round of changes |
 | `results/REPORT-idle2.md`, `idle2-paced.json` | Three engines only (2026-11-19, quiet machine, 5 repetitions), after the first round of scheduler changes |
@@ -151,6 +152,18 @@ A second round, against supernova:
   pushed through the ready queue. On `fm` at 8 threads: 533 → 403 µs
   (supernova 528) and a quarter less CPU.
 
+A third round, found by replaying real projects (below):
+
+- **Critical-path-first** — nodes are timed on the first few blocks after a
+  topology change and one block in 128 after that; a node's priority is the
+  cost of the longest chain from it to the end of the graph. Sources start in
+  priority order, a thread keeps the more urgent of the successors it makes
+  ready, and ready nodes are taken before fresh sources. 5–21% off the
+  median on the recorded projects at 5 threads and 6–16% at 8; level on the
+  synthetic graphs.
+- Keeping workers awake for the whole block was tried first and changed the
+  median by under 1% for up to 75% more CPU.
+
 Measured and rejected: longer worker spins, a flattened successor table,
 per-worker wake semaphores, a LIFO stack in place of the queue.
 
@@ -158,8 +171,9 @@ per-worker wake semaphores, a LIFO stack in place of the queue.
 
 On an otherwise idle Mac, multi-threaded runs of **every** engine are slower
 in the tail (slowest 1% about 25% worse) than when something else is running;
-one-thread runs are unaffected. The likely cause is cores sleeping between
-blocks. Four low-priority `yes > /dev/null` processes pin the fast state.
+one-thread runs are unaffected. The cause is the performance cores being
+clocked down while little else runs; inside eseq, with a real device
+deadline, it is a factor of two (see "The same change inside eseq"). Four low-priority `yes > /dev/null` processes pin the fast state.
 Comparisons between builds were made that way; say which state a number was
 taken in.
 
@@ -199,180 +213,86 @@ How a spec is made:
    calibrates the stand-in kernel against the serial engine on this machine,
    and writes the spec with a `.json` summary beside it. Node names are not
    written.
-3. `./run.py --only spec:specs/NAME.agspec --block 512 --blocks 1000 --modes paced --threads 4,5,8`
+3. `./run.py --only spec:specs/NAME.agspec --block 512 --blocks 1000 --modes paced --threads 5,7,8`
 
-eseq renders 512-frame blocks at 48 kHz (a 10,667 µs deadline) on 4 workers
-plus the callback, so 5 threads is the configuration the app runs.
+eseq renders 512-frame blocks at 48 kHz (a 10,667 µs deadline). Its default
+worker count is the machine's performance cores minus two, so on this
+8-performance-core Mac it runs 6 workers plus the callback: 7 threads.
 
 ### What it shows (fast state, p50 / p99 / worst block in µs, CPU)
 
-| | 19-track, 5 threads | 19-track, 8 threads | 17-track, 5 threads | 17-track, 8 threads |
-|---|---|---|---|---|
-| audiograph | 3615 / 3672 / 4330, 143% | 2704 / 2743 / 2897, 151% | 3435 / 3478 / 3508, 81% | 3153 / 3187 / 3258, 91% |
-| Tracktion (best pool) | 3680 / 3809 / 4402 | 2977 / 3097 / 3303 | 3555 / 3660 / 3819 | 3350 / 3418 / 3496 |
-| supernova | 4042 / 4202 / 4240, 188% | 3090 / 3189 / 3235, 230% | 3153 / 3312 / 3881, 148% | 3007 / 3058 / 3092, 222% |
-| libossia | 3745 / 4161 / 4331 | 2895 / 3142 / 3490, 163% | 3495 / 3716 / 3830 | 3266 / 3424 / 3487 |
+| | 19-track, 5 threads | 19-track, 7 threads | 19-track, 8 threads | 17-track, 5 threads | 17-track, 7 threads | 17-track, 8 threads |
+|---|---|---|---|---|---|---|
+| audiograph | 3439 / 3775 / 4071, 142% | 2532 / 2588 / 2855, 147% | 2303 / 2341 / 2546, 149% | 2727 / 2760 / 2862, 79% | 2743 / 2769 / 2790, 86% | 2745 / 2774 / 2894, 88% |
+| Tracktion (best pool) | 3863 / 3955 / 4395 | 3077 / 3258 / 4127 | 2963 / 3114 / 3492 | 3653 / 3726 / 3764 | 3434 / 3506 / 3716 | 3367 / 3463 / 3567 |
+| supernova | 4044 / 4194 / 4250, 189% | 3333 / 3440 / 3640, 218% | 3093 / 3196 / 3271, 230% | 3150 / 3317 / 3352, 148% | 3029 / 3087 / 3110, 197% | 3012 / 3060 / 3079, 222% |
+| libossia | 3743 / 4167 / 4413, 149% | 3093 / 3417 / 3622, 160% | 2893 / 3125 / 3442, 163% | 3506 / 3721 / 3815, 88% | 3329 / 3504 / 3665, 101% | 3259 / 3430 / 3485, 105% |
 
-(`typical` specs; the `busiest` ones rank the same way, except that Tracktion
-and audiograph tie on the 19-track one at 4 threads.)
+(`typical` specs; `results/REPORT-eseq-cpf-warm.md` has the `busiest` ones.)
 
-- The engines sit within about 15% of each other. A few heavy nodes and the
-  dependency chain decide the block time, and the scheduler has little left
-  to win. The large gaps on the synthetic `fm` and `chains` graphs do not
-  carry over.
-- On the larger project audiograph is fastest at every thread count, by 7–14%
-  at 8 threads, with the lowest CPU.
-- On the smaller project supernova is 5–9% faster and uses 1.7–2.4× the CPU.
-  Its helpers spin through the block. audiograph's park when the queue is
-  empty, which probably makes them late to the next heavy node; that has not
-  been measured. audiograph is ahead of Tracktion
-  and libossia there.
-- The harness at 5 threads (3,435 and 3,615 µs) lands within 6% of the
-  callback medians eseq itself reported while the profiles were recorded
-  (about 3,255 and 3,430 µs).
+- audiograph has the lowest median in all 12 cells (two projects, typical
+  and busiest block, three thread counts), by 2–20% over the next engine. At
+  7 threads on the typical blocks the lead is 18% on the 19-track project and
+  9% on the 17-track one. The narrowest is the 17-track busiest block at 7
+  threads (3,090 against supernova's 3,145 µs).
+- Its slowest 1% is the best in 11 cells and level with Tracktion in one
+  (19-track busiest block, 5 threads).
+- It uses the least CPU in every cell. supernova uses 1.3–2.5× as much; its
+  helpers spin through the block.
+- On the 17-track project more threads buy audiograph nothing (2,727 µs at 5
+  threads, 2,745 at 8): the block is already within 9% of the longest
+  dependency chain (2,527 µs), which no scheduler can go under.
 
-### On the machine left alone
+This is with critical-path-first scheduling (`update_node_priorities` in
+`graph_engine.c`): nodes are timed on occasional blocks, each node's priority
+is the cost of the longest chain from it to the end of the graph, and the
+most urgent ready work runs first. Before it (`REPORT-eseq-warm.md`) the four
+engines sat within about 15% of each other, audiograph led on the 19-track
+project, and supernova led by 5–9% on the 17-track one. Building with
+`-DAG_EXTRA_DEFS="AUDIOGRAPH_CRITICAL_PATH_FIRST=0"` restores the old order.
 
-The two idle passes are noisier for every engine and rank differently:
+### The same change inside eseq
+
+Both projects played through eseq's real device callback (`audio_experiment`,
+6 workers), old order against new in one binary, alternating:
+
+| | old order | new order |
+|---|---|---|
+| 17-track, cores at full speed, p50 / p99 | 1,889 / 2,074 µs | 1,787 / 1,973 µs (5% lower) |
+| 19-track, cores at full speed, p50 / p99 | 1,980 / 2,140 µs | 1,680 / 1,861 µs (15% / 13% lower) |
+| 17-track, quiet desktop, p50 / p99 | 3,200 / 3,689 µs | 3,078 / 3,642 µs |
+| 19-track, quiet desktop, p50 / p99 | 3,483 / 3,828 µs | 3,365 / 3,836 µs |
+
+Two things to know before comparing these with the replay:
+
+- **On a quiet desktop macOS clocks the performance cores down**, because the
+  audio work finishes with most of its deadline to spare. The same binary
+  playing the same project takes twice as long per block as it does with
+  light background load (or a screen saver) keeping the cores at full speed.
+  In that state the OS absorbs most of an engine improvement by running the
+  cores slower still, so differences between schedulers shrink to a few
+  percent. Only the full-speed rows measure capacity.
+- **The specs were recorded in the clocked-down state**, so their absolute
+  times are well above what eseq does at full speed (the 17-track block
+  replays in 2.7 ms and plays in 1.8). Every node scales together, so the
+  ratios between engines should hold; the microsecond figures in the replay
+  are not what a user would see.
+
+### On the machine left alone (before critical-path-first scheduling)
+
+Two passes with the old scheduling order, not rerun since. They are noisier
+for every engine and rank differently from the fast state:
 
 - Medians: on the 19-track project audiograph and Tracktion's semaphore pools
-  are level at 4 and 5 threads; on the 17-track project Tracktion's hybrid
-  pool is about 10% ahead at 4 threads (3,636 against 4,076 µs). At 8 threads
-  on the 19-track project libossia (3,311 µs) and supernova (3,509 µs) are
-  ahead of audiograph (4,089 µs), the reverse of the fast state.
+  were level at 4 and 5 threads; on the 17-track project Tracktion's hybrid
+  pool was about 10% ahead at 4 threads (3,636 against 4,076 µs). At 8 threads
+  on the 19-track project libossia (3,311 µs) and supernova (3,509 µs) were
+  ahead of audiograph (4,089 µs).
 - Deadlines, out of 48,000 blocks per engine per pass: Tracktion's semaphore
-  pools missed none in either pass and have the tightest worst blocks (6.2
+  pools missed none in either pass and had the tightest worst blocks (6.2
   and 5.1 ms). audiograph missed 1 in the first pass and none in the second
   (worst blocks 13.9 and 9.6 ms). libossia missed 12 and 5. supernova missed
   565 and 163, mostly on the 17-track project.
-
-The first pass overlapped a Time Machine backup |
-| `results/REPORT-gap-warm.md`, `gap-warm-paced.json` | All five engines (2026-11-19, 4 repetitions, background load holding the machine in its fast state). Taken BEFORE the precomputed counter reset and the source cursor, so audiograph's `fm` and `chains` rows are slower than the current code |
-| `results/REPORT-engines.md`, `engines-paced.json` | First matrix with supernova and libossia, before any of the second round of changes |
-| `results/REPORT-idle2.md`, `idle2-paced.json` | Three engines only (2026-11-19, quiet machine, 5 repetitions), after the first round of scheduler changes |
-| `results/REPORT-idle.md`, `idle-paced.json`, `idle-flat.json` | Same build an hour earlier while Spotlight was indexing (load average 21–28). Agrees in direction; includes the flat-out matrix |
-| `results/REPORT-baseline.md`, `baseline-*.json` | Before the scheduler changes (2026-11-18) |
-| `results/item{1,3,4}-*.json` | One change at a time, measured on a busy machine; read with `compare.py` |
-
-The scheduler changes measured here, all in `graph_engine.c`:
-
-1. **Inline successor** — a node runs one of the successors it just made ready
-   on the same thread instead of pushing it through the ready queue.
-3. **Batched completion count** — `jobsInFlight` is decremented once per
-   inline chain, not once per node, and the single-thread fallback skips the
-   stall watchdog's shared counter.
-4. **Serial plan** — when no worker will join a block, the audio thread runs a
-   precomputed depth-first order with no queue and no atomics.
-
-(Item 2, per-worker queues with stealing, and item 5, choosing the worker
-count from measured cost, were not done.)
-
-A second round, against supernova:
-
-- **Deferred worker check-out** — a block returns when its jobs are done; the
-  wait for workers to leave moves to the start of the next block.
-- **128-byte cache lines on Apple Silicon** for the ring and shared counters.
-- **Two-phase callback wait** — a short spin before the audio thread's first
-  park after it last found work.
-- **Precomputed pending reset** — per-node start counts are cached with the
-  scheduling cache instead of derived from every node record each block.
-- **Source cursor** — source nodes are claimed from the source list, not
-  pushed through the ready queue. On `fm` at 8 threads: 533 → 403 µs
-  (supernova 528) and a quarter less CPU.
-
-Measured and rejected: longer worker spins, a flattened successor table,
-per-worker wake semaphores, a LIFO stack in place of the queue.
-
-### The machine has two states
-
-On an otherwise idle Mac, multi-threaded runs of **every** engine are slower
-in the tail (slowest 1% about 25% worse) than when something else is running;
-one-thread runs are unaffected. The likely cause is cores sleeping between
-blocks. Four low-priority `yes > /dev/null` processes pin the fast state.
-Comparisons between builds were made that way; say which state a number was
-taken in.
-
-Against the best Tracktion pool per cell, paced: the median went from
-1.2–1.5× slower on `chains`/`fm` to level or ahead at every thread count but
-one (`mixer` at 2 threads: 1.00 and 1.12 in the two passes), and 0.57–0.89 at
-8 threads.
-
-## Replaying a real project
-
-The four workloads above are synthetic. `specs/*.agspec` are recordings of two
-real eseq projects, replayed: the same nodes and connections the app rendered,
-each node replaced by a stand-in kernel that costs what the real node cost.
-
-| spec | nodes | connections | sources | one-thread cost | longest dependency chain |
-|---|---|---|---|---|---|
-| `eseq-17trk-typical` | 1,878 | 3,117 | 268 | 6,959 µs | 2,527 µs |
-| `eseq-17trk-busiest` | 1,878 | 3,117 | 268 | 7,685 µs | 2,859 µs |
-| `eseq-19trk-typical` | 2,774 | 4,570 | 413 | 13,240 µs | 1,766 µs |
-| `eseq-19trk-busiest` | 2,774 | 4,570 | 413 | 13,822 µs | 1,766 µs |
-
-They look nothing like the synthetic graphs. The median node costs 100–150 ns,
-over 90% of nodes cost under 1 µs and together account for about 0.3 ms, and
-around 50 nodes over 20 µs carry most of the block. The longest dependency
-chain is a floor no scheduler can go under, and on the 17-track project it is
-already 36% of the one-thread cost.
-
-How a spec is made:
-
-1. Build eseq's `audio_experiment` with `--features audio-experiments` and run
-   a project through the real device callback with
-   `TINYSEQ_AUDIOGRAPH_PROFILE=out.jsonl` set; `touch out.jsonl.request` while
-   it plays records 40 single blocks, one every half second, with every
-   node's start and end time and the edge list (`graph_profile.c`).
-2. `./profile_to_spec.py out.jsonl --pick median --name NAME --out specs/NAME.agspec`
-   picks the median (`typical`) or most expensive (`busiest`) recorded block,
-   calibrates the stand-in kernel against the serial engine on this machine,
-   and writes the spec with a `.json` summary beside it. Node names are not
-   written.
-3. `./run.py --only spec:specs/NAME.agspec --block 512 --blocks 1000 --modes paced --threads 4,5,8`
-
-eseq renders 512-frame blocks at 48 kHz (a 10,667 µs deadline) on 4 workers
-plus the callback, so 5 threads is the configuration the app runs.
-
-### What it shows (fast state, p50 / p99 / worst block in µs, CPU)
-
-| | 19-track, 5 threads | 19-track, 8 threads | 17-track, 5 threads | 17-track, 8 threads |
-|---|---|---|---|---|
-| audiograph | 3615 / 3672 / 4330, 143% | 2704 / 2743 / 2897, 151% | 3435 / 3478 / 3508, 81% | 3153 / 3187 / 3258, 91% |
-| Tracktion (best pool) | 3680 / 3809 / 4402 | 2977 / 3097 / 3303 | 3555 / 3660 / 3819 | 3350 / 3418 / 3496 |
-| supernova | 4042 / 4202 / 4240, 188% | 3090 / 3189 / 3235, 230% | 3153 / 3312 / 3881, 148% | 3007 / 3058 / 3092, 222% |
-| libossia | 3745 / 4161 / 4331 | 2895 / 3142 / 3490, 163% | 3495 / 3716 / 3830 | 3266 / 3424 / 3487 |
-
-(`typical` specs; the `busiest` ones rank the same way, except that Tracktion
-and audiograph tie on the 19-track one at 4 threads.)
-
-- The engines sit within about 15% of each other. A few heavy nodes and the
-  dependency chain decide the block time, and the scheduler has little left
-  to win. The large gaps on the synthetic `fm` and `chains` graphs do not
-  carry over.
-- On the larger project audiograph is fastest at every thread count, by 7–14%
-  at 8 threads, with the lowest CPU.
-- On the smaller project supernova is 5–9% faster and uses 1.7–2.4× the CPU.
-  Its helpers spin through the block. audiograph's park when the queue is
-  empty, which probably makes them late to the next heavy node; that has not
-  been measured. audiograph is ahead of Tracktion
-  and libossia there.
-- The harness at 5 threads (3,435 and 3,615 µs) lands within 6% of the
-  callback medians eseq itself reported while the profiles were recorded
-  (about 3,255 and 3,430 µs).
-
-### On the machine left alone
-
-The two idle passes are noisier for every engine and rank differently:
-
-- Medians: audiograph and Tracktion's semaphore pools are level at 4 and 5
-  threads. At 8 threads on the 19-track project libossia (3,311 µs) and
-  supernova (3,509 µs) are ahead of audiograph (4,089 µs), the reverse of the
-  fast state.
-- Deadlines: Tracktion's semaphore pools missed none in either pass and have
-  the tightest worst cases (under 5.1 ms). audiograph missed 1 block in the
-  first pass and none in the second, with worst blocks of 5–9.6 ms. libossia
-  missed 12 and 5. supernova missed several hundred in the first pass and 163
-  in the second, almost all on the 17-track project.
 
 The first pass overlapped a Time Machine backup and the app itself was open
 during both, so treat single worst blocks as anecdotes; the supernova misses
