@@ -66,6 +66,12 @@ def main():
                r["threads"])].append(r)
     A = {k: agg(v) for k, v in cells.items()}
     threads = sorted({k[4] for k in A if k[2] != "serial"})
+    # Replayed project graphs (run.py --only spec:...) carry their own names.
+    for r in rows:
+        if r["workload"] not in WORKLOADS:
+            WORKLOADS[r["workload"]] = (
+                f"{r['workload']} — replay of a real eseq project block "
+                f"({r['nodes']} nodes, {r['edges']} connections)")
     modes = [m for m in ("paced", "flat") if any(k[0] == m for k in A)]
 
     m = metas[0]

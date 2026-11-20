@@ -2,6 +2,7 @@
 //
 //   agbench --engine audiograph --workload mixer --threads 4 --block 128 \
 //           --mode paced --blocks 3000
+//   agbench --engine supernova --workload spec:specs/project.agspec --block 512
 //
 // Modes
 //   paced  the caller sleeps until each block's deadline, exactly like a
@@ -114,7 +115,11 @@ int main(int argc, char **argv) {
     spec = make_mixer(p1 > 0 ? p1 : 64, p2 > 0 ? p2 : 8);
   else if (workload == "dag")
     spec = make_dag(p1 > 0 ? p1 : 20, p2 > 0 ? p2 : 50);
-  else {
+  else if (workload.rfind("spec:", 0) == 0) {
+    // spec:PATH replays a graph captured from a real project.
+    spec = load_spec(workload.substr(5));
+    workload = spec.name;
+  } else {
     fprintf(stderr, "unknown workload %s\n", workload.c_str());
     return 2;
   }

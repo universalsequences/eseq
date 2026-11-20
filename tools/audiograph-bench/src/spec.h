@@ -7,13 +7,15 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
 namespace bench {
 
-enum Kind : int32_t { OSC = 0, FM = 1, MUL = 2, SUM = 3, BIQ = 4 };
+enum Kind : int32_t { OSC = 0, FM = 1, MUL = 2, SUM = 3, BIQ = 4, LOAD = 5 };
 
 constexpr int kMaxSections = 16;
 
@@ -22,6 +24,7 @@ struct NodeState {
   int32_t kind = OSC;
   int32_t nin = 0;
   int32_t sections = 0; // BIQ: number of cascaded biquad sections (cost knob)
+                        // LOAD: number of recursion steps to burn
   float gain = 1.0f;    // SUM
   float phase = 0.0f;   // OSC / FM
   float inc = 0.0f;     // OSC / FM: frequency / sample rate
@@ -111,6 +114,48 @@ inline void run_kernel(NodeState *st, const float *const *in, float *out,
       // Keep denormals out of the measurement on every engine alike.
       st->z[2 * s] = (fabsf(z1) < 1e-20f) ? 0.0f : z1;
       st->z[2 * s + 1] = (fabsf(z2) < 1e-20f) ? 0.0f : z2;
+    }
+    break;
+  }
+  case LOAD: {
+    // A node replayed from a profile of a real project: mix the inputs (or
+    // make a ramp if there are none), then burn `sections` steps of a
+    // one-pole recursion. The recursion cannot be vectorised or skipped (its
+    // final state is added to the output), so the node costs a fixed amount
+    // of time that is set from the measured cost of the real node.
+    const float g = st->gain;
+    if (st->nin == 0) {
+      float phase = st->phase, inc = st->inc;
+      for (int i = 0; i < n; i++) {
+        out[i] = phase - 0.5f;
+        phase += inc;
+        if (phase >= 1.0f)
+          phase -= 1.0f;
+      }
+      st->phase = phase;
+    } else {
+      const float *a = in[0];
+      for (int i = 0; i < n; i++)
+        out[i] = a[i] * g;
+      for (int k = 1; k < st->nin; k++) {
+        const float *b = in[k];
+        for (int i = 0; i < n; i++)
+          out[i] += b[i] * g;
+      }
+    }
+    float z = st->z[0];
+    int left = st->sections;
+    while (left > 0) {
+      int m = left < n ? left : n;
+      for (int i = 0; i < m; i++)
+        z = z * 0.999f + out[i] * 0.001f;
+      left -= m;
+    }
+    st->z[0] = (fabsf(z) < 1e-20f) ? 0.0f : z;
+    if (st->sections > 0) {
+      const float dc = 1e-3f * z;
+      for (int i = 0; i < n; i++)
+        out[i] += dc;
     }
     break;
   }
@@ -242,6 +287,43 @@ inline Spec make_dag(int layers, int width) {
     if (!consumed[(size_t)i])
       tail.push_back(i);
   add(s, SUM, tail, 0, 0, 1.0f / (float)tail.size());
+  return s;
+}
+
+// A graph written by tools/audiograph-bench/profile_to_spec.py from a profile
+// of a real project. Text, one node per line after the header:
+//   agspec 1 <name> <node count>
+//   <steps> <gain> <inc> <nin> <input index>...
+// Nodes are topologically ordered and the last one is the sink.
+inline Spec load_spec(const std::string &path) {
+  Spec s;
+  FILE *f = fopen(path.c_str(), "r");
+  char name[128];
+  int version = 0, count = 0;
+  if (!f || fscanf(f, "agspec %d %127s %d", &version, name, &count) != 3 ||
+      version != 1) {
+    fprintf(stderr, "cannot read spec %s\n", path.c_str());
+    exit(2);
+  }
+  s.name = name;
+  for (int i = 0; i < count; i++) {
+    int steps = 0, nin = 0;
+    float gain = 1.0f, inc = 0.0f;
+    if (fscanf(f, "%d %f %f %d", &steps, &gain, &inc, &nin) != 4) {
+      fprintf(stderr, "spec %s: bad node %d\n", path.c_str(), i);
+      exit(2);
+    }
+    std::vector<int> ins((size_t)nin);
+    for (int k = 0; k < nin; k++)
+      if (fscanf(f, "%d", &ins[(size_t)k]) != 1 || ins[(size_t)k] < 0 ||
+          ins[(size_t)k] >= i) {
+        fprintf(stderr, "spec %s: bad input on node %d\n", path.c_str(), i);
+        exit(2);
+      }
+    int id = add(s, LOAD, std::move(ins), 0, steps, gain);
+    s.nodes[(size_t)id].init.inc = inc;
+  }
+  fclose(f);
   return s;
 }
 

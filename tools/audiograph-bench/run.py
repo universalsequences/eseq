@@ -8,6 +8,8 @@ engine's rendered audio is checked against the serial reference.
   ./run.py --smoke              # quick sanity pass
   ./run.py                      # full matrix, 3 repetitions
   ./run.py --only mixer --reps 1
+  ./run.py --only spec:specs/eseq-17trk-typical.agspec --block 512 \
+           --blocks 1000 --modes paced      # replay of a real project block
 """
 import argparse
 import datetime
@@ -82,6 +84,8 @@ def main():
     ap.add_argument("--modes", default="paced,flat")
     ap.add_argument("--threads", default="1,2,4,8")
     ap.add_argument("--block", type=int, default=128)
+    ap.add_argument("--blocks", type=int, default=3000,
+                    help="measured blocks per run (warm-up is a tenth)")
     ap.add_argument("--name", default=None)
     ap.add_argument("--with-rack", action="store_true",
                     help="also run the (very slow) VCV Rack model")
@@ -104,8 +108,8 @@ def main():
     def blocks_for(mode):
         if args.smoke:
             return (600, 150)
-        # 3000 blocks of 128 frames = 8 s of audio per run.
-        return (3000, 300) if mode == "paced" else (3000, 300)
+        # Default: 3000 blocks of 128 frames = 8 s of audio per run.
+        return (args.blocks, max(64, args.blocks // 10))
 
     keep = set(args.engines.split(",")) if args.engines else None
     engines = [x for x in ENGINES + (TASKFLOW if args.with_taskflow else [])
