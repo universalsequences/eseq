@@ -526,3 +526,5 @@ fn delete_without_shift_enabled() -> bool {
 mod tests;
 #[cfg(test)]
 mod mod_output_tests;
+#[cfg(test)]
+mod modulator_mode_tests;

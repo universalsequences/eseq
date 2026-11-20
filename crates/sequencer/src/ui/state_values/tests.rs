@@ -196,6 +196,14 @@ use panel_kinds_seed::*;
 
         assert_eq!(phase, 0.5);
         assert_eq!(level, 0.25);
+
+        // "No playhead" survives as -1 rather than reading as phase 0, and
+        // the ADSR mode's stage + progress is not flattened to 1.
+        state[sequencer::instruments::track_modulator::STATE_DISPLAY_PHASE] =
+            sequencer::instruments::track_modulator::DISPLAY_PHASE_NONE;
+        assert_eq!(decode_modulator_display_state(&state).0, -1.0);
+        state[sequencer::instruments::track_modulator::STATE_DISPLAY_PHASE] = 2.5;
+        assert_eq!(decode_modulator_display_state(&state).0, 2.5);
     }
 
     #[test]
@@ -6998,6 +7006,14 @@ use panel_kinds_seed::*;
             .find_map(|child| find_layout_node_by_widget_type(child, widget_type))
     }
 
+    /// Whether any widget under `node` carries a string prop containing `text`.
+    fn layout_tree_has_text(node: &eseqlisp::layout::LayoutNode, text: &str) -> bool {
+        node.props
+            .values()
+            .any(|value| matches!(value, Value::String(string) if string.contains(text)))
+            || node.children.iter().any(|child| layout_tree_has_text(child, text))
+    }
+
     fn count_widget_type(node: &eseqlisp::layout::LayoutNode, widget_type: &str) -> usize {
         usize::from(node.widget_type == widget_type)
             + node
@@ -8849,6 +8865,33 @@ use panel_kinds_seed::*;
             "sources".to_string(),
             Rc::new(RefCell::new(test_list(vec![]))),
         );
+        inst
+    }
+
+    /// The Modulator instrument's own params as the panel gets them, built
+    /// from the real descriptor, in `mode` (an index into its labels).
+    fn test_modulator_mode_instrument_map(mode: usize) -> std::collections::HashMap<String, Rc<RefCell<Value>>> {
+        let desc = sequencer::instruments::track_modulator::descriptor();
+        let synth = desc
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, param)| {
+                param.node_param_idx < sequencer::instruments::voice_modulator::MOD_PARAM_BASE
+                    && !param.name.starts_with("mod ")
+            })
+            .map(|(idx, param)| {
+                let value = if param.name == "mode" { mode as f64 } else { param.default as f64 };
+                Value::Map(match &param.kind {
+                    sequencer::effects::ParamKind::Enum { labels } => {
+                        test_enum_param_map(&param.name, idx, value, labels.iter().map(String::as_str).collect())
+                    }
+                    _ => test_param_map(&param.name, idx, value, param.min as f64, param.max as f64),
+                })
+            })
+            .collect();
+        let mut inst = test_modulator_instrument_map();
+        inst.insert("synth".to_string(), Rc::new(RefCell::new(test_list(synth))));
         inst
     }
 
@@ -43459,6 +43502,98 @@ use panel_kinds_seed::*;
         ]);
         editor
             .runtime_mut()
+    #[test]
+    fn metal_seq_fx_lisp_lays_out_every_modulator_mode() {
+        let src = read_ui_source("effects.lisp").expect("read fx lisp");
+        // (mode label, the widget that pictures it, knobs it shows)
+        let modes = [
+            ("simple", "modulator-curve", 2),
+            ("adsr", "adsr-editor", 4),
+            // Synced by default: the length knob gives way to the division.
+            ("curve", "curve-editor", 1),
+            ("lfo", "lfo-curve", 4),
+        ];
+        for (mode, (label, picture, knobs)) in modes.into_iter().enumerate() {
+            let mut editor = eseqlisp::Editor::new(Runtime::new(), eseqlisp::EditorConfig::default());
+            editor.set_layout_viewport(180, 18);
+            let panel_seed = PanelSeed {
+                instrument_panel: test_list(vec![Value::Map(test_modulator_mode_instrument_map(mode))]),
+                effects: test_list(vec![]),
+                midi_effects: test_list(vec![]),
+                bus_effects: test_list(vec![]),
+            };
+            seed_values(vec![]);
+            editor
+                .runtime_mut()
+                .eval_str(
+                    r#"
+                    (def eseq.seq-core-state/selected-bus-name () "Mix")
+                    (def seq-has-selection? () false)
+                    (def eseq.browser/clear-editor-name! () nil)
+                    (defmacro eseq.materials/slider-material () `(material :color (rgba 0.15 0.15 0.88 1.0)))
+                    (def custom-instrument-synth-ui (inst) false)
+                    (def custom-midi-fx-ui (fx) false)
+                    (def custom-audio-fx-ui (fx) false)
+                    (defstate eseq.seq-core-state/selected-bus -1)
+                    "#,
+                )
+                .expect("install fx test helpers");
+            register_test_delete_target_natives(&mut editor, 1);
+            editor.runtime_mut().eval_str(&src).expect("load fx lisp");
+            seed_panel_kinds(&mut editor, &panel_seed);
+            editor.refresh_runtime_side_effects();
+            if let Some(status) = editor.runtime_mut().take_status_message() {
+                panic!("{label} mode: fx lisp status after refresh: {status}");
+            }
+            let fx_id = editor
+                .buffers
+                .iter()
+                .find(|buffer| buffer.name == "*fx*")
+                .expect("fx lisp should create the *fx* buffer")
+                .id;
+            editor.set_active_buffer(fx_id);
+            editor.set_layout_viewport(180, 18);
+            let layout = editor.widget_layout().expect("modulator panel layout");
+            assert_finite_layout_tree(&layout);
+
+            let panel = find_layout_node_by_debug_name(&layout, "modulator-panel").expect("modulator panel");
+            let shown = find_layout_node_by_widget_type(panel, picture)
+                .unwrap_or_else(|| panic!("{label} mode should draw a {picture}"));
+            assert_finite_nonzero_rect(shown, label);
+            assert_layout_inside(shown, panel, label);
+            assert!(
+                shown.rect.width > 8.0 && shown.rect.height > 4.0,
+                "{label} mode: the {picture} should be a readable size, got {:?}",
+                shown.rect
+            );
+            for (_, other, _) in modes.iter().filter(|(other, _, _)| *other != label) {
+                assert!(
+                    find_layout_node_by_widget_type(panel, other).is_none(),
+                    "{label} mode should not draw the {other}"
+                );
+            }
+            assert_eq!(count_widget_type(panel, "knob-number"), knobs, "{label} mode knobs");
+            let mode_picker = find_layout_node_by_debug_name(panel, "modulator-mode-dropdown")
+                .unwrap_or_else(|| panic!("{label} mode: the mode picker"));
+            assert_eq!(mode_picker.props.get("value"), Some(&Value::String(label.to_string())));
+            assert!(
+                !layout_tree_has_text(panel, "missing:"),
+                "{label} mode asks for a param the instrument does not have"
+            );
+            if picture == "curve-editor" {
+                // The default curve: three points, each (x y bend).
+                let Some(Value::List(points)) = shown.props.get("points") else {
+                    panic!("the curve editor should get its points as a list: {:?}", shown.props.get("points"));
+                };
+                assert_eq!(points.len(), 3);
+                let Value::List(second) = &*points[1].borrow() else {
+                    panic!("a point should be an (x y bend) list");
+                };
+                assert_eq!(*second[1].borrow(), Value::Number(1.0), "the default curve peaks at its second point");
+            }
+        }
+    }
+
             .eval_str(
                 r#"
                 (def eseq.seq-core-state/selected-bus-name () "Mix")

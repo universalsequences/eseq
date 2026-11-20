@@ -102,6 +102,29 @@ fn adsr_scales_with_the_note_velocity() {
     assert_eq!(out, [0.0, 0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0]);
 }
 
+#[test]
+fn switching_mode_mid_output_starts_the_new_mode_from_rest() {
+    // A free LFO is mid-cycle when the user picks ADSR: with no note the
+    // envelope must be silent, not parked at the LFO's last level.
+    let mut node = lfo(40.0);
+    assert!(node.render(300, &[])[299] > 0.2);
+    node.set(STATE_MODE, MODE_ADSR as f32);
+    let out = node.render(64, &[]);
+    assert!(out.iter().all(|value| *value == 0.0), "{:?}", &out[..4]);
+    assert_eq!(node.state[STATE_DISPLAY_PHASE], DISPLAY_PHASE_NONE);
+}
+
+#[test]
+fn a_disabled_modulator_keeps_counting_bars() {
+    let mut node = lfo(1.0);
+    node.set(PARAM_ENABLED as usize, 0.0)
+        .mod_param(vm::PARAM_TRANSPORT_BAR_PHASE, 0.99)
+        .mod_param(vm::PARAM_TRANSPORT_BAR_PHASE_INC, 0.001);
+    // 100 frames from 0.99 at 0.001 per frame: one bar line passes.
+    node.render(100, &[]);
+    assert_eq!(node.state[STATE_KERNEL + vm::IDX_BAR_COUNT], 1.0);
+}
+
 /// A two-point ramp 0 -> 1, unsynced, `length_ms` long.
 fn ramp_curve(length_ms: f32) -> Node {
     let mut node = Node::new(SR);

@@ -283,7 +283,7 @@
                 (env-source-editor section)
                 (if (= kind "lfo")
                   (lfo-source-editor section)
-                  (if (or (= kind "rand") (= kind "drift") (= kind "keytrack"))
+                  (if (or (= kind "rand") (= kind "drift") (= kind "key"))
                     (pg/fx-param-grid (get section :params) false)
                     (box :width :fill :height 5 :h-align :center :v-align :center
                       (label "no source controls" :font-size 12 :color :dim :bg :transparent))))))))

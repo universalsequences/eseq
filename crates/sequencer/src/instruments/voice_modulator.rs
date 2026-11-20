@@ -286,7 +286,8 @@ fn sync_labels() -> Vec<String> {
         .collect()
 }
 
-/// Source menu, indexed by the saved `SOURCE_*` value. `keytrack` follows the
+/// Source menu, indexed by the saved `SOURCE_*` value. `key` (keytrack, named
+/// as the synths' own keytrack controls are labelled) follows the
 /// voice's note, so it is offered only where the modulator has a voice
 /// (`ModulatorHost::Voice`): an effect-chain modulator's pitch input is
 /// unconnected.
@@ -318,7 +319,7 @@ fn keytrack_curve_labels() -> Vec<String> {
 /// modulator param, so descriptors that keep fixed positions behind the
 /// modulator block (the sampler's slice tail) move them to their own end.
 pub fn is_keytrack_param_name(name: &str) -> bool {
-    source_type_name_from_param_name(name) == Some("keytrack")
+    source_type_name_from_param_name(name) == Some("key")
 }
 
 fn shape_labels() -> Vec<String> {
@@ -2216,7 +2217,7 @@ mod tests {
                     "ext2".to_string(),
                     "ext3".to_string(),
                     "ext4".to_string(),
-                    "keytrack".to_string(),
+                    "key".to_string(),
                 ]
             ),
             other => panic!("source type should be enum, got {other:?}"),
@@ -2236,7 +2237,7 @@ mod tests {
         );
         assert!(names[start..].iter().all(|name| is_keytrack_param_name(name)));
         assert!(!is_keytrack_param_name("mod1_lfo_phase"));
-        assert_eq!(source_type_name_from_param_name("mod3_key_range"), Some("keytrack"));
+        assert_eq!(source_type_name_from_param_name("mod3_key_range"), Some("key"));
         assert_eq!(source_param_display_name("mod3_key_range"), "range");
 
         // An effect modulator has no voice: same layout as before keytrack,

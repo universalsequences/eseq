@@ -170,6 +170,12 @@ isolated from the app's tiled layout before rendering, which makes dimensions
 stable and keeps the image focused on the panel under development. The command
 is macOS-only because it uses the Metal capture backend.
 
+A `set-instrument-param` host command emitted during setup is applied to the
+capture track's instrument (`(host-command "set-instrument-param" (dict
+:param-idx 3 :value 1))`), so a fixture can show a panel away from its
+defaults: `crates/sequencer/ui/capture-fixtures/modulator-lfo-mods.lisp` puts
+the Modulator in LFO mode with a keytrack slot.
+
 The optional `capture-after-sync` function is useful for selecting a row,
 opening an instrument tab, or otherwise establishing UI state that depends on
 the populated `SEQ` namespace. It runs once after project/process state has

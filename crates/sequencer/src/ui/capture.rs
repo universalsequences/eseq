@@ -1038,6 +1038,36 @@ fn apply_capture_host_commands(
         let HostCommand::Custom { name, payload } = command else {
             continue;
         };
+        // An instrument param edit on the capture track, so a fixture can
+        // show a panel in a state other than its defaults (a mode, a shape).
+        if name == "set-instrument-param" {
+            let number = |key: &str| match &payload {
+                Value::Map(map) => map.get(key).and_then(|cell| match &*cell.borrow() {
+                    Value::Number(n) => Some(*n),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            let (Some(param_idx), Some(value)) = (number("param-idx"), number("value")) else {
+                return Err(format!("capture setup emitted invalid {name} payload: {payload:?}"));
+            };
+            let param_idx = param_idx as usize;
+            let desc = app
+                .graph
+                .instrument_descriptors
+                .get(current_track)
+                .and_then(|desc| desc.params.get(param_idx))
+                .cloned()
+                .ok_or_else(|| format!("capture setup {name}: track has no instrument param {param_idx}"))?;
+            let value = desc.clamp(desc.user_input_to_stored(value as f32));
+            app::try_apply_command(
+                app,
+                app::AppCommand::SetInstrumentParam { track: current_track, param_idx, value },
+            )
+            .map_err(|error| format!("capture setup {name} failed: {error:?}"))?;
+            applied = true;
+            continue;
+        }
         if matches!(name.as_str(), "add-bus" | "set-bus-output") {
             crate::host_commands::apply_bus_routing_command(&name, &payload, app)?;
             applied = true;

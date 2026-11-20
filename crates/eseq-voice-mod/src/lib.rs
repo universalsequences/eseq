@@ -937,7 +937,7 @@ pub fn source_type_label(source: usize) -> &'static str {
         SOURCE_EXT2 => "ext2",
         SOURCE_EXT3 => "ext3",
         SOURCE_EXT4 => "ext4",
-        SOURCE_KEYTRACK => "keytrack",
+        SOURCE_KEYTRACK => "key",
         _ => "off",
     }
 }
@@ -951,7 +951,7 @@ pub fn source_type_name_from_param_name(name: &str) -> Option<&'static str> {
         "env_attack" | "env_decay" | "env_sustain" | "env_release" => Some("env"),
         "rand_rate" | "rand_sync" | "rand_div" | "rand_slew" => Some("rand"),
         "drift_rate" | "drift_sync" | "drift_div" => Some("drift"),
-        "key_center" | "key_range" | "key_curve" => Some("keytrack"),
+        "key_center" | "key_range" | "key_curve" => Some("key"),
         _ => None,
     }
 }

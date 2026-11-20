@@ -190,7 +190,7 @@ pub(super) fn decode_modulator_display_state(state: &[f32]) -> (f64, f64) {
         .copied()
         .unwrap_or(0.0);
     (
-        quantize_modulator_unit_value(phase),
+        quantize_modulator_phase(phase),
         quantize_modulator_unit_value(level),
     )
 }
@@ -205,6 +205,16 @@ pub(super) fn quantize_modulator_unit_value(value: f32) -> f64 {
 // mod IN clips. All are watched tap nodes holding their block peak (see
 // `instruments::track_modulator`). The host kinds publish them
 // (`t.mod-in-1` …, `t.mod-out-level`, `b.mod-in-1` …); the mixer binds them
+/// The Modulator instrument's playhead cell: negative for "no playhead"
+/// (kept as -1), a 0..1 position in the simple, curve and LFO modes, and in
+/// ADSR mode the stage (1 attack .. 4 release) plus the progress through it.
+fn quantize_modulator_phase(phase: f32) -> f64 {
+    if phase < 0.0 {
+        return sequencer::instruments::track_modulator::DISPLAY_PHASE_NONE as f64;
+    }
+    ((phase.min(5.0) * 128.0).round() / 128.0) as f64
+}
+
 // to the port widgets so an IN port lights with the summed modulation it
 // receives and a connected OUT port lights with what its track sends.
 
@@ -423,6 +433,40 @@ fn effect_mod_lanes(
     value_of: &dyn Fn(usize) -> f32,
 ) -> Option<(
     sequencer::effects::ModulationMode,
+/// `read_effect_modulator_slot_values` for a Modulator track, whose slots'
+/// display tail sits inside the track's own node at its kernel block.
+fn read_track_modulator_slot_values(
+    lg: sequencer::audiograph::LiveGraphPtr,
+    node_id: i32,
+) -> ModulatorSlotDisplay {
+    use sequencer::instruments::track_modulator::{MODULATOR_ENVELOPE_STATE_SIZE, STATE_KERNEL};
+    use sequencer::instruments::voice_modulator as vm;
+    const STATE_BYTES: usize = MODULATOR_ENVELOPE_STATE_SIZE * std::mem::size_of::<f32>();
+    let mut slots = ModulatorSlotDisplay::NONE;
+    if node_id <= 0 {
+        return slots;
+    }
+    let mut state_size = 0usize;
+    let mut state = [0.0_f32; MODULATOR_ENVELOPE_STATE_SIZE];
+    let copied = unsafe {
+        sequencer::audiograph::get_node_state_into(
+            lg.0,
+            node_id,
+            state.as_mut_ptr().cast(),
+            STATE_BYTES,
+            &mut state_size as *mut usize,
+        )
+    };
+    if !copied || state_size < STATE_BYTES {
+        return slots;
+    }
+    for slot in 0..vm::SLOT_COUNT {
+        slots.values[slot] = state[STATE_KERNEL + vm::STATE_DISPLAY_SLOT_VALUE + slot];
+        slots.phases[slot] = quantize_display_phase(state[STATE_KERNEL + vm::STATE_DISPLAY_SLOT_PHASE + slot]);
+    }
+    slots
+}
+
     [f32; sequencer::instruments::voice_modulator::SLOT_COUNT],
 )> {
     let targets = desc
@@ -914,19 +958,29 @@ fn read_instrument_mod_values_for_track(
     let lanes = destination_lanes(desc, &value_of);
     // A track that has gone out of range simply has no modulator to read; it
     // must never index-panic the UI thread.
-    let modulator_node_id = state
-        .transport
-        .display_modulator_node_ids
-        .get(track)
-        .map(|node_id| node_id.load(Ordering::Relaxed) as i32)
-        .unwrap_or(0);
+    // A Modulator track hosts its slots inside its own node rather than in a
+    // voice's modulator node.
+    let embedded_in = (app.graph.track_instrument_types.get(track)
+        == Some(&sequencer::sequencer::InstrumentType::Modulator))
+    .then(|| app.graph.track_node_ids.get(track).map_or(0, |nodes| nodes.mod_env_id));
+    let modulator_node_id = embedded_in.unwrap_or_else(|| {
+        state
+            .transport
+            .display_modulator_node_ids
+            .get(track)
+            .map(|node_id| node_id.load(Ordering::Relaxed) as i32)
+            .unwrap_or(0)
+    });
     // The selected track's source editor is on screen, so its modulator is
     // sampled whether or not anything is routed yet (waveform marker).
     let sampled = live && modulator_node_id > 0 && any_slot_source_on(desc, &value_of);
     if lanes.is_empty() && !sampled {
         return None;
     }
-    let display = if sampled {
+    let display = if sampled && embedded_in.is_some() {
+        // Already on the watchlist for the envelope display.
+        read_track_modulator_slot_values(lg, modulator_node_id)
+    } else if sampled {
         wanted.insert(modulator_node_id);
         read_effect_modulator_slot_values(lg, modulator_node_id)
     } else {
