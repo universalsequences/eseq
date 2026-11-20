@@ -387,7 +387,7 @@ unsafe fn declared_ramp(clock: &BlockTransportClock, nf: usize) -> Option<(f32, 
 }
 
 /// Count the wraps of a block this node does not render.
-unsafe fn skip_block(bars: &mut BarTracker, clock: &BlockTransportClock, nf: usize) {
+pub(crate) unsafe fn skip_block(bars: &mut BarTracker, clock: &BlockTransportClock, nf: usize) {
     if let Some((first, last, advancing)) = declared_ramp(clock, nf) {
         // What the per-frame loop counts, read off the endpoints: the
         // declared ramp's frames rise except at most one wrap, and the last
@@ -508,6 +508,24 @@ fn push_param(
 
 pub fn param_descriptors() -> Vec<ParamDescriptor> {
     param_descriptors_with_default_source(ModulatorHost::Voice, default_source)
+}
+
+/// Settings of a modulator kernel embedded in another node that has a note
+/// of its own (the Modulator track instrument): every source off until the
+/// user picks one, keytrack included.
+pub fn embedded_param_descriptors() -> Vec<ParamDescriptor> {
+    param_descriptors_with_default_source(ModulatorHost::Voice, |_| SOURCE_OFF as f32)
+}
+
+/// Initialise a kernel embedded in another node's state: every source off,
+/// transport clock read from the `PARAM_TRANSPORT_BAR_PHASE*` cells.
+///
+/// # Safety
+/// `s` must point at `KERNEL_STATE_SIZE` writable cells.
+pub unsafe fn init_embedded_kernel(s: *mut f32, sample_rate: f32) {
+    init_state(s, sample_rate);
+    *s.add(IDX_TRANSPORT_CLOCK_SOURCE) = TRANSPORT_CLOCK_SOURCE_PARAMS;
+    init_effect_param_defaults(s);
 }
 
 pub fn effect_param_descriptors() -> Vec<ParamDescriptor> {

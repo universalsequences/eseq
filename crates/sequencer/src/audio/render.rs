@@ -226,6 +226,13 @@ pub(super) fn sync_effect_modulator_transport_clock_params(
     // can hold effects, and touching every padded slot costs a cold cache
     // line each block.
     let live_tracks = data.scheduler_snapshot.transport.num_tracks;
+    // Modulator tracks: a synced LFO and the embedded slots read the bar
+    // phase from their node's kernel block.
+    for lid in data.state.runtime.modulator_lids.iter().take(live_tracks) {
+        unsafe {
+            dispatch_track_modulator_transport_clock(data.lg.0, lid.load(Ordering::Relaxed), clock);
+        }
+    }
     for chain in data.state.pattern.effect_chains.iter().take(live_tracks) {
         for slot in chain {
             let modulator_id = slot.modulator_node_id.load(Ordering::Relaxed);

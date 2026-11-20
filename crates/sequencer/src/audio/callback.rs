@@ -722,6 +722,11 @@ pub(super) fn render_audio_block(
     if bpm != data.last_bpm {
         data.last_bpm = bpm;
         let bpm_f = bpm as f32;
+        for lid in data.state.runtime.modulator_lids.iter().take(data.scheduler_snapshot.transport.num_tracks) {
+            unsafe {
+                dispatch_track_modulator_bpm(data.lg.0, lid.load(Ordering::Relaxed), bpm_f);
+            }
+        }
         for engine in &data.state.runtime.engine_modulator_node_ids {
             for node in engine {
                 let logical_id = node.load(Ordering::Relaxed);
@@ -762,6 +767,11 @@ pub(super) fn render_audio_block(
         .load(Ordering::Relaxed);
     if mod_reset_counter != data.last_mod_reset_counter {
         data.last_mod_reset_counter = mod_reset_counter;
+        for lid in data.state.runtime.modulator_lids.iter().take(data.scheduler_snapshot.transport.num_tracks) {
+            unsafe {
+                dispatch_track_modulator_reset(data.lg.0, lid.load(Ordering::Relaxed), mod_reset_counter as f32);
+            }
+        }
         for engine in &data.state.runtime.engine_modulator_node_ids {
             for node in engine {
                 let logical_id = node.load(Ordering::Relaxed);

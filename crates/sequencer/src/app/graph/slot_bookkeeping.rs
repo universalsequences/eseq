@@ -211,6 +211,32 @@ impl GraphController<'_> {
                             shell.mod_out_ids[0],
                             0,
                         );
+                        // The track's mod inputs feed the modulator's own
+                        // slots as ext1..4, as they do an instrument's.
+                        for (input, &clip_id) in shell
+                            .mod_in_clip_ids
+                            .iter()
+                            .enumerate()
+                            .take(crate::instruments::track_modulator::MODULATOR_INPUT_COUNT)
+                        {
+                            crate::audiograph::graph_connect(
+                                self.app.graph.lg.0,
+                                clip_id,
+                                0,
+                                shell.mod_env_id,
+                                input as i32,
+                            );
+                        }
+                        crate::audiograph::params_push_wrapper(
+                            self.app.graph.lg.0,
+                            crate::audiograph::ParamMsg {
+                                idx: (crate::instruments::track_modulator::STATE_KERNEL
+                                    + crate::instruments::voice_modulator::PARAM_BPM)
+                                    as u64,
+                                logical_id: shell.mod_env_id as u64,
+                                fvalue: self.app.state.transport.bpm.load(Ordering::Relaxed) as f32,
+                            },
+                        );
                     }
                 }
                 self.app.state.runtime.track_engine_ids[idx].store(u32::MAX, Ordering::Release);
@@ -259,7 +285,9 @@ impl GraphController<'_> {
                     (EffectDescriptor::empty_custom_slot(), 0)
                 };
                 self.app.state.pattern.instrument_slots[idx].clear();
-                self.app.state.pattern.instrument_slots[idx].apply_descriptor(&desc, node_id);
+                // A Modulator hosts its modulation slots' settings in the same
+                // node, so that node is their p-lock identity too.
+                self.app.state.pattern.instrument_slots[idx].apply_descriptor_with_modulator(&desc, node_id, node_id);
                 self.app.graph.instrument_descriptors.push(desc);
             }
         }

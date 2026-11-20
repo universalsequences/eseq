@@ -276,6 +276,7 @@ pub(super) fn fire_resolved(
                 seq,
                 hit_gate,
                 resolved.velocity,
+                custom_pitch_hz(resolved.transpose, base_note_offset),
             );
         }
         arm_step_retrig(
@@ -1061,38 +1062,29 @@ pub(super) fn dispatch_retrig_event(
         if lid == 0 {
             return;
         }
-        let slot = &data.state.pattern.instrument_slots[track_idx];
-        let rise = slot
-            .plocks
-            .get(event.step, 0)
-            .unwrap_or_else(|| slot.defaults.get(0));
-        let fall = slot
-            .plocks
-            .get(event.step, 1)
-            .unwrap_or_else(|| slot.defaults.get(1));
-        let velocity = match event.target {
-            RetrigTarget::Step { velocity, .. } => velocity,
-            _ => data.state.pattern.step_data[track_idx].get(event.step, StepParam::Velocity),
+        // The step's own trigger already sent this step's resolved params
+        // (p-locks included) to the node; a repeat only re-fires the note.
+        let (transpose, velocity) = match event.target {
+            RetrigTarget::Step { transpose, velocity, .. } => (transpose, velocity),
+            _ => {
+                let sd = &data.state.pattern.step_data[track_idx];
+                (sd.get(event.step, StepParam::Transpose), sd.get(event.step, StepParam::Velocity))
+            }
         };
+        let base_note_offset = f32::from_bits(
+            data.state.pattern.instrument_base_note_offsets[track_idx].load(Ordering::Relaxed),
+        );
         let seq = next_event_sequence_from(&mut data.event_seq);
         unsafe {
-            params_push_wrapper(
+            trigger_modulator_pulse(
                 data.lg.0,
-                ParamMsg {
-                    idx: crate::instruments::track_modulator::PARAM_RISE_MS,
-                    logical_id: lid,
-                    fvalue: rise,
-                },
+                lid,
+                frame_offset,
+                seq,
+                event.gate,
+                velocity,
+                custom_pitch_hz(transpose, base_note_offset),
             );
-            params_push_wrapper(
-                data.lg.0,
-                ParamMsg {
-                    idx: crate::instruments::track_modulator::PARAM_FALL_MS,
-                    logical_id: lid,
-                    fvalue: fall,
-                },
-            );
-            trigger_modulator_pulse(data.lg.0, lid, frame_offset, seq, event.gate, velocity);
         }
         data.state.transport.trigger_flash[track_idx].store(255, Ordering::Relaxed);
         return;

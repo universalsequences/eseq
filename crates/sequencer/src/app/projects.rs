@@ -948,7 +948,14 @@ fn project_custom_instrument_slot_into_synced_snapshot(
             .position(|&saved| saved == target)
     };
 
+    // The Modulator's params each name a fixed node cell, so a saved value
+    // belongs to whichever param has its cell now, wherever it sits.
+    let fixed_cells = crate::instruments::track_modulator::is_descriptor(desc);
+
     let old_idx_for = |new_idx: usize, param: &crate::effects::ParamDescriptor| -> Option<usize> {
+        if fixed_cells {
+            return find_old_idx_by_node(param.node_param_idx);
+        }
         if has_legacy_fixed_voice_mod_params
             && param.node_param_idx >= crate::instruments::voice_modulator::MOD_PARAM_BASE
         {
@@ -7721,6 +7728,66 @@ mod tests {
         assert_eq!(restored.defaults, vec![0.5, 2.0, 0.75, 60.0, 24.0], "the depth lane survives");
         assert_eq!(restored.plocks.cell(5, 2).copied(), Some(-0.4));
         assert_eq!(restored.plocks.cell(5, 3).copied(), None);
+    }
+
+    #[test]
+    fn modulator_project_restore_matches_saved_values_by_node_cell() {
+        let desc = crate::instruments::track_modulator::descriptor();
+        let slot_of = |names: &[&str], values: &[f32]| {
+            let saved: Vec<&crate::effects::ParamDescriptor> = names
+                .iter()
+                .map(|name| desc.params.iter().find(|param| param.name == *name).unwrap())
+                .collect();
+            project::ProjectEffectSlot {
+                num_params: saved.len() as u32,
+                defaults: values.to_vec(),
+                plocks: vec![vec![None; saved.len()]; MAX_STEPS].into(),
+                plock_param_ids: vec![vec![None; saved.len()]; MAX_STEPS].into(),
+                key_locks: std::collections::BTreeMap::new(),
+                key_lock_param_ids: std::collections::BTreeMap::new(),
+                param_node_indices: saved.iter().map(|param| param.node_param_idx).collect(),
+                param_node_spans: vec![1; saved.len()],
+                tensor_params: Vec::new(),
+                ir: None,
+                table: None,
+                sampler_slice_edits: None,
+            }
+        };
+        let value_of = |restored: &crate::effects::EffectSlotSnapshot, name: &str| {
+            restored.defaults[desc.params.iter().position(|param| param.name == name).unwrap()]
+        };
+
+        // The original three-param instrument: everything new at its default.
+        let restored = project_custom_instrument_slot_into_synced_snapshot(
+            slot_of(&["enabled", "rise", "fall"], &[1.0, 40.0, 900.0]),
+            &desc,
+            42,
+            42,
+        );
+        assert_eq!(restored.num_params, desc.params.len() as u32);
+        assert_eq!(value_of(&restored, "rise"), 40.0);
+        assert_eq!(value_of(&restored, "fall"), 900.0);
+        assert_eq!(value_of(&restored, "mode"), 0.0, "an old project stays in the simple mode");
+        assert_eq!(value_of(&restored, "mod rise slot 1 amt"), 0.0);
+        assert_eq!(value_of(&restored, "curve p2 y"), 1.0);
+
+        // A layout with params in another order and some missing, as a later
+        // build's save would look to this one: values follow their cells.
+        let restored = project_custom_instrument_slot_into_synced_snapshot(
+            slot_of(
+                &["enabled", "mode", "mod lfo rate slot 2 amt", "fall", "mod2_source", "curve p1 y"],
+                &[1.0, 3.0, 2.5, 77.0, 9.0, 0.4],
+            ),
+            &desc,
+            42,
+            42,
+        );
+        assert_eq!(value_of(&restored, "mode"), 3.0);
+        assert_eq!(value_of(&restored, "mod lfo rate slot 2 amt"), 2.5, "depth lanes are kept, by cell");
+        assert_eq!(value_of(&restored, "fall"), 77.0);
+        assert_eq!(value_of(&restored, "mod2_source"), 9.0);
+        assert_eq!(value_of(&restored, "curve p1 y"), 0.4);
+        assert_eq!(value_of(&restored, "rise"), 1.0, "absent from the save: the default");
     }
 
     #[test]

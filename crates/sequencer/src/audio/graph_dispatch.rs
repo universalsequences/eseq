@@ -316,6 +316,7 @@ pub(super) unsafe fn trigger_modulator_pulse(
     sequence: u32,
     pulse_samples: f32,
     pulse_level: f32,
+    pitch_hz: f32,
 ) {
     push_graph_block_event(
         lg,
@@ -323,8 +324,83 @@ pub(super) unsafe fn trigger_modulator_pulse(
         frame_offset,
         sequence,
         GBE_PULSE,
-        &[pulse_samples.max(1.0), pulse_level.clamp(0.0, 1.0)],
+        &[pulse_samples.max(1.0), pulse_level.clamp(0.0, 1.0), pitch_hz.max(0.0)],
     );
+}
+
+/// Node cell of a Modulator-track param: its own params sit at their cell,
+/// its embedded modulation slots' settings inside the kernel block.
+pub(crate) fn modulator_track_param_cell(target: ScheduledInstrumentParamTarget, idx: u64) -> u64 {
+    match target {
+        ScheduledInstrumentParamTarget::Synth => idx,
+        ScheduledInstrumentParamTarget::Modulator => {
+            crate::instruments::track_modulator::STATE_KERNEL as u64 + idx
+        }
+    }
+}
+
+/// Tempo for a Modulator track's synced curve / LFO and its embedded slots.
+pub(super) unsafe fn dispatch_track_modulator_bpm(lg: *mut LiveGraph, modulator_lid: u64, bpm: f32) {
+    if modulator_lid == 0 {
+        return;
+    }
+    params_push_wrapper(
+        lg,
+        ParamMsg {
+            idx: modulator_track_param_cell(
+                ScheduledInstrumentParamTarget::Modulator,
+                crate::instruments::voice_modulator::PARAM_BPM as u64,
+            ),
+            logical_id: modulator_lid,
+            fvalue: bpm.clamp(20.0, 400.0),
+        },
+    );
+}
+
+/// A bar resync for a Modulator track's LFO and embedded slots.
+pub(super) unsafe fn dispatch_track_modulator_reset(lg: *mut LiveGraph, modulator_lid: u64, counter: f32) {
+    if modulator_lid == 0 {
+        return;
+    }
+    params_push_wrapper(
+        lg,
+        ParamMsg {
+            idx: modulator_track_param_cell(
+                ScheduledInstrumentParamTarget::Modulator,
+                crate::instruments::voice_modulator::PARAM_RESET_COUNTER as u64,
+            ),
+            logical_id: modulator_lid,
+            fvalue: counter,
+        },
+    );
+}
+
+/// The block's bar phase for a Modulator track (see
+/// `dispatch_voice_modulator_transport_clock`).
+pub(super) unsafe fn dispatch_track_modulator_transport_clock(
+    lg: *mut LiveGraph,
+    modulator_lid: u64,
+    clock: HostTransportClock,
+) {
+    if modulator_lid == 0 {
+        return;
+    }
+    for (param, fvalue) in [
+        (crate::instruments::voice_modulator::PARAM_TRANSPORT_BAR_PHASE, clock.bar_phase),
+        (
+            crate::instruments::voice_modulator::PARAM_TRANSPORT_BAR_PHASE_INC,
+            clock.bar_phase_increment,
+        ),
+    ] {
+        params_push_wrapper(
+            lg,
+            ParamMsg {
+                idx: modulator_track_param_cell(ScheduledInstrumentParamTarget::Modulator, param as u64),
+                logical_id: modulator_lid,
+                fvalue,
+            },
+        );
+    }
 }
 
 pub(super) unsafe fn dispatch_modulator_params(
@@ -333,10 +409,13 @@ pub(super) unsafe fn dispatch_modulator_params(
     instrument_params: &[ScheduledInstrumentParam],
 ) {
     for param in instrument_params {
-        if param.target != ScheduledInstrumentParamTarget::Synth {
-            continue;
-        }
-        push_param_span(lg, modulator_lid, param.idx, param.span, param.value);
+        push_param_span(
+            lg,
+            modulator_lid,
+            modulator_track_param_cell(param.target, param.idx),
+            param.span,
+            param.value,
+        );
     }
 }
 
@@ -626,6 +705,15 @@ pub(super) fn dispatch_instrument_params_to_active_voices(
     instrument_params: &[ScheduledInstrumentParam],
 ) {
     if instrument_params.is_empty() {
+        return;
+    }
+    // A Modulator track is one node with no voices: it takes the values
+    // whether or not a note is sounding (its LFO runs without one).
+    let modulator_lid = data.state.runtime.modulator_lids[track_idx].load(Ordering::Acquire);
+    if modulator_lid != 0 {
+        unsafe {
+            dispatch_modulator_params(data.lg.0, modulator_lid, instrument_params);
+        }
         return;
     }
     if let Some(engine_id) = track_engine_id(&data.state, track_idx) {

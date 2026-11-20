@@ -573,6 +573,30 @@ impl App {
             }
             return;
         }
+        if self.graph.track_instrument_types.get(track) == Some(&InstrumentType::Modulator) {
+            // One node, no voices: an edit is heard at once (a free-running
+            // LFO has no next trigger to pick it up).
+            let Some(nodes) = self.graph.track_node_ids.get(track) else {
+                return;
+            };
+            if idx > u32::MAX as u64 || nodes.mod_env_id <= 0 {
+                return;
+            }
+            let cell = crate::instruments::track_modulator::node_cell_for_param(idx as u32);
+            unsafe {
+                for lane in 0..span as u64 {
+                    crate::audiograph::params_push_wrapper(
+                        self.graph.lg.0,
+                        crate::audiograph::ParamMsg {
+                            idx: cell + lane,
+                            logical_id: nodes.mod_env_id as u64,
+                            fvalue: value,
+                        },
+                    );
+                }
+            }
+            return;
+        }
         let Some(engine_id) = self.graph.track_engine_ids.get(track).and_then(|id| *id) else {
             return;
         };

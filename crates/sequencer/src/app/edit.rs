@@ -4355,8 +4355,9 @@ impl App {
                 )
             }
             crate::sequencer::InstrumentType::Modulator => {
+                // The modulator node also holds its modulation slots' settings.
                 let nodes = &self.graph.track_node_ids[track];
-                (Some(nodes.mod_env_id), None)
+                (Some(nodes.mod_env_id), Some(nodes.mod_env_id))
             }
             other => {
                 return Err(format!(
@@ -4425,7 +4426,7 @@ impl App {
                 &patch.state.patterns,
                 &descriptor,
                 node_id,
-                0,
+                node_id,
             )?;
         }
         if let Some(color) = patch.color {

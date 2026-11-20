@@ -131,7 +131,7 @@ impl GraphController<'_> {
                 crate::instruments::track_modulator::modulator_envelope_vtable(),
                 crate::instruments::track_modulator::MODULATOR_ENVELOPE_STATE_SIZE * std::mem::size_of::<f32>(),
                 mod_env_name.as_ptr(),
-                0,
+                crate::instruments::track_modulator::MODULATOR_INPUT_COUNT as i32,
                 1,
                 std::ptr::null(),
                 0,

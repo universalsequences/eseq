@@ -5,6 +5,10 @@ impl GraphController<'_> {
         let track_count = self.app.tracks.len();
         let connections = self.app.state.current_mod_connections();
         let mut desired: Vec<(i32, i32)> = Vec::with_capacity(connections.len());
+        // Track-to-track edges accepted so far, and the routes into Modulator
+        // tracks held back for the loop check below.
+        let mut track_edges: Vec<(usize, usize)> = Vec::new();
+        let mut into_modulators: Vec<(usize, usize, i32, i32)> = Vec::new();
         for connection in connections {
             // A route from an output or into an input the strip no longer
             // shows (the patch declares fewer/more outputs now) stays in the
@@ -27,6 +31,29 @@ impl GraphController<'_> {
             else {
                 continue;
             };
+            if let ModDestination::Track(dest) = connection.destination {
+                if self.app.graph.track_instrument_types.get(dest) == Some(&InstrumentType::Modulator) {
+                    into_modulators.push((connection.source_track, dest, source_id, dest_id));
+                    continue;
+                }
+                track_edges.push((connection.source_track, dest));
+            }
+            if !desired.contains(&(source_id, dest_id)) {
+                desired.push((source_id, dest_id));
+            }
+        }
+        // A Modulator's inputs feed its own output (they are its slots'
+        // ext sources), so a route into one can close a loop: A -> M -> A.
+        // The audiograph would refuse whichever edge came last; decide here
+        // instead, and always in favour of the routes that do not end at a
+        // Modulator, so a route that already carried signal keeps doing so.
+        // Like a route to a hidden port, the losing one stays in the scene
+        // and carries nothing.
+        for (source_track, dest_track, source_id, dest_id) in into_modulators {
+            if mod_route_reaches(&track_edges, dest_track, source_track) {
+                continue;
+            }
+            track_edges.push((source_track, dest_track));
             if !desired.contains(&(source_id, dest_id)) {
                 desired.push((source_id, dest_id));
             }
@@ -255,4 +282,38 @@ impl GraphController<'_> {
         )
     }
 
+}
+
+/// Whether `from`'s modulation reaches `to` over `edges` (source track,
+/// destination track), treating every track as passing its inputs on.
+fn mod_route_reaches(edges: &[(usize, usize)], from: usize, to: usize) -> bool {
+    let mut seen = vec![from];
+    let mut next = 0;
+    while let Some(&track) = seen.get(next) {
+        if track == to {
+            return true;
+        }
+        for &(source, dest) in edges {
+            if source == track && !seen.contains(&dest) {
+                seen.push(dest);
+            }
+        }
+        next += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::mod_route_reaches;
+
+    #[test]
+    fn reachability_follows_route_chains() {
+        let edges = [(0, 1), (1, 2), (3, 0)];
+        assert!(mod_route_reaches(&edges, 0, 2));
+        assert!(mod_route_reaches(&edges, 3, 2));
+        assert!(!mod_route_reaches(&edges, 2, 0));
+        assert!(mod_route_reaches(&edges, 1, 1), "a track reaches itself");
+        assert!(!mod_route_reaches(&[], 0, 1));
+    }
 }
