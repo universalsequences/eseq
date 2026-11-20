@@ -195,16 +195,6 @@ pub(super) fn decode_modulator_display_state(state: &[f32]) -> (f64, f64) {
     )
 }
 
-pub(super) fn quantize_modulator_unit_value(value: f32) -> f64 {
-    ((value.clamp(0.0, 1.0) * 128.0).round() / 128.0) as f64
-}
-
-// ── Mod-port lights ──────────────────────────────────────────────────────────
-//
-// Every track has one mod OUT hub and four mod IN clips; every bus has four
-// mod IN clips. All are watched tap nodes holding their block peak (see
-// `instruments::track_modulator`). The host kinds publish them
-// (`t.mod-in-1` …, `t.mod-out-level`, `b.mod-in-1` …); the mixer binds them
 /// The Modulator instrument's playhead cell: negative for "no playhead"
 /// (kept as -1), a 0..1 position in the simple, curve and LFO modes, and in
 /// ADSR mode the stage (1 attack .. 4 release) plus the progress through it.
@@ -215,6 +205,16 @@ fn quantize_modulator_phase(phase: f32) -> f64 {
     ((phase.min(5.0) * 128.0).round() / 128.0) as f64
 }
 
+pub(super) fn quantize_modulator_unit_value(value: f32) -> f64 {
+    ((value.clamp(0.0, 1.0) * 128.0).round() / 128.0) as f64
+}
+
+// ── Mod-port lights ──────────────────────────────────────────────────────────
+//
+// Every track has one mod OUT hub and four mod IN clips; every bus has four
+// mod IN clips. All are watched tap nodes holding their block peak (see
+// `instruments::track_modulator`). The host kinds publish them
+// (`t.mod-in-1` …, `t.mod-out-level`, `b.mod-in-1` …); the mixer binds them
 // to the port widgets so an IN port lights with the summed modulation it
 // receives and a connected OUT port lights with what its track sends.
 
@@ -423,16 +423,6 @@ fn read_effect_modulator_slot_values(
     slots
 }
 
-/// Depth lanes assigned to `base_param_idx`, indexed by modulator slot, plus
-/// how the destination combines them with its base. `None` when the
-/// destination is unmodulated — the caller then skips the engine read entirely
-/// and the panel renders exactly as it did before this feature.
-fn effect_mod_lanes(
-    desc: &sequencer::effects::EffectDescriptor,
-    base_param_idx: usize,
-    value_of: &dyn Fn(usize) -> f32,
-) -> Option<(
-    sequencer::effects::ModulationMode,
 /// `read_effect_modulator_slot_values` for a Modulator track, whose slots'
 /// display tail sits inside the track's own node at its kernel block.
 fn read_track_modulator_slot_values(
@@ -467,6 +457,16 @@ fn read_track_modulator_slot_values(
     slots
 }
 
+/// Depth lanes assigned to `base_param_idx`, indexed by modulator slot, plus
+/// how the destination combines them with its base. `None` when the
+/// destination is unmodulated — the caller then skips the engine read entirely
+/// and the panel renders exactly as it did before this feature.
+fn effect_mod_lanes(
+    desc: &sequencer::effects::EffectDescriptor,
+    base_param_idx: usize,
+    value_of: &dyn Fn(usize) -> f32,
+) -> Option<(
+    sequencer::effects::ModulationMode,
     [f32; sequencer::instruments::voice_modulator::SLOT_COUNT],
 )> {
     let targets = desc

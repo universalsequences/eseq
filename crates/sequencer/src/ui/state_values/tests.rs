@@ -43488,21 +43488,6 @@ use panel_kinds_seed::*;
     }
 
     #[test]
-    fn metal_seq_fx_lisp_lays_out_modulator_panel_controls() {
-        let src = read_ui_source("effects.lisp").expect("read fx lisp");
-        let mut editor = eseqlisp::Editor::new(Runtime::new(), eseqlisp::EditorConfig::default());
-        editor.set_layout_viewport(180, 18);
-        let panel_seed = PanelSeed {
-            instrument_panel: test_list(vec![Value::Map(test_modulator_instrument_map())]),
-            effects: test_list(vec![]),
-            midi_effects: test_list(vec![]),
-            bus_effects: test_list(vec![]),
-        };
-        seed_values(vec![
-        ]);
-        editor
-            .runtime_mut()
-    #[test]
     fn metal_seq_fx_lisp_lays_out_every_modulator_mode() {
         let src = read_ui_source("effects.lisp").expect("read fx lisp");
         // (mode label, the widget that pictures it, knobs it shows)
@@ -43590,10 +43575,93 @@ use panel_kinds_seed::*;
                     panic!("a point should be an (x y bend) list");
                 };
                 assert_eq!(*second[1].borrow(), Value::Number(1.0), "the default curve peaks at its second point");
+
+                // A drag frame from the editor is stored as one batch naming
+                // only the dragged point's params, left open until release.
+                let point = |x: f64, y: f64, bend: f64| {
+                    Value::List(vec![x, y, bend].into_iter().map(|n| Rc::new(RefCell::new(Value::Number(n)))).collect())
+                };
+                let event = |kind: &str, index: f64, points: Vec<Value>| {
+                    Value::Map(HashMap::from([
+                        ("kind".to_string(), Rc::new(RefCell::new(Value::Keyword(kind.to_string())))),
+                        ("index".to_string(), Rc::new(RefCell::new(Value::Number(index)))),
+                        ("points".to_string(), Rc::new(RefCell::new(test_list(points)))),
+                    ]))
+                };
+                let on_change = shown.props.get("on-change").cloned().expect("curve editor on-change");
+                let param_idx = |name: &str| {
+                    sequencer::instruments::track_modulator::descriptor()
+                        .params
+                        .iter()
+                        .position(|param| param.name == name)
+                        .unwrap() as f64
+                };
+                let mut batch_of = |editor: &mut eseqlisp::Editor, event: Value| {
+                    let _ = editor.drain_host_commands();
+                    editor.runtime_mut().invoke(on_change.clone(), vec![event]).expect("curve on-change");
+                    let commands = editor.drain_host_commands();
+                    assert_eq!(commands.len(), 1, "one batch per edit: {commands:?}");
+                    let eseqlisp::host::HostCommand::Custom { name, payload } = &commands[0] else {
+                        panic!("expected a host command, got {:?}", commands[0]);
+                    };
+                    assert_eq!(name, "set-instrument-param-batch");
+                    let Value::Map(payload) = payload else { panic!("batch payload should be a dict") };
+                    let Value::List(updates) = &*payload["updates"].borrow() else { panic!("updates should be a list") };
+                    let updates: Vec<(f64, f64)> = updates
+                        .iter()
+                        .map(|update| {
+                            let Value::Map(update) = &*update.borrow() else { panic!("an update is a dict") };
+                            let number = |key: &str| match &*update[key].borrow() {
+                                Value::Number(n) => *n,
+                                other => panic!("{key} should be a number, got {other:?}"),
+                            };
+                            (number("param-idx"), number("value"))
+                        })
+                        .collect();
+                    let commit = matches!(&*payload["commit"].borrow(), Value::Bool(true));
+                    (updates, commit)
+                };
+                let (updates, commit) = batch_of(
+                    &mut editor,
+                    event("move", 1.0, vec![point(0.0, 0.0, 0.0), point(0.4, 0.7, 0.0), point(1.0, 0.0, 0.0)]),
+                );
+                assert_eq!(
+                    updates,
+                    vec![(param_idx("curve p2 x"), 0.4), (param_idx("curve p2 y"), 0.7), (param_idx("curve p2 bend"), 0.0)]
+                );
+                assert!(!commit, "a drag frame leaves the gesture open");
+                // Removing the middle point rewrites the count and what shifted.
+                let (updates, commit) =
+                    batch_of(&mut editor, event("remove", 1.0, vec![point(0.0, 0.0, 0.0), point(1.0, 0.0, 0.0)]));
+                assert_eq!(
+                    updates,
+                    vec![
+                        (param_idx("curve points"), 2.0),
+                        (param_idx("curve p2 x"), 1.0),
+                        (param_idx("curve p2 y"), 0.0),
+                        (param_idx("curve p2 bend"), 0.0),
+                    ]
+                );
+                assert!(commit, "a removal has no release after it");
             }
         }
     }
 
+    #[test]
+    fn metal_seq_fx_lisp_lays_out_modulator_panel_controls() {
+        let src = read_ui_source("effects.lisp").expect("read fx lisp");
+        let mut editor = eseqlisp::Editor::new(Runtime::new(), eseqlisp::EditorConfig::default());
+        editor.set_layout_viewport(180, 18);
+        let panel_seed = PanelSeed {
+            instrument_panel: test_list(vec![Value::Map(test_modulator_instrument_map())]),
+            effects: test_list(vec![]),
+            midi_effects: test_list(vec![]),
+            bus_effects: test_list(vec![]),
+        };
+        seed_values(vec![
+        ]);
+        editor
+            .runtime_mut()
             .eval_str(
                 r#"
                 (def eseq.seq-core-state/selected-bus-name () "Mix")
