@@ -102,7 +102,7 @@ A Drum Rack appears in the mixer as a group of this kind, with an arm button on 
 The small ports near the foot of each strip route modulation signals between tracks and buses.
 
 - The **output port**, on the left of a track strip, is active only on a track that can produce a modulation signal: a track playing the built-in **Modulator**, or an instrument that declares a modulation output.
-- The four **input ports** on a track strip, and on each group and bus strip other than Main, are the destination's external modulation inputs 1 to 4. A Modulator track has no inputs.
+- The four **input ports** on a track strip, and on each group and bus strip other than Main, are the destination's external modulation inputs 1 to 4. A Modulator track's inputs feed the ext sources of its own mods tab, so one Modulator can modulate another. A cable that would feed a Modulator its own signal back, directly or through other tracks, is drawn but carries nothing.
 - A free patch can declare up to four modulation outputs (outputs marked `@modulator`). Its strip then shows one output port per declared output, then the inputs that still fit in the row of five: two outputs leave Ext1 to Ext3, four leave only Ext1. Pressing an output port names it in the status line. A patch whose outputs are all `@modulator` outputs makes no sound of its own.
 
 To connect a cable, drag from an active output port to an input port, or click the output port and then the input port. A track cannot modulate itself. A port lights with the signal passing through it.

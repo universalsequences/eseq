@@ -46,7 +46,14 @@ The factory instruments come in three folders, each divided into sub-folders whe
 
 Every compiled instrument, factory or not, is the same kind of object: DGenLisp source plus a panel description. A factory instrument has no privileges that one of yours lacks.
 
-The **Modulator** is not a sound source. A Modulator track turns its steps into a control envelope, shaped by **Rise** and **Fall**, and sends it from the mod output on its mixer strip. See Modulation below for where that signal goes.
+The **Modulator** is not a sound source. A Modulator track produces a control signal and sends it from the mod output on its mixer strip. See Modulation below for where that signal goes. Its **mode** menu chooses how the signal is made:
+
+- **simple**: each step opens a gate that the output slews towards, at the **Rise** time, and away from, at the **Fall** time. This is the default.
+- **adsr**: an attack, decay, sustain and release envelope over each step, drawn and editable as a curve. Velocity scales its height.
+- **curve**: a shape you draw. Click empty space to add a point, drag a point to move it, shift-drag over a segment to bend it, and double-click a point to remove it (up to 16 points). **Time** decides how a step plays it. **fixed** gives the curve a length of its own, a note division with **sync** on or milliseconds with it off, so a short step plays only the start of it. **stretch** fits the whole curve into each step, so short steps run through it quickly. When the step ends the output glides to zero over **rel**. A step longer than the curve holds its last point, or starts over with **loop** on.
+- **lfo**: a repeating wave that runs whether or not steps play. Choose a **shape** (triangle, sine, pulse, sawtooth, ramp down, or stepped or ramped random), a **rate** in Hz or a note division with **sync** on, and its **phase**, **width** and **amount**. **retrig** restarts the cycle at each step. **gate** silences it between steps.
+
+The Modulator has a **mods** tab like any instrument (see Modulation below), so its own settings can be modulated: an LFO slot can sweep the LFO mode's rate, or a **key** slot can make higher notes produce a faster or deeper wave. Times and the LFO rate are modulated in octaves, the other settings in their own units.
 
 ## Adding and replacing an instrument
 
@@ -118,6 +125,7 @@ Each slot has a source:
 - **env**: an attack, decay, sustain and release envelope, drawn and editable as a curve;
 - **rand**: stepped random values at a free or synced rate, with slew;
 - **drift**: slow, wandering movement;
+- **key**: follows the note being played. It sits at its midpoint on the **center** note and reaches its ends **range** semitones below and above, along a linear, log or exp **curve**. Use it to make a parameter track the keyboard;
 - **ext1** to **ext4**: the four mod inputs on the track's mixer strip;
 - **off**.
 
