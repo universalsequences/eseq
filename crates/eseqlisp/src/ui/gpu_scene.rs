@@ -1922,12 +1922,9 @@ pub(crate) fn tile_chrome_instance_px(
 pub(crate) const TILE_TAB_TROUGH_LIGHT: Color = Color::rgba(1.0, 1.0, 1.0, 0.07);
 pub(crate) const TILE_TAB_TROUGH_SHADOW: Color = Color::rgba(0.0, 0.0, 0.0, 0.45);
 
-/// `value_t` that makes a `tile-tab` instance a flat overlay rather than a
-/// pill: its fill ramps in from transparent over the left `corner_radius`
-/// fraction of its width and is solid from there on.
+/// `value_t` that makes a `tile-tab` instance a flat overlay (a separator)
+/// rather than a pill: one colour across the whole rect.
 const TILE_TAB_OVERLAY_MODE: f32 = 2.0;
-/// Columns over which a truncated tab label fades out.
-const TILE_TAB_LABEL_FADE_COLS: f32 = 2.4;
 /// The separator hairline's height as a fraction of the tab height.
 const TILE_TAB_SEPARATOR_HEIGHT: f32 = 0.42;
 const TILE_TAB_SEPARATOR_ALPHA: f32 = 0.32;
@@ -1950,41 +1947,9 @@ pub(crate) fn tile_tab_selected_inset_px(cell_h: f32) -> f32 {
     (cell_h * 0.12).round().max(2.0)
 }
 
-/// The track's fill as the `tile-tab` shader draws it for `bar_bg`.
-fn tile_tab_track_fill(bar_bg: Color) -> Color {
-    let lum = 0.2126 * bar_bg.r + 0.7152 * bar_bg.g + 0.0722 * bar_bg.b;
-    let toward = if lum < 0.5 { 1.0 } else { 0.0 };
-    bar_bg.mix(Color::rgba(toward, toward, toward, bar_bg.a), 0.04)
-}
-
-/// The selected pill's fill as the `tile-tab` shader draws it.
-fn tile_tab_selected_fill(selected_bg: Color) -> Color {
-    selected_bg.mix(Color::rgba(1.0, 1.0, 1.0, selected_bg.a), 0.07)
-}
-
-/// The pixel clip for a truncated tab label: its `label_rect`, where
-/// `push_tile_tab_overlays` fades it out.
-pub(crate) fn tile_tab_label_scissor(
-    tab: &crate::tile::TileTabLayout,
-    viewport: widget_render::WidgetViewport,
-) -> ScissorRect {
-    let widget_render::WidgetViewport { cell_w, cell_h, vp_w, vp_h, .. } = viewport;
-    let left = (tab.label_rect.col * cell_w).floor().clamp(0.0, vp_w);
-    let right = ((tab.label_rect.col + tab.label_rect.width) * cell_w).floor().clamp(left, vp_w);
-    let top = (tab.rect.row * cell_h).floor().clamp(0.0, vp_h);
-    let bottom = ((tab.rect.row + tab.rect.height) * cell_h).ceil().clamp(top, vp_h);
-    ScissorRect {
-        x: left as u32,
-        y: top as u32,
-        width: (right - left) as u32,
-        height: (bottom - top) as u32,
-    }
-}
-
-/// Push what a tab strip draws over its labels: the fade that ends each
-/// truncated label (clipped by `tile_tab_label_scissor`), and the hairlines
-/// between unselected neighbours. Draw these `tile-tab` instances after the
-/// tab text.
+/// Push what a tab strip draws over its labels: the hairlines between
+/// unselected neighbours. Draw these `tile-tab` instances after the tab
+/// text.
 pub(crate) fn push_tile_tab_overlays(
     instances: &mut Vec<WidgetInstance>,
     tabs: &[crate::tile::TileTabLayout],
@@ -1994,40 +1959,21 @@ pub(crate) fn push_tile_tab_overlays(
     if cell_w <= 0.0 || cell_h <= 0.0 {
         return;
     }
-    let floor = tile_tab_track_fill(theme::BUFFER_TAB_BAR_BG());
-    let selected_fill = tile_tab_selected_fill(theme::BUFFER_TAB_SELECTED_BG());
     let clear = Color::rgba(0.0, 0.0, 0.0, 0.0);
-    let mut push = |col: f32, row: f32, width: f32, height: f32, fill: Color, ramp: f32| {
-        push_tile_tab_instance_cells(
-            instances, col, row, width, height, fill, clear, clear, clear,
-            TILE_TAB_OVERLAY_MODE, ramp, cell_w, cell_h, vp_w, vp_h,
-        );
-    };
     for tab in tabs {
-        if tab.label_truncated && tab.label_rect.width > 0.0 {
-            let right = tab.label_rect.col + tab.label_rect.width;
-            let left = (right - TILE_TAB_LABEL_FADE_COLS).max(tab.label_rect.col);
-            let fill = if tab.selected { selected_fill } else { floor };
-            // One text line tall, centered: clear of the pill's border.
-            push(
-                left,
-                tab.rect.row + (tab.rect.height - 1.0) * 0.5,
-                right - left,
-                1.0,
-                Color { a: 1.0, ..fill },
-                1.0,
-            );
-        }
         if tab.separator_after {
             let x_px = ((tab.rect.col + tab.rect.width) * cell_w).round();
             let height = tab.rect.height * TILE_TAB_SEPARATOR_HEIGHT;
-            push(
+            push_tile_tab_instance_cells(
+                instances,
                 x_px / cell_w,
                 tab.rect.row + (tab.rect.height - height) * 0.5,
                 1.0_f32.max((cell_h / 17.0).round()) / cell_w,
                 height,
                 Color { a: TILE_TAB_SEPARATOR_ALPHA, ..theme::BUFFER_TAB_FG() },
-                0.001,
+                clear, clear, clear,
+                // No ramp: the hairline is solid across its width.
+                TILE_TAB_OVERLAY_MODE, 0.001, cell_w, cell_h, vp_w, vp_h,
             );
         }
     }

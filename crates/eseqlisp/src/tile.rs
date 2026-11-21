@@ -60,12 +60,9 @@ pub struct TileTabLayout {
     pub label: String,
     pub rect: Rect,
     /// Where the label text may draw: it starts at this rect's left edge
-    /// (tab content is left-aligned) and must not pass its right edge.
+    /// (tab content is left-aligned). A label wider than the rect is cut
+    /// at its right edge and fades out toward it.
     pub label_rect: Rect,
-    /// The label did not fit `label_rect`. `label` then runs past the
-    /// rect's right edge: the renderer clips it to the rect and fades it
-    /// out there instead of cutting it between two characters.
-    pub label_truncated: bool,
     /// The icon's `defwidget`, drawn inside the chip. A tab without one
     /// still gets the empty chip, so every tab's label starts in line.
     pub icon: Option<String>,
@@ -111,10 +108,6 @@ const TILE_TAB_ICON_RESERVED_WIDTH: f32 = 3.7;
 const TILE_TAB_ICON_GAP: f32 = 1.2;
 /// Below this many columns of label room a tab shows no label at all.
 const TILE_TAB_MIN_LABEL_WIDTH: f32 = 1.5;
-/// How far (by the width estimate) a truncated label may run past its
-/// rect. The renderer clips it at the rect; the slack only has to cover
-/// the estimate's error, so the drawn text always reaches the fade.
-const TILE_TAB_LABEL_OVERRUN: f32 = 6.0;
 
 pub struct TileLeaf {
     pub id: TileId,
@@ -479,13 +472,17 @@ pub fn tile_tab_layouts_with_hover(
                 width: (content_right - content_left).max(0.0),
                 height: tab_rect.height,
             };
-            let (label, label_truncated) = fit_tab_label(&tab.label, label_rect.width);
+            // A sliver of a first letter reads as noise: drop the label.
+            let label = if label_rect.width < TILE_TAB_MIN_LABEL_WIDTH {
+                String::new()
+            } else {
+                tab.label.clone()
+            };
             TileTabLayout {
                 index,
                 label,
                 rect: tab_rect,
                 label_rect,
-                label_truncated,
                 icon: tab.icon.clone(),
                 icon_fill: tab.icon_fill,
                 icon_slot,
@@ -501,52 +498,6 @@ pub fn tile_tab_layouts_with_hover(
             }
         })
         .collect()
-}
-
-/// The label as it should be drawn in `width` columns, and whether it had
-/// to be cut. A cut label keeps the characters that start within
-/// `TILE_TAB_LABEL_OVERRUN` of the edge, for the renderer to clip and fade.
-fn fit_tab_label(label: &str, width: f32) -> (String, bool) {
-    // A sliver of a first letter reads as noise: drop the label instead.
-    if width < TILE_TAB_MIN_LABEL_WIDTH {
-        return (String::new(), false);
-    }
-    if estimated_tab_label_width_cells(label) <= width {
-        return (label.to_string(), false);
-    }
-    let mut used = 0.0;
-    let mut out = String::new();
-    for ch in label.chars() {
-        if used >= width + TILE_TAB_LABEL_OVERRUN {
-            break;
-        }
-        used += estimated_tab_char_width_cells(ch);
-        out.push(ch);
-    }
-    (out, true)
-}
-
-fn estimated_tab_label_width_cells(label: &str) -> f32 {
-    label.chars().map(estimated_tab_char_width_cells).sum()
-}
-
-/// Scales the per-character table below to the tab label's font size.
-/// Measured against rendered labels; errs wide, so a label that only just
-/// fits is clipped and faded rather than spilling into the next tab.
-const TILE_TAB_LABEL_WIDTH_SCALE: f32 = 1.22;
-
-fn estimated_tab_char_width_cells(ch: char) -> f32 {
-    TILE_TAB_LABEL_WIDTH_SCALE
-        * match ch {
-        ' ' => 0.38,
-        'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.36,
-        'j' | 'f' | 'r' | 't' | '(' | ')' | '[' | ']' | '{' | '}' => 0.5,
-        'm' | 'w' | 'M' | 'W' => 0.95,
-        'A'..='Z' => 0.78,
-        '0'..='9' => 0.64,
-        '-' | '_' | '/' | '\\' => 0.55,
-            _ => 0.64,
-        }
 }
 
 #[cfg(test)]
@@ -613,7 +564,6 @@ mod tests {
             assert!(slot.width >= 2.0, "{}", slot.width);
             assert!(slot.col + slot.width <= layout.rect.col + layout.rect.width);
             assert_eq!(layout.label, "");
-            assert!(!layout.label_truncated);
         }
     }
 
@@ -645,15 +595,10 @@ mod tests {
     }
 
     #[test]
-    fn long_label_is_cut_just_past_its_rect_and_flagged() {
+    fn long_label_is_kept_whole_for_the_renderer_to_fade() {
         let name = "a very long buffer name that cannot possibly fit in one tab";
         let layouts = tile_tab_layouts(RECT, &[tab(name, None, false), tab("Seq", None, false)], Some(0));
-        assert!(layouts[0].label_truncated);
-        assert!(name.starts_with(&layouts[0].label));
-        let drawn = estimated_tab_label_width_cells(&layouts[0].label);
-        assert!(drawn >= layouts[0].label_rect.width);
-        assert!(drawn < layouts[0].label_rect.width + TILE_TAB_LABEL_OVERRUN + 1.0);
-        assert!(!layouts[1].label_truncated);
+        assert_eq!(layouts[0].label, name);
         assert_eq!(layouts[1].label, "Seq");
     }
 

@@ -2814,7 +2814,7 @@ fn widget_frag(input: WidgetVaryings) -> @location(0) vec4<f32>
     // overlay early-out below.
     var pixel: f32 = max(max(fwidth(p.x), fwidth(p.y)), 0.001);
     if (input.value_t > 1.5 && input.value_t < 2.5) {
-        // Flat overlay (label fade, separator): ramps in over the left
+        // Flat overlay (separator): ramps in over the left
         // `corner_radius` fraction of the width, solid after it.
         let ramp = smoothstep(0.0, max(input.corner_radius, 0.001), input.uv.x);
         return vec4<f32>(input.color_a.rgb, input.color_a.a * ramp);

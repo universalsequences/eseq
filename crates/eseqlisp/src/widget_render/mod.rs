@@ -1954,7 +1954,7 @@ fragment float4 widget_frag(WidgetVaryings in [[stage_in]])
     float2 p = float2((in.uv.x - 0.5) * 2.0 * in.aspect, (in.uv.y - 0.5) * 2.0);
 
     if (in.value_t > 1.5 && in.value_t < 2.5) {
-        // Flat overlay (label fade, separator): ramps in over the left
+        // Flat overlay (separator): ramps in over the left
         // `corner_radius` fraction of the width, solid after it.
         float ramp = smoothstep(0.0, max(in.corner_radius, 0.001), in.uv.x);
         return float4(in.color_a.rgb, in.color_a.a * ramp);

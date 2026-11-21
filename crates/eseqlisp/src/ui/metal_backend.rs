@@ -6207,7 +6207,6 @@ fragment float4 live_spectrogram_frag(
                 }
             }
 
-            let mut tab_clipped_text = Vec::new();
             let mut tab_overlays = Vec::new();
             let mut tab_instances = Vec::new();
             let mut tab_icon_glyphs = Vec::new();
@@ -6321,17 +6320,11 @@ tab_icon_glyphs.push((widget, glyph));
                                 group_bg
                             },
                             face: TextFace::Regular,
-                            fade_width: 0.0,
+                            // A label too long for its tab fades out at the edge.
+                            fade_width: tab.label_rect.width.max(0.0),
                         },
                     );
-                    if tab.label_truncated {
-                        tab_clipped_text.push((
-                            crate::ui::gpu_scene::tile_tab_label_scissor(tab, WidgetViewport::window(cell_w, cell_h, vp_w, vp_h, self.time_seconds())),
-                            label_prim,
-                        ));
-                    } else {
-                        tab_text_prims.push(label_prim);
-                    }
+                    tab_text_prims.push(label_prim);
                     if tab.close_visible
                         && let Some(close_rect) = tab.close_rect
                     {
@@ -6406,41 +6399,8 @@ tab_icon_glyphs.push((widget, glyph));
                     &prop_tex,
                     &prop_verts,
                 );
-                // Truncated labels: one clipped draw each.
-                for (scissor, prim) in &tab_clipped_text {
-                    if scissor.width == 0 || scissor.height == 0 {
-                        continue;
-                    }
-                    let verts = build_proportional_text_quads_cached(
-                        std::slice::from_ref(prim),
-                        prop_atlas,
-                        &mut self.prop_text_layout_cache,
-                        &mut self.stats,
-                        cell_w,
-                        cell_h,
-                        vp_w,
-                        vp_h,
-                    );
-                    let prop_tex = prop_atlas.texture.clone();
-                    enc.setScissorRect(mtl_scissor(*scissor));
-                    draw_vertices(
-                        &enc,
-                        &self.device,
-                        &mut self.upload_arena,
-                        &mut self.stats,
-                        prop_pipe,
-                        &prop_tex,
-                        &verts,
-                    );
-                }
-                enc.setScissorRect(MTLScissorRect {
-                    x: 0,
-                    y: 0,
-                    width: vp_w.max(0.0).ceil() as usize,
-                    height: vp_h.max(0.0).ceil() as usize,
-                });
             }
-            // Label fades and separators go over the tab text.
+            // Separators go over the tab text.
             if let Some(tab_pipeline) = self.widget_pipelines.get("tile-tab")
                 && !tab_overlays.is_empty()
             {

@@ -2108,7 +2108,6 @@ impl WgpuAppBackend {
         }
 
         // ── Tile tabs ────────────────────────────────────────────────────────
-        let mut tab_clipped_text = Vec::new();
             let mut tab_overlays = Vec::new();
         let mut tab_instances = Vec::new();
         let mut tab_icon_glyphs = Vec::new();
@@ -2227,17 +2226,11 @@ tab_icon_glyphs.push((widget, glyph));
                             group_bg
                         },
                         face: TextFace::Regular,
-                        fade_width: 0.0,
+                        // A label too long for its tab fades out at the edge.
+                        fade_width: tab.label_rect.width.max(0.0),
                     },
                 );
-                    if tab.label_truncated {
-                        tab_clipped_text.push((
-                            crate::ui::gpu_scene::tile_tab_label_scissor(tab, widget_render::WidgetViewport::window(cell_w, cell_h, vp_w, vp_h, render_time_seconds)),
-                            label_prim,
-                        ));
-                    } else {
-                        tab_text_prims.push(label_prim);
-                    }
+                tab_text_prims.push(label_prim);
                 if tab.close_visible
                     && let Some(close_rect) = tab.close_rect
                 {
@@ -2297,24 +2290,8 @@ tab_icon_glyphs.push((widget, glyph));
                 vp_h,
             );
             Self::plan_vertices(&mut plan, full_scissor, PipelineRef::Prop, &prop_verts);
-            // Truncated labels: one clipped draw each.
-            for (scissor, prim) in &tab_clipped_text {
-                if scissor.width == 0 || scissor.height == 0 {
-                    continue;
-                }
-                let verts = gpu_scene::build_proportional_text_quads(
-                    std::slice::from_ref(prim),
-                    &mut prop_atlas.atlas,
-                    &mut self.prop_text_layout_cache,
-                    cell_w,
-                    cell_h,
-                    vp_w,
-                    vp_h,
-                );
-                Self::plan_vertices(&mut plan, *scissor, PipelineRef::Prop, &verts);
-            }
         }
-        // Label fades and separators go over the tab text.
+        // Separators go over the tab text.
         if !tab_overlays.is_empty()
             && self.gpu.as_ref().is_some_and(|gpu| gpu.widget_pipelines.contains_key("tile-tab"))
         {
