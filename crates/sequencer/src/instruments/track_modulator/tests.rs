@@ -215,10 +215,12 @@ fn curve_segments_bend() {
     assert!(out[240] < 0.1, "bent segment at half way: {}", out[240]);
 }
 
+/// A free-running LFO (gate off; a new Modulator starts with it on).
 fn lfo(rate_hz: f32) -> Node {
     let mut node = Node::new(SR);
     node.set(STATE_MODE, MODE_LFO as f32)
         .set(STATE_LFO_RATE_HZ, rate_hz)
+        .set(STATE_LFO_GATED, 0.0)
         .set(STATE_LFO_SHAPE, 3.0); // sawtooth: output is the phase
     node
 }
@@ -241,12 +243,19 @@ fn lfo_retrig_restarts_the_cycle_at_each_note_and_gate_mutes_between_notes() {
     assert!(out[499] > 0.4, "free-running until the note: {}", out[499]);
     assert!(out[500] < 0.01, "restarted: {}", out[500]);
 
-    let mut gated = lfo(40.0);
-    gated.set(STATE_LFO_GATED, 1.0);
+    // Gated is how a new Modulator starts.
+    let mut gated = Node::new(SR);
+    assert_eq!(gated.state[STATE_LFO_GATED], 1.0);
+    gated.set(STATE_MODE, MODE_LFO as f32).set(STATE_LFO_RATE_HZ, 40.0).set(STATE_LFO_SHAPE, 3.0);
     let out = gated.render(1000, &[(500, 100.0, 1.0, 0.0)]);
     assert_eq!(out[499], 0.0);
     assert!(out[550] > 0.4, "audible inside the note: {}", out[550]);
     assert_eq!(out[600], 0.0);
+
+    // A trig's velocity scales the swing, and stays until the next trig.
+    let mut soft = lfo(40.0);
+    let out = soft.render(1200, &[(0, 100.0, 0.5, 0.0)]);
+    assert!((out[899] - 0.75 * 0.5).abs() < 0.01, "half velocity, half swing: {}", out[899]);
 }
 
 #[test]

@@ -61,17 +61,20 @@
 (def accent () (eseq.effects.custom-ui-lego/ui-accent-orange))
 (def accent-fill () (rgba 1.0 0.48 0.18 0.16))
 
+;; With the mods tab open a modulatable knob sits in the same highlight box
+;; as on any instrument (double-click it to drop the selected slot's lane).
 (def sized-knob (p label-text key decimals width)
-  (subtree :key key
-    (knob-number :label label-text
-      :value (pc/fx-param-value p)
-      :min (pc/instrument-param-control-min p) :max (pc/instrument-param-control-max p) :decimals decimals
-      :font-size 12 :label-font-size 11
-      :text-color :dim :label-color :dim
-      :track-color :dim
-      :width width :height 4.15 :knob-size 2.55
-      :value-align :center
-      :on-change (lambda (v) (pc/instrument-set-param-control-value p v)))))
+  (pc/param-mod-wrapper false p (str key "-mod")
+    (subtree :key key
+      (knob-number :label label-text
+        :value (pc/fx-param-value p)
+        :min (pc/instrument-param-control-min p) :max (pc/instrument-param-control-max p) :decimals decimals
+        :font-size 12 :label-font-size 11
+        :text-color :dim :label-color :dim
+        :track-color :dim
+        :width width :height 4.15 :knob-size 2.55
+        :value-align :center
+        :on-change (lambda (v) (pc/instrument-set-param-control-value p v))))))
 
 (def modulator-knob (p label-text key)
   (sized-knob p label-text key 0 7.0))

@@ -69,6 +69,7 @@ fn a_mode_and_its_settings_reach_the_node_without_a_trigger() {
     // A free-running sawtooth LFO: output without any note, straight away.
     set_param(&mut app, track, "lfo shape", 3.0);
     set_param(&mut app, track, "lfo rate", 5.0);
+    set_param(&mut app, track, "lfo gate", 0.0);
     set_param(&mut app, track, "mode", tm::MODE_LFO as f32);
     process(engine, 8);
     let state = node_state(engine, node);

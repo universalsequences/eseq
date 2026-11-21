@@ -367,6 +367,7 @@ unsafe extern "C" fn modulator_envelope_init(
     *s.add(STATE_LFO_DIV) = crate::effects::SyncDivision::Quarter as usize as f32;
     *s.add(STATE_LFO_WIDTH) = 0.5;
     *s.add(STATE_LFO_AMOUNT) = 1.0;
+    *s.add(STATE_LFO_GATED) = 1.0;
     *s.add(STATE_CURVE_SYNC) = 1.0;
     *s.add(STATE_CURVE_DIV) = crate::effects::SyncDivision::Whole as usize as f32;
     *s.add(STATE_CURVE_MS) = 1000.0;
@@ -870,7 +871,9 @@ unsafe extern "C" fn modulator_envelope_process(
                     value = if lfo_gated && !notes.held[j] {
                         0.0
                     } else {
-                        (unipolar * amount).clamp(0.0, 1.0)
+                        // The last trig's velocity scales the swing, as it
+                        // does every other mode's level.
+                        (unipolar * amount * notes.level[j]).clamp(0.0, 1.0)
                     };
                     chunk_out[j] = value;
                 }

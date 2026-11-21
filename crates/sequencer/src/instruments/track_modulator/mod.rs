@@ -294,7 +294,7 @@ pub fn descriptor() -> EffectDescriptor {
             engine::STATE_LFO_PHASE,
         ),
         toggle_param("lfo retrig", false, engine::STATE_LFO_RETRIG),
-        toggle_param("lfo gate", false, engine::STATE_LFO_GATED),
+        toggle_param("lfo gate", true, engine::STATE_LFO_GATED),
         unit_param("lfo amount", 0.0, 1.0, 1.0, engine::STATE_LFO_AMOUNT),
         enum_param("curve time", &CURVE_TIME_LABELS, CURVE_TIME_FIXED, engine::STATE_CURVE_TIME),
         toggle_param("curve sync", true, engine::STATE_CURVE_SYNC),
