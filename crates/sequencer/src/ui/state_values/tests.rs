@@ -43599,7 +43599,7 @@ use panel_kinds_seed::*;
                         .position(|param| param.name == name)
                         .unwrap() as f64
                 };
-                let mut batch_of = |editor: &mut eseqlisp::Editor, event: Value| {
+                let batch_of = |editor: &mut eseqlisp::Editor, event: Value| {
                     let _ = editor.drain_host_commands();
                     editor.runtime_mut().invoke(on_change.clone(), vec![event]).expect("curve on-change");
                     let commands = editor.drain_host_commands();
@@ -43646,6 +43646,38 @@ use panel_kinds_seed::*;
                     ]
                 );
                 assert!(commit, "a removal has no release after it");
+
+                // The same drag through the editor's own mouse path: press the
+                // middle point, drag it, release.
+                let dims = editor.runtime_mut().layout_cell_dims();
+                let plot = eseqlisp::widget_render::curve_editor::plot_rect(shown.rect, dims.0, dims.1);
+                let at = |x: f32, y: f32| (plot.col + plot.width * x, plot.row + plot.height * (1.0 - y));
+                let (press, dragged) = (at(0.5, 1.0), at(0.3, 0.6));
+                let _ = editor.drain_host_commands();
+                use crossterm::event::{MouseButton, MouseEventKind};
+                for (kind, (px, py)) in [
+                    (MouseEventKind::Moved, press),
+                    (MouseEventKind::Down(MouseButton::Left), press),
+                    (MouseEventKind::Drag(MouseButton::Left), dragged),
+                    (MouseEventKind::Up(MouseButton::Left), dragged),
+                ] {
+                    editor.handle_mouse_precise(
+                        crossterm::event::MouseEvent {
+                            kind,
+                            column: px.floor() as u16,
+                            row: py.floor() as u16,
+                            modifiers: crossterm::event::KeyModifiers::NONE,
+                        },
+                        0, 0, 180, 18, px, py,
+                    );
+                }
+                let commands = editor.drain_host_commands();
+                let moved: Vec<String> = commands.iter().map(|command| format!("{command:?}")).collect();
+                assert_eq!(commands.len(), 2, "a drag frame and a release: {moved:#?}");
+                assert!(
+                    moved.iter().all(|text| !text.contains("curve points")),
+                    "dragging an existing point must not add one: {moved:#?}"
+                );
             }
         }
     }

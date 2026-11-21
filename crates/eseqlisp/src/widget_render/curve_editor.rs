@@ -169,36 +169,6 @@ enum Gesture {
     Remove(usize),
 }
 
-impl Gesture {
-    fn into_value(self) -> Value {
-        let (kind, index) = match self {
-            Gesture::Move(index) => (0.0, index),
-            Gesture::Add(index) => (1.0, index),
-            Gesture::Bend(index) => (2.0, index),
-            Gesture::Remove(index) => (3.0, index),
-        };
-        Value::List(vec![
-            Rc::new(RefCell::new(Value::Number(kind))),
-            Rc::new(RefCell::new(Value::Number(index as f64))),
-        ])
-    }
-
-    fn from_value(value: &Value) -> Option<Self> {
-        let Value::List(items) = value else {
-            return None;
-        };
-        let kind = value_num(&items.first()?.borrow())? as i32;
-        let index = value_num(&items.get(1)?.borrow())?.max(0.0) as usize;
-        Some(match kind {
-            0 => Gesture::Move(index),
-            1 => Gesture::Add(index),
-            2 => Gesture::Bend(index),
-            3 => Gesture::Remove(index),
-            _ => return None,
-        })
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 struct InteractionState {
     hovered: Option<usize>,
@@ -455,20 +425,6 @@ the curve; a negative value hides it. Colours: :curve-color, :fill-color, :grid-
         true
     }
 
-    fn begin_gesture(
-        &self,
-        node: &LayoutNode,
-        local_col: f32,
-        local_row: f32,
-        modifiers: KeyModifiers,
-    ) -> Option<Value> {
-        let local_row = super::scroll::event_content_row(local_row);
-        // The press has no cell metrics; the hit radius is a design-pixel
-        // size, so judge it against the viewport the last frame was built for.
-        let (cell_w, cell_h) = last_cell_size();
-        decide_gesture(node, local_col, local_row, modifiers, cell_w, cell_h).map(Gesture::into_value)
-    }
-
     fn mouse_event(
         &self,
         node: &LayoutNode,
@@ -476,12 +432,16 @@ the curve; a negative value hides it. Colours: :curve-color, :fill-color, :grid-
         local_col: f32,
         local_row: f32,
         drag_start: Option<(f32, f32)>,
-        gesture: Option<&Value>,
+        _gesture: Option<&Value>,
         modifiers: KeyModifiers,
         cell_w: f32,
         cell_h: f32,
     ) -> MouseEventOutcome {
         let local_row = super::scroll::event_content_row(local_row);
+        // What a press hit is decided here, not in `begin_gesture`: that hook
+        // is given no cell metrics, and a hit radius in pixels judged against
+        // remembered ones took a press on a point for a press beside it.
+        LAST_CELL_SIZE.with(|size| size.set((cell_w, cell_h)));
         let plot = plot_rect(node.rect, cell_w, cell_h);
         let (x, y) = from_cell(plot, local_col, local_row);
         match mouse_kind {
@@ -495,9 +455,7 @@ the curve; a negative value hides it. Colours: :curve-color, :fill-color, :grid-
                 MouseEventOutcome::Consume
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                let gesture = gesture
-                    .and_then(Gesture::from_value)
-                    .or_else(|| decide_gesture(node, local_col, local_row, modifiers, cell_w, cell_h));
+                let gesture = decide_gesture(node, local_col, local_row, modifiers, cell_w, cell_h);
                 let mut points = prop_points(&node.props);
                 match gesture {
                     Some(Gesture::Move(index)) if index < points.len() => {
@@ -635,7 +593,6 @@ the curve; a negative value hides it. Colours: :curve-color, :fill-color, :grid-
         }
         let cell_w = viewport.cell_w.max(1.0);
         let cell_h = viewport.cell_h.max(1.0);
-        LAST_CELL_SIZE.with(|size| size.set((cell_w, cell_h)));
         let plot = plot_rect(rect, cell_w, cell_h);
         let curve_color = color_prop(&node.props, "curve-color", theme::WIDGET_KNOB_FILLED());
         let fill_color = color_prop(&node.props, "fill-color", with_alpha(curve_color, 0.16));
@@ -694,9 +651,8 @@ the curve; a negative value hides it. Colours: :curve-color, :fill-color, :grid-
 }
 
 thread_local! {
-    /// Cell metrics of the last frame built. `begin_gesture` and
-    /// `double_click_event` are given none, and the hit radius is in pixels;
-    /// the cell size is the window's, the same for every editor in it.
+    /// Cell metrics of the last mouse event. `double_click_event` is given
+    /// none, and the hit radius is in pixels; the press before it had them.
     static LAST_CELL_SIZE: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((10.0, 20.0)) };
 }
 
@@ -782,10 +738,10 @@ mod tests {
         let node = node(101, &RAMP);
         let press = cell_for(&node, 0.5, 1.0);
         LAST_CELL_SIZE.with(|size| size.set((CELL_W, CELL_H)));
-        let gesture = CURVE_EDITOR_WIDGET.begin_gesture(&node, press.0, press.1, KeyModifiers::NONE);
-        assert_eq!(gesture.as_ref().and_then(Gesture::from_value), Some(Gesture::Move(1)));
+        let gesture = decide_gesture(&node, press.0, press.1, KeyModifiers::NONE, CELL_W, CELL_H);
+        assert_eq!(gesture, Some(Gesture::Move(1)));
         assert!(matches!(
-            send(&node, MouseEventKind::Down(MouseButton::Left), press, None, gesture.as_ref(), KeyModifiers::NONE),
+            send(&node, MouseEventKind::Down(MouseButton::Left), press, None, None, KeyModifiers::NONE),
             MouseEventOutcome::Consume
         ));
 
@@ -794,7 +750,7 @@ mod tests {
             MouseEventKind::Drag(MouseButton::Left),
             cell_for(&node, 0.25, 0.5),
             Some(press),
-            gesture.as_ref(),
+            None,
             KeyModifiers::NONE,
         ));
         assert_eq!((kind.as_str(), index), ("move", 1));
@@ -802,11 +758,11 @@ mod tests {
 
         // Past the right neighbour: held just short of it, and off the top.
         let far = (cell_for(&node, 1.0, 1.0).0 + 30.0, -50.0);
-        let (_, _, points) = event_parts(send(&node, MouseEventKind::Drag(MouseButton::Left), far, Some(press), gesture.as_ref(), KeyModifiers::NONE));
+        let (_, _, points) = event_parts(send(&node, MouseEventKind::Drag(MouseButton::Left), far, Some(press), None, KeyModifiers::NONE));
         assert!((points[1].x - (1.0 - MIN_GAP)).abs() < 1e-5, "{}", points[1].x);
         assert_eq!(points[1].y, 1.0);
 
-        let (kind, _, committed) = event_parts(send(&node, MouseEventKind::Up(MouseButton::Left), far, Some(press), gesture.as_ref(), KeyModifiers::NONE));
+        let (kind, _, committed) = event_parts(send(&node, MouseEventKind::Up(MouseButton::Left), far, Some(press), None, KeyModifiers::NONE));
         assert_eq!(kind, "commit");
         assert_eq!(committed, points, "release reports the dragged curve, not the stale props");
         assert_eq!(interaction_state(node.widget_id), InteractionState { hovered: Some(1), ..Default::default() });
@@ -821,9 +777,9 @@ mod tests {
         let node = node(102, &RAMP);
         LAST_CELL_SIZE.with(|size| size.set((CELL_W, CELL_H)));
         let press = cell_for(&node, 0.75, 0.9);
-        let gesture = CURVE_EDITOR_WIDGET.begin_gesture(&node, press.0, press.1, KeyModifiers::NONE);
-        assert_eq!(gesture.as_ref().and_then(Gesture::from_value), Some(Gesture::Add(2)));
-        let (kind, index, points) = event_parts(send(&node, MouseEventKind::Down(MouseButton::Left), press, None, gesture.as_ref(), KeyModifiers::NONE));
+        let gesture = decide_gesture(&node, press.0, press.1, KeyModifiers::NONE, CELL_W, CELL_H);
+        assert_eq!(gesture, Some(Gesture::Add(2)));
+        let (kind, index, points) = event_parts(send(&node, MouseEventKind::Down(MouseButton::Left), press, None, None, KeyModifiers::NONE));
         assert_eq!((kind.as_str(), index, points.len()), ("add", 2, 4));
         assert!((points[2].x - 0.75).abs() < 1e-3 && (points[2].y - 0.9).abs() < 1e-3);
 
@@ -833,12 +789,12 @@ mod tests {
             MouseEventKind::Drag(MouseButton::Left),
             cell_for(&node, 0.8, 0.2),
             Some(press),
-            gesture.as_ref(),
+            None,
             KeyModifiers::NONE,
         ));
         assert_eq!((kind.as_str(), index, points.len()), ("move", 2, 4));
         assert!((points[2].y - 0.2).abs() < 1e-3);
-        send(&node, MouseEventKind::Up(MouseButton::Left), press, Some(press), gesture.as_ref(), KeyModifiers::NONE);
+        send(&node, MouseEventKind::Up(MouseButton::Left), press, Some(press), None, KeyModifiers::NONE);
 
         // The second press of a double-click lands on the new point: it stays.
         let grown = self::node(102, &[RAMP[0], RAMP[1], (0.8, 0.2, 0.0), RAMP[2]]);
@@ -855,7 +811,7 @@ mod tests {
         full.props.insert("max-points".to_string(), Value::Number(3.0));
         LAST_CELL_SIZE.with(|size| size.set((CELL_W, CELL_H)));
         let press = cell_for(&full, 0.75, 0.9);
-        assert!(CURVE_EDITOR_WIDGET.begin_gesture(&full, press.0, press.1, KeyModifiers::NONE).is_none());
+        assert!(decide_gesture(&full, press.0, press.1, KeyModifiers::NONE, CELL_W, CELL_H).is_none());
     }
 
     #[test]
@@ -863,22 +819,22 @@ mod tests {
         let node = node(104, &RAMP);
         LAST_CELL_SIZE.with(|size| size.set((CELL_W, CELL_H)));
         let press = cell_for(&node, 0.25, 0.5);
-        let gesture = CURVE_EDITOR_WIDGET.begin_gesture(&node, press.0, press.1, KeyModifiers::SHIFT);
-        assert_eq!(gesture.as_ref().and_then(Gesture::from_value), Some(Gesture::Bend(0)));
-        send(&node, MouseEventKind::Down(MouseButton::Left), press, None, gesture.as_ref(), KeyModifiers::SHIFT);
+        let gesture = decide_gesture(&node, press.0, press.1, KeyModifiers::SHIFT, CELL_W, CELL_H);
+        assert_eq!(gesture, Some(Gesture::Bend(0)));
+        send(&node, MouseEventKind::Down(MouseButton::Left), press, None, None, KeyModifiers::SHIFT);
         // Up the screen on a rising segment: the middle lifts (negative bend).
         let (kind, index, points) = event_parts(send(
             &node,
             MouseEventKind::Drag(MouseButton::Left),
             (press.0, press.1 - 3.0),
             Some(press),
-            gesture.as_ref(),
+            None,
             KeyModifiers::SHIFT,
         ));
         assert_eq!((kind.as_str(), index), ("bend", 0));
         assert!((points[0].bend + 0.5).abs() < 1e-3, "{}", points[0].bend);
         assert_eq!(points[1].bend, 0.0);
-        send(&node, MouseEventKind::Up(MouseButton::Left), press, Some(press), gesture.as_ref(), KeyModifiers::SHIFT);
+        send(&node, MouseEventKind::Up(MouseButton::Left), press, Some(press), None, KeyModifiers::SHIFT);
     }
 
     #[test]
@@ -890,16 +846,16 @@ mod tests {
         let (kind, index, points) = event_parts(MouseEventOutcome::Dispatch(event));
         assert_eq!((kind.as_str(), index, points.len()), ("remove", 1, 2));
 
-        let gesture = CURVE_EDITOR_WIDGET.begin_gesture(&node3, at.0, at.1, KeyModifiers::ALT);
-        assert_eq!(gesture.as_ref().and_then(Gesture::from_value), Some(Gesture::Remove(1)));
-        let (kind, _, points) = event_parts(send(&node3, MouseEventKind::Down(MouseButton::Left), at, None, gesture.as_ref(), KeyModifiers::ALT));
+        let gesture = decide_gesture(&node3, at.0, at.1, KeyModifiers::ALT, CELL_W, CELL_H);
+        assert_eq!(gesture, Some(Gesture::Remove(1)));
+        let (kind, _, points) = event_parts(send(&node3, MouseEventKind::Down(MouseButton::Left), at, None, None, KeyModifiers::ALT));
         assert_eq!((kind.as_str(), points.len()), ("remove", 2));
 
         let node2 = node(106, &[(0.0, 0.0, 0.0), (1.0, 1.0, 0.0)]);
         LAST_CELL_SIZE.with(|size| size.set((CELL_W, CELL_H)));
         let at = cell_for(&node2, 1.0, 1.0);
         assert!(CURVE_EDITOR_WIDGET.double_click_event(&node2, at.0, at.1, KeyModifiers::NONE).is_none());
-        assert!(CURVE_EDITOR_WIDGET.begin_gesture(&node2, at.0, at.1, KeyModifiers::ALT).is_none());
+        assert!(decide_gesture(&node2, at.0, at.1, KeyModifiers::ALT, CELL_W, CELL_H).is_none());
     }
 
     #[test]
