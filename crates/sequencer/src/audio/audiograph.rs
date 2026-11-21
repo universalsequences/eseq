@@ -249,6 +249,9 @@ extern "C" {
 
     // Audio processing
     pub fn process_next_block(lg: *mut LiveGraph, output_buffer: *mut f32, nframes: c_int);
+    /// Audio thread only, between blocks: the next blocks will not cost what
+    /// the last ones did, so wake every worker and re-time the nodes.
+    pub fn live_expect_load_change(lg: *mut LiveGraph);
     pub fn add_node_to_watchlist(lg: *mut LiveGraph, node_id: c_int) -> bool;
     pub fn remove_node_from_watchlist(lg: *mut LiveGraph, node_id: c_int) -> bool;
     pub fn get_node_state(

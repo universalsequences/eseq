@@ -93,6 +93,40 @@ _Atomic uint64_t g_block_event_push_fail_count = 0;
 #define AUDIOGRAPH_CRITICAL_PATH_FIRST 1
 #endif
 
+// Worker count from measured work. Threads woken for a block is the smaller
+// of two estimates, and never more than the node-count limit:
+//   - total node time / GRAIN_US: a thread is only worth waking for about
+//     that much work;
+//   - FACTOR * total node time / longest chain. The longest chain is the
+//     least time a block can take, so total / chain is how many threads the
+//     work can keep busy; the factor leaves spare threads, because a chain's
+//     next node should not have to wait for one.
+// The total is the recent peak, not the average. FACTOR 0 disables both. A
+// block that has run for more than
+// ESCALATE_PERCENT of its own duration with a reduced count wakes the rest
+// there and then, and the next HOLD_BLOCKS blocks use the full count while
+// costs are re-measured.
+#ifndef AUDIOGRAPH_WORK_THREADS_FACTOR
+#define AUDIOGRAPH_WORK_THREADS_FACTOR 3.0f
+#endif
+#ifndef AUDIOGRAPH_WORK_GRAIN_US
+#define AUDIOGRAPH_WORK_GRAIN_US 500.0f
+#endif
+#ifndef AUDIOGRAPH_WORK_ESCALATE_PERCENT
+#define AUDIOGRAPH_WORK_ESCALATE_PERCENT 30
+#endif
+#ifndef AUDIOGRAPH_WORK_HOLD_BLOCKS
+#define AUDIOGRAPH_WORK_HOLD_BLOCKS 32
+#endif
+// Blocks at the full count after the host announces a change of load: long
+// enough for the regular timing to see the new work at least once.
+#define AUDIOGRAPH_WORK_EXPECT_HOLD_BLOCKS (AUDIOGRAPH_COST_MEASURE_PERIOD + 8)
+// Measured blocks (one in COST_MEASURE_PERIOD, so about half a minute at 512
+// frames) the remembered peak of work stands before it starts to fade.
+#ifndef AUDIOGRAPH_WORK_PEAK_HOLD
+#define AUDIOGRAPH_WORK_PEAK_HOLD 24
+#endif
+
 // Nodes are timed during the first few parallel blocks after a topology
 // change and then on one block in this many. Timing costs two clock reads per
 // node, so it is kept off most blocks.
@@ -129,6 +163,8 @@ static int experiment_worker_wait_us = AUDIOGRAPH_WORKER_WAIT_TIMEOUT_US;
 static int experiment_callback_spins = AUDIOGRAPH_CALLBACK_EMPTY_SPINS;
 static int experiment_callback_wait_us = AUDIOGRAPH_CALLBACK_WAIT_TIMEOUT_US;
 extern int audiograph_experiment_queue_hint;
+static float experiment_work_threads_factor = -1.0f; // < 0: compiled default
+static float experiment_work_grain_us = -1.0f;
 void audiograph_configure_experiment(int worker_spins, int worker_wait_us,
                                     int callback_spins, int callback_wait_us,
                                     int queue_hint) {
@@ -139,6 +175,12 @@ void audiograph_configure_experiment(int worker_spins, int worker_wait_us,
   experiment_callback_spins = callback_spins;
   experiment_callback_wait_us = callback_wait_us;
   audiograph_experiment_queue_hint = queue_hint;
+  const char *factor = getenv("AUDIOGRAPH_WORK_THREADS_FACTOR");
+  if (factor)
+    experiment_work_threads_factor = (float)atof(factor);
+  const char *grain = getenv("AUDIOGRAPH_WORK_GRAIN_US");
+  if (grain)
+    experiment_work_grain_us = (float)atof(grain);
 }
 #undef AUDIOGRAPH_WORKER_EMPTY_SPINS
 #undef AUDIOGRAPH_WORKER_WAIT_TIMEOUT_US
@@ -1863,6 +1905,20 @@ static inline uint64_t cost_clock(void) {
 #endif
 }
 
+static float cost_ticks_per_us(void) {
+#ifdef __APPLE__
+  static float ticks = 0.0f; // audio thread only
+  if (ticks == 0.0f) {
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    ticks = 1000.0f * (float)tb.denom / (float)tb.numer;
+  }
+  return ticks;
+#else
+  return 1000.0f;
+#endif
+}
+
 // Sources are started in priority order, but only coarsely: priorities are
 // cut into this many bands, and sorting by band is stable. Exact order would
 // reshuffle hundreds of near-equal sources every time their measured costs
@@ -1888,7 +1944,7 @@ static void update_node_priorities(LiveGraph *lg) {
   const int32_t *order = lg->sched.order;
   float *priority = lg->sched.node_priority;
   const float *cost = lg->sched.node_cost;
-  float top = 0.0f;
+  float top = 0.0f, total = 0.0f;
   for (int k = count - 1; k >= 0; k--) {
     const int nid = order[k];
     const RTNode *node = &lg->nodes[nid];
@@ -1901,9 +1957,12 @@ static void update_node_priorities(LiveGraph *lg) {
         downstream = priority[succ];
     }
     priority[nid] = cost[nid] + downstream;
+    total += cost[nid];
     if (priority[nid] > top)
       top = priority[nid];
   }
+  lg->sched.work_total = total;
+  lg->sched.work_critical = top;
   const int n = lg->sched.source_count;
   if (top <= 0.0f || n < 2 || n > lg->node_capacity)
     return; // nothing measured yet, or nothing to order
@@ -1928,10 +1987,35 @@ static void update_node_priorities(LiveGraph *lg) {
 // Start of a block that runs through the ready queue: fold in the costs
 // measured last block and decide whether to measure this one.
 static inline void begin_block_priorities(LiveGraph *lg) {
-  if (lg->sched.cost_measuring)
+  const bool measured = lg->sched.cost_measuring;
+  if (measured)
     lg->sched.priority_stale = true;
   if (lg->sched.priority_stale)
     update_node_priorities(lg);
+  if (measured) {
+    // Peak of the total. Raised at once; lowered only after PEAK_HOLD
+    // periodic measurements in a row came nowhere near it, and then by a
+    // tenth at a time, so a quiet passage does not shrink the worker count ahead of
+    // the loud one that follows. It follows the smoothed costs, not the raw
+    // time of one block: a node that ran on a thread still waking up reads
+    // several times too long, and more so the more threads are woken.
+    const float total = lg->sched.work_total;
+    if (total >= 0.8f * lg->sched.work_peak) {
+      if (total > lg->sched.work_peak)
+        lg->sched.work_peak = total;
+      lg->sched.work_peak_age = 0;
+    } else if (lg->sched.cost_block > AUDIOGRAPH_COST_MEASURE_WARMUP &&
+               ++lg->sched.work_peak_age > AUDIOGRAPH_WORK_PEAK_HOLD) {
+      // Only the periodic measurement ages the peak. The warm-up blocks that
+      // follow every rebuild or load-change hint come four at a time, and a
+      // run of edits in a quiet passage would otherwise use up the hold.
+      lg->sched.work_peak *= 0.9f;
+      if (total > lg->sched.work_peak)
+        lg->sched.work_peak = total;
+    }
+  }
+  if (lg->sched.full_hold > 0)
+    lg->sched.full_hold--;
   const uint32_t block = lg->sched.cost_block++;
   // Without a serial plan priorities are never computed, so do not time.
   lg->sched.cost_measuring = lg->sched.order_count > 0 &&
@@ -2865,7 +2949,8 @@ static void rebuild_scheduling_cache(LiveGraph *lg) {
   lg->sched.dirty = false;
 }
 
-static int choose_active_worker_count(LiveGraph *lg) {
+// Most workers this graph is allowed, from its shape alone.
+static int node_count_worker_limit(LiveGraph *lg) {
   int max_workers = g_engine.workerCount;
   if (max_workers <= 0 || !lg)
     return 0;
@@ -2887,6 +2972,50 @@ static int choose_active_worker_count(LiveGraph *lg) {
   if (active > max_workers)
     active = max_workers;
   return active;
+}
+
+// Workers to wake at the start of this block. Node count says how many the
+// graph could use if every node were heavy; most nodes are not (a bus, a gain,
+// a meter), so once costs are measured the count comes from the work itself.
+// A graph with a few real DSP nodes then wakes one or two workers instead of
+// all of them: woken threads that find nothing to run cost CPU, and a heavy
+// node that lands on a thread that has just woken runs slower than on one
+// that was already going.
+static int choose_active_worker_count(LiveGraph *lg) {
+  int limit = node_count_worker_limit(lg);
+#if AUDIOGRAPH_CRITICAL_PATH_FIRST
+  float factor = AUDIOGRAPH_WORK_THREADS_FACTOR;
+  float grain_us = AUDIOGRAPH_WORK_GRAIN_US;
+#ifdef AUDIOGRAPH_EXPERIMENTS
+  if (experiment_work_threads_factor >= 0.0f)
+    factor = experiment_work_threads_factor;
+  if (experiment_work_grain_us >= 0.0f)
+    grain_us = experiment_work_grain_us;
+#endif
+  if (limit > 1 && factor > 0.0f && lg->sched.full_hold == 0 &&
+      lg->sched.work_critical > 0.0f) {
+    // The recent peak, not the smoothed sum: a block where the voices all
+    // sound must not be met with the workers a quiet one needed.
+    const float total = lg->sched.work_peak > lg->sched.work_total
+                            ? lg->sched.work_peak
+                            : lg->sched.work_total;
+    float threads = factor * total / lg->sched.work_critical;
+    if (grain_us > 0.0f) {
+      const float by_grain = total / (grain_us * cost_ticks_per_us());
+      if (by_grain < threads)
+        threads = by_grain;
+    }
+    if (threads < (float)limit) {
+      int workers = (int)threads; // ceil(threads) - 1, the callback being one
+      if ((float)workers == threads)
+        workers--;
+      if (workers < 1)
+        workers = 1;
+      limit = workers;
+    }
+  }
+#endif
+  return limit;
 }
 
 static void init_pending_and_seed(LiveGraph *lg) {
@@ -2971,7 +3100,7 @@ static void process_live_block_internal(LiveGraph *lg, int nframes, bool update_
   // scheduler entirely.
   if (lg->sched.dirty)
     rebuild_scheduling_cache(lg);
-  if (lg->sched.order_count > 0 && choose_active_worker_count(lg) == 0) {
+  if (lg->sched.order_count > 0 && node_count_worker_limit(lg) == 0) {
     atomic_store_explicit(&g_engine.activeWorkerLimit, 0, memory_order_release);
     const int32_t *order = lg->sched.order;
     const int count = lg->sched.order_count;
@@ -3061,7 +3190,28 @@ static void process_live_block_internal(LiveGraph *lg, int nframes, bool update_
     clock_gettime(CLOCK_MONOTONIC, &wait_started);
 #endif
     int src_next = 0, src_end = 0; // the callback's claim on the source list
+    // Fewer workers than the graph's shape allows: watch the clock, and if
+    // the block runs long (costs are stale, e.g. playback just started) wake
+    // the rest now rather than finish it short-handed.
+    const int worker_limit = node_count_worker_limit(lg);
+    uint64_t escalate_at_ns = 0;
+    if (active_workers < worker_limit) {
+      const uint64_t rate =
+          g_engine.sampleRate > 0 ? (uint64_t)g_engine.sampleRate : 48000u;
+      escalate_at_ns = nsec_now() + (uint64_t)nframes * 10000000ull *
+                                        AUDIOGRAPH_WORK_ESCALATE_PERCENT / rate;
+    }
     while (atomic_load_explicit(&lg->sched.jobsInFlight, memory_order_acquire) > 0) {
+      if (escalate_at_ns != 0 && nsec_now() >= escalate_at_ns) {
+        escalate_at_ns = 0;
+        atomic_store_explicit(&g_engine.activeWorkerLimit, worker_limit,
+                              memory_order_release);
+        pthread_mutex_lock(&g_engine.sess_mtx);
+        pthread_cond_broadcast(&g_engine.sess_cv);
+        pthread_mutex_unlock(&g_engine.sess_mtx);
+        lg->sched.full_hold = AUDIOGRAPH_WORK_HOLD_BLOCKS;
+        lg->sched.cost_block = 0; // time the next blocks again
+      }
 #if AUDIOGRAPH_CRITICAL_PATH_FIRST
       if ((src_next < src_end &&
            next_source_node(lg, &src_next, &src_end, &nid)) ||
@@ -3205,6 +3355,13 @@ finish:
 
 void process_live_block(LiveGraph *lg, int nframes) {
   process_live_block_internal(lg, nframes, true);
+}
+
+void live_expect_load_change(LiveGraph *lg) {
+  if (!lg)
+    return;
+  lg->sched.full_hold = AUDIOGRAPH_WORK_EXPECT_HOLD_BLOCKS;
+  lg->sched.cost_block = 0; // time the next blocks again
 }
 
 int find_live_output(LiveGraph *lg) {

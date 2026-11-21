@@ -178,6 +178,18 @@ typedef struct LiveGraph {
     uint32_t cost_block;     // blocks through the ready queue since the last rebuild
     bool cost_measuring;     // nodes are being timed during this block
     bool priority_stale;     // costs or topology changed since priorities were set
+    // Worker count from measured work (see choose_active_worker_count), in
+    // cost_clock ticks, set with the priorities: the sum of every node's
+    // smoothed cost and the longest chain. full_hold counts blocks still to
+    // run with the node-count limit, after a block ran long with fewer
+    // workers or the host called live_expect_load_change.
+    float work_total;
+    float work_critical;
+    // Recent peak of work_total. The costs follow a voice down as soon as it
+    // goes quiet; the worker count must not.
+    float work_peak;
+    uint32_t work_peak_age; // measured blocks since one came near the peak
+    uint32_t full_hold;
     int cached_total_jobs;
     bool has_cycle;
     bool dirty;            // true when topology changed, triggers cache rebuild
@@ -448,6 +460,13 @@ int find_live_output(LiveGraph *lg);
 // ===================== Live Engine Operations =====================
 
 void process_next_block(LiveGraph *lg, float *output_buffer, int nframes);
+// The host expects the next blocks to cost something different from the last
+// ones (playback starting, a scene change). Costs measured before no longer
+// say how many workers to wake, so the engine wakes all the graph's shape
+// allows for a while and times the nodes again. Audio thread only, between
+// blocks. Never needed for correctness: without it a block that runs long
+// still wakes the rest of the workers part-way through.
+void live_expect_load_change(LiveGraph *lg);
 void retire_later(LiveGraph *lg, void *ptr, void (*deleter)(void *));
 
 // ===================== Watch List API =====================

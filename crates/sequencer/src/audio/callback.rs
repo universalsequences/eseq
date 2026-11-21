@@ -703,6 +703,9 @@ pub(super) fn render_audio_block(
             for pool in &mut data.custom_engine_pools {
                 pool.invalidate_sound_cache();
             }
+            // The engine sizes its worker pool from what recent blocks cost,
+            // and a paused or lighter scene says nothing about this one.
+            unsafe { live_expect_load_change(data.lg.0) };
             data.pending_accum_reset = [true; MAX_TRACKS];
             data.mod_triggers.clear_latches();
         }
