@@ -1667,10 +1667,12 @@ impl WgpuAppBackend {
         self.mod_patch_indices.retain(|id, _|
             tiled.tiles.iter().any(|tile| tile.tile_id == *id));
         for tile in &tiled.tiles {
-            let frame_left_px = tile.rect.col * cell_w;
-            let frame_top_px = tile.rect.row * cell_h;
-            let frame_width_px = tile.rect.width * cell_w;
-            let frame_height_px = tile.rect.height * cell_h;
+            // The tile's chrome (background, corners, border) frames its body:
+            // a tab strip floats above the tile, on the window background.
+            let frame_left_px = tile.body_rect.col * cell_w;
+            let frame_top_px = tile.body_rect.row * cell_h;
+            let frame_width_px = tile.body_rect.width * cell_w;
+            let frame_height_px = tile.body_rect.height * cell_h;
             let tile_left_px = tile.body_rect.col * cell_w;
             let tile_top_px = tile.body_rect.row * cell_h;
             let tile_width_px = tile.body_rect.width * cell_w;
@@ -2106,6 +2108,8 @@ impl WgpuAppBackend {
         }
 
         // ── Tile tabs ────────────────────────────────────────────────────────
+        let mut tab_clipped_text = Vec::new();
+            let mut tab_overlays = Vec::new();
         let mut tab_instances = Vec::new();
         let mut tab_icon_glyphs = Vec::new();
         let mut tab_text_prims = Vec::new();
@@ -2148,9 +2152,21 @@ impl WgpuAppBackend {
                 vp_w,
                 vp_h,
             );
+            gpu_scene::push_tile_tab_overlays(
+                &mut tab_overlays,
+                &tile.tabs,
+                widget_render::WidgetViewport::window(
+                    cell_w,
+                    cell_h,
+                    vp_w,
+                    vp_h,
+                    render_time_seconds,
+                ),
+            );
             for tab in &tile.tabs {
                 if tab.selected {
-                    let selected_inset_px = 1.0;
+                    // The gap between the selected pill and the track around it.
+                        let selected_inset_px = crate::ui::gpu_scene::tile_tab_selected_inset_px(cell_h);
                     let selected_x = tab.rect.col + selected_inset_px / cell_w.max(1.0);
                     let selected_y = group_visual_top + selected_inset_px / cell_h.max(1.0);
                     let selected_w =
@@ -2175,12 +2191,11 @@ impl WgpuAppBackend {
                         vp_h,
                     );
                 }
-                if let Some((widget, slot)) = &tab.icon
-                    && let Some(glyph) = gpu_scene::push_tile_tab_icon(
+                if let Some(glyph) = gpu_scene::push_tile_tab_icon(
                         &mut tab_instances,
-                        widget,
-                        *slot,
-                        tab.selected,
+                        tab.icon.as_deref(),
+                        tab.icon_fill,
+                        tab.icon_slot,
                         tile.tile_id as usize,
                         tab.index,
                         widget_render::WidgetViewport::window(
@@ -2191,22 +2206,19 @@ impl WgpuAppBackend {
                             render_time_seconds,
                         ),
                     )
-                {
-                    tab_icon_glyphs.push((widget.as_str(), glyph));
+&& let Some(widget) = tab.icon.as_deref()
+{
+tab_icon_glyphs.push((widget, glyph));
                 }
-                let fg = if tab.selected {
-                    theme::BUFFER_TAB_SELECTED_FG()
-                } else {
-                    theme::BUFFER_TAB_FG()
-                };
-                tab_text_prims.push(widget_render::GpuPrimitive::ProportionalText(
+                let fg = crate::ui::gpu_scene::tile_tab_label_fg(tab);
+                let label_prim = widget_render::GpuPrimitive::ProportionalText(
                     widget_render::GpuProportionalTextPrimitive {
                         row: tab.label_rect.row + (tab.label_rect.height - 1.0) * 0.5,
                         col: tab.label_rect.col,
                         align_width: tab.label_rect.width.max(0.0),
-                        h_align: 0.5,
+                        h_align: 0.0,
                         text: tab.label.clone(),
-                        font_size: 10.5,
+                        font_size: 12.0,
                         scale: 1.0,
                         fg,
                         bg: if tab.selected {
@@ -2215,8 +2227,17 @@ impl WgpuAppBackend {
                             group_bg
                         },
                         face: TextFace::Regular,
+                        fade_width: 0.0,
                     },
-                ));
+                );
+                    if tab.label_truncated {
+                        tab_clipped_text.push((
+                            crate::ui::gpu_scene::tile_tab_label_scissor(tab, widget_render::WidgetViewport::window(cell_w, cell_h, vp_w, vp_h, render_time_seconds)),
+                            label_prim,
+                        ));
+                    } else {
+                        tab_text_prims.push(label_prim);
+                    }
                 if tab.close_visible
                     && let Some(close_rect) = tab.close_rect
                 {
@@ -2227,7 +2248,7 @@ impl WgpuAppBackend {
                             align_width: close_rect.width.max(0.0),
                             h_align: 0.5,
                             text: "×".to_string(),
-                            font_size: 14.0,
+                            font_size: 16.0,
                             scale: 1.0,
                             fg,
                             bg: if tab.selected {
@@ -2236,6 +2257,7 @@ impl WgpuAppBackend {
                                 group_bg
                             },
                             face: TextFace::Regular,
+                            fade_width: 0.0,
                         },
                     ));
                 }
@@ -2275,6 +2297,28 @@ impl WgpuAppBackend {
                 vp_h,
             );
             Self::plan_vertices(&mut plan, full_scissor, PipelineRef::Prop, &prop_verts);
+            // Truncated labels: one clipped draw each.
+            for (scissor, prim) in &tab_clipped_text {
+                if scissor.width == 0 || scissor.height == 0 {
+                    continue;
+                }
+                let verts = gpu_scene::build_proportional_text_quads(
+                    std::slice::from_ref(prim),
+                    &mut prop_atlas.atlas,
+                    &mut self.prop_text_layout_cache,
+                    cell_w,
+                    cell_h,
+                    vp_w,
+                    vp_h,
+                );
+                Self::plan_vertices(&mut plan, *scissor, PipelineRef::Prop, &verts);
+            }
+        }
+        // Label fades and separators go over the tab text.
+        if !tab_overlays.is_empty()
+            && self.gpu.as_ref().is_some_and(|gpu| gpu.widget_pipelines.contains_key("tile-tab"))
+        {
+            Self::plan_widget_instances(&mut plan, full_scissor, "tile-tab", &tab_overlays);
         }
 
         // ── Global patch cables (no tile scissor) ────────────────────────────

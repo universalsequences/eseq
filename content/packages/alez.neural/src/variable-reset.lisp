@@ -979,24 +979,25 @@
                 :width 84
                 :height 3.5))))))))
 
-;; The neural tab's icon: a small neuron graph, one node firing.
+;; The neural tab's icon: a small white neuron graph, one node firing, on
+;; the tab chip's colored fill.
 (defwidget gvr-tab-icon
   :width 1 :height 1
   :state (selected)
   :shader
-  (let ((ink (mix :buffer-tab-bar-bg :buffer-tab-fg (+ 0.7 (* 0.3 selected))))
-        (fire (mix :buffer-tab-fg :accent (+ 0.5 (* 0.5 selected))))
-        (wire (mix :buffer-tab-bar-bg :buffer-tab-fg 0.6)))
+  (let ((ink (rgba 1 1 1 1))
+        (fire (rgba 1 1 1 1))
+        (wire (rgba 1 1 1 1)))
     (sdf/layer
-      (sdf/stroke-px (sdf/line -0.55 -0.5 0.55 -0.3) 1.4 wire)
-      (sdf/stroke-px (sdf/line -0.55 -0.5 -0.4 0.55) 1.4 wire)
-      (sdf/stroke-px (sdf/line -0.55 -0.5 0.55 0.5) 1.4 wire)
-      (sdf/stroke-px (sdf/line 0.55 -0.3 0.55 0.5) 1.4 wire)
-      (sdf/stroke-px (sdf/line -0.4 0.55 0.55 0.5) 1.4 wire)
-      (sdf/fill (sdf/translate 0.55 -0.3 (sdf/circle 0.25)) ink)
-      (sdf/fill (sdf/translate -0.4 0.55 (sdf/circle 0.25)) ink)
-      (sdf/fill (sdf/translate 0.55 0.5 (sdf/circle 0.25)) ink)
-      (sdf/fill (sdf/translate -0.55 -0.5 (sdf/circle 0.3)) fire))))
+      (sdf/stroke-px (sdf/line -0.55 -0.5 0.55 -0.3) 2.0 wire)
+      (sdf/stroke-px (sdf/line -0.55 -0.5 -0.4 0.55) 2.0 wire)
+      (sdf/stroke-px (sdf/line -0.55 -0.5 0.55 0.5) 2.0 wire)
+      (sdf/stroke-px (sdf/line 0.55 -0.3 0.55 0.5) 2.0 wire)
+      (sdf/stroke-px (sdf/line -0.4 0.55 0.55 0.5) 2.0 wire)
+      (sdf/fill (sdf/translate 0.55 -0.3 (sdf/circle 0.32)) ink)
+      (sdf/fill (sdf/translate -0.4 0.55 (sdf/circle 0.32)) ink)
+      (sdf/fill (sdf/translate 0.55 0.5 (sdf/circle 0.32)) ink)
+      (sdf/fill (sdf/translate -0.55 -0.5 (sdf/circle 0.38)) fire))))
 
 ;; The kind (docs/instance-kinds-spec.md §3). The host owns any number of
 ;; `neural` instances; each publishes this body under its own id with its own
@@ -1063,6 +1064,7 @@
           (map-slot -1) (map-port "") (piano-depth 0.6))
   :view gvr-panel
   :icon "gvr-tab-icon"
+  :icon-fill '(0.56 0.36 0.96)
   :keymap eseq.sequencer-keys/sequencer-keys
   :on-create gvr-init-ring-defaults)
 

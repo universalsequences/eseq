@@ -1437,6 +1437,7 @@ fn build_primitives(
                     fg: theme::TIMELINE_RULER_FG(),
                     bg: theme::TIMELINE_RULER_BG(),
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
         }
@@ -1510,6 +1511,7 @@ fn build_primitives(
                         fg: theme::TIMELINE_RULER_FG(),
                         bg: theme::TIMELINE_RULER_BG(),
                         face: crate::ui::glyph_atlas::TextFace::Regular,
+                        fade_width: 0.0,
                     },
                 ));
             }
@@ -1589,6 +1591,7 @@ fn build_primitives(
                         fg: lane.label_fg.unwrap_or(theme::FG()),
                         bg: sidebar_bg,
                         face: crate::ui::glyph_atlas::TextFace::Regular,
+                        fade_width: 0.0,
                     },
                 ));
             }
@@ -1979,6 +1982,7 @@ fn build_primitives(
                         fg: view.item_label_color,
                         bg: item_color,
                         face: crate::ui::glyph_atlas::TextFace::Regular,
+                        fade_width: 0.0,
                     },
                 ));
                 primitives.push(GpuPrimitive::PopClipRect);
@@ -5499,6 +5503,7 @@ fn push_piano_gutter(
             fg: view.lanes[index].label_fg.unwrap_or(theme::FG()),
             bg,
             face: crate::ui::glyph_atlas::TextFace::Regular,
+            fade_width: 0.0,
         }));
     }
 }

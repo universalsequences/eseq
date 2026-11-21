@@ -567,6 +567,7 @@ dragging the bars (shift snaps to 5), :finish with the final offset on release, 
                     fg: if degrees.enabled[degree] { text } else { with_alpha(text, 0.4) },
                     bg: Color::rgba(0.0, 0.0, 0.0, 0.0),
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 }));
             }
         }

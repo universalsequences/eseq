@@ -204,6 +204,7 @@
       (list (seq-step-tab-label tab)
         buffer
         :icon (instance-icon (seq-step-tab-instance-id tab))
+        :icon-fill (instance-icon-fill (seq-step-tab-instance-id tab))
         :on-close
         (lambda (closed-buffer tab-index)
           (seq-unregister-step-sequencer-tab closed-buffer)))
@@ -215,22 +216,24 @@
           (eseq.seq-script-picker/seq-delete-script-sequencer-by-buffer closed-buffer)))
       (list (seq-step-tab-label tab) buffer))))))
 
-;; The built-in step sequencer's tab icon: four step pads, the first lit.
+;; The built-in step sequencer's tab icon: four white step pads on the
+;; chip's :icon-fill. Tab icons look the same selected or not.
 ;; Instance tabs draw their kind's :icon instead (see `instance-icon`).
 (defwidget seq-tab-icon
   :width 1 :height 1
   :state (selected)
   :shader
-  (let ((lit (mix :buffer-tab-fg :accent selected))
-        (dim (mix :buffer-tab-bar-bg :buffer-tab-fg 0.4)))
+  (let ((lit (rgba 1 1 1 1))
+        (dim (rgba 1 1 1 1)))
     (sdf/layer
-      (sdf/fill (sdf/translate -0.42 -0.42 (sdf/rounded-rect 0.3 0.3 0.1)) lit)
-      (sdf/fill (sdf/translate 0.42 -0.42 (sdf/rounded-rect 0.3 0.3 0.1)) dim)
-      (sdf/fill (sdf/translate -0.42 0.42 (sdf/rounded-rect 0.3 0.3 0.1)) dim)
-      (sdf/fill (sdf/translate 0.42 0.42 (sdf/rounded-rect 0.3 0.3 0.1)) dim))))
+      (sdf/fill (sdf/translate -0.47 -0.47 (sdf/rounded-rect 0.39 0.39 0.12)) lit)
+      (sdf/fill (sdf/translate 0.47 -0.47 (sdf/rounded-rect 0.39 0.39 0.12)) dim)
+      (sdf/fill (sdf/translate -0.47 0.47 (sdf/rounded-rect 0.39 0.39 0.12)) dim)
+      (sdf/fill (sdf/translate 0.47 0.47 (sdf/rounded-rect 0.39 0.39 0.12)) dim))))
 
 (def seq-main-step-tabs ()
-  (append (list (seq-with-tab-select (list "Seq" "*sequencer*" :icon "seq-tab-icon")))
+  (append (list (seq-with-tab-select (list "Seq" "*sequencer*" :icon "seq-tab-icon"
+                                        :icon-fill '(0.16 0.47 0.98))))
     (map seq-render-step-tab seq-registered-step-tabs)))
 
 (def seq-main-step-tab-buffer? (buffer)

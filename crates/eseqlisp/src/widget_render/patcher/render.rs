@@ -298,6 +298,7 @@ pub(super) fn build_primitives_for_patcher(
                         fg: theme::PATCHER_TEXT_MUTED(),
                         bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                         face: crate::ui::glyph_atlas::TextFace::Regular,
+                        fade_width: 0.0,
                     },
                 ));
             }
@@ -317,6 +318,7 @@ pub(super) fn build_primitives_for_patcher(
                         fg: theme::PATCHER_ERROR(),
                         bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                         face: crate::ui::glyph_atlas::TextFace::Regular,
+                        fade_width: 0.0,
                     },
                 ));
             }
@@ -335,6 +337,7 @@ pub(super) fn build_primitives_for_patcher(
                     fg: theme::PATCHER_ERROR(),
                     bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
         }
@@ -723,6 +726,7 @@ fn draw_agentic_bubbles(
                 fg: theme::PATCHER_AGENTIC_HEADER_TEXT(),
                 bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                 face: crate::ui::glyph_atlas::TextFace::Regular,
+                fade_width: 0.0,
             },
         ));
         // The model chip sits immediately after the status, on the left: the
@@ -780,6 +784,7 @@ fn draw_agentic_bubbles(
                         fg: theme::PATCHER_AGENTIC_HEADER_TEXT(),
                         bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                         face: crate::ui::glyph_atlas::TextFace::Regular,
+                        fade_width: 0.0,
                     },
                 ));
             }
@@ -817,6 +822,7 @@ fn draw_agentic_bubbles(
                     fg: body_fg,
                     bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
         }
@@ -940,6 +946,7 @@ fn push_agentic_follow_up(
                 fg,
                 bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                 face: crate::ui::glyph_atlas::TextFace::Regular,
+                fade_width: 0.0,
             },
         ));
     }
@@ -1091,6 +1098,7 @@ fn push_agentic_send_chevron(
             fg: theme::PATCHER_AGENTIC_SEND_GLYPH(),
             bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
             face: crate::ui::glyph_atlas::TextFace::Regular,
+            fade_width: 0.0,
         },
     ));
     disc
@@ -1144,6 +1152,7 @@ fn push_agentic_model_chip(
             fg: theme::PATCHER_AGENTIC_CHIP_TEXT(),
             bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
             face: crate::ui::glyph_atlas::TextFace::Regular,
+            fade_width: 0.0,
         },
     ));
     Some(chip)
@@ -1826,6 +1835,7 @@ fn push_hovered_port_tooltip(
             fg: theme::PATCHER_TOOLTIP_TEXT(),
             bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
             face: crate::ui::glyph_atlas::TextFace::Regular,
+            fade_width: 0.0,
         },
     ));
 }
@@ -2035,6 +2045,7 @@ fn push_autocomplete_panel(
                 },
                 bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                 face: crate::ui::glyph_atlas::TextFace::Regular,
+                fade_width: 0.0,
             },
         ));
         let Some(category) = suggestion
@@ -2064,6 +2075,7 @@ fn push_autocomplete_panel(
                 fg: theme::COMP_CATEGORY_FG(),
                 bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                 face: crate::ui::glyph_atlas::TextFace::Regular,
+                fade_width: 0.0,
             },
         ));
     }
@@ -2189,6 +2201,7 @@ fn push_autocomplete_documentation_panel(
                     fg: theme::COMP_DOC_FG(),
                     bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
             visual_index += 1;
@@ -2549,6 +2562,7 @@ fn draw_jev_ghosts(
                 fg: crate::backend::Color::rgba(base.r, base.g, base.b, JEV_GHOST_MAX_ALPHA),
                 bg: theme::PATCHER_BG(),
                 face: crate::ui::glyph_atlas::TextFace::Regular,
+                fade_width: 0.0,
             }));
             continue;
         }
@@ -2601,6 +2615,7 @@ fn draw_jev_ghosts(
                 fg: theme::PATCHER_AGENTIC_CHIP_TEXT(),
                 bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                 face: crate::ui::glyph_atlas::TextFace::Regular,
+                fade_width: 0.0,
             }));
             hits.buttons
                 .push((index, kind, (chip.col, chip.row, chip.width, chip.height)));
@@ -2963,6 +2978,7 @@ fn push_wire_overlay(
             fg,
             bg: theme::PATCHER_AGENTIC_CARD_BG(),
             face: crate::ui::glyph_atlas::TextFace::Regular,
+            fade_width: 0.0,
         }));
     }
 }
@@ -3354,6 +3370,7 @@ fn push_comment_node(
                 fg: theme::PATCHER_NODE_TAIL_TEXT(),
                 bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                 face: crate::ui::glyph_atlas::TextFace::Regular,
+                fade_width: 0.0,
             },
         ));
     }
@@ -3442,6 +3459,7 @@ fn push_node_diagnostic_chip(
         fg: theme::PATCHER_ERROR(),
         bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
         face: crate::ui::glyph_atlas::TextFace::Regular,
+        fade_width: 0.0,
     }));
 }
 
@@ -3677,6 +3695,7 @@ fn push_node_label(
                 fg: head_color,
                 bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                 face: crate::ui::glyph_atlas::TextFace::Regular,
+                fade_width: 0.0,
             },
         ));
         if let Some(ghost) = autocomplete_ghost
@@ -3699,6 +3718,7 @@ fn push_node_label(
                     fg: theme::PATCHER_TEXT_MUTED(),
                     bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
         }
@@ -3720,6 +3740,7 @@ fn push_node_label(
             fg: head_color,
             bg,
             face: crate::ui::glyph_atlas::TextFace::Regular,
+            fade_width: 0.0,
         },
     ));
     if tail.is_empty() {
@@ -3773,6 +3794,7 @@ fn push_node_label(
                 fg: color,
                 bg,
                 face: crate::ui::glyph_atlas::TextFace::Regular,
+                fade_width: 0.0,
             },
         ));
     }
@@ -3806,6 +3828,7 @@ fn push_probe_value(
             },
             bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
             face: crate::ui::glyph_atlas::TextFace::Regular,
+            fade_width: 0.0,
         },
     ));
 }
@@ -3868,6 +3891,7 @@ fn push_probe_scope(
             fg: muted,
             bg: transparent,
             face: crate::ui::glyph_atlas::TextFace::Regular,
+            fade_width: 0.0,
         })
     };
     let pairs = frame.and_then(|frame| frame.scope.as_deref());
@@ -3885,6 +3909,7 @@ fn push_probe_scope(
                 fg: muted,
                 bg: transparent,
                 face: crate::ui::glyph_atlas::TextFace::Regular,
+                fade_width: 0.0,
             },
         ));
         return;
@@ -3975,6 +4000,7 @@ fn push_probe_spectrogram(
             fg: theme::PATCHER_TEXT_MUTED(),
             bg: crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0),
             face: crate::ui::glyph_atlas::TextFace::Regular,
+            fade_width: 0.0,
         }));
         return;
     };

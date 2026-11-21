@@ -741,11 +741,6 @@
 (def name-chars (base)
   (max 3 (floor (* base (clip-cell-scale)))))
 
-;; Bus strips have their own width knob; ~1.1 characters per cell at the
-;; label's 10pt font.
-(def bus-name-chars ()
-  (max 3 (floor (* bus-strip-width 1.1))))
-
 ;; Its own subtree: a launch, a clone or a bank switch re-renders the grid
 ;; alone. The clip-stop bar under it is a subtree of its own too.
 (def track-pattern-grid (t)
@@ -1563,7 +1558,7 @@
     :drag-payload (dict :track t.index)
     (if (= strip-rename.track t)
       (track-rename-input t "track-rename-input-" (* 9.8 (clip-cell-scale)) 10)
-      (track-badge t (substring t.name 0 (name-chars 12)) (str "track-label-content-" t.index)
+      (track-badge t t.name (str "track-label-content-" t.index)
         :width (* 9.8 (clip-cell-scale)) :font-size 10 :h-align :left :v-align :center))))
 
 ;; A collapsed strip's label: the track's number and the start of its name.
@@ -1688,7 +1683,7 @@
       (if (main-bus? b)
         (box :height (if (compact?) 0 0.8))
         (bus-mod-port-row b))
-      (button (substring (bus-label b) 0 (bus-name-chars))
+      (button (bus-label b)
         :part "mixer/bus-name" :bus b
         :width :fill :height 1.0 :padding 0 :font-size 10
         :background-color :mixer-label-bg

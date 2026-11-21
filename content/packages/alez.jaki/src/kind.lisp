@@ -1039,6 +1039,22 @@
 ;; The kind (docs/instance-kinds-spec.md, docs/jaki-kind-spec.md). Each
 ;; instance publishes the :generator under its own id; its tick reads the
 ;; instance's document through `self`.
+;; The jaki tab's icon: a figure of marks, dot dot dash over dash dot dot.
+;; White on the tab chip's :icon-fill; coordinates run -1..1, y down.
+(defwidget jaki-tab-icon
+  :width 1 :height 1
+  :state (selected)
+  :shader
+  (let ((ink (rgba 1 1 1 1))
+        (soft (rgba 1 1 1 1)))
+    (sdf/layer
+      (sdf/fill (sdf/translate -0.74 -0.44 (sdf/circle 0.24)) ink)
+      (sdf/fill (sdf/translate -0.13 -0.44 (sdf/circle 0.24)) ink)
+      (sdf/fill (sdf/translate 0.61 -0.44 (sdf/rounded-rect 0.37 0.24 0.24)) ink)
+      (sdf/fill (sdf/translate -0.61 0.44 (sdf/rounded-rect 0.37 0.24 0.24)) soft)
+      (sdf/fill (sdf/translate 0.13 0.44 (sdf/circle 0.24)) soft)
+      (sdf/fill (sdf/translate 0.74 0.44 (sdf/circle 0.24)) soft))))
+
 (def-kind jaki
   :generator (:resolution :16
               :requires (alez.jaki.doc)
@@ -1058,7 +1074,9 @@
   :state ((rules-open "")
           (naming "")
           (name-draft ""))
-  :view jk-panel)
+  :view jk-panel
+  :icon "jaki-tab-icon"
+  :icon-fill '(0.96 0.40 0.22))
 
 ;; The kind's glance (docs/rig-spec.md §7, eseq.glance): the first
 ;; pattern's hits strip, two cycles of its figures with the playing hit

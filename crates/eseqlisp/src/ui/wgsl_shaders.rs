@@ -90,8 +90,9 @@ fn prop_text_frag(input: TextVaryings) -> @location(0) vec4<f32> {
     let coverage = textureSample(atlas, atlas_sampler, input.uv).r;
     // Output foreground color with coverage as alpha. The pipeline uses
     // standard alpha blending (srcAlpha, 1-srcAlpha) so glyphs composite over
-    // the background rect without clipping neighbors.
-    return vec4<f32>(input.fg.rgb, coverage);
+    // the background rect without clipping neighbors. bg.a is how far a run
+    // that overruns its width has faded out here.
+    return vec4<f32>(input.fg.rgb, coverage * (1.0 - input.bg.a));
 }
 "#;
 

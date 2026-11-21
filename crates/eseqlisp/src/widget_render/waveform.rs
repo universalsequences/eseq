@@ -794,6 +794,7 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
                     fg: ruler_fg,
                     bg: ruler_bg,
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
         }

@@ -771,6 +771,9 @@ pub struct InstanceKindSchema {
     /// The kind's optional `:icon`: the `defwidget` its instances' step
     /// tabs draw in an icon chip beside the label.
     pub icon: Option<String>,
+    /// The kind's optional `:icon-fill`: the color of that chip, as the
+    /// color value the kind declared. `None` leaves the choice to the tab.
+    pub icon_fill: Option<Value>,
     /// The kind's optional `:on-create`, a function of one argument (the
     /// instance) the host calls once when the user creates a fresh instance
     /// (not on duplicate, kit load, migration or project open): the place
@@ -790,6 +793,7 @@ impl InstanceKindSchema {
             view: None,
             keymap: None,
             icon: None,
+            icon_fill: None,
             on_create: None,
         }
     }
@@ -822,6 +826,7 @@ impl InstanceKindSchema {
             && self.key == other.key
             && self.keymap == other.keymap
             && self.icon == other.icon
+            && self.icon_fill == other.icon_fill
             && self.view.is_some() == other.view.is_some()
             && self.on_create.is_some() == other.on_create.is_some()
     }
@@ -843,6 +848,11 @@ impl InstanceKindSchema {
 
     pub fn with_icon(mut self, icon: Option<String>) -> Self {
         self.icon = icon;
+        self
+    }
+
+    pub fn with_icon_fill(mut self, icon_fill: Option<Value>) -> Self {
+        self.icon_fill = icon_fill;
         self
     }
 
@@ -2264,6 +2274,9 @@ impl VM {
         }
         if let Some(icon) = &schema.icon {
             extras.push(format!(":icon {icon}"));
+        }
+        if schema.icon_fill.is_some() {
+            extras.push(":icon-fill".to_string());
         }
         if schema.view.is_some() {
             extras.push(":view".to_string());

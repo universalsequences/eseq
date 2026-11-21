@@ -223,6 +223,7 @@ pub(crate) fn emit_modal_title(
             fg: resolve_named_color(props, "title-color", crate::theme::DROPDOWN_FG()),
             bg: Color::rgba(0.0, 0.0, 0.0, 0.0),
             face: crate::ui::glyph_atlas::TextFace::Regular,
+            fade_width: 0.0,
         },
     ));
 }

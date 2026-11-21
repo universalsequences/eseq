@@ -8,7 +8,86 @@ use crate::layout::{
 };
 use crate::vm::Value;
 
-use super::{GpuPrimitive, WidgetInstance, WidgetViewport, ndc_bounds};
+use super::{
+    GpuPrimitive, GpuShadedMeshPrimitive, GpuShadedVertex, WidgetInstance, WidgetViewport,
+    ndc_bounds,
+};
+use crate::backend::Color;
+
+/// Rows over which content fades out toward an edge it is scrolled past.
+const EDGE_FADE_ROWS: f32 = 1.8;
+/// Rows of hidden content over which an edge's fade comes in, so it grows
+/// with the first scroll instead of appearing at once.
+const EDGE_FADE_ONSET_ROWS: f32 = 1.5;
+/// How deep below a scroll its background is looked for.
+const EDGE_FADE_BACKGROUND_DEPTH: usize = 4;
+
+/// The colour a scroll's content fades into at its edges: the surface the
+/// content sits on, so the fade shows on the content alone. That is
+/// `:edge-fade-color`, else the scroll's own `:background-color`, else the
+/// first opaque one down its chain of first children, else the buffer's.
+fn edge_fade_color(node: &LayoutNode) -> Color {
+    let named = |props: &HashMap<String, Value>, key: &str| {
+        props.get(key).and_then(crate::theme::parse_color_value).filter(|color| color.a > 0.99)
+    };
+    let mut found = named(&node.props, "edge-fade-color").or_else(|| named(&node.props, "background-color"));
+    let mut below = node.children.first();
+    for _ in 0..EDGE_FADE_BACKGROUND_DEPTH {
+        let Some(child) = below else { break };
+        if found.is_some() {
+            break;
+        }
+        found = named(&child.props, "background-color");
+        below = child.children.first();
+    }
+    found.unwrap_or_else(crate::theme::BUFFER_BG)
+}
+
+/// The fade over a scroll's top and bottom edges: a gradient from `surface`
+/// at the edge to clear, drawn only over an edge that hides content.
+/// `hidden_above` and `hidden_below` are the rows scrolled out of view past
+/// each edge.
+fn edge_fade_mesh(
+    rect: Rect,
+    surface: Color,
+    hidden_above: f32,
+    hidden_below: f32,
+) -> Option<GpuShadedMeshPrimitive> {
+    let height = EDGE_FADE_ROWS.min(rect.height * 0.3);
+    if height <= 0.0 || rect.width <= 0.0 {
+        return None;
+    }
+    let mut vertices = Vec::new();
+    let (left, right) = (rect.col, rect.col + rect.width);
+    let shade = |alpha: f32| Color { a: alpha, ..surface };
+    // `inward` is +1 from the top edge and -1 from the bottom one.
+    let mut edge = |edge_row: f32, inward: f32, hidden: f32| {
+        let strength = (hidden / EDGE_FADE_ONSET_ROWS).clamp(0.0, 1.0);
+        if strength <= 0.003 {
+            return;
+        }
+        // Bands ease the ramp: content is gone at the edge and mostly back
+        // by the middle of the fade.
+        let stops =
+            [(0.0, strength), (0.25, strength * 0.62), (0.6, strength * 0.2), (1.0, 0.0)];
+        for pair in stops.windows(2) {
+            let (row_a, alpha_a) = (edge_row + inward * height * pair[0].0, pair[0].1);
+            let (row_b, alpha_b) = (edge_row + inward * height * pair[1].0, pair[1].1);
+            let vertex = |col: f32, row: f32, alpha: f32| GpuShadedVertex { point: [col, row], color: shade(alpha) };
+            vertices.extend_from_slice(&[
+                vertex(left, row_a, alpha_a),
+                vertex(right, row_a, alpha_a),
+                vertex(left, row_b, alpha_b),
+                vertex(right, row_a, alpha_a),
+                vertex(right, row_b, alpha_b),
+                vertex(left, row_b, alpha_b),
+            ]);
+        }
+    };
+    edge(rect.row, 1.0, hidden_above);
+    edge(rect.row + rect.height, -1.0, hidden_below);
+    (!vertices.is_empty()).then_some(GpuShadedMeshPrimitive { vertices })
+}
 
 // ── Scroll state ─────────────────────────────────────────────────────────────
 
@@ -297,7 +376,9 @@ user has scrolled up. :center-row R (cells, a number or a bound value) scrolls s
 the band from R to R + :center-span (default 1) is centred, only when R changes, so \
 manual scrolling is not fought; a negative R is no request. A tree child's selected \
 row is scrolled into view automatically. A child with :height :fill gets at least \
-the viewport height. Give the scroll a :key so its position survives rebuilds. \
+the viewport height. Content fades out toward an edge that has more scrolled past \
+it, into :edge-fade-color (default: the :background-color of the scroll or of what \
+it holds, else the buffer's); :edge-fade false turns that off. Give the scroll a :key so its position survives rebuilds. \
 Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stack \
 (each lines |l i| (label l :key (str \"line-\" i)))))"
     }
@@ -310,6 +391,8 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
             "stick-to-bottom",
             "center-row",
             "center-span",
+            "edge-fade",
+            "edge-fade-color",
         ]
     }
 
@@ -510,7 +593,19 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
         let scroll_ratio = state.offset_y / max_scroll;
         let thumb_ratio = (viewport_height / content_height).clamp(0.05, 1.0);
 
-        vec![GpuPrimitive::WidgetInstance {
+        let mut primitives = Vec::new();
+        if super::get_bool_prop(&node.props, "edge-fade", true) {
+            let view = Rect { height: viewport_height, ..node.rect };
+            let hidden_below = content_height - viewport_height - state.offset_y;
+            // Resolving the surface colour walks props: only when an edge hides content.
+            let mesh = (state.offset_y.max(hidden_below) > 0.005)
+                .then(|| edge_fade_mesh(view, edge_fade_color(node), state.offset_y, hidden_below))
+                .flatten();
+            if let Some(mesh) = mesh {
+                primitives.push(GpuPrimitive::ForegroundMesh(mesh));
+            }
+        }
+        primitives.push(GpuPrimitive::WidgetInstance {
             widget_type: widget_type.to_string(),
             instance: WidgetInstance {
                 ndc_min,
@@ -533,7 +628,53 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
                 pixel_aspect: if px_h > 0.0 { px_w / px_h } else { 1.0 },
             },
             is_background: false,
-        }]
+        });
+        primitives
+    }
+}
+
+#[cfg(test)]
+mod edge_fade_tests {
+    use super::*;
+
+    fn view() -> Rect {
+        Rect { row: 10.0, col: 2.0, width: 30.0, height: 20.0 }
+    }
+
+    fn edge_fade_mesh(rect: Rect, above: f32, below: f32) -> Option<GpuShadedMeshPrimitive> {
+        super::edge_fade_mesh(rect, Color::rgba(0.2, 0.3, 0.4, 1.0), above, below)
+    }
+
+    fn rows(mesh: &GpuShadedMeshPrimitive) -> (f32, f32) {
+        mesh.vertices.iter().fold((f32::MAX, f32::MIN), |(low, high), vertex| {
+            (low.min(vertex.point[1]), high.max(vertex.point[1]))
+        })
+    }
+
+    #[test]
+    fn an_edge_with_nothing_hidden_past_it_is_not_faded() {
+        assert!(edge_fade_mesh(view(), 0.0, 0.0).is_none());
+        // Scrolled to the end: only the top edge hides content.
+        let top = edge_fade_mesh(view(), 8.0, 0.0).expect("top shade");
+        assert_eq!(rows(&top), (10.0, 11.8));
+        let bottom = edge_fade_mesh(view(), 0.0, 8.0).expect("bottom shade");
+        assert_eq!(rows(&bottom), (28.2, 30.0));
+    }
+
+    #[test]
+    fn the_fade_is_the_surface_colour_solid_at_the_edge_clear_inside_and_grows_with_the_scroll() {
+        let alpha_at_edge = |hidden: f32| {
+            let mesh = edge_fade_mesh(view(), hidden, 0.0).expect("top shade");
+            let at = |row: f32| {
+                mesh.vertices.iter().find(|vertex| vertex.point[1] == row).expect("row").color.a
+            };
+            assert_eq!(at(11.8), 0.0);
+            assert!(mesh.vertices.iter().all(|vertex| vertex.color.g == 0.3));
+            at(10.0)
+        };
+        assert!(alpha_at_edge(0.5) < alpha_at_edge(1.0));
+        assert_eq!(alpha_at_edge(1.5), 1.0);
+        assert_eq!(alpha_at_edge(40.0), 1.0);
     }
 }
 

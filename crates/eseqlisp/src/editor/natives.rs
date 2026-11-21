@@ -332,6 +332,7 @@ fn parse_layout_tabs(value: &Value, primary_name: &str) -> Result<Vec<LayoutTabS
         let mut on_close = None;
         let mut on_select = None;
         let mut icon = None;
+        let mut icon_fill = None;
         let mut option_index = 2;
         while option_index < parts.len() {
             let key = parts[option_index].borrow();
@@ -353,6 +354,14 @@ fn parse_layout_tabs(value: &Value, primary_name: &str) -> Result<Vec<LayoutTabS
                         _ => return Err(":tabs entry :icon expects a defwidget name".to_string()),
                     }
                 }
+                "icon-fill" => {
+                    icon_fill = match &*value.borrow() {
+                        Value::Nil => None,
+                        color => Some(crate::ui::theme::parse_color_value(color).ok_or_else(
+                            || ":tabs entry :icon-fill expects a color".to_string(),
+                        )?),
+                    }
+                }
                 _ => return Err(format!("unknown :tabs entry option :{keyword}")),
             }
             option_index += 2;
@@ -363,6 +372,7 @@ fn parse_layout_tabs(value: &Value, primary_name: &str) -> Result<Vec<LayoutTabS
             on_close,
             on_select,
             icon,
+            icon_fill,
         });
     }
     if tabs.is_empty() {
@@ -2049,7 +2059,7 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
     runtime.register_native_with_docs(
         "set-window-tabs-for",
         "(set-window-tabs-for current-name tabs)",
-        "Replace the tabs on a tile already showing current-name. No-ops if no tile is showing it. Each tab is (label buffer :on-close fn :on-select fn); both callbacks get (buffer tab-index), :on-select after a tab-strip click switches the tile to that tab.",
+        "Replace the tabs on a tile already showing current-name. No-ops if no tile is showing it. Each tab is (label buffer :on-close fn :on-select fn :icon widget-name :icon-fill color); both callbacks get (buffer tab-index), :on-select after a tab-strip click switches the tile to that tab.",
         |args, ctx| {
             let (Some(Value::String(current)), Some(tabs_value)) = (args.first(), args.get(1))
             else {

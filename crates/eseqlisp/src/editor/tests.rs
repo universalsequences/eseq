@@ -11266,6 +11266,7 @@ fn selecting_a_tile_tab_resumes_the_revealed_buffers_deferred_effect() {
                     on_close: None,
                     on_select: None,
                     icon: None,
+                    icon_fill: None,
                 },
                 crate::runtime::LayoutTabSpec {
                     label: "B".to_string(),
@@ -11273,6 +11274,7 @@ fn selecting_a_tile_tab_resumes_the_revealed_buffers_deferred_effect() {
                     on_close: None,
                     on_select: None,
                     icon: None,
+                    icon_fill: None,
                 },
             ],
         )

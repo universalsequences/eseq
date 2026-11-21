@@ -282,10 +282,6 @@
       (str (substring s 0 (- max-chars 2)) "..")
       s)))
 
-(def track-name-max-chars 9)
-
-(def track-name-display (name) (clip-label name track-name-max-chars))
-
 ;; Entry `(dict :tid tid …)` of `entries` for t, or nil.
 (def entry-for (entries t) (find-by-key entries :tid t.tid))
 
@@ -1183,7 +1179,7 @@
           :on-double-click (lambda (evt) (open-piano-roll-for-track t))
           ;; Lit (the plain look) while the track is heard: a binding
           ;; cannot be negated, so the silenced look is `:color`.
-          (badge (track-name-display t.name)
+          (badge t.name
             :key (str "track-name-label-" i)
             :icon (eseq.track-collapse/instrument-icon t.instrument-type)
             ;; The track color fills the device glyph (Logic-style),
@@ -3561,7 +3557,7 @@
           :drag-payload (dict :gid g.gid)
           :on-click on-select
           :on-double-click (lambda (event) (show-fx-for-group g))
-          (badge (track-name-display g.name)
+          (badge g.name
             :key (group-element-key g "name-label")
             :icon (group-type-icon g)
             :font-size 11 :width 8.6 :height 1 :padding 0

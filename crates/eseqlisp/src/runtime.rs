@@ -1149,6 +1149,9 @@ pub struct LayoutTabSpec {
     /// `:icon "widget-name"`: a `defwidget` drawn in a chip left of the
     /// label. Its shader may read `selected` (1 on the shown tab).
     pub icon: Option<String>,
+    /// `:icon-fill color`: the chip's fill behind the icon. Without it an
+    /// icon gets a colour derived from its widget name.
+    pub icon_fill: Option<crate::backend::Color>,
 }
 
 #[derive(Debug, Clone)]
@@ -2586,6 +2589,11 @@ impl Runtime {
                 "instance-icon",
                 "(instance-icon id)",
                 "The :icon defwidget name of the live instance's kind, or nil.",
+            ),
+            (
+                "instance-icon-fill",
+                "(instance-icon-fill id)",
+                "The :icon-fill color of the live instance's kind, or nil: pass it as a tab's :icon-fill.",
             ),
             (
                 "drop-instance",

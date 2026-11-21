@@ -2665,6 +2665,7 @@ names are internal draw passes. Example: \
                         a: 0.0,
                     },
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
         }
@@ -2691,6 +2692,7 @@ names are internal draw passes. Example: \
                         a: 0.0,
                     },
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
         }

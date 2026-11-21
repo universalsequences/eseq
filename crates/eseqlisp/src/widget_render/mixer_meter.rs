@@ -171,6 +171,7 @@ Example: (mixer-meter :level-l #'t.peak :level-r #'t.peak :font-size 7 :label-co
                     fg: label_color,
                     bg: theme::BG(),
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
         }

@@ -763,6 +763,7 @@ Example: (piano-keyboard :start-note 48 :key-count 25 :height 4 \
                         fg: Color::rgba(0.0, 0.0, 0.0, 0.55),
                         bg: Color::rgba(0.0, 0.0, 0.0, 0.0),
                         face: crate::ui::glyph_atlas::TextFace::Regular,
+                        fade_width: 0.0,
                     }));
                 }
                 let sources = displayed_sources(&active[key.note as usize], mode);

@@ -50,6 +50,8 @@ pub struct TileBufferTab {
     pub on_select: Option<Value>,
     /// The `defwidget` drawn in the tab's icon chip, if any.
     pub icon: Option<String>,
+    /// The chip's fill; the renderer picks one when this is `None`.
+    pub icon_fill: Option<Color>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,26 +59,62 @@ pub struct TileTabLayout {
     pub index: usize,
     pub label: String,
     pub rect: Rect,
+    /// Where the label text may draw: it starts at this rect's left edge
+    /// (tab content is left-aligned) and must not pass its right edge.
     pub label_rect: Rect,
-    /// The icon's `defwidget` and the slot reserved for its chip, which
-    /// ends just left of the (centered) label text. The renderer draws a
-    /// pixel-square chip right-aligned in this slot.
-    pub icon: Option<(String, Rect)>,
+    /// The label did not fit `label_rect`. `label` then runs past the
+    /// rect's right edge: the renderer clips it to the rect and fades it
+    /// out there instead of cutting it between two characters.
+    pub label_truncated: bool,
+    /// The icon's `defwidget`, drawn inside the chip. A tab without one
+    /// still gets the empty chip, so every tab's label starts in line.
+    pub icon: Option<String>,
+    /// The chip's fill, when the tab names one (see `TileBufferTab`).
+    pub icon_fill: Option<Color>,
+    /// The slot reserved for the chip at the tab's left edge. The renderer
+    /// draws the chip left-aligned in it; the label starts a gap
+    /// after it.
+    pub icon_slot: Rect,
     pub close_rect: Option<Rect>,
     pub close_visible: bool,
+    /// The pointer is over this tab: an unselected tab brightens its label.
+    pub hovered: bool,
     pub selected: bool,
+    /// Draw a hairline between this tab and the next. Set when neither of
+    /// the two is selected (the selected pill is its own boundary) or under
+    /// the pointer.
+    pub separator_after: bool,
 }
 
-pub const TILE_TAB_STRIP_HEIGHT: f32 = 1.54;
-pub const TILE_TAB_TOP_INSET: f32 = 0.18;
-const TILE_TAB_LABEL_PAD: f32 = 2.0;
-const TILE_TAB_HORIZONTAL_INSET: f32 = 0.55;
-const TILE_TAB_CLOSE_LEFT_INSET: f32 = 0.55;
+pub const TILE_TAB_STRIP_HEIGHT: f32 = 1.78;
+pub const TILE_TAB_TOP_INSET: f32 = 0.0;
+/// Rows of window background between the floating tab strip and the tile
+/// it belongs to.
+pub const TILE_TAB_BOTTOM_GAP: f32 = 0.35;
+const TILE_TAB_HORIZONTAL_INSET: f32 = 0.0;
+/// Tabs split the tile evenly only once they no longer fit at this width;
+/// fewer tabs stay this wide and leave the rest of the strip empty.
+const TILE_TAB_MAX_WIDTH: f32 = 28.7;
+/// Padding between a tab's edge and its content.
+const TILE_TAB_PAD_LEFT: f32 = 1.3;
+const TILE_TAB_PAD_RIGHT: f32 = 1.2;
+/// Tabs narrower than this scale that padding down in proportion.
+const TILE_TAB_FULL_PAD_WIDTH: f32 = 12.0;
 const TILE_TAB_CLOSE_WIDTH: f32 = 1.65;
-const TILE_TAB_CLOSE_RESERVED_WIDTH: f32 = 2.6;
+/// Columns between the close button and the tab's right edge: it sits as
+/// far in from the right as the icon chip's center does from the left.
+const TILE_TAB_CLOSE_RIGHT_INSET: f32 = 1.55;
+/// Columns the hovered tab's close button takes from the label's right.
+const TILE_TAB_CLOSE_RESERVED_WIDTH: f32 = 3.6;
 /// Columns the icon chip plus its gap to the label take from the label.
-const TILE_TAB_ICON_RESERVED_WIDTH: f32 = 2.6;
-const TILE_TAB_ICON_GAP: f32 = 0.6;
+const TILE_TAB_ICON_RESERVED_WIDTH: f32 = 3.7;
+const TILE_TAB_ICON_GAP: f32 = 1.2;
+/// Below this many columns of label room a tab shows no label at all.
+const TILE_TAB_MIN_LABEL_WIDTH: f32 = 1.5;
+/// How far (by the width estimate) a truncated label may run past its
+/// rect. The renderer clips it at the rect; the slack only has to cover
+/// the estimate's error, so the drawn text always reaches the fade.
+const TILE_TAB_LABEL_OVERRUN: f32 = 6.0;
 
 pub struct TileLeaf {
     pub id: TileId,
@@ -358,7 +396,8 @@ pub fn tile_body_rect(rect: Rect, has_tabs: bool) -> Rect {
     if !has_tabs {
         return rect;
     }
-    let strip_height = (TILE_TAB_TOP_INSET + TILE_TAB_STRIP_HEIGHT).min(rect.height.max(0.0));
+    let strip_height = (TILE_TAB_TOP_INSET + TILE_TAB_STRIP_HEIGHT + TILE_TAB_BOTTOM_GAP)
+        .min(rect.height.max(0.0));
     Rect {
         row: rect.row + strip_height,
         col: rect.col,
@@ -385,7 +424,7 @@ pub fn tile_tab_layouts_with_hover(
         return Vec::new();
     }
     let tab_container_width = (rect.width - TILE_TAB_HORIZONTAL_INSET * 2.0).max(0.0);
-    let tab_width = (tab_container_width / tabs.len() as f32).max(0.0);
+    let tab_width = (tab_container_width / tabs.len() as f32).clamp(0.0, TILE_TAB_MAX_WIDTH);
     if tab_width <= 0.0 {
         return Vec::new();
     }
@@ -402,82 +441,103 @@ pub fn tile_tab_layouts_with_hover(
                 width: tab_width,
                 height: TILE_TAB_STRIP_HEIGHT,
             };
-            let close_rect = tab.on_close.as_ref().map(|_| Rect {
-                row: tab_rect.row,
-                col: tab_rect.col + TILE_TAB_CLOSE_LEFT_INSET.min(tab_rect.width.max(0.0)),
-                width: TILE_TAB_CLOSE_WIDTH.min(tab_rect.width.max(0.0)),
-                height: tab_rect.height,
-            });
-            let close_width = if close_rect.is_some() {
-                TILE_TAB_CLOSE_RESERVED_WIDTH.min(tab_rect.width.max(0.0))
-            } else {
-                0.0
-            };
-            let mut label_rect = Rect {
-                row: tab_rect.row,
-                col: tab_rect.col + close_width,
-                width: (tab_rect.width - close_width).max(0.0),
-                height: tab_rect.height,
-            };
-            let icon_width = if tab.icon.is_some() {
-                TILE_TAB_ICON_RESERVED_WIDTH.min(label_rect.width)
-            } else {
-                0.0
-            };
-            let label = truncate_tab_label(&tab.label, label_rect.width - icon_width);
-            // Center icon + label as one group: narrowing the label's
-            // centering box from the left by the icon slot moves the text
-            // right by half a slot, and the slot ends where the estimated
-            // text begins.
-            let icon = tab.icon.as_ref().map(|name| {
-                label_rect.col += icon_width;
-                label_rect.width = (label_rect.width - icon_width).max(0.0);
-                let text_width = estimated_tab_label_width_cells(&label).min(label_rect.width);
-                let text_left = label_rect.col + (label_rect.width - text_width) * 0.5;
-                let slot = Rect {
+            let tab_right = tab_rect.col + tab_rect.width;
+            // The close button sits at the tab's right end and only shows
+            // (and only takes room from the label) while the tab is hovered.
+            let close_rect = tab.on_close.as_ref().map(|_| {
+                let width = TILE_TAB_CLOSE_WIDTH.min(tab_rect.width);
+                let right_inset =
+                    TILE_TAB_CLOSE_RIGHT_INSET.min((tab_rect.width - width).max(0.0) * 0.5);
+                Rect {
                     row: tab_rect.row,
-                    col: text_left - icon_width,
-                    width: (icon_width - TILE_TAB_ICON_GAP).max(0.0),
+                    col: (tab_right - right_inset - width).max(tab_rect.col),
+                    width,
                     height: tab_rect.height,
-                };
-                (name.clone(), slot)
+                }
             });
-            let layout = TileTabLayout {
+            let close_visible = close_rect.is_some() && hovered_tab == Some(index);
+            // Narrow tabs give up padding before they give up the icon.
+            let pad_scale = (tab_rect.width / TILE_TAB_FULL_PAD_WIDTH).min(1.0);
+            let content_right = if close_visible {
+                tab_right - TILE_TAB_CLOSE_RESERVED_WIDTH.min(tab_rect.width)
+            } else {
+                tab_right - TILE_TAB_PAD_RIGHT * pad_scale
+            };
+            let mut content_left = tab_rect.col + TILE_TAB_PAD_LEFT * pad_scale;
+            let icon_width =
+                TILE_TAB_ICON_RESERVED_WIDTH.min((content_right - content_left).max(0.0));
+            let icon_slot = Rect {
+                row: tab_rect.row,
+                col: content_left,
+                width: (icon_width - TILE_TAB_ICON_GAP).max(0.0),
+                height: tab_rect.height,
+            };
+            content_left += icon_width;
+            let label_rect = Rect {
+                row: tab_rect.row,
+                col: content_left,
+                width: (content_right - content_left).max(0.0),
+                height: tab_rect.height,
+            };
+            let (label, label_truncated) = fit_tab_label(&tab.label, label_rect.width);
+            TileTabLayout {
                 index,
                 label,
                 rect: tab_rect,
                 label_rect,
-                icon,
+                label_truncated,
+                icon: tab.icon.clone(),
+                icon_fill: tab.icon_fill,
+                icon_slot,
                 close_rect,
-                close_visible: tab.on_close.is_some() && hovered_tab == Some(index),
+                close_visible,
+                hovered: hovered_tab == Some(index),
                 selected: is_selected,
-            };
-            layout
+                separator_after: index + 1 < tabs.len()
+                    && !is_selected
+                    && index + 1 != selected
+                    && hovered_tab != Some(index)
+                    && hovered_tab != Some(index + 1),
+            }
         })
         .collect()
 }
 
-fn truncate_tab_label(label: &str, width: f32) -> String {
-    let budget = (width - TILE_TAB_LABEL_PAD).max(0.0);
+/// The label as it should be drawn in `width` columns, and whether it had
+/// to be cut. A cut label keeps the characters that start within
+/// `TILE_TAB_LABEL_OVERRUN` of the edge, for the renderer to clip and fade.
+fn fit_tab_label(label: &str, width: f32) -> (String, bool) {
+    // A sliver of a first letter reads as noise: drop the label instead.
+    if width < TILE_TAB_MIN_LABEL_WIDTH {
+        return (String::new(), false);
+    }
+    if estimated_tab_label_width_cells(label) <= width {
+        return (label.to_string(), false);
+    }
     let mut used = 0.0;
     let mut out = String::new();
     for ch in label.chars() {
-        let char_width = estimated_tab_char_width_cells(ch);
-        if used + char_width > budget + 0.01 && !out.is_empty() {
+        if used >= width + TILE_TAB_LABEL_OVERRUN {
             break;
         }
-        used += char_width;
+        used += estimated_tab_char_width_cells(ch);
         out.push(ch);
     }
-    out
+    (out, true)
 }
 
 fn estimated_tab_label_width_cells(label: &str) -> f32 {
     label.chars().map(estimated_tab_char_width_cells).sum()
 }
 
+/// Scales the per-character table below to the tab label's font size.
+/// Measured against rendered labels; errs wide, so a label that only just
+/// fits is clipped and faded rather than spilling into the next tab.
+const TILE_TAB_LABEL_WIDTH_SCALE: f32 = 1.22;
+
 fn estimated_tab_char_width_cells(ch: char) -> f32 {
-    match ch {
+    TILE_TAB_LABEL_WIDTH_SCALE
+        * match ch {
         ' ' => 0.38,
         'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.36,
         'j' | 'f' | 'r' | 't' | '(' | ')' | '[' | ']' | '{' | '}' => 0.5,
@@ -485,111 +545,130 @@ fn estimated_tab_char_width_cells(ch: char) -> f32 {
         'A'..='Z' => 0.78,
         '0'..='9' => 0.64,
         '-' | '_' | '/' | '\\' => 0.55,
-        _ => 0.64,
-    }
+            _ => 0.64,
+        }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn tab_widths_are_equal_and_fit_widest_label() {
-        let rect = Rect {
-            row: 10.0,
-            col: 0.0,
-            width: 80.0,
-            height: 20.0,
-        };
-        let layouts = tile_tab_layouts(
-            rect,
-            &[
-                TileBufferTab {
-                    label: "iii".to_string(),
-                    buffer_idx: 0,
-                    on_close: None,
-                    on_select: None,
-                    icon: None,
-                },
-                TileBufferTab {
-                    label: "WWW".to_string(),
-                    buffer_idx: 1,
-                    on_close: None,
-                    on_select: None,
-                    icon: None,
-                },
-            ],
-            Some(0),
-        );
+    fn tab(label: &str, icon: Option<&str>, closable: bool) -> TileBufferTab {
+        TileBufferTab {
+            label: label.to_string(),
+            buffer_idx: 0,
+            on_close: closable.then_some(Value::Nil),
+            on_select: None,
+            icon: icon.map(str::to_string),
+            icon_fill: None,
+        }
+    }
 
+    const RECT: Rect = Rect { row: 10.0, col: 0.0, width: 80.0, height: 20.0 };
+
+    #[test]
+    fn few_tabs_keep_the_max_width_instead_of_filling_the_tile() {
+        let layouts = tile_tab_layouts(RECT, &[tab("iii", None, false), tab("WWW", None, false)], Some(0));
         assert_eq!(layouts.len(), 2);
-        assert_eq!(layouts[0].rect.width, layouts[1].rect.width);
-        assert!(layouts[0].rect.col > rect.col);
-        assert_eq!(layouts[1].rect.col, rect.col + rect.width * 0.5);
-        assert!(layouts[1].rect.col + layouts[1].rect.width < rect.col + rect.width);
+        assert_eq!(layouts[0].rect.width, TILE_TAB_MAX_WIDTH);
+        assert_eq!(layouts[1].rect.width, TILE_TAB_MAX_WIDTH);
+        assert_eq!(layouts[0].rect.col, RECT.col + TILE_TAB_HORIZONTAL_INSET);
+        assert_eq!(layouts[1].rect.col, layouts[0].rect.col + TILE_TAB_MAX_WIDTH);
+        assert!(layouts[1].rect.col + layouts[1].rect.width < RECT.col + RECT.width * 0.75);
         assert_eq!(layouts[1].label, "WWW");
     }
 
     #[test]
-    fn icon_slot_sits_left_of_the_label_and_the_pair_stays_centered() {
-        let rect = Rect {
-            row: 10.0,
-            col: 0.0,
-            width: 80.0,
-            height: 20.0,
-        };
-        let tab = |icon: Option<&str>| TileBufferTab {
-            label: "Seq".to_string(),
-            buffer_idx: 0,
-            on_close: None,
-            on_select: None,
-            icon: icon.map(str::to_string),
-        };
-        let plain = tile_tab_layouts(rect, &[tab(None)], Some(0));
-        let iconed = tile_tab_layouts(rect, &[tab(Some("seq-tab-icon"))], Some(0));
-        assert_eq!(plain[0].icon, None);
-        let (name, slot) = iconed[0].icon.clone().expect("icon slot");
-        assert_eq!(name, "seq-tab-icon");
-        let text = estimated_tab_label_width_cells("Seq");
-        let label = iconed[0].label_rect;
-        let text_left = label.col + (label.width - text) * 0.5;
-        assert!((slot.col + slot.width + TILE_TAB_ICON_GAP - text_left).abs() < 1e-4);
-        let group_center = (slot.col + text_left + text) * 0.5;
-        let tab_center = iconed[0].rect.col + iconed[0].rect.width * 0.5;
-        assert!((group_center - tab_center).abs() < 1e-4, "{group_center} vs {tab_center}");
+    fn many_tabs_split_the_tile_evenly() {
+        let tabs: Vec<_> = (0..8).map(|_| tab("Seq", None, false)).collect();
+        let layouts = tile_tab_layouts(RECT, &tabs, Some(0));
+        let width = (RECT.width - TILE_TAB_HORIZONTAL_INSET * 2.0) / 8.0;
+        assert!(width < TILE_TAB_MAX_WIDTH);
+        for layout in &layouts {
+            assert!((layout.rect.width - width).abs() < 1e-4);
+        }
+        let last = layouts.last().unwrap().rect;
+        assert!((last.col + last.width - (RECT.width - TILE_TAB_HORIZONTAL_INSET)).abs() < 1e-3);
     }
 
     #[test]
-    fn tab_width_estimate_keeps_matrix_label_untruncated() {
-        let rect = Rect {
-            row: 10.0,
-            col: 0.0,
-            width: 80.0,
-            height: 20.0,
-        };
-        let layouts = tile_tab_layouts(
-            rect,
-            &[
-                TileBufferTab {
-                    label: "Seq".to_string(),
-                    buffer_idx: 0,
-                    on_close: None,
-                    on_select: None,
-                    icon: None,
-                },
-                TileBufferTab {
-                    label: "Matrix".to_string(),
-                    buffer_idx: 1,
-                    on_close: None,
-                    on_select: None,
-                    icon: None,
-                },
-            ],
-            Some(0),
-        );
+    fn content_is_left_aligned_chip_first_with_or_without_an_icon() {
+        let plain = tile_tab_layouts(RECT, &[tab("Seq", None, false)], Some(0));
+        let iconed = tile_tab_layouts(RECT, &[tab("Seq", Some("seq-tab-icon"), false)], Some(0));
+        assert_eq!(plain[0].icon, None);
+        assert_eq!(iconed[0].icon.as_deref(), Some("seq-tab-icon"));
+        assert_eq!(plain[0].icon_slot, iconed[0].icon_slot);
+        assert_eq!(plain[0].label_rect, iconed[0].label_rect);
+        let slot = iconed[0].icon_slot;
+        assert_eq!(slot.col, iconed[0].rect.col + TILE_TAB_PAD_LEFT);
+        assert!((slot.col + slot.width + TILE_TAB_ICON_GAP - iconed[0].label_rect.col).abs() < 1e-4);
+    }
 
-        assert_eq!(layouts.len(), 2);
-        assert_eq!(layouts[1].label, "Matrix");
+    #[test]
+    fn narrow_tabs_keep_their_icon_slot() {
+        let tabs: Vec<_> = (0..16).map(|_| tab("Seq", Some("seq-tab-icon"), false)).collect();
+        for layout in tile_tab_layouts(RECT, &tabs, Some(0)) {
+            let slot = layout.icon_slot;
+            assert!(slot.col > layout.rect.col);
+            assert!(slot.width >= 2.0, "{}", slot.width);
+            assert!(slot.col + slot.width <= layout.rect.col + layout.rect.width);
+            assert_eq!(layout.label, "");
+            assert!(!layout.label_truncated);
+        }
+    }
+
+    #[test]
+    fn separators_sit_only_between_two_unselected_tabs() {
+        let tabs: Vec<_> = (0..5).map(|_| tab("Seq", None, false)).collect();
+        let separators = |selected| -> Vec<bool> {
+            tile_tab_layouts(RECT, &tabs, selected).iter().map(|t| t.separator_after).collect()
+        };
+        assert_eq!(separators(Some(4)), [true, true, true, false, false]);
+        assert_eq!(separators(Some(0)), [false, true, true, true, false]);
+        assert_eq!(separators(Some(2)), [true, false, false, true, false]);
+        assert_eq!(separators(None), [true, true, true, true, false]);
+    }
+
+    #[test]
+    fn hovering_a_tab_hides_the_separators_on_both_its_sides() {
+        let tabs: Vec<_> = (0..5).map(|_| tab("Seq", None, false)).collect();
+        let separators = |hovered| -> Vec<bool> {
+            tile_tab_layouts_with_hover(RECT, &tabs, Some(4), hovered)
+                .iter()
+                .map(|t| t.separator_after)
+                .collect()
+        };
+        assert_eq!(separators(None), [true, true, true, false, false]);
+        assert_eq!(separators(Some(1)), [false, false, true, false, false]);
+        assert_eq!(separators(Some(0)), [false, true, true, false, false]);
+        assert_eq!(separators(Some(4)), [true, true, true, false, false]);
+    }
+
+    #[test]
+    fn long_label_is_cut_just_past_its_rect_and_flagged() {
+        let name = "a very long buffer name that cannot possibly fit in one tab";
+        let layouts = tile_tab_layouts(RECT, &[tab(name, None, false), tab("Seq", None, false)], Some(0));
+        assert!(layouts[0].label_truncated);
+        assert!(name.starts_with(&layouts[0].label));
+        let drawn = estimated_tab_label_width_cells(&layouts[0].label);
+        assert!(drawn >= layouts[0].label_rect.width);
+        assert!(drawn < layouts[0].label_rect.width + TILE_TAB_LABEL_OVERRUN + 1.0);
+        assert!(!layouts[1].label_truncated);
+        assert_eq!(layouts[1].label, "Seq");
+    }
+
+    #[test]
+    fn close_button_sits_at_the_right_and_takes_label_room_only_on_hover() {
+        let tabs = [tab("Seq", None, true)];
+        let idle = tile_tab_layouts_with_hover(RECT, &tabs, Some(0), None);
+        let hovered = tile_tab_layouts_with_hover(RECT, &tabs, Some(0), Some(0));
+        let close = idle[0].close_rect.expect("close rect");
+        assert!(!idle[0].close_visible);
+        assert!(hovered[0].close_visible);
+        assert_eq!(hovered[0].close_rect, Some(close));
+        assert!(close.col + close.width <= idle[0].rect.col + idle[0].rect.width);
+        assert!(close.col >= hovered[0].label_rect.col + hovered[0].label_rect.width);
+        assert!(hovered[0].label_rect.width < idle[0].label_rect.width);
     }
 }
 

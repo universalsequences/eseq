@@ -87,6 +87,14 @@ fn underline_rect(
     }
 }
 
+/// `underline` kept inside the width a fading line is cut to.
+fn clamp_underline(fade_width: f32, rect: Rect, underline: Rect) -> Rect {
+    if fade_width <= 0.0 || underline.width <= fade_width {
+        return underline;
+    }
+    Rect { col: rect.col, width: fade_width, ..underline }
+}
+
 /// The face a label draws and measures with, from `:mono` / `:bold`.
 /// Both props are bindable, so a bound value resolves like any bool prop.
 pub(crate) fn text_face(props: &HashMap<String, Value>) -> TextFace {
@@ -124,35 +132,15 @@ fn node_truncate_enabled(node: &Value) -> bool {
     get_map(node).is_some_and(|props| truncate_enabled(&props))
 }
 
-/// `text` cut to fit `max_px`, ending in an ellipsis when anything was cut.
-/// `measure` gives a string's width in pixels.
-fn ellipsize(text: &str, max_px: f32, measure: impl Fn(&str) -> f32) -> String {
-    if text.is_empty() || measure(text) <= max_px {
-        return text.to_string();
+/// The width in cells a label's single line may occupy before it is cut and
+/// faded: its rect's, when it truncates or was given a width. Zero otherwise,
+/// which leaves the text alone.
+fn fade_width(props: &HashMap<String, Value>, rect: Rect) -> f32 {
+    if truncate_enabled(props) || matches!(props.get("width"), Some(Value::Number(_))) {
+        rect.width
+    } else {
+        0.0
     }
-    // Width grows with length, so the longest prefix that fits with its
-    // ellipsis is found by bisection over the character boundaries.
-    let cuts: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
-    let (mut low, mut high) = (0, cuts.len() - 1);
-    let mut candidate = String::with_capacity(text.len() + '…'.len_utf8());
-    while low < high {
-        let mid = (low + high + 1) / 2;
-        candidate.clear();
-        candidate.push_str(&text[..cuts[mid]]);
-        candidate.push('…');
-        if measure(&candidate) <= max_px {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
-    }
-    // Trailing space before the ellipsis reads as a gap.
-    let mut fit = text[..cuts[low]].trim_end().to_string();
-    if fit.is_empty() && measure("…") > max_px {
-        return fit;
-    }
-    fit.push('…');
-    fit
 }
 
 fn wrap_text_by_columns(text: &str, width: usize) -> Vec<String> {
@@ -490,36 +478,6 @@ mod tests {
 
 }
 
-#[cfg(test)]
-mod truncate_tests {
-    use super::ellipsize;
-
-    /// Four pixels a character, like the other label tests' font.
-    fn px(text: &str) -> f32 {
-        text.chars().count() as f32 * 4.0
-    }
-
-    #[test]
-    fn text_that_fits_is_left_alone() {
-        assert_eq!(ellipsize("Think", 20.0, px), "Think");
-    }
-
-    #[test]
-    fn text_that_does_not_fit_ends_in_an_ellipsis_within_the_width() {
-        let cut = ellipsize("James Brown - Soul Pride", 48.0, px);
-        assert_eq!(cut, "James Brown…");
-        assert!(px(&cut) <= 48.0);
-        // The space before the cut is dropped, not left hanging.
-        assert_eq!(ellipsize("James Brown - Soul Pride", 52.0, px), "James Brown…");
-    }
-
-    #[test]
-    fn no_room_at_all_draws_nothing() {
-        assert_eq!(ellipsize("Think", 2.0, px), "");
-        assert_eq!(ellipsize("Think", 4.0, px), "…");
-    }
-}
-
 fn tui_render(props: &HashMap<String, Value>, rect: Rect, buf: &mut CellBuffer) {
     let text = match props.get("text") {
         Some(Value::String(s)) => s.clone(),
@@ -612,7 +570,8 @@ centers vertically in its :height; :v-align :start or :end moves it (a :wrap tru
 label starts at the top). :h-align :start (default), :center or :end, or a number \
 0..1, places the text horizontally. :wrap true breaks long text into lines at the \
 available width. :truncate true keeps one line and cuts text that does not fit the \
-label's width, ending it with an ellipsis; the label then never asks for more width \
+label's width, fading it out at the edge, as a label given a :width does; the \
+truncating label then never asks for more width \
 than it is offered, so give it the width to fill (:width 0 :flex 1 in an h-stack). \
 Styling: :color, :font-size, :bold true, :mono true, :underline \
 true, :hover-color, and :active-color (used while :active is true). :on-click, \
@@ -838,7 +797,9 @@ with true as the pointer enters it and false as it leaves. Example: \
             prims.push(GpuPrimitive::Rect(GpuRectPrimitive { rect: node.rect, color }));
         }
         let face = text_face(&node.props);
-        let (lines, line_height) = if wrap_enabled(&node.props) {
+        let wrapped = wrap_enabled(&node.props);
+        let fade_width = if wrapped { 0.0 } else { fade_width(&node.props, node.rect) };
+        let (lines, line_height) = if wrapped {
             // Use the same font metrics and wrapping as measure(). Monospace
             // column counts or a one-cell advance can clip proportional lines.
             super::with_render_text_measurer(|measurer| {
@@ -853,13 +814,6 @@ with true as the pointer enters it and false as it leaves. Example: \
             }).unwrap_or_else(|| (
                 wrap_text_by_columns(text, node.rect.width.floor().max(1.0) as usize), 1.0,
             ))
-        } else if truncate_enabled(&node.props) {
-            let max_px = node.rect.width * viewport.cell_w;
-            let line = super::with_render_text_measurer(|measurer| {
-                ellipsize(text, max_px, |candidate| measurer.measure_text_face_px(candidate, font_size, face))
-            })
-            .unwrap_or_else(|| ellipsize(text, node.rect.width, |candidate| candidate.chars().count() as f32));
-            (vec![line], 1.0)
         } else {
             (vec![text.clone()], 1.0)
         };
@@ -873,7 +827,7 @@ with true as the pointer enters it and false as it leaves. Example: \
             }
             if underline && !line.trim().is_empty() {
                 prims.push(GpuPrimitive::Rect(GpuRectPrimitive {
-                    rect: underline_rect(
+                    rect: clamp_underline(fade_width, node.rect, underline_rect(
                         &line,
                         row,
                         node.rect.col,
@@ -882,7 +836,7 @@ with true as the pointer enters it and false as it leaves. Example: \
                         font_size,
                         viewport,
                         face,
-                    ),
+                    )),
                     color: fg,
                 }));
             }
@@ -898,6 +852,7 @@ with true as the pointer enters it and false as it leaves. Example: \
                     fg,
                     bg,
                     face,
+                    fade_width,
                 },
             ));
         }

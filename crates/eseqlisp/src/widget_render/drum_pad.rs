@@ -331,6 +331,7 @@ wide (default 14) and square unless :height is given. Example: (drum-pad :count 
                 fg: Color::rgba(0.92, 0.92, 0.92, 1.0),
                 bg: Color::rgba(0.0, 0.0, 0.0, 0.0),
                 face: crate::ui::glyph_atlas::TextFace::Bold,
+                fade_width: 0.0,
             }));
         }
         prims

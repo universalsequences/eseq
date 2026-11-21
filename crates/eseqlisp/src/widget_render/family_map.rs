@@ -1516,6 +1516,7 @@ fn text(row: f32, col: f32, label: String, size: f32, fg: Color) -> GpuPrimitive
         fg,
         bg: Color::rgba(0.0, 0.0, 0.0, 0.0),
         face: crate::ui::glyph_atlas::TextFace::Regular,
+        fade_width: 0.0,
     })
 }
 

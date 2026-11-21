@@ -338,7 +338,8 @@ fragment float4 prop_frag(
     // Output foreground color with coverage as alpha.
     // The pipeline uses standard alpha blending (srcAlpha, 1-srcAlpha)
     // so glyphs composite over the background rect without clipping neighbors.
-    return float4(in.fg.rgb, coverage);
+    // bg.a is how far a run that overruns its width has faded out here.
+    return float4(in.fg.rgb, coverage * (1.0 - in.bg.a));
 }
 "#;
 
@@ -1108,6 +1109,7 @@ vertex WidgetVaryings widget_vert(
                 fg: Color::rgba(0.8, 0.7, 0.6, 1.0),
                 bg: Color::rgba(0.0, 0.0, 0.0, 0.0),
                 face: TextFace::Regular,
+                fade_width: 0.0,
             }
         }
 
@@ -2079,6 +2081,7 @@ fragment float4 live_spectrogram_frag(
         align_width_bits: u32,
         h_align_bits: u32,
         scale_bits: u32,
+        fade_width_bits: u32,
         fg_bits: [u32; 4],
         mono_cell_w_bits: u32,
         mono_cell_h_bits: u32,
@@ -2104,6 +2107,7 @@ fragment float4 live_spectrogram_frag(
                 align_width_bits: run.align_width.to_bits(),
                 h_align_bits: run.h_align.to_bits(),
                 scale_bits: run.scale.to_bits(),
+                fade_width_bits: run.fade_width.to_bits(),
                 fg_bits: [
                     fg[0].to_bits(),
                     fg[1].to_bits(),
@@ -5663,10 +5667,12 @@ fragment float4 live_spectrogram_frag(
 
             // ── Per-tile rendering with scissor rect ─────────────────────────
             for tile in &tiled.tiles {
-                let frame_left_px = tile.rect.col * cell_w;
-                let frame_top_px = tile.rect.row * cell_h;
-                let frame_width_px = tile.rect.width * cell_w;
-                let frame_height_px = tile.rect.height * cell_h;
+                // The tile's chrome (background, corners, border) frames its body:
+                // a tab strip floats above the tile, on the window background.
+                let frame_left_px = tile.body_rect.col * cell_w;
+                let frame_top_px = tile.body_rect.row * cell_h;
+                let frame_width_px = tile.body_rect.width * cell_w;
+                let frame_height_px = tile.body_rect.height * cell_h;
                 let tile_left_px = tile.body_rect.col * cell_w;
                 let tile_top_px = tile.body_rect.row * cell_h;
                 let tile_width_px = tile.body_rect.width * cell_w;
@@ -6201,6 +6207,8 @@ fragment float4 live_spectrogram_frag(
                 }
             }
 
+            let mut tab_clipped_text = Vec::new();
+            let mut tab_overlays = Vec::new();
             let mut tab_instances = Vec::new();
             let mut tab_icon_glyphs = Vec::new();
             let mut tab_text_prims = Vec::new();
@@ -6249,9 +6257,15 @@ fragment float4 live_spectrogram_frag(
                     vp_w,
                     vp_h,
                 );
+                crate::ui::gpu_scene::push_tile_tab_overlays(
+                    &mut tab_overlays,
+                    &tile.tabs,
+                    WidgetViewport::window(cell_w, cell_h, vp_w, vp_h, self.time_seconds()),
+                );
                 for tab in &tile.tabs {
                     if tab.selected {
-                        let selected_inset_px = 1.0;
+                        // The gap between the selected pill and the track around it.
+                        let selected_inset_px = crate::ui::gpu_scene::tile_tab_selected_inset_px(cell_h);
                         let selected_x = tab.rect.col + selected_inset_px / cell_w.max(1.0);
                         let selected_y = group_visual_top + selected_inset_px / cell_h.max(1.0);
                         let selected_w =
@@ -6277,32 +6291,28 @@ fragment float4 live_spectrogram_frag(
                             vp_h,
                         );
                     }
-                    if let Some((widget, slot)) = &tab.icon
-                        && let Some(glyph) = crate::ui::gpu_scene::push_tile_tab_icon(
+                    if let Some(glyph) = crate::ui::gpu_scene::push_tile_tab_icon(
                             &mut tab_instances,
-                            widget,
-                            *slot,
-                            tab.selected,
+                            tab.icon.as_deref(),
+                            tab.icon_fill,
+                            tab.icon_slot,
                             tile.tile_id as usize,
                             tab.index,
                             WidgetViewport::window(cell_w, cell_h, vp_w, vp_h, self.time_seconds()),
                         )
-                    {
-                        tab_icon_glyphs.push((widget.as_str(), glyph));
+&& let Some(widget) = tab.icon.as_deref()
+{
+tab_icon_glyphs.push((widget, glyph));
                     }
-                    let fg = if tab.selected {
-                        theme::BUFFER_TAB_SELECTED_FG()
-                    } else {
-                        theme::BUFFER_TAB_FG()
-                    };
-                    tab_text_prims.push(widget_render::GpuPrimitive::ProportionalText(
+                    let fg = crate::ui::gpu_scene::tile_tab_label_fg(tab);
+                    let label_prim = widget_render::GpuPrimitive::ProportionalText(
                         widget_render::GpuProportionalTextPrimitive {
                             row: tab.label_rect.row + (tab.label_rect.height - 1.0) * 0.5,
                             col: tab.label_rect.col,
                             align_width: tab.label_rect.width.max(0.0),
-                            h_align: 0.5,
+                            h_align: 0.0,
                             text: tab.label.clone(),
-                            font_size: 10.5,
+                            font_size: 12.0,
                             scale: 1.0,
                             fg,
                             bg: if tab.selected {
@@ -6311,8 +6321,17 @@ fragment float4 live_spectrogram_frag(
                                 group_bg
                             },
                             face: TextFace::Regular,
+                            fade_width: 0.0,
                         },
-                    ));
+                    );
+                    if tab.label_truncated {
+                        tab_clipped_text.push((
+                            crate::ui::gpu_scene::tile_tab_label_scissor(tab, WidgetViewport::window(cell_w, cell_h, vp_w, vp_h, self.time_seconds())),
+                            label_prim,
+                        ));
+                    } else {
+                        tab_text_prims.push(label_prim);
+                    }
                     if tab.close_visible
                         && let Some(close_rect) = tab.close_rect
                     {
@@ -6323,7 +6342,7 @@ fragment float4 live_spectrogram_frag(
                                 align_width: close_rect.width.max(0.0),
                                 h_align: 0.5,
                                 text: "×".to_string(),
-                                font_size: 14.0,
+                                font_size: 16.0,
                                 scale: 1.0,
                                 fg,
                                 bg: if tab.selected {
@@ -6332,6 +6351,7 @@ fragment float4 live_spectrogram_frag(
                                     group_bg
                                 },
                                 face: TextFace::Regular,
+                                fade_width: 0.0,
                             },
                         ));
                     }
@@ -6385,6 +6405,52 @@ fragment float4 live_spectrogram_frag(
                     prop_pipe,
                     &prop_tex,
                     &prop_verts,
+                );
+                // Truncated labels: one clipped draw each.
+                for (scissor, prim) in &tab_clipped_text {
+                    if scissor.width == 0 || scissor.height == 0 {
+                        continue;
+                    }
+                    let verts = build_proportional_text_quads_cached(
+                        std::slice::from_ref(prim),
+                        prop_atlas,
+                        &mut self.prop_text_layout_cache,
+                        &mut self.stats,
+                        cell_w,
+                        cell_h,
+                        vp_w,
+                        vp_h,
+                    );
+                    let prop_tex = prop_atlas.texture.clone();
+                    enc.setScissorRect(mtl_scissor(*scissor));
+                    draw_vertices(
+                        &enc,
+                        &self.device,
+                        &mut self.upload_arena,
+                        &mut self.stats,
+                        prop_pipe,
+                        &prop_tex,
+                        &verts,
+                    );
+                }
+                enc.setScissorRect(MTLScissorRect {
+                    x: 0,
+                    y: 0,
+                    width: vp_w.max(0.0).ceil() as usize,
+                    height: vp_h.max(0.0).ceil() as usize,
+                });
+            }
+            // Label fades and separators go over the tab text.
+            if let Some(tab_pipeline) = self.widget_pipelines.get("tile-tab")
+                && !tab_overlays.is_empty()
+            {
+                draw_widget_instances(
+                    &enc,
+                    &self.device,
+                    &mut self.upload_arena,
+                    &mut self.stats,
+                    tab_pipeline,
+                    tab_overlays.as_slice(),
                 );
             }
 
@@ -8424,7 +8490,6 @@ fragment float4 live_spectrogram_frag(
 
             let scale = run.scale.max(0.001);
             let fg = run.fg.to_rgba();
-            let bg = [0.0, 0.0, 0.0, 0.0]; // Transparent — alpha blending handles bg
             let vertex_key =
                 ProportionalTextVertexKey::new(run, mono_cell_w, mono_cell_h, vp_w, vp_h);
             if let Some(cached) = layout_cache.vertex_runs.get_mut(&vertex_key) {
@@ -8442,7 +8507,8 @@ fragment float4 live_spectrogram_frag(
             let run_start = verts.len();
 
             let text_width_px = layout.text_width_px * scale;
-            let align_extra_px = if run.align_width > 0.0 {
+            let fade = crate::ui::gpu_scene::TextFade::for_run(run, text_width_px, mono_cell_w);
+            let align_extra_px = if fade.is_none() && run.align_width > 0.0 {
                 (run.align_width * mono_cell_w - text_width_px).max(0.0)
                     * run.h_align.clamp(0.0, 1.0)
             } else {
@@ -8479,25 +8545,33 @@ fragment float4 live_spectrogram_frag(
                 let gy0 = crate::ui::glyph_atlas::snap_glyph_origin_px(base_y_px + y_offset);
                 let gx1 = gx0 + glyph.raster_w as f32 * scale;
                 let gy1 = gy0 + glyph.raster_h as f32 * scale;
+                let (gx1, u1, fade0, fade1) = match fade {
+                    Some(fade) => match fade.clip_quad(gx0, gx1, u0, u1) {
+                        Some(cut) => cut,
+                        // Glyphs come in pen order: the rest are past the cut too.
+                        None => break,
+                    },
+                    None => (gx1, u1, 0.0, 0.0),
+                };
 
                 let x0 = ndc_x(gx0);
                 let x1 = ndc_x(gx1);
                 let y0 = ndc_y(gy0);
                 let y1 = ndc_y(gy1);
 
-                let gv = |px, py, u, v| Vertex {
+                let gv = |px, py, u, v, fade: f32| Vertex {
                     position: [px, py],
                     uv: [u, v],
                     fg,
-                    bg,
+                    bg: [0.0, 0.0, 0.0, fade],
                 };
                 verts.extend_from_slice(&[
-                    gv(x0, y0, u0, v0),
-                    gv(x0, y1, u0, v1),
-                    gv(x1, y0, u1, v0),
-                    gv(x1, y0, u1, v0),
-                    gv(x0, y1, u0, v1),
-                    gv(x1, y1, u1, v1),
+                    gv(x0, y0, u0, v0, fade0),
+                    gv(x0, y1, u0, v1, fade0),
+                    gv(x1, y0, u1, v0, fade1),
+                    gv(x1, y0, u1, v0, fade1),
+                    gv(x0, y1, u0, v1, fade0),
+                    gv(x1, y1, u1, v1, fade1),
                 ]);
                 run_quads += 1;
             }

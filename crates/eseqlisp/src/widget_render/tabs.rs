@@ -398,6 +398,7 @@ Example: (tabs :items (list \"Osc\" \"Filter\" \"Amp\") :bind page (osc-page) \
                     fg,
                     bg: theme::BG(),
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
 

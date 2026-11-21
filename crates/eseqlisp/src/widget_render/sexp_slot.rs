@@ -846,6 +846,7 @@ fn text(row: f32, col: f32, text: String, font_size: f32, fg: Color) -> GpuPrimi
         fg,
         bg: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
         face: crate::ui::glyph_atlas::TextFace::Regular,
+        fade_width: 0.0,
     })
 }
 

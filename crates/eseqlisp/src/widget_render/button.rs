@@ -1338,6 +1338,8 @@ active tab. :icon names a glyph drawn left of the text (:plus, :folder, :piano, 
                     fg: variant_fg(&node.props),
                     bg,
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    // A caption too long for its button fades out at the edge.
+                    fade_width: align_width,
                 },
             ));
         }

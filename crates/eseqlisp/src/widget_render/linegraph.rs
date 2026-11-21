@@ -544,6 +544,7 @@ Example: (linegraph :width :fill :height 3 :values losses :total-points 50 \
                         fg: axis_color,
                         bg: transparent,
                         face: crate::ui::glyph_atlas::TextFace::Regular,
+                        fade_width: 0.0,
                     },
                 ));
             }

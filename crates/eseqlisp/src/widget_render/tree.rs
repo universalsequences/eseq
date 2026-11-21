@@ -1764,6 +1764,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
                     fg: theme::FG(),
                     bg: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 }));
             }
             let status_width = if row.status_icon.is_some() || is_loading {
@@ -1867,15 +1868,13 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
                 .map(|(_, _, detail_col)| detail_col - label_x - LABEL_DETAIL_GAP)
                 .unwrap_or(node.rect.col + node.rect.width - label_x - 0.9 - status_width)
                 .max(0.0);
-            let label_max_chars = (label_available_width / label_char_width).floor() as usize;
-            let label_text = truncate_with_ellipsis(&row.label, label_max_chars);
             prims.push(GpuPrimitive::ProportionalText(
                 GpuProportionalTextPrimitive {
                     row: text_y,
                     col: label_x,
                     align_width: 0.0,
                     h_align: 0.0,
-                    text: label_text,
+                    text: row.label.clone(),
                     font_size: if row.is_header {
                         (font_size * 0.82).min(10.0)
                     } else {
@@ -1885,6 +1884,8 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
                     fg,
                     bg: transparent,
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    // A label too long for its row fades out at the edge.
+                    fade_width: label_available_width,
                 },
             ));
 
@@ -1902,6 +1903,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
                             fg: theme::list_row_fg(is_selected, detail_fg),
                             bg: transparent,
                             face: crate::ui::glyph_atlas::TextFace::Regular,
+                            fade_width: 0.0,
                         },
                     ));
                 }

@@ -2810,6 +2810,15 @@ pub const TILE_TAB_SHADER: &str = r#"
 fn widget_frag(input: WidgetVaryings) -> @location(0) vec4<f32>
 {
     var p: vec2<f32> = vec2<f32>((input.uv.x - 0.5) * 2.0 * input.aspect, (input.uv.y - 0.5) * 2.0);
+    // fwidth must stay in uniform control flow: take it before the
+    // overlay early-out below.
+    var pixel: f32 = max(max(fwidth(p.x), fwidth(p.y)), 0.001);
+    if (input.value_t > 1.5 && input.value_t < 2.5) {
+        // Flat overlay (label fade, separator): ramps in over the left
+        // `corner_radius` fraction of the width, solid after it.
+        let ramp = smoothstep(0.0, max(input.corner_radius, 0.001), input.uv.x);
+        return vec4<f32>(input.color_a.rgb, input.color_a.a * ramp);
+    }
 
     var r: f32 = select(0.75, input.corner_radius, input.corner_radius > 0.0);
     r = min(r, min(input.aspect, 1.0));
@@ -2817,47 +2826,46 @@ fn widget_frag(input: WidgetVaryings) -> @location(0) vec4<f32>
     var q: vec2<f32> = abs(p) - half_size;
     var d: f32 = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
 
-    // Isotropic pixel size (fwidth(d) fattens the stroke on corner arcs).
-    var pixel: f32 = max(max(fwidth(p.x), fwidth(p.y)), 0.001);
+    // `pixel`: isotropic pixel size (fwidth(d) fattens the stroke on corner arcs).
     var edge: f32 = pixel * 0.9;
     var mask: f32 = smoothstep(edge, -edge, d);
     if (mask < 0.002) { discard; }
 
+    if (input.value_t > 2.5) {
+        // Icon chip: one solid fill, lit from above. Brighter at the top
+        // and darker at the bottom, a thin sheen under the top edge and a
+        // dark hairline round the rest; no separate border colour.
+        let lit = clamp(rounded_rect_facing(p, q), 0.0, 1.0);
+        let depth_px = max(-d / pixel, 0.0);
+        var chip_rgb: vec3<f32> = input.color_a.rgb * mix(0.84, 1.18, clamp(input.uv.y, 0.0, 1.0));
+        chip_rgb = mix(chip_rgb, vec3<f32>(1.0), 0.24 * exp(-depth_px / 1.5) * lit);
+        chip_rgb = mix(chip_rgb, vec3<f32>(0.0), 0.38 * (1.0 - smoothstep(0.0, 1.3, depth_px)) * (1.0 - lit));
+        return vec4<f32>(chip_rgb, input.color_a.a * mask);
+    }
+
     var selected: bool = input.value_t > 0.5;
-    var border_px: f32 = select(1.0, 1.4, selected);
+    var border_px: f32 = 1.0;
     var inner_d: f32 = d + border_px * pixel;
     var inner_mask: f32 = smoothstep(edge, -edge, inner_d);
     var border_mask: f32 = clamp(mask - inner_mask, 0.0, 1.0);
 
-    var facing: f32 = rounded_rect_facing(p, q);
-    var top: f32 = clamp(facing, 0.0, 1.0);
-    var bottom: f32 = clamp(-facing, 0.0, 1.0);
-    var y: f32 = 1.0 - clamp(input.uv.y, 0.0, 1.0);
-    var inside_px: f32 = max(-d / pixel - border_px, 0.0);
-
+    // Flat design: no lips, rims or cast shadows, only a hairline.
     var fill_rgb: vec3<f32> = input.color_a.rgb;
     var border_rgb: vec3<f32>;
     var border_a: f32;
     if (selected) {
-        // Raised pill, lit from above: the light lives on the border (a
-        // bright rim on the top edge rolling off round the ends, a darker
-        // underside) and spills only a few pixels into the flat fill.
-        fill_rgb = mix(fill_rgb, input.color_c.rgb, input.color_c.a * exp(-inside_px / 2.5) * top * 0.8);
-        var rim: f32 = clamp(top * 0.9 + (1.0 - y) * 0.3, 0.0, 1.0);
-        border_rgb = mix(input.color_b.rgb, input.color_c.rgb, clamp(input.color_c.a * 2.4, 0.0, 1.0) * (0.15 + 0.7 * rim));
-        border_rgb = mix(border_rgb, input.color_d.rgb, input.color_d.a * bottom * 0.42);
-        border_a = input.color_b.a * (0.6 + 0.17 * rim);
+        // The selected pill: a brighter flat fill inside a soft hairline.
+        fill_rgb = mix(fill_rgb, vec3<f32>(1.0), 0.07);
+        border_rgb = input.color_b.rgb;
+        border_a = input.color_b.a * 0.45;
     } else {
-        // Inset trough: the light falls on its lower lip, its upper lip is in
-        // shadow; the flat floor only picks up a short shadow under that lip.
-        // Sink the floor below the surface around it: deep on dark themes,
-        // a gentle dip on light ones.
+        // The track: a flat fill a step off the surface around it (lifted
+        // on dark themes, dipped on light ones) with a matching hairline.
         var lum: f32 = dot(fill_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        fill_rgb = fill_rgb * mix(0.72, 0.94, clamp(lum * 1.4, 0.0, 1.0));
-        fill_rgb = mix(fill_rgb, input.color_d.rgb, input.color_d.a * exp(-inside_px / 2.5) * top * 0.6);
-        var lip: f32 = clamp(bottom * 1.2 + (y - 0.5), 0.0, 1.0);
-        border_rgb = mix(input.color_d.rgb, input.color_c.rgb, lip);
-        border_a = mix(input.color_d.a, input.color_c.a, lip);
+        var toward: vec3<f32> = select(vec3<f32>(0.0), vec3<f32>(1.0), lum < 0.5);
+        fill_rgb = mix(fill_rgb, toward, 0.04);
+        border_rgb = mix(fill_rgb, toward, 0.05);
+        border_a = input.color_a.a;
     }
 
     var fill: vec4<f32> = vec4<f32>(fill_rgb, input.color_a.a * inner_mask);

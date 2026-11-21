@@ -513,8 +513,111 @@ impl PropTextLayoutCache {
     }
 }
 
+/// Columns over which text that overruns its `fade_width` fades out.
+const TEXT_FADE_COLS: f32 = 2.4;
+
+/// Where a text run that overruns its `fade_width` is cut, and the ramp that
+/// leads up to the cut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TextFade {
+    right_px: f32,
+    ramp_px: f32,
+}
+
+impl TextFade {
+    /// The fade for `run`, whose text is `text_width_px` wide; `None` when
+    /// the run asks for none or its text fits.
+    pub(crate) fn for_run(
+        run: &widget_render::GpuProportionalTextPrimitive,
+        text_width_px: f32,
+        cell_w: f32,
+    ) -> Option<Self> {
+        let width_px = run.fade_width * cell_w;
+        if run.fade_width <= 0.0 || text_width_px <= width_px + 0.5 {
+            return None;
+        }
+        Some(Self {
+            right_px: run.col * cell_w + width_px,
+            ramp_px: (TEXT_FADE_COLS * cell_w).min(width_px * 0.6).max(1.0),
+        })
+    }
+
+    /// How far the text has faded at `x_px`: 0 is untouched, 1 is gone. The
+    /// ramp is eased so the last glyphs before the cut are all but gone
+    /// rather than ending in a visible sliver.
+    fn amount(self, x_px: f32) -> f32 {
+        let left = ((self.right_px - x_px) / self.ramp_px).clamp(0.0, 1.0);
+        1.0 - left * left
+    }
+
+    /// A glyph quad spanning `x0..x1` and `u0..u1`, cut at the fade's edge:
+    /// its new `x1` and `u1`, and the fade amount at each end. `None` when
+    /// the whole quad lies past the edge.
+    pub(crate) fn clip_quad(self, x0: f32, x1: f32, u0: f32, u1: f32) -> Option<(f32, f32, f32, f32)> {
+        if x0 >= self.right_px || x1 <= x0 {
+            return None;
+        }
+        let cut = x1.min(self.right_px);
+        let u_cut = u0 + (u1 - u0) * (cut - x0) / (x1 - x0);
+        Some((cut, u_cut, self.amount(x0), self.amount(cut)))
+    }
+}
+
+#[cfg(test)]
+mod text_fade_tests {
+    use super::*;
+
+    fn run(fade_width: f32) -> widget_render::GpuProportionalTextPrimitive {
+        widget_render::GpuProportionalTextPrimitive {
+            row: 0.0,
+            col: 2.0,
+            align_width: 10.0,
+            h_align: 0.5,
+            text: "M2K Ensemble".to_string(),
+            font_size: 11.0,
+            scale: 1.0,
+            fg: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            bg: Color::rgba(0.0, 0.0, 0.0, 0.0),
+            face: glyph_atlas::TextFace::Regular,
+            fade_width,
+        }
+    }
+
+    #[test]
+    fn text_that_fits_or_asks_for_no_fade_is_left_alone() {
+        assert_eq!(TextFade::for_run(&run(0.0), 500.0, 10.0), None);
+        assert_eq!(TextFade::for_run(&run(10.0), 100.0, 10.0), None);
+        assert_eq!(TextFade::for_run(&run(10.0), 60.0, 10.0), None);
+    }
+
+    #[test]
+    fn overrunning_text_is_cut_at_the_edge_and_fades_toward_it() {
+        // Ten cells of ten pixels from column 2: the edge is at 120px and
+        // the ramp is the 24px before it.
+        let fade = TextFade::for_run(&run(10.0), 140.0, 10.0).expect("text overruns");
+        // Before the ramp: untouched.
+        assert_eq!(fade.clip_quad(20.0, 30.0, 0.0, 1.0), Some((30.0, 1.0, 0.0, 0.0)));
+        // Inside the ramp: fading, not cut.
+        let (x1, u1, fade0, fade1) = fade.clip_quad(100.0, 110.0, 0.0, 1.0).expect("visible");
+        assert_eq!((x1, u1), (110.0, 1.0));
+        assert!(fade0 > 0.0 && fade0 < fade1 && fade1 < 1.0, "{fade0} {fade1}");
+        // Straddling the edge: cut there, texture included, and gone by it.
+        assert_eq!(fade.clip_quad(115.0, 125.0, 0.0, 1.0).map(|q| (q.0, q.1, q.3)), Some((120.0, 0.5, 1.0)));
+        // Past the edge: not drawn.
+        assert_eq!(fade.clip_quad(120.0, 130.0, 0.0, 1.0), None);
+    }
+
+    #[test]
+    fn a_narrow_run_keeps_some_unfaded_text() {
+        // Two cells: the ramp is 60% of the width, not the full 2.4 columns.
+        let fade = TextFade::for_run(&run(2.0), 140.0, 10.0).expect("text overruns");
+        assert_eq!(fade.clip_quad(20.0, 26.0, 0.0, 1.0).map(|q| q.2), Some(0.0));
+    }
+}
+
 /// Build vertices for proportional text primitives. Each glyph is rendered as
-/// a separate quad with alpha blending (transparent background).
+/// a separate quad with alpha blending (transparent background). A vertex's
+/// `bg` alpha carries its fade amount; the rest of `bg` is unused.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_proportional_text_quads(
     primitives: &[widget_render::GpuPrimitive],
@@ -538,13 +641,13 @@ pub(crate) fn build_proportional_text_quads(
 
         let scale = run.scale.max(0.001);
         let fg = run.fg.to_rgba();
-        let bg = [0.0, 0.0, 0.0, 0.0]; // Transparent — alpha blending handles bg
         let Some(layout) = layout_cache.layout_for_run(run, prop_atlas) else {
             continue;
         };
 
         let text_width_px = layout.text_width_px * scale;
-        let align_extra_px = if run.align_width > 0.0 {
+        let fade = TextFade::for_run(run, text_width_px, mono_cell_w);
+            let align_extra_px = if fade.is_none() && run.align_width > 0.0 {
             (run.align_width * mono_cell_w - text_width_px).max(0.0) * run.h_align.clamp(0.0, 1.0)
         } else {
             0.0
@@ -572,25 +675,33 @@ pub(crate) fn build_proportional_text_quads(
             let gy0 = glyph_atlas::snap_glyph_origin_px(base_y_px + y_offset);
             let gx1 = gx0 + glyph.raster_w as f32 * scale;
             let gy1 = gy0 + glyph.raster_h as f32 * scale;
+            let (gx1, u1, fade0, fade1) = match fade {
+                Some(fade) => match fade.clip_quad(gx0, gx1, u0, u1) {
+                    Some(cut) => cut,
+                    // Glyphs come in pen order: the rest are past the cut too.
+                    None => break,
+                },
+                None => (gx1, u1, 0.0, 0.0),
+            };
 
             let x0 = ndc_x(gx0);
             let x1 = ndc_x(gx1);
             let y0 = ndc_y(gy0);
             let y1 = ndc_y(gy1);
 
-            let gv = |px, py, u, v| Vertex {
+            let gv = |px, py, u, v, fade: f32| Vertex {
                 position: [px, py],
                 uv: [u, v],
                 fg,
-                bg,
+                bg: [0.0, 0.0, 0.0, fade],
             };
             verts.extend_from_slice(&[
-                gv(x0, y0, u0, v0),
-                gv(x0, y1, u0, v1),
-                gv(x1, y0, u1, v0),
-                gv(x1, y0, u1, v0),
-                gv(x0, y1, u0, v1),
-                gv(x1, y1, u1, v1),
+                gv(x0, y0, u0, v0, fade0),
+                gv(x0, y1, u0, v1, fade0),
+                gv(x1, y0, u1, v0, fade1),
+                gv(x1, y0, u1, v0, fade1),
+                gv(x0, y1, u0, v1, fade0),
+                gv(x1, y1, u1, v1, fade1),
             ]);
         }
     }
@@ -1811,31 +1922,174 @@ pub(crate) fn tile_chrome_instance_px(
 pub(crate) const TILE_TAB_TROUGH_LIGHT: Color = Color::rgba(1.0, 1.0, 1.0, 0.07);
 pub(crate) const TILE_TAB_TROUGH_SHADOW: Color = Color::rgba(0.0, 0.0, 0.0, 0.45);
 
-/// The chip's side as a fraction of the tab height.
-const TILE_TAB_ICON_CHIP_SCALE: f32 = 0.7;
+/// `value_t` that makes a `tile-tab` instance a flat overlay rather than a
+/// pill: its fill ramps in from transparent over the left `corner_radius`
+/// fraction of its width and is solid from there on.
+const TILE_TAB_OVERLAY_MODE: f32 = 2.0;
+/// Columns over which a truncated tab label fades out.
+const TILE_TAB_LABEL_FADE_COLS: f32 = 2.4;
+/// The separator hairline's height as a fraction of the tab height.
+const TILE_TAB_SEPARATOR_HEIGHT: f32 = 0.42;
+const TILE_TAB_SEPARATOR_ALPHA: f32 = 0.32;
+
+/// A tab label's color: bright on the selected tab, dim on the others,
+/// and most of the way to bright under the pointer.
+pub(crate) fn tile_tab_label_fg(tab: &crate::tile::TileTabLayout) -> Color {
+    if tab.selected {
+        theme::BUFFER_TAB_SELECTED_FG()
+    } else if tab.hovered {
+        theme::BUFFER_TAB_FG().mix(theme::BUFFER_TAB_SELECTED_FG(), 0.7)
+    } else {
+        theme::BUFFER_TAB_FG()
+    }
+}
+
+/// The gap, in pixels, between the selected pill and the track's edge on
+/// every side: about 2pt at the default cell size.
+pub(crate) fn tile_tab_selected_inset_px(cell_h: f32) -> f32 {
+    (cell_h * 0.12).round().max(2.0)
+}
+
+/// The track's fill as the `tile-tab` shader draws it for `bar_bg`.
+fn tile_tab_track_fill(bar_bg: Color) -> Color {
+    let lum = 0.2126 * bar_bg.r + 0.7152 * bar_bg.g + 0.0722 * bar_bg.b;
+    let toward = if lum < 0.5 { 1.0 } else { 0.0 };
+    bar_bg.mix(Color::rgba(toward, toward, toward, bar_bg.a), 0.04)
+}
+
+/// The selected pill's fill as the `tile-tab` shader draws it.
+fn tile_tab_selected_fill(selected_bg: Color) -> Color {
+    selected_bg.mix(Color::rgba(1.0, 1.0, 1.0, selected_bg.a), 0.07)
+}
+
+/// The pixel clip for a truncated tab label: its `label_rect`, where
+/// `push_tile_tab_overlays` fades it out.
+pub(crate) fn tile_tab_label_scissor(
+    tab: &crate::tile::TileTabLayout,
+    viewport: widget_render::WidgetViewport,
+) -> ScissorRect {
+    let widget_render::WidgetViewport { cell_w, cell_h, vp_w, vp_h, .. } = viewport;
+    let left = (tab.label_rect.col * cell_w).floor().clamp(0.0, vp_w);
+    let right = ((tab.label_rect.col + tab.label_rect.width) * cell_w).floor().clamp(left, vp_w);
+    let top = (tab.rect.row * cell_h).floor().clamp(0.0, vp_h);
+    let bottom = ((tab.rect.row + tab.rect.height) * cell_h).ceil().clamp(top, vp_h);
+    ScissorRect {
+        x: left as u32,
+        y: top as u32,
+        width: (right - left) as u32,
+        height: (bottom - top) as u32,
+    }
+}
+
+/// Push what a tab strip draws over its labels: the fade that ends each
+/// truncated label (clipped by `tile_tab_label_scissor`), and the hairlines
+/// between unselected neighbours. Draw these `tile-tab` instances after the
+/// tab text.
+pub(crate) fn push_tile_tab_overlays(
+    instances: &mut Vec<WidgetInstance>,
+    tabs: &[crate::tile::TileTabLayout],
+    viewport: widget_render::WidgetViewport,
+) {
+    let widget_render::WidgetViewport { cell_w, cell_h, vp_w, vp_h, .. } = viewport;
+    if cell_w <= 0.0 || cell_h <= 0.0 {
+        return;
+    }
+    let floor = tile_tab_track_fill(theme::BUFFER_TAB_BAR_BG());
+    let selected_fill = tile_tab_selected_fill(theme::BUFFER_TAB_SELECTED_BG());
+    let clear = Color::rgba(0.0, 0.0, 0.0, 0.0);
+    let mut push = |col: f32, row: f32, width: f32, height: f32, fill: Color, ramp: f32| {
+        push_tile_tab_instance_cells(
+            instances, col, row, width, height, fill, clear, clear, clear,
+            TILE_TAB_OVERLAY_MODE, ramp, cell_w, cell_h, vp_w, vp_h,
+        );
+    };
+    for tab in tabs {
+        if tab.label_truncated && tab.label_rect.width > 0.0 {
+            let right = tab.label_rect.col + tab.label_rect.width;
+            let left = (right - TILE_TAB_LABEL_FADE_COLS).max(tab.label_rect.col);
+            let fill = if tab.selected { selected_fill } else { floor };
+            // One text line tall, centered: clear of the pill's border.
+            push(
+                left,
+                tab.rect.row + (tab.rect.height - 1.0) * 0.5,
+                right - left,
+                1.0,
+                Color { a: 1.0, ..fill },
+                1.0,
+            );
+        }
+        if tab.separator_after {
+            let x_px = ((tab.rect.col + tab.rect.width) * cell_w).round();
+            let height = tab.rect.height * TILE_TAB_SEPARATOR_HEIGHT;
+            push(
+                x_px / cell_w,
+                tab.rect.row + (tab.rect.height - height) * 0.5,
+                1.0_f32.max((cell_h / 17.0).round()) / cell_w,
+                height,
+                Color { a: TILE_TAB_SEPARATOR_ALPHA, ..theme::BUFFER_TAB_FG() },
+                0.001,
+            );
+        }
+    }
+}
+
+/// The chip's height as a fraction of the tab height.
+const TILE_TAB_ICON_CHIP_SCALE: f32 = 0.55;
+/// The chip is a landscape rounded rect: its width over its height.
+const TILE_TAB_ICON_CHIP_ASPECT: f32 = 1.25;
 /// The chip's corner radius, normalized like the tab pill's.
 const TILE_TAB_ICON_CHIP_RADIUS: f32 = 0.42;
-/// How far the chip's fill darkens the tab bar toward black.
-const TILE_TAB_ICON_CHIP_DARKEN: f32 = 0.38;
+/// How far the empty placeholder chip's fill lifts the tab bar toward white.
+const TILE_TAB_ICON_CHIP_LIFT: f32 = 0.12;
+/// Saturation and value of the fill an icon gets when its tab names none.
+const TILE_TAB_ICON_AUTO_SATURATION: f32 = 0.68;
+const TILE_TAB_ICON_AUTO_VALUE: f32 = 0.92;
+
+/// A vivid fill for an icon whose tab names none: the hue is a stable hash
+/// of the icon's widget name, so each kind keeps one colour everywhere.
+fn tile_tab_icon_auto_fill(widget: &str) -> Color {
+    // FNV-1a; any stable spread over the hue circle will do.
+    let hash = widget
+        .bytes()
+        .fold(0x811c_9dc5_u32, |hash, byte| (hash ^ byte as u32).wrapping_mul(0x0100_0193));
+    let hue = (hash % 360) as f32 / 60.0;
+    let (s, v) = (TILE_TAB_ICON_AUTO_SATURATION, TILE_TAB_ICON_AUTO_VALUE);
+    let c = v * s;
+    let x = c * (1.0 - (hue % 2.0 - 1.0).abs());
+    let (r, g, b) = match hue as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    Color::rgba(r + v - c, g + v - c, b + v - c, 1.0)
+}
+/// `value_t` that makes a `tile-tab` instance an icon chip: a solid fill
+/// with the lighting on the fill itself, no lit border.
+const TILE_TAB_CHIP_MODE: f32 = 3.0;
 /// The glyph's inset inside the chip, as a fraction of the chip side.
 const TILE_TAB_ICON_GLYPH_INSET: f32 = 0.14;
 /// Icon glyphs are not layout widgets: their ids count down from here (one
 /// per tile tab), clear of every widget's hit/animation state.
 const TILE_TAB_ICON_WIDGET_ID_BASE: u64 = u64::MAX - 0x7ab_0000;
 
-/// Build the icon for tab `tab_index` of tile `tile_id`, whose layout
-/// reserved `slot` (see `tile::TileTabLayout::icon`): pushes the chip (a
-/// small raised `tile-tab` instance, pixel-square, right-aligned in the
+/// Build the icon chip for tab `tab_index` of tile `tile_id`, whose layout
+/// reserved `slot` (see `tile::TileTabLayout::icon_slot`): pushes the chip
+/// (a small solid-filled `tile-tab` instance, a landscape rect left-aligned in the
 /// slot and vertically centered on the tab) onto `chips` and returns the
-/// glyph for the icon's own `defwidget` pipeline. `None`, and no chip,
-/// when `widget` is not a registered `defwidget` or the tab is too narrow
-/// to hold the chip, so the tab stays plain text.
+/// glyph for the icon's own `defwidget` pipeline. `fill` is the tab's
+/// `:icon-fill`. The chip stays empty,
+/// and `None` comes back, when the tab has no icon or `widget` is not a
+/// registered `defwidget`. No chip at all when the tab is too narrow to
+/// hold one.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_tile_tab_icon(
     chips: &mut Vec<WidgetInstance>,
-    widget: &str,
+    widget: Option<&str>,
+    fill: Option<Color>,
     slot: crate::layout::Rect,
-    selected: bool,
     tile_id: usize,
     tab_index: usize,
     viewport: widget_render::WidgetViewport,
@@ -1845,57 +2099,61 @@ pub(crate) fn push_tile_tab_icon(
         return None;
     }
     let side_px = (slot.height * cell_h * TILE_TAB_ICON_CHIP_SCALE).round().max(1.0);
-    if slot.width * cell_w < side_px * 0.75 {
+    let chip_w_px = (side_px * TILE_TAB_ICON_CHIP_ASPECT).round();
+    if slot.width * cell_w < chip_w_px * 0.75 {
         return None;
     }
-    let right_px = ((slot.col + slot.width) * cell_w).round();
+    let left_px = (slot.col * cell_w).round();
     // Not rounded: the tab pill sits at fractional rows, and rounding the
     // chip on its own leaves it up to half a pixel off the pill's center
     // (the SDF chip and glyph antialias their own edges).
     let top_px = slot.row * cell_h + (slot.height * cell_h - side_px) * 0.5;
-    let inset_px = (side_px * TILE_TAB_ICON_GLYPH_INSET).round();
-    let glyph_rect = crate::layout::Rect {
-        col: (right_px - side_px + inset_px) / cell_w,
-        row: (top_px + inset_px) / cell_h,
-        width: (side_px - inset_px * 2.0).max(1.0) / cell_w,
-        height: (side_px - inset_px * 2.0).max(1.0) / cell_h,
-    };
-    let props = HashMap::from([(
-        "selected".to_string(),
-        Value::Number(if selected { 1.0 } else { 0.0 }),
-    )]);
-    let widget_id = TILE_TAB_ICON_WIDGET_ID_BASE - ((tile_id as u64) << 8 | tab_index as u64 & 0xff);
-    let Some(widget_render::GpuPrimitive::WidgetInstance { instance: glyph, .. }) =
-        widget_render::sdf_widget::sdf_widget_background_primitives(
-            widget,
-            widget_id,
-            glyph_rect,
-            viewport,
-            &props,
-        )
-        .pop()
-    else {
-        return None;
-    };
-    let fill = theme::BUFFER_TAB_BAR_BG().mix(Color::BLACK, TILE_TAB_ICON_CHIP_DARKEN);
+    // The tab's own fill, else a colour for its icon, else (no icon) a
+    // neutral placeholder. Never dimmed for unselected tabs.
+    let fill = fill.or_else(|| widget.map(tile_tab_icon_auto_fill)).unwrap_or_else(|| {
+        theme::BUFFER_TAB_BAR_BG().mix(Color::rgba(1.0, 1.0, 1.0, 1.0), TILE_TAB_ICON_CHIP_LIFT)
+    });
     push_tile_tab_instance_cells(
         chips,
-        (right_px - side_px) / cell_w,
+        left_px / cell_w,
         top_px / cell_h,
-        side_px / cell_w,
+        chip_w_px / cell_w,
         side_px / cell_h,
         Color { a: 1.0, ..fill },
-        theme::BUFFER_TAB_SELECTED_BORDER(),
-        theme::BUFFER_TAB_SELECTED_HIGHLIGHT(),
-        theme::BUFFER_TAB_SELECTED_SHADOW(),
-        1.0,
+        Color::rgba(0.0, 0.0, 0.0, 0.0),
+        Color::rgba(0.0, 0.0, 0.0, 0.0),
+        Color::rgba(0.0, 0.0, 0.0, 0.0),
+        TILE_TAB_CHIP_MODE,
         TILE_TAB_ICON_CHIP_RADIUS,
         cell_w,
         cell_h,
         vp_w,
         vp_h,
     );
-    Some(glyph)
+    let widget = widget?;
+    let inset_px = (side_px * TILE_TAB_ICON_GLYPH_INSET).round();
+    let glyph_rect = crate::layout::Rect {
+        col: (left_px + ((chip_w_px - side_px) * 0.5).round() + inset_px) / cell_w,
+        row: (top_px + inset_px) / cell_h,
+        width: (side_px - inset_px * 2.0).max(1.0) / cell_w,
+        height: (side_px - inset_px * 2.0).max(1.0) / cell_h,
+    };
+    // Icons look the same on every tab: `selected` stays 1 for the icon
+    // widgets that still read it.
+    let props = HashMap::from([("selected".to_string(), Value::Number(1.0))]);
+    let widget_id = TILE_TAB_ICON_WIDGET_ID_BASE - ((tile_id as u64) << 8 | tab_index as u64 & 0xff);
+    match widget_render::sdf_widget::sdf_widget_background_primitives(
+        widget,
+        widget_id,
+        glyph_rect,
+        viewport,
+        &props,
+    )
+    .pop()
+    {
+        Some(widget_render::GpuPrimitive::WidgetInstance { instance, .. }) => Some(instance),
+        _ => None,
+    }
 }
 
 /// Light a `tile-chrome` border instance from above: the shader reads the
@@ -2419,6 +2677,7 @@ mod tests {
             fg: Color::rgb(0.1, 0.1, 0.1),
             bg: Color::rgb(0.9, 0.9, 0.9),
             face: crate::ui::glyph_atlas::TextFace::Regular,
+            fade_width: 0.0,
         };
         let verts = build_proportional_text_quads(
             &[widget_render::GpuPrimitive::ProportionalText(run)],

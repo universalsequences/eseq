@@ -2055,6 +2055,7 @@ impl Editor {
                         });
                     }
                     if !resolved_tabs.is_empty()
+                icon_fill: tab.icon_fill,
                         && !resolved_tabs.iter().any(|tab| tab.buffer_idx == buf_idx)
                     {
                         return Err(format!(
@@ -3477,16 +3478,7 @@ impl Editor {
     }
 
     fn update_tile_tab_hover(&mut self, precise_col: f32, precise_row: f32) -> bool {
-        let hovered = self
-            .tile_tab_hit_at_screen(precise_col, precise_row)
-            .and_then(|(tile_id, tab_index)| {
-                let leaf = self.tile_root.find_leaf(tile_id)?;
-                leaf.tabs
-                    .get(tab_index)?
-                    .on_close
-                    .as_ref()
-                    .map(|_| (tile_id, tab_index))
-            });
+        let hovered = self.tile_tab_hit_at_screen(precise_col, precise_row);
         if self.hovered_tile_tab == hovered {
             return false;
         }
@@ -5969,6 +5961,7 @@ impl Editor {
             return Err(format!(
                 "tabs for '{current_name}' must include the current buffer"
             ));
+                icon_fill: tab.icon_fill,
         }
 
         if let Some(leaf) = self.tile_root.find_leaf_by_buffer_idx_mut(current_idx) {

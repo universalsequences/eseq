@@ -384,6 +384,7 @@ cells wide and 8 tall by default. Example: \
                             fg,
                             bg: theme::BG(),
                             face: crate::ui::glyph_atlas::TextFace::Regular,
+                            fade_width: 0.0,
                         },
                     ));
                 }

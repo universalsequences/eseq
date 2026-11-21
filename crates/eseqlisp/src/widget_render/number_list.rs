@@ -274,6 +274,7 @@ true prefixes positives with +. :levels, a parallel list of 0..1, fades each chi
                 fg: text_color,
                 bg: chip_color,
                 face: crate::ui::glyph_atlas::TextFace::Regular,
+                fade_width: 0.0,
             }));
         }
         prims

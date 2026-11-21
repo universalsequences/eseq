@@ -1125,6 +1125,7 @@ widget (e.g. an icon label) is drawn as a leading icon. Colours: :text-color, \
                     fg: display_color,
                     bg: transparent,
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
         }
@@ -1535,6 +1536,7 @@ when unconstrained). Example: \
                     fg: display_color,
                     bg: transparent,
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
         }

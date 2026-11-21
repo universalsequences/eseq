@@ -733,6 +733,7 @@ Example: (menu-item \"Snap to grid\" :checked snap? :shortcut \"Cmd-G\" :on-sele
                     )),
                     bg: Color::rgba(0.0, 0.0, 0.0, 0.0),
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
         }
@@ -753,6 +754,7 @@ Example: (menu-item \"Snap to grid\" :checked snap? :shortcut \"Cmd-G\" :on-sele
                 font_size, scale: 1.0,
                 fg: dim(crate::theme::DROPDOWN_FG()), bg: Color::rgba(0.0, 0.0, 0.0, 0.0),
                 face: crate::ui::glyph_atlas::TextFace::Regular,
+                fade_width: 0.0,
             }));
         }
         if let Some(Value::String(shortcut)) = node.props.get("shortcut")
@@ -774,6 +776,7 @@ Example: (menu-item \"Snap to grid\" :checked snap? :shortcut \"Cmd-G\" :on-sele
                     fg: dim(fg),
                     bg: Color::rgba(0.0, 0.0, 0.0, 0.0),
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
         }

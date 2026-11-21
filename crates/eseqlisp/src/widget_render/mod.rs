@@ -871,6 +871,10 @@ pub struct GpuProportionalTextPrimitive {
     /// or the UI font's bold weight (`label :bold true`).
     pub face: crate::ui::glyph_atlas::TextFace,
 }
+    /// When positive, the width in cells from `col` the text may occupy. Text
+    /// wider than that starts at `col` whatever `h_align` says, is cut at
+    /// the far edge and fades out toward it. Zero leaves the text alone.
+    pub fade_width: f32,
 
 #[derive(Clone, PartialEq)]
 pub struct GpuWaveformPrimitive {
@@ -1949,6 +1953,12 @@ fragment float4 widget_frag(WidgetVaryings in [[stage_in]])
 {
     float2 p = float2((in.uv.x - 0.5) * 2.0 * in.aspect, (in.uv.y - 0.5) * 2.0);
 
+    if (in.value_t > 1.5 && in.value_t < 2.5) {
+        // Flat overlay (label fade, separator): ramps in over the left
+        // `corner_radius` fraction of the width, solid after it.
+        float ramp = smoothstep(0.0, max(in.corner_radius, 0.001), in.uv.x);
+        return float4(in.color_a.rgb, in.color_a.a * ramp);
+    }
     float r = in.corner_radius > 0.0 ? in.corner_radius : 0.75;
     r = min(r, min(in.aspect, 1.0));
     float2 half_size = float2(in.aspect - r, 1.0 - r);
@@ -1962,40 +1972,40 @@ fragment float4 widget_frag(WidgetVaryings in [[stage_in]])
     if (mask < 0.002) { discard_fragment(); }
 
     bool selected = in.value_t > 0.5;
-    float border_px = selected ? 1.4 : 1.0;
+    float border_px = 1.0;
+    if (in.value_t > 2.5) {
+        // Icon chip: one solid fill, lit from above. Brighter at the top
+        // and darker at the bottom, a thin sheen under the top edge and a
+        // dark hairline round the rest; no separate border colour.
+        float lit = clamp(rounded_rect_facing(p, q), 0.0, 1.0);
+        float depth_px = max(-d / pixel, 0.0);
+        float3 chip_rgb = in.color_a.rgb * mix(0.84, 1.18, clamp(in.uv.y, 0.0, 1.0));
+        chip_rgb = mix(chip_rgb, float3(1.0), 0.24 * exp(-depth_px / 1.5) * lit);
+        chip_rgb = mix(chip_rgb, float3(0.0), 0.38 * (1.0 - smoothstep(0.0, 1.3, depth_px)) * (1.0 - lit));
+        return float4(chip_rgb, in.color_a.a * mask);
+    }
+
     float inner_d = d + border_px * pixel;
     float inner_mask = smoothstep(edge, -edge, inner_d);
     float border_mask = clamp(mask - inner_mask, 0.0, 1.0);
 
-    float facing = rounded_rect_facing(p, q);
-    float top = clamp(facing, 0.0, 1.0);
-    float bottom = clamp(-facing, 0.0, 1.0);
-    float y = 1.0 - clamp(in.uv.y, 0.0, 1.0);
-    float inside_px = max(-d / pixel - border_px, 0.0);
-
+    // Flat design: no lips, rims or cast shadows, only a hairline.
     float3 fill_rgb = in.color_a.rgb;
     float3 border_rgb;
     float border_a;
     if (selected) {
-        // Raised pill, lit from above: the light lives on the border (a
-        // bright rim on the top edge rolling off round the ends, a darker
-        // underside) and spills only a few pixels into the flat fill.
-        fill_rgb = mix(fill_rgb, in.color_c.rgb, in.color_c.a * exp(-inside_px / 2.5) * top * 0.8);
-        float rim = clamp(top * 0.9 + (1.0 - y) * 0.3, 0.0, 1.0);
-        border_rgb = mix(in.color_b.rgb, in.color_c.rgb, clamp(in.color_c.a * 2.4, 0.0, 1.0) * (0.15 + 0.7 * rim));
-        border_rgb = mix(border_rgb, in.color_d.rgb, in.color_d.a * bottom * 0.42);
-        border_a = in.color_b.a * (0.6 + 0.17 * rim);
+        // The selected pill: a brighter flat fill inside a soft hairline.
+        fill_rgb = mix(fill_rgb, float3(1.0), 0.07);
+        border_rgb = in.color_b.rgb;
+        border_a = in.color_b.a * 0.45;
     } else {
-        // Inset trough: the light falls on its lower lip, its upper lip is in
-        // shadow; the flat floor only picks up a short shadow under that lip.
-        // Sink the floor below the surface around it: deep on dark themes,
-        // a gentle dip on light ones.
+        // The track: a flat fill a step off the surface around it (lifted
+        // on dark themes, dipped on light ones) with a matching hairline.
         float lum = dot(fill_rgb, float3(0.2126, 0.7152, 0.0722));
-        fill_rgb *= mix(0.72, 0.94, clamp(lum * 1.4, 0.0, 1.0));
-        fill_rgb = mix(fill_rgb, in.color_d.rgb, in.color_d.a * exp(-inside_px / 2.5) * top * 0.6);
-        float lip = clamp(bottom * 1.2 + (y - 0.5), 0.0, 1.0);
-        border_rgb = mix(in.color_d.rgb, in.color_c.rgb, lip);
-        border_a = mix(in.color_d.a, in.color_c.a, lip);
+        float3 toward = lum < 0.5 ? float3(1.0) : float3(0.0);
+        fill_rgb = mix(fill_rgb, toward, 0.04);
+        border_rgb = mix(fill_rgb, toward, 0.05);
+        border_a = in.color_a.a;
     }
 
     float4 fill = float4(fill_rgb, in.color_a.a * inner_mask);
