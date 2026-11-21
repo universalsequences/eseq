@@ -411,6 +411,19 @@ fn list_top(props: &HashMap<String, Value>) -> f32 {
     if is_filterable(props) { FILTER_ROW_HEIGHT } else { 0.0 }
 }
 
+/// List rows a `:filterable` menu shows before it scrolls. Those menus hold
+/// long lists the filter is there to narrow, so they stay compact instead of
+/// growing to the frame; half a row peeks out to show there is more.
+const FILTERABLE_MAX_ROWS: f32 = 10.5;
+
+/// `:menu-max-rows` caps the visible list rows (0 = as tall as the frame
+/// allows). Unset, only `:filterable` menus are capped.
+fn max_rows(props: &HashMap<String, Value>) -> f32 {
+    let default = if is_filterable(props) { FILTERABLE_MAX_ROWS } else { 0.0 };
+    let rows = get_f32_prop(props, "menu-max-rows", default);
+    if rows > 0.0 { rows } else { f32::INFINITY }
+}
+
 /// The rows an open menu shows: every option and header, or, with a filter,
 /// the options containing it (case-insensitive) and the headers that still
 /// have a match under them; then the footer.
@@ -707,23 +720,28 @@ fn compute_menu_geometry(
         trigger_height,
         option_count,
         0.0,
+        f32::INFINITY,
         viewport_top,
         viewport_bottom,
     )
 }
 
 /// [`compute_menu_geometry`] with a pinned filter row of `list_top` rows
-/// above the list.
+/// above the list, showing at most `max_rows` list rows (the rest scroll).
 fn compute_menu_geometry_with_top(
     trigger_row: f32,
     trigger_height: f32,
     option_count: usize,
     list_top: f32,
+    max_rows: f32,
     viewport_top: f32,
     viewport_bottom: f32,
 ) -> MenuGeometry {
-    let content_height =
+    let full_height =
         list_top + option_count as f32 * MENU_ROW_HEIGHT + MENU_PADDING_V * 2.0;
+    // Placement works on the capped height; `full_height` is what scrolls.
+    let content_height =
+        full_height.min(list_top + max_rows * MENU_ROW_HEIGHT + MENU_PADDING_V * 2.0);
     let gap = 0.15;
     // Reserve space for the border so it isn't clipped by the frame edge.
     let border_inset = 0.1;
@@ -745,11 +763,11 @@ fn compute_menu_geometry_with_top(
         (viewport_top + border_inset, h)
     };
 
-    let max_scroll = (content_height - visible_height).max(0.0);
+    let max_scroll = (full_height - visible_height).max(0.0);
 
     MenuGeometry {
         menu_top,
-        content_height,
+        content_height: full_height,
         visible_height,
         max_scroll,
     }
@@ -832,7 +850,9 @@ with :value-index, so map it back to a number yourself. :headers '(0 4) marks \
 option indices as dimmed, unpickable section titles; :footer \"More...\" adds an \
 action row whose own text is sent to :on-change; :details (parallel to :options) \
 adds dim right-hand text per row, :detail dim text on the trigger; :filterable \
-true lets typing narrow an open menu (:filter-placeholder). `menu-button` is the \
+true lets typing narrow an open menu (:filter-placeholder) and caps it at about \
+ten rows, the rest scrolling; :menu-max-rows sets that cap on any menu (0 = no \
+cap). `menu-button` is the \
 same menu behind an icon trigger (:icon text, default \"•••\") that does not show a \
 selection: use it for action menus. Colours: :text-color, :bg-color, \
 :border-color, :chevron-color (:badge false drops the chevron's plate), :menu-bg, :hover-bg, :check-color; :font-size, \
@@ -852,7 +872,7 @@ draw passes. Example: \
             "menu-bg", "menu-border-color", "ring-color", "scrollbar-color", "text-color",
             "on-change", "plock-active", "plock-color-r", "plock-color-g", "plock-color-b",
             "detail", "details", "filterable", "filter-placeholder", "footer", "footer-color",
-            "menu-min-width",
+            "menu-min-width", "menu-max-rows",
         ]
     }
 
@@ -1419,6 +1439,7 @@ draw passes. Example: \
                 node.rect.height,
                 rows.len(),
                 list_top,
+                max_rows(&node.props),
                 viewport_top,
                 viewport_bottom,
             );
@@ -2266,6 +2287,36 @@ mod tests {
         assert!(geometry.visible_height <= 10.0);
         assert_eq!(geometry.menu_top, -2.9);
         assert!(geometry.max_scroll > 0.0);
+    }
+
+    #[test]
+    fn row_cap_keeps_a_long_menu_compact_and_scrollable() {
+        // Plenty of frame below the trigger, but only six rows may show.
+        let geometry = compute_menu_geometry_with_top(2.0, 1.0, 30, 1.75, 6.0, 0.0, 100.0);
+
+        let capped = 1.75 + 6.0 * MENU_ROW_HEIGHT + MENU_PADDING_V * 2.0;
+        assert_eq!(geometry.visible_height, capped);
+        assert_eq!(geometry.max_scroll, geometry.content_height - capped);
+        assert!(geometry.max_scroll > 0.0);
+        // Opens below the trigger: the capped height is what has to fit.
+        assert!(geometry.menu_top > 3.0);
+
+        // A list shorter than the cap is unaffected.
+        let short = compute_menu_geometry_with_top(2.0, 1.0, 4, 1.75, 6.0, 0.0, 100.0);
+        assert_eq!(short.visible_height, short.content_height);
+        assert_eq!(short.max_scroll, 0.0);
+    }
+
+    #[test]
+    fn filterable_menus_are_row_capped_by_default() {
+        let mut props = HashMap::new();
+        assert_eq!(max_rows(&props), f32::INFINITY);
+        props.insert("filterable".to_string(), Value::Bool(true));
+        assert_eq!(max_rows(&props), FILTERABLE_MAX_ROWS);
+        props.insert("menu-max-rows".to_string(), Value::Number(0.0));
+        assert_eq!(max_rows(&props), f32::INFINITY);
+        props.insert("menu-max-rows".to_string(), Value::Number(6.0));
+        assert_eq!(max_rows(&props), 6.0);
     }
 
     #[test]
