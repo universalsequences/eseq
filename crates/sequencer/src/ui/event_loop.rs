@@ -456,7 +456,7 @@ pub(crate) fn run_event_loop(
     let mut meters = MeterCache {
         cached_peak_l_level: 0.0f64,
         cached_peak_r_level: 0.0f64,
-        cached_track_peak_levels: vec![0.0; track_names.len()],
+        cached_track_peak_levels: vec![[0.0; 2]; track_names.len()],
         cached_bus_peak_levels: read_bus_peak_levels(app.graph.lg, &app),
         cached_modulator_phases: initial_modulator_phases,
         cached_modulator_levels: initial_modulator_levels,

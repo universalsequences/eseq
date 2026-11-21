@@ -3270,7 +3270,7 @@
             }
         }
 
-        let cached_track_peak_levels = vec![0.0; app.tracks.len()];
+        let cached_track_peak_levels = vec![[0.0; 2]; app.tracks.len()];
         let cached_bus_peak_levels = read_bus_peak_levels(app.graph.lg, &app);
         let (cached_modulator_phases, cached_modulator_levels) =
             read_modulator_display_values(app.graph.lg, &app);
@@ -5198,7 +5198,7 @@
             // The real host-command seam (same shape as the step-buffer
             // probe): every handle is the one the lisp natives and this
             // probe's own syncs already share.
-            let cached_track_peak_levels = vec![0.0; app.tracks.len()];
+            let cached_track_peak_levels = vec![[0.0; 2]; app.tracks.len()];
             let shared = SharedHandles {
                 state: state.clone(),
                 lg_raw,
@@ -7282,7 +7282,7 @@
                 })
                 .collect::<Vec<_>>();
 
-            let cached_track_peak_levels = vec![0.0; app.tracks.len()];
+            let cached_track_peak_levels = vec![[0.0; 2]; app.tracks.len()];
             let shared = SharedHandles {
                 state: state.clone(),
                 lg_raw,
@@ -7850,7 +7850,7 @@
             // The real host-command seam. Every handle here is the same one
             // the lisp natives and the probe's own syncs already share, so
             // the handler mutates exactly the state the probe reads back.
-            let cached_track_peak_levels = vec![0.0; app.tracks.len()];
+            let cached_track_peak_levels = vec![[0.0; 2]; app.tracks.len()];
             let shared = SharedHandles {
                 state: state.clone(),
                 lg_raw,
@@ -8682,7 +8682,7 @@
             // The real host-command seam (same construction as the *step*-
             // buffer probe): every handle is shared with the probe's own
             // syncs, so the handlers mutate exactly the state read back.
-            let cached_track_peak_levels = vec![0.0; app.tracks.len()];
+            let cached_track_peak_levels = vec![[0.0; 2]; app.tracks.len()];
             let shared = SharedHandles {
                 state: state.clone(),
                 lg_raw,

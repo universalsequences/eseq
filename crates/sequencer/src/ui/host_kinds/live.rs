@@ -12,17 +12,18 @@ pub(crate) struct KindsShared {
     pub(crate) computed: HashMap<FieldKey, u64>,
     /// Runs of the model half of the sync (gated by `ModelRevision`).
     pub(crate) model_syncs: u64,
-    /// The last meter level of each track position (`t.peak`; the tick
+    /// The last meter levels of each track position (`t.peak-l`/`-r`, and
+    /// `t.peak`, the louder of the two; the tick
     /// copies the meter cache, pruned to the track count).
-    peaks: Vec<f64>,
+    peaks: Vec<StereoLevel>,
     /// A modulator instrument's envelope phase and level by track position
     /// (`device.modulator-phase`, `-level`), copied like `peaks`.
     pub(super) modulator_phases: Vec<f64>,
     pub(super) modulator_levels: Vec<f64>,
-    /// Bus meter levels by bus position (`b.peak`), the master pair
+    /// Bus meter levels by bus position (`b.peak-l`/`-r`, `b.peak`), the master pair
     /// (`master.peak-l`/`-r`) and the audio load (`engine.cpu-load`), copied
     /// by the tick like `peaks`.
-    bus_peaks: Vec<f64>,
+    bus_peaks: Vec<StereoLevel>,
     master_peaks: (f64, f64),
     cpu_load: f64,
     /// Who another track's (or a bus's) solo silences, as of the last
@@ -228,7 +229,7 @@ impl KindsShared {
 
 /// Make `cache` the first `len` of `levels` (fewer when it is shorter),
 /// copying only when they differ.
-fn copy_prefix(cache: &mut Vec<f64>, levels: &[f64], len: usize) {
+fn copy_prefix<T: Copy + PartialEq>(cache: &mut Vec<T>, levels: &[T], len: usize) {
     let levels = &levels[..len.min(levels.len())];
     if cache.as_slice() != levels {
         cache.clear();
@@ -622,7 +623,11 @@ pub(super) fn live_value<S: KindStore>(
                     let num_steps = sources.num_steps(track);
                     track_steps(store, id, num_steps)
                 }
-                f::TRACK_PEAK => number(shared.borrow().peaks.get(track).copied()?),
+                f::TRACK_PEAK => {
+                    number(stereo_level_max(*shared.borrow().peaks.get(track)?))
+                }
+                f::TRACK_PEAK_L => number(shared.borrow().peaks.get(track)?[0]),
+                f::TRACK_PEAK_R => number(shared.borrow().peaks.get(track)?[1]),
                 f::TRACK_PAN => number(params.get_pan()),
                 f::TRACK_SOLOED => Value::Bool(params.is_solo()),
                 f::TRACK_COLLAPSED => Value::Bool(
@@ -841,7 +846,9 @@ pub(super) fn live_value<S: KindStore>(
             let bus = *store.key_of(id)?.first()? as usize;
             let shared = shared.borrow();
             match key {
-                f::BUS_PEAK => number(shared.bus_peaks.get(bus).copied()?),
+                f::BUS_PEAK => number(stereo_level_max(*shared.bus_peaks.get(bus)?)),
+                f::BUS_PEAK_L => number(shared.bus_peaks.get(bus)?[0]),
+                f::BUS_PEAK_R => number(shared.bus_peaks.get(bus)?[1]),
                 key => {
                     let input = mod_input(&f::BUS_MOD_IN, key)?;
                     let bus_id = *shared.bus_ids.get(bus)?;

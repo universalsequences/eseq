@@ -3490,7 +3490,8 @@
         :key (str "arr-audio-input-meter-" t.tid)
         :width 6.5 :height 0.7
         :background "seqv-track-volume-meter"
-        :level #'t.input-peak
+        :level-l #'t.input-peak
+        :level-r #'t.input-peak
         :volume 1.0))))
 
 (def track-header (i)

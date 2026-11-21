@@ -26758,7 +26758,8 @@ use panel_kinds_seed::*;
             "sequencer row volume control should use the horizontal meter/fader widget"
         );
         assert!(binds_kind_field(volume_control, "volume", t0, "volume"));
-        assert!(binds_kind_field(volume_control, "level", t0, "peak"));
+        assert!(binds_kind_field(volume_control, "level-l", t0, "peak-l"));
+        assert!(binds_kind_field(volume_control, "level-r", t0, "peak-r"));
 
         let expand =
             find_layout_node_by_stable_key_suffix(&layout, "/expand-0").unwrap_or_else(|| {
@@ -32105,8 +32106,10 @@ use panel_kinds_seed::*;
         // Meters, faders, knobs and mute / solo / arm are bindings: a
         // change of any repaints and never rebuilds the mixer.
         for (id, field, value) in [
-            (track, "peak", Value::Number(0.5)),
-            (bus_a, "peak", Value::Number(0.5)),
+            (track, "peak-l", Value::Number(0.5)),
+            (track, "peak-r", Value::Number(0.5)),
+            (bus_a, "peak-l", Value::Number(0.5)),
+            (bus_a, "peak-r", Value::Number(0.5)),
             (track, "volume", Value::Number(0.42)),
             (track, "pan", Value::Number(-0.35)),
             (bus_b, "volume", Value::Number(0.37)),
@@ -47464,7 +47467,7 @@ use panel_kinds_seed::*;
         );
 
         // eseq-4b5.22: the rack header's meter reads the rack's BACKING BUS
-        // peak, not a track peak, so `b.peak` has a live consumer in
+        // peaks, not a track's, so `b.peak-l`/`-r` have a live consumer in
         // *sequencer* even when the mixer is hidden. This pins the binding
         // whose observation keeps the bus meters polled
         // (`HostKinds::wants_bus_peaks`) — gating bus peaks on mixer
@@ -47478,9 +47481,11 @@ use panel_kinds_seed::*;
         );
         let bus = editor.runtime().keyed_instance("eseq.kinds:bus", &[2]).expect("bus 2");
         assert!(
-            binds_kind_field(rack_meter, "level", bus, "peak"),
-            "the rack meter level must bind the backing bus peak (bus 2), got {:?}",
-            rack_meter.props.get("level")
+            binds_kind_field(rack_meter, "level-l", bus, "peak-l")
+                && binds_kind_field(rack_meter, "level-r", bus, "peak-r"),
+            "the rack meter levels must bind the backing bus peaks (bus 2), got {:?} / {:?}",
+            rack_meter.props.get("level-l"),
+            rack_meter.props.get("level-r")
         );
     }
 

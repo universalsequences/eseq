@@ -278,6 +278,10 @@ pub(crate) mod f {
     pub(crate) const TRACK_COLOR: FieldKey = (TRACK, "color");
     pub(crate) const TRACK_VOLUME: FieldKey = (TRACK, "volume");
     pub(crate) const TRACK_PEAK: FieldKey = (TRACK, "peak");
+    pub(crate) const TRACK_PEAK_L: FieldKey = (TRACK, "peak-l");
+    pub(crate) const TRACK_PEAK_R: FieldKey = (TRACK, "peak-r");
+    /// Every track meter field: any of them observed polls the meters.
+    pub(crate) const TRACK_PEAKS: [FieldKey; 3] = [TRACK_PEAK, TRACK_PEAK_L, TRACK_PEAK_R];
     pub(crate) const TRACK_MUTED: FieldKey = (TRACK, "muted");
     pub(crate) const TRACK_AUDIBLE: FieldKey = (TRACK, "audible");
     pub(crate) const TRACK_ARMED: FieldKey = (TRACK, "armed");
@@ -992,6 +996,10 @@ pub(crate) mod f {
     pub(crate) const BUS_MUTED: FieldKey = (BUS, "muted");
     pub(crate) const BUS_SOLOED: FieldKey = (BUS, "soloed");
     pub(crate) const BUS_PEAK: FieldKey = (BUS, "peak");
+    pub(crate) const BUS_PEAK_L: FieldKey = (BUS, "peak-l");
+    pub(crate) const BUS_PEAK_R: FieldKey = (BUS, "peak-r");
+    /// Every bus meter field: any of them observed polls the meters.
+    pub(crate) const BUS_PEAKS: [FieldKey; 3] = [BUS_PEAK, BUS_PEAK_L, BUS_PEAK_R];
     pub(crate) const BUS_OUTPUT: FieldKey = (BUS, "output");
     pub(crate) const BUS_OUTPUT_OPTIONS: FieldKey = (BUS, "output-options");
     pub(crate) const BUS_DEVICES: FieldKey = (BUS, "devices");
@@ -1358,6 +1366,8 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRACK_COLOR, ":rgb", Model),
     (f::TRACK_VOLUME, ":number", Live),
     (f::TRACK_PEAK, ":number", Live),
+    (f::TRACK_PEAK_L, ":number", Live),
+    (f::TRACK_PEAK_R, ":number", Live),
     (f::TRACK_MUTED, ":bool", Live),
     (f::TRACK_AUDIBLE, ":bool", Live),
     (f::TRACK_ARMED, ":bool", Live),
@@ -1866,6 +1876,8 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::BUS_MUTED, ":bool", Model),
     (f::BUS_SOLOED, ":bool", Model),
     (f::BUS_PEAK, ":number", Live),
+    (f::BUS_PEAK_L, ":number", Live),
+    (f::BUS_PEAK_R, ":number", Live),
     (f::BUS_OUTPUT, "bus", Model),
     (f::BUS_OUTPUT_OPTIONS, "(list-of bus)", Model),
     (f::BUS_DEVICES, "(list-of device)", Model),

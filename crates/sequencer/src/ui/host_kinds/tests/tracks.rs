@@ -278,13 +278,15 @@ fn unobserved_live_fields_are_never_computed() {
         h.shared.state.transport.track_playheads[0].store(step, Ordering::Relaxed);
         h.sync();
     }
-    h.meters.cached_track_peak_levels = vec![0.5, 0.25];
+    h.meters.cached_track_peak_levels = vec![[0.5, 0.125], [0.25; 2]];
     h.sync();
     for key in [
         f::STEP_PLAYING,
         f::STEP_ACTIVE,
         f::STEP_SELECTED,
         f::TRACK_PEAK,
+        f::TRACK_PEAK_L,
+        f::TRACK_PEAK_R,
         f::TRACK_VOLUME,
         f::TRACK_AUDIBLE,
     ] {
@@ -310,12 +312,21 @@ fn unobserved_live_fields_are_never_computed() {
         }
     );
     let before = h.computed(f::TRACK_PEAK);
-    h.meters.cached_track_peak_levels = vec![0.75, 0.25];
+    h.meters.cached_track_peak_levels = vec![[0.25, 0.75], [0.25; 2]];
     h.sync();
     h.sync();
     assert_eq!(h.computed(f::TRACK_PEAK), before + 2);
-    assert_eq!(h.slot("peak0"), 0.75);
+    assert_eq!(h.slot("peak0"), 0.75, "peak is the louder side");
     h.eval("(set! peak0 nil)");
+    // The stereo sides alone keep the meters polled, each its own level.
+    h.sync();
+    assert!(!h.frame.host_kinds.wants_peaks());
+    h.eval("(def peak-l0 #'t0.peak-l) (def peak-r0 #'t0.peak-r)");
+    h.sync();
+    assert!(h.frame.host_kinds.wants_peaks());
+    assert_eq!(h.slot("peak-l0"), 0.25);
+    assert_eq!(h.slot("peak-r0"), 0.75);
+    h.eval("(set! peak-l0 nil) (set! peak-r0 nil)");
     let before = h.computed(f::TRACK_PEAK);
     h.sync();
     assert_eq!(h.computed(f::TRACK_PEAK), before);

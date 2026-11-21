@@ -115,8 +115,8 @@ impl MeterDemand {
 pub(crate) struct MeterCache {
     pub(crate) cached_peak_l_level: f64,
     pub(crate) cached_peak_r_level: f64,
-    pub(crate) cached_track_peak_levels: Vec<f64>,
-    pub(crate) cached_bus_peak_levels: Vec<f64>,
+    pub(crate) cached_track_peak_levels: Vec<StereoLevel>,
+    pub(crate) cached_bus_peak_levels: Vec<StereoLevel>,
     pub(crate) cached_modulator_phases: Vec<f64>,
     pub(crate) cached_modulator_levels: Vec<f64>,
     /// Mod-port light levels (track IN/OUT and bus IN peaks), meter rate.

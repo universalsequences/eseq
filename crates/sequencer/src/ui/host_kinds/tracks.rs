@@ -124,7 +124,7 @@ impl HostKinds {
 
     /// The observed live fields of every track, then its steps.
     pub(super) fn sync_track_live(&mut self, pusher: &mut Pusher<'_>, selection_changed: bool) {
-        let peak_bit = TRACK_LIVE.bit(f::TRACK_PEAK);
+        let peak_bit = TRACK_LIVE.bits(&f::TRACK_PEAKS);
         let steps_bit = TRACK_LIVE.bit(f::TRACK_STEPS);
         let bars_bit = TRACK_LIVE.bit(f::TRACK_BAR_TRANSPOSES);
         let in_use_bit = TRACK_LIVE.bit(f::TRACK_STEP_PARAMS_IN_USE);

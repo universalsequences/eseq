@@ -38,7 +38,8 @@ fn the_mixer_binds_its_host_state_through_kinds_and_only_repaints_while_mixing()
     let t0 = h.track_id(0);
     for field in [
         "volume",
-        "peak",
+        "peak-l",
+        "peak-r",
         "pan",
         "audible",
         "soloed",
@@ -61,7 +62,7 @@ fn the_mixer_binds_its_host_state_through_kinds_and_only_repaints_while_mixing()
         );
     }
     for &bus in &buses[1..] {
-        for field in ["volume", "peak", "muted", "soloed"] {
+        for field in ["volume", "peak-l", "peak-r", "muted", "soloed"] {
             assert!(
                 bound.contains(&(bus, field.to_string())),
                 "bus {bus}'s {field} is bound"
@@ -89,8 +90,8 @@ fn the_mixer_binds_its_host_state_through_kinds_and_only_repaints_while_mixing()
     h.shared.state.pattern.track_params[1].set_solo(true);
     h.app.buses[1].volume = 0.25;
     h.app.buses[1].mute = true;
-    h.meters.cached_track_peak_levels = vec![0.5; h.app.tracks.len()];
-    h.meters.cached_bus_peak_levels = vec![0.375; h.app.buses.len()];
+    h.meters.cached_track_peak_levels = vec![[0.5; 2]; h.app.tracks.len()];
+    h.meters.cached_bus_peak_levels = vec![[0.375; 2]; h.app.buses.len()];
     h.meters.cached_peak_l_level = 0.25;
     h.meters.cached_peak_r_level = 0.5;
     assert!(h.sync());

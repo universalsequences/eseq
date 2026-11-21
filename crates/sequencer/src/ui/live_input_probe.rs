@@ -45,8 +45,8 @@ pub(super) fn run(
     let mut meters = MeterCache {
         cached_peak_l_level: 0.0,
         cached_peak_r_level: 0.0,
-        cached_track_peak_levels: vec![0.0; app.tracks.len()],
-        cached_bus_peak_levels: vec![0.0; app.buses.len()],
+        cached_track_peak_levels: vec![[0.0; 2]; app.tracks.len()],
+        cached_bus_peak_levels: vec![[0.0; 2]; app.buses.len()],
         cached_modulator_phases: Vec::new(),
         cached_modulator_levels: Vec::new(),
         cached_mod_port_levels: Default::default(),

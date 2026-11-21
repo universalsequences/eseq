@@ -4,7 +4,7 @@
 ;; Host state comes from eseq.kinds (docs/kind-bindings-spec.md): tracks,
 ;; buses, groups, sends, mod routes, pattern cells and rack clips are
 ;; instances. A field read by value (`t.name`) re-renders its subtree; a `#'`
-;; binding (`#'t.volume` on a fader, `#'t.peak` on a meter, `#'t.soloed` on
+;; binding (`#'t.volume` on a fader, `#'t.peak-l` on a meter, `#'t.soloed` on
 ;; a button) only repaints. Meters, faders, knobs, mute/solo/arm and the
 ;; selection highlights are all bindings, so playback and mixing never
 ;; re-render a strip. The menu, the renames, the selection anchor and a mod
@@ -987,7 +987,7 @@
 
 (def track-meter (t)
   (subtree :key (str "mixer-v2-track-meter-" t.index)
-    (meter-display #'t.peak #'t.peak)))
+    (meter-display #'t.peak-l #'t.peak-r)))
 
 ;; The main mix (the graph output, bus id 0) meters the master output.
 (def main-bus? (b) (= b.bid 0))
@@ -996,7 +996,7 @@
   (subtree :key (str "mixer-v2-bus-meter-" b.index)
     (if (main-bus? b)
       (meter-display #'master.peak-l #'master.peak-r)
-      (meter-display #'b.peak #'b.peak))))
+      (meter-display #'b.peak-l #'b.peak-r))))
 
 ;; One fader: the volume handle and the meter beside it, as a single control.
 ;; A click focuses it (the corner marks show the region that takes the

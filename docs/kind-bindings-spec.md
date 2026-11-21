@@ -454,7 +454,7 @@ Built (stage 4):
 
   | Kind | Key | `:host` fields (`:set` in brackets) |
   |---|---|---|
-  | `track` | `(index)` | `index :int`, `name :string`, `color :rgb`, `volume :number` [`seq-set-track-volume`], `peak :number`, `muted :bool` [`seq-set-track-mute`], `audible :bool`, `armed :bool` [`seq-set-record-arm`], `selected :bool`, `preset :string`, `num-steps :int`, `steps (list-of step)`, `devices (list-of device)` |
+  | `track` | `(index)` | `index :int`, `name :string`, `color :rgb`, `volume :number` [`seq-set-track-volume`], `peak :number`, `peak-l :number`, `peak-r :number`, `muted :bool` [`seq-set-track-mute`], `audible :bool`, `armed :bool` [`seq-set-record-arm`], `selected :bool`, `preset :string`, `num-steps :int`, `steps (list-of step)`, `devices (list-of device)` |
   | `step` | `(track index)` | `index :int`, `track track`, `active :bool` [`seq-set-track-step`], `playing :bool`, `selected :bool` |
   | `device` | `(track slot)`, slot part = slot + 1 (since 7b `(track did)`, §14.2b; since 7b-2 `((track bus) did)`, §14.2f) | `track track`, `slot :int` (-1 = instrument), `name :string`, `enabled :bool` |
   | `scene` | `(index)` | `index :int`, `number :int` (1-based in its bank), `name :string`, `active :bool`, `queued :bool`, `bank bank` |
@@ -495,9 +495,10 @@ Built (stage 4):
   `ActiveDeleteTarget::TrackSteps` is armed, on each of its tracks, clipped
   to the track's length (like the legacy step-selection publish);
   `step.playing` from `track_active_playhead_step` while the transport
-  plays; `peak` from the reactive tick's track meter cache
+  plays; `peak-l` / `peak-r` (and `peak`, the louder of the two) from the
+  reactive tick's stereo track meter cache
   (`MeterCache::cached_track_peak_levels`, polled at the meter cadence
-  only while a `peak` is observed: `HostKinds::wants_peaks`, eseq-0l17.79);
+  only while one of the three is observed: `HostKinds::wants_peaks`, eseq-0l17.79);
   scenes and banks from `with_project_scenes` (labels from
   `scene_bank_label`, shared with `SEQ.scene-banks`), the queued scene from
   `queued_transport_scene` (shared with `SEQ.queued-scene`),

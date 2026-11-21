@@ -22,9 +22,9 @@ fn new_kinds_and_fields_read_through_kinds_after_sync() {
         .playhead
         .store(17, Ordering::Relaxed);
     h.shared.selected_tracks.lock().unwrap().extend([1, 0]);
-    h.meters.cached_bus_peak_levels = vec![0.0; h.app.buses.len()];
+    h.meters.cached_bus_peak_levels = vec![[0.0; 2]; h.app.buses.len()];
     let fx_index = h.app.buses.iter().position(|bus| bus.id == fx).unwrap();
-    h.meters.cached_bus_peak_levels[fx_index] = 0.375;
+    h.meters.cached_bus_peak_levels[fx_index] = [0.375, 0.125];
     h.meters.cached_peak_l_level = 0.25;
     h.meters.cached_peak_r_level = 0.5;
     h.meters.cached_cpu_load_bits = 12.5f32.to_bits();
@@ -42,6 +42,8 @@ fn new_kinds_and_fields_read_through_kinds_after_sync() {
     assert_eq!(h.eval_all("fx.muted"), Value::Bool(false));
     assert_eq!(h.eval_all("fx.soloed"), Value::Bool(false));
     assert_eq!(h.eval_all("fx.peak"), Value::Number(0.375));
+    assert_eq!(h.eval_all("fx.peak-l"), Value::Number(0.375));
+    assert_eq!(h.eval_all("fx.peak-r"), Value::Number(0.125));
     // Groups.
     assert_eq!(h.eval_all("(len (groups))"), Value::Number(1.0));
     h.eval_all("(def g (first (groups)))");
@@ -283,7 +285,7 @@ fn new_live_fields_are_computed_only_while_observed() {
     h.add_bus("FX");
     h.sync();
     h.eval_all("(def t0 (track 0)) (len t0.steps) (def fx (nth (buses) (- (len (buses)) 1)))");
-    h.meters.cached_bus_peak_levels = vec![0.5; h.app.buses.len()];
+    h.meters.cached_bus_peak_levels = vec![[0.5; 2]; h.app.buses.len()];
     h.meters.cached_peak_l_level = 0.5;
     for step in 0..6 {
         h.shared
@@ -299,6 +301,8 @@ fn new_live_fields_are_computed_only_while_observed() {
         f::STEP_HELD,
         f::TRANSPORT_POSITION,
         f::BUS_PEAK,
+        f::BUS_PEAK_L,
+        f::BUS_PEAK_R,
         f::MASTER_PEAK_L,
         f::ENGINE_CPU_LOAD,
         f::SEND_AMOUNT,
@@ -647,8 +651,8 @@ fn seed_meters(h: &mut Harness) {
     let meters = &mut h.meters;
     meters.cached_peak_l_level = UNPOLLED;
     meters.cached_peak_r_level = UNPOLLED;
-    meters.cached_track_peak_levels = vec![UNPOLLED; tracks];
-    meters.cached_bus_peak_levels = vec![UNPOLLED; buses];
+    meters.cached_track_peak_levels = vec![[UNPOLLED; 2]; tracks];
+    meters.cached_bus_peak_levels = vec![[UNPOLLED; 2]; buses];
     meters.cached_modulator_phases = vec![UNPOLLED; tracks];
     meters.cached_modulator_levels = vec![UNPOLLED; tracks];
     meters.cached_mod_port_levels.track_outputs = vec![[UNPOLLED; sequencer::sequencer::MAX_TRACK_MOD_OUTPUTS]; tracks];
@@ -659,8 +663,8 @@ fn polled_meters(h: &Harness) -> MeterDemand {
     let meters = &h.meters;
     MeterDemand {
         master: meters.cached_peak_l_level != UNPOLLED,
-        tracks: meters.cached_track_peak_levels[0] != UNPOLLED,
-        buses: meters.cached_bus_peak_levels[0] != UNPOLLED,
+        tracks: meters.cached_track_peak_levels[0] != [UNPOLLED; 2],
+        buses: meters.cached_bus_peak_levels[0] != [UNPOLLED; 2],
         modulators: meters.cached_modulator_phases[0] != UNPOLLED,
         mod_levels: meters.cached_mod_port_levels.track_outputs[0][0] != UNPOLLED,
     }
@@ -748,8 +752,8 @@ fn the_tick_polls_each_meter_only_while_a_kind_field_observes_it() {
     h.tick();
     assert_eq!(h.frame.prev_meter_demand, none);
     assert_eq!(h.meters.cached_peak_l_level, 0.0);
-    assert!(h.meters.cached_track_peak_levels.iter().all(|level| *level == 0.0));
-    assert!(h.meters.cached_bus_peak_levels.iter().all(|level| *level == 0.0));
+    assert!(h.meters.cached_track_peak_levels.iter().all(|level| *level == [0.0; 2]));
+    assert!(h.meters.cached_bus_peak_levels.iter().all(|level| *level == [0.0; 2]));
     assert!(h.meters.cached_mod_port_levels.track_outputs.iter().flatten().all(|level| *level == 0.0));
     seed_meters(&mut h);
     meter_cadence_due(&mut h, true);

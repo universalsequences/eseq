@@ -878,10 +878,10 @@ pub(crate) fn poll_observed_meters(app: &app::App, ctx: &mut LoopCtx<'_>, ct: us
         meters.cached_peak_r_level = 0.0;
     }
     if was.tracks && !demand.tracks {
-        meters.cached_track_peak_levels.fill(0.0);
+        meters.cached_track_peak_levels.fill([0.0; 2]);
     }
     if was.buses && !demand.buses {
-        meters.cached_bus_peak_levels.fill(0.0);
+        meters.cached_bus_peak_levels.fill([0.0; 2]);
     }
     if was.mod_levels && !demand.mod_levels {
         let levels = &mut meters.cached_mod_port_levels;

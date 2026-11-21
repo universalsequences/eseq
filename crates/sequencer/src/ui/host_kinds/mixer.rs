@@ -5,10 +5,10 @@ use super::*;
 /// The meter readings host kinds publish, from the tick's meter cache.
 #[derive(Clone, Copy)]
 pub(crate) struct KindsMeters<'a> {
-    /// Track meter levels by track position.
-    pub(crate) tracks: &'a [f64],
-    /// Bus meter levels by bus position.
-    pub(crate) buses: &'a [f64],
+    /// Track meter levels (left, right) by track position.
+    pub(crate) tracks: &'a [StereoLevel],
+    /// Bus meter levels (left, right) by bus position.
+    pub(crate) buses: &'a [StereoLevel],
     /// Master left and right.
     pub(crate) master: (f64, f64),
     /// Audio callback load, percent.
@@ -117,12 +117,12 @@ impl HostKinds {
         }
     }
 
-    /// The observed live fields of every bus (`peak`, the mod inputs);
+    /// The observed live fields of every bus (the peaks, the mod inputs);
     /// nothing while none is observed.
     pub(super) fn sync_bus_live(&mut self, pusher: &mut Pusher<'_>) {
         let ids = self.bus_ids.iter().flatten().copied();
         let observed = pusher.push_live_all(ids, &BUS_LIVE, &mut self.bus_observers);
-        self.bus_peaks_observed = observed & BUS_LIVE.bit(f::BUS_PEAK) != 0;
+        self.bus_peaks_observed = observed & BUS_LIVE.bits(&f::BUS_PEAKS) != 0;
         self.bus_mod_levels_observed = observed & BUS_LIVE.bits(&f::BUS_MOD_IN) != 0;
     }
 

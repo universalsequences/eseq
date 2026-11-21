@@ -125,7 +125,8 @@ fn mute_and_solo_only_repaint_through_kinds() {
             assert_kind_binding(&layout, "/mute-0", "active", t0, "muted");
             assert_kind_binding(&layout, "/arm-0", "active", t0, "armed");
             assert_kind_binding(&layout, "/track-volume-control-0", "volume", t0, "volume");
-            assert_kind_binding(&layout, "/track-volume-control-0", "level", t0, "peak");
+            assert_kind_binding(&layout, "/track-volume-control-0", "level-l", t0, "peak-l");
+            assert_kind_binding(&layout, "/track-volume-control-0", "level-r", t0, "peak-r");
         }
         for (id, field, on, off) in [
             (t0, "audible", Value::Bool(false), Value::Bool(true)),
@@ -135,7 +136,8 @@ fn mute_and_solo_only_repaint_through_kinds() {
             (t0, "in-selection", Value::Bool(false), Value::Bool(true)),
             (t0, "delete-target", Value::Bool(true), Value::Bool(false)),
             (t0, "volume", Value::Number(0.3), Value::Number(1.0)),
-            (t0, "peak", Value::Number(0.6), Value::Number(0.0)),
+            (t0, "peak-l", Value::Number(0.6), Value::Number(0.0)),
+            (t0, "peak-r", Value::Number(0.6), Value::Number(0.0)),
             (t3, "audible", Value::Bool(false), Value::Bool(true)),
             (bus, "soloed", Value::Bool(true), Value::Bool(false)),
             (bus, "muted", Value::Bool(true), Value::Bool(false)),

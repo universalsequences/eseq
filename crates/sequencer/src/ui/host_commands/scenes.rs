@@ -1311,7 +1311,7 @@ mod tests {
         let mut meters = MeterCache {
             cached_peak_l_level: 0.0,
             cached_peak_r_level: 0.0,
-            cached_track_peak_levels: vec![0.0],
+            cached_track_peak_levels: vec![[0.0; 2]],
             cached_bus_peak_levels: Vec::new(),
             cached_modulator_phases: Vec::new(),
             cached_modulator_levels: Vec::new(),

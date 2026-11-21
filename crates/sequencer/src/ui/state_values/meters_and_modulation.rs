@@ -40,42 +40,52 @@ pub(crate) fn push_solo_mutes(
     }
 }
 
-pub(super) fn read_panner_peak_levels(lg: sequencer::audiograph::LiveGraphPtr, node_ids: &[i32]) -> Vec<f64> {
-    node_ids
-        .iter()
-        .map(|&node_id| read_panner_peak_level(lg, node_id))
-        .collect()
+/// A meter's left and right display levels.
+pub(crate) type StereoLevel = [f64; 2];
+
+/// The louder side of a stereo meter (the mono `peak` fields).
+pub(crate) fn stereo_level_max(level: StereoLevel) -> f64 {
+    level[0].max(level[1])
 }
 
-pub(super) fn read_panner_peak_level(lg: sequencer::audiograph::LiveGraphPtr, node_id: i32) -> f64 {
-    const PANNER_STATE_LEN: usize = sequencer::effects::stereo_panner::STEREO_PANNER_STATE_SIZE;
-    const PANNER_STATE_BYTES: usize = PANNER_STATE_LEN * std::mem::size_of::<f32>();
+/// The display levels of the peaks a node keeps at `peak_l` / `peak_r` of
+/// its `N`-float state; silence for no node or an unreadable state.
+fn read_node_stereo_peaks<const N: usize>(
+    lg: sequencer::audiograph::LiveGraphPtr,
+    node_id: i32,
+    peak_l: usize,
+    peak_r: usize,
+) -> StereoLevel {
     if node_id < 0 {
-        return 0.0;
+        return [0.0; 2];
     }
+    let state_bytes = N * std::mem::size_of::<f32>();
     let mut state_size = 0usize;
-    let mut state = [0.0_f32; PANNER_STATE_LEN];
+    let mut state = [0.0_f32; N];
     let copied = unsafe {
         sequencer::audiograph::get_node_state_into(
             lg.0,
             node_id,
             state.as_mut_ptr().cast(),
-            PANNER_STATE_BYTES,
+            state_bytes,
             &mut state_size as *mut usize,
         )
     };
-    if !copied || state_size < PANNER_STATE_BYTES {
-        return 0.0;
+    if !copied || state_size < state_bytes {
+        return [0.0; 2];
     }
-    let peak = state[sequencer::effects::stereo_panner::STATE_PEAK_L]
-        .max(state[sequencer::effects::stereo_panner::STATE_PEAK_R]);
-    meter_display_level(peak)
+    [meter_display_level(state[peak_l]), meter_display_level(state[peak_r])]
+}
+
+pub(super) fn read_panner_peak_level(lg: sequencer::audiograph::LiveGraphPtr, node_id: i32) -> StereoLevel {
+    use sequencer::effects::stereo_panner::{STATE_PEAK_L, STATE_PEAK_R, STEREO_PANNER_STATE_SIZE};
+    read_node_stereo_peaks::<STEREO_PANNER_STATE_SIZE>(lg, node_id, STATE_PEAK_L, STATE_PEAK_R)
 }
 
 pub(crate) fn read_track_peak_levels(
     lg: sequencer::audiograph::LiveGraphPtr,
     track_nodes: &[app::TrackNodeIds],
-) -> Vec<f64> {
+) -> Vec<StereoLevel> {
     track_nodes
         .iter()
         .map(|nodes| read_panner_peak_level(lg, nodes.delay_id))
@@ -94,38 +104,18 @@ pub(crate) fn device_meter_value(kind: &str, fields: &[(&str, f64)]) -> Value {
     Value::Map(map)
 }
 
-/// Each bus's meter level, in `app.buses` order. The graph's bus nodes are
+/// Each bus's left and right meter levels, in `app.buses` order. The graph's bus nodes are
 /// found by bus id: their list keeps creation order, which a bus reorder
 /// (or an undo/redo that restores one) does not follow.
-pub(crate) fn read_bus_peak_levels(lg: sequencer::audiograph::LiveGraphPtr, app: &app::App) -> Vec<f64> {
-    const STATE_LEN: usize = sequencer::effects::peak_meter::PEAK_METER_STATE_SIZE;
-    const STATE_BYTES: usize = STATE_LEN * std::mem::size_of::<f32>();
+pub(crate) fn read_bus_peak_levels(lg: sequencer::audiograph::LiveGraphPtr, app: &app::App) -> Vec<StereoLevel> {
+    use sequencer::effects::peak_meter::{PEAK_METER_STATE_SIZE, STATE_PEAK_L, STATE_PEAK_R};
     app.buses
         .iter()
         .map(|channel| {
             let Some(bus) = app.graph.bus_node_ids.iter().find(|nodes| nodes.id == channel.id) else {
-                return 0.0;
+                return [0.0; 2];
             };
-            if bus.meter_id < 0 {
-                return 0.0;
-            }
-            let mut state_size = 0usize;
-            let mut state = [0.0_f32; STATE_LEN];
-            let copied = unsafe {
-                sequencer::audiograph::get_node_state_into(
-                    lg.0,
-                    bus.meter_id,
-                    state.as_mut_ptr().cast(),
-                    STATE_BYTES,
-                    &mut state_size as *mut usize,
-                )
-            };
-            if !copied || state_size < STATE_BYTES {
-                return 0.0;
-            }
-            let peak = state[sequencer::effects::peak_meter::STATE_PEAK_L]
-                .max(state[sequencer::effects::peak_meter::STATE_PEAK_R]);
-            meter_display_level(peak)
+            read_node_stereo_peaks::<PEAK_METER_STATE_SIZE>(lg, bus.meter_id, STATE_PEAK_L, STATE_PEAK_R)
         })
         .collect()
 }

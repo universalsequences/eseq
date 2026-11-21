@@ -671,16 +671,28 @@
         (if (= track.audible 1) track.color (eseq.sequencer/silenced track.color))
         1.0))))
 
+;; One meter lane (at height y) lit from level `start` to `end`; nothing when
+;; the span is empty.
+(defmacro seqv-meter-span (start end y)
+  `(let ((__span (- ,end ,start))
+         (__half_w (if (> __span 0.005) (* 0.5 aspect __span) -1.0))
+         (x (+ (* 0.5 x) (* 0.5 aspect (- 1.0 (+ ,start ,end))))))
+     (sdf/translate 0.0 ,y (sdf/rounded-rect __half_w 0.17 0.0))))
+
+;; A track's fader over its stereo meter: the left level in the top lane,
+;; the right in the bottom one.
 (defwidget seqv-track-volume-meter
   :width 8.2 :height 1.05
   :paint-margin 0.28
-  :state (level volume)
+  :state (level-l level-r volume)
   :shader
-  (let ((lvl (min 1.0 (max 0.0 level)))
+  (let ((lvl-l (min 1.0 (max 0.0 level-l)))
+        (lvl-r (min 1.0 (max 0.0 level-r)))
         (vol (min 1.0 (max 0.0 volume)))
-        (green-end (min lvl 0.70))
-        (yellow-end (min lvl 0.88))
-        (red-end lvl)
+        (green-end-l (min lvl-l 0.70))
+        (green-end-r (min lvl-r 0.70))
+        (yellow-end-l (min lvl-l 0.88))
+        (yellow-end-r (min lvl-r 0.88))
         (handle-x (* aspect (- (* 2.0 vol) 1.0)))
         (lane-track
           (min
@@ -692,37 +704,25 @@
           :lighting (lighting :edge-min -0.45 :edge-max 0.35
             :light (vec3 0.0 -1.4 2.2) :shininess 24.0)
           :color (rgba 0.025 0.030 0.038 0.72)))
-      (if (> green-end 0.005)
+      (if (> (max green-end-l green-end-r) 0.005)
         (sdf/fill
-          (let ((__start 0.0)
-                (__end green-end)
-                (__half_w (* 0.5 aspect (- __end __start))))
-            (let ((x (+ (* 0.5 x) (* 0.5 aspect (- 1.0 (+ __start __end))))))
-              (min
-                (sdf/translate 0.0 -0.23 (sdf/rounded-rect __half_w 0.17 0.0))
-                (sdf/translate 0.0 0.23 (sdf/rounded-rect __half_w 0.17 0.0)))))
+          (min
+            (eseq.sequencer/seqv-meter-span 0.0 green-end-l -0.23)
+            (eseq.sequencer/seqv-meter-span 0.0 green-end-r 0.23))
           (material :color (rgba 0.12 0.86 0.34 1.0)))
         (rgba 0 0 0 0))
-      (if (> (- yellow-end 0.70) 0.005)
+      (if (> (max yellow-end-l yellow-end-r) 0.705)
         (sdf/fill
-          (let ((__start 0.70)
-                (__end yellow-end)
-                (__half_w (* 0.5 aspect (- __end __start))))
-            (let ((x (+ (* 0.5 x) (* 0.5 aspect (- 1.0 (+ __start __end))))))
-              (min
-                (sdf/translate 0.0 -0.23 (sdf/rounded-rect __half_w 0.17 0.0))
-                (sdf/translate 0.0 0.23 (sdf/rounded-rect __half_w 0.17 0.0)))))
+          (min
+            (eseq.sequencer/seqv-meter-span 0.70 yellow-end-l -0.23)
+            (eseq.sequencer/seqv-meter-span 0.70 yellow-end-r 0.23))
           (material :color (rgba 0.96 0.82 0.18 1.0)))
         (rgba 0 0 0 0))
-      (if (> (- red-end 0.88) 0.005)
+      (if (> (max lvl-l lvl-r) 0.885)
         (sdf/fill
-          (let ((__start 0.88)
-                (__end red-end)
-                (__half_w (* 0.5 aspect (- __end __start))))
-            (let ((x (+ (* 0.5 x) (* 0.5 aspect (- 1.0 (+ __start __end))))))
-              (min
-                (sdf/translate 0.0 -0.23 (sdf/rounded-rect __half_w 0.17 0.0))
-                (sdf/translate 0.0 0.23 (sdf/rounded-rect __half_w 0.17 0.0)))))
+          (min
+            (eseq.sequencer/seqv-meter-span 0.88 lvl-l -0.23)
+            (eseq.sequencer/seqv-meter-span 0.88 lvl-r 0.23))
           (material :color (rgba 0.95 0.18 0.16 1.0)))
         (rgba 0 0 0 0))
       (sdf/fill
@@ -1084,14 +1084,15 @@
   (subtree :key (str "seqv-track-header-" t.tid)
     (track-header-body t bare toggle)))
 
-;; A fader over x's (a track's or a bus's) level meter, keyed `key`.
+;; A fader over x's (a track's or a bus's) stereo level meter, keyed `key`.
 (def volume-meter (key x on-click on-drag)
   (v-stack (box :height 0.13)
     (box
       :key key
       :width 8.2 :height 1.25
       :background "seqv-track-volume-meter"
-      :level #'x.peak
+      :level-l #'x.peak-l
+      :level-r #'x.peak-r
       :volume #'x.volume
       :on-click on-click
       :on-drag on-drag)))
