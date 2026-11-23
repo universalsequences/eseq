@@ -1316,6 +1316,7 @@ draw passes. Example: \
                     fg: text_color,
                     bg: transparent,
                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                    fade_width: 0.0,
                 },
             ));
         } else {
@@ -1336,9 +1337,9 @@ draw passes. Example: \
                         font_size: font_size * 0.9,
                         scale: 1.0,
                         fg: theme::DIM(),
-                    fade_width: 0.0,
                         bg: transparent,
                         face: crate::ui::glyph_atlas::TextFace::Regular,
+                        fade_width: 0.0,
                     }));
                     text_right -= width + TEXT_CHEVRON_GAP;
                 }
@@ -1359,7 +1360,6 @@ draw passes. Example: \
                     GpuProportionalTextPrimitive {
                         row: text_row,
                         col: text_col,
-                        fade_width: 0.0,
                         align_width: 0.0,
                         h_align: 0.0,
                         text: selected_display,
@@ -1368,6 +1368,7 @@ draw passes. Example: \
                         fg: text_color,
                         bg: transparent,
                         face: crate::ui::glyph_atlas::TextFace::Regular,
+                        fade_width: 0.0,
                     },
                 ));
                 prims.push(GpuPrimitive::PopClipRect);
@@ -1388,7 +1389,6 @@ draw passes. Example: \
                 BADGE_CORNER_RADIUS,
                 SurfaceStyle {
                     fill: badge_color,
-                        fade_width: 0.0,
                     border: theme::DROPDOWN_BADGE_BORDER(),
                     light: BADGE_LIGHT,
                     fill_slot: painted_slot((!has_color_prop(&node.props, "badge-color")).then_some(BADGE_BG_SLOT)),
@@ -1613,6 +1613,7 @@ draw passes. Example: \
                                     fg: if is_hovered { theme::FG() } else { theme::DIM() },
                                     bg: transparent,
                                     face: crate::ui::glyph_atlas::TextFace::Regular,
+                                    fade_width: 0.0,
                                 },
                             ));
                         }
@@ -1634,7 +1635,6 @@ draw passes. Example: \
                     _ => 0.0,
                 };
                 let option_display = truncate_text_to_width(
-                                    fade_width: 0.0,
                     &text,
                     (item_right - text_col - detail_room).max(0.0),
                     menu_font_size,
@@ -1656,6 +1656,7 @@ draw passes. Example: \
                         fg,
                         bg: transparent,
                         face: crate::ui::glyph_atlas::TextFace::Regular,
+                        fade_width: 0.0,
                     },
                 ));
             }
@@ -1677,7 +1678,6 @@ draw passes. Example: \
                 let thumb_top = track_top + scroll_ratio * (track_height - thumb_height);
                 let thumb_rect = Rect {
                     row: thumb_top,
-                        fade_width: 0.0,
                     col: bar_col,
                     width: SCROLLBAR_WIDTH,
                     height: thumb_height,

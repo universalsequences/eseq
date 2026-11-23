@@ -100,6 +100,14 @@ struct Stage {
 enum StageKind {
     Commands,
     /// Picking `command`'s next argument, after the `picked` ones.
+    /// `(palette-prompt ...)`: the field takes free text; the rows are
+    /// actions that run when the field is empty.
+    Text {
+        title: String,
+        placeholder: String,
+        on_submit: Value,
+        actions: Vec<Value>,
+    },
     Choices {
         command: String,
         prompt: String,
@@ -198,7 +206,9 @@ impl Stage {
     /// Rebuilds `rows` for `input` and highlights the first item.
     fn refilter(&mut self, history: &[String]) {
         self.rows = match (&self.kind, self.input.is_empty()) {
-            (StageKind::Choices { .. }, true) => (0..self.entries.len()).map(Row::Item).collect(),
+            (StageKind::Choices { .. }, true) | (StageKind::Text { .. }, _) => {
+                (0..self.entries.len()).map(Row::Item).collect()
+            }
             (StageKind::Commands, true) => self.browse_rows(history),
             (_, false) => self.search_rows(),
         };
@@ -462,6 +472,7 @@ impl PaletteState {
             .collect();
         let (badge, placeholder, empty) = match &stage.kind {
             StageKind::Commands => (None, "Search commands…".to_string(), "No matching commands"),
+            StageKind::Text { title, placeholder, .. } => (Some(title.clone()), placeholder.clone(), ""),
             StageKind::Choices { prompt, picked_labels, .. } => {
                 let mut crumbs = picked_labels.clone();
                 crumbs.push(prompt.clone());
@@ -478,7 +489,7 @@ impl PaletteState {
                 .selected
                 .checked_sub(stage.scroll)
                 .filter(|&row| has_items && row < page),
-            empty_text: (!has_items).then(|| empty.to_string()),
+            empty_text: (!has_items && !empty.is_empty()).then(|| empty.to_string()),
             footer: self.footer.clone(),
             scroll: (stage.rows.len() > page).then_some((stage.scroll, stage.rows.len())),
         }
@@ -1118,7 +1129,58 @@ impl Editor {
                 self.call_lisp_handler_with_args(&command, &args);
             }
             (StageKind::Choices { .. }, None) => self.store_palette(state),
+            (StageKind::Text { on_submit, actions, .. }, selected) => {
+                let input = stage.input.trim().to_string();
+                let output = if !input.is_empty() {
+                    Some(crate::widget_render::EventOutput {
+                        callback: on_submit.clone(),
+                        args: vec![Value::String(input)],
+                    })
+                } else if selected.is_some() {
+                    let action = actions[stage.selected_index().expect("an item is selected")].clone();
+                    Some(crate::widget_render::EventOutput { callback: action, args: Vec::new() })
+                } else {
+                    None
+                };
+                self.close_palette();
+                if let Some(output) = output {
+                    let _ = self.apply_widget_output(Some(output));
+                }
+            }
         }
+    }
+
+    /// Opens the palette as a text prompt (`palette-prompt`), alone: Esc
+    /// or Backspace on the empty field closes it.
+    pub(super) fn open_palette_prompt(&mut self, prompt: crate::runtime::PalettePrompt) {
+        self.dismiss_palette();
+        self.completion = None;
+        self.minibuffer = None;
+        command_palette::clear_hit_map();
+        let entries = prompt
+            .actions
+            .iter()
+            .map(|(label, _)| PaletteEntry::new(label.clone(), String::new(), true))
+            .collect();
+        let kind = StageKind::Text {
+            title: prompt.title,
+            placeholder: prompt.placeholder,
+            on_submit: prompt.on_submit,
+            actions: prompt.actions.into_iter().map(|(_, action)| action).collect(),
+        };
+        let mut stage = Stage::new(kind, entries);
+        stage.refilter(&[]);
+        self.store_palette(Box::new(PaletteState {
+            stages: vec![stage],
+            footer: None,
+            group_icons: HashMap::new(),
+            leaves_loaded: true,
+            scroll_accum: 0.0,
+            previewed_at: None,
+            preview_due: false,
+            hovering: false,
+            stale: false,
+        }));
     }
 
     /// Pointer input while the palette is open: hover highlights a row, a
@@ -1266,6 +1328,7 @@ impl Editor {
         let prefix = match &stage.kind {
             StageKind::Commands => "M-x".to_string(),
             StageKind::Choices { prompt, .. } => format!("{prompt}:"),
+            StageKind::Text { title, .. } => format!("{title}:"),
         };
         match stage.selected_entry() {
             Some(entry) if !stage.input.is_empty() => format!("{prefix} {}  [{}]", stage.input, entry.label),
@@ -1333,6 +1396,7 @@ impl Editor {
         let name = match &stage.kind {
             StageKind::Commands => stage.selected_entry()?.name.clone(),
             StageKind::Choices { command, .. } => command.clone(),
+            StageKind::Text { .. } => return None,
         };
         if let Some(header) = self.runtime.definition_header(&name) {
             return Some((header.signature.clone(), header.summary().unwrap_or_default().to_string()));
@@ -1428,6 +1492,42 @@ mod tests {
 
     fn ran(editor: &Editor) -> Option<Value> {
         editor.runtime().global_value("ran")
+    }
+
+    fn open_rename_prompt(editor: &mut Editor) {
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(palette-prompt "Rename" :placeholder "neural 3"
+                     :on-submit (lambda (text) (set! ran text))
+                     :actions (list (dict :label "Restore Default Title" :on-select (lambda () (set! ran "reset")))))"#,
+            )
+            .unwrap();
+        editor.refresh_runtime_side_effects();
+    }
+
+    #[test]
+    fn a_text_prompt_submits_what_was_typed() {
+        let mut editor = palette_editor();
+        open_rename_prompt(&mut editor);
+        let frame = editor.palette_frame().expect("open");
+        assert_eq!(frame.badge.as_deref(), Some("Rename"));
+        assert_eq!(frame.placeholder, "neural 3");
+        assert_eq!(labels(&editor), ["Restore Default Title"]);
+        type_text(&mut editor, "drums");
+        assert_eq!(labels(&editor), ["Restore Default Title"], "typing does not filter the actions");
+        editor.handle_key(key(KeyCode::Enter));
+        assert!(!editor.palette_is_open());
+        assert_eq!(ran(&editor), Some(Value::String("drums".into())));
+    }
+
+    #[test]
+    fn a_text_prompt_runs_its_action_when_the_field_is_empty() {
+        let mut editor = palette_editor();
+        open_rename_prompt(&mut editor);
+        editor.handle_key(key(KeyCode::Enter));
+        assert!(!editor.palette_is_open());
+        assert_eq!(ran(&editor), Some(Value::String("reset".into())));
     }
 
     #[test]

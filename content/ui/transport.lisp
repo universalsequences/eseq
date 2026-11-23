@@ -51,6 +51,8 @@
 ;; `:active` reads the `seq-*-toggle-on?` readers at render time. seq-panels
 ;; imports only seq-core-state and kinds and has no effect-buffer.
 (import eseq.seq-panels)
+;; Only for `titlebar-corner`, which picks what the titlebar band shows.
+(import eseq.seq-layout)
 
 ;; Shared scene-bank view state (see that module's header). A state/accessor
 ;; hub with no effect-buffer, and ui/main.lisp reaches it through this import
@@ -389,14 +391,15 @@
   :state (active)
   :shader
   ;; The macOS "sidebar.left" glyph: a rounded window outline split by a
-  ;; divider, with three short rows in the left pane.
-  (let ((panel-col (if (= active 1) :fg :fg)))
+  ;; divider, with three short rows in the left pane. `active`: 0 plain,
+  ;; 1 on a lit chip (the transport row), 2 the left pane filled in
+  ;; ("sidebar.left.fill": the titlebar's views-rail toggle while it shows).
+  (let ((panel-col :fg)
+        (filled (= active 2)))
     (sdf/layer
-      
       (sdf/fill
         (sdf/rounded-rect (* 0.9 width) (* 0.9 height) (* 0.75 width))
-        (material :color (if (= active 1) :gray :transparent))
-        )      
+        (material :color (if (= active 1) :gray :transparent)))
       (sdf/fill
         (- (abs (sdf/rounded-rect 0.56 0.42 0.14)) 0.045)
         (material :color panel-col))
@@ -405,17 +408,21 @@
           (sdf/rect 0.045 0.42))
         (material :color panel-col))
       (sdf/fill
+        (sdf/translate -0.365 0.0
+          (sdf/rounded-rect 0.16 0.38 0.1))
+        (material :color (if filled panel-col :transparent)))
+      (sdf/fill
         (sdf/translate -0.37 -0.2
           (sdf/rounded-rect 0.1 0.04 0.04))
-        (material :color panel-col))
+        (material :color (if filled :transparent panel-col)))
       (sdf/fill
         (sdf/translate -0.37 -0.06
           (sdf/rounded-rect 0.1 0.04 0.04))
-        (material :color panel-col))
+        (material :color (if filled :transparent panel-col)))
       (sdf/fill
         (sdf/translate -0.37 0.08
           (sdf/rounded-rect 0.1 0.04 0.04))
-        (material :color panel-col)))))
+        (material :color (if filled :transparent panel-col))))))
 
 (defwidget mix-panel-icon
   :width 3.5 :height 1.5
@@ -1304,23 +1311,33 @@
 ;; The playing scene is in another bank than b.
 (def scene-playing-in-other-bank? (b) (not b.playing))
 
-(def scene-strip (b)
+(def scene-strip (b) (scene-strip-cols b 12))
+
+;; The scene row's pills `cols` to a row, as many rows as the bank needs (24
+;; scenes at most). The transport row keeps two even while the second is
+;; empty; the rail starts at one.
+(def scene-rows (b cols)
+  (let ((offset (bank-offset b))
+        (rows (max (if (= cols 12) 2 1) (ceil (/ (bank-size b) cols)))))
+    (map (lambda (r)
+           (h-stack :key (str "transport-scene-row-" r) :gap 0.1 :align :center
+             (map scene-pill (filter (lambda (s) (= (floor (/ (- s.index offset) cols)) r)) b.scenes))))
+         (range rows))))
+
+;; The scene launcher: pills wrapping every `cols` (12 on the transport row,
+;; 8 in the views rail), then + / - and the bank selector.
+(def scene-strip-cols (b cols)
   (let ((offset (bank-offset b))
         (size (bank-size b))
-        ;; Scenes fill the first row, then wrap onto the second (24 max).
-        (cols 12)
         (deletable (and (> (len project.scenes) 1) b.playing)))
     ;; No background of its own: the LED is the scenes' container, and each
     ;; pill draws its own push interpolation.
     (box :key "transport-scene-strip"
       :debug-name "transport-scene-strip"
       (h-stack :gap 0.5 :align :center
-        ;; Room for a full bank: 12 columns of 2.5-wide pills at 0.1 gaps.
-        (v-stack :gap 0.15 :width 31.5
-          (h-stack :gap 0.1 :align :center
-            (each (filter (lambda (s) (< (- s.index offset) cols)) b.scenes) |s| (scene-pill s)))
-          (h-stack :gap 0.1 :align :center
-            (each (filter (lambda (s) (>= (- s.index offset) cols)) b.scenes) |s| (scene-pill s))))
+        ;; Room for a full row: `cols` 2.5-wide pills at 0.1 gaps.
+        (v-stack :gap 0.15 :width (+ (* cols 2.5) (* (- cols 1) 0.1))
+          (scene-rows b cols))
         (v-stack :gap 0.15
           (h-stack :gap 0.1 :align :center
             (scene-strip-button "scene-bank-add" "+" (not (bank-full? b))
@@ -1441,16 +1458,101 @@
           :color '(rgba 0.34 0.86 0.40 1) :bg :transparent)))))
 
 (def titlebar-body ()
-  ;; The bar starts after the window buttons; the right spacer's extra base
-  ;; width of that inset centres the title on the window, not on the bar.
-  (h-stack :key "titlebar-bar" :width :fill :height :fill :gap 0.5
-    :padding-left 0.5 :padding-right 0.5 :align :center
-    (box :width 0 :flex 1)
-    (titlebar-project-title)
-    (box :width (window-titlebar-inset) :flex 1)))
+  (if eseq.seq-layout/titlebar-corner
+    ;; Corner band (minimal layout, eseq.seq-layout/titlebar-corner): the bar
+    ;; is only the column under the traffic lights, so it holds the sidebar
+    ;; toggle beside them instead of the title (the transport row that also
+    ;; carries it is usually off in that layout).
+    (h-stack :key "titlebar-bar" :width :fill :height :fill :gap 0.5
+      :padding-left 0.5 :padding-right 0.5 :align :center
+      ;; A bare glyph, as Rex draws it: no chip; while the sidebar shows its
+      ;; left pane is filled in.
+      (subtree :key "titlebar-samples-sidebar-button"
+        (samples-sidebar-icon
+          ;; With the views rail on, this is its button (Rex's sidebar
+          ;; toggle); otherwise it shows and hides the browser.
+          :on-click |x y r| (if eseq.seq-layout/views-rail
+                              (eseq.seq-layout/toggle-views-rail)
+                              (eseq.seq-panels/seq-toggle-samples-sidebar))
+          :style transport-icon-style
+          :active (if (if eseq.seq-layout/views-rail
+                        (eseq.seq-layout/views-rail-showing?)
+                        (eseq.seq-panels/seq-sidebar-toggle-on?))
+                    2 0)))
+      ;; Minimal playback beside it: play and record.
+      (subtree :key "titlebar-playback"
+        (h-stack :gap 0.1 :align :center
+          (box :width 2.97 :on-click |x y r| (toggle! transport.playing)
+            (play-icon :width 2.97 :height 2.03 :active #'transport.playing))
+          (box :width 2.97 :on-click |x y r| (toggle! transport.recording)
+            (rec-icon :width 2.97 :height 2.03 :active #'transport.recording))))
+      ;; With the views rail hidden its clock and scenes go with it: the
+      ;; essentials stay up here, on one row.
+      (if (and eseq.seq-layout/views-rail (not (eseq.seq-layout/views-rail-showing?)))
+        (titlebar-mini-transport)
+        (nothing))
+      (box :width 0 :flex 1))
+    ;; The bar starts after the window buttons; the right spacer's extra base
+    ;; width of that inset centres the title on the window, not on the bar.
+    (h-stack :key "titlebar-bar" :width :fill :height :fill :gap 0.5
+      :padding-left 0.5 :padding-right 0.5 :align :center
+      (box :width 0 :flex 1)
+      (titlebar-project-title)
+      (box :width (window-titlebar-inset) :flex 1))))
 
 (effect-buffer "*titlebar*"
   (titlebar-body))
+
+;; ── The titlebar's minimal transport (views rail hidden) ──
+;; One row: the clock, BPM, the metronome and the viewed bank's scenes.
+(def titlebar-mini-transport ()
+  (h-stack :key "titlebar-mini-transport" :gap 0.8 :align :center
+    (box :width 0.4)
+    (transport-clock
+      :playhead #'transport.position
+      :song-position-beats (if (= song.mode "stopped") #'song.cursor #'song.position)
+      :use-song-position true
+      :font-size 14 :width 9.5 :height 1.2
+      :color :clock-fg :bg :transparent)
+    (number-picker :value transport.bpm :min 20 :max 300 :decimals 1
+      :key "titlebar-bpm" :noui true :font-size 14 :text-color :clock-fg
+      :on-change (lambda (v) (set! transport.bpm (floor v)))
+      :width 5.5 :height 1.2)
+    (subtree :key "titlebar-metronome-toggle"
+      (box :width 3.4 :height 1.0 :v-align :center
+        :background "pattern-pill-bg"
+        :on-click |x y r| (toggle! transport.metronome)
+        (v-stack :align :center
+          (pill-label "MET" #'transport.metronome))))
+    (subtree :key "titlebar-scene-pills"
+      (let ((b (scene-viewed-bank)))
+        (if b
+          (h-stack :gap 0.1 :align :center
+            (each b.scenes |s| (scene-pill s)))
+          (nothing))))))
+
+;; ── The transport in the views rail ──
+;; The transport row's clock LED (as it is) and scene launcher (wrapped
+;; eight to a row) stacked to the rail's width, over the view tabs or the
+;; browser (seq-layout splits the rail column; their shared icon row,
+;; eye first, picks which). Play and record sit in the titlebar band
+;; beside the sidebar toggle.
+(def rail-led (key child)
+  (box :key key :background "transport-led-container" :width :fill :padding 0.5
+    child))
+
+(def rail-transport-body ()
+  (v-stack :key "rail-transport" :width :fill :gap 0.6 :padding 0.4 :align :start
+    (rail-led "rail-transport-clock" (transport-clock-panel))
+    (rail-led "rail-transport-scenes"
+      (subtree :key "rail-transport-scene-pills"
+        (let ((b (scene-viewed-bank)))
+          (if b (scene-strip-cols b 8) (nothing)))))
+    (subtree :key "rail-transport-transpose-menu" (transpose-context-menu))))
+
+(effect-buffer "*rail-transport*"
+  (rail-transport-body))
+(set-buffer-mode-for "*rail-transport*" "eseq.sequencer-keys/sequencer-keys")
 
 (effect-buffer "*transport*"
   (transport-body))

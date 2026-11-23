@@ -39,6 +39,7 @@
         seq-patcher-source-buffer
         seq-patcher-learn-buffer
         seq-registered-step-tabs
+        instance-tabs-as-views
         full-width-instance-tabs
         def-full-width-kind
         full-width-kind?
@@ -231,10 +232,18 @@
       (sdf/fill (sdf/translate -0.47 0.47 (sdf/rounded-rect 0.39 0.39 0.12)) dim)
       (sdf/fill (sdf/translate 0.47 0.47 (sdf/rounded-rect 0.39 0.39 0.12)) dim))))
 
+;; While the views rail is on (eseq.seq-layout keeps this in step with
+;; `views-rail`), kind instances are views of their own (ui/views.lisp), not
+;; tabs of the sequencer tile.
+(defstate instance-tabs-as-views false)
+
 (def seq-main-step-tabs ()
   (append (list (seq-with-tab-select (list "Seq" "*sequencer*" :icon "seq-tab-icon"
                                         :icon-fill '(0.16 0.47 0.98))))
-    (map seq-render-step-tab seq-registered-step-tabs)))
+    (map seq-render-step-tab
+      (if instance-tabs-as-views
+        (filter (lambda (tab) (not (seq-instance-step-tab? tab))) seq-registered-step-tabs)
+        seq-registered-step-tabs))))
 
 (def seq-main-step-tab-buffer? (buffer)
   (> (len (filter (lambda (tab) (seq-step-tab-matches-buffer? tab buffer))

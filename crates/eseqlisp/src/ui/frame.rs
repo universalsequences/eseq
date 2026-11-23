@@ -1,6 +1,6 @@
 use crate::backend::{
     Cell, CellStyle, Color, CompletionEntry, CompletionFrame, InspectOverlay, RenderFrame,
-    StatusIndicator, TileFrame, TiledRenderFrame,
+    HostChrome, StatusIndicator, TileFrame, TiledRenderFrame,
 };
 use crate::buffer::{Buffer, BufferTextStyle, DisplayRow};
 use crate::editor::{Editor, ViewMode};
@@ -1341,6 +1341,7 @@ fn build_tiled_render_frame_impl(
             let leaf = editor.tile_root.find_leaf(*tile_id).unwrap();
             let buf = &editor.buffers[leaf.buffer_idx];
             let body_rect = tile_body_rect(*rect, !leaf.tabs.is_empty());
+            let content_rect = leaf.content_body_rect(*rect);
             let tabs = tile_tab_layouts_with_hover(
                 *rect,
                 &leaf.tabs,
@@ -1357,6 +1358,7 @@ fn build_tiled_render_frame_impl(
                 *tile_id,
                 *rect,
                 body_rect,
+                content_rect,
                 tabs,
                 leaf.buffer_idx,
                 show_status,
@@ -1399,6 +1401,7 @@ fn build_tiled_render_frame_impl(
         tile_id,
         rect,
         body_rect,
+        content_rect,
         tabs,
         buffer_idx,
         show_status,
@@ -1443,11 +1446,11 @@ fn build_tiled_render_frame_impl(
         let inner_height_exact;
         if cell_borders {
             // TUI: subtract 1-cell borders on each side
-            inner_width = (body_rect.width.round() as usize).saturating_sub(2);
+            inner_width = (content_rect.width.round() as usize).saturating_sub(2);
             inner_height = if show_status {
-                (body_rect.height.round() as usize).saturating_sub(3) // border top/bottom + status
+                (content_rect.height.round() as usize).saturating_sub(3) // border top/bottom + status
             } else {
-                (body_rect.height.round() as usize).saturating_sub(2) // border top/bottom
+                (content_rect.height.round() as usize).saturating_sub(2) // border top/bottom
             };
             inner_width_exact = inner_width as f32;
             inner_height_exact = inner_height as f32;
@@ -1457,7 +1460,7 @@ fn build_tiled_render_frame_impl(
             // inside pixel borders. Lay widgets out to the same inset content
             // rect so :width :fill children do not clip their right edge.
             let (cols_exact, rows_exact) = metal_tile_inner_extents(
-                body_rect,
+                content_rect,
                 show_status,
                 show_border,
                 border_width_px,
@@ -1465,7 +1468,7 @@ fn build_tiled_render_frame_impl(
                 cell_h,
             );
             let (cols, rows) = metal_tile_inner_cells(
-                body_rect,
+                content_rect,
                 show_status,
                 show_border,
                 border_width_px,
@@ -1590,6 +1593,10 @@ fn build_tiled_render_frame_impl(
                 tile_id,
                 rect,
                 body_rect,
+                header_rows: (content_rect.row - body_rect.row).max(0.0),
+                footer_rows: (body_rect.height - content_rect.height
+                    - (content_rect.row - body_rect.row))
+                    .max(0.0),
                 tabs,
                 is_active: true,
                 show_status,
@@ -1599,6 +1606,7 @@ fn build_tiled_render_frame_impl(
                 background_color,
                 background_color_name,
                 inspect_overlay,
+                host_chrome: None,
                 frame,
             });
         } else {
@@ -1658,6 +1666,10 @@ fn build_tiled_render_frame_impl(
                 tile_id,
                 rect,
                 body_rect,
+                header_rows: (content_rect.row - body_rect.row).max(0.0),
+                footer_rows: (body_rect.height - content_rect.height
+                    - (content_rect.row - body_rect.row))
+                    .max(0.0),
                 tabs,
                 is_active: false,
                 show_status,
@@ -1667,9 +1679,31 @@ fn build_tiled_render_frame_impl(
                 background_color,
                 background_color_name,
                 inspect_overlay,
+                host_chrome: None,
                 frame,
             });
         }
+    }
+
+    // A docked band draws after its host: hand it the host's chrome so the
+    // backend can round the band to the host's corners.
+    for idx in 0..tiles.len() {
+        let Some(host) = editor.tile_root.footer_host(tiles[idx].tile_id) else {
+            continue;
+        };
+        let Some(host_tile) = tiles.iter().find(|tile| tile.tile_id == host) else {
+            continue;
+        };
+        let chrome = HostChrome {
+            body_rect: host_tile.body_rect,
+            is_active: host_tile.is_active,
+            show_border: host_tile.show_border,
+            border_width_px: host_tile.border_width_px,
+            border_radius_px: host_tile.border_radius_px,
+            background_color: host_tile.background_color,
+            background_color_name: host_tile.background_color_name.clone(),
+        };
+        tiles[idx].host_chrome = Some(chrome);
     }
 
     let toast = editor.toast_frame();
@@ -1683,6 +1717,8 @@ fn build_tiled_render_frame_impl(
         completion,
         toast,
         titlebar_tile: editor.tile_root.titlebar_id(),
+        tile_drop_preview: editor.tile_drop_preview_rect(),
+        tile_drag_ghost: editor.tile_drag_ghost_tab(),
         palette: editor.palette_frame(),
     }
 }

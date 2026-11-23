@@ -6,6 +6,9 @@
 ;; Compile-time edge (spec §4): the shared defstate keyspace + compat
 ;; aliases must exist before this unit's readers compile.
 (import eseq.seq-core-state)
+;; The views rail: in it the browser is narrow, so its tabs become a row of
+;; icons above the search field.
+(import eseq.seq-layout :as layout)
 
 ;; Host state comes from the kinds (kind-bindings spec §13 stage 8): the
 ;; sidebar's track, instrument and presets (`browser`), the editor
@@ -28,6 +31,7 @@
 (import eseq.project-browser :refer (peek-mode? peek-project! peek-open? peek-mode-button peek-panel))
 
 (export browser-view
+        rail-tab-row
         sample-pick
         sample-preview
         instrument-pick
@@ -2645,7 +2649,79 @@ then creates the instance and opens its tab."
             (if (= browser-view.tab "packages") (packages-tab-panel)
               (projects-tab-panel))))))))))
 
+;; The eye: the views rail's "views" tab, first in its icon row (Rex's
+;; sidebar-contents button). Lit while the rail shows the view tabs.
+(defwidget rail-browser-icon
+  :width 1 :height 1
+  :state (active)
+  :shader
+  (let ((col (if (= active 1) (rgba 0.30 0.58 1.0 1) (rgba 0.86 0.87 0.90 1))))
+    (sdf/layer
+      ;; The lids: an almond outline.
+      (sdf/stroke (sdf/ellipse 0.62 0.36) 0.07 col)
+      ;; The iris.
+      (sdf/fill (sdf/circle 0.17) col))))
+
+;; The narrow browser's tabs (in the views rail): icons only, in a row above
+;; the search field, so the panel below keeps the whole width (Logic's
+;; browser icons, laid flat).
+(def icon-tab-button (name label icon)
+  (button ""
+    :key (str "icon-tab-" name)
+    :variant :ghost
+    :icon icon
+    :active (and layout/rail-browser (= browser-view.tab name))
+    ;; The row's width shared out, the glyphs drawn large.
+    :width 0 :flex 1
+    :height 2.3
+    :font-size 16
+    :background-color '(rgba 1 1 1 0.0)
+    :active-background-color :dark-gray
+    :border-color '(rgba 1 1 1 0.0)
+    :highlight-color '(rgba 1 1 1 0.0)
+    :shadow-color '(rgba 0 0 0 0.0)
+    :corner-radius 16
+    :drop-types (if (= name "sounds") (list "instrument-preset") (list))
+    :drop-meta (dict :kind "browser-tab" :name name)
+    :drop-hover-background-color '(rgba 0.15 0.45 0.70 0.28)
+    :on-drop (lambda (event) (drop-preset-on-sounds event))
+    :on-click |x y r| (do (select-tab name)
+                          (when (not layout/rail-browser) (layout/toggle-rail-browser)))
+    :color :widget-label-fg
+    :active-color :blue))
+
+;; The views rail's one row of tabs, over whichever list it shows: the eye
+;; (the view tabs), then the browser's tabs. Shown by both *views* and the
+;; narrow *samples*.
+(def rail-tab-row ()
+  (let ((tabs (tab-items))
+        (views (not layout/rail-browser)))
+    (h-stack :key "icon-tabs" :width :fill :gap 0.1 :align :center :padding-left 0.25 :padding-right 0.25
+      (box :key "icon-tab-views" :width 0 :flex 1 :height 2.3 :align :center :v-align :center
+        :corner-radius 16
+        :background-color (if views '(rgba 0.24 0.24 0.27 1) '(rgba 0 0 0 0))
+        :on-click |x y r| (when layout/rail-browser (layout/toggle-rail-browser))
+        (rail-browser-icon :width 2.2 :height 1.6 :active (if views 1 0)))
+      (each (range 0 (len tabs)) |i|
+        (let ((tab (nth tabs i)))
+          (icon-tab-button (get tab :name) (get tab :label) (get tab :icon)))))))
+
+(def narrow-tabbed-content ()
+  (v-stack :key "tabbed-browser-column" :width :fill :height :fill :gap 0.15 :flex 1
+    (rail-tab-row)
+    (search-header)
+    ;; What is left under the tabs and the search field (a :fill height
+    ;; here would be the whole column, overflowing the buffer by those two).
+    (box :key "active-tab-panel" :width :fill :height 0 :flex 1 :padding 0
+      (v-stack :key "active-tab-column" :width :fill :height :fill :gap 0.15
+        (active-tab-panel)))))
+
 (def tabbed-content ()
+  (if layout/views-rail
+    (narrow-tabbed-content)
+    (wide-tabbed-content)))
+
+(def wide-tabbed-content ()
   (v-stack :key "tabbed-browser-column" :width :fill :height :fill :gap 0.15 :flex 1
     (search-header)
     (h-stack :key "tabbed-content" :width :fill :gap 0.5 :flex 1 :align :stretch 

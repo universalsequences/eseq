@@ -5,7 +5,9 @@ mod palette;
 mod minibuffer;
 mod natives;
 mod runtime_context;
+mod footer;
 mod titlebar;
+mod views;
 pub use natives::{AssetMetadata, asset_metadata, asset_metadata_lisp_value, asset_option_labels};
 pub(crate) mod widget_focus;
 mod widget_interaction;
@@ -774,6 +776,24 @@ pub struct Editor {
     tile_outer_gap: f32,
     /// Rows the mounted titlebar asks for; the band is at least the native one.
     titlebar_height: f32,
+    /// `set-titlebar … :corner true`: the titlebar band only spans the tiles
+    /// under the native window buttons; every other tile runs to the top.
+    titlebar_corner: bool,
+    /// The area the split tree was laid out in, when a corner band moved
+    /// tile tops off it (so the tiles' bounding box no longer matches).
+    corner_layout_area: Option<Rect>,
+    /// The view showing (`select-view`); `views::MAIN_VIEW` at startup.
+    current_view: String,
+    /// The trees of the views not showing, by name.
+    stored_views: HashMap<String, views::StoredView>,
+    /// The last `set-layout` made while `main` was not showing.
+    main_view_pending_layout: Option<crate::runtime::LayoutSpec>,
+    /// Declared footers (`set-buffer-footer`), by host buffer name.
+    /// The `bool` is the band: `true` a header (`set-buffer-header`).
+    buffer_footers: HashMap<(String, bool), crate::runtime::FooterSpec>,
+    /// Guards the one extra `update_tile_rects` pass that settles an
+    /// auto-sized footer's band.
+    settling_footer_rows: bool,
     remembered_split_ratios: HashMap<String, f32>,
     /// Last selected buffer for each declarative tab group. Unlike tile paths,
     /// a group's ordered buffer IDs remain stable when surrounding panes are
@@ -798,6 +818,14 @@ pub struct Editor {
     suppress_mouse_until_left_up: bool,
     active_tab_mouse_capture: Option<TileId>,
     hovered_tile_tab: Option<(TileId, usize)>,
+    /// While a tile is dragged by its header (a `"tile"` widget drag): the
+    /// tile it would land beside and on which edge.
+    tile_drop_preview: Option<(TileId, crate::tile::TileDropEdge)>,
+    /// While a tile is dragged: what its tab shows and where the pointer is
+    /// (see `tile_drag_ghost_tab`).
+    tile_drag_ghost: Option<TileDragGhost>,
+    /// The showing view's tiles changed since the hook last ran.
+    view_tiles_changed: bool,
     pointer_drag_started_on_slider: bool,
     last_slider_drag_widget_id: Option<u64>,
     pending_inline_writeback: Option<(BufferId, u64)>,
@@ -981,6 +1009,13 @@ impl Editor {
             cached_tiled_frame_size: None,
             tile_outer_gap: 0.0,
             titlebar_height: 0.0,
+            titlebar_corner: false,
+            corner_layout_area: None,
+            current_view: views::MAIN_VIEW.to_string(),
+            stored_views: HashMap::new(),
+            main_view_pending_layout: None,
+            buffer_footers: HashMap::new(),
+            settling_footer_rows: false,
             remembered_split_ratios: HashMap::new(),
             remembered_tab_selections: HashMap::new(),
             retained_tile_layouts: HashMap::new(),
@@ -993,6 +1028,9 @@ impl Editor {
             suppress_mouse_until_left_up: false,
             active_tab_mouse_capture: None,
             hovered_tile_tab: None,
+            tile_drop_preview: None,
+            tile_drag_ghost: None,
+            view_tiles_changed: false,
             pointer_drag_started_on_slider: false,
             last_slider_drag_widget_id: None,
             pending_inline_writeback: None,
@@ -1206,6 +1244,16 @@ impl Editor {
             .filter_map(|tile_id| {
                 let leaf = self.tile_root.find_leaf(tile_id)?;
                 let buffer = self.buffers.get(leaf.buffer_idx)?;
+                // A retained layout is stamped with the buffer's current widget
+                // tree, so an inactive leaf whose layout is from an older tree
+                // (one in a view that was stashed while the buffer re-rendered
+                // elsewhere) must not be retained: a rebuild would restore it as
+                // current.
+                if tile_id != active_tile
+                    && leaf.cached_layout_widget_tree_revision != buffer.widget_tree_revision
+                {
+                    return None;
+                }
                 let cached_layout = if tile_id == active_tile {
                     runtime_layout
                         .clone()
@@ -1360,12 +1408,23 @@ impl Editor {
             chrome.titlebar_rows
         }
         .clamp(0.0, bottom);
+        // Corner band: the split tree fills the window from the top edge (less
+        // the outer gap the sides keep), and only the tiles under the native
+        // window buttons start below the band. The titlebar then spans those
+        // tiles' columns instead of the window.
+        let corner = self.titlebar_corner && self.tile_root.titlebar.is_some();
+        let top = if corner {
+            (horizontal_margin * cell_w.max(1.0) / cell_h.max(1.0)).min(titlebar_rows)
+        } else {
+            titlebar_rows
+        };
         let area = Rect {
-            row: titlebar_rows,
+            row: top,
             col: horizontal_margin,
             width: (total_width as f32 - horizontal_margin * 2.0).max(0.0),
-            height: (bottom - titlebar_rows).max(0.0),
+            height: (bottom - top).max(0.0),
         };
+        let mounted_footer_buffers = self.sync_tile_footers();
         // Enforce min-size constraints before computing rects
         Self::enforce_min_sizes_node(&mut self.tile_root, area, cell_w, cell_h);
         let old_rects = std::mem::take(&mut self.cached_tile_rects);
@@ -1375,17 +1434,43 @@ impl Editor {
             cell_w,
             cell_h,
         );
+        let leading = chrome.leading_cols.max(horizontal_margin);
+        let mut titlebar_right = total_width as f32 - horizontal_margin;
+        self.corner_layout_area = None;
+        if corner {
+            titlebar_right = leading;
+            for (_, rect) in &mut self.cached_tile_rects {
+                // `rect.col <= area.col` keeps the left column when there
+                // are no window buttons (full screen hides them and
+                // `leading` drops to the margin): the band otherwise ends
+                // up zero wide and its UI (the sidebar toggle) vanishes.
+                if rect.row < titlebar_rows && (rect.col < leading || rect.col <= area.col) {
+                    let cut = (titlebar_rows - rect.row).min(rect.height);
+                    rect.row += cut;
+                    rect.height -= cut;
+                    titlebar_right = titlebar_right.max(rect.col + rect.width);
+                }
+            }
+            self.corner_layout_area = Some(area);
+        }
+        // Footers go after the content tiles so each draws over its host.
+        let footer_rects: Vec<(TileId, Rect)> = self
+            .tile_root
+            .footers
+            .iter()
+            .filter_map(|footer| Some((footer.leaf.id, self.band_rect(footer.host, footer.top)?)))
+            .collect();
+        self.cached_tile_rects.extend(footer_rects);
         if let Some(titlebar_id) = self.tile_root.titlebar_id() {
             // The band's left end belongs to the native window buttons
             // (`window-titlebar-inset` tells Lisp how wide, to centre on the
             // window rather than on this rect).
-            let left = chrome.leading_cols.max(horizontal_margin);
             self.cached_tile_rects.push((
                 titlebar_id,
                 Rect {
                     row: 0.0,
-                    col: left,
-                    width: (total_width as f32 - horizontal_margin - left).max(0.0),
+                    col: leading,
+                    width: (titlebar_right - leading).max(0.0),
                     height: titlebar_rows,
                 },
             ));
@@ -1399,7 +1484,7 @@ impl Editor {
                 let show_status = self
                     .tile_effective_show_status(*tile_id)
                     .unwrap_or(leaf.show_status || buffer.view_mode != ViewMode::UiOnly);
-                let body_rect = tile_body_rect(*rect, !leaf.tabs.is_empty());
+                let body_rect = leaf.content_body_rect(*rect);
                 let (viewport_width, _) = metal_tile_content_viewport(
                     &body_rect,
                     show_status,
@@ -1440,7 +1525,7 @@ impl Editor {
                         .tile_effective_show_status(id)
                         .unwrap_or(leaf.show_status || buffer.view_mode != ViewMode::UiOnly);
                     let (cols, rows) = metal_tile_content_viewport(
-                        &tile_body_rect(rect, !leaf.tabs.is_empty()),
+                        &leaf.content_body_rect(rect),
                         show_status,
                         leaf.show_border,
                         leaf.border_width_px,
@@ -1510,6 +1595,22 @@ impl Editor {
                 leaf.widget_viewport_height = viewport_height;
             }
         }
+        if !mounted_footer_buffers.is_empty() {
+            for buffer_idx in mounted_footer_buffers {
+                self.refresh_inactive_tile_layouts_for_buffer(buffer_idx);
+            }
+            self.sync_visible_effect_buffers();
+            self.mark_needs_redraw();
+        }
+        // An auto-sized footer was measured before this pass re-laid it out
+        // (a new leaf, a new width): settle its band now rather than a frame
+        // late. Its layout does not depend on the band height, so one more
+        // pass converges.
+        if !self.settling_footer_rows && self.auto_footer_rows_stale() {
+            self.settling_footer_rows = true;
+            self.update_tile_rects(total_width, total_height);
+            self.settling_footer_rows = false;
+        }
     }
 
     /// Full-frame viewport expressed in a tile's local content coordinates.
@@ -1526,7 +1627,7 @@ impl Editor {
             .iter()
             .find(|(id, _)| *id == tile_id)
             .map(|(_, rect)| *rect)?;
-        let body_rect = tile_body_rect(tile_rect, !leaf.tabs.is_empty());
+        let body_rect = leaf.content_body_rect(tile_rect);
         let (border_col, border_row) = self.tile_content_border_insets(tile_id, 0);
         Some(crate::layout::Rect {
             row: -(body_rect.row + border_row),
@@ -1538,7 +1639,8 @@ impl Editor {
 
     /// Find which tile contains the given screen coordinate.
     pub fn tile_at_screen(&self, col: f32, row: f32) -> Option<TileId> {
-        for (tile_id, rect) in &self.cached_tile_rects {
+        // Topmost first: a footer's rect lies inside its host's.
+        for (tile_id, rect) in self.cached_tile_rects.iter().rev() {
             if col >= rect.col
                 && col < rect.col + rect.width
                 && row >= rect.row
@@ -1566,12 +1668,15 @@ impl Editor {
     pub fn tile_body_rect(&self, tile_id: TileId) -> Option<Rect> {
         let rect = self.tile_rect(tile_id)?;
         let leaf = self.tile_root.find_leaf(tile_id)?;
-        Some(tile_body_rect(rect, !leaf.tabs.is_empty()))
+        Some(leaf.content_body_rect(rect))
     }
 
     fn tile_root_rect(&self) -> Option<Rect> {
+        if let Some(area) = self.corner_layout_area {
+            return Some(area);
+        }
         let mut rects = self.cached_tile_rects.iter()
-            .filter(|(id, _)| !self.tile_root.is_titlebar(*id))
+            .filter(|(id, _)| !self.tile_root.is_docked(*id))
             .map(|(_, rect)| *rect);
         let first = rects.next()?;
         let mut min_row = first.row;
@@ -2052,10 +2157,10 @@ impl Editor {
                             on_close: tab.on_close,
                             on_select: tab.on_select,
                             icon: tab.icon,
+                icon_fill: tab.icon_fill,
                         });
                     }
                     if !resolved_tabs.is_empty()
-                icon_fill: tab.icon_fill,
                         && !resolved_tabs.iter().any(|tab| tab.buffer_idx == buf_idx)
                     {
                         return Err(format!(
@@ -2251,15 +2356,30 @@ impl Editor {
         self.prune_retained_tile_layouts();
         // Enforce min-size constraints on initial ratios
         self.enforce_min_sizes_recursive();
+        self.settle_after_root_change(None, previous_active_buffer_id);
+    }
+
+    /// After `tile_root.content` was replaced (a new layout, or another view):
+    /// pick the active tile (`preferred` if it is in the tree, else the tile
+    /// showing the previously active buffer, else the first), sync the
+    /// runtime to it and restore its widget tree.
+    fn settle_after_root_change(
+        &mut self,
+        preferred: Option<TileId>,
+        previous_active_buffer_id: Option<BufferId>,
+    ) {
         // Preserve the active buffer when the rebuilt layout still contains it.
         let ids = self.tile_root.content_leaf_ids();
-        let active_tile = previous_active_buffer_id
-            .and_then(|buffer_id| {
-                ids.iter().copied().find(|id| {
-                    self.tile_root
-                        .find_leaf(*id)
-                        .and_then(|leaf| self.buffers.get(leaf.buffer_idx))
-                        .is_some_and(|buffer| buffer.id == buffer_id)
+        let active_tile = preferred
+            .filter(|id| ids.contains(id))
+            .or_else(|| {
+                previous_active_buffer_id.and_then(|buffer_id| {
+                    ids.iter().copied().find(|id| {
+                        self.tile_root
+                            .find_leaf(*id)
+                            .and_then(|leaf| self.buffers.get(leaf.buffer_idx))
+                            .is_some_and(|buffer| buffer.id == buffer_id)
+                    })
                 })
             })
             .or_else(|| ids.first().copied());
@@ -2291,7 +2411,13 @@ impl Editor {
         } else {
             let (cached_layout, layout_revision) = {
                 let leaf = self.active_leaf();
-                let cached_layout = leaf.cached_layout.as_ref().and_then(|layout| {
+                // The leaf's layout only stands for the buffer if it was built
+                // from its current widget tree: a leaf coming back with a view
+                // that was stashed while the buffer re-rendered elsewhere holds
+                // an older one.
+                let current_tree = leaf.cached_layout_widget_tree_revision
+                    == self.active_buffer().widget_tree_revision;
+                let cached_layout = leaf.cached_layout.as_ref().filter(|_| current_tree).and_then(|layout| {
                     leaf_cached_layout_matches_geometry(
                         leaf,
                         layout,
@@ -2318,7 +2444,7 @@ impl Editor {
         let rects: Vec<_> = self
             .cached_tile_rects
             .iter()
-            .filter(|(id, _)| !self.tile_root.is_titlebar(*id))
+            .filter(|(id, _)| !self.tile_root.is_docked(*id))
             .copied()
             .collect();
         if rects.is_empty() {
@@ -2671,7 +2797,7 @@ impl Editor {
             return;
         }
 
-        if self.handle_titlebar_mouse(mouse, precise_col, precise_row, border_inset) {
+        if self.handle_docked_mouse(mouse, precise_col, precise_row, border_inset) {
             return;
         }
 
@@ -2732,6 +2858,67 @@ impl Editor {
                 MouseEventKind::Up(MouseButton::Left) => self.active_widget_drag_gesture_for_drop(),
                 _ => None,
             };
+            // A draggable tab pressed and released without dragging: it acts
+            // on release (so a drag never selects it first), but a drag
+            // source's release ends here, so hand it the release.
+            if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left))
+                && started_drag.is_none()
+                && let Some(gesture) = self.active_widget_drag_gesture()
+                && gesture.node.widget_type == "tab"
+            {
+                // The press position, in the gesture tile's content space
+                // (as recorded), replayed as the release.
+                let output = self.tile_content_area(self.active_tile, border_inset).and_then(
+                    |(content_col, content_row, _, _)| {
+                        self.dispatch_widget_mouse_event(
+                            &gesture.node,
+                            mouse.kind,
+                            content_col,
+                            content_row,
+                            gesture.start_precise_col,
+                            gesture.start_precise_row,
+                            None,
+                            gesture.gesture_data.as_ref(),
+                            gesture.modifiers,
+                        )
+                    },
+                );
+                self.active_leaf_mut().active_widget_gesture = None;
+                self.last_mouse_precise = None;
+                let _ = self.apply_widget_output(output);
+                self.mark_needs_redraw();
+                return;
+            }
+            // A tile dragged by its header (`:drag-type "tile"`, payload
+            // `(dict :buffer name)`): the host moves the tile itself.
+            if let Some(source) = started_drag.as_ref().and_then(tile_drag_source) {
+                let release = matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left));
+                let gesture = started_drag.clone().expect("tile drag source");
+                if release {
+                    self.active_leaf_mut().active_widget_gesture = None;
+                    self.last_mouse_precise = None;
+                }
+                self.tile_drag_step(&source, &gesture, release, precise_col, precise_row, border_inset);
+                return;
+            }
+            // A tab dragged (a rail tab being reordered) rides under the
+            // pointer like a tile's does.
+            match mouse.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    if let Some(dragged) = started_drag.as_ref().filter(|g| g.node.widget_type == "tab") {
+                        let props = &dragged.node.props;
+                        let text = |key: &str| match props.get(key) {
+                            Some(Value::String(text)) | Some(Value::Keyword(text)) => Some(text.clone()),
+                            _ => None,
+                        };
+                        let fill = props.get("icon-fill").and_then(crate::ui::theme::parse_color_value);
+                        let label = text("label").unwrap_or_default();
+                        self.set_drag_ghost(dragged, label, text("icon"), fill, precise_col, precise_row, border_inset);
+                    }
+                }
+                MouseEventKind::Up(MouseButton::Left) => self.tile_drag_ghost = None,
+                _ => {}
+            }
             let target_tile = self
                 .tile_at_screen(screen_col, screen_row)
                 .unwrap_or(self.active_tile);
@@ -3475,6 +3662,225 @@ impl Editor {
                     && precise_row < close_rect.row + close_rect.height)
                     .then_some((tile_id, tab_index))
             })
+    }
+
+    /// Where a tile showing `source` would land if dropped at a screen
+    /// position: the content tile under it (not the source, not a borderless
+    /// chrome tile such as a rail or the transport) and its nearest edge.
+    fn tile_drop_at(
+        &self,
+        source: &str,
+        precise_col: f32,
+        precise_row: f32,
+    ) -> Option<(TileId, crate::tile::TileDropEdge)> {
+        self.cached_tile_rects.iter().find_map(|(tile_id, rect)| {
+            if self.tile_root.is_docked(*tile_id)
+                || precise_col < rect.col
+                || precise_col >= rect.col + rect.width
+                || precise_row < rect.row
+                || precise_row >= rect.row + rect.height
+            {
+                return None;
+            }
+            let leaf = self.tile_root.find_leaf(*tile_id)?;
+            let shows_source = self.buffers.get(leaf.buffer_idx).is_some_and(|b| b.name == source);
+            (leaf.show_border && !shows_source)
+                .then(|| (*tile_id, crate::tile::TileDropEdge::nearest(*rect, precise_col, precise_row)))
+        })
+    }
+
+    /// One step of a tile drag (`:drag-type "tile"`): over a tile it could
+    /// land beside, the blue half it would take; elsewhere, the widget under
+    /// the pointer that takes `"tile"` drops (a rail's view tab). Its tab
+    /// follows the pointer the whole way. A release lands it (or not) and
+    /// ends the drag; the caller has already dropped the gesture.
+    fn tile_drag_step(
+        &mut self,
+        source: &str,
+        gesture: &crate::tile::WidgetGesture,
+        release: bool,
+        precise_col: f32,
+        precise_row: f32,
+        border_inset: u16,
+    ) {
+        let drop = self.tile_drop_at(source, precise_col, precise_row);
+        if release {
+            self.tile_drop_preview = None;
+            self.tile_drag_ghost = None;
+            match drop {
+                Some((target, edge)) => self.move_tile(source, target, edge),
+                None => self.tile_drag_widget_fallback(gesture, true, precise_col, precise_row, border_inset),
+            }
+            crate::widget_render::set_drop_hover_target(None);
+        } else {
+            if drop.is_some() {
+                crate::widget_render::set_drop_hover_target(None);
+            } else {
+                self.tile_drag_widget_fallback(gesture, false, precise_col, precise_row, border_inset);
+            }
+            self.tile_drop_preview = drop;
+            let (label, icon, icon_fill) = tile_drag_tab(gesture, source);
+            self.set_drag_ghost(gesture, label, icon, icon_fill, precise_col, precise_row, border_inset);
+        }
+        // The tab under the pointer and the highlight say where it lands;
+        // the cursor stays the plain arrow (a hand on top of the tab is noise).
+        self.widget_cursor = WidgetCursor::Default;
+        self.mark_needs_redraw();
+    }
+
+    /// The tab under the pointer while `gesture` drags: one grabbed by a
+    /// `tab` keeps its size and where it was held; anything else gets a
+    /// tab-strip tab held by its chip.
+    fn set_drag_ghost(
+        &mut self,
+        gesture: &crate::tile::WidgetGesture,
+        label: String,
+        icon: Option<String>,
+        icon_fill: Option<crate::backend::Color>,
+        precise_col: f32,
+        precise_row: f32,
+        border_inset: u16,
+    ) {
+        // A tab grabbed keeps its size and where it was held; anything
+        // else gets a tab-strip tab held by its chip.
+        let rect = gesture.node.rect;
+        // The press, recorded in its tile's content space, in the tab's
+        // own layout space: less the content origin of that tile (a
+        // header band's, or the active tile's).
+        let gesture_tile = self
+            .tile_root
+            .docked_leaves()
+            .find(|leaf| leaf.active_widget_gesture.is_some())
+            .map(|leaf| leaf.id)
+            .unwrap_or(self.active_tile);
+        let (origin_col, origin_row) = self
+            .tile_content_area(gesture_tile, border_inset)
+            .map(|(col, row, _, _)| (col as f32, row as f32))
+            .unwrap_or((0.0, 0.0));
+        let (width, height, grab_col, grab_row) = if gesture.node.widget_type == "tab" && rect.width > 0.0 {
+            (
+                rect.width,
+                rect.height,
+                (gesture.start_precise_col - origin_col - rect.col).clamp(0.0, rect.width),
+                (gesture.start_precise_row - origin_row - rect.row).clamp(0.0, rect.height),
+            )
+        } else {
+            let height = crate::tile::TILE_TAB_STRIP_HEIGHT;
+            let width = (label.chars().count() as f32 * 0.62 + 6.0).clamp(10.0, 30.0);
+            (width, height, 2.2, height * 0.5)
+        };
+        self.tile_drag_ghost = Some(TileDragGhost {
+            label,
+            icon,
+            icon_fill,
+            rect: Rect { col: precise_col - grab_col, row: precise_row - grab_row, width, height },
+        });
+    }
+
+    /// The dragged tile's tab, laid out where the pointer holds it.
+    pub(crate) fn tile_drag_ghost_tab(&self) -> Option<crate::tile::TileTabLayout> {
+        let ghost = self.tile_drag_ghost.as_ref()?;
+        Some(crate::tile::tile_tab_layout_in(
+            ghost.rect, &ghost.label, ghost.icon.clone(), ghost.icon_fill, false, true, false,
+        ))
+    }
+
+    /// A tile drag over no tile it could land beside: offer it to the widget
+    /// under the pointer instead, as an ordinary `"tile"` widget drop (a view
+    /// tab in the rail takes the tile into its view). Sets the cursor, the
+    /// drop highlight and, on release, dispatches `:on-drop`.
+    fn tile_drag_widget_fallback(
+        &mut self,
+        gesture: &crate::tile::WidgetGesture,
+        release: bool,
+        precise_col: f32,
+        precise_row: f32,
+        border_inset: u16,
+    ) {
+        let Some(target_tile) = self
+            .tile_at_screen(precise_col, precise_row)
+            .filter(|id| !self.tile_root.is_docked(*id))
+        else {
+            crate::widget_render::set_drop_hover_target(None);
+            self.widget_cursor = WidgetCursor::DragNotAllowed;
+            return;
+        };
+        let output = self.route_event_to_tile(target_tile, border_inset, false, |editor| {
+            let (content_col, content_row, _, _) = editor.tile_content_area(target_tile, border_inset)?;
+            let (event_col, event_row) = editor
+                .tile_content_precise_event_position(
+                    target_tile, border_inset, content_col, content_row, precise_col, precise_row,
+                )
+                .unwrap_or((precise_col, precise_row));
+            if release {
+                editor.dispatch_widget_drop_event(gesture, content_col, content_row, event_col, event_row)
+            } else {
+                let allowed =
+                    editor.update_widget_drop_hover(gesture, content_col, content_row, event_col, event_row);
+                if allowed {
+                    editor.widget_cursor = WidgetCursor::Grab;
+                }
+                None
+            }
+        });
+        if release {
+            crate::widget_render::set_drop_hover_target(None);
+            self.widget_cursor = WidgetCursor::Default;
+            let _ = self.apply_widget_output(output);
+        }
+    }
+
+    /// The drop preview: the half of the target tile the dragged tile takes.
+    pub(crate) fn tile_drop_preview_rect(&self) -> Option<Rect> {
+        let (target, edge) = self.tile_drop_preview?;
+        Some(edge.preview(self.tile_rect(target)?))
+    }
+
+    /// Move the tile showing `source` beside `target`, taking its `edge`
+    /// half. The tile moves whole (its chrome and view state with it); a
+    /// buffer the view does not show yet comes in as a new tile.
+    fn move_tile(&mut self, source: &str, target: TileId, edge: crate::tile::TileDropEdge) {
+        let Some(source_idx) = self.buffers.iter().position(|b| b.name == source) else { return };
+        let Some(target_leaf) = self.tile_root.find_leaf(target) else { return };
+        let existing = self.tile_root.content.find_leaf_by_buffer_idx(source_idx).map(|l| l.id);
+        if existing == Some(target) {
+            return;
+        }
+        // A buffer this view does not show yet (a view's tab dragged in from
+        // the rail) gets a new tile dressed like the one it lands beside.
+        let (leaf, gap) = match existing {
+            Some(id) => match self.tile_root.content.take_leaf(id) {
+                Some(taken) => taken,
+                None => return,
+            },
+            None => {
+                let mut leaf = TileLeaf::new(self.next_tile_id, source_idx);
+                leaf.show_status = target_leaf.show_status;
+                leaf.show_border = target_leaf.show_border;
+                leaf.border_width_px = target_leaf.border_width_px;
+                leaf.border_radius_px = target_leaf.border_radius_px;
+                leaf.background_color = target_leaf.background_color;
+                leaf.background_color_name = target_leaf.background_color_name.clone();
+                self.next_tile_id += 1;
+                (leaf, self.tile_outer_gap)
+            }
+        };
+        let source_id = leaf.id;
+        let split_id = self.alloc_tile_id();
+        if let Err(leaf) = self.tile_root.content.insert_beside(target, leaf, edge, split_id, gap) {
+            // The target went with the split the source left; put it back.
+            let _ = self.tile_root.content.insert_beside(
+                self.tile_root.content_leaf_ids().first().copied().unwrap_or(target),
+                leaf, edge, split_id, gap,
+            );
+        }
+        self.active_tile = source_id;
+        self.settle_after_root_change(Some(source_id), None);
+        if let Some((width, height)) = self.cached_tiled_frame_size {
+            self.update_tile_rects(width as u16, height as u16);
+        }
+        self.sync_visible_effect_buffers();
+        self.mark_needs_redraw();
     }
 
     fn update_tile_tab_hover(&mut self, precise_col: f32, precise_row: f32) -> bool {
@@ -5036,7 +5442,7 @@ impl Editor {
     /// The keyboard-owning widget: a focused titlebar widget, else the active
     /// tile's focused widget.
     pub fn focused_widget_id(&self) -> Option<u64> {
-        self.titlebar_focus_tile()
+        self.docked_focus_tile()
             .and_then(|id| self.tile_root.find_leaf(id))
             .and_then(|leaf| leaf.focused_widget_id)
             .or(self.active_leaf().focused_widget_id)
@@ -5155,7 +5561,7 @@ impl Editor {
                 .map(|(_, r)| r);
             let viewport = match (active, rect) {
                 (false, Some(r)) => metal_tile_content_viewport(
-                    &tile_body_rect(*r, !leaf.tabs.is_empty()),
+                    &leaf.content_body_rect(*r),
                     self.tile_effective_show_status(tile_id)
                         .unwrap_or(leaf.show_status),
                     leaf.show_border,
@@ -5216,7 +5622,10 @@ impl Editor {
     /// shows it (the active tile's lives with the runtime).
     pub fn layout_for_buffer_named(&self, name: &str) -> Option<Arc<crate::layout::LayoutNode>> {
         let idx = self.buffer_idx_named(name)?;
-        let leaf = self.tile_root.find_leaf_by_buffer_idx(idx)?;
+        // A split-tree tile first, else a docked leaf (a footer, the titlebar).
+        let leaf = self.tile_root.find_leaf_by_buffer_idx(idx).or_else(|| {
+            self.tile_root.docked_leaves().find(|leaf| leaf.buffer_idx == idx)
+        })?;
         if leaf.id == self.active_tile {
             self.runtime.current_layout.clone()
         } else {
@@ -5952,6 +6361,7 @@ impl Editor {
                 on_close: tab.on_close,
                 on_select: tab.on_select,
                 icon: tab.icon,
+                icon_fill: tab.icon_fill,
             });
         }
         if !resolved_tabs
@@ -5961,7 +6371,6 @@ impl Editor {
             return Err(format!(
                 "tabs for '{current_name}' must include the current buffer"
             ));
-                icon_fill: tab.icon_fill,
         }
 
         if let Some(leaf) = self.tile_root.find_leaf_by_buffer_idx_mut(current_idx) {
@@ -6069,6 +6478,13 @@ impl Editor {
                 });
             // Fix up any tile leaf buffer indices that pointed past the removed slot
             Self::fix_leaf_indices(&mut self.tile_root.content, idx);
+            self.remap_stored_views_after_removal(idx);
+            self.tile_root.footers.retain(|footer| footer.leaf.buffer_idx != idx);
+            for footer in &mut self.tile_root.footers {
+                if footer.leaf.buffer_idx > idx {
+                    footer.leaf.buffer_idx -= 1;
+                }
+            }
             if self.tile_root.titlebar.as_ref().is_some_and(|leaf| leaf.buffer_idx == idx) {
                 self.unmount_titlebar();
             } else if let Some(leaf) = self.tile_root.titlebar.as_mut()
@@ -6082,7 +6498,7 @@ impl Editor {
         }
     }
 
-    fn fix_leaf_indices(node: &mut crate::tile::TileNode, removed_idx: usize) {
+    pub(super) fn fix_leaf_indices(node: &mut crate::tile::TileNode, removed_idx: usize) {
         match node {
             crate::tile::TileNode::Leaf(leaf) => {
                 if leaf.buffer_idx > removed_idx {
@@ -7037,7 +7453,7 @@ impl Editor {
 
         // A focused titlebar widget (the transport's BPM picker) sees keys
         // before the active tile; what it refuses continues below.
-        if self.handle_titlebar_focus_key(key) {
+        if self.handle_docked_focus_key(key) {
             return;
         }
 
@@ -9017,7 +9433,7 @@ impl Editor {
                 let viewport_known = rect.is_some();
                 let (cols, rows) = match rect {
                     Some(r) => metal_tile_content_viewport(
-                        &tile_body_rect(*r, !leaf.tabs.is_empty()),
+                        &leaf.content_body_rect(*r),
                         show_status,
                         leaf.show_border,
                         leaf.border_width_px,
@@ -9187,7 +9603,7 @@ impl Editor {
                     .unwrap_or(leaf.show_status);
                 let (cols, rows) = match rect {
                     Some(r) => metal_tile_content_viewport(
-                        &tile_body_rect(*r, !leaf.tabs.is_empty()),
+                        &leaf.content_body_rect(*r),
                         show_status,
                         leaf.show_border,
                         leaf.border_width_px,
@@ -10416,6 +10832,9 @@ impl Editor {
             }
         }
 
+        if let Some(prompt) = self.runtime.take_pending_palette_prompt() {
+            self.open_palette_prompt(prompt);
+        }
         if let Some(command) = self.runtime.take_pending_open_command_palette() {
             self.open_command_palette();
             if let Some(command) = command {
@@ -10478,7 +10897,9 @@ impl Editor {
         if let Some(callback) = self.runtime.take_pending_theme_pick() {
             self.start_theme_pick(callback);
         }
-        for op in self.runtime.take_pending_tile_ops() {
+        let tile_ops = self.runtime.take_pending_tile_ops();
+        let had_tile_ops = !tile_ops.is_empty();
+        for op in tile_ops {
             match op {
                 crate::runtime::TileOp::SplitRight(buf_name) => {
                     let new_buf_idx = match buf_name {
@@ -10514,7 +10935,15 @@ impl Editor {
                     self.cycle_active_tile();
                 }
                 crate::runtime::TileOp::SetLayout(spec) => {
-                    self.apply_layout_spec(spec);
+                    self.apply_set_layout(spec);
+                }
+                crate::runtime::TileOp::SelectView { name, spec } => {
+                    self.select_view(name, spec);
+                }
+                crate::runtime::TileOp::DeleteView(name) => {
+                    if let Err(error) = self.delete_view(&name) {
+                        self.minibuffer = Some(format!("delete-view: {error}"));
+                    }
                 }
                 crate::runtime::TileOp::SetTitlebar(Some(spec)) => {
                     if let Err(error) = self.mount_titlebar(spec) {
@@ -10522,6 +10951,9 @@ impl Editor {
                     }
                 }
                 crate::runtime::TileOp::SetTitlebar(None) => self.unmount_titlebar(),
+                crate::runtime::TileOp::SetBufferFooter { buffer, footer, top } => {
+                    self.set_buffer_footer(buffer, footer, top);
+                }
                 crate::runtime::TileOp::SetWindowBuffer(name) => {
                     if let Some(idx) = self.buffers.iter().position(|b| b.name == name) {
                         // A click in the side pane (an agent pane button) that
@@ -10589,6 +11021,11 @@ impl Editor {
                     }
                 }
             }
+        }
+
+        // The ops above change which buffers the tiles show.
+        if had_tile_ops {
+            self.reconcile_tile_footers();
         }
 
         if self.runtime.take_pending_window_hide_status() {
@@ -10680,6 +11117,11 @@ impl Editor {
         // hidden set and resume any newly visible deferred work.
         self.sync_visible_effect_buffers();
         self.resume_deferred_effects_for_presentation();
+        if self.view_tiles_changed {
+            self.run_view_tiles_hook();
+            // What the hook changed (the rail's icons) takes effect now.
+            self.refresh_runtime_side_effects();
+        }
 
         if scene_trace {
             eprintln!(
@@ -12372,4 +12814,43 @@ mod tests {
 
     // Tests are included from the original file — they reference super:: helpers above.
     include!("tests.rs");
+}
+
+/// The tab a dragged tile shows under the pointer.
+#[derive(Clone, Debug)]
+struct TileDragGhost {
+    label: String,
+    icon: Option<String>,
+    icon_fill: Option<crate::backend::Color>,
+    /// Where it draws (window cells), following the pointer.
+    rect: Rect,
+}
+
+/// What a `"tile"` drag's tab shows: the payload's `:label`, `:icon` and
+/// `:icon-fill`, else the buffer's name and no icon.
+fn tile_drag_tab(
+    gesture: &crate::tile::WidgetGesture,
+    buffer: &str,
+) -> (String, Option<String>, Option<crate::backend::Color>) {
+    let payload = widget_interaction::active_widget_drag(gesture).map(|(_, payload)| payload);
+    let Some(Value::Map(map)) = payload else { return (buffer.to_string(), None, None) };
+    let text = |key: &str| match map.get(key).map(|v| v.borrow().clone()) {
+        Some(Value::String(s)) | Some(Value::Keyword(s)) => Some(s),
+        _ => None,
+    };
+    let fill = map.get("icon-fill").and_then(|v| crate::ui::theme::parse_color_value(&v.borrow()));
+    (text("label").unwrap_or_else(|| buffer.to_string()), text("icon"), fill)
+}
+
+/// The buffer a `"tile"` widget drag carries (`:drag-payload (dict :buffer name)`).
+fn tile_drag_source(gesture: &crate::tile::WidgetGesture) -> Option<String> {
+    let (drag_type, payload) = widget_interaction::active_widget_drag(gesture)?;
+    if drag_type != "tile" {
+        return None;
+    }
+    let Value::Map(map) = payload else { return None };
+    match &*map.get("buffer")?.borrow() {
+        Value::String(name) => Some(name.clone()),
+        _ => None,
+    }
 }

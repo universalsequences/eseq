@@ -107,6 +107,59 @@ struct CachedAssetMetadata {
     header: Option<TensorAssetHeader>,
 }
 
+/// `set-buffer-footer` (`top` false) and `set-buffer-header` (`top` true).
+fn buffer_band_native(
+    args: Vec<Value>,
+    ctx: &mut crate::runtime::NativeContext,
+    native: &str,
+    top: bool,
+) -> crate::runtime::NativeResult {
+    let Some(Value::String(buffer)) = args.first() else {
+        return Err(format!("{native}: expected a buffer name"));
+    };
+    let footer = match args.get(1) {
+        Some(Value::String(name)) => name.clone(),
+        Some(Value::Nil) | None => {
+            ctx.set_buffer_footer(buffer.clone(), None, top);
+            return Ok(Value::Bool(true));
+        }
+        Some(other) => {
+            return Err(format!(
+                "{native}: expected a footer buffer name or nil, got {other:?}"
+            ));
+        }
+    };
+    let mut spec = crate::runtime::FooterSpec {
+        buffer: footer,
+        rows: 2.0,
+        auto_rows: false,
+        max_rows: 8.0,
+        background_color_name: None,
+    };
+    let mut rest = args.iter().skip(2);
+    while let Some(key) = rest.next() {
+        let (Value::Keyword(key), Some(value)) = (key, rest.next()) else {
+            return Err(format!("{native}: options are :keyword value pairs"));
+        };
+        match (key.as_str(), value) {
+            ("rows", Value::Number(n)) => spec.rows = (*n as f32).max(0.0),
+            ("rows", Value::Keyword(mode)) if mode == "auto" => {
+                spec.auto_rows = true;
+                spec.rows = spec.rows.min(1.0);
+            }
+            ("min-rows", Value::Number(n)) => spec.rows = (*n as f32).max(0.0),
+            ("max-rows", Value::Number(n)) => spec.max_rows = (*n as f32).max(0.0),
+            ("background-color", Value::Keyword(name) | Value::String(name)) => {
+                spec.background_color_name = Some(name.clone());
+            }
+            ("background-color", Value::Nil) => {}
+            _ => return Err(format!("{native}: bad option :{key}")),
+        }
+    }
+    ctx.set_buffer_footer(buffer.clone(), Some(spec), top);
+    Ok(Value::Bool(true))
+}
+
 fn asset_metadata_cache() -> &'static Mutex<HashMap<PathBuf, CachedAssetMetadata>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedAssetMetadata>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1168,6 +1221,23 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
     );
 
     runtime.register_native_with_docs(
+        "view-buffers",
+        "(view-buffers name)",
+        "Return the buffers view `name`'s content tiles show, in tree order (not docked headers/footers), or nil when the view has no tree yet. The editor runs the \"view-tiles-changed\" hook when the showing view's list changes.",
+        |args, ctx| {
+            let Some(Value::String(name)) = args.first() else {
+                return Err("view-buffers expects a view name".to_string());
+            };
+            Ok(match ctx.view_buffer_names(name) {
+                Some(names) => Value::List(
+                    names.into_iter().map(|n| Rc::new(RefCell::new(Value::String(n)))).collect(),
+                ),
+                None => Value::Nil,
+            })
+        },
+    );
+
+    runtime.register_native_with_docs(
         "visible-buffer-list",
         "(visible-buffer-list)",
         "Return the names of buffers currently shown in a tile, sorted by name.",
@@ -1679,6 +1749,47 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
     );
 
     runtime.register_native_with_docs(
+        "palette-prompt",
+        "(palette-prompt title &key placeholder on-submit actions)",
+        "Open the command palette as a text prompt titled `title` (the badge in the field). Enter with text calls `on-submit` with it; Enter on an empty field runs the highlighted entry of `actions`, a list of (dict :label \"…\" :on-select (lambda () …)). `placeholder` is shown in the empty field, e.g. the current name for a rename. Esc closes it. Example: (palette-prompt \"Rename\" :placeholder name :on-submit (lambda (text) (rename! text)) :actions (list (dict :label \"Restore Default Title\" :on-select reset!)))",
+        |args, ctx| {
+            let Some(Value::String(title)) = args.first() else {
+                return Err("palette-prompt expects a title string".to_string());
+            };
+            let mut prompt = crate::runtime::PalettePrompt {
+                title: title.clone(),
+                placeholder: String::new(),
+                on_submit: Value::Nil,
+                actions: Vec::new(),
+            };
+            let mut rest = args[1..].iter();
+            while let Some(key) = rest.next() {
+                let value = rest.next().cloned().unwrap_or(Value::Nil);
+                match (key, value) {
+                    (Value::Keyword(key), Value::String(text)) if key == "placeholder" => prompt.placeholder = text,
+                    (Value::Keyword(key), _) if key == "placeholder" => {}
+                    (Value::Keyword(key), callback) if key == "on-submit" => prompt.on_submit = callback,
+                    (Value::Keyword(key), Value::List(items)) if key == "actions" => {
+                        for item in items.iter() {
+                            let Value::Map(map) = &*item.borrow() else { continue };
+                            let label = match map.get("label").map(|v| v.borrow().clone()) {
+                                Some(Value::String(label)) => label,
+                                _ => continue,
+                            };
+                            let action = map.get("on-select").map(|v| v.borrow().clone()).unwrap_or(Value::Nil);
+                            prompt.actions.push((label, action));
+                        }
+                    }
+                    (Value::Keyword(key), Value::Nil) if key == "actions" => {}
+                    (key, _) => return Err(format!("palette-prompt: unexpected argument {key:?}")),
+                }
+            }
+            ctx.open_palette_prompt(prompt);
+            Ok(Value::Bool(true))
+        },
+    );
+
+    runtime.register_native_with_docs(
         "other-window",
         "(other-window)",
         "Cycle focus to the next tile (C-x o).",
@@ -1701,12 +1812,53 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
     );
 
     runtime.register_native_with_docs(
+        "select-view",
+        "(select-view name &optional spec)",
+        "Show the view NAME: a whole window layout kept under a name, like a\n\
+         terminal multiplexer's tab. Buffers are shared by every view; each view\n\
+         keeps its own splits and tile state, and the view being left comes back\n\
+         untouched. The first time, SPEC (a set-layout spec) builds it; without\n\
+         one it is a single tile showing the current buffer. A SPEC for a view\n\
+         that already has a layout rebuilds it. The startup view is \"main\": set-layout\n\
+         always targets main, and while another view shows, the last set-layout\n\
+         waits until main comes back.",
+        |args, ctx| {
+            let name = match args.first() {
+                Some(Value::String(name)) => name.clone(),
+                other => return Err(format!("select-view: expected a view name, got {other:?}")),
+            };
+            let spec = match args.get(1) {
+                None | Some(Value::Nil) => None,
+                Some(spec) => Some(parse_layout_spec(spec).map_err(|e| format!("select-view: {e}"))?),
+            };
+            ctx.select_view(name, spec);
+            Ok(Value::Bool(true))
+        },
+    );
+
+    runtime.register_native_with_docs(
+        "delete-view",
+        "(delete-view name)",
+        "Forget the view NAME and its layout. The view showing cannot be deleted.",
+        |args, ctx| {
+            let Some(Value::String(name)) = args.first() else {
+                return Err("delete-view: expected a view name".to_string());
+            };
+            ctx.delete_view(name.clone());
+            Ok(Value::Bool(true))
+        },
+    );
+
+    runtime.register_native_with_docs(
         "set-titlebar",
-        "(set-titlebar buffer &key height background-color)",
+        "(set-titlebar buffer &key height background-color corner)",
         "Show a UI buffer in the window's titlebar band, beside the native window\n\
          buttons, or clear the band with nil. :height is the band height in cells\n\
          (the native titlebar band is the floor; without native chrome it is the\n\
-         strip's height). :background-color is a theme color name. The titlebar\n\
+         strip's height). :background-color is a theme color name. With\n\
+         :corner true the band only spans the tiles under the window buttons\n\
+         (a sidebar column) and every other tile runs to the window's top edge,\n\
+         its own top level with the buttons. The titlebar\n\
          is not a tile: it never becomes the active tile, and a focused input\n\
          widget in it sees keys first until Enter, Escape, Tab, or a click elsewhere.",
         |args, ctx| {
@@ -1724,6 +1876,7 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
                 buffer,
                 height: 0.0,
                 background_color_name: None,
+                corner: false,
             };
             let mut rest = args.iter().skip(1);
             while let Some(key) = rest.next() {
@@ -1736,12 +1889,42 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
                         spec.background_color_name = Some(name.clone());
                     }
                     ("background-color", Value::Nil) => {}
+                    ("corner", Value::Bool(on)) => spec.corner = *on,
+                    ("corner", Value::Nil) => spec.corner = false,
                     _ => return Err(format!("set-titlebar: bad option :{key}")),
                 }
             }
             ctx.set_titlebar(Some(spec));
             Ok(Value::Bool(true))
         },
+    );
+
+    runtime.register_native_with_docs(
+        "set-buffer-footer",
+        "(set-buffer-footer buffer footer-buffer &key rows min-rows max-rows background-color)",
+        "Dock a UI buffer as the footer of another: every tile showing BUFFER\n\
+         gives the bottom :rows cells of its content area (inside its own\n\
+         border) to FOOTER-BUFFER. The footer never scrolls with BUFFER, whose\n\
+         view scrolls in the space above it. nil for FOOTER-BUFFER clears the\n\
+         footer. :rows is the band height in cells, or :auto to fit the\n\
+         footer's content between :min-rows and :max-rows (give the footer's\n\
+         root no :height :fill, or it never shrinks).\n\
+         :background-color is a theme color name. The footer is not a\n\
+         tile: a click in it makes the host tile active, so keys keep going to\n\
+         BUFFER; a focused input widget in it sees keys first until Enter,\n\
+         Escape, Tab, or a click elsewhere. A buffer already showing in a tile\n\
+         of its own is not docked.",
+        |args, ctx| buffer_band_native(args, ctx, "set-buffer-footer", false),
+    );
+
+    runtime.register_native_with_docs(
+        "set-buffer-header",
+        "(set-buffer-header buffer header-buffer &key rows min-rows max-rows background-color)",
+        "Dock a UI buffer as the header of another: `set-buffer-footer`'s twin,\n\
+         in the top band of every tile showing BUFFER (under its tab strip,\n\
+         inside its border). BUFFER's view scrolls beneath it. Same options;\n\
+         nil for HEADER-BUFFER clears it. A buffer can have both.",
+        |args, ctx| buffer_band_native(args, ctx, "set-buffer-header", true),
     );
 
     runtime.register_native_with_docs(
@@ -1756,260 +1939,8 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
          a split's panes; on the root split it is also the margin to the window\n\
          edges unless :outer-gap gives that margin separately.",
         |args, ctx| {
-            use crate::runtime::LayoutSpec;
-
-            fn parse_spec(val: &Value) -> Result<LayoutSpec, String> {
-                match val {
-                    Value::String(s) => Ok(LayoutSpec::Buffer {
-                        name: s.clone(),
-                        tabs: Vec::new(),
-                        hide_status: false,
-                        borderless: false,
-                        border_width_px: 2.0,
-                        border_radius_px: 0.0,
-                        background_color: None,
-                        background_color_name: None,
-                        min_width: None,
-                        min_height: None,
-                        max_width: None,
-                        max_height: None,
-                        collapse_threshold: None,
-                        on_collapse: None,
-                    }),
-                    Value::List(items)
-                        if !items.is_empty()
-                            && matches!(&*items[0].borrow(), Value::Keyword(k) if k == "buf") =>
-                    {
-                        // (:buf "name" :hide-status true :min-width 20 :min-height 10)
-                        let name = items
-                            .get(1)
-                            .and_then(|v| match &*v.borrow() {
-                                Value::String(s) => Some(s.clone()),
-                                _ => None,
-                            })
-                            .ok_or("(:buf ...) requires a buffer name string")?;
-                        let mut hide_status = false;
-                        let mut borderless = false;
-                        let mut border_width_px = 2.0f32;
-                        let mut border_radius_px = 0.0f32;
-                        let mut background_color = None;
-                        let mut background_color_name = None;
-                        let mut min_width: Option<f32> = None;
-                        let mut min_height: Option<f32> = None;
-                        let mut max_width: Option<f32> = None;
-                        let mut max_height: Option<f32> = None;
-                        let mut collapse_threshold: Option<f32> = None;
-                        let mut on_collapse = None;
-                        let mut tabs: Vec<LayoutTabSpec> = Vec::new();
-                        let mut i = 2;
-                        while i < items.len() {
-                            if let Value::Keyword(k) = &*items[i].borrow() {
-                                let key = k.clone();
-                                i += 1;
-                                if i < items.len() {
-                                    let v = items[i].borrow();
-                                    match key.as_str() {
-                                        "hide-status" => match &*v {
-                                            Value::Bool(b) => hide_status = *b,
-                                            Value::Symbol(s) if s == "true" => hide_status = true,
-                                            Value::Symbol(s) if s == "false" => hide_status = false,
-                                            _ => {}
-                                        },
-                                        "borderless" => match &*v {
-                                            Value::Bool(b) => borderless = *b,
-                                            Value::Symbol(s) if s == "true" => borderless = true,
-                                            Value::Symbol(s) if s == "false" => borderless = false,
-                                            _ => {}
-                                        },
-                                        "border-radius" => {
-                                            if let Value::Number(n) = &*v {
-                                                border_radius_px = (*n as f32).max(0.0)
-                                            }
-                                        }
-                                        "border-width" => {
-                                            if let Value::Number(n) = &*v {
-                                                border_width_px = (*n as f32).max(0.0)
-                                            }
-                                        }
-                                        "background-color" => match &*v {
-                                            Value::Keyword(name) | Value::String(name) => {
-                                                background_color_name = Some(name.clone());
-                                            }
-                                            _ => {
-                                                background_color =
-                                                    crate::theme::parse_color_value(&v);
-                                                background_color_name = None;
-                                            }
-                                        },
-                                        "min-width" => {
-                                            if let Value::Number(n) = &*v {
-                                                min_width = Some(*n as f32)
-                                            }
-                                        }
-                                        "min-height" => {
-                                            if let Value::Number(n) = &*v {
-                                                min_height = Some(*n as f32)
-                                            }
-                                        }
-                                        "max-width" => {
-                                            if let Value::Number(n) = &*v {
-                                                max_width = Some(*n as f32)
-                                            }
-                                        }
-                                        "max-height" => {
-                                            if let Value::Number(n) = &*v {
-                                                max_height = Some(*n as f32)
-                                            }
-                                        }
-                                        "collapse-threshold" => {
-                                            if let Value::Number(n) = &*v {
-                                                if !(0.0..=1.0).contains(n) {
-                                                    return Err(
-                                                        ":collapse-threshold must be between 0 and 1"
-                                                            .into(),
-                                                    );
-                                                }
-                                                collapse_threshold = Some(*n as f32);
-                                            } else {
-                                                return Err(
-                                                    ":collapse-threshold expects a number".into(),
-                                                );
-                                            }
-                                        }
-                                        "on-collapse" => on_collapse = Some((*v).clone()),
-                                        "tabs" => {
-                                            tabs = parse_layout_tabs(&v, &name)?;
-                                        }
-                                        _ => return Err(format!("unknown :buf option :{key}")),
-                                    }
-                                }
-                            }
-                            i += 1;
-                        }
-                        if collapse_threshold.is_some() != on_collapse.is_some() {
-                            return Err(
-                                ":collapse-threshold and :on-collapse must be provided together"
-                                    .into(),
-                            );
-                        }
-                        Ok(LayoutSpec::Buffer {
-                            name,
-                            tabs,
-                            hide_status,
-                            borderless,
-                            border_width_px,
-                            border_radius_px,
-                            background_color,
-                            background_color_name,
-                            min_width,
-                            min_height,
-                            max_width,
-                            max_height,
-                            collapse_threshold,
-                            on_collapse,
-                        })
-                    }
-                    Value::List(items) => {
-                        if items.is_empty() {
-                            return Err("empty layout spec".into());
-                        }
-                        let first = items[0].borrow();
-                        let dir = match &*first {
-                            Value::Keyword(k) if k == "rows" => "rows",
-                            Value::Keyword(k) if k == "cols" => "cols",
-                            _ => return Err("layout list must start with :rows or :cols".into()),
-                        };
-                        // Parse optional split options, then alternating ratio/spec pairs:
-                        // (:rows :gap 1 0.7 spec1 0.3 spec2)
-                        let mut panes = Vec::new();
-                        let mut i = 1;
-                        let mut gap = 0.0f32;
-                        let mut outer_gap = None;
-                        let mut remember = None;
-                        while i < items.len() {
-                            if let Value::Keyword(k) = &*items[i].borrow() {
-                                let key = k.clone();
-                                i += 1;
-                                if i >= items.len() {
-                                    return Err(format!("expected value after :{key}"));
-                                }
-                                match key.as_str() {
-                                    "gap" => {
-                                        let gap_val = items[i].borrow();
-                                        match &*gap_val {
-                                            Value::Number(n) => gap = (*n as f32).max(0.0),
-                                            _ => return Err(":gap expects a number".into()),
-                                        }
-                                        i += 1;
-                                        continue;
-                                    }
-                                    "outer-gap" => {
-                                        let gap_val = items[i].borrow();
-                                        match &*gap_val {
-                                            Value::Number(n) => {
-                                                outer_gap = Some((*n as f32).max(0.0))
-                                            }
-                                            _ => return Err(":outer-gap expects a number".into()),
-                                        }
-                                        i += 1;
-                                        continue;
-                                    }
-                                    "remember" => {
-                                        let remember_val = items[i].borrow();
-                                        match &*remember_val {
-                                            Value::String(key) if !key.is_empty() => {
-                                                remember = Some(key.clone())
-                                            }
-                                            _ => {
-                                                return Err(
-                                                    ":remember expects a non-empty string".into()
-                                                );
-                                            }
-                                        }
-                                        i += 1;
-                                        continue;
-                                    }
-                                    _ => return Err(format!("unknown layout option :{key}")),
-                                }
-                            }
-                            let ratio_val = items[i].borrow();
-                            let ratio = match &*ratio_val {
-                                Value::Number(n) => *n as f32,
-                                _ => return Err(format!("expected ratio number at position {i}")),
-                            };
-                            drop(ratio_val);
-                            i += 1;
-                            if i >= items.len() {
-                                return Err("expected spec after ratio".into());
-                            }
-                            let spec = parse_spec(&items[i].borrow())?;
-                            panes.push((ratio, spec));
-                            i += 1;
-                        }
-                        if panes.is_empty() {
-                            return Err("no panes in layout spec".into());
-                        }
-                        Ok(match dir {
-                            "rows" => LayoutSpec::Rows {
-                                gap,
-                                outer_gap,
-                                remember,
-                                panes,
-                            },
-                            _ => LayoutSpec::Cols {
-                                gap,
-                                outer_gap,
-                                remember,
-                                panes,
-                            },
-                        })
-                    }
-                    _ => Err("layout spec must be a string or list".into()),
-                }
-            }
-
             let spec_val = args.first().ok_or("set-layout: expected spec argument")?;
-            let spec = parse_spec(spec_val).map_err(|e| format!("set-layout: {e}"))?;
+            let spec = parse_layout_spec(spec_val).map_err(|e| format!("set-layout: {e}"))?;
             ctx.set_layout(spec);
             Ok(Value::Bool(true))
         },
@@ -3143,4 +3074,256 @@ fn register_theme_editor_natives(runtime: &mut Runtime) {
             Ok(Value::Bool(true))
         },
     );
+}
+
+/// Parse a `set-layout` spec (also `select-view`'s).
+pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpec, String> {
+    use crate::runtime::LayoutSpec;
+    match val {
+        Value::String(s) => Ok(LayoutSpec::Buffer {
+            name: s.clone(),
+            tabs: Vec::new(),
+            hide_status: false,
+            borderless: false,
+            border_width_px: 2.0,
+            border_radius_px: 0.0,
+            background_color: None,
+            background_color_name: None,
+            min_width: None,
+            min_height: None,
+            max_width: None,
+            max_height: None,
+            collapse_threshold: None,
+            on_collapse: None,
+        }),
+        Value::List(items)
+            if !items.is_empty()
+                && matches!(&*items[0].borrow(), Value::Keyword(k) if k == "buf") =>
+        {
+            // (:buf "name" :hide-status true :min-width 20 :min-height 10)
+            let name = items
+                .get(1)
+                .and_then(|v| match &*v.borrow() {
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .ok_or("(:buf ...) requires a buffer name string")?;
+            let mut hide_status = false;
+            let mut borderless = false;
+            let mut border_width_px = 2.0f32;
+            let mut border_radius_px = 0.0f32;
+            let mut background_color = None;
+            let mut background_color_name = None;
+            let mut min_width: Option<f32> = None;
+            let mut min_height: Option<f32> = None;
+            let mut max_width: Option<f32> = None;
+            let mut max_height: Option<f32> = None;
+            let mut collapse_threshold: Option<f32> = None;
+            let mut on_collapse = None;
+            let mut tabs: Vec<LayoutTabSpec> = Vec::new();
+            let mut i = 2;
+            while i < items.len() {
+                if let Value::Keyword(k) = &*items[i].borrow() {
+                    let key = k.clone();
+                    i += 1;
+                    if i < items.len() {
+                        let v = items[i].borrow();
+                        match key.as_str() {
+                            "hide-status" => match &*v {
+                                Value::Bool(b) => hide_status = *b,
+                                Value::Symbol(s) if s == "true" => hide_status = true,
+                                Value::Symbol(s) if s == "false" => hide_status = false,
+                                _ => {}
+                            },
+                            "borderless" => match &*v {
+                                Value::Bool(b) => borderless = *b,
+                                Value::Symbol(s) if s == "true" => borderless = true,
+                                Value::Symbol(s) if s == "false" => borderless = false,
+                                _ => {}
+                            },
+                            "border-radius" => {
+                                if let Value::Number(n) = &*v {
+                                    border_radius_px = (*n as f32).max(0.0)
+                                }
+                            }
+                            "border-width" => {
+                                if let Value::Number(n) = &*v {
+                                    border_width_px = (*n as f32).max(0.0)
+                                }
+                            }
+                            "background-color" => match &*v {
+                                Value::Keyword(name) | Value::String(name) => {
+                                    background_color_name = Some(name.clone());
+                                }
+                                _ => {
+                                    background_color =
+                                        crate::theme::parse_color_value(&v);
+                                    background_color_name = None;
+                                }
+                            },
+                            "min-width" => {
+                                if let Value::Number(n) = &*v {
+                                    min_width = Some(*n as f32)
+                                }
+                            }
+                            "min-height" => {
+                                if let Value::Number(n) = &*v {
+                                    min_height = Some(*n as f32)
+                                }
+                            }
+                            "max-width" => {
+                                if let Value::Number(n) = &*v {
+                                    max_width = Some(*n as f32)
+                                }
+                            }
+                            "max-height" => {
+                                if let Value::Number(n) = &*v {
+                                    max_height = Some(*n as f32)
+                                }
+                            }
+                            "collapse-threshold" => {
+                                if let Value::Number(n) = &*v {
+                                    if !(0.0..=1.0).contains(n) {
+                                        return Err(
+                                            ":collapse-threshold must be between 0 and 1"
+                                                .into(),
+                                        );
+                                    }
+                                    collapse_threshold = Some(*n as f32);
+                                } else {
+                                    return Err(
+                                        ":collapse-threshold expects a number".into(),
+                                    );
+                                }
+                            }
+                            "on-collapse" => on_collapse = Some((*v).clone()),
+                            "tabs" => {
+                                tabs = parse_layout_tabs(&v, &name)?;
+                            }
+                            _ => return Err(format!("unknown :buf option :{key}")),
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if collapse_threshold.is_some() != on_collapse.is_some() {
+                return Err(
+                    ":collapse-threshold and :on-collapse must be provided together"
+                        .into(),
+                );
+            }
+            Ok(LayoutSpec::Buffer {
+                name,
+                tabs,
+                hide_status,
+                borderless,
+                border_width_px,
+                border_radius_px,
+                background_color,
+                background_color_name,
+                min_width,
+                min_height,
+                max_width,
+                max_height,
+                collapse_threshold,
+                on_collapse,
+            })
+        }
+        Value::List(items) => {
+            if items.is_empty() {
+                return Err("empty layout spec".into());
+            }
+            let first = items[0].borrow();
+            let dir = match &*first {
+                Value::Keyword(k) if k == "rows" => "rows",
+                Value::Keyword(k) if k == "cols" => "cols",
+                _ => return Err("layout list must start with :rows or :cols".into()),
+            };
+            // Parse optional split options, then alternating ratio/spec pairs:
+            // (:rows :gap 1 0.7 spec1 0.3 spec2)
+            let mut panes = Vec::new();
+            let mut i = 1;
+            let mut gap = 0.0f32;
+            let mut outer_gap = None;
+            let mut remember = None;
+            while i < items.len() {
+                if let Value::Keyword(k) = &*items[i].borrow() {
+                    let key = k.clone();
+                    i += 1;
+                    if i >= items.len() {
+                        return Err(format!("expected value after :{key}"));
+                    }
+                    match key.as_str() {
+                        "gap" => {
+                            let gap_val = items[i].borrow();
+                            match &*gap_val {
+                                Value::Number(n) => gap = (*n as f32).max(0.0),
+                                _ => return Err(":gap expects a number".into()),
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        "outer-gap" => {
+                            let gap_val = items[i].borrow();
+                            match &*gap_val {
+                                Value::Number(n) => {
+                                    outer_gap = Some((*n as f32).max(0.0))
+                                }
+                                _ => return Err(":outer-gap expects a number".into()),
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        "remember" => {
+                            let remember_val = items[i].borrow();
+                            match &*remember_val {
+                                Value::String(key) if !key.is_empty() => {
+                                    remember = Some(key.clone())
+                                }
+                                _ => {
+                                    return Err(
+                                        ":remember expects a non-empty string".into()
+                                    );
+                                }
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        _ => return Err(format!("unknown layout option :{key}")),
+                    }
+                }
+                let ratio_val = items[i].borrow();
+                let ratio = match &*ratio_val {
+                    Value::Number(n) => *n as f32,
+                    _ => return Err(format!("expected ratio number at position {i}")),
+                };
+                drop(ratio_val);
+                i += 1;
+                if i >= items.len() {
+                    return Err("expected spec after ratio".into());
+                }
+                let spec = parse_layout_spec(&items[i].borrow())?;
+                panes.push((ratio, spec));
+                i += 1;
+            }
+            if panes.is_empty() {
+                return Err("no panes in layout spec".into());
+            }
+            Ok(match dir {
+                "rows" => LayoutSpec::Rows {
+                    gap,
+                    outer_gap,
+                    remember,
+                    panes,
+                },
+                _ => LayoutSpec::Cols {
+                    gap,
+                    outer_gap,
+                    remember,
+                    panes,
+                },
+            })
+        }
+        _ => Err("layout spec must be a string or list".into()),
+    }
 }

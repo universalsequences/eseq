@@ -114,6 +114,13 @@ pub struct TileLeaf {
     pub buffer_idx: usize,
     pub tabs: Vec<TileBufferTab>,
     pub selected_tab: Option<usize>,
+    /// Rows at the bottom of this tile's content area given to its footer
+    /// (`set-buffer-footer`); 0 without one. The tile's chrome still frames
+    /// the whole body, so the footer sits inside the same card.
+    pub footer_rows: f32,
+    /// Rows at the top of the content area given to its header
+    /// (`set-buffer-header`), the footer's twin.
+    pub header_rows: f32,
     pub show_status: bool,
     pub show_border: bool,
     /// Pixel width for Metal tile borders. TUI rendering ignores this.
@@ -179,11 +186,23 @@ pub struct TileLeaf {
 pub struct TileTree {
     pub content: TileNode,
     pub titlebar: Option<TileLeaf>,
+    /// Footer leaves (`set-buffer-footer`), each docked in the bottom band
+    /// of the content leaf `host`. Like the titlebar they are real leaves
+    /// outside the split tree, and never the active tile.
+    pub footers: Vec<TileFooter>,
+}
+
+/// A footer leaf and the content leaf whose bottom band it fills.
+pub struct TileFooter {
+    pub host: TileId,
+    pub leaf: TileLeaf,
+    /// A header: docked in the host's top band instead of its bottom one.
+    pub top: bool,
 }
 
 impl TileTree {
     pub fn new(content: TileNode) -> Self {
-        Self { content, titlebar: None }
+        Self { content, titlebar: None, footers: Vec::new() }
     }
 
     pub fn titlebar_id(&self) -> Option<TileId> {
@@ -194,23 +213,64 @@ impl TileTree {
         self.titlebar_id() == Some(id)
     }
 
+    /// The content leaf a footer leaf is docked in.
+    pub fn footer_host(&self, id: TileId) -> Option<TileId> {
+        self.footers.iter().find(|footer| footer.leaf.id == id).map(|footer| footer.host)
+    }
+
+    /// The footer leaf docked in a content leaf.
+    pub fn footer_of(&self, host: TileId) -> Option<TileId> {
+        self.band_of(host, false)
+    }
+
+    /// The header leaf docked in a content leaf.
+    pub fn header_of(&self, host: TileId) -> Option<TileId> {
+        self.band_of(host, true)
+    }
+
+    fn band_of(&self, host: TileId, top: bool) -> Option<TileId> {
+        self.footers
+            .iter()
+            .find(|footer| footer.host == host && footer.top == top)
+            .map(|footer| footer.leaf.id)
+    }
+
+    /// A leaf outside the split tree: the titlebar or a footer. Docked
+    /// leaves take input without ever becoming the active tile.
+    pub fn is_docked(&self, id: TileId) -> bool {
+        self.is_titlebar(id) || self.footer_host(id).is_some()
+    }
+
+    /// Docked leaves, footers first.
+    pub fn docked_leaves(&self) -> impl Iterator<Item = &TileLeaf> {
+        self.footers.iter().map(|footer| &footer.leaf).chain(self.titlebar.as_ref())
+    }
+
+    pub fn docked_leaves_mut(&mut self) -> impl Iterator<Item = &mut TileLeaf> {
+        self.footers.iter_mut().map(|footer| &mut footer.leaf).chain(self.titlebar.as_mut())
+    }
+
     pub fn find_leaf(&self, id: TileId) -> Option<&TileLeaf> {
-        match &self.titlebar {
-            Some(leaf) if leaf.id == id => Some(leaf),
-            _ => self.content.find_leaf(id),
-        }
+        self.docked_leaves()
+            .find(|leaf| leaf.id == id)
+            .or_else(|| self.content.find_leaf(id))
     }
 
     pub fn find_leaf_mut(&mut self, id: TileId) -> Option<&mut TileLeaf> {
-        match &mut self.titlebar {
-            Some(leaf) if leaf.id == id => Some(leaf),
-            _ => self.content.find_leaf_mut(id),
+        if let Some(leaf) = self.titlebar.as_mut().filter(|leaf| leaf.id == id) {
+            return Some(leaf);
         }
+        if let Some(footer) = self.footers.iter_mut().find(|footer| footer.leaf.id == id) {
+            return Some(&mut footer.leaf);
+        }
+        self.content.find_leaf_mut(id)
     }
 
-    /// Every visible leaf: the split tree's in order, then the titlebar.
+    /// Every visible leaf: the split tree's in order, then each footer (so a
+    /// footer draws over its host), then the titlebar.
     pub fn leaf_ids(&self) -> Vec<TileId> {
         let mut ids = self.content.leaf_ids();
+        ids.extend(self.footers.iter().map(|footer| footer.leaf.id));
         ids.extend(self.titlebar_id());
         ids
     }
@@ -222,7 +282,7 @@ impl TileTree {
 
     pub fn clear_focus_except(&mut self, keep_id: TileId) {
         self.content.clear_focus_except(keep_id);
-        if let Some(leaf) = self.titlebar.as_mut().filter(|leaf| leaf.id != keep_id) {
+        for leaf in self.docked_leaves_mut().filter(|leaf| leaf.id != keep_id) {
             leaf.focused_widget_id = None;
             leaf.focused_widget_node = None;
         }
@@ -344,6 +404,12 @@ impl TileLeaf {
         self.layout_index.as_ref()
     }
 
+    /// This tile's body less its tab strip and footer band: where its own
+    /// content goes. See `tile_content_body_rect`.
+    pub fn content_body_rect(&self, rect: Rect) -> Rect {
+        tile_content_body_rect(rect, !self.tabs.is_empty(), self.header_rows, self.footer_rows)
+    }
+
     pub fn new(id: TileId, buffer_idx: usize) -> Self {
         Self {
             id,
@@ -365,6 +431,8 @@ impl TileLeaf {
             focused_widget_id: None,
             focused_widget_node: None,
             consumed_auto_focus: None,
+            footer_rows: 0.0,
+            header_rows: 0.0,
             widget_scroll_top: 0.0,
             widget_viewport_width: 0.0,
             widget_viewport_height: 0.0,
@@ -399,6 +467,23 @@ pub fn tile_body_rect(rect: Rect, has_tabs: bool) -> Rect {
     }
 }
 
+/// The part of a tile's body its own content is laid out in: the body less
+/// the footer band at its bottom. Chrome still frames the full body.
+pub fn tile_content_body_rect(
+    rect: Rect,
+    has_tabs: bool,
+    header_rows: f32,
+    footer_rows: f32,
+) -> Rect {
+    let body = tile_body_rect(rect, has_tabs);
+    let header = header_rows.max(0.0).min(body.height);
+    Rect {
+        row: body.row + header,
+        height: (body.height - header - footer_rows.max(0.0)).max(0.0),
+        ..body
+    }
+}
+
 pub fn tile_tab_layouts(
     rect: Rect,
     tabs: &[TileBufferTab],
@@ -426,7 +511,6 @@ pub fn tile_tab_layouts_with_hover(
     tabs.iter()
         .enumerate()
         .map(|(index, tab)| {
-            let is_selected = index == selected;
             let col = rect.col + TILE_TAB_HORIZONTAL_INSET + tab_width * index as f32;
             let tab_rect = Rect {
                 row: rect.row + TILE_TAB_TOP_INSET,
@@ -434,70 +518,95 @@ pub fn tile_tab_layouts_with_hover(
                 width: tab_width,
                 height: TILE_TAB_STRIP_HEIGHT,
             };
-            let tab_right = tab_rect.col + tab_rect.width;
-            // The close button sits at the tab's right end and only shows
-            // (and only takes room from the label) while the tab is hovered.
-            let close_rect = tab.on_close.as_ref().map(|_| {
-                let width = TILE_TAB_CLOSE_WIDTH.min(tab_rect.width);
-                let right_inset =
-                    TILE_TAB_CLOSE_RIGHT_INSET.min((tab_rect.width - width).max(0.0) * 0.5);
-                Rect {
-                    row: tab_rect.row,
-                    col: (tab_right - right_inset - width).max(tab_rect.col),
-                    width,
-                    height: tab_rect.height,
-                }
-            });
-            let close_visible = close_rect.is_some() && hovered_tab == Some(index);
-            // Narrow tabs give up padding before they give up the icon.
-            let pad_scale = (tab_rect.width / TILE_TAB_FULL_PAD_WIDTH).min(1.0);
-            let content_right = if close_visible {
-                tab_right - TILE_TAB_CLOSE_RESERVED_WIDTH.min(tab_rect.width)
-            } else {
-                tab_right - TILE_TAB_PAD_RIGHT * pad_scale
-            };
-            let mut content_left = tab_rect.col + TILE_TAB_PAD_LEFT * pad_scale;
-            let icon_width =
-                TILE_TAB_ICON_RESERVED_WIDTH.min((content_right - content_left).max(0.0));
-            let icon_slot = Rect {
-                row: tab_rect.row,
-                col: content_left,
-                width: (icon_width - TILE_TAB_ICON_GAP).max(0.0),
-                height: tab_rect.height,
-            };
-            content_left += icon_width;
-            let label_rect = Rect {
-                row: tab_rect.row,
-                col: content_left,
-                width: (content_right - content_left).max(0.0),
-                height: tab_rect.height,
-            };
-            // A sliver of a first letter reads as noise: drop the label.
-            let label = if label_rect.width < TILE_TAB_MIN_LABEL_WIDTH {
-                String::new()
-            } else {
-                tab.label.clone()
-            };
-            TileTabLayout {
-                index,
-                label,
-                rect: tab_rect,
-                label_rect,
-                icon: tab.icon.clone(),
-                icon_fill: tab.icon_fill,
-                icon_slot,
-                close_rect,
-                close_visible,
-                hovered: hovered_tab == Some(index),
-                selected: is_selected,
-                separator_after: index + 1 < tabs.len()
-                    && !is_selected
-                    && index + 1 != selected
-                    && hovered_tab != Some(index)
-                    && hovered_tab != Some(index + 1),
-            }
+            let mut layout = tile_tab_layout_in(
+                tab_rect,
+                &tab.label,
+                tab.icon.clone(),
+                tab.icon_fill,
+                tab.on_close.is_some(),
+                index == selected,
+                hovered_tab == Some(index),
+            );
+            layout.index = index;
+            layout.separator_after = index + 1 < tabs.len()
+                && index != selected
+                && index + 1 != selected
+                && hovered_tab != Some(index)
+                && hovered_tab != Some(index + 1);
+            layout
         })
         .collect()
+}
+
+/// One tab's content inside `tab_rect`: the icon slot, the label and the
+/// close button, exactly as a tile's tab strip places them. The `tab`
+/// widget draws a lone tab with this, so a Lisp tab looks like a tile tab.
+/// `index` is 0 and `separator_after` false; a strip sets both.
+pub fn tile_tab_layout_in(
+    tab_rect: Rect,
+    label: &str,
+    icon: Option<String>,
+    icon_fill: Option<Color>,
+    closable: bool,
+    selected: bool,
+    hovered: bool,
+) -> TileTabLayout {
+    let tab_right = tab_rect.col + tab_rect.width;
+    // The close button sits at the tab's right end and only shows
+    // (and only takes room from the label) while the tab is hovered.
+    let close_rect = closable.then(|| {
+        let width = TILE_TAB_CLOSE_WIDTH.min(tab_rect.width);
+        let right_inset = TILE_TAB_CLOSE_RIGHT_INSET.min((tab_rect.width - width).max(0.0) * 0.5);
+        Rect {
+            row: tab_rect.row,
+            col: (tab_right - right_inset - width).max(tab_rect.col),
+            width,
+            height: tab_rect.height,
+        }
+    });
+    let close_visible = close_rect.is_some() && hovered;
+    // Narrow tabs give up padding before they give up the icon.
+    let pad_scale = (tab_rect.width / TILE_TAB_FULL_PAD_WIDTH).min(1.0);
+    let content_right = if close_visible {
+        tab_right - TILE_TAB_CLOSE_RESERVED_WIDTH.min(tab_rect.width)
+    } else {
+        tab_right - TILE_TAB_PAD_RIGHT * pad_scale
+    };
+    let mut content_left = tab_rect.col + TILE_TAB_PAD_LEFT * pad_scale;
+    let icon_width = TILE_TAB_ICON_RESERVED_WIDTH.min((content_right - content_left).max(0.0));
+    let icon_slot = Rect {
+        row: tab_rect.row,
+        col: content_left,
+        width: (icon_width - TILE_TAB_ICON_GAP).max(0.0),
+        height: tab_rect.height,
+    };
+    content_left += icon_width;
+    let label_rect = Rect {
+        row: tab_rect.row,
+        col: content_left,
+        width: (content_right - content_left).max(0.0),
+        height: tab_rect.height,
+    };
+    // A sliver of a first letter reads as noise: drop the label.
+    let label = if label_rect.width < TILE_TAB_MIN_LABEL_WIDTH {
+        String::new()
+    } else {
+        label.to_string()
+    };
+    TileTabLayout {
+        index: 0,
+        label,
+        rect: tab_rect,
+        label_rect,
+        icon,
+        icon_fill,
+        icon_slot,
+        close_rect,
+        close_visible,
+        hovered,
+        selected,
+        separator_after: false,
+    }
 }
 
 #[cfg(test)]
@@ -516,6 +625,35 @@ mod tests {
     }
 
     const RECT: Rect = Rect { row: 10.0, col: 0.0, width: 80.0, height: 20.0 };
+
+    #[test]
+    fn a_leaf_moves_whole_beside_another() {
+        let leaf = |id, buffer| TileNode::Leaf(TileLeaf::new(id, buffer));
+        let mut tree = TileNode::Split(TileSplit {
+            id: 10, dir: SplitDir::Vertical, ratio: 0.5, gap: 1.0, remember_key: None,
+            a: Box::new(leaf(1, 0)),
+            b: Box::new(TileNode::Split(TileSplit {
+                id: 11, dir: SplitDir::Horizontal, ratio: 0.5, gap: 1.0, remember_key: None,
+                a: Box::new(leaf(2, 1)),
+                b: Box::new(leaf(3, 2)),
+            })),
+        });
+        let (mut moved, gap) = tree.take_leaf(3).expect("taken");
+        moved.show_status = false;
+        assert_eq!(gap, 1.0);
+        assert_eq!(tree.leaf_ids(), [1, 2]);
+        assert!(tree.insert_beside(1, moved, TileDropEdge::Left, 12, gap).is_ok());
+        assert_eq!(tree.leaf_ids(), [3, 1, 2]);
+        assert!(!tree.find_leaf(3).unwrap().show_status, "the leaf keeps its chrome");
+    }
+
+    #[test]
+    fn the_nearest_edge_picks_the_half() {
+        let r = Rect { row: 0.0, col: 0.0, width: 100.0, height: 50.0 };
+        assert_eq!(TileDropEdge::nearest(r, 5.0, 25.0), TileDropEdge::Left);
+        assert_eq!(TileDropEdge::nearest(r, 50.0, 48.0), TileDropEdge::Bottom);
+        assert_eq!(TileDropEdge::Right.preview(r), Rect { row: 0.0, col: 50.0, width: 50.0, height: 50.0 });
+    }
 
     #[test]
     fn few_tabs_keep_the_max_width_instead_of_filling_the_tile() {
@@ -955,9 +1093,111 @@ impl TileNode {
         }
     }
 
+    /// Take a leaf out of the tree whole (its state and chrome with it),
+    /// collapsing its parent split. Returns the leaf and that split's gap.
+    pub fn take_leaf(&mut self, id: TileId) -> Option<(TileLeaf, f32)> {
+        let TileNode::Split(s) = self else { return None };
+        let a_is = matches!(s.a.as_ref(), TileNode::Leaf(l) if l.id == id);
+        let b_is = matches!(s.b.as_ref(), TileNode::Leaf(l) if l.id == id);
+        if !(a_is || b_is) {
+            return s.a.take_leaf(id).or_else(|| s.b.take_leaf(id));
+        }
+        let gap = s.gap;
+        let placeholder = || TileNode::Leaf(TileLeaf::new(0, 0));
+        let (taken, rest) = if a_is {
+            (std::mem::replace(s.a.as_mut(), placeholder()), std::mem::replace(s.b.as_mut(), placeholder()))
+        } else {
+            (std::mem::replace(s.b.as_mut(), placeholder()), std::mem::replace(s.a.as_mut(), placeholder()))
+        };
+        *self = rest;
+        match taken {
+            TileNode::Leaf(leaf) => Some((leaf, gap)),
+            TileNode::Split(_) => None,
+        }
+    }
+
+    /// Put `leaf` beside the leaf `target` in a new split taking the `edge`
+    /// half. Gives the leaf back when `target` is not in the tree.
+    pub fn insert_beside(
+        &mut self,
+        target: TileId,
+        leaf: TileLeaf,
+        edge: TileDropEdge,
+        split_id: TileId,
+        gap: f32,
+    ) -> Result<(), TileLeaf> {
+        match self {
+            TileNode::Leaf(existing) if existing.id == target => {
+                let existing = std::mem::replace(existing, TileLeaf::new(0, 0));
+                let (a, b) = if edge.is_before() { (leaf, existing) } else { (existing, leaf) };
+                *self = TileNode::Split(TileSplit {
+                    id: split_id,
+                    dir: edge.split_dir(),
+                    ratio: 0.5,
+                    gap,
+                    remember_key: None,
+                    a: Box::new(TileNode::Leaf(a)),
+                    b: Box::new(TileNode::Leaf(b)),
+                });
+                Ok(())
+            }
+            TileNode::Leaf(_) => Err(leaf),
+            TileNode::Split(s) => match s.a.insert_beside(target, leaf, edge, split_id, gap) {
+                Ok(()) => Ok(()),
+                Err(leaf) => s.b.insert_beside(target, leaf, edge, split_id, gap),
+            },
+        }
+    }
+
     /// Collapse to a single leaf showing the given buffer_idx.
     pub fn collapse_to_single(&mut self, tile_id: TileId, buffer_idx: usize) {
         *self = TileNode::Leaf(TileLeaf::new(tile_id, buffer_idx));
+    }
+}
+
+/// Where a tile dragged by its header lands on another tile: the half of
+/// it that the dragged tile takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileDropEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl TileDropEdge {
+    /// The edge of `rect` the point is nearest to, each distance measured
+    /// as a fraction of the rect's size across that axis.
+    pub fn nearest(rect: Rect, col: f32, row: f32) -> Self {
+        let fx = ((col - rect.col) / rect.width.max(0.001)).clamp(0.0, 1.0);
+        let fy = ((row - rect.row) / rect.height.max(0.001)).clamp(0.0, 1.0);
+        [(fx, Self::Left), (1.0 - fx, Self::Right), (fy, Self::Top), (1.0 - fy, Self::Bottom)]
+            .into_iter()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, edge)| edge)
+            .unwrap_or(Self::Right)
+    }
+
+    fn is_before(self) -> bool {
+        matches!(self, Self::Left | Self::Top)
+    }
+
+    fn split_dir(self) -> SplitDir {
+        match self {
+            Self::Left | Self::Right => SplitDir::Vertical,
+            Self::Top | Self::Bottom => SplitDir::Horizontal,
+        }
+    }
+
+    /// The half of `rect` the dropped tile would take.
+    pub fn preview(self, rect: Rect) -> Rect {
+        let (w, h) = (rect.width * 0.5, rect.height * 0.5);
+        match self {
+            Self::Left => Rect { width: w, ..rect },
+            Self::Right => Rect { col: rect.col + w, width: w, ..rect },
+            Self::Top => Rect { height: h, ..rect },
+            Self::Bottom => Rect { row: rect.row + h, height: h, ..rect },
+        }
     }
 }
 

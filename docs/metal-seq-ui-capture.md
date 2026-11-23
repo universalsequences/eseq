@@ -233,6 +233,12 @@ The `project-sequencer-tab.lisp` fixture selects the first restored custom tab;
 use its buffer name with `--buffer` and `--all-panels` to inspect the tab rail.
 `--track 0` selects the first track after loading.
 
+`--window-chrome ROWS,COLS` fakes the macOS titlebar band headlessly: a band
+of ROWS cells whose window buttons take COLS cells (`2.2,6` is close to the
+real window). Without it the band measures 0, so `set-titlebar :corner` and
+the titlebar's own height cannot be seen in a capture. The traffic lights
+themselves are not drawn.
+
 `--all-panels` preserves the fixture's panel layout and focuses the existing
 tile named by `--buffer`. It fails if that buffer is not visible, so selecting
 FX cannot replace the transport or another panel. This path uses the production

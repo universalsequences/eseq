@@ -2810,9 +2810,24 @@ pub const TILE_TAB_SHADER: &str = r#"
 fn widget_frag(input: WidgetVaryings) -> @location(0) vec4<f32>
 {
     var p: vec2<f32> = vec2<f32>((input.uv.x - 0.5) * 2.0 * input.aspect, (input.uv.y - 0.5) * 2.0);
+    // A stacked chip narrows toward its top by `color_c.r` (no branch: fwidth
+    // below must stay in uniform control flow).
+    let taper = select(0.0, input.color_c.r, input.value_t > 2.5 && input.value_t < 3.5);
+    p.x = p.x * (1.0 + taper * clamp(input.uv.y, 0.0, 1.0));
     // fwidth must stay in uniform control flow: take it before the
     // overlay early-out below.
     var pixel: f32 = max(max(fwidth(p.x), fwidth(p.y)), 0.001);
+    if (input.value_t > 3.5) {
+        // Soft shadow: the chip's rounded rect, inset by the blur width
+        // (`color_b.r`, half-height units) and feathered across it.
+        let blur = max(input.color_b.r, 0.001);
+        let sr = clamp(input.corner_radius, 0.0, max(min(input.aspect, 1.0) - blur, 0.0));
+        let sq = abs(p) - vec2<f32>(input.aspect - blur - sr, 1.0 - blur - sr);
+        let sd = length(max(sq, vec2<f32>(0.0))) + min(max(sq.x, sq.y), 0.0) - sr;
+        let sa = input.color_a.a * (1.0 - smoothstep(-blur, blur, sd));
+        if (sa < 0.002) { discard; }
+        return vec4<f32>(input.color_a.rgb, sa);
+    }
     if (input.value_t > 1.5 && input.value_t < 2.5) {
         // Flat overlay (separator): ramps in over the left
         // `corner_radius` fraction of the width, solid after it.
@@ -2840,6 +2855,14 @@ fn widget_frag(input: WidgetVaryings) -> @location(0) vec4<f32>
         var chip_rgb: vec3<f32> = input.color_a.rgb * mix(0.84, 1.18, clamp(input.uv.y, 0.0, 1.0));
         chip_rgb = mix(chip_rgb, vec3<f32>(1.0), 0.24 * exp(-depth_px / 1.5) * lit);
         chip_rgb = mix(chip_rgb, vec3<f32>(0.0), 0.38 * (1.0 - smoothstep(0.0, 1.3, depth_px)) * (1.0 - lit));
+        if (input.color_b.a > 0.0) {
+            let rim_px = 0.085 * (2.0 / pixel);
+            let rim = 1.0 - smoothstep(rim_px - 0.6, rim_px + 0.6, depth_px);
+            var rim_rgb: vec3<f32> = input.color_b.rgb * mix(0.8, 1.22, clamp(input.uv.y, 0.0, 1.0));
+            rim_rgb = mix(rim_rgb, vec3<f32>(1.0), 0.3 * exp(-depth_px / 1.2) * lit);
+            chip_rgb = mix(chip_rgb, rim_rgb, rim * input.color_b.a);
+            chip_rgb = mix(chip_rgb, vec3<f32>(0.0), 0.35 * exp(-abs(depth_px - rim_px) / 0.8));
+        }
         return vec4<f32>(chip_rgb, input.color_a.a * mask);
     }
 

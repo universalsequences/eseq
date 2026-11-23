@@ -36,7 +36,16 @@
         apply-instrument-patcher-layout
         apply-instrument-patcher-source-layout
         apply-instrument-patcher-learn-layout
-        refresh-current-layout)
+        refresh-current-layout
+        toggle-titlebar-corner
+        toggle-transport-row
+        with-views-rail-always
+        with-views-rail
+        views-rail-showing?
+        toggle-views-rail
+        main-layout-spec
+        buffer-tile-spec
+        tile-gap)
 
 ;; Migration aliases (module spec §10): the names an unconverted caller — or
 ;; Rust — still spells flat. `apply-fx-layout` is the production startup
@@ -76,19 +85,99 @@
   :type :number :min 1 :max 4 :step 0.05
   :doc "Height (cells) of the window titlebar band. The native titlebar is the floor.")
 
+;; Corner band (minimal-layout experiment): the titlebar band only spans the
+;; column under the traffic lights (the sidebar) and every other tile runs to
+;; the window's top edge, Rex-style. Pairs with `transport-row` off: a
+;; full-width transport row sits under the traffic lights itself, so with it
+;; showing nothing moves.
+(defcustom titlebar-corner false
+  :type :bool
+  :doc "Titlebar band only over the column under the window buttons; other tiles run to the top edge.")
+
+(defcustom transport-row true
+  :type :bool
+  :doc "Show the *transport* row above the layout.")
+
 ;; `main` with the transport row on top.
 (def with-transport (main)
-  ;; The transport always keeps its gap; the edge margin follows tile-gap.
-  (list :rows :gap 1 :outer-gap tile-gap
-    0.05 (transport-tile-spec)
-    0.95 main))
+  (if transport-row
+    ;; The transport always keeps its gap; the edge margin follows tile-gap.
+    (list :rows :gap 1 :outer-gap tile-gap
+      0.05 (transport-tile-spec)
+      0.95 main)
+    main))
+
+;; Views rail (experiment, ui/views.lisp): a column of view tabs at the
+;; window's left edge. Every view's tree carries it, the main layout too.
+(defcustom views-rail false
+  :type :bool
+  :doc "Show the *views* rail (view tabs and a mini transport) at the window's left edge.")
+
+(defcustom views-rail-width 28
+  :type :number :min 12 :max 40 :step 1
+  :doc "Width (cells) of the *views* rail.")
+
+(defcustom views-rail-transport-rows 8.75
+  :type :number :min 4 :max 30 :step 0.5
+  :doc "Height (rows) of the transport above the view tabs in the *views* rail.")
+
+;; The titlebar's eye button swaps the rail's view tabs for the browser
+;; (*samples*), as Rex's eye swaps its sidebar's contents.
+(defstate rail-browser false)
+
+(def toggle-rail-browser ()
+  (set! rail-browser (not rail-browser)))
+
+;; What the rail looks like (showing, and which list): a view built with
+;; another rail is rebuilt.
+(def rail-signature ()
+  (str (views-rail-showing?) "/" rail-browser))
+
+;; The rail column: the transport (*rail-transport*, ui/transport.lisp) over
+;; the view tabs, or the browser.
+(def views-rail-tile-spec ()
+  (list :rows :gap 0
+    0.4 (list :buf "*rail-transport*" :hide-status true :borderless true
+          :min-height views-rail-transport-rows :max-height views-rail-transport-rows
+          :min-width views-rail-width :max-width views-rail-width)
+    0.6 (list :buf (if rail-browser "*samples*" "*views*") :hide-status true :borderless true
+          :min-width views-rail-width :max-width views-rail-width)))
+
+(def with-views-rail-always (spec)
+  (list :cols :gap tile-gap :outer-gap tile-gap :remember "views-rail-split"
+    0.15 (views-rail-tile-spec)
+    0.85 spec))
+
+;; The titlebar's sidebar toggle hides the rail without turning the
+;; feature off (Rex's sidebar button).
+(defstate views-rail-hidden false)
+
+(def views-rail-showing? ()
+  (and views-rail (not views-rail-hidden)))
+
+(def toggle-views-rail ()
+  (set! views-rail-hidden (not views-rail-hidden)))
+
+(def with-views-rail (spec)
+  (if (views-rail-showing?) (with-views-rail-always spec) spec))
 
 ;; Every layout entry point goes through here so the titlebar is mounted
 ;; whichever layout comes up first.
+;; The main view's last layout spec, for the views rail (which shows the
+;; buffers a view holds as stacked icons).
+(defstate main-layout-spec nil)
+
 (def set-layout-with-transport (spec)
   (do
-    (set-layout spec)
-    (set-titlebar "*titlebar*" :height titlebar-height)))
+    (set! main-layout-spec spec)
+    (set-layout (with-views-rail spec))
+    (set-titlebar "*titlebar*" :height titlebar-height :corner titlebar-corner)))
+
+(def toggle-titlebar-corner ()
+  (setopt titlebar-corner (not titlebar-corner)))
+
+(def toggle-transport-row ()
+  (setopt transport-row (not transport-row)))
 
 ;; The width itself lives in the seq-step-tabs hub (which cannot import us);
 ;; edit it there and every tile follows, including *sequencer*.
@@ -145,6 +234,33 @@
   (collapsible-panel-layout-spec "*fx*"
     (lambda () (eseq.seq-panels/seq-hide-fx-panel))
     min-width max-width min-height max-height))
+
+;; A buffer's tile as the factory layout shows it, for layouts built from
+;; buffer names (the views rail's views): the status line hidden, the
+;; panel border/radius/background, and the fixed heights that keep the
+;; mixer strips and the device panel from stretching. No collapse
+;; callbacks: those hide the panels in the main layout.
+(def panel-tile-spec (buffer min-width max-width min-height max-height)
+  (list :buf buffer
+    :hide-status true
+    :border-radius (eseq.seq-core-state/radius buffer-radius)
+    :border-width border-width
+    :background-color :buffer-bg
+    :min-width min-width :max-width max-width
+    :min-height min-height :max-height max-height))
+
+(def buffer-tile-spec (buffer)
+  (let ((fx-h eseq.seq-step-tabs/lower-fx-layout-height))
+    (if (= buffer "*mixer*")
+      (let ((h (eseq.seq-core-state/mixer-panel-height))) (panel-tile-spec buffer nil nil h h))
+      (if (= buffer "*fx*")
+        (panel-tile-spec buffer nil nil fx-h fx-h)
+        (if (= buffer "*piano-roll*")
+          (panel-tile-spec buffer nil nil fx-h 50)
+          (if (= buffer "*sequencer*")
+            (list :buf buffer :hide-status true :border-radius (eseq.seq-core-state/radius 12)
+              :border-width eseq.seq-step-tabs/seq-tile-border-width :background-color :buffer-bg :min-width 25)
+            (panel-tile-spec buffer nil nil nil nil)))))))
 
 (defcustom groove-buffer-ratio 0.3
   :type :number :min 0.15 :max 0.6 :step 0.01
@@ -219,7 +335,8 @@
 
 (def lower-panel-layout-spec (lower-buffer lower-ratio lower-min-height lower-max-height)
   (let ((main-layout
-          (if eseq.seq-core-state/samples-sidebar-visible
+          ;; With the views rail on, the rail owns the browser (its eye).
+          (if (and eseq.seq-core-state/samples-sidebar-visible (not views-rail))
             (list :cols :gap tile-gap
               (sidebar-ratio) (samples-sidebar-layout-spec)
               (- 1.0 (sidebar-ratio)) (main-and-mixer-layout-spec))
@@ -448,3 +565,18 @@
         (refresh-current-layout)
         nil)
       (set! mixer-clip-area-height-seen h))))
+
+;; The corner-band knobs relayout when changed (customize, setopt, the
+;; toggles); the first run at load only records them, like the observer above.
+(def chrome-knobs-seen nil)
+
+(observe
+  (let ((k (str titlebar-corner "/" transport-row "/" views-rail "/" views-rail-hidden "/" views-rail-width "/" rail-browser)))
+    (do
+      ;; Kind instances leave the sequencer tile for views of their own.
+      (when (not (= eseq.seq-step-tabs/instance-tabs-as-views views-rail))
+        (set! eseq.seq-step-tabs/instance-tabs-as-views views-rail))
+      (if (and chrome-knobs-seen (not (= chrome-knobs-seen k)))
+        (refresh-current-layout)
+        nil)
+      (set! chrome-knobs-seen k))))

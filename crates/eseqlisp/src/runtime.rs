@@ -1123,8 +1123,31 @@ pub enum TileOp {
         current: String,
     },
     SetLayout(LayoutSpec),
+    /// Show a named view (a whole layout), building it from `spec` the
+    /// first time (`select-view`).
+    SelectView { name: String, spec: Option<LayoutSpec> },
+    /// Forget a stashed view (`delete-view`).
+    DeleteView(String),
     /// Mount a UI buffer in the window titlebar band, or clear it (`None`).
     SetTitlebar(Option<TitlebarSpec>),
+    /// Declare (or clear, with `footer: None`) the footer of a buffer.
+    /// `top` declares the header (`set-buffer-header`) instead.
+    SetBufferFooter { buffer: String, footer: Option<FooterSpec>, top: bool },
+}
+
+/// `set-buffer-footer`: the buffer docked at the bottom of every tile that
+/// shows the declaring buffer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FooterSpec {
+    pub buffer: String,
+    /// Band height in cells; with `auto_rows`, the smallest it gets.
+    pub rows: f32,
+    /// Fit the band to the footer's content height, between `rows` and
+    /// `max_rows`.
+    pub auto_rows: bool,
+    pub max_rows: f32,
+    /// Theme color name painted behind the footer.
+    pub background_color_name: Option<String>,
 }
 
 /// `set-titlebar`: the buffer shown in the titlebar band and how it sits there.
@@ -1135,6 +1158,9 @@ pub struct TitlebarSpec {
     pub height: f32,
     /// Theme color name painted behind the buffer.
     pub background_color_name: Option<String>,
+    /// The band only spans the tiles under the native window buttons; the
+    /// other tiles run to the window's top edge.
+    pub corner: bool,
 }
 
 /// Declarative layout specification for `set-layout`.
@@ -1265,6 +1291,19 @@ pub struct SharedBufferInfo {
     pub read_only: bool,
 }
 
+/// `(palette-prompt title ...)`: the command palette as a one-line text
+/// prompt. Enter with text calls `on_submit` with it; with the field empty
+/// it runs the highlighted action instead.
+#[derive(Clone, Debug)]
+pub struct PalettePrompt {
+    pub title: String,
+    /// Shown in the empty field (the current name, for a rename).
+    pub placeholder: String,
+    pub on_submit: Value,
+    /// Rows under the field: a label and a zero-argument callable.
+    pub actions: Vec<(String, Value)>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct RuntimeBridgeState {
     /// The module of the chunk executing the current native call (None =
@@ -1291,6 +1330,7 @@ pub(crate) struct RuntimeBridgeState {
     /// `(command-palette [command])` asked the editor to open the palette,
     /// on that command's choice stage when one is named.
     pub pending_open_command_palette: Option<Option<String>>,
+    pub pending_palette_prompt: Option<PalettePrompt>,
     pub pending_save_as: Option<PathBuf>,
     pub pending_load: bool,
     pub current_buffer_read_only: bool,
@@ -1329,6 +1369,9 @@ pub(crate) struct RuntimeBridgeState {
     pub buffer_infos: Vec<SharedBufferInfo>,
     /// Names of buffers currently presented in a tile, sorted by name.
     pub visible_buffer_names: Vec<String>,
+    /// Each view's content tiles' buffers, in tree order: the one showing
+    /// and every stashed one (`view-buffers`).
+    pub view_buffer_names: HashMap<String, Vec<String>>,
     pub pending_cycle_view_mode: bool,
     pub pending_toggle_line_numbers: bool,
     pub pending_toggle_global_line_numbers: bool,
@@ -1650,6 +1693,10 @@ impl NativeContext {
         self.shared.borrow().buffer_names.clone()
     }
 
+    pub fn view_buffer_names(&self, view: &str) -> Option<Vec<String>> {
+        self.shared.borrow().view_buffer_names.get(view).cloned()
+    }
+
     pub fn visible_buffer_names(&self) -> Vec<String> {
         self.shared.borrow().visible_buffer_names.clone()
     }
@@ -1747,6 +1794,10 @@ impl NativeContext {
         self.shared.borrow_mut().pending_open_command_palette = Some(command);
     }
 
+    pub fn open_palette_prompt(&mut self, prompt: PalettePrompt) {
+        self.shared.borrow_mut().pending_palette_prompt = Some(prompt);
+    }
+
     pub fn other_window(&mut self) {
         self.shared
             .borrow_mut()
@@ -1761,11 +1812,32 @@ impl NativeContext {
             .push(TileOp::SetLayout(spec));
     }
 
+    pub fn select_view(&mut self, name: String, spec: Option<LayoutSpec>) {
+        self.shared
+            .borrow_mut()
+            .pending_tile_ops
+            .push(TileOp::SelectView { name, spec });
+    }
+
+    pub fn delete_view(&mut self, name: String) {
+        self.shared
+            .borrow_mut()
+            .pending_tile_ops
+            .push(TileOp::DeleteView(name));
+    }
+
     pub fn set_titlebar(&mut self, spec: Option<TitlebarSpec>) {
         self.shared
             .borrow_mut()
             .pending_tile_ops
             .push(TileOp::SetTitlebar(spec));
+    }
+
+    pub fn set_buffer_footer(&mut self, buffer: String, footer: Option<FooterSpec>, top: bool) {
+        self.shared
+            .borrow_mut()
+            .pending_tile_ops
+            .push(TileOp::SetBufferFooter { buffer, footer, top });
     }
 
     pub fn set_window_buffer(&mut self, name: String) {
@@ -4878,6 +4950,10 @@ impl Runtime {
 
     pub(crate) fn take_pending_open_command_palette(&mut self) -> Option<Option<String>> {
         self.shared.borrow_mut().pending_open_command_palette.take()
+    }
+
+    pub(crate) fn take_pending_palette_prompt(&mut self) -> Option<PalettePrompt> {
+        self.shared.borrow_mut().pending_palette_prompt.take()
     }
 
     pub(crate) fn take_pending_save(&mut self) -> bool {

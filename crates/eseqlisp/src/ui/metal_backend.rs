@@ -2591,6 +2591,9 @@ fragment float4 live_spectrogram_frag(
         band_rows: f32,
         /// The titlebar tile's body rect and widget layout, if one is mounted.
         titlebar: Option<(Rect, std::sync::Arc<LayoutNode>)>,
+        /// Content tiles that reach up into the band (`set-titlebar :corner`):
+        /// a press on one belongs to the tile, not to a window drag.
+        band_tiles: Vec<Rect>,
     }
 
     impl TitlebarDragTarget {
@@ -2600,8 +2603,15 @@ fragment float4 live_spectrogram_frag(
                 .titlebar_tile
                 .and_then(|id| tiled.tiles.iter().find(|tile| tile.tile_id == id));
             let band_rows = tile.map_or(native_rows, |tile| tile.rect.height.max(native_rows));
+            let band_tiles = tiled
+                .tiles
+                .iter()
+                .filter(|frame| Some(frame.tile_id) != tiled.titlebar_tile && frame.rect.row < band_rows)
+                .map(|frame| frame.rect)
+                .collect();
             (band_rows > 0.0).then(|| Self {
                 band_rows,
+                band_tiles,
                 titlebar: tile.and_then(|tile| {
                     Some((tile.body_rect, tile.frame.widget_layout.clone()?))
                 }),
@@ -2612,6 +2622,14 @@ fragment float4 live_spectrogram_frag(
         /// lands on nothing that takes pointer input.
         fn drags_window(&self, col: f32, row: f32) -> bool {
             if row >= self.band_rows || widget_render::topmost_overlay().is_some() {
+                return false;
+            }
+            if self.band_tiles.iter().any(|rect| {
+                col >= rect.col
+                    && col < rect.col + rect.width
+                    && row >= rect.row
+                    && row < rect.row + rect.height
+            }) {
                 return false;
             }
             let Some((rect, layout)) = &self.titlebar else {
@@ -5686,7 +5704,9 @@ fragment float4 live_spectrogram_frag(
                     0.0
                 };
                 let content_left_px = tile_left_px + border_inset_px;
-                let content_top_px = tile_top_px + border_inset_px;
+                // The header band (its own tile frame) owns the first rows.
+                let content_top_px =
+                    tile_top_px + border_inset_px + tile.header_rows * cell_h;
                 let content_right_px =
                     (tile_left_px + tile_width_px - border_inset_px).max(content_left_px);
                 let content_bottom_px = if tile.show_status {
@@ -5694,6 +5714,9 @@ fragment float4 live_spectrogram_frag(
                 } else {
                     (tile_top_px + tile_height_px - border_inset_px).max(content_top_px)
                 };
+                // The footer band (its own tile frame) owns the rows above that.
+                let content_bottom_px =
+                    (content_bottom_px - tile.footer_rows * cell_h).max(content_top_px);
                 let content_col = content_left_px / cell_w;
                 let content_row = content_top_px / cell_h;
 
@@ -6205,6 +6228,87 @@ fragment float4 live_spectrogram_frag(
                         );
                     }
                 }
+
+                // ── A docked band rounds to its host's corners ───────────────
+                // The band draws after its host, over the host's corner caps
+                // and border: repaint both, clipped to the band.
+                if let (Some(host), Some(tile_chrome_pipeline)) =
+                    (tile.host_chrome.as_ref(), tile_chrome_pipeline.as_ref())
+                {
+                    let host_left_px = host.body_rect.col * cell_w;
+                    let host_top_px = host.body_rect.row * cell_h;
+                    let host_width_px = host.body_rect.width * cell_w;
+                    let host_height_px = host.body_rect.height * cell_h;
+                    let host_radius_px = widget_render::ui_design_px(host.border_radius_px);
+                    let host_inset_px = if host.show_border {
+                        widget_render::ui_design_px(host.border_width_px)
+                            .max(0.0)
+                            .min(host_width_px * 0.5)
+                            .min(host_height_px * 0.5)
+                    } else {
+                        0.0
+                    };
+                    let host_bg = host
+                        .background_color_name
+                        .as_deref()
+                        .and_then(theme::named_color)
+                        .or(host.background_color)
+                        .unwrap_or(theme::BG());
+                    enc.setScissorRect(mtl_scissor(tile_scissor));
+                    if let Some(cap) = crate::ui::gpu_scene::tile_corner_cap_instance_px(
+                        host_left_px,
+                        host_top_px,
+                        host_width_px,
+                        host_height_px,
+                        host_radius_px,
+                        host_inset_px,
+                        theme::BG(),
+                        host_bg,
+                        vp_w,
+                        vp_h,
+                    ) {
+                        draw_widget_instances(
+                            &enc,
+                            &self.device,
+                            &mut self.upload_arena,
+                            &mut self.stats,
+                            tile_chrome_pipeline,
+                            std::slice::from_ref(&cap),
+                        );
+                        if has_multiple_tiles && host.show_border {
+                            let border_color = if host.is_active {
+                                theme::BORDER_ACTIVE()
+                            } else {
+                                theme::BORDER_INACTIVE()
+                            };
+                            if let Some(mut border) = tile_chrome_instance_px(
+                                host_left_px,
+                                host_top_px,
+                                host_width_px,
+                                host_height_px,
+                                host_radius_px,
+                                widget_render::ui_design_px(host.border_width_px),
+                                Color::rgba(0.0, 0.0, 0.0, 0.0),
+                                border_color,
+                                vp_w,
+                                vp_h,
+                            ) {
+                                crate::ui::gpu_scene::set_tile_border_rim(
+                                    &mut border,
+                                    host.is_active,
+                                );
+                                draw_widget_instances(
+                                    &enc,
+                                    &self.device,
+                                    &mut self.upload_arena,
+                                    &mut self.stats,
+                                    tile_chrome_pipeline,
+                                    std::slice::from_ref(&border),
+                                );
+                            }
+                        }
+                    }
+                }
             }
 
             let mut tab_overlays = Vec::new();
@@ -6217,14 +6321,21 @@ fragment float4 live_spectrogram_frag(
                 width: vp_w.max(0.0).ceil() as usize,
                 height: vp_h.max(0.0).ceil() as usize,
             });
-            for tile in &tiled.tiles {
-                if tile.tabs.is_empty() {
+            // A dragged tile's tab rides along as a lone strip without its track.
+            let ghost_strip = tiled.tile_drag_ghost.as_ref().map(|g| (usize::MAX - 1, std::slice::from_ref(g), false));
+            for (strip_tile_id, strip_tabs, strip_trough) in tiled
+                .tiles
+                .iter()
+                .map(|tile| (tile.tile_id as usize, tile.tabs.as_slice(), true))
+                .chain(ghost_strip)
+            {
+                if strip_tabs.is_empty() {
                     continue;
                 }
-                let Some(first_tab) = tile.tabs.first() else {
+                let Some(first_tab) = strip_tabs.first() else {
                     continue;
                 };
-                let Some(last_tab) = tile.tabs.last() else {
+                let Some(last_tab) = strip_tabs.last() else {
                     continue;
                 };
                 let group_left = first_tab.rect.col;
@@ -6239,6 +6350,7 @@ fragment float4 live_spectrogram_frag(
                 let group_visual_height = group_visual_height_px / cell_h.max(1.0);
                 let group_bg = theme::BUFFER_TAB_BAR_BG();
                 let selected_tab_bg = theme::BUFFER_TAB_SELECTED_BG();
+                if strip_trough {
                 push_tile_tab_instance_cells(
                     &mut tab_instances,
                     group_left,
@@ -6256,12 +6368,13 @@ fragment float4 live_spectrogram_frag(
                     vp_w,
                     vp_h,
                 );
+                }
                 crate::ui::gpu_scene::push_tile_tab_overlays(
                     &mut tab_overlays,
-                    &tile.tabs,
+                    strip_tabs,
                     WidgetViewport::window(cell_w, cell_h, vp_w, vp_h, self.time_seconds()),
                 );
-                for tab in &tile.tabs {
+                for tab in strip_tabs {
                     if tab.selected {
                         // The gap between the selected pill and the track around it.
                         let selected_inset_px = crate::ui::gpu_scene::tile_tab_selected_inset_px(cell_h);
@@ -6294,8 +6407,9 @@ fragment float4 live_spectrogram_frag(
                             &mut tab_instances,
                             tab.icon.as_deref(),
                             tab.icon_fill,
+                            None,
                             tab.icon_slot,
-                            tile.tile_id as usize,
+                            strip_tile_id,
                             tab.index,
                             WidgetViewport::window(cell_w, cell_h, vp_w, vp_h, self.time_seconds()),
                         )
@@ -6349,6 +6463,25 @@ tab_icon_glyphs.push((widget, glyph));
                         ));
                     }
                 }
+            }
+            // The drop preview of a tile dragged by its header.
+            if let (Some(preview), Some(tab_pipeline)) =
+                (tiled.tile_drop_preview, self.widget_pipelines.get("tile-tab"))
+            {
+                let mut preview_instances = Vec::new();
+                crate::ui::gpu_scene::push_tile_drop_preview(
+                    &mut preview_instances,
+                    preview,
+                    WidgetViewport::window(cell_w, cell_h, vp_w, vp_h, self.time_seconds()),
+                );
+                draw_widget_instances(
+                    &enc,
+                    &self.device,
+                    &mut self.upload_arena,
+                    &mut self.stats,
+                    tab_pipeline,
+                    preview_instances.as_slice(),
+                );
             }
             if let Some(tab_pipeline) = self
                 .widget_pipelines
@@ -11531,11 +11664,11 @@ tab_icon_glyphs.push((widget, glyph));
             root.children = vec![label, knob, envelope, styled];
             let area = Rect { col: 3.0, row: 2.0,
                 width: width as f32 / cell_w - 6.0, height: height as f32 / cell_h - 4.0 };
-            let mut tiled = TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tiles: vec![TileFrame {
-                tile_id: 1, rect: area, body_rect: area, tabs: vec![], is_active: true,
+            let mut tiled = TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, tiles: vec![TileFrame {
+                tile_id: 1, rect: area, body_rect: area, footer_rows: 0.0, header_rows: 0.0, tabs: vec![], is_active: true,
                 show_status: false, show_border: false, border_width_px: 0.0,
                 border_radius_px: 0.0, background_color: None, background_color_name: None,
-                inspect_overlay: None,
+                inspect_overlay: None, host_chrome: None,
                 frame: RenderFrame {
                     lines: vec![], cursor: None, buffer_name: "test".into(), dirty: false,
                     status_cells: vec![], status_indicator: StatusIndicator { toggle_cols: None },
@@ -11617,11 +11750,11 @@ tab_icon_glyphs.push((widget, glyph));
                 label.rect = Rect { col, row: row + 3.0, width: 6.0, height: 1.0 };
                 root.children.extend([knob, label]);
             }
-            TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tiles: vec![TileFrame {
-                tile_id: 1, rect: area, body_rect: area, tabs: vec![], is_active: true,
+            TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, tiles: vec![TileFrame {
+                tile_id: 1, rect: area, body_rect: area, footer_rows: 0.0, header_rows: 0.0, tabs: vec![], is_active: true,
                 show_status: false, show_border: false, border_width_px: 0.0,
                 border_radius_px: 0.0, background_color: None, background_color_name: None,
-                inspect_overlay: None,
+                inspect_overlay: None, host_chrome: None,
                 frame: RenderFrame {
                     lines: vec![], cursor: None, buffer_name: "changing-controls".into(), dirty: false,
                     status_cells: vec![], status_indicator: StatusIndicator { toggle_cols: None },
@@ -11667,11 +11800,11 @@ tab_icon_glyphs.push((widget, glyph));
             ]));
             patcher.widget_id = 98500;
             patcher.rect = area;
-            let tiled = TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tiles: vec![TileFrame {
-                tile_id: 1, rect: area, body_rect: area, tabs: vec![], is_active: true,
+            let tiled = TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, tiles: vec![TileFrame {
+                tile_id: 1, rect: area, body_rect: area, footer_rows: 0.0, header_rows: 0.0, tabs: vec![], is_active: true,
                 show_status: false, show_border: false, border_width_px: 0.0,
                 border_radius_px: 0.0, background_color: None, background_color_name: None,
-                inspect_overlay: None,
+                inspect_overlay: None, host_chrome: None,
                 frame: RenderFrame {
                     lines: vec![], cursor: None, buffer_name: "tensor-cables".into(), dirty: false,
                     status_cells: vec![], status_indicator: StatusIndicator { toggle_cols: None },

@@ -70,6 +70,7 @@ impl PresentationMetadata {
         }
         let mut previous = self.tile_buffers.iter();
         matches_leaves(&tiles.content, &mut previous)
+            && tiles.footers.iter().all(|footer| previous.next() == Some(&footer.leaf.buffer_idx))
             && tiles.titlebar.as_ref().is_none_or(|leaf| previous.next() == Some(&leaf.buffer_idx))
             && previous.next().is_none()
     }
@@ -126,6 +127,8 @@ impl Editor {
         {
             return;
         }
+        // Which buffers each view's tiles show changes only with the tiles.
+        self.publish_view_buffers();
         let tile_buffers: Vec<_> = self.tile_root.leaf_ids().into_iter()
             .filter_map(|id| self.tile_root.find_leaf(id).map(|leaf| leaf.buffer_idx))
             .collect();

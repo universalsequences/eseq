@@ -1686,7 +1686,8 @@ impl WgpuAppBackend {
                 0.0
             };
             let content_left_px = tile_left_px + border_inset_px;
-            let content_top_px = tile_top_px + border_inset_px;
+            // The header band (its own tile frame) owns the first rows.
+            let content_top_px = tile_top_px + border_inset_px + tile.header_rows * cell_h;
             let content_right_px =
                 (tile_left_px + tile_width_px - border_inset_px).max(content_left_px);
             let content_bottom_px = if tile.show_status {
@@ -1694,6 +1695,9 @@ impl WgpuAppBackend {
             } else {
                 (tile_top_px + tile_height_px - border_inset_px).max(content_top_px)
             };
+            // The footer band (its own tile frame) owns the rows above that.
+            let content_bottom_px =
+                (content_bottom_px - tile.footer_rows * cell_h).max(content_top_px);
             let content_col = content_left_px / cell_w;
             let content_row = content_top_px / cell_h;
 
@@ -2105,6 +2109,79 @@ impl WgpuAppBackend {
                     );
                 }
             }
+
+            // ── A docked band rounds to its host's corners ───────────────────
+            // The band draws after its host, over the host's corner caps and
+            // border: repaint both, clipped to the band.
+            let has_chrome_pipeline =
+                self.gpu.as_ref().expect("gpu initialized").widget_pipelines.contains_key("tile-chrome");
+            if let (Some(host), true) = (tile.host_chrome.as_ref(), has_chrome_pipeline) {
+                let host_left_px = host.body_rect.col * cell_w;
+                let host_top_px = host.body_rect.row * cell_h;
+                let host_width_px = host.body_rect.width * cell_w;
+                let host_height_px = host.body_rect.height * cell_h;
+                let host_radius_px = host.border_radius_px * ui_px_scale;
+                let host_inset_px = if host.show_border {
+                    widget_render::ui_design_px(host.border_width_px)
+                        .max(0.0)
+                        .min(host_width_px * 0.5)
+                        .min(host_height_px * 0.5)
+                } else {
+                    0.0
+                };
+                let host_bg = host
+                    .background_color_name
+                    .as_deref()
+                    .and_then(theme::named_color)
+                    .or(host.background_color)
+                    .unwrap_or(theme::BG());
+                if let Some(cap) = gpu_scene::tile_corner_cap_instance_px(
+                    host_left_px,
+                    host_top_px,
+                    host_width_px,
+                    host_height_px,
+                    host_radius_px,
+                    host_inset_px,
+                    theme::BG(),
+                    host_bg,
+                    vp_w,
+                    vp_h,
+                ) {
+                    Self::plan_widget_instances(
+                        &mut plan,
+                        tile_scissor,
+                        "tile-chrome",
+                        std::slice::from_ref(&cap),
+                    );
+                    if has_multiple_tiles && host.show_border {
+                        let border_color = if host.is_active {
+                            theme::BORDER_ACTIVE()
+                        } else {
+                            theme::BORDER_INACTIVE()
+                        };
+                        if let Some(mut border) = gpu_scene::tile_chrome_instance_px(
+                            host_left_px,
+                            host_top_px,
+                            host_width_px,
+                            host_height_px,
+                            host_radius_px,
+                            host.border_width_px * ui_px_scale,
+                            Color::rgba(0.0, 0.0, 0.0, 0.0),
+                            border_color,
+                            vp_w,
+                            vp_h,
+                        ) {
+                            gpu_scene::set_tile_border_rim(&mut border, host.is_active);
+                            Self::plan_widget_instances(
+                                &mut plan,
+                                tile_scissor,
+                                "tile-chrome",
+                                std::slice::from_ref(&border),
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         // ── Tile tabs ────────────────────────────────────────────────────────
@@ -2112,14 +2189,21 @@ impl WgpuAppBackend {
         let mut tab_instances = Vec::new();
         let mut tab_icon_glyphs = Vec::new();
         let mut tab_text_prims = Vec::new();
-        for tile in &tiled.tiles {
-            if tile.tabs.is_empty() {
+        // A dragged tile's tab rides along as a lone strip without its track.
+        let ghost_strip = tiled.tile_drag_ghost.as_ref().map(|g| (usize::MAX - 1, std::slice::from_ref(g), false));
+        for (strip_tile_id, strip_tabs, strip_trough) in tiled
+            .tiles
+            .iter()
+            .map(|tile| (tile.tile_id as usize, tile.tabs.as_slice(), true))
+            .chain(ghost_strip)
+        {
+            if strip_tabs.is_empty() {
                 continue;
             }
-            let Some(first_tab) = tile.tabs.first() else {
+            let Some(first_tab) = strip_tabs.first() else {
                 continue;
             };
-            let Some(last_tab) = tile.tabs.last() else {
+            let Some(last_tab) = strip_tabs.last() else {
                 continue;
             };
             let group_left = first_tab.rect.col;
@@ -2134,6 +2218,7 @@ impl WgpuAppBackend {
             let group_visual_height = group_visual_height_px / cell_h.max(1.0);
             let group_bg = theme::BUFFER_TAB_BAR_BG();
             let selected_tab_bg = theme::BUFFER_TAB_SELECTED_BG();
+            if strip_trough {
             gpu_scene::push_tile_tab_instance_cells(
                 &mut tab_instances,
                 group_left,
@@ -2151,9 +2236,10 @@ impl WgpuAppBackend {
                 vp_w,
                 vp_h,
             );
+            }
             gpu_scene::push_tile_tab_overlays(
                 &mut tab_overlays,
-                &tile.tabs,
+                strip_tabs,
                 widget_render::WidgetViewport::window(
                     cell_w,
                     cell_h,
@@ -2162,7 +2248,7 @@ impl WgpuAppBackend {
                     render_time_seconds,
                 ),
             );
-            for tab in &tile.tabs {
+            for tab in strip_tabs {
                 if tab.selected {
                     // The gap between the selected pill and the track around it.
                         let selected_inset_px = crate::ui::gpu_scene::tile_tab_selected_inset_px(cell_h);
@@ -2194,8 +2280,9 @@ impl WgpuAppBackend {
                         &mut tab_instances,
                         tab.icon.as_deref(),
                         tab.icon_fill,
+                        None,
                         tab.icon_slot,
-                        tile.tile_id as usize,
+                        strip_tile_id,
                         tab.index,
                         widget_render::WidgetViewport::window(
                             cell_w,
@@ -2255,6 +2342,18 @@ tab_icon_glyphs.push((widget, glyph));
                     ));
                 }
             }
+        }
+        // The drop preview of a tile dragged by its header.
+        if let Some(preview) = tiled.tile_drop_preview
+            && self.gpu.as_ref().is_some_and(|gpu| gpu.widget_pipelines.contains_key("tile-tab"))
+        {
+            let mut preview_instances = Vec::new();
+            gpu_scene::push_tile_drop_preview(
+                &mut preview_instances,
+                preview,
+                WidgetViewport::window(cell_w, cell_h, vp_w, vp_h, 0.0),
+            );
+            Self::plan_widget_instances(&mut plan, full_scissor, "tile-tab", &preview_instances);
         }
         {
             let gpu = self.gpu.as_ref().expect("gpu initialized");

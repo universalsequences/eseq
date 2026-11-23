@@ -94,6 +94,9 @@
 (bind-key "." "eseq.step-grid-interactions/seq-global-toggle-record")
 (import eseq.seqv-track-params)
 (import eseq.seq-grid-mode)
+;; The views rail and Cmd+T views (experiment; off by default, see
+;; eseq.seq-layout/views-rail).
+(import eseq.views)
 
 (import eseq.sequencer)
 (import eseq.arrangement)

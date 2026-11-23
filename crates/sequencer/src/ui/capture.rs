@@ -54,6 +54,9 @@ pub(crate) struct CaptureArgs {
     /// way the live preview does, and publish its cable shapes and failed
     /// node (docs/patcher-tensor-cables-spec.md §4) before the frame.
     compile_patch: Option<PathBuf>,
+    /// `--window-chrome ROWS,COLS`: pretend a native titlebar band of ROWS
+    /// cells whose window buttons take COLS cells, as the macOS window does.
+    window_chrome: Option<(f32, f32)>,
 }
 
 impl CaptureArgs {
@@ -87,6 +90,7 @@ impl CaptureArgs {
         let mut noui = false;
         let mut keystrokes = Vec::new();
         let mut compile_patch = None;
+        let mut window_chrome = None;
 
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -120,6 +124,16 @@ impl CaptureArgs {
                         .map(|ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
                 ),
                 "--keys" => keystrokes.extend(parse_capture_keys(&next_arg(&mut args, "--keys")?)?),
+                "--window-chrome" => {
+                    let value = next_arg(&mut args, "--window-chrome")?;
+                    let parsed = value
+                        .split_once(',')
+                        .and_then(|(rows, cols)| Some((rows.trim().parse::<f32>().ok()?, cols.trim().parse::<f32>().ok()?)))
+                        .filter(|(rows, cols)| rows.is_finite() && cols.is_finite() && *rows >= 0.0 && *cols >= 0.0);
+                    window_chrome = Some(parsed.ok_or_else(|| {
+                        "--window-chrome expects ROWS,COLS in cells, e.g. 2.2,5.5".to_string()
+                    })?);
+                }
                 "--compile-patch" => compile_patch =
                     Some(absolute_path(&cwd, PathBuf::from(next_arg(&mut args, "--compile-patch")?))),
                 "-h" | "--help" => return Err(Self::usage()),
@@ -158,11 +172,12 @@ impl CaptureArgs {
             noui,
             keystrokes,
             compile_patch,
+            window_chrome,
         }))
     }
 
     fn usage() -> String {
-        "usage: metal_seq capture --script PATH [--project SAVED_PROJECT_JSON] [--buffer '*fx*'] [--track N] [--width PX] [--height PX] [--key KEY] [--padding PX] [--list-keys] [--hide-status] [--out PATH] [--scroll-frames N --scroll-x CELLS --scroll-y CELLS] [--all-panels] [--edit-frames N] [--noui] [--type TEXT] [--keys 'DOWN*3 RET'] [--compile-patch PATCH_PATH]"
+        "usage: metal_seq capture --script PATH [--project SAVED_PROJECT_JSON] [--buffer '*fx*'] [--track N] [--width PX] [--height PX] [--key KEY] [--padding PX] [--list-keys] [--hide-status] [--out PATH] [--scroll-frames N --scroll-x CELLS --scroll-y CELLS] [--all-panels] [--edit-frames N] [--noui] [--type TEXT] [--keys 'DOWN*3 RET'] [--compile-patch PATCH_PATH] [--window-chrome ROWS,COLS]"
             .to_string()
     }
 }
@@ -1951,6 +1966,13 @@ pub(crate) fn run(args: CaptureArgs) -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     let mut session =
         HeadlessSession::boot(&args.script, &parsed, args.project.as_deref(), args.track, args.noui)?;
+    if let Some((titlebar_rows, leading_cols)) = args.window_chrome {
+        eseqlisp::ui::window_chrome::set(eseqlisp::ui::window_chrome::WindowChrome {
+            titlebar_rows,
+            leading_cols,
+            content_rows: 0.0,
+        });
+    }
     session.isolate(&args.buffer, args.hide_status, args.all_panels)?;
     session.settle_sample_browser()?;
     let mut backend = create_capture_backend(&mut session.editor, args.width, args.height)?;

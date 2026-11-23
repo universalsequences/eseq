@@ -87,7 +87,7 @@ impl Editor {
     /// The widget that owns the keyboard: a focused titlebar widget, else the
     /// active tile's focused widget.
     pub fn focused_widget_node(&self) -> Option<LayoutNode> {
-        self.titlebar_focused_widget_node()
+        self.docked_focused_widget_node()
             .or_else(|| self.active_focused_widget_node())
     }
 

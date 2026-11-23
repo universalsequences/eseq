@@ -763,6 +763,11 @@ pub struct TileFrame {
     pub tile_id: TileId,
     pub rect: Rect,                              // screen position for this tile
     pub body_rect: Rect,                         // screen position for the tile content body
+    /// Rows at the bottom of the content area that belong to this tile's
+    /// footer (a separate tile frame drawn over them); content clips above.
+    pub footer_rows: f32,
+    /// Rows at the top of the content area that belong to its header.
+    pub header_rows: f32,
     pub tabs: Vec<TileTabLayout>,                // folder-style tile tabs in screen coordinates
     pub is_active: bool,                         // colored border for active tile
     pub show_status: bool,                       // whether to render per-tile status bar
@@ -772,7 +777,23 @@ pub struct TileFrame {
     pub background_color: Option<Color>,         // Metal default buffer background color
     pub background_color_name: Option<String>,   // Theme color name for live-resolved backgrounds
     pub inspect_overlay: Option<InspectOverlay>, // hovered inspect target overlay
-    pub frame: RenderFrame,                      // the per-buffer frame
+    /// A docked band's (footer/header) host chrome: the band draws after its
+    /// host, so its content would cover the host's rounded corners. The
+    /// backend repaints the host's corner caps and border over the band.
+    pub host_chrome: Option<HostChrome>,
+    pub frame: RenderFrame, // the per-buffer frame
+}
+
+/// The parts of a host tile's chrome a docked band redraws over itself.
+#[derive(Clone, Debug)]
+pub struct HostChrome {
+    pub body_rect: Rect,
+    pub is_active: bool,
+    pub show_border: bool,
+    pub border_width_px: f32,
+    pub border_radius_px: f32,
+    pub background_color: Option<Color>,
+    pub background_color_name: Option<String>,
 }
 
 /// A complete frame with all tiles rendered, plus global UI elements.
@@ -784,6 +805,12 @@ pub struct TiledRenderFrame {
     pub titlebar_tile: Option<TileId>,
     /// The command palette, when open (global, above everything).
     pub palette: Option<PaletteFrame>,
+    /// While a tile is dragged by its header: the half of the target tile
+    /// it would take, drawn as a translucent highlight.
+    pub tile_drop_preview: Option<Rect>,
+    /// While a tile is dragged by its header: its tab, following the
+    /// pointer (drawn as a lone selected tab, above the tiles).
+    pub tile_drag_ghost: Option<crate::tile::TileTabLayout>,
 }
 
 // ── Backend trait ─────────────────────────────────────────────────────────────

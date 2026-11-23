@@ -140,7 +140,7 @@ fn widget_drag_data(value: &Value) -> Option<(String, Value)> {
     Some((drag_type, payload))
 }
 
-fn active_widget_drag(gesture: &WidgetGesture) -> Option<(String, Value)> {
+pub(super) fn active_widget_drag(gesture: &WidgetGesture) -> Option<(String, Value)> {
     widget_drag_data(gesture.gesture_data.as_ref()?)
 }
 

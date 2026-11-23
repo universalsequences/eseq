@@ -52,6 +52,7 @@ pub mod sdf_widget;
 pub mod sound_glyph;
 pub mod spectrogram;
 pub mod stroke;
+pub mod tab_button;
 pub mod tabs;
 pub mod text_input;
 pub mod time_view;
@@ -870,11 +871,11 @@ pub struct GpuProportionalTextPrimitive {
     /// face (`label :mono true`; digits and note names line up by column),
     /// or the UI font's bold weight (`label :bold true`).
     pub face: crate::ui::glyph_atlas::TextFace,
-}
     /// When positive, the width in cells from `col` the text may occupy. Text
     /// wider than that starts at `col` whatever `h_align` says, is cut at
     /// the far edge and fades out toward it. Zero leaves the text alone.
     pub fade_width: f32,
+}
 
 #[derive(Clone, PartialEq)]
 pub struct GpuWaveformPrimitive {
@@ -1404,6 +1405,7 @@ static WIDGET_DEFINITIONS: &[&dyn WidgetDefinition] = &[
     &number_list::NUMBER_LIST_WIDGET,
     &patcher::PATCHER_WIDGET,
     &adsr_editor::ADSR_EDITOR_WIDGET,
+    &tab_button::TAB_BUTTON_WIDGET,
     &tabs::TABS_WIDGET,
     &timeline::TIMELINE_WIDGET,
     &timeline::TIMELINE_CURSOR_MARKER_WIDGET,
@@ -1951,14 +1953,30 @@ fragment float4 widget_frag(WidgetVaryings in [[stage_in]])
 pub const TILE_TAB_SHADER: ShaderSources = ShaderSources::both(r#"
 fragment float4 widget_frag(WidgetVaryings in [[stage_in]])
 {
-    float2 p = float2((in.uv.x - 0.5) * 2.0 * in.aspect, (in.uv.y - 0.5) * 2.0);
-
     if (in.value_t > 1.5 && in.value_t < 2.5) {
         // Flat overlay (separator): ramps in over the left
         // `corner_radius` fraction of the width, solid after it.
         float ramp = smoothstep(0.0, max(in.corner_radius, 0.001), in.uv.x);
         return float4(in.color_a.rgb, in.color_a.a * ramp);
     }
+    float2 p = float2((in.uv.x - 0.5) * 2.0 * in.aspect, (in.uv.y - 0.5) * 2.0);
+    if (in.value_t > 3.5) {
+        // Soft shadow: the chip's rounded rect, inset by the blur width
+        // (`color_b.r`, half-height units) and feathered across it.
+        float blur = max(in.color_b.r, 0.001);
+        float sr = clamp(in.corner_radius, 0.0, max(min(in.aspect, 1.0) - blur, 0.0));
+        float2 sq = abs(p) - float2(in.aspect - blur - sr, 1.0 - blur - sr);
+        float sd = length(max(sq, 0.0)) + min(max(sq.x, sq.y), 0.0) - sr;
+        float sa = in.color_a.a * (1.0 - smoothstep(-blur, blur, sd));
+        if (sa < 0.002) { discard_fragment(); }
+        return float4(in.color_a.rgb, sa);
+    }
+    if (in.value_t > 2.5) {
+        // A chip stacked behind another narrows toward its top by
+        // `color_c.r` (0 for a front chip): seen from slightly above.
+        p.x *= 1.0 + in.color_c.r * clamp(in.uv.y, 0.0, 1.0);
+    }
+
     float r = in.corner_radius > 0.0 ? in.corner_radius : 0.75;
     r = min(r, min(in.aspect, 1.0));
     float2 half_size = float2(in.aspect - r, 1.0 - r);
@@ -1971,8 +1989,6 @@ fragment float4 widget_frag(WidgetVaryings in [[stage_in]])
     float mask = smoothstep(edge, -edge, d);
     if (mask < 0.002) { discard_fragment(); }
 
-    bool selected = in.value_t > 0.5;
-    float border_px = 1.0;
     if (in.value_t > 2.5) {
         // Icon chip: one solid fill, lit from above. Brighter at the top
         // and darker at the bottom, a thin sheen under the top edge and a
@@ -1982,9 +1998,21 @@ fragment float4 widget_frag(WidgetVaryings in [[stage_in]])
         float3 chip_rgb = in.color_a.rgb * mix(0.84, 1.18, clamp(in.uv.y, 0.0, 1.0));
         chip_rgb = mix(chip_rgb, float3(1.0), 0.24 * exp(-depth_px / 1.5) * lit);
         chip_rgb = mix(chip_rgb, float3(0.0), 0.38 * (1.0 - smoothstep(0.0, 1.3, depth_px)) * (1.0 - lit));
+        if (in.color_b.a > 0.0) {
+            // A bezel (`color_b`, the chip's :border): a lit rim about 8% of
+            // the chip height wide, with a dark seam where it meets the face.
+            float rim_px = 0.085 * (2.0 / pixel);
+            float rim = 1.0 - smoothstep(rim_px - 0.6, rim_px + 0.6, depth_px);
+            float3 rim_rgb = in.color_b.rgb * mix(0.8, 1.22, clamp(in.uv.y, 0.0, 1.0));
+            rim_rgb = mix(rim_rgb, float3(1.0), 0.3 * exp(-depth_px / 1.2) * lit);
+            chip_rgb = mix(chip_rgb, rim_rgb, rim * in.color_b.a);
+            chip_rgb = mix(chip_rgb, float3(0.0), 0.35 * exp(-abs(depth_px - rim_px) / 0.8));
+        }
         return float4(chip_rgb, in.color_a.a * mask);
     }
 
+    bool selected = in.value_t > 0.5;
+    float border_px = 1.0;
     float inner_d = d + border_px * pixel;
     float inner_mask = smoothstep(edge, -edge, inner_d);
     float border_mask = clamp(mask - inner_mask, 0.0, 1.0);

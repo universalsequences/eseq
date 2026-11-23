@@ -169,7 +169,7 @@ pub(crate) fn box_drop_info(
     Value::Map(info)
 }
 
-fn box_drag_value(node: &LayoutNode, drag_type: &str) -> Value {
+pub(super) fn box_drag_value(node: &LayoutNode, drag_type: &str) -> Value {
     let mut map = std::collections::HashMap::new();
     map.insert(
         "kind".to_string(),

@@ -53,6 +53,7 @@ pub const BUILTIN_WIDGET_NAMES: &[&str] = &[
     "grid",
     "responsive-grid",
     "image",
+    "tab",
     "tabs",
     "timeline",
     "transport-clock",

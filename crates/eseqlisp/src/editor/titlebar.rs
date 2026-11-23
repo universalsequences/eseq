@@ -44,6 +44,7 @@ impl Editor {
             leaf.buffer_idx == buffer_idx
                 && leaf.background_color_name == spec.background_color_name
         }) && self.titlebar_height == spec.height.max(0.0)
+            && self.titlebar_corner == spec.corner
         {
             return Ok(());
         }
@@ -62,6 +63,7 @@ impl Editor {
         leaf.cached_inactive_frame = None;
         self.tile_root.titlebar = Some(leaf);
         self.titlebar_height = spec.height.max(0.0);
+        self.titlebar_corner = spec.corner;
         self.after_titlebar_change();
         self.refresh_inactive_tile_layouts_for_buffer(buffer_idx);
         Ok(())
@@ -78,6 +80,7 @@ impl Editor {
         }
         self.tile_root.titlebar = None;
         self.titlebar_height = 0.0;
+        self.titlebar_corner = false;
         self.after_titlebar_change();
     }
 
@@ -89,15 +92,17 @@ impl Editor {
         self.mark_needs_redraw();
     }
 
-    /// The titlebar while it holds keyboard focus over the active tile.
-    pub(super) fn titlebar_focus_tile(&self) -> Option<TileId> {
-        let leaf = self.tile_root.titlebar.as_ref()?;
-        (leaf.id != self.active_tile && leaf.focused_widget_id.is_some()).then_some(leaf.id)
+    /// The docked leaf (titlebar or a footer) that holds keyboard focus over
+    /// the active tile.
+    pub(super) fn docked_focus_tile(&self) -> Option<TileId> {
+        self.tile_root
+            .docked_leaves()
+            .find(|leaf| leaf.id != self.active_tile && leaf.focused_widget_id.is_some())
+            .map(|leaf| leaf.id)
     }
 
-    pub(super) fn titlebar_focused_widget_node(&self) -> Option<LayoutNode> {
-        self.titlebar_focus_tile()?;
-        let leaf = self.tile_root.titlebar.as_ref()?;
+    pub(super) fn docked_focused_widget_node(&self) -> Option<LayoutNode> {
+        let leaf = self.tile_root.find_leaf(self.docked_focus_tile()?)?;
         let focused_id = leaf.focused_widget_id?;
         leaf.cached_layout
             .as_deref()
@@ -105,45 +110,70 @@ impl Editor {
             .or_else(|| leaf.focused_widget_node.clone().filter(|node| node.widget_id == focused_id))
     }
 
-    fn release_titlebar_focus(&mut self) {
-        if let Some(leaf) = self.tile_root.titlebar.as_mut()
-            && leaf.focused_widget_id.is_some()
-        {
-            leaf.focused_widget_id = None;
-            leaf.focused_widget_node = None;
-            leaf.cached_inactive_frame = None;
+    /// Drop the keyboard focus held by docked leaves, except `keep`.
+    fn release_docked_focus(&mut self, keep: Option<TileId>) {
+        let mut released = false;
+        for leaf in self.tile_root.docked_leaves_mut() {
+            if Some(leaf.id) != keep && leaf.focused_widget_id.is_some() {
+                leaf.focused_widget_id = None;
+                leaf.focused_widget_node = None;
+                leaf.cached_inactive_frame = None;
+                released = true;
+            }
+        }
+        if released {
             self.mark_needs_redraw();
         }
     }
 
-    /// Route a pointer event to the titlebar without making it the active
-    /// tile. Returns whether the event was the titlebar's.
-    pub(super) fn handle_titlebar_mouse(
+    /// Route a pointer event to a docked leaf (the titlebar or a footer)
+    /// without making it the active tile. Returns whether the event was a
+    /// docked leaf's.
+    pub(super) fn handle_docked_mouse(
         &mut self,
         mouse: MouseEvent,
         precise_col: f32,
         precise_row: f32,
         border_inset: u16,
     ) -> bool {
-        let Some(titlebar_id) = self.tile_root.titlebar_id() else {
+        if self.tile_root.titlebar.is_none() && self.tile_root.footers.is_empty() {
             return false;
-        };
+        }
         let captured = self
             .tile_root
-            .titlebar
-            .as_ref()
-            .is_some_and(|leaf| leaf.active_widget_gesture.is_some());
-        let over = self.tile_at_screen(precise_col, precise_row) == Some(titlebar_id);
-        let ours = match mouse.kind {
-            // A gesture that began in the titlebar keeps its drag and release
-            // there, wherever the pointer goes.
-            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
-                captured || (over && self.active_leaf().active_widget_gesture.is_none())
+            .docked_leaves()
+            .find(|leaf| leaf.active_widget_gesture.is_some())
+            .map(|leaf| leaf.id);
+        // A tile dragged by a handle in its header band (`:drag-type
+        // "tile"`): the drag and release move the tile, wherever they go.
+        if let Some(docked) = captured
+            && matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left))
+            && let Some(gesture) = self
+                .tile_root
+                .find_leaf(docked)
+                .and_then(|leaf| leaf.active_widget_gesture.clone())
+            && let Some(source) = super::tile_drag_source(&gesture)
+        {
+            let release = matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left));
+            if release && let Some(leaf) = self.tile_root.find_leaf_mut(docked) {
+                leaf.active_widget_gesture = None;
             }
-            MouseEventKind::Down(MouseButton::Left) if !over => {
+            self.tile_drag_step(&source, &gesture, release, precise_col, precise_row, border_inset);
+            return true;
+        }
+        let over = self
+            .tile_at_screen(precise_col, precise_row)
+            .filter(|id| self.tile_root.is_docked(*id));
+        let target = match mouse.kind {
+            // A gesture that began in a docked leaf keeps its drag and
+            // release there, wherever the pointer goes.
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+                captured.or(over.filter(|_| self.active_leaf().active_widget_gesture.is_none()))
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
                 // A click anywhere else gives the keyboard back.
-                self.release_titlebar_focus();
-                false
+                self.release_docked_focus(over);
+                over
             }
             MouseEventKind::Down(_)
             | MouseEventKind::Up(_)
@@ -152,20 +182,29 @@ impl Editor {
             | MouseEventKind::ScrollLeft
             | MouseEventKind::ScrollRight => over,
             // Hover over an inactive tile already has its own path.
-            _ => false,
+            _ => None,
         };
-        if !ours {
+        let Some(docked_id) = target else {
             return false;
+        };
+        // A footer is part of its host: pressing in it activates the host,
+        // so keys go on to the host buffer.
+        if matches!(mouse.kind, MouseEventKind::Down(_))
+            && let Some(host) = self.tile_root.footer_host(docked_id)
+            && host != self.active_tile
+        {
+            self.tile_root.clear_focus_except(docked_id);
+            self.switch_active_tile(host);
         }
-        self.route_event_to_tile(titlebar_id, border_inset, false, |editor| {
+        self.route_event_to_tile(docked_id, border_inset, false, |editor| {
             let Some((content_col, content_row, content_width, content_height)) =
-                editor.tile_content_area(titlebar_id, border_inset)
+                editor.tile_content_area(docked_id, border_inset)
             else {
                 return;
             };
             let (event_col, event_row) = editor
                 .tile_content_precise_event_position(
-                    titlebar_id,
+                    docked_id,
                     border_inset,
                     content_col,
                     content_row,
@@ -194,21 +233,21 @@ impl Editor {
         true
     }
 
-    /// Give a key to the focused titlebar widget first. Returns whether the
+    /// Give a key to the focused docked widget first. Returns whether the
     /// key was consumed; an unconsumed key continues to the active tile.
-    pub(super) fn handle_titlebar_focus_key(&mut self, key: KeyEvent) -> bool {
-        let Some(titlebar_id) = self.titlebar_focus_tile() else {
+    pub(super) fn handle_docked_focus_key(&mut self, key: KeyEvent) -> bool {
+        let Some(docked_id) = self.docked_focus_tile() else {
             return false;
         };
         let releases = matches!(
             key.code,
             KeyCode::Esc | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab
         ) && key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-        let consumed = self.route_event_to_tile(titlebar_id, 0, false, |editor| {
+        let consumed = self.route_event_to_tile(docked_id, 0, false, |editor| {
             editor.handle_focused_widget_key(key)
         });
         if releases {
-            self.release_titlebar_focus();
+            self.release_docked_focus(None);
             return true;
         }
         consumed
@@ -233,10 +272,10 @@ impl Editor {
         })
     }
 
-    /// Run an edit-menu action against the focused titlebar widget.
-    pub(super) fn titlebar_edit_action(&mut self, action: &str) -> Option<bool> {
-        let titlebar_id = self.titlebar_focus_tile()?;
-        Some(self.route_event_to_tile(titlebar_id, 0, false, |editor| {
+    /// Run an edit-menu action against the focused docked widget.
+    pub(super) fn docked_edit_action(&mut self, action: &str) -> Option<bool> {
+        let docked_id = self.docked_focus_tile()?;
+        Some(self.route_event_to_tile(docked_id, 0, false, |editor| {
             editor.perform_edit_action(action)
         }))
     }
@@ -299,6 +338,44 @@ mod tests {
 
     fn reset_chrome() {
         window_chrome::set(WindowChrome::default());
+    }
+
+    #[test]
+    fn corner_band_spans_only_the_column_under_the_window_buttons() {
+        let mut editor = editor_with_titlebar();
+        eval(
+            &mut editor,
+            r#"
+            (effect-buffer "*side*" (box :width 4 :height 4))
+            (set-layout (list :cols 0.25 (list :buf "*side*") 0.75 (list :buf "*main*")))
+            (set-titlebar "*bar*" :height 1.5 :corner true)
+            "#,
+        );
+        editor.refresh_runtime_side_effects();
+        editor.update_tile_rects(60, 20);
+        let rect_of = |editor: &Editor, name: &str| {
+            let idx = editor.buffers.iter().position(|b| b.name == name).unwrap();
+            let leaf = editor.tile_root.content.find_leaf_by_buffer_idx(idx).unwrap();
+            editor.tile_rect(leaf.id).unwrap()
+        };
+        let side = rect_of(&editor, "*side*");
+        let main = rect_of(&editor, "*main*");
+        assert_eq!(side.row, 2.0, "the sidebar starts below the band");
+        assert_eq!(main.row, 0.0, "the main tile runs to the top edge");
+        assert_eq!(side.row + side.height, main.row + main.height, "both keep the same bottom");
+        let titlebar = editor.tile_rect(editor.tile_root.titlebar_id().unwrap()).unwrap();
+        assert_eq!((titlebar.row, titlebar.col, titlebar.height), (0.0, 5.0, 2.0));
+        assert_eq!(titlebar.col + titlebar.width, side.col + side.width, "the band ends at the sidebar's edge");
+
+        // A divider drag still sees the tree's own area, not the inset tiles' box.
+        assert_eq!(editor.tile_root_rect().unwrap().row, 0.0);
+
+        // One full-width tile is under the buttons itself: it keeps the band.
+        eval(&mut editor, r#"(set-layout (list :buf "*main*"))"#);
+        editor.refresh_runtime_side_effects();
+        editor.update_tile_rects(60, 20);
+        assert_eq!(rect_of(&editor, "*main*").row, 2.0);
+        reset_chrome();
     }
 
     #[test]
@@ -366,9 +443,9 @@ mod tests {
     fn clicking_a_tile_releases_titlebar_focus() {
         let mut editor = editor_with_titlebar();
         click(&mut editor, 13.0, 1.0);
-        assert!(editor.titlebar_focus_tile().is_some());
+        assert!(editor.docked_focus_tile().is_some());
         click(&mut editor, 30.0, 10.0);
-        assert!(editor.titlebar_focus_tile().is_none());
+        assert!(editor.docked_focus_tile().is_none());
         reset_chrome();
     }
 
