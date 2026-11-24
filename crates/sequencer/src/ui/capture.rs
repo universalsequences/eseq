@@ -59,6 +59,11 @@ pub(crate) struct CaptureArgs {
     window_chrome: Option<(f32, f32)>,
 }
 
+/// `--synthetic-audio`: scopes and spectrograms draw a made-up signal
+/// (`eseqlisp::ui::capture::publish_synthetic_live_audio`) instead of the
+/// silence a capture, having no audio device, would show.
+static SYNTHETIC_AUDIO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl CaptureArgs {
     pub(crate) fn parse_env() -> Result<Option<Self>, String> {
         let mut args = std::env::args().skip(1);
@@ -116,6 +121,7 @@ impl CaptureArgs {
                     if arg == "--scroll-x" { scroll_x = value; } else { scroll_y = value; }
                 }
                 "--all-panels" => all_panels = true,
+                "--synthetic-audio" => SYNTHETIC_AUDIO.store(true, std::sync::atomic::Ordering::Relaxed),
                 "--edit-frames" => edit_frames = parse_usize_arg(&mut args, "--edit-frames")?,
                 "--noui" => noui = true,
                 "--type" => keystrokes.extend(
@@ -177,7 +183,7 @@ impl CaptureArgs {
     }
 
     fn usage() -> String {
-        "usage: metal_seq capture --script PATH [--project SAVED_PROJECT_JSON] [--buffer '*fx*'] [--track N] [--width PX] [--height PX] [--key KEY] [--padding PX] [--list-keys] [--hide-status] [--out PATH] [--scroll-frames N --scroll-x CELLS --scroll-y CELLS] [--all-panels] [--edit-frames N] [--noui] [--type TEXT] [--keys 'DOWN*3 RET'] [--compile-patch PATCH_PATH] [--window-chrome ROWS,COLS]"
+        "usage: metal_seq capture --script PATH [--project SAVED_PROJECT_JSON] [--buffer '*fx*'] [--track N] [--width PX] [--height PX] [--key KEY] [--padding PX] [--list-keys] [--hide-status] [--out PATH] [--scroll-frames N --scroll-x CELLS --scroll-y CELLS] [--all-panels] [--synthetic-audio] [--edit-frames N] [--noui] [--type TEXT] [--keys 'DOWN*3 RET'] [--compile-patch PATCH_PATH] [--window-chrome ROWS,COLS]"
             .to_string()
     }
 }
@@ -1803,9 +1809,14 @@ impl HeadlessSession {
     /// a sound binding) arrive with the next sync, as on the live loop's next
     /// tick: settle them.
     fn frame(&mut self, columns: usize, rows: usize) -> eseqlisp::backend::RenderFrame {
-        let frame = build_render_frame(&mut self.editor, columns, rows);
+        let mut frame = build_render_frame(&mut self.editor, columns, rows);
         if self.sync_host_kinds() {
-            return build_render_frame(&mut self.editor, columns, rows);
+            frame = build_render_frame(&mut self.editor, columns, rows);
+        }
+        if SYNTHETIC_AUDIO.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(layout) = frame.widget_layout.as_ref() {
+                eseqlisp::ui::capture::publish_synthetic_live_audio(layout);
+            }
         }
         frame
     }

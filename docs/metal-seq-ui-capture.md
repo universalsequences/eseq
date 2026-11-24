@@ -233,6 +233,12 @@ The `project-sequencer-tab.lisp` fixture selects the first restored custom tab;
 use its buffer name with `--buffer` and `--all-panels` to inspect the tab rail.
 `--track 0` selects the first track after loading.
 
+`--synthetic-audio` gives every `scope`, `xy-scope` and `spectrogram` on the
+captured buffer a made-up signal (a 55 Hz harmonic tone), since a capture has
+no audio device and they would otherwise draw silence. An Analyzer instance
+(`alez/analyzer`) is drawn this way. `eseqlisp_capture` takes
+the same flag.
+
 `--window-chrome ROWS,COLS` fakes the macOS titlebar band headlessly: a band
 of ROWS cells whose window buttons take COLS cells (`2.2,6` is close to the
 real window). Without it the band measures 0, so `set-titlebar :corner` and

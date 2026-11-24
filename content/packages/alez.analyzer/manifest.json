@@ -1,0 +1,11 @@
+{
+  "name": "alez/analyzer",
+  "version": "1.0.0",
+  "entry": "alez.analyzer.kind",
+  "kinds": [
+    {
+      "name": "analyzer",
+      "module": "alez.analyzer.kind"
+    }
+  ]
+}

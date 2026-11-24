@@ -258,7 +258,11 @@ impl WidgetDefinition for BoxWidget {
     fn doc(&self) -> &'static str {
         "A one-child container that paints a background, border and rounded corners, and the \
 usual target for pointer handlers and drag and drop. It lays out ONLY its first \
-child; wrap several in a v-stack or h-stack. :padding insets the child; :align \
+child; wrap several in a v-stack or h-stack. The exception is :overlay true: the \
+first child still sizes and fills the box, and every later child floats over it at \
+its own size from the top-left inner corner (controls on top of a plot); give the \
+floating widgets :z-index 1 so they paint above the first child whatever it draws \
+with, and inset them by wrapping them in a box with :padding. :padding insets the child; :align \
 (default :stretch, the child fills the inner area) or the per-axis :h-align / \
 :v-align (:start, :center, :end, :stretch) place it. Without :width/:height the box \
 is its child's size plus padding; :width N with :aspect R (pixel width over height) \
@@ -297,7 +301,7 @@ name) (label detail :color :dim)))"
         &[
             "background", "background-color", "border-color", "border-width", "corner-radius",
             "padding", "width", "height", "aspect", "align", "h-align", "v-align", "flex",
-            "selected", "selected-background-color", "selected-border-color", "muted",
+            "overlay", "selected", "selected-background-color", "selected-border-color", "muted",
             "muted-background-color", "muted-border-color", "drop-hover-background-color",
             "drop-hover-border-color", "drag-type", "drag-payload", "drag-modifier",
             "capture-pointer", "hidden-drag", "focusable", "focus-decoration", "focus-color",
@@ -405,7 +409,7 @@ name) (label detail :color :dim)))"
         let inner_width = (area.width - padding * 2.0).max(0.0);
         let inner_height = (area.height - pad_y * 2.0).max(0.0);
 
-        children
+        let mut nodes = children
             .first()
             .map(|child| {
                 // If both axes stretch, skip measurement (current behavior)
@@ -478,7 +482,42 @@ name) (label detail :color :dim)))"
                 )
             })
             .into_iter()
-            .collect()
+            .collect::<Vec<_>>();
+        // `:overlay true`: every child after the first floats over it at its
+        // own size, from the box's top-left inner corner.
+        let overlay = crate::layout::with_prop(node, "overlay", |value| super::bool_prop_value(Some(value), false))
+            .unwrap_or(false);
+        if overlay {
+            for child in children.iter().skip(1) {
+                let size = measure_child(
+                    child,
+                    Constraints {
+                        min_width: 0.0,
+                        max_width: inner_width,
+                        min_height: 0.0,
+                        max_height: inner_height,
+                        aspect: 1.0,
+                    },
+                )
+                .unwrap_or(Size { width: inner_width, height: inner_height });
+                let width = if prop_is_keyword(child, "width", "fill") {
+                    inner_width
+                } else {
+                    size.width.min(inner_width)
+                };
+                nodes.push(build_child(
+                    child,
+                    Rect {
+                        row: area.row + pad_y,
+                        col: area.col + padding,
+                        width,
+                        height: size.height.min(inner_height),
+                    },
+                    LayoutCtx::default(),
+                ));
+            }
+        }
+        nodes
     }
 
     /// `:focus-decoration :corners` marks a focused box with the corner

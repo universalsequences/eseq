@@ -2125,6 +2125,26 @@ pub fn theme_slots_used_by_node(node: &LayoutNode, viewport: WidgetViewport) -> 
 fn build_widget_primitives_for_node(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimitive> {
     let viewport = narrow_viewport_focus_to(node, viewport);
     if let Some(definition) = widget_definition(&node.widget_type) {
+    let primitives = build_unlayered_widget_primitives_for_node(node, viewport);
+    // `:z-index N` (any widget): its own primitives paint in layer N, above
+    // everything in a lower layer of the same clip whatever pass draws it
+    // (a button over a spectrogram or a scope trace). Its children are not
+    // lifted with it: each floating widget carries the prop.
+    // Read as every numeric prop is, so a bound `:z-index` resolves too.
+    let z = get_f32_prop(&node.props, "z-index", 0.0).round().clamp(-64.0, 64.0) as i32;
+    if z == 0 {
+        return primitives;
+    }
+    primitives
+        .into_iter()
+        .map(|primitive| match primitive {
+            layered @ GpuPrimitive::ZLayer { .. } => layered,
+            primitive => z_layer(z, primitive),
+        })
+        .collect()
+}
+
+fn build_unlayered_widget_primitives_for_node(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimitive> {
         let mut primitives = definition.build_primitives(&node.widget_type, node, viewport);
         if node.focusable && viewport.focused_widget_id == Some(node.widget_id) {
             primitives.extend(

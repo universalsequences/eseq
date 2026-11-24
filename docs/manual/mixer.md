@@ -158,6 +158,21 @@ A knob that changes on its own after a launch is following the pattern or the sc
 
 The mixer also accepts drops. Drop a sample, instrument or sound on a track strip to load it on that track, where the track's type allows it (see [Instruments](instruments)), and an audio or MIDI effect to append it to the track's chain. Drop a sample, instrument or sound on **Drop sounds here** to create a new track.
 
+## The Analyzer
+
+The **Analyzer** is a module with four live views of one point in the mix, side by side:
+
+- **Waterfall.** The spectrum over the last 17 seconds or so, low frequencies at the bottom, newest at the right. Brighter is louder.
+- **Phase.** Left plotted against right. A mono signal draws a single diagonal line, a wide one fills the square, and a line leaning the other way means the channels are out of phase.
+- **Scope.** The waveform. The trace starts on an upward zero crossing, so a steady note stands still instead of sliding.
+- **Spectrum.** The spectrum now. A marker sits on the loudest partial, and the label reads its level, frequency and nearest note, for example `-6.8 dB | 41.83 Hz | E1 +26 cents`: a kick tuned 26 cents above E1.
+
+**Master** and **Track**, floating in the top-left corner of the views, pick what it watches: the main output, or the current track after its effects. With **Track**, it follows the selection.
+
+The Analyzer is a kind in the factory package `alez/analyzer`, so it is added like any other module: run **New Tab** from the command palette and choose **analyzer**. Each one you make gets its own tab and a tile that can be moved into other tabs, is saved with the project, and keeps its own Master / Track choice, so one can watch the mix while another follows the selection. Its views fill the tile, and it measures only while it is on screen.
+
+The length of the scope's window is `scope-window` under `alez.analyzer.kind` in **File > Customize…**.
+
 ## Layout and hardware
 
 The mixer's size can be changed in **File > Customize…**. The `mixer-show-clip-grid` setting hides the pattern cells for a compact mixer, `mixer-clip-area-height` makes the cell area taller, and `track-strip-width` and `bus-strip-width` set the strip widths. See [Keys and customization](customization).

@@ -4,7 +4,7 @@ use super::live_audio::{
     LiveAudioSourceSelector, TapPoint, source_from_props, tap_point_from_props,
 };
 use super::stroke::ShadedMesh;
-use super::{CellBuffer, WidgetDefinition, resolve_named_color, styled_cell};
+use super::{CellBuffer, WidgetDefinition, get_bool_prop, get_f32_prop, resolve_named_color, styled_cell};
 use super::{GpuPrimitive, GpuRectPrimitive, WidgetViewport};
 use crate::backend::Color;
 use crate::layout::{Constraints, LayoutNode, MeasureCtx, Rect, Size, f64_to_f32, get_prop_num};
@@ -48,6 +48,21 @@ pub(crate) fn points_for_plot_width(
 ) -> usize {
     let width_px = width_cells * viewport.cell_w.max(1.0) / super::ui_px_scale().max(0.1);
     (width_px * per_px).round().clamp(min as f32, max as f32) as usize
+}
+
+/// Past this many cells a max constraint is a parent's "unbounded" sentinel
+/// (an h-stack without `:width :fill` passes `f32::MAX`), not room to fill.
+const MAX_FILL_CELLS: f32 = 4096.0;
+
+/// A live view's `:width` or `:height` (`key`): a number of cells, or
+/// `:fill` for the `max` on offer when the parent bounds it (a cell of a
+/// stack that has a size). `None` leaves the widget's default.
+pub(crate) fn fill_extent(node: &Value, key: &str, max: f32) -> Option<f32> {
+    if let Some(extent) = get_prop_num(node, key) {
+        return Some(f64_to_f32(extent));
+    }
+    (crate::layout::prop_is_keyword(node, key, "fill") && max.is_finite() && max < MAX_FILL_CELLS)
+        .then_some(max)
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -122,19 +137,89 @@ pub fn collect_scope_requests(layout: &LayoutNode) -> Vec<ScopeRequest> {
     requests
 }
 
-fn sampled_values(data_key: &str, width: usize) -> Vec<f32> {
-    let Some(frame) = crate::live_audio::scope_frame(data_key) else {
-        return vec![0.0; width.max(2)];
-    };
-    if width <= 1 {
-        return vec![*frame.samples.last().unwrap_or(&0.0)];
+/// The trace of `props`' scope at `columns` across: the window `:trigger`
+/// and `:window` pick out of the latest frame, scaled by `:gain`, as
+/// `(t, value)` points (see [`trace_points`]). A flat line with no frame.
+fn scope_trace(props: &HashMap<String, Value>, request: &ScopeRequest, columns: usize) -> Vec<(f32, f32)> {
+    let trigger = get_bool_prop(props, "trigger", false);
+    let window = get_f32_prop(props, "window", request.frame_count as f32).max(2.0) as usize;
+    let gain = get_f32_prop(props, "gain", 1.0).clamp(0.0, 64.0);
+    match crate::live_audio::scope_frame(&request.data_key) {
+        Some(frame) => trace_points(display_window(&frame.samples, window, trigger), columns, gain),
+        None => vec![(0.0, 0.0), (1.0, 0.0)],
     }
-    (0..width)
-        .map(|index| {
-            let source_index = index * frame.samples.len().saturating_sub(1) / (width - 1);
-            frame.samples[source_index].clamp(-1.0, 1.0)
-        })
-        .collect()
+}
+
+/// How far below zero (as a fraction of the frame's peak) the signal must dip
+/// before the next upward zero crossing counts as a trigger: keeps noise
+/// riding on the crossing from re-triggering.
+const TRIGGER_HYSTERESIS: f32 = 0.08;
+
+/// The `window` samples of `samples` to draw. Untriggered, the newest ones.
+/// Triggered, the stretch starting at the latest upward zero crossing that
+/// still leaves a full window after it, so a periodic signal stands still
+/// instead of sliding with the capture clock; the newest ones when the frame
+/// has no such crossing (silence, DC, a period longer than the slack).
+fn display_window(samples: &[f32], window: usize, trigger: bool) -> &[f32] {
+    let window = window.clamp(2, samples.len().max(2)).min(samples.len());
+    let slack = samples.len() - window;
+    if !trigger || slack == 0 {
+        return &samples[slack..];
+    }
+    let peak = samples.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+    let threshold = -peak * TRIGGER_HYSTERESIS;
+    let mut armed = false;
+    let mut start = None;
+    for index in 0..=slack {
+        let sample = samples[index];
+        if sample < threshold {
+            armed = true;
+        } else if armed && sample >= 0.0 {
+            armed = false;
+            start = Some(index);
+        }
+    }
+    let start = start.unwrap_or(slack);
+    &samples[start..start + window]
+}
+
+/// `samples` as at most about `2 * columns` trace points, each `(t, value)`
+/// with `t` in 0..=1 across the window. With no more samples than columns
+/// every sample is a point. With more, each column contributes its minimum
+/// and maximum in the order they occur, so a peak narrower than a column is
+/// still drawn at full height: picking every n-th sample instead drops peaks
+/// and makes a dense waveform shimmer as the window moves.
+fn trace_points(samples: &[f32], columns: usize, gain: f32) -> Vec<(f32, f32)> {
+    let count = samples.len();
+    if count < 2 {
+        return Vec::new();
+    }
+    let last = (count - 1) as f32;
+    let value = |index: usize| (samples[index] * gain).clamp(-1.0, 1.0);
+    let columns = columns.max(2);
+    if count <= columns + columns / 2 {
+        return (0..count).map(|index| (index as f32 / last, value(index))).collect();
+    }
+    let mut points = Vec::with_capacity(columns * 2);
+    for column in 0..columns {
+        let from = column * count / columns;
+        let to = ((column + 1) * count / columns).max(from + 1).min(count);
+        let (mut lo, mut hi) = (from, from);
+        for index in from..to {
+            if samples[index] < samples[lo] {
+                lo = index;
+            }
+            if samples[index] > samples[hi] {
+                hi = index;
+            }
+        }
+        let (first, second) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        points.push((first as f32 / last, value(first)));
+        if second != first {
+            points.push((second as f32 / last, value(second)));
+        }
+    }
+    points
 }
 
 impl WidgetDefinition for ScopeWidget {
@@ -148,16 +233,20 @@ waveform trace over a faint grid. Display only, no callbacks. :source picks what
 watch: :master (default) or a selector dict such as (dict :kind :track :index 0); also :track-effect (:index :slot), :bus, \
 :bus-effect, :rack-slot, :rack-effect. :tap-point :pre-fx or :post-fx (default) picks \
 before or after the track's effects. :frames is the window length in samples \
-(1024, 64..16384). The host only captures audio for visible scopes. \
+(1024, 64..16384). :trigger true holds a periodic signal still: the trace starts at \
+the latest upward zero crossing, and :window (samples, default all of :frames) is how \
+much is drawn after it, so give :frames a few times :window. :gain scales the trace \
+(1). :line-width is the trace width in pixels (1.4); :glow 0..1 adds a soft halo \
+under it (0). The host only captures audio for visible scopes. \
 Colours: :waveform-color, :background-color, :grid-color. Defaults to full width, 6 \
-cells tall. For a stereo phase/Lissajous view use xy-scope. \
-Example: (scope :source (dict :kind :track :index 0) :tap-point :post-fx :height 5)"
+cells tall; :height :fill takes the height its parent offers. For a stereo phase/Lissajous view use xy-scope. \
+Example: (scope :source (dict :kind :track :index 0) :frames 4096 :window 1024 :trigger true :height 5)"
     }
 
     fn completion_props(&self) -> &'static [&'static str] {
         &[
-            "source", "tap-point", "frames", "data-key", "waveform-color", "background-color",
-            "grid-color", "width", "height",
+            "source", "tap-point", "frames", "window", "trigger", "gain", "line-width", "glow",
+            "data-key", "waveform-color", "background-color", "grid-color", "width", "height",
         ]
     }
 
@@ -178,10 +267,7 @@ Example: (scope :source (dict :kind :track :index 0) :tap-point :post-fx :height
                 .map(f64_to_f32)
                 .unwrap_or(constraints.max_width)
                 .min(constraints.max_width),
-            height: get_prop_num(node, "height")
-                .map(f64_to_f32)
-                .unwrap_or(6.0)
-                .max(2.0),
+            height: fill_extent(node, "height", constraints.max_height).unwrap_or(6.0).max(2.0),
         })
     }
 
@@ -189,14 +275,14 @@ Example: (scope :source (dict :kind :track :index 0) :tap-point :post-fx :height
         let request = request_from_props(props);
         let width = rect.width.floor().max(2.0) as usize;
         let height = rect.height.floor().max(2.0) as usize;
-        let samples = sampled_values(&request.data_key, width);
         let fg = resolve_named_color(props, "waveform-color", theme::WIDGET_SLIDER_FILLED());
         let mid = (height - 1) as f32 * 0.5;
-        for (column, sample) in samples.into_iter().enumerate() {
+        for (t, sample) in scope_trace(props, &request, width) {
+            let column = (t * (width - 1) as f32).round() as u16;
             let row = (mid - sample * mid).round().clamp(0.0, (height - 1) as f32) as u16;
             buf.set(
                 rect.row.floor() as u16 + row,
-                rect.col.floor() as u16 + column as u16,
+                rect.col.floor() as u16 + column,
                 styled_cell('•', fg, None),
             );
         }
@@ -209,8 +295,11 @@ Example: (scope :source (dict :kind :track :index 0) :tap-point :post-fx :height
         viewport: WidgetViewport,
     ) -> Vec<GpuPrimitive> {
         let request = request_from_props(&node.props);
-        let sample_count = trace_points_for_width(node.rect.width, viewport);
-        let samples = sampled_values(&request.data_key, sample_count);
+        let columns = trace_points_for_width(node.rect.width, viewport);
+        let half_width = (get_f32_prop(&node.props, "line-width", TRACE_HALF_WIDTH_PX * 2.0) * 0.5)
+            .clamp(0.25, 6.0);
+        let glow = get_f32_prop(&node.props, "glow", 0.0).clamp(0.0, 1.0);
+        let trace = scope_trace(&node.props, &request, columns);
         let background = resolve_named_color(
             &node.props,
             "background-color",
@@ -241,17 +330,24 @@ Example: (scope :source (dict :kind :track :index 0) :tap-point :post-fx :height
             viewport,
             GRID_HALF_WIDTH_PX,
         );
-        let last = samples.len().saturating_sub(1).max(1) as f32;
-        let points: Vec<[f32; 2]> = samples
+        let points: Vec<[f32; 2]> = trace
             .iter()
-            .enumerate()
-            .map(|(index, sample)| {
-                let x = node.rect.col + node.rect.width * index as f32 / last;
+            .map(|(t, sample)| {
+                let x = node.rect.col + node.rect.width * t;
                 let y = top + (1.0 - (sample + 1.0) * 0.5) * plot_height;
                 [x, y]
             })
             .collect();
-        mesh.push_polyline(&points, waveform, viewport, TRACE_HALF_WIDTH_PX);
+        if glow > 0.0 {
+            // Halo first, so the crisp trace paints over it.
+            mesh.push_polyline(
+                &points,
+                waveform.with_alpha(glow * 0.22),
+                viewport,
+                half_width * 3.5,
+            );
+        }
+        mesh.push_polyline(&points, waveform, viewport, half_width);
         mesh.push_into(&mut primitives);
         primitives
     }
@@ -334,10 +430,7 @@ Example: (xy-scope :source :master :width 8 :height 8)"
                 .map(f64_to_f32)
                 .unwrap_or(constraints.max_width)
                 .min(constraints.max_width),
-            height: get_prop_num(node, "height")
-                .map(f64_to_f32)
-                .unwrap_or(8.0)
-                .max(2.0),
+            height: fill_extent(node, "height", constraints.max_height).unwrap_or(8.0).max(2.0),
         })
     }
 
@@ -549,6 +642,61 @@ mod tests {
         // 18 vertices per segment; at least the zero line plus a few hundred
         // trace segments for a 40-column widget.
         assert!(vertices > 18 * 200, "only {vertices} vertices");
+    }
+
+    /// `:z-index` on any widget lifts its own primitives into that layer,
+    /// so a control floating over a plot paints above it.
+    #[test]
+    fn z_index_prop_layers_a_widgets_primitives() {
+        let mut node = layout_node("scope", "test:scope:z");
+        let flat = crate::widget_render::widget_primitives_for_node(&node, viewport());
+        assert!(flat.iter().all(|primitive| crate::widget_render::effective_z_index(primitive) == 0));
+        node.widget_id = 8;
+        node.props.insert("z-index".to_string(), Value::Number(2.0));
+        let lifted = crate::widget_render::widget_primitives_for_node(&node, viewport());
+        assert_eq!(lifted.len(), flat.len());
+        assert!(lifted.iter().all(|primitive| crate::widget_render::effective_z_index(primitive) == 2));
+    }
+
+    /// A triggered window starts on an upward zero crossing wherever the
+    /// capture happened to end, so successive frames of one tone overlay.
+    #[test]
+    fn triggered_window_starts_at_an_upward_zero_crossing() {
+        for offset in [0.0_f32, 0.9, 2.3, 4.1] {
+            let samples: Vec<f32> =
+                (0..4096).map(|index| (index as f32 * 0.031 + offset).sin()).collect();
+            let window = display_window(&samples, 1024, true);
+            assert_eq!(window.len(), 1024);
+            assert!(window[0] >= 0.0 && window[0] < 0.04, "starts at {}", window[0]);
+            assert!(window[8] > window[0], "rising");
+        }
+        // Nothing to trigger on: the newest samples.
+        let flat = vec![0.25_f32; 512];
+        assert_eq!(display_window(&flat, 128, true).len(), 128);
+        let ramp: Vec<f32> = (0..512).map(|index| index as f32).collect();
+        assert_eq!(display_window(&ramp, 128, false)[0], 384.0);
+        assert_eq!(display_window(&ramp, 4096, true).len(), 512, "window longer than the frame");
+    }
+
+    /// More samples than columns: a one-sample spike still reaches its full
+    /// height, and points stay in time order.
+    #[test]
+    fn dense_traces_keep_their_peaks() {
+        let mut samples = vec![0.0_f32; 8000];
+        samples[4321] = 0.9;
+        samples[6000] = -0.7;
+        let points = trace_points(&samples, 200, 1.0);
+        assert!(points.len() <= 400);
+        let max = points.iter().map(|point| point.1).fold(f32::MIN, f32::max);
+        let min = points.iter().map(|point| point.1).fold(f32::MAX, f32::min);
+        assert_eq!((max, min), (0.9, -0.7));
+        assert!(points.windows(2).all(|pair| pair[0].0 < pair[1].0), "time order");
+        assert_eq!(points[0].0, 0.0);
+
+        // Few samples: one point each, spanning the whole width, gain applied
+        // and clamped.
+        let sparse = trace_points(&[0.1, 0.2, 0.9], 200, 2.0);
+        assert_eq!(sparse, vec![(0.0, 0.2), (0.5, 0.4), (1.0, 1.0)]);
     }
 
     #[test]

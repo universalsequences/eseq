@@ -2,7 +2,7 @@
 
 A **package** is a named, versioned bundle of eseq content that can be installed on any machine. It can carry Lisp modules, instruments, audio effects, preset banks and samples, in any combination. Packages are how eseq is extended. Graph sequencers, text-based rhythm languages, extra editing views and new per-step processes all arrive this way, and so do sound packs.
 
-Five packages ship with eseq: the **alez/neural** graph sequencer, the **alez/tracker** tracker view, the **alez/jaki** rhythm language, **alez/sig** signal channels, and the **universalsequences/factory-samples** sample library. This chapter describes what a package holds and where packages live. It then covers the Packages tab, installing and exporting packages, and each factory package in turn. It ends with the building blocks for writing your own.
+Six packages ship with eseq: the **alez/neural** graph sequencer, the **alez/tracker** tracker view, the **alez/jaki** rhythm language, **alez/sig** signal channels, the **alez/analyzer** audio analyzer, and the **universalsequences/factory-samples** sample library. This chapter describes what a package holds and where packages live. It then covers the Packages tab, installing and exporting packages, and each factory package in turn. It ends with the building blocks for writing your own.
 
 ## What a package holds
 
@@ -258,6 +258,10 @@ A jaki argument can follow the channel by reading `(chan "sweep")` in place of a
 ```
 
 Track 1 plays straight sixteenths, and their velocity swells and falls over four bars.
+
+### alez/analyzer: the audio analyzer
+
+The module `alez.analyzer.kind` defines a kind called **analyzer**: a waterfall, a phase plot, an oscilloscope and a spectrum of the main output or the current track, side by side. Make one with **New Tab > analyzer**, or from the module's row in the Packages tab like any other kind; each instance has its own tab and its own choice of what to watch. It is described in [Mixer](mixer), under The Analyzer.
 
 ### universalsequences/factory-samples
 

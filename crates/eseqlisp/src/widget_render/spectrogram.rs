@@ -1,6 +1,10 @@
 use std::collections::HashMap;
 
-use super::{CellBuffer, WidgetDefinition, get_f32_prop, resolve_named_color, styled_cell};
+use super::stroke::ShadedMesh;
+use super::{
+    CellBuffer, GpuProportionalTextPrimitive, WidgetDefinition, get_bool_prop, get_f32_prop,
+    resolve_named_color, styled_cell,
+};
 use crate::backend::Color;
 use crate::layout::{Constraints, LayoutNode, MeasureCtx, Rect, Size, f64_to_f32, get_prop_num};
 use crate::theme;
@@ -89,7 +93,10 @@ callbacks. :source picks what to watch: :master (default) or a selector dict suc
 :min-db/:max-db colour range (-60..0), :smoothing 0..0.98 (0.65). Display range: \
 :freq-min/:freq-max in Hz (80..16000), :freq-scale :log (default) or :linear. Colours: \
 :min-color, :mid-color, :max-color (waterfall ramp), :line-color and :fill-color (eq \
-mode), :background-color. \
+mode), :background-color. :width :fill and :height :fill take what the parent offers. In eq mode \
+:peak-readout true marks the loudest partial in the displayed range and labels it \
+with its level, frequency and nearest note (\"-6.8 dB | 41.83 Hz | E1 +26 cents\"; \
+:readout-color, :readout-font-size 10); a larger :fft-size reads the frequency finer. \
 Example: (spectrogram :source :master :mode :waterfall :fft-size 2048 :min-db -64 :width 20 :height 7)"
     }
 
@@ -97,7 +104,8 @@ Example: (spectrogram :source :master :mode :waterfall :fft-size 2048 :min-db -6
         &[
             "source", "tap-point", "mode", "freq-scale", "fft-size", "time-slices", "min-db",
             "max-db", "smoothing", "freq-min", "freq-max", "min-color", "mid-color", "max-color",
-            "line-color", "fill-color", "background-color", "width", "height",
+            "line-color", "fill-color", "background-color", "peak-readout", "readout-color",
+            "readout-font-size", "width", "height",
         ]
     }
 
@@ -125,12 +133,10 @@ Example: (spectrogram :source :master :mode :waterfall :fft-size 2048 :min-db -6
         _ctx: &MeasureCtx<'_>,
         _measure_child: &mut dyn FnMut(&Value, Constraints) -> Option<Size>,
     ) -> Option<Size> {
-        let width = get_prop_num(node, "width")
-            .map(f64_to_f32)
+        let width = super::scope::fill_extent(node, "width", constraints.max_width)
             .unwrap_or(DEFAULT_WIDTH)
             .clamp(1.0, constraints.max_width.max(1.0));
-        let height = get_prop_num(node, "height")
-            .map(f64_to_f32)
+        let height = super::scope::fill_extent(node, "height", constraints.max_height)
             .unwrap_or(DEFAULT_HEIGHT)
             .max(1.0);
         Some(Size { width, height })
@@ -162,14 +168,19 @@ Example: (spectrogram :source :master :mode :waterfall :fft-size 2048 :min-db -6
         &self,
         _widget_type: &str,
         node: &LayoutNode,
-        _viewport: WidgetViewport,
+        viewport: WidgetViewport,
     ) -> Vec<GpuPrimitive> {
         let request = request_from_props(&node.props);
         let mode = mode_from_props(&node.props);
         let freq_scale = freq_scale_from_props(&node.props);
         let (min_hz, max_hz) =
             display_hz_range(&node.props, DEFAULT_DISPLAY_MIN_HZ, DEFAULT_DISPLAY_MAX_HZ);
-        vec![
+        let readout = if mode == SpectrogramMode::Eq && get_bool_prop(&node.props, "peak-readout", false) {
+            peak_readout_primitives(node, &request, freq_scale, min_hz, max_hz, viewport)
+        } else {
+            Vec::new()
+        };
+        let mut primitives = vec![
             GpuPrimitive::Rect(GpuRectPrimitive {
                 rect: node.rect,
                 color: background_color(&node.props),
@@ -208,8 +219,181 @@ Example: (spectrogram :source :master :mode :waterfall :fft-size 2048 :min-db -6
                 ),
                 background_color: background_color(&node.props),
             }),
-        ]
+        ];
+        primitives.extend(readout);
+        primitives
     }
+}
+
+/// The loudest partial of a spectrum.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpectrumPeak {
+    /// Fractional bin of the peak (parabolic fit through its neighbours).
+    pub bin: f32,
+    /// Normalized level at the peak, 0..1 over the request's dB range.
+    pub level: f32,
+    pub hz: f32,
+}
+
+/// Below this normalized level a spectrum is treated as silent: no readout.
+const PEAK_READOUT_FLOOR: f32 = 0.06;
+
+/// A Hann window halves a sine's bin magnitude; the readout adds it back so
+/// a full-scale sine reads 0 dB.
+const HANN_COHERENT_GAIN_DB: f32 = 6.02;
+
+/// The loudest bin of `spectrum` (normalized dB per bin, bin `b`
+/// at `b * sample_rate / (2 * len)` Hz) between `min_hz` and `max_hz`, its
+/// position refined by a parabola through the three bins around it: on a dB
+/// scale that places a steady partial well inside a bin. `None` when nothing
+/// in range rises above the floor.
+pub fn spectrum_peak(spectrum: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32) -> Option<SpectrumPeak> {
+    let bins = spectrum.len();
+    if bins < 4 || sample_rate <= 0.0 {
+        return None;
+    }
+    let hz_per_bin = sample_rate * 0.5 / bins as f32;
+    let lo = ((min_hz / hz_per_bin).floor() as usize).clamp(1, bins - 2);
+    let hi = ((max_hz / hz_per_bin).ceil() as usize).clamp(lo, bins - 2);
+    let mut best = lo;
+    for bin in lo..=hi {
+        if spectrum[bin] > spectrum[best] {
+            best = bin;
+        }
+    }
+    let level = spectrum[best];
+    if !(level > PEAK_READOUT_FLOOR) {
+        return None;
+    }
+    let (left, right) = (spectrum[best - 1], spectrum[best + 1]);
+    let curvature = left - 2.0 * level + right;
+    let offset = if curvature < -1.0e-6 {
+        (0.5 * (left - right) / curvature).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    let bin = best as f32 + offset;
+    Some(SpectrumPeak {
+        bin,
+        level: level - 0.25 * (left - right) * offset,
+        hz: bin * hz_per_bin,
+    })
+}
+
+const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+/// The equal-tempered note nearest `hz` (A4 = 440) and how many cents `hz`
+/// sits above it: 41.83 Hz is ("E1", 26).
+pub fn nearest_note(hz: f32) -> Option<(String, i32)> {
+    if !(hz.is_finite() && hz > 1.0) {
+        return None;
+    }
+    let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+    let nearest = midi.round();
+    let cents = ((midi - nearest) * 100.0).round() as i32;
+    let note = nearest as i32;
+    let name = NOTE_NAMES[note.rem_euclid(12) as usize];
+    Some((format!("{name}{}", note.div_euclid(12) - 1), cents))
+}
+
+pub fn peak_readout_text(peak: SpectrumPeak, min_db: f32, max_db: f32) -> String {
+    let db = (min_db + peak.level * (max_db - min_db) + HANN_COHERENT_GAIN_DB).min(max_db.max(0.0));
+    let hz = if peak.hz >= 1000.0 {
+        format!("{:.3} kHz", peak.hz / 1000.0)
+    } else {
+        format!("{:.2} Hz", peak.hz)
+    };
+    match nearest_note(peak.hz) {
+        Some((note, cents)) => format!("{db:.1} dB | {hz} | {note} {cents:+} cents"),
+        None => format!("{db:.1} dB | {hz}"),
+    }
+}
+
+/// Where the shader draws bin `bin` across the widget, 0..1: the inverse of
+/// `spectrogram_bin_for_uv` in the spectrogram shaders.
+fn display_t_for_bin(
+    bin: f32,
+    bins: usize,
+    freq_scale: SpectrogramFreqScale,
+    sample_rate: f32,
+    min_hz: f32,
+    max_hz: f32,
+) -> f32 {
+    let max_bin = (bins.max(2) - 1) as f32;
+    let fraction = (bin / max_bin).clamp(0.0, 1.0);
+    if freq_scale == SpectrogramFreqScale::Linear {
+        return fraction;
+    }
+    let nyquist = (sample_rate * 0.5).max(160.0);
+    let hi_hz = max_hz.clamp(2.0, nyquist);
+    let lo_hz = min_hz.clamp(1.0, hi_hz * 0.5);
+    let hz = (fraction * nyquist).max(lo_hz);
+    ((hz / lo_hz).log2() / (hi_hz / lo_hz).log2()).clamp(0.0, 1.0)
+}
+
+/// The eq curve's height for a normalized level, 0..1: the shaders'
+/// `eq_spectrum_display_value`.
+fn eq_display_value(level: f32) -> f32 {
+    let v = level.clamp(0.0, 1.0);
+    (v * v * (3.0 - 2.0 * v)).powf(0.72)
+}
+
+/// A hairline dropped from the top of the plot to the peak, a tick on the
+/// peak itself, and the readout text in the top corner away from the peak.
+fn peak_readout_primitives(
+    node: &LayoutNode,
+    request: &SpectrogramRequest,
+    freq_scale: SpectrogramFreqScale,
+    min_hz: f32,
+    max_hz: f32,
+    viewport: WidgetViewport,
+) -> Vec<GpuPrimitive> {
+    // Reading the frame here is what repaints the readout as frames arrive.
+    let Some(frame) = crate::live_audio::spectrogram_frame(&request.data_key) else {
+        return Vec::new();
+    };
+    let Some(peak) = spectrum_peak(&frame.smoothed, frame.sample_rate, min_hz, max_hz) else {
+        return Vec::new();
+    };
+    let rect = node.rect;
+    let color = resolve_named_color(&node.props, "readout-color", Color::rgba(0.92, 0.96, 1.0, 0.95));
+    let t = display_t_for_bin(peak.bin, frame.smoothed.len(), freq_scale, frame.sample_rate, min_hz, max_hz);
+    let x = rect.col + rect.width * t;
+    let y = rect.row + rect.height * (1.0 - eq_display_value(peak.level));
+    let mut mesh = ShadedMesh::new();
+    mesh.push_polyline(
+        &[[x, rect.row + 0.15], [x, (y - 0.25).max(rect.row + 0.15)]],
+        color.with_alpha(0.35),
+        viewport,
+        0.5,
+    );
+    let aspect = if viewport.cell_h > 0.0 { viewport.cell_w / viewport.cell_h } else { 0.5 };
+    let tick_h = 0.16;
+    let tick_w = tick_h / aspect.max(0.05);
+    mesh.push_polyline(
+        &[[x - tick_w, y], [x, y - tick_h], [x + tick_w, y], [x, y + tick_h], [x - tick_w, y]],
+        color,
+        viewport,
+        0.6,
+    );
+    let mut primitives = Vec::new();
+    mesh.push_into(&mut primitives);
+    let inset = 0.6_f32.min(rect.width * 0.5);
+    primitives.push(GpuPrimitive::ProportionalText(GpuProportionalTextPrimitive {
+        row: rect.row + 0.25,
+        col: rect.col + inset,
+        align_width: (rect.width - inset * 2.0).max(0.0),
+        // The label sits in the corner the peak is not under.
+        h_align: if t < 0.5 { 1.0 } else { 0.0 },
+        text: peak_readout_text(peak, request.min_db, request.max_db),
+        font_size: get_f32_prop(&node.props, "readout-font-size", 10.0).clamp(6.0, 24.0),
+        scale: 1.0,
+        fg: color,
+        bg: background_color(&node.props).with_alpha(0.0),
+        face: crate::ui::glyph_atlas::TextFace::Mono,
+        fade_width: 0.0,
+    }));
+    primitives
 }
 
 pub fn collect_spectrogram_requests(layout: &LayoutNode) -> Vec<SpectrogramRequest> {
@@ -559,6 +743,116 @@ mod tests {
         let request = request_from_props(&props);
         assert_eq!(request.fft_size, 1024);
         assert!(request.data_key.contains("fft=1024"));
+    }
+
+    /// A Hann-windowed sine between two bins: the parabolic fit places it
+    /// well inside a bin, where the loudest bin alone is off by up to half.
+    #[test]
+    fn spectrum_peak_interpolates_between_bins() {
+        let (sample_rate, bins) = (48_000.0_f32, 2048_usize);
+        let hz_per_bin = sample_rate * 0.5 / bins as f32;
+        for target_hz in [41.83_f32, 440.0, 1234.5] {
+            let centre = target_hz / hz_per_bin;
+            // The Hann main lobe in dB, normalized over -72..0.
+            let spectrum: Vec<f32> = (0..bins)
+                .map(|bin| {
+                    let d = bin as f32 - centre;
+                    let lobe = if d.abs() < 1.0e-4 {
+                        1.0
+                    } else if (d.abs() - 1.0).abs() < 1.0e-4 {
+                        0.5
+                    } else {
+                        ((std::f32::consts::PI * d).sin() / (std::f32::consts::PI * d * (1.0 - d * d))).abs()
+                    };
+                    ((20.0 * (0.5 * lobe).max(1.0e-10).log10() + 72.0) / 72.0).clamp(0.0, 1.0)
+                })
+                .collect();
+            let peak = spectrum_peak(&spectrum, sample_rate, 20.0, 20_000.0).unwrap();
+            assert!(
+                (peak.hz - target_hz).abs() < hz_per_bin * 0.12,
+                "{target_hz} Hz read as {} Hz",
+                peak.hz
+            );
+        }
+        assert!(spectrum_peak(&vec![0.01; 512], 48_000.0, 20.0, 20_000.0).is_none(), "silence");
+        // Out-of-range energy is ignored.
+        let mut low = vec![0.0_f32; 512];
+        low[1] = 0.9;
+        low[200] = 0.4;
+        let peak = spectrum_peak(&low, 48_000.0, 1_000.0, 20_000.0).unwrap();
+        assert!((peak.bin - 200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn readout_names_the_nearest_note_and_its_cents() {
+        assert_eq!(nearest_note(440.0), Some(("A4".to_string(), 0)));
+        assert_eq!(nearest_note(41.83), Some(("E1".to_string(), 26)));
+        assert_eq!(nearest_note(261.0), Some(("C4".to_string(), -4)));
+        assert_eq!(nearest_note(0.0), None);
+        let text = peak_readout_text(SpectrumPeak { bin: 7.1, level: 0.75, hz: 41.83 }, -72.0, 0.0);
+        assert_eq!(text, "-12.0 dB | 41.83 Hz | E1 +26 cents");
+        let text = peak_readout_text(SpectrumPeak { bin: 7.1, level: 0.5, hz: 2500.0 }, -72.0, 0.0);
+        assert!(text.contains("2.500 kHz") && text.contains("D#7"), "{text}");
+    }
+
+    /// The readout only exists in eq mode with :peak-readout, and then draws
+    /// a marker mesh and one line of text inside the widget.
+    #[test]
+    fn eq_mode_peak_readout_adds_marker_and_text() {
+        let mut props = HashMap::from([
+            ("mode".to_string(), Value::Keyword("eq".to_string())),
+            ("peak-readout".to_string(), Value::Bool(true)),
+            ("fft-size".to_string(), Value::Number(512.0)),
+        ]);
+        let request = request_from_props(&props);
+        let mut smoothed = vec![0.02_f32; 256];
+        smoothed[19] = 0.5;
+        smoothed[20] = 0.8;
+        smoothed[21] = 0.5;
+        crate::live_audio::publish_spectrogram_frame(
+            request.data_key.clone(),
+            crate::live_audio::SpectrogramFrame {
+                revision: 1,
+                bins: 256,
+                time_slices: 8,
+                write_head: 0,
+                sample_rate: 48_000.0,
+                waterfall: Arc::new(vec![0.0; 256 * 8]),
+                smoothed: Arc::new(smoothed),
+            },
+        );
+        let node = layout_node(props.clone());
+        let primitives = SPECTROGRAM_WIDGET.build_primitives("spectrogram", &node, viewport());
+        let text = primitives
+            .iter()
+            .find_map(|primitive| match primitive {
+                GpuPrimitive::ProportionalText(text) => Some(text),
+                _ => None,
+            })
+            .expect("readout text");
+        assert!(text.text.contains("1.875 kHz"), "{}", text.text);
+        assert!(text.row >= node.rect.row && text.col >= node.rect.col);
+        assert!(primitives.iter().any(|primitive| matches!(primitive, GpuPrimitive::ForegroundMesh(_))));
+
+        props.remove("peak-readout");
+        let plain = SPECTROGRAM_WIDGET.build_primitives("spectrogram", &layout_node(props), viewport());
+        assert_eq!(plain.len(), 2);
+    }
+
+    fn viewport() -> WidgetViewport {
+        WidgetViewport {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            vp_w: 800.0,
+            vp_h: 600.0,
+            time_seconds: 0.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            overlay_viewport_bottom: 24.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            inherited_hover: false,
+        }
     }
 
     #[test]

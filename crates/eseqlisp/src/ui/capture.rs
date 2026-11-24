@@ -591,3 +591,86 @@ mod tests {
         assert_eq!(before.height, after.height);
     }
 }
+
+/// Publish made-up live audio for every scope and spectrogram in `layout`,
+/// under the keys those widgets read: a headless capture has no audio
+/// device, so without this they draw silence. The signal is a 55 Hz
+/// harmonic tone, slightly wider in one channel, with a pulse every few
+/// slices of history.
+pub fn publish_synthetic_live_audio(layout: &LayoutNode) {
+    use crate::live_audio::{ScopeFrame, SpectrogramFrame, publish_scope_frame, publish_spectrogram_frame};
+    use crate::widget_render::{scope, spectrogram};
+    use std::sync::Arc;
+
+    const SAMPLE_RATE: f32 = 48_000.0;
+    const FUNDAMENTAL_HZ: f32 = 55.0;
+    let tone = |index: usize, detune: f32| {
+        let t = index as f32 / SAMPLE_RATE;
+        (1..=7)
+            .map(|harmonic| {
+                let h = harmonic as f32;
+                (std::f32::consts::TAU * FUNDAMENTAL_HZ * h * (1.0 + detune) * t + h * 0.7).sin() / (h * 1.4)
+            })
+            .sum::<f32>()
+            * 0.8
+    };
+    // The signal never changes: a key published by an earlier frame stays.
+    for request in scope::collect_scope_requests(layout) {
+        if crate::live_audio::scope_frame(&request.data_key).is_some() {
+            continue;
+        }
+        let samples: Vec<f32> = if request.channels == 2 {
+            (0..request.frame_count).flat_map(|index| [tone(index, 0.0), tone(index + 37, 0.004)]).collect()
+        } else {
+            (0..request.frame_count).map(|index| tone(index + 211, 0.0)).collect()
+        };
+        publish_scope_frame(
+            request.data_key,
+            ScopeFrame { revision: 1, sample_rate: SAMPLE_RATE, samples: Arc::new(samples) },
+        );
+    }
+    for request in spectrogram::collect_spectrogram_requests(layout) {
+        if crate::live_audio::spectrogram_frame(&request.data_key).is_some() {
+            continue;
+        }
+        let bins = request.fft_size / 2;
+        let time_slices = request.time_slices;
+        let hz_per_bin = SAMPLE_RATE * 0.5 / bins as f32;
+        let db_range = (request.max_db - request.min_db).max(1.0);
+        // One slice: partials of the tone over a floor that falls with
+        // frequency, `drive` (0..1) lifting the upper partials.
+        let slice = |drive: f32| -> Vec<f32> {
+            (0..bins)
+                .map(|bin| {
+                    let hz = bin as f32 * hz_per_bin;
+                    let floor_db = -74.0 - 9.0 * (hz.max(20.0) / 100.0).log2() + 14.0 * drive;
+                    let partial_db = (1..=24)
+                        .map(|harmonic| {
+                            let h = harmonic as f32;
+                            let distance = (hz - FUNDAMENTAL_HZ * h).abs() / hz_per_bin;
+                            -6.0 - 5.0 * h.log2() * (1.6 - drive) - 9.0 * distance * distance
+                        })
+                        .fold(f32::MIN, f32::max);
+                    ((floor_db.max(partial_db) - request.min_db) / db_range).clamp(0.0, 1.0)
+                })
+                .collect()
+        };
+        let mut waterfall = Vec::with_capacity(bins * time_slices);
+        for time in 0..time_slices {
+            let beat = (time % 15) as f32 / 15.0;
+            waterfall.extend(slice((1.0 - beat).powi(3) * 0.9 + 0.1 * (time as f32 * 0.21).sin().abs()));
+        }
+        publish_spectrogram_frame(
+            request.data_key,
+            SpectrogramFrame {
+                revision: 1,
+                bins: bins as u32,
+                time_slices: time_slices as u32,
+                write_head: (time_slices / 3) as u32,
+                sample_rate: SAMPLE_RATE,
+                waterfall: Arc::new(waterfall),
+                smoothed: Arc::new(slice(0.55)),
+            },
+        );
+    }
+}

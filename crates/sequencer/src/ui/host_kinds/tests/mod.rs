@@ -553,6 +553,7 @@ impl Harness {
     }
 }
 
+mod analyzer_view;
 mod arrangement;
 mod arrangement_view;
 mod audio_lane_view;

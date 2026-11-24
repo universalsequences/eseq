@@ -4819,6 +4819,33 @@ mod tests {
         );
     }
 
+    /// `(box :overlay true base floating)`: the first child fills the box as
+    /// ever; a later child sits over its top-left corner at its own size.
+    /// Without :overlay the later child is not laid out at all.
+    #[test]
+    fn overlay_box_floats_later_children_over_the_first() {
+        let build = |overlay: bool| {
+            let mut args = vec![kw("width"), num(40.0), kw("height"), num(10.0), kw("padding"), num(1.0)];
+            if overlay {
+                args.extend([kw("overlay"), Value::Bool(true)]);
+            }
+            args.push(bx(None, None, vec![]));
+            args.push(bx(Some(6.0), Some(2.0), vec![]));
+            build_widget("box", args)
+        };
+        let engine = LayoutEngine::new(80, 24, 1.0);
+        let layout = engine.layout(&build(true)).expect("layout");
+        assert_eq!(layout.children.len(), 2);
+        let (base, floating) = (&layout.children[0], &layout.children[1]);
+        assert_eq!((base.rect.width, base.rect.height), (38.0, 8.0), "the base fills the inner area");
+        assert_eq!((floating.rect.row, floating.rect.col), (base.rect.row, base.rect.col));
+        assert_eq!((floating.rect.width, floating.rect.height), (6.0, 2.0));
+        assert_eq!((layout.rect.width, layout.rect.height), (40.0, 10.0), "floating children do not size the box");
+
+        let plain = engine.layout(&build(false)).expect("layout");
+        assert_eq!(plain.children.len(), 1);
+    }
+
     /// Regression: `:width :fill` on a box inside an unbounded-width container
     /// (h-stack without `:width :fill`) must NOT inflate to f32::MAX. The h-stack
     /// passes `max_width = f32::MAX` as an "unbounded" sentinel, but the box's

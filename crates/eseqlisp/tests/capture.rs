@@ -130,7 +130,7 @@ fn capture_eq8_editor_spectrum_png() {
             "760",
             "--height",
             "420",
-            "--synthetic-spectrogram",
+            "--synthetic-audio",
             "--out",
         ])
         .arg(&out)
