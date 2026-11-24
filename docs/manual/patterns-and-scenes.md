@@ -91,7 +91,7 @@ To reorder scenes, drag a scene button onto another. Arrangement markers that re
 
 Note: pressing a scene button launches it, so dragging a scene to move it also launches it.
 
-To move a scene to another bank, right-click its button and choose **Move to bank** followed by the bank's name. The scene goes to the end of that bank. Full banks and the scene's own bank are dimmed.
+To move a scene to another bank, right-click its button and choose **Move to bank** followed by the bank's name. The scene goes to the end of that bank. The scene's own bank is not listed, and full banks are dimmed.
 
 Create, delete, reorder and move are all undoable.
 

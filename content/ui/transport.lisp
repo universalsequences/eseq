@@ -870,10 +870,12 @@
   (apply menu-of scene-bank-menu
     (append
       (list (scene-color-menu-item))
-      (each (banks) |b|
+      ;; Every bank but the scene's own (so none at all with one bank); a
+      ;; full one is dimmed.
+      (each (filter (lambda (b) (not (scene-bank-is-source? b))) (banks)) |b|
         (menu-item (str "Move to bank " b.label)
           :key (str "scene-bank-move-" b.bid)
-          :disabled (or (scene-bank-is-source? b) (bank-full? b))
+          :disabled (bank-full? b)
           :on-select (lambda (event) (move-scene-to-scene-bank b))))
       (list
         (menu-separator)
@@ -1606,7 +1608,7 @@
                 ;; under the pointer must not move.
                 :width 5.5 :h-align :center
                 :font-size 12 :color :fg-muted :bg :transparent))
-            (bar-cell (scene-pad-row b))
+            (bar-cell (scene-pads b))
             (bar-cell (h-stack :gap 0.2 :align :center (bank-letters b) (bank-rename-input)))))
         (nothing)))))
 
@@ -1678,6 +1680,22 @@
           (if (> active 0)
             lit
             (if hit/hover (+ rest (rgba 0.12 0.12 0.12 0)) rest)))))))
+
+;; The playing mark: a short bar under the playing scene's pad, in its lit
+;; color. Brightness alone does not single out the playing pad among
+;; colored ones. Its own row, since the pad row clips what its pads draw
+;; outside themselves.
+(defwidget scene-pad-mark-bg
+  :width 1 :height 1
+  :state (active hide plain ar ag ab)
+  :shader
+  (sdf/fill (sdf/rounded-rect (* 0.5 width) height height)
+    (material :color
+      (if (> active 0)
+        (if (> hide 0)
+          (rgba 0 0 0 0)
+          (if (> plain 0) :clock-fg (rgba ar ag ab 1)))
+        (rgba 0 0 0 0)))))
 
 ;; A scene push (Shift- or Command-drag on a pad), drawn over the whole pad
 ;; row while the pads hide: the playing scene's pad and the target's, each
@@ -1798,6 +1816,9 @@
 ;; narrow enough that a full bank (24) fits the row.
 (def scene-pad-width 1.5)
 (def scene-pad-height 0.72)
+(def scene-pad-mark-height 0.09)
+;; Between pads, and so between their marks.
+(def scene-pad-gap 0.2)
 
 (def scene-colored? (s) (and s (not (= s.color nil)) (>= s.color 0)))
 
@@ -1812,13 +1833,17 @@
              (+ (* k v (- 1 lift)) lift)))
          (range 3))))
 
+;; A playing scene's color: full strength, lifted toward white. The pad and
+;; its mark share it.
+(def scene-pad-lit-rgb (s) (scene-pad-rgb s 1.0 0.45))
+
 ;; Click launches (Shift and Command push, as on the transport row's
 ;; pills), drag reorders, right-click opens the scene menu.
 (def scene-pad (s)
   (let ((scene s.index)
         ;; Resting: pulled down. Playing: full strength, lifted toward white.
         (c (scene-pad-rgb s 0.55 0.0))
-        (a (scene-pad-rgb s 1.0 0.45)))
+        (a (scene-pad-lit-rgb s)))
     (box :key (str "rail-scene-pad-" scene)
       :debug-name (str "rail-scene-pad-" scene)
       :width scene-pad-width :height scene-pad-height
@@ -1868,13 +1893,13 @@
 ;; gaps.
 (def scene-pad-row-cells (b)
   (let ((n (+ (bank-size b) (if (bank-full? b) 0 1))))
-    (- (* n (+ scene-pad-width 0.2)) 0.2)))
+    (- (* n (+ scene-pad-width scene-pad-gap)) scene-pad-gap)))
 
 ;; Where scene s's pad is centered, as a fraction of bank b's pad row. A
 ;; scene of another bank (or none) sits just off the row's left end.
 (def scene-pad-center (b s)
   (if (and s s.bank (= s.bank.index b.index))
-    (/ (+ (* (- s.index (bank-offset b)) (+ scene-pad-width 0.2)) (* 0.5 scene-pad-width))
+    (/ (+ (* (- s.index (bank-offset b)) (+ scene-pad-width scene-pad-gap)) (* 0.5 scene-pad-width))
        (scene-pad-row-cells b))
     -0.03))
 
@@ -1896,9 +1921,31 @@
         :tplain (if (scene-colored? target) 0 1)
         :fr (nth f 0) :fg (nth f 1) :fb (nth f 2)
         :tr (nth t 0) :tg (nth t 1) :tb (nth t 2)
-        (h-stack :key "titlebar-scene-pad-row" :gap 0.2 :align :center
+        (h-stack :key "titlebar-scene-pad-row" :gap scene-pad-gap :align :center
           (each b.scenes |s| (scene-pad s))
           (if (bank-full? b) (nothing) (scene-pad-slot (bank-size b))))))))
+
+;; The marks under the pad row, one per pad (and a gap under the "add"
+;; pad, so both rows are as wide and their pads line up).
+(def scene-pad-marks (b)
+  (h-stack :key "titlebar-scene-pad-marks" :gap scene-pad-gap :align :center
+    (each b.scenes |s|
+      (let ((a (scene-pad-lit-rgb s)))
+        (box :key (str "rail-scene-mark-" s.index)
+          :debug-name (str "rail-scene-mark-" s.index)
+          :width scene-pad-width :height scene-pad-mark-height
+          :background "scene-pad-mark-bg"
+          :active #'s.active
+          :hide (if (scene-pushing?) 1 0)
+          :plain (if (scene-colored? s) 0 1)
+          :ar (nth a 0) :ag (nth a 1) :ab (nth a 2))))
+    (if (bank-full? b) (nothing) (box :width scene-pad-width :height scene-pad-mark-height))))
+
+;; The pads over their playing marks.
+(def scene-pads (b)
+  (v-stack :key "titlebar-scene-pads-stack" :gap 0.1
+    (scene-pad-row b)
+    (scene-pad-marks b)))
 
 (def bank-letter (b) (substring b.label 0 1))
 
