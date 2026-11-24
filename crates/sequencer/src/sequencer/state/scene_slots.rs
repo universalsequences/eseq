@@ -5,6 +5,9 @@ use crate::process::ProcessLiteral;
 
 /// Built-in scene pitch offset, also declared by the transport's `defscene`.
 pub const SCENE_TRANSPOSE_SLOT: &str = "eseq.transport/scene-transpose";
+/// A scene's launcher color: an index into the track color palette. Absent
+/// means the scene has none.
+pub const SCENE_COLOR_SLOT: &str = "eseq.transport/scene-color";
 
 // Epochs cross the UI/scheduler VM boundary in snapshots, so they must not be
 // counters local to one pattern: two scenes can each have a first write with
@@ -67,6 +70,14 @@ impl SceneSlotStore {
         match self.get(SCENE_TRANSPOSE_SLOT) {
             Some(ProcessLiteral::Number(value)) => *value as f32,
             _ => 0.0,
+        }
+    }
+
+    /// The scene's palette color index (`SCENE_COLOR_SLOT`), if it has one.
+    pub fn color_index(&self) -> Option<usize> {
+        match self.get(SCENE_COLOR_SLOT) {
+            Some(ProcessLiteral::Number(value)) if *value >= 0.0 => Some(*value as usize),
+            _ => None,
         }
     }
 

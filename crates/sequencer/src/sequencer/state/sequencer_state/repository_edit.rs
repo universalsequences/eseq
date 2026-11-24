@@ -525,6 +525,31 @@ impl SequencerState {
         Ok(changes)
     }
 
+    /// Give the scene at `index` a palette color. Returns its identity and
+    /// previous color slot, or None when it already has that color.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn write_scene_color(
+        &self,
+        index: usize,
+        color: usize,
+    ) -> Result<Option<(SceneId, Option<crate::process::ProcessLiteral>)>, String> {
+        let value = crate::process::ProcessLiteral::Number(color as f64);
+        let change = {
+            let mut scenes = self.pattern.scenes.lock()
+                .map_err(|_| "failed to lock scene repository".to_string())?;
+            let scene = scenes.scenes.get_mut(index)
+                .ok_or_else(|| "scene no longer exists".to_string())?;
+            let before = scene.scene_slots.get(SCENE_COLOR_SLOT).cloned();
+            if before.as_ref() == Some(&value) {
+                return Ok(None);
+            }
+            scene.scene_slots.write_literal(SCENE_COLOR_SLOT, value)?;
+            (scene.id, before)
+        };
+        self.publish_scheduler_snapshot();
+        Ok(Some(change))
+    }
+
     /// Validate the complete batch before writing any slot. Undo/redo must
     /// never expose a partially restored set of scene values to the scheduler.
     pub(crate) fn set_scene_slot_overrides(

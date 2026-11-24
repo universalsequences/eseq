@@ -7,6 +7,9 @@ pub(super) struct RuntimeContextCache {
     buffers: Vec<BufferMetadata>,
     recency: Vec<BufferId>,
     presentation: Option<PresentationMetadata>,
+    /// The shape `view-arrangement` was last published for (see
+    /// `publish_view_arrangements`).
+    pub(super) arrangement_stamp: Option<u64>,
 }
 
 struct BufferMetadata {
@@ -122,6 +125,9 @@ impl Editor {
     }
 
     pub(super) fn sync_visible_effect_buffers(&mut self) {
+        // Split ratios and regrouped tiles change a view's arrangement without
+        // changing which buffers its tiles show, so this has its own check.
+        self.publish_view_arrangements();
         if self.runtime_context_cache.presentation.as_ref()
             .is_some_and(|previous| previous.matches(&self.buffers, &self.tile_root))
         {

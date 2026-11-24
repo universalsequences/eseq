@@ -20,7 +20,7 @@
 
 (import eseq.track-collapse)
 (import eseq.drum-rack-v2)
-(import eseq.view-kit :refer (open-menu! menu-of listed? find))
+(import eseq.view-kit :refer (open-menu! menu-of listed? find nothing))
 (import eseq.preview-strip :refer (sync-preview! toggle-preview! preview-strip))
 (import eseq.kinds :refer (track tracks scenes groups project selection browser banks
                            instance-row activate-instance-like-bank! purge-unused-instances!))
@@ -112,6 +112,18 @@
           (mode "audition")
           (search "")
           (preset-search "")
+          ;; Each tab's search text, kept while another tab is showing.
+          ;; Each entry is {:tab name :search text}.
+          (tab-searches (list))
+          ;; What the Sounds tab lists: "all", "sounds" or "kits".
+          (sound-filter "all")
+          ;; Sections of the Sounds tab's "all" list folded shut, by name
+          ;; ("kits", "sounds").
+          (sound-folds (list))
+          ;; What heads the Packages tab's list, as a function of the search
+          ;; text (nil: nothing). ui/views.lisp puts the available panels
+          ;; there: what a package adds is what you place in a view.
+          (packages-top :any :default nil)
           (revision 0)))
 
 ;; The Samples tab: the tag and origin filters, the filter drawers that are
@@ -827,7 +839,8 @@
 
 (def active-tree-key ()
   (if (= browser-view.tab "samples") (tree-key "samples-tab-tree")
-    (if (= browser-view.tab "sounds") (tree-key "sounds-tab-tree")
+    (if (= browser-view.tab "sounds")
+      (tree-key (if (= browser-view.sound-filter "kits") "kits-tab-tree" "sounds-tab-tree"))
     (if (= browser-view.tab "kits") (tree-key "kits-tab-tree")
     (if (= browser-view.tab "instruments") (tree-key "instruments-tab-tree")
       (if (= browser-view.tab "audio-fx") (tree-key "audio-fx-tab-tree")
@@ -936,7 +949,9 @@
 
 (def search-placeholder ()
   (if (= browser-view.tab "samples") "Search samples..."
-    (if (= browser-view.tab "sounds") "Search sounds..."
+    (if (= browser-view.tab "sounds")
+      (if (= browser-view.sound-filter "kits") "Search kits..."
+        (if (= browser-view.sound-filter "sounds") "Search sounds..." "Search sounds and kits..."))
     (if (= browser-view.tab "instruments") "Search instruments..."
       (if (= browser-view.tab "audio-fx") "Search audio effects..."
         (if (= browser-view.tab "midi-fx") "Search MIDI effects..."
@@ -1425,14 +1440,14 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 (def tab-items ()
   (list
     (dict :name "samples" :label "Samples" :icon :waveform)
-    (dict :name "sounds" :label "Sounds" :icon :piano)
-    (dict :name "kits" :label "Kits" :icon :sampler)
+    ;; Sounds lists the kits too (its filter row).
+    (dict :name "sounds" :label "Sounds" :icon :sine)
     (dict :name "instruments" :label "Instruments" :icon :piano)
     (dict :name "audio-fx" :label "Audio FX" :icon :drop)
     (dict :name "midi-fx" :label "MIDI FX" :icon :note-arrow)
     (dict :name "presets" :label "Presets" :icon :dial)
-    (dict :name "packages" :label "Packages" :icon :project)
-    (dict :name "projects" :label "Projects" :icon :project)))
+    (dict :name "packages" :label "Packages" :icon :package)
+    (dict :name "projects" :label "Projects" :icon :folder)))
 
 ;; A saved Sound or kit (preset-file) as a tree row; a dragged row carries
 ;; its :path.
@@ -1461,20 +1476,91 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
         (host-command "load-sound-onto-track"
           (dict :track (current-index) :path (get item :path)))))))
 
-(def sounds-panel ()
-  (let ((items (visible-sounds)))
+;; The Sounds tab lists saved Sounds and kits, narrowed by its filter row
+;; (`browser-view.sound-filter`). They stay two lists: a Sound loads onto a
+;; track, a kit replaces or builds a drum rack, and each drags as its own type.
+(def sound-filters ()
+  (list (dict :name "all" :label "All")
+        (dict :name "sounds" :label "Sounds")
+        (dict :name "kits" :label "Kits")))
+
+(def sound-filter-row ()
+  (box :key "sound-filter-row" :width :fill :corner-radius 8 :padding 0.15
+    :background-color :transport-led-bg
+    (h-stack :width :fill :gap 0.15 :align :center
+      (each (sound-filters) |f|
+        (let ((on (= browser-view.sound-filter f.name)))
+          (box :key (str "sound-filter-" f.name) :debug-name (str "sound-filter-" f.name)
+            :flex 1 :height 1.2 :corner-radius 6
+            :background-color (if on :buffer-tab-selected-bg '(rgba 0 0 0 0))
+            :on-click |x y r| (set! browser-view.sound-filter f.name)
+            (label f.label :font-size 10 :width :fill :height :fill :h-align :center :v-align :center
+              :color (if on :fg :fg-muted) :bg :transparent)))))))
+
+(def sound-section-folded? (name) (listed? name browser-view.sound-folds))
+
+;; A section's header: its name and count; click folds it.
+(def sound-section-title (name text count)
+  (box :key (str "sound-section-" name) :debug-name (str "sound-section-" name)
+    :width :fill :height 1.5
+    :on-click |x y r| (set! browser-view.sound-folds
+                        (if (sound-section-folded? name)
+                          (list-remove browser-view.sound-folds name)
+                          (append browser-view.sound-folds (list name))))
+    ;; A small inset from the list's left edge.
+    (h-stack :width :fill :height :fill :gap 0 :align :center
+      (box :width 1.0 :height 0)
+      (label (str text "  " count)
+        :font-size 9 :color :fg-muted :bg :transparent))))
+
+(def sounds-tree (items)
+  (tree :key "sounds-tab-tree"
+    :width :fill
+    :background-color :buffer-bg
+    :items items
+    :font-size 12
+    :focusable true
+    :drag-type "sound"
+    :on-activate (lambda (item) (load-sound item))))
+
+(def kits-tree (items)
+  (tree :key "kits-tab-tree"
+    :width :fill
+    :background-color :buffer-bg
+    :items items
+    :font-size 12
+    :focusable true
+    :drag-type "kit"
+    :on-activate (lambda (item) (load-kit item))))
+
+;; The list for `which`: one kind's rows, or under "all" a section each
+;; (click a section's header to fold it).
+(def sound-library-list (which)
+  (let ((sounds (if (= which "kits") (list) (visible-sounds)))
+        (kits (if (= which "sounds") (list) (visible-kits))))
     (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
-      (if (= (len items) 0)
-        (empty-message "No Sounds found. Drag an instrument preset onto the Sounds tab to add one.")
+      (if (and (= (len sounds) 0) (= (len kits) 0))
+        (empty-message
+          (if (= which "kits")
+            "No kits yet. Use the save icon in a drum rack's FX-panel header."
+            (if (= which "sounds")
+              "No Sounds found. Drag an instrument preset onto the Sounds tab to add one."
+              "No Sounds or kits found.")))
         (scroll :key "sounds-tab-scroll" :width :fill :flex 1
-          (tree :key "sounds-tab-tree"
-            :width :fill
-            :background-color :buffer-bg
-            :items items
-            :font-size 12
-            :focusable true
-            :drag-type "sound"
-            :on-activate (lambda (item) (load-sound item))))))))
+          (if (= which "all")
+            (v-stack :width :fill :gap 0
+              (if (> (len kits) 0) (sound-section-title "kits" "Kits" (len kits)) (nothing))
+              (if (and (> (len kits) 0) (not (sound-section-folded? "kits"))) (kits-tree kits) (nothing))
+              (if (> (len sounds) 0) (sound-section-title "sounds" "Sounds" (len sounds)) (nothing))
+              (if (and (> (len sounds) 0) (not (sound-section-folded? "sounds"))) (sounds-tree sounds) (nothing)))
+            (if (= which "kits") (kits-tree kits) (sounds-tree sounds))))))))
+
+(def sounds-panel ()
+  (if kit-save.open
+    (kit-save-panel)
+    (v-stack :key "sounds-panel" :width :fill :gap 0.3 :flex 1
+      (sound-filter-row)
+      (sound-library-list browser-view.sound-filter))))
 
 ;; ── Kits (docs/drum-rack-v2-spec.md, "Polish") ──────────────────────────
 ;; A kit is a drum rack saved as a browser object: group config + one Sound
@@ -1502,7 +1588,9 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
     (map (lambda (s) s.index)
       (filter (lambda (s) (eseq.drum-rack-v2/scene-plays-clip? g s)) (scenes))))
   (set! kit-save.open true)
-  (select-tab "kits"))
+  ;; Kits live in the Sounds tab.
+  (set! browser-view.sound-filter "kits")
+  (select-tab "sounds"))
 
 (def kit-scene-selected? (i)
   (listed? i kit-save.scenes))
@@ -1580,22 +1668,11 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
         :on-click |x y r| (save-kit)
         :color :white))))
 
+;; A browser still on the old "kits" tab name shows the kits list alone.
 (def kits-panel ()
   (if kit-save.open
     (kit-save-panel)
-    (let ((items (visible-kits)))
-      (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
-        (if (= (len items) 0)
-          (empty-message "No kits yet. Use the save icon in a drum rack's FX-panel header.")
-          (scroll :key "kits-tab-scroll" :width :fill :flex 1
-            (tree :key "kits-tab-tree"
-              :width :fill
-              :background-color :buffer-bg
-              :items items
-              :font-size 12
-              :focusable true
-              :drag-type "kit"
-              :on-activate (lambda (item) (load-kit item)))))))))
+    (sound-library-list "kits")))
 
 (def drop-preset-on-sounds (event)
   (if (= (get event :drag-type) "instrument-preset")
@@ -2562,9 +2639,10 @@ then creates the instance and opens its tab."
 ;; into the project scratch, "Always Load" into ~/.eseq.d/init.lisp, and the
 ;; check / bookmark glyphs read those files back. The C-x p text view
 ;; drives the same host commands.
+
 (def packages-tab-panel ()
   (let ((items (bank-annotated-items (seq-package-tree browser-view.search project.instances))))
-    (v-stack :key "packages-tab-panel" :width :fill :gap 0.5 :flex 1
+    (v-stack :key "packages-tab-panel" :width :fill :gap 0.1 :flex 1
       (if package-draft.open
         (package-new-panel)
         (box :width :fill :height 0))
@@ -2572,9 +2650,14 @@ then creates the instance and opens its tab."
         (instance-rename-panel)
         (box :width :fill :height 0))
       (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
-        (if (= (len items) 0)
-          (empty-message "No packages found.")
-          (scroll :key "packages-tab-scroll" :width :fill :flex 1
+        ;; One list: the panels (a section like Loaded, Local and the rest,
+        ;; narrowed by the same search), then the packages.
+        (scroll :key "packages-tab-scroll" :width :fill :flex 1
+          (v-stack :key "packages-tab-list" :width :fill :gap 0
+            (let ((top browser-view.packages-top))
+              (if top (top browser-view.search) (box :width :fill :height 0)))
+            (if (= (len items) 0)
+              (empty-message "No packages found.")
             (tree
               :key "packages-tab-tree"
               :width :fill
@@ -2589,7 +2672,7 @@ then creates the instance and opens its tab."
               :on-select (lambda (item) (describe-package-item item))
               :on-cursor-change (lambda (item) (describe-package-item item))
               :on-activate (lambda (item) (activate-package-item item))
-              :on-right-click (lambda (event) (open-package-menu event)))))))))
+              :on-right-click (lambda (event) (open-package-menu event))))))))))
 
 ;; A project row opens the project, or, with Peek on, shows it read-only
 ;; for controlled import (docs/rig-spec.md §8, `eseq.project-browser`).
@@ -2612,11 +2695,6 @@ then creates the instance and opens its tab."
             :on-click |x y r| (new-project)
             :color :white)
           (peek-mode-button)))
-      (box :width :fill :padding 0.25
-        (label "Projects"
-          :font-size 10
-          :color :dimmer
-          :bg :transparent))
       (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
         (if (= (len items) 0)
           (empty-message "No projects found.")
@@ -2649,62 +2727,53 @@ then creates the instance and opens its tab."
             (if (= browser-view.tab "packages") (packages-tab-panel)
               (projects-tab-panel))))))))))
 
-;; The eye: the views rail's "views" tab, first in its icon row (Rex's
-;; sidebar-contents button). Lit while the rail shows the view tabs.
-(defwidget rail-browser-icon
-  :width 1 :height 1
-  :state (active)
-  :shader
-  (let ((col (if (= active 1) (rgba 0.30 0.58 1.0 1) (rgba 0.86 0.87 0.90 1))))
-    (sdf/layer
-      ;; The lids: an almond outline.
-      (sdf/stroke (sdf/ellipse 0.62 0.36) 0.07 col)
-      ;; The iris.
-      (sdf/fill (sdf/circle 0.17) col))))
+(def rail-tab-selected-bg :buffer-tab-selected-bg)
 
-;; The narrow browser's tabs (in the views rail): icons only, in a row above
-;; the search field, so the panel below keeps the whole width (Logic's
-;; browser icons, laid flat).
+;; One tab of the views rail's segmented control: an icon, on a lighter
+;; chip while its tab shows.
 (def icon-tab-button (name label icon)
   (button ""
     :key (str "icon-tab-" name)
     :variant :ghost
     :icon icon
-    :active (and layout/rail-browser (= browser-view.tab name))
-    ;; The row's width shared out, the glyphs drawn large.
+    :active (= browser-view.tab name)
     :width 0 :flex 1
-    :height 2.3
-    :font-size 16
+    :height 1.5
+    :font-size 13
     :background-color '(rgba 1 1 1 0.0)
-    :active-background-color :dark-gray
+    :active-background-color rail-tab-selected-bg
     :border-color '(rgba 1 1 1 0.0)
     :highlight-color '(rgba 1 1 1 0.0)
     :shadow-color '(rgba 0 0 0 0.0)
-    :corner-radius 16
+    :corner-radius 20
     :drop-types (if (= name "sounds") (list "instrument-preset") (list))
     :drop-meta (dict :kind "browser-tab" :name name)
     :drop-hover-background-color '(rgba 0.15 0.45 0.70 0.28)
     :on-drop (lambda (event) (drop-preset-on-sounds event))
-    :on-click |x y r| (do (select-tab name)
-                          (when (not layout/rail-browser) (layout/toggle-rail-browser)))
-    :color :widget-label-fg
-    :active-color :blue))
+    :on-click |x y r| (select-tab name)
+    :color :fg-muted
+    :active-color :fg))
 
-;; The views rail's one row of tabs, over whichever list it shows: the eye
-;; (the view tabs), then the browser's tabs. Shown by both *views* and the
-;; narrow *samples*.
+;; The rail's tabs after "views", in order. Kits, presets and MIDI FX stay
+;; in the wide browser: presets are also on the instrument panel and in the
+;; command menu.
+(def rail-tab-names
+  (list "samples" "instruments" "sounds" "audio-fx" "projects" "packages"))
+
+(def rail-tabs ()
+  (let ((all (tab-items)))
+    (map (lambda (name) (find-by-key all :name name)) rail-tab-names)))
+
+;; The rail's row of library tabs, a segmented control (the views are a
+;; section of their own above the browser, ui/views.lisp).
 (def rail-tab-row ()
-  (let ((tabs (tab-items))
-        (views (not layout/rail-browser)))
-    (h-stack :key "icon-tabs" :width :fill :gap 0.1 :align :center :padding-left 0.25 :padding-right 0.25
-      (box :key "icon-tab-views" :width 0 :flex 1 :height 2.3 :align :center :v-align :center
-        :corner-radius 16
-        :background-color (if views '(rgba 0.24 0.24 0.27 1) '(rgba 0 0 0 0))
-        :on-click |x y r| (when layout/rail-browser (layout/toggle-rail-browser))
-        (rail-browser-icon :width 2.2 :height 1.6 :active (if views 1 0)))
-      (each (range 0 (len tabs)) |i|
-        (let ((tab (nth tabs i)))
-          (icon-tab-button (get tab :name) (get tab :label) (get tab :icon)))))))
+  (let ((tabs (rail-tabs)))
+    (box :key "icon-tabs" :width :fill :padding 0.12 :corner-radius :pill
+      :background-color :transport-led-bg
+      (h-stack :key "icon-tabs-row" :width :fill :gap 0.1 :align :center
+        (each (range 0 (len tabs)) |i|
+          (let ((tab (nth tabs i)))
+            (icon-tab-button (get tab :name) (get tab :label) (get tab :icon))))))))
 
 (def narrow-tabbed-content ()
   (v-stack :key "tabbed-browser-column" :width :fill :height :fill :gap 0.15 :flex 1

@@ -129,3 +129,23 @@ fn copy_scene_to_new_bank_is_one_undo_entry_and_leaves_no_bank_on_failure() {
     assert_eq!(h.app.state.scene_banks().len(), 1);
     assert_eq!(h.app.state.scene_count(), 1);
 }
+
+#[test]
+fn set_scene_color_gives_a_scene_a_palette_color_and_undoes() {
+    // A scene's launcher pad color: a palette index on the scene, -1 while
+    // it has none. It is the scene's own (not the playing scene's), and one
+    // undo entry.
+    let mut h = Harness::new();
+    h.command("clone-pattern", Value::Nil);
+    h.sync();
+    let color = |h: &mut Harness, i: usize| h.eval(&format!("(let ((s (nth (scenes) {i}))) s.color)"));
+    assert_eq!(color(&mut h, 0), Value::Number(-1.0));
+    let set = h.eval("(dict :scene 0 :color 3)");
+    h.command("set-scene-color", set);
+    h.sync();
+    assert_eq!(color(&mut h, 0), Value::Number(3.0));
+    assert_eq!(color(&mut h, 1), Value::Number(-1.0), "only that scene");
+    h.undo();
+    h.sync();
+    assert_eq!(color(&mut h, 0), Value::Number(-1.0));
+}

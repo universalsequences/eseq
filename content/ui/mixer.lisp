@@ -261,18 +261,8 @@
         (list (dict :id :save-rack-clip :label "Save clip as..." :icon :save))
         (list (dict :id :convert-to-clips :label "Convert to clips" :icon :clips))))
     (append
-      ;; The kind picker (docs/instance-kinds-spec.md §8.3): a new instance
-      ;; of any kind, owned by this rack. The host attaches the kind's
-      ;; package to the project first when it is not yet.
-      (map
-        (lambda (kind)
-          (dict :id :new-rack-instance
-                :key (str "new-" (get kind :id))
-                :kind-id (get kind :id)
-                :module (get kind :module)
-                :label (str "New " (get kind :name) " in rack")
-                :icon :plus))
-        (seq-instance-kinds))
+      ;; Only what the project already has: a new module is made from the
+      ;; views strip's + (or the Packages tab) and attached here.
       (append
         (map
           (lambda (inst)
@@ -1449,10 +1439,6 @@
       :ungroup-track (host-command "remove-track-from-group" (dict :track t.index))
       :ungroup (host-command "ungroup-tracks" (dict :group-id g.gid))
       :export-kit (eseq.browser/enter-kit-save g)
-      :new-rack-instance
-      (host-command "packages-new-instance"
-        (dict :module (get action :module) :kind (get action :kind-id) :group-id g.gid
-              :bank-id (scene-viewed-bank-id)))
       :move-sequencer-into-rack
       (host-command "move-sequencer-into-rack"
         (dict :group-id g.gid
@@ -1468,12 +1454,39 @@
       _ nil)))
 
 (def track-context-menu ()
-  ;; Build the items only while the menu is open: the rack branch asks the
-  ;; host for its kind list (`seq-instance-kinds`), which a closed menu
-  ;; must not pay for (or depend on) on every mixer render.
+  ;; Build the items only while the menu is open: a closed menu must not
+  ;; pay for its rows on every mixer render.
   (apply menu-of strip-menu
-    (each (if strip-menu.open (track-context-menu-actions) (list)) |action|
-      (track-menu-item action))))
+    (each (if strip-menu.open (track-menu-rows (track-context-menu-actions) nil) (list)) |row|
+      row)))
+
+;; The menu's sections, in the order the actions list them: naming and
+;; clips, the modules a rack could own, its kit, grouping, colour. A rule
+;; goes between two sections, so related rows read as one block.
+(def track-menu-sections
+  (list (list :move-sequencer-into-rack :detach-sequencer)
+        (list :export-kit :kit-on :kit-off)
+        (list :ungroup :ungroup-track :group)
+        (list :color-menu)))
+
+(def track-menu-section (id)
+  ;; From 1: 0 is falsy, and `previous` is nil before the first row.
+  (let ((hit (filter (lambda (i) (> (len (filter (lambda (x) (= x id)) (nth track-menu-sections i))) 0))
+                     (range 0 (len track-menu-sections)))))
+    (if (> (len hit) 0) (+ 2 (first hit)) 1)))
+
+;; The actions as menu rows, a separator where the section changes.
+(def track-menu-rows (actions previous)
+  (if (= (len actions) 0)
+    (list)
+    (let ((action (first actions))
+          (section (track-menu-section (get action :id))))
+      (append
+        (if (and previous (not (= previous section)))
+          (list (menu-separator :key (str "track-menu-sep-" section)))
+          (list))
+        (list (track-menu-item action))
+        (track-menu-rows (rest actions) section)))))
 
 ;; An action's menu row; one with `:children` opens them as a submenu.
 (def track-menu-item (action)

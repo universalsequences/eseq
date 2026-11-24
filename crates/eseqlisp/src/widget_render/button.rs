@@ -358,6 +358,7 @@ pub(super) fn icon_name_value(value: &str) -> Option<f32> {
         "save" | "download" => Some(21.0),
         "swatch" | "color" => Some(22.0),
         "lane" | "automation" | "envelope" => Some(23.0),
+        "package" | "box" => Some(24.0),
         _ => None,
     }
 }
@@ -684,6 +685,19 @@ fragment float4 widget_frag(WidgetVaryings in [[stage_in]])
         } else {
             d = min(abs(drop) - stroke, glint);
         }
+    } else if (in.value_t > 23.5) {
+        // package: a box seen from a corner, its three visible faces
+        // outlined; the same in either style.
+        d = 1.0;
+        d = min(d, button_icon_segment(p, float2(0.00, -0.50), float2(0.44, -0.25)) - stroke);
+        d = min(d, button_icon_segment(p, float2(0.44, -0.25), float2(0.44, 0.25)) - stroke);
+        d = min(d, button_icon_segment(p, float2(0.44, 0.25), float2(0.00, 0.50)) - stroke);
+        d = min(d, button_icon_segment(p, float2(0.00, 0.50), float2(-0.44, 0.25)) - stroke);
+        d = min(d, button_icon_segment(p, float2(-0.44, 0.25), float2(-0.44, -0.25)) - stroke);
+        d = min(d, button_icon_segment(p, float2(-0.44, -0.25), float2(0.00, -0.50)) - stroke);
+        d = min(d, button_icon_segment(p, float2(-0.44, -0.25), float2(0.00, 0.00)) - stroke);
+        d = min(d, button_icon_segment(p, float2(0.44, -0.25), float2(0.00, 0.00)) - stroke);
+        d = min(d, button_icon_segment(p, float2(0.00, 0.00), float2(0.00, 0.50)) - stroke);
     } else if (in.value_t > 22.5) {
         // lane: an automation breakpoint on its line (Ableton's lane
         // toggle), the same in either style.
@@ -1647,6 +1661,7 @@ mod tests {
             "sine",
             "lfo",
             "heart",
+            "package",
         ] {
             let props = HashMap::from([("icon".to_string(), Value::Keyword(icon.to_string()))]);
             assert!(icon_value(&props).is_some(), "{icon} should resolve");

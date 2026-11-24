@@ -3704,11 +3704,23 @@ impl Editor {
         border_inset: u16,
     ) {
         let drop = self.tile_drop_at(source, precise_col, precise_row);
+        // Before the release lands, so a drop target shown only for the drag
+        // is still there to take it.
+        if !release {
+            self.set_tile_dragging(true);
+        }
         if release {
             self.tile_drop_preview = None;
             self.tile_drag_ghost = None;
             match drop {
-                Some((target, edge)) => self.move_tile(source, target, edge),
+                Some((target, edge)) => {
+                    self.move_tile(source, target, edge);
+                    // The "view-tiles-changed" hook runs now, not on the next
+                    // refresh: a script that rebuilds the view around the
+                    // docked tile (its own height, a header) does it before
+                    // the bare tile is ever drawn.
+                    self.refresh_runtime_side_effects();
+                }
                 None => self.tile_drag_widget_fallback(gesture, true, precise_col, precise_row, border_inset),
             }
             crate::widget_render::set_drop_hover_target(None);
@@ -3722,10 +3734,29 @@ impl Editor {
             let (label, icon, icon_fill) = tile_drag_tab(gesture, source);
             self.set_drag_ghost(gesture, label, icon, icon_fill, precise_col, precise_row, border_inset);
         }
+        if release {
+            self.set_tile_dragging(false);
+        }
         // The tab under the pointer and the highlight say where it lands;
         // the cursor stays the plain arrow (a hand on top of the tab is noise).
         self.widget_cursor = WidgetCursor::Default;
         self.mark_needs_redraw();
+    }
+
+    /// `tile-dragging?` and its `"tile-drag-changed"` hook: told once when a
+    /// tile drag starts and once when it ends.
+    fn set_tile_dragging(&mut self, dragging: bool) {
+        {
+            let mut shared = self.runtime.shared.borrow_mut();
+            if shared.tile_dragging == dragging {
+                return;
+            }
+            shared.tile_dragging = dragging;
+        }
+        if let Err(error) = self.runtime.eval_str(r#"(run-hook "tile-drag-changed")"#) {
+            self.show_transient_message(format!("tile-drag-changed: {error:?}"));
+        }
+        self.refresh_runtime_side_effects();
     }
 
     /// The tab under the pointer while `gesture` drags: one grabbed by a

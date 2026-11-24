@@ -636,6 +636,9 @@ pub struct EditorState {
     pub status_message: Option<(String, Instant)>,
     pub engine_registry: EngineRegistry,
     pub scratch_buffer: String,
+    /// The views rail's state as the project carries it (`ProjectFile::views`):
+    /// pulled from the UI before a save, pushed to it after a load.
+    pub views_state: String,
     pub scratch_cursor: (usize, usize),
     pub scratch_runtime: Option<ScratchControlRuntime>,
     /// Handle onto the UI VM's process/jaki authoring registry, installed by
@@ -3215,6 +3218,7 @@ impl App {
                 status_message: None,
                 engine_registry: EngineRegistry::default(),
                 scratch_buffer: String::new(),
+                views_state: String::new(),
                 scratch_cursor: (0, 0),
                 scratch_runtime: None,
                 ui_process_authoring: None,

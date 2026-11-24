@@ -1372,6 +1372,11 @@ pub(crate) struct RuntimeBridgeState {
     /// Each view's content tiles' buffers, in tree order: the one showing
     /// and every stashed one (`view-buffers`).
     pub view_buffer_names: HashMap<String, Vec<String>>,
+    /// Each view's live split tree as a layout body (`view-arrangement`):
+    /// a buffer name, or `(:cols ratio a ratio b)` / `(:rows …)`.
+    pub view_arrangements: HashMap<String, Value>,
+    /// A tile is being dragged (`:drag-type "tile"`): `tile-dragging?`.
+    pub tile_dragging: bool,
     pub pending_cycle_view_mode: bool,
     pub pending_toggle_line_numbers: bool,
     pub pending_toggle_global_line_numbers: bool,
@@ -1695,6 +1700,14 @@ impl NativeContext {
 
     pub fn view_buffer_names(&self, view: &str) -> Option<Vec<String>> {
         self.shared.borrow().view_buffer_names.get(view).cloned()
+    }
+
+    pub fn tile_dragging(&self) -> bool {
+        self.shared.borrow().tile_dragging
+    }
+
+    pub fn view_arrangement(&self, view: &str) -> Option<Value> {
+        self.shared.borrow().view_arrangements.get(view).cloned()
     }
 
     pub fn visible_buffer_names(&self) -> Vec<String> {

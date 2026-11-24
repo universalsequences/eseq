@@ -59,8 +59,8 @@
 ;; before the transport body runs.
 (import eseq.scene-banks :refer (scene-viewed-bank view-scene-bank! view-new-scene-bank!
                                  show-all-tracks toggle-show-all-tracks!))
-(import eseq.view-kit :refer (open-menu! menu-of nothing listed?))
-(import eseq.kinds :refer (transport master engine song project scenes banks launch!
+(import eseq.view-kit :refer (open-menu! menu-of nothing listed? rgb-part))
+(import eseq.kinds :refer (transport master engine song project scenes banks launch! roll-rate-options
                            delete-scene! launch-quantize-options record-quantize-options))
 (import eseq.menus :as menus)
 (import eseq.application-menus)
@@ -427,14 +427,16 @@
 (defwidget mix-panel-icon
   :width 3.5 :height 1.5
   :paint-margin 0.5
-  :state (active)
+  :state (active bare)
   :shader
   ;; Three vertical faders: thin tracks, caps at different heights.
-  (let ((panel-col (if (= active 1) :fg :fg)))
+  ;; `bare` (the thin titlebar row): no chip; the glyph is bright while
+  ;; the panel shows and dim while it is hidden.
+  (let ((panel-col (if (> bare 0) (if (= active 1) :fg :dimmer) :fg)))
     (sdf/layer
       (sdf/fill
         (sdf/rounded-rect (* 0.9 width) (* 0.9 height) (* 0.75 width))
-        (material :color (if (= active 1) :gray :transparent))
+        (material :color (if (> bare 0) :transparent (if (= active 1) :gray :transparent)))
         )
       (sdf/fill
         (sdf/translate -0.36 0.0 (sdf/rounded-rect 0.05 0.44 0.03))
@@ -458,15 +460,17 @@
 (defwidget fx-panel-icon
   :width 3.5 :height 1.6
   :paint-margin 0.5
-  :state (active)
+  :state (active bare)
   :shader
   ;; Two knobs: outlined dials with pointers at different settings.
-  (let ((panel-col (if (= active 1) :fg :fg)))
+  ;; `bare` (the thin titlebar row): no chip; the glyph is bright while
+  ;; the panel shows and dim while it is hidden.
+  (let ((panel-col (if (> bare 0) (if (= active 1) :fg :dimmer) :fg)))
     (sdf/layer
       
       (sdf/fill
         (sdf/rounded-rect (* 0.9 width) (* 0.9 height) (* 0.75 width))
-        (material :color (if (= active 1) :gray :transparent))
+        (material :color (if (> bare 0) :transparent (if (= active 1) :gray :transparent)))
         )
       
       (sdf/fill
@@ -831,13 +835,52 @@
       (when (and (listed? s (scenes)) (listed? b (banks)))
         (host-command "move-scene-to-scene-bank" (dict :scene s.index :bank-id b.bid))))))
 
+;; The names of the track palette's colors, in `seq-track-palette` order
+;; (as the mixer's Color menu lists them).
+(def scene-color-names
+  (list "Pink" "Orange" "Yellow" "Green" "Teal" "Sky"
+        "Blue" "Violet" "Magenta" "Red" "Aqua" "Lime"))
+
+(def set-menu-scene-color (i)
+  (let ((s scene-bank-menu.scene))
+    (set! scene-bank-menu.open false)
+    (when (listed? s (scenes))
+      (host-command "set-scene-color" (dict :scene s.index :color i)))))
+
+;; Deleting a scene closes the gap: the later scenes move down one.
+(def delete-menu-scene ()
+  (let ((s scene-bank-menu.scene))
+    (set! scene-bank-menu.open false)
+    (when (and (> (len project.scenes) 1) (listed? s (scenes)))
+      (delete-scene! s))))
+
+(def scene-color-menu-item ()
+  (let ((s scene-bank-menu.scene)
+        (palette (seq-track-palette)))
+    (apply menu-item "Color"
+      :key "scene-color-menu" :icon :swatch
+      (each (range 0 (len palette)) |i|
+        (menu-item (nth scene-color-names i)
+          :key (str "scene-color-" i)
+          :icon :swatch :icon-color (nth palette i)
+          :checked (if s (= s.color i) false)
+          :on-select (lambda (event) (set-menu-scene-color i)))))))
+
 (def scene-bank-context-menu ()
   (apply menu-of scene-bank-menu
-    (each (banks) |b|
-      (menu-item (str "Move to bank " b.label)
-        :key (str "scene-bank-move-" b.bid)
-        :disabled (or (scene-bank-is-source? b) (bank-full? b))
-        :on-select (lambda (event) (move-scene-to-scene-bank b))))))
+    (append
+      (list (scene-color-menu-item))
+      (each (banks) |b|
+        (menu-item (str "Move to bank " b.label)
+          :key (str "scene-bank-move-" b.bid)
+          :disabled (or (scene-bank-is-source? b) (bank-full? b))
+          :on-select (lambda (event) (move-scene-to-scene-bank b))))
+      (list
+        (menu-separator)
+        (menu-item "Delete scene"
+          :key "scene-delete-action"
+          :disabled (<= (len project.scenes) 1)
+          :on-select (lambda (event) (delete-menu-scene)))))))
 
 (def seq-reorder-scene-drop (event)
   (let ((source event.payload.scene)
@@ -1208,6 +1251,11 @@
 (def transport-meter-panel ()
   (box :key "transport-meter-panel" :background "liquid-glass" :corner-radius 64 :height 1.9
     :width 27
+    (transport-meter-readouts)))
+
+;; The meters, CPU and latency with no panel behind them (the titlebar's
+;; transport shows them bare).
+(def transport-meter-readouts ()
     (h-stack :align :center :gap 0.3
       (box :width 1.2)
       (v-stack :gap 0.08 :padding 0.05
@@ -1260,7 +1308,7 @@
             :decimals 1 :min-integer-digits 2 :suffix "ms"
             :font-size 12 :width 3.5 :height 1
             :color :gray
-            :bg :transparent))))))
+            :bg :transparent)))))
 
 ;; One scene's pill: lit while it plays (bindings: launches only repaint),
 ;; pulsing while queued. Its index addresses the host's commands.
@@ -1429,6 +1477,11 @@
   (box :key "transport-trailing-controls" :background "liquid-glass" :corner-radius 72 :padding 0.015 :height 1.9
     (h-stack :gap 0.1  :align :center
       (box :width 0.5)
+      (view-mode-buttons)
+      (box :width 0.5))))
+
+;; The session / arrangement pair, as a list for the caller's row.
+(def view-mode-buttons ()
       (list
         (subtree :key "transport-session-view-button"
           (session-view-icon
@@ -1439,11 +1492,7 @@
           (arrangement-view-icon
             :on-click |x y r| (eseq.seq-panels/seq-open-arrangement)
             :style transport-icon-style
-            :active (if (tabs/seq-arrangement-view?) 1 0))))
-      
-      (box :width 0.5)
-      )
-    ))
+            :active (if (tabs/seq-arrangement-view?) 1 0)))))
 
 ;; The project's name centred like a document title, followed by a green
 ;; "saved" only while there is nothing unsaved.
@@ -1479,19 +1528,27 @@
                         (eseq.seq-layout/views-rail-showing?)
                         (eseq.seq-panels/seq-sidebar-toggle-on?))
                     2 0)))
-      ;; Minimal playback beside it: play and record.
-      (subtree :key "titlebar-playback"
-        (h-stack :gap 0.1 :align :center
-          (box :width 2.97 :on-click |x y r| (toggle! transport.playing)
-            (play-icon :width 2.97 :height 2.03 :active #'transport.playing))
-          (box :width 2.97 :on-click |x y r| (toggle! transport.recording)
-            (rec-icon :width 2.97 :height 2.03 :active #'transport.recording))))
-      ;; With the views rail hidden its clock and scenes go with it: the
-      ;; essentials stay up here, on one row.
-      (if (and eseq.seq-layout/views-rail (not (eseq.seq-layout/views-rail-showing?)))
-        (titlebar-mini-transport)
+      ;; Beside it, Main's other two panels: the mixer and the device panel
+      ;; (they belong to Main's layout, so a view of your own is unchanged).
+      (if eseq.seq-layout/views-rail
+        (list
+          (subtree :key "titlebar-mixer-panel-button"
+            (mix-panel-icon
+              :on-click |x y r| (eseq.seq-panels/seq-toggle-mixer-panel)
+              :style transport-icon-style
+              :bare 1
+              :active (if (eseq.seq-panels/seq-mixer-toggle-on?) 1 0)))
+          (subtree :key "titlebar-fx-panel-button"
+            (fx-panel-icon
+              :on-click |x y r| (eseq.seq-panels/seq-toggle-fx-panel)
+              :style transport-icon-style
+              :bare 1
+              :active (if (eseq.seq-panels/seq-lower-toggle-on?) 1 0))))
         (nothing))
-      (box :width 0 :flex 1))
+      ;; With the views rail the band spans the window and carries the
+      ;; transport, on one row (`titlebar-transport`); without it, only
+      ;; play and record.
+      (if eseq.seq-layout/views-rail (titlebar-transport) (list (titlebar-playback) (box :width 0 :flex 1))))
     ;; The bar starts after the window buttons; the right spacer's extra base
     ;; width of that inset centres the title on the window, not on the bar.
     (h-stack :key "titlebar-bar" :width :fill :height :fill :gap 0.5
@@ -1503,56 +1560,507 @@
 (effect-buffer "*titlebar*"
   (titlebar-body))
 
-;; ── The titlebar's minimal transport (views rail hidden) ──
-;; One row: the clock, BPM, the metronome and the viewed bank's scenes.
-(def titlebar-mini-transport ()
-  (h-stack :key "titlebar-mini-transport" :gap 0.8 :align :center
-    (box :width 0.4)
+;; ── The titlebar's transport (views rail on) ──
+;; One thin row laid out after Ableton's control bar: related controls share
+;; a panel, split into cells by hairlines, and the panels sit in the order
+;; tempo, position, play and record (bare, as Ableton has them), loop and
+;; roll, scenes; the meters and the session/arrangement pair end the row.
+;; Everything is neutral: color only marks a control that is on.
+
+;; A panel of the bar: `cells` side by side with a hairline between them.
+(def bar-group (key cells)
+  (box :key key :height 1.35 :corner-radius 16 :background-color :mixer-strip-bg
+    (h-stack :gap 0 :align :center
+      (reduce (lambda (row cell)
+                (if (= (len row) 0)
+                  (list cell)
+                  (append row (list (box :width 0.12 :height 1.35 :background-color :bg) cell))))
+        (list) cells))))
+
+;; A cell's content with room either side of it.
+(def bar-cell (child)
+  (h-stack :gap 0 :align :center (box :width 0.35) child (box :width 0.35)))
+
+(def titlebar-playback ()
+  (subtree :key "titlebar-playback"
+    (h-stack :gap 0.1 :align :center
+      (box :width 2.97 :on-click |x y r| (toggle! transport.playing)
+        (play-icon :width 2.97 :height 2.03 :active #'transport.playing))
+      ;; Right-click: record quantize.
+      (box :width 2.97 :on-click |x y r| (toggle! transport.recording)
+        :on-right-click (lambda (event) (open-menu! record-quantize-menu event))
+        (rec-icon :width 2.97 :height 2.03 :active #'transport.recording)))))
+
+;; The scenes panel: the playing scene's name, the viewed bank's pads (one
+;; "add" pad after the last) and the banks.
+(def titlebar-scenes ()
+  (subtree :key "titlebar-scene-pads"
+    (let ((b (scene-viewed-bank)))
+      (if b
+        (bar-group "titlebar-scenes-group"
+          (list
+            (bar-cell
+              (label (playing-scene-caption)
+                :key "titlebar-scene-caption"
+                ;; A fixed width: the caption changes mid-push, and the pads
+                ;; under the pointer must not move.
+                :width 5.5 :h-align :center
+                :font-size 12 :color :fg-muted :bg :transparent))
+            (bar-cell (scene-pad-row b))
+            (bar-cell (h-stack :gap 0.2 :align :center (bank-letters b) (bank-rename-input)))))
+        (nothing)))))
+
+;; The master meters, CPU load (red while overloaded) and output latency, a
+;; cell each.
+(def titlebar-meter-cells ()
+  (list
+    (bar-cell
+      (h-stack (box :width 0.1)
+      (v-stack :gap 0.12
+        (subtree :key "titlebar-meter-l"
+          (transport-master-meter :width 8.25 :level #'master.peak-l))
+        (subtree :key "titlebar-meter-r"
+          (transport-master-meter :width 8.25 :level #'master.peak-r)))))
+    (bar-cell
+      (subtree :key "titlebar-cpu"
+        (h-stack :gap 0.3 :align :center
+          (label "cpu" :font-size 12 :color :fg-muted :bg :transparent)
+          (number-label :key "titlebar-cpu-value"
+            :value #'engine.cpu-load
+            :decimals 0 :suffix "%"
+            :font-size 12 :width 2.8 :height 1
+            :color :fg-muted :active #'engine.overloaded :active-color :red
+            :bg :transparent))))
+    (bar-cell
+      (subtree :key "titlebar-output-latency"
+        (number-label :key "titlebar-output-latency-value"
+          :value #'engine.latency-ms
+          :decimals 1 :suffix "ms"
+          :font-size 12 :width 4.8 :height 1
+          :color :fg-muted :bg :transparent)))))
+
+;; The row's children, for `titlebar-body`'s stack.
+(def titlebar-transport ()
+  (list
+    (bar-group "titlebar-tempo-group"
+      (list (bar-cell (rail-bpm))
+            (rail-metronome-toggle)
+            (rail-launch-quantize)
+            (bar-cell (rail-scene-transpose))))
+    (box :width 0 :flex 1)
+    (bar-group "titlebar-position-group" (list (bar-cell (rail-clock))))
+    (titlebar-playback)
+    (bar-group "titlebar-loop-group" (list (rail-loop-toggle) (rail-roll-control)))
+    (titlebar-scenes)
+    (box :width 0 :flex 1)
+    (bar-group "titlebar-meter-group" (titlebar-meter-cells))
+    (bar-group "titlebar-view-group"
+      (list (bar-cell (h-stack :gap 0.1 :align :center (view-mode-buttons)))))
+    (rail-transport-menus)))
+
+;; ── The titlebar transport's pieces ──
+
+;; A scene's pad: its color pulled down, and at full strength (ar ag ab)
+;; while it plays.
+(defwidget scene-pad-bg
+  :width 1 :height 1
+  :state (active hide plain cr cg cb ar ag ab)
+  :paint-margin 0.1
+  :shader
+  ;; A scene with no color of its own (`plain`) takes the theme's.
+  (let ((rest (if (> plain 0) :mixer-strip-selected-bg (rgba cr cg cb 1)))
+        (lit (if (> plain 0) :clock-fg (rgba ar ag ab 1))))
+    (sdf/fill (sdf/rounded-rect width height 0.18)
+      (material :color
+        ;; Gone while a scene push shows its morph over the row.
+        (if (> hide 0)
+          (rgba 0 0 0 0)
+          (if (> active 0)
+            lit
+            (if hit/hover (+ rest (rgba 0.12 0.12 0.12 0)) rest)))))))
+
+;; A scene push (Shift- or Command-drag on a pad), drawn over the whole pad
+;; row while the pads hide: the playing scene's pad and the target's, each
+;; where it sits in the row (`sx`, `tx`: their centers as fractions of the
+;; row; `pw`: a pad's width as one), joined by a thread. As `push` rises the
+;; playing pad shrinks, the target grows, and a drop travels the thread from
+;; one to the other, melting into whichever it is near. Color runs from the
+;; playing scene's (fr fg fb) to the target's (tr tg tb) along the way.
+;; Nothing while `on` is 0.
+(defwidget scene-morph-bg
+  :width 1 :height 1
+  :state (on push sx tx pw fplain tplain fr fg fb tr tg tb)
+  :paint-margin 0.2
+  :shader
+  (let ((amount (clamp push 0.0 1.0))
+        ;; x runs -aspect..aspect over the row and y -1..1; rect sizes are
+        ;; half-extents.
+        (cs (* aspect (- (* 2.0 sx) 1.0)))
+        (ct (* aspect (- (* 2.0 tx) 1.0)))
+        (pad (* aspect pw))
+        (small (mix 1.0 0.5 amount))
+        (big (mix 0.5 1.0 amount))
+        (src (sdf/translate cs 0.0 (sdf/rounded-rect (* pad small) small (* 0.18 small))))
+        (tgt (sdf/translate ct 0.0 (sdf/rounded-rect (* pad big) big (* 0.18 big))))
+        (drop (sdf/translate (mix cs ct amount) 0.0 (sdf/circle 0.5)))
+        (thread (- (sdf/line cs 0.0 ct 0.0) 0.08))
+        (shape (sdf/smooth-union 0.4
+                 (sdf/smooth-union 0.4 src drop)
+                 (sdf/smooth-union 0.4 tgt thread)))
+        (span (- ct cs))
+        (along (clamp (/ (- x cs) (if (< (abs span) 0.001) 0.001 span)) 0.0 1.0))
+        ;; A scene with no color of its own takes the theme's.
+        (from (if (> fplain 0) :clock-fg (rgba fr fg fb 1)))
+        (to (if (> tplain 0) :clock-fg (rgba tr tg tb 1))))
+    (sdf/fill shape
+      (material :color
+        (if (> on 0) (mix from to along) (rgba 0 0 0 0))))))
+
+;; The same pad while its launch waits for the quantize boundary.
+(defwidget queued-scene-pad-bg
+  :width 1 :height 1
+  :state (plain cr cg cb ar ag ab)
+  :paint-margin 0.1
+  :animates true
+  :shader
+  (let ((pulse (+ 0.5 (* 0.5 (cos (* itime 5.4)))))
+        (rest (if (> plain 0) :mixer-strip-selected-bg (rgba cr cg cb 1)))
+        (lit (if (> plain 0) :clock-fg (rgba ar ag ab 1))))
+    (sdf/fill (sdf/rounded-rect width height 0.18)
+      (material :color (mix rest lit pulse)))))
+
+;; A metronome: the body's outline and its pendulum arm. While on it sits on
+;; a neutral chip.
+(defwidget metronome-icon
+  :width 1 :height 1
+  :paint-margin 0.3
+  :state (active)
+  :shader
+  (let ((col (if (> active 0) :icon-active-fg :icon-fg)))
+    (sdf/layer
+      (if (> active 0)
+        (sdf/fill (sdf/rounded-rect (* 0.92 height) (* 0.92 height) 0.5)
+          (material :color :mixer-strip-selected-bg))
+        (rgba 0 0 0 0))
+      ;; One shape, filled once: separate hairline fills alias at this size.
+      (sdf/fill
+        (- (sdf/union
+             (sdf/union
+               (sdf/union (sdf/line -0.36 0.46 -0.14 -0.46) (sdf/line 0.36 0.46 0.14 -0.46))
+               (sdf/union (sdf/line -0.36 0.46 0.36 0.46) (sdf/line -0.14 -0.46 0.14 -0.46)))
+             (sdf/line 0.0 0.20 0.34 -0.34))
+           0.075)
+        (material :color col)))))
+
+;; The arrangement's loop switch: the repeat glyph, two arrows chasing each
+;; other. Drawn like the metronome: one shape, a neutral chip while on.
+(defwidget loop-icon
+  :width 1 :height 1
+  :paint-margin 0.3
+  :state (active)
+  :shader
+  (let ((col (if (> active 0) :icon-active-fg :icon-fg)))
+    (sdf/layer
+      (if (> active 0)
+        (sdf/fill (sdf/rounded-rect (* 1.25 height) (* 0.92 height) 0.5)
+          (material :color :mixer-strip-selected-bg))
+        (rgba 0 0 0 0))
+      (sdf/fill
+        (- (sdf/union
+             ;; Top run, left to right, from its hook down the left side.
+             (sdf/union
+               (sdf/union (sdf/line -0.47 0.03 -0.47 -0.23) (sdf/line -0.47 -0.23 0.39 -0.23))
+               (sdf/union (sdf/line 0.42 -0.23 0.23 -0.42) (sdf/line 0.42 -0.23 0.23 -0.05)))
+             ;; Bottom run, right to left, from its hook up the right side.
+             (sdf/union
+               (sdf/union (sdf/line 0.47 -0.03 0.47 0.23) (sdf/line 0.47 0.23 -0.39 0.23))
+               (sdf/union (sdf/line -0.42 0.23 -0.23 0.42) (sdf/line -0.42 0.23 -0.23 0.05))))
+           0.06)
+        (material :color col)))))
+
+;; Roll mode: a tremolo's three slashes, lit while on. Its chip is the
+;; roll control's (icon and rate share one).
+(defwidget roll-icon
+  :width 1 :height 1
+  :paint-margin 0.3
+  :state (active)
+  :shader
+  (let ((col (if (> active 0) :icon-active-fg :icon-fg)))
+    (sdf/layer
+      (sdf/fill
+        (- (sdf/union
+             (sdf/line -0.47 0.39 -0.16 -0.39)
+             (sdf/union (sdf/line -0.16 0.39 0.16 -0.39) (sdf/line 0.16 0.39 0.47 -0.39)))
+           0.07)
+        (material :color col)))))
+
+;; Square on screen (a cell is about twice as tall as it is wide), and
+;; narrow enough that a full bank (24) fits the row.
+(def scene-pad-width 1.5)
+(def scene-pad-height 0.72)
+
+(def scene-colored? (s) (and s (not (= s.color nil)) (>= s.color 0)))
+
+;; A scene's pad color as (r g b) scaled by `k` and lifted toward white by
+;; `lift`: its palette color, a neutral gray while it has none.
+(def scene-pad-rgb (s k lift)
+  (let ((c (if (= s.color nil)
+             nil
+             (if (>= s.color 0) (nth (seq-track-palette) s.color) nil))))
+    (map (lambda (i)
+           (let ((v (if c (rgb-part c i) 0.52)))
+             (+ (* k v (- 1 lift)) lift)))
+         (range 3))))
+
+;; Click launches (Shift and Command push, as on the transport row's
+;; pills), drag reorders, right-click opens the scene menu.
+(def scene-pad (s)
+  (let ((scene s.index)
+        ;; Resting: pulled down. Playing: full strength, lifted toward white.
+        (c (scene-pad-rgb s 0.55 0.0))
+        (a (scene-pad-rgb s 1.0 0.45)))
+    (box :key (str "rail-scene-pad-" scene)
+      :debug-name (str "rail-scene-pad-" scene)
+      :width scene-pad-width :height scene-pad-height
+      :background (if (and s.queued (not (scene-pushing?))) "queued-scene-pad-bg" "scene-pad-bg")
+      :active (if s.queued (if s.active 1 0) #'s.active)
+      :hide (if (scene-pushing?) 1 0)
+      :plain (if (scene-colored? s) 0 1)
+      :cr (nth c 0) :cg (nth c 1) :cb (nth c 2)
+      :ar (nth a 0) :ag (nth a 1) :ab (nth a 2)
+      :style pattern-control-style
+      :capture-pointer true
+      :drag-type "transport-scene"
+      :drag-modifier :none
+      :drag-payload (dict :scene scene)
+      :drop-types (list "transport-scene")
+      :drop-meta (dict :scene scene)
+      :drop-hover-border-color :mixer-strip-selected-border
+      :on-drop seq-reorder-scene-drop
+      :on-right-click (lambda (event) (open-scene-bank-menu event s))
+      :on-mouse-down (lambda (event) (scene-push-begin s event))
+      :on-drag (lambda (event) (scene-push-drag s event))
+      :on-mouse-up (lambda (event) (scene-push-end s event)))))
+
+;; The pad after the last scene: adds one at the end of the bank.
+(def scene-pad-slot (i)
+  (box :key (str "rail-scene-slot-" i)
+    :debug-name (str "rail-scene-slot-" i)
+    :width scene-pad-width :height scene-pad-height
+    :corner-radius 3
+    :background-color (if (scene-pushing?) '(rgba 0 0 0 0) :buffer-bg)
+    :on-click |x y r| (seq-clone-pattern)))
+
+(def scene-pushing? () (>= scene-push.target 0))
+
+;; The scene a push is aimed at, nil when none is.
+(def pushed-scene ()
+  (let ((target scene-push.target))
+    (if (< target 0)
+      nil
+      (reduce (lambda (found b)
+                (if found found (first (filter (lambda (s) (= s.index target)) b.scenes))))
+        nil (banks)))))
+
+(def scene-name (s) (if (and s s.bank) (str (bank-letter s.bank) s.number) ""))
+
+;; The pad row's width in cells: the bank's pads and the "add" pad, at 0.2
+;; gaps.
+(def scene-pad-row-cells (b)
+  (let ((n (+ (bank-size b) (if (bank-full? b) 0 1))))
+    (- (* n (+ scene-pad-width 0.2)) 0.2)))
+
+;; Where scene s's pad is centered, as a fraction of bank b's pad row. A
+;; scene of another bank (or none) sits just off the row's left end.
+(def scene-pad-center (b s)
+  (if (and s s.bank (= s.bank.index b.index))
+    (/ (+ (* (- s.index (bank-offset b)) (+ scene-pad-width 0.2)) (* 0.5 scene-pad-width))
+       (scene-pad-row-cells b))
+    -0.03))
+
+;; The pad row inside the push morph's box (the pads stay in place, hidden,
+;; while one is pushed: the drag is theirs).
+(def scene-pad-row (b)
+  (let ((target (pushed-scene))
+        (from transport.scene))
+    (let ((t (if target (scene-pad-rgb target 1.0 0.15) (list 0 0 0)))
+          (f (if from (scene-pad-rgb from 1.0 0.15) (list 0 0 0))))
+      (box :key "titlebar-scene-pad-box"
+        :background "scene-morph-bg"
+        :on (if target 1 0)
+        :push #'scene-push.value
+        :sx (scene-pad-center b from)
+        :tx (scene-pad-center b target)
+        :pw (/ scene-pad-width (scene-pad-row-cells b))
+        :fplain (if (scene-colored? from) 0 1)
+        :tplain (if (scene-colored? target) 0 1)
+        :fr (nth f 0) :fg (nth f 1) :fb (nth f 2)
+        :tr (nth t 0) :tg (nth t 1) :tb (nth t 2)
+        (h-stack :key "titlebar-scene-pad-row" :gap 0.2 :align :center
+          (each b.scenes |s| (scene-pad s))
+          (if (bank-full? b) (nothing) (scene-pad-slot (bank-size b))))))))
+
+(def bank-letter (b) (substring b.label 0 1))
+
+;; "A9": the playing scene by its bank and place in it.
+(def playing-scene-caption ()
+  (let ((s transport.scene)
+        (target (pushed-scene)))
+    (if target
+      ;; Mid-push: where it comes from and where it is headed.
+      (str (scene-name s) " → " (scene-name target))
+      (scene-name s))))
+
+;; The banks as letters: the viewed one on a chip, the one that holds the
+;; playing scene in the active color. Right-click a letter for Rename and
+;; Delete; "+" adds a bank.
+(def bank-letters (viewed)
+  (h-stack :key "rail-bank-letters" :gap 0.2 :align :center
+    (each (banks) |b|
+      (box :key (str "rail-bank-" b.bid)
+        :debug-name (str "rail-bank-" b.index)
+        :width 2.2 :height 0.9 :corner-radius 6
+        :background-color (if (= b.index viewed.index) :mixer-strip-bg '(rgba 0 0 0 0))
+        :on-click (lambda (event) (view-scene-bank! b))
+        :on-right-click (lambda (event)
+                          (view-scene-bank! b)
+                          (open-scene-bank-ops-menu event))
+        (label (bank-letter b)
+          :font-size 10 :width :fill :height :fill :h-align :center :v-align :center
+          :color (if b.playing :control-on-bg (if (= b.index viewed.index) :fg :fg-muted))
+          :bg :transparent)))
+    (box :key "rail-bank-add" :debug-name "rail-bank-add"
+      :width 2.2 :height 0.9 :corner-radius 6
+      :on-click (lambda (event) (select-scene-bank "New bank"))
+      (label "+" :font-size 10 :width :fill :height :fill :h-align :center :v-align :center
+        :color :fg-muted :bg :transparent))))
+
+;; The viewed bank's name being edited (the bank menu's Rename), else nothing.
+(def bank-rename-input ()
+  (if bank-rename.bank
+    (text-input :key "scene-bank-rename-input"
+      :width 9 :height 0.9 :font-size 9
+      :value bank-rename.draft
+      :auto-focus true
+      :select-all-on-focus true
+      :on-change (lambda (name) (set! bank-rename.draft name))
+      :on-submit (lambda () (finish-scene-bank-rename true))
+      :on-cancel (lambda () (finish-scene-bank-rename false))
+      :on-blur (lambda () (finish-scene-bank-rename true)))
+    (nothing)))
+
+;; Record quantize, on the record button's right-click.
+(def-kind record-quantize-menu
+  :key ()
+  :state ((open false)
+          (at :point :default nil)))
+
+(def record-quantize-context-menu ()
+  (menu-of record-quantize-menu
+    (each record-quantize-options |q|
+      (menu-item (str "Record quantize " q)
+        :key (str "record-quantize-" q)
+        :checked (= q (label-or transport.record-quantize "1/16"))
+        :on-select (lambda (event)
+          (set! record-quantize-menu.open false)
+          (seq-set-record-quantize q))))))
+
+;; The scene transpose (right-click applies it to the bank or to every bank).
+(def rail-scene-transpose ()
+  (subtree :key "rail-scene-transpose"
+    (number-picker :value scene-transpose
+      :key "rail-scene-transpose-picker"
+      :debug-name "rail-scene-transpose"
+      :on-right-click open-transpose-menu
+      :min -48 :max 48 :step 1 :decimals 0 :unit "st"
+      :noui true :font-size 12 :text-color :fg-muted
+      :on-change (lambda (v) (set! scene-transpose (round v)))
+      :width 4.4 :height 1.2)))
+
+;; The arrangement's loop.
+(def rail-loop-toggle ()
+  (subtree :key "rail-loop-toggle"
+    (box :debug-name "rail-loop-toggle" :width 3.2 :height 1.3
+      :on-click |x y r| (toggle! song.loop)
+      (loop-icon :width 3.2 :height 1.3 :active #'song.loop))))
+
+;; Roll: the switch and its rate in one cell, lit while on and red while a
+;; roll runs. The rate is always shown, so switching roll on moves nothing.
+(def rail-roll-control ()
+  (subtree :key "rail-roll-toggle"
+    (box :key "rail-roll-control" :height 1.35
+      :background-color (if transport.sequence-rolling
+                          :red
+                          (if transport.roll-mode :mixer-strip-selected-bg '(rgba 0 0 0 0)))
+      (h-stack :gap 0 :align :center
+        (box :debug-name "rail-roll-toggle" :width 2.8 :height 1.3
+          :on-click |x y r| (toggle! transport.roll-mode)
+          (roll-icon :width 2.8 :height 1.3 :active #'transport.roll-mode))
+        (number-picker
+          :key "rail-roll-rate-picker"
+          :debug-name "rail-roll-rate"
+          :value (roll-rate-index)
+          :min 0 :max (- (len roll-rate-options) 1) :step 1 :decimals 0
+          :value-labels (map (lambda (i) (list i (nth roll-rate-options i)))
+                          (range (len roll-rate-options)))
+          :noui true :font-size 12
+          :text-color (if transport.roll-mode :fg :fg-muted)
+          :on-change (lambda (v) (set! transport.roll-rate (nth roll-rate-options (round v))))
+          :width 3.2 :height 1.2)
+        (box :width 0.3)))))
+
+;; Where the roll rate sits in roll-rate-options (16ths when unknown).
+(def roll-rate-index ()
+  (let ((found (filter (lambda (i) (= (nth roll-rate-options i) transport.roll-rate))
+                 (range (len roll-rate-options)))))
+    (if (> (len found) 0) (first found) 4)))
+
+(def rail-clock ()
+  (subtree :key "rail-clock"
     (transport-clock
       :playhead #'transport.position
       :song-position-beats (if (= song.mode "stopped") #'song.cursor #'song.position)
       :use-song-position true
-      :font-size 14 :width 9.5 :height 1.2
-      :color :clock-fg :bg :transparent)
-    (number-picker :value transport.bpm :min 20 :max 300 :decimals 1
-      :key "titlebar-bpm" :noui true :font-size 14 :text-color :clock-fg
-      :on-change (lambda (v) (set! transport.bpm (floor v)))
-      :width 5.5 :height 1.2)
-    (subtree :key "titlebar-metronome-toggle"
-      (box :width 3.4 :height 1.0 :v-align :center
-        :background "pattern-pill-bg"
-        :on-click |x y r| (toggle! transport.metronome)
-        (v-stack :align :center
-          (pill-label "MET" #'transport.metronome))))
-    (subtree :key "titlebar-scene-pills"
-      (let ((b (scene-viewed-bank)))
-        (if b
-          (h-stack :gap 0.1 :align :center
-            (each b.scenes |s| (scene-pill s)))
-          (nothing))))))
+      :font-size 15 :width 9.5 :height 1.2
+      :color :clock-fg :bg :transparent)))
 
-;; ── The transport in the views rail ──
-;; The transport row's clock LED (as it is) and scene launcher (wrapped
-;; eight to a row) stacked to the rail's width, over the view tabs or the
-;; browser (seq-layout splits the rail column; their shared icon row,
-;; eye first, picks which). Play and record sit in the titlebar band
-;; beside the sidebar toggle.
-(def rail-led (key child)
-  (box :key key :background "transport-led-container" :width :fill :padding 0.5
-    child))
+(def rail-bpm ()
+  (number-picker :value transport.bpm :min 20 :max 300 :decimals 1
+    :key "rail-bpm" :noui true :font-size 14
+    :text-color :clock-fg
+    :on-change (lambda (v) (set! transport.bpm (floor v)))
+    :width 6.4 :height 1.2))
 
-(def rail-transport-body ()
-  (v-stack :key "rail-transport" :width :fill :gap 0.6 :padding 0.4 :align :start
-    (rail-led "rail-transport-clock" (transport-clock-panel))
-    (rail-led "rail-transport-scenes"
-      (subtree :key "rail-transport-scene-pills"
-        (let ((b (scene-viewed-bank)))
-          (if b (scene-strip-cols b 8) (nothing)))))
-    (subtree :key "rail-transport-transpose-menu" (transpose-context-menu))))
+(def rail-launch-quantize ()
+  (subtree :key "rail-launch-quantize"
+    (dropdown
+      :key "rail-launch-quantize-dropdown"
+      :debug-name "rail-launch-quantize"
+      :bg-color :mixer-strip-bg
+      :badge-color :mixer-strip-bg
+      :border-color :transparent
+      :text-color :fg-muted
+      :chevron-color :fg-muted
+      :value (launch-quantize)
+      :options launch-quantize-options
+      :on-change seq-set-scene-launch-quantize
+      :width 6.6 :height 1.0 :font-size 9)))
 
-(effect-buffer "*rail-transport*"
-  (rail-transport-body))
-(set-buffer-mode-for "*rail-transport*" "eseq.sequencer-keys/sequencer-keys")
+(def rail-metronome-toggle ()
+  (subtree :key "rail-metronome-toggle"
+    (box :debug-name "rail-metronome-toggle" :width 3.0 :height 1.3
+      :on-click |x y r| (toggle! transport.metronome)
+      (metronome-icon :width 3.0 :height 1.3 :active #'transport.metronome))))
+
+;; The titlebar transport's menus, in one row of their own.
+(def rail-transport-menus ()
+  (h-stack :key "rail-transport-menus" :gap 0
+    (subtree :key "rail-scene-menus"
+      (h-stack :gap 0
+        (scene-bank-context-menu)
+        (scene-bank-ops-context-menu)))
+    (subtree :key "rail-transpose-menu" (transpose-context-menu))
+    (subtree :key "rail-record-quantize-menu" (record-quantize-context-menu))))
 
 (effect-buffer "*transport*"
   (transport-body))

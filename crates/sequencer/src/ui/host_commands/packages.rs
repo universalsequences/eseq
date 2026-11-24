@@ -2076,8 +2076,9 @@ pub(crate) fn register_package_tree_natives(runtime: &mut Runtime, state: Arc<Se
         "seq-package-kind-choices",
         "(seq-package-kind-choices)",
         "Every kind a New Instance can make, including the `def-kind`s of package modules not yet \
-         attached. Each is a dict with :name :module (nil for project code) and :kind (the kind id, \
-         nil until the module is loaded). Pass one to `packages-new-instance`, which attaches the \
+         attached. Each is a dict with :name :module (nil for project code), :kind (the kind id, \
+         nil until the module is loaded) and :view? (false for a kind with no `:view`, which has \
+         no panel to open). Pass one to `packages-new-instance`, which attaches the \
          module first.",
         move |_args, _ctx| {
             let app_paths = sequencer::app_paths::app_paths();
@@ -2091,13 +2092,21 @@ pub(crate) fn register_package_tree_natives(runtime: &mut Runtime, state: Arc<Se
                 "",
                 "",
             );
-            let kinds = instance_kinds(&catalog, &sequencer::lisp_host::registered_kinds());
+            let registered = sequencer::lisp_host::registered_kinds();
+            let kinds = instance_kinds(&catalog, &registered);
             let choices = package_kind_choices(&tree, &kinds, cached_def_kind_names);
+            let viewless = viewless_module_kinds(&tree);
             Ok(crate::values::list_value(choices.into_iter().map(|choice| {
+                // A loaded kind answers for itself; an unloaded one by its source.
+                let has_view = match registered.iter().find(|kind| Some(&kind.id) == choice.id.as_ref()) {
+                    Some(kind) => kind.has_view,
+                    None => !viewless.contains(&(choice.module.clone(), choice.name.clone())),
+                };
                 crate::values::map_value(vec![
                     ("name", Value::String(choice.name)),
                     ("module", string_or_nil(choice.module)),
                     ("kind", choice.id.map(Value::String).unwrap_or(Value::Nil)),
+                    ("view?", Value::Bool(has_view)),
                 ])
             })))
         },
@@ -2213,36 +2222,73 @@ pub(crate) fn package_kind_choices(
     choices
 }
 
-/// The top-level `def-kind` names in `source`.
-fn def_kind_names(source: &str) -> Vec<String> {
+/// The top-level `def-kind`s in `source`: each name, and whether the form
+/// gives a `:view` (a kind without one has no panel to open).
+fn def_kinds_in(source: &str) -> Vec<(String, bool)> {
     sequencer::agent::forms::top_level_forms(source)
         .unwrap_or_default()
         .into_iter()
         .filter(|form| form.head == "def-kind")
-        .filter_map(|form| form.name)
+        .filter_map(|form| {
+            let name = form.name?;
+            // Comments and string contents do not count: a `:view` there is not the key.
+            let code = sequencer::agent::forms::code_only(source.get(form.start_byte..form.end_byte).unwrap_or_default());
+            let has_view = code
+                .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+                .any(|token| token == ":view");
+            Some((name, has_view))
+        })
         .collect()
 }
 
-/// [`def_kind_names`] of the module file at `path`, parsed again only when
-/// its size or modification time changed: the palette asks for every
-/// module's kinds each time it opens.
-fn cached_def_kind_names(path: &Path) -> Vec<String> {
+/// The top-level `def-kind` names in `source`.
+#[cfg(test)]
+fn def_kind_names(source: &str) -> Vec<String> {
+    def_kinds_in(source).into_iter().map(|(name, _)| name).collect()
+}
+
+/// [`def_kinds_in`] the module file at `path`, parsed again only when its
+/// size or modification time changed: the palette asks for every module's
+/// kinds each time it opens.
+fn cached_def_kinds(path: &Path) -> Vec<(String, bool)> {
     type Stamp = (Option<std::time::SystemTime>, u64);
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, (Stamp, Vec<String>)>>> =
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, (Stamp, Vec<(String, bool)>)>>> =
         std::sync::OnceLock::new();
     let Ok(metadata) = std::fs::metadata(path) else {
         return Vec::new();
     };
     let stamp = (metadata.modified().ok(), metadata.len());
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
-    if let Some((cached, names)) = cache.get(path) {
+    if let Some((cached, kinds)) = cache.get(path) {
         if *cached == stamp {
-            return names.clone();
+            return kinds.clone();
         }
     }
-    let names = def_kind_names(&std::fs::read_to_string(path).unwrap_or_default());
-    cache.insert(path.to_path_buf(), (stamp, names.clone()));
-    names
+    let kinds = def_kinds_in(&std::fs::read_to_string(path).unwrap_or_default());
+    cache.insert(path.to_path_buf(), (stamp, kinds.clone()));
+    kinds
+}
+
+fn cached_def_kind_names(path: &Path) -> Vec<String> {
+    cached_def_kinds(path).into_iter().map(|(name, _)| name).collect()
+}
+
+/// The (module, kind name) of every `def-kind` without a `:view` in the
+/// tree's module files.
+fn viewless_module_kinds(roots: &[PackageTreeNode]) -> Vec<(String, String)> {
+    let mut viewless = Vec::new();
+    let mut pending: Vec<&PackageTreeNode> = roots.iter().collect();
+    while let Some(node) = pending.pop() {
+        if let (true, Some(module), Some(path)) = (node.kind == "module", node.module.as_ref(), node.path.as_deref()) {
+            for (name, has_view) in cached_def_kinds(path) {
+                if !has_view {
+                    viewless.push((module.clone(), name));
+                }
+            }
+        }
+        pending.extend(node.children.iter());
+    }
+    viewless
 }
 
 /// Parse `project.instances` (the host kinds' rows, one dict per instance).
@@ -3536,6 +3582,12 @@ mod tests {
             .unwrap_err()
             .contains("already has"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_def_kind_reports_whether_it_gives_a_view() {
+        let source = "(module m)\n(def-kind helper :key () :doc \":view\" :state ((mark 0))) ; :view later\n(def-kind scope\n  :state ((src 0))\n  :view scope-panel)";
+        assert_eq!(def_kinds_in(source), vec![("helper".to_string(), false), ("scope".to_string(), true)]);
     }
 
     /// The palette's New Instance lists a local package's kinds before it

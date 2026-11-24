@@ -1491,6 +1491,7 @@ pub(crate) fn run_event_loop(
                             editor.handle_host_event(HostEvent::Status(error));
                         }
                         push_project_scratch_to_named_buffer(&mut editor, &app);
+                        push_project_views_to_ui(&mut editor, &app);
                         eprintln!(
                             "metal_seq: project load completed tracks={} current_project={:?}",
                             app.tracks.len(),

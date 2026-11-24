@@ -592,15 +592,39 @@ pub(super) fn handle(
                                 .iter()
                                 .copied()
                                 .collect();
+                            // A step taking its first lock of this param
+                            // may make a variant: the track's p-lock views
+                            // (its variants, the steps' lock marks) re-read.
+                            // The drag's later events only move the value,
+                            // which the param binding repaints.
+                            let first_lock = state
+                                .pattern
+                                .instrument_slots
+                                .get(track)
+                                .is_some_and(|slot| {
+                                    steps.iter().any(|&step| slot.plocks.get(step, param_idx).is_none())
+                                });
                             app::apply_command(
                                 &mut app,
                                 app::AppCommand::SetInstrumentPlockMulti {
                                     track,
-                                    steps,
+                                    steps: steps.clone(),
                                     param_idx,
                                     value: stored,
                                 },
                             );
+                            if first_lock && !steps.is_empty() {
+                                let invalidations = &ctx.shared.ui_invalidations;
+                                invalidations.push(crate::UiInvalidation::Instrument {
+                                    track,
+                                    change: crate::InstrumentInvalidation::Plock { param: param_idx },
+                                });
+                                invalidations.push(crate::UiInvalidation::StepInvalidationBatch {
+                                    track,
+                                    steps,
+                                    change: crate::StepInvalidation::PlockPresence,
+                                });
+                            }
                         }
                         // Same policy as "set-instrument-param": a p-lock drag
                         // repaints through the param it binds (the host kinds
@@ -1094,6 +1118,36 @@ mod tests {
         assert!(
             render(&state).color.iter().any(|channel| *channel != 0.0),
             "the step's variant tint is set too"
+        );
+        // The step's first lock of the param re-reads the track's p-lock
+        // views (its variants, the steps' lock marks) at once, not at the
+        // next play; the drag's later events only move the value.
+        assert_eq!(
+            shared.ui_invalidations.drain(),
+            vec![
+                UiInvalidation::StepInvalidationBatch {
+                    track: TRACK,
+                    steps: vec![STEP],
+                    change: StepInvalidation::PlockPresence,
+                },
+                UiInvalidation::Instrument {
+                    track: TRACK,
+                    change: InstrumentInvalidation::Plock { param: PARAM },
+                },
+            ],
+            "a first lock must invalidate the track's p-lock views"
+        );
+        dispatch_custom_host_command(
+            "set-instrument-plock",
+            number_payload(&[("param-idx", PARAM as f64), ("value", 0.44)]),
+            &mut app,
+            &mut editor,
+            &mut ctx,
+        );
+        assert_eq!(
+            shared.ui_invalidations.drain(),
+            Vec::new(),
+            "moving an existing lock's value repaints through its param binding alone"
         );
 
         // With no selection, record+play diverts the normal base-param host

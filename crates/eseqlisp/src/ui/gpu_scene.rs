@@ -2016,7 +2016,7 @@ pub(crate) fn push_tile_tab_overlays(
 }
 
 /// The chip's height as a fraction of the tab height.
-const TILE_TAB_ICON_CHIP_SCALE: f32 = 0.55;
+const TILE_TAB_ICON_CHIP_SCALE: f32 = 0.62;
 /// The chip is a landscape rounded rect: its width over its height.
 const TILE_TAB_ICON_CHIP_ASPECT: f32 = 1.25;
 /// The chip's corner radius, normalized like the tab pill's.
@@ -2048,14 +2048,13 @@ pub(crate) fn tile_tab_icon_auto_fill(widget: &str) -> Color {
     };
     Color::rgba(r + v - c, g + v - c, b + v - c, 1.0)
 }
-/// How far each chip stacked behind a tab's icon chip rises above the one in
-/// front, as a fraction of the chip height: enough to show a coloured lip.
-const TILE_TAB_ICON_STACK_RISE: f32 = 0.18;
-/// How much narrower each stacked chip is on each side, as a fraction of the
-/// chip width, so the stack reads as receding.
-const TILE_TAB_ICON_STACK_INSET: f32 = 0.08;
-/// How much narrower a stacked chip's top is than its bottom, per step back.
-const TILE_TAB_ICON_STACK_TAPER: f32 = 0.22;
+/// How far each chip stacked behind a tab's icon chip sits to the right of
+/// the one in front, as a fraction of the chip width: enough to show a
+/// coloured edge (tabs run left to right, so the stack fans sideways).
+const TILE_TAB_ICON_STACK_SHIFT: f32 = 0.12;
+/// How much shorter each stacked chip is at top and bottom, as a fraction of
+/// the chip height, so the stack reads as receding.
+const TILE_TAB_ICON_STACK_INSET: f32 = 0.06;
 /// The soft shadow each chip casts onto the one behind it: its blur width
 /// and how far up it reaches, as fractions of the chip height, and its
 /// darkness.
@@ -2090,40 +2089,38 @@ pub(crate) fn push_tile_tab_icon_stack(
     let left_px = (slot.col * cell_w).round();
     let top_px = slot.row * cell_h + (slot.height * cell_h - side_px) * 0.5;
     let clear = Color::rgba(0.0, 0.0, 0.0, 0.0);
-    // Layer k's rect in pixels (0 is the front chip): higher and narrower
-    // the deeper it sits.
+    // Layer k's rect in pixels (0 is the front chip): further right and
+    // shorter the deeper it sits.
     let layer = |k: f32| {
-        let inset = (chip_w_px * TILE_TAB_ICON_STACK_INSET * k).round();
-        let rise = (side_px * TILE_TAB_ICON_STACK_RISE * k).round();
-        (left_px + inset, top_px - rise, (chip_w_px - inset * 2.0).max(1.0))
+        let inset = (side_px * TILE_TAB_ICON_STACK_INSET * k).round();
+        let shift = (chip_w_px * TILE_TAB_ICON_STACK_SHIFT * k).round();
+        (left_px + shift, top_px + inset, (side_px - inset * 2.0).max(1.0))
     };
     let count = fills.len().min(TILE_TAB_ICON_STACK_MAX);
     // Deepest first. Each chip then gets the shadow of the chip in front of
     // it, so every lip darkens where it goes under (the front chip's own
     // shadow is pushed last, onto the first lip).
     for depth in (1..=count).rev() {
-        let (x, y, w) = layer(depth as f32);
-        let mut highlight = clear;
-        // Narrower toward the top: the stack seen from slightly above.
-        highlight.r = TILE_TAB_ICON_STACK_TAPER * depth as f32;
+        let (x, y, h) = layer(depth as f32);
         push_tile_tab_instance_cells(
-            chips, x / cell_w, y / cell_h, w / cell_w, side_px / cell_h,
-            Color { a: 1.0, ..fills[depth - 1] }, clear, highlight, clear,
+            chips, x / cell_w, y / cell_h, chip_w_px / cell_w, h / cell_h,
+            Color { a: 1.0, ..fills[depth - 1] }, clear, clear, clear,
             TILE_TAB_CHIP_MODE, TILE_TAB_ICON_CHIP_RADIUS, cell_w, cell_h, vp_w, vp_h,
         );
-        // The shadow the chip one step nearer casts onto this one.
-        let (sx, sy, sw) = layer(depth as f32 - 1.0);
+        // The shadow the chip one step nearer casts onto this one, to its
+        // right.
+        let (sx, sy, sh) = layer(depth as f32 - 1.0);
         let blur_px = (side_px * TILE_TAB_ICON_STACK_SHADOW_BLUR).max(1.0);
         let lift_px = side_px * TILE_TAB_ICON_STACK_SHADOW_LIFT;
-        let h = side_px + blur_px * 2.0;
+        let h = sh + blur_px * 2.0;
         let mut blur = clear;
         blur.r = blur_px * 2.0 / h;
         let radius_px = TILE_TAB_ICON_CHIP_RADIUS * side_px * 0.5;
         push_tile_tab_instance_cells(
             chips,
-            (sx - blur_px) / cell_w,
-            (sy - blur_px - lift_px) / cell_h,
-            (sw + blur_px * 2.0) / cell_w,
+            (sx - blur_px + lift_px) / cell_w,
+            (sy - blur_px) / cell_h,
+            (chip_w_px + blur_px * 2.0) / cell_w,
             h / cell_h,
             Color::rgba(0.0, 0.0, 0.0, TILE_TAB_ICON_STACK_SHADOW_ALPHA),
             blur, clear, clear,
@@ -2138,7 +2135,7 @@ pub(crate) fn push_tile_tab_icon_stack(
 /// with the lighting on the fill itself, no lit border.
 const TILE_TAB_CHIP_MODE: f32 = 3.0;
 /// The glyph's inset inside the chip, as a fraction of the chip side.
-const TILE_TAB_ICON_GLYPH_INSET: f32 = 0.14;
+const TILE_TAB_ICON_GLYPH_INSET: f32 = 0.1;
 /// Icon glyphs are not layout widgets: their ids count down from here (one
 /// per tile tab), clear of every widget's hit/animation state.
 const TILE_TAB_ICON_WIDGET_ID_BASE: u64 = u64::MAX - 0x7ab_0000;
@@ -2179,27 +2176,32 @@ pub(crate) fn push_tile_tab_icon(
     let top_px = slot.row * cell_h + (slot.height * cell_h - side_px) * 0.5;
     // The tab's own fill, else a colour for its icon, else (no icon) a
     // neutral placeholder. Never dimmed for unselected tabs.
+    // A fully transparent `:icon-fill` asks for the glyph alone, no chip (a
+    // toolbar's bare icon). Any other alpha is ignored: chips are opaque.
+    let bare = fill.is_some_and(|fill| fill.a <= 0.0);
     let fill = fill.or_else(|| widget.map(tile_tab_icon_auto_fill)).unwrap_or_else(|| {
         theme::BUFFER_TAB_BAR_BG().mix(Color::rgba(1.0, 1.0, 1.0, 1.0), TILE_TAB_ICON_CHIP_LIFT)
     });
-    push_tile_tab_instance_cells(
-        chips,
-        left_px / cell_w,
-        top_px / cell_h,
-        chip_w_px / cell_w,
-        side_px / cell_h,
-        Color { a: 1.0, ..fill },
-        // A bezel round the chip when the tab names one (`:icon-border`).
-        border.unwrap_or(Color::rgba(0.0, 0.0, 0.0, 0.0)),
-        Color::rgba(0.0, 0.0, 0.0, 0.0),
-        Color::rgba(0.0, 0.0, 0.0, 0.0),
-        TILE_TAB_CHIP_MODE,
-        TILE_TAB_ICON_CHIP_RADIUS,
-        cell_w,
-        cell_h,
-        vp_w,
-        vp_h,
-    );
+    if !bare {
+        push_tile_tab_instance_cells(
+            chips,
+            left_px / cell_w,
+            top_px / cell_h,
+            chip_w_px / cell_w,
+            side_px / cell_h,
+            Color { a: 1.0, ..fill },
+            // A bezel round the chip when the tab names one (`:icon-border`).
+            border.unwrap_or(Color::rgba(0.0, 0.0, 0.0, 0.0)),
+            Color::rgba(0.0, 0.0, 0.0, 0.0),
+            Color::rgba(0.0, 0.0, 0.0, 0.0),
+            TILE_TAB_CHIP_MODE,
+            TILE_TAB_ICON_CHIP_RADIUS,
+            cell_w,
+            cell_h,
+            vp_w,
+            vp_h,
+        );
+    }
     let widget = widget?;
     let inset_px = (side_px * TILE_TAB_ICON_GLYPH_INSET).round();
     // A square glyph unless its defwidget is wider than tall (`:width 1.25

@@ -30,6 +30,19 @@ pub(crate) fn activate_dialog_tile(editor: &mut Editor) {
     {
         return;
     }
+    // The dialogs are mounted in main's buffers. From another view, go to
+    // main first: selecting the step tab below would otherwise put
+    // *sequencer* into whichever of that view's tiles is active (the rail).
+    if editor.current_view() != "main"
+        && editor.runtime_mut().eval_str(r#"(eseq.views/show-view "main")"#).is_ok()
+    {
+        editor.refresh_runtime_side_effects();
+        if editor.switch_active_tile_to_buffer_named("*arrangement*")
+            || editor.switch_active_tile_to_buffer_named("*sequencer*")
+        {
+            return;
+        }
+    }
     if editor
         .runtime_mut()
         .eval_str("(eseq.seq-step-tabs/seq-select-main-step-tab-by-index 1)")

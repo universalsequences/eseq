@@ -19,9 +19,15 @@
 (import eseq.seq-layout :as layout)
 (import eseq.seq-step-tabs :as tabs)
 (import eseq.kinds :refer (transport song))
+(import eseq.view-kit :refer (open-menu! menu-of))
 
 (export new-view
         add-view
+        add-surface-to-view
+        saved-state
+        restore-state
+        def-surface
+        toggle-view-headers
         def-buffer-icon
         show-view
         close-view
@@ -52,27 +58,24 @@
   :width 1 :height 1
   :state (selected)
   :shader
-  ;; Three vertical faders: thin tracks, caps at different heights.
+  ;; Two faders, drawn heavy so they read at chip size: a track each and a
+  ;; wide cap, one high and one low.
   (let ((fg (rgba 1 1 1 1)))
     (sdf/layer
-      (sdf/fill (sdf/translate -0.65 0.0 (sdf/rounded-rect 0.09 0.79 0.054)) fg)
-      (sdf/fill (sdf/translate 0.0 0.0 (sdf/rounded-rect 0.09 0.79 0.054)) fg)
-      (sdf/fill (sdf/translate 0.65 0.0 (sdf/rounded-rect 0.09 0.79 0.054)) fg)
-      (sdf/fill (sdf/translate -0.65 0.29 (sdf/rounded-rect 0.22 0.13 0.072)) fg)
-      (sdf/fill (sdf/translate 0.0 -0.36 (sdf/rounded-rect 0.22 0.13 0.072)) fg)
-      (sdf/fill (sdf/translate 0.65 0.07 (sdf/rounded-rect 0.22 0.13 0.072)) fg))))
+      (sdf/fill (sdf/translate -0.5 0.0 (sdf/rounded-rect 0.11 0.9 0.11)) fg)
+      (sdf/fill (sdf/translate 0.5 0.0 (sdf/rounded-rect 0.11 0.9 0.11)) fg)
+      (sdf/fill (sdf/translate -0.5 -0.38 (sdf/rounded-rect 0.4 0.21 0.12)) fg)
+      (sdf/fill (sdf/translate 0.5 0.38 (sdf/rounded-rect 0.4 0.21 0.12)) fg))))
 
 (defwidget device-chip-icon
   :width 1 :height 1
   :state (selected)
   :shader
-  ;; Two knobs: outlined dials with pointers at different settings.
+  ;; One knob: a heavy ring and its pointer.
   (let ((fg (rgba 1 1 1 1)))
     (sdf/layer
-      (sdf/fill (sdf/translate -0.47 0.03 (- (abs (sdf/circle 0.4)) 0.095)) fg)
-      (sdf/fill (sdf/translate -0.47 0.03 (- (sdf/line 0.0 0.0 -0.2 -0.23) 0.095)) fg)
-      (sdf/fill (sdf/translate 0.47 0.03 (- (abs (sdf/circle 0.4)) 0.095)) fg)
-      (sdf/fill (sdf/translate 0.47 0.03 (- (sdf/line 0.0 0.0 0.25 -0.16) 0.095)) fg))))
+      (sdf/fill (- (abs (sdf/circle 0.72)) 0.15) fg)
+      (sdf/fill (- (sdf/line 0.0 0.0 0.3 -0.38) 0.15) fg))))
 
 (defwidget browser-chip-icon
   :width 1 :height 1
@@ -80,9 +83,9 @@
   :shader
   (let ((fg (rgba 1 1 1 1)))
     (sdf/layer
-      (sdf/fill (sdf/translate 0.0 -0.5 (sdf/rounded-rect 0.75 0.1 0.08)) fg)
-      (sdf/fill (sdf/translate 0.0 0.0 (sdf/rounded-rect 0.75 0.1 0.08)) fg)
-      (sdf/fill (sdf/translate 0.0 0.5 (sdf/rounded-rect 0.75 0.1 0.08)) fg))))
+      (sdf/fill (sdf/translate 0.0 -0.6 (sdf/rounded-rect 0.85 0.16 0.16)) fg)
+      (sdf/fill (sdf/translate 0.0 0.0 (sdf/rounded-rect 0.85 0.16 0.16)) fg)
+      (sdf/fill (sdf/translate 0.0 0.6 (sdf/rounded-rect 0.85 0.16 0.16)) fg))))
 
 (defwidget piano-chip-icon
   :width 1.25 :height 1
@@ -114,9 +117,9 @@
   ;; Three staggered clips on three lanes.
   (let ((fg (rgba 1 1 1 1)))
     (sdf/layer
-      (sdf/fill (sdf/translate -0.28 -0.45 (sdf/rounded-rect 0.48 0.11 0.11)) fg)
-      (sdf/fill (sdf/translate -0.11 0.0 (sdf/rounded-rect 0.64 0.11 0.11)) fg)
-      (sdf/fill (sdf/translate 0.06 0.45 (sdf/rounded-rect 0.81 0.11 0.11)) fg))))
+      (sdf/fill (sdf/translate -0.35 -0.6 (sdf/rounded-rect 0.5 0.17 0.17)) fg)
+      (sdf/fill (sdf/translate 0.15 0.0 (sdf/rounded-rect 0.7 0.17 0.17)) fg)
+      (sdf/fill (sdf/translate -0.1 0.6 (sdf/rounded-rect 0.55 0.17 0.17)) fg))))
 
 (defstate buffer-icons
   (list (dict :buffer "*sequencer*" :icon "seq-tab-icon" :fill '(0.16 0.47 0.98))
@@ -169,8 +172,13 @@
 (def view-icons (v)
   (let ((shown (view-buffers v.name))
         (spec (if (= v.name "main") layout/main-layout-spec (view-body v))))
-    ;; What its tiles show, once it has them; before that, its spec.
-    (unique-icons (filter (lambda (e) e) (map any-buffer-icon (if shown shown (spec-buffers spec))))
+    ;; What its tiles show, once it has them; before that, its spec. The
+    ;; sidebar (the rail, the browser) is in every view, so it is not one of
+    ;; a view's panels.
+    (unique-icons (filter (lambda (e) e)
+                    (map any-buffer-icon
+                         (filter (lambda (b) (not (rail-buffer? b)))
+                                 (if shown shown (spec-buffers spec)))))
                   (list))))
 
 ;; A kind instance's buffer shows its kind's icon; any other, its
@@ -209,6 +217,9 @@
 ;; The right-click menu on a rail tab: the view it is for (nil: closed) and
 ;; where it opens, in the rail's cells.
 (defstate tab-menu-view nil)
+;; Whether the menu was asked for in the panel tray (the browser's buffer)
+;; or on a view's tab (the views section's): it opens where it was asked.
+(defstate tab-menu-in-tray false)
 (defstate tab-menu-col 0)
 (defstate tab-menu-row 0)
 
@@ -225,16 +236,58 @@
          (filter tabs/seq-instance-step-tab? tabs/seq-registered-step-tabs))
     (list)))
 
+;; ── Surfaces ───────────────────────────────────────────────────────────
+;; The panels a view can hold beside kind instances: the app's own
+;; (sequencer, mixer, device) and any a package registers with
+;; `def-surface` (a visualizer, a controller page). There is one of each: a
+;; view shows the same mixer Main does (same selection, same scroll), and
+;; holding it takes it from no other view. `fixed`: its height is set (the
+;; factory's seq-layout tile, or `height` rows), so it docks under what the
+;; view holds; a flexible one splits beside it.
+(defstate surfaces
+  (list (dict :buffer "*sequencer*" :label "Sequencer" :fixed false :height nil :core true)
+        (dict :buffer "*mixer*" :label "Mixer" :fixed true :height nil :core true)
+        (dict :buffer "*fx*" :label "Device" :fixed true :height nil :core true)))
+
+;; The registered panels the rail's Panels section lists beside the app's
+;; own (its "+" adds them), by buffer.
+(defstate listed-panels (list))
+
+(def core-surfaces () surfaces)
+
+(def core-surface (buffer)
+  (first (filter (lambda (s) (= s.buffer buffer)) surfaces)))
+
+;; Register `buffer` as a surface views can add (their tab's right-click
+;; menu), titled `label`. `height` rows fixes its tile's height; without it
+;; the tile is flexible. `icon` (a defwidget) and `fill` give its header and
+;; tab chip.
+(def def-surface (buffer label &key (height nil) (icon nil) (fill nil))
+  (do
+    (when icon (def-buffer-icon buffer icon fill))
+    (set! surfaces
+      (append (filter (lambda (s) (not (= s.buffer buffer))) surfaces)
+              (list (dict :buffer buffer :label label
+                          :fixed (if height true false) :height height :core false))))))
+
 ;; Kind instances whose only tile was moved into another view: their own
 ;; view is gone while that view still holds the buffer (closing the tile
 ;; there brings it back).
 (defstate merged-views (list))
 
+;; Whether a view other than `name` holds `buffer` now: by its rearranged
+;; body where it has one, else the body it was made with. (A made view's
+;; first body is not what it holds once tiles have moved in or out of it.)
 (def held-elsewhere? (name buffer)
-  (let ((bodies (append (map (lambda (o) (nth o 1))
-                             (filter (lambda (o) (not (= (first o) name))) body-overrides))
-                        (filter (lambda (b) b) (map (lambda (v) v.body) (rest views))))))
-    (> (len (filter (lambda (b) (spec-has? b buffer)) bodies)) 0)))
+  (let ((rearranged (map first body-overrides)))
+    (let ((bodies (append (map (lambda (o) (nth o 1))
+                               (filter (lambda (o) (not (= (first o) name))) body-overrides))
+                          (filter (lambda (b) b)
+                                  (map (lambda (v) v.body)
+                                       (filter (lambda (v)
+                                                 (not (> (len (filter (lambda (n) (= n v.name)) rearranged)) 0)))
+                                               (rest views)))))))
+      (> (len (filter (lambda (b) (spec-has? b buffer)) bodies)) 0))))
 
 (def merged? (v)
   (and (> (len (filter (lambda (n) (= n v.name)) merged-views)) 0)
@@ -244,6 +297,19 @@
 (def instance-views ()
   (filter (lambda (v) (not (merged? v))) (all-instance-views)))
 
+;; A panel (the app's own, or a listed registered one) as a view of just it.
+(def panel-views ()
+  (if layout/views-rail
+    (map (lambda (s) (dict :name (str "panel:" s.buffer) :label s.label :icon nil
+                           :body s.buffer :panel true))
+         (filter (lambda (s) (or s.core (> (len (filter (lambda (b) (= b s.buffer)) listed-panels)) 0)))
+                 surfaces))
+    (list)))
+
+;; A view that stands for one panel or module: always in the rail's Panels
+;; section, never rearranged, and what moves out of it is copied, not taken.
+(def standing-view? (v) (if (or v.instance (get v :panel)) true false))
+
 (def named? (names name) (> (len (filter (lambda (n) (= n name)) names)) 0))
 
 ;; `vs` in rail order: those dragged into place first, in that order.
@@ -252,10 +318,11 @@
                   (map (lambda (n) (first (filter (lambda (v) (= v.name n)) vs))) view-order))
           (filter (lambda (v) (not (named? view-order v.name))) vs)))
 
-;; Every view in rail order: main, then the kind instances and the views
-;; made with Cmd+T / add-view, as dragged.
+;; Every view in rail order: main and the views made with Cmd+T / add-view,
+;; as dragged (the Views section), then the panels and the modules (the
+;; Panels section).
 (def all-views ()
-  (cons (first views) (in-rail-order (append (instance-views) (rest views)))))
+  (cons (first views) (append (in-rail-order (rest views)) (panel-views) (instance-views))))
 
 (def take-n (xs n) (if (or (<= n 0) (= (len xs) 0)) (list) (cons (first xs) (take-n (rest xs) (- n 1)))))
 (def drop-n (xs n) (if (or (<= n 0) (= (len xs) 0)) xs (drop-n (rest xs) (- n 1))))
@@ -317,6 +384,7 @@
 ;; ── The tab menu (right-click a rail tab) ─────────────────────────────
 (def open-tab-menu (v event)
   (do
+    (set! tab-menu-in-tray (standing-view? v))
     (set! tab-menu-col (get event :col))
     (set! tab-menu-row (get event :row))
     (set! tab-menu-view v.name)
@@ -333,33 +401,131 @@
 
 ;; The view next to `name` below Main (-1 above, 1 below), or nil.
 (def neighbour-view (name step)
-  (let ((names (map (lambda (v) v.name) (rest (all-views)))))
+  ;; Among the views made here: the Panels section has its own order.
+  (let ((names (map (lambda (v) v.name) (in-rail-order (rest views)))))
     (let ((at (+ (index-in names name 0) step)))
       (if (and (>= at 0) (< at (len names))) (nth names at) nil))))
+
+;; Which views have a tree, and whether it was built with the rail: a plain
+;; global (no repaint hangs on it). A view without one is built from its
+;; body; one built the other way round is rebuilt.
+(def built-views (list))
+
+;; `body` with `buffer` added: a fixed-height panel docks under it, anything
+;; else splits beside it.
+(def body-with (body buffer)
+  (let ((s (core-surface buffer)))
+    (if (and s s.fixed)
+      (list :rows 0.7 body 0.3 buffer)
+      (list :cols 0.5 body 0.5 buffer))))
+
+;; Add a panel or a module's buffer to view `name` (it stays wherever else it
+;; is), and show the view.
+(def add-surface-to-view (name buffer)
+  (let ((v (find-view name)))
+    (when (and v buffer (not (= name "main")) (not (standing-view? v)))
+      (do
+        (keep-arrangement v)
+        (when (not (spec-has? (view-body v) buffer))
+          (set-view-body name (body-with (view-body v) buffer)))
+        (show-view name)))))
+
+;; A new view holding `buffer`, titled `label` (nil: "View n").
+(def new-view-titled (buffer label)
+  (let ((n (+ view-counter 1)))
+    (do
+      (set! view-counter n)
+      (set! views (append views (list (dict :name (str "view-" n) :label (if label label (str "View " n))
+                                            :icon nil :body buffer))))
+      (show-view (str "view-" n)))))
+
+(def new-view-with (buffer) (new-view-titled buffer nil))
+
+;; Views whose tiles show no header (a finished arrangement: the headers
+;; are for moving and closing tiles).
+(defstate headerless-views (list))
+
+(def view-headerless? (name)
+  (> (len (filter (lambda (n) (= n name)) headerless-views)) 0))
+
+(def toggle-view-headers (name)
+  (do
+    (when (find-view name) (keep-arrangement (find-view name)))
+    (set! headerless-views
+      (if (view-headerless? name)
+        (filter (lambda (n) (not (= n name))) headerless-views)
+        (cons name headerless-views)))
+    ;; Core surfaces' tiles change height with their header: rebuild.
+    (set! built-views (filter (lambda (b) (not (= (first b) name))) built-views))
+    (when (= name current-view-name) (show-view name))))
 
 (def tab-menu-entries (v)
   (let ((above (neighbour-view v.name -1))
         (below (neighbour-view v.name 1))
-        (movable (not (= v.name "main"))))
+        (movable (and (not (= v.name "main")) (not (standing-view? v)))))
     (append
       (list (menu-item "Rename Tab…" :key "tab-menu-rename"
               :on-select (lambda (e) (tab-menu-run (lambda () (view-tab-menu v))))))
-      (if (and movable (or above below))
-        (list (menu-separator :key "tab-menu-sep-move"))
-        (list))
-      (if (and movable above)
-        (list (menu-item "Move Tab Up" :key "tab-menu-up"
-                :on-select (lambda (e) (tab-menu-run (lambda () (move-view-tab v.name above false))))))
-        (list))
-      (if (and movable below)
-        (list (menu-item "Move Tab Down" :key "tab-menu-down"
-                :on-select (lambda (e) (tab-menu-run (lambda () (move-view-tab v.name below true))))))
+      ;; Panels are added by dragging them from the tray, and tabs reordered
+      ;; by dragging them: the menu keeps only what has no other handle.
+      (if movable
+        (list (menu-item (if (view-headerless? v.name) "Show Title Bars" "Hide Title Bars")
+                :key "tab-menu-headers"
+                :on-select (lambda (e) (tab-menu-run (lambda () (toggle-view-headers v.name))))))
         (list))
       (if movable
         (list (menu-separator :key "tab-menu-sep-close")
               (menu-item "Close Tab" :key "tab-menu-close"
                 :on-select (lambda (e) (tab-menu-run (lambda () (close-view v.name))))))
+        (list))
+      ;; A module leaves the project here, never by closing its panel.
+      (if v.instance
+        (list (menu-separator :key "tab-menu-sep-delete")
+              (menu-item (str "Delete " (view-label v) " from Project") :key "tab-menu-delete-module"
+                :on-select (lambda (e) (tab-menu-run
+                                         (lambda () (host-command "instance-delete" (dict :id v.instance)))))))
+        (list))
+      (if (and (get v :panel) (not (get (core-surface v.body) :core)))
+        (list (menu-separator :key "tab-menu-sep-unlist")
+              (menu-item "Remove from Panels" :key "tab-menu-unlist-panel"
+                :on-select (lambda (e) (tab-menu-run (lambda () (unlist-panel v.body))))))
         (list)))))
+
+(def list-panel (buffer)
+  (do
+    (set! listed-panels (append (filter (lambda (b) (not (= b buffer))) listed-panels) (list buffer)))
+    (set! rail-revision (+ rail-revision 1))))
+
+(def unlist-panel (buffer)
+  (do
+    (when (= current-view-name (str "panel:" buffer)) (show-view "main"))
+    (set! listed-panels (filter (lambda (b) (not (= b buffer))) listed-panels))
+    (set! rail-revision (+ rail-revision 1))))
+
+;; The strip's "+": the command palette on "New Tab", listing what a tab can
+;; open with: every panel (the app's own and the registered ones), every
+;; module in the project, and every kind in the Local, Installed and Factory
+;; packages (attached or not) that has a view, which makes a new module of it.
+(def new-tab-choices ()
+  (append
+    (map (lambda (s) (dict :label s.label :value s.buffer :detail "Panel")) surfaces)
+    (map (lambda (v) (dict :label (view-label v) :value v.body :detail "Module")) (instance-views))
+    (map (lambda (kind)
+           (dict :label (get kind :name) :value kind
+                 :detail (str "New · " (if (get kind :module) (get kind :module) "project"))))
+         (filter (lambda (kind) (get kind :view?)) (seq-package-kind-choices)))))
+
+;; A panel or a module's buffer opens in a new tab. A kind makes a module
+;; (attaching its package first when needed); the module opening shows its
+;; own tab (see the opened-module observer).
+(def new-tab (choice)
+  :doc "Open a new tab with a panel, a module, or a new module of a kind."
+  :command "New Tab" :group "View" :prompt "Panel" :choices new-tab-choices
+  (if (string? choice)
+    (new-view-with choice)
+    (host-command "packages-new-instance"
+      (dict :module (get choice :module) :kind (get choice :kind) :kind-name (get choice :name)
+            :bank-id (eseq.scene-banks/scene-viewed-bank-id)))))
 
 ;; A view body written with bare buffer names gets the factory's tiles:
 ;; each name becomes its seq-layout tile (status line hidden, fixed mixer /
@@ -402,12 +568,39 @@
               (list (ratio-sum front) (nest-split head inner-opts inner-opts front)
                     (first back) (nth back 1))))))
 
-(def tile-spec (spec)
+(defcustom kind-header-rows 1.9
+  :type :number :min 1.4 :max 3 :step 0.1
+  :doc "Height (cells) of a tile's header in a view.")
+
+;; `spec` with `rows` added to its :min-height and :max-height, where set.
+(def taller-tile (spec rows)
+  (if (= (len spec) 0)
+    (list)
+    (let ((x (first spec)))
+      (if (and (or (= x :min-height) (= x :max-height)) (> (len spec) 1) (number? (nth spec 1)))
+        (append (list x (+ (nth spec 1) rows)) (taller-tile (rest (rest spec)) rows))
+        (cons x (taller-tile (rest spec) rows))))))
+
+;; `spec` with its :min-height and :max-height set to `rows`.
+(def tile-of-height (spec rows)
+  (if (= (len spec) 0)
+    (list)
+    (let ((x (first spec)))
+      (if (and (or (= x :min-height) (= x :max-height)) (> (len spec) 1))
+        (append (list x rows) (tile-of-height (rest (rest spec)) rows))
+        (cons x (tile-of-height (rest spec) rows))))))
+
+;; `header-rows`: what a surface's tile grows by for its header (its height
+;; is tuned to its content alone).
+(def tile-spec (spec header-rows)
   (if (string? spec)
-    (layout/buffer-tile-spec spec)
+    (let ((s (core-surface spec))
+          (base (layout/buffer-tile-spec spec)))
+      (let ((sized (if (and s s.height) (tile-of-height base s.height) base)))
+        (if (and s (> header-rows 0)) (taller-tile sized header-rows) sized)))
     (if (and (list? spec) (not (= (first spec) :buf)))
       (let ((parts (split-parts (rest spec) (list) (list))))
-        (let ((pairs (map (lambda (p) (list (first p) (tile-spec (nth p 1)))) (first parts)))
+        (let ((pairs (map (lambda (p) (list (first p) (tile-spec (nth p 1) header-rows))) (first parts)))
               (opts (nth parts 1))
               (gap (list :gap layout/tile-gap)))
           (nest-split (first spec)
@@ -416,14 +609,10 @@
             pairs)))
       spec)))
 
-;; The tree for a view's body, with the rail when it is showing.
+;; The tree for the showing view's body, with the rail when it is showing.
 (def view-tree (body)
-  (layout/with-views-rail (tile-spec body)))
-
-;; Which views have a tree, and whether it was built with the rail: a plain
-;; global (no repaint hangs on it). A view without one is built from its
-;; body; one built the other way round is rebuilt.
-(def built-views (list))
+  (layout/with-views-rail
+    (tile-spec body (if (view-headerless? current-view-name) 0 kind-header-rows))))
 
 (def built-rail (name)
   (let ((hit (first (filter (lambda (b) (= (first b) name)) built-views))))
@@ -433,9 +622,60 @@
   (set! built-views (cons (list name (layout/rail-signature))
                           (filter (lambda (b) (not (= (first b) name))) built-views))))
 
+;; The rail's own buffers, and whether a pane of a tree is the rail column
+;; (one of them, or the two stacked).
+(def rail-buffer? (b) (or (= b "*views*") (= b "*samples*")))
+
+(def rail-pane? (pane)
+  (let ((buffers (spec-buffers pane)))
+    (and (> (len buffers) 0)
+         (= (len (filter rail-buffer? buffers)) (len buffers)))))
+
+;; The view expanded to one of its tiles, as (list view-name buffer), or nil.
+(defstate expanded-tile nil)
+
+;; Tiles dragged or resized inside a view only change its tree, so before a
+;; rebuild the body is read back from it (`view-arrangement`, less the rail
+;; column) or the rebuild would undo them. Not while the view is expanded to
+;; one tile: that tree is not its arrangement.
+;; A view's tree less the tab strip over it, when it has one.
+(def under-view-tabs (tree)
+  (if (and (list? tree) (= (first tree) :rows) (= (nth tree 2) "*views*"))
+    (nth tree 4)
+    tree))
+
+;; Whether two bodies hold the same buffers.
+(def same-buffers? (a b)
+  (let ((xs (spec-buffers a))
+        (ys (spec-buffers b)))
+    (and (= (len xs) (len ys))
+         (= (len (filter (lambda (x) (> (len (filter (lambda (y) (= y x)) ys)) 0)) xs)) (len xs)))))
+
+;; `strict`: only take the tree's arrangement when it holds the buffers the
+;; body does. What the editor reports can lag a tree this file just asked
+;; for (a tile moved in from another view, then a rebuild in the same turn):
+;; a tree with other buffers is that stale one, and the body is right.
+;; Dragging or resizing tiles inside a view never changes which it holds.
+(def adopt-arrangement (v strict)
+  (when (and (built-rail v.name)
+             (not (and expanded-tile (= (first expanded-tile) v.name))))
+    (let ((tree (view-arrangement v.name)))
+      (let ((body (under-view-tabs
+                    (if (and (list? tree) (= (first tree) :cols) (rail-pane? (nth tree 2)))
+                      (nth tree 4)
+                      tree))))
+        (when (and body (not (spec-has? body "*views*"))
+                   (or (not strict) (same-buffers? body (view-body v))))
+          (set! body-overrides (cons (list v.name body)
+                                     (filter (lambda (o) (not (= (first o) v.name))) body-overrides))))))))
+
+(def keep-arrangement (v) (adopt-arrangement v true))
+
 ;; A view's new body; it is rebuilt the next time it shows.
 (def set-view-body (name body)
   (do
+    ;; A new body ends an expansion to one tile (the tile may be gone).
+    (when (and expanded-tile (= (first expanded-tile) name)) (set! expanded-tile nil))
     (set! body-overrides (cons (list name body)
                                (filter (lambda (o) (not (= (first o) name))) body-overrides)))
     (set! built-views (filter (lambda (b) (not (= (first b) name))) built-views))
@@ -455,7 +695,10 @@
           (set! current-view-name name)
           (if (= (built-rail name) (layout/rail-signature))
             (select-view name)
-            (do (select-view name (view-tree (view-body v))) (mark-built name))))))))
+            (do
+              (keep-arrangement v)
+              (select-view name (view-tree (view-body v)))
+              (mark-built name))))))))
 
 ;; The rail was shown or hidden: rebuild the view showing (main relays out
 ;; through seq-layout's observer). `rail-seen` is a plain global so writing
@@ -468,6 +711,29 @@
       (when (and rail-seen (not (= rail-seen showing)) (not (= current-view-name "main")))
         (show-view current-view-name))
       (set! rail-seen showing))))
+
+;; Views can go without being closed here: loading a project drops the kind
+;; instances of the last one. One that was showing gives way to main (its
+;; tiles would otherwise fall back to whatever buffer is first), and every
+;; gone view's tree is forgotten so a later view of the same name starts
+;; from its own body.
+(observe
+  (let ((listed (map (lambda (v) v.name) (all-views))))
+    (let ((gone (filter (lambda (b) (not (> (len (filter (lambda (n) (= n (first b))) listed)) 0)))
+                  built-views)))
+      (when (> (len gone) 0)
+        (do
+          (when (not (> (len (filter (lambda (n) (= n current-view-name)) listed)) 0))
+            (show-view "main"))
+          (for-each (lambda (b)
+                      (do
+                        (delete-view (first b))
+                        (set! body-overrides
+                          (filter (lambda (o) (not (= (first o) (first b)))) body-overrides))))
+                    gone)
+          (set! built-views
+            (filter (lambda (b) (> (len (filter (lambda (n) (= n (first b))) listed)) 0))
+              built-views)))))))
 
 (def new-view ()
   (let ((n (+ view-counter 1))
@@ -486,15 +752,18 @@
     (when (and v (not (= name "main")))
       (do
         (when (= name current-view-name) (show-view "main"))
-        (delete-view name)
-        (set! built-views (filter (lambda (b) (not (= (first b) name))) built-views))
-        (if v.instance
-          (tabs/seq-unregister-step-sequencer-tab v.body)
-          (set! views (filter (lambda (w) (not (= w.name name))) views)))))))
+        ;; A panel's or module's own view stays listed: it is how the panel is
+        ;; reached. (A module leaves the project by Delete, not by closing.)
+        (when (not (standing-view? v))
+          (do
+            (delete-view name)
+            (set! built-views (filter (lambda (b) (not (= (first b) name))) built-views))
+            (set! views (filter (lambda (w) (not (= w.name name))) views))))))))
 
 (def step-view (delta)
-  (let ((all (all-views))
-        (count (len (all-views))))
+  ;; Next/previous view steps through the views, not the panels' chips.
+  (let ((all (filter (lambda (v) (not (standing-view? v))) (all-views)))
+        (count (len (filter (lambda (v) (not (standing-view? v))) (all-views)))))
     (when (> count 1)
       (let ((v (nth all (mod (+ (view-index current-view-name) delta count) count))))
         (show-view v.name)))))
@@ -556,7 +825,8 @@
 (def release-from-current-view (buffer)
   (let ((source (find-view current-view-name))
         (name current-view-name))
-    (when (and source (not (= name "main")))
+    (when (and source (not (= name "main")) (not (standing-view? source)))
+      (keep-arrangement source)
       (let ((left (spec-without (view-body source) buffer)))
         (if left
           (set-view-body name left)
@@ -568,9 +838,11 @@
   (let ((target (find-view name))
         (from current-view-name))
     (when (and target buffer (not (= name "main")) (not (= name from))
+               (not (standing-view? target))
                (not (spec-has? (view-body target) buffer)))
       (do
-        (set-view-body name (list :cols 0.5 (view-body target) 0.5 buffer))
+        (keep-arrangement target)
+        (set-view-body name (body-with (view-body target) buffer))
         (show-view name)
         (let ((current name))
           (do
@@ -628,13 +900,6 @@
       (sdf/fill (- (sdf/line -0.5 -0.5 0.5 0.5) 0.07) fg)
       (sdf/fill (- (sdf/line -0.5 0.5 0.5 -0.5) 0.07) fg))))
 
-(defcustom kind-header-rows 1.9
-  :type :number :min 1.4 :max 3 :step 0.1
-  :doc "Height (cells) of a kind instance tile's header.")
-
-;; The view expanded to one of its tiles, as (list view-name buffer), or nil.
-(defstate expanded-tile nil)
-
 (def tile-expanded? (buffer)
   (and expanded-tile (= (first expanded-tile) current-view-name) (= (nth expanded-tile 1) buffer)))
 
@@ -645,7 +910,8 @@
       (if (tile-expanded? buffer)
         (do (set! expanded-tile nil)
             (select-view current-view-name (view-tree (view-body v))))
-        (do (set! expanded-tile (list current-view-name buffer))
+        (do (keep-arrangement v)
+            (set! expanded-tile (list current-view-name buffer))
             (select-view current-view-name (view-tree buffer)))))))
 
 ;; Close a tile: a view that holds only it closes; otherwise the tile leaves
@@ -653,12 +919,21 @@
 (def close-tile (buffer)
   (let ((v (find-view current-view-name)))
     (when v
-      (if (or (= (view-body v) buffer) (= current-view-name "main"))
+      (when (not (= current-view-name "main")) (keep-arrangement v))
+      (if (= current-view-name "main")
+        ;; A panel docked into Main is only a tile there (Main's layout is
+        ;; the factory's and holds no body to edit): take the tile away.
+        (close-window-for buffer)
+      (if (= (view-body v) buffer)
         (close-view current-view-name)
         (let ((left (spec-without (view-body v) buffer)))
           (do
             (when left (set-view-body current-view-name left))
-            (close-window-for buffer)))))))
+            (close-window-for buffer)
+            ;; The tiles were edited in place and still match the body: the
+            ;; view stays built, so a panel dropped on it next is adopted
+            ;; (and its arrangement read back) like before the close.
+            (when left (mark-built current-view-name)))))))))
 
 (def header-buffer-name (v) (str "*header · " v.name "*"))
 
@@ -673,7 +948,7 @@
     :gap 0.6 :padding-left 0.2 :padding-right 1.4
     ;; The title is a handle too (grab it to move the tile, as in Rex).
     (tab :key (str "kind-header-title-" v.name) :label (view-label v)
-      :icon (instance-icon v.instance) :icon-fill (instance-icon-fill v.instance)
+      :icon (instance-icon v.instance) :icon-fill bare-icon-fill
       :width (+ 7 (* 0.95 (len (view-label v)))) :height kind-header-rows
       :on-right-click (lambda (e) (view-tab-menu v))
       :drag-type "tile" :drag-payload (header-drag-payload v))
@@ -682,29 +957,85 @@
     (header-expand-icon :width 1.4 :height 1.4
       :expanded (if (tile-expanded? v.body) 1 0)
       :on-click |x y r| (toggle-expand-tile v.body))
-    (header-close-icon :width 1.4 :height 1.4 :active 0
-      :on-click |x y r| (close-tile v.body))
+    ;; Not in the module's own view: there is nothing to take it out of.
+    (if (= current-view-name v.name)
+      (box :width 1.4 :height 1.4)
+      (header-close-icon :width 1.4 :height 1.4 :active 0
+        :on-click |x y r| (close-tile v.body)))
     ;; Clear of the card's rounded corner.
     (box :width 1.2 :height 1)))
 
-;; Buffers that got a header, so turning the rail off can take them away.
+;; A core surface's header in a view: the same bar, with its buffer's icon.
+(def surface-header-name (s) (str "*header · surface " s.buffer "*"))
+
+(def surface-header (s)
+  (let ((icon (buffer-icon s.buffer)))
+    (h-stack :key (str "surface-header-" s.buffer) :width :fill :height :fill :align :center
+      :gap 0.6 :padding-left 0.2 :padding-right 1.4
+      (tab :key (str "surface-header-title-" s.buffer) :label s.label
+        :icon (if icon icon.icon nil) :icon-fill bare-icon-fill
+        :width (+ 7 (* 0.95 (len s.label))) :height kind-header-rows
+        :drag-type "tile"
+        :drag-payload (dict :buffer s.buffer :label s.label
+                            :icon (if icon icon.icon nil) :icon-fill (if icon icon.fill nil)))
+      (box :key (str "surface-header-gap-" s.buffer) :width 0 :flex 1 :height 1)
+      (header-expand-icon :width 1.4 :height 1.4
+        :expanded (if (tile-expanded? s.buffer) 1 0)
+        :on-click |x y r| (toggle-expand-tile s.buffer))
+      (if (= current-view-name (str "panel:" s.buffer))
+        (box :width 1.4 :height 1.4)
+        (header-close-icon :width 1.4 :height 1.4 :active 0
+          :on-click |x y r| (close-tile s.buffer)))
+      (box :width 1.2 :height 1))))
+
+;; The showing view, when it is one of ours (not Main) and shows headers.
+(def headed-view ()
+  (let ((v (find-view current-view-name)))
+    (if (and v (not (= current-view-name "main")) (not (view-headerless? current-view-name)))
+      v
+      nil)))
+
+;; The view showing with its headers hidden, else nil.
+(def bare-view ()
+  (let ((v (find-view current-view-name)))
+    (if (and v (not (= current-view-name "main")) (view-headerless? current-view-name)) v nil)))
+
+;; Buffers that got a header, so they can be taken away again.
 (def headed-buffers (list))
 
+;; Headers belong to buffers, not tiles, so they follow the showing view:
+;; kind instances keep theirs (off only in a view that hides its headers);
+;; a core surface has one only while a view of ours shows it, never in Main.
 (observe
-  (let ((instances (all-instance-views))
-        (renamed label-overrides))
-    (do
-      (for-each (lambda (b) (when (not (> (len (filter (lambda (v) (= v.body b)) instances)) 0))
-                              (set-buffer-header b nil)))
-                headed-buffers)
-      (for-each (lambda (v)
-                  (do
-                    (render-widget-to-buffer (header-buffer-name v) (kind-header v))
-                    (set-buffer-header v.body (header-buffer-name v) :rows kind-header-rows)
-                    ;; `/` opens the command palette from the header too.
-                    (set-buffer-mode-for (header-buffer-name v) "eseq.sequencer-keys/view-keys")))
-                instances)
-      (set! headed-buffers (map (lambda (v) v.body) instances)))))
+  (let ((bare (bare-view))
+        (headed (headed-view))
+        (renamed label-overrides)
+        (moved body-overrides))
+    (let ((instances (filter (lambda (v) (not (and bare (spec-has? (view-body bare) v.body))))
+                       (all-instance-views)))
+          (surfaces (if headed
+                      (filter (lambda (s) (spec-has? (view-body headed) s.buffer)) (core-surfaces))
+                      (list))))
+      (let ((wanted (append (map (lambda (v) v.body) instances)
+                            (map (lambda (s) s.buffer) surfaces))))
+        (do
+          (for-each (lambda (b) (when (not (> (len (filter (lambda (w) (= w b)) wanted)) 0))
+                                  (set-buffer-header b nil)))
+                    headed-buffers)
+          (for-each (lambda (v)
+                      (do
+                        (render-widget-to-buffer (header-buffer-name v) (kind-header v))
+                        (set-buffer-header v.body (header-buffer-name v) :rows kind-header-rows)
+                        ;; `/` opens the command palette from the header too.
+                        (set-buffer-mode-for (header-buffer-name v) "eseq.sequencer-keys/view-keys")))
+                    instances)
+          (for-each (lambda (s)
+                      (do
+                        (render-widget-to-buffer (surface-header-name s) (surface-header s))
+                        (set-buffer-header s.buffer (surface-header-name s) :rows kind-header-rows)
+                        (set-buffer-mode-for (surface-header-name s) "eseq.sequencer-keys/view-keys")))
+                    surfaces)
+          (set! headed-buffers wanted))))))
 
 ;; ── The rail ────────────────────────────────────────────────────────────
 
@@ -720,47 +1051,202 @@
     (view-tab-with v front
       (filter (lambda (e) (not (and front (= e.icon front.icon)))) icons))))
 
+;; No chip behind a glyph: the tray and the panels' headers draw the icon
+;; alone, in the foreground color, as a toolbar does.
+(def bare-icon-fill '(0 0 0 0))
+
 (def view-tab-with (v front behind)
   (tab :key (str "view-tab-" v.name)
     :label (view-label v)
+    :width :fill
+    ;; The strip's tabs are taller than a row of the Packages tab's list.
+    :height (if (standing-view? v) 1.78 view-tab-rows)
     :on-right-click (lambda (e) (open-tab-menu v e))
     :icon (if front front.icon v.icon)
     :icon-fill (if front front.fill nil)
     :icon-border (if front front.border nil)
     :icon-stack (map (lambda (e) (dict :icon e.icon :fill e.fill)) behind)
-    :selected (= v.name current-view-name)
-    :on-select (lambda () (show-view v.name))
-    :on-close (if (= v.name "main") nil (lambda () (close-view v.name)))
-    ;; Drag a tab up or down the rail to reorder it (Main stays first).
-    :drag-type (if (= v.name "main") nil "view-tab")
-    :drag-payload (if (= v.name "main") nil (dict :view v.name))
-    ;; Drop a tab here to reorder; drop a tile (by its header) here to move
-    ;; it into this view (main's layout is the factory's, so it takes none).
-    :drop-types (if (= v.name "main") (list "view-tab") (list "view-tab" "tile"))
+    ;; A panel's chip only drags (onto a view, to add it there): it does not
+    ;; open, so it is never the selected one.
+    :selected (and (not (standing-view? v)) (= v.name current-view-name))
+    :on-select (if (standing-view? v) (lambda () nil) (lambda () (show-view v.name)))
+    :on-close (if (or (= v.name "main") (standing-view? v)) nil (lambda () (close-view v.name)))
+    ;; A view's tab drags up or down the rail to reorder it (Main stays
+    ;; first). A panel's or module's row drags as its tile: onto a view's
+    ;; tab (or New view) to add it there.
+    :drag-type (if (= v.name "main") nil (if (standing-view? v) "tile" "view-tab"))
+    :drag-payload (if (= v.name "main")
+                    nil
+                    (if (standing-view? v)
+                      (dict :buffer v.body :label (view-label v) :copy true
+                            :icon (if front front.icon nil) :icon-fill (if front front.fill nil))
+                      (dict :view v.name)))
+    ;; Drop a tab here to reorder; drop a tile (its header, or a Panels row)
+    ;; here to put it in this view (main's layout is the factory's, and a
+    ;; panel's own view holds only it, so they take none).
+    :drop-types (if (= v.name "main")
+                  (list "view-tab")
+                  (if (standing-view? v) (list) (list "view-tab" "tile")))
     :on-drop (lambda (event) (drop-on-view-tab v event))))
 
 (def drop-on-view-tab (v event)
   (if (= (get event :drag-type) "view-tab")
-    (move-view-tab (get (get event :payload) :view) v.name (> (get event :v) 0.5))
-    (when (not (= v.name "main"))
-      (move-buffer-to-view (dropped-buffer event) v.name))))
+    ;; The tabs run left to right: dropped on a tab's right half, after it.
+    (move-view-tab (get (get event :payload) :view) v.name
+      (> (if (get event :u) (get event :u) (get event :v)) 0.5))
+    (when (and (not (= v.name "main")) (not (standing-view? v)))
+      ;; A Panels row is copied in; a tile's header moves the tile.
+      (if (get (get event :payload) :copy)
+        (add-surface-to-view v.name (dropped-buffer event))
+        (move-buffer-to-view (dropped-buffer event) v.name)))))
+
+;; ── Saving with the project ────────────────────────────────────────────
+;; The host calls `saved-state` when it saves a project and `restore-state`
+;; with what that returned (or nil: a new project, or a file from before
+;; views were saved) when one opens. The state is a list of plain values
+;; (strings, numbers, keywords, lists: it is printed and read back), headed
+;; by a version: the views made here with their bodies as arranged, their
+;; rail order, the titles given, the views that hide their headers, the
+;; listed panels and the view counter.
+(def saved-state ()
+  (do
+    ;; Tiles dragged since a view was built are only in its tree.
+    (for-each (lambda (v) (keep-arrangement v)) (rest views))
+    (list 1
+      (map (lambda (v) (list v.name v.label (view-body v))) (rest views))
+      view-order
+      label-overrides
+      headerless-views
+      listed-panels
+      view-counter)))
+
+(def saved-list (x) (if (list? x) x (list)))
+
+(def restore-state (state)
+  (do
+    (when (not (= current-view-name "main")) (show-view "main"))
+    ;; The last project's trees and arrangements go with it.
+    (for-each (lambda (b) (when (not (= (first b) "main")) (delete-view (first b)))) built-views)
+    (set! built-views (list))
+    (set! expanded-tile nil)
+    (set! body-overrides (list))
+    (set! merged-views (list))
+    (let ((ok (and state (list? state) (= (len state) 7) (= (first state) 1))))
+      (do
+        (set! views
+          (cons (first views)
+                (if ok
+                  (map (lambda (e) (dict :name (nth e 0) :label (nth e 1) :icon nil :body (nth e 2)))
+                       (saved-list (nth state 1)))
+                  (list))))
+        ;; An empty list may read back as nil.
+        (set! view-order (if ok (saved-list (nth state 2)) (list)))
+        (set! label-overrides (if ok (saved-list (nth state 3)) (list)))
+        (set! headerless-views (if ok (saved-list (nth state 4)) (list)))
+        (set! listed-panels (if ok (saved-list (nth state 5)) (list)))
+        (set! view-counter (if (and ok (number? (nth state 6))) (nth state 6) 0))
+        (set! rail-revision (+ rail-revision 1))))))
+
+;; ── The view tabs' strip ────────────────────────────────────────────────
+;; The tabs are a strip across the top of the content (seq-layout places
+;; it), one tab-strip row tall, shown once there is more than Main: a view
+;; made here, a module in the project, or a listed panel.
+;; 30px against the tile tab strip's 27 at the same scale (measured beside
+;; the app this strip is modelled on).
+(def view-tab-rows 1.98)
+;; The strip's tile is a whole number of rows (tile heights are), just tall
+;; enough for the tabs; the gap to the tiles under it is the split's own
+;; (`layout/view-tabs-gap`), which can be a fraction of a row.
+(def view-strip-top 0.0)
+(def view-strip-rows (ceil view-tab-rows))
+
+(def views-section-rows ()
+  (if (and (= (len (rest views)) 0) (= (len (instance-views)) 0) (= (len listed-panels) 0))
+    0
+    view-strip-rows))
+
+(observe
+  (let ((rows (if layout/views-rail (views-section-rows) 0)))
+    (when (not (= layout/views-rail-rows rows))
+      (set! layout/views-rail-rows rows))))
+
+;; A module the host opened (just created, or Open on one): go to the first
+;; view that holds it, else give it a view of its own, titled after it.
+(def opened-seen 0)
+
+(observe
+  (let ((opened tabs/opened-instance))
+    (when (and opened layout/views-rail (not (= (nth opened 3) opened-seen)))
+      (do
+        (set! opened-seen (nth opened 3))
+        (let ((buffer (nth opened 2))
+              (holder (first (filter (lambda (v) (spec-has? (view-body v) buffer)) (rest views)))))
+          (if holder
+            (show-view holder.name)
+            (new-view-titled buffer (nth opened 1))))))))
+
+;; A tab's width while there are few (240px on the screen it was measured
+;; on), and how many tabs it takes before they share the row instead.
+(def view-tab-cols 19.0)
+(def view-tabs-wide 6)
+(def view-strip-pad-rows 0.0)
+(def view-strip-pad-cols 0.0)
+
+;; Whether a hairline shows before tab `i` of `shown`: between two tabs
+;; neither of which is the selected one (its pill is edge enough).
+(def view-divider? (shown i)
+  (and (> i 0)
+       (not (= (get (nth shown i) :name) current-view-name))
+       (not (= (get (nth shown (- i 1)) :name) current-view-name))))
 
 (def views-rail-body ()
   (do
    rail-revision
-   ;; The browser's padding (*samples*' root), so the shared tab row sits
-   ;; exactly where it does there and does not jump when the list swaps.
-   (v-stack :key "views-rail" :width :fill :height :fill :gap 0.4 :padding 0.15
-    ;; The rail's tabs: the eye (this list), then the browser's.
-    (eseq.browser/rail-tab-row)
-    (v-stack :key "views-rail-list" :width :fill :gap 0.6 :padding 0.25
-      (v-stack :key "views-rail-tabs" :width :fill :gap 0.25
-        (each (all-views) |v| (view-tab v)))
-      (tab :key "views-rail-new" :label "New view" :on-select new-view
-        :drop-types (list "tile")
-        :on-drop (lambda (event) (move-buffer-to-new-view (dropped-buffer event)))))
+   (v-stack :key "views-rail" :width :fill :height :fill :gap 0 :padding 0
+    (box :width :fill :height view-strip-top)
+    ;; One segmented strip, as a tile's own tab strip is drawn: a pill
+    ;; holding Main and the views in order, a hairline between two tabs
+    ;; neither of which is selected. A few tabs keep a tab's width (the
+    ;; pill hugs them, the rest of the row is empty); past `view-tabs-wide`
+    ;; they share the row. "+" ends the row: click for an empty view, or
+    ;; drop a panel on it for a view holding that panel.
+    (let ((shown (cons (first views) (in-rail-order (rest views)))))
+      (h-stack :key "views-strip-row" :width :fill :gap 0.4 :align :center
+        :padding-left 0.2 :padding-right 0.2
+        ;; The pill's margin round the tabs: rows are taller than columns
+        ;; are wide, so the two paddings differ to look the same.
+        ;; A few tabs are `view-tab-cols` wide each and the pill hugs them;
+        ;; from `view-tabs-wide` on they share the row.
+        (box :key "views-strip"
+          :width (if (< (len shown) view-tabs-wide) (* (len shown) view-tab-cols) 0)
+          :flex (if (< (len shown) view-tabs-wide) 0 1)
+          :height (+ view-tab-rows view-strip-pad-rows view-strip-pad-rows)
+          :corner-radius :pill :padding 0
+          :background-color :buffer-tab-bar-bg
+          (h-stack :key "views-rail-tabs" :width :fill :height :fill :gap 0 :align :center
+            :padding-left view-strip-pad-cols :padding-right view-strip-pad-cols
+            (each (range (len shown)) |i|
+              (let ((v (nth shown i)))
+                (h-stack :key (str "views-strip-cell-" v.name) :width 0 :flex 1 :gap 0 :align :center
+                  (box :width 0.1 :height 0.9
+                    :background-color (if (view-divider? shown i) :mixer-strip-selected-bg '(rgba 0 0 0 0)))
+                  (box :width 0 :flex 1 :height view-tab-rows (view-tab v)))))))
+        (if (< (len shown) view-tabs-wide)
+          (box :width 0 :flex 1 :height 1)
+          (box :width 0 :height 0))
+        (box :key "views-rail-new" :debug-name "views-rail-new"
+          :width 3.0 :height view-tab-rows :corner-radius 6
+          :drop-types (list "tile")
+          :drop-hover-border-color :mixer-strip-selected-border
+          :on-drop (lambda (event)
+                     (if (get (get event :payload) :copy)
+                       (new-view-with (dropped-buffer event))
+                       (move-buffer-to-new-view (dropped-buffer event))))
+          :on-click |x y r| (command-palette "eseq.views/new-tab")
+          (label "+" :font-size 13 :width :fill :height :fill :h-align :center :v-align :center
+            :color :fg-muted :bg :transparent))))
     (context-menu :key "views-tab-menu"
-      :is-open (if tab-menu-view true false)
+      :is-open (if (and tab-menu-view (not tab-menu-in-tray)) true false)
       :anchor-col tab-menu-col
       :anchor-row tab-menu-row
       :on-close (lambda () (close-tab-menu))
@@ -768,12 +1254,74 @@
               (if v (tab-menu-entries v) (list)))
             |entry| entry)))))
 
+;; The available panels, as the first section of the browser's Packages
+;; list (above Loaded, Local and the rest, and narrowed by the same search):
+;; the app's own, every module in the project, and the listed registered
+;; ones. Drag a row onto a view's tab, or onto a view's tiles, to
+;; add that panel there. With a search that matches none, the section goes.
+(def panel-tray (search)
+  (do
+   rail-revision
+   (let ((wanted (string-downcase search))
+         (rows (filter (lambda (v)
+                         (or (= search "")
+                             (string-contains? (string-downcase (view-label v)) wanted)))
+                 (append (panel-views) (instance-views)))))
+     (if (and (= (len rows) 0) (not (= search "")))
+       (box :width :fill :height 0)
+       (v-stack :key "panel-tray" :width :fill :gap 0.1
+        ;; The heading, set like the list's own section rows.
+        (h-stack :key "panel-tray-title" :width :fill :height 1.4 :align :center
+          (box :width 0.3 :height 1)
+          (label "Panels" :font-size 11 :color :fg-muted :bg :transparent)
+          (box :width 0 :flex 1 :height 1))
+        (v-stack :key "views-rail-panels" :width :fill :gap 0.1
+          (each rows |v| (view-tab v)))
+        (box :width :fill :height 0.3)
+        (context-menu :key "panel-tray-menu"
+          :is-open (if (and tab-menu-view tab-menu-in-tray) true false)
+          :anchor-col tab-menu-col
+          :anchor-row tab-menu-row
+          :on-close (lambda () (close-tab-menu))
+          (each (let ((v (if tab-menu-view (find-view tab-menu-view) nil)))
+                  (if v (tab-menu-entries v) (list)))
+                |entry| entry)))))))
+
+(let ((b eseq.browser/browser-view)) (set! b.packages-top panel-tray))
+
 (effect-buffer "*views*"
   (views-rail-body))
 
 ;; A tile switched buffer, split, closed or moved: the tabs' icons follow.
 (add-hook "view-tiles-changed" "eseq.views/rail"
   (lambda () (set! rail-revision (+ rail-revision 1))))
+
+;; A panel dropped straight onto a view's tiles is docked by the editor as a
+;; bare tile: no fixed height, no header, and the view's body does not know
+;; it. When the showing view holds a buffer its body lacks, the body is read
+;; back from the tiles and the view rebuilt from it, so the new tile is the
+;; panel's own (its height, its header). Main's layout is the factory's, and
+;; a panel's own view holds only it: neither adopts.
+(def adopt-docked-tiles ()
+  (let ((v (find-view current-view-name)))
+    (when (and v (not (= current-view-name "main")) (not (standing-view? v))
+               (built-rail v.name)
+               (not (and expanded-tile (= (first expanded-tile) v.name))))
+      (let ((have (spec-buffers (view-body v)))
+            (shown (view-buffers v.name)))
+        (when (and shown
+                   (> (len (filter (lambda (b)
+                                     (and (not (rail-buffer? b))
+                                          (not (> (len (filter (lambda (h) (= h b)) have)) 0))))
+                                   shown))
+                      0))
+          (do
+            ;; The tree holds a buffer the body lacks: that is the point.
+            (adopt-arrangement v false)
+            (set! built-views (filter (lambda (b) (not (= (first b) v.name))) built-views))
+            (show-view v.name)))))))
+
+(add-hook "view-tiles-changed" "eseq.views/adopt" adopt-docked-tiles)
 
 ;; Clicking the rail focuses it: `/` still opens the command palette.
 (set-buffer-mode-for "*views*" "eseq.sequencer-keys/view-keys")

@@ -522,6 +522,19 @@ fn widget_frag(input: WidgetVaryings) -> @location(0) vec4<f32>
         } else {
             d = min(abs(drop) - stroke, glint);
         }
+    } else if (input.value_t > 23.5) {
+        // package: a box seen from a corner, its three visible faces
+        // outlined; the same in either style.
+        d = 1.0;
+        d = min(d, button_icon_segment(p, vec2<f32>(0.00, -0.50), vec2<f32>(0.44, -0.25)) - stroke);
+        d = min(d, button_icon_segment(p, vec2<f32>(0.44, -0.25), vec2<f32>(0.44, 0.25)) - stroke);
+        d = min(d, button_icon_segment(p, vec2<f32>(0.44, 0.25), vec2<f32>(0.00, 0.50)) - stroke);
+        d = min(d, button_icon_segment(p, vec2<f32>(0.00, 0.50), vec2<f32>(-0.44, 0.25)) - stroke);
+        d = min(d, button_icon_segment(p, vec2<f32>(-0.44, 0.25), vec2<f32>(-0.44, -0.25)) - stroke);
+        d = min(d, button_icon_segment(p, vec2<f32>(-0.44, -0.25), vec2<f32>(0.00, -0.50)) - stroke);
+        d = min(d, button_icon_segment(p, vec2<f32>(-0.44, -0.25), vec2<f32>(0.00, 0.00)) - stroke);
+        d = min(d, button_icon_segment(p, vec2<f32>(0.44, -0.25), vec2<f32>(0.00, 0.00)) - stroke);
+        d = min(d, button_icon_segment(p, vec2<f32>(0.00, 0.00), vec2<f32>(0.00, 0.50)) - stroke);
     } else if (input.value_t > 22.5) {
         // lane: an automation breakpoint on its line (Ableton's lane
         // toggle), the same in either style.

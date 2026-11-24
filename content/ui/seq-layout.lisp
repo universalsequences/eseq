@@ -115,38 +115,47 @@
 
 (defcustom views-rail-width 28
   :type :number :min 12 :max 40 :step 1
-  :doc "Width (cells) of the *views* rail.")
+  :doc "Starting and narrowest width (cells) of the *views* rail; it drags out to twice this.")
 
-(defcustom views-rail-transport-rows 8.75
-  :type :number :min 4 :max 30 :step 0.5
-  :doc "Height (rows) of the transport above the view tabs in the *views* rail.")
+;; The view tabs (*views*, ui/views.lisp): a strip across the top of the
+;; content, under the titlebar's transport and beside the rail, shown once
+;; there is more than Main to go to. `views-rail-rows` is its height in
+;; rows, 0 while it is hidden: ui/views.lisp keeps it.
+(defstate views-rail-rows 0)
 
-;; The titlebar's eye button swaps the rail's view tabs for the browser
-;; (*samples*), as Rex's eye swaps its sidebar's contents.
-(defstate rail-browser false)
-
-(def toggle-rail-browser ()
-  (set! rail-browser (not rail-browser)))
-
-;; What the rail looks like (showing, and which list): a view built with
-;; another rail is rebuilt.
+;; What the chrome round a view looks like (the rail showing, the tab
+;; strip's height): a view built with another is rebuilt.
 (def rail-signature ()
-  (str (views-rail-showing?) "/" rail-browser))
+  (str (views-rail-showing?) "/" views-rail-rows))
 
-;; The rail column: the transport (*rail-transport*, ui/transport.lisp) over
-;; the view tabs, or the browser.
+;; The rail column is the browser (*samples*, with its row of library
+;; tabs). Resizable by its split: never narrower than views-rail-width, up
+;; to twice that.
 (def views-rail-tile-spec ()
-  (list :rows :gap 0
-    0.4 (list :buf "*rail-transport*" :hide-status true :borderless true
-          :min-height views-rail-transport-rows :max-height views-rail-transport-rows
-          :min-width views-rail-width :max-width views-rail-width)
-    0.6 (list :buf (if rail-browser "*samples*" "*views*") :hide-status true :borderless true
-          :min-width views-rail-width :max-width views-rail-width)))
+  (list :buf "*samples*" :hide-status true :borderless true
+    :min-width views-rail-width :max-width (* 2 views-rail-width)))
+
+;; Rows between the tab strip and the tiles under it: small, the strip
+;; belongs to what it switches.
+(def view-tabs-gap 0.3)
+
+;; `spec` under the view tabs, while they show.
+(def with-view-tabs (spec)
+  (if (and views-rail (> views-rail-rows 0))
+    ;; With the rail hidden this split is the root: it keeps the margin to
+    ;; the window's edges that the rail's split gives otherwise.
+    (list :rows :gap view-tabs-gap :outer-gap tile-gap
+      0.05 (list :buf "*views*" :hide-status true :borderless true
+             :min-height views-rail-rows :max-height views-rail-rows)
+      0.95 spec)
+    spec))
 
 (def with-views-rail-always (spec)
-  (list :cols :gap tile-gap :outer-gap tile-gap :remember "views-rail-split"
-    0.15 (views-rail-tile-spec)
-    0.85 spec))
+  ;; The rail asks for next to nothing, so it starts at its minimum width;
+  ;; a dragged width is remembered.
+  (list :cols :gap tile-gap :outer-gap tile-gap :remember "views-rail-resizable-split"
+    0.01 (views-rail-tile-spec)
+    0.99 (with-view-tabs spec)))
 
 ;; The titlebar's sidebar toggle hides the rail without turning the
 ;; feature off (Rex's sidebar button).
@@ -158,8 +167,9 @@
 (def toggle-views-rail ()
   (set! views-rail-hidden (not views-rail-hidden)))
 
+;; The tab strip stays when the rail is hidden: it is how views are reached.
 (def with-views-rail (spec)
-  (if (views-rail-showing?) (with-views-rail-always spec) spec))
+  (if (views-rail-showing?) (with-views-rail-always spec) (with-view-tabs spec)))
 
 ;; Every layout entry point goes through here so the titlebar is mounted
 ;; whichever layout comes up first.
@@ -171,7 +181,10 @@
   (do
     (set! main-layout-spec spec)
     (set-layout (with-views-rail spec))
-    (set-titlebar "*titlebar*" :height titlebar-height :corner titlebar-corner)))
+    ;; With the views rail the band carries the transport, so it spans the
+    ;; window instead of the corner.
+    (set-titlebar "*titlebar*" :height titlebar-height
+      :corner (and titlebar-corner (not views-rail)))))
 
 (def toggle-titlebar-corner ()
   (setopt titlebar-corner (not titlebar-corner)))
@@ -183,20 +196,31 @@
 ;; edit it there and every tile follows, including *sequencer*.
 (def border-width eseq.seq-step-tabs/seq-tile-border-width)
 
-;; The right column: *step* over *track* — or, while a node editor is open
-;; in the main tile, the *processes* dock (processes-dock-layout-spec). A
-;; full-width kind's tab (eseq.seq-step-tabs/full-width-kinds) drops the
-;; column and takes its space.
+;; The step grid's tile takes the whole row: the step params live in its
+;; footer (*step-strip*, ui/effects/step-buffer.lisp) and the track settings
+;; in its rows, so there is no *step* / *track* column (epic eseq-10fh; both
+;; buffers still exist and can be shown in any window). While a node editor
+;; is open in the main tile the *processes* dock takes a right column
+;; (processes-dock-layout-spec), unless a full-width kind's tab
+;; (eseq.seq-step-tabs/full-width-kinds) is showing.
+(defcustom step-track-column false
+  :type :bool
+  :doc "Show the *step* and *track* panels in a column to the right of the sequencer, as before the step strip.")
+
+(def step-track-column-spec ()
+  (list :rows :gap tile-gap
+    0.48 (list :buf "*step*" :hide-status true :border-radius (eseq.seq-core-state/radius buffer-radius) :border-width border-width :background-color :buffer-bg :min-width 28 :max-width 28)
+    0.52 (list :buf "*track*" :hide-status true :border-radius (eseq.seq-core-state/radius buffer-radius) :border-width border-width :background-color :buffer-bg :max-height (track-tile-height) :min-height (track-tile-height) :min-width 28 :max-width 28)))
+
 (def step-and-track-panel-layout-spec ()
-  (if (procs/full-width-tab-showing?)
+  (if (or (procs/full-width-tab-showing?)
+          (not (or (procs/showing?) step-track-column)))
     (eseq.seq-step-tabs/seq-main-step-tile-layout-spec)
     (list :cols :gap tile-gap
       0.78 (eseq.seq-step-tabs/seq-main-step-tile-layout-spec)
       0.22 (if (procs/showing?)
         (processes-dock-layout-spec)
-        (list :rows :gap tile-gap
-          0.48 (list :buf "*step*" :hide-status true :border-radius (eseq.seq-core-state/radius buffer-radius) :border-width border-width :background-color :buffer-bg :min-width 28 :max-width 28)
-          0.52 (list :buf "*track*" :hide-status true :border-radius (eseq.seq-core-state/radius buffer-radius) :border-width border-width :background-color :buffer-bg :max-height (track-tile-height) :min-height (track-tile-height) :min-width 28 :max-width 28))))))
+        (step-track-column-spec)))))
 
 ;; *track* is a fixed 7 rows; the scale editor needs 13 while it is open.
 (def track-tile-height ()
@@ -571,7 +595,7 @@
 (def chrome-knobs-seen nil)
 
 (observe
-  (let ((k (str titlebar-corner "/" transport-row "/" views-rail "/" views-rail-hidden "/" views-rail-width "/" rail-browser)))
+  (let ((k (str titlebar-corner "/" transport-row "/" views-rail "/" views-rail-hidden "/" views-rail-width "/" views-rail-rows)))
     (do
       ;; Kind instances leave the sequencer tile for views of their own.
       (when (not (= eseq.seq-step-tabs/instance-tabs-as-views views-rail))

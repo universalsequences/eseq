@@ -22,13 +22,13 @@ fn host_kinds_schema_matches_eseq_kinds() {
         "(module eseq.kinds)
          (def-kind scene :key (index)
            :host ((index :int) (number :int) (name :string) (active :bool)
-                  (queued :bool) (bank bank) (color :rgb)))
+                  (queued :bool) (bank bank) (tint :rgb)))
          (def-kind bank :key (index)
            :host ((index :int) (label :string) (scenes (list-of scene))))",
     );
     let errors = check_schema(h.rt()).expect_err("drift").join("\n");
     assert!(
-        errors.contains("'color' is declared but the host never publishes it"),
+        errors.contains("'tint' is declared but the host never publishes it"),
         "{errors}"
     );
     assert!(
@@ -59,7 +59,7 @@ fn a_hot_reloaded_schema_drift_is_skipped_without_panicking() {
         "(module eseq.kinds)
          (def-kind scene :key (index)
            :host ((index :int) (number :int) (name :int) (active :bool)
-                  (queued :bool) (bank bank) (color :rgb)))
+                  (queued :bool) (bank bank) (tint :rgb)))
          (def-kind bank :key (index)
            :host ((index :int) (label :string) (scenes (list-of scene))))",
     );

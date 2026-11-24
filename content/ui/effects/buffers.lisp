@@ -26,6 +26,7 @@
 (export empty-track-fallback
         no-tracks?
         step-buffer-body
+        step-strip-body
         track-buffer-body
         fx-buffer-body
         drop-placeholder-panel
@@ -315,17 +316,27 @@
     (empty-track-fallback)
     (box :padding 0.5
       (v-stack :gap 0.1
-        ;; Sound palette overlay (takes spec 17.6), opened from the
-        ;; instrument panel's binding badge. Collapses to nothing while
-        ;; closed.
-        (subtree :key "step-sound-palette"
-          (eseq.sound-palette/panel))
         ;; Each panel is its own subtree so selection/p-lock updates rerun
         ;; only the panel that reads them instead of the whole buffer.
         (subtree :key "step-parameters-panel"
           (tp/step-parameters-panel))
         (subtree :key "step-track-plocks-panel"
           (tp/track-plocks-panel))))))
+
+;; *step-strip*: the *sequencer* footer (registered by step-buffer.lisp).
+(def step-strip-body ()
+  (v-stack :width :fill :gap 0
+    ;; Sound palette overlay (takes spec 17.6), opened from the instrument
+    ;; panel's binding badge: a modal, so it needs a buffer that shows
+    ;; whenever the step grid does. Zero footprint while closed.
+    (subtree :key "step-sound-palette"
+      (eseq.sound-palette/panel))
+    (if (no-tracks?)
+      (box :width 0 :height 0)
+      ;; Its own subtree, as in *step*: selection and p-lock updates rerun
+      ;; the strip, not the buffer.
+      (subtree :key "step-strip-panel"
+        (tp/step-strip-panel)))))
 
 (def track-buffer-body ()
   (if (no-tracks?)

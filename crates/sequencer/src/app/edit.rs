@@ -2710,6 +2710,22 @@ impl App {
         Ok(EditOutcome::Applied(self.history.commit(label, None, patch, retained_bytes)))
     }
 
+    /// Give the scene at `index` a palette color, as one undo entry.
+    pub fn apply_scene_color(&mut self, index: usize, color: usize) -> Result<EditOutcome, String> {
+        finish_active_gesture(self);
+        let Some((scene, before)) = self.state.write_scene_color(index, color)? else {
+            return Ok(EditOutcome::NoOp);
+        };
+        let patch = EditPatch::SceneSlots(vec![SceneSlotPatch {
+            scene,
+            name: crate::sequencer::SCENE_COLOR_SLOT.to_string(),
+            before,
+            after: Some(crate::process::ProcessLiteral::Number(color as f64)),
+        }]);
+        let retained_bytes = edit_patch_retained_bytes(&patch);
+        Ok(EditOutcome::Applied(self.history.commit("Set scene color", None, patch, retained_bytes)))
+    }
+
     pub fn apply_recorded_scene_structure_mutation<T>(
         &mut self,
         label: &'static str,

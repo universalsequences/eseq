@@ -316,8 +316,9 @@ impl Panel {
         }
     }
 
-    /// The tiles on screen: the browser always; in the right column either
-    /// the dock (with `code` under it, or not) or *step* over *track*.
+    /// The tiles on screen: the browser always; a right column only for
+    /// the dock (with `code` under it, or not). *step* and *track* are not
+    /// in the default layout (epic eseq-10fh): the step grid takes the row.
     fn assert_column(&self, docked: bool, code: Option<&str>, when: &str) {
         let visible = self.visible();
         let shows = |name: &str| visible.iter().any(|shown| shown == name);
@@ -326,8 +327,8 @@ impl Panel {
             "{when}: the browser never moves: {visible:?}"
         );
         assert_eq!(shows("*processes*"), docked, "{when}: {visible:?}");
-        assert_eq!(shows("*step*"), !docked, "{when}: {visible:?}");
-        assert_eq!(shows("*track*"), !docked, "{when}: {visible:?}");
+        assert!(!shows("*step*"), "{when}: {visible:?}");
+        assert!(!shows("*track*"), "{when}: {visible:?}");
         let code_tiles = (visible.iter())
             .filter(|shown| shown.starts_with("*expr"))
             .count();
@@ -1492,8 +1493,8 @@ fn processes_buffer_replaces_step_and_track_while_a_node_editor_is_open() {
     p.eval("(setopt eseq.seq-step-tabs/full-width-instance-tabs false)");
     let spec = p.column_spec();
     assert!(
-        !spec.contains("*processes*") && spec.contains("*step*") && spec.contains("*track*"),
-        "both knobs off: {spec}"
+        !spec.contains("*processes*") && !spec.contains("*step*") && !spec.contains("*track*"),
+        "both knobs off: there is no column to fall back to: {spec}"
     );
 }
 

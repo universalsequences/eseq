@@ -3,7 +3,7 @@
 
 (import eseq.kinds :refer (selection transport project mute-group-options lock-param!
                            mod-role-options mod-steps-options unlock-param! lock-rack-macro! unlock-rack-macro! stamp-variant!))
-(import eseq.view-kit :refer (index-of color-rgba track-color-part))
+(import eseq.view-kit :refer (index-of color-rgba rgb-part track-color-part))
 (import eseq.effects.state :as st)
 (import eseq.effects.devices :as dv)
 (import eseq.effects.param-controls :as pc)
@@ -21,7 +21,9 @@
         plock-chip-click
         track-plocks-panel
         step-parameters-panel
+        step-strip-panel
         track-parameters-panel
+        track-settings-block
         open-mod-roles
         toggle-polyphony
         open-polyphony-menu
@@ -701,6 +703,550 @@
           :plock-color-g (pc/param-plock-color-g)
           :plock-color-b (pc/param-plock-color-b)
           :width 6.0 :height 1.0 :font-size 9)))))
+
+;; ── The step strip (*step-strip*, the *sequencer* footer; epic eseq-10fh) ──
+;; *step* as one row pinned under the track rows: the six step params, the
+;; variants as a grid of color swatches, a drum-rack member's pads as
+;; another, and the selection's clear button. What does not fit a narrow
+;; tile is clipped. The padlock opens the shown step's locks under the row
+;; (`strip-lock-list`); the full lock table stays in *step*, which is no
+;; longer in the default layout.
+
+;; The step params' icons: small line drawings in one dim ink, blue while
+;; `on` (the param is pressed in). A shader cannot read a Lisp global, so
+;; each spells the colours. One widget per param; drawing units run -1..1
+;; across the box.
+;; Velocity: four rising bars.
+(defwidget strip-icon-velocity
+  :width 1 :height 1
+  :state (on)
+  :shader
+  (sdf/layer
+    (sdf/fill (sdf/translate -0.60 0.42 (sdf/rect 0.11 0.14)) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (sdf/translate -0.20 0.28 (sdf/rect 0.11 0.28)) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (sdf/translate 0.20 0.12 (sdf/rect 0.11 0.44)) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (sdf/translate 0.60 -0.04 (sdf/rect 0.11 0.60)) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))))
+
+;; Transpose: a note head on a staff line.
+(defwidget strip-icon-transpose
+  :width 1 :height 1
+  :state (on)
+  :shader
+  (sdf/layer
+    (sdf/fill (- (abs (sdf/circle 0.34)) 0.075) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (- (sdf/line -0.85 0.0 -0.34 0.0) 0.07) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (- (sdf/line 0.34 0.0 0.85 0.0) 0.07) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))))
+
+;; Duration: a span between two stops.
+(defwidget strip-icon-duration
+  :width 1 :height 1
+  :state (on)
+  :shader
+  (sdf/layer
+    (sdf/fill (- (sdf/line -0.70 -0.38 -0.70 0.38) 0.075) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (- (sdf/line 0.70 -0.38 0.70 0.38) 0.075) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (- (sdf/line -0.70 0.0 0.70 0.0) 0.075) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))))
+
+;; Pan: a centre line with a dot to one side.
+(defwidget strip-icon-pan
+  :width 1 :height 1
+  :state (on)
+  :shader
+  (sdf/layer
+    (sdf/fill (- (sdf/line 0.0 -0.55 0.0 0.55) 0.07) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (- (abs (sdf/translate -0.50 0.0 (sdf/circle 0.20))) 0.07) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (sdf/translate 0.50 0.0 (sdf/circle 0.22)) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))))
+
+;; Retrig: a hit and its repeats.
+(defwidget strip-icon-retrig
+  :width 1 :height 1
+  :state (on)
+  :shader
+  (sdf/layer
+    (sdf/fill (- (abs (sdf/translate -0.48 0.0 (sdf/circle 0.26))) 0.075) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (sdf/translate 0.14 0.0 (sdf/circle 0.14)) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (sdf/translate 0.62 0.0 (sdf/circle 0.14)) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))))
+
+;; Rate: a grid of ticks.
+(defwidget strip-icon-rate
+  :width 1 :height 1
+  :state (on)
+  :shader
+  (sdf/layer
+    (sdf/fill (sdf/translate -0.34 -0.34 (sdf/circle 0.19)) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (sdf/translate 0.34 -0.34 (sdf/circle 0.19)) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (sdf/translate -0.34 0.34 (sdf/circle 0.19)) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))
+    (sdf/fill (sdf/translate 0.34 0.34 (sdf/circle 0.19)) (rgba (mix (vec3 0.62 0.65 0.70) (vec3 0.36 0.64 1.0) on) 1.0))))
+
+;; The p-lock grid's label: a padlock.
+(defwidget strip-icon-plock
+  :width 1 :height 1
+  :state (on)
+  :shader
+  ;; Lit while the strip's lock list is open.
+  (let ((ink (if (> on 0) :clock-fg (if hit/hover (rgba 0.82 0.85 0.90 1.0) (rgba 0.62 0.65 0.70 1.0)))))
+    (sdf/layer
+      (sdf/fill (- (abs (sdf/translate 0.0 -0.36 (sdf/circle 0.46))) 0.12) ink)
+      (sdf/fill (sdf/translate 0.0 0.42 (sdf/rounded-rect 0.78 0.54 0.14)) ink))))
+
+;; Whether the strip shows the shown step's locks under its row (the
+;; padlock's click).
+(def-kind strip-view
+  :key ()
+  :state ((locks-open false)))
+
+(def strip-plock-label ()
+  (box :key "strip-plock-toggle" :debug-name "strip-plock-toggle"
+    :width 1.9 :height 1.35 :background "strip-icon-plock" :on (if strip-view.locks-open 1 0)
+    :on-click |x y r| (set! strip-view.locks-open (not strip-view.locks-open))))
+
+(def strip-pad-label ()
+  (badge ""
+    :icon :sampler
+    :track-r 0.62 :track-g 0.65 :track-b 0.70
+    :font-size 19 :width 3.0 :height 1.35 :padding 0
+    :h-align :left
+    :background-color :transparent
+    :border-color :transparent
+    :highlight-color :transparent
+    :shadow-color :transparent
+    :color :dim
+    :bg :transparent))
+
+(def strip-param-icon (mode)
+  (match mode
+    0 "strip-icon-velocity" 1 "strip-icon-duration" 3 "strip-icon-transpose"
+    4 "strip-icon-pan" 7 "strip-icon-retrig" _ "strip-icon-rate"))
+
+;; The strip's row: no padding above or below, so a divider runs its whole
+;; height.
+(def strip-item-height 1.69)
+
+;; The hairline that closes a segment of the strip.
+(def strip-divider ()
+  (box :width 0.07 :height strip-item-height :background-color :mixer-strip-border))
+
+;; A step param in the strip: a flat segment (no plate of its own) of its
+;; icon, its name in full and step-param-picker's control, closed by a
+;; divider. The icon and name are the param grid's switch.
+(def strip-param (es mode key)
+  (let ((on (eseq.step-param-grid/mode-active? mode)))
+    (box :selected on :selected-background-color :mixer-strip-selected-bg
+    (h-stack :align :center :gap 0.1
+      (box :width 0.25)
+      ;; The icon and name lock the param in on every track's steps, cell by
+      ;; cell (eseq.step-param-grid): a click in, another out. Lit while
+      ;; locked.
+      (box :key (str "strip-param-toggle-" key) :debug-name (str "strip-param-toggle-" key)
+        :background-color :transparent
+        ;; The click also drops a hold left behind by a lost release.
+        :on-click (lambda (event)
+          (do (eseq.step-param-grid/release!)
+            (eseq.step-param-grid/toggle-mode! mode)))
+        (h-stack :align :center :gap 0.15
+          (box :width 2.0 :height 1.3 :background (strip-param-icon mode) :on (if on 1 0))
+          (label (eseq.seqv-track-params/seqv-param-name mode)
+            :font-size 10 :active on :active-color :white :color :dim :bg :transparent :v-align :center)))
+      (box :width 0.2)
+      (number-picker
+        :key (str "strip-param-" key) :part "step/param-picker"
+        :value (step-param-binding es key)
+        :min (step-param-min mode)
+        :max (step-param-max mode)
+        :taper (step-param-taper mode)
+        :drag-rows (step-param-drag-rows mode)
+        :decimals (eseq.seqv-track-params/seqv-param-decimals mode)
+        :noui true
+        :font-size 10
+        :text-color :fg
+        ;; Holding the value shows the param on the selected track's steps:
+        ;; from the press to the release, and never for a typed value (which
+        ;; has no release to end it).
+        :on-press (lambda () (eseq.step-param-grid/hold! mode))
+        :on-change (lambda (v) (step-set-param mode v))
+        :on-release (lambda ()
+          (do (eseq.step-param-grid/release!)
+            (step-param-release mode)))
+        :width 3.6
+        :height 1.1)
+      (box :width 0.35)
+      (strip-divider)))))
+
+;; A variant in the strip's grid (v, or nil for base): a swatch of its color
+;; with no name. Lit (lifted toward white) while a selected step plays it or,
+;; with none selected, while it is the one previewed; dim otherwise. A click
+;; is the chip's: stamp it onto the selected steps, or preview it.
+(def plock-swatch-gap 0.12)
+(def plock-swatch-width 1.56)
+(def plock-swatch-height (/ (- strip-item-height (* 3 plock-swatch-gap)) 2))
+
+;; A swatch's pad, the transport's scene pad in small: its color pulled down
+;; at rest, lifted toward white while lit. `vacant` is a slot with no variant:
+;; the grid always shows at least four, so one swatch never sits alone.
+(defwidget strip-swatch-bg
+  :width 1 :height 1
+  :state (active vacant cr cg cb)
+  :paint-margin 0.1
+  :shader
+  (sdf/fill (sdf/rounded-rect width height 0.22)
+    (material :color
+      (if (> vacant 0)
+        :mixer-strip-selected-bg
+        (if (> active 0)
+          (rgba (+ 0.45 (* 0.55 cr)) (+ 0.45 (* 0.55 cg)) (+ 0.45 (* 0.55 cb)) 1)
+          (if hit/hover
+            (rgba (+ (* 0.55 cr) 0.12) (+ (* 0.55 cg) 0.12) (+ (* 0.55 cb) 0.12) 1)
+            (rgba (* 0.55 cr) (* 0.55 cg) (* 0.55 cb) 1)))))))
+
+(def empty-swatch (key)
+  (box :key key :width plock-swatch-width :height plock-swatch-height
+    :background "strip-swatch-bg" :vacant 1 :active 0 :cr 0 :cg 0 :cb 0))
+
+;; `items` as the grid's slots, two to a column: each (list true item), then
+;; empty ones, (list false index), up to an even count of at least four.
+(def swatch-slots (items)
+  (let ((n (len items))
+        (total (max 4 (* 2 (ceil (/ n 2))))))
+    (append (map (lambda (item) (list true item)) items)
+            (map (lambda (i) (list false i)) (range n total)))))
+
+;; The grid: `swatch` draws an item, keyed by `key` of it.
+(def swatch-grid (items key swatch)
+  (h-stack :gap plock-swatch-gap :align :start
+    (each (chunks (swatch-slots items) 2) |column idx|
+      (v-stack :key (str "swatch-column-" idx) :gap plock-swatch-gap
+        (each column |slot|
+          (if (first slot)
+            (subtree :key (key (nth slot 1)) (swatch (nth slot 1)))
+            (empty-swatch (str "swatch-empty-" (nth slot 1)))))))))
+
+(def plock-swatch (v)
+  (let ((chip-label (if v v.label "def"))
+        (color (if v v.color (plock-base-color)))
+        (current (plock-chip-current? chip-label)))
+    (box :debug-name (str "strip-plock-swatch-" chip-label)
+      :width plock-swatch-width :height plock-swatch-height
+      :background "strip-swatch-bg" :vacant 0 :active (if current 1 0)
+      :cr (rgb-part color 0) :cg (rgb-part color 1) :cb (rgb-part color 2)
+      :on-click |x y r| (plock-chip-click v))))
+
+;; A drum-rack pad in the strip's second grid: the plock swatch's shape in
+;; the pad's color (the plain pad in the base gray), lit while a selected
+;; step plays it. A click is the pad chip's.
+(def pad-swatch (p)
+  (let ((color (pad-chip-color p))
+        (current (pad-chip-current? p)))
+    (box :debug-name (str "strip-pad-swatch-" p.variant)
+      :width plock-swatch-width :height plock-swatch-height
+      :background "strip-swatch-bg" :vacant 0 :active (if current 1 0)
+      :cr (rgb-part color 0) :cg (rgb-part color 1) :cb (rgb-part color 2)
+      :on-click |x y r| (pad-chip-click p))))
+
+;; ── The selected track's pattern settings: Steps, Timebase, Swing ────────
+;; Moved off every sequencer row into the footer: they edit the selected
+;; track. Timebase and swing p-lock the selected steps, and show the
+;; displayed step's lock, as the row's controls did.
+
+;; One setting: a divider, then its name and control (strip-param's shape
+;; mirrored, without the icon or the param grid's switch): the segment sits
+;; at the strip's right edge, so nothing closes it there.
+(def strip-setting (name control)
+  (h-stack :align :center :gap 0.1
+    (strip-divider)
+    (box :width 0.35)
+    (label name :font-size 9 :color :dim :bg :transparent :v-align :center)
+    (box :width 0.2)
+    control
+    (box :width 0.85)))
+
+(def strip-steps-control (t)
+  (number-picker :key "strip-pattern-steps"
+    :value #'t.num-steps :min 1 :max 256 :step 1 :decimals 0
+    :noui true :font-size 10 :text-color :fg
+    :on-change (lambda (v)
+      (do (eseq.seq-core-state/cool-off-follow)
+          (seq-set-track-param :num-steps (max 1 (round v)))))
+    :width 3.0 :height 1.1))
+
+(def strip-timebase-control (t)
+  (subtree :key (list "strip-pattern-timebase" t.tid)
+    (let ((lock (setting-lock t "timebase")))
+      (box :width 4.6 :height 1.1 :v-align :center :background-color :transparent
+        (dropdown :key "strip-pattern-timebase-dropdown"
+          :value (if lock (get lock :value) t.timebase)
+          :options st/seq-timebase-options
+          :on-change (lambda (v) (set-timebase v))
+          :plock-active (if lock 1 0)
+          :badge false
+          :border-color :transparent
+          :corner-radius 12
+          :chevron-color :gray
+          :plock-color-r (pc/param-plock-color-r)
+          :plock-color-g (pc/param-plock-color-g)
+          :plock-color-b (pc/param-plock-color-b)
+          :width 4.6 :height 0.9 :font-size 9)))))
+
+(def strip-swing-control (t)
+  (subtree :key (list "strip-pattern-swing" t.tid)
+    ;; A rack member playing its rack's groove has no swing of its own.
+    (if (eseq.drum-rack-v2/groove-of-track t)
+      (box :key "strip-pattern-swing-groove" :width 4.2 :height 1.1 :v-align :center
+        (label "groove" :width 4.2 :h-align :center
+          :font-size 9 :color :blue :bg :transparent))
+      (let ((lock (setting-lock t "swing")))
+       (box :width 4.2 :height 1.1 :v-align :center :background-color :transparent
+        (number-picker :key "strip-pattern-swing-picker"
+          :value (if lock (get lock :value) #'t.swing)
+          :min 50 :max 75 :step 0.5 :decimals 1 :unit "%"
+          :noui true :font-size 10 :text-color :fg
+          :plock-active (if lock 1 0)
+          :plock-default t.swing
+          :plock-color-r (pc/param-plock-color-r)
+          :plock-color-g (pc/param-plock-color-g)
+          :plock-color-b (pc/param-plock-color-b)
+          :on-change (lambda (v)
+            (do (eseq.seq-core-state/cool-off-follow)
+                (seq-set-track-param :swing v)))
+          :width 4.2 :height 1.1))))))
+
+;; The segment, for a step track; nothing for none or an audio track
+;; (which plays regions, not steps). The strip right-aligns it.
+(def strip-pattern-settings (t)
+  (if (and t (not (= t.instrument-type "audio")))
+    (h-stack :gap 0.0 :align :start
+      (strip-item (strip-setting "Steps" (strip-steps-control t)))
+      (strip-item (strip-setting "Timebase" (strip-timebase-control t)))
+      (strip-item (strip-setting "Swing" (strip-swing-control t))))
+    (box :width 0 :height 0)))
+
+;; With steps selected, the button that clears their locks.
+(def strip-lock-summary ()
+  (let ((selected (> (len selection.steps) 0))
+        (locked (> (len (filter |s| s.variant selection.steps)) 0)))
+    (h-stack :key "strip-lock-summary" :gap 0.3 :align :center
+      (if selected
+        (button "clear" :debug-name "strip-plock-clear"
+          :variant :ghost
+          :disabled (not locked)
+          :width 3.6 :height 1.0 :font-size 8.5
+          :on-click (lambda (event) (plock-clear-selection)))
+        (box :width 0 :height 0)))))
+
+;; One lock in the strip's list: its name, then its value (editable for a
+;; lock at a step; a previewed variant's reads only). Right-click clears it.
+(def strip-lock-cell (r idx)
+  (subtree :key (str "strip-lock-" idx "-" r.id)
+    (box :key (str "strip-lock-cell-" idx) :height 1.2 :corner-radius 4
+      :background-color :mixer-strip-selected-bg
+      :on-right-click (lambda (event) (if (= r.source "step") (plock-clear r) nil))
+      (h-stack :align :center :gap 0.3
+        (box :width 0.35)
+        (label (plock-row-title r) :font-size 9 :color :dim :bg :transparent :v-align :center)
+        (if (= r.source "step")
+          (if (> (len r.options) 0)
+            (dropdown :value r.text :options r.options
+              :key (str "strip-lock-value-" idx)
+              :on-change (lambda (v) (plock-set-option r v))
+              :badge false :border-color :transparent
+              :width 6.0 :height 0.95 :font-size 9)
+            (number-picker :value (plock-row-value r)
+              :min r.min :max r.max :decimals 2
+              :key (str "strip-lock-value-" idx)
+              :noui true :font-size 10 :text-color :plock
+              :on-change (lambda (v) (plock-set-value r v))
+              :width 4.2 :height 1.0))
+          (label r.text :font-size 10 :color :plock :bg :transparent :v-align :center))
+        (box :width 0.3)))))
+
+;; The list, under the strip's row while the padlock is on.
+(def strip-lock-list ()
+  (if strip-view.locks-open
+    (v-stack :key "strip-lock-list" :width :fill :gap 0
+      (box :width :fill :height 0.06 :background-color :mixer-strip-border)
+      (box :width :fill :padding 0.35 :background-color :mixer-strip-bg
+        (if (> (len selection.plock-rows) 0)
+          (wrap :width :fill :gap 0.3 :row-gap 0.3 :align :start
+            (each selection.plock-rows |r idx| (strip-lock-cell r idx)))
+          (label (if (> (len selection.steps) 0) "No locks on this step" "Select a step to see its locks")
+            :font-size 9 :color :dim :bg :transparent :height 1.2 :v-align :center))))
+    (box :width 0 :height 0)))
+
+;; One item of the strip, centred on the row's height.
+(def strip-item (body)
+  (box :height strip-item-height :v-align :center :background-color :transparent
+    body))
+
+(def step-strip-panel ()
+  (let ((es selection.edit-step)
+        (t selection.track))
+    (v-stack :debug-name "step-strip" :width :fill :gap 0
+      ;; The hairline between the track rows and the strip.
+      (box :width :fill :height 0.06 :background-color :mixer-strip-border)
+      ;; One row, never taller: what does not fit a narrow tile is clipped
+      ;; at its right edge rather than wrapped under.
+      (box :width :fill :padding 0 :background-color :mixer-strip-bg
+        (h-stack :width :fill :gap 0.0 :align :start
+          (strip-item (strip-param es 3 "transpose"))
+          (strip-item (strip-param es 0 "velocity"))
+          (strip-item (strip-param es 1 "duration"))
+          (strip-item (strip-param es 4 "pan"))
+          (strip-item (strip-param es 7 "retrig"))
+          (strip-item (strip-param es 8 "retrig-rate"))
+          ;; The variants as a grid of unnamed swatches in their own
+          ;; colors, two to a column: base (nil) first, then the track's
+          ;; variants in order, down then across.
+          (subtree :key "strip-plock-variant-strip"
+            (strip-item
+              (h-stack :gap 0 :align :center
+                (box :width 0.3)
+                (strip-plock-label)
+                (box :width 0.4)
+                (swatch-grid (if t (cons nil t.variants) (list))
+                  (lambda (v) (if v (list "strip-plock-swatch" v) "strip-plock-swatch-def"))
+                  plock-swatch)
+                (box :width 0.35))))
+          ;; A drum-rack member's pads (its plain pad, then its variants) as
+          ;; a second grid of swatches behind a divider; nothing for any
+          ;; other track.
+          (subtree :key "strip-pad-variant-strip"
+            (if (and t t.pad (> (len (pad-chip-pads t)) 1))
+              (strip-item
+                (h-stack :gap 0 :align :center
+                  (strip-divider)
+                  (box :width 0.3)
+                  (strip-pad-label)
+                  (box :width 0.15)
+                  (swatch-grid (pad-chip-pads t)
+                    (lambda (p) (list "strip-pad-swatch" p))
+                    pad-swatch)
+                  (box :width 0.35)))
+              (box :width 0 :height 0)))
+          (subtree :key "strip-lock-summary-subtree"
+            (strip-item (strip-lock-summary)))
+          ;; The selected track's Steps / Timebase / Swing, pushed to the
+          ;; strip's right edge, away from the step's own params.
+          (box :flex 1 :height 0 :background-color :transparent)
+          (subtree :key (list "strip-pattern-settings" (if t t.tid nil))
+            (strip-pattern-settings t))))
+      (subtree :key "strip-lock-list-run" (strip-lock-list)))))
+
+;; ── The expanded track's settings (eseq.sequencer's expanded row) ─────────
+;; What *track* held beyond Steps / Timebase / Swing (the step strip's): poly,
+;; voices, priority, trigger, mods, swing resolution, mute group and scale,
+;; for track `t`. The panel helpers these controls share edit the selected
+;; track, so each control selects `t` first (`select!`, the sequencer's
+;; select-track-for-edit); the scale editor and the mod-role table take the
+;; block over while `t` is the track they are open on.
+
+(def settings-item (text control)
+  (v-stack :gap 0.15 :align :center
+    (label text :font-size 8 :color :dim :bg :transparent :v-align :center)
+    control))
+
+(def block-poly? (t) (if t.selected (poly?) t.poly))
+(def block-voices (t) (if t.selected (voices) t.max-polyphony))
+
+(def settings-block-body (t select!)
+  (let ((poly (block-poly? t))
+        (tid t.tid))
+    (wrap :width 26 :gap 0.9 :row-gap 0.35 :align :start
+      (settings-item "poly"
+        (button (if poly "ON" "OFF") :key (str "block-poly-" tid)
+          :width 3.0 :height 1.0
+          :background-color (if poly :control-on-bg :poly-off-bg)
+          :border-color :none
+          :font-size 10
+          :color (if poly :control-on-fg :poly-off-fg)
+          :on-click |x y r| (do (select! t) (toggle-polyphony))))
+      (settings-item "voices"
+        (number-picker :key (str "block-voices-" tid)
+          :value (block-voices t) :min 1 :max 12 :decimals 0
+          :border-color :none
+          :noui false :font-size 10 :text-color :fg :tri-color :fg
+          :on-change (lambda (v)
+            (do (select! t)
+                (eseq.seq-core-state/cool-off-follow)
+                (if (settings-rack-slot)
+                  (host-command "set-rack-slot-max-polyphony"
+                    (dict :track t.index :slot selection.rack-slot :value v))
+                  (seq-set-track-param :voices v))))
+          :width 3.4 :height 1.0))
+      (if t.supports-mono-trigger
+        (settings-item "priority"
+          (dropdown :key (str "block-priority-" tid)
+            :value t.voice-priority :options '("Last" "High" "Low")
+            :on-change (lambda (v)
+              (do (select! t)
+                  (seq-set-track-param :voice-priority
+                    (if (= v "High") 1 (if (= v "Low") 2 0)))))
+            :width 6.0 :height 1.0 :font-size 9)))
+      (if t.supports-mono-trigger
+        (settings-item "trigger"
+          (dropdown :key (str "block-trigger-" tid)
+            :value t.mono-trigger :options '("retrig" "legato")
+            :on-change (lambda (v)
+              (do (select! t)
+                  (seq-set-track-param :mono-trigger (if (= v "legato") 1 0))))
+            :width 6.0 :height 1.0 :font-size 9)))
+      (if (= t.instrument-type "modulator")
+        nil
+        (let ((on (mods-in-use? t)))
+          (settings-item "mods"
+            (button (if on "ON" "OFF") :key (str "block-mods-" tid)
+              :width 3.0 :height 1.0 :font-size 10
+              :border-color :none
+              :background-color (if on :control-on-bg :poly-off-bg)
+              :color (if on :control-on-fg :poly-off-fg)
+              :on-click |x y r| (do (select! t) (open-mod-roles))))))
+      (let ((lock (setting-lock t "swing-resolution")))
+        (settings-item "swing res"
+          (dropdown :key (str "block-swing-resolution-" tid)
+            :value (if lock (get lock :value) t.swing-resolution)
+            :options '("1/16" "1/8" "1/4" "1/2")
+            :on-change (lambda (v)
+              (do (select! t)
+                  (eseq.seq-core-state/cool-off-follow)
+                  (seq-set-swing-resolution v)))
+            :plock-active (if lock 1 0)
+            :plock-color-r (pc/param-plock-color-r)
+            :plock-color-g (pc/param-plock-color-g)
+            :plock-color-b (pc/param-plock-color-b)
+            :width 6.0 :height 1.0 :font-size 9)))
+      (settings-item "mute group"
+        (dropdown :key (str "block-mute-group-" tid)
+          :value (nth mute-group-options t.mute-group)
+          :options mute-group-options
+          :on-change (lambda (v)
+            (do (select! t)
+                (eseq.seq-core-state/cool-off-follow)
+                (seq-set-track-param :mute-group (mute-group-value v))))
+          :width 5.4 :height 1.0 :font-size 9))
+      (settings-item "scale"
+        (h-stack :gap 0.3 :align :center
+          (dropdown :key (str "block-scale-" tid)
+            :value t.fts
+            :options project.fts-options
+            :on-change (lambda (v)
+              (do (select! t)
+                  (eseq.seq-core-state/cool-off-follow)
+                  (seq-set-fts v)))
+            :width 8.6 :height 1.0 :font-size 9)
+          (button "" :key (str "block-scale-editor-" tid)
+            :icon :sliders
+            :corner-radius 24
+            :color :dim
+            :variant :ghost
+            :width 3.6 :height 1.0
+            :on-click |x y r| (do (select! t) (se/open-scale-editor))))))))
+
+(def track-settings-block (t select!)
+  (subtree :key (str "track-settings-block-" t.tid)
+    (box :debug-name "track-settings-block" :padding 0.5
+      (if (and t.selected (se/editor-open?))
+        (se/scale-editor-panel)
+        (if (and t.selected mod-roles-view.open)
+          (mod-roles-panel)
+          (settings-block-body t select!))))))
 
 (def track-parameters-panel ()
   (if (se/editor-open?)

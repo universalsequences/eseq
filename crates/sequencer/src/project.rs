@@ -569,6 +569,12 @@ pub struct ProjectFile {
     /// groove a rack can play, referenced by `RackGrooveSettings::active`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grooves: Vec<ProjectGroove>,
+    /// The views rail's state (`eseq.views/saved-state`): the views made in
+    /// this project, what each holds and how it is arranged, as the printed
+    /// Lisp list `eseq.views/restore-state` takes back. Opaque to the host.
+    /// Empty (older files, or no views made) restores nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub views: String,
 }
 
 impl ProjectFile {
@@ -777,6 +783,8 @@ struct ProjectFileWire {
     instances: ProjectInstances,
     #[serde(default)]
     grooves: Vec<ProjectGroove>,
+    #[serde(default)]
+    views: String,
 }
 
 impl ProjectFile {
@@ -856,6 +864,7 @@ impl<'de> Deserialize<'de> for ProjectFile {
             scene_parked_instances: wire.scene_parked_instances,
             instances: wire.instances,
             grooves: wire.grooves,
+            views: wire.views,
         };
         project.expand_compact_patterns();
         project.normalize_device_instances().map_err(D::Error::custom)?;
@@ -5305,6 +5314,7 @@ mod tests {
             scene_parked_kits: Vec::new(),
             scene_parked_instances: Vec::new(),
             grooves: Vec::new(),
+            views: String::new(),
             instances: ProjectInstances::default(),
             version: project_file_version(),
             name: "roundtrip".to_string(),

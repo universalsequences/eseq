@@ -1039,21 +1039,19 @@
 ;; The kind (docs/instance-kinds-spec.md, docs/jaki-kind-spec.md). Each
 ;; instance publishes the :generator under its own id; its tick reads the
 ;; instance's document through `self`.
-;; The jaki tab's icon: a figure of marks, dot dot dash over dash dot dot.
-;; White on the tab chip's :icon-fill; coordinates run -1..1, y down.
+;; The jaki tab's icon: dot dash over dash dot, two marks a row so each
+;; reads at chip size. White on the tab chip's :icon-fill; coordinates run
+;; -1..1, y down.
 (defwidget jaki-tab-icon
   :width 1 :height 1
   :state (selected)
   :shader
-  (let ((ink (rgba 1 1 1 1))
-        (soft (rgba 1 1 1 1)))
+  (let ((ink (rgba 1 1 1 1)))
     (sdf/layer
-      (sdf/fill (sdf/translate -0.74 -0.44 (sdf/circle 0.24)) ink)
-      (sdf/fill (sdf/translate -0.13 -0.44 (sdf/circle 0.24)) ink)
-      (sdf/fill (sdf/translate 0.61 -0.44 (sdf/rounded-rect 0.37 0.24 0.24)) ink)
-      (sdf/fill (sdf/translate -0.61 0.44 (sdf/rounded-rect 0.37 0.24 0.24)) soft)
-      (sdf/fill (sdf/translate 0.13 0.44 (sdf/circle 0.24)) soft)
-      (sdf/fill (sdf/translate 0.74 0.44 (sdf/circle 0.24)) soft))))
+      (sdf/fill (sdf/translate -0.64 -0.5 (sdf/circle 0.33)) ink)
+      (sdf/fill (sdf/translate 0.42 -0.5 (sdf/rounded-rect 0.55 0.33 0.33)) ink)
+      (sdf/fill (sdf/translate -0.42 0.5 (sdf/rounded-rect 0.55 0.33 0.33)) ink)
+      (sdf/fill (sdf/translate 0.64 0.5 (sdf/circle 0.33)) ink))))
 
 (def-kind jaki
   :generator (:resolution :16

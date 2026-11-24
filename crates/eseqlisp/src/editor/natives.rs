@@ -1238,6 +1238,25 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
     );
 
     runtime.register_native_with_docs(
+        "tile-dragging?",
+        "(tile-dragging?)",
+        "True while a tile is being dragged (a `:drag-type \"tile\"` widget drag: a tile's header, or a tab that carries a buffer). The editor runs the \"tile-drag-changed\" hook when a drag starts and when it ends, so a script can show its drop targets only for the drag.",
+        |_args, ctx| Ok(Value::Bool(ctx.tile_dragging())),
+    );
+
+    runtime.register_native_with_docs(
+        "view-arrangement",
+        "(view-arrangement name)",
+        "Return view `name`'s split tree as it stands (after tiles were dragged or resized) as a layout body: a buffer name, or (:cols ratio a ratio b) / (:rows ratio a ratio b). nil when the view has no tree yet.",
+        |args, ctx| {
+            let Some(Value::String(name)) = args.first() else {
+                return Err("view-arrangement expects a view name".to_string());
+            };
+            Ok(ctx.view_arrangement(name).unwrap_or(Value::Nil))
+        },
+    );
+
+    runtime.register_native_with_docs(
         "visible-buffer-list",
         "(visible-buffer-list)",
         "Return the names of buffers currently shown in a tile, sorted by name.",

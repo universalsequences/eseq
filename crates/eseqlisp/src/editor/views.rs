@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::runtime::LayoutSpec;
+use std::cell::RefCell;
 
 /// The view the factory layout code drives with `set-layout`.
 pub const MAIN_VIEW: &str = "main";
@@ -117,6 +118,73 @@ impl Editor {
             shared.view_buffer_names = views;
             drop(shared);
             self.view_tiles_changed = true;
+        }
+    }
+
+    /// Publishes every view's split tree for `view-arrangement` when the
+    /// showing one changed shape: a tile moved, a split was regrouped or its
+    /// divider dragged, a tile switched buffer, or another view came up.
+    pub(super) fn publish_view_arrangements(&mut self) {
+        fn fold(node: &TileNode, stamp: &mut u64) {
+            let mut mix = |value: u64| *stamp = (*stamp ^ value).wrapping_mul(0x0000_0100_0000_01b3);
+            match node {
+                TileNode::Leaf(leaf) => {
+                    mix(1);
+                    mix(leaf.buffer_idx as u64);
+                }
+                TileNode::Split(split) => {
+                    mix(2);
+                    mix(matches!(split.dir, SplitDir::Vertical) as u64);
+                    mix(u64::from(split.ratio.to_bits()));
+                    fold(&split.a, stamp);
+                    fold(&split.b, stamp);
+                }
+            }
+        }
+        let mut stamp = 0xcbf2_9ce4_8422_2325u64;
+        for byte in self.current_view.bytes() {
+            stamp = (stamp ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        stamp = (stamp ^ self.stored_views.len() as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        stamp = (stamp ^ self.buffers.len() as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        fold(&self.tile_root.content, &mut stamp);
+        if self.runtime_context_cache.arrangement_stamp == Some(stamp) {
+            return;
+        }
+        self.runtime_context_cache.arrangement_stamp = Some(stamp);
+        let mut arrangements: HashMap<String, Value> = self
+            .stored_views
+            .iter()
+            .map(|(name, stored)| (name.clone(), self.arrangement_of(&stored.content)))
+            .collect();
+        arrangements.insert(self.current_view.clone(), self.arrangement_of(&self.tile_root.content));
+        self.runtime.shared.borrow_mut().view_arrangements = arrangements;
+    }
+
+    /// `node` as a layout body: a buffer name, or `(:cols ratio a ratio b)`
+    /// / `(:rows …)` with the split's live ratio.
+    fn arrangement_of(&self, node: &TileNode) -> Value {
+        let cell = |value: Value| Rc::new(RefCell::new(value));
+        match node {
+            TileNode::Leaf(leaf) => self
+                .buffers
+                .get(leaf.buffer_idx)
+                .map_or(Value::Nil, |buffer| Value::String(buffer.name.clone())),
+            TileNode::Split(split) => {
+                let dir = match split.dir {
+                    SplitDir::Vertical => "cols",
+                    SplitDir::Horizontal => "rows",
+                };
+                // Four places: an f32 ratio widened to f64 carries noise digits.
+                let ratio = (f64::from(split.ratio.clamp(0.0, 1.0)) * 10_000.0).round() / 10_000.0;
+                Value::List(vec![
+                    cell(Value::Keyword(dir.to_string())),
+                    cell(Value::Number(ratio)),
+                    cell(self.arrangement_of(&split.a)),
+                    cell(Value::Number(((1.0 - ratio) * 10_000.0).round() / 10_000.0)),
+                    cell(self.arrangement_of(&split.b)),
+                ])
+            }
         }
     }
 
@@ -505,6 +573,32 @@ mod tests {
         assert_eq!(list(&mut editor, r#"(view-buffers "other")"#), r#"("*a*")"#);
         assert_ne!(list(&mut editor, "heard"), before, "the hook ran");
         assert_eq!(list(&mut editor, r#"(view-buffers "nowhere")"#), "nil");
+    }
+
+    #[test]
+    fn view_arrangement_reports_the_tree_as_it_stands() {
+        let mut editor = editor();
+        eval(&mut editor, r#"(select-view "other" (list :rows 0.25 "*a*" 0.75 "*c*"))"#);
+        let show = |editor: &mut Editor, src: &str| {
+            let value = editor.runtime_mut().eval_str(src).unwrap().unwrap_or(Value::Nil);
+            crate::vm::format_lisp_value(&value)
+        };
+        assert_eq!(show(&mut editor, r#"(view-arrangement "other")"#), r#"(:rows 0.25 "*a*" 0.75 "*c*")"#);
+        assert_eq!(
+            show(&mut editor, r#"(view-arrangement "main")"#),
+            r#"(:cols 0.5 "*a*" 0.5 "*b*")"#,
+            "a stashed view keeps its tree"
+        );
+        // A regrouping that keeps the buffers in the same order (and a new
+        // ratio) is still a new arrangement.
+        eval(&mut editor, r#"(select-view "main")"#);
+        eval(&mut editor, r#"(set-layout (list :rows 0.3 "*a*" 0.7 "*b*"))"#);
+        assert_eq!(
+            show(&mut editor, r#"(view-arrangement "main")"#),
+            r#"(:rows 0.3 "*a*" 0.7 "*b*")"#,
+            "same buffers, same order, new shape"
+        );
+        assert_eq!(show(&mut editor, r#"(view-arrangement "nowhere")"#), "nil");
     }
 
     /// The `:label`s in the layout a tile shows `buffer` with, after a frame.

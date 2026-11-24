@@ -36,6 +36,8 @@
 (import eseq.effects.param-controls :as pc :refer (process-map))
 (import eseq.seqv-track-params :as tp)
 (import eseq.step-grid-interactions :as sgi)
+;; The step strip's param grid: every track's steps as value cells.
+(import eseq.step-param-grid :as pg)
 
 ;; Drag-and-drop sample import modal (zero footprint while closed).
 (import eseq.sample-import)
@@ -1123,7 +1125,7 @@
 
 ;; Header colour badge: stock 2.0 at the stock 1.55 step height.
 (def track-color-badge-height ()
-  (* step-cell-height 1.29))
+  (* step-cell-height 0.79))
 
 ;; Row number label beside each grid row: stock 1.1 at the stock 1.55 step.
 (def track-row-label-height ()
@@ -1143,6 +1145,18 @@
     :color color
     :active-color active-color
     :on-click on-click))
+
+;; The name's column: room for the fader's old share.
+(def track-name-width 10.4)
+
+;; The row's own fader and level meter, before the pattern controls.
+(defcustom track-row-volume true
+  :type :bool
+  :doc "Show a volume fader and level meter in each sequencer track row.")
+
+;; The row's Steps / Timebase / Swing moved to the *step-strip* footer
+;; (eseq.effects.track-panels' strip-pattern-settings): they edit the
+;; selected track.
 
 (def track-header-body (t bare &optional (toggle nil))
   (let ((i t.index)
@@ -1170,7 +1184,7 @@
           :on-click (track-toggle-click t (lambda () (toggle! t.muted))))
         (header-toggle "S" (str "solo-" i) #'t.soloed
           :on-click (track-toggle-click t (lambda () (toggle! t.soloed))))
-        (box :width 8.6 :height 1
+        (box :width track-name-width :height 1
           :key (str "select-" i) :part "sequencer/track-name" :track t
           :background-color :transparent
           ;; Drag the name onto another row to reorder (eseq-ssd6).
@@ -1191,7 +1205,7 @@
             :muted-track-r (rgb-part c 0)
             :muted-track-g (rgb-part c 1)
             :muted-track-b (rgb-part c 2)
-            :font-size 11 :width 8.6 :height 1 :padding 0
+            :font-size 11 :width track-name-width :height 1 :padding 0
             :h-align :left
             :background-color :transparent
             :border-color :transparent
@@ -1201,8 +1215,9 @@
             :color :track-name-muted-fg
             :muted-color :dim
             :bg :transparent))
-        (box :width 0.5)
-        (track-volume-control t)
+        (box :width 0.3)
+        (if track-row-volume (track-volume-control t) (box :width 0 :height 0))
+        (if track-row-volume (box :width 0.4) (box :width 0 :height 0))
         ;; Take-lane indicator (takes spec 10 UX): green = a take governs
         ;; the lane (steps dim, grid read-only); grey = the performer
         ;; latched the lane away — click returns it to the song; invisible
@@ -1366,7 +1381,14 @@
 ;; playhead moving on never re-renders a row.
 (def track-grid (t)
   (let ((rows (chunks t.steps row-width))
-        (count (max 1 (len rows))))
+        (count (max 1 (len rows)))
+        ;; The strip's param (-1: the plain grid): the locked-in one on
+        ;; every track; on the selected track, the one whose value is being
+        ;; dragged, while the drag lasts (t.selected is read only then, so
+        ;; a selection change re-renders rows during a drag and never
+        ;; otherwise).
+        (held-mode (pg/held-mode))
+        (param-mode (if (and (>= held-mode 0) t.selected) held-mode (pg/locked-mode))))
     (box :key (str "track-step-grid-" t.index) :padding 0.15
       ;; Only the last-copied track's box carries the flash: any `:background`
       ;; costs the box a clip segment and its shader a quad every frame.
@@ -1381,7 +1403,10 @@
                     (box :width 0.1)
                     (row-label row count)
                     (h-stack :gap 0.0
-                      (each steps |s| (step-cell t s))
+                      (each steps |s|
+                        (if (>= param-mode 0)
+                          (pg/param-step-cell t s param-mode step-cell-width step-cell-height)
+                          (step-cell t s)))
                       (each (range (len steps) row-width) |col|
                         (box :width step-cell-width :height step-cell-height)))))
                 (h-stack (box :width 1)
@@ -1710,7 +1735,7 @@
     :key (str "expanded-process-lane-selector-" t.tid)
     :options (process-lane-options t)
     :on-change (lambda (v) (select-process-lane-option t v))
-    :width 10.8 :height 1.45 :font-size 10))
+    :width 10.8 :height 1.25 :font-size 10))
 
 ;; ---------------------------------------------------------------------------
 ;; Lane strip: the selected process lane's two ends (docs/default-process-lanes-spec.md).
@@ -3329,11 +3354,15 @@
       (v-stack :width :fill :padding 0.35 :gap 0.1
         (expanded-param-tabs t lane)
         (v-stack :width :fill :gap 0
-          (h-stack :gap 0.5 :padding 0 :align :start
-            (v-stack
-              (expanded-step-grid t mode lane)
-              (lane-patchbay-under t lane))
-            (lane-strip t lane))
+          ;; The track's settings sit beside the lanes, or under them in a
+          ;; tile too narrow for both.
+          (wrap :width :fill :gap 0.5 :row-gap 0.3 :align :start
+            (h-stack :gap 0.5 :padding 0 :align :start
+              (v-stack
+                (expanded-step-grid t mode lane)
+                (lane-patchbay-under t lane))
+              (lane-strip t lane))
+            (eseq.effects.track-panels/track-settings-block t select-track-for-edit))
           (other-lanes-row t))))))
 
 ;; t's expanded row: its header and quick controls over its editor, in its
@@ -3591,13 +3620,28 @@
 ;; shows the lit clip's number and launches whatever number is typed in.
 ;; Drag reorder is not wired yet; the bank order is the create order.
 
-;; The cells are the mixer's `track-pattern-cell-bg` boxes (ui/mixer.lisp)
-;; without the sound glyph on top: unnumbered, tinted with the rack color,
-;; lit when active. They sit in a `wrap` that fills the header's right half,
-;; so the column count follows the panel width and a long bank wraps onto
-;; more rows rather than stretching the row past the window.
-(def rack-clip-cell-width 4.34)
-(def rack-clip-cell-height 2.17)
+;; The cells are styled as the transport's scene pads: small unnumbered squares in the rack's color, pulled down at rest and
+;; lifted toward white for the one playing. They sit in a `wrap` that fills
+;; the header's right half, so the column count follows the panel width and
+;; a long bank wraps onto more rows rather than stretching the row past the
+;; window.
+;; A clip's pad, drawn as the transport's scene pads are: its resting color
+;; (cr cg cb), and (ar ag ab) while it plays.
+(defwidget rack-clip-pad-bg
+  :width 1 :height 1
+  :state (active cr cg cb ar ag ab)
+  :paint-margin 0.1
+  :shader
+  (sdf/fill (sdf/rounded-rect width height 0.18)
+    (material :color
+      (if (> active 0)
+        (rgba ar ag ab 1)
+        (if hit/hover
+          (rgba (+ cr 0.12) (+ cg 0.12) (+ cb 0.12) 1)
+          (rgba cr cg cb 1))))))
+
+(def rack-clip-cell-width 1.5)
+(def rack-clip-cell-height 0.72)
 
 ;; Whether the held clip rc is still in its rack's bank (a delete, an undo or
 ;; a project load drops it).
@@ -3716,29 +3760,23 @@
     (h-stack (rack-clip-cell-body g rc tinted))))
 
 (def rack-clip-cell-body (g rc tinted)
-  (box :key (str "rack-clip-" g.gid "-" rc.cid)
-    :debug-name "rack-clip-cell"
-    :width rack-clip-cell-width
-    :height rack-clip-cell-height
-    :padding 0.3
-    :bg :transparent
-    :background "track-pattern-cell-bg"
-    :active #'rc.active
-    :assigned 1
-    :override 0
-    :selected 0
-    :track-r (nth tinted 0)
-    :track-g (nth tinted 1)
-    :track-b (nth tinted 2)
-    :wash 1
-    :on-click (lambda (event)
-      (if event.shift
-        (begin-clip-rename rc)
-        (launch-rack-clip! rc)))
-    :on-right-click (lambda (event) (open-clip-menu event rc))
-    (label (+ rc.index 1)
-      :color :rack-cell-fg :active #'rc.active :active-color :white
-      :font-size 8  :bg :transparent :v-align :center :h-align :center)))
+  (let ((c g.color))
+    (box :key (str "rack-clip-" g.gid "-" rc.cid)
+      :debug-name "rack-clip-cell"
+      :width rack-clip-cell-width
+      :height rack-clip-cell-height
+      :background "rack-clip-pad-bg"
+      :active #'rc.active
+      ;; At rest the rack's color pulled down; playing, lifted toward white.
+      :cr (* 0.55 (rgb-part c 0)) :cg (* 0.55 (rgb-part c 1)) :cb (* 0.55 (rgb-part c 2))
+      :ar (+ 0.45 (* 0.55 (rgb-part c 0)))
+      :ag (+ 0.45 (* 0.55 (rgb-part c 1)))
+      :ab (+ 0.45 (* 0.55 (rgb-part c 2)))
+      :on-click (lambda (event)
+        (if event.shift
+          (begin-clip-rename rc)
+          (launch-rack-clip! rc)))
+      :on-right-click (lambda (event) (open-clip-menu event rc)))))
 
 ;; The last cell is a number picker showing the lit clip's number (0 while
 ;; the rack is silent): read it at a glance, or type/drag a number to launch
@@ -3753,21 +3791,11 @@
   (let ((clips g.clips)
       (playing g.rack-clip))
     (h-stack
+      ;; Bare, as the transport's pickers are: the number alone.
       (number-picker :key (str "rack-clip-number-" g.gid)
-        :width 5.2 :height rack-clip-cell-height :font-size 10
-        ;; Same skin as the launch cells: rack-tinted rim, and the well is the
-        ;; cell shader's 70% dark layer composited over that tint.
-        :border-color (rgba (nth tinted 0) (nth tinted 1) (nth tinted 2) 1.0)
-        :border-width 2
-        :text-color :clock-fg
-        :tri-color :clock-fg
-        :height 1.5
-        :background-color (rgba
-          (+ (* 0.3 (nth tinted 0)) 0.014)
-          (+ (* 0.3 (nth tinted 1)) 0.0175)
-          (+ (* 0.3 (nth tinted 2)) 0.021)
-          1.0)
-        :corner-radius 16
+        :width 3.4 :height 1.2 :font-size 12
+        :noui true
+        :text-color :fg-muted
         :value (if playing (+ playing.index 1) 0)
         :min 1 :max (max 1 (len clips)) :step 1 :decimals 0
         :on-change (lambda (v)
@@ -3793,14 +3821,12 @@
       (h-stack :key (str "rack-clip-run-" g.gid) :gap 0.4 :align :center :width :fill :flex 1
         ;; Lines the first cell up with the member rows' step grids.
         (box :width 2.2 :height 0.0 :bg :transparent)
-        (box :background-color '(rgba 0.1 0.1 0.1 0.2) :corner-radius 10 :padding 0.2
-          (wrap :key (str "rack-clip-grid-" g.gid)
-            :width 48 :gap 0.01 :row-gap 0.01 :align :center
-            (each clips |rc|
-              (rack-clip-cell g rc tinted))
-            (box :width 0.3)
-            (rack-clip-number-picker g tinted)
-            ))
+        (wrap :key (str "rack-clip-grid-" g.gid)
+          :width 48 :gap 0.2 :row-gap 0.2 :align :center
+          (each clips |rc|
+            (rack-clip-cell g rc tinted))
+          (box :width 0.3)
+          (rack-clip-number-picker g tinted))
         (box :height 0.1 :width :fill :flex 1)
         (rack-activity-strip g)
         (box :width 1.0 :height 0.0 :bg :transparent)))))

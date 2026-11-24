@@ -2383,8 +2383,13 @@ use panel_kinds_seed::*;
             .expect("enter kit save mode");
         editor.refresh_runtime_side_effects();
 
+        // Kits live in the Sounds tab, under its Kits filter.
         assert_eq!(
             browser_view_field(&mut editor, "browser-view", "tab"),
+            Value::String("sounds".to_string()),
+        );
+        assert_eq!(
+            browser_view_field(&mut editor, "browser-view", "sound-filter"),
             Value::String("kits".to_string()),
         );
         let id = browser_id(&editor);
@@ -14239,6 +14244,31 @@ use panel_kinds_seed::*;
         Rc::new(RefCell::new(panel))
     }
 
+    /// *step* and *track* left the default layout for the step strip and the
+    /// row controls (epic eseq-10fh); the tests of those two panels ask for
+    /// their column back.
+    fn show_step_track_column(editor: &mut eseqlisp::Editor) {
+        editor
+            .runtime_mut()
+            .eval_str(
+                "(do (setopt eseq.seq-layout/step-track-column true)
+                     (eseq.seq-layout/refresh-current-layout))",
+            )
+            .expect("show the *step* / *track* column");
+        editor.refresh_runtime_side_effects();
+    }
+
+    /// The row fader is a setting (on by default); the tests of the fader
+    /// pin it on.
+    fn show_track_row_volume(editor: &mut eseqlisp::Editor) {
+        editor
+            .runtime_mut()
+            .eval_str("(setopt eseq.sequencer/track-row-volume true)")
+            .expect("show the row fader");
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+    }
+
     fn full_grid_editor_for_scroll_tests() -> eseqlisp::Editor {
         let src = read_ui_source("main.lisp").expect("read grid lisp");
         full_grid_editor_with_main_source(&src)
@@ -18152,14 +18182,14 @@ use panel_kinds_seed::*;
             tile_buffers.contains(&"*sequencer*".to_string()),
             "bottom piano roll layout should keep the sequencer panel visible: {tile_buffers:?}"
         );
-        assert!(
-            tile_buffers.contains(&"*step*".to_string()),
-            "bottom piano roll layout should keep the step context panel visible: {tile_buffers:?}"
-        );
-        assert!(
-            tile_buffers.contains(&"*track*".to_string()),
-            "bottom piano roll layout should keep the track parameters panel visible: {tile_buffers:?}"
-        );
+        // The step params ride in the sequencer's footer and the track
+        // settings in its rows (epic eseq-10fh): no *step* / *track* column.
+        for gone in ["*step*", "*track*"] {
+            assert!(
+                !tile_buffers.contains(&gone.to_string()),
+                "the default layout has no {gone} tile: {tile_buffers:?}"
+            );
+        }
         assert!(
             tile_buffers.contains(&"*piano-roll*".to_string()),
             "bottom piano roll layout should replace the FX lower pane with piano roll: {tile_buffers:?}"
@@ -18169,14 +18199,6 @@ use panel_kinds_seed::*;
             "bottom piano roll layout should not keep the FX buffer in the lower pane: {tile_buffers:?}"
         );
 
-        let track_count = tile_buffers
-            .iter()
-            .filter(|name| name.as_str() == "*track*")
-            .count();
-        assert_eq!(
-            track_count, 1,
-            "bottom piano roll layout should have one expanded track tile: {tile_buffers:?}"
-        );
     }
 
     #[test]
@@ -18266,28 +18288,193 @@ use panel_kinds_seed::*;
         }
     }
 
+    /// Locking a step param in (eseq.step-param-grid) redraws every track's
+    /// steps as param cells bound to that param; letting it out restores
+    /// the plain grid.
     #[test]
-    fn metal_seq_main_layout_splits_step_and_track_sidebar() {
+    fn metal_seq_step_param_grid_swaps_the_selected_tracks_cells() {
         let mut editor = full_grid_editor_for_scroll_tests();
-        let spec = editor
-            .runtime_mut()
-            .eval_str("(eseq.seq-layout/step-and-track-panel-layout-spec)")
-            .expect("build step/track layout spec")
-            .expect("layout spec value");
+        set_full_grid_track_count(&mut editor, 2, 16);
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        assert!(editor.switch_active_tile_to_buffer_named("*sequencer*"));
+        let mut layout_after = |editor: &mut eseqlisp::Editor, source: &str| {
+            editor.runtime_mut().eval_str(source).expect(source);
+            editor.runtime_mut().run_reactive_cycle();
+            editor.refresh_runtime_side_effects();
+            let _ = eseqlisp::frame::build_tiled_render_frame_borderless(editor, 180, 90);
+            editor.widget_layout().expect("sequencer layout")
+        };
 
-        assert!(
-            value_contains_string(&spec, "*step*"),
-            "main sequencer layout spec should include the step context panel: {spec:?}"
+        let plain = layout_after(&mut editor, "nil");
+        assert!(find_layout_node_by_stable_key_suffix(&plain, "/step-cell-0-0").is_some());
+        assert!(find_layout_node_by_stable_key_suffix(&plain, "/param-step-0-0").is_none());
+
+        // Velocity (seqv mode 0).
+        let grid = layout_after(&mut editor, "(eseq.step-param-grid/toggle-mode! 0)");
+        let cell = find_layout_node_by_stable_key_suffix(&grid, "/param-step-0-0")
+            .expect("the first track's first step is a param cell");
+        assert_finite_nonzero_rect(cell, "param cell");
+        assert_eq!(
+            cell.props.get("background"),
+            Some(&Value::String("seqv-param-step".to_string()))
         );
         assert!(
-            value_contains_string(&spec, "*track*"),
-            "main sequencer layout spec should keep the track parameters panel: {spec:?}"
+            matches!(cell.props.get("value"), Some(Value::ReactiveRef { field, .. }) if field == "velocity"),
+            "the cell binds the param: {:?}",
+            cell.props.get("value")
         );
+        assert!(
+            find_layout_node_by_stable_key_suffix(&grid, "/step-cell-0-0").is_none(),
+            "the plain cell makes way"
+        );
+        assert!(
+            find_layout_node_by_stable_key_suffix(&grid, "/param-step-1-0").is_some()
+                && find_layout_node_by_stable_key_suffix(&grid, "/step-cell-1-0").is_none(),
+            "every track shows the param, not only the selected one"
+        );
+
+        let transpose = layout_after(&mut editor, "(eseq.step-param-grid/toggle-mode! 3)");
+        let cell = find_layout_node_by_stable_key_suffix(&transpose, "/param-step-0-0").unwrap();
+        assert!(
+            matches!(cell.props.get("value"), Some(Value::ReactiveRef { field, .. }) if field == "transpose"),
+            "{:?}",
+            cell.props.get("value")
+        );
+
+        let back = layout_after(&mut editor, "(eseq.step-param-grid/toggle-mode! 3)");
+        assert!(find_layout_node_by_stable_key_suffix(&back, "/step-cell-0-0").is_some());
+        assert!(find_layout_node_by_stable_key_suffix(&back, "/param-step-0-0").is_none());
+
+        // Dragging a param's value in the strip shows it on the selected
+        // track alone (track 0), while the drag lasts.
+        let held = layout_after(&mut editor, "(eseq.step-param-grid/hold! 4)");
+        let cell = find_layout_node_by_stable_key_suffix(&held, "/param-step-0-0").unwrap();
+        assert!(
+            matches!(cell.props.get("value"), Some(Value::ReactiveRef { field, .. }) if field == "pan"),
+            "{:?}",
+            cell.props.get("value")
+        );
+        assert!(
+            find_layout_node_by_stable_key_suffix(&held, "/step-cell-1-0").is_some()
+                && find_layout_node_by_stable_key_suffix(&held, "/param-step-1-0").is_none(),
+            "a held param leaves the other tracks alone"
+        );
+        let released = layout_after(&mut editor, "(eseq.step-param-grid/release!)");
+        assert!(find_layout_node_by_stable_key_suffix(&released, "/param-step-0-0").is_none());
+
+        // Over a locked param: the selected track shows the held one, the
+        // rest keep the locked one.
+        let _ = layout_after(&mut editor, "(eseq.step-param-grid/toggle-mode! 0)");
+        let over_lock = layout_after(&mut editor, "(eseq.step-param-grid/hold! 3)");
+        let field_of = |layout: &eseqlisp::layout::LayoutNode, key: &str| {
+            match find_layout_node_by_stable_key_suffix(layout, key).unwrap().props.get("value") {
+                Some(Value::ReactiveRef { field, .. }) => field.clone(),
+                other => panic!("{key} binds its param: {other:?}"),
+            }
+        };
+        assert_eq!(field_of(&over_lock, "/param-step-0-0"), "transpose");
+        assert_eq!(field_of(&over_lock, "/param-step-1-0"), "velocity");
+        let locked_again = layout_after(&mut editor, "(eseq.step-param-grid/release!)");
+        assert_eq!(field_of(&locked_again, "/param-step-0-0"), "velocity");
+
+        // The strip's name is the switch: one click in, one out.
+        let strip = editor.layout_for_buffer_named("*step-strip*").expect("strip layout");
+        let toggle = find_layout_node_by_stable_key_suffix(&strip, "/strip-param-toggle-transpose")
+            .expect("the transpose name is a control");
+        assert!(toggle.props.contains_key("on-click"), "the name takes a click");
+        assert!(!toggle.props.contains_key("on-double-click"));
+    }
+
+    /// The step params sit in *step-strip*, the footer of the *sequencer*
+    /// tile: inside its rect, at its bottom, and not a tile of the layout.
+    #[test]
+    fn metal_seq_sequencer_tile_carries_the_step_strip_as_its_footer() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        set_full_grid_track_count(&mut editor, 2, 16);
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        assert!(editor.switch_active_tile_to_buffer_named("*sequencer*"));
+        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 90);
+
+        let host = editor.active_tile;
+        assert_eq!(editor.tile_footer_buffer_name(host), Some("*step-strip*"));
+        assert!(
+            !collect_tile_buffer_names(&editor).contains(&"*step-strip*".to_string()),
+            "the strip is not a tile of the split tree"
+        );
+        let footer = editor.tile_root.footer_of(host).expect("footer leaf");
+        let (host_rect, strip_rect) = (
+            editor.tile_rect(host).expect("sequencer rect"),
+            editor.tile_rect(footer).expect("strip rect"),
+        );
+        assert!(strip_rect.height >= 1.0, "the strip has a row: {strip_rect:?}");
+        assert!(
+            strip_rect.row > host_rect.row
+                && strip_rect.row + strip_rect.height <= host_rect.row + host_rect.height + 0.01
+                && strip_rect.col >= host_rect.col
+                && strip_rect.col + strip_rect.width <= host_rect.col + host_rect.width + 0.01,
+            "the strip sits inside the sequencer tile: {strip_rect:?} in {host_rect:?}"
+        );
+
+        let layout = editor
+            .layout_for_buffer_named("*step-strip*")
+            .expect("step strip layout");
+        // The selected track's Steps / Timebase / Swing live here, not on
+        // every sequencer row.
+        for key in [
+            "/strip-param-transpose",
+            "/strip-param-velocity",
+            "/strip-param-retrig-rate",
+            "/strip-pattern-steps",
+            "/strip-pattern-timebase-dropdown",
+            "/strip-pattern-swing-picker",
+        ] {
+            let picker = find_layout_node_by_stable_key_suffix(&layout, key)
+                .unwrap_or_else(|| panic!("the strip holds {key}"));
+            assert_finite_nonzero_rect(picker, key);
+        }
+    }
+
+    #[test]
+    fn metal_seq_main_layout_shows_the_step_and_track_column_only_on_request() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        let mut spec = |editor: &mut eseqlisp::Editor| {
+            editor
+                .runtime_mut()
+                .eval_str("(eseq.seq-layout/step-and-track-panel-layout-spec)")
+                .expect("build step/track layout spec")
+                .expect("layout spec value")
+        };
+
+        // The default: the step grid's tile alone. Its footer (*step-strip*)
+        // is the buffer's, not the layout's.
+        let default_spec = spec(&mut editor);
+        for gone in ["*step*", "*track*"] {
+            assert!(
+                !value_contains_string(&default_spec, gone),
+                "the default layout has no {gone} column: {default_spec:?}"
+            );
+        }
+        assert!(value_contains_string(&default_spec, "*sequencer*"));
+
+        editor
+            .runtime_mut()
+            .eval_str("(setopt eseq.seq-layout/step-track-column true)")
+            .expect("ask for the column");
+        let column_spec = spec(&mut editor);
+        for shown in ["*sequencer*", "*step*", "*track*"] {
+            assert!(
+                value_contains_string(&column_spec, shown),
+                "step-track-column brings {shown} back: {column_spec:?}"
+            );
+        }
     }
 
     #[test]
     fn metal_seq_track_panel_scale_button_swaps_to_the_scale_editor() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        show_step_track_column(&mut editor);
         let params = sequencer::sequencer::TrackParams::new();
         let just_major = sequencer::scale::SCALES
             .iter()
@@ -19039,6 +19226,189 @@ use panel_kinds_seed::*;
         );
     }
 
+    /// The same for the step strip's pickers (epic eseq-10fh).
+    #[test]
+    fn metal_seq_step_strip_edits_route_to_print_while_playing_and_recording() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        editor
+            .runtime_mut()
+            .eval_str("(eseq.step-grid-interactions/set-track-cursor-step 2)")
+            .expect("move cursor to third step");
+        editor
+            .runtime_mut()
+            .register_native("seq-has-selection?", |_args, _ctx| Ok(Value::Bool(true)));
+
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        for native in ["seq-set-step-param-plock", "seq-set-step-param"] {
+            let calls = Arc::clone(&calls);
+            editor
+                .runtime_mut()
+                .register_native(native, move |_args, _ctx| {
+                    calls.lock().unwrap().push(format!("{native}"));
+                    Ok(Value::Bool(true))
+                });
+        }
+        {
+            let calls = Arc::clone(&calls);
+            editor
+                .runtime_mut()
+                .register_native("seq-print-step-param", move |args, _ctx| {
+                    let step = match args.first() {
+                        Some(Value::Number(step)) => *step,
+                        other => panic!("expected cursor fallback step, got {other:?}"),
+                    };
+                    let param = match args.get(1) {
+                        Some(Value::Keyword(param)) => param.clone(),
+                        other => format!("{other:?}"),
+                    };
+                    let value = match args.get(2) {
+                        Some(Value::Number(value)) => *value,
+                        other => panic!("expected numeric print value, got {other:?}"),
+                    };
+                    calls
+                        .lock()
+                        .unwrap()
+                        .push(format!("print:{step}:{param}:{value}"));
+                    Ok(Value::Bool(true))
+                });
+        }
+        // The panel reads the transport kinds.
+        let rt = editor.runtime_mut();
+        let transport = kind_singleton_rt(rt, "transport");
+        set_field(rt, transport, "playing", Value::Bool(true));
+        set_field(rt, transport, "recording", Value::Bool(true));
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+
+        assert!(editor.switch_active_tile_to_buffer_named("*sequencer*"));
+        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 90);
+        let layout = editor
+            .layout_for_buffer_named("*step-strip*")
+            .expect("step strip layout");
+        let duration = find_layout_node_by_stable_key_suffix(&layout, "/strip-param-duration")
+            .expect("duration picker");
+        editor
+            .runtime_mut()
+            .invoke(
+                duration
+                    .props
+                    .get("on-change")
+                    .cloned()
+                    .expect("duration picker on-change"),
+                vec![Value::Number(2.5)],
+            )
+            .expect("change duration while playing+recording");
+
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["print:2:duration:2.5"],
+            "playing+recording touches must route to the print native (with \
+             the cursor step as the fallback target), bypassing the cursor \
+             and p-lock edit paths"
+        );
+    }
+
+    /// A real drag on the strip's picker, through the footer's pointer
+    /// routing, while playing with record on: it prints.
+    #[test]
+    fn metal_seq_step_strip_drag_prints_while_playing_and_recording() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        set_full_grid_track_count(&mut editor, 2, 16);
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        for native in [
+            "seq-set-step-param-plock",
+            "seq-set-step-param",
+            "seq-set-track-step-param",
+            "seq-print-step-param",
+            "seq-print-step-param-release",
+        ] {
+            let calls = Arc::clone(&calls);
+            editor.runtime_mut().register_native(native, move |_args, _ctx| {
+                calls.lock().unwrap().push(native.to_string());
+                Ok(Value::Bool(true))
+            });
+        }
+        let rt = editor.runtime_mut();
+        let transport = kind_singleton_rt(rt, "transport");
+        set_field(rt, transport, "playing", Value::Bool(true));
+        set_field(rt, transport, "recording", Value::Bool(true));
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        assert!(editor.switch_active_tile_to_buffer_named("*sequencer*"));
+        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 90);
+
+        let host = editor.active_tile;
+        let strip = editor
+            .tile_root
+            .footer_of(host)
+            .and_then(|footer| editor.tile_rect(footer))
+            .expect("step strip rect");
+        let layout = editor.layout_for_buffer_named("*step-strip*").expect("strip layout");
+        let picker = find_layout_node_by_stable_key_suffix(&layout, "/strip-param-velocity")
+            .expect("velocity picker");
+        let col = strip.col + picker.rect.col + picker.rect.width * 0.5;
+        let row = strip.row + picker.rect.row + picker.rect.height * 0.5;
+        let mut send = |editor: &mut eseqlisp::Editor, kind, row: f32| {
+            editor.handle_tiled_mouse_precise(
+                crossterm::event::MouseEvent {
+                    kind,
+                    column: col as u16,
+                    row: row as u16,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                },
+                col,
+                row,
+                0,
+            );
+            editor.refresh_runtime_side_effects();
+        };
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let held = |editor: &mut eseqlisp::Editor| {
+            editor
+                .runtime_mut()
+                .eval_str("(eseq.step-param-grid/held-mode)")
+                .expect("read the held param")
+        };
+        assert_eq!(held(&mut editor), Some(Value::Number(-1.0)));
+        send(&mut editor, MouseEventKind::Down(MouseButton::Left), row);
+        assert_eq!(held(&mut editor), Some(Value::Number(0.0)), "the press holds velocity");
+        for step in 1..=4 {
+            send(&mut editor, MouseEventKind::Drag(MouseButton::Left), row + step as f32 * 0.5);
+        }
+        let dragging = calls.lock().unwrap().clone();
+        send(&mut editor, MouseEventKind::Up(MouseButton::Left), row + 2.0);
+        assert_eq!(held(&mut editor), Some(Value::Number(-1.0)), "the release lets it go");
+        let all = calls.lock().unwrap().clone();
+
+        // A value change with no press (a typed value) holds nothing: it
+        // would have no release to end it.
+        let strip_layout = editor.layout_for_buffer_named("*step-strip*").expect("strip layout");
+        let picker = find_layout_node_by_stable_key_suffix(&strip_layout, "/strip-param-velocity")
+            .expect("velocity picker");
+        editor
+            .runtime_mut()
+            .invoke(
+                picker.props.get("on-change").cloned().expect("on-change"),
+                vec![Value::Number(0.5)],
+            )
+            .expect("typed value");
+        assert_eq!(held(&mut editor), Some(Value::Number(-1.0)), "a typed value holds nothing");
+        assert!(
+            dragging.iter().any(|call| call == "seq-print-step-param"),
+            "the drag prints: {dragging:?}"
+        );
+        assert!(
+            dragging.iter().all(|call| call == "seq-print-step-param"),
+            "and edits nothing else: {dragging:?}"
+        );
+        assert_eq!(
+            all.last().map(String::as_str),
+            Some("seq-print-step-param-release"),
+            "the release ends the print: {all:?}"
+        );
+        assert_eq!(editor.active_tile, host, "the sequencer stays the active tile");
+    }
+
     /// Field `field` of the instance in `node`'s prop `prop` (a
     /// `defwidget`'s instance state, `:step s` or `:track t`).
     fn layout_instance_field(
@@ -19452,7 +19822,7 @@ use panel_kinds_seed::*;
             !hidden_buffers.contains(&"*samples*".to_string()),
             "hidden samples sidebar should be removed from the tile layout: {hidden_buffers:?}"
         );
-        for expected in ["*transport*", "*sequencer*", "*track*", "*mixer*", "*fx*"] {
+        for expected in ["*transport*", "*sequencer*", "*mixer*", "*fx*"] {
             assert!(
                 hidden_buffers.contains(&expected.to_string()),
                 "hiding samples should preserve {expected}: {hidden_buffers:?}"
@@ -19675,7 +20045,7 @@ use panel_kinds_seed::*;
             !value_contains_string(&hidden_spec, "*mixer*"),
             "hidden mixer layout spec should remove the mixer panel: {hidden_spec:?}"
         );
-        for expected in ["*transport*", "*samples*", "*sequencer*", "*track*", "*fx*"] {
+        for expected in ["*transport*", "*samples*", "*sequencer*", "*fx*"] {
             assert!(
                 value_contains_string(&hidden_spec, expected),
                 "hiding mixer should preserve {expected}: {hidden_spec:?}"
@@ -19746,13 +20116,7 @@ use panel_kinds_seed::*;
             !value_contains_string(&hidden_spec, "*fx*"),
             "hidden FX layout spec should remove the FX panel: {hidden_spec:?}"
         );
-        for expected in [
-            "*transport*",
-            "*samples*",
-            "*sequencer*",
-            "*track*",
-            "*mixer*",
-        ] {
+        for expected in ["*transport*", "*samples*", "*sequencer*", "*mixer*"] {
             assert!(
                 value_contains_string(&hidden_spec, expected),
                 "hiding FX should preserve {expected}: {hidden_spec:?}"
@@ -20889,6 +21253,7 @@ use panel_kinds_seed::*;
         }
 
         let mut editor = full_grid_editor_for_scroll_tests();
+        show_step_track_column(&mut editor);
         set_full_grid_track_count(&mut editor, 2, 16);
         editor.runtime_mut().run_reactive_cycle();
         editor.refresh_runtime_side_effects();
@@ -21781,15 +22146,18 @@ use panel_kinds_seed::*;
         }
 
         let mut editor = full_grid_editor_for_scroll_tests();
+        // The palette is mounted by the step strip, the sequencer's footer.
         assert!(
-            editor.switch_active_tile_to_buffer_named("*step*"),
-            "step tile must exist in the startup grid"
+            editor.switch_active_tile_to_buffer_named("*sequencer*"),
+            "sequencer tile must exist in the startup grid"
         );
         seed_open_sound_palette(&mut editor);
         editor.refresh_runtime_side_effects();
         let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 140, 36);
 
-        let layout = editor.widget_layout().expect("step layout");
+        let layout = editor
+            .layout_for_buffer_named("*step-strip*")
+            .expect("step strip layout");
         let modal = find_modal(&layout).expect("open sound palette modal").clone();
 
         // Register the overlay entry exactly as a live frame draw would.
@@ -21856,7 +22224,7 @@ use panel_kinds_seed::*;
     }
 
     /// Regression: the palette modal is centered on the window but belongs to
-    /// the tile that mounted it (here *step*, at the window's lower right).
+    /// the tile that mounted it (here the step strip, the sequencer's footer).
     /// Scroll above/left of that tile's content origin had negative local
     /// coordinates, failed the clamped `to_local`, and was consumed as
     /// "outside the panel" -- so the sound list never scrolled.
@@ -21881,7 +22249,7 @@ use panel_kinds_seed::*;
         }
 
         let mut editor = full_grid_editor_for_scroll_tests();
-        assert!(editor.switch_active_tile_to_buffer_named("*step*"));
+        assert!(editor.switch_active_tile_to_buffer_named("*sequencer*"));
         {
             let rt = editor.runtime_mut();
             let track = kind_track(rt, 0);
@@ -21923,7 +22291,9 @@ use panel_kinds_seed::*;
         }
         editor.refresh_runtime_side_effects();
         let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 140, 36);
-        let layout = editor.widget_layout().expect("step layout");
+        let layout = editor
+            .layout_for_buffer_named("*step-strip*")
+            .expect("step strip layout");
         let _ = eseqlisp::widget_render::collect_gpu_primitives(
             &layout,
             eseqlisp::widget_render::WidgetViewport {
@@ -21946,12 +22316,16 @@ use panel_kinds_seed::*;
         let modal = find_modal(&layout).expect("open modal").clone();
         let scroll = find_type(&modal, "scroll").expect("palette scroll").clone();
         let key = eseqlisp::widget_render::scroll::scroll_state_key(&scroll);
-        let tile = editor.tile_body_rect(editor.active_tile).expect("step tile rect");
-        // Window center: on the panel, but above-left of the step tile.
-        let (col, row) = (70.0, 22.0);
+        let strip = editor
+            .tile_root
+            .footer_of(editor.active_tile)
+            .and_then(|footer| editor.tile_rect(footer))
+            .expect("step strip rect");
+        // On the panel, but left of the strip that owns it.
+        let (col, row) = (20.0, 18.0);
         assert!(
-            col < tile.col && row > tile.row,
-            "the point must sit left of the modal's owner tile: {tile:?}"
+            col < strip.col,
+            "the point must sit left of the modal's owner tile: {strip:?}"
         );
         assert!(entry.rect.width > 0.0);
         let consumed = editor.handle_tiled_touchpad_scroll(col, row, 0, 0.0, -60.0);
@@ -27171,6 +27545,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_track_name_and_row_double_click_toggle_lower_panel() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        show_track_row_volume(&mut editor);
         let sequencer_id = editor
             .buffers
             .iter()
@@ -27980,8 +28355,8 @@ use panel_kinds_seed::*;
             vec!["rename", "convert-to-clips", "export-kit", "kit-off", "ungroup", "color-menu"],
         );
 
-        // The kind picker (instance-kinds spec §8.3): one "New <kind> in
-        // rack" per kind, creating a rack-owned instance.
+        // The menu makes no new modules: a kind the project could add is
+        // not offered here (only what it already has can be attached).
         editor.runtime_mut().register_native("seq-instance-kinds", |_args, _ctx| {
             Ok(test_list(vec![map_value([
                 ("id", Value::String("alez/neural:neural".into())),
@@ -27992,29 +28367,14 @@ use panel_kinds_seed::*;
         });
         assert_eq!(
             menu_action_ids(&mut editor, 8.0),
-            vec!["rename", "convert-to-clips", "new-rack-instance", "export-kit", "kit-off", "ungroup", "color-menu"],
+            vec!["rename", "convert-to-clips", "export-kit", "kit-off", "ungroup", "color-menu"],
         );
-        editor.drain_host_commands();
-        editor.runtime_mut().eval_str(
-            "(eseq.mixer/select-track-menu-action
-               (nth (filter (lambda (action) (= (get action :id) :new-rack-instance))
-                      (eseq.mixer/track-context-menu-actions)) 0))",
-        ).expect("select New neural in rack");
-        let commands = editor.drain_host_commands();
-        match &commands[..] {
-            [eseqlisp::host::HostCommand::Custom { name, payload }] => {
-                assert_eq!(name, "packages-new-instance");
-                let Value::Map(payload) = payload else { panic!("{payload:?}") };
-                let field = |key: &str| payload.get(key).map(|value| value.borrow().clone());
-                assert_eq!(field("group-id"), Some(Value::Number(8.0)));
-                assert_eq!(field("kind"), Some(Value::String("alez/neural:neural".into())));
-                assert_eq!(field("module"), Some(Value::String("alez.neural.variable-reset".into())));
-            }
-            other => panic!("expected one packages-new-instance command, got {other:?}"),
-        }
-        editor.runtime_mut().register_native("seq-instance-kinds", |_args, _ctx| {
-            Ok(test_list(vec![]))
-        });
+
+        // A rule between the sections (clips, kit, grouping, colour).
+        let rows = editor.runtime_mut().eval_str(
+            "(len (eseq.mixer/track-menu-rows (eseq.mixer/track-context-menu-actions) nil))",
+        ).expect("menu rows");
+        assert_eq!(rows, Some(Value::Number(9.0)));
 
         editor.drain_host_commands();
         editor.runtime_mut().eval_str(
@@ -29324,12 +29684,10 @@ use panel_kinds_seed::*;
             arrangement_tiles.contains(&"*arrangement*".to_string()),
             "plain Tab should install the arrangement tile: {arrangement_tiles:?}"
         );
-        for hidden in ["*sequencer*", "*step*", "*track*"] {
-            assert!(
-                !arrangement_tiles.contains(&hidden.to_string()),
-                "plain Tab arrangement mode should hide {hidden}: {arrangement_tiles:?}"
-            );
-        }
+        assert!(
+            !arrangement_tiles.contains(&"*sequencer*".to_string()),
+            "plain Tab arrangement mode should hide *sequencer*: {arrangement_tiles:?}"
+        );
 
         assert!(
             handle_metal_command_shortcut(
@@ -29343,12 +29701,10 @@ use panel_kinds_seed::*;
             "second plain Tab should return to session"
         );
         let session_tiles = collect_tile_buffer_names(&editor);
-        for visible in ["*sequencer*", "*step*", "*track*"] {
-            assert!(
-                session_tiles.contains(&visible.to_string()),
-                "second plain Tab should restore {visible}: {session_tiles:?}"
-            );
-        }
+        assert!(
+            session_tiles.contains(&"*sequencer*".to_string()),
+            "second plain Tab should restore *sequencer*: {session_tiles:?}"
+        );
     }
 
     fn toggle_current_track_expanded_for_layout_test(
@@ -30477,6 +30833,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_sequencer_track_clicks_select_visual_ranges() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        show_track_row_volume(&mut editor);
         set_full_grid_track_count(&mut editor, 8, 16);
         let mut group = regular_group_fixture(false);
         group.members = vec![1, 6];
@@ -30544,6 +30901,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_sequencer_header_controls_activate_target_track_before_mutating() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        show_track_row_volume(&mut editor);
         set_full_grid_track_count(&mut editor, 2, 16);
         editor.runtime_mut().run_reactive_cycle();
         editor.refresh_runtime_side_effects();
@@ -31301,6 +31659,7 @@ use panel_kinds_seed::*;
 
         let track_count = 10;
         let mut editor = full_grid_editor_for_scroll_tests();
+        show_step_track_column(&mut editor);
         // The retained layouts include the clip grid (off by default).
         editor.runtime_mut().eval_str("(setopt eseq.seq-core-state/mixer-show-clip-grid true)").unwrap();
         set_full_grid_track_count(&mut editor, track_count, 16);

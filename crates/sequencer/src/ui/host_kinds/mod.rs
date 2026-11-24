@@ -1280,6 +1280,7 @@ pub(crate) mod f {
     pub(crate) const SCENE_NAME: FieldKey = (SCENE, "name");
     pub(crate) const SCENE_ACTIVE: FieldKey = (SCENE, "active");
     pub(crate) const SCENE_QUEUED: FieldKey = (SCENE, "queued");
+    pub(crate) const SCENE_COLOR: FieldKey = (SCENE, "color");
     pub(crate) const SCENE_BANK: FieldKey = (SCENE, "bank");
 
     pub(crate) const BANK_INDEX: FieldKey = (BANK, "index");
@@ -1861,6 +1862,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::SCENE_NAME, ":string", Model),
     (f::SCENE_ACTIVE, ":bool", Model),
     (f::SCENE_QUEUED, ":bool", Model),
+    (f::SCENE_COLOR, ":int", Model),
     (f::SCENE_BANK, "bank", Model),
     (f::BANK_INDEX, ":int", Model),
     (f::BANK_BID, ":int", Model),

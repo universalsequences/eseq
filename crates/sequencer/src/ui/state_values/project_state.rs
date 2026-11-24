@@ -308,6 +308,34 @@ pub(crate) fn evaluate_project_scratch_on_ui_runtime(
     result
 }
 
+/// Before a save: the views rail's state, as `eseq.views/saved-state` gives
+/// it, printed for the project file. Left as it was when the views module is
+/// not loaded (a host without the Lisp UI).
+pub(crate) fn pull_views_state_into_project(editor: &mut Editor, app: &mut app::App) {
+    if let Ok(Some(value)) = editor.runtime_mut().eval_str("(eseq.views/saved-state)") {
+        app.editor.views_state = eseqlisp::vm::format_lisp_value(&value);
+    }
+}
+
+/// After a project opened (or a new one started): hand the saved views back
+/// to `eseq.views/restore-state`, nil when the project carries none.
+pub(crate) fn push_project_views_to_ui(editor: &mut Editor, app: &app::App) {
+    let state = app.editor.views_state.trim();
+    let source = if state.is_empty() {
+        "(eseq.views/restore-state nil)".to_string()
+    } else {
+        // The state is a printed list of plain values: quoted, it reads back.
+        format!("(eseq.views/restore-state '{state})")
+    };
+    if let Err(error) = editor.runtime_mut().eval_str(&source) {
+        // Tolerated: a host without the views module, or a state this
+        // version cannot read. The project still opens, on Main.
+        eprintln!("metal_seq: views were not restored: {error:?}");
+        let _ = editor.runtime_mut().eval_str("(eseq.views/restore-state nil)");
+    }
+    editor.refresh_runtime_side_effects();
+}
+
 pub(crate) fn pull_named_scratch_buffer_into_project(editor: &Editor, app: &mut app::App) {
     let Some(buffer) = editor
         .buffers
@@ -856,5 +884,49 @@ mod sound_icon_tests {
             r#"{"instrument_type":"custom","instrument_name":"a"},{"instrument_type":"custom","instrument_name":"b"}"#,
         );
         assert_eq!(sound_preset_icon(&rack), "sampler");
+    }
+}
+
+#[cfg(test)]
+mod views_state_tests {
+    /// `ProjectFile::views` is `eseq.views/saved-state` printed, and comes
+    /// back to `restore-state` as a quoted literal: what is printed has to
+    /// read back as the same value (strings quoted, keywords kept, empty
+    /// lists still lists or nil).
+    #[test]
+    fn a_printed_views_state_reads_back_quoted() {
+        let mut runtime = eseqlisp::runtime::Runtime::new();
+        let state = runtime
+            .eval_str(
+                r#"(list 1
+                     (list (list "view-1" "View 1" (list :rows 0.7 "*jaki 1*" 0.3 "*mixer*")))
+                     (list)
+                     (list (list "view-1" "Mix desk"))
+                     (list "view-1")
+                     (list)
+                     1)"#,
+            )
+            .expect("build state")
+            .expect("a value");
+        let printed = eseqlisp::vm::format_lisp_value(&state);
+        let back = runtime
+            .eval_str(&format!("'{printed}"))
+            .expect("the printed state reads back")
+            .expect("a value");
+        assert_eq!(eseqlisp::vm::format_lisp_value(&back), printed);
+        let check = |runtime: &mut eseqlisp::runtime::Runtime, source: String| {
+            let value = runtime.eval_str(&source).expect("eval").expect("a value");
+            eseqlisp::vm::format_lisp_value(&value)
+        };
+        assert_eq!(
+            check(&mut runtime, format!("(= (first (nth (first (nth '{printed} 1)) 2)) :rows)")),
+            "true",
+            "the body's split keyword survives"
+        );
+        assert_eq!(
+            check(&mut runtime, format!("(nth (first (nth '{printed} 3)) 1)")),
+            "\"Mix desk\"",
+            "strings come back as strings"
+        );
     }
 }

@@ -106,6 +106,10 @@ const TILE_TAB_CLOSE_RESERVED_WIDTH: f32 = 3.6;
 /// Columns the icon chip plus its gap to the label take from the label.
 const TILE_TAB_ICON_RESERVED_WIDTH: f32 = 3.7;
 const TILE_TAB_ICON_GAP: f32 = 1.2;
+/// A tab taller than the strip's own: how much further in its chip sits, and
+/// the extra columns kept between the chip and the label for a stack.
+const TILE_TAB_TALL_LEFT_NUDGE: f32 = 0.25;
+const TILE_TAB_TALL_STACK_ROOM: f32 = 0.7;
 /// Below this many columns of label room a tab shows no label at all.
 const TILE_TAB_MIN_LABEL_WIDTH: f32 = 1.5;
 
@@ -573,11 +577,23 @@ pub fn tile_tab_layout_in(
         tab_right - TILE_TAB_PAD_RIGHT * pad_scale
     };
     let mut content_left = tab_rect.col + TILE_TAB_PAD_LEFT * pad_scale;
-    let icon_width = TILE_TAB_ICON_RESERVED_WIDTH.min((content_right - content_left).max(0.0));
+    // The icon chip is sized from the tab's height, so a tab taller than the
+    // strip's own (a `tab` widget given a `:height`) reserves it more room.
+    let icon_scale = (tab_rect.height / TILE_TAB_STRIP_HEIGHT).max(1.0);
+    // A taller tab (a view strip's) also sets its chip a little further in,
+    // and leaves room after it for the chips stacked behind, which fan out
+    // to its right.
+    let tall = icon_scale > 1.0;
+    if tall {
+        content_left += TILE_TAB_TALL_LEFT_NUDGE * pad_scale;
+    }
+    let stack_room = if tall { TILE_TAB_TALL_STACK_ROOM } else { 0.0 };
+    let icon_width = (TILE_TAB_ICON_RESERVED_WIDTH * icon_scale + stack_room)
+        .min((content_right - content_left).max(0.0));
     let icon_slot = Rect {
         row: tab_rect.row,
         col: content_left,
-        width: (icon_width - TILE_TAB_ICON_GAP).max(0.0),
+        width: (icon_width - TILE_TAB_ICON_GAP * icon_scale - stack_room).max(0.0),
         height: tab_rect.height,
     };
     content_left += icon_width;

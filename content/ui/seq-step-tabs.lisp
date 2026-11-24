@@ -40,6 +40,7 @@
         seq-patcher-learn-buffer
         seq-registered-step-tabs
         instance-tabs-as-views
+        opened-instance
         full-width-instance-tabs
         def-full-width-kind
         full-width-kind?
@@ -57,6 +58,8 @@
         seq-visible-main-panel-buffer
         seq-main-step-tile-layout-spec
         seq-refresh-step-tabs-if-present
+        seq-sync-step-strip-footers
+        seq-attach-step-strip
         seq-register-step-sequencer-tab
         seq-register-script-step-sequencer-tab
         seq-register-source-tab
@@ -275,9 +278,33 @@
         :hide-status true :border-radius (eseq.seq-core-state/radius 12) :border-width seq-tile-border-width :background-color :buffer-bg :min-width 25)
       (list :buf buffer :hide-status true :border-radius (eseq.seq-core-state/radius 12) :border-width seq-tile-border-width :background-color :buffer-bg :min-width 25))))
 
+;; The step strip (*step-strip*, ui/effects/step-buffer.lisp) is the footer
+;; of every step view in the main tile: *sequencer* and each registered
+;; step-sequencer tab (a package's grid). Source tabs (code) and instance
+;; tabs (a kind's own view) get none.
+(def seq-attach-step-strip (buffer)
+  ;; The strip's one row (its hairline and
+  ;; eseq.effects.track-panels/strip-item-height), growing to fit the lock
+  ;; list the padlock opens under it.
+  (set-buffer-footer buffer "*step-strip*" :rows :auto :min-rows 1.78 :max-rows 8))
+
+(def seq-step-strip-tab? (tab)
+  (not (or (seq-source-step-tab? tab) (seq-instance-step-tab? tab))))
+
+(def seq-sync-step-strip-footers ()
+  (do
+    (seq-attach-step-strip "*sequencer*")
+    (for-each
+      (lambda (tab)
+        (if (seq-step-strip-tab? tab)
+          (seq-attach-step-strip (seq-step-tab-buffer tab))
+          (set-buffer-footer (seq-step-tab-buffer tab) nil)))
+      seq-registered-step-tabs)))
+
 (def seq-refresh-step-tabs-if-present ()
   (let ((tabs (seq-main-step-tabs)))
     (do
+      (seq-sync-step-strip-footers)
       (if (> (len tabs) 1)
         (do
           (set-window-tabs-for "*sequencer*" tabs)
@@ -365,10 +392,16 @@
         (seq-unregister-step-sequencer-tab buffer)
         true))))
 
+;; The module the host last opened (a new one, or Open on an existing one),
+;; as (list id label buffer serial): ui/views.lisp goes to its view.
+(defstate opened-instance nil)
+
 ;; Open (reopening a closed tab if needed) and select an instance's view.
 (def seq-open-instance-tab (id label buffer)
   (do
     (if (= (seq-instance-tab-buffer id) nil) (seq-register-instance-tab id label buffer) nil)
+    (set! opened-instance
+      (list id label buffer (+ 1 (if opened-instance (nth opened-instance 3) 0))))
     (seq-select-main-step-tab-by-buffer buffer)))
 
 (def seq-select-main-step-tab-by-buffer (buffer)

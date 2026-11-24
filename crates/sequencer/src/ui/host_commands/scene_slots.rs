@@ -1,6 +1,6 @@
 use crate::*;
 
-pub(super) const COMMANDS: &[&str] = &["scene-slot-history-write", "apply-scene-transpose"];
+pub(super) const COMMANDS: &[&str] = &["scene-slot-history-write", "apply-scene-transpose", "set-scene-color"];
 
 pub(super) fn handle(
     name: &str,
@@ -9,6 +9,22 @@ pub(super) fn handle(
     editor: &mut Editor,
     _ctx: &mut LoopCtx<'_>,
 ) {
+    if name == "set-scene-color" {
+        let scene = extract_usize_from_payload(&payload, "scene");
+        let color = extract_usize_from_payload(&payload, "color")
+            .filter(|color| *color < sequencer::track_color::TRACK_COLOR_PALETTE.len());
+        match (scene, color) {
+            (Some(scene), Some(color)) => {
+                if let Err(error) = app.apply_scene_color(scene, color) {
+                    editor.handle_host_event(HostEvent::Error(error));
+                }
+            }
+            _ => editor.handle_host_event(HostEvent::Error(
+                "Set scene color requires a scene and a palette index".to_string(),
+            )),
+        }
+        return;
+    }
     if name == "apply-scene-transpose" {
         match apply_scene_transpose_host_command(app, &payload) {
             Ok(_) => {

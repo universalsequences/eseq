@@ -233,6 +233,7 @@ pub(super) fn handle(
                 editor.handle_host_event(HostEvent::Status(error));
             }
             push_project_scratch_to_named_buffer(&mut editor, &app);
+            push_project_views_to_ui(&mut editor, &app);
             if let Err(error) =
                 evaluate_project_scratch_on_ui_runtime(&mut editor, &app)
             {
@@ -313,6 +314,7 @@ pub(super) fn handle(
             }
             let _ = current_track_for_app(&mut app, &current_track);
             pull_named_scratch_buffer_into_project(&editor, &mut app);
+            pull_views_state_into_project(&mut editor, &mut app);
             let requested_name = if let Value::Map(ref map) = payload {
                 map.get("name").and_then(|cell| match &*cell.borrow() {
                     Value::String(name) => Some(name.clone()),

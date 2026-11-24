@@ -57,6 +57,7 @@ pub(crate) struct ProjectCapture {
     record_armed: Vec<bool>,
     instances: crate::project::ProjectInstances,
     grooves: Vec<crate::project::ProjectGroove>,
+    views: String,
     track_lane_rosters: Vec<crate::process::TrackLaneRoster>,
     track_order: Vec<crate::sequencer::TrackId>,
     audio_inputs: Vec<crate::audio_input::ProjectAudioInput>,
@@ -1402,6 +1403,7 @@ impl App {
         self.set_reverb_param_unrecorded(2, 0.3);
 
         self.current_project_name = None;
+        self.editor.views_state.clear();
         self.editor.scratch_buffer.clear();
         self.editor.scratch_cursor = (0, 0);
         self.editor.scratch_runtime = None;
@@ -3164,6 +3166,7 @@ impl App {
             },
             instances: self.instances.clone(),
             grooves: self.grooves.clone(),
+            views: self.editor.views_state.clone(),
             // Scene-independent per-track process slot rosters (eseq-53y7).
             track_lane_rosters: {
                 let rosters = (0..self.tracks.len())
@@ -3510,6 +3513,7 @@ impl ProjectCapture {
             scene_parked_instances,
             instances: self.instances,
             grooves: self.grooves,
+            views: self.views,
             take_pools,
             track_sounds,
             track_lane_rosters: self.track_lane_rosters,
@@ -4940,6 +4944,7 @@ impl App {
             audio_inputs,
             instances,
             grooves,
+            views,
         } = pending.project;
         let bank = pending.built_patterns;
         let bus_pattern_bank = pending.built_bus_patterns;
@@ -5411,6 +5416,7 @@ impl App {
             .evaluated_buffer
             .unwrap_or_else(|| scratch.buffer.clone());
         self.editor.scratch_buffer = scratch.buffer;
+        self.editor.views_state = views;
         self.editor.scratch_cursor = (scratch.cursor_row, scratch.cursor_col);
         self.editor.scratch_runtime = None;
         // Instances before the scratch replays: their kinds register as the
@@ -7149,6 +7155,7 @@ mod tests {
             scene_parked_instances: Vec::new(),
             instances: crate::project::ProjectInstances::default(),
             grooves: Vec::new(),
+            views: String::new(),
             version: project::project_file_version(),
             name: "test".to_string(),
             bpm: 120,

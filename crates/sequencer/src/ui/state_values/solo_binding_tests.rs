@@ -84,6 +84,7 @@ fn bound_kind_states<'a>(
 #[test]
 fn mute_and_solo_only_repaint_through_kinds() {
     let mut editor = full_grid_editor_for_scroll_tests();
+    show_track_row_volume(&mut editor);
     apply_sequencer_perf_pattern(&mut editor, 8, 64, 0);
     let mut group = regular_group_fixture(false);
     group.members = vec![1, 2];

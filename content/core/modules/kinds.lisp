@@ -1505,6 +1505,7 @@
          (name   :string)
          (active :bool   :doc "The playing scene")
          (queued :bool   :doc "Waiting for a quantized launch")
+         (color  :int    :doc "Its launcher color: an index into the track palette, -1 when it has none; host-command set-scene-color sets it")
          (bank   bank)))
 
 (def-kind bank

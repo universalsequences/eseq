@@ -8,10 +8,10 @@ impl HostKinds {
     /// (identity never falls back to position; nothing changed then).
     pub(super) fn sync_scene_model(&mut self, pusher: &mut Pusher<'_>, app: &app::App) -> bool {
         let (scene_rows, bank_rows, current) = app.state.with_project_scenes(|project| {
-            let scenes: Vec<(u64, String)> = project
+            let scenes: Vec<(u64, String, Option<usize>)> = project
                 .scenes
                 .iter()
-                .map(|scene| (scene.id.0, scene.name.clone()))
+                .map(|scene| (scene.id.0, scene.name.clone(), scene.scene_slots.color_index()))
                 .collect();
             let banks: Vec<(u64, Option<String>, usize)> = project
                 .scene_banks()
@@ -20,7 +20,7 @@ impl HostKinds {
                 .collect();
             (scenes, banks, project.current_scene)
         });
-        let scene_model: Vec<u64> = scene_rows.iter().map(|(id, _)| *id).collect();
+        let scene_model: Vec<u64> = scene_rows.iter().map(|(id, _, _)| *id).collect();
         let bank_model: Vec<u64> = bank_rows.iter().map(|(id, _, _)| *id).collect();
         if !distinct(&scene_model) || !distinct(&bank_model) {
             return false;
@@ -68,6 +68,11 @@ impl HostKinds {
                 id,
                 f::SCENE_NAME,
                 Value::String(scene_rows[scene].1.clone()),
+            );
+            pusher.push(
+                id,
+                f::SCENE_COLOR,
+                number(scene_rows[scene].2.map_or(-1.0, |color| color as f64)),
             );
             pusher.push(id, f::SCENE_ACTIVE, Value::Bool(scene == current));
             pusher.push(id, f::SCENE_QUEUED, Value::Bool(queued == Some(scene)));

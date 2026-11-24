@@ -911,7 +911,8 @@ moves :drag-step per row instead (Shift is 10x) with :min/:max open unless given
 own precision (a semitone-snapped tuning that still takes cents); Shift drags freely. \
 When focused, typing digits starts an edit, Enter commits (or starts editing), Esc \
 cancels. :on-change receives one number, already clamped and snapped; \
-:on-release receives no arguments when a drag ends. :mode :slider draws a filled \
+:on-release receives no arguments when a drag ends; :on-press \
+is its twin, called when the pointer goes down on the picker. :mode :slider draws a filled \
 bar instead of the triangle; :noui true draws only the text. Colours: \
 :text-color, :background-color, :border-color, :fill-color (slider mode), \
 :tri-color, :edit-color; :corner-radius in pixels (default 12). :plock-active 1 \
@@ -960,6 +961,7 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
             "active",
             "on-change",
             "on-release",
+            "on-press",
             "plock-active",
             "plock-style",
             "plock-color-r",
@@ -1066,7 +1068,19 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
                 let mut state = get_state(node.widget_id);
                 state.editing = false;
                 set_state(node.widget_id, state);
-                MouseEventOutcome::Consume
+                // Gesture start: fire the optional on-press callback, the
+                // twin of on-release (a typed value fires neither).
+                if node
+                    .props
+                    .get("on-press")
+                    .is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false)))
+                {
+                    MouseEventOutcome::Dispatch(WidgetEvent::Custom(Value::Keyword(
+                        "press".to_string(),
+                    )))
+                } else {
+                    MouseEventOutcome::Consume
+                }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let Some(Value::List(gesture_list)) = gesture else {
@@ -1223,7 +1237,21 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
         if matches!(value, Value::Nil) {
             return None;
         }
-        // :release sentinel = the drag gesture ended; route to on-release.
+        // :press / :release sentinels = the pointer gesture began / ended;
+        // route to on-press / on-release.
+        if let Value::Keyword(keyword) = value
+            && keyword == "press"
+        {
+            let callback = node
+                .props
+                .get("on-press")
+                .filter(|v| !matches!(v, Value::Nil | Value::Bool(false)))
+                .cloned()?;
+            return Some(EventOutput {
+                callback,
+                args: Vec::new(),
+            });
+        }
         if matches!(value, Value::Keyword(keyword) if keyword == "release") {
             let callback = node
                 .props
