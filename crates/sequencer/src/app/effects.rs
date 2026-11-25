@@ -10961,6 +10961,32 @@ mod tests {
         graph.process_block();
     }
 
+    /// User report 2026-11-24: soloing a group or drum rack silenced the whole
+    /// project. The Mix is a `BusChannelState` with real graph nodes in the
+    /// running engine, and no bus solo ever lists it as audible, so the solo
+    /// push muted the master output along with the unrelated buses.
+    #[test]
+    fn a_bus_solo_never_mutes_the_mix() {
+        use crate::sequencer::BusId;
+        let graph = TestLiveGraph::new("bus-solo-keeps-mix-open", 64, 44_100, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        let bass = app.graph_controller().add_blank_sampler_track().expect("bass track");
+        let lead = app.graph_controller().add_blank_sampler_track().expect("lead track");
+        let group_bus = app.group_tracks_recorded(vec![bass, lead]).expect("tracks should group");
+        assert!(app.buses.iter().any(|bus| bus.id == BusId::MIX), "the Mix is a bus channel");
+        assert!(app.solo_muted_buses().is_empty(), "no solo mutes nothing");
+
+        let index = app.buses.iter().position(|channel| channel.id == group_bus).expect("bus");
+        app.buses[index].solo = true;
+        app.push_solo_mutes();
+
+        let muted = app.solo_muted_buses();
+        assert!(!muted.contains(&BusId::MIX), "the soloed group still reaches the output");
+        assert!(!muted.contains(&group_bus));
+        assert!(muted.contains(&BusId::DEFAULT_A), "an unrelated bus is muted");
+        graph.process_block();
+    }
+
     #[test]
     fn bus_output_routing_is_scene_scoped_cycle_safe_and_undoable() {
         use crate::project::BusOutput;

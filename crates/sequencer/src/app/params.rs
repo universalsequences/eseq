@@ -441,13 +441,25 @@ impl App {
         self.push_bus_solo_mutes();
     }
 
+    /// Buses a bus solo silences: every bus outside `solo_audible_buses`,
+    /// except the Mix. The Mix is the final sum every audible bus drains
+    /// into — it has no `BusOutput` edge pointing at it, so the destination
+    /// walk never reaches it — and muting it silences the whole project,
+    /// soloed group included.
+    pub(crate) fn solo_muted_buses(&self) -> Vec<crate::sequencer::BusId> {
+        if !self.buses.iter().any(|bus| bus.solo) {
+            return Vec::new();
+        }
+        let audible = self.solo_audible_buses();
+        self.buses
+            .iter()
+            .map(|bus| bus.id)
+            .filter(|id| *id != BusId::MIX && !audible.contains(id))
+            .collect()
+    }
+
     pub(super) fn push_bus_solo_mutes(&self) {
-        let has_solo = self.buses.iter().any(|bus| bus.solo);
-        let audible = if has_solo {
-            self.solo_audible_buses()
-        } else {
-            Vec::new()
-        };
+        let muted = self.solo_muted_buses();
         for channel in &self.buses {
             let Some(nodes) = self
                 .graph
@@ -457,7 +469,7 @@ impl App {
             else {
                 continue;
             };
-            let muted_by_solo = has_solo && !audible.contains(&channel.id);
+            let muted_by_solo = muted.contains(&channel.id);
             unsafe {
                 crate::audiograph::params_push_wrapper(
                     self.graph.lg.0,
