@@ -15,7 +15,7 @@
 ;; The one exception is `cursor-step` — see its pin below.
 (module eseq.seq-core-state)
 
-(import eseq.kinds :refer (buses selection transport))
+(import eseq.kinds :refer (buses tracks selection transport))
 
 (export track-range-in-order
         selected-bus
@@ -43,6 +43,7 @@
         bus-highlight
         bus-selected-ref
         group-selected-ref
+        track-selected-ref
         mixer-clip-area-height
         mixer-panel-height
         effective-clip-stop-row-height
@@ -195,6 +196,18 @@
   (let ((b g.bus))
     (if b (bus-selected-ref b) false)))
 
+;; A track draws selected (its mixer strip, its sequencer row, its
+;; arrangement lane) only while a track owns the selection: with a bus or
+;; group selected (the *fx* panel shows its effects) none does, though the
+;; current track is still the one keys act on.
+(def-kind track-highlight
+  :key (track)
+  :state ((selected false)))
+
+(def track-selected-ref (t)
+  (let ((h (track-highlight t)))
+    (if h #'h.selected false)))
+
 ;; A named effect-buffer returning nil is inert (the *plock-sync* precedent):
 ;; it owns the churn-prone reads so no visible surface has to.
 (effect-buffer "*sel-sync*"
@@ -207,6 +220,12 @@
           ;; that rerun finds every field current and writes nothing.
           (when (and h (not (= h.selected lit))) (set! h.selected lit))))
       (buses))
+    (for-each
+      (lambda (t)
+        (let ((h (track-highlight t))
+              (lit (and (not bus-active) t.in-selection)))
+          (when (and h (not (= h.selected lit))) (set! h.selected lit))))
+      (tracks))
     nil))
 
 ;; Mixer sizing knob (content-tiers spec: customize tier). Every strip in

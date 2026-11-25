@@ -59,7 +59,7 @@
 ;; before the transport body runs.
 (import eseq.scene-banks :refer (scene-viewed-bank view-scene-bank! view-new-scene-bank!
                                  show-all-tracks toggle-show-all-tracks!))
-(import eseq.view-kit :refer (open-menu! menu-of nothing listed? rgb-part))
+(import eseq.view-kit :refer (open-menu! menu-of nothing listed? rgb-part palette-color-names))
 (import eseq.kinds :refer (transport master engine song project scenes banks launch! roll-rate-options
                            delete-scene! launch-quantize-options record-quantize-options))
 (import eseq.menus :as menus)
@@ -611,14 +611,14 @@
   (if (= active 1)
     (sdf/layer
       
-      (sdf/fill (sdf/rounded-rect (* 0.75 height) (* 0.75 height) 0.8)
+      (sdf/fill (sdf/rounded-rect (* 0.65 height) (* 0.65 height) 0.5)
         (material
           :lighting (lighting :edge-min -0.1015 :edge-max 0.9413
             :light (vec3 -0.31 -0.851 1.3) :shininess 51.0)
           :color
           (eseq.materials/color-cell :arrangement-return-base :black)
           ))      
-      (sdf/fill (sdf/rounded-rect (* 0.72 height) (* 0.72 height) 0.8)
+      (sdf/fill (sdf/rounded-rect (* 0.62 height) (* 0.62 height) 0.47)
         (material
           :lighting (lighting :edge-min -0.1015 :edge-max 0.9413
             :light (vec3 -0.31 -0.851 1.3) :shininess 51.0)
@@ -626,17 +626,17 @@
           (+  (* 0.8 (eseq.materials/color-cell :arrangement-return-base :arrangement-return-base)) (rgba 0 0 0 0.2))
           ))
       (sdf/fill
-        (let ((p1x -0.62) (p1y -0.34) (p2x -0.62) (p2y 0.34) (p3x -0.10) (p3y 0.0))
+        (let ((p1x -0.54) (p1y -0.3) (p2x -0.54) (p2y 0.3) (p3x -0.09) (p3y 0.0))
           (let ((d1 (- (* (- p2x p1x) (- y p1y)) (* (- p2y p1y) (- x p1x))))
               (d2 (- (* (- p3x p2x) (- y p2y)) (* (- p3y p2y) (- x p2x))))
               (d3 (- (* (- p1x p3x) (- y p3y)) (* (- p1y p3y) (- x p3x)))))
             (max (max d1 d2) d3)))
         (material :color :arrangement-return-fg))
-      (sdf/fill (sdf/translate 0.38 -0.28 (sdf/rounded-rect 0.28 0.055 0.03))
+      (sdf/fill (sdf/translate 0.33 -0.24 (sdf/rounded-rect 0.24 0.05 0.03))
         (material :color :arrangement-return-fg))
-      (sdf/fill (sdf/translate 0.38 0.0 (sdf/rounded-rect 0.28 0.055 0.03))
+      (sdf/fill (sdf/translate 0.33 0.0 (sdf/rounded-rect 0.24 0.05 0.03))
         (material :color :arrangement-return-fg))
-      (sdf/fill (sdf/translate 0.38 0.28 (sdf/rounded-rect 0.28 0.055 0.03))
+      (sdf/fill (sdf/translate 0.33 0.24 (sdf/rounded-rect 0.24 0.05 0.03))
         (material :color :arrangement-return-fg)))
     (rgba 0 0 0 0)))
 
@@ -835,12 +835,6 @@
       (when (and (listed? s (scenes)) (listed? b (banks)))
         (host-command "move-scene-to-scene-bank" (dict :scene s.index :bank-id b.bid))))))
 
-;; The names of the track palette's colors, in `seq-track-palette` order
-;; (as the mixer's Color menu lists them).
-(def scene-color-names
-  (list "Pink" "Orange" "Yellow" "Green" "Teal" "Sky"
-        "Blue" "Violet" "Magenta" "Red" "Aqua" "Lime"))
-
 (def set-menu-scene-color (i)
   (let ((s scene-bank-menu.scene))
     (set! scene-bank-menu.open false)
@@ -860,7 +854,7 @@
     (apply menu-item "Color"
       :key "scene-color-menu" :icon :swatch
       (each (range 0 (len palette)) |i|
-        (menu-item (nth scene-color-names i)
+        (menu-item (nth palette-color-names i)
           :key (str "scene-color-" i)
           :icon :swatch :icon-color (nth palette i)
           :checked (if s (= s.color i) false)
@@ -1586,12 +1580,23 @@
 (def titlebar-playback ()
   (subtree :key "titlebar-playback"
     (h-stack :gap 0.1 :align :center
+      (box :debug-name "titlebar-stop-button"
+        :width 2.97 :on-click |x y r| (transport-stop)
+        (stop-icon :width 2.97 :height 2.03))
       (box :width 2.97 :on-click |x y r| (toggle! transport.playing)
         (play-icon :width 2.97 :height 2.03 :active #'transport.playing))
       ;; Right-click: record quantize.
       (box :width 2.97 :on-click |x y r| (toggle! transport.recording)
         :on-right-click (lambda (event) (open-menu! record-quantize-menu event))
-        (rec-icon :width 2.97 :height 2.03 :active #'transport.recording)))))
+        (rec-icon :width 2.97 :height 2.03 :active #'transport.recording))
+      ;; Back to Arrangement: lit while a manual launch overrides the
+      ;; arrangement; a click hands the latched lanes back. Always laid
+      ;; out, so lighting it does not move the row.
+      (box :debug-name "titlebar-back-to-arrangement"
+        :width 2.97 :height 2.03
+        :style transport-icon-style
+        :on-click |x y r| (when song.manual-latch (set! song.manual-latch false))
+        (back-to-arrangement-icon :width 2.97 :height 2.03 :active #'song.manual-latch)))))
 
 ;; The scenes panel: the playing scene's name, the viewed bank's pads (one
 ;; "add" pad after the last) and the banks.
@@ -1941,11 +1946,18 @@
           :ar (nth a 0) :ag (nth a 1) :ab (nth a 2))))
     (if (bank-full? b) (nothing) (box :width scene-pad-width :height scene-pad-mark-height))))
 
-;; The pads over their playing marks.
+;; The widest pad row any bank has: the panel keeps this width whichever
+;; bank is viewed, so switching banks moves nothing around it.
+(def scene-pad-row-widest ()
+  (reduce |w x| (max w (scene-pad-row-cells x)) 0 (banks)))
+
+;; The pads over their playing marks, at the left of the widest bank's room.
 (def scene-pads (b)
-  (v-stack :key "titlebar-scene-pads-stack" :gap 0.1
-    (scene-pad-row b)
-    (scene-pad-marks b)))
+  (box :key "titlebar-scene-pads-room"
+    :width (scene-pad-row-widest) :h-align :start
+    (v-stack :key "titlebar-scene-pads-stack" :gap 0.1
+      (scene-pad-row b)
+      (scene-pad-marks b))))
 
 (def bank-letter (b) (substring b.label 0 1))
 
@@ -1958,24 +1970,31 @@
       (str (scene-name s) " → " (scene-name target))
       (scene-name s))))
 
-;; The banks as letters: the viewed one on a chip, the one that holds the
-;; playing scene in the active color. Right-click a letter for Rename and
-;; Delete; "+" adds a bank.
+;; The banks as letters. The chip and the bright letter mean one thing: the
+;; bank being viewed. The bank that holds the playing scene has a small bar
+;; under its letter, whichever bank is viewed. Right-click a letter for
+;; Rename and Delete; "+" adds a bank.
 (def bank-letters (viewed)
   (h-stack :key "rail-bank-letters" :gap 0.2 :align :center
     (each (banks) |b|
       (box :key (str "rail-bank-" b.bid)
         :debug-name (str "rail-bank-" b.index)
         :width 2.2 :height 0.9 :corner-radius 6
-        :background-color (if (= b.index viewed.index) :mixer-strip-bg '(rgba 0 0 0 0))
+        :background-color (if (= b.index viewed.index) :mixer-strip-selected-bg '(rgba 0 0 0 0))
         :on-click (lambda (event) (view-scene-bank! b))
         :on-right-click (lambda (event)
                           (view-scene-bank! b)
                           (open-scene-bank-ops-menu event))
-        (label (bank-letter b)
-          :font-size 10 :width :fill :height :fill :h-align :center :v-align :center
-          :color (if b.playing :control-on-bg (if (= b.index viewed.index) :fg :fg-muted))
-          :bg :transparent)))
+        (v-stack :gap 0 :width :fill :height :fill :align :center
+          ;; Keeps the letter on the "+" beside it: the bar takes the bottom.
+          (box :width 0.1 :height 0.08)
+          (label (bank-letter b)
+            :font-size 10 :width :fill :height 0.72 :h-align :center :v-align :center
+            :color (if (= b.index viewed.index) :fg :fg-muted)
+            :bg :transparent)
+          (box :debug-name (if b.playing "rail-bank-playing" "rail-bank-idle")
+            :width 0.7 :height 0.1 :corner-radius 1
+            :background-color (if b.playing :control-on-bg '(rgba 0 0 0 0))))))
     (box :key "rail-bank-add" :debug-name "rail-bank-add"
       :width 2.2 :height 0.9 :corner-radius 6
       :on-click (lambda (event) (select-scene-bank "New bank"))

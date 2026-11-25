@@ -8,7 +8,13 @@
 (module eseq.view-kit)
 
 (export open-menu! menu-of menu-tree nothing listed? index-of find without named prop-if
-        bare-text rgb-part color-rgba dimmed dimmed-part track-color-part)
+        bare-text rgb-part color-rgba dimmed dimmed-part track-color-part
+        palette-color-names)
+
+;; The names of the track palette's colors, in `seq-track-palette` order.
+(def palette-color-names
+  (list "Pink" "Orange" "Yellow" "Green" "Teal" "Sky"
+        "Blue" "Violet" "Magenta" "Red" "Aqua" "Lime"))
 
 ;; m's context menu opens at the pointer event's grid point.
 (def open-menu! (m event)

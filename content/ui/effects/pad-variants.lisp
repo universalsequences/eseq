@@ -157,7 +157,7 @@
     p.label))
 
 (def pad-cell-width 3.55)
-(def pad-cell-height 1.3)
+(def pad-cell-height 1.5)
 
 (def pad-cell (t g note)
   (let ((p (pad-at g note))
@@ -165,27 +165,35 @@
     (if (= p nil)
       ;; empty: a new variant of this member lands here
       (box :key (str "pad-variant-cell-" note)
-        :width pad-cell-width :height pad-cell-height :corner-radius 4 :padding 0
-        :background-color :mixer-control-bg :border-color :transparent
+        :width pad-cell-width :height pad-cell-height :corner-radius 10 :padding 0
+        :background-color :bg :border-color :transparent
         :on-click |x y r| (add-variant! t g note)
         (label (str "+ " (pad-note-label note)) :font-size 7.5 :color :dimmer :bg :transparent
           :h-align :center :v-align :center :width :fill))
       (if (= p.track t)
         (box :key (str "pad-variant-cell-" note)
-          :width pad-cell-width :height pad-cell-height :corner-radius 4 :padding 0
+          :width pad-cell-width :height pad-cell-height :corner-radius 10 :padding 0
           :background-color (if (> p.variant 0) (pad-variant-rgb p.variant) :mixer-strip-selected-border)
           :border-color (if focused :fg :transparent)
+          ;; the whole cell lights while this pad sounds (bound: no
+          ;; re-render per hit)
+          :selected #'p.triggered
+          :selected-background-color :fg
+          :selected-border-color (if focused :fg :transparent)
           :on-click |x y r| (focus! note)
-          ;; lights white while this pad sounds (bound: no re-render per hit)
           (label (pad-cell-label p) :font-size 8 :color :black :bg :transparent
-            :active #'p.triggered :active-color :white
             :h-align :center :v-align :center :width :fill))
         ;; another member's pad: shown for orientation, not editable here
         (box :key (str "pad-variant-cell-" note)
-          :width pad-cell-width :height pad-cell-height :corner-radius 4 :padding 0
+          :width pad-cell-width :height pad-cell-height :corner-radius 10 :padding 0
           :background-color :fx-panel-header-bg :border-color :transparent
-          (label (str (substring p.track.name 0 4) " " p.label) :font-size 7 :color :dimmer
-            :active #'p.triggered :active-color :white
+          ;; dimmer than this member's own pads, but it still shows the hit
+          :selected #'p.triggered
+          :selected-background-color :dim
+          :selected-border-color :transparent
+          ;; by its member's name: the note alone does not say whose it is
+          (label (substring p.track.name 0 8) :font-size 7 :color :dimmer
+            :active #'p.triggered :active-color :black
             :bg :transparent :h-align :center :v-align :center :width :fill))))))
 
 (def pad-grid (t g page)
@@ -226,16 +234,17 @@
       (box :width 0 :height 0)
       (let ((plain t.pad) (g t.pad.group))
         (let ((page (grid-page plain))
-              (focused (member-pad-at pad-variant-view.note)))
+            (focused (member-pad-at pad-variant-view.note)))
           (box :width 16.4 :background-color :black :corner-radius 16 :padding 1
-            (v-stack :debug-name "pad-variant-control-panel" :width 15.4 :gap 0.3 :padding 0.3
+            (v-stack :debug-name "pad-variant-control-panel" :width 15.4 :gap 0.1 :padding 0.3
+              (box :background-color :mixer-strip-bg :corner-radius 10 :padding 0.2
               (h-stack :key "pad-variant-header" :gap 0.35 :height 1.2 :align :center :width :fill
-                (button "<" :width 1.6 :height 1.1 :padding 0 :font-size 10
+                (button "<" :width 1.6 :height 1.1 :padding 0 :font-size 10 :background-color :mixer-strip-bg
                   :on-click |x y r| (shift-page plain -1))
                 (label (str (pad-note-label (pad-cell-note page 12)) "–"
-                            (pad-note-label (pad-cell-note page 3)))
+                    (pad-note-label (pad-cell-note page 3)))
                   :font-size 10 :width 5 :h-align :center :color :dim :bg :transparent)
-                (button ">" :width 1.6 :height 1.1 :padding 0 :font-size 10
-                  :on-click |x y r| (shift-page plain 1)))
+                (button ">" :width 1.6 :height 1.1 :padding 0 :font-size 10 :background-color :mixer-strip-bg
+                  :on-click |x y r| (shift-page plain 1))))
               (pad-grid t g page)
               (focus-strip focused))))))))

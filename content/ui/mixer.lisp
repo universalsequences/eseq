@@ -36,13 +36,18 @@
 ;; transport strip is viewing (scene-banks spec 10.1).
 (import eseq.scene-banks :refer (scene-viewed-bank scene-viewed-bank-id scene-viewed-bank-label clip-in-viewed-bank?
                                  bank-tracks))
-(import eseq.view-kit :refer (open-menu! menu-of nothing listed? index-of prop-if bare-text
+(import eseq.view-kit :refer (open-menu! menu-of nothing listed? index-of prop-if bare-text palette-color-names
                               rgb-part color-rgba track-color-part find))
 (import eseq.kinds :refer (track tracks buses groups routes graphs selection master project
+                           delete-rack-clip!
                            mod-in-level mod-out-signal launch-cell! stop-track-cell! launch-rack-clip! silence-rack! save-rack-clip-as!
                            convert-rack-to-clips!))
 
 (export render-order
+        render-item
+        group-container
+        bus-strip
+        select-group
         display-buses
         group-bus?
         main-bus
@@ -81,6 +86,10 @@
         activate-track-control
         clear-delete-target
         track-context-menu
+        clip-pad-context-menu
+        clip-pad-menu
+        clip-pad-menu-action
+        delete-track-pattern-cell
         bus-meter
         track-meter
         mod-port-row
@@ -163,6 +172,31 @@
       (box :width :fill :height extra :bg :transparent)
       nil)))
 
+;; ── A mixer panel's own style ──
+;; The factory *mixer* draws its strips at the fixed heights above. A mixer
+;; panel of its own (the `mixer` kind, alez.mixer) passes the strip functions
+;; a style `mx` instead, a dict:
+;;   :clips    whether each strip shows its clip pads
+;;   :devices  whether it shows its device chain instead
+;; A styled strip fills the height it is given: it is the compact strip (no
+;; clip grid, its fixed spacers) with one slot that takes whatever height is
+;; left, where the clip grid would be. Every strip kind has that slot in the
+;; same place, so meters, buttons and labels stay level at any height. The
+;; slot holds the strip's clip pads or its devices. nil is the factory look.
+(def compact-in? (mx) (if mx true (compact?)))
+
+(def strip-height-in (mx stock) (if mx :fill stock))
+
+;; The slot of a styled strip that takes the height left over. :shrink is
+;; what makes a v-stack take its overflow out of it: content that fills
+;; measures as tall as the whole strip, and the fixed controls under it must
+;; keep their room.
+(def fill-slot (&rest body)
+  (apply box (append (list :width :fill :flex 1 :shrink 1 :bg :transparent) body)))
+
+(def mx-clips? (mx) (if (and mx (get mx :clips)) true false))
+(def mx-devices? (mx) (if (and mx (get mx :devices)) true false))
+
 ;; ── View state ──
 
 ;; The strip context menu: where it opened and its target, a track or a
@@ -201,11 +235,6 @@
   (list (dict :id :rename :label "Rename" :icon :pencil)
         (dict :id :duplicate :label "Duplicate" :icon :clips)))
 
-;; The names of the track palette's colors, in `seq-track-palette` order.
-(def palette-color-names
-  (list "Pink" "Orange" "Yellow" "Green" "Teal" "Sky"
-        "Blue" "Violet" "Magenta" "Red" "Aqua" "Lime"))
-
 ;; A "Color" submenu: one row per palette color, its swatch drawn in the
 ;; color and the target's `current` color checked.
 (def color-menu-action (current)
@@ -219,6 +248,36 @@
                          :icon :swatch :icon-color c
                          :checked (= c current))))
                (range 0 (len palette))))))
+
+;; "Save to Collection…" in two steps of the command palette: pick a color,
+;; then name it. Saving puts the target as it stands (a track as a Sound, a
+;; drum rack as a kit) into that color's collection of the browser; an empty
+;; name field saves it under its own name.
+(def collect-menu-action
+  (dict :id :collect :label "Save to Collection…" :icon :save))
+
+(def save-to-collection (t g name color)
+  (if g
+    (host-command "save-rack-as-kit"
+      (dict :group-id g.gid :name name :scenes (list) :overwrite false :color color))
+    (host-command "save-track-to-collection"
+      (dict :track t.index :name name :color color))))
+
+(def collection-name-prompt (t g color)
+  (let ((own (if g g.name t.name)))
+    (palette-prompt (str "Save to " (nth palette-color-names color))
+      :placeholder own
+      :submit-label "Save"
+      :on-submit (lambda (text) (save-to-collection t g (if (= text "") own text) color)))))
+
+(def save-to-collection-prompt (t g)
+  (palette-prompt "Save to Collection"
+    :placeholder "Choose a color"
+    :choices (let ((palette (seq-track-palette)))
+               (map (lambda (i) (dict :label (nth palette-color-names i) :value i
+                                      :swatch (nth palette i)))
+                    (range 0 (len palette-color-names))))
+    :on-submit (lambda (text color) (collection-name-prompt t g color))))
 
 (def group-menu-actions
   (list
@@ -407,6 +466,7 @@
           (path payload.path))
       (clear-delete-target)
       (match event.drag-type
+        "kit" (eseq.drum-rack-v2/drop-kit-new-rack event)
         "sound"
         (if path
           (host-command "add-track-from-sound" (dict :path path))
@@ -421,9 +481,12 @@
 ;; Drag a track badge onto a group container -> add it to that group (first
 ;; when it is already a member); a group dropped there moves its block to
 ;; that group's place (eseq-ssd6).
+;; A kit dropped on a drum rack's container replaces that rack's kit.
 (def drop-track-into-group (event g)
   (clear-delete-target)
-  (eseq.drum-rack-v2/drop-reorder-on-group event g))
+  (if (eseq.drum-rack-v2/kit-drop? event)
+    (eseq.drum-rack-v2/drop-kit-on-rack event g)
+    (eseq.drum-rack-v2/drop-reorder-on-group event g)))
 
 ;; Drag a track badge onto the "Drop samples here" zone -> remove it from its group.
 (def drop-track-out-of-group (event)
@@ -452,8 +515,10 @@
       (eseq.drum-rack-v2/drop-reorder-on-track event (track event.target.track)))
     (drop-resource-on-track event)))
 
+;; A kit cannot replace a track: dropped on one, it adds a new drum rack.
 (def drop-resource-on-track (event)
   (match event.drag-type
+    "kit" (eseq.drum-rack-v2/drop-kit-new-rack event)
     "sound" (eseq.browser/drop-sound-on-track event)
     "instrument" (eseq.browser/drop-sound-on-track event)
     "instrument-preset" (eseq.browser/drop-sound-on-track event)
@@ -608,99 +673,6 @@
         (material :color (+ (* inner (rgba (- 1.0 glow) (- 1.0 glow) (- 1.0 glow) 1.0))
                             (* outer (rgba glow glow glow 0.0))))))))
 
-(defwidget track-pattern-cell-bg
-  :width 0.88 :height 0.38
-  :paint-margin 0.04
-  :state (active assigned override selected skip-outer track-r track-g track-b wash)
-  :shader
-  ;; wash 1 (a rack's clip cells) pulls the glass toward the theme's
-  ;; :rack-cell-wash by its alpha, like the rack pads, and stays opaque.
-  (let ((wash-k (* wash (dot :rack-cell-wash (vec4 0 0 0 1))))
-      (track-col (rgba track-r track-g track-b 1.0))
-      (track-r (if (= active 1) (* 1.10 track-r) track-r))
-      (track-g (if (= active 1) (* 1.1 track-g) track-g))
-      (track-b (if (= active 1) (* 1.1 track-b) track-b))
-      (outer (if (= selected 1)
-          (rgba 0.94 0.96 1.0 1.0)
-          (if (= active 0)  
-            (rgba (* track-r 0.2) (* track-g 0.2) (* track-b 0.2) 1)
-            (rgba track-r track-g track-b 1.0)
-            )))
-      (middle (if (= active 0) 
-          (rgba track-r track-g track-b 1.0)
-          (rgba track-r track-g track-b 1.0)
-          ))
-      (inner (if (= active 0)
-          (rgba (* track-r 0.1) (* track-g 0.1) (* track-b 0.1) 1)
-          (rgba (* track-r 0.8) (* track-g 0.8) (* track-b 0.8) 1)
-          ))
-      (outer (if (= selected 1) outer
-          (+ (* (mix outer :rack-cell-wash wash-k) (vec4 1 1 1 0)) (vec4 0 0 0 1))))
-      (middle (+ (* (mix middle :rack-cell-wash wash-k) (vec4 1 1 1 0)) (vec4 0 0 0 1)))
-      (inner (+ (* (mix inner :rack-cell-wash wash-k) (vec4 1 1 1 0)) (vec4 0 0 0 1))))
-    ;; The play triangle moved into the sound-glyph shader (it must sit ON TOP
-    ;; of the glyph; this background always draws underneath it). Liveness
-    ;; comes from the host play-key store (sync_pattern_cell_glyph_frames),
-    ;; and patch-less patterns still get an empty glyph frame published, so
-    ;; every active cell renders the glyph-drawn triangle — no bg fallback.
-    (sdf/layer
-      (sdf/fill (sdf/rounded-rect width height 0.3)
-        (material :color (if (= skip-outer 1) :transparent outer))
-        )
-      (sdf/fill (sdf/rounded-rect (* width 0.93) (* height 0.93) 0.2)
-        (material 
-          :lighting (lighting 
-            :light (vec3 3.0 -0.1 3.5) :shininess 83
-            :edge-max 3.8 :edge-min -0.1)
-          :color 
-          (eseq.materials/color-cell
-            middle
-            (* 2 outer)
-            )
-          )        )
-      (sdf/fill (sdf/rounded-rect (* width (if (= active 1) 0.92 0.92))
-          (* (if (= active 1) 0.92 0.92) height) (if (= active 1) 0.2 0.22))
-        (material 
-          :lighting (lighting 
-            :light (vec3 2.0 1.1 1.5) :shininess 83
-            :edge-max 4.8 :edge-min -0.1)
-          :color 
-          (eseq.materials/color-cell
-            inner 
-            outer
-            )
-          )
-        ))
-    ))
-
-;; `track-pattern-cell-bg` for a cell whose quantized launch is pending:
-;; identical geometry (the sound glyph on top is untouched), but the ring
-;; blinks the track color toward white at the queued-scene-pill cadence
-;; until the boundary launch fires and the host swaps the background back.
-(defwidget track-pattern-cell-queued-bg
-  :width 0.88 :height 0.38
-  :paint-margin 0.04
-  :state (active assigned override selected track-r track-g track-b)
-  :animates true
-  :shader
-  (let ((pulse (+ 0.5 (* 0.5 (cos (* itime 5.4)))))
-      (blink-r (+ track-r (* pulse (- 1.0 track-r))))
-      (blink-g (+ track-g (* pulse (- 1.0 track-g))))
-      (blink-b (+ track-b (* pulse (- 1.0 track-b))))
-      (outer (rgba blink-r blink-g blink-b 1.0))
-      (middle (rgba blink-r blink-g blink-b 1.0))
-      (inner (if (= active 0)
-          (rgba 0.02 0.025 0.03 0.7)
-          (rgba 0.1 0.1 0.1 0.3))))
-    (sdf/layer
-      (sdf/fill (sdf/rounded-rect width height 0.3)
-        (material :color outer))
-      (sdf/fill (sdf/rounded-rect (* width 0.94) (* height 0.94) 0.2)
-        (material :color middle))
-      (sdf/fill (sdf/rounded-rect (* width (if (= active 1) 0.8 0.92))
-          (* (if (= active 1) 0.8 0.92) height) (if (= active 1) 0.1 0.22))
-        (material :color inner)))))
-
 ;; ── Clip grid ──
 
 ;; Launch cell c on its track, with the transport's launch quantization:
@@ -740,6 +712,99 @@
     (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
       (track-clip-stop-bar t))))
 
+;; ── A panel strip's filling slot ──
+;; See "A mixer panel's own style". With :clips, the same pad grid the
+;; factory strip has, as tall as the slot, over the clip-stop bar; with
+;; neither, empty. With :devices: the channel's chain, a pill
+;; each, the instrument first. A click selects
+;; the channel and turns the device panel to that device.
+(def device-row-chars 13)
+(def device-row-height 1.08)
+
+;; A device's slot, after a channel strip's inserts: a low rounded tile in
+;; the theme's :button-primary-bg, a touch lighter at the top; kind 3
+;; (bypassed) is :button-secondary-bg. Instruments and effects look alike:
+;; the instrument is told apart by its own slot above the effects.
+(defwidget device-pill-bg
+  :width 1 :height 1
+  :state (kind)
+  :paint-margin 0.08
+  :shader
+  (let ((__base (if (= kind 3) :button-secondary-bg :button-primary-bg))
+        (__deep (mix __base (rgba 0.0 0.0 0.0 1.0) (if (= kind 3) 0.10 0.30)))
+        (__lit (mix __base (rgba 0.0 0.0 0.0 1.0) (if (= kind 3) 0.0 0.16)))
+        (__up (- 1.0 (/ (+ y height) (* 2.0 height)))))
+    (sdf/paint (sdf/rounded-rect width height 0.38) (mix __deep __lit __up))))
+
+(def device-pill-kind (d)
+  (if (not d.enabled) 3 (if (= d.role "instrument") 1 2)))
+
+(def device-pill (key d on-open)
+  (box :key (str key "-dev-" d.did)
+    :debug-name "mixer-device-row"
+    :width :fill :height device-row-height :padding 0.07
+    :on-click (lambda (event) (on-open d))
+    (box :width :fill :height (- device-row-height 0.14)
+      :background "device-pill-bg" :kind (device-pill-kind d)
+      (apply label (substring d.name 0 (name-chars device-row-chars))
+        :key (str key "-dev-label-" d.did)
+        :width :fill :font-size 9 :h-align :center :v-align :center
+        :color (if d.enabled :button-primary-fg :dim)
+        bare-text))))
+
+;; The recessed well a strip's slots sit in.
+(def device-well-color '(rgba 0 0 0 0.2))
+
+;; The instrument in a slot of its own, then the effects in a well that
+;; takes the rest of the height (and scrolls past it).
+(def device-list (key devices on-open)
+  (let ((instruments (filter (lambda (d) (= d.role "instrument")) devices))
+        (effects (filter (lambda (d) (not (= d.role "instrument"))) devices)))
+    (v-stack :key (str key "-devices") :gap 0.3 :width :fill :height :fill
+      (box :height 0.05)
+      (if (> (len instruments) 0)
+        (box :key (str key "-instrument-well") :width :fill :padding 0.14
+          :corner-radius (eseq.seq-core-state/radius 10) :background-color device-well-color
+          (v-stack :gap 0 :width :fill
+            (each instruments |d| (device-pill key d on-open))))
+        nil)
+      (box :key (str key "-effect-well") :width :fill :flex 1 :shrink 1 :padding 0.14
+        :align :top
+        :corner-radius (eseq.seq-core-state/radius 10) :background-color device-well-color
+        (scroll :key (str key "-device-scroll") :width :fill :height :fill
+          (v-stack :gap 0 :width :fill
+            (each effects |d| (device-pill key d on-open))))))))
+
+(def open-track-device (t d)
+  (select-track t)
+  (reveal-widget "*fx*" (if (>= d.slot 0) (str "audio-fx-panel-" d.slot "-") "")))
+
+(def open-bus-device (b d)
+  (select-bus b)
+  (reveal-widget "*fx*" (str "bus-fx-panel-" b.index "-" d.slot "-")))
+
+(def track-device-list (t)
+  (subtree :key (str "mixer-track-devices-" t.index)
+    (device-list (str "mixer-track-" t.index) t.devices
+      (lambda (d) (open-track-device t d)))))
+
+(def bus-device-list (b)
+  (subtree :key (str "mixer-bus-devices-" b.index)
+    (device-list (str "mixer-bus-" b.index) b.devices
+      (lambda (d) (open-bus-device b d)))))
+
+(def track-fill-slot (t mx)
+  (if (mx-devices? mx)
+    (fill-slot (track-device-list t))
+  (if (mx-clips? mx)
+    (v-stack :gap 0 :width :fill :flex 1 :shrink 1
+      (fill-slot
+        (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
+          (track-pattern-cell-grid t :fill)))
+      (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
+        (track-clip-stop-bar t 1.0)))
+    (fill-slot))))
+
 ;; ── Clip stop ──
 
 ;; The clip-stop glyph: a filled square half the button's height, lit
@@ -772,9 +837,10 @@
 ;; `enabled` (a bool, or a binding such as #'t.clip-playing so a launch
 ;; repaints the glyph without re-rendering) dims the button while false;
 ;; `on-stop` checks the live state itself, so a dimmed button is inert.
-(def clip-stop-bar (key enabled on-stop)
+(def clip-stop-bar (key enabled on-stop &optional (rows nil))
   (let ((k (clip-cell-scale))
-        (bar (clip-stop-row-height))
+        ;; `rows`: a styled strip's bar, shown whatever the factory mixer does.
+        (bar (if rows rows (clip-stop-row-height)))
         (row (min (* 1.0 k) bar))
         (h (* 0.95 row)))
     (box :width :fill :height bar :align :top
@@ -795,69 +861,119 @@
 ;; (`t.clip-playing`: a cell is `active`, its effective pattern with a session
 ;; override included and not silenced), whatever the current scene assigns.
 ;; Bound, so a launch repaints it without re-rendering the bar.
-(def track-clip-stop-bar (t)
+(def track-clip-stop-bar (t &optional (rows nil))
   (clip-stop-bar (str "track-clip-stop-" t.index)
     #'t.clip-playing
     (lambda ()
       (when t.clip-playing
         (activate-track-control)
-        (stop-track-cell! t)))))
+        (stop-track-cell! t)))
+    rows))
 
-(def track-pattern-cell-grid (t)
+;; ── Clip pads ──
+;; A clip's launch pad, flat like the transport's scene pads: its colour
+;; (cr cg cb) pulled down at rest and at full strength (ar ag ab) while it
+;; plays, drawn a little inside its cell (the cell keeps the grid's size, so
+;; the stop button under a column lines up with it). That is the only mark a pad carries: the delete target (the pad
+;; last clicked) is not drawn, since it is the pad that then plays.
+(defwidget clip-pad-bg
+  :width 1 :height 1
+  :state (active cr cg cb ar ag ab)
+  :paint-margin 0.1
+  :shader
+  (let ((rest (rgba cr cg cb 1)))
+    (sdf/fill (sdf/rounded-rect (* 0.92 width) (* 0.82 height) 0.18)
+      (material :color
+        (if (> active 0)
+          (rgba ar ag ab 1)
+          (if hit/hover (+ rest (rgba 0.12 0.12 0.12 0)) rest))))))
+
+;; A queued clip's pad: pulsing between the two until its launch lands.
+(defwidget clip-pad-queued-bg
+  :width 1 :height 1
+  :state (active cr cg cb ar ag ab)
+  :paint-margin 0.1
+  :animates true
+  :shader
+  (let ((pulse (+ 0.5 (* 0.5 (cos (* itime 5.4))))))
+    (sdf/fill (sdf/rounded-rect (* 0.92 width) (* 0.82 height) 0.18)
+      (material :color (mix (rgba cr cg cb 1) (rgba ar ag ab 1) pulse)))))
+
+;; Color c as (r g b) scaled by `k` and lifted toward white by `lift`.
+(def clip-pad-rgb (c k lift)
+  (map (lambda (i) (+ (* k (rgb-part c i) (- 1 lift)) lift)) (range 3)))
+
+;; The pad props of a clip of color c: `active` binds its playing look.
+(def clip-pad-props (c active queued)
+  (let ((rest (clip-pad-rgb c 0.5 0.0))
+        (lit (clip-pad-rgb c 1.0 0.45)))
+    (list
+      :background (if queued "clip-pad-queued-bg" "clip-pad-bg")
+      :active active
+      :cr (nth rest 0) :cg (nth rest 1) :cb (nth rest 2)
+      :ar (nth lit 0) :ag (nth lit 1) :ab (nth lit 2))))
+
+;; A pad's right-click menu: on track clip `cell` or rack clip `clip` (the
+;; other one nil). Delete lives here; a pad draws no delete target.
+(def-kind clip-pad-menu
+  :key ()
+  :state ((open false)
+          (at :point :default nil)
+          (cell cell :default nil)
+          (clip rack-clip :default nil)))
+
+(def open-clip-pad-menu (event c rc)
+  (set! clip-pad-menu.cell c)
+  (set! clip-pad-menu.clip rc)
+  (open-menu! clip-pad-menu event))
+
+;; The menu's action on its clip, while that clip still exists.
+(def clip-pad-menu-action (on-cell on-clip)
+  (lambda (event)
+    (let ((c clip-pad-menu.cell)
+          (rc clip-pad-menu.clip))
+      (set! clip-pad-menu.open false)
+      (if rc
+        (when (and rc.group (listed? rc rc.group.clips)) (on-clip rc))
+        (when (and c c.track (listed? c c.track.cells)) (on-cell c))))))
+
+(def delete-track-pattern-cell (c)
+  (host-command "delete-track-pattern" (dict :track c.track.index :pattern-id c.pid)))
+
+;; Mounted once per mixer buffer, beside the strip menu.
+(def clip-pad-context-menu ()
+  ;; Its own subtree, its items built only while open: opening it re-renders
+  ;; no strip.
+  (subtree :key "mixer-clip-pad-menu"
+    (apply menu-of clip-pad-menu
+      (if clip-pad-menu.open
+        (list
+          (menu-item "Launch" :key "clip-pad-menu-launch"
+            :on-select (clip-pad-menu-action launch-track-pattern launch-rack-clip!))
+          (menu-separator :key "clip-pad-menu-sep")
+          (menu-item "Delete" :key "clip-pad-menu-delete"
+            :on-select (clip-pad-menu-action delete-track-pattern-cell delete-rack-clip!)))
+        (list)))))
+
+(def track-pattern-cell-grid (t &optional (height nil))
   (let ((cells (viewed-bank-track-pattern-cells t))
-        (k (clip-cell-scale))
-        (c t.color))
-    (box :width :fill :height (clip-area-height) :align :top :bg :black :background-color :buffer-bg
+        (k (clip-cell-scale)))
+    (box :width :fill :height (if height height (clip-area-height)) :align :top
       (scroll
       (grid :cols 6 :col-width (* 2.0 k) :row-height (* 1.0 k) :align :center
         (each cells |cell|
-          (box
-            :key (str "track-pattern-cell-" t.index "-" cell.pid)
-            :drag-type (str "track-pattern-" t.tid)
-            :drag-modifier :none
-            :drag-payload (dict :track t.index :track-id t.tid :pattern-id cell.pid)
-            :width (* 1.90 k) :height (* 0.95 k)
-            :padding (* 0.35 k)
-            :bg :transparent
-            :background (if cell.queued
-              "track-pattern-cell-queued-bg"
-              "track-pattern-cell-bg")
-            :active #'cell.active
-            :assigned #'cell.assigned
-            :override #'cell.override
-            :selected #'cell.selected
-            ;; Dimmed so the sound glyph on top carries the cell's identity;
-            ;; the launch/selection states still read through the shader.
-            :track-r (* 0.65 (rgb-part c 0))
-            :track-g (* 0.65 (rgb-part c 1))
-            :track-b (* 0.65 (rgb-part c 2))
-            :on-click (lambda (event) (launch-track-pattern cell))
-            ;; The pattern's bound sound, as its palette glyph (host feed:
-            ;; sync_pattern_cell_glyph_frames). The tuned shader styling is
-            ;; the widget default (TUNING_PROPS); the substrate body tints
-            ;; with the track color so cells keep their track identity.
-            (sound-glyph
-              :key (str "cell-glyph-" t.index "-" cell.pid)
-              :source (str "pattern-glyph:track:" t.index ":pattern:" cell.pid)
-              ;; Quantize to a coarse virtual-pixel grid: the mixer shows ~50
-              ;; glyphs at once, so the palette's hi-def gooey rendering reads
-              ;; as noise at this size. Odd count keeps a cell centered.
-              :pixelate 2
-              :edge-soft 0.1
-              :white-damp 0
-              :height-in 0.1
-              :height-out -0.08
-              :height-amp 3
-              :diffuse 0.05
-              :rim-width 0.1
-              ;; Leave the active launch mark visually dominant: its host-
-              ;; driven play state shrinks and dims only the identity glyph.
-              :play-glyph-padding 0.14
-              :play-glyph-opacity 0.4
-              :play-color :white
-              :tint-r (* 0.1 (rgb-part c 0))
-              :tint-g (* 0.1 (rgb-part c 1))
-              :tint-b (* 0.1 (rgb-part c 2))))))))))
+          (apply box
+            (append
+              (list
+                :key (str "track-pattern-cell-" t.index "-" cell.pid)
+                :drag-type (str "track-pattern-" t.tid)
+                :drag-modifier :none
+                :drag-payload (dict :track t.index :track-id t.tid :pattern-id cell.pid)
+                :width (* 1.90 k) :height (* 0.95 k)
+                :on-click (lambda (event) (launch-track-pattern cell))
+                :on-right-click (lambda (event) (open-clip-pad-menu event cell nil)))
+              (clip-pad-props t.color #'cell.active cell.queued)))))))))
+
 
 ;; ── Mod ports ──
 
@@ -1033,8 +1149,8 @@
           (lambda () (select-bus b))
           (bus-meter b))))))
 
-(def bus-meter-control (b is-group)
-  (bus-meter-control-with-spacer b is-group (if (compact?) 0.2 4.2)))
+(def bus-meter-control (b is-group &optional (mx nil))
+  (bus-meter-control-with-spacer b is-group (if (compact-in? mx) 0.2 4.2)))
 
 ;; ── Track strips ──
 
@@ -1167,7 +1283,7 @@
   (apply box
     (append
       (list :width width :height height
-            :selected #'t.in-selection
+            :selected (eseq.seq-core-state/track-selected-ref t)
             :muted #'t.audible
             :background-color :mixer-strip-muted-bg
             :selected-background-color :mixer-strip-selected-bg
@@ -1186,7 +1302,8 @@
   (list :key (str "mixer-strip-drop-" t.index)
         :drop-hover-border-color :mixer-strip-selected-border
         ;; Plus the reorder drags (eseq-ssd6): a label or group dropped here.
-        :drop-types (eseq.drum-rack-v2/with-reorder-drop-types (track-drop-types t))
+        :drop-types (eseq.drum-rack-v2/with-reorder-drop-types
+                      (eseq.drum-rack-v2/track-kit-drop-types t (track-drop-types t)))
         :drop-meta (dict :kind "track" :track t.index)
         :on-drop (lambda (event) (drop-on-track event))
         :on-click (lambda (event) (track-click event t select-track))
@@ -1196,18 +1313,21 @@
 ;; the buttons, the mod ports and the label. Everything that changes while
 ;; mixing or playing is a binding, so only the label, the clip grid and the
 ;; mod ports ever re-render (a rename, a launch, a patch).
-(def track-strip (t)
+(def track-strip (t &optional (mx nil))
   ;; Grouped strips drop the output dropdown, so they are shorter to avoid
   ;; dead space at the bottom inside the group container.
-  (track-frame t track-strip-width (if t.group (grouped-strip-height) (strip-height)) 2 12
+  (track-frame t track-strip-width
+    (strip-height-in mx (if t.group (grouped-strip-height) (strip-height))) 2 12
     (track-strip-props t)
-    (v-stack :gap 0.18 :width :fill
+    (v-stack :gap 0.18 :width :fill :height (if mx :fill nil)
       (box :height 0.001)
       ;; Grouped tracks drop the output dropdown (their output is the group
       ;; bus); the container provides the color above. A small spacer keeps
       ;; the pattern grid aligned with loose strips.
       (if t.group nil (track-output-dropdown t))
-      (if (compact?) nil (track-pattern-grid t))
+      (if mx
+        (track-fill-slot t mx)
+        (if (compact?) nil (track-pattern-grid t)))
       
       (box :width :fill
         (h-stack :gap 0 :align :center :width :fill
@@ -1351,19 +1471,27 @@
     (strip-button "R" #'t.armed :color :black :active-bg arm-color
       :on-click (lambda (event) (activate-track-control) (toggle! t.armed)))))
 
-(def module-strip (t)
-  (track-frame t track-strip-width (if t.group (grouped-strip-height) (strip-height)) 2 12
+(def module-strip (t &optional (mx nil))
+  (track-frame t track-strip-width
+    (strip-height-in mx (if t.group (grouped-strip-height) (strip-height))) 2 12
     (track-strip-props t)
     (v-stack :gap 0.18 :width :fill :height :fill
       ;; Holds the output dropdown's place: the clip grid stays level with
       ;; the other strips'.
-       (if t.group nil (box :width :fill :height 1.0 :bg :transparent))
-      (if (compact?) nil (track-pattern-grid t))
-      (box :width :fill :flex 1)
+      (if t.group
+        (if mx (box :height 0.001) nil)
+        (box :width :fill :height 1.0 :bg :transparent))
+      ;; In a panel the strip is tall: the jacks and the buttons sit at the
+      ;; bottom, the buttons level with every other strip's (the spacer under
+      ;; them is the port row a track strip has there).
+      (if mx
+        (track-fill-slot t mx)
+        (if (compact?) nil (track-pattern-grid t)))
+      (if mx nil (box :width :fill :flex 1))
       (module-jacks t)
       (subtree :key (str "mixer-v2-strip-buttons-" t.index)
         (module-strip-buttons t))
-      (box :width :fill :flex 1)
+      (if mx (box :width :fill :height 0.8) (box :width :fill :flex 1))
       (subtree :key (str "mixer-v2-strip-label-" t.index)
         (strip-label t)))))
 
@@ -1407,12 +1535,13 @@
       (if (listed? g (groups))
         (append
           (if g.rack (rack-group-menu-actions g) group-menu-actions)
+          (if g.rack (list collect-menu-action) (list))
           (list (color-menu-action g.color)))
         (list))
       (if (and t (listed? t (tracks)))
         (append
           track-menu-actions
-          (list (color-menu-action t.color))
+          (list collect-menu-action (color-menu-action t.color))
           (if t.group
             (list (dict :id :ungroup-track :label "Ungroup track" :icon :ungroup))
             (list))
@@ -1439,6 +1568,7 @@
       :ungroup-track (host-command "remove-track-from-group" (dict :track t.index))
       :ungroup (host-command "ungroup-tracks" (dict :group-id g.gid))
       :export-kit (eseq.browser/enter-kit-save g)
+      :collect (save-to-collection-prompt t g)
       :move-sequencer-into-rack
       (host-command "move-sequencer-into-rack"
         (dict :group-id g.gid
@@ -1453,12 +1583,17 @@
       :kit-off (eseq.drum-rack-v2/set-kit-in-viewed-bank! g false)
       _ nil)))
 
-(def track-context-menu ()
+;; `extra`, when given, returns menu items to add after the strip's own (a
+;; mixer panel's settings).
+(def track-context-menu (&optional (extra nil))
   ;; Build the items only while the menu is open: a closed menu must not
   ;; pay for its rows on every mixer render.
   (apply menu-of strip-menu
-    (each (if strip-menu.open (track-menu-rows (track-context-menu-actions) nil) (list)) |row|
-      row)))
+    (if strip-menu.open
+      (append
+        (each (track-menu-rows (track-context-menu-actions) nil) |row| row)
+        (if extra (cons (menu-separator :key "strip-menu-extra-sep") (extra)) (list)))
+      (list))))
 
 ;; The menu's sections, in the order the actions list them: naming and
 ;; clips, the modules a rack could own, its kit, grouping, colour. A rule
@@ -1467,7 +1602,7 @@
   (list (list :move-sequencer-into-rack :detach-sequencer)
         (list :export-kit :kit-on :kit-off)
         (list :ungroup :ungroup-track :group)
-        (list :color-menu)))
+        (list :collect :color-menu)))
 
 (def track-menu-section (id)
   ;; From 1: 0 is falsy, and `previous` is nil before the first row.
@@ -1578,12 +1713,14 @@
 (def collapsed-label (t)
   (str (eseq.kinds/track-number t) " " (substring t.name 0 3)))
 
-(def track-collapsed-strip (t)
-  (track-frame t 4.7 (collapsed-strip-height) 2 10 (track-strip-props t)
-    (v-stack :gap 0.42 :align :center
+(def track-collapsed-strip (t &optional (mx nil))
+  (track-frame t 4.7 (strip-height-in mx (collapsed-strip-height)) 2 10 (track-strip-props t)
+    (v-stack :gap 0.42 :align :center :height (if mx :fill nil)
       ;; Spacer absorbs the clip-area growth so the meter stays level with
       ;; the full strips' meters.
-      (box :width :fill :height (max 0 (+ 3.45 (- (clip-area-height) 4.0))) :bg :transparent)
+      (if mx
+        (fill-slot)
+        (box :width :fill :height (max 0 (+ 3.45 (- (clip-area-height) 4.0))) :bg :transparent))
       (track-meter-control t)
       (strip-button "M" #'t.muted :key (str "track-collapsed-mute-" t.index) :width 3.65
         :on-click (lambda (event) (activate-track-control) (toggle! t.muted)))
@@ -1663,9 +1800,9 @@
     "Delete" (delete-key)
     _ false))
 
-(def bus-strip (b)
+(def bus-strip (b &optional (mx nil))
   (box :key (str "bus-strip-" b.index)
-    :width bus-strip-width :height (bus-strip-height)
+    :width bus-strip-width :height (strip-height-in mx (bus-strip-height))
     ;; Bound selection state (eseq-4jv): a raw `selected-bus` read here
     ;; re-rendered every bus strip on each selection.
     :selected (eseq.seq-core-state/bus-selected-ref b)
@@ -1683,18 +1820,20 @@
     :drop-meta (dict :kind "bus" :bus b.index)
     :on-drop (lambda (event) (drop-effect-on-bus event))
     :on-click (lambda (event) (select-bus b))
-    (v-stack :gap 0.25
+    (v-stack :gap 0.25 :height (if mx :fill nil)
       (bus-output-dropdown b)
-      (clip-growth-spacer)
+      (if mx
+        (if (mx-devices? mx) (fill-slot (bus-device-list b)) (fill-slot))
+        (clip-growth-spacer))
       (h-stack :gap 0.45 :align :center
-        (box :width 3.0 :height (if (compact?) 1.0 5.0))
-        (bus-meter-control b false))
-      (box :height (if (compact?) 0 2.8))
+        (box :width 3.0 :height (if (compact-in? mx) 1.0 5.0))
+        (bus-meter-control b false mx))
+      (box :height (if (compact-in? mx) 0 2.8))
       (bus-buttons b nil)
       ;; Mix/Main is the graph output and has no external modulation inputs.
       ;; Every other bus has the same four backend inputs used by group buses.
       (if (main-bus? b)
-        (box :height (if (compact?) 0 0.8))
+        (box :height (if (compact-in? mx) 0 0.8))
         (bus-mod-port-row b))
       (button (bus-label b)
         :part "mixer/bus-name" :bus b
@@ -1749,23 +1888,6 @@
   (select-group g)
   (set! g.delete-target true))
 
-;; Play glyph for a clip row: a rounded tile with a disclosure triangle that
-;; lights when the row is the clip the current scene plays.
-(defwidget rack-clip-play
-  :width 1.4 :height 1.4
-  :state (playing)
-  :paint-margin 0.4
-  :shader
-  (sdf/layer
-    (sdf/fill (sdf/rounded-rect width width 0.06)
-      (material :color (if playing (rgba 0 0 0 1) (rgba 1 1 1 0.35))))
-    (sdf/fill (sdf/scale 1.02 (sdf/disclosure-right))
-      (material :color (if (= playing 1)
-          (rgba 0.30 0.95 0.55 1.0)
-          (rgba 0.55 0.55 0.56 0.5))))))
-
-(def rack-clip-row-height 0.9)
-
 ;; Sized so column + the v-stack gap + the meter box equal the spacer-plus-
 ;; 8.1 meter box a clipless group strip has: the meters stay level. Past the
 ;; visible rows the list scrolls, following the playing clip the way the
@@ -1775,50 +1897,40 @@
 ;; The clip column and its stop bar: stop silences the rack in the current
 ;; scene (its clip pointer cleared), at the launch quantize boundary; dimmed
 ;; while the current scene plays no clip of it.
-(def rack-clip-area (g)
-  (v-stack :gap 0 :width :fill
-    (rack-clip-column g)
+(def rack-clip-area (g &optional (mx nil))
+  (v-stack :gap 0 :width :fill :height (if mx :fill nil)
+    (if mx (fill-slot (rack-clip-column g mx)) (rack-clip-column g))
     (subtree :key (str "mixer-rack-clip-stop-" g.gid)
       (clip-stop-bar (str "rack-clip-stop-" g.gid) (not (= g.rack-clip nil))
         (lambda ()
           (when g.rack-clip
             (activate-track-control)
-            (silence-rack! g)))))))
+            (silence-rack! g)))
+        (if mx 1.0 nil)))))
 
-(def rack-clip-column (g)
+(def rack-clip-cols 4)
+
+;; The rack's clips, as pads the size of its members' clip pads.
+(def rack-clip-column (g &optional (mx nil))
   (subtree :key (str "rack-clip-column-sub-" g.gid)
     (let ((playing g.rack-clip)
-        (row-bg (color-rgba g.color 1.0)))
+          (k (clip-cell-scale)))
       (box :key (str "rack-clip-column-" g.gid)
-        :width :fill :height (- (clip-area-height) 0.1) :align :top
-        :bg :black :background-color :buffer-bg
+        :width :fill :height (if mx :fill (- (clip-area-height) 0.1)) :align :top :padding 0.15
         (scroll :key (str "rack-clip-scroll-" g.gid) :width :fill :height :fill
-          :center-row (if playing (* playing.index (+ rack-clip-row-height 0.01)) -1)
-          :center-span rack-clip-row-height
-          (v-stack :gap 0.01
+          :center-row (if playing (* (floor (/ playing.index rack-clip-cols)) k) -1)
+          :center-span k
+          (grid :cols rack-clip-cols :col-width (* 2.0 k) :row-height (* 1.0 k) :align :center
             (each g.clips |rc|
-              (box :key (str "mixer-rack-clip-" g.gid "-" rc.cid)
-                :debug-name "mixer-rack-clip-cell"
-                :width :fill :height rack-clip-row-height :padding 0.01
-                :corner-radius 0
-                :active #'rc.active
-                :track-r (* 0.95 (rgb-part g.color 0))
-                :track-g (* 0.95 (rgb-part g.color 1))
-                :track-b (* 0.95 (rgb-part g.color 2))
-                :skip-outer 1
-                :background 
-                "track-pattern-cell-bg"
-                :on-click (lambda (event) (launch-rack-clip! rc))
-                (h-stack :gap 0.3 :align :center
-                  (box :width 0.2 )
-                  (rack-clip-play :playing #'rc.active)
-                  (apply label (substring rc.label 0 (name-chars 9))
-                    :key (str "mixer-rack-clip-label-" g.gid "-" rc.cid)
-                    :font-size 9 :h-align :left :v-align :center
-                    :active #'rc.active
-                    :active-color :black
-                    :color :white
-                    bare-text))))))))))
+              (apply box
+                (append
+                  (list
+                    :key (str "mixer-rack-clip-" g.gid "-" rc.cid)
+                    :debug-name "mixer-rack-clip-cell"
+                    :width (* 1.90 k) :height (* 0.95 k)
+                    :on-click (lambda (event) (launch-rack-clip! rc))
+                    :on-right-click (lambda (event) (open-clip-pad-menu event nil rc)))
+                  (clip-pad-props g.color #'rc.active false))))))))))
 
 ;; The group's own channel slot (collapse toggle + name) shown at the left of
 ;; the container, over the container color. It matches a bus strip's width so
@@ -1829,13 +1941,14 @@
 ;; The slot's v-stack gap, which its clip-growth spacer must know.
 (def group-header-slot-gap 0.175)
 
-(def group-header-slot (g)
+(def group-header-slot (g &optional (mx nil))
   (let ((b g.bus)
       (bus-idx (if b b.index -1))
-      ;; Compact mode has no clip area for the column to stand in.
-      (show-clips (and (not (compact?)) (has-clips? g))))
+      ;; Compact mode has no clip area for the column to stand in; a styled
+      ;; strip shows it in its filling slot.
+      (show-clips (and (if mx (mx-clips? mx) (not (compact?))) (has-clips? g))))
     (box :key (str "group-bus-strip-" bus-idx)
-      :width 10.2 :height (group-bus-strip-height)
+      :width 10.2 :height (strip-height-in mx (group-bus-strip-height))
       :corner-radius (eseq.seq-core-state/radius 12)
       :padding 0.1
       :background-color :mixer-strip-bg
@@ -1845,19 +1958,23 @@
         (list))
       :drop-meta (dict :kind "bus" :bus bus-idx)
       :on-drop (lambda (event) (drop-on-group-header event g))
-      (v-stack :gap group-header-slot-gap :align :center
+      (v-stack :gap group-header-slot-gap :align :center :height (if mx :fill nil)
         (box :height 0.01 :width 0)
         (bus-output-dropdown b)
         ;; Where a plain track strip shows its pattern grid, a clip-bearing
         ;; rack shows its clip run vertically (§6.2). Everything else keeps the
         ;; spacer that levels the meters.
-        (if show-clips (rack-clip-area g) (clip-growth-spacer :gap group-header-slot-gap))
+        (if mx
+          (if (and b (mx-devices? mx))
+            (fill-slot (bus-device-list b))
+            (if show-clips (fill-slot (rack-clip-area g mx)) (fill-slot)))
+          (if show-clips (rack-clip-area g) (clip-growth-spacer :gap group-header-slot-gap)))
         (if b
           (v-stack :gap 0.4 :align :center
-            (box :width :fill :height (if (compact?) 4.1 (if show-clips 3.9 8.1))
-              (if show-clips
+            (box :width :fill :height (if (compact-in? mx) 4.1 (if show-clips 3.9 8.1))
+              (if (and show-clips (not mx))
                 (bus-meter-control-with-spacer b true 0.0)
-                (bus-meter-control b true))))
+                (bus-meter-control b true mx))))
           (nothing))
         (if b
           (h-stack :gap 0.35 :align :left :padding 0.1 :width :fill
@@ -1927,10 +2044,10 @@
     (drop-effect-on-bus event)
     (drop-new-track-into-group event g)))
 
-(def track-strip-of (t)
+(def track-strip-of (t &optional (mx nil))
   (if t.collapsed
-    (track-collapsed-strip t)
-    (if t.module (module-strip t) (track-strip t))))
+    (track-collapsed-strip t mx)
+    (if t.module (module-strip t mx) (track-strip t mx))))
 
 ;; A group rendered as a real container: a colored box wrapping the group's
 ;; channel slot and its member strips, with a top spacer so the color shows
@@ -1940,10 +2057,10 @@
 ;; strip, so the way back on is always visible: its power dot turns the kit
 ;; back on in the viewed bank. A click elsewhere selects the kit and shows
 ;; its drum rack in *fx*; its menu has "Turn kit on in bank C".
-(def parked-kit-strip (g)
+(def parked-kit-strip (g &optional (mx nil))
   (box :key (str "parked-kit-strip-" g.gid)
     :debug-name "parked-kit-strip"
-    :width 4.7 :height (group-bus-strip-height)
+    :width 4.7 :height (strip-height-in mx (group-bus-strip-height))
     :corner-radius (eseq.seq-core-state/radius 16)
     :padding 0.3
     :background-color (color-rgba g.color 0.22)
@@ -1966,55 +2083,70 @@
         :color :dim
         bare-text))))
 
-(def group-container (g viewed)
+(def group-container (g viewed &optional (mx nil))
   (if (eseq.drum-rack-v2/kit-off-in-viewed-bank? g)
-    (parked-kit-strip g)
-    (live-group-container g viewed)))
+    (parked-kit-strip g mx)
+    (live-group-container g viewed mx)))
 
-(def live-group-container (g viewed)
+(def live-group-container (g viewed &optional (mx nil))
   (let ((c g.color))
     (box
+      :height (if mx :fill nil)
       :corner-radius (eseq.seq-core-state/radius 16)
       :padding 0.3
       ;; Selection is a bound state, not a computed color (eseq-4jv): the
       ;; selected look keeps a constant border width so it never relayouts.
       :selected (eseq.seq-core-state/group-selected-ref g)
-      :background-color (color-rgba c 0.78)
-      :selected-background-color (color-rgba c 1.0)
+      :background-color :mixer-strip-bg
+      :selected-background-color :mixer-strip-selected-bg
       :border-width 2
       :border-color :mixer-strip-border
       :selected-border-color :mixer-strip-selected-border
       :drop-hover-border-color :mixer-strip-selected-border
-      :drop-types eseq.drum-rack-v2/reorder-drag-types
+      :drop-types (if g.rack
+                    (eseq.drum-rack-v2/with-kit-drop-type eseq.drum-rack-v2/reorder-drag-types)
+                    eseq.drum-rack-v2/reorder-drag-types)
       :drop-meta (dict :kind "group" :gidx g.index)
       :on-drop (lambda (event) (drop-track-into-group event g))
       :on-click (lambda (event) (select-group g))
-      (h-stack :gap 0.0 :align :start
-        (group-header-slot g)
+      (h-stack :gap 0.0 :align (if mx :stretch :start) :height (if mx :fill nil)
+        (group-header-slot g mx)
         (if g.collapsed
           (nothing)
-          (v-stack :gap 0.0
-            (box :width :fill :height 0.85 :bg :transparent)
-            (h-stack :gap 0.1
+          (v-stack :gap 0.0 :height (if mx :fill nil)
+            (box :width :fill :height 0.75 :bg :transparent)
+            (h-stack :gap 0.1 :align (if mx :stretch :start) :flex (if mx 1 nil) :shrink (if mx 1 nil)
               ;; Only what the viewed bank uses (docs/rig-spec.md §9).
               (each (eseq.drum-rack-v2/bank-members g viewed) |t|
                 (subtree :key (str "mixer-v2-track-" t.index)
-                  (track-strip-of t)))
+                  (track-strip-of t mx)))
               ;; Child racks draw as their own container inside this block —
               ;; collapsed, that is a single header strip; expanded, the rack
               ;; header plus its members (docs/drum-rack-v2-spec.md).
               (each (eseq.drum-rack-v2/bank-racks g viewed) |child|
                 (subtree :key (str "mixer-v2-group-" child.gid)
-                  (group-container child viewed))))))))))
+                  (group-container child viewed mx))))
+            ;; A line in the group's color under its strips, at the
+            ;; container's bottom: what marks them as the group's, the
+            ;; container staying neutral. Inset from the sides, with a
+            ;; little room above and below it; it sits in the room the header slot
+            ;; leaves under the shorter member strips, so nothing grows.
+            (box :width :fill :height 0.3 :v-align :center :bg :transparent
+              (h-stack :width :fill :gap 0 :align :center
+                (box :width 0.8 :height 0.12)
+                (box :debug-name "mixer-group-line"
+                  :flex 1 :height 0.12 :corner-radius 2
+                  :background-color (color-rgba c 0.85))
+                (box :width 0.8 :height 0.12)))))))))
 
-(def render-item (item)
+(def render-item (item &optional (mx nil))
   (let ((g (get item :group))
         (t (get item :track)))
     (if g
       (subtree :key (str "mixer-v2-group-" g.gid)
-        (group-container g (get item :viewed)))
+        (group-container g (get item :viewed) mx))
       (subtree :key (str "mixer-v2-track-" t.index)
-        (track-strip-of t)))))
+        (track-strip-of t mx)))))
 
 (def sample-drop-zone ()
   (box :key "sample-drop-zone" :part "mixer/drop-zone"
@@ -2027,7 +2159,7 @@
     :corner-radius (eseq.seq-core-state/radius 16)
     :padding 0.5
     :align :center
-    :drop-types (list "sample" "instrument" "instrument-preset" "sound" "track-badge")
+    :drop-types (list "sample" "instrument" "instrument-preset" "sound" "kit" "track-badge")
     :drop-meta (dict :kind "new-sample-track")
     :on-drop (lambda (event) (drop-sample-new-track event))
     (label "Drop sounds here"
@@ -2116,7 +2248,7 @@
 ;; function, so a package can replace the strip-per-track view with its own
 ;; (e.g. a grid of compact channels) via (override eseq.mixer/mixer-body …).
 (def mixer-body ()
-  (h-stack :padding 0.75 :gap 1.5
+  (h-stack :padding 0.25 :gap 1.5
     (h-stack :gap 0.5
       (each (render-order) |item|
         (render-item item)))
@@ -2128,6 +2260,7 @@
             (nothing)
             (bus-strip b))))
       (track-context-menu)
+      (clip-pad-context-menu)
       (subtree :key "mixer-param-plock-menu" (pc/param-plock-context-menu "mixer")))))
 
 (effect-buffer "*mixer*"

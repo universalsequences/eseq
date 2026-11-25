@@ -25,6 +25,7 @@
 ;; need: they call `seq-visible-track-indices` and `sound-palette-panel`
 ;; while the buffer tree is being built. These two edges are the ordering
 ;; ui/main.lisp used to encode by listing those files above us.
+(import eseq.seq-core-state)
 (import eseq.track-collapse)
 (import eseq.audio-clip :refer (audio-track? song-region-copy song-region-paste
                                song-region-duplicate song-region-key))
@@ -3508,7 +3509,7 @@
       :drop-types eseq.drum-rack-v2/reorder-drag-types
       :drop-meta (dict :kind "track" :track i)
       :on-drop (lambda (event) (eseq.drum-rack-v2/drop-reorder-on-track event (track i)))
-      :selected #'t.in-selection
+      :selected (eseq.seq-core-state/track-selected-ref t)
       :background-color :buffer-bg
       :selected-background-color :mixer-strip-selected-bg
       (if (and (audio-track? t) (not (let ((h (arr-lane t.tid))) h.collapsed)))

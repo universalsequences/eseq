@@ -1,0 +1,11 @@
+{
+  "name": "alez/mixer",
+  "version": "1.0.0",
+  "entry": "alez.mixer.kind",
+  "kinds": [
+    {
+      "name": "mixer",
+      "module": "alez.mixer.kind"
+    }
+  ]
+}

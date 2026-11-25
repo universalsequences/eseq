@@ -578,14 +578,17 @@
 (def drop-on-track (event)
   (if (eseq.drum-rack-v2/reorder-drop? event)
     (eseq.drum-rack-v2/drop-reorder-on-track event (track-at (get (get event :target) :track)))
+    (if (eseq.drum-rack-v2/kit-drop? event)
+      (eseq.drum-rack-v2/drop-kit-new-rack event)
     (if (listed? (get event :drag-type) (list "sound" "instrument" "instrument-preset"))
       (eseq.browser/drop-sound-on-track event)
-      (drop-sample-on-track event))))
+      (drop-sample-on-track event)))))
 
 (def drop-new-track (event)
   (let ((payload (get event :payload))
         (path (get payload :path)))
     (match (get event :drag-type)
+      "kit" (eseq.drum-rack-v2/drop-kit-new-rack event)
       "sound" (if path
                 (host-command "add-track-from-sound" (dict :path path))
                 (status "Drop a Sound item, not a folder"))
@@ -1367,12 +1370,14 @@
 
 ;; Row `row`'s number beside a grid of `rows` rows (hidden for one row).
 (def row-label (row rows)
-  (box :height (track-row-label-height) :v-align :center
+  ;; The box holds the narrow column; the label takes no `:width` of its
+  ;; own, since a label given one cuts and fades its text to it.
+  (box :width 0.2 :height (track-row-label-height) :v-align :center
     (v-stack :gap 0
       (label (+ row 1)
         :color (if (> rows 1) :dim :buffer-bg)
         :v-align :center
-        :width 0.1 :bg :transparent :font-size 8)
+        :bg :transparent :font-size 8)
       (box :width 0.2 :height (* (track-row-label-height) 0.02)))))
 
 ;; Track t's step grid: 16 cells a row, the last row padded with plain
@@ -3399,10 +3404,10 @@
   (let ((i t.index))
     (box :width :fill
         :key (str "track-drop-" i)
-        :selected #'t.in-selection
+        :selected (eseq.seq-core-state/track-selected-ref t)
         :muted #'t.audible
         :background-color :mixer-strip-muted-bg
-        :selected-background-color :mixer-strip-selected-bg
+        :selected-background-color :mixer-strip-bg
         :muted-background-color :buffer-bg
         :border-width 2
         :corner-radius (eseq.seq-core-state/radius 10)
@@ -3410,7 +3415,8 @@
         :selected-border-color :mixer-strip-selected-border
         :muted-border-color :mixer-strip-border
         :drop-hover-border-color :mixer-strip-selected-border
-        :drop-types (eseq.drum-rack-v2/with-reorder-drop-types (sound-drop-types t))
+        :drop-types (eseq.drum-rack-v2/with-reorder-drop-types
+                      (eseq.drum-rack-v2/track-kit-drop-types t (sound-drop-types t)))
         :drop-meta (dict :kind "track" :track i)
         :on-drop (lambda (event) (drop-on-track event))
         :padding 0.0145
@@ -3457,12 +3463,12 @@
   :shader
   (let ((px (/ (+  x) design-px))
       (py (/ (- x y) design-px))
-      (mottle (+ (* 9.2 (eseq.materials/surface-noise (/ px 110.0) (/ py 110.0)))
-          (* 0.8 (eseq.materials/surface-noise (/ px 7.0) (/ py 37.0)))))
+      (mottle (+ (* 0.2 (eseq.materials/surface-noise (/ px 110.0) (/ py 110.0)))
+          (* 0.1 (eseq.materials/surface-noise (/ px 7.0) (/ py 37.0)))))
       (grain (- (eseq.materials/surface-hash (floor px) (floor py)) 0.5))
-      (sheen (* 0.8 (- 1.0 (/ y height))))
+      (sheen (* 0.1 (- 1.0 (/ y height))))
       (base (vec3 fill-r fill-g fill-b))
-      (tint (vec3 (* 0.3 tint-r) (* 0.3 tint-g) (* 0.3 tint-b))))
+      (tint (vec3 (* 0.1 tint-r) (* 0.1 tint-g) (* 0.1 tint-b))))
     (sdf/layer
       (sdf/fill
         (sdf/rounded-rect width height
@@ -3470,12 +3476,12 @@
         (material 
           :lighting (lighting :edge-min -0.004 :edge-max 0.1 :light (vec3 1 3 4))
           :color
-          (let ((rim (smoothstep (* -18.0 design-px) 0.1 d))
-              (lift (+ (* 0.008 sheen) (*  0.21 grain))))
+          (let ((rim (smoothstep (* -8.0 design-px) 0.1 d))
+              (lift (+ (* 0.008 sheen) (*  0.01 grain))))
             (mix (vec4 fill-r fill-g fill-b 1)
               (eseq.materials/color-cell 
                 (rgba (+ base
-                    (* 2.2 tint (+ (* 0.035 (- mottle 0.45)) (* 0.045 rim)))
+                    (* 0.2 tint (+ (* 0.035 (- mottle 0.45)) (* 0.045 rim)))
                     (* 0.5 (vec3 lift lift lift)))
                   1.0)
                 (rgba (+ base
@@ -3858,6 +3864,11 @@
       :selected-border-color :mixer-strip-selected-border
       :corner-radius radius
       :padding 0.345
+      ;; A kit dropped anywhere on a drum rack's block replaces its kit.
+      :drop-hover-border-color :mixer-strip-selected-border
+      :drop-types (if g.rack (list "kit") (list))
+      :drop-meta (dict :kind "rack" :gid g.gid)
+      :on-drop (lambda (event) (eseq.drum-rack-v2/drop-kit-on-rack event g))
       ;; Hit testing chooses the deepest clickable widget, so member-track
       ;; clicks keep selecting the track; only exposed container chrome reaches
       ;; this handler and selects the group's backing bus for the FX panel.
@@ -3996,8 +4007,9 @@
 
 ;; Every cell also takes a dragged pad ("rack-pad"): dropping one on an empty
 ;; cell moves it to that note, dropping it on an occupied cell swaps the two.
+;; And a kit: dropped on any cell it replaces the whole rack's kit.
 (def pad-cell-drop-types (p)
-  (cons "rack-pad"
+  (append (list "rack-pad" "kit")
     (if p
       (sound-drop-types p.track)
       (list "sample" "instrument" "instrument-preset"))))
@@ -4028,11 +4040,12 @@
 
 (def drop-on-pad-cell (event g cell)
   (let ((p (pad-at g cell)))
-    (if (= (get event :drag-type) "rack-pad")
-      (drop-pad-on-note event g (pad-cell-note g cell))
-      (if p
-        (drop-on-track event)
-        (drop-on-empty-pad event g cell)))))
+    (match (get event :drag-type)
+      "rack-pad" (drop-pad-on-note event g (pad-cell-note g cell))
+      "kit" (eseq.drum-rack-v2/drop-kit-on-rack event g)
+      _ (if p
+          (drop-on-track event)
+          (drop-on-empty-pad event g cell)))))
 
 ;; A pad's own fx ARE its member track's chain (docs/drum-rack-v2-spec.md,
 ;; "UI"), so "open this pad" means: make its member the track under edit. That
@@ -4373,7 +4386,7 @@
       :border-color :transparent
       :drop-hover-border-color :mixer-strip-selected-border
       :corner-radius (eseq.seq-core-state/radius 10)
-      :drop-types (list "sample" "instrument" "instrument-preset" "sound")
+      :drop-types (list "sample" "instrument" "instrument-preset" "sound" "kit")
       :drop-meta (dict :kind "new-sample-track")
       :on-drop (lambda (event) (drop-new-track event))
       :on-double-click (lambda (event) (host-command "add-track-empty" (dict)))
@@ -4386,6 +4399,7 @@
   (sequencer-body))
 
 (set-buffer-mode-for "*sequencer*" "eseq.seq-grid-mode/seq-grid-mode")
+
 
 ;; The grid starts on the shared step cursor.
 (set! grid-cursor.step (eseq.seq-core-state/cursor-step-value))

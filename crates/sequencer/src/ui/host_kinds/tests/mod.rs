@@ -555,6 +555,7 @@ impl Harness {
 
 mod analyzer_view;
 mod arrangement;
+mod mixer_kind_view;
 mod arrangement_view;
 mod audio_lane_view;
 mod browser;

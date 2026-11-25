@@ -1,10 +1,10 @@
 //! Project-owned sequencers on/off per bank in the factory UI
 //! (docs/rig-spec.md §10, eseq-ka5t.6): a new instance is on only in the
-//! viewed bank, its view tab carries the bank-scoped power toggle (dot, hint,
-//! mixed dot), the Packages tab's instance menu turns it off/on in the bank,
+//! viewed bank (its view carries no power header), the Packages tab's
+//! instance menu turns it off/on in the bank,
 //! recalls another bank's settings, and purges unused ones.
 
-use super::views::{distro, widget_keyed, widgets_with_prop};
+use super::views::{distro, widgets_with_prop};
 use super::*;
 
 const JAKI: &str = "alez/jaki:jaki";
@@ -95,7 +95,7 @@ fn menu_labels(h: &mut Harness, id: u64) -> Vec<String> {
 }
 
 #[test]
-fn a_project_sequencers_view_has_a_bank_power_toggle_and_the_packages_menu_switches_it() {
+fn a_project_sequencers_bank_power_is_switched_from_the_packages_menu_with_no_header_on_its_view() {
     let mut h = distro();
     h.eval("(import alez.jaki.kind)");
     two_banks(&mut h);
@@ -108,37 +108,28 @@ fn a_project_sequencers_view_has_a_bank_power_toggle_and_the_packages_menu_switc
     settle(&mut h);
     assert_eq!(parked(&h, id), vec![false, false, true, true], "made in the viewed bank A");
 
-    // The view tab: power dot on, hint, no mixed dot.
+    // The view carries no power header; the Packages menu has the switch.
     let buffer = view_buffer(&h, id);
     let (tree, _) = h.buffer_tree(&buffer);
-    assert_eq!(debug_named(&tree, "instance-power").len(), 1, "the power strip: {tree:?}");
-    let dot = widget_keyed(&tree, "instance-power-dot").expect("the power dot");
-    assert_eq!(dot.get("active"), Some(&Value::Number(1.0)));
-    let hint = &debug_named(&tree, "instance-power-hint")[0];
-    assert!(format!("{hint:?}").contains("On in bank A"), "{hint:?}");
-    assert!(debug_named(&tree, "bank-power-mixed").is_empty());
+    assert!(debug_named(&tree, "instance-power").is_empty(), "no power strip: {tree:?}");
+    // project.instances is published while a view shows it: the Packages tab.
+    h.eval("(eseq.browser/select-tab \"packages\")");
+    settle(&mut h);
     assert_eq!(menu_labels(&mut h, id), vec!["Turn off in bank A".to_string()]);
 
     // The toggle turns bank A off (one command, one undo step): now unused.
     h.eval(&format!("(eseq.instance-frame/toggle-instance-in-viewed-bank! {id})"));
     assert_eq!(settle(&mut h), vec!["set-instance-parked".to_string()]);
     assert_eq!(parked(&h, id), vec![true; 4]);
-    let (tree, _) = h.buffer_tree(&buffer);
-    let dot = widget_keyed(&tree, "instance-power-dot").expect("the power dot");
-    assert_eq!(dot.get("active"), Some(&Value::Number(0.0)), "the toggle reads off");
-    let hint = &debug_named(&tree, "instance-power-hint")[0];
-    assert!(format!("{hint:?}").contains("Off in bank A"), "{hint:?}");
     assert_eq!(
         menu_labels(&mut h, id),
         vec!["Turn on in bank A".to_string(), "Purge unused sequencers...".to_string()]
     );
     assert_eq!(h.eval("(len (eseq.kinds/unused-instances))"), Value::Number(1.0));
 
-    // A mixed bank: on with the small dot.
+    // A mixed bank.
     h.app.state.with_scenes_mut(|scenes| scenes.set_parked_in_scenes(sequencer::sequencer::ParkedSet::Instances, id, false, 1..2));
     settle(&mut h);
-    let (tree, _) = h.buffer_tree(&buffer);
-    assert_eq!(debug_named(&tree, "bank-power-mixed").len(), 1, "the mixed dot");
     assert_eq!(
         h.eval(&format!("(eseq.bank-power/instance-bank-state {id} (first (eseq.kinds/banks)))")),
         Value::Keyword("mixed".into())

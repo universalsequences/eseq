@@ -89,6 +89,17 @@ fn a_sampler_members_waveform_range_cuts_the_focused_pad_variant() {
     settle(&mut h);
     let fx = h.buffer_tree("*fx*").0;
     assert!(tree_has_string_prop(&fx, "debug-name", "pad-variant-control-panel"));
+    // Each pad's whole cell lights while it sounds: its box binds the pad's
+    // `triggered`, so a hit repaints the cell and re-renders nothing.
+    let mut cells = Vec::new();
+    super::views::widgets_with_prop(&fx, "selected-background-color", &mut cells);
+    let lit_by_trigger = cells
+        .iter()
+        .filter(|cell| {
+            matches!(cell.get("selected"), Some(Value::ReactiveRef { field, .. }) if field == "triggered")
+        })
+        .count();
+    assert_eq!(lit_by_trigger, 2, "the member's plain pad and its variant: {cells:?}");
 
     let state = h.shared.state.clone();
     let patch = |param: usize| state.pattern.instrument_slots[SAMPLER].defaults.get(param);

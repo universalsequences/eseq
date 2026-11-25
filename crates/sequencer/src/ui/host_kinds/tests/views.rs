@@ -727,3 +727,41 @@ fn importing_step_grid_interactions_binds_no_keys() {
         Some("eseq.step-grid-interactions/seq-global-toggle-record")
     );
 }
+
+/// A rack's panel layout (its folded slot list, macros and device) is part
+/// of the views state the project saves, and the host's project reset,
+/// which follows the views restore, installs it.
+#[test]
+fn rack_panel_layouts_are_saved_with_the_views_and_survive_the_project_reset() {
+    let mut h = distro();
+    let layout = |h: &mut Harness| {
+        let value = h.eval(
+            "(let ((inst (dict :track-id \"7\"))) \
+               (list (eseq.effects.state/rack-panel-slot-list-open inst) \
+                     (eseq.effects.state/rack-panel-macros-open inst) \
+                     (eseq.effects.state/rack-panel-selected-chain-open inst)))",
+        );
+        eseqlisp::vm::format_lisp_value(&value)
+    };
+    let defaults = layout(&mut h);
+    h.eval("(eseq.effects.state/rack-panel-set-view \"7\" false true true)");
+    let folded = layout(&mut h);
+    assert_ne!(folded, defaults);
+    let saved = h.eval("(eseq.views/saved-state)");
+    let printed = eseqlisp::vm::format_lisp_value(&saved);
+
+    // Another project: nothing saved, so the defaults.
+    h.eval("(eseq.views/restore-state nil)");
+    h.eval("(eseq.effects.state/reset-rack-panel-views!)");
+    assert_eq!(layout(&mut h), defaults);
+
+    // The saved project again, as the file gives it back.
+    h.eval(&format!("(eseq.views/restore-state '{printed})"));
+    h.eval("(eseq.effects.state/reset-rack-panel-views!)");
+    assert_eq!(layout(&mut h), folded);
+
+    // A file from before layouts were kept still restores its views.
+    h.eval("(eseq.views/restore-state (list 1 (list) (list) (list) (list) (list) 0))");
+    h.eval("(eseq.effects.state/reset-rack-panel-views!)");
+    assert_eq!(layout(&mut h), defaults);
+}

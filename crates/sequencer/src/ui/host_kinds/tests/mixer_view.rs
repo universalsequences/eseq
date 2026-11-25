@@ -44,7 +44,6 @@ fn the_mixer_binds_its_host_state_through_kinds_and_only_repaints_while_mixing()
         "audible",
         "soloed",
         "armed",
-        "in-selection",
         "delete-target",
     ] {
         assert!(
@@ -302,4 +301,27 @@ fn a_send_shows_the_level_a_process_writes() {
     );
     h.sync();
     assert_eq!(h.slot("written"), 0.75);
+}
+
+/// With a bus (or a group, through its bus) selected, the devices panel
+/// shows that bus, so no track strip draws as the selection.
+#[test]
+fn a_selected_bus_leaves_no_track_strip_selected() {
+    let mut h = distro();
+    h.add_bus("FX");
+    h.sync();
+    h.show_all();
+    let lit = |h: &mut Harness| {
+        h.show_all();
+        h.eval(
+            "(map (lambda (t) (let ((r (eseq.seq-core-state/track-highlight t))) r.selected)) (tracks))",
+        )
+    };
+    let current = lit(&mut h);
+    assert!(format!("{current:?}").contains("true"), "the current track's strip: {current:?}");
+    h.eval("(set! eseq.seq-core-state/selected-bus 0)");
+    let with_bus = lit(&mut h);
+    assert!(!format!("{with_bus:?}").contains("true"), "{with_bus:?}");
+    h.eval("(set! eseq.seq-core-state/selected-bus -1)");
+    assert_eq!(lit(&mut h), current);
 }

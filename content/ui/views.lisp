@@ -20,6 +20,7 @@
 (import eseq.seq-step-tabs :as tabs)
 (import eseq.kinds :refer (transport song))
 (import eseq.view-kit :refer (open-menu! menu-of))
+(import eseq.effects.state :as fx-state)
 
 (export new-view
         add-view
@@ -27,9 +28,16 @@
         saved-state
         restore-state
         def-surface
+        def-panel
+        def-panel-provider
+        undef-panel
+        pop-out
+        pop-in
+        popped-out?
         toggle-view-headers
         def-buffer-icon
         show-view
+        def-view-shown-hook
         close-view
         next-view
         previous-view
@@ -430,6 +438,103 @@
           (set-view-body name (body-with (view-body v) buffer)))
         (show-view name)))))
 
+;; ── Panels a script pops out ───────────────────────────────────────────
+;; A script (a package's kind view, an init.lisp) gives a piece of its UI a
+;; tile of its own: it names a buffer, says how to draw it, and pops it out
+;; beside what the view showing holds. The tile is then any other: it has
+;; a header, drags between views, resizes, expands and closes.
+;;
+;;   (eseq.views/def-panel "*scope · 3*" "Scope" draw-scope self)
+;;   (eseq.views/pop-out "*scope · 3*")
+;;   (eseq.views/popped-out? "*scope · 3*")   ; in a view: draw it there or here
+;;   (eseq.views/pop-in "*scope · 3*")
+;;
+;; Where a panel sits is saved with the project (it is in its view's body,
+;; `saved-state`), under the buffer's name: name it by something that
+;; outlives the session (an instance's id). How it draws is not saved, so
+;; the script also registers a provider (`def-panel-provider`) that defines
+;; its panels by buffer name: a view opened after a load asks it.
+
+;; Panels defined here, as (buffer label) pairs. A plain global: defining
+;; one inside an observer must not re-run that observer.
+(def script-panels (list))
+
+;; Draw buffer `buffer` with (f arg ...), live (it re-renders as what it
+;; reads changes), and register it as a panel titled `label`. Again with
+;; the same label: nothing.
+(def def-panel (buffer label f &rest args)
+  (let ((had (first (filter (lambda (e) (= (first e) buffer)) script-panels))))
+    (when (not (and had (= (nth had 1) label)))
+      (do
+        (apply bind-view-buffer (append (list buffer f) args))
+        (set! script-panels
+          (cons (list buffer label)
+                (filter (lambda (e) (not (= (first e) buffer))) script-panels)))
+        (def-surface buffer label)))))
+
+;; The scripts that can define a panel by its buffer's name, as (name f)
+;; pairs: (f buffer) calls `def-panel` when the buffer is one of its own and
+;; what it draws is there, and does nothing otherwise. A view about to show
+;; asks them for each panel it holds that nothing has defined: that is how
+;; a panel saved with a project draws again after a load. `name` names the
+;; provider; registering it again replaces it.
+(def panel-providers (list))
+
+(def def-panel-provider (name f)
+  (set! panel-providers
+    (cons (list name f) (filter (lambda (p) (not (= (first p) name))) panel-providers))))
+
+;; Stop drawing `buffer` and take it off the panels. Views still holding it
+;; keep an empty tile: `pop-in` first.
+(def undef-panel (buffer)
+  (when (> (len (filter (lambda (e) (= (first e) buffer)) script-panels)) 0)
+    (do
+      (unbind-view-buffer buffer)
+      (set! script-panels (filter (lambda (e) (not (= (first e) buffer))) script-panels))
+      (set! surfaces (filter (lambda (s) (not (= s.buffer buffer))) surfaces)))))
+
+;; The made views holding `buffer` (Main and the standing views hold no
+;; panel of a script's).
+(def views-holding (buffer)
+  (filter (lambda (v) (spec-has? (view-body v) buffer)) (rest views)))
+
+;; Whether a view holds `buffer`. Read in a view function, it re-runs it as
+;; the panel pops out, closes or moves.
+(def popped-out? (buffer)
+  (> (len (views-holding buffer)) 0))
+
+;; Give `buffer` a tile in the view showing, `share` of its width, at its
+;; right. From Main or a module's own view (their layouts are not edited)
+;; it opens a new view instead, beside `beside` (the buffer it came from)
+;; when given.
+(def pop-out (buffer &key (share 0.3) (beside nil))
+  (let ((v (find-view current-view-name)))
+    (when (not (popped-out? buffer))
+      (if (and v (not (= current-view-name "main")) (not (standing-view? v)))
+        (do
+          (keep-arrangement v)
+          (set-view-body v.name (list :cols (- 1 share) (view-body v) share buffer))
+          (show-view v.name))
+        (let ((n (+ view-counter 1)))
+          (do
+            (set! view-counter n)
+            (set! views
+              (append views
+                (list (dict :name (str "view-" n) :label (str "View " n) :icon nil
+                            :body (if beside (list :cols (- 1 share) beside share buffer) buffer)))))
+            (show-view (str "view-" n))))))))
+
+;; Take `buffer` out of every view holding it (a view holding only it
+;; closes).
+(def pop-in (buffer)
+  (for-each
+    (lambda (v)
+      (if (= v.name current-view-name)
+        (close-tile buffer)
+        (let ((left (spec-without (view-body v) buffer)))
+          (if left (set-view-body v.name left) (close-view v.name)))))
+    (views-holding buffer)))
+
 ;; A new view holding `buffer`, titled `label` (nil: "View n").
 (def new-view-titled (buffer label)
   (let ((n (+ view-counter 1)))
@@ -506,14 +611,22 @@
 ;; open with: every panel (the app's own and the registered ones), every
 ;; module in the project, and every kind in the Local, Installed and Factory
 ;; packages (attached or not) that has a view, which makes a new module of it.
-(def new-tab-choices ()
+;; What is already here to show: every panel (the app's own and the
+;; registered ones) and every module in the project.
+(def panel-choices ()
   (append
     (map (lambda (s) (dict :label s.label :value s.buffer :detail "Panel")) surfaces)
-    (map (lambda (v) (dict :label (view-label v) :value v.body :detail "Module")) (instance-views))
-    (map (lambda (kind)
-           (dict :label (get kind :name) :value kind
-                 :detail (str "New · " (if (get kind :module) (get kind :module) "project"))))
-         (filter (lambda (kind) (get kind :view?)) (seq-package-kind-choices)))))
+    (map (lambda (v) (dict :label (view-label v) :value v.body :detail "Module")) (instance-views))))
+
+;; What a new module can be made of: every kind with a view.
+(def module-kind-choices ()
+  (map (lambda (kind)
+         (dict :label (get kind :name) :value kind
+               :detail (str "New · " (if (get kind :module) (get kind :module) "project"))))
+       (filter (lambda (kind) (get kind :view?)) (seq-package-kind-choices))))
+
+(def new-tab-choices ()
+  (append (panel-choices) (module-kind-choices)))
 
 ;; A panel or a module's buffer opens in a new tab. A kind makes a module
 ;; (attaching its package first when needed); the module opening shows its
@@ -526,6 +639,18 @@
     (host-command "packages-new-instance"
       (dict :module (get choice :module) :kind (get choice :kind) :kind-name (get choice :name)
             :bank-id (eseq.scene-banks/scene-viewed-bank-id)))))
+
+;; New Tab under the two names people look for it by, each listing its half.
+(def add-panel (choice)
+  :doc "Open a panel, or a module already in the project, in a new tab."
+  :command "Add Panel" :group "View" :prompt "Panel" :choices panel-choices
+  (new-tab choice))
+
+(def add-module (choice)
+  :doc "Add a new module to the project (a jaki, a neural, ...) and open it in a new tab."
+  :command "Add Module" :group "Create" :prompt "Module" :choices module-kind-choices
+  :icon :package :searchable true
+  (new-tab choice))
 
 ;; A view body written with bare buffer names gets the factory's tiles:
 ;; each name becomes its seq-layout tile (status line hidden, fixed mixer /
@@ -685,6 +810,25 @@
 ;; Show a view, building or rebuilding its tree when needed; main follows
 ;; set-layout on its own. A name no longer listed (a closed instance) falls
 ;; back to main.
+;; What runs when a view comes up, by key (a reload replaces its own): each
+;; is called with the kind instances the view holds, as
+;; `(dict :instance id :buffer name)`. A panel uses it to act on being
+;; shown, e.g. a rack's mixer taking the selection to its rack.
+(def view-shown-hooks (list))
+
+(def def-view-shown-hook (key f)
+  (set! view-shown-hooks
+    (append (filter (lambda (h) (not (= (first h) key))) view-shown-hooks)
+            (list (list key f)))))
+
+(def run-view-shown-hooks (v)
+  (when (> (len view-shown-hooks) 0)
+    (let ((buffers (spec-buffers (view-body v))))
+      (let ((shown (map (lambda (i) (dict :instance i.instance :buffer i.body))
+                        (filter (lambda (i) (> (len (filter (lambda (b) (= b i.body)) buffers)) 0))
+                                (all-instance-views)))))
+        (for-each (lambda (h) ((nth h 1) shown)) view-shown-hooks)))))
+
 (def show-view (name)
   (let ((v (find-view name)))
     (do
@@ -697,8 +841,29 @@
             (select-view name)
             (do
               (keep-arrangement v)
+              (ensure-buffers (view-body v))
               (select-view name (view-tree (view-body v)))
-              (mark-built name))))))))
+              (mark-built name)))
+          (run-view-shown-hooks v))))))
+
+;; A view's tiles need their buffers to exist and their panels drawn. A
+;; saved view can name a script's panel nothing has defined yet (a project
+;; just opened): each provider is asked for it. One still without a buffer
+;; (its package is not installed here) gets an empty one, so the view opens
+;; as arranged with that tile blank instead of falling back to one tile.
+(def ensure-buffers (body)
+  (do
+    (for-each
+      (lambda (b)
+        (when (= (len (filter (lambda (e) (= (first e) b)) script-panels)) 0)
+          (for-each (lambda (p) ((nth p 1) b)) panel-providers)))
+      (spec-buffers body))
+    (let ((have (buffer-list)))
+      (for-each
+        (lambda (b)
+          (when (= (len (filter (lambda (n) (= n b)) have)) 0)
+            (set-buffer-text-for b "")))
+        (spec-buffers body)))))
 
 ;; The rail was shown or hidden: rebuild the view showing (main relays out
 ;; through seq-layout's observer). `rail-seen` is a plain global so writing
@@ -770,6 +935,24 @@
 
 (def next-view () (step-view 1))
 (def previous-view () (step-view -1))
+
+;; Cmd+1..9: the strip's tab at that place, counted as the strip shows them;
+;; nothing when there are fewer.
+(def show-tab (n)
+  (let ((shown (cons (first views) (in-rail-order (rest views)))))
+    (when (<= n (len shown))
+      (let ((v (nth shown (- n 1))))
+        (show-view v.name)))))
+
+(def show-tab-1 () (show-tab 1))
+(def show-tab-2 () (show-tab 2))
+(def show-tab-3 () (show-tab 3))
+(def show-tab-4 () (show-tab 4))
+(def show-tab-5 () (show-tab 5))
+(def show-tab-6 () (show-tab 6))
+(def show-tab-7 () (show-tab 7))
+(def show-tab-8 () (show-tab 8))
+(def show-tab-9 () (show-tab 9))
 
 ;; A view from a layout spec (without the rail), e.g. from init.lisp:
 ;; (eseq.views/add-view "mix" "Mixer + FX" (list :rows 0.5 "*sequencer*" 0.5 "*mixer*"))
@@ -1060,7 +1243,7 @@
     :label (view-label v)
     :width :fill
     ;; The strip's tabs are taller than a row of the Packages tab's list.
-    :height (if (standing-view? v) 1.78 view-tab-rows)
+    :height (if (standing-view? v) 1.28 view-tab-rows)
     :on-right-click (lambda (e) (open-tab-menu v e))
     :icon (if front front.icon v.icon)
     :icon-fill (if front front.fill nil)
@@ -1118,7 +1301,9 @@
       label-overrides
       headerless-views
       listed-panels
-      view-counter)))
+      view-counter
+      ;; Each rack panel's layout (folded slot list, macros, device).
+      (fx-state/saved-rack-panel-views))))
 
 (def saved-list (x) (if (list? x) x (list)))
 
@@ -1131,7 +1316,7 @@
     (set! expanded-tile nil)
     (set! body-overrides (list))
     (set! merged-views (list))
-    (let ((ok (and state (list? state) (= (len state) 7) (= (first state) 1))))
+    (let ((ok (and state (list? state) (>= (len state) 7) (= (first state) 1))))
       (do
         (set! views
           (cons (first views)
@@ -1145,6 +1330,8 @@
         (set! headerless-views (if ok (saved-list (nth state 4)) (list)))
         (set! listed-panels (if ok (saved-list (nth state 5)) (list)))
         (set! view-counter (if (and ok (number? (nth state 6))) (nth state 6) 0))
+        ;; Absent in files saved before rack layouts were kept.
+        (fx-state/restore-rack-panel-views! (if (and ok (> (len state) 7)) (nth state 7) nil))
         (set! rail-revision (+ rail-revision 1))))))
 
 ;; ── The view tabs' strip ────────────────────────────────────────────────
@@ -1273,7 +1460,7 @@
         ;; The heading, set like the list's own section rows.
         (h-stack :key "panel-tray-title" :width :fill :height 1.4 :align :center
           (box :width 0.3 :height 1)
-          (label "Panels" :font-size 11 :color :fg-muted :bg :transparent)
+          (label "Panels" :font-size 9 :color :fg-muted :bg :transparent)
           (box :width 0 :flex 1 :height 1))
         (v-stack :key "views-rail-panels" :width :fill :gap 0.1
           (each rows |v| (view-tab v)))
@@ -1329,4 +1516,13 @@
 (bind-key "s-t" "eseq.views/new-view")
 (bind-key "s-]" "eseq.views/next-view")
 (bind-key "s-[" "eseq.views/previous-view")
+(bind-key "s-1" "eseq.views/show-tab-1")
+(bind-key "s-2" "eseq.views/show-tab-2")
+(bind-key "s-3" "eseq.views/show-tab-3")
+(bind-key "s-4" "eseq.views/show-tab-4")
+(bind-key "s-5" "eseq.views/show-tab-5")
+(bind-key "s-6" "eseq.views/show-tab-6")
+(bind-key "s-7" "eseq.views/show-tab-7")
+(bind-key "s-8" "eseq.views/show-tab-8")
+(bind-key "s-9" "eseq.views/show-tab-9")
 

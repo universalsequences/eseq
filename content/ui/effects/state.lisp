@@ -23,6 +23,8 @@
         rack-panel-macros-open
         rack-panel-set-view
         reset-rack-panel-views!
+        saved-rack-panel-views
+        restore-rack-panel-views!
         device-collapsed?
         toggle-device-collapsed!
         seq-timebase-options
@@ -118,12 +120,36 @@
       (filter (lambda (view) (not (= (get view :track-id) track-id))) rack-panel-view.views)
       (list (dict :track-id track-id :slots slots :macros macros :device device)))))
 
-;; Called by the host when a project replaces the previous one. The
-;; collapsed effect panels go with it: they are keyed by track, bus and
-;; device ids, which restart with every project too.
+;; The rack panel layouts as the project file keeps them (through
+;; eseq.views/saved-state): plain `(track-id slots macros device)` rows
+;; with 1/0 flags, which print and read back (a printed boolean reads back
+;; from the quoted state as a symbol).
+(def saved-rack-panel-views ()
+  (let ((flag (lambda (on) (if on 1 0))))
+    (map (lambda (view)
+           (list (get view :track-id) (flag (get view :slots)) (flag (get view :macros))
+                 (flag (get view :device))))
+         rack-panel-view.views)))
+
+;; The layouts a project being opened carries, held until the host's reset
+;; below (which follows the views restore) installs them.
+(def opening-rack-panel-views (list))
+
+(def restore-rack-panel-views! (rows)
+  (set! opening-rack-panel-views
+    (map (lambda (row)
+           (dict :track-id (nth row 0) :slots (= (nth row 1) 1) :macros (= (nth row 2) 1)
+                 :device (= (nth row 3) 1)))
+         (filter (lambda (row) (and (list? row) (= (len row) 4))) (if (list? rows) rows (list))))))
+
+;; Called by the host when a project replaces the previous one: the rack
+;; panels take the layouts the new project saved (none: the defaults). The
+;; collapsed effect panels go with the old project: they are keyed by
+;; devices, which the new project replaces.
 (def reset-rack-panel-views! ()
   (do
-    (set! rack-panel-view.views '())
+    (set! rack-panel-view.views opening-rack-panel-views)
+    (set! opening-rack-panel-views (list))
     (set! collapsed-devices.devices '())))
 
 ;; The effect panels folded to a thin strip (the header's – button),

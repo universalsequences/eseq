@@ -36,6 +36,8 @@ mod draft_save_ui_tests;
 mod shape_lab_ui_tests;
 #[path = "midi_midimix_tests.rs"]
 mod midi_midimix_tests;
+#[path = "midi_fm1_tests.rs"]
+mod midi_fm1_tests;
 #[path = "mixer_hit_tests.rs"]
 mod mixer_hit_tests;
 #[path = "solo_binding_tests.rs"]
@@ -652,6 +654,7 @@ use panel_kinds_seed::*;
             "ui/transport.lisp",
             "ui/midi.lisp",
             "ui/midi-midimix.lisp",
+            "ui/midi-fm1.lisp",
             "ui/agent.lisp",
             "ui/legacy/mixer.lisp",
             "ui/sequencer.lisp",
@@ -685,6 +688,7 @@ use panel_kinds_seed::*;
             "ui/effects/builtin/convolution-reverb.lisp",
             "ui/effects/builtin/filter-table.lisp",
             "ui/effects/builtin/filterbank.lisp",
+            "ui/effects/builtin/mix-meters.lisp",
         ] {
             let src = read_factory_source(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
             let tokens = Parser::new(src)
@@ -2162,6 +2166,16 @@ use panel_kinds_seed::*;
         editor
             .runtime_mut()
             .register_native("seq-preset-tree", |_args, _ctx| Ok(test_list(vec![])));
+        // The collection natives the Sounds tab reads: nothing is collected.
+        editor
+            .runtime_mut()
+            .register_native("seq-track-palette", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-collection-color", |_args, _ctx| Ok(Value::Number(-1.0)));
+        editor
+            .runtime_mut()
+            .register_native("seq-set-collection-color", |_args, _ctx| Ok(Value::Nil));
         editor
             .runtime_mut()
             .register_native("seq-audio-effect-tree", |_args, _ctx| Ok(test_list(vec![])));
@@ -3079,7 +3093,7 @@ use panel_kinds_seed::*;
                 "retired built-in {retired} should not be pickable: {tree:?}"
             );
         }
-        for kept in ["Str8 Delay", "Space Echo", "Compressor", "Glue Compressor"] {
+        for kept in ["Str8 Delay", "Space Echo", "Compressor", "ES Compressor"] {
             assert!(label(kept), "{kept} should still be pickable: {tree:?}");
         }
     }
@@ -4449,7 +4463,7 @@ use panel_kinds_seed::*;
     }
 
     #[test]
-    fn metal_seq_browser_tab_switch_clears_search_text() {
+    fn metal_seq_browser_tab_switch_shows_the_destination_tabs_own_search() {
         let mut editor = browser_editor_on_instrument_tab();
         set_browser_view_field(&mut editor, "browser-view", "tab", r#""samples""#);
         set_browser_view_field(&mut editor, "browser-view", "search", r#""kick""#);
@@ -4463,12 +4477,12 @@ use panel_kinds_seed::*;
         assert_eq!(
             browser_view_field(&mut editor, "browser-view", "search"),
             Value::String(String::new()),
-            "switching tabs should clear the shared search text"
+            "a tab never searched yet opens with an empty search"
         );
         assert_eq!(
             browser_view_field(&mut editor, "browser-view", "preset-search"),
-            Value::String(String::new()),
-            "switching tabs should clear the separate preset search text"
+            Value::String("pad".to_string()),
+            "the Presets tab's own search survives tab switches"
         );
         let destination_items = editor
             .runtime_mut()
@@ -5044,6 +5058,22 @@ use panel_kinds_seed::*;
         // The covers share the width, as many to a row as fit a minimum size.
         assert!(grid.contains(":type :responsive-grid") && grid.contains(":min-item-width 7.5"), "{grid}");
 
+        // In the covers the header's sort controls are the covers' own:
+        // by year until asked, the label flips the direction, the menu picks.
+        let cover_sort = "(let ((p eseq.browser/sample-pick)) p.cover-sort)";
+        let header = format!("{:?}", eval(&mut editor, "(eseq.browser/sample-list-header)"));
+        assert!(header.contains("cover-sort-direction") && header.contains("\"Year\""), "{header}");
+        assert!(header.contains("sample-sort-menu-button") && !header.contains("sample-sort-direction"), "{header}");
+        eval(&mut editor, "(eseq.browser/flip-cover-sort)");
+        assert_eq!(eval(&mut editor, cover_sort), Value::String("year".into()));
+        eval(&mut editor, r#"(eseq.browser/pick-cover-sort "added-desc")"#);
+        let header = format!("{:?}", eval(&mut editor, "(eseq.browser/sample-list-header)"));
+        assert!(header.contains("Date Added"), "{header}");
+        eval(&mut editor, "(eseq.browser/flip-cover-sort)");
+        assert_eq!(eval(&mut editor, cover_sort), Value::String("added".into()));
+        eval(&mut editor, r#"(eseq.browser/pick-cover-sort "name")"#);
+        assert_eq!(eval(&mut editor, "(eseq.browser/cover-sort-label)"), Value::String("Name".into()));
+
         eval(&mut editor, "(let ((v eseq.browser/browser-view)) (set! v.search \"think\"))");
         let grid = format!("{:?}", eval(&mut editor, r#"(eseq.browser/source-grid "record")"#));
         assert!(!grid.contains("source-tile-user:benson"), "{grid}");
@@ -5098,6 +5128,13 @@ use panel_kinds_seed::*;
         eval(&mut editor, r#"(eseq.browser/pick-sample-view "record")"#);
         let header = format!("{:?}", eval(&mut editor, "(eseq.browser/sample-list-header)"));
         assert!(!header.contains("sample-sort-direction"), "{header}");
+        // The results bar and its Clear stay: the covers are filtered too.
+        let panel = format!("{:?}", eval(&mut editor, "(eseq.browser/samples-panel)"));
+        assert!(!panel.contains("sample-results-bar"), "no filter, no bar: {panel}");
+        eval(&mut editor, "(let ((p eseq.browser/sample-pick)) (set! p.tags (list \"kick\")))");
+        let panel = format!("{:?}", eval(&mut editor, "(eseq.browser/samples-panel)"));
+        assert!(panel.contains("sample-results-bar") && panel.contains("sample-filters-clear"), "{panel}");
+        eval(&mut editor, "(eseq.browser/clear-sample-filters)");
         eval(&mut editor, r#"(eseq.browser/pick-sample-view "list")"#);
         assert_eq!(eval(&mut editor, view), Value::String("list".into()));
     }
@@ -10327,6 +10364,18 @@ use panel_kinds_seed::*;
             Ok(Some(Value::Number(0.0))),
             "acting on the menu closes it"
         );
+
+        // A rack slot's instrument param clears on the slot (its rack track
+        // and slot index), not on the track's own instrument.
+        assert_eq!(
+            editor.runtime_mut().eval_str(
+                r#"(let ((target (eseq.effects.param-controls/param-plock-menu-target false
+                                   (dict :rack-track 2 :rack-slot 3 :idx 5))))
+                     (str (get target :target) " " (get target :track) " "
+                          (get target :slot-idx) " " (get target :param-idx)))"#
+            ),
+            Ok(Some(Value::String("rack-slot-instrument 2 3 5".to_string())))
+        );
     }
 
     #[test]
@@ -11781,8 +11830,23 @@ use panel_kinds_seed::*;
             find_layout_node_by_debug_name(&compact_list_layout, "rack-view-toolbar")
                 .expect("rack toolbar should remain visible when the slot list is collapsed");
         let compact_header =
+            find_layout_node_by_debug_name(&compact_list_layout, "rack-compact-header-content")
+                .expect("a rack with its slot list hidden uses the compact header");
+        assert!(
             find_layout_node_by_debug_name(&compact_list_layout, "rack-expanded-header-content")
-                .expect("device-only rack retains expanded header");
+                .is_none(),
+            "a rack with its slot list hidden must not keep its name in the header"
+        );
+        assert!(
+            compact_rack.rect.width < 4.0,
+            "a rack with its slot list hidden is the narrow toolbar strip: {:?}",
+            compact_rack.rect
+        );
+        assert_finite_nonzero_rect(
+            find_layout_node_by_debug_name(&compact_list_layout, "rack-enabled-toggle")
+                .expect("the compact header keeps the rack's enabled dot"),
+            "compact rack enabled dot",
+        );
         let compact_chain_toggle =
             find_layout_node_by_debug_name(&compact_list_layout, "rack-chain-view-toggle")
                 .expect("selected-chain toggle should remain visible");
@@ -11793,10 +11857,10 @@ use panel_kinds_seed::*;
             find_layout_node_by_debug_name(&compact_list_layout, "rack-chain-list").is_none(),
             "collapsed rack must not retain the slot list in its render tree"
         );
-        let save = find_layout_node_by_debug_name(&compact_list_layout, "rack-preset-button")
-            .expect("device-only rack retains preset save");
-        assert_finite_nonzero_rect(save, "device-only preset save");
-        assert_layout_inside(save, compact_rack, "device-only preset save");
+        assert!(
+            find_layout_node_by_debug_name(&compact_list_layout, "rack-preset-button").is_none(),
+            "a rack with its slot list hidden must not keep the preset menu"
+        );
         assert_finite_nonzero_rect(compact_toolbar, "compact rack toolbar");
         assert_finite_nonzero_rect(compact_header, "compact rack header");
         assert_finite_nonzero_rect(compact_chain_toggle, "compact selected-chain toggle");
@@ -13115,6 +13179,13 @@ use panel_kinds_seed::*;
         editor
             .runtime_mut()
             .register_native("seq-preset-tree", |_args, _ctx| Ok(test_list(vec![])));
+        // The collection natives the Sounds tab reads: nothing is collected.
+        editor
+            .runtime_mut()
+            .register_native("seq-collection-color", |_args, _ctx| Ok(Value::Number(-1.0)));
+        editor
+            .runtime_mut()
+            .register_native("seq-set-collection-color", |_args, _ctx| Ok(Value::Nil));
         editor
             .runtime_mut()
             .register_native("seq-audio-effect-tree", |_args, _ctx| Ok(test_list(vec![])));
@@ -16206,12 +16277,12 @@ use panel_kinds_seed::*;
             .unwrap();
         editor.runtime_mut().run_reactive_cycle();
         editor.refresh_runtime_side_effects();
-        editor.set_layout_viewport(160, 60);
-        let layout = editor.widget_layout().unwrap();
-        let name = find_layout_node_by_stable_key_suffix(&layout, "/project-save-name")
-            .expect("the save modal renders in the active tile");
-        assert_finite_nonzero_rect(name, "project name input");
-        editor.runtime_mut().eval_str("(eseq.file-dialogs/close-save)").unwrap();
+        let frame = editor.palette_frame().expect("the save prompt opens in the command palette");
+        assert_eq!(frame.badge.as_deref(), Some("Save project"));
+        editor.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
     }
 
     #[test]
@@ -28050,6 +28121,62 @@ use panel_kinds_seed::*;
         }
     }
 
+    /// "Save to Collection…" is two steps of the command palette: a row per
+    /// palette color, then a name prompt. Its Save row saves the clicked
+    /// track into that color under the typed name, or its own with none.
+    #[test]
+    fn metal_seq_mixer_track_context_menu_saves_the_track_to_a_collection() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut editor = full_grid_editor_for_scroll_tests();
+        set_full_grid_track_count(&mut editor, 2, 16);
+        let own = editor.runtime_mut().eval_str("(let ((t (eseq.kinds/track 1))) t.name)").unwrap();
+        let mut save = |typed: &str, downs: usize| {
+            editor.runtime_mut().eval_str(
+                "(let ((m eseq.mixer/strip-menu))
+                   (set! m.group nil)
+                   (set! m.track (eseq.kinds/track 1))
+                   (set! m.open true)
+                   (eseq.mixer/select-track-menu-action (dict :id :collect)))",
+            ).expect("pick Save to Collection");
+            editor.refresh_runtime_side_effects();
+            // Step one: the color.
+            let frame = editor.palette_frame().expect("the prompt is open");
+            assert_eq!(frame.badge.as_deref(), Some("Save to Collection"));
+            assert_eq!(frame.rows.len(), 12, "one row per palette color");
+            assert_eq!(frame.rows[0].label, "Pink");
+            assert!(frame.rows[0].swatch.is_some(), "each row shows its color");
+            editor.drain_host_commands();
+            for _ in 0..downs {
+                editor.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            }
+            editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            editor.refresh_runtime_side_effects();
+            assert!(editor.drain_host_commands().is_empty(), "picking a color saves nothing yet");
+            // Step two: the name, with a Save row.
+            let frame = editor.palette_frame().expect("the name prompt follows");
+            assert!(frame.badge.as_deref().is_some_and(|badge| badge.starts_with("Save to ")));
+            assert_eq!(frame.rows[0].label, "Save");
+            for ch in typed.chars() {
+                editor.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            }
+            editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            editor.refresh_runtime_side_effects();
+            assert!(editor.palette_frame().is_none(), "Enter closes the prompt");
+            match &editor.drain_host_commands()[..] {
+                [eseqlisp::host::HostCommand::Custom { name, payload }] => {
+                    assert_eq!(name, "save-track-to-collection");
+                    let Value::Map(payload) = payload else { panic!("{payload:?}") };
+                    let field = |key: &str| payload.get(key).map(|value| value.borrow().clone());
+                    assert_eq!(field("track"), Some(Value::Number(1.0)));
+                    (field("name"), field("color"))
+                }
+                other => panic!("expected one save-track-to-collection command, got {other:?}"),
+            }
+        };
+        assert_eq!(save("Sub", 6), (Some(Value::String("Sub".into())), Some(Value::Number(6.0))));
+        assert_eq!(save("", 0), (own, Some(Value::Number(0.0))), "no name typed: the track's own");
+    }
+
     #[test]
     fn metal_seq_mixer_track_duplicate_menu_row_and_cmd_d_send_duplicate_track() {
         let mut editor = full_grid_editor_for_scroll_tests();
@@ -28117,16 +28244,16 @@ use panel_kinds_seed::*;
 
         assert_eq!(
             track_menu_action_ids(&mut editor, 0, &[0, 1]),
-            vec!["rename", "duplicate", "color-menu", "group"],
+            vec!["rename", "duplicate", "collect", "color-menu", "group"],
         );
         assert_eq!(
             track_menu_action_ids(&mut editor, 2, &[0, 1]),
-            vec!["rename", "duplicate", "color-menu"],
+            vec!["rename", "duplicate", "collect", "color-menu"],
             "right-clicking outside the multi-selection keeps the single-track menu",
         );
         assert_eq!(
             track_menu_action_ids(&mut editor, 0, &[0]),
-            vec!["rename", "duplicate", "color-menu"],
+            vec!["rename", "duplicate", "collect", "color-menu"],
         );
 
         track_menu_action_ids(&mut editor, 0, &[0, 1]);
@@ -28189,16 +28316,15 @@ use panel_kinds_seed::*;
             let scroll = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-scroll-8").unwrap();
             assert_finite_nonzero_rect(scroll, "mixer clip scroll");
             assert_layout_inside(scroll, &layout, "mixer clip scroll");
-            assert!((layout_prop_number(scroll, "center-row").unwrap() - (active - 1) as f64 * 0.91).abs() < 0.0001);
+            // The clips are pads, four to a row: both of these sit in row 0.
+            assert!(layout_prop_number(scroll, "center-row").unwrap().abs() < 0.0001);
             for id in 1..=2 {
                 let cell = find_layout_node_by_stable_key_suffix(&layout, &format!("/mixer-rack-clip-8-{id}")).unwrap();
-                let play = find_layout_node_by_widget_type(cell, "rack-clip-play").unwrap();
                 assert_finite_nonzero_rect(cell, "mixer clip");
-                assert_finite_nonzero_rect(play, "mixer clip playing marker");
                 assert_layout_inside(cell, &layout, "mixer clip");
-                assert_layout_inside(play, &layout, "mixer clip playing marker");
-                assert!(matches!(play.props.get("playing"), Some(Value::ReactiveRef { .. })));
-                assert_eq!(layout_prop_number(play, "playing"), Some(if id == active { 1.0 } else { 0.0 }));
+                // The pad lights through its bound playing state.
+                assert!(matches!(cell.props.get("active"), Some(Value::ReactiveRef { .. })));
+                assert_eq!(layout_prop_number(cell, "active"), Some(if id == active { 1.0 } else { 0.0 }));
             }
             editor.set_active_buffer(seq);
         };
@@ -28299,6 +28425,7 @@ use panel_kinds_seed::*;
                 // Kits on/off per bank (docs/rig-spec.md §6).
                 "kit-off",
                 "ungroup",
+                "collect",
                 "color-menu",
             ],
         );
@@ -28352,7 +28479,7 @@ use panel_kinds_seed::*;
             // A rack with no clip bank is a LEGACY rack, so it is offered the
             // one-shot conversion (rack-clips spec §6.3).
             menu_action_ids(&mut editor, 8.0),
-            vec!["rename", "convert-to-clips", "export-kit", "kit-off", "ungroup", "color-menu"],
+            vec!["rename", "convert-to-clips", "export-kit", "kit-off", "ungroup", "collect", "color-menu"],
         );
 
         // The menu makes no new modules: a kind the project could add is
@@ -28367,14 +28494,14 @@ use panel_kinds_seed::*;
         });
         assert_eq!(
             menu_action_ids(&mut editor, 8.0),
-            vec!["rename", "convert-to-clips", "export-kit", "kit-off", "ungroup", "color-menu"],
+            vec!["rename", "convert-to-clips", "export-kit", "kit-off", "ungroup", "collect", "color-menu"],
         );
 
         // A rule between the sections (clips, kit, grouping, colour).
         let rows = editor.runtime_mut().eval_str(
             "(len (eseq.mixer/track-menu-rows (eseq.mixer/track-context-menu-actions) nil))",
         ).expect("menu rows");
-        assert_eq!(rows, Some(Value::Number(9.0)));
+        assert_eq!(rows, Some(Value::Number(10.0)));
 
         editor.drain_host_commands();
         editor.runtime_mut().eval_str(
@@ -31532,22 +31659,12 @@ use panel_kinds_seed::*;
             Some(true),
             "fixture generation 0 should render track 0 pattern 1 active"
         );
-        let initial_glyph = find_layout_node_by_widget_type(initial_cell, "sound-glyph")
-            .expect("active mixer pattern cell should contain its sound glyph");
-        assert_finite_nonzero_rect(initial_glyph, "active mixer pattern sound glyph");
-        assert_layout_inside(initial_glyph, initial_cell, "active mixer pattern sound glyph");
+        // The cell is a flat pad: nothing inside it, its look all bound state.
         assert_eq!(
-            layout_prop_number(initial_glyph, "play-glyph-padding"),
-            Some(0.14)
+            initial_cell.props.get("background"),
+            Some(&Value::String("clip-pad-bg".to_string()))
         );
-        assert_eq!(
-            layout_prop_number(initial_glyph, "play-glyph-opacity"),
-            Some(0.4)
-        );
-        assert_eq!(
-            initial_glyph.props.get("play-color"),
-            Some(&Value::Keyword("white".to_string()))
-        );
+        assert!(initial_cell.children.is_empty(), "a pad holds no glyph");
 
         let _ = editor.take_dirty_widget_ids();
         apply_mixer_v2_perf_pattern(&mut editor, track_count, cell_count, 1);
@@ -45804,11 +45921,6 @@ use panel_kinds_seed::*;
             Some(true),
             "track pattern cell should use the bound active state"
         );
-        assert_eq!(
-            layout_prop_bool(pattern_cell, "override"),
-            Some(true),
-            "track pattern cell should use the bound override state"
-        );
         editor
             .runtime_mut()
             .eval_str("(eseq.mixer/launch-track-pattern (nth (let ((t (eseq.kinds/track 1))) t.cells) 1))")
@@ -45876,7 +45988,7 @@ use panel_kinds_seed::*;
             .expect("queued track pattern cell");
         assert_eq!(
             queued_cell.props.get("background"),
-            Some(&Value::String("track-pattern-cell-queued-bg".to_string())),
+            Some(&Value::String("clip-pad-queued-bg".to_string())),
             "a cell with a pending quantized launch must use the blinking background"
         );
         set_field(editor.runtime_mut(), cell_1_4, "queued", Value::Bool(false));
@@ -45891,7 +46003,7 @@ use panel_kinds_seed::*;
             .expect("settled track pattern cell");
         assert_eq!(
             settled_cell.props.get("background"),
-            Some(&Value::String("track-pattern-cell-bg".to_string())),
+            Some(&Value::String("clip-pad-bg".to_string())),
             "clearing the pending launch must restore the normal cell background"
         );
         set_field(editor.runtime_mut(), cell_1_4, "selected", Value::Bool(true));
@@ -45901,16 +46013,10 @@ use panel_kinds_seed::*;
             .current_layout
             .clone()
             .expect("mixer layout should refresh after selecting a track pattern");
-        let focused_pattern_cell = find_node_by_stable_key_suffix(
-            &layout_with_focused_pattern,
-            "/track-pattern-cell-1-4",
-        )
-        .expect("focused track pattern cell");
-        assert_eq!(
-            layout_prop_bool(focused_pattern_cell, "selected"),
-            Some(true),
-            "clicked track pattern should show keyboard focus immediately"
-        );
+        // The pad draws no delete target (it is the pad that then plays);
+        // the cell stays in the grid and is still what clone and BS act on.
+        find_node_by_stable_key_suffix(&layout_with_focused_pattern, "/track-pattern-cell-1-4")
+            .expect("focused track pattern cell");
         assert!(
             find_node_by_stable_key_suffix(&layout, "/track-pattern-clone-1").is_none(),
             "the mixer grid should not render a dedicated track-pattern clone cell"
@@ -45977,16 +46083,8 @@ use panel_kinds_seed::*;
             .current_layout
             .clone()
             .expect("mixer layout should refresh after selecting another track");
-        let unfocused_pattern_cell = find_node_by_stable_key_suffix(
-            &layout_after_track_select,
-            "/track-pattern-cell-1-4",
-        )
-        .expect("previously focused track pattern cell");
-        assert_eq!(
-            layout_prop_bool(unfocused_pattern_cell, "selected"),
-            Some(false),
-            "selecting a different track target should clear the track-pattern focus border"
-        );
+        find_node_by_stable_key_suffix(&layout_after_track_select, "/track-pattern-cell-1-4")
+            .expect("previously focused track pattern cell");
         set_field(editor.runtime_mut(), track0, "delete-target", Value::Bool(true));
         editor.runtime_mut().run_reactive_cycle();
         editor.refresh_runtime_side_effects();
@@ -46125,8 +46223,9 @@ use panel_kinds_seed::*;
         assert!(
             matches!(
                 track_strip_after_bus_select.props.get("selected"),
-                Some(Value::ReactiveRef { namespace, field, .. })
-                    if *namespace == format!("%instance/{track0}") && field == "in-selection"
+                // The strip's own highlight (`track-highlight`), which no
+                // strip holds while a bus is selected.
+                Some(Value::ReactiveRef { field, .. }) if field == "selected"
             ),
             "selecting a bus should not replace track selected bindings with literals"
         );
@@ -47661,6 +47760,73 @@ use panel_kinds_seed::*;
         apply_group_bindings(editor, rack_group_fixture(collapsed));
     }
 
+    /// A kit dragged from the browser replaces the drum rack it lands on
+    /// and adds a new rack anywhere else: a rack's own member tracks take
+    /// no kit (the drop reaches the rack around them), every other track
+    /// and both new-track zones add one.
+    #[test]
+    fn metal_seq_kit_drop_replaces_the_rack_it_lands_on_and_adds_one_elsewhere() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        seed_kind_test_tracks(&mut editor, 4, |track| format!("track-{track}"));
+        apply_rack_group_bindings(&mut editor, false);
+        editor.runtime_mut().run_reactive_cycle();
+
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str(
+                    r#"(map (lambda (i)
+                              (if (eseq.view-kit/listed? "kit"
+                                    (eseq.drum-rack-v2/track-kit-drop-types
+                                      (eseq.kinds/track i) (list "sample")))
+                                1 0))
+                            (list 0 1 2 3))"#,
+                )
+                .expect("track kit drop types should evaluate"),
+            Some(test_number_list(&[1.0, 0.0, 0.0, 1.0])),
+            "rack members 1 and 2 leave a kit drop to their rack",
+        );
+
+        let _ = editor.drain_host_commands();
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(let ((event (dict :drag-type "kit"
+                                      :payload (dict :path "kits/House-Kit.kit")
+                                      :target (dict :kind "track" :track 0)))
+                         (rack (first (filter (lambda (g) g.rack) (eseq.kinds/groups)))))
+                     (eseq.sequencer/drop-new-track event)
+                     (eseq.mixer/drop-sample-new-track event)
+                     (eseq.sequencer/drop-on-track event)
+                     (eseq.mixer/drop-on-track event)
+                     (eseq.drum-rack-v2/drop-kit-on-rack event rack)
+                     (eseq.sequencer/drop-on-pad-cell event rack 0))"#,
+            )
+            .expect("kit drops should evaluate");
+        let targets = editor
+            .drain_host_commands()
+            .into_iter()
+            .map(|command| {
+                let eseqlisp::host::HostCommand::Custom { name, payload } = command else {
+                    panic!("expected custom host command, got {command:?}");
+                };
+                assert_eq!(name, "load-kit");
+                let Value::Map(payload) = payload else { panic!("expected command map") };
+                assert_eq!(
+                    payload.get("path").map(|value| value.borrow().clone()),
+                    Some(Value::String("kits/House-Kit.kit".to_string()))
+                );
+                payload.get("group-id").map(|value| value.borrow().clone())
+            })
+            .collect::<Vec<_>>();
+        let rack = Some(Value::Number(7.0));
+        assert_eq!(
+            targets,
+            vec![None, None, None, None, rack.clone(), rack],
+            "zones and tracks add a rack; the rack and its pads replace rack 7",
+        );
+    }
+
     #[test]
     fn metal_seq_visible_track_order_matches_nested_group_rendering_and_collapse() {
         let mut parent = regular_group_fixture(false);
@@ -48033,7 +48199,8 @@ use panel_kinds_seed::*;
             .expect("group disclosure button");
         let col = tile.rect.col + node.rect.col + node.rect.width * 0.5
             - tile.frame.widget_layout_scroll_left;
-        let row = tile.rect.row + node.rect.row + node.rect.height * 0.5
+        // Under the tile's header band, where its content starts.
+        let row = tile.rect.row + tile.header_rows + node.rect.row + node.rect.height * 0.5
             - tile.frame.widget_scroll_top;
         editor.active_leaf_mut().last_widget_click = None;
         for kind in [
@@ -48342,7 +48509,7 @@ use panel_kinds_seed::*;
             // Layout rects are tile-local; the pointer is in window cells,
             // below the titlebar.
             let tile = frame.tiles.iter().find(|tile| tile.frame.buffer_name == buffer).unwrap();
-            let offset = (tile.rect.col, tile.rect.row);
+            let offset = (tile.rect.col, tile.rect.row + tile.header_rows);
             let layout = editor.widget_layout().unwrap();
             for key in ["/midi-name-a", "/midi-status-a", "/midi-toggle-a", "/midi-toggle-b",
                 "/midi-device-list", "/midi-refresh", "/midi-error", "/settings-done"]
@@ -48456,47 +48623,48 @@ use panel_kinds_seed::*;
         let id = editor.buffers.iter().find(|b| b.name == "*sequencer*").unwrap().id;
         editor.set_active_buffer(id);
         editor.set_layout_viewport(160, 60);
-        assert!(find_layout_node_by_stable_key_suffix(&editor.widget_layout().unwrap(), "/project-save-name").is_none());
+        assert!(editor.palette_frame().is_none());
+        let press = |editor: &mut Editor, code: crossterm::event::KeyCode| {
+            editor.handle_key(crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE));
+            editor.runtime_mut().run_reactive_cycle();
+            editor.refresh_runtime_side_effects();
+        };
 
-        // Cancel: the modal closes and no save is requested.
-        editor
-            .runtime_mut()
-            .eval_str(r#"(eseq.file-dialogs/open-save "Save project" "" "")"#)
-            .unwrap();
-        editor.runtime_mut().run_reactive_cycle();
-        editor.refresh_runtime_side_effects();
-        let layout = editor.widget_layout().unwrap();
-        let name = find_layout_node_by_stable_key_suffix(&layout, "/project-save-name").unwrap();
-        assert_finite_nonzero_rect(name, "project name input");
-        let submit = find_layout_node_by_stable_key_suffix(&layout, "/project-save-submit").unwrap();
-        assert_eq!(layout_prop_bool(submit, "disabled"), Some(true), "empty name cannot save");
-        assert!(find_layout_node_by_stable_key_suffix(&layout, "/project-save-cancel").is_some());
-        editor.drain_host_commands();
-        editor.runtime_mut().eval_str("(eseq.file-dialogs/close-save)").unwrap();
-        editor.runtime_mut().run_reactive_cycle();
-        editor.refresh_runtime_side_effects();
-        assert!(find_layout_node_by_stable_key_suffix(&editor.widget_layout().unwrap(), "/project-save-name").is_none());
-        assert!(!editor.drain_host_commands().iter().any(|command| matches!(command,
-            HostCommand::Custom { name, .. } if name == "save-project")));
+        // Save opens the command palette as the name prompt. Esc closes it
+        // and no save is requested; neither does Enter on the empty field.
+        for leave in [crossterm::event::KeyCode::Esc, crossterm::event::KeyCode::Enter] {
+            editor
+                .runtime_mut()
+                .eval_str(r#"(eseq.file-dialogs/open-save "Save project" "" "")"#)
+                .unwrap();
+            editor.refresh_runtime_side_effects();
+            let frame = editor.palette_frame().expect("the save prompt");
+            assert_eq!(frame.badge.as_deref(), Some("Save project"));
+            assert_eq!(frame.placeholder, "Project name");
+            editor.drain_host_commands();
+            press(&mut editor, leave);
+            assert!(editor.palette_frame().is_none());
+            assert!(!editor.drain_host_commands().iter().any(|command| matches!(command,
+                HostCommand::Custom { name, .. } if name == "save-project")));
+        }
 
-        // Save As seeds the current name and commits it through save-project.
+        // Save As shows the current name and saves the typed one through
+        // save-project, with what runs after it.
         editor
             .runtime_mut()
             .eval_str(r#"(eseq.file-dialogs/open-save "Save project as" "demo" "new-project")"#)
             .unwrap();
-        editor.runtime_mut().run_reactive_cycle();
         editor.refresh_runtime_side_effects();
-        let layout = editor.widget_layout().unwrap();
-        let submit = find_layout_node_by_stable_key_suffix(&layout, "/project-save-submit").unwrap();
-        assert_eq!(layout_prop_bool(submit, "disabled"), Some(false));
-        editor.runtime_mut().eval_str("(eseq.file-dialogs/commit-save)").unwrap();
-        editor.runtime_mut().run_reactive_cycle();
-        editor.refresh_runtime_side_effects();
+        assert_eq!(editor.palette_frame().expect("the save-as prompt").placeholder, "demo");
+        for ch in "demo 2".chars() {
+            press(&mut editor, crossterm::event::KeyCode::Char(ch));
+        }
+        press(&mut editor, crossterm::event::KeyCode::Enter);
         assert!(editor.drain_host_commands().iter().any(|command| matches!(command,
             HostCommand::Custom { name, payload } if name == "save-project"
-                && value_contains_string(payload, "demo")
+                && value_contains_string(payload, "demo 2")
                 && value_contains_string(payload, "new-project"))));
-        assert!(find_layout_node_by_stable_key_suffix(&editor.widget_layout().unwrap(), "/project-save-name").is_none());
+        assert!(editor.palette_frame().is_none());
 
         // New Project with unsaved changes: Save chains the save into a new
         // project, Don't Save starts one directly, Cancel does nothing.
@@ -48678,6 +48846,7 @@ mod digi_fm_ui_tests;
 #[path = "mnm_ui_tests.rs"]
 mod mnm_ui_tests;
 
+
 #[path = "manual_ui_tests.rs"]
 mod manual_ui_tests;
 
@@ -48685,6 +48854,8 @@ mod manual_ui_tests;
 mod theme_editor_ui_tests;
 #[path = "customize_ui_tests.rs"]
 mod customize_ui_tests;
+#[path = "new_file_ui_tests.rs"]
+mod new_file_ui_tests;
 #[path = "command_palette_ui_tests.rs"]
 mod command_palette_ui_tests;
 

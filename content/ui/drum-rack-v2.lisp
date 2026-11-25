@@ -31,6 +31,7 @@
         in-display-order
         reorder-drag-types with-reorder-drop-types reorder-drop? group-display-tracks
         drop-reorder-on-track drop-reorder-on-group group-drag-type
+        kit-drop? with-kit-drop-type track-kit-drop-types drop-kit-new-rack drop-kit-on-rack
         shown-members
         bank-members
         bank-racks
@@ -473,6 +474,35 @@
 (def group-display-tracks (g)
   (in-display-order
     (reduce |acc r| (append acc r.tracks) g.tracks g.racks)))
+
+;; ── Kit drops ───────────────────────────────────────────────────────────
+;; A kit dragged from the browser ("kit", its payload the file's :path) says
+;; what it will do by where it lands. On a drum rack (its block in the grid,
+;; its container in the mixer, its pad grid) it replaces that rack's kit. On
+;; a new-track zone or on a track outside any rack it adds a new drum rack:
+;; a kit cannot replace a track. A rack's own member rows take no kit, so a
+;; drop over one reaches the rack around it.
+(def kit-drop? (event)
+  (= (get event :drag-type) "kit"))
+
+(def with-kit-drop-type (types)
+  (append types (list "kit")))
+
+;; Track t's drop types plus the kit, unless t is a rack's member.
+(def track-kit-drop-types (t types)
+  (if (rack-of-track t) types (with-kit-drop-type types)))
+
+(def drop-kit-new-rack (event)
+  (let ((path (get (get event :payload) :path)))
+    (if path
+      (host-command "load-kit" (dict :path path))
+      (status "Drop a kit, not a folder"))))
+
+(def drop-kit-on-rack (event g)
+  (let ((path (get (get event :payload) :path)))
+    (if path
+      (host-command "load-kit" (dict :path path :group-id g.gid))
+      (status "Drop a kit, not a folder"))))
 
 (def drop-reorder-on-track (event t)
   (let ((payload (get event :payload)))
