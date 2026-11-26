@@ -175,6 +175,19 @@ pub fn native_titlebar_metrics(window: &Window) -> (f64, f64) {
     if band <= 0.0 {
         return (0.0, 0.0);
     }
+    // The band the traffic lights are centred in: twice the close button's
+    // centre from the top edge. `inset_traffic_lights` moves the buttons
+    // down without AppKit's `contentLayoutRect` knowing, so that rect only
+    // says whether there is a band at all (none in full screen).
+    let band = ns_window
+        .standardWindowButton(NSWindowButton::CloseButton)
+        .filter(|close| !close.isHidden())
+        .map(|close| {
+            let close = close.convertRect_toView(close.bounds(), None);
+            2.0 * (frame.size.height - (close.origin.y + close.size.height / 2.0))
+        })
+        .filter(|measured| *measured > 0.0)
+        .unwrap_or(band);
     // The zoom button is the rightmost traffic light; leave the same gap
     // after it that AppKit leaves before the close button.
     let leading = ns_window
@@ -193,6 +206,139 @@ pub fn native_titlebar_metrics(window: &Window) -> (f64, f64) {
 #[cfg(not(target_os = "macos"))]
 pub fn native_titlebar_metrics(_window: &Window) -> (f64, f64) {
     (0.0, 0.0)
+}
+
+/// Where the traffic lights sit, in points: the close button's left edge,
+/// and the centre line of the band they share with the `set-titlebar` UI.
+/// AppKit's own spot (about 7pt and 14pt) crowds the window corner; these
+/// match sidebar apps such as Finder or Rex.
+pub const TRAFFIC_LIGHT_INSET_X: f64 = 20.0;
+pub const TRAFFIC_LIGHT_CENTER_Y: f64 = 26.0;
+
+/// Move the traffic lights in from the corner (Electron's
+/// `trafficLightPosition` technique): grow the titlebar container to the
+/// taller band and re-place the buttons in it, keeping AppKit's spacing
+/// between them. An empty unified toolbar would inset them too, but on
+/// macOS 26 it also gives the window its much rounder toolbar-window
+/// corners. AppKit lays the titlebar out again on resize and full-screen
+/// changes, so the backend calls this before every chrome measurement; it
+/// only touches views whose frame differs. That alone lags a live resize by
+/// a frame (the buttons blink back to the corner), so
+/// [`install_traffic_light_inset`] also re-applies it from AppKit's own
+/// resize notification, before the window draws.
+#[cfg(target_os = "macos")]
+pub fn inset_traffic_lights(window: &Window) {
+    if let Some(ns_window) = appkit_window(window) {
+        inset_window_buttons(&ns_window);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn inset_traffic_lights(_window: &Window) {}
+
+/// Inset the traffic lights now and again on every resize and full-screen
+/// exit, from inside AppKit's notification so a live resize never shows
+/// AppKit's default layout. Call once, after the window is built.
+#[cfg(target_os = "macos")]
+pub fn install_traffic_light_inset(window: &Window) {
+    use std::ptr::NonNull;
+
+    use block2::RcBlock;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{
+        NSWindow, NSWindowDidEndLiveResizeNotification, NSWindowDidExitFullScreenNotification,
+        NSWindowDidResizeNotification,
+    };
+    use objc2_foundation::{NSNotification, NSNotificationCenter};
+
+    let Some(ns_window) = appkit_window(window) else {
+        return;
+    };
+    inset_window_buttons(&ns_window);
+    // The window comes from the notification rather than the block's
+    // captures, so the observer holds no reference to it.
+    let block = RcBlock::new(|notification: NonNull<NSNotification>| {
+        let notification = unsafe { notification.as_ref() };
+        if let Some(object) = notification.object()
+            && let Ok(ns_window) = object.downcast::<NSWindow>()
+        {
+            inset_window_buttons(&ns_window);
+        }
+    });
+    let center = NSNotificationCenter::defaultCenter();
+    let object: &AnyObject = &ns_window;
+    for name in unsafe {
+        [
+            NSWindowDidResizeNotification,
+            NSWindowDidEndLiveResizeNotification,
+            NSWindowDidExitFullScreenNotification,
+        ]
+    } {
+        // The window lives as long as the app; the observer token is
+        // deliberately kept for the process's lifetime.
+        let token = unsafe {
+            center.addObserverForName_object_queue_usingBlock(Some(name), Some(object), None, &block)
+        };
+        std::mem::forget(token);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_traffic_light_inset(_window: &Window) {}
+
+#[cfg(target_os = "macos")]
+fn inset_window_buttons(ns_window: &objc2_app_kit::NSWindow) {
+    use objc2_app_kit::{NSWindowButton, NSWindowStyleMask};
+    use objc2_foundation::NSPoint;
+
+    let buttons: Vec<_> = [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ]
+    .into_iter()
+    .filter_map(|kind| ns_window.standardWindowButton(kind))
+    .collect();
+    let [close, miniaturize, _] = buttons.as_slice() else {
+        return;
+    };
+    // Full screen moves the buttons into the titlebar AppKit slides down on
+    // hover; resizing that one fights its reveal animation (the buttons
+    // flicker and never appear, so there is no way out of full screen).
+    // Leave AppKit's layout alone there.
+    if close.isHidden() || ns_window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+        return;
+    }
+    // The buttons live in an NSTitlebarView inside NSTitlebarContainerView;
+    // AppKit's view tree on the main thread, which is where this runs.
+    let container = unsafe { close.superview().and_then(|titlebar| titlebar.superview()) };
+    let Some(container) = container else {
+        return;
+    };
+    let band = TRAFFIC_LIGHT_CENTER_Y * 2.0;
+    let window_height = ns_window.frame().size.height;
+    let mut frame = container.frame();
+    if frame.size.height != band || frame.origin.y != window_height - band {
+        frame.size.height = band;
+        frame.origin.y = window_height - band;
+        container.setFrame(frame);
+    }
+    // Resizing the container (ours or AppKit's) leaves the titlebar needing
+    // layout, and that pass would put the buttons back in the corner on the
+    // next display. Run it now, so the origins set below are the last word.
+    container.layoutSubtreeIfNeeded();
+    let spacing = miniaturize.frame().origin.x - close.frame().origin.x;
+    let spacing = if spacing > 0.0 { spacing } else { 20.0 };
+    for (index, button) in buttons.iter().enumerate() {
+        let size = button.frame().size;
+        let origin = NSPoint::new(
+            TRAFFIC_LIGHT_INSET_X + spacing * index as f64,
+            ((band - size.height) / 2.0).round(),
+        );
+        if button.frame().origin != origin {
+            button.setFrameOrigin(origin);
+        }
+    }
 }
 
 /// Stop AppKit from dragging the window by its titlebar band on its own.

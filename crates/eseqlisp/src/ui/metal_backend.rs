@@ -4869,6 +4869,7 @@ fragment float4 live_spectrogram_frag(
             let (Some(window), Some(atlas)) = (self.window.as_ref(), self.atlas.as_ref()) else {
                 return;
             };
+            crate::ui::platform::inset_traffic_lights(window);
             let (band_pt, leading_pt) = crate::ui::platform::native_titlebar_metrics(window);
             let scale = window.scale_factor();
             crate::ui::window_chrome::set(crate::ui::window_chrome::WindowChrome {
@@ -7578,12 +7579,13 @@ tab_icon_glyphs.push((widget, glyph));
                         ElementState::Pressed => {
                             self.pressed_mouse_button = Some(button);
                             self.press_physical = Some(self.cursor_physical);
-                            self.pending.push_back(Event::Mouse(MouseEvent {
+                            let press = Event::Mouse(MouseEvent {
                                 kind: MouseEventKind::Down(button),
                                 column: self.cursor_cell.0,
                                 row: self.cursor_cell.1,
                                 modifiers: self.modifiers,
-                            }));
+                            });
+                            enqueue_mouse_press(&mut self.pending, &mut self.pending_move, press);
                         }
                         ElementState::Released => {
                             let release = Event::Mouse(MouseEvent {
@@ -7715,6 +7717,7 @@ tab_icon_glyphs.push((widget, glyph));
                 width: phys.width as f64,
                 height: phys.height as f64,
             });
+            crate::ui::platform::install_traffic_light_inset(&window);
             crate::ui::platform::disable_native_window_drag(&window);
             self.event_loop = Some(event_loop);
             self.window = Some(window);
@@ -11106,6 +11109,21 @@ tab_icon_glyphs.push((widget, glyph));
         }
     }
 
+    fn enqueue_mouse_press(
+        pending: &mut VecDeque<Event>,
+        pending_move: &mut Option<Event>,
+        press: Event,
+    ) {
+        // A coalesced move is otherwise delivered after everything queued,
+        // and macOS reports one just ahead of every press. Left behind the
+        // press it reaches the pressed widget as "pointer moved, no button
+        // held" in the middle of the gesture the press began.
+        if let Some(moved) = pending_move.take() {
+            pending.push_back(moved);
+        }
+        pending.push_back(press);
+    }
+
     fn enqueue_mouse_release(
         pending: &mut VecDeque<Event>,
         pending_drag: &mut Option<Event>,
@@ -11160,6 +11178,19 @@ tab_icon_glyphs.push((widget, glyph));
             }
             assert!(!backend.has_queued_host_input());
             assert_eq!(backend.next_queued_backend_event(), None);
+        }
+
+        #[test]
+        fn press_queues_the_coalesced_move_before_mouse_down() {
+            let mut pending = VecDeque::new();
+            let moved = mouse_event(MouseEventKind::Moved, 17, 4);
+            let press = mouse_event(MouseEventKind::Down(MouseButton::Left), 17, 4);
+            let mut pending_move = Some(moved.clone());
+
+            enqueue_mouse_press(&mut pending, &mut pending_move, press.clone());
+
+            assert!(pending_move.is_none());
+            assert_eq!(pending, VecDeque::from([moved, press]));
         }
 
         #[test]

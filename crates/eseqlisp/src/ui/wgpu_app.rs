@@ -3641,6 +3641,12 @@ impl Backend for WgpuAppBackend {
                         ElementState::Pressed => {
                             *pressed_mouse_button = Some(button);
                             *press_physical = Some(*cursor_physical);
+                            // A coalesced move goes out ahead of the press it
+                            // preceded; see `enqueue_mouse_press` in the Metal
+                            // backend.
+                            if let Some(moved) = pending_move.take() {
+                                pending.push_back(moved);
+                            }
                             pending.push_back(Event::Mouse(MouseEvent {
                                 kind: MouseEventKind::Down(button),
                                 column: cursor_cell.0,
