@@ -25,6 +25,65 @@ pub(super) struct PreparedExport {
     engine: WorkerEngine,
     plan: BouncePlan,
     latency: LatencyPlan,
+    /// Declared last: the graph nodes hold these meters' addresses, so they
+    /// are dropped after the engine.
+    stems: Vec<Stem>,
+    /// The dynamics effects whose gain meters are read as the render runs.
+    dynamics: Vec<super::dynamics::DynamicsWatch>,
+}
+
+/// One track's or bus's post-fader output, measured as the master renders.
+struct Stem {
+    kind: &'static str,
+    index: usize,
+    name: String,
+    meter: Box<crate::mix_analysis::StemMeter>,
+}
+
+/// Tap every track and bus after its fader and delay compensation, where it
+/// leaves for the mix.
+fn install_stem_taps(app: &App, engine: &engine::HeadlessEngine) -> io::Result<Vec<Stem>> {
+    let tracks = app.graph.track_node_ids.iter().enumerate().map(|(index, nodes)| {
+        ("track", index, app.tracks.get(index).cloned().unwrap_or_default(), nodes.pdc_id)
+    });
+    let buses = app.graph.bus_node_ids.iter().enumerate().map(|(index, nodes)| {
+        ("bus", index, app.buses.get(index).map(|bus| bus.name.clone()).unwrap_or_default(), nodes.pdc_id)
+    });
+    let mut stems = Vec::new();
+    for (kind, index, name, source) in tracks.chain(buses).collect::<Vec<_>>() {
+        let mut meter = crate::mix_analysis::StemMeter::new(engine.sample_rate);
+        unsafe {
+            crate::mix_analysis::add_stem_tap(engine.lg_ptr.0, &format!("stem_tap_{kind}_{index}"), source, &mut meter)
+        }
+        .map_err(io::Error::other)?;
+        stems.push(Stem { kind, index, name, meter });
+    }
+    Ok(stems)
+}
+
+fn write_stem_analysis(
+    path: &std::path::Path,
+    sample_rate: u32,
+    stems: &mut [Stem],
+    dynamics: &[super::dynamics::DynamicsWatch],
+) -> io::Result<()> {
+    let rows: Vec<serde_json::Value> = stems
+        .iter_mut()
+        .map(|stem| {
+            serde_json::json!({
+                "kind": stem.kind,
+                "index": stem.index,
+                "name": stem.name,
+                "report": stem.meter.report(),
+            })
+        })
+        .collect();
+    let document = serde_json::json!({
+        "sample_rate": sample_rate,
+        "stems": rows,
+        "dynamics": super::dynamics::rows(dynamics),
+    });
+    std::fs::write(path, serde_json::to_vec(&document)?)
 }
 
 impl PreparedExport {
@@ -58,6 +117,17 @@ impl PreparedExport {
                 return Err(io::Error::other("Project graph preparation failed"));
             }
         }
+        let mut dynamics = Vec::new();
+        let stems = if options.analysis_path.is_some() {
+            let stems = install_stem_taps(&app, engine)?;
+            dynamics = super::dynamics::install(&app, engine.lg_ptr.0);
+            if !unsafe { crate::audiograph::prepare_graph_for_render(engine.lg_ptr.0) } {
+                return Err(io::Error::other("Project graph preparation failed after adding measuring taps"));
+            }
+            stems
+        } else {
+            Vec::new()
+        };
         let end_beat = engine
             .state
             .committed_arrangement()
@@ -79,7 +149,7 @@ impl PreparedExport {
             options.tail_seconds,
         )?;
         check_cancel_file(options, cancel)?;
-        Ok(Self { app, engine: owner, plan, latency })
+        Ok(Self { app, engine: owner, plan, latency, stems, dynamics })
     }
 
     pub(super) fn render(
@@ -90,10 +160,11 @@ impl PreparedExport {
         let engine = &self.engine.0;
         let plan = &self.plan;
         let latency = &self.latency;
+        let dynamics = &mut self.dynamics;
         let source_end = plan.source_range().end;
         let mut renderer = OfflineAudioSession::new(engine, source_end).map_err(ExportError::preparation)?;
         let mut rows = VecDeque::<AudibleSongRowApplied>::new();
-        render_to_wav(
+        let summary = render_to_wav(
             plan,
             &options.destination,
             if options.replace {
@@ -134,10 +205,19 @@ impl PreparedExport {
                         )));
                     }
                     Ok(())
-                })
+                })?;
+                for watch in dynamics.iter_mut() {
+                    watch.sample(engine.lg_ptr.0);
+                }
+                Ok(())
             },
             |update| progress(update),
-        )
+        )?;
+        drop(renderer);
+        if let Some(path) = &options.analysis_path {
+            write_stem_analysis(path, engine.sample_rate, &mut self.stems, &self.dynamics).map_err(ExportError::writing)?;
+        }
+        Ok(summary)
     }
 }
 

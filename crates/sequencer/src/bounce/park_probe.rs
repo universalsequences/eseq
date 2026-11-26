@@ -269,7 +269,7 @@ fn time_render(path: &Path, end_beat: f64, bypass: BypassSel, kit: u64) -> Value
     let options = ExportOptions {
         project: path.to_path_buf(), destination: path.with_extension("unused.wav"),
         sample_rate: 48_000, tail_seconds: 0.0, selection: Some((0.0, end_beat)),
-        replace: true, cancel_path: None,
+        replace: true, cancel_path: None, analysis_path: None,
     };
     let cancel = BounceCancellation::default();
     let mut project = options.load_project().unwrap();

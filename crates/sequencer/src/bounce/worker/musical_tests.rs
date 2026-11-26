@@ -58,7 +58,7 @@ fn render(folder: &Path, name: &str, project: &ProjectFile,
     let destination = folder.join(format!("{name}.wav"));
     let options = ExportOptions {
         project: path, destination: destination.clone(), sample_rate: SAMPLE_RATE,
-        tail_seconds, selection, replace: false, cancel_path: None,
+        tail_seconds, selection, replace: false, cancel_path: None, analysis_path: None,
     };
     let summary = export_project(&options, &BounceCancellation::default(), |_| {}).unwrap();
     let mut wav = hound::WavReader::open(destination).unwrap();
@@ -370,7 +370,7 @@ fn saved_kind_instance_plays_after_the_worker_registers_its_scratch_kind() {
     let options = ExportOptions {
         project: path, destination: folder.path().join("kind-missing.wav"),
         sample_rate: SAMPLE_RATE, tail_seconds: 0.0, selection: None,
-        replace: false, cancel_path: None,
+        replace: false, cancel_path: None, analysis_path: None,
     };
     let error = export_project(&options, &BounceCancellation::default(), |_| {}).unwrap_err();
     assert_eq!(error.stage(), ExportStage::Preparation);

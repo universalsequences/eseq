@@ -20,6 +20,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
     let mut end = None;
     let mut cancel_path = None;
     let mut status_path = None;
+    let mut analysis_path = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--project" => {
@@ -50,13 +51,18 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
                     args.next().ok_or("--status-file needs a path")?,
                 )?)
             }
+            "--analysis-file" => {
+                analysis_path = Some(std::path::absolute(
+                    args.next().ok_or("--analysis-file needs a path")?,
+                )?)
+            }
             "--cancel-file" => {
                 cancel_path = Some(std::path::absolute(
                     args.next().ok_or("--cancel-file needs a path")?,
                 )?)
             }
             "--help" | "-h" => {
-                println!("eseq_export --project PATH --out PATH [--sample-rate 48000] [--tail 10] [--start-beat N --end-beat N] [--replace] [--cancel-file PATH]");
+                println!("eseq_export --project PATH --out PATH [--sample-rate 48000] [--tail 10] [--start-beat N --end-beat N] [--replace] [--cancel-file PATH] [--analysis-file PATH]");
                 return Ok(());
             }
             _ => return Err(format!("Unknown option: {arg}").into()),
@@ -75,6 +81,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
         selection,
         replace,
         cancel_path,
+        analysis_path,
     };
     crate::app_paths::init()?;
     // The signal handler only stores a lock-free atomic flag. Cooperative

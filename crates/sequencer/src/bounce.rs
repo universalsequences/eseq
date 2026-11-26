@@ -11,6 +11,7 @@ pub mod worker;
 pub mod command;
 pub mod job;
 mod error;
+mod dynamics;
 mod session;
 pub use error::{ExportError, ExportStage};
 pub use plan::{BouncePlan, BouncePhase, BounceProgress, render_to_wav};
