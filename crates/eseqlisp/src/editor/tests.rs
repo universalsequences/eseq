@@ -5744,6 +5744,65 @@ fn tree_double_click_activates_leaf() {
     );
 }
 
+/// An `:activate-parent` row (an instrument above its presets) is an item:
+/// a click on its label selects it and a double-click activates it; only
+/// its chevron opens it. Under `:expand-all`, `:auto-expand false` keeps it
+/// closed.
+#[test]
+fn tree_item_parent_activates_and_opens_only_on_its_chevron() {
+    let runtime = Runtime::new();
+    let mut editor = Editor::new(runtime, EditorConfig::default());
+    editor.set_layout_viewport(40, 10);
+    editor
+        .runtime
+        .eval_str(
+            r#"
+                (def activated (state ""))
+                (def selected (state ""))
+                (def toggles (state 0))
+                (def searching (state false))
+                (effect
+                  (tree :width 30
+                    :items (list (dict :label "Mono" :name "mono" :activate-parent true :auto-expand false
+                              :children (list (dict :label "Acid" :path "preset:mono/Acid"))))
+                    :expand-all searching
+                    :on-select (lambda (item) (set! selected (get item :label)))
+                    :on-toggle (lambda (item) (set! toggles (+ toggles 1)))
+                    :on-activate (lambda (item) (set! activated (get item :label)))))
+                "#,
+        )
+        .unwrap();
+    editor.set_layout_viewport(40, 10);
+    let click = |editor: &mut Editor, col: f32, row: f32| {
+        let event = mouse_event(MouseEventKind::Down(MouseButton::Left), col as u16, row as u16);
+        editor.handle_mouse_precise(event, 0, 0, 40, 10, col, row);
+    };
+    let get = |editor: &mut Editor, name: &str| editor.runtime.eval_str(name).unwrap().unwrap();
+
+    click(&mut editor, 10.0, 0.2);
+    assert_eq!(get(&mut editor, "selected"), Value::String("Mono".into()), "a label click selects");
+    assert_eq!(get(&mut editor, "toggles"), Value::Number(0.0));
+    click(&mut editor, 10.0, 0.2);
+    assert_eq!(get(&mut editor, "activated"), Value::String("Mono".into()), "double-click activates");
+    assert_eq!(get(&mut editor, "toggles"), Value::Number(0.0), "and does not open it");
+
+    click(&mut editor, 0.8, 0.2);
+    assert_eq!(get(&mut editor, "toggles"), Value::Number(1.0), "the chevron opens it");
+    editor.set_layout_viewport(40, 10);
+    click(&mut editor, 10.0, 1.5);
+    click(&mut editor, 10.0, 1.5);
+    assert_eq!(get(&mut editor, "activated"), Value::String("Acid".into()), "its child row activates");
+
+    click(&mut editor, 0.8, 0.2);
+    editor.set_layout_viewport(40, 10);
+    editor.runtime.eval_str("(set! searching true)").unwrap();
+    editor.set_layout_viewport(40, 10);
+    editor.runtime.eval_str(r#"(set! activated "")"#).unwrap();
+    click(&mut editor, 10.0, 1.5);
+    click(&mut editor, 10.0, 1.5);
+    assert_eq!(get(&mut editor, "activated"), Value::String(String::new()), "stays closed under expand-all");
+}
+
 #[test]
 fn stale_overlay_node_does_not_swallow_underlying_clicks() {
     let runtime = Runtime::new();

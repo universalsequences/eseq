@@ -296,7 +296,10 @@ fn flatten_items_inner(
         let mut id_path = parent_id_path.to_vec();
         id_path.push(item_identity(&item, &label));
 
-        let is_expanded = has_children && (expand_all || expanded.contains(&id_path));
+        // `:auto-expand false` keeps a row closed under `:expand-all` (a
+        // search) until the user opens it.
+        let auto_expand = expand_all && item_bool_field(&item, "auto-expand", true);
+        let is_expanded = has_children && (auto_expand || expanded.contains(&id_path));
         rows.push(TreeRow {
             depth,
             label,
@@ -666,6 +669,18 @@ fn row_is_interactive(row: &TreeRow) -> bool {
     !row.is_header
 }
 
+/// `:activate-parent true`: a row with children that is still an item of
+/// its own (an instrument above its presets). It drags, Enter and
+/// double-click activate it, and only a click on its chevron expands it.
+fn row_is_item_parent(row: &TreeRow) -> bool {
+    row.has_children && item_bool_field(&row.item_value, "activate-parent", false)
+}
+
+/// Rows with children that act only as folders.
+fn row_is_folder(row: &TreeRow) -> bool {
+    row.has_children && !row_is_item_parent(row)
+}
+
 fn first_interactive_row(rows: &[TreeRow]) -> Option<usize> {
     rows.iter().position(row_is_interactive)
 }
@@ -862,6 +877,8 @@ pub static TREE_WIDGET: TreeWidget = TreeWidget;
 pub static TREE_ROW_BG_WIDGET: TreeRowBgWidget = TreeRowBgWidget;
 
 const INDENT_CELLS: f32 = 1.5;
+/// Width of a row's disclosure chevron hit zone, from its indent.
+const CHEVRON_HIT_CELLS: f32 = 2.0;
 const LABEL_APPROX_CHAR_WIDTH: f32 = 0.62;
 const DETAIL_APPROX_CHAR_WIDTH: f32 = 0.52;
 const LABEL_DETAIL_GAP: f32 = 1.2;
@@ -928,7 +945,10 @@ file list, a preset library. :items is a list of items, each a map or plist with
 colour chip) or :kind \"header\" (a section label that cannot be clicked); a bare \
 string is a label. Rows are :row-height tall (default 1.25, at least 1). The tree \
 keeps folder open state itself, keyed by each item's :path, :folder, :name or label; \
-:expand-all true opens everything (for a search filter). Every row callback receives \
+:expand-all true opens everything (for a search filter) except items with :auto-expand \
+false. An item with children and :activate-parent true is an item as well as a \
+folder (an instrument above its presets): it drags, double-click and Enter activate \
+it, and only a click on its chevron opens it. Every row callback receives \
 the item as a map: :on-select on clicking a leaf, :on-toggle on clicking a folder \
 (which also toggles it), :on-activate on double-click or Enter on a leaf (folders \
 too with :activate-parents true), :on-modified-activate on Cmd, Shift or Ctrl+Enter, \
@@ -1194,7 +1214,11 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
             return MouseEventOutcome::Consume;
         }
 
-        if row.has_children {
+        let on_chevron = {
+            let x = _local_col - node.rect.col - row.depth as f32 * INDENT_CELLS;
+            (0.0..CHEVRON_HIT_CELLS).contains(&x)
+        };
+        if row_is_folder(row) || (row.has_children && on_chevron) {
             toggle_expand(&mut state, &row.id_path);
             set_cursor_row(&mut state, &rows, row_idx);
             state.cursor_view_active = true;
@@ -1233,7 +1257,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
         let row_relative = super::scroll::event_content_row(local_row) - node.rect.row;
         let row_idx = (row_relative / rh).floor() as usize;
         let row = rows.get(row_idx)?;
-        if row.has_children || !row.draggable {
+        if row_is_folder(row) || !row.draggable {
             return None;
         }
         let drag_type = item_string_field(&row.item_value, "drag-type").unwrap_or(drag_type);
@@ -1339,7 +1363,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
             }
             KeyCode::Enter => {
                 let row = &rows[state.cursor_row.min(rows.len() - 1)];
-                if row.has_children {
+                if row_is_folder(row) {
                     toggle_expand(&mut state, &row.id_path);
                     state.cursor_view_active = true;
                     set_tree_state(widget_key, state);
@@ -1390,7 +1414,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
         if !row_is_interactive(row) {
             return None;
         }
-        if row.has_children && !activate_parents(&node.props) {
+        if row_is_folder(row) && !activate_parents(&node.props) {
             return None;
         }
         set_cursor_row(&mut state, &rows, row_idx);
@@ -1623,7 +1647,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
             };
             let fg = if row.is_header {
                 theme::FG_MUTED()
-            } else if row.has_children {
+            } else if row_is_folder(row) {
                 folder_fg
             } else {
                 file_fg
