@@ -623,7 +623,6 @@ fn the_neural_panel_binds_its_graph_and_edits_through_the_kinds() {
         "graph-variable-reset-trigger-matrix",
         "graph-variable-reset-energy-matrix",
         "graph-variable-reset-dampening-matrix",
-        "graph-variable-reset-event-view",
         "graph-variable-reset-piano",
         "graph-variable-reset-row-7",
         "graph-variable-reset-sounding-7",
@@ -681,12 +680,6 @@ fn the_neural_panel_binds_its_graph_and_edits_through_the_kinds() {
         "value",
         transpose,
         "value"
-    ));
-    assert!(binds(
-        &widget("graph-variable-reset-event-view"),
-        "current-beat",
-        g,
-        "beat"
     ));
     assert_eq!(
         widget("graph-variable-reset-route-2")["value"],
@@ -1019,15 +1012,8 @@ fn the_neural_panels_playback_reruns_only_the_playback_views() {
                 }]);
             });
             assert_eq!(full, 0, "playback never re-runs the panel");
-            assert_eq!(subtrees, 4, "the history and the three playback matrices");
+            assert_eq!(subtrees, 3, "the three playback matrices");
             let layout = p.layout_of(&bay);
-            let events = measured(&layout, "graph-variable-reset-event-view");
-            assert_eq!(slot_value(&prop(events, "current-beat")), beat);
-            assert_eq!(prop(events, "y-max"), number((count - 1) as f64));
-            assert_eq!(
-                prop(events, "events"),
-                list_value([list_value([1.0, 0.0, beat, 7.0, 0.75].map(number))])
-            );
             for (key, field) in [
                 (
                     "trigger-matrix",
@@ -1067,23 +1053,177 @@ fn the_neural_panels_playback_reruns_only_the_playback_views() {
             );
         }
     }
-    // Stopped and cleared: no history, no notes.
+    // Stopped and cleared: no notes.
     state.set_graph_visualizations(Vec::new());
     state.replace_live_notes(0, []);
     p.render();
     let layout = p.layout_of(&bay);
-    assert_eq!(
-        prop(
-            measured(&layout, "graph-variable-reset-event-view"),
-            "events"
-        ),
-        list_value([])
-    );
     let notes = prop(
         measured(&layout, "graph-variable-reset-piano"),
         "notes-by-track",
     );
     assert!(items(&notes).iter().all(|track| items(track).is_empty()));
+}
+
+/// A node routed to a drum-rack member that has variant pads shows the
+/// member's pads as swatches after its route (the plain pad, then the
+/// variants); a click on one routes the node to it. A route with one pad
+/// shows none.
+#[test]
+fn a_row_routed_to_a_rack_member_shows_its_pads_and_a_click_picks_one() {
+    let mut p = Panel::new();
+    let bay = p.bay.clone();
+    assert!(!p.has(&bay, "graph-variable-reset-route-pad-0-0"), "one pad: no swatches");
+
+    let (group, _) = p.h.app.create_drum_rack_recorded(None).expect("rack");
+    p.h.app.assign_rack_pad_track_recorded(group, 0, 0).expect("pad");
+    p.h.share_buses_and_groups();
+    p.render();
+    p.eval(
+        "(let ((g (first (eseq.kinds/groups))) (pad (first g.pads)))
+           (host-command \"add-pad-variant\" (dict :group-id g.gid :track-id pad.track.tid :note 5)))",
+    );
+    p.h.share_buses_and_groups();
+    p.render();
+    assert_eq!(p.eval("(let ((n (node 0))) (= n.route.pad nil))"), Value::Bool(false));
+
+    let layout = p.layout_of(&bay);
+    for key in [
+        "graph-variable-reset-route-pad-0-0",
+        "graph-variable-reset-route-pad-0-1",
+        "graph-variable-reset-route-0",
+        "graph-variable-reset-group-0",
+    ] {
+        measured(&layout, key);
+    }
+    assert!(keyed(&layout, "graph-variable-reset-route-pad-0-2").is_none());
+
+    assert_eq!(p.eval("(let ((n (node 0))) n.route-variant)"), number(0.0));
+    p.click_in(&bay, "graph-variable-reset-route-pad-0-1");
+    assert_eq!(p.eval("(let ((n (node 0))) n.route-variant)"), number(1.0));
+    p.click_in(&bay, "graph-variable-reset-route-pad-0-0");
+    assert_eq!(p.eval("(let ((n (node 0))) n.route-variant)"), number(0.0));
+}
+
+/// The decay matrix moves out of the panel into a tile of its own
+/// (eseq.views' script panels) and back; where it sits is in the views'
+/// saved state, and a restore draws it again.
+#[test]
+fn the_decay_matrix_pops_out_to_a_panel_of_its_own_and_is_saved_with_the_views() {
+    let mut p = Panel::new();
+    let bay = p.bay.clone();
+    let graph = p.graph;
+    let decay = format!("*neural decay · {graph}*");
+    let inline = "graph-variable-reset-dampening-matrix";
+    let popped = "graph-variable-reset-decay-panel-matrix";
+    let out = format!("(eseq.views/popped-out? \"{decay}\")");
+    assert!(p.has(&bay, inline));
+    assert_eq!(p.eval(&out), Value::Bool(false));
+
+    // A right-click on the matrix opens its menu; the item moves it out.
+    let layout = p.layout_of(&bay);
+    let rect = measured(&layout, "graph-variable-reset-dampening-matrix-box").rect;
+    let (col, row) = (rect.col + rect.width * 0.5, rect.row + rect.height * 0.5);
+    for kind in [
+        MouseEventKind::Down(MouseButton::Right),
+        MouseEventKind::Up(MouseButton::Right),
+    ] {
+        p.h.editor.handle_mouse_precise(
+            MouseEvent {
+                kind,
+                column: col.floor() as u16,
+                row: row.floor() as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            0,
+            240,
+            100,
+            col,
+            row,
+        );
+    }
+    p.render();
+    assert_eq!(
+        p.eval("(let ((m alez.neural.variable-reset/gvr-decay-menu)) (and m.open (= m.instance nn.id)))"),
+        Value::Bool(true),
+        "the right-click opens the menu"
+    );
+    let layout = p.h.editor.widget_layout().expect("layout");
+    let item = measured(&layout, "graph-variable-reset-decay-menu-move").clone();
+    let select = item.props.get("on-select").expect("on-select").clone();
+    p.h.editor
+        .runtime_mut()
+        .invoke(select, vec![Value::Nil])
+        .expect("select");
+    p.render();
+    assert_eq!(p.eval(&out), Value::Bool(true));
+    assert_eq!(
+        p.eval("(eseq.views/view-buffers eseq.views/current-view-name)"),
+        p.eval(&format!("(list \"{bay}\" \"{decay}\")")),
+        "the tile opens beside the neural's"
+    );
+    let layout = p.layout_of(&decay);
+    let matrix = measured(&layout, popped).clone();
+    assert_eq!(prop(&matrix, "rows"), number(8.0));
+    assert_eq!(prop(&matrix, "value"), p.eval("(let ((g (graph-of nn))) g.dampening)"));
+    assert!(!p.has(&bay, inline), "the panel gives the matrix up");
+    assert!(p.has(&bay, "graph-variable-reset-weight-matrix"));
+
+    // Saved with the project's views, and drawn again after a restore.
+    let saved = p.eval("(str (eseq.views/saved-state))");
+    let Value::String(saved) = saved else { panic!("{saved:?}") };
+    assert!(saved.contains(&decay), "{saved}");
+    p.eval("(def saved-views (eseq.views/saved-state))");
+    p.eval("(eseq.views/restore-state nil)");
+    assert_eq!(p.eval(&out), Value::Bool(false));
+    assert!(p.has(&bay, inline));
+    p.eval("(eseq.views/restore-state saved-views)");
+    assert_eq!(p.eval(&out), Value::Bool(true));
+    let layout = p.layout_of(&decay);
+    measured(&layout, popped);
+    assert!(!p.has(&bay, inline));
+
+    // A project open in the same session: the saved views come back while
+    // the last project's instances are still live, the records go, then the
+    // project's own arrive. The tile is still there and draws.
+    p.h.eval("(eseq.views/restore-state saved-views)");
+    p.h.editor.runtime_mut().run_reactive_cycle();
+    p.h.editor.refresh_runtime_side_effects();
+    sequencer::lisp_host::drop_all_instance_records(p.h.editor.runtime_mut());
+    p.render();
+    assert_eq!(p.eval(&out), Value::Bool(true), "a dropped record does not close the tile");
+    sequencer::lisp_host::sync_instance_records(p.h.editor.runtime_mut(), &p.h.app.instances);
+    crate::host_commands::instances::sync_instance_views(&mut p.h.editor, &p.h.app.instances, true);
+    p.render();
+    p.eval(&format!("(def nn (instance-ref {}))", p.graph));
+    assert_eq!(p.eval(&out), Value::Bool(true));
+    let layout = p.layout_of(&decay);
+    measured(&layout, popped);
+
+    // A project opened by a fresh process: nothing drew the panel before
+    // and no buffer of its name exists. The view asks the neural module for
+    // it by name as it opens, so it opens with both tiles.
+    p.eval("(eseq.views/restore-state nil)");
+    p.eval(&format!("(eseq.views/undef-panel \"{decay}\")"));
+    assert!(
+        !p.h.editor.runtime_mut().bound_view_buffers().iter().any(|(name, _)| *name == decay)
+    );
+    p.h.editor.buffers.retain(|buffer| buffer.name != decay);
+    p.eval("(eseq.views/restore-state saved-views)");
+    p.eval("(eseq.views/show-view (get (nth eseq.views/views 1) :name))");
+    assert_eq!(
+        p.eval("(eseq.views/view-buffers eseq.views/current-view-name)"),
+        p.eval(&format!("(list \"{bay}\" \"{decay}\")")),
+        "the loaded view opens with both tiles"
+    );
+    let layout = p.layout_of(&decay);
+    measured(&layout, popped);
+    assert!(!p.has(&bay, inline));
+
+    p.eval(&format!("(eseq.views/pop-in \"{decay}\")"));
+    assert_eq!(p.eval(&out), Value::Bool(false));
+    assert!(p.has(&bay, inline), "the matrix is back in the panel");
 }
 
 /// What a node sounds (`n.sounding`): one chip per open gate at the audio
