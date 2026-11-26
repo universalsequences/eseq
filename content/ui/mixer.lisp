@@ -177,7 +177,8 @@
 ;; panel of its own (the `mixer` kind, alez.mixer) passes the strip functions
 ;; a style `mx` instead, a dict:
 ;;   :clips    whether each strip shows its clip pads
-;;   :devices  whether it shows its device chain instead
+;;   :devices  whether it shows its device chain (under the clips, with both)
+;;   :pop-device  called with a device double-clicked in that chain
 ;; A styled strip fills the height it is given: it is the compact strip (no
 ;; clip grid, its fixed spacers) with one slot that takes whatever height is
 ;; left, where the clip grid would be. Every strip kind has that slot in the
@@ -739,11 +740,12 @@
 (def device-pill-kind (d)
   (if (not d.enabled) 3 (if (= d.role "instrument") 1 2)))
 
-(def device-pill (key d on-open)
+(def device-pill (key d on-open on-pop)
   (box :key (str key "-dev-" d.did)
     :debug-name "mixer-device-row"
     :width :fill :height device-row-height :padding 0.07
     :on-click (lambda (event) (on-open d))
+    :on-double-click (lambda (event) (when on-pop (on-pop d)))
     (box :width :fill :height (- device-row-height 0.14)
       :background "device-pill-bg" :kind (device-pill-kind d)
       (apply label (substring d.name 0 (name-chars device-row-chars))
@@ -757,7 +759,9 @@
 
 ;; The instrument in a slot of its own, then the effects in a well that
 ;; takes the rest of the height (and scrolls past it).
-(def device-list (key devices on-open)
+;; `on-pop` (nil: nothing) is called with the device a row is double-clicked
+;; on: the style's :pop-device, a panel giving the device a tile of its own.
+(def device-list (key devices on-open on-pop)
   (let ((instruments (filter (lambda (d) (= d.role "instrument")) devices))
         (effects (filter (lambda (d) (not (= d.role "instrument"))) devices)))
     (v-stack :key (str key "-devices") :gap 0.3 :width :fill :height :fill
@@ -766,14 +770,14 @@
         (box :key (str key "-instrument-well") :width :fill :padding 0.14
           :corner-radius (eseq.seq-core-state/radius 10) :background-color device-well-color
           (v-stack :gap 0 :width :fill
-            (each instruments |d| (device-pill key d on-open))))
+            (each instruments |d| (device-pill key d on-open on-pop))))
         nil)
       (box :key (str key "-effect-well") :width :fill :flex 1 :shrink 1 :padding 0.14
         :align :top
         :corner-radius (eseq.seq-core-state/radius 10) :background-color device-well-color
         (scroll :key (str key "-device-scroll") :width :fill :height :fill
           (v-stack :gap 0 :width :fill
-            (each effects |d| (device-pill key d on-open))))))))
+            (each effects |d| (device-pill key d on-open on-pop))))))))
 
 (def open-track-device (t d)
   (select-track t)
@@ -783,27 +787,41 @@
   (select-bus b)
   (reveal-widget "*fx*" (str "bus-fx-panel-" b.index "-" d.slot "-")))
 
-(def track-device-list (t)
+(def track-device-list (t mx)
   (subtree :key (str "mixer-track-devices-" t.index)
     (device-list (str "mixer-track-" t.index) t.devices
-      (lambda (d) (open-track-device t d)))))
+      (lambda (d) (open-track-device t d))
+      (get mx :pop-device))))
 
-(def bus-device-list (b)
+(def bus-device-list (b mx)
   (subtree :key (str "mixer-bus-devices-" b.index)
     (device-list (str "mixer-bus-" b.index) b.devices
-      (lambda (d) (open-bus-device b d)))))
+      (lambda (d) (open-bus-device b d))
+      (get mx :pop-device))))
 
+;; The clip pads' height where a slot holds the devices under them.
+(def stacked-clips-height 4.0)
+
+;; With both, the clips stand over the devices: the pads at a fixed height,
+;; the chain taking the rest.
 (def track-fill-slot (t mx)
-  (if (mx-devices? mx)
-    (fill-slot (track-device-list t))
-  (if (mx-clips? mx)
-    (v-stack :gap 0 :width :fill :flex 1 :shrink 1
-      (fill-slot
-        (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
-          (track-pattern-cell-grid t :fill)))
-      (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
-        (track-clip-stop-bar t 1.0)))
-    (fill-slot))))
+  (let ((clips (mx-clips? mx))
+        (devices (mx-devices? mx)))
+    (if clips
+      (v-stack :gap 0 :width :fill :flex 1 :shrink 1
+        (if devices
+          (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
+            (track-pattern-cell-grid t stacked-clips-height))
+          (fill-slot
+            (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
+              (track-pattern-cell-grid t :fill))))
+        (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
+          (track-clip-stop-bar t 1.0))
+        (if devices (box :width :fill :height 0.2) nil)
+        (if devices (fill-slot (track-device-list t mx)) nil))
+      (if devices
+        (fill-slot (track-device-list t mx))
+        (fill-slot)))))
 
 ;; ── Clip stop ──
 
@@ -1823,7 +1841,7 @@
     (v-stack :gap 0.25 :height (if mx :fill nil)
       (bus-output-dropdown b)
       (if mx
-        (if (mx-devices? mx) (fill-slot (bus-device-list b)) (fill-slot))
+        (if (mx-devices? mx) (fill-slot (bus-device-list b mx)) (fill-slot))
         (clip-growth-spacer))
       (h-stack :gap 0.45 :align :center
         (box :width 3.0 :height (if (compact-in? mx) 1.0 5.0))
@@ -1897,9 +1915,15 @@
 ;; The clip column and its stop bar: stop silences the rack in the current
 ;; scene (its clip pointer cleared), at the launch quantize boundary; dimmed
 ;; while the current scene plays no clip of it.
-(def rack-clip-area (g &optional (mx nil))
-  (v-stack :gap 0 :width :fill :height (if mx :fill nil)
-    (if mx (fill-slot (rack-clip-column g mx)) (rack-clip-column g))
+;; `height` (a styled strip with its devices under the clips): the pads at
+;; that height instead of filling.
+(def rack-clip-area (g &optional (mx nil) (height nil))
+  (v-stack :gap 0 :width :fill :height (if (and mx (not height)) :fill nil)
+    (if mx
+      (if height
+        (box :width :fill :height height (rack-clip-column g mx))
+        (fill-slot (rack-clip-column g mx)))
+      (rack-clip-column g))
     (subtree :key (str "mixer-rack-clip-stop-" g.gid)
       (clip-stop-bar (str "rack-clip-stop-" g.gid) (not (= g.rack-clip nil))
         (lambda ()
@@ -1966,7 +1990,11 @@
         ;; spacer that levels the meters.
         (if mx
           (if (and b (mx-devices? mx))
-            (fill-slot (bus-device-list b))
+            (if show-clips
+              (v-stack :gap 0.2 :width :fill :flex 1 :shrink 1
+                (rack-clip-area g mx stacked-clips-height)
+                (fill-slot (bus-device-list b mx)))
+              (fill-slot (bus-device-list b mx)))
             (if show-clips (fill-slot (rack-clip-area g mx)) (fill-slot)))
           (if show-clips (rack-clip-area g) (clip-growth-spacer :gap group-header-slot-gap)))
         (if b

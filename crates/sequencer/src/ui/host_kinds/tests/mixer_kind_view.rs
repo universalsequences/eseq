@@ -91,14 +91,14 @@ fn a_mixer_panel_shows_its_scope_and_its_strips_fill_the_tile() {
 
     // Scoped to the rack: its container alone; the other track is gone.
     let gid = group;
-    h.eval(&format!("(let ((m (instance-ref {id}))) (set! m.scope {gid}))"));
+    h.eval(&format!("(alez.mixer.kind/set-scope! (instance-ref {id}) {gid})"));
     render(&mut h);
     let (tree, _) = h.buffer_tree(&buffer);
     assert_eq!(names(&tree, "mixer-strip-drop-"), vec!["mixer-strip-drop-1"], "the rack's pad only");
     assert!(!names(&tree, "group-bus-strip-").is_empty(), "the rack's own channel");
 
     // Buses on: the sends and the main bus stand after it.
-    h.eval(&format!("(let ((m (instance-ref {id}))) (set! m.buses \"on\"))"));
+    h.eval(&format!("(alez.mixer.kind/toggle-buses! (instance-ref {id}))"));
     render(&mut h);
     let (tree, _) = h.buffer_tree(&buffer);
     assert!(names(&tree, "bus-strip-").len() >= 2, "{:?}", names(&tree, "bus-strip-"));
@@ -155,9 +155,10 @@ fn a_clip_pads_menu_deletes_its_track_clip() {
     assert_eq!(h.eval("(let ((m eseq.mixer/clip-pad-menu)) m.open)"), Value::Bool(false));
 }
 
-/// Devices instead of clips: each strip lists its chain, the clip pads gone.
+/// Clips and devices are each on or off: with both, a strip's clip pads
+/// stand over its device chain; with devices alone the pads are gone.
 #[test]
-fn a_mixer_panel_can_show_devices_in_place_of_clips() {
+fn a_mixer_panel_shows_clips_devices_or_both() {
     let mut h = distro();
     h.add_effect(0, "Filter");
     let (id, buffer) = create(&mut h);
@@ -165,7 +166,7 @@ fn a_mixer_panel_can_show_devices_in_place_of_clips() {
     assert!(names(&tree, "mixer-track-0-dev-").is_empty(), "clips to start with");
     assert!(!names(&tree, "track-pattern-cell-0-").is_empty());
 
-    h.eval(&format!("(let ((m (instance-ref {id}))) (set! m.clips \"devices\"))"));
+    h.eval(&format!("(alez.mixer.kind/show! (instance-ref {id}) \"devices\")"));
     // The device lists are pushed once a view reads them: a second pass.
     render(&mut h);
     render(&mut h);
@@ -175,7 +176,24 @@ fn a_mixer_panel_can_show_devices_in_place_of_clips() {
         !names(&tree, "mixer-track-0-dev-").is_empty(),
         "track 1's instrument at least ({} devices)", format_lisp_value(&devices)
     );
-    assert!(names(&tree, "track-pattern-cell-0-").is_empty(), "no clip area with devices");
+    assert!(!names(&tree, "track-pattern-cell-0-").is_empty(), "the clips stay: both are on");
+
+    // Both: the pads above the chain, each inside the strip.
+    let layout = eseqlisp::layout::LayoutEngine::new(200, 44, 0.5).layout(&tree).expect("layout");
+    let strip = keyed(&layout, "mixer-v2-track-0").expect("track 1's strip").rect;
+    let pad_key = names(&tree, "track-pattern-cell-0-")[0].clone();
+    let device_key = names(&tree, "mixer-track-0-dev-")[0].clone();
+    let pad = keyed(&layout, &pad_key).expect("a clip pad").rect;
+    let device = keyed(&layout, &device_key).expect("a device row").rect;
+    assert!(pad.row + pad.height <= device.row + 0.01, "pads above devices: {pad:?} {device:?}");
+    assert!(pad.row >= strip.row && device.row + device.height <= strip.row + strip.height);
+
+    // Clips off: devices alone.
+    h.eval(&format!("(alez.mixer.kind/show! (instance-ref {id}) \"clips\")"));
+    render(&mut h);
+    let (tree, _) = h.buffer_tree(&buffer);
+    assert!(!names(&tree, "mixer-track-0-dev-").is_empty());
+    assert!(names(&tree, "track-pattern-cell-0-").is_empty(), "no clip pads with clips off");
 }
 
 /// The panel has no toolbar: its settings are a context menu, shown for the
@@ -197,11 +215,386 @@ fn a_mixer_panels_settings_are_a_context_menu() {
     for key in ["mixer-menu-scope", "mixer-menu-clips", "mixer-menu-devices", "mixer-menu-buses"] {
         assert!(items.iter().any(|item| item == key), "{key} in {items:?}");
     }
-    // Devices from the menu: it replaces clips, and the menu closes.
+    // Devices from the menu: on beside the clips.
     h.eval(&format!(
-        "(let ((self (instance-ref {id})))
-           (alez.mixer.kind/show! self \"devices\")
-           (list self.clips))"
+        "(alez.mixer.kind/show! (instance-ref {id}) \"devices\")"
     ));
-    assert_eq!(h.eval(&format!("(let ((m (instance-ref {id}))) m.clips)")), Value::String("devices".into()));
+    assert_eq!(
+        h.eval(&format!("(alez.mixer.kind/show-of (instance-ref {id}))")),
+        Value::String("both".into())
+    );
+}
+
+/// A mixer's settings are the project's, not a scene's: they hold across a
+/// scene change, and are saved and restored with the project's views.
+#[test]
+fn a_mixer_panels_settings_hold_across_scenes_and_are_saved_with_the_project() {
+    let mut h = distro();
+    let (group, _) = h.app.create_drum_rack_recorded(None).expect("rack");
+    h.share_buses_and_groups();
+    h.shared.ui_epoch.fetch_add(1, Ordering::Relaxed);
+    render(&mut h);
+    let (id, buffer) = create(&mut h);
+    h.eval(&format!(
+        "(let ((m (instance-ref {id})))
+           (alez.mixer.kind/set-scope! m {group})
+           (alez.mixer.kind/show! m \"devices\")
+           (alez.mixer.kind/toggle-buses! m))"
+    ));
+    render(&mut h);
+    let read = |h: &mut Harness| {
+        format_lisp_value(&h.eval(&format!(
+            "(let ((m (instance-ref {id})))
+               (list (alez.mixer.kind/scope-of m) (alez.mixer.kind/show-of m) (alez.mixer.kind/buses? m)))"
+        )))
+    };
+    let set = read(&mut h);
+    assert_eq!(set, format!("({group} \"both\" true)"));
+
+    // A new scene, and back to the first.
+    let scenes = h.app.state.scene_count();
+    h.command("clone-pattern", Value::Nil);
+    render(&mut h);
+    assert_eq!(h.app.state.scene_count(), scenes + 1, "a second scene, now current");
+    assert_eq!(read(&mut h), set, "the same mixer in the new scene");
+    let (tree, _) = h.buffer_tree(&buffer);
+    assert!(!names(&tree, "bus-strip-").is_empty(), "still showing its buses");
+
+    // Saved with the views, and back after another project's settings.
+    let saved = format_lisp_value(&h.eval("(eseq.views/saved-state)"));
+    h.eval("(eseq.views/restore-state nil)");
+    assert_eq!(read(&mut h), "(0 \"clips\" false)", "a project that saved none: the defaults");
+    h.eval(&format!("(eseq.views/restore-state '{saved})"));
+    assert_eq!(read(&mut h), set);
+}
+
+/// Double-clicking a device in a strip's chain gives it a tile of its own:
+/// the mixer's pane splits, the device's panel beside it.
+#[test]
+fn a_device_double_clicked_in_a_mixer_panel_opens_in_a_tile_beside_it() {
+    let mut h = distro();
+    h.add_effect(0, "Filter");
+    let (id, buffer) = create(&mut h);
+    h.eval(&format!("(alez.mixer.kind/show! (instance-ref {id}) \"devices\")"));
+    h.eval("(setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)");
+    h.eval(&format!(
+        "(eseq.views/add-view \"x\" \"X\" (list :rows 0.4 \"*sequencer*\" 0.6 \"{buffer}\"))
+         (eseq.views/show-view \"x\")"
+    ));
+    render(&mut h);
+    render(&mut h);
+
+    // The Filter's row carries the double-click.
+    let (tree, _) = h.buffer_tree(&buffer);
+    let mut rows = Vec::new();
+    widgets_with_prop(&tree, "on-double-click", &mut rows);
+    let row = rows
+        .iter()
+        .find(|w| matches!(w.get("key"), Some(Value::String(key)) if key.starts_with("mixer-track-0-dev-")))
+        .expect("a device row with a double-click");
+    h.fire_and_show(row, "on-double-click", Value::Nil);
+    render(&mut h);
+
+    let body = format_lisp_value(&h.eval("(eseq.views/view-body (eseq.views/find-view \"x\"))"));
+    let device = body.split('"').find(|part| part.starts_with("*device track ")).unwrap_or_else(|| panic!("{body}"));
+    // The mixer's pane is what split: the sequencer keeps its row.
+    assert!(
+        body.starts_with("(:rows 0.4 \"*sequencer*\" 0.6 (:cols 0.6 "),
+        "the mixer pane alone splits: {body}"
+    );
+    let (tile, _) = h.buffer_tree(device);
+    assert!(
+        format_lisp_value(&tile).contains("eseq.effects.effect-panels/fx-panel"),
+        "the Filter's own panel draws in its tile"
+    );
+    // Again: the tile is already there.
+    h.fire_and_show(row, "on-double-click", Value::Nil);
+    render(&mut h);
+    assert_eq!(format_lisp_value(&h.eval("(eseq.views/view-body (eseq.views/find-view \"x\"))")), body);
+}
+
+/// A device tile is saved with its view, and a project opened afresh (no
+/// panel of it defined yet) draws the device in it again.
+#[test]
+fn a_device_tile_draws_again_after_the_project_is_reopened() {
+    let mut h = distro();
+    h.add_effect(0, "Filter");
+    let (id, buffer) = create(&mut h);
+    h.eval("(setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)");
+    h.eval(&format!(
+        "(eseq.views/add-view \"x\" \"X\" (list :rows 0.4 \"*sequencer*\" 0.6 \"{buffer}\"))
+         (eseq.views/show-view \"x\")"
+    ));
+    render(&mut h);
+    h.eval(&format!(
+        "(let ((t (first (eseq.kinds/tracks))))
+           (alez.mixer.kind/pop-device (instance-ref {id}) (first (filter (lambda (d) (= d.name \"Filter\")) t.devices))))"
+    ));
+    render(&mut h);
+    let body = format_lisp_value(&h.eval("(eseq.views/view-body (eseq.views/find-view \"x\"))"));
+    let device = body.split('"').find(|part| part.starts_with("*device track ")).unwrap_or_else(|| panic!("{body}")).to_string();
+    let saved = format_lisp_value(&h.eval("(eseq.views/saved-state)"));
+    // Saved by the device's place in its chain: an effect's id is new in
+    // every session.
+    assert!(
+        saved.contains(&format!("(\"alez.mixer.tiles\" ((\"{device}\" \"track\" 1 \"effect\" 0)))")),
+        "{saved}"
+    );
+
+    // The session ends: nothing draws the tile any more. The views file was
+    // also edited along the way and reloaded, after the mixer registered
+    // with it.
+    h.eval("(eseq.views/show-view \"main\")");
+    h.eval(&format!("(eseq.views/undef-panel \"{device}\")"));
+    let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/ui/views.lisp");
+    let report = h.editor.runtime_mut().reload_paths_transactional(vec![views], Vec::new());
+    assert!(report.success, "{:?}", report.diagnostics);
+    h.eval(&format!("(eseq.views/restore-state '{saved})"));
+    h.eval("(eseq.views/show-view \"x\")");
+    render(&mut h);
+    render(&mut h);
+    let (tile, _) = h.buffer_tree(&device);
+    assert!(
+        format_lisp_value(&tile).contains("eseq.effects.effect-panels/fx-panel"),
+        "the Filter's panel draws in its tile again: {}",
+        format_lisp_value(&tile).chars().take(300).collect::<String>()
+    );
+}
+
+/// A knob in a device tile opens its "Clear p-locks" menu in that tile (not
+/// in *fx*, which the view may not hold), on the device's own track.
+#[test]
+fn a_device_tiles_knob_opens_its_p_lock_menu_in_the_tile() {
+    let mut h = distro();
+    h.add_effect(1, "Filter");
+    let (id, buffer) = create(&mut h);
+    h.eval("(setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)");
+    h.eval(&format!(
+        "(eseq.views/add-view \"x\" \"X\" (list :rows 0.4 \"*sequencer*\" 0.6 \"{buffer}\"))
+         (eseq.views/show-view \"x\")"
+    ));
+    render(&mut h);
+    h.eval(&format!(
+        "(let ((t (nth (eseq.kinds/tracks) 1)))
+           (alez.mixer.kind/pop-device (instance-ref {id}) (first (filter (lambda (d) (= d.name \"Filter\")) t.devices))))"
+    ));
+    render(&mut h);
+    render(&mut h);
+    let body = format_lisp_value(&h.eval("(eseq.views/view-body (eseq.views/find-view \"x\"))"));
+    let device = body.split('"').find(|part| part.starts_with("*device track ")).unwrap_or_else(|| panic!("{body}")).to_string();
+
+    // The Filter is on the second track; the first is the selected one.
+    let target = format_lisp_value(&h.eval(
+        "(let ((t (nth (eseq.kinds/tracks) 1)))
+           (let ((fx (eseq.effects.panel-data/fx-panel-of (first (filter (lambda (d) (= d.name \"Filter\")) t.devices)))))
+             (list (eseq.effects.devices/current-track-index)
+                   (get (eseq.effects.param-controls/param-plock-menu-target fx (nth (get fx :params) 0)) :track))))",
+    ));
+    assert_eq!(target, "(0 1)", "the locks cleared are the device's track's");
+
+    // A right-click in the tile, on a param with locks.
+    let tile = (h.editor.tile_root.content_leaf_ids().into_iter())
+        .find(|id| h.editor.buffers[h.editor.tile_root.find_leaf(*id).unwrap().buffer_idx].name == device)
+        .expect("the device's tile");
+    h.editor.switch_active_tile(tile);
+    h.eval(
+        "(eseq.effects.param-controls/open-target-plock-menu
+           (dict :col 4 :row 3 :at (dict :col 4 :row 3))
+           (dict :track 1 :target \"effect\" :slot-idx 0 :rack-slot 0 :param-idx 0) true)",
+    );
+    render(&mut h);
+    let open = format_lisp_value(&h.eval(&format!(
+        "(list (eseq.effects.param-controls/param-plock-menu-open-in? \"{device}\")
+               (eseq.effects.param-controls/param-plock-menu-open-in? \"fx\"))"
+    )));
+    assert_eq!(open, "(true false)");
+    let (tree, _) = h.buffer_tree(&device);
+    assert!(format_lisp_value(&tree).contains("Clear p-locks"), "the tile draws the menu");
+}
+
+/// Cmd+W's command closes the tile the keyboard is in, when it is one of the
+/// showing view's own; never the sidebar, and nothing in Main.
+#[test]
+fn close_tile_closes_the_selected_tile_of_the_showing_view_only() {
+    let mut h = distro();
+    let (_, buffer) = create(&mut h);
+    h.eval("(setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)");
+    h.eval(&format!(
+        "(eseq.views/add-view \"x\" \"X\" (list :rows 0.4 \"*sequencer*\" 0.6 \"{buffer}\"))
+         (eseq.views/show-view \"x\")"
+    ));
+    render(&mut h);
+    render(&mut h);
+    let body = |h: &mut Harness| format_lisp_value(&h.eval("(eseq.views/view-body (eseq.views/find-view \"x\"))"));
+    let whole = body(&mut h);
+
+    // The keyboard in a tile outside the view's body: nothing closes.
+    let outside = (h.editor.tile_root.content_leaf_ids().into_iter()).find(|id| {
+        let name = &h.editor.buffers[h.editor.tile_root.find_leaf(*id).unwrap().buffer_idx].name;
+        *name != buffer && name != "*sequencer*"
+    });
+    if let Some(outside) = outside {
+        h.editor.switch_active_tile(outside);
+        h.eval("(eseq.views/close-current-tile)");
+        render(&mut h);
+        assert_eq!(body(&mut h), whole, "not a tile of this view");
+    }
+
+    // In the mixer's tile: that tile goes, the sequencer stays.
+    let mixer_tile = (h.editor.tile_root.content_leaf_ids().into_iter())
+        .find(|id| h.editor.buffers[h.editor.tile_root.find_leaf(*id).unwrap().buffer_idx].name == buffer)
+        .expect("the mixer's tile");
+    h.editor.switch_active_tile(mixer_tile);
+    h.eval("(eseq.views/close-current-tile)");
+    render(&mut h);
+    assert_eq!(body(&mut h), "\"*sequencer*\"");
+}
+
+/// Cmd+Right / Cmd+Left step the scene from any tile, not only the
+/// sequencer's: here with the keyboard in a mixer module, then the browser.
+#[test]
+fn cmd_arrows_step_the_scene_from_any_tile() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut h = distro();
+    h.command("clone-pattern", Value::Nil);
+    render(&mut h);
+    let (_, buffer) = create(&mut h);
+    h.eval("(setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)");
+    h.eval(&format!(
+        "(eseq.views/add-view \"x\" \"X\" (list :rows 0.4 \"*sequencer*\" 0.6 \"{buffer}\"))
+         (eseq.views/show-view \"x\")"
+    ));
+    render(&mut h);
+    render(&mut h);
+    let last = h.app.state.current_scene_index();
+    assert!(last >= 1, "the cloned scene is current");
+    let mut press = |h: &mut Harness, tile: &str, code: KeyCode| {
+        let id = (h.editor.tile_root.content_leaf_ids().into_iter())
+            .find(|id| h.editor.buffers[h.editor.tile_root.find_leaf(*id).unwrap().buffer_idx].name == tile)
+            .unwrap_or_else(|| panic!("no tile shows {tile}"));
+        h.editor.switch_active_tile(id);
+        h.editor.handle_key(KeyEvent::new(code, KeyModifiers::SUPER));
+        render(h);
+        h.app.state.current_scene_index()
+    };
+    assert_eq!(press(&mut h, &buffer, KeyCode::Left), last - 1, "from the mixer module");
+    assert_eq!(press(&mut h, &buffer, KeyCode::Right), last);
+    let sidebar = (h.editor.tile_root.content_leaf_ids().into_iter())
+        .map(|id| h.editor.buffers[h.editor.tile_root.find_leaf(id).unwrap().buffer_idx].name.clone())
+        .find(|name| *name != buffer && name != "*sequencer*");
+    if let Some(sidebar) = sidebar {
+        assert_eq!(press(&mut h, &sidebar, KeyCode::Left), last - 1, "from {sidebar}");
+    }
+}
+
+/// Cmd+B shows and hides the sidebar from any tile; it does not bring up the
+/// transport.
+#[test]
+fn cmd_b_toggles_the_sidebar_from_any_tile() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut h = distro();
+    let (_, buffer) = create(&mut h);
+    h.eval("(setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)");
+    h.eval(&format!(
+        "(eseq.views/add-view \"x\" \"X\" (list :rows 0.4 \"*sequencer*\" 0.6 \"{buffer}\"))
+         (eseq.views/show-view \"x\")"
+    ));
+    render(&mut h);
+    render(&mut h);
+    // The sidebar itself: whether a tile on screen shows the browser.
+    let shown = |h: &mut Harness| {
+        let editor = &h.editor;
+        (editor.tile_root.leaf_ids().into_iter())
+            .any(|id| editor.buffers[editor.tile_root.find_leaf(id).unwrap().buffer_idx].name == "*samples*")
+    };
+    assert!(shown(&mut h), "the sidebar shows to begin with");
+    let before = shown(&mut h);
+    for tile in ["*sequencer*", buffer.as_str()] {
+        let id = (h.editor.tile_root.content_leaf_ids().into_iter())
+            .find(|id| h.editor.buffers[h.editor.tile_root.find_leaf(*id).unwrap().buffer_idx].name == tile)
+            .unwrap_or_else(|| panic!("no tile shows {tile}"));
+        h.editor.switch_active_tile(id);
+        h.editor.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::SUPER));
+        render(&mut h);
+        assert_ne!(shown(&mut h), before, "Cmd+B in {tile} flips the sidebar");
+        assert_ne!(h.editor.active_buffer().name, "*transport*");
+        h.editor.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::SUPER));
+        render(&mut h);
+        assert_eq!(shown(&mut h), before, "and again puts it back");
+    }
+}
+
+/// A rack's panel shows the rack's own selected slot whatever track is
+/// selected: in a device tile it does not empty when the selection moves on.
+#[test]
+fn a_racks_panel_keeps_its_selected_slot_while_another_track_is_selected() {
+    let mut h = distro();
+    h.rack_track();
+    h.sync();
+    let read = |h: &mut Harness| {
+        format_lisp_value(&h.eval_all(
+            "(let ((t (track 2)) (other (track 0)))
+               (list selection.rack-slot t.rack-slot other.rack-slot
+                     (get (eseq.effects.panel-data/instrument-panel-of t (first t.devices)) :selected-slot)))",
+        ))
+    };
+    assert_eq!(read(&mut h), "(-1 0 -1 0)", "another track is current: the rack still has its slot");
+}
+
+/// The sidebar is one column for every tab: dragged wider in one, it is that
+/// wide in the others, and going back does not bring an older width back.
+#[test]
+fn the_sidebar_dragged_in_one_tab_is_that_wide_in_every_tab() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let mut h = distro();
+    let (_, buffer) = create(&mut h);
+    h.eval("(setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)");
+    h.eval(&format!(
+        "(eseq.views/add-view \"x\" \"X\" (list :rows 0.4 \"*sequencer*\" 0.6 \"{buffer}\"))
+         (eseq.views/add-view \"y\" \"Y\" \"*sequencer*\")"
+    ));
+    let width = |h: &mut Harness| {
+        render(h);
+        render(h);
+        h.editor.update_tile_rects(480, 100);
+        let editor = &h.editor;
+        let id = (editor.tile_root.leaf_ids().into_iter())
+            .find(|id| editor.buffers[editor.tile_root.find_leaf(*id).unwrap().buffer_idx].name == "*samples*")
+            .expect("the sidebar shows");
+        let rect = editor.tile_rect(id).expect("the sidebar has a rect");
+        // The divider is at the left edge of what is beside the sidebar.
+        let beside = (editor.tile_rects().iter())
+            .filter(|(_, other)| other.col > rect.col + rect.width - 0.5 && other.row > rect.row)
+            .map(|(_, other)| other.col)
+            .fold(f32::MAX, f32::min);
+        (beside, rect.row + rect.height * 0.5, rect.width)
+    };
+    let drag = |h: &mut Harness, by: f32| {
+        let (edge, row, _) = width(h);
+        for (kind, col) in [
+            (MouseEventKind::Down(MouseButton::Left), edge),
+            (MouseEventKind::Drag(MouseButton::Left), edge + by),
+            (MouseEventKind::Up(MouseButton::Left), edge + by),
+        ] {
+            let event =
+                MouseEvent { kind, column: col.floor() as u16, row: row.floor() as u16, modifiers: KeyModifiers::NONE };
+            h.editor.handle_tiled_mouse_precise(event, col, row, 0);
+        }
+    };
+    let show = |h: &mut Harness, name: &str| h.eval(&format!("(eseq.views/show-view \"{name}\")"));
+
+    show(&mut h, "x");
+    let start = width(&mut h).2;
+    drag(&mut h, 12.0);
+    let in_x = width(&mut h).2;
+    assert!(in_x > start + 6.0, "the drag widened the sidebar: {start} -> {in_x}");
+    show(&mut h, "y");
+    assert_eq!(width(&mut h).2, in_x, "tab y has the width dragged in tab x");
+    drag(&mut h, -22.0);
+    let in_y = width(&mut h).2;
+    assert!(in_y < in_x - 2.0, "the drag narrowed the sidebar: {in_x} -> {in_y}");
+    show(&mut h, "x");
+    assert_eq!(width(&mut h).2, in_y, "tab x has the width dragged in tab y");
+    show(&mut h, "main");
+    assert_eq!(width(&mut h).2, in_y, "and so has Main");
 }

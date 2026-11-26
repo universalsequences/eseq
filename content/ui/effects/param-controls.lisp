@@ -60,6 +60,7 @@
         param-option-label
         param-plock-active?
         param-plock-context-menu
+        param-plock-menu-in
         open-target-plock-menu
         open-host-plock-menu
         param-plock-default
@@ -833,17 +834,47 @@
 
 ;; Key tuple the host command clears by: the real slot indices of the
 ;; param's storage.
+;; A rack slot's instrument param (no fx, the param dict names its rack track
+;; and slot) stores its locks on the slot, not on the track's instrument.
+;; The track whose steps hold p's locks: its device's own (a panel in a tile
+;; of its own shows a device of any track), else the selected one.
+(def param-track-index (fx p)
+  (let ((prm (dv/param-of fx p)))
+    (if (and prm prm.device prm.device.track)
+      prm.device.track.index
+      (dv/current-track-index))))
+
 (def param-plock-menu-target (fx p)
-  (dict :track (dv/current-track-index) :target (param-plock-row-target fx)
-        :slot-idx (if fx (get fx :slot-idx) 0)
-        :rack-slot (if (and fx (get fx :rack-fx)) (get fx :rack-slot) 0)
-        :param-idx (get p :idx)))
+  (if (and (not fx) (instrument-rack-target? p))
+    (dict :track (get p :rack-track) :target "rack-slot-instrument"
+          :slot-idx (get p :rack-slot) :rack-slot 0
+          :param-idx (get p :idx))
+    (dict :track (param-track-index fx p) :target (param-plock-row-target fx)
+          :slot-idx (if fx (get fx :slot-idx) 0)
+          :rack-slot (if (and fx (get fx :rack-fx)) (get fx :rack-slot) 0)
+          :param-idx (get p :idx))))
 
 (def open-param-plock-menu (event fx p)
   (open-target-plock-menu event (param-plock-menu-target fx p) (param-plock-any? fx p)))
 
 (def open-target-plock-menu (event target has-locks)
-  (open-host-plock-menu event "fx" target has-locks))
+  (open-host-plock-menu event (panel-plock-menu-host) target has-locks))
+
+;; A device panel's knobs open the menu in *fx*, where the panels are drawn,
+;; unless the buffer they were clicked in hosts the menu itself: a panel
+;; drawn in a tile of its own (`param-plock-menu-in`).
+(def plock-menu-buffers (list))
+
+(def panel-plock-menu-host ()
+  (let ((buffer (current-buffer-name)))
+    (if (> (len (filter (lambda (b) (= b buffer)) plock-menu-buffers)) 0) buffer "fx")))
+
+;; The menu, for a buffer other than *fx* that draws device panels.
+(def param-plock-menu-in (buffer)
+  (do
+    (when (= (len (filter (lambda (b) (= b buffer)) plock-menu-buffers)) 0)
+      (set! plock-menu-buffers (cons buffer plock-menu-buffers)))
+    (param-plock-context-menu buffer)))
 
 (def open-host-plock-menu (event host target has-locks)
   (if has-locks

@@ -32,12 +32,17 @@
         def-panel-provider
         undef-panel
         pop-out
+        pop-out-beside
+        close-current-tile
+        instance-buffer
+        showing-buffers
         pop-in
         popped-out?
         toggle-view-headers
         def-buffer-icon
         show-view
         def-view-shown-hook
+        def-saved-state
         close-view
         next-view
         previous-view
@@ -243,6 +248,16 @@
                    :body (tabs/seq-step-tab-buffer tab) :instance id)))
          (filter tabs/seq-instance-step-tab? tabs/seq-registered-step-tabs))
     (list)))
+
+;; The buffer kind instance `id`'s view draws in; nil when it has none.
+(def instance-buffer (id)
+  (let ((v (first (filter (lambda (i) (= i.instance id)) (all-instance-views)))))
+    (if v v.body nil)))
+
+;; The buffers the showing view's own tiles hold (none in Main).
+(def showing-buffers ()
+  (let ((v (find-view current-view-name)))
+    (if (and v (not (= current-view-name "main"))) (spec-buffers (view-body v)) (list))))
 
 ;; ── Surfaces ───────────────────────────────────────────────────────────
 ;; The panels a view can hold beside kind instances: the app's own
@@ -477,12 +492,13 @@
 ;; what it draws is there, and does nothing otherwise. A view about to show
 ;; asks them for each panel it holds that nothing has defined: that is how
 ;; a panel saved with a project draws again after a load. `name` names the
-;; provider; registering it again replaces it.
-(def panel-providers (list))
+;; provider; registering it again replaces it. The providers are listeners
+;; of a hook, which the VM keeps: a list held here would empty whenever this
+;; file is evaluated again without the packages that registered.
+(def panel-provider-hook "eseq.views/panel-provider-hook")
 
 (def def-panel-provider (name f)
-  (set! panel-providers
-    (cons (list name f) (filter (lambda (p) (not (= (first p) name))) panel-providers))))
+  (add-hook panel-provider-hook name f))
 
 ;; Stop drawing `buffer` and take it off the panels. Views still holding it
 ;; keep an empty tile: `pop-in` first.
@@ -526,6 +542,35 @@
 
 ;; Take `buffer` out of every view holding it (a view holding only it
 ;; closes).
+;; `spec` with the pane showing `host` split in two, side by side: the pane,
+;; then `buffer` taking `share` of its width.
+(def spec-beside (spec host buffer share)
+  (let ((split (lambda (pane) (list :cols (- 1 share) pane share buffer))))
+    (if (string? spec)
+      (if (= spec host) (split spec) spec)
+      (if (and (list? spec) (= (first spec) :buf))
+        (if (= (nth spec 1) host) (split spec) spec)
+        (if (list? spec)
+          (let ((parts (split-parts (rest spec) (list) (list))))
+            (append (cons (first spec) (nth parts 1))
+                    (flatten-pairs
+                      (map (lambda (p) (list (first p) (spec-beside (nth p 1) host buffer share)))
+                           (first parts)))))
+          spec)))))
+
+;; Pop `buffer` out as a tile beside `host`'s, splitting that pane alone
+;; (the rest of the view keeps its shape). Where `host` is not in the
+;; showing view, or in Main, as `pop-out`.
+(def pop-out-beside (host buffer &key (share 0.4))
+  (let ((v (find-view current-view-name)))
+    (when (not (popped-out? buffer))
+      (if (and v (not (= current-view-name "main")) (spec-has? (view-body v) host))
+        (do
+          (keep-arrangement v)
+          (set-view-body v.name (spec-beside (view-body v) host buffer share))
+          (show-view v.name))
+        (pop-out buffer :share share :beside host)))))
+
 (def pop-in (buffer)
   (for-each
     (lambda (v)
@@ -814,20 +859,17 @@
 ;; is called with the kind instances the view holds, as
 ;; `(dict :instance id :buffer name)`. A panel uses it to act on being
 ;; shown, e.g. a rack's mixer taking the selection to its rack.
-(def view-shown-hooks (list))
+(def view-shown-hook "eseq.views/view-shown-hook")
 
 (def def-view-shown-hook (key f)
-  (set! view-shown-hooks
-    (append (filter (lambda (h) (not (= (first h) key))) view-shown-hooks)
-            (list (list key f)))))
+  (add-hook view-shown-hook key f))
 
 (def run-view-shown-hooks (v)
-  (when (> (len view-shown-hooks) 0)
-    (let ((buffers (spec-buffers (view-body v))))
-      (let ((shown (map (lambda (i) (dict :instance i.instance :buffer i.body))
-                        (filter (lambda (i) (> (len (filter (lambda (b) (= b i.body)) buffers)) 0))
-                                (all-instance-views)))))
-        (for-each (lambda (h) ((nth h 1) shown)) view-shown-hooks)))))
+  (let ((buffers (spec-buffers (view-body v))))
+    (let ((shown (map (lambda (i) (dict :instance i.instance :buffer i.body))
+                      (filter (lambda (i) (> (len (filter (lambda (b) (= b i.body)) buffers)) 0))
+                              (all-instance-views)))))
+      (run-hook view-shown-hook shown))))
 
 (def show-view (name)
   (let ((v (find-view name)))
@@ -856,7 +898,7 @@
     (for-each
       (lambda (b)
         (when (= (len (filter (lambda (e) (= (first e) b)) script-panels)) 0)
-          (for-each (lambda (p) ((nth p 1) b)) panel-providers)))
+          (run-hook panel-provider-hook b)))
       (spec-buffers body))
     (let ((have (buffer-list)))
       (for-each
@@ -1118,6 +1160,17 @@
             ;; (and its arrangement read back) like before the close.
             (when left (mark-built current-view-name)))))))))
 
+;; Close the tile the keyboard is in, as its header's close button does. Only
+;; a tile of the showing view's own body: never the sidebar or the rail, and
+;; nothing in Main (its layout is the factory's).
+(def close-current-tile ()
+  :doc "Close the selected tile in this view."
+  :command "Close Tile" :group "View"
+  (let ((v (find-view current-view-name))
+        (buffer (current-buffer-name)))
+    (when (and v (not (= current-view-name "main")) (spec-has? (view-body v) buffer))
+      (close-tile buffer))))
+
 (def header-buffer-name (v) (str "*header · " v.name "*"))
 
 ;; What a tile drag carries: the buffer, and the tab that follows the
@@ -1291,6 +1344,47 @@
 ;; by a version: the views made here with their bodies as arranged, their
 ;; rail order, the titles given, the views that hide their headers, the
 ;; listed panels and the view counter.
+;; ── What packages keep with the project ───────────────────────────────
+;; Settings that belong to the project as a whole, not to a scene (a kind's
+;; :document is per scene): a mixer panel's scope, say. A package registers
+;; a key with `save`, returning a printable value (lists, numbers, strings:
+;; a printed boolean reads back as a symbol), and `restore`, given that
+;; value back when a project opens (nil: a project that saved none, or a
+;; new one). Registering again (a reload) replaces the pair; a package
+;; loaded after the project is handed what the project carried.
+;; The pairs are listeners of two hooks, which the VM keeps: a list held
+;; here would empty whenever this file is evaluated again without the
+;; packages that registered, and a project saved after that would lose
+;; their settings.
+(def save-extras-hook "eseq.views/save-extras-hook")
+(def restore-extras-hook "eseq.views/restore-extras-hook")
+
+;; What the open project carried, by key. A state: it outlives a reload of
+;; this file.
+(defstate opened-extras (list))
+
+;; The (key value) pairs a save is gathering.
+(def gathered-extras (list))
+
+(def extra-value (key)
+  (let ((hit (first (filter (lambda (e) (and (list? e) (= (first e) key))) opened-extras))))
+    (if hit (nth hit 1) nil)))
+
+(def def-saved-state (key save restore)
+  (do
+    (add-hook save-extras-hook key
+      (lambda () (set! gathered-extras (cons (list key (save)) gathered-extras))))
+    (add-hook restore-extras-hook key (lambda () (restore (extra-value key))))
+    ;; Registered after the project opened. Not with nil: a reload of the
+    ;; package must not reset what it holds.
+    (when (extra-value key) (restore (extra-value key)))))
+
+(def gather-extras ()
+  (do
+    (set! gathered-extras (list))
+    (run-hook save-extras-hook)
+    gathered-extras))
+
 (def saved-state ()
   (do
     ;; Tiles dragged since a view was built are only in its tree.
@@ -1303,7 +1397,9 @@
       listed-panels
       view-counter
       ;; Each rack panel's layout (folded slot list, macros, device).
-      (fx-state/saved-rack-panel-views))))
+      (fx-state/saved-rack-panel-views)
+      ;; Each package's own project settings, as (key value) pairs.
+      (gather-extras))))
 
 (def saved-list (x) (if (list? x) x (list)))
 
@@ -1332,6 +1428,8 @@
         (set! view-counter (if (and ok (number? (nth state 6))) (nth state 6) 0))
         ;; Absent in files saved before rack layouts were kept.
         (fx-state/restore-rack-panel-views! (if (and ok (> (len state) 7)) (nth state 7) nil))
+        (set! opened-extras (if (and ok (> (len state) 8)) (saved-list (nth state 8)) (list)))
+        (run-hook restore-extras-hook)
         (set! rail-revision (+ rail-revision 1))))))
 
 ;; ── The view tabs' strip ────────────────────────────────────────────────
@@ -1516,6 +1614,8 @@
 (bind-key "s-t" "eseq.views/new-view")
 (bind-key "s-]" "eseq.views/next-view")
 (bind-key "s-[" "eseq.views/previous-view")
+;; Cmd+W: close the tile the keyboard is in.
+(bind-key "s-w" "eseq.views/close-current-tile")
 (bind-key "s-1" "eseq.views/show-tab-1")
 (bind-key "s-2" "eseq.views/show-tab-2")
 (bind-key "s-3" "eseq.views/show-tab-3")
