@@ -6629,7 +6629,17 @@ impl VM {
         // Rolling back may resurrect dag nodes whose cached renders were
         // taken against the failed timeline; memoization restarts cold.
         self.subtree_render_cache.clear();
-        self.chunks = snapshot.chunks;
+        // Chunks compiled after the snapshot stay: closures over them may
+        // already live in host state the rollback cannot reach (a menu
+        // registered with `native-menu-set!` mid-reload). Truncating would
+        // leave those indices dangling, and a later compile would reuse
+        // them for unrelated code. Compiled chunks are immutable, so keeping
+        // the tail costs memory only.
+        let mut chunks = snapshot.chunks;
+        if self.chunks.len() > chunks.len() {
+            chunks.extend(self.chunks.drain(chunks.len()..));
+        }
+        self.chunks = chunks;
         self.current_chunk = snapshot.current_chunk;
         self.globals = snapshot.globals;
         self.global_names = snapshot.global_names;
@@ -8605,6 +8615,11 @@ impl VM {
         upvalues: Vec<Rc<RefCell<Value>>>,
         args: Vec<Value>,
     ) -> Result<Option<Value>, VMError> {
+        if chunk_idx >= self.chunks.len() {
+            // A closure held by host state across a chunk-table swap; fail
+            // the call rather than the process.
+            return Err(VMError::ExpectedFunction);
+        }
         let previous_chunk = self.current_chunk;
         self.current_chunk = chunk_idx;
         let mut frame = self.new_frame();
