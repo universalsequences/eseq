@@ -204,6 +204,12 @@ pub struct Macro {
     pub value: f32,
     pub mappings: Vec<MacroMapping>,
     pub kind: MacroKind,
+    /// Project instance (`def-kind`) that owns this macro's lifecycle, if any.
+    pub owner_instance_id: Option<u64>,
+    /// Scene-slot (`defscene` / `:document`) name that stores this macro's value
+    /// per scene. When set, the host syncs `value` from `SceneSlotStore` on
+    /// scene switches, slot edits, undo/redo, and load.
+    pub scene_slot: Option<String>,
     last_write_order: Option<u64>,
 }
 
@@ -216,6 +222,8 @@ impl Macro {
             value: 0.0,
             mappings: Vec::new(),
             kind,
+            owner_instance_id: None,
+            scene_slot: None,
             last_write_order: None,
         }
     }
@@ -590,12 +598,31 @@ impl MacroEngine {
         key: impl AsRef<str>,
         initial_name: impl Into<String>,
     ) -> Result<MacroId, MacroEngineError> {
+        self.ensure_macro_with_options(key, initial_name, None, None)
+    }
+
+    /// Idempotently resolves or creates a mapped macro with optional instance
+    /// ownership and scene-slot (`defscene` / `:document`) binding.
+    pub fn ensure_macro_with_options(
+        &mut self,
+        key: impl AsRef<str>,
+        initial_name: impl Into<String>,
+        owner_instance_id: Option<u64>,
+        scene_slot: Option<String>,
+    ) -> Result<MacroId, MacroEngineError> {
         let key = normalize_macro_key(key.as_ref())?;
+        let scene_slot = scene_slot.filter(|slot| !slot.trim().is_empty());
         if let Some(existing) = self
             .macros
-            .iter()
+            .iter_mut()
             .find(|macro_definition| macro_definition.key.as_deref() == Some(key.as_str()))
         {
+            if existing.owner_instance_id.is_none() {
+                existing.owner_instance_id = owner_instance_id;
+            }
+            if existing.scene_slot.is_none() {
+                existing.scene_slot = scene_slot;
+            }
             return Ok(existing.id);
         }
 
@@ -606,8 +633,132 @@ impl MacroEngine {
             .ok_or(MacroEngineError::MacroIdExhausted)?;
         let mut macro_definition = Macro::new(id, initial_name, MacroKind::Mapped);
         macro_definition.key = Some(key);
+        macro_definition.owner_instance_id = owner_instance_id;
+        macro_definition.scene_slot = scene_slot;
         self.macros.push(macro_definition);
         Ok(id)
+    }
+
+    /// All macros owned by any instance in `ids`.
+    pub fn owned_macros(&self, ids: &[u64]) -> Vec<Macro> {
+        self.macros
+            .iter()
+            .filter(|definition| {
+                definition
+                    .owner_instance_id
+                    .is_some_and(|owner| ids.contains(&owner))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Deletes every macro owned by an instance in `ids` and returns all active
+    /// targets whose overrides were cleared so the caller can re-send base values.
+    pub fn remove_owned_macros(&mut self, ids: &[u64]) -> Vec<ScopedParamTarget> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut touched = Vec::new();
+        self.macros.retain(|definition| {
+            let owned = definition
+                .owner_instance_id
+                .is_some_and(|owner| ids.contains(&owner));
+            if owned {
+                touched.extend(
+                    definition
+                        .mappings
+                        .iter()
+                        .filter_map(mapping_touch),
+                );
+            }
+            !owned
+        });
+        if !touched.is_empty() {
+            self.rebuild_ownership();
+        }
+        touched
+    }
+
+    /// Replaces the macros owned by `ids` with `restored` (used by instance
+    /// delete/duplicate undo/redo replay). Returns every target affected.
+    pub fn restore_owned_macros(
+        &mut self,
+        ids: &[u64],
+        restored: &[Macro],
+    ) -> Vec<ScopedParamTarget> {
+        let mut touched = self.remove_owned_macros(ids);
+        let mut claimed: HashMap<MacroParamKey, MacroId> = HashMap::new();
+        for existing in &self.macros {
+            for mapping in &existing.mappings {
+                if let Some(key) = mapping.resolved_key.clone() {
+                    claimed.insert(key, existing.id);
+                }
+            }
+        }
+        for definition in restored {
+            let mut copy = definition.clone();
+            copy.mappings.retain(|mapping| {
+                let Some(key) = mapping.resolved_key.as_ref() else {
+                    return true;
+                };
+                if claimed.contains_key(key) {
+                    return false;
+                }
+                claimed.insert(key.clone(), copy.id);
+                true
+            });
+            touched.extend(copy.mappings.iter().filter_map(mapping_touch));
+            self.next_id = self
+                .next_id
+                .max(copy.id.checked_add(1).unwrap_or(MacroId::MAX));
+            self.macros.push(copy);
+        }
+        self.rebuild_ownership();
+        touched
+    }
+
+    /// Clones every macro owned by `source_id` onto `new_id` (for instance
+    /// duplication). Mappings are intentionally omitted because each target
+    /// parameter can have at most one owning macro; keys and `:document`
+    /// scene slots are rekeyed from `source_id` to `new_id`.
+    pub fn duplicate_owned_macros(&mut self, source_id: u64, new_id: u64) {
+        let sources: Vec<Macro> = self
+            .macros
+            .iter()
+            .filter(|definition| definition.owner_instance_id == Some(source_id))
+            .cloned()
+            .collect();
+        let src_key_prefix = format!("instance/{source_id}/");
+        let dst_key_prefix = format!("instance/{new_id}/");
+        let src_slot_prefix = format!("%instance/{source_id}/");
+        let dst_slot_prefix = format!("%instance/{new_id}/");
+        for source in sources {
+            let Some(id) = self.next_id.checked_add(0) else {
+                break;
+            };
+            let Some(next_id) = self.next_id.checked_add(1) else {
+                break;
+            };
+            self.next_id = next_id;
+            let mut copy = Macro::new(id, source.name, source.kind);
+            copy.value = source.value;
+            copy.owner_instance_id = Some(new_id);
+            copy.key = source.key.map(|key| {
+                if let Some(rest) = key.strip_prefix(&src_key_prefix) {
+                    format!("{dst_key_prefix}{rest}")
+                } else {
+                    format!("{dst_key_prefix}{key}")
+                }
+            });
+            copy.scene_slot = source.scene_slot.map(|slot| {
+                if let Some(rest) = slot.strip_prefix(&src_slot_prefix) {
+                    format!("{dst_slot_prefix}{rest}")
+                } else {
+                    slot
+                }
+            });
+            self.macros.push(copy);
+        }
     }
 
     pub fn insert_macro(&mut self, mut macro_definition: Macro) -> Result<(), MacroEngineError> {

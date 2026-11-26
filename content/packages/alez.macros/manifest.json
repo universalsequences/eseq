@@ -1,0 +1,11 @@
+{
+  "name": "alez/macros",
+  "version": "1.0.0",
+  "entry": "alez.macros.kind",
+  "kinds": [
+    {
+      "name": "macros",
+      "module": "alez.macros.kind"
+    }
+  ]
+}

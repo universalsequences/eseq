@@ -1294,6 +1294,10 @@ pub struct ProjectMacro {
     pub kind: ProjectMacroKind,
     #[serde(default)]
     pub mappings: Vec<ProjectMacroMapping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_instance_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_slot: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1371,6 +1375,8 @@ impl From<&Macro> for ProjectMacro {
                 .filter(|_| matches!(value.kind, MacroKind::Mapped))
                 .map(ProjectMacroMapping::from)
                 .collect(),
+            owner_instance_id: value.owner_instance_id,
+            scene_slot: value.scene_slot.clone(),
         }
     }
 }
@@ -1390,6 +1396,8 @@ impl TryFrom<ProjectMacro> for Macro {
         let mut macro_definition = Macro::new(value.id, value.name, kind);
         macro_definition.key = key;
         macro_definition.value = value.value.clamp(0.0, 1.0);
+        macro_definition.owner_instance_id = value.owner_instance_id;
+        macro_definition.scene_slot = value.scene_slot.filter(|slot| !slot.trim().is_empty());
         macro_definition.mappings = value
             .mappings
             .into_iter()
@@ -7447,6 +7455,8 @@ mod tests {
             name: "Push".to_string(),
             value: 0.75,
             kind: ProjectMacroKind::Mapped,
+            owner_instance_id: None,
+            scene_slot: None,
             mappings: vec![
                 ProjectMacroMapping {
                     scope: ProjectParamScope::Track(1),

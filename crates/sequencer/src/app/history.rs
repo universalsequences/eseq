@@ -174,6 +174,9 @@ pub struct InstanceOverridesState {
     /// docs/rig-spec.md §10), as (slot id, owner): a delete clears them and
     /// replay makes the ownership by `ids` exactly this again.
     pub owned_processes: Vec<(crate::process::ProcessInstanceId, u64)>,
+    /// The project macros `ids` own (`Macro::owner_instance_id`): deleting an
+    /// instance removes them and unlocks mapped params; replay restores them.
+    pub owned_macros: Vec<crate::macro_engine::Macro>,
 }
 
 impl InstanceOverridesState {

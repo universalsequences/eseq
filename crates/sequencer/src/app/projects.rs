@@ -6189,6 +6189,7 @@ impl App {
     /// note that is still ringing across the boundary — the same stomp the
     /// sampler/custom-instrument exemptions already avoid.
     pub fn push_all_restored_defaults_except(&mut self, hold_mask: u64) {
+        let scene_macro_touched = self.sync_scene_backed_macros();
         let state = Arc::clone(&self.state);
         let effect_descriptors = &self.graph.effect_descriptors;
         let instrument_descriptors = &self.graph.instrument_descriptors;
@@ -6205,6 +6206,13 @@ impl App {
         });
         self.state
             .publish_macro_overrides(self.macro_engine.override_snapshot());
+        let bus_macro_touched: Vec<_> = scene_macro_touched
+            .into_iter()
+            .filter(|(scope, _)| matches!(scope, crate::macro_engine::ParamScope::Bus(_)))
+            .collect();
+        if !bus_macro_touched.is_empty() {
+            self.send_macro_targets(bus_macro_touched);
+        }
 
         self.push_master_volume();
         for track_idx in 0..self.tracks.len() {

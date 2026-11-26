@@ -6218,7 +6218,7 @@ mod tests {
         for param in desc.params.iter().filter(|p| p.is_host_modulatable()) {
             // Use the production mapper: live slots have stable parameter IDs,
             // so an index-only synthetic mapping does not identify this node.
-            app.map_macro_param(macro_id, 0, crate::process::ParamTarget::EffectParam {
+            app.map_macro_param(macro_id, crate::macro_engine::ParamScope::Track(0), crate::process::ParamTarget::EffectParam {
                 slot: track_slot, effect: desc.name.clone(), param: param.name.clone(), param_id: None,
             }).unwrap();
         }

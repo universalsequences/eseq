@@ -794,7 +794,7 @@ fn project_macros_read_set_and_keep_their_identity() {
     };
     let command = app::AppCommand::MacroMapParam {
         id: first,
-        track: 0,
+        scope: sequencer::macro_engine::ParamScope::Track(0),
         target,
     };
     app::apply_command(&mut h.app, command);

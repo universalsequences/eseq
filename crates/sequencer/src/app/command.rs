@@ -1036,6 +1036,8 @@ pub enum AppCommand {
     MacroEnsure {
         key: String,
         name: String,
+        owner_instance_id: Option<u64>,
+        scene_slot: Option<String>,
     },
     MacroDelete {
         id: MacroId,
@@ -1061,7 +1063,7 @@ pub enum AppCommand {
     ScenePushEnd,
     MacroMapParam {
         id: MacroId,
-        track: usize,
+        scope: crate::macro_engine::ParamScope,
         target: ParamTarget,
     },
     MacroSetRange {
@@ -2633,7 +2635,7 @@ mod tests {
             &mut app,
             AppCommand::MacroMapParam {
                 id,
-                track: 0,
+                scope: crate::macro_engine::ParamScope::Track(0),
                 target: ParamTarget::EffectParam {
                     slot: 0,
                     effect: desc.name.clone(),
@@ -2673,6 +2675,8 @@ mod tests {
             AppCommand::MacroEnsure {
                 key: ":Player/Push".to_string(),
                 name: "Push".to_string(),
+                owner_instance_id: None,
+                scene_slot: None,
             },
         );
         let id = app.macro_engine.macros()[0].id;
@@ -2688,6 +2692,8 @@ mod tests {
             AppCommand::MacroEnsure {
                 key: "player/push".to_string(),
                 name: "Reset Name".to_string(),
+                owner_instance_id: None,
+                scene_slot: None,
             },
         );
 
@@ -2710,7 +2716,7 @@ mod tests {
             .expect("id");
         app.map_macro_param(
             first,
-            0,
+            crate::macro_engine::ParamScope::Track(0),
             ParamTarget::EffectParam {
                 slot: 0,
                 effect: desc.name.clone(),
@@ -4508,9 +4514,27 @@ pub(crate) fn execute_command(app: &mut App, cmd: AppCommand) {
                 Err(error) => eprintln!("macro-scene-config failed: {error:?}"),
             }
         }
-        AppCommand::MacroEnsure { key, name } => {
-            if let Err(error) = app.macro_engine.ensure_macro(key, name) {
-                eprintln!("macro-ensure failed: {error:?}");
+        AppCommand::MacroEnsure {
+            key,
+            name,
+            owner_instance_id,
+            scene_slot,
+        } => {
+            let has_slot = scene_slot.is_some();
+            match app.macro_engine.ensure_macro_with_options(
+                key,
+                name,
+                owner_instance_id,
+                scene_slot,
+            ) {
+                Ok(_) => {
+                    if has_slot {
+                        app.sync_scene_backed_macros_and_send();
+                    }
+                }
+                Err(error) => {
+                    eprintln!("macro-ensure failed: {error:?}");
+                }
             }
         }
         AppCommand::MacroDelete { id } => {
@@ -4533,8 +4557,8 @@ pub(crate) fn execute_command(app: &mut App, cmd: AppCommand) {
         } => app.begin_scene_push(target_scene, value),
         AppCommand::ScenePushSetValue { value } => app.set_scene_push_value(value),
         AppCommand::ScenePushEnd => app.end_scene_push(),
-        AppCommand::MacroMapParam { id, track, target } => {
-            if let Err(error) = app.map_macro_param(id, track, target) {
+        AppCommand::MacroMapParam { id, scope, target } => {
+            if let Err(error) = app.map_macro_param(id, scope, target) {
                 eprintln!("macro-map-param failed: {error:?}");
             }
         }

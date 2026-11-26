@@ -2253,9 +2253,8 @@ impl App {
             .unwrap_or(before);
         let after = Some(after);
         if entry_before == after {
-            if self.history.discard_active_gesture_entry(&merge_key) {
-                return Ok(EditOutcome::NoOp);
-            }
+            let _ = self.history.discard_active_gesture_entry(&merge_key);
+            self.sync_scene_backed_macros_and_send();
             return Ok(EditOutcome::NoOp);
         }
         let patch = SceneSlotPatch {
@@ -2275,6 +2274,7 @@ impl App {
                 retained_bytes,
             )
             .ok_or(EditError::UnsupportedCommand)?;
+        self.sync_scene_backed_macros_and_send();
         Ok(EditOutcome::Applied(history_move))
     }
 
@@ -2308,7 +2308,10 @@ impl App {
         patches.retain(|patch| patch.before != patch.after);
         let mut patches: Vec<EditPatch> = patches.into_iter().map(EditPatch::SceneSlot).collect();
         let (patch, retained_bytes) = match patches.len() {
-            0 => return Ok(EditOutcome::NoOp),
+            0 => {
+                self.sync_scene_backed_macros_and_send();
+                return Ok(EditOutcome::NoOp);
+            }
             1 => {
                 let patch = patches.pop().expect("one patch");
                 let retained_bytes = edit_patch_retained_bytes(&patch);
@@ -2323,6 +2326,7 @@ impl App {
         let history_move = self
             .history
             .commit("Edit scene slots", None, patch, retained_bytes);
+        self.sync_scene_backed_macros_and_send();
         Ok(EditOutcome::Applied(history_move))
     }
 
@@ -11409,8 +11413,9 @@ fn replay_patch(app: &mut App, patch: &EditPatch, mode: ApplyMode) -> Result<(),
             };
             app.state
                 .set_scene_slot_override(patch.scene, patch.name.clone(), target)
-                .map(|_| ())
-                .map_err(EditError::ReplayFailed)
+                .map_err(EditError::ReplayFailed)?;
+            app.sync_scene_backed_macros_and_send();
+            Ok(())
         }
         EditPatch::GraphNodeProcessChain(patch) => {
             let target = match mode {
@@ -11510,7 +11515,11 @@ fn replay_patch(app: &mut App, patch: &EditPatch, mode: ApplyMode) -> Result<(),
                 };
                 Ok((patch.scene, patch.name.clone(), target))
             }).collect::<Result<Vec<_>, _>>()?;
-            app.state.set_scene_slot_overrides(&writes).map_err(EditError::ReplayFailed)
+            app.state
+                .set_scene_slot_overrides(&writes)
+                .map_err(EditError::ReplayFailed)?;
+            app.sync_scene_backed_macros_and_send();
+            Ok(())
         }
         EditPatch::SceneStructure(patch) => {
             let (target, rosters) = match mode {

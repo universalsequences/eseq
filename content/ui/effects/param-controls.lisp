@@ -313,10 +313,38 @@
   (let ((prm (dv/param-of fx p)))
     (when prm (first (filter (lambda (rm) (mapping-onto rm prm)) (rack-macros))))))
 
+;; The macro-map-param command's target dict for a track instrument, track
+;; effect, or bus effect param. Resolves the owning track or bus directly from
+;; the param's device instance so popped-out device tiles in custom views map
+;; their own track/bus even when another track is selected.
+(def macro-map-target-map (fx p)
+  (if (not (fx-param-has-idx? p))
+    false
+    (let ((prm (dv/param-of fx p))
+          (d (if prm prm.device (dv/param-device fx p))))
+      (if d
+        (if d.bus
+          (dict :kind "bus-effect" :bus-id d.bus.bid :slot-idx d.slot
+                :effect d.type :param-idx (get p :idx) :param (get p :name))
+          (if d.track
+            (if (= d.role "effect")
+              (dict :kind "effect" :track d.track.index :slot-idx d.slot
+                    :effect d.type :param-idx (get p :idx) :param (get p :name))
+              (if (= d.role "instrument")
+                (dict :kind "instrument" :track d.track.index
+                      :param-idx (get p :idx) :param (get p :name))
+                false))
+            false))
+        ;; Fallback when rendering without published device kinds (tests).
+        (let ((fallback (process-map-target-map fx p)))
+          (if fallback
+            (merge fallback :track (dv/current-track-index))
+            false))))))
+
 (def param-macro-bindable? (fx p)
   (if (rack-armed?)
     (rack-macro-target-map fx p)
-    (and (get p :modulatable) (process-map-target-map fx p))))
+    (and (get p :modulatable) (macro-map-target-map fx p))))
 
 (def project-macro-selected ()
   (first (filter (lambda (m) (= m.mid macro-arm.mid)) (macros))))
@@ -370,13 +398,17 @@
             :mapping-idx mapped.index))
         (if target (host-command "map-rack-macro-param"
           (merge target :id macro-arm.rack-index :track (dv/current-track-index))) false)))
-    (let ((target (process-map-target-map fx p)))
-      (if (and target
-               (not (rack-macro-owner-for fx p))
-               (not (param-macro-owner-mapping-for fx p)))
-        (host-command "macro-map-param"
-          (merge target :id macro-arm.mid :track (dv/current-track-index)))
-        false))))
+    (let ((mapped (param-macro-mapping-for fx p)))
+      (if mapped
+        (host-command "macro-unmap"
+          (dict :id macro-arm.mid :mapping-idx mapped.index))
+        (let ((target (macro-map-target-map fx p)))
+          (if (and target
+                   (not (rack-macro-owner-for fx p))
+                   (not (param-macro-owner-mapping-for fx p)))
+            (host-command "macro-map-param"
+              (merge target :id macro-arm.mid))
+            false))))))
 
 ;; ── Key locks (the instrument panel's keys tab) ──
 

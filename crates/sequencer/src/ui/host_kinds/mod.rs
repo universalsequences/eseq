@@ -1242,6 +1242,8 @@ pub(crate) mod f {
     pub(crate) const MACRO_INDEX: FieldKey = (MACRO, "index");
     pub(crate) const MACRO_MID: FieldKey = (MACRO, "mid");
     pub(crate) const MACRO_KEY: FieldKey = (MACRO, "script-key");
+    pub(crate) const MACRO_OWNER_INSTANCE: FieldKey = (MACRO, "owner-instance");
+    pub(crate) const MACRO_SCENE_SLOT: FieldKey = (MACRO, "scene-slot");
     pub(crate) const MACRO_NAME: FieldKey = (MACRO, "name");
     pub(crate) const MACRO_TYPE: FieldKey = (MACRO, "type");
     pub(crate) const MACRO_VALUE: FieldKey = (MACRO, "value");
@@ -1822,6 +1824,8 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::MACRO_INDEX, ":int", Model),
     (f::MACRO_MID, ":int", Model),
     (f::MACRO_KEY, ":string", Model),
+    (f::MACRO_OWNER_INSTANCE, ":int", Model),
+    (f::MACRO_SCENE_SLOT, ":string", Model),
     (f::MACRO_NAME, ":string", Model),
     (f::MACRO_TYPE, ":string", Model),
     (f::MACRO_VALUE, ":number", Model),

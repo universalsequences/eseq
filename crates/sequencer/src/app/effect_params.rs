@@ -635,23 +635,84 @@ impl App {
         );
     }
 
+    /// Syncs every scene-slot-backed macro's live value from the current
+    /// scene's `SceneSlotStore` (defaulting to `0.0` when unset in this scene).
+    /// Returns every target whose effective macro override changed.
+    pub fn sync_scene_backed_macros(&mut self) -> Vec<crate::macro_engine::ScopedParamTarget> {
+        let slots = self.state.current_scene_slots();
+        let updates: Vec<(crate::macro_engine::MacroId, f32)> = self
+            .macro_engine
+            .macros()
+            .iter()
+            .filter_map(|definition| {
+                let slot_name = definition.scene_slot.as_deref()?;
+                let target_value = match slots.get(slot_name) {
+                    Some(crate::process::ProcessLiteral::Number(n)) if n.is_finite() => {
+                        (*n as f32).clamp(0.0, 1.0)
+                    }
+                    _ => 0.0,
+                };
+                if (definition.value - target_value).abs() > 1e-6
+                    || !self.macro_engine.is_engaged(definition.id)
+                {
+                    Some((definition.id, target_value))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut touched = Vec::new();
+        for (id, value) in updates {
+            touched.extend(self.macro_engine.set_value(id, value));
+        }
+        touched
+    }
+
+    /// Syncs every scene-slot-backed macro from the current scene and sends
+    /// any affected targets to DSP immediately.
+    pub fn sync_scene_backed_macros_and_send(&mut self) {
+        let touched = self.sync_scene_backed_macros();
+        if !touched.is_empty() {
+            self.send_macro_targets(touched);
+        }
+    }
+
     /// Applies a live macro position and re-sends every affected target.
     /// Phase 2 commands call this entry point rather than mutating the engine
     /// directly so both engagement and release reach the DSP immediately.
+    /// When the macro is bound to a `scene_slot`, the value is also stored in
+    /// the current scene's `SceneSlotStore` with coalesced undo history.
     pub fn set_macro_value(&mut self, id: crate::macro_engine::MacroId, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let clamped = value.clamp(0.0, 1.0);
         let scene_config = self.macro_engine.scene_config(id).cloned();
+        let scene_slot = self
+            .macro_engine
+            .macro_definition(id)
+            .and_then(|definition| definition.scene_slot.clone());
         let touched = if let Some(config) = scene_config {
-            if value > 0.0 && !self.macro_engine.is_engaged(id) {
-                self.engage_scene_macro(id, &config, value)
+            if clamped > 0.0 && !self.macro_engine.is_engaged(id) {
+                self.engage_scene_macro(id, &config, clamped)
             } else if self.macro_engine.is_engaged(id) {
-                self.macro_engine.set_value(id, value)
+                self.macro_engine.set_value(id, clamped)
             } else {
                 Vec::new()
             }
         } else {
-            self.macro_engine.set_value(id, value)
+            self.macro_engine.set_value(id, clamped)
         };
         self.send_macro_targets(touched);
+        if let Some(slot_name) = scene_slot {
+            let literal = crate::process::ProcessLiteral::Number(clamped as f64);
+            if let Ok((scene_id, previous, _epoch)) = self
+                .state
+                .write_current_scene_slot_identified(slot_name.clone(), literal.clone())
+            {
+                let _ = self.record_applied_scene_slot_write(scene_id, slot_name, previous, literal);
+            }
+        }
     }
 
     pub fn release_macro(&mut self, id: crate::macro_engine::MacroId) {
@@ -1111,16 +1172,69 @@ impl App {
     pub(super) fn map_macro_param(
         &mut self,
         id: crate::macro_engine::MacroId,
-        track: usize,
+        scope: crate::macro_engine::ParamScope,
         target: crate::process::ParamTarget,
     ) -> Result<(), crate::macro_engine::MacroEngineError> {
-        let (target, param_idx, min, max) = match target {
-            crate::process::ParamTarget::EffectParam {
-                slot,
-                effect,
-                param,
-                ..
-            } => {
+        let (target, param_idx, min, max) = match (scope, target) {
+            (
+                crate::macro_engine::ParamScope::Bus(bus_id),
+                crate::process::ParamTarget::EffectParam {
+                    slot,
+                    effect,
+                    param,
+                    ..
+                },
+            ) => {
+                let Some(bus) = self.buses.iter().find(|bus| bus.id == bus_id) else {
+                    return Err(crate::macro_engine::MacroEngineError::UnsupportedTarget);
+                };
+                let Some(descriptor) = bus
+                    .effect_descriptors
+                    .get(slot)
+                    .filter(|descriptor| descriptor.name.eq_ignore_ascii_case(&effect))
+                else {
+                    return Err(crate::macro_engine::MacroEngineError::UnsupportedTarget);
+                };
+                let Some(param_idx) = descriptor
+                    .params
+                    .iter()
+                    .position(|descriptor| descriptor.has_tag_or_name(&param))
+                else {
+                    return Err(crate::macro_engine::MacroEngineError::UnsupportedTarget);
+                };
+                let param_descriptor = &descriptor.params[param_idx];
+                let Some(live_slot) = bus.effect_slots.get(slot) else {
+                    return Err(crate::macro_engine::MacroEngineError::UnsupportedTarget);
+                };
+                let param_id = live_slot.node_param_idx(param_idx).and_then(|raw_idx| {
+                    crate::neural::ParamNodeId::from_slot_param(
+                        live_slot.node_id,
+                        live_slot.modulator_node_id,
+                        raw_idx,
+                    )
+                });
+                let target = crate::process::ParamTarget::EffectParam {
+                    slot,
+                    effect: descriptor.name.clone(),
+                    param: param_descriptor.name.clone(),
+                    param_id,
+                };
+                (
+                    target,
+                    param_idx,
+                    param_descriptor.min,
+                    param_descriptor.max,
+                )
+            }
+            (
+                crate::macro_engine::ParamScope::Track(track),
+                crate::process::ParamTarget::EffectParam {
+                    slot,
+                    effect,
+                    param,
+                    ..
+                },
+            ) => {
                 let Some(descriptor) = self
                     .graph
                     .effect_descriptors
@@ -1160,7 +1274,10 @@ impl App {
                     param_descriptor.max,
                 )
             }
-            crate::process::ParamTarget::InstrumentParam { param, .. } => {
+            (
+                crate::macro_engine::ParamScope::Track(track),
+                crate::process::ParamTarget::InstrumentParam { param, .. },
+            ) => {
                 let Some(descriptor) = self.graph.instrument_descriptors.get(track) else {
                     return Err(crate::macro_engine::MacroEngineError::UnsupportedTarget);
                 };
@@ -1190,7 +1307,7 @@ impl App {
         };
         let resend_target = target.clone();
         let mapping = crate::macro_engine::MacroMapping::new_resolved(
-            track,
+            scope,
             target,
             Some(param_idx),
             min,
@@ -1200,10 +1317,7 @@ impl App {
         self.macro_engine.add_mapping(id, mapping)?;
         let engaged = self.macro_engine.is_engaged(id);
         if engaged {
-            self.send_macro_targets(vec![(
-                crate::macro_engine::ParamScope::Track(track),
-                resend_target,
-            )]);
+            self.send_macro_targets(vec![(scope, resend_target)]);
         }
         Ok(())
     }

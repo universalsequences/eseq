@@ -163,6 +163,8 @@ fn same_structure(a: &Macro, b: &Macro) -> bool {
         && a.key == b.key
         && a.name == b.name
         && a.kind == b.kind
+        && a.owner_instance_id == b.owner_instance_id
+        && a.scene_slot == b.scene_slot
         && a.mappings == b.mappings
 }
 
@@ -319,6 +321,16 @@ impl HostKinds {
             pusher.push(id, f::MACRO_MID, number(definition.id));
             let key = definition.key.clone().unwrap_or_default();
             pusher.push(id, f::MACRO_KEY, Value::String(key));
+            pusher.push(
+                id,
+                f::MACRO_OWNER_INSTANCE,
+                number(definition.owner_instance_id.map_or(-1.0, |owner| owner as f64)),
+            );
+            pusher.push(
+                id,
+                f::MACRO_SCENE_SLOT,
+                Value::String(definition.scene_slot.clone().unwrap_or_default()),
+            );
             pusher.push(id, f::MACRO_NAME, Value::String(definition.name.clone()));
             let (kind, scene) = match &definition.kind {
                 MacroKind::Mapped => ("mapped", None),

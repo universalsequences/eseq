@@ -312,7 +312,16 @@ pub(crate) fn handle_macro_host_command(
             let (Some(key), Some(name)) = (map_string(map, "key"), map_string(map, "name")) else {
                 return Ignored;
             };
-            app::AppCommand::MacroEnsure { key, name }
+            let owner_instance_id = map_number(map, "owner")
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v as u64);
+            let scene_slot = map_string(map, "scene-slot").filter(|s| !s.trim().is_empty());
+            app::AppCommand::MacroEnsure {
+                key,
+                name,
+                owner_instance_id,
+                scene_slot,
+            }
         }
         "macro-delete" => {
             let Some(id) = map_u32(map, "id") else {
@@ -364,17 +373,49 @@ pub(crate) fn handle_macro_host_command(
             let Some(id) = map_u32(map, "id") else {
                 return Ignored;
             };
-            let track = map_number(map, "track")
-                .map(|track| track as usize)
-                .unwrap_or(current_track);
-            let target = match natives::param_target_from_value(state, track, payload) {
-                Ok(target) => target,
-                Err(error) => {
-                    eprintln!("macro-map-param failed: {error}");
+            if let Some(bus_id) = map_number(map, "bus-id").filter(|v| v.is_finite() && *v >= 0.0) {
+                let Some(slot) = map_usize(map, "slot-idx").or_else(|| map_usize(map, "slot"))
+                else {
+                    eprintln!("macro-map-param failed: bus-effect target must include :slot-idx");
                     return Ignored;
+                };
+                let Some(effect) = map_string(map, "effect") else {
+                    eprintln!("macro-map-param failed: bus-effect target must include :effect");
+                    return Ignored;
+                };
+                let Some(param) = map_string(map, "param") else {
+                    eprintln!("macro-map-param failed: bus-effect target must include :param");
+                    return Ignored;
+                };
+                app::AppCommand::MacroMapParam {
+                    id,
+                    scope: sequencer::macro_engine::ParamScope::Bus(
+                        sequencer::sequencer::BusId(bus_id as u64),
+                    ),
+                    target: sequencer::process::ParamTarget::EffectParam {
+                        slot,
+                        effect,
+                        param,
+                        param_id: None,
+                    },
                 }
-            };
-            app::AppCommand::MacroMapParam { id, track, target }
+            } else {
+                let track = map_number(map, "track")
+                    .map(|track| track as usize)
+                    .unwrap_or(current_track);
+                let target = match natives::param_target_from_value(state, track, payload) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        eprintln!("macro-map-param failed: {error}");
+                        return Ignored;
+                    }
+                };
+                app::AppCommand::MacroMapParam {
+                    id,
+                    scope: sequencer::macro_engine::ParamScope::Track(track),
+                    target,
+                }
+            }
         }
         "macro-set-range" => {
             let (Some(id), Some(mapping_idx), Some(min), Some(max)) = (

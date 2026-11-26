@@ -600,6 +600,8 @@
   :host ((index :int)
          (mid   :int    :doc "The host's stable macro id")
          (script-key :string :doc "A script's key for it (macro-ensure), optional: empty when none (a rack macro's stable-key is always set)")
+         (owner-instance :int :doc "Project instance id that owns this macro's lifecycle, or -1 when project-global")
+         (scene-slot :string :doc "Scene-slot name (defscene / :document) storing this macro's value per scene; empty when project-global")
          (name  :string :set (macro-setter "name"))
          (type  :string :doc "mapped or scene")
          (value :number :range (0 1) :set (macro-setter "value")

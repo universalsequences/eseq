@@ -18023,7 +18023,15 @@ use panel_kinds_seed::*;
             let Value::String(name) = payload["name"].borrow().clone() else {
                 panic!("macro-ensure name should be a string");
             };
-            app::apply_command(&mut app, app::AppCommand::MacroEnsure { key, name });
+            app::apply_command(
+                &mut app,
+                app::AppCommand::MacroEnsure {
+                    key,
+                    name,
+                    owner_instance_id: None,
+                    scene_slot: None,
+                },
+            );
         }
         // The ensured macros, as the host kinds publish them.
         let macros = (app.macro_engine.macros().iter())
