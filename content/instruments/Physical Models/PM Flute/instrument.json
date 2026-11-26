@@ -1,4 +1,15 @@
 {
   "version": 1,
-  "run_mode": "instrument"
+  "run_mode": "instrument",
+  "current": 2,
+  "releases": {
+    "1": {
+      "path": "versions/1",
+      "name": "Physical Models/PM Flute"
+    },
+    "2": {
+      "path": ".",
+      "name": "Physical Models/PM Flute"
+    }
+  }
 }
