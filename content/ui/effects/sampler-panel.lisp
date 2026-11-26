@@ -559,10 +559,10 @@
           :height 3.6
           :header-height 0.3
           :ruler-font-size 8
-          :ruler-color :sampler-grid
+          :ruler-color :dimmer ; :sampler-grid
           :ruler-bg :sampler-control-bg
           :grid-major-color :sampler-grid
-          :grid-minor-color :dimmer
+          :grid-minor-color :black ;:dimmer
           :bg :sampler-control-bg
           :focusable true
           ;; Slice mode turns the body into a slice picker: no
@@ -571,7 +571,7 @@
           :marker-selection (not slicing)
           :active-slice #'sampler-view.selected-slice
           :active-marker sampler-view.active-marker
-          :marker-color :sampler-grid
+          :marker-color :dim ; :sampler-grid
           :active-marker-color :widget-knob-filled
           :waveform-color :yellow
           :inactive-waveform-color '(rgba 0.25 0.25 0.25 1)

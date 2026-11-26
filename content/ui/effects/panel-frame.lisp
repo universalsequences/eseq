@@ -136,8 +136,8 @@
   :paint-margin 0.1
   :shader
   (sdf/layer
-    (sdf/fill (sdf/circle 0.86)
-      (material :color :mixer-control-bg))
+    (sdf/fill (sdf/rounded-rect 0.86 0.86 0.6)
+      (material :color :mixer-strip-bg))
     (sdf/fill (sdf/rounded-rect 0.46 0.09 0.04)
       (material :color :fg))))
 
