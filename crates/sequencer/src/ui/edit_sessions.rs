@@ -1698,11 +1698,19 @@ pub(super) fn current_track_for_app(app: &mut app::App, current_track: &Arc<Atom
     Some(track)
 }
 
+/// Stable key of a track's row in the `*sequencer*` grid. Must match the
+/// `(str "sequencer-track-" t.tid)` subtree keys in content/ui/sequencer.lisp,
+/// where `tid` is the track registry id (host_kinds/tracks.rs), not the pan
+/// node id the rows were keyed by before the kinds port.
+pub(super) fn sequencer_track_row_key(app: &app::App, track: usize) -> Option<String> {
+    let track_id = app.track_registry.id_at(track)?;
+    Some(format!("sequencer-track-{}", track_id.0))
+}
+
 pub(super) fn reveal_sequencer_current_track(editor: &mut Editor, app: &app::App, track: usize) {
-    let Some(track_id) = app.graph.track_node_ids.get(track).map(|ids| ids.pan_id) else {
+    let Some(key) = sequencer_track_row_key(app, track) else {
         return;
     };
-    let key = format!("sequencer-track-{track_id}");
     if !editor.visible_buffer_layout_contains_stable_key("*sequencer*", &key) {
         editor.refresh_visible_layouts_for_buffer_named("*sequencer*");
     }

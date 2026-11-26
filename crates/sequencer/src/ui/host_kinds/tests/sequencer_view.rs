@@ -266,3 +266,36 @@ fn gate_button_during_one_scene_song_playback_is_heard() {
     );
     h.app.song_transport_stop().unwrap();
 }
+
+/// Selecting a track (a mixer strip click, Up/Down in the grid) scrolls the
+/// grid to that track's row by its stable key. The row is keyed in Lisp by
+/// `t.tid`; the Rust reveal has to build the same key or it finds no row and
+/// silently never scrolls (it built it from the pan node id after the kinds
+/// port re-keyed the rows).
+#[test]
+fn the_reveal_key_names_each_tracks_rendered_grid_row() {
+    let h = distro();
+    let (tree, _) = h.buffer_tree("*sequencer*");
+    let mut keyed = Vec::new();
+    super::views::widgets_with_prop(&tree, "key", &mut keyed);
+    let keys: HashSet<String> = keyed
+        .iter()
+        .filter_map(|widget| match widget.get("key") {
+            Some(Value::String(key)) => Some(key.clone()),
+            _ => None,
+        })
+        .collect();
+    for track in 0..h.app.tracks.len() {
+        let key = sequencer_track_row_key(&h.app, track).expect("track has a row key");
+        assert!(
+            keys.contains(&key),
+            "no *sequencer* row is keyed {key} for track {track}"
+        );
+        let pan_id = h.app.graph.track_node_ids[track].pan_id;
+        assert_ne!(
+            key,
+            format!("sequencer-track-{pan_id}"),
+            "fixture should tell the registry id from the pan node id"
+        );
+    }
+}
