@@ -338,9 +338,10 @@ impl WaveformInstance {
 
 /// One live spectrogram / EQ spectrum view.
 ///
-/// `display_hz_padding` is not decoration: MSL aligns `float4` to 16 bytes, so
-/// without it the color block would sit at a different offset than this
-/// `#[repr(C)]` struct puts it.
+/// `scroll` is `[waterfall scroll phase in slices, unused]`
+/// (`live_audio::spectrogram_scroll_phase`). Its second float is not
+/// decoration: MSL aligns `float4` to 16 bytes, so without it the color block
+/// would sit at a different offset than this `#[repr(C)]` struct puts it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "wgpu", derive(bytemuck::Pod, bytemuck::Zeroable))]
@@ -356,7 +357,7 @@ pub(crate) struct LiveSpectrogramInstance {
     pub freq_scale: u32,
     pub sample_rate: f32,
     pub display_hz: [f32; 2],
-    pub display_hz_padding: [f32; 2],
+    pub scroll: [f32; 2],
     pub min_color: [f32; 4],
     pub mid_color: [f32; 4],
     pub max_color: [f32; 4],

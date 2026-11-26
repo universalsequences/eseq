@@ -1517,7 +1517,7 @@ impl WgpuAppBackend {
                     freq_scale: primitive.freq_scale,
                     sample_rate: resource.sample_rate,
                     display_hz: [primitive.min_hz, primitive.max_hz],
-                    display_hz_padding: [0.0, 0.0],
+                    scroll: [crate::live_audio::spectrogram_scroll_phase(&primitive.data_key), 0.0],
                     min_color: primitive.min_color.to_rgba(),
                     mid_color: primitive.mid_color.to_rgba(),
                     max_color: primitive.max_color.to_rgba(),

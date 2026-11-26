@@ -1661,7 +1661,7 @@ struct LiveSpectrogramInstance {
     uint freq_scale;
     float sample_rate;
     float2 display_hz;
-    float2 display_hz_padding;
+    float2 scroll;
     float4 min_color;
     float4 mid_color;
     float4 max_color;
@@ -1683,6 +1683,7 @@ struct LiveSpectrogramVaryings {
     float sample_rate [[flat]];
     float min_hz [[flat]];
     float max_hz [[flat]];
+    float scroll [[flat]];
     float4 min_color [[flat]];
     float4 mid_color [[flat]];
     float4 max_color [[flat]];
@@ -1716,6 +1717,7 @@ vertex LiveSpectrogramVaryings live_spectrogram_vert(
     out.sample_rate = inst.sample_rate;
     out.min_hz = inst.display_hz.x;
     out.max_hz = inst.display_hz.y;
+    out.scroll = inst.scroll.x;
     out.min_color = inst.min_color;
     out.mid_color = inst.mid_color;
     out.max_color = inst.max_color;
@@ -1901,9 +1903,18 @@ fragment float4 live_spectrogram_frag(
     }
 
     float x = clamp(uv.x, 0.0, 0.999999);
-    uint time_offset = uint(floor(x * float(in.time_slices)));
-    uint row = (in.write_head + time_offset) % in.time_slices;
-    float value = spectrogram_display_value(sample_bin_range(waterfall, in.bins, row, bin, max(fwidth(bin), 1.0)));
+    // Slices are blended along time and shifted by the audio's progress into
+    // the next one, so the picture slides evenly instead of stepping a slice
+    // at a time.
+    float newest = float(in.time_slices - 1u);
+    float slice = min(x * float(in.time_slices) + in.scroll, newest);
+    uint older = uint(floor(slice));
+    uint newer = min(older + 1u, in.time_slices - 1u);
+    float bin_width = max(fwidth(bin), 1.0);
+    float value = spectrogram_display_value(mix(
+        sample_bin_range(waterfall, in.bins, (in.write_head + older) % in.time_slices, bin, bin_width),
+        sample_bin_range(waterfall, in.bins, (in.write_head + newer) % in.time_slices, bin, bin_width),
+        slice - floor(slice)));
     float3 heat = heat_color(value, in.min_color.rgb, in.mid_color.rgb, in.max_color.rgb);
     float3 rgb = mix(in.background_color.rgb, heat, smoothstep(0.02, 0.95, value));
     rgb = mix(rgb, in.max_color.rgb, border_mask * 0.28);
@@ -5455,7 +5466,7 @@ fragment float4 live_spectrogram_frag(
                     freq_scale: primitive.freq_scale,
                     sample_rate,
                     display_hz: [primitive.min_hz, primitive.max_hz],
-                    display_hz_padding: [0.0, 0.0],
+                    scroll: [live_audio::spectrogram_scroll_phase(&primitive.data_key), 0.0],
                     min_color: primitive.min_color.to_rgba(),
                     mid_color: primitive.mid_color.to_rgba(),
                     max_color: primitive.max_color.to_rgba(),

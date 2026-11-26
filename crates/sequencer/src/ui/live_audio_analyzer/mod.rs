@@ -250,7 +250,7 @@ impl LiveAudioAnalyzerManager {
                 .get(&tap_key)
                 .into_iter()
                 .flatten()
-                .map(|request| request.required_ring_frames)
+                .map(|request| request.required_ring_frames + audio_tap::SPECTROGRAM_CATCH_UP_FRAMES)
                 .chain(
                     scope_grouped
                         .get(&tap_key)
@@ -362,7 +362,15 @@ impl LiveAudioAnalyzerManager {
                             request.smoothing,
                         );
                     }
-                    if let Some(frame) = processor.update_from_tap_state(state) {
+                    let slice = processor.update_from_tap_state(state);
+                    // Published every poll, slice or not: the waterfall
+                    // scrolls by it between slices.
+                    let phase = processor.slice_phase();
+                    if eseqlisp::live_audio::spectrogram_scroll_phase(&request.data_key) != phase {
+                        eseqlisp::live_audio::set_spectrogram_scroll_phase(&request.data_key, phase);
+                        published_frame = true;
+                    }
+                    if let Some(frame) = slice {
                         eseqlisp::live_audio::publish_spectrogram_frame(
                             request.data_key,
                             eseqlisp::live_audio::SpectrogramFrame {

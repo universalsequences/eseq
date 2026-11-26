@@ -1296,7 +1296,8 @@ struct LiveSpectrogramInstance {
     @location(2) counts: vec4<u32>,
     @location(3) freq_scale: u32,
     @location(4) sample_rate: f32,
-    @location(5) display_hz: vec2<f32>,
+    // min_hz, max_hz, waterfall scroll phase (slices), unused
+    @location(5) display_hz: vec4<f32>,
     @location(6) min_color: vec4<f32>,
     @location(7) mid_color: vec4<f32>,
     @location(8) max_color: vec4<f32>,
@@ -1312,8 +1313,8 @@ struct LiveSpectrogramVaryings {
     // bins, time_slices, write_head, mode
     @location(2) @interpolate(flat) counts: vec4<u32>,
     @location(3) @interpolate(flat) freq_scale: u32,
-    // sample_rate, min_hz, max_hz
-    @location(4) @interpolate(flat) rates: vec3<f32>,
+    // sample_rate, min_hz, max_hz, waterfall scroll phase (slices)
+    @location(4) @interpolate(flat) rates: vec4<f32>,
     @location(5) @interpolate(flat) min_color: vec4<f32>,
     @location(6) @interpolate(flat) mid_color: vec4<f32>,
     @location(7) @interpolate(flat) max_color: vec4<f32>,
@@ -1343,7 +1344,7 @@ fn live_spectrogram_vert(
     out.widget_px = inst.widget_px;
     out.counts = inst.counts;
     out.freq_scale = inst.freq_scale;
-    out.rates = vec3<f32>(inst.sample_rate, inst.display_hz.x, inst.display_hz.y);
+    out.rates = vec4<f32>(inst.sample_rate, inst.display_hz.x, inst.display_hz.y, inst.display_hz.z);
     out.min_color = inst.min_color;
     out.mid_color = inst.mid_color;
     out.max_color = inst.max_color;
@@ -1505,9 +1506,17 @@ fn live_spectrogram_waterfall_frag(input: LiveSpectrogramVaryings) -> @location(
     let border_mask = 1.0 - smoothstep(0.0, max(fwidth(border) * 1.5, 0.002), border);
     let bin_width = max(fwidth(bin), 1.0);
     let x = clamp(uv.x, 0.0, 0.999999);
-    let time_offset = u32(floor(x * f32(time_slices)));
-    let row = (write_head + time_offset) % time_slices;
-    let value = spectrogram_display_value(sample_bin_range(bins, row, bin, bin_width));
+    // Slices are blended along time and shifted by the audio's progress into
+    // the next one, so the picture slides evenly instead of stepping a slice
+    // at a time.
+    let newest = f32(time_slices - 1u);
+    let slice = min(x * f32(time_slices) + input.rates.w, newest);
+    let older = u32(floor(slice));
+    let newer = min(older + 1u, time_slices - 1u);
+    let value = spectrogram_display_value(mix(
+        sample_bin_range(bins, (write_head + older) % time_slices, bin, bin_width),
+        sample_bin_range(bins, (write_head + newer) % time_slices, bin, bin_width),
+        slice - floor(slice)));
     let heat = heat_color(value, input.min_color.rgb, input.mid_color.rgb, input.max_color.rgb);
     var rgb = mix(input.background_color.rgb, heat, smoothstep(0.02, 0.95, value));
     rgb = mix(rgb, input.max_color.rgb, border_mask * 0.28);

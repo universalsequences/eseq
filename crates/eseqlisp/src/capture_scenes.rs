@@ -516,7 +516,7 @@ pub fn live_spectrogram_instances() -> Vec<LiveSpectrogramInstance> {
         freq_scale: 0,
         sample_rate: 48_000.0,
         display_hz: [40.0, 18_000.0],
-        display_hz_padding: [0.0, 0.0],
+        scroll: [0.0, 0.0],
         min_color: [0.04, 0.05, 0.16, 1.0],
         mid_color: [0.20, 0.55, 0.75, 1.0],
         max_color: [1.00, 0.90, 0.45, 1.0],

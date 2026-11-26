@@ -44,10 +44,33 @@ pub fn spectrogram_frame(key: &str) -> Option<Arc<SpectrogramFrame>> {
 
 pub fn retain_spectrogram_frames(active_keys: &HashSet<String>) {
     spectrogram_frames().retain(|key| active_keys.contains(key));
+    spectrogram_scroll_phases().lock().unwrap().retain(|key, _| active_keys.contains(key));
 }
 
 pub fn clear_spectrogram_frames() {
     spectrogram_frames().clear();
+    spectrogram_scroll_phases().lock().unwrap().clear();
+}
+
+static SPECTROGRAM_SCROLL_PHASES: OnceLock<std::sync::Mutex<std::collections::HashMap<String, f32>>> =
+    OnceLock::new();
+
+fn spectrogram_scroll_phases() -> &'static std::sync::Mutex<std::collections::HashMap<String, f32>> {
+    SPECTROGRAM_SCROLL_PHASES.get_or_init(Default::default)
+}
+
+/// How far the audio has run past the newest waterfall slice of `key`, as a
+/// fraction 0..1 of one slice. The waterfall scrolls by this much between
+/// slices, so it moves with the audio rather than in whole-slice steps whose
+/// timing depends on when the host happened to poll.
+pub fn set_spectrogram_scroll_phase(key: &str, phase: f32) {
+    let phase = if phase.is_finite() { phase.clamp(0.0, 1.0) } else { 0.0 };
+    spectrogram_scroll_phases().lock().unwrap().insert(key.to_string(), phase);
+}
+
+/// See [`set_spectrogram_scroll_phase`]; 0 for a key nobody set.
+pub fn spectrogram_scroll_phase(key: &str) -> f32 {
+    spectrogram_scroll_phases().lock().unwrap().get(key).copied().unwrap_or(0.0)
 }
 
 #[derive(Clone, Debug)]

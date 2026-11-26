@@ -13,6 +13,15 @@ pub const STATE_DATA_START: usize = 4;
 pub const MIN_TAP_RING_FRAMES: usize = 2048;
 pub const MAX_TAP_RING_FRAMES: usize = 32768;
 
+/// A waterfall gets one slice per this much audio, however often it is
+/// polled: a slice stands for a fixed stretch of time, so the picture
+/// scrolls at the speed of the sound and not of the UI loop.
+pub const SPECTROGRAM_HOP_SECONDS: f32 = 1.0 / 30.0;
+
+/// Audio a tap keeps beyond one FFT window, so that a late poll can still
+/// cut the slices it missed (about a third of a second at 48 kHz).
+pub const SPECTROGRAM_CATCH_UP_FRAMES: usize = 16384;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TapMetadata {
     pub write_head: usize,
@@ -42,6 +51,10 @@ pub struct SpectrogramProcessor {
     write_head: usize,
     revision: u64,
     last_tap_write_head: Option<usize>,
+    /// Frames the tap has taken in since the last slice was cut.
+    frames_since_slice: usize,
+    /// `frames_since_slice` as a fraction of one hop, as of the last update.
+    slice_phase: f32,
     waterfall: Vec<f32>,
     smoothed: Vec<f32>,
 }
@@ -67,6 +80,8 @@ impl SpectrogramProcessor {
             write_head: 0,
             revision: 0,
             last_tap_write_head: None,
+            frames_since_slice: 0,
+            slice_phase: 0.0,
             waterfall: vec![0.0; bins * time_slices],
             smoothed: vec![0.0; bins],
         }
@@ -84,15 +99,54 @@ impl SpectrogramProcessor {
         self.fft_size / 2
     }
 
+    /// How far the audio has run past the newest slice, 0..1 of one hop, as
+    /// of the last `update_from_tap_state`: what a waterfall scrolls by
+    /// between slices.
+    pub fn slice_phase(&self) -> f32 {
+        self.slice_phase
+    }
+
+    /// Cut the slices that have come due since the last call: one per
+    /// `SPECTROGRAM_HOP_SECONDS` of audio the tap took in, each from the
+    /// window that ended at its own moment. A late call cuts several, an
+    /// early one none, so the waterfall's time axis is the audio's. The
+    /// first call cuts one slice from the newest window. `None` when no
+    /// slice came due.
     pub fn update_from_tap_state(&mut self, state: &[f32]) -> Option<SpectrogramFrameData> {
         let metadata = tap_metadata(state)?;
-        if self.last_tap_write_head == Some(metadata.write_head) {
+        let Some(last) = self.last_tap_write_head else {
+            let samples = read_latest_mono(state, self.fft_size)?;
+            let frame = self.push_window(&samples, metadata.sample_rate)?;
+            self.last_tap_write_head = Some(metadata.write_head);
+            self.frames_since_slice = 0;
+            self.slice_phase = 0.0;
+            return Some(frame);
+        };
+        let ring = metadata.ring_frames;
+        // The head's own advance; a gap longer than the ring reads short,
+        // which only drops slices nobody could have cut.
+        self.frames_since_slice += (metadata.write_head + ring - last % ring) % ring;
+        self.last_tap_write_head = Some(metadata.write_head);
+        let hop = ((metadata.sample_rate * SPECTROGRAM_HOP_SECONDS).round() as usize).max(1);
+        let due = self.frames_since_slice / hop;
+        self.slice_phase = (self.frames_since_slice % hop) as f32 / hop as f32;
+        if due == 0 {
             return None;
         }
-        let samples = read_latest_mono(state, self.fft_size)?;
-        let frame = self.push_window(&samples, metadata.sample_rate)?;
-        self.last_tap_write_head = Some(metadata.write_head);
-        Some(frame)
+        self.frames_since_slice %= hop;
+        // Windows older than the ring still holds are gone: cut only what
+        // can be read, newest last.
+        let reach = ring.saturating_sub(self.fft_size);
+        let mut frame = None;
+        for age in (0..due.min(self.time_slices)).rev() {
+            let back = self.frames_since_slice + age * hop;
+            if back > reach {
+                continue;
+            }
+            let samples = read_mono_ending(state, self.fft_size, back)?;
+            frame = self.push_window(&samples, metadata.sample_rate);
+        }
+        frame
     }
 
     /// Add one waterfall slice from the newest `fft_size` samples of
@@ -201,6 +255,26 @@ pub fn read_latest_mono(state: &[f32], frame_count: usize) -> Option<Vec<f32>> {
         samples.push((state[data_index] + state[data_index + 1]) * 0.5);
     }
     Some(samples)
+}
+
+/// `frame_count` mono frames, oldest first, the last of them `back` frames
+/// before the newest the tap holds. `None` when the ring does not reach
+/// that far.
+pub fn read_mono_ending(state: &[f32], frame_count: usize, back: usize) -> Option<Vec<f32>> {
+    let metadata = tap_metadata(state)?;
+    let ring = metadata.ring_frames;
+    if frame_count + back > ring {
+        return None;
+    }
+    let start = metadata.write_head + 2 * ring - frame_count - back;
+    Some(
+        (0..frame_count)
+            .map(|offset| {
+                let data_index = STATE_DATA_START + ((start + offset) % ring) * TAP_CHANNELS;
+                (state[data_index] + state[data_index + 1]) * 0.5
+            })
+            .collect(),
+    )
 }
 
 /// Latest `frame_count` frames as interleaved L/R, oldest first.
@@ -467,7 +541,13 @@ mod tests {
         assert_eq!(first.bins, 512);
         assert_eq!(first.time_slices, 4);
 
+        // Less than a hop of audio: no slice is due yet.
         let silence = vec![0.0; 128];
+        run_tap(&mut state, &silence, &silence);
+        assert!(processor.update_from_tap_state(&state).is_none());
+
+        // The rest of the hop (1600 frames at 48 kHz) brings one slice.
+        let silence = vec![0.0; 1600 - 128];
         run_tap(&mut state, &silence, &silence);
         let second = processor.update_from_tap_state(&state).unwrap();
         assert_eq!(second.write_head, 2);
@@ -477,5 +557,52 @@ mod tests {
             .iter()
             .zip(first.smoothed.iter())
             .any(|(a, b)| a < b));
+    }
+
+    /// However the polls fall, the waterfall holds one slice per hop of
+    /// audio, each cut from the window that ended at its own moment.
+    #[test]
+    fn spectrogram_slices_follow_the_audio_clock_not_the_poll() {
+        let hop = 1600; // 48 kHz / 30
+        let tone = |bin: usize, frames: usize| {
+            (0..frames)
+                .map(|i| (2.0 * std::f32::consts::PI * bin as f32 * i as f32 / 1024.0).sin())
+                .collect::<Vec<_>>()
+        };
+        let peak = |frame: &SpectrogramFrameData, slice: usize| {
+            let row = &frame.waterfall[slice * 512..(slice + 1) * 512];
+            row.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0
+        };
+        let feed = |state: &mut Vec<f32>, samples: &[f32]| {
+            for block in samples.chunks(256) {
+                run_tap(state, block, block);
+            }
+        };
+
+        // Three hops of audio, each its own tone, polled once at the end ...
+        let mut late = initial_state(8192);
+        late[STATE_SAMPLE_RATE] = 48_000.0;
+        let mut late_processor = SpectrogramProcessor::new(1024, 8, -90.0, 0.0, 0.0);
+        feed(&mut late, &tone(8, 1024));
+        late_processor.update_from_tap_state(&late).unwrap();
+        // ... and the same audio polled after every hop.
+        let mut prompt = late.clone();
+        let mut prompt_processor = late_processor.clone();
+
+        let mut prompt_frame = None;
+        for bin in [40, 90, 160] {
+            feed(&mut late, &tone(bin, hop));
+            feed(&mut prompt, &tone(bin, hop));
+            prompt_frame = prompt_processor.update_from_tap_state(&prompt);
+        }
+        let late_frame = late_processor.update_from_tap_state(&late).unwrap();
+        let prompt_frame = prompt_frame.unwrap();
+
+        assert_eq!(late_frame.write_head, 4);
+        assert_eq!(prompt_frame.write_head, 4);
+        for (slice, bin) in [(1, 40), (2, 90), (3, 160)] {
+            assert!((peak(&late_frame, slice) as isize - bin as isize).abs() <= 1, "late slice {slice}");
+            assert!((peak(&prompt_frame, slice) as isize - bin as isize).abs() <= 1, "prompt slice {slice}");
+        }
     }
 }

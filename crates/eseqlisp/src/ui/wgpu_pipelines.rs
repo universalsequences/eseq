@@ -133,7 +133,8 @@ pub const LIVE_SPECTROGRAM_ATTRIBUTES: [VertexAttribute; 12] = [
     attribute(24, 2, wgpu::VertexFormat::Uint32x4),
     attribute(40, 3, wgpu::VertexFormat::Uint32),
     attribute(44, 4, wgpu::VertexFormat::Float32),
-    attribute(48, 5, wgpu::VertexFormat::Float32x2),
+    // display_hz.xy, scroll.xy
+    attribute(48, 5, wgpu::VertexFormat::Float32x4),
     attribute(64, 6, wgpu::VertexFormat::Float32x4),
     attribute(80, 7, wgpu::VertexFormat::Float32x4),
     attribute(96, 8, wgpu::VertexFormat::Float32x4),
