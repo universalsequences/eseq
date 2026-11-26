@@ -78,6 +78,7 @@ pub mod learn_job;
 pub mod lisp_host;
 pub mod macro_engine;
 pub mod midi_input;
+pub mod mix_analysis;
 pub mod mixer_control;
 pub mod mixer_volume;
 pub mod modal_fe;
