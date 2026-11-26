@@ -5734,7 +5734,8 @@ impl Runtime {
     }
 
     fn flush_widget_trees(&mut self) -> ReactiveFlushStats {
-        let trees = std::mem::take(&mut self.vm.pending_widget_trees);
+        let mut trees = std::mem::take(&mut self.vm.pending_widget_trees);
+        crate::vm::VM::drop_parked_updates(&mut trees);
         let pending_widget_tree_count = trees.len();
         let (current_buffer_id, current_buffer_name) = {
             let shared = self.shared.borrow();

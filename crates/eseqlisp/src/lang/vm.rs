@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod buffer_claims;
 mod instances;
 mod subtree_inputs;
 mod view_buffers;
@@ -3010,6 +3011,9 @@ pub struct VM {
     /// disabled across hot reload and across restart (the user init
     /// replays `(disable-module-overrides …)` from its managed block).
     pub disabled_override_modules: HashSet<String>,
+    /// Who draws each buffer several modules' `effect-buffer`s name
+    /// (`vm/buffer_claims.rs`).
+    pub(crate) buffer_claims: HashMap<String, buffer_claims::BufferClaims>,
     /// Of those, the ones a host switched off only because nothing attaches
     /// their package (not the user's choice): it switches them back on when
     /// something does, and a settings UI leaves them out of what it saves.
@@ -3111,6 +3115,7 @@ pub struct VmStateSnapshot {
     extension_hooks: HashMap<String, Vec<(String, Value)>>,
     overrides: HashMap<String, OverrideSet>,
     disabled_override_modules: HashSet<String>,
+    buffer_claims: HashMap<String, buffer_claims::BufferClaims>,
     unattached_override_modules: HashSet<String>,
     custom_declarations: HashMap<String, CustomDeclaration>,
     declared_modules: HashMap<String, Option<std::path::PathBuf>>,
@@ -4177,6 +4182,7 @@ pub fn register_core_natives(vm: &mut VM) {
             vm.disabled_override_modules.insert(module.clone());
         }
         vm.unattached_override_modules.remove(module);
+        vm.settle_buffer_claims();
         let mut touched = HashSet::new();
         for (name, set) in &mut vm.overrides {
             for entry in set
@@ -4341,6 +4347,8 @@ pub fn register_core_natives(vm: &mut VM) {
         }
         Value::List(rows)
     });
+
+    buffer_claims::register_natives(vm);
 
     vm.register_native_with_vm("__remove-override", |args, vm| {
         let Some(Value::String(name)) = args.first() else {
@@ -5605,6 +5613,7 @@ impl VM {
             extension_hooks: HashMap::new(),
             overrides: HashMap::new(),
             disabled_override_modules: HashSet::new(),
+            buffer_claims: HashMap::new(),
             unattached_override_modules: HashSet::new(),
             custom_declarations: HashMap::new(),
             retired_custom_defaults: HashMap::new(),
@@ -6609,6 +6618,7 @@ impl VM {
                 })
                 .collect(),
             disabled_override_modules: self.disabled_override_modules.clone(),
+            buffer_claims: self.buffer_claims.clone(),
             unattached_override_modules: self.unattached_override_modules.clone(),
             custom_declarations: self.custom_declarations.iter().map(|(name, declaration)| {
                 let mut declaration = declaration.clone();
@@ -6677,6 +6687,7 @@ impl VM {
         self.overrides = snapshot.overrides;
         self.sync_theme_overrides();
         self.disabled_override_modules = snapshot.disabled_override_modules;
+        self.buffer_claims = snapshot.buffer_claims;
         self.unattached_override_modules = snapshot.unattached_override_modules;
         self.custom_declarations = snapshot.custom_declarations;
         self.declared_modules = snapshot.declared_modules;
@@ -9882,13 +9893,16 @@ impl VM {
                         chunk_idx,
                         EffectTarget::BufferName(target_name.clone()),
                     );
+                    // Another module's view of this buffer may be the one
+                    // that draws: then this effect runs parked.
+                    let run_target = self.claim_buffer(node_id, &target_name);
 
                     let current_chunk = self.current_chunk;
                     let previous_target = self.current_effect_target.clone();
                     let pending_trees_start = self.pending_widget_trees.len();
                     let previous_reactive_reads = self.current_effect_reactive_reads.take();
                     let previous_symbol_reads = self.current_effect_symbol_reads.take();
-                    self.current_effect_target = EffectTarget::BufferName(target_name);
+                    self.current_effect_target = run_target;
                     self.dag.clear_dependencies_of(node_id);
                     self.current_effect_reactive_reads = Some(HashSet::new());
                     self.current_effect_symbol_reads = Some(HashSet::new());
