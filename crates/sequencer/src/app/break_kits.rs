@@ -887,6 +887,11 @@ impl App {
             scenes.repair_rack_clips();
             scenes.adopt_live_rack_clips();
         });
+        // Kit lanes lifted from a plain pad, or written before slot ids,
+        // carry id 0. Every scene's `slot_enable` names the live slot's real
+        // id, so an id-0 lane would play with every slot off: launching any
+        // clip silenced the whole rack. Give them the live rack's ids.
+        self.state.normalize_rack_slot_ids_of(&members);
         self.publish_rack_choke_runtime();
         Ok(())
     }
@@ -1924,5 +1929,47 @@ mod tests {
 
     fn applied<E: std::fmt::Debug>(replay: crate::app::history::HistoryReplay<E>) {
         assert!(matches!(replay, crate::app::history::HistoryReplay::Applied(_)), "{replay:?}");
+    }
+
+    /// Every clip lane of a loaded break kit names rack slots the playing
+    /// scene enables. Kit lanes lifted from a plain pad (or written before
+    /// slot ids) carry id 0; installed as-is, the scene's `slot_enable`
+    /// entry (which holds the live slot's real id) disables every slot the
+    /// moment a clip launches, and the whole rack falls silent.
+    #[test]
+    fn loaded_break_kit_clip_lanes_play_under_the_scene_slot_enable() {
+        let mut app = headless_app();
+        let (group_id, _) = app.create_drum_rack_recorded(Some("Ids".to_string())).expect("rack");
+        let track = app.graph_controller().add_track(Path::new(SAMPLE)).expect("pad track");
+        app.assign_rack_pad_track_recorded(group_id, 36, track).expect("pad");
+        app.state.pattern.patterns[track].set_step_active(0, true);
+        app.convert_rack_to_clips_recorded(group_id).expect("convert to clips");
+        let path = save_kit(&mut app, group_id, "Ids-Kit", &[0]);
+
+        let (loaded, failures) = app.load_kit_as_rack(&path).expect("kit loads");
+        assert!(failures.is_empty(), "{failures:?}");
+        let clips: Vec<u64> = app.state.with_scenes(|scenes| {
+            scenes.rack_bank(loaded).unwrap().clips.iter().map(|clip| clip.id).collect()
+        });
+        app.set_current_rack_clip_recorded(loaded, Some(clips[0])).expect("launch");
+        app.state.with_scenes(|scenes| {
+            let bank = scenes.rack_bank(loaded).unwrap();
+            for (position, cell) in bank.clips[0].cells.iter().enumerate() {
+                let member = bank.members[position];
+                let Some(id) = cell else { continue };
+                let data = scenes.track_pools[member].get(*id).expect("lane");
+                let rack = data.rack_track.as_ref().expect("rack lane");
+                for slot in &rack.slots {
+                    assert_eq!(
+                        scenes.slot_enabled_in_scene(scenes.current_scene, member, slot.id),
+                        Some(true),
+                        "member {member} slot id {} is off in the playing scene (entry {:?})",
+                        slot.id,
+                        scenes.scene_slot_enable(scenes.current_scene, member),
+                    );
+                }
+            }
+        });
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
