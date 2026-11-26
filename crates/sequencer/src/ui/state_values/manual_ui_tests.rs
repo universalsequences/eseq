@@ -395,3 +395,46 @@ fn manual_menu_entry_click_navigates() {
     }
     assert_eq!(current_node(&mut editor), "mixer");
 }
+
+#[test]
+fn code_block_copy_button_copies_the_whole_block() {
+    let mut editor = full_grid_editor_for_scroll_tests();
+    editor.drain_host_commands();
+    eval(&mut editor, "(eseq.manual/open-manual)");
+    eval(
+        &mut editor,
+        r#"(set-layout (list :buf "*manual*" :hide-status true :min-width 25))"#,
+    );
+    // Stand in for the system clipboard: the test must not overwrite the
+    // developer's, and the toast carries what would have been copied.
+    eval(
+        &mut editor,
+        r#"(def eseq.markdown-view/copy-code (text) (toast (str "COPIED:" text)))"#,
+    );
+    eval(
+        &mut editor,
+        "(set! eseq.manual/manual-page (parse-manual-source \"```lisp\n(def a 1)\n(def b 2)\n```\"))",
+    );
+    let layout = manual_layout(&mut editor);
+    let mut language = Vec::new();
+    labels_containing(&layout, "lisp", &mut language);
+    assert_eq!(language.len(), 1, "the header names the block's language");
+    let mut copy = Vec::new();
+    labels_containing(&layout, "copy", &mut copy);
+    assert_eq!(copy.len(), 1, "one copy button per code block");
+    let target = copy[0];
+    assert_finite_nonzero_rect(target, "copy button");
+    assert!(
+        target.rect.col > language[0].rect.col + language[0].rect.width,
+        "copy sits at the right of the header row"
+    );
+    click(
+        &mut editor,
+        target.rect.col + target.rect.width * 0.5,
+        target.rect.row + target.rect.height * 0.5,
+    );
+    assert_eq!(
+        editor.toast().map(|toast| toast.message.as_str()),
+        Some("COPIED:(def a 1)\n(def b 2)"),
+    );
+}
