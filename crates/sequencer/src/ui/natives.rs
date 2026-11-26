@@ -6741,7 +6741,11 @@ pub(crate) fn init_runtime(
         let (tags, origins) = (strings(2), strings(3));
         let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
         let origins: Vec<&str> = origins.iter().map(String::as_str).collect();
-        crate::browser::source_listing_value(&sample_db_for_sources, kind, query, &tags, &origins)
+        let sort = match args.get(4) {
+            Some(Value::String(sort)) => sequencer::sample_db::SourceSort::parse(sort),
+            _ => Default::default(),
+        };
+        crate::browser::source_listing_value(&sample_db_for_sources, kind, query, &tags, &origins, sort)
             .map_err(|error| format!("failed to list {kind} sources: {error}"))
     });
     let sample_db_for_filter_source = sample_db.clone();
@@ -8050,8 +8054,8 @@ fn document_metal_seq_natives(runtime: &mut Runtime) {
         ),
         (
             "seq-sample-sources",
-            "(seq-sample-sources kind [query] [tags] [origins])",
-            "The sources of a kind (\"record\", \"gear\", \"pack\") that have samples, newest year first: each a source map as in seq-sample-source plus :count. tags and origins narrow it exactly as they narrow seq-sample-browser, counting only the samples that pass; a query keeps a source whose name contains it or that has a sample whose title or tag does.",
+            "(seq-sample-sources kind [query] [tags] [origins] [sort])",
+            "The sources of a kind (\"record\", \"gear\", \"pack\") that have samples: each a source map as in seq-sample-source plus :count. sort is \"year-desc\" (the default, newest year first), \"year\", \"added-desc\" (the one with the most recently added sample first), \"added\", \"name\" or \"name-desc\". tags and origins narrow it exactly as they narrow seq-sample-browser, counting only the samples that pass; a query keeps a source whose name contains it or that has a sample whose title or tag does.",
         ),
         (
             "seq-sample-filter-source",

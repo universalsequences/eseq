@@ -269,8 +269,9 @@ pub(crate) fn source_listing_value(
     query: &str,
     tags: &[&str],
     origins: &[&str],
+    sort: sequencer::sample_db::SourceSort,
 ) -> rusqlite::Result<Value> {
-    let listings = db.list_sources_matching(kind, tags, origins, Some(query))?;
+    let listings = db.list_sources_matching(kind, tags, origins, Some(query), sort)?;
     Ok(list_value(listings.iter().map(|listing| {
         let Value::Map(mut source) = source_value(db, &listing.source) else {
             unreachable!("source_value builds a map");

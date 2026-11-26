@@ -527,6 +527,38 @@ fn the_browser_reads_what_a_sample_is_from_and_filters_by_it() {
 }
 
 #[test]
+fn a_grid_of_sources_orders_by_year_by_name_or_by_when_its_samples_were_added() {
+    let mut db = db_with_samples(&['a', 'b', 'c']);
+    let mut record = |creator: &str, year: i64, sample: char| {
+        let uid = db
+            .put_source(SourceFact {
+                fields: fields(json!({"creator": creator, "title": "LP", "year": year})),
+                ..Default::default()
+            })
+            .unwrap();
+        db.set_sample_source(&[&hash(sample)], None, Some(&uid)).unwrap();
+    };
+    // Sample a went in first and c last.
+    record("Zapp", 1980, 'a');
+    record("Marvin Gaye", 1971, 'b');
+    record("Aretha Franklin", 1975, 'c');
+    let order = |sort: &str| -> Vec<String> {
+        db.list_sources_matching("record", &[], &[], None, crate::sample_db::SourceSort::parse(sort))
+            .unwrap()
+            .into_iter()
+            .map(|listing| listing.source.creator.unwrap())
+            .collect()
+    };
+    assert_eq!(order("year-desc"), ["Zapp", "Aretha Franklin", "Marvin Gaye"]);
+    assert_eq!(order("anything else"), order("year-desc"), "newest year first unless asked");
+    assert_eq!(order("year"), ["Marvin Gaye", "Aretha Franklin", "Zapp"]);
+    assert_eq!(order("added-desc"), ["Aretha Franklin", "Marvin Gaye", "Zapp"]);
+    assert_eq!(order("added"), ["Zapp", "Marvin Gaye", "Aretha Franklin"]);
+    assert_eq!(order("name"), ["Aretha Franklin", "Marvin Gaye", "Zapp"]);
+    assert_eq!(order("name-desc"), ["Zapp", "Marvin Gaye", "Aretha Franklin"]);
+}
+
+#[test]
 fn freezes_and_resamples_are_offered_as_facets() {
     let db = db_with_samples(&['a', 'b']);
     insert_unparented_derivation(db.connection(), &hash('a'), "freeze").unwrap();
@@ -586,7 +618,7 @@ fn the_cover_grid_is_narrowed_by_the_same_filters_as_the_list() {
     db.set_sample_source(&[&hash('c')], None, Some(&benson)).unwrap();
 
     let listed = |tags: &[&str], origins: &[&str], text: Option<&str>| -> Vec<(String, usize)> {
-        db.list_sources_matching("record", tags, origins, text)
+        db.list_sources_matching("record", tags, origins, text, Default::default())
             .unwrap()
             .into_iter()
             .map(|listing| (listing.source.title.unwrap(), listing.samples))

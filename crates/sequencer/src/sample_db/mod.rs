@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 mod provenance;
 
 pub use provenance::legacy::{LegacyConversion, LegacyConversionOptions};
-pub use provenance::read::{SampleSources, SourceListing};
+pub use provenance::read::{SampleSources, SourceListing, SourceSort};
 
 pub use provenance::{CaptureFact, CaptureRow, SourceCredit, SourceFact, SourceImage, SourceRow, SourceTag};
 
