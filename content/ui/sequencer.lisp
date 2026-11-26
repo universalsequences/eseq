@@ -3617,20 +3617,16 @@
         (rack-clip-grid g)))))
 
 ;; ── Rack clip grid (docs/rack-clips-and-break-kits-spec.md §6.1) ─────────
-;; A collapsed rack is no longer a dead row: it shows the rack's clip bank as a
-;; Max-style preset box grid. The cell the CURRENT scene plays is lit;
-;; clicking one launches it (quantized exactly like a scene launch),
-;; right-clicking opens a menu (rename, rename the whole bank in order, launch,
-;; save what the rack is playing now as a new clip, delete), and the trailing
-;; number picker
-;; shows the lit clip's number and launches whatever number is typed in.
-;; Drag reorder is not wired yet; the bank order is the create order.
+;; A drum rack's clip bank rendered in the same framed launcher language as the
+;; titlebar transport's scene strip (`titlebar-scenes` in ui/transport.lisp):
+;; a rounded `:mixer-strip-bg` capsule split by a `:bg` hairline into a leading
+;; clip-number picker and a multi-row grid of rounded pads (with an active
+;; underline mark under the playing clip, 4-pad grouping rhythm, up to 24 slots
+;; per row to match the 16-step track grid's width, and a recessed trailing
+;; slot that saves a new clip from what is playing).
+;; Clicking a pad launches it (quantized like a scene launch); Shift-click
+;; renames; right-clicking opens the clip menu.
 
-;; The cells are styled as the transport's scene pads: small unnumbered squares in the rack's color, pulled down at rest and
-;; lifted toward white for the one playing. They sit in a `wrap` that fills
-;; the header's right half, so the column count follows the panel width and
-;; a long bank wraps onto more rows rather than stretching the row past the
-;; window.
 ;; A clip's pad, drawn as the transport's scene pads are: its resting color
 ;; (cr cg cb), and (ar ag ab) while it plays.
 (defwidget rack-clip-pad-bg
@@ -3646,8 +3642,57 @@
           (rgba (+ cr 0.12) (+ cg 0.12) (+ cb 0.12) 1)
           (rgba cr cg cb 1))))))
 
+;; The playing mark: a short pill under the active clip's pad, in its lit
+;; color, matching `scene-pad-mark-bg` in the titlebar transport.
+(defwidget rack-clip-mark-bg
+  :width 1 :height 1
+  :state (active ar ag ab)
+  :shader
+  (sdf/fill (sdf/rounded-rect (* 0.5 width) height height)
+    (material :color
+      (if (> active 0)
+        (rgba ar ag ab 1)
+        (rgba 0 0 0 0)))))
+
+;; Trailing "new clip" slot, matching `scene-pad-slot` in the titlebar
+;; transport: same rounded-rect silhouette as a clip pad, recessed to
+;; `:buffer-bg` inside the `:mixer-strip-bg` frame.
+(defwidget rack-clip-add-bg
+  :width 1 :height 1
+  :state ()
+  :paint-margin 0.1
+  :shader
+  (sdf/fill (sdf/rounded-rect width height 0.18)
+    (material :color
+      (if hit/hover
+        (+ :buffer-bg (rgba 0.08 0.08 0.08 0))
+        :buffer-bg))))
+
+(def rack-clip-cols 24)
 (def rack-clip-cell-width 1.5)
 (def rack-clip-cell-height 0.72)
+(def rack-clip-mark-height 0.09)
+(def rack-clip-mark-gap 0.09)
+(def rack-clip-gap 0.22)
+(def rack-clip-row-gap 0.14)
+;; Cells are ~2.08x taller than wide, so horizontal padding is ~2x vertical to
+;; read as equal margins on all four sides. Top exceeds bottom because each row
+;; carries its underline mark band (0.18) underneath the pads; this keeps the
+;; pads optically centered in the frame while tucking the active mark inside
+;; the bottom margin, just like `titlebar-scenes` in ui/transport.lisp.
+(def rack-clip-frame-pad-top 0.34)
+(def rack-clip-frame-pad-bottom 0.20)
+(def rack-clip-frame-pad-x 0.78)
+
+(def rack-clip-cell-total-height
+  (+ rack-clip-cell-height rack-clip-mark-gap rack-clip-mark-height))
+
+;; Capsule height for `row-count` rows (1 row = 1.44, 2 rows = 2.48).
+(def rack-clip-frame-height (row-count)
+  (+ rack-clip-frame-pad-top
+     rack-clip-frame-pad-bottom
+     (* row-count rack-clip-cell-total-height)
+     (* (max 0 (- row-count 1)) rack-clip-row-gap)))
 
 ;; Whether the held clip rc is still in its rack's bank (a delete, an undo or
 ;; a project load drops it).
@@ -3754,18 +3799,22 @@
     (menu-item "Delete" :key "rack-clip-menu-delete"
       :on-select (clip-menu-action delete-rack-clip!))))
 
-;; The rack color c, scaled by `k`.
-(def tint (c k) (map (lambda (i) (* k (rgb-part c i))) (range 0 3)))
+;; A clip's lit RGB component: full strength, lifted toward white, matching
+;; `scene-pad-lit-rgb` in the titlebar transport.
+(def rack-clip-lit-part (c i)
+  (+ 0.45 (* 0.55 (rgb-part c i))))
 
-;; Clip rc's launch cell, tinted `tinted` (its rack's color, dimmed), labelled
-;; with its bank position (the number the picker and unnamed clips use).
-(def rack-clip-cell (g rc tinted)
+;; Clip rc's launch pad and its active underline mark. Both bind `#'rc.active`,
+;; so a clip launch repaints them without rebuilding any clip cell subtree.
+(def rack-clip-cell (g rc)
   (subtree :key (str "rack-clip-cell-" g.gid "-" rc.cid)
     ;; An unkeyed root: the subtree's key would replace the cell's, which
     ;; tests and captures find.
-    (h-stack (rack-clip-cell-body g rc tinted))))
+    (v-stack :gap rack-clip-mark-gap :align :center
+      (rack-clip-cell-body g rc)
+      (rack-clip-cell-mark g rc))))
 
-(def rack-clip-cell-body (g rc tinted)
+(def rack-clip-cell-body (g rc)
   (let ((c g.color))
     (box :key (str "rack-clip-" g.gid "-" rc.cid)
       :debug-name "rack-clip-cell"
@@ -3775,32 +3824,57 @@
       :active #'rc.active
       ;; At rest the rack's color pulled down; playing, lifted toward white.
       :cr (* 0.55 (rgb-part c 0)) :cg (* 0.55 (rgb-part c 1)) :cb (* 0.55 (rgb-part c 2))
-      :ar (+ 0.45 (* 0.55 (rgb-part c 0)))
-      :ag (+ 0.45 (* 0.55 (rgb-part c 1)))
-      :ab (+ 0.45 (* 0.55 (rgb-part c 2)))
+      :ar (rack-clip-lit-part c 0)
+      :ag (rack-clip-lit-part c 1)
+      :ab (rack-clip-lit-part c 2)
       :on-click (lambda (event)
         (if event.shift
           (begin-clip-rename rc)
           (launch-rack-clip! rc)))
       :on-right-click (lambda (event) (open-clip-menu event rc)))))
 
-;; The last cell is a number picker showing the lit clip's number (0 while
-;; the rack is silent): read it at a glance, or type/drag a number to launch
-;; that clip (quantized like a click on its cell). Save and delete live in
-;; the right-click menu. A subtree of its own, which alone reads the bank and
-;; the playing clip: a launch re-renders it alone.
-(def rack-clip-number-picker (g tinted)
-  (subtree :key (str "rack-clip-number-run-" g.gid)
-    (rack-clip-number-run g tinted)))
+(def rack-clip-cell-mark (g rc)
+  (let ((c g.color))
+    (box :key (str "rack-clip-mark-" g.gid "-" rc.cid)
+      :debug-name "rack-clip-mark"
+      :width rack-clip-cell-width
+      :height rack-clip-mark-height
+      :background "rack-clip-mark-bg"
+      :active #'rc.active
+      :ar (rack-clip-lit-part c 0)
+      :ag (rack-clip-lit-part c 1)
+      :ab (rack-clip-lit-part c 2))))
 
-(def rack-clip-number-run (g tinted)
+;; Trailing recessed slot that saves what the rack is playing as a new clip,
+;; padded underneath by the mark height so its baseline matches every pad.
+(def rack-clip-add-slot (g)
+  (v-stack :gap rack-clip-mark-gap :align :center
+    (box :key (str "rack-clip-add-" g.gid)
+      :debug-name "rack-clip-add-slot"
+      :width rack-clip-cell-width
+      :height rack-clip-cell-height
+      :background "rack-clip-add-bg"
+      :on-click (lambda (event) (save-rack-clip-as! g "")))
+    (box :width rack-clip-cell-width :height rack-clip-mark-height :bg :transparent)))
+
+;; The leading cell holds a number picker showing the lit clip's number (0
+;; while the rack is silent): read it at a glance, or type/drag a number to
+;; launch that clip (quantized like a click on its pad). A subtree of its own,
+;; which alone reads the bank and the playing clip: a launch re-renders it
+;; alone.
+(def rack-clip-number-picker (g)
+  (subtree :key (str "rack-clip-number-run-" g.gid)
+    (rack-clip-number-run g)))
+
+(def rack-clip-number-run (g)
   (let ((clips g.clips)
       (playing g.rack-clip))
     (h-stack
-      ;; Bare, as the transport's pickers are: the number alone.
+      ;; Bare and centered, as the transport's scene caption cell is.
       (number-picker :key (str "rack-clip-number-" g.gid)
-        :width 3.4 :height 1.2 :font-size 12
+        :width 4.2 :height 1.2 :font-size 12
         :noui true
+        :text-align :center
         :text-color :fg-muted
         :value (if playing (+ playing.index 1) 0)
         :min 1 :max (max 1 (len clips)) :step 1 :decimals 0
@@ -3820,22 +3894,53 @@
         :selected (if m.pad #'m.pad.triggered false)
         :selected-background-color '(rgba 0.95 0.98 1.0 1.0)))))
 
+(def rack-clip-slot (g item)
+  (if (= item :add)
+    (rack-clip-add-slot g)
+    (rack-clip-cell g item)))
+
+(def rack-clip-row (g row-items row-index)
+  (h-stack :key (str "rack-clip-row-" g.gid "-" row-index)
+    :gap rack-clip-gap :align :start
+    (each row-items |item|
+      (rack-clip-slot g item))))
+
 (def rack-clip-grid (g)
-  (let ((clips g.clips)
-      (tinted (tint g.color 0.65)))
+  (let ((clips g.clips))
     (when (and g.rack (> (len clips) 0))
-      (h-stack :key (str "rack-clip-run-" g.gid) :gap 0.4 :align :center :width :fill :flex 1
-        ;; Lines the first cell up with the member rows' step grids.
-        (box :width 2.2 :height 0.0 :bg :transparent)
-        (wrap :key (str "rack-clip-grid-" g.gid)
-          :width 48 :gap 0.2 :row-gap 0.2 :align :center
-          (each clips |rc|
-            (rack-clip-cell g rc tinted))
-          (box :width 0.3)
-          (rack-clip-number-picker g tinted))
-        (box :height 0.1 :width :fill :flex 1)
-        (rack-activity-strip g)
-        (box :width 1.0 :height 0.0 :bg :transparent)))))
+      (let ((rows (chunks (append clips (list :add)) rack-clip-cols))
+            (frame-h (rack-clip-frame-height (len rows)))
+            (outer-pad-y (if (> (len rows) 1) 0.22 0.14)))
+        (h-stack :key (str "rack-clip-run-" g.gid) :gap 0.4 :align :center :width :fill :flex 1
+          ;; Lines the capsule up with the member rows' step grids.
+          (box :width 2.2 :height 0.0 :bg :transparent)
+          (v-stack :gap 0
+            (box :width 0 :height outer-pad-y :bg :transparent)
+            (box :key (str "rack-clip-frame-" g.gid)
+              :debug-name "rack-clip-frame"
+              :height frame-h
+              :corner-radius (eseq.seq-core-state/radius 12)
+              :background-color :mixer-strip-bg
+              (h-stack :gap 0 :align :center :height frame-h
+                (h-stack :gap 0 :align :center
+                  (box :width 0.4 :height 0 :bg :transparent)
+                  (rack-clip-number-picker g)
+                  (box :width 0.4 :height 0 :bg :transparent))
+                (box :width 0.12 :height frame-h :background-color :bg)
+                (h-stack :gap 0 :align :start :height frame-h
+                  (box :width rack-clip-frame-pad-x :height 0 :bg :transparent)
+                  (v-stack :gap 0 :align :start
+                    (box :width 0 :height rack-clip-frame-pad-top :bg :transparent)
+                    (v-stack :key (str "rack-clip-grid-" g.gid)
+                      :gap rack-clip-row-gap :align :start
+                      (each (range 0 (len rows)) |r|
+                        (rack-clip-row g (nth rows r) r)))
+                    (box :width 0 :height rack-clip-frame-pad-bottom :bg :transparent))
+                  (box :width rack-clip-frame-pad-x :height 0 :bg :transparent))))
+            (box :width 0 :height outer-pad-y :bg :transparent))
+          (box :height 0.1 :width :fill :flex 1)
+          (rack-activity-strip g)
+          (box :width 1.0 :height 0.0 :bg :transparent))))))
 
 (def group-header-row (g)
   (subtree :key (str "seqv-" (group-ui-kind g) "-header-" g.gid)
@@ -4118,38 +4223,39 @@
   :shader
   (let ((base (if (= selected 1)
           :clock-fg
-          (rgba 0.5 0.52 0.56 1)))
-      (glow (if (= selected 1) 1.15 (if (= occupied 1) 0.74 0.1)))
+          (rgba 0.6 0.6 0.6 1)
+          ))
+      (glow (if (= selected 1) 1.15 (if (= occupied 1) 0.74 0.3)))
       ;; The theme's :rack-cell-wash pulls the glass toward its color by its
       ;; alpha (0 leaves the dark glass); the rgb mask keeps the result opaque.
-      (wash-k (dot :rack-cell-wash (vec4 0 0 0 1)))
-      (outer (+ (* (mix (* base (rgba (* glow 0.5) (* glow 0.5) (* glow 0.5) 1)) :rack-cell-wash wash-k) (vec4 1 1 1 0)) (vec4 0 0 0 1)))
+      (wash-k (dot :rack-cell-wash (vec4 0.0 0.0 0.0 1)))
+      (outer (+ (* (mix (* base (rgba (* glow 0.8) (* glow 0.8) (* glow 0.8) 1)) :rack-cell-wash wash-k) (vec4 1 1 1 0)) (vec4 0.1 0.1 0.1 1)))
       ;; The focus ring paints only the outermost layer; the glass inside
       ;; keeps its own gradient ends.
       (ring (if (= focused 1) (rgba 0.94 0.96 1.0 1.0) outer))
       (middle (+ (* (mix (* base (rgba glow glow glow 1)) :rack-cell-wash wash-k) (vec4 1 1 1 0)) (vec4 0 0 0 1)))
-      (inner-k (if (= selected 1) 0.65 (if (= occupied 1) 0.42 0.17)))
+      (inner-k (if (= selected 1) 0.65 (if (= occupied 1) 0.32 0.10)))
       (inner (+ (* (mix (* base (rgba inner-k inner-k inner-k 1.4)) :rack-cell-wash wash-k) (vec4 1 1 1 0)) (vec4 0 0 0 1)))
       ;; How much of color-cell's diagonal sheen survives: unlit glass keeps
       ;; only a hint of it over a flat fill, a sounding pad all of it.
-      (sheen (if (= selected 1) 0.2 0.1)))
+      (sheen (if (= selected 1) 0.3 0.1)))
     (sdf/layer
       (sdf/fill (sdf/rounded-rect width height 0.3)
         (material :color ring))
       (sdf/fill (sdf/rounded-rect (* 0.93 width) (* 0.93 height) 0.2)
         (material
           :lighting (lighting
-            :light (vec3 3.0 -0.1 3.5) :shininess 83
-            :edge-max 3.8 :edge-min -0.4)
-          :color (mix middle (eseq.materials/color-cell middle (* 2 outer)) sheen)))
-      (sdf/fill (sdf/rounded-rect (* 0.92 width) (* 0.92 height) 0.2)
+            :light (vec3 1.0 -2.1 3.5) :shininess 83
+            :edge-max 3.8 :edge-min -0.1)
+          :color (mix middle (eseq.materials/color-cell middle (* 1 outer)) sheen)))
+      (sdf/fill (sdf/rounded-rect (* 0.99 width) (* 0.95 height) 0.23)
         (material
           :lighting (lighting
             :light (vec3 2.0 1.1 1.5) :shininess 83
-            :edge-max 1.8 :edge-min -0.2)
+            :edge-max 0.8 :edge-min -0.4)
           :color 
-          (mix (mix inner :fg (smoothstep (if (= selected 1) -0.1 -0.09) 1 d)) 
-            (eseq.materials/color-cell inner outer) sheen)
+          (* (mix 0.9 1 (smoothstep 0 -0.2 d)) (mix (mix inner :accent (smoothstep (if (= selected 1) 0.1 -0.1) 1 d)) 
+            (eseq.materials/color-cell inner outer) sheen))
           )
         ))))
 

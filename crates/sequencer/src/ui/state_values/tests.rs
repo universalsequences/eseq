@@ -28296,17 +28296,30 @@ use panel_kinds_seed::*;
         editor.set_active_buffer(seq);
         editor.set_layout_viewport(180, 80);
         let layout = editor.widget_layout().expect("rack clip layout");
+        let frame = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-frame-8").unwrap();
         let cell = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-8-2").unwrap();
+        let mark = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-mark-8-2").unwrap();
+        let add_slot = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-add-8").unwrap();
         let picker = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-number-8").unwrap();
+        assert_finite_nonzero_rect(frame, "rack clip frame");
         assert_finite_nonzero_rect(cell, "rack clip");
+        assert_finite_nonzero_rect(mark, "rack clip mark");
+        assert_finite_nonzero_rect(add_slot, "rack clip add slot");
         assert_finite_nonzero_rect(picker, "rack clip index");
+        assert_layout_inside(frame, &layout, "rack clip frame");
         assert_layout_inside(cell, &layout, "rack clip");
+        assert_layout_inside(mark, &layout, "rack clip mark");
+        assert_layout_inside(add_slot, &layout, "rack clip add slot");
         assert_layout_inside(picker, &layout, "rack clip index");
+        assert!(picker.rect.col < cell.rect.col, "number picker leads the pad strip");
+        assert!(mark.rect.row > cell.rect.row, "active underline sits below its pad");
         assert!(matches!(cell.props.get("active"), Some(Value::ReactiveRef { .. })));
+        assert!(matches!(mark.props.get("active"), Some(Value::ReactiveRef { .. })));
         // The picker shows the playing clip's number by value: a launch
         // re-renders its own subtree, not the roster.
         assert!(matches!(picker.props.get("value"), Some(Value::Number(_))));
         assert_eq!(layout_prop_number(cell, "active"), Some(1.0));
+        assert_eq!(layout_prop_number(mark, "active"), Some(1.0));
         assert_eq!(layout_prop_number(picker, "value"), Some(2.0));
 
         let mixer = editor.buffers.iter().find(|buffer| buffer.name == "*mixer*").unwrap().id;
@@ -28344,8 +28357,10 @@ use panel_kinds_seed::*;
             "a launch re-runs the number picker alone: {before:?} -> {after:?}"
         );
         let cell = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-8-2").unwrap();
+        let mark = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-mark-8-2").unwrap();
         let picker = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-number-8").unwrap();
         assert_eq!(layout_prop_number(cell, "active"), Some(0.0));
+        assert_eq!(layout_prop_number(mark, "active"), Some(0.0));
         assert_eq!(layout_prop_number(picker, "value"), Some(1.0));
         assert_mixer_clip(&mut editor, 1);
 
@@ -28429,6 +28444,79 @@ use panel_kinds_seed::*;
                 "color-menu",
             ],
         );
+    }
+
+    #[test]
+    fn metal_seq_rack_clip_grid_frames_multi_row_banks() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        let mut kind_rack = rack_group_fixture(true);
+        kind_rack.id = 8;
+        kind_rack.name = "Synths".to_string();
+        kind_rack.members = vec![0];
+        kind_rack.bus_id = 1;
+        seed_kind_groups(&mut editor, &[kind_rack]);
+        let clips: Vec<(u64, &str)> = (1..=36).map(|i| (i, "")).collect();
+        seed_kind_rack_clips(&mut editor, 0, &clips, Some(26));
+        editor.refresh_runtime_side_effects();
+
+        let seq = editor.buffers.iter().find(|buffer| buffer.name == "*sequencer*").unwrap().id;
+        editor.set_active_buffer(seq);
+        editor.set_layout_viewport(180, 80);
+        let layout = editor.widget_layout().expect("multi-row rack clip layout");
+
+        let frame = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-frame-8").unwrap();
+        let row0 = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-row-8-0").unwrap();
+        let row1 = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-row-8-1").unwrap();
+        let active_cell = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-8-26").unwrap();
+        let active_mark = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-mark-8-26").unwrap();
+        let add_slot = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-add-8").unwrap();
+        let picker = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-number-8").unwrap();
+
+        for (node, label) in [
+            (frame, "rack clip frame"),
+            (row0, "rack clip row 0"),
+            (row1, "rack clip row 1"),
+            (active_cell, "active rack clip"),
+            (active_mark, "active rack clip mark"),
+            (add_slot, "rack clip add slot"),
+            (picker, "rack clip number picker"),
+        ] {
+            assert_finite_nonzero_rect(node, label);
+            assert_layout_inside(node, &layout, label);
+        }
+        assert!(row1.rect.row > row0.rect.row, "clips past 24 wrap onto a second row inside the frame");
+        assert!(row0.rect.row > frame.rect.row, "top padding keeps row 0 clear of the frame's top edge");
+        assert!(
+            active_mark.rect.row + active_mark.rect.height < frame.rect.row + frame.rect.height,
+            "bottom padding keeps the active mark clear of the frame's bottom edge",
+        );
+        assert!(
+            row0.rect.col + row0.rect.width < frame.rect.col + frame.rect.width,
+            "horizontal padding keeps row 0 clear of the frame's right edge",
+        );
+        assert_eq!(layout_prop_number(picker, "value"), Some(26.0));
+        assert_eq!(layout_prop_number(active_cell, "active"), Some(1.0));
+        assert_eq!(layout_prop_number(active_mark, "active"), Some(1.0));
+
+        // Clicking the trailing add slot saves a new clip from what is playing.
+        editor.drain_host_commands();
+        let on_add = add_slot.props.get("on-click").cloned().expect("add slot on-click");
+        editor.runtime_mut().invoke(on_add, vec![Value::Nil]).expect("add rack clip");
+        let commands = editor.drain_host_commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            eseqlisp::host::HostCommand::Custom { name, payload } => {
+                assert_eq!(name, "save-rack-clip-as");
+                let Value::Map(payload) = payload else {
+                    panic!("save-rack-clip-as payload should be a dict: {payload:?}");
+                };
+                assert_eq!(
+                    payload.get("group-id").map(|value| value.borrow().clone()),
+                    Some(Value::Number(8.0)),
+                );
+            }
+            command => panic!("expected save-rack-clip-as command, got {command:?}"),
+        }
     }
 
     #[test]

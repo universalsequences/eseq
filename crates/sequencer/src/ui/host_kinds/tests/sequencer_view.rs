@@ -44,7 +44,8 @@ fn ported_sequencer_files_use_no_legacy_binding_forms() {
 }
 
 /// The step cells take their step and track, the playhead bars their track,
-/// the headers bind arm, mute, solo, audibility, fader and meter: playback
+/// the headers bind arm, mute, solo, audibility, fader, meter, steps and
+/// swing: playback
 /// repaints the grid and never re-renders it.
 #[test]
 fn the_grid_binds_its_host_state_through_kinds_and_only_repaints_on_playback() {
@@ -62,6 +63,8 @@ fn the_grid_binds_its_host_state_through_kinds_and_only_repaints_on_playback() {
         "volume",
         "peak-l",
         "peak-r",
+        "num-steps",
+        "swing",
         "governed",
         "in-selection",
         "color",
