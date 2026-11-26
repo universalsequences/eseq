@@ -3428,11 +3428,6 @@ pub fn register_core_natives(vm: &mut VM) {
         _ => Value::Nil,
     });
 
-    // (rerender-log! on) turns the re-render reason log on or off;
-    // (rerender-reasons) → its lines since the last call, oldest first
-    // (kind-bindings spec §10).
-    vm.register_native_with_vm("rerender-log!", |args, vm| {
-        let on = !matches!(args.first(), None | Some(Value::Nil | Value::Bool(false)));
     // (instance-icon-fill id) → the `:icon-fill` color of the live
     // instance's kind, or nil: the fill of its step tab's icon chip.
     vm.register_native_with_vm("instance-icon-fill", |args, vm| match args.first() {
@@ -3444,6 +3439,11 @@ pub fn register_core_natives(vm: &mut VM) {
         _ => Value::Nil,
     });
 
+    // (rerender-log! on) turns the re-render reason log on or off;
+    // (rerender-reasons) → its lines since the last call, oldest first
+    // (kind-bindings spec §10).
+    vm.register_native_with_vm("rerender-log!", |args, vm| {
+        let on = !matches!(args.first(), None | Some(Value::Nil | Value::Bool(false)));
         vm.set_rerender_log(on);
         Value::Bool(on)
     });

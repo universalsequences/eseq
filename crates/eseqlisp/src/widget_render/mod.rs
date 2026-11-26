@@ -2123,8 +2123,6 @@ pub fn theme_slots_used_by_node(node: &LayoutNode, viewport: WidgetViewport) -> 
 /// Avoid a second cache/hash/clone, and let the retained scene compare actual
 /// output even for values the legacy primitive cache cannot observe exactly.
 fn build_widget_primitives_for_node(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimitive> {
-    let viewport = narrow_viewport_focus_to(node, viewport);
-    if let Some(definition) = widget_definition(&node.widget_type) {
     let primitives = build_unlayered_widget_primitives_for_node(node, viewport);
     // `:z-index N` (any widget): its own primitives paint in layer N, above
     // everything in a lower layer of the same clip whatever pass draws it
@@ -2145,6 +2143,8 @@ fn build_widget_primitives_for_node(node: &LayoutNode, viewport: WidgetViewport)
 }
 
 fn build_unlayered_widget_primitives_for_node(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimitive> {
+    let viewport = narrow_viewport_focus_to(node, viewport);
+    if let Some(definition) = widget_definition(&node.widget_type) {
         let mut primitives = definition.build_primitives(&node.widget_type, node, viewport);
         if node.focusable && viewport.focused_widget_id == Some(node.widget_id) {
             primitives.extend(
