@@ -121,6 +121,7 @@ impl EventTiming {
                 ScheduledEventKind::InstrumentParams { track, .. } => ("instrument_params", scheduled.track, None),
                 ScheduledEventKind::EffectParams { track, .. } => ("effect_params", scheduled.track, None),
                 ScheduledEventKind::RackParams { track, step } => ("rack_params", scheduled.track, Some(*step)),
+                ScheduledEventKind::RackParamValues { .. } => ("rack_param_values", scheduled.track, None),
             },
             BlockEventKind::GateOff(event) => ("gate_off", event.track_idx, None),
             BlockEventKind::Retrig(event) => ("retrig", event.track_idx, Some(event.step)),

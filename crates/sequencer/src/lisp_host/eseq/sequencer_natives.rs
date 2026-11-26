@@ -1045,6 +1045,7 @@ pub const GENERATOR_TICK_NATIVE_DOCS: &[(&str, &str, &str)] = &[
     ("chan-get", "(chan-get \"name\") | (chan-get \"name\" default)", "Read a process channel's current value from a generator :tick (nil, or the given default, if unset). Read-only: values are a per-chunk snapshot, so a process write lands on subsequent ticks."),
     ("gen-mark", "(gen-mark value [key] [at-beats])", "Stamp a number at this boundary's audio time (plus at-beats); the UI reads the latest sounded one as (generator-mark-named g key).value (key \"\" unkeyed)."),
     ("gen-track-harmony", "(gen-track-harmony track)", "Track TRACK's harmony at this tick's beat, for a generator :tick: (list chord key) — chord pitches in semitones from the track root, key its pitch classes — the step it is on (else what it sounds), or nil before it has played. Refreshed once per lookahead chunk."),
+    ("gen-track-events", "(gen-track-events track)", "Recent audible hits played on TRACK (from steps, neural graphs, or other generators) as a list of (dict :beat b :note st :vel v), ascending by beat."),
     ("gen-offset", "(gen-offset :16 n)", "Beats offset = n steps at a timebase, for seq-emit :at."),
     ("beats", "(beats :8) | (beats 0.25)", "Beats in one step of a timebase, or a numeric beat duration."),
 ];
@@ -1118,8 +1119,8 @@ pub(in crate::lisp_host) fn register_sequencer_natives_with_accumulators(
             let Some(ctx) = guard.as_mut() else {
                 return Err("seq-emit called outside a generator tick".to_string());
             };
-            let (event, lock) = build_seq_emit_event(&args, ctx)?;
-            if lock {
+            let (event, lock_mode) = build_seq_emit_event(&args, ctx)?;
+            if let Some(sustain_only) = lock_mode {
                 if event.named_params.is_empty() {
                     return Err("seq-emit :lock needs :params".to_string());
                 }
@@ -1128,6 +1129,7 @@ pub(in crate::lisp_host) fn register_sequencer_natives_with_accumulators(
                     offset_beats: event.offset_beats,
                     duration_beats: event.resolved.duration,
                     params: event.named_params,
+                    sustain_only,
                 });
             } else {
                 ctx.emitted.push(event);
@@ -1442,6 +1444,51 @@ pub(in crate::lisp_host) fn register_sequencer_natives_with_accumulators(
                     (0..12).filter(|pc| current.key_mask & (1 << pc) != 0).map(f64::from).collect(),
                 )),
             ]))
+        },
+    );
+
+    let generator_tick_for_events = Arc::clone(&generator_tick);
+    let generator_channels_for_events = Arc::clone(&generator_channels);
+    runtime.register_native_with_docs(
+        "gen-track-events",
+        tick_doc("gen-track-events").0,
+        tick_doc("gen-track-events").1,
+        move |args, _ctx| {
+            let Some(EValue::Number(track)) = args.first() else {
+                return Err("gen-track-events expects a track number".to_string());
+            };
+            {
+                let guard = generator_tick_for_events
+                    .lock()
+                    .map_err(|_| "failed to lock generator tick context".to_string())?;
+                if guard.is_none() {
+                    return Err("gen-track-events called outside a generator tick".to_string());
+                }
+            }
+            let track_events = Arc::clone(
+                &generator_channels_for_events
+                    .lock()
+                    .map_err(|_| "failed to lock generator channel snapshot".to_string())?
+                    .track_events,
+            );
+            let Some(events) = usize::try_from(track.round() as i64)
+                .ok()
+                .and_then(|t| track_events.get(t))
+            else {
+                return Ok(EValue::List(Vec::new()));
+            };
+            let cell = |value| std::rc::Rc::new(std::cell::RefCell::new(value));
+            let items = events
+                .iter()
+                .map(|ev| {
+                    let mut map = HashMap::new();
+                    map.insert("beat".to_string(), cell(EValue::Number(ev.beat)));
+                    map.insert("note".to_string(), cell(EValue::Number(ev.note as f64)));
+                    map.insert("vel".to_string(), cell(EValue::Number(ev.velocity as f64)));
+                    cell(EValue::Map(map))
+                })
+                .collect();
+            Ok(EValue::List(items))
         },
     );
 
@@ -3611,10 +3658,12 @@ fn lisp_flag(value: &EValue) -> bool {
 pub(in crate::lisp_host) fn build_seq_emit_event(
     args: &[EValue],
     ctx: &GeneratorTickContext,
-) -> Result<(EmittedAccumulatorEvent, bool), String> {
+) -> Result<(EmittedAccumulatorEvent, Option<bool>), String> {
     let mut resolved = crate::generator::default_resolved();
-    let mut lock = false;
-    // A hit defaults to a one-beat note; a lock's window must be stated.
+    // None = note trigger, Some(false) = :lock true (hit-window + sustain),
+    // Some(true) = :lock :sustain (trigless sustain + optional future window).
+    let mut lock_mode: Option<bool> = None;
+    // A hit defaults to a one-beat note; a `:lock true` window must be stated.
     let mut dur_given = false;
     let mut chord: Vec<f32> = Vec::new();
     let mut offset_beats: f32 = 0.0;
@@ -3690,7 +3739,17 @@ pub(in crate::lisp_host) fn build_seq_emit_event(
                 };
             }
             "params" => named_params = parse_seq_emit_named_params(value)?,
-            "lock" => lock = lisp_flag(value),
+            "lock" => {
+                lock_mode = match value {
+                    EValue::Keyword(k) | EValue::String(k) | EValue::Symbol(k)
+                        if k.trim_start_matches(':').eq_ignore_ascii_case("sustain") =>
+                    {
+                        Some(true)
+                    }
+                    _ if lisp_flag(value) => Some(false),
+                    _ => None,
+                };
+            }
             _ => return Err(format!("seq-emit unknown key :{key}")),
         }
         idx += 1;
@@ -3710,8 +3769,11 @@ pub(in crate::lisp_host) fn build_seq_emit_event(
         let snapped = (snapped_units * grid_beats).max(target);
         offset_beats = (snapped - ctx.beat) as f32;
     }
-    if lock && !(dur_given && resolved.duration > 0.0) {
+    if lock_mode == Some(false) && !(dur_given && resolved.duration > 0.0) {
         return Err("seq-emit :lock needs :dur > 0".to_string());
+    }
+    if lock_mode == Some(true) && !dur_given {
+        resolved.duration = 0.0;
     }
     Ok((EmittedAccumulatorEvent {
         origin_note: None,
@@ -3724,14 +3786,14 @@ pub(in crate::lisp_host) fn build_seq_emit_event(
         effect_params: Vec::new(),
         instrument_params: Vec::new(),
         named_params,
-    }, lock))
+    }, lock_mode))
 }
 
 /// `seq-emit :params`: a flat `label value …` list. Each label is parsed
 /// once here (an unparseable one is a tick error); whether it exists on the
 /// destination is decided at landing, where unknown names drop silently
 /// (docs/jaki-plock-spec.md §3). `nil` is an empty list.
-fn parse_seq_emit_named_params(
+pub(in crate::lisp_host) fn parse_seq_emit_named_params(
     value: &EValue,
 ) -> Result<Vec<(crate::process::ParamRef, f32)>, String> {
     let items = match value {

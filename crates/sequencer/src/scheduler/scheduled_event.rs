@@ -381,6 +381,14 @@ pub enum ScheduledEventKind {
         track: usize,
         step: usize,
     },
+    /// Trigless / sustain p-lock stamp on an Instrument Rack track carrying
+    /// direct macro values and/or per-slot parameter overrides (emitted by
+    /// lock-mode sequencers and graph nodes without retriggering voices).
+    RackParamValues {
+        track: usize,
+        rack_macro_values: [Option<f32>; crate::sequencer::RACK_MACRO_COUNT],
+        rack_slot_params: ScheduledRackSlotParams,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

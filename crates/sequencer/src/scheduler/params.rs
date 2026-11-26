@@ -388,6 +388,183 @@ pub(super) fn apply_named_params(
     }
 }
 
+/// Resolve a list of named parameter locks against `track_idx` and immediately
+/// enqueue trigless / sustain update events (`InstrumentParams`, `EffectParams`,
+/// `RackParamValues`) at `sample_time` so already-sustaining voices and live
+/// FX chains jump to those values without retriggering envelopes.
+pub(super) fn enqueue_named_param_stamp(
+    queue: &impl ScheduledEventSink,
+    snapshot: &SequencerSnapshot,
+    pattern_epoch: u64,
+    sample_time: u64,
+    track_idx: usize,
+    named: &[(crate::process::ParamRef, f32)],
+) -> bool {
+    use crate::process::ParamRef;
+    if named.is_empty() {
+        return true;
+    }
+    let Some(track) = snapshot.tracks.get(track_idx) else {
+        return true;
+    };
+    let mut instrument_params = ScheduledInstrumentParams::new();
+    let mut effect_params: Vec<ScheduledEffectParam> = Vec::new();
+    let mut rack_macro_values: [Option<f32>; crate::sequencer::RACK_MACRO_COUNT] =
+        [None; crate::sequencer::RACK_MACRO_COUNT];
+    let mut rack_slot_params = ScheduledRackSlotParams::new();
+    let mut has_rack_macro = false;
+
+    for (param_ref, value) in named {
+        let value = *value;
+        if !value.is_finite() {
+            continue;
+        }
+        match param_ref {
+            ParamRef::Instrument { param } => {
+                let desc = &track.instrument_descriptor;
+                let Some(param_idx) = process_param_index_by_tag_or_name(desc, param) else {
+                    continue;
+                };
+                let value = named_param_value(&desc.params[param_idx], value);
+                if let Some(scheduled) =
+                    process_scheduled_instrument_param(&track.instrument_slot, param_idx, value)
+                {
+                    upsert_instrument_params(&mut instrument_params, [scheduled]);
+                }
+            }
+            ParamRef::Effect {
+                slot,
+                effect,
+                param,
+            } => {
+                let slot_idx = match slot {
+                    Some(slot) => track
+                        .effect_descriptors
+                        .get(*slot)
+                        .is_some_and(|desc| desc.name.eq_ignore_ascii_case(effect))
+                        .then_some(*slot),
+                    None => track
+                        .effect_descriptors
+                        .iter()
+                        .position(|desc| desc.name.eq_ignore_ascii_case(effect)),
+                };
+                let Some(slot_idx) = slot_idx else {
+                    continue;
+                };
+                let desc = &track.effect_descriptors[slot_idx];
+                let (Some(param_idx), Some(slot_snapshot)) = (
+                    process_param_index_by_tag_or_name(desc, param),
+                    track.effect_slots.get(slot_idx),
+                ) else {
+                    continue;
+                };
+                let value = named_param_value(&desc.params[param_idx], value);
+                if let Some(scheduled) =
+                    process_scheduled_effect_param(slot_snapshot, param_idx, value)
+                {
+                    upsert_effect_params(&mut effect_params, [scheduled]);
+                }
+            }
+            ParamRef::RackMacro { macro_idx } => {
+                let has_macro = track
+                    .rack_track
+                    .as_ref()
+                    .is_some_and(|rack| rack.macros.get(*macro_idx).is_some());
+                if has_macro {
+                    if let Some(slot) = rack_macro_values.get_mut(*macro_idx) {
+                        *slot = Some(value.clamp(0.0, 1.0));
+                        has_rack_macro = true;
+                    }
+                }
+            }
+            ParamRef::RackSlot { slot, param } => {
+                let has_slot = track
+                    .rack_track
+                    .as_ref()
+                    .is_some_and(|rack| rack.slots.get(*slot).is_some());
+                let Some(param) =
+                    crate::sequencer::RackSlotParam::from_label(param).filter(|_| has_slot)
+                else {
+                    continue;
+                };
+                scheduled_event::upsert_rack_slot_param(
+                    &mut rack_slot_params,
+                    ScheduledRackSlotParam {
+                        slot: *slot,
+                        target: ScheduledRackSlotTarget::Slot(param),
+                        value: param.clamp(value),
+                    },
+                );
+            }
+            ParamRef::RackSlotInstrument { slot, param } => {
+                let Some(rack_slot) = track
+                    .rack_track
+                    .as_ref()
+                    .and_then(|rack| rack.slots.get(*slot))
+                else {
+                    continue;
+                };
+                let Some(desc) = snapshot.rack_slot_instrument_descriptor(rack_slot) else {
+                    continue;
+                };
+                let Some(param_idx) = process_param_index_by_tag_or_name(desc, param)
+                    .filter(|idx| *idx < rack_slot.instrument_slot.defaults.len())
+                else {
+                    continue;
+                };
+                scheduled_event::upsert_rack_slot_param(
+                    &mut rack_slot_params,
+                    ScheduledRackSlotParam {
+                        slot: *slot,
+                        target: ScheduledRackSlotTarget::Instrument { param_idx },
+                        value: named_param_value(&desc.params[param_idx], value),
+                    },
+                );
+            }
+            ParamRef::MidiFx { .. } | ParamRef::Step { .. } | ParamRef::Send { .. } => {}
+        }
+    }
+
+    let mut ok = true;
+    if !effect_params.is_empty() {
+        ok &= queue
+            .push(ScheduledEvent {
+                audition_generation: 0,
+                pattern_epoch,
+                sample_time,
+                kind: ScheduledEventKind::EffectParams {
+                    track: track_idx,
+                    effect_params,
+                },
+            })
+            .is_ok();
+    }
+    if !instrument_params.is_empty() {
+        ok &= enqueue_instrument_param_change(
+            queue,
+            pattern_epoch,
+            sample_time,
+            track_idx,
+            instrument_params,
+        );
+    }
+    if has_rack_macro || !rack_slot_params.is_empty() {
+        ok &= queue
+            .push(ScheduledEvent {
+                audition_generation: 0,
+                pattern_epoch,
+                sample_time,
+                kind: ScheduledEventKind::RackParamValues {
+                    track: track_idx,
+                    rack_macro_values,
+                    rack_slot_params,
+                },
+            })
+            .is_ok();
+    }
+    ok
+}
+
 pub(super) fn slot_param_identity(node_id: u32, modulator_node_id: u32, raw_idx: u32) -> Option<ParamNodeId> {
     if raw_idx == u32::MAX {
         return None;
@@ -921,8 +1098,8 @@ pub(super) fn resolve_instrument_plocks(
     params
 }
 
-pub(super) fn enqueue_instrument_param_change<const QUEUE_CAP: usize>(
-    queue: &ScheduledEventQueue<QUEUE_CAP>,
+pub(super) fn enqueue_instrument_param_change(
+    queue: &impl ScheduledEventSink,
     pattern_epoch: u64,
     sample_time: u64,
     track_idx: usize,

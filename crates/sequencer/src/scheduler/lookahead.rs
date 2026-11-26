@@ -61,6 +61,9 @@ pub(super) struct SchedulerLookaheadState {
     /// ([`with_live_rack_config`]), so a song row that plays for many
     /// chunks after a groove or member edit is cloned once, not per chunk.
     pub(super) live_rack_config_chunk: Option<LiveRackConfigChunk>,
+    /// Recent per-track audible hits (from steps, neural graphs, and generators),
+    /// published to generator ticks via `(gen-track-events track)`.
+    pub(super) recent_track_events: Vec<Vec<crate::lisp_host::GeneratorTrackEvent>>,
     /// The last prebuilt chunk snapshot with the live macro layer folded in
     /// ([`with_live_macro_overrides`]), so a held scene push costs one clone
     /// per change, not one per chunk.
@@ -247,6 +250,7 @@ impl SchedulerLookaheadState {
             last_scene_slot_debug: None,
             graph_replay: Vec::new(),
             live_rack_config_chunk: None,
+            recent_track_events: Vec::new(),
             live_macro_override_chunk: None,
             latched_sources: LatchedSources::default(),
         }
@@ -518,7 +522,9 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
     let generator_before_steps = &scheduler.generator_before_steps;
     let gate_conflicts_reported = &mut scheduler.gate_conflicts_reported;
     let graph_replay = &mut scheduler.graph_replay;
+    let recent_track_events = &mut scheduler.recent_track_events;
     let latched_sources = &mut scheduler.latched_sources;
+    let mut track_event_record_cursor = 0_usize;
     // Read once per call: nothing scans p-locks while nothing observes them.
     let record_plocks = state.plock_output_observed();
     let mut track_output_events = Vec::new();
@@ -1176,6 +1182,8 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 generator_runtime,
                 scratch_runtime,
                 process_runtime,
+                graph_runtimes,
+                recent_track_events,
                 parked_generators,
                 generator_owner_racks,
                 clock,
@@ -2468,6 +2476,23 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 sample_time,
                 samples_per_quarter,
             ) as f32;
+            if output.emit_trigger {
+                let dur_beats = if samples_per_quarter.is_finite() && samples_per_quarter > 0.0 {
+                    (output.event.resolved.duration as f64 * output.event.samples_per_step as f64
+                        / samples_per_quarter) as f32
+                } else {
+                    0.25
+                };
+                seed_graph_runtimes_from_hit(
+                    graph_runtimes,
+                    None,
+                    output.event.track,
+                    event_beats as f64,
+                    output.event.resolved.transpose,
+                    output.event.resolved.velocity,
+                    dur_beats,
+                );
+            }
             if !enqueue_neural_output_with_midi_fx(
                 queue,
                 snapshot,
@@ -2503,12 +2528,19 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 &track_output_events,
                 &mut track_output_read_cursor,
             );
+            record_recent_track_events(
+                recent_track_events,
+                &track_output_events,
+                &mut track_event_record_cursor,
+            );
         }
         if !generator_runtime.is_empty()
             && !run_generator_stage(
                 generator_runtime,
                 scratch_runtime,
                 process_runtime,
+                graph_runtimes,
+                recent_track_events,
                 parked_generators,
                 generator_owner_racks,
                 clock,
@@ -2535,6 +2567,11 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
         // plays (a jaki route, no steps) is otherwise never fed, so its
         // `:output` reads (and the next chunk's harmony) stay empty.
         feed_track_output_reads(process_runtime, &track_output_events, &mut track_output_read_cursor);
+        record_recent_track_events(
+            recent_track_events,
+            &track_output_events,
+            &mut track_event_record_cursor,
+        );
 
         // Scheduler-owned processes: self-clocked like generators, but with
         // named inlets/outlets/channels and a pending store for future emits.
@@ -2752,6 +2789,61 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                         .unwrap_or(0)
                 );
             }
+            // Graph lock emissions (`(emit :lock true :params ...)`) stamp
+            // sustaining voices/FX immediately AND hold their params for any
+            // other source's hits landing in `[sample, sample + dur)`. They do
+            // not play notes, gate generators, or seed other graphs.
+            let mut graph_lock_emissions = Vec::new();
+            graph_emissions.retain(|emission| {
+                if emission.lock {
+                    graph_lock_emissions.push(emission.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for emission in graph_lock_emissions {
+                let Some(track) = emission.event.track else {
+                    continue;
+                };
+                if track >= snapshot.tracks.len() || emission.event.named_params.is_empty() {
+                    continue;
+                }
+                if !enqueue_named_param_stamp(
+                    queue,
+                    snapshot,
+                    pattern_epoch,
+                    emission.sample_time,
+                    track,
+                    &emission.event.named_params,
+                ) {
+                    chunk_enqueued = false;
+                    break;
+                }
+                let dur_samples =
+                    (emission.event.resolved.duration.max(0.0) as f64 * samples_per_quarter)
+                        .round() as u64;
+                if dur_samples > 0 {
+                    process_runtime.lock_holds.engage(
+                        track,
+                        crate::generator::LockHoldEmission {
+                            generator_id: u64::MAX ^ graph_runtimes[graph_index].id,
+                            engage_sample: emission.sample_time,
+                            release_sample: emission.sample_time.saturating_add(dur_samples),
+                            hold: crate::generator::EmittedLockHold {
+                                track: Some(track),
+                                offset_beats: 0.0,
+                                duration_beats: emission.event.resolved.duration,
+                                params: emission.event.named_params,
+                                sustain_only: false,
+                            },
+                        },
+                    );
+                }
+            }
+            if !chunk_enqueued {
+                break;
+            }
             // A node routed to a generator gates (or restarts) it instead of
             // sounding a note: its fire becomes a gate trigger for the generator's
             // second pass below, and is neither enqueued nor retained for
@@ -2782,6 +2874,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
             });
             // Velocity-merge coincident hits only when they are the same note.
             // Different notes at the same sample/track are polyphony.
+            let mut cross_graph_seeds: Vec<(usize, f64, f32, f32, f32)> = Vec::new();
             for mut emission in merge_graph_emission_accents(graph_emissions) {
                 let straight_emission = emission.clone();
                 let graph_source = EmittedNetworkEventSource::Graph {
@@ -2801,8 +2894,16 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                     )
                 });
                 // Like a step there, the fire opens the gate of generators
-                // whose `:trigger` is its track (they tick in the second pass).
+                // whose `:trigger` is its track (they tick in the second pass)
+                // and seeds any OTHER graph sequencer listening via `:seed-from`.
                 if let Some(track) = graph_source.resolve_track(emission.event.track) {
+                    cross_graph_seeds.push((
+                        track,
+                        emission.grid_beats,
+                        emission.event.resolved.transpose,
+                        emission.event.resolved.velocity,
+                        emission.event.resolved.duration,
+                    ));
                     seed_generator_gates_from_hit(
                         generator_runtime,
                         &generator_trigger_tracks,
@@ -2894,6 +2995,17 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                     emission: straight_emission,
                 });
             }
+            for (track, beat, note, vel, dur) in cross_graph_seeds {
+                seed_graph_runtimes_from_hit(
+                    graph_runtimes,
+                    Some(graph_index),
+                    track,
+                    beat,
+                    note,
+                    vel,
+                    dur,
+                );
+            }
             if !chunk_enqueued {
                 break;
             }
@@ -2905,11 +3017,18 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
         if !chunk_enqueued {
             break;
         }
+        record_recent_track_events(
+            recent_track_events,
+            &track_output_events,
+            &mut track_event_record_cursor,
+        );
         if !gated_generators.is_empty()
             && !run_generator_stage(
                 generator_runtime,
                 scratch_runtime,
                 process_runtime,
+                graph_runtimes,
+                recent_track_events,
                 parked_generators,
                 generator_owner_racks,
                 clock,
@@ -2955,6 +3074,11 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
             break;
         }
         feed_track_output_reads(process_runtime, &track_output_events, &mut track_output_read_cursor);
+        record_recent_track_events(
+            recent_track_events,
+            &track_output_events,
+            &mut track_event_record_cursor,
+        );
 
         if let Some(runtime) = scratch_runtime.as_mut() {
             for pending in midi_fx_quantizer_state.drain_due(chunk_end_beats) {
@@ -3138,11 +3262,39 @@ fn feed_track_output_reads(
 /// tick first, their hits enqueued (seeding gates) before the rest tick: a
 /// hit one generator plays on another's trigger track then opens its gate on
 /// that boundary whatever the buffer size.
+const RECENT_TRACK_EVENTS_CAP: usize = 64;
+
+fn record_recent_track_events(
+    recent: &mut Vec<Vec<crate::lisp_host::GeneratorTrackEvent>>,
+    events: &[TrackOutputEvent],
+    cursor: &mut usize,
+) {
+    while *cursor < events.len() {
+        let ev = &events[*cursor];
+        *cursor += 1;
+        if recent.len() <= ev.track {
+            recent.resize_with(ev.track + 1, Vec::new);
+        }
+        let bucket = &mut recent[ev.track];
+        bucket.push(crate::lisp_host::GeneratorTrackEvent {
+            beat: ev.beat,
+            note: ev.transpose,
+            velocity: ev.velocity,
+        });
+        if bucket.len() > RECENT_TRACK_EVENTS_CAP {
+            let drain = bucket.len() - RECENT_TRACK_EVENTS_CAP;
+            bucket.drain(0..drain);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_generator_stage<const QUEUE_CAP: usize>(
     generator_runtime: &mut crate::generator::GeneratorRuntime,
     scratch_runtime: &mut Option<lisp_host::ScratchControlRuntime>,
     process_runtime: &mut crate::process::ProcessRuntime,
+    graph_runtimes: &mut [crate::graph::GraphRuntime],
+    recent_track_events: &[Vec<crate::lisp_host::GeneratorTrackEvent>],
     parked_generators: &mut std::collections::HashSet<u64>,
     generator_owner_racks: &std::collections::HashMap<u64, u64>,
     clock: &SnapshotSequencerClock,
@@ -3176,6 +3328,7 @@ fn run_generator_stage<const QUEUE_CAP: usize>(
         scratch.set_generator_track_harmony(
             process_runtime.track_harmony_timeline(chunk_start_beats, chunk_end_beats),
         );
+        scratch.set_generator_track_events(recent_track_events.to_vec());
     }
     let triggered = |id: u64| trigger_tracks.iter().any(|&(gated, _)| gated == id);
     // Splitting only reorders anything when the pass mixes generators with
@@ -3211,6 +3364,7 @@ fn run_generator_stage<const QUEUE_CAP: usize>(
                 generator_runtime,
                 scratch_runtime,
                 process_runtime,
+                graph_runtimes,
                 parked_generators,
                 generator_owner_racks,
                 clock,
@@ -3248,6 +3402,7 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
     generator_runtime: &mut crate::generator::GeneratorRuntime,
     scratch_runtime: &mut Option<lisp_host::ScratchControlRuntime>,
     process_runtime: &mut crate::process::ProcessRuntime,
+    graph_runtimes: &mut [crate::graph::GraphRuntime],
     parked_generators: &mut std::collections::HashSet<u64>,
     generator_owner_racks: &std::collections::HashMap<u64, u64>,
     clock: &SnapshotSequencerClock,
@@ -3317,10 +3472,13 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
                 let tick = scratch.invoke_sequencer_tick(generator_index, input);
                 timer.finish(generator_id, tick_beat);
                 match tick {
-                    // A hold opened after the step stage would cover this
-                    // chunk's steps only past the chunk edge: coverage would
-                    // depend on the buffer size.
-                    Ok(result) if !allow_locks && !result.locks.is_empty() => {
+                    // A hit-window hold (`:lock true`) opened after the step
+                    // stage would cover this chunk's steps only past the chunk
+                    // edge. `:lock :sustain` is allowed on any stage.
+                    Ok(result)
+                        if !allow_locks
+                            && result.locks.iter().any(|hold| !hold.sustain_only) =>
+                    {
                         tick_failures.push((
                             generator_id,
                             "seq-emit :lock needs a :before-steps generator no graph gates"
@@ -3386,14 +3544,30 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
                 emission.control.target,
             );
         }
-        // Lock holds stay on the scheduler: every hit enqueued on the track
-        // from here on takes their params while it is inside the window.
+        // Lock holds stay on the scheduler AND immediately stamp sustaining
+        // voices / FX chains at `engage_sample` without retriggering notes.
         for emission in generator_lock_emissions.drain(..) {
             // Track-less, like a track-less `seq-emit`, means track 0.
             let track = emission.hold.track.unwrap_or(0);
             if track < snapshot.tracks.len() {
-                process_runtime.lock_holds.engage(track, emission);
+                if !enqueue_named_param_stamp(
+                    queue,
+                    snapshot,
+                    pattern_epoch,
+                    emission.engage_sample,
+                    track,
+                    &emission.hold.params,
+                ) {
+                    chunk_enqueued = false;
+                    break;
+                }
+                if emission.release_sample > emission.engage_sample {
+                    process_runtime.lock_holds.engage(track, emission);
+                }
             }
+        }
+        if !chunk_enqueued {
+            return false;
         }
     } else if debug_routing_enabled() {
         eprintln!(
@@ -3425,20 +3599,31 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
             )
         });
         // Like a step there, the hit opens the gate of other generators
-        // whose `:trigger` is its track, at its straight beat.
+        // whose `:trigger` is its track, and seeds graph sequencers whose
+        // `:seed-from` listens to its track, at its straight beat.
         if let Some(track) = generator_source.resolve_track(emission.event.track) {
+            let straight_beat = sample_time_to_beats(
+                chunk_start_beats,
+                scheduled_until_sample,
+                emission.sample_time,
+                samples_per_quarter,
+            );
+            seed_graph_runtimes_from_hit(
+                graph_runtimes,
+                None,
+                track,
+                straight_beat,
+                emission.event.resolved.transpose,
+                emission.event.resolved.velocity,
+                emission.event.resolved.duration,
+            );
             seed_generator_gates_from_hit(
                 generator_runtime,
                 trigger_tracks,
                 track,
                 crate::generator::GateTrigger {
                     kind: crate::generator::GateTriggerKind::Play,
-                    beat: sample_time_to_beats(
-                        chunk_start_beats,
-                        scheduled_until_sample,
-                        emission.sample_time,
-                        samples_per_quarter,
-                    ),
+                    beat: straight_beat,
                     duration_beats: emission.event.resolved.duration as f64,
                     note: emission.event.resolved.transpose as f32,
                     velocity: emission.event.resolved.velocity as f32,

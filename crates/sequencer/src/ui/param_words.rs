@@ -185,6 +185,42 @@ pub(crate) fn register_param_word_source(runtime: &mut Runtime, state: Arc<Seque
             })
         },
     );
+    runtime.register_native_with_docs(
+        "track-param-targets",
+        "(track-param-targets track-index)",
+        "Return lockable parameter targets on TRACK-INDEX as a list of maps \
+         (:label :group :detail :min :max :step :decimals :exp) from the host param source.",
+        |args, _ctx| {
+            let Some(track_arg) = args.first() else {
+                return Ok(Value::List(Vec::new()));
+            };
+            let words = param_words(track_arg);
+            let mut out = Vec::new();
+            for group in &words.groups {
+                if group.group.is_empty() {
+                    continue;
+                }
+                for item in &group.items {
+                    let Some(num) = item.num else {
+                        continue;
+                    };
+                    let exp = num.min > 0.0 && num.max > num.min * 10.0 && num.step > 0.0;
+                    let mut map = HashMap::new();
+                    let cell = |v| Rc::new(RefCell::new(v));
+                    map.insert("label".to_string(), cell(Value::String(item.word.clone())));
+                    map.insert("group".to_string(), cell(Value::String(group.group.clone())));
+                    map.insert("detail".to_string(), cell(Value::String(item.detail.clone())));
+                    map.insert("min".to_string(), cell(Value::Number(num.min)));
+                    map.insert("max".to_string(), cell(Value::Number(num.max)));
+                    map.insert("step".to_string(), cell(Value::Number(num.step)));
+                    map.insert("decimals".to_string(), cell(Value::Number(num.decimals as f64)));
+                    map.insert("exp".to_string(), cell(Value::Bool(exp)));
+                    out.push(cell(Value::Map(map)));
+                }
+            }
+            Ok(Value::List(out))
+        },
+    );
 }
 
 /// The words for one context, from the per-track cache or freshly built.

@@ -263,16 +263,26 @@ pub fn instance_published_sequencer(
     manifest.id = id;
     manifest.name = instance_sequencer_name(&kind.name, id);
     manifest.owner_rack = owner_rack;
+    if !kind.document.is_empty() {
+        if let Some(body) = manifest.node.update_source.take() {
+            manifest.node.update_source = Some(format!(
+                "(let ((doc ({INSTANCE_DOCUMENT_NATIVE} {id} {}))) {body})",
+                eseqlisp::vm::format_lisp_source(&EValue::String(kind.id.clone()))
+            ));
+        }
+    }
+    let requires = manifest.requires.clone();
+    let before_steps = manifest.before_steps;
     Some(PublishedSequencer {
         id,
         name: manifest.name.clone(),
         resolution: Timebase::Sixteenth as u8,
         tick_source: String::new(),
-        requires: Vec::new(),
+        requires,
         graph: Some(manifest),
         owner_rack: None,
         trigger_source: None,
-        before_steps: false,
+        before_steps,
     })
 }
 

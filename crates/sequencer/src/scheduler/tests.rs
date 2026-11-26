@@ -631,6 +631,7 @@
             sample_time,
             grid_beats: 0.0,
             node_index,
+            lock: false,
             event: lisp_host::EmittedAccumulatorEvent {
                 origin_note: None,
                 offset_beats: 0.0,
@@ -780,6 +781,8 @@
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Quarter,
@@ -2574,6 +2577,7 @@
                 note: 7.0,
                 velocity: 0.9,
                 duration_beats: 0.25,
+                ..GraphPayload::default()
             },
         );
         let mut graph_emissions = Vec::new();
@@ -2918,7 +2922,8 @@
                 }),
                 ScheduledEventKind::EffectParams { .. }
                 | ScheduledEventKind::InstrumentParams { .. }
-                | ScheduledEventKind::RackParams { .. } => {}
+                | ScheduledEventKind::RackParams { .. }
+                | ScheduledEventKind::RackParamValues { .. } => {}
             }
         }
         out.sort_by_key(|event| {
@@ -4937,6 +4942,445 @@
         let (hits, errors) = lock_hold_hits_and_errors(false);
         assert!(errors.iter().any(|error| error.contains(":before-steps")), "{errors:?}");
         assert!(hits.iter().all(|hit| (hit.1 - 2.0).abs() > 1e-6), "{hits:?}");
+    }
+
+    #[test]
+    fn graph_seed_from_listens_to_other_graph_and_emits_trigless_locks_with_aux() {
+        run_with_scheduler_stack(|| {
+            let state = Arc::new(SequencerState::new(1, vec![default_empty_effect_chain()]));
+            let sampler_desc = EffectDescriptor::builtin_sampler();
+            state.pattern.instrument_slots[0].apply_descriptor(&sampler_desc, 12);
+            let effect_descriptors = vec![EffectDescriptor::default_full_chain()];
+            let instrument_descriptors = vec![sampler_desc];
+            state.set_scratch_runtime_descriptors(
+                effect_descriptors.clone(),
+                instrument_descriptors.clone(),
+            );
+            let scratch = lisp_host::ScratchControlRuntime::new(
+                Arc::clone(&state),
+                effect_descriptors,
+                instrument_descriptors,
+                0,
+                0,
+            );
+            // Graph A: self-firing note sequencer on track 0 (no steps on track 0!).
+            // Graph B: listens via `:seed-from 0`, propagates aux0/aux1 + persistent
+            // node state, and emits `:lock true` trigless InstrumentParams without
+            // adding any extra note triggers.
+            publish_test_graph_sequencer(
+                Arc::clone(&state),
+                r#"(def-sequencer "driver"
+                         :shape (line 1)
+                         :energy-decay 1.0
+                         :reset-every (bars 4)
+                         :seed-on-reset 1
+                         (def-node n
+                           :resolution :4
+                           :delay 1
+                           :route 0
+                           :seed-from ()
+                           :params ((threshold :float 0 4 :default 0.5))
+                           :update (if (>= (energy) (param :threshold))
+                             (emit :note 7 :vel 0.9 :dur 0.25)
+                             nil))
+                         (edges :from n :to n :topology (all-to-all)
+                           :params ((weight :float 0 1 :default 1.0))))
+                       (def-sequencer "cascade"
+                         :shape (line 2)
+                         :energy-decay 1.0
+                         :reset-every (bars 0)
+                         :seed-on-reset 0
+                         (def-node n
+                           :resolution :16
+                           :delay 1
+                           :route 0
+                           :seed-from 0
+                           :params ((threshold :float 0 4 :default 0.5))
+                           :update (if (>= (energy) (param :threshold))
+                             (let ((acc (+ (in-aux 0 0) 0.25))
+                                   (hits (+ 1 (get-state :hits 0))))
+                               (do
+                                 (set-state! :hits hits)
+                                 (emit :lock true :dur 0.25 :aux0 acc :aux1 (* (in-aux 1 1) 0.5)
+                                       :params (list "instrument:speed" (+ 1.0 acc)))))
+                             nil))
+                         (edges :from n :to n :topology (all-to-all)
+                           :params ((weight :float 0 1 :default 1.0))))"#,
+            );
+
+            let manifests: Vec<_> = state
+                .published_sequencers()
+                .into_iter()
+                .filter_map(|seq| seq.graph)
+                .collect();
+            assert_eq!(manifests.len(), 2);
+            state.transport.playing.store(true, Ordering::Relaxed);
+            let mut scheduler = SchedulerLookaheadState::new(48_000);
+            scheduler.graph_manifests = manifests.clone();
+            scheduler.graph_runtimes = manifests.iter().map(|m| m.materialize()).collect();
+
+            let mut scratch_runtime = Some(scratch);
+            let snapshot = state.publish_scheduler_snapshot();
+            let queue = ScheduledEventQueue::<256>::new();
+            let live_midi_fx_tracks: [LiveMidiFxTrackState; MAX_TRACKS] =
+                std::array::from_fn(|_| LiveMidiFxTrackState::default());
+
+            // Run in 1/16th chunks over 2 beats so cross-graph seeding + propagation occurs.
+            schedule_playing_lookahead(
+                &mut scheduler,
+                &state,
+                &snapshot,
+                &queue,
+                &mut scratch_runtime,
+                &live_midi_fx_tracks,
+                snapshot.transport.pattern_epoch,
+                0,
+                48_000,
+                48_000,
+                6_000,
+                24_000.0,
+                0,
+                false,
+                false,
+            );
+
+            let mut note_triggers = 0usize;
+            let mut trigless_inst_speeds = Vec::new();
+            while let Some(ev) = queue.pop_owned() {
+                match ev.kind {
+                    ScheduledEventKind::NetworkTrigger { .. } => note_triggers += 1,
+                    ScheduledEventKind::InstrumentParams { instrument_params, .. } => {
+                        for p in instrument_params {
+                            trigless_inst_speeds.push((ev.sample_time, p.value));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(note_triggers >= 2, "driver graph must play notes: {note_triggers}");
+            assert!(
+                !trigless_inst_speeds.is_empty(),
+                "cascade graph must wake up from driver graph's track-0 hits and emit trigless InstrumentParams"
+            );
+            // aux0 accumulates across hops (1.25 -> 1.5 -> ...)
+            assert!(
+                trigless_inst_speeds.iter().any(|(_, v)| (*v - 1.25).abs() < 1e-4)
+                    && trigless_inst_speeds.iter().any(|(_, v)| *v > 1.4),
+                "aux0 must accumulate across graph hops: {trigless_inst_speeds:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn gen_track_events_and_sustain_lock_react_to_graph_hits_without_retrigger() {
+        run_with_scheduler_stack(|| {
+            let state = Arc::new(SequencerState::new(1, vec![default_empty_effect_chain()]));
+            let sampler_desc = EffectDescriptor::builtin_sampler();
+            state.pattern.instrument_slots[0].apply_descriptor(&sampler_desc, 12);
+            let effect_descriptors = vec![EffectDescriptor::default_full_chain()];
+            let instrument_descriptors = vec![sampler_desc];
+            state.set_scratch_runtime_descriptors(
+                effect_descriptors.clone(),
+                instrument_descriptors.clone(),
+            );
+            let mut scratch = lisp_host::ScratchControlRuntime::new(
+                Arc::clone(&state),
+                effect_descriptors,
+                instrument_descriptors,
+                0,
+                0,
+            );
+            publish_test_graph_sequencer(
+                Arc::clone(&state),
+                r#"(def-sequencer "src"
+                         :shape (line 1)
+                         :energy-decay 1.0
+                         :reset-every (bars 4)
+                         :seed-on-reset 1
+                         (def-node n
+                           :resolution :4
+                           :delay 1
+                           :route 0
+                           :seed-from ()
+                           :params ((threshold :float 0 4 :default 0.5))
+                           :update (if (>= (energy) (param :threshold))
+                             (emit :note 5 :vel 0.8 :dur 0.25)
+                             nil))
+                         (edges :from n :to n :topology (all-to-all)
+                           :params ((weight :float 0 1 :default 1.0))))"#,
+            );
+            scratch
+                .eval(
+                    r#"(__register-sequencer "wake-test"
+                         :resolution :16
+                         :tick (lambda ()
+                           (let ((evs (gen-track-events 0)))
+                             (if (> (len evs) 0)
+                               (seq-emit :track 0 :at :now :dur 0.25 :lock :sustain
+                                         :params (list "instrument:speed" 1.75))
+                               nil))))"#,
+                )
+                .expect("register wake-test generator");
+
+            state.transport.playing.store(true, Ordering::Relaxed);
+            let mut scheduler = SchedulerLookaheadState::new(48_000);
+            let manifests: Vec<_> = state
+                .published_sequencers()
+                .into_iter()
+                .filter_map(|seq| seq.graph)
+                .collect();
+            scheduler.graph_manifests = manifests.clone();
+            scheduler.graph_runtimes = manifests.iter().map(|m| m.materialize()).collect();
+            let defs = scratch.sequencer_defs();
+            scheduler.generator_runtime.sync_definitions(&defs, 0.0);
+
+            let mut scratch_runtime = Some(scratch);
+            let snapshot = state.publish_scheduler_snapshot();
+            let queue = ScheduledEventQueue::<256>::new();
+            let live_midi_fx_tracks: [LiveMidiFxTrackState; MAX_TRACKS] =
+                std::array::from_fn(|_| LiveMidiFxTrackState::default());
+
+            schedule_playing_lookahead(
+                &mut scheduler,
+                &state,
+                &snapshot,
+                &queue,
+                &mut scratch_runtime,
+                &live_midi_fx_tracks,
+                snapshot.transport.pattern_epoch,
+                0,
+                48_000,
+                48_000,
+                6_000,
+                24_000.0,
+                0,
+                false,
+                false,
+            );
+            let errors = state.drain_generator_tick_errors();
+            assert!(errors.is_empty(), "sustain lock on after-steps generator must not error: {errors:?}");
+
+            let mut saw_sustain_stamp = false;
+            while let Some(ev) = queue.pop_owned() {
+                if let ScheduledEventKind::InstrumentParams { instrument_params, .. } = ev.kind {
+                    if instrument_params.iter().any(|p| (p.value - 1.75).abs() < 1e-4) {
+                        saw_sustain_stamp = true;
+                    }
+                }
+            }
+            assert!(
+                saw_sustain_stamp,
+                "after-steps generator must read graph hits via gen-track-events and emit trigless InstrumentParams"
+            );
+        });
+    }
+
+    /// End-to-end scheduler check for the real shipped Lisp modules of all four
+    /// parallel p-lock sequencers (`alez.neural.cascade`, `alez.phasor.kind`,
+    /// `alez.cells.kind`, `alez.wake.kind`): each imports cleanly into the
+    /// scheduler VM and emits live trigless `InstrumentParams` with zero tick errors.
+    #[test]
+    fn shipped_plock_sequencer_modules_emit_trigless_locks_without_errors() {
+        run_with_scheduler_stack(|| {
+            let state = Arc::new(SequencerState::new(
+                4,
+                vec![
+                    default_empty_effect_chain(),
+                    default_empty_effect_chain(),
+                    default_empty_effect_chain(),
+                    default_empty_effect_chain(),
+                ],
+            ));
+            let sampler_desc = EffectDescriptor::builtin_sampler();
+            for t in 0..4 {
+                state.pattern.instrument_slots[t].apply_descriptor(&sampler_desc, 12);
+                state.pattern.track_params[t].set_num_steps(16);
+            }
+            // Seed steps on track 0 so `cascade` (seed-from 0) and `wake` (watching track 0)
+            // observe live hits, while `phasor` targets track 0 directly (verifying route=0
+            // isn't treated as falsy).
+            state.pattern.patterns[0].set_step_active(0, true);
+            state.pattern.patterns[0].set_step_active(4, true);
+
+            let effect_descriptors = vec![
+                EffectDescriptor::default_full_chain(),
+                EffectDescriptor::default_full_chain(),
+                EffectDescriptor::default_full_chain(),
+                EffectDescriptor::default_full_chain(),
+            ];
+            let instrument_descriptors = vec![
+                sampler_desc.clone(),
+                sampler_desc.clone(),
+                sampler_desc.clone(),
+                sampler_desc,
+            ];
+            state.set_scratch_runtime_descriptors(
+                effect_descriptors.clone(),
+                instrument_descriptors.clone(),
+            );
+            let mut scratch = lisp_host::ScratchControlRuntime::new_scheduler(
+                Arc::clone(&state),
+                effect_descriptors,
+                instrument_descriptors,
+                0,
+                0,
+            );
+            // Import all four packages' pure scheduler core modules.
+            scratch
+                .import_required_modules(
+                    "plock-test",
+                    1,
+                    &[
+                        "alez.neural.cascade-core".to_string(),
+                        "alez.phasor.core".to_string(),
+                        "alez.cells.core".to_string(),
+                        "alez.wake.core".to_string(),
+                    ],
+                )
+                .expect("import cascade, phasor, cells, wake core modules on scheduler VM");
+
+            publish_test_graph_sequencer(
+                Arc::clone(&state),
+                r#"(def-sequencer "cascade-e2e"
+                     :shape (line 2)
+                     :energy-decay 0.99
+                     :reset-every (bars 4)
+                     :seed-on-reset 1
+                     :requires (alez.neural.cascade-core)
+                     (def-node n
+                       :resolution :16
+                       :delay 1
+                       :route 1
+                       :seed-from 0
+                       :params ((threshold :float 0 4 :default 0.5)
+                         (acc-delta :float -1 1 :default 0.27)
+                         (acc-mode :int 0 3 :default 0)
+                         (dec-decay :float 0 2 :default 0.85)
+                         (dec-reset :int 0 1 :default 0)
+                         (dur-factor :float 0 8 :default 1.0)
+                         (dampening :float 0 1 :default 0.1)
+                         (recovery :float 0 1 :default 0.9))
+                       :update (alez.neural.cascade-core/csc-update
+                                 (dict :targets (list
+                                   (dict :param "instrument:speed" :carrier "acc" :lo 0.5 :hi 2.0 :curve "lin")
+                                   (dict :param "instrument:speed" :carrier "dec" :lo 0.5 :hi 2.0 :curve "lin")))))
+                     (edges :from n :to n :topology (all-to-all)
+                       :params ((weight :float 0 1 :default 1.0))))"#,
+            );
+
+            scratch
+                .eval(
+                    r#"(__register-sequencer "phasor-e2e"
+                         :resolution :16
+                         :before-steps true
+                         :tick (lambda ()
+                           (alez.phasor.core/ph-tick
+                             (dict :count 4 :coupling 0.45 :reset-bars 0 :hold-steps 1
+                                   :oscs (list (dict :route 0 :param "instrument:speed" :rate 0.5 :offset 0.1 :mode "interf" :every 1 :lo 0.5 :hi 2.0 :curve "lin")
+                                               (dict :route 0 :param "" :rate 0.75 :offset 0.3 :mode "sin" :every 1 :lo 0.5 :hi 2.0 :curve "lin")
+                                               (dict :route 0 :param "" :rate 1.0 :offset 0.6 :mode "tri" :every 1 :lo 0.5 :hi 2.0 :curve "lin")
+                                               (dict :route 0 :param "" :rate 1.5 :offset 0.2 :mode "diff" :every 1 :lo 0.5 :hi 2.0 :curve "lin"))
+                                   :matrix (alez.phasor.core/ph-default-matrix)))))
+                       (__register-sequencer "cells-e2e"
+                         :resolution :16
+                         :before-steps true
+                         :tick (lambda ()
+                           (alez.cells.core/cl-tick
+                             (dict :count 8 :spread 0.6 :asym 0.25 :threshold 0.4 :cool 0.8 :recover 0.7
+                                   :every 1 :auto-bars 0 :hold-steps 1
+                                   :poke-cell -1 :poke-seq 0
+                                   :cells (map (lambda (i)
+                                                 (dict :route 2
+                                                       :param (if (= i 4) "instrument:speed" "")
+                                                       :mode "heat" :lo 0.5 :hi 2.0 :curve "lin"
+                                                       :seed (if (= i 4) 0 -1)))
+                                               (range 0 8))))))
+                       (__register-sequencer "wake-e2e"
+                         :resolution :16
+                         :tick (lambda ()
+                           (alez.wake.core/wk-tick
+                             (dict :count 1
+                                   :lanes (list (dict :src 0 :dst 3 :param "instrument:speed"
+                                                      :extract "env" :delay 1 :slew 0.2 :decay 0.8
+                                                      :hold 1 :lo 0.5 :hi 2.0 :curve "lin"))))))"#,
+                )
+                .expect("register phasor, cells, and wake e2e sequencers");
+
+            state.transport.playing.store(true, Ordering::Relaxed);
+            let mut scheduler = SchedulerLookaheadState::new(48_000);
+            let manifests: Vec<_> = state
+                .published_sequencers()
+                .into_iter()
+                .filter_map(|seq| seq.graph)
+                .collect();
+            scheduler.graph_manifests = manifests.clone();
+            scheduler.graph_runtimes = manifests.iter().map(|m| m.materialize()).collect();
+            let defs = scratch.sequencer_defs();
+            scheduler.generator_runtime.sync_definitions(&defs, 0.0);
+            for def in &defs {
+                if def.name == "phasor-e2e" || def.name == "cells-e2e" {
+                    scheduler.generator_before_steps.insert(def.id);
+                }
+            }
+            let mut scratch_runtime = Some(scratch);
+            let snapshot = state.publish_scheduler_snapshot();
+            let queue = ScheduledEventQueue::<512>::new();
+            let live_midi_fx_tracks: [LiveMidiFxTrackState; MAX_TRACKS] =
+                std::array::from_fn(|_| LiveMidiFxTrackState::default());
+
+            // Advance in realistic 16th-note chunks (6000 samples @ 120 BPM / 48 kHz)
+            // so cross-chunk track hits (e.g., track 0 seeding cells row 4) behave
+            // identically to live playback.
+            for step in 0..8u64 {
+                let from = step * 6_000;
+                let to = (step + 1) * 6_000;
+                schedule_playing_lookahead(
+                    &mut scheduler,
+                    &state,
+                    &snapshot,
+                    &queue,
+                    &mut scratch_runtime,
+                    &live_midi_fx_tracks,
+                    snapshot.transport.pattern_epoch,
+                    from,
+                    to,
+                    48_000,
+                    6_000,
+                    24_000.0,
+                    0,
+                    false,
+                    false,
+                );
+            }
+            let errors = state.drain_generator_tick_errors();
+            assert!(errors.is_empty(), "generator tick errors: {errors:?}");
+
+            let mut per_track: [Vec<f32>; 4] = Default::default();
+            while let Some(ev) = queue.pop_owned() {
+                if let ScheduledEventKind::InstrumentParams { track, instrument_params, .. } = ev.kind {
+                    if track < 4 {
+                        for p in instrument_params {
+                            per_track[track].push(p.value);
+                        }
+                    }
+                }
+            }
+            for (track, name) in [(0, "phasor"), (1, "cascade"), (2, "cells"), (3, "wake")] {
+                let vals = &per_track[track];
+                assert!(
+                    vals.len() >= 2,
+                    "expected >= 2 trigless InstrumentParams from {name} on track {track}, got {:?}",
+                    vals
+                );
+                let min = vals.iter().copied().fold(f32::INFINITY, f32::min);
+                let max = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                assert!(
+                    max - min > 0.01,
+                    "expected varying p-lock values from {name} on track {track}, got {:?}",
+                    vals
+                );
+            }
+        });
     }
 
 

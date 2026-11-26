@@ -227,6 +227,8 @@ pub fn parse_graph_manifest_owned(
     let mut max_poly_selection = NeuralMaxPolySelection::Deterministic;
     let mut duration = GraphDurationSpec::default();
     let mut swing = GraphSwingSpec::default();
+    let mut requires: Vec<String> = Vec::new();
+    let mut before_steps = false;
     let mut node: Option<NodeProto> = None;
     let mut edge_sets: Vec<EdgeSetSpec> = Vec::new();
 
@@ -272,6 +274,26 @@ pub fn parse_graph_manifest_owned(
             "max-poly-selection" => max_poly_selection = parse_neural_max_poly_selection(value)?,
             "duration" | "dur" => duration = graph_parse_duration_spec(value)?,
             "swing" => swing = graph_parse_swing_spec(value)?,
+            "requires" => {
+                if let Some(items) = graph_list_items(value) {
+                    for item in items {
+                        match item {
+                            EValue::Symbol(s) | EValue::String(s) => requires.push(s),
+                            _ => return Err("graph-mode :requires expects module names".to_string()),
+                        }
+                    }
+                } else {
+                    match value {
+                        EValue::Nil => {}
+                        EValue::Symbol(s) | EValue::String(s) => requires.push(s.clone()),
+                        _ => return Err("graph-mode :requires expects a list of module names".to_string()),
+                    }
+                }
+            }
+            "before-steps" => {
+                before_steps = !matches!(value, EValue::Bool(false) | EValue::Nil)
+                    && !matches!(value, EValue::Number(n) if *n == 0.0);
+            }
             // Resolution is per-node, not sequencer-level.
             "resolution" | "res" => {}
             _ => return Err(format!("graph-mode def-sequencer unknown key :{key}")),
@@ -293,6 +315,8 @@ pub fn parse_graph_manifest_owned(
         max_poly_selection,
         duration,
         swing,
+        requires,
+        before_steps,
         node,
         edge_sets,
     })

@@ -1301,6 +1301,7 @@ mod tests {
                 note: seed.resolved.transpose,
                 velocity: seed.resolved.velocity,
                 duration_beats: seed.resolved.duration,
+                ..crate::graph::GraphPayload::default()
             },
         );
         let mut graph_out = Vec::new();

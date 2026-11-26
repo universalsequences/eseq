@@ -216,6 +216,7 @@ impl Harness {
             note: 0.0,
             velocity: 1.0,
             duration_beats: 0.25,
+            ..GraphPayload::default()
         };
         assert_eq!(graph.seed(0, 0.0, payload), 1, "track 0 seeds one node");
         let tracks = self.app.tracks.len();

@@ -405,6 +405,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Quarter,
@@ -496,6 +498,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Quarter,
@@ -535,6 +539,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 note: 4.0,
                 velocity: 1.0,
                 duration_beats: 0.25,
+                ..GraphPayload::default()
             },
         );
         let mut out = Vec::new();
@@ -582,6 +587,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Quarter,
@@ -621,6 +628,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 note: 10.0,
                 velocity: 1.0,
                 duration_beats: 0.25,
+                ..GraphPayload::default()
             },
         );
         let mut out = Vec::new();
@@ -667,6 +675,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: GraphDurationSpec::Steps { value: 1.0 },
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Quarter,
@@ -700,8 +710,10 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                     note: 12.0,
                     velocity: 0.5,
                     duration_beats: 0.25,
+                    ..GraphPayload::default()
                 }),
                 params,
+                state: HashMap::new(),
             }
         };
 
@@ -736,6 +748,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Sixteenth,
@@ -778,6 +792,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 note: 10.0,
                 velocity: 1.0,
                 duration_beats: 0.75,
+                ..GraphPayload::default()
             },
         );
         let mut out = Vec::new();
@@ -819,6 +834,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Sixteenth,
@@ -860,6 +877,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 note: 10.0,
                 velocity: 1.0,
                 duration_beats: 0.25,
+                ..GraphPayload::default()
             },
         );
         let mut out = Vec::new();
@@ -901,6 +919,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Quarter,
@@ -943,6 +963,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 note: 9.0,
                 velocity: 0.25,
                 duration_beats: 0.25,
+                ..GraphPayload::default()
             },
         );
         let mut out = Vec::new();
@@ -994,6 +1015,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Quarter,
@@ -1344,6 +1367,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 note: 0.0,
                 velocity: 1.0,
                 duration_beats: 0.25,
+                ..GraphPayload::default()
             },
         );
 
@@ -1396,6 +1420,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "nrn".into(),
                 params: vec![ParamSpec {
@@ -1560,6 +1586,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "nrn".into(),
                 params: vec![ParamSpec {
@@ -1725,6 +1753,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "nrn".into(),
                 params: vec![ParamSpec {
@@ -1837,6 +1867,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "nrn".into(),
                 params: vec![ParamSpec {
@@ -2031,6 +2063,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "nrn".into(),
                 params: vec![ParamSpec {

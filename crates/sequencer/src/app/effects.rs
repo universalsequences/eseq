@@ -10476,6 +10476,8 @@ mod tests {
             max_poly_selection: crate::neural::NeuralMaxPolySelection::Deterministic,
             duration: GraphDurationSpec::default(),
             swing: GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             // Default route 0 is track 1 (outside the rack); once owned it
             // reads as member 0, so it must not block the move.
             node: NodeProto { route: Some(0), ..NodeProto::default() },

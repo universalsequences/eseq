@@ -63,6 +63,22 @@ impl<'a> RackParams<'a> {
         Self { rack, step, values, hits: &[] }
     }
 
+    /// Direct trigless / sustain update carrying explicit macro values and/or
+    /// per-slot overrides (no step lookup).
+    pub(super) fn for_direct(
+        rack: &'a RackTrackSnapshot,
+        rack_macro_values: [Option<f32>; RACK_MACRO_COUNT],
+        print_values: [Option<f32>; RACK_MACRO_COUNT],
+        hits: &'a [ScheduledRackSlotParam],
+    ) -> Self {
+        let mut values = [None; RACK_MACRO_COUNT];
+        for rack_macro in &rack.macros {
+            let index = rack_macro.id.index();
+            values[index] = print_values[index].or(rack_macro_values[index]);
+        }
+        Self { rack, step: None, values, hits }
+    }
+
     /// Layer one trigger's per-hit slot values over everything else.
     pub(super) fn with_hit_params(mut self, hits: &'a [ScheduledRackSlotParam]) -> Self {
         self.hits = hits;
@@ -71,6 +87,11 @@ impl<'a> RackParams<'a> {
 
     fn slot_hits(&self, slot_idx: usize) -> impl Iterator<Item = &ScheduledRackSlotParam> {
         self.hits.iter().filter(move |hit| hit.slot == slot_idx)
+    }
+
+    pub(super) fn has_direct_slot_param(&self, slot_idx: usize) -> bool {
+        self.slot_hits(slot_idx)
+            .any(|hit| matches!(hit.target, ScheduledRackSlotTarget::Slot(_)))
     }
 
     fn mappings(&self) -> impl Iterator<Item = (&RackMacroTarget, f32)> {

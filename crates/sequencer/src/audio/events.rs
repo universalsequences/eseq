@@ -98,7 +98,8 @@ impl From<Arc<ScheduledEvent>> for CallbackScheduledEvent {
             ScheduledEventKind::ResolvedTrigger { track, .. }
             | ScheduledEventKind::InstrumentParams { track, .. }
             | ScheduledEventKind::EffectParams { track, .. }
-            | ScheduledEventKind::RackParams { track, .. } => (*track, None),
+            | ScheduledEventKind::RackParams { track, .. }
+            | ScheduledEventKind::RackParamValues { track, .. } => (*track, None),
         };
         Self { event, track, seed }
     }
@@ -514,6 +515,13 @@ pub(super) fn dispatch_scheduled_event(
         ScheduledEventKind::RackParams { track, step } => {
             apply_rack_params_off_step(data, event.track, *step);
         }
+        ScheduledEventKind::RackParamValues {
+            rack_macro_values,
+            rack_slot_params,
+            ..
+        } => {
+            apply_rack_param_values(data, event.track, *rack_macro_values, rack_slot_params);
+        }
         ScheduledEventKind::NetworkTrigger {
             track,
             samples_per_step,
@@ -558,7 +566,8 @@ pub(super) fn scheduled_trigger_track(event: &CallbackScheduledEvent) -> Option<
         | ScheduledEventKind::NetworkTrigger { track, .. } => Some(event.track),
         ScheduledEventKind::InstrumentParams { .. }
         | ScheduledEventKind::EffectParams { .. }
-        | ScheduledEventKind::RackParams { .. } => None,
+        | ScheduledEventKind::RackParams { .. }
+        | ScheduledEventKind::RackParamValues { .. } => None,
     }
 }
 
@@ -575,7 +584,8 @@ pub(super) fn block_event_priority(kind: &BlockEventKind) -> u8 {
         BlockEventKind::Scheduled(event) if matches!(&event.event.kind,
             ScheduledEventKind::InstrumentParams { .. }
             | ScheduledEventKind::EffectParams { .. }
-            | ScheduledEventKind::RackParams { .. }) => 1,
+            | ScheduledEventKind::RackParams { .. }
+            | ScheduledEventKind::RackParamValues { .. }) => 1,
         BlockEventKind::Scheduled(_) | BlockEventKind::Retrig(_) => 2,
         // After a step on the same frame, so a coinciding step latches first.
         BlockEventKind::ModTrigger(_) => 3,

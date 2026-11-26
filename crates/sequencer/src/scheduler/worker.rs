@@ -268,6 +268,7 @@ impl SchedulerDriver {
                             self.lookahead_state.generator_runtime.reset(0.0);
                             self.lookahead_state.process_runtime.reset_transport(0.0);
                             self.lookahead_state.process_runtime.lock_holds.clear();
+                            self.lookahead_state.recent_track_events.clear();
                             for graph in &mut self.lookahead_state.graph_runtimes {
                                 graph.reset_transport(0.0);
                             }
@@ -386,6 +387,18 @@ impl SchedulerDriver {
                     .collect();
                 for seq in &published {
                     if seq.graph.is_some() {
+                        if !seq.requires.is_empty() {
+                            if let Err(error) =
+                                runtime.import_required_modules(&seq.name, seq.id, &seq.requires)
+                            {
+                                self.runtime_errors
+                                    .push(format!("sequencer {:?} ({}): {error}", seq.name, seq.id));
+                                eprintln!(
+                                    "failed to import modules for graph sequencer {:?} ({}): {error}",
+                                    seq.name, seq.id
+                                );
+                            }
+                        }
                         continue; // graph-mode entries reconcile below, not as ticks
                     }
                     if let Err(error) = runtime.register_published_sequencer(
