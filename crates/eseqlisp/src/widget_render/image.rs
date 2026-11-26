@@ -12,6 +12,17 @@ pub struct ImageWidget;
 
 pub static IMAGE_WIDGET: ImageWidget = ImageWidget;
 
+/// New image decodes a frame may hand to the decoder thread. Decoding is off
+/// the UI thread, so this only bounds how far ahead of the screen the queue
+/// runs: a screenful of cover thumbnails is asked for in a frame or two.
+pub(crate) const IMAGE_DECODE_REQUESTS_PER_FRAME: usize = 16;
+
+/// Decoded pixels a frame may upload to the GPU, which is the part that costs
+/// the UI thread. Sixteen 256-pixel thumbnails fit; a full-size screenshot
+/// uses the whole budget, so large images still arrive one per frame. A frame
+/// always uploads at least one image.
+pub(crate) const IMAGE_UPLOAD_PIXELS_PER_FRAME: usize = 16 * 256 * 256;
+
 /// Shared GPU image decode policy. Keep UI screenshots at native resolution;
 /// the old 640-pixel album-thumbnail cap made document text unreadable.
 /// Bound uploads by the device limit and an 8192-pixel resource budget.

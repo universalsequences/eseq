@@ -960,6 +960,12 @@ pub(crate) fn reactive_tick_and_render(
                 frame_pacer.frame_finished(Instant::now());
             }
         }
+        // Images decode off the UI thread and a frame asks for only so many.
+        // The UI is otherwise event-driven, so without this a grid of covers
+        // filled in only as unrelated input happened to redraw it.
+        if backend.take_pending_image_loads() {
+            editor.mark_needs_redraw();
+        }
     }
 
     host_commands::report_finished_project_saves(app, editor);

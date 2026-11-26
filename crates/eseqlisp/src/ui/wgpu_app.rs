@@ -599,6 +599,12 @@ pub struct WgpuAppBackend {
     image_decode_tx: mpsc::Sender<ImageDecodeJob>,
     image_decode_rx: mpsc::Receiver<ImageDecodeResult>,
     image_decode_in_flight: HashSet<PathBuf>,
+    /// Files that did not decode, by the modification time that failed, so a
+    /// broken image is not asked for again every frame.
+    image_decode_failed: HashMap<PathBuf, Option<std::time::SystemTime>>,
+    /// An image on screen is still loading, or one just arrived: the host
+    /// should draw another frame.
+    pending_image_loads: bool,
     image_rotation_states: HashMap<u64, ImageRotationState>,
     // SDF widget pipelines from user content
     sdf_widget_pipeline_sources: HashMap<String, String>,
@@ -687,6 +693,8 @@ impl WgpuAppBackend {
             image_decode_tx,
             image_decode_rx,
             image_decode_in_flight: HashSet::new(),
+            image_decode_failed: HashMap::new(),
+            pending_image_loads: false,
             image_rotation_states: HashMap::new(),
             sdf_widget_pipeline_sources: HashMap::new(),
             sdf_widget_pipeline_registry_generation: 0,
@@ -954,18 +962,27 @@ impl WgpuAppBackend {
         }
     }
 
-    fn drain_decoded_images(&mut self, mut upload_budget: usize) {
-        while upload_budget > 0 {
+    pub fn take_pending_image_loads(&mut self) -> bool {
+        std::mem::take(&mut self.pending_image_loads)
+    }
+
+    /// Upload decoded images until `pixel_budget` is spent; the image that
+    /// spends it is still uploaded, so one always gets through.
+    fn drain_decoded_images(&mut self, mut pixel_budget: usize) {
+        while pixel_budget > 0 {
             let Ok(result) = self.image_decode_rx.try_recv() else {
                 break;
             };
             self.image_decode_in_flight.remove(&result.path);
             let Some(decoded) = result.image else {
+                self.image_decode_failed.insert(result.path, result.modified);
                 continue;
             };
             let Some(gpu) = self.gpu.as_ref() else {
                 continue;
             };
+            self.image_decode_failed.remove(&result.path);
+            self.pending_image_loads = true;
             let texture = gpu.device.create_texture_with_data(
                 &gpu.queue,
                 &wgpu::TextureDescriptor {
@@ -1009,7 +1026,8 @@ impl WgpuAppBackend {
                     modified: result.modified,
                 },
             );
-            upload_budget -= 1;
+            pixel_budget = pixel_budget
+                .saturating_sub((decoded.width as usize * decoded.height as usize).max(1));
         }
     }
 
@@ -1035,6 +1053,10 @@ impl WgpuAppBackend {
             .map(|cached| cached.modified != modified)
             .unwrap_or(true);
         if should_reload {
+            if self.image_decode_failed.get(&path) == Some(&modified) {
+                return None;
+            }
+            self.pending_image_loads = true;
             if self.image_decode_in_flight.contains(&path) || *load_budget == 0 {
                 return None;
             }
@@ -1597,8 +1619,8 @@ impl WgpuAppBackend {
         self.compile_pending_sdf_pipelines();
         let render_time_seconds = self.elapsed_time_seconds();
         self.sync_window_theme();
-        let mut image_load_budget = 1usize;
-        self.drain_decoded_images(2);
+        let mut image_load_budget = crate::widget_render::image::IMAGE_DECODE_REQUESTS_PER_FRAME;
+        self.drain_decoded_images(crate::widget_render::image::IMAGE_UPLOAD_PIXELS_PER_FRAME);
 
         let Some(window) = self.window.clone() else {
             return Ok(TiledRenderStatus::NotPresented);

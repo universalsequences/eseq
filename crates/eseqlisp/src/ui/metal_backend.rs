@@ -2680,6 +2680,9 @@ fragment float4 live_spectrogram_frag(
         image_decode_tx: mpsc::Sender<ImageDecodeJob>,
         image_decode_rx: mpsc::Receiver<ImageDecodeResult>,
         image_decode_in_flight: HashSet<PathBuf>,
+        /// Files that did not decode, by the modification time that failed, so
+        /// a broken image is not asked for again every frame.
+        image_decode_failed: HashMap<PathBuf, Option<std::time::SystemTime>>,
         pending_image_loads: bool,
         image_load_suspended_until: Option<Instant>,
         image_last_decode_at: Option<Instant>,
@@ -2896,6 +2899,7 @@ fragment float4 live_spectrogram_frag(
                 image_decode_tx,
                 image_decode_rx,
                 image_decode_in_flight: HashSet::new(),
+                image_decode_failed: HashMap::new(),
                 pending_image_loads: false,
                 image_load_suspended_until: None,
                 image_last_decode_at: None,
@@ -4938,6 +4942,9 @@ fragment float4 live_spectrogram_frag(
                 .map(|cached| cached.modified != modified)
                 .unwrap_or(true);
             if should_reload {
+                if self.image_decode_failed.get(&path) == Some(&modified) {
+                    return None;
+                }
                 if self
                     .image_load_suspended_until
                     .is_some_and(|until| Instant::now() < until)
@@ -4979,20 +4986,24 @@ fragment float4 live_spectrogram_frag(
             self.image_textures.get(&path)
         }
 
-        fn drain_decoded_images(&mut self, mut upload_budget: usize) {
-            while upload_budget > 0 {
+        /// Upload decoded images until `pixel_budget` is spent; the image that
+        /// spends it is still uploaded, so one always gets through.
+        fn drain_decoded_images(&mut self, mut pixel_budget: usize) {
+            while pixel_budget > 0 {
                 let Ok(result) = self.image_decode_rx.try_recv() else {
                     break;
                 };
                 self.image_decode_in_flight.remove(&result.path);
                 let Some(decoded) = result.image else {
-                    self.pending_image_loads = true;
+                    self.image_decode_failed.insert(result.path, result.modified);
                     continue;
                 };
 
+                let pixels = decoded.width as usize * decoded.height as usize;
+                self.image_decode_failed.remove(&result.path);
                 let _ = self.upload_decoded_image(result.path, result.modified, decoded);
                 self.pending_image_loads = true;
-                upload_budget -= 1;
+                pixel_budget = pixel_budget.saturating_sub(pixels.max(1));
             }
         }
 
@@ -5620,8 +5631,8 @@ fragment float4 live_spectrogram_frag(
             self.sync_window_theme();
             let mut widget_scene_build_time = Duration::ZERO;
             let mut metal_prep_time = Duration::ZERO;
-            let mut image_load_budget = 1usize;
-            self.drain_decoded_images(2);
+            let mut image_load_budget = crate::widget_render::image::IMAGE_DECODE_REQUESTS_PER_FRAME;
+            self.drain_decoded_images(crate::widget_render::image::IMAGE_UPLOAD_PIXELS_PER_FRAME);
 
             let Some(pipeline) = self.pipeline.clone() else {
                 return Ok((TiledRenderStatus::NotPresented, TiledCaptureTiming::default(), None));
@@ -7755,8 +7766,8 @@ tab_icon_glyphs.push((widget, glyph));
             let time_seconds = self.elapsed_time_seconds();
             let mut widget_scene_build_time = Duration::ZERO;
             let mut metal_prep_time = Duration::ZERO;
-            let mut image_load_budget = 1usize;
-            self.drain_decoded_images(2);
+            let mut image_load_budget = crate::widget_render::image::IMAGE_DECODE_REQUESTS_PER_FRAME;
+            self.drain_decoded_images(crate::widget_render::image::IMAGE_UPLOAD_PIXELS_PER_FRAME);
 
             self.compile_pending_sdf_pipelines();
             self.compile_pending_button_surface_override();
@@ -12274,3 +12285,4 @@ pub use inner::{
 
 #[cfg(all(target_os = "macos", feature = "capture-harness"))]
 pub use inner::run_native_host_probe;
+
