@@ -522,6 +522,20 @@ fn widget_frag(input: WidgetVaryings) -> @location(0) vec4<f32>
         } else {
             d = min(abs(drop) - stroke, glint);
         }
+    } else if (input.value_t > 25.5) {
+        // knob: rotary dial ring with an upper-right pointer tick.
+        var ring: f32 = abs(length(p) - 0.44) - stroke;
+        var pointer: f32 = button_icon_segment(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.26, -0.26)) - stroke;
+        d = min(ring, pointer);
+    } else if (input.value_t > 24.5) {
+        // list: three bulleted rows with stroke weight matching the sidebar rail.
+        d = 1.0;
+        for (var i: i32 = 0; i < 3; i = i + 1) {
+            var y: f32 = -0.32 + f32(i) * 0.32;
+            var dot: f32 = length(p - vec2<f32>(-0.44, y)) - 0.082;
+            var line: f32 = button_icon_segment(p, vec2<f32>(-0.16, y), vec2<f32>(0.48, y)) - stroke;
+            d = min(d, min(dot, line));
+        }
     } else if (input.value_t > 23.5) {
         // package: a box seen from a corner, its three visible faces
         // outlined; the same in either style.

@@ -1283,18 +1283,7 @@ pub fn sdf_widget_primitives(
     let visual_brightness = visual_style_target_brightness(&node.props, &hit);
     let (visual_scale, visual_ease) =
         visual_scale_anim_uniforms(node.widget_id, &node.props, &hit, viewport.time_seconds);
-    let mut uniforms = state_uniform_values(&def, &node.props);
-    if !def.arrays.is_empty() {
-        let (base, rev) = super::sdf_arrays::pack_instance(node.widget_id, &def.arrays, &node.props);
-        // The two reserved uniforms end `state_uniforms`.
-        let first = def.state_uniforms.len().saturating_sub(2);
-        for (idx, value) in (first..).zip([base, rev]) {
-            if idx < MAX_SDF_STATE_UNIFORMS {
-                uniforms[idx / 4][idx % 4] = value;
-            }
-        }
-    }
-    let [uniform_a, uniform_b, uniform_c, uniform_d] = uniforms;
+    let [uniform_a, uniform_b, uniform_c, uniform_d] = instance_uniform_values(&def, node.widget_id, &node.props);
 
     vec![GpuPrimitive::WidgetInstance {
         widget_type: widget_type.to_string(),
@@ -1324,6 +1313,24 @@ pub fn sdf_widget_primitives(
     }]
 }
 
+/// [`state_uniform_values`] for one drawn instance: with array states, its
+/// arrays are packed from `props` into the instance's block of the shared
+/// buffer and the block rides in the two reserved uniforms.
+fn instance_uniform_values(def: &SdfWidgetDef, widget_id: u64, props: &HashMap<String, Value>) -> [[f32; 4]; 4] {
+    let mut uniforms = state_uniform_values(def, props);
+    if !def.arrays.is_empty() {
+        let (base, rev) = super::sdf_arrays::pack_instance(widget_id, &def.arrays, props);
+        // The two reserved uniforms end `state_uniforms`.
+        let first = def.state_uniforms.len().saturating_sub(2);
+        for (idx, value) in (first..).zip([base, rev]) {
+            if idx < MAX_SDF_STATE_UNIFORMS {
+                uniforms[idx / 4][idx % 4] = value;
+            }
+        }
+    }
+    uniforms
+}
+
 /// Build Metal primitives for an SDF widget used as a container background.
 /// Uses the container's rect instead of the widget's own rect.
 pub fn sdf_widget_background_primitives(
@@ -1351,8 +1358,8 @@ pub fn sdf_widget_background_primitives(
     let (visual_scale, visual_ease) =
         visual_scale_anim_uniforms(widget_id, props, &hit, viewport.time_seconds);
 
-    // Resolve state uniforms from the box's props
-    let [uniform_a, uniform_b, uniform_c, uniform_d] = state_uniform_values(&def, props);
+    // Resolve state uniforms, and array states, from the box's props
+    let [uniform_a, uniform_b, uniform_c, uniform_d] = instance_uniform_values(&def, widget_id, props);
 
     vec![GpuPrimitive::WidgetInstance {
         widget_type: widget_type.to_string(),

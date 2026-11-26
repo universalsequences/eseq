@@ -359,6 +359,8 @@ pub(super) fn icon_name_value(value: &str) -> Option<f32> {
         "swatch" | "color" => Some(22.0),
         "lane" | "automation" | "envelope" => Some(23.0),
         "package" | "box" => Some(24.0),
+        "list" | "layers" | "chains" => Some(25.0),
+        "knob" | "macro" => Some(26.0),
         _ => None,
     }
 }
@@ -684,6 +686,20 @@ fragment float4 widget_frag(WidgetVaryings in [[stage_in]])
             detail_d = glint;
         } else {
             d = min(abs(drop) - stroke, glint);
+        }
+    } else if (in.value_t > 25.5) {
+        // knob: rotary dial ring with an upper-right pointer tick.
+        float ring = abs(length(p) - 0.44) - stroke;
+        float pointer = button_icon_segment(p, float2(0.0, 0.0), float2(0.26, -0.26)) - stroke;
+        d = min(ring, pointer);
+    } else if (in.value_t > 24.5) {
+        // list: three bulleted rows with stroke weight matching the sidebar rail.
+        d = 1.0;
+        for (int i = 0; i < 3; i++) {
+            float y = -0.32 + float(i) * 0.32;
+            float dot = length(p - float2(-0.44, y)) - 0.082;
+            float line = button_icon_segment(p, float2(-0.16, y), float2(0.48, y)) - stroke;
+            d = min(d, min(dot, line));
         }
     } else if (in.value_t > 23.5) {
         // package: a box seen from a corner, its three visible faces

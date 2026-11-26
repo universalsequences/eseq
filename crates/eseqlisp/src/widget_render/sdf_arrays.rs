@@ -10,8 +10,10 @@
 //! renderer cached stays valid; the revision changes with the data, so the
 //! cached draw does not.
 //!
-//! The first block (base 0) is all zeros and belongs to no instance: a
-//! shader drawn without a block (a `:background`, a face) reads zeros.
+//! An instance is the widget itself or a container drawing it as its
+//! `:background`, which gives the arrays as its own props. The first block
+//! (base 0) is all zeros and belongs to no instance: a shader drawn without
+//! a block (a face inlined into another widget) reads zeros.
 //!
 //! The backend uploads what [`with_changes`] hands it when [`generation`]
 //! moved. The buffer never grows past [`MAX_STORE_FLOATS`]: an instance that
@@ -352,7 +354,11 @@ pub fn feed_requests(node: &crate::layout::LayoutNode) -> Option<FeedRequests> {
     if !STORE.with(|store| store.borrow().fed.contains(&node.widget_id)) {
         return None;
     }
-    let def = super::sdf_widget::sdf_widget_def(&node.widget_type)?;
+    // The instance is the widget itself, or a container it backgrounds.
+    let def = super::sdf_widget::sdf_widget_def(&node.widget_type).or_else(|| match node.props.get("background") {
+        Some(Value::String(widget)) => super::sdf_widget::sdf_widget_def(widget),
+        _ => None,
+    })?;
     let mut requests = FeedRequests { scopes: Vec::new(), spectrograms: Vec::new() };
     for array in &def.arrays {
         match node.props.get(&array.name).and_then(|value| Feed::with_len(value, array.len)) {
@@ -524,6 +530,18 @@ mod tests {
             assert_ne!(next_revision, revision);
         }
         assert_eq!(instance_array(again.widget_id, &def.arrays, 0), Some(vec![4.0, 5.0]));
+
+        // As a box's :background the box is the instance: its props give
+        // the arrays and its id owns the block.
+        let props = HashMap::from([("levels".to_string(), list(&[7.0, 8.0, 9.0, 10.0]))]);
+        let rect = crate::layout::Rect { row: 0.0, col: 0.0, width: 10.0, height: 5.0 };
+        let primitives = super::super::sdf_widget::sdf_widget_background_primitives(
+            "test-bars-face", 424_242, rect, test_viewport(), &props);
+        assert_eq!(instance_array(424_242, &def.arrays, 0), Some(vec![7.0, 8.0, 9.0, 10.0]));
+        let crate::widget_render::GpuPrimitive::WidgetInstance { instance, .. } = &primitives[0] else {
+            panic!("a widget instance");
+        };
+        assert!(instance.uniform_a[1] as usize >= ZERO_BLOCK_FLOATS, "the block's base rides in the uniforms");
 
         // Scalars plus the two array uniforms must fit the 16-float budget.
         let error = runtime

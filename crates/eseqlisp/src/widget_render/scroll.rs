@@ -89,6 +89,19 @@ fn edge_fade_mesh(
     (!vertices.is_empty()).then_some(GpuShadedMeshPrimitive { vertices })
 }
 
+/// `rect` with its top and bottom moved out to whole pixels, as the scroll's
+/// clip is (`ScissorRect::from_cells`). The fade has to reach the clip's edge:
+/// a fade that stops at the fractional row leaves the last pixel row of
+/// content at full strength, a bright line along the edge.
+fn pixel_snapped_rows(rect: Rect, cell_h: f32) -> Rect {
+    if cell_h <= 0.0 {
+        return rect;
+    }
+    let top = (rect.row * cell_h).floor().max(0.0) / cell_h;
+    let bottom = ((rect.row + rect.height) * cell_h).ceil() / cell_h;
+    Rect { row: top, height: (bottom - top).max(0.0), ..rect }
+}
+
 // ── Scroll state ─────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, PartialEq)]
@@ -595,7 +608,7 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
 
         let mut primitives = Vec::new();
         if super::get_bool_prop(&node.props, "edge-fade", true) {
-            let view = Rect { height: viewport_height, ..node.rect };
+            let view = pixel_snapped_rows(Rect { height: viewport_height, ..node.rect }, viewport.cell_h);
             let hidden_below = content_height - viewport_height - state.offset_y;
             // Resolving the surface colour walks props: only when an edge hides content.
             let mesh = (state.offset_y.max(hidden_below) > 0.005)
@@ -649,6 +662,18 @@ mod edge_fade_tests {
         mesh.vertices.iter().fold((f32::MAX, f32::MIN), |(low, high), vertex| {
             (low.min(vertex.point[1]), high.max(vertex.point[1]))
         })
+    }
+
+    #[test]
+    fn the_fade_reaches_the_pixel_edges_of_the_clip() {
+        // 2.3 rows of 10 px starts mid-pixel at 23 px and ends at 23 + 71.5.
+        let rect = Rect { row: 2.33, col: 0.0, width: 10.0, height: 7.12 };
+        let snapped = super::pixel_snapped_rows(rect, 10.0);
+        assert!((snapped.row * 10.0 - 23.0).abs() < 1e-3, "{snapped:?}");
+        assert!(((snapped.row + snapped.height) * 10.0 - 95.0).abs() < 1e-3, "{snapped:?}");
+        // Already on whole pixels: unchanged.
+        let whole = Rect { row: 2.0, col: 0.0, width: 10.0, height: 7.0 };
+        assert_eq!(super::pixel_snapped_rows(whole, 10.0), whole);
     }
 
     #[test]
