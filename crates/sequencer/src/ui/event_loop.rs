@@ -744,7 +744,7 @@ pub(crate) fn run_event_loop(
             match event {
                 BackendEvent::Quit => editor.request_quit(),
                 BackendEvent::FileDrop(paths, drop_position) => {
-                    if let Some(message) = agent_pane::attach_dropped(&mut editor, &paths) {
+                    if let Some(message) = agent_pane::attach_dropped(&mut editor, &paths, drop_position) {
                         editor.show_transient_message(message);
                     } else {
                         match editor.handle_patcher_file_drop(&paths, drop_position, 0) {

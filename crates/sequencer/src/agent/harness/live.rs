@@ -50,6 +50,72 @@ pub enum LiveAction {
     /// user's code buffer `buffer` (a new name after `after`, else before the
     /// outputs), then compile it as the editor's Eval does.
     EditDsp { buffer: String, form: String, after: Option<String> },
+    /// Read or change the user's project (see [`ProjectAction`]).
+    Project(ProjectAction),
+}
+
+/// A channel of the mixer, by index from 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixTarget {
+    Track(usize),
+    Bus(usize),
+}
+
+/// Which part of the project a render plays.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RenderSection {
+    /// The arrangement when it holds clips, else the current scene.
+    Auto,
+    /// The current scene, looped for this many bars.
+    Scene { bars: f64 },
+    /// The arrangement, or the beats `from..to` of it.
+    Arrangement { from_beat: Option<f64>, to_beat: Option<f64> },
+}
+
+/// What a project tool asks of the running app. The mix tools change mixer
+/// channels and their effects only, never an instrument.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProjectAction {
+    /// Write the project as it is now into `dir` for an offline render of
+    /// `section`, and say what was written.
+    Snapshot { dir: std::path::PathBuf, section: RenderSection },
+    /// The mixer: every track and bus with its level, routing and effects.
+    Mixer,
+    /// The parameters of the effect in `slot` of `target`, with their values.
+    EffectParams { target: MixTarget, slot: usize },
+    AddEffect { target: MixTarget, name: String },
+    RemoveEffect { target: MixTarget, slot: usize },
+    /// Set parameters, by name, of the effect in `slot`: a number, or for a
+    /// choice its label.
+    SetEffectParams { target: MixTarget, slot: usize, params: Vec<(String, Value)> },
+    /// Set a channel's fader, in dB.
+    SetVolume { target: MixTarget, db: f64 },
+    /// Copy the effect's values in the current scene to every scene.
+    CopyToAllScenes { target: MixTarget, slot: usize },
+    /// Set a track's base note offset, in semitones: every note it plays
+    /// moves by that much. A change to the sound, not the mix.
+    Transpose { track: usize, pad: Option<usize>, semitones: f64 },
+    /// Every modulation route in the current scene: slots, what they move,
+    /// and the cables between tracks.
+    ModulationMap,
+    /// A track's pattern in the current scene: its length, step rate and
+    /// the steps that are on.
+    ReadPattern { track: usize, pad: Option<usize> },
+    /// Write steps of a track's pattern, and optionally its length and step
+    /// rate. Each note is an object: step (from 1), on, note, velocity,
+    /// length.
+    WritePattern { track: usize, steps: Option<usize>, rate: Option<String>, clear: bool, notes: Vec<Value>, pad: Option<usize> },
+    /// Add a Modulator track at the end of the project.
+    AddModulatorTrack,
+    /// Patch (or with `remove`, unpatch) a modulation cable from a track's
+    /// mod output to ext input `input` (0-3) of a track or bus.
+    PatchCable { from_track: usize, to: MixTarget, input: usize, remove: bool },
+    /// The parameters of a track's instrument, with their values.
+    /// `pad`: on a rack track, which pad's instrument (from 0).
+    InstrumentParams { track: usize, pad: Option<usize> },
+    /// Set parameters, by name, of a track's instrument. A change to the
+    /// sound, not the mix.
+    SetInstrumentParams { track: usize, pad: Option<usize>, params: Vec<(String, Value)> },
 }
 
 /// How long a live call waits for the app before giving up: the UI thread
@@ -326,6 +392,11 @@ pub(super) fn call(queue: &Mutex<Vec<LiveRequest>>, cancel: &AtomicBool, name: &
         },
         _ => return ToolResult::error(format!("`{name}` is not a live tool")),
     };
+    ask(queue, cancel, action)
+}
+
+/// Queue `action` for the UI thread and wait for its answer, as [`call`] does.
+pub(super) fn ask(queue: &Mutex<Vec<LiveRequest>>, cancel: &AtomicBool, action: LiveAction) -> ToolResult {
     let (reply, answer) = mpsc::channel();
     let state = Arc::new(AtomicU8::new(PENDING));
     let _stop_waiting = StopWaiting(Arc::clone(&state));

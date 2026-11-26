@@ -84,15 +84,27 @@
 (def thumbnail (key path width)
   (image :key key :src path :width width :aspect 1 :radius 10))
 
-;; What you asked, in a bubble, under the images you sent with it.
+;; An attached audio file: its name, as a chip. The agent measures the file;
+;; it is not sent.
+(def audio-chip (key path)
+  (box :key key :padding 0.5 :corner-radius 10 :border-width 1 :border-color :gray :background-color :mixer-strip-bg
+    (label (str "♪ " (agent-pane/file-name path)) :font-size 11 :color :fg :bg :transparent)))
+
+;; What you asked, in a bubble, under the images and audio you sent with it.
 (def user-view (entry key)
-  (let ((images (get entry :images)))
+  (let ((images (get entry :images))
+        (audio (get entry :audio)))
     (v-stack :key key :width :fill :gap 0.4
       (if (empty? images)
         (nothing)
         (wrap :width :fill :gap 0.5 :row-gap 0.5
           (each images |path j|
             (thumbnail (str key "-image-" j) path 9))))
+      (if (empty? audio)
+        (nothing)
+        (wrap :width :fill :gap 0.5 :row-gap 0.5
+          (each audio |path j|
+            (audio-chip (str key "-audio-" j) path))))
       (if (= (get entry :text) "")
         (nothing)
         (box :width :fill :padding 1.2 :corner-radius 20
@@ -420,7 +432,7 @@
 
 (def empty-state ()
   (v-stack :key "agent-pane-empty" :width :fill :flex 1 :gap 0.6 :padding 1.0
-    (dim-text "Ask about what is on your screen (what does line 111 do? why is this track quiet?): the agent sees the tile you were last in, its cursor and what each view shows. Or ask for a sequencer, a panel or an extension, or a change to how eseq looks: new work becomes a Local package, tweaks show live for you to keep or revert. Drop images on the window to show it what you mean."
+    (dim-text "Ask about what is on your screen (what does line 111 do? why is this track quiet?): the agent sees the tile you were last in, its cursor and what each view shows. Or ask for a sequencer, a panel or an extension, or a change to how eseq looks: new work becomes a Local package, tweaks show live for you to keep or revert. Drop images on the window to show it what you mean, or an audio file on this pane for it to measure (a reference track to compare a mix with)."
       11 true)))
 
 ;; The last row: the only one that changes as text streams, so the only
@@ -485,6 +497,15 @@
     ((= effort "max") "Max")
     (else effort)))
 
+;; How far the agent may reach into the project.
+(def reach-label (reach)
+  (cond
+    ((= reach "suggest") "Suggest only")
+    ((= reach "mix") "Change the mix")
+    ((= reach "sound") "Mix and sound")
+    ((= reach "parts") "Mix, sound and parts")
+    (else reach)))
+
 (def pick (action)
   (set! agent-model-menu.open false)
   (action))
@@ -497,17 +518,25 @@
              :on-select (lambda (e) (pick (lambda () (agent-pane/set-model (get model :id)))))))
       (agent-pane/models))
     (append
-      (list (menu-separator :key "agent-model-sep"))
-      (map (lambda (effort)
-             (menu-item (effort-label effort) :key (str "agent-effort-" effort)
-               :checked (= effort (get choice :effort))
-               :on-select (lambda (e) (pick (lambda () (agent-pane/set-effort effort))))))
-        (agent-pane/efforts)))))
+      (append
+        (list (menu-separator :key "agent-model-sep"))
+        (map (lambda (effort)
+               (menu-item (effort-label effort) :key (str "agent-effort-" effort)
+                 :checked (= effort (get choice :effort))
+                 :on-select (lambda (e) (pick (lambda () (agent-pane/set-effort effort))))))
+          (agent-pane/efforts)))
+      (append
+        (list (menu-separator :key "agent-reach-sep"))
+        (map (lambda (reach)
+               (menu-item (reach-label reach) :key (str "agent-reach-" reach)
+                 :checked (= reach (get choice :reach))
+                 :on-select (lambda (e) (pick (lambda () (agent-pane/set-reach reach))))))
+          (agent-pane/reaches))))))
 
 (def model-chip (choice)
   (box :key "agent-pane-model" :padding 0.2 :corner-radius 6
     :on-click (lambda (event) (open-menu! agent-model-menu event))
-    (label (str (get choice :label) " · " (effort-label (get choice :effort)) " ▾")
+    (label (str (get choice :label) " · " (effort-label (get choice :effort)) " · " (reach-label (get choice :reach)) " ▾")
       :font-size 11 :color :fg :hover-color :fg :bg :transparent)))
 
 ;; The round button: stop while a turn runs, send once there is text.
@@ -533,11 +562,14 @@
             :on-click |x y r| (do (set! row-epoch (+ row-epoch 1)) (agent-pane/reset))))
         (dim-text (str (get usage :input) " in · " (get usage :output) " out") 9 false)))))
 
-;; One attached image: a thumbnail, × beside it to take it off.
+;; One attachment: an image's thumbnail or an audio file's name, × beside it
+;; to take it off.
 (def attachment-view (path i)
   (let ((key (str "agent-pane-attachment-" i)))
     (h-stack :key key :gap 0.2 :align :start
-      (thumbnail (str key "-image") path 7)
+      (if (agent-pane/audio-path? path)
+        (audio-chip (str key "-audio") path)
+        (thumbnail (str key "-image") path 7))
       (label "×" :key (str key "-remove") :font-size 12 :color :dim :hover-color :fg :bg :transparent
         :on-click (lambda (event) (agent-pane/detach i))))))
 
@@ -567,6 +599,179 @@
           (model-chip choice)
           (send-or-stop (get choice :busy) attached))))))
 
+;; ── Mixing: renders to compare and the section question ────────────────
+
+(def seconds-text (value) (str (/ (round (* 10 value)) 10) " s"))
+
+;; What the agent changed in the mix, net: each setting once, from the value
+;; it had before the agent touched it to the value it has now, under the
+;; track or bus and the effect it is on. The edits themselves, not the
+;; agent's account of them.
+;; A setting the agent moved reads old → new. On an effect the agent added,
+;; the old value is only the effect's default, so the chip says what it is
+;; set to.
+(def change-chip (change fresh key)
+  (box :key key :padding 0.25 :corner-radius 4 :background-color :button-ghost-bg
+    (if fresh
+      (h-stack :gap 0.4
+        (label (get change :name) :font-size 10 :color :fg :bg :transparent)
+        (label (get change :now) :font-size 10 :color :green :bg :transparent))
+      (h-stack :gap 0.4
+        (label (get change :name) :font-size 10 :color :fg :bg :transparent)
+        (label (get change :was) :font-size 10 :color :red :bg :transparent)
+        (dim-text "→" 10 false)
+        (label (get change :now) :font-size 10 :color :green :bg :transparent)))))
+
+(def effect-changes (effect key)
+  (let ((name (get effect :effect)))
+    (v-stack :key key :width :fill :gap 0.15
+      (if (= name "")
+        (nothing)
+        (h-stack :gap 0.5
+          (label name :font-size 10 :color :fg :bg :transparent)
+          (cond
+            ((get effect :removed) (label "removed" :font-size 10 :color :red :bg :transparent))
+            ((get effect :added) (label "new" :font-size 10 :color :green :bg :transparent))
+            (else (nothing)))
+          (if (get effect :copied) (dim-text "copied to every scene" 10 false) (nothing))))
+      (wrap :width :fill :gap 0.4 :row-gap 0.3
+        (each (get effect :sets) |change i|
+          (change-chip change (get effect :added) (str key "-set-" i)))))))
+
+;; Open by default; the header folds it away when the list is long.
+(defstate changes-open true)
+
+(def changes-total (channels)
+  (reduce (lambda (sum channel) (+ sum (get channel :count))) 0 channels))
+
+(def changes-list ()
+  (let ((shape agent.pane-shape)
+        (channels (agent-pane/mix-changes)))
+    (if (empty? channels)
+      (nothing)
+      (box :key "agent-pane-changes" :width :fill :padding 0.6 :corner-radius 6
+        :background-color :mixer-strip-bg :border-width 1 :border-color :gray
+        (v-stack :width :fill :gap 0.45
+          (box :key "agent-pane-changes-head" :on-click (lambda (event) (set! changes-open (not changes-open)))
+            (dim-text (str (if changes-open "▾ " "▸ ") "Changes to your mix · " (changes-total channels)
+                        " on " (len channels) (if (= (len channels) 1) " channel" " channels"))
+              10 false))
+          (if changes-open
+            (v-stack :width :fill :gap 0.45
+              (each channels |channel c|
+                (v-stack :key (str "agent-pane-changes-" c) :width :fill :gap 0.2
+                  (dim-text (get channel :channel) 10 false)
+                  (each (get channel :effects) |effect e|
+                    (effect-changes effect (str "agent-pane-change-" c "-" e))))))
+            (nothing)))))))
+
+;; The mixes the agent rendered of the project, each a pill with its own
+;; round play button: it pauses while its render plays and goes on from
+;; there. Pressing another pill's button mid-play switches to that render at
+;; the same moment, which is how to hear before against after.
+(def render-pill (render i playing)
+  (let ((mine (and playing (= (get playing :index) i)))
+        (sounding (and mine (not (get playing :paused)))))
+    (box :key (str "agent-pane-render-" i) :height 1.5 :padding 0.2 :corner-radius :pill
+      :background-color (if mine :mixer-strip-selected-bg :mixer-strip-bg)
+      :border-width 1 :border-color (if mine :blue :gray)
+      (h-stack :gap 0.5 :align :center
+        (if sounding
+          ;; Two drawn bars: the font's pause marks are missing or hairline.
+          (box :key (str "agent-pane-render-pause-" i) :width 2.4 :height 1.05 :corner-radius :pill
+            :background-color :blue :on-click (lambda (event) (agent-pane/play-render i))
+            (h-stack :width :fill :height :fill :gap 0.3 :align :center
+              (box :width 0 :flex 1)
+              (box :width 0.5 :height 0.55 :corner-radius :pill :background-color :fg)
+              (box :width 0.5 :height 0.55 :corner-radius :pill :background-color :fg)
+              (box :width 0 :flex 1)))
+          (button "▶" :key (str "agent-pane-render-play-" i)
+            :width 2.4 :height 1.05 :corner-radius 32 :font-size 9
+            :background-color (if mine :blue :button-ghost-bg) :color :fg
+            :on-click |x y r| (agent-pane/play-render i)))
+        (label (get render :label) :font-size 10 :color :fg :bg :transparent)
+        (dim-text (str (get render :lufs) " LUFS") 10 false)
+        (label " " :font-size 10 :bg :transparent)))))
+
+(def renders-row ()
+  (let ((shape agent.pane-shape)
+        (renders (agent-pane/renders))
+        (playing (agent-pane/render-playing)))
+    (if (empty? renders)
+      (nothing)
+      (v-stack :key "agent-pane-renders" :width :fill :gap 0.3
+        (dim-text "Renders of your project · switch while playing to compare" 10 false)
+        (wrap :width :fill :gap 0.5 :row-gap 0.4
+          (each renders |render i|
+            (render-pill render i playing)))))))
+
+;; The range picked for the question with id `section-for`; until the user
+;; drags one, the range the agent suggests stands.
+(defstate section-for 0)
+(defstate section-from 0)
+(defstate section-to 0)
+
+(def picked-from (question)
+  (if (= section-for (get question :id)) section-from (get question :from)))
+(def picked-to (question)
+  (if (= section-for (get question :id)) section-to (get question :to)))
+
+(def pick-section (question start end)
+  (let ((a (max 0 (min start end)))
+        (b (min (get question :duration) (max start end))))
+    (if (> (- b a) 0.05)
+      (do (set! section-for (get question :id))
+          (set! section-from a)
+          (set! section-to b))
+      nil)))
+
+(def section-action (question event)
+  (match event.type
+    :set-selection (pick-section question event.start event.end)
+    _ nil))
+
+;; The agent asks which part of an audio file to work from: its waveform,
+;; with a range to drag, and the answer.
+(def section-picker ()
+  (let ((shape agent.pane-shape)
+        (question (agent-pane/section-question)))
+    (if question
+      (let ((from (picked-from question))
+            (to (picked-to question)))
+        (box :key "agent-pane-section" :width :fill :padding 0.8 :corner-radius 16
+          :background-color :mixer-strip-selected-bg :border-width 1 :border-color :blue
+          (v-stack :width :fill :gap 0.4
+            (label (get question :prompt) :font-size 12 :color :fg :wrap true :bg :transparent)
+            (dim-text (str (get question :name) " · drag the handles to choose a section") 10 true)
+            (box :key "agent-pane-section-wave-box" :width :fill :height 6
+              :background-color :instrument-control-bg :corner-radius 10 :padding 0.3
+              (subtree :key (str "agent-pane-section-wave-" (get question :id))
+                (waveform :key "agent-pane-section-wave" :width :fill :height 5.4
+                  :header-height 1.2 :ruler-font-size 8 :ruler-color :dim :ruler-bg :black
+                  :grid-major-color :black :grid-minor-color :black
+                  :bg :instrument-control-bg :focusable true
+                  :marker-selection true
+                  :marker-color :dim :active-marker-color :widget-knob-filled
+                  :waveform-color :yellow :inactive-waveform-color '(rgba 0.25 0.25 0.25 1)
+                  :buffer (get question :buffer)
+                  :view-start 0 :view-duration (get question :duration)
+                  :selection-start from :selection-end to
+                  :playhead-time -1
+                  :time-ruler (dict :mode :seconds)
+                  :on-action |event| (section-action question event))))
+            (h-stack :width :fill :gap 0.5 :align :center
+              (dim-text (str (seconds-text from) " to " (seconds-text to)) 10 false)
+              (box :flex 1)
+              (button "▶ Play" :key "agent-pane-section-play" :variant :ghost :height 1.3 :font-size 10
+                :on-click |x y r| (agent-pane/play-section from to))
+              (button "■" :key "agent-pane-section-stop" :variant :ghost :height 1.3 :font-size 10
+                :on-click |x y r| (agent-pane/stop-playing))
+              (button "You choose" :key "agent-pane-section-skip" :variant :ghost :height 1.3 :font-size 10
+                :on-click |x y r| (agent-pane/skip-section))
+              (button "Use this section" :key "agent-pane-section-use" :height 1.3 :font-size 10
+                :on-click |x y r| (agent-pane/answer-section from to))))))
+      (nothing))))
+
 (def model-menu ()
   (let ((shape agent.pane-shape))
     (apply menu-of agent-model-menu (model-menu-items (agent-pane/choice)))))
@@ -575,6 +780,13 @@
   (box :width :fill :height :fill :background-color :buffer-bg
     (v-stack :width :fill :height :fill :gap 0.5 :padding 1.2
       (subtree :key "agent-pane-conversation" (conversation))
+      (subtree :key "agent-pane-section-tree" (section-picker))
+      ;; Not subtrees: these two appear, grow and vanish as the agent works,
+      ;; and a slot that changes height on its own was drawn at its old
+      ;; height, over the row below. Called here, a change in either lays
+      ;; the pane out again.
+      (changes-list)
+      (renders-row)
       (subtree :key "agent-pane-composer-tree" (composer))
       (subtree :key "agent-pane-model-menu" (model-menu)))))
 

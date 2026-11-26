@@ -2537,6 +2537,12 @@ impl Editor {
         closed
     }
 
+    /// Whether the tile at screen cell (`col`, `row`) shows `buffer_name`.
+    pub fn buffer_named_is_at_screen(&self, buffer_name: &str, col: f32, row: f32) -> bool {
+        let at = self.tile_at_screen(col, row);
+        at.is_some() && at == self.tile_showing_buffer_named(buffer_name)
+    }
+
     /// Whether a tile shows `buffer_name`.
     pub fn buffer_named_is_showing(&self, buffer_name: &str) -> bool {
         self.tile_showing_buffer_named(buffer_name).is_some()

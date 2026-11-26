@@ -29,6 +29,45 @@ pub fn is_image_path(path: &Path) -> bool {
     ImageFormat::from_path(path).is_ok_and(|format| SENDABLE.contains(&format))
 }
 
+/// The audio the pane takes: what the agent's audio tools decode.
+const AUDIO_EXTENSIONS: [&str; 5] = ["wav", "aif", "aiff", "flac", "mp3"];
+
+/// Whether `path` names an audio file the pane takes, by its extension.
+pub fn is_audio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| AUDIO_EXTENSIONS.iter().any(|known| extension.eq_ignore_ascii_case(known)))
+}
+
+/// The audio file at `source` as an attachment: itself. Audio is not copied
+/// or sent to the model; the agent is told its path and measures it.
+pub fn check_audio(source: &Path) -> Result<PathBuf, String> {
+    if source.is_file() {
+        Ok(source.to_path_buf())
+    } else {
+        Err(format!("{}: no such file", source.display()))
+    }
+}
+
+/// `text` with the attached audio files named after it, for the agent.
+pub fn with_audio(audio: &[&PathBuf], text: &str) -> String {
+    if audio.is_empty() {
+        return text.to_string();
+    }
+    let mut noted = text.to_string();
+    if !noted.is_empty() {
+        noted.push_str("\n\n");
+    }
+    noted.push_str("<attached-audio>\n");
+    for path in audio {
+        noted.push_str(&format!("{}\n", path.display()));
+    }
+    noted.push_str(
+        "You cannot hear these: measure them with analyze_audio and compare_audio. To match the project's mix to one, read mix_guide first.\n</attached-audio>",
+    );
+    noted
+}
+
 fn encode(image: &image::DynamicImage, format: ImageFormat) -> Result<Vec<u8>, String> {
     let mut out = std::io::Cursor::new(Vec::new());
     image.write_to(&mut out, format).map(|()| out.into_inner()).map_err(|error| error.to_string())
@@ -115,6 +154,24 @@ mod tests {
         let error = stage(&source, dir.path()).unwrap_err();
         assert!(error.starts_with("fake.png: not a PNG"), "{error}");
         assert!(!is_image_path(Path::new("kick.wav")));
+        assert!(is_audio_path(Path::new("kick.wav")) && is_audio_path(Path::new("Mix.MP3")));
+        assert!(!is_audio_path(Path::new("knob.png")) && !is_audio_path(Path::new("wav")));
+    }
+
+    #[test]
+    fn attached_audio_is_named_to_the_agent_and_left_where_it_is() {
+        let dir = std::env::temp_dir().join(format!("eseq-agent-audio-attach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("reference.flac");
+        std::fs::write(&source, b"fLaC").unwrap();
+        assert_eq!(check_audio(&source).unwrap(), source);
+        assert!(check_audio(&dir.join("gone.wav")).is_err());
+        let noted = with_audio(&[&source], "match this");
+        assert!(noted.starts_with("match this\n\n<attached-audio>\n"), "{noted}");
+        assert!(noted.contains(&source.display().to_string()));
+        assert_eq!(with_audio(&[], "hello"), "hello");
+        assert!(with_audio(&[&source], "").starts_with("<attached-audio>"));
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(!is_image_path(Path::new("loop.gif")));
     }
 }
