@@ -7379,6 +7379,20 @@ impl Editor {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.handle_key_event(key);
+        self.run_dropdown_cancels();
+    }
+
+    /// A dropdown that live-previewed its keyboard highlight and then closed
+    /// without a pick (Esc, an outside click, another menu opening) undoes
+    /// the preview through its `:on-cancel`.
+    fn run_dropdown_cancels(&mut self) {
+        for callback in crate::widget_render::dropdown::take_pending_cancels() {
+            self.apply_widget_output(Some(crate::widget_render::EventOutput { callback, args: vec![] }));
+        }
+    }
+
+    fn handle_key_event(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
         }
@@ -8299,6 +8313,29 @@ impl Editor {
     }
 
     pub fn handle_mouse_precise(
+        &mut self,
+        mouse: MouseEvent,
+        content_col: u16,
+        content_row: u16,
+        content_width: u16,
+        content_height: u16,
+        precise_col: f32,
+        precise_row: f32,
+    ) {
+        self.handle_mouse_event(
+            mouse,
+            content_col,
+            content_row,
+            content_width,
+            content_height,
+            precise_col,
+            precise_row,
+        );
+        self.run_dropdown_cancels();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_mouse_event(
         &mut self,
         mouse: MouseEvent,
         content_col: u16,

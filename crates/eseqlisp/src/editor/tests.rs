@@ -1994,6 +1994,94 @@ fn filterable_dropdown_types_into_its_filter_and_enter_picks_the_first_match() {
     assert!(!crate::widget_render::dropdown::is_dropdown_open(dropdown.widget_id));
 }
 
+/// `:on-highlight` previews each row Up/Down lands on; Esc after a preview
+/// calls `:on-cancel`, a pick does not, and a menu nothing previewed in
+/// cancels nothing.
+#[test]
+fn dropdown_highlight_previews_and_cancel_fires_only_after_an_abandoned_preview() {
+    fn find_dropdown(node: &crate::layout::LayoutNode) -> Option<&crate::layout::LayoutNode> {
+        if node.widget_type == "dropdown" {
+            return Some(node);
+        }
+        node.children.iter().find_map(find_dropdown)
+    }
+    let runtime = Runtime::new();
+    let mut editor = Editor::new(runtime, EditorConfig::default());
+    editor
+        .runtime_mut()
+        .eval_str(
+            r#"
+            (def picked (state ""))
+            (def shown (state ""))
+            (def cancels (state 0))
+            (effect
+              (v-stack
+                (dropdown :value "Acid"
+                  :options '("Acid" "Bell" "Pad")
+                  :footer "Save Preset…"
+                  :width 20
+                  :on-highlight (lambda (v) (set! shown v))
+                  :on-cancel (lambda () (set! cancels (+ cancels 1)))
+                  :on-change (lambda (v) (set! picked v)))))
+            "#,
+        )
+        .unwrap();
+    editor.set_layout_viewport(30, 20);
+    let dropdown = editor
+        .runtime
+        .current_layout
+        .as_ref()
+        .and_then(|layout| find_dropdown(layout))
+        .expect("dropdown")
+        .clone();
+    let col = dropdown.rect.col + dropdown.rect.width * 0.5;
+    let row = dropdown.rect.row + dropdown.rect.height * 0.5;
+    let open = |editor: &mut Editor| {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            editor.handle_mouse_precise(
+                mouse_event(kind, col.floor() as u16, row.floor() as u16),
+                0,
+                0,
+                30,
+                20,
+                col,
+                row,
+            );
+        }
+        assert!(crate::widget_render::dropdown::is_dropdown_open(dropdown.widget_id));
+    };
+    let key = |editor: &mut Editor, code| editor.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    let get = |editor: &mut Editor, name: &str| editor.runtime.eval_str(name).unwrap();
+
+    open(&mut editor);
+    key(&mut editor, KeyCode::Esc);
+    assert_eq!(get(&mut editor, "cancels"), Some(Value::Number(0.0)), "nothing previewed");
+
+    open(&mut editor);
+    key(&mut editor, KeyCode::Down);
+    assert_eq!(get(&mut editor, "shown"), Some(Value::String("Bell".into())));
+    key(&mut editor, KeyCode::Down);
+    assert_eq!(get(&mut editor, "shown"), Some(Value::String("Pad".into())));
+    key(&mut editor, KeyCode::Down);
+    assert_eq!(
+        get(&mut editor, "shown"),
+        Some(Value::String("Pad".into())),
+        "the footer action is not previewed"
+    );
+    key(&mut editor, KeyCode::Esc);
+    assert_eq!(get(&mut editor, "cancels"), Some(Value::Number(1.0)));
+    assert_eq!(get(&mut editor, "picked"), Some(Value::String(String::new())));
+
+    open(&mut editor);
+    key(&mut editor, KeyCode::Down);
+    key(&mut editor, KeyCode::Enter);
+    assert_eq!(get(&mut editor, "picked"), Some(Value::String("Bell".into())));
+    assert_eq!(get(&mut editor, "cancels"), Some(Value::Number(1.0)), "a pick keeps the preview");
+}
+
 /// A `:filterable` menu-button (an add-something trigger with no selected
 /// value) takes typed text the same way a filterable dropdown does.
 #[test]
