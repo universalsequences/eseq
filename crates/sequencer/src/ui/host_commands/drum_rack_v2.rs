@@ -167,11 +167,27 @@ pub(super) fn handle(
                 .or_else(|| group_name(app, group_id))
                 .unwrap_or_else(|| "Kit".to_string());
             let overwrite = extract_bool_from_payload(&payload, "overwrite");
+            // `:color` puts the kit in that collection, and then a taken name
+            // gets a number instead of an error (the mixer's one-click save).
+            let color = extract_usize_from_payload(&payload, "color");
+            let name = if color.is_some() && !overwrite {
+                crate::collections::unused_name(&name, |candidate| {
+                    sequencer::project::kit_preset_path(candidate).exists()
+                })
+            } else {
+                name
+            };
             // The scene checklist (§7.2). Absent/empty = today's kit: pads and
             // bus chain only, no clips.
             let scenes = crate::state_values::extract_usize_list_from_payload(&payload, "scenes");
             match app.save_rack_as_kit(group_id, &name, overwrite, &scenes) {
                 Ok((path, warnings)) => {
+                    if let Some(color) = color {
+                        crate::collections::set_color(
+                            &format!("kit:{}", path.to_string_lossy()),
+                            Some(color as u8),
+                        );
+                    }
                     let rt = editor.runtime_mut();
                     record_kit_presets();
                     rt.run_reactive_cycle();

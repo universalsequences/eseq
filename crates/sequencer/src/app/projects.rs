@@ -3068,6 +3068,17 @@ impl App {
         crate::project::save_sound_preset(preset_name, &sound).map_err(|error| error.to_string())
     }
 
+    /// Saves `track` as it stands (instrument, insert chain, voice settings)
+    /// as the Sound `name`, replacing a Sound of that name.
+    pub fn save_track_as_sound(&mut self, track: usize, name: &str) -> Result<PathBuf, String> {
+        if name.trim().is_empty() {
+            return Err("A Sound needs a name".to_string());
+        }
+        let sound =
+            self.capture_track_as_container_preset(track, name, Vec::new(), String::new())?;
+        crate::project::save_sound_preset(name, &sound).map_err(|error| error.to_string())
+    }
+
     /// Capture current authoring state for an isolated export without saving the
     /// project, assigning a name, or marking the edit history as saved.
     pub fn capture_export_project(&mut self) -> Result<ProjectFile, String> {

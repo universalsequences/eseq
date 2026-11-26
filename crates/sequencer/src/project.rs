@@ -4124,6 +4124,51 @@ pub fn save_kit_preset(name: &str, kit: &ProjectKitPreset) -> std::io::Result<Pa
     Ok(path)
 }
 
+/// Renames a saved Sound or kit of the user's own: its file and the name
+/// inside it. Factory files, and a name another file already has, are
+/// refused. Returns the new path.
+pub fn rename_user_preset(path: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let refuse = |kind, message: String| Err(std::io::Error::new(kind, message));
+    let name = name.trim();
+    if name.is_empty() {
+        return refuse(std::io::ErrorKind::InvalidInput, "A name is needed".to_string());
+    }
+    let paths = crate::app_paths::app_paths();
+    let parent = path.parent().unwrap_or(Path::new(""));
+    if parent != paths.sounds_dir() && parent != paths.user_kits_dir() {
+        return refuse(
+            std::io::ErrorKind::PermissionDenied,
+            "Factory Sounds and kits cannot be renamed".to_string(),
+        );
+    }
+    rename_preset_file(path, name)
+}
+
+/// [`rename_user_preset`] without the check that the file is the user's.
+fn rename_preset_file(path: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let refuse = |kind, message: String| Err(std::io::Error::new(kind, message));
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or("sound");
+    let target = parent.join(format!("{}.{extension}", sanitize_project_name(name)));
+    if target != path && target.exists() {
+        return refuse(std::io::ErrorKind::AlreadyExists, format!("'{name}' already exists"));
+    }
+    let mut json: serde_json::Value = read_kit_json(path)?;
+    match json.get_mut("metadata").and_then(|metadata| metadata.as_object_mut()) {
+        Some(metadata) => {
+            metadata.insert("name".to_string(), serde_json::Value::String(name.to_string()));
+        }
+        None => {
+            return refuse(std::io::ErrorKind::InvalidData, format!("{} has no metadata", path.display()));
+        }
+    }
+    std::fs::write(&target, json.to_string())?;
+    if target != path {
+        std::fs::remove_file(path)?;
+    }
+    Ok(target)
+}
+
 pub fn load_kit_preset(path: &Path) -> std::io::Result<ProjectKitPreset> {
     read_kit_json(path)
 }
@@ -5022,6 +5067,25 @@ mod tests {
     /// eseq-2k9p.25.1: Sounds (like kits) merge a read-only factory tree with
     /// the user tier. Factory entries lead, a missing factory dir is empty,
     /// the user dir is created, and foreign extensions are ignored.
+    #[test]
+    fn renaming_a_preset_moves_the_file_and_the_name_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("Bass.sound");
+        std::fs::write(&old, r#"{"version":1,"metadata":{"name":"Bass","tags":["x"]},"track":{}}"#).unwrap();
+        std::fs::write(dir.path().join("Taken.sound"), "{}").unwrap();
+
+        let taken = rename_preset_file(&old, "Taken").unwrap_err();
+        assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(old.exists(), "a refused rename leaves the file");
+
+        let new = rename_preset_file(&old, "Sub Bass").unwrap();
+        assert_eq!(new, dir.path().join(format!("{}.sound", sanitize_project_name("Sub Bass"))));
+        assert!(!old.exists());
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&new).unwrap()).unwrap();
+        assert_eq!(json["metadata"]["name"], "Sub Bass");
+        assert_eq!(json["metadata"]["tags"][0], "x", "the rest of the file is kept");
+    }
+
     #[test]
     fn factory_and_user_presets_merge_factory_first() {
         let root = tempfile::tempdir().expect("tempdir");

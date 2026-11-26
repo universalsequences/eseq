@@ -6890,6 +6890,23 @@ pub(crate) fn init_runtime(
             _ => false,
         }))
     });
+    runtime.register_native("seq-collection-color", move |args, _ctx| {
+        let color = match args.first() {
+            Some(Value::String(key)) => super::collections::color_of(key),
+            _ => None,
+        };
+        Ok(Value::Number(color.map_or(-1.0, f64::from)))
+    });
+    runtime.register_native("seq-set-collection-color", move |args, _ctx| {
+        match (args.first(), args.get(1)) {
+            (Some(Value::String(key)), Some(Value::Number(color))) if !key.is_empty() => {
+                let color = (*color >= 0.0).then_some(*color as u8);
+                super::collections::set_color(key, color);
+                Ok(Value::Nil)
+            }
+            _ => Err("seq-set-collection-color expects a key and a color index".to_string()),
+        }
+    });
     runtime.register_native("seq-audio-effect-tree", move |args, _ctx| {
         let query = match args.first() {
             Some(Value::String(s)) => s.as_str(),
@@ -8116,6 +8133,16 @@ fn document_metal_seq_natives(runtime: &mut Runtime) {
             "seq-favorite-instrument?",
             "(seq-favorite-instrument? favorite-id)",
             "True when the saved instrument with that canonical id is favorited.",
+        ),
+        (
+            "seq-collection-color",
+            "(seq-collection-color key)",
+            "The track-palette color index of the collection the browser item `key` (\"sound:<path>\", \"kit:<path>\") is in, or -1 for none.",
+        ),
+        (
+            "seq-set-collection-color",
+            "(seq-set-collection-color key color)",
+            "Put the browser item `key` in the collection of track-palette color `color` (persisted in collections.json); a negative color takes it out.",
         ),
         (
             "seq-audio-effect-tree",

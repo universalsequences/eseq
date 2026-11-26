@@ -391,6 +391,70 @@ pub(super) fn handle(
                 )),
             }
         }
+        // `{:track :name :color}`: the track as it stands becomes a Sound in
+        // the collection of that palette color. A taken name gets a number,
+        // so this never asks and never replaces a Sound.
+        "save-track-to-collection" => {
+            let track = extract_usize_from_payload(&payload, "track")
+                .or_else(|| current_track_for_app(&mut app, &current_track));
+            let name = extract_string_from_payload(&payload, "name")
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "Sound".to_string());
+            let color = extract_usize_from_payload(&payload, "color");
+            let Some(track) = track else {
+                editor.handle_host_event(HostEvent::Status(
+                    "save-track-to-collection needs a track".to_string(),
+                ));
+                return;
+            };
+            let sounds_dir = sequencer::app_paths::app_paths().sounds_dir();
+            let name = crate::collections::unused_name(&name, |candidate| {
+                let file = sequencer::project::sanitize_project_name(candidate);
+                sounds_dir.join(format!("{file}.sound")).exists()
+            });
+            match app.save_track_as_sound(track, &name) {
+                Ok(path) => {
+                    if let Some(color) = color {
+                        crate::collections::set_color(
+                            &format!("sound:{}", path.to_string_lossy()),
+                            Some(color as u8),
+                        );
+                    }
+                    let rt = editor.runtime_mut();
+                    record_preset_listings();
+                    rt.run_reactive_cycle();
+                    editor.refresh_runtime_side_effects();
+                    editor.handle_host_event(HostEvent::Status(format!("Saved Sound '{name}'")));
+                }
+                Err(error) => editor.handle_host_event(HostEvent::Status(format!(
+                    "Could not save the Sound: {error}"
+                ))),
+            }
+        }
+        // `{:path :name :kind}`: rename a saved Sound or kit (`:kind` is
+        // "sound" or "kit"); its collection color goes with it.
+        "rename-preset" => {
+            let path = extract_string_from_payload(&payload, "path").unwrap_or_default();
+            let name = extract_string_from_payload(&payload, "name").unwrap_or_default();
+            let kind = extract_string_from_payload(&payload, "kind").unwrap_or_else(|| "sound".into());
+            match sequencer::project::rename_user_preset(std::path::Path::new(&path), &name) {
+                Ok(renamed) => {
+                    crate::collections::move_key(
+                        &format!("{kind}:{path}"),
+                        &format!("{kind}:{}", renamed.to_string_lossy()),
+                    );
+                    let rt = editor.runtime_mut();
+                    record_preset_listings();
+                    rt.run_reactive_cycle();
+                    editor.refresh_runtime_side_effects();
+                    editor.handle_host_event(HostEvent::Status(format!("Renamed to '{}'", name.trim())));
+                }
+                Err(error) => editor.handle_host_event(HostEvent::Status(format!(
+                    "Could not rename: {error}"
+                ))),
+            }
+        }
         "load-project" => {
             let requested_name = if let Value::Map(ref map) = payload {
                 map.get("name").and_then(|cell| match &*cell.borrow() {
