@@ -1,5 +1,5 @@
 {
   "version": 1,
   "run_mode": "instrument",
-  "deprecated": true
+  "deprecated": false
 }
