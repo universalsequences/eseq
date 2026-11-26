@@ -70,7 +70,7 @@
   (scope :key "analyzer-scope"
     :source src :tap-point :post-fx
     :frames 16384 :window scope-window :trigger true
-    :line-width 1.7 :glow 0.7
+    :line-width 1.5 :smooth 2
     :height :fill
     :background-color plot-bg :waveform-color trace-color :grid-color grid-color))
 

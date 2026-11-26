@@ -299,14 +299,17 @@ pub fn nearest_note(hz: f32) -> Option<(String, i32)> {
 pub fn peak_readout_text(peak: SpectrumPeak, min_db: f32, max_db: f32) -> String {
     let db = (min_db + peak.level * (max_db - min_db) + HANN_COHERENT_GAIN_DB).min(max_db.max(0.0));
     let hz = if peak.hz >= 1000.0 {
-        format!("{:.3} kHz", peak.hz / 1000.0)
+        format!("{:>7.3} kHz", peak.hz / 1000.0)
     } else {
-        format!("{:.2} Hz", peak.hz)
+        format!("{:>8.2} Hz", peak.hz)
     };
-    match nearest_note(peak.hz) {
-        Some((note, cents)) => format!("{db:.1} dB | {hz} | {note} {cents:+} cents"),
-        None => format!("{db:.1} dB | {hz}"),
-    }
+    // Every field keeps its width whatever it reads, so in the readout's
+    // monospaced face nothing slides sideways as the peak moves.
+    let note = match nearest_note(peak.hz) {
+        Some((note, cents)) => format!("{note:<3} {cents:>+3} cents"),
+        None => " ".repeat(13),
+    };
+    format!("{db:>5.1} dB | {hz} | {note}")
 }
 
 /// Where the shader draws bin `bin` across the widget, 0..1: the inverse of
@@ -790,7 +793,9 @@ mod tests {
         assert_eq!(nearest_note(261.0), Some(("C4".to_string(), -4)));
         assert_eq!(nearest_note(0.0), None);
         let text = peak_readout_text(SpectrumPeak { bin: 7.1, level: 0.75, hz: 41.83 }, -72.0, 0.0);
-        assert_eq!(text, "-12.0 dB | 41.83 Hz | E1 +26 cents");
+        assert_eq!(text, "-12.0 dB |    41.83 Hz | E1  +26 cents");
+        let other = peak_readout_text(SpectrumPeak { bin: 7.1, level: 0.9, hz: 12543.9 }, -72.0, 0.0);
+        assert_eq!(text.chars().count(), other.chars().count(), "{text:?} vs {other:?}");
         let text = peak_readout_text(SpectrumPeak { bin: 7.1, level: 0.5, hz: 2500.0 }, -72.0, 0.0);
         assert!(text.contains("2.500 kHz") && text.contains("D#7"), "{text}");
     }
