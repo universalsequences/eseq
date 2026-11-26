@@ -29,6 +29,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "set-rack-slot-mute",
     "set-rack-slot-solo",
     "set-rack-slot-enabled",
+    "set-rack-enabled",
     "set-rack-slot-max-polyphony",
     "set-rack-slot-choke-group",
     "set-rack-slot-base-note",
@@ -1462,6 +1463,22 @@ pub(super) fn handle(
                         Ok(_) => rack_slot_strip_applied(ctx, StripControl::Enabled),
                         Err(error) => editor.handle_host_event(HostEvent::Status(format!(
                             "Could not switch the rack slot: {error}"
+                        ))),
+                    }
+                }
+            }
+        }
+        "set-rack-enabled" => {
+            // The rack header's dot: every slot of the rack, for every scene
+            // of the viewed bank, one undo step.
+            if let Value::Map(ref map) = payload {
+                if let Some(track) = map_usize(map, "track") {
+                    let value = map_bool(map, "value");
+                    let bank = super::scene_banks::scene_bank_id(&payload);
+                    match app.set_rack_enabled_in_bank_recorded(track, value, bank) {
+                        Ok(_) => rack_slot_strip_applied(ctx, StripControl::Enabled),
+                        Err(error) => editor.handle_host_event(HostEvent::Status(format!(
+                            "Could not switch the rack: {error}"
                         ))),
                     }
                 }
@@ -3078,6 +3095,36 @@ mod tests {
         h.dispatch("set-rack-slot-enabled", payload(true));
         assert!(slot_enabled(&h));
         assert!(published_enabled(&h));
+    }
+
+    /// The rack header's dot switches every slot at once, as one undo step.
+    #[test]
+    fn set_rack_enabled_switches_every_slot_in_one_undo_step() {
+        let mut h = RackHarness::new(HashSet::new());
+        let enabled = |h: &RackHarness| -> Vec<bool> {
+            h.state.latest_scheduler_snapshot().tracks[TRACK]
+                .rack_track.as_ref().unwrap().slots.iter().map(|slot| slot.enabled).collect()
+        };
+        let payload = |value: bool| {
+            let mut map: std::collections::HashMap<String, Rc<RefCell<Value>>> =
+                std::collections::HashMap::new();
+            map.insert("track".into(), Rc::new(RefCell::new(Value::Number(TRACK as f64))));
+            map.insert("value".into(), Rc::new(RefCell::new(Value::Bool(value))));
+            Value::Map(map.into_iter().collect())
+        };
+        h.state.publish_scheduler_snapshot();
+        let slots = enabled(&h).len();
+        assert!(slots > 0 && enabled(&h).iter().all(|on| *on));
+        let before = h.epochs();
+        h.dispatch("set-rack-enabled", payload(false));
+        assert_eq!(enabled(&h), vec![false; slots], "every slot is parked");
+        assert!(h.epochs().1 > before.1, "the rack header is structural: fx_epoch must bump");
+
+        assert!(matches!(app::edit::undo(&mut h.app), app::history::HistoryReplay::Applied(_)));
+        assert_eq!(enabled(&h), vec![true; slots], "one undo restores every slot");
+        assert!(matches!(app::edit::redo(&mut h.app), app::history::HistoryReplay::Applied(_)));
+        h.dispatch("set-rack-enabled", payload(true));
+        assert_eq!(enabled(&h), vec![true; slots]);
     }
 
     #[test]

@@ -708,6 +708,20 @@ impl SequencerState {
         .flatten()
     }
 
+    /// The stable ids of every live slot of `track`, in slot order (empty:
+    /// no rack there). Unassigned (0) ids are left out, as
+    /// `live_rack_slot_id` reads them.
+    pub fn live_rack_slot_ids(&self, track: usize) -> Vec<u64> {
+        self.pattern
+            .rack_tracks
+            .lock()
+            .unwrap()
+            .get(track)
+            .and_then(|rack| rack.as_ref())
+            .map(|rack| rack.slots.iter().map(|slot| slot.id).filter(|id| *id != 0).collect())
+            .unwrap_or_default()
+    }
+
     /// The stable id of live slot `slot_idx` of `track`. Pure: the funnels
     /// assign ids, so an unassigned (0) id is a bug and reads as `None`.
     pub fn live_rack_slot_id(&self, track: usize, slot_idx: usize) -> Option<u64> {
