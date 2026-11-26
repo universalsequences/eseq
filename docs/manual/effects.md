@@ -134,7 +134,7 @@ Most built-in effects are native code compiled into eseq and load instantly. Fil
 - **Slowdown**: rolling-buffer varispeed. It can drop the pitch, time-stretch in slices in the manner of an SP-303 sampler, or combine the two.
 - **DJ Mixer**: a live looper for performance. It captures a short loop, free or synced to a division from 1/16 to 2 bars, and plays it back at a variable speed, including reverse.
 
-Note: projects saved with the older **Delay**, **Multiverb** and **444 Compressor** effects still load and play them, but these effects are no longer offered in the browser. Str8 Delay, the multi-mode Reverb, and Compressor or Glue Compressor replace them.
+Note: projects saved with the older **Delay**, **Multiverb**, **444 Compressor** and **Glue Compressor** effects still load and play them, but these effects are no longer offered in the browser. Str8 Delay, the multi-mode Reverb, Compressor, and ES Compressor (whose Glue mode is the bus compressor) replace them.
 
 ## DGenLisp effects
 

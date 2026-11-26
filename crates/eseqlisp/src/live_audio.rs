@@ -145,6 +145,36 @@ pub fn clear_band_meter_frames() {
     band_meter_frames().clear();
 }
 
+/// How many readings a mix meter effect publishes at most.
+pub const MIX_METER_VALUES: usize = 76;
+
+/// The readings of one Loudness Meter or Band Analyzer effect instance, as
+/// its node lays them out (`sequencer::effects::mix_meter`): the `mix-meter`
+/// widget's `:mode` says which effect's layout to read them by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MixMeterFrame {
+    pub revision: u64,
+    pub values: [f32; MIX_METER_VALUES],
+}
+
+static MIX_METER_FRAMES: OnceLock<PaintResourceStore<MixMeterFrame>> = OnceLock::new();
+
+fn mix_meter_frames() -> &'static PaintResourceStore<MixMeterFrame> {
+    MIX_METER_FRAMES.get_or_init(PaintResourceStore::default)
+}
+
+pub fn publish_mix_meter_frame(key: impl Into<String>, frame: MixMeterFrame) {
+    mix_meter_frames().publish(key.into(), frame);
+}
+
+pub fn mix_meter_frame(key: &str) -> Option<MixMeterFrame> {
+    mix_meter_frames().get(key)
+}
+
+pub fn retain_mix_meter_frames(active_keys: &HashSet<String>) {
+    mix_meter_frames().retain(|key| active_keys.contains(key));
+}
+
 /// Live meter history for one compressor effect instance: fine-grained
 /// (output dB, gain-reduction dB) entries recorded by the DSP every `stride`
 /// samples, oldest first, plus the latest block meters.

@@ -1803,6 +1803,14 @@ impl App {
                 crate::effects::limiter::limiter_vtable(),
                 crate::effects::limiter::LIMITER_STATE_SIZE * std::mem::size_of::<f32>(),
             ),
+            "Loudness Meter" => (
+                crate::effects::mix_meter::loudness_meter_vtable(),
+                crate::effects::mix_meter::LOUDNESS_METER_STATE_SIZE * std::mem::size_of::<f32>(),
+            ),
+            "Band Analyzer" => (
+                crate::effects::mix_meter::band_analyzer_vtable(),
+                crate::effects::mix_meter::BAND_ANALYZER_STATE_SIZE * std::mem::size_of::<f32>(),
+            ),
             "Tape" => (
                 crate::effects::tape::tape_vtable(),
                 crate::effects::tape::TAPE_STATE_SIZE * std::mem::size_of::<f32>(),

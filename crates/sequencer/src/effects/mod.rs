@@ -30,6 +30,7 @@ pub(crate) mod gatepitch;
 pub mod panel_section;
 #[allow(dead_code)]
 pub(crate) mod limiter;
+pub mod mix_meter;
 pub mod multiverb;
 #[allow(dead_code)]
 pub mod ott;
@@ -2448,6 +2449,7 @@ mod tests {
             EffectDescriptor::builtin_insert_names(),
             &[
                 "444 Compressor",
+                "Band Analyzer",
                 "Chorus",
                 "Compressor",
                 "Delay",
@@ -2458,6 +2460,7 @@ mod tests {
                 "Filterbank",
                 "Glue Compressor",
                 "Limiter",
+                "Loudness Meter",
                 "Multiverb",
                 "OTT",
                 "Phaser-Flanger",
@@ -2474,6 +2477,7 @@ mod tests {
         assert_eq!(
             EffectDescriptor::listable_builtin_insert_names(),
             vec![
+                "Band Analyzer",
                 "Chorus",
                 "Compressor",
                 "Dimension",
@@ -2481,8 +2485,8 @@ mod tests {
                 "EQ8",
                 "Filter",
                 "Filterbank",
-                "Glue Compressor",
                 "Limiter",
+                "Loudness Meter",
                 "OTT",
                 "Phaser-Flanger",
                 "Reverb",
@@ -2496,6 +2500,7 @@ mod tests {
         assert_eq!(
             builtin_effect_names(),
             vec![
+                "Band Analyzer",
                 "Chorus",
                 "Compressor",
                 "Convolution Reverb",
@@ -2506,8 +2511,8 @@ mod tests {
                 "Filter",
                 "Filter Table",
                 "Filterbank",
-                "Glue Compressor",
                 "Limiter",
+                "Loudness Meter",
                 "OTT",
                 "Phaser-Flanger",
                 "Reverb",
@@ -3682,19 +3687,21 @@ impl EffectDescriptor {
 
     /// Built-ins that are still loadable but no longer offered in any
     /// add-effect picker: superseded by newer builtins (see `eseq-wyu`).
-    /// "444 Compressor" is replaced by "Compressor"/"Glue Compressor",
-    /// "Delay" by "Str8 Delay", and "Multiverb" by the multi-mode "Reverb"
+    /// "444 Compressor" is replaced by "Compressor", and "Glue Compressor" by
+    /// "ES Compressor", whose Glue mode is the closer model of a bus
+    /// compressor. "Delay" is replaced by "Str8 Delay", and "Multiverb" by the multi-mode "Reverb"
     /// (its plate and hall tanks moved there; quad and mod stay loadable only
     /// through saved Multiverb slots). "Roar" is hidden in favour of the
     /// single-stage "Saturator", which runs the same engine and curves.
     pub const RETIRED_BUILTIN_INSERT_NAMES: &'static [&'static str] =
-        &["444 Compressor", "Delay", "Multiverb", "Roar"];
+        &["444 Compressor", "Delay", "Glue Compressor", "Multiverb", "Roar"];
 
     /// Every built-in insert that can be instantiated, including retired ones.
     /// User-facing pickers want [`Self::listable_builtin_insert_names`].
     pub fn builtin_insert_names() -> &'static [&'static str] {
         &[
             "444 Compressor",
+            "Band Analyzer",
             "Chorus",
             "Compressor",
             "Delay",
@@ -3705,6 +3712,7 @@ impl EffectDescriptor {
             "Filterbank",
             "Glue Compressor",
             "Limiter",
+            "Loudness Meter",
             "Multiverb",
             "OTT",
             "Phaser-Flanger",
@@ -3785,6 +3793,8 @@ impl EffectDescriptor {
             "Compressor" => Some(Self::builtin_compressor()),
             "OTT" => Some(Self::builtin_ott()),
             "Limiter" => Some(Self::builtin_limiter()),
+            "Loudness Meter" => Some(Self::builtin_loudness_meter()),
+            "Band Analyzer" => Some(Self::builtin_band_analyzer()),
             "Tape" => Some(Self::builtin_tape()),
             "Filterbank" => Some(Self::builtin_filterbank()),
             _ => None,
@@ -8414,6 +8424,74 @@ impl EffectDescriptor {
             tensor_params: Vec::new(),
             params,
         })
+    }
+
+    fn meter_param(name: &str, (min, max, default): (f32, f32, f32), kind: ParamKind, scaling: ParamScaling, index: usize) -> ParamDescriptor {
+        ParamDescriptor {
+            name: name.to_string(),
+            min,
+            max,
+            default,
+            kind,
+            scaling,
+            node_param_idx: index as u32,
+            node_param_span: 1,
+            percent_ratio: false,
+            host_control: None,
+            ui_metadata: None,
+        }
+    }
+
+    fn meter_effect(name: &str, params: Vec<ParamDescriptor>) -> Self {
+        Self::new(EffectDescriptorData {
+            name: name.to_string(),
+            input_channels: 2,
+            output_channels: 2,
+            instrument_modulators: Vec::new(),
+            declared_latency_samples: Some(0),
+            instrument_modulation_targets: Vec::new(),
+            tensor_params: Vec::new(),
+            params,
+        })
+    }
+
+    /// Pass-through meter: momentary, short-term and integrated loudness,
+    /// loudness range and true peak of whatever it sits on.
+    pub fn builtin_loudness_meter() -> Self {
+        use crate::effects::mix_meter::{LOUDNESS_METER_NAME, LOUDNESS_PARAM_RESET, LOUDNESS_PARAM_TARGET, PARAM_ENABLED};
+        Self::meter_effect(
+            LOUDNESS_METER_NAME,
+            vec![
+                Self::enabled_param(PARAM_ENABLED as u32, 1.0),
+                Self::meter_param("reset", (0.0, 1.0, 0.0), ParamKind::Boolean, ParamScaling::Linear, LOUDNESS_PARAM_RESET),
+                Self::meter_param(
+                    "target",
+                    (-36.0, -6.0, -14.0),
+                    ParamKind::Continuous { unit: Some("LUFS".to_string()) },
+                    ParamScaling::Linear,
+                    LOUDNESS_PARAM_TARGET,
+                ),
+            ],
+        )
+    }
+
+    /// Pass-through meter: third-octave band levels and how wide each
+    /// region of the spectrum is.
+    pub fn builtin_band_analyzer() -> Self {
+        use crate::effects::mix_meter::{BANDS_PARAM_TIME, BAND_ANALYZER_NAME, PARAM_ENABLED};
+        Self::meter_effect(
+            BAND_ANALYZER_NAME,
+            vec![
+                Self::enabled_param(PARAM_ENABLED as u32, 1.0),
+                Self::meter_param(
+                    "time",
+                    (0.1, 10.0, 1.0),
+                    ParamKind::Continuous { unit: Some("s".to_string()) },
+                    ParamScaling::Exponential,
+                    BANDS_PARAM_TIME,
+                ),
+            ],
+        )
     }
 
     /// General-purpose lookahead limiter.

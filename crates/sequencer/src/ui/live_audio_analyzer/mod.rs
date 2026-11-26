@@ -12,6 +12,7 @@ use eseqlisp::widget_render::live_audio::{LiveAudioSourceSelector, TapPoint};
 use eseqlisp::widget_render::multiband_meter::{collect_band_meter_requests, BandMeterRequest};
 use eseqlisp::widget_render::device_meter::collect_device_meter_sources;
 use eseqlisp::widget_render::gate_led::collect_gate_led_requests;
+use eseqlisp::widget_render::mix_meter::collect_mix_meter_requests;
 use eseqlisp::widget_render::roar_shaper::collect_roar_meter_requests;
 use eseqlisp::widget_render::scope::{collect_scope_requests, ScopeRequest};
 use eseqlisp::widget_render::spectrogram::{collect_spectrogram_requests, SpectrogramRequest};
@@ -63,6 +64,36 @@ struct TapNode {
     source_node: i32,
     ring_frames: usize,
     state: Vec<f32>,
+}
+
+/// Read the readings at the head of a Loudness Meter or Band Analyzer node's
+/// state and publish them for its `mix-meter` widget; whether they moved.
+fn publish_mix_meter(lg: LiveGraphPtr, node_id: i32, data_key: &str) -> bool {
+    use eseqlisp::live_audio::{mix_meter_frame, publish_mix_meter_frame, MixMeterFrame, MIX_METER_VALUES};
+    use sequencer::effects::mix_meter::{BAND_ANALYZER_STATE_SIZE, DISPLAY_START, HEAD_FLOATS, LOUDNESS_METER_STATE_SIZE};
+    // Either effect may be behind the widget: room for the larger state.
+    let mut state = vec![0.0f32; LOUDNESS_METER_STATE_SIZE.max(BAND_ANALYZER_STATE_SIZE)];
+    let mut state_size = 0usize;
+    let copied = unsafe {
+        audiograph::get_node_state_into(
+            lg.0,
+            node_id,
+            state.as_mut_ptr().cast(),
+            state.len() * std::mem::size_of::<f32>(),
+            &mut state_size as *mut usize,
+        )
+    };
+    if !copied || state_size < HEAD_FLOATS * std::mem::size_of::<f32>() {
+        return false;
+    }
+    let mut values = [0.0f32; MIX_METER_VALUES];
+    values.copy_from_slice(&state[DISPLAY_START..DISPLAY_START + MIX_METER_VALUES]);
+    let last = mix_meter_frame(data_key);
+    let moved = last.map_or(true, |last| last.values.iter().zip(&values).any(|(before, now)| (before - now).abs() > 0.05));
+    if moved {
+        publish_mix_meter_frame(data_key, MixMeterFrame { revision: last.map_or(1, |last| last.revision + 1), values });
+    }
+    moved
 }
 
 /// One watched multiband-dynamics effect node whose state meters feed a
@@ -189,6 +220,17 @@ impl LiveAudioAnalyzerManager {
             // Filterbank gate LEDs read their effect node's state meter tail
             // over the same watchlist path, keyed `filterbank-meter:`.
             for request in collect_gate_led_requests(layout.as_ref()) {
+                meter_requests
+                    .entry(request.data_key.clone())
+                    .or_insert(BandMeterRequest {
+                        data_key: request.data_key,
+                        source: request.source,
+                    });
+            }
+            // Loudness Meter and Band Analyzer displays read the head of their
+            // effect node's state over the same watchlist path, keyed
+            // `mix-meter:`.
+            for request in collect_mix_meter_requests(layout.as_ref()) {
                 meter_requests
                     .entry(request.data_key.clone())
                     .or_insert(BandMeterRequest {
@@ -443,6 +485,7 @@ impl LiveAudioAnalyzerManager {
             }
         }
         eseqlisp::live_audio::retain_band_meter_frames(&requests.keys().cloned().collect());
+        eseqlisp::live_audio::retain_mix_meter_frames(&requests.keys().cloned().collect());
 
         for (data_key, request) in requests {
             let Some(node_id) = resolve_effect_node(app, &request.source) else {
@@ -480,6 +523,10 @@ impl LiveAudioAnalyzerManager {
             let Some(node) = self.meter_nodes.get_mut(&data_key) else {
                 continue;
             };
+            if data_key.starts_with("mix-meter:") {
+                changed |= publish_mix_meter(self.lg, node.node_id, &data_key);
+                continue;
+            }
             let is_roar = data_key.starts_with("roar-meter:");
             let is_filterbank = data_key.starts_with("filterbank-meter:");
             let state_len = if is_roar {

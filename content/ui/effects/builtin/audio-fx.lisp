@@ -23,6 +23,7 @@
 (import eseq.effects.builtin.filter-table :as ft)
 (import eseq.effects.builtin.filterbank :as fb)
 (import eseq.effects.builtin.es-compressor :as esc)
+(import eseq.effects.builtin.mix-meters :as mm)
 
 (export builtin-audio-fx-ui)
 
@@ -83,4 +84,8 @@
                         (fb/panel fx)
                         (if (= (get fx :name) "ES Compressor")
                           (esc/es-compressor-ui fx)
-                          false)))))))))))))))))))))))
+                          (if (= (get fx :name) "Loudness Meter")
+                            (mm/loudness-meter-ui fx)
+                            (if (= (get fx :name) "Band Analyzer")
+                              (mm/band-analyzer-ui fx)
+                              false)))))))))))))))))))))))))

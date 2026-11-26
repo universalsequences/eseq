@@ -71,6 +71,7 @@ pub const BUILTIN_WIDGET_NAMES: &[&str] = &[
     "roar-shaper",
     "roar-filter",
     "gate-led",
+    "mix-meter",
     "device-meter",
     "scroll",
     "tree",
