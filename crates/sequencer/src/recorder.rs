@@ -24,6 +24,8 @@ pub struct MasterRecorder {
     dropped_blocks: AtomicUsize,
     state: Mutex<RecorderState>,
     history: Option<MasterHistory>,
+    /// The project the running take is played from; names its file.
+    take_project: Mutex<Option<String>>,
 }
 
 /// Always-on stereo ring of the master output (SP-404 style resampling).
@@ -106,7 +108,19 @@ impl MasterRecorder {
                 samples: Vec::new(),
             }),
             history: None,
+            take_project: Mutex::new(None),
         }
+    }
+
+    /// Name the project the running take is played from, for its file name.
+    pub fn set_take_project(&self, project: Option<String>) {
+        if let Ok(mut slot) = self.take_project.lock() {
+            *slot = project;
+        }
+    }
+
+    pub fn take_project(&self) -> Option<String> {
+        self.take_project.lock().ok().and_then(|slot| slot.clone())
     }
 
     /// A recorder that also keeps the last `window` of master output for
@@ -210,16 +224,55 @@ pub fn resolve_recording_path(input: &str) -> PathBuf {
 }
 
 pub fn default_recording_name() -> String {
-    let secs = std::time::SystemTime::now()
+    recording_file_name(None)
+}
+
+/// A take's file name: the project it was played from and the local wall
+/// clock, `Song 2026-11-25 14.03.22.wav`. An unsaved project is `Untitled`.
+pub fn recording_file_name(project: Option<&str>) -> String {
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|dur| dur.as_secs())
         .unwrap_or(0);
-    format!("recording-{secs}.wav")
+    recording_file_name_at(project, now)
+}
+
+fn recording_file_name_at(project: Option<&str>, unix_secs: u64) -> String {
+    // Path separators and the colon (a separator in Finder) cannot be in a
+    // file name.
+    let title: String = project
+        .unwrap_or("")
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':') || c.is_control() { '-' } else { c })
+        .collect();
+    let title = title.trim().trim_start_matches('.');
+    let title = if title.is_empty() { "Untitled" } else { title };
+    let now = unix_secs as libc::time_t;
+    // SAFETY: localtime_r only writes the `tm` it is handed.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+        return format!("{title} {unix_secs}.wav");
+    }
+    format!(
+        "{title} {:04}-{:02}-{:02} {:02}.{:02}.{:02}.wav",
+        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_take_is_named_for_its_project_and_the_local_date() {
+        let name = recording_file_name_at(Some("My Song"), 1_795_000_000);
+        let rest = name.strip_prefix("My Song 20").expect(&name);
+        // `YY-MM-DD HH.MM.SS.wav`, whatever the local zone.
+        assert_eq!(rest.len(), "26-11-25 00.00.00.wav".len(), "{name}");
+        assert!(rest.ends_with(".wav"), "{name}");
+        assert!(recording_file_name_at(None, 0).starts_with("Untitled "));
+        assert!(recording_file_name_at(Some("a/b:c"), 0).starts_with("a-b-c "));
+    }
 
     fn stereo_ramp(from: usize, frames: usize) -> Vec<f32> {
         (from..from + frames).flat_map(|i| [i as f32, -(i as f32)]).collect()

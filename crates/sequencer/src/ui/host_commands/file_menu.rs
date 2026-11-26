@@ -5,6 +5,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "project-new-request",
     "project-quit-confirmed",
     "app-quit-request",
+    "master-recording-started",
     "master-recording-saved",
     "reveal-path",
     "open-help",
@@ -223,6 +224,11 @@ pub(super) fn handle(
                     .runtime_mut()
                     .eval_str("(eseq.file-dialogs/open-unsaved-prompt)")
                     .map_err(|e| format!("{e:?}"))?;
+            }
+            // A take began: its file is named for the project it is played
+            // from.
+            "master-recording-started" => {
+                app.master_recorder.set_take_project(app.current_project_name.clone());
             }
             // The WAV transport button finished a take: keep the toast up
             // until dismissed, with a link to the file.

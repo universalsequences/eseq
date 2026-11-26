@@ -1884,6 +1884,13 @@ fn toggle_master_recording_native(
             payload: Value::String(path.to_string_lossy().into_owned()),
         });
     }
+    if active {
+        // The host knows the project's name; it labels the take with it.
+        ctx.enqueue_command(HostCommand::Custom {
+            name: "master-recording-started".to_string(),
+            payload: Value::Nil,
+        });
+    }
     Ok(Value::Bool(active))
 }
 
@@ -1949,7 +1956,9 @@ fn toggle_master_recording_capture_in(
         };
         master_recording.store(false, Ordering::Release);
 
-        let path = recordings_dir.join(sequencer::recorder::default_recording_name());
+        let path = recordings_dir.join(sequencer::recorder::recording_file_name(
+            master_recorder.take_project().as_deref(),
+        ));
         sequencer::recorder::save_recording_wav(&path, &take)
             .map_err(|error| format!("Failed to save master recording: {error}"))?;
         Ok((

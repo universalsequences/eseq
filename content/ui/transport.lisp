@@ -661,6 +661,23 @@
       (sdf/fill (sdf/circle 0.4)
         (material :color fg-col)))))
 
+;; The master recorder's light: a plain dot, red while the performance is
+;; being written to a WAV file.
+(defwidget master-rec-icon
+  :width 1.2 :height 1.2
+  :paint-margin 0.2
+  :state (active)
+  :shader
+  (sdf/fill (sdf/circle 0.78)
+    (material :color (if (= active 1) (rgba 0.93 0.18 0.16 1) :fg-muted))))
+
+;; The dot as a button: click starts and stops the master WAV recording.
+(def master-record-button (key)
+  (subtree :key key
+    (box :debug-name key :width 1.2 :v-align :center
+      :on-click |x y r| (toggle! master.recording)
+      (master-rec-icon :width 1.2 :height 1.2 :active #'master.recording))))
+
 ;; A label field the host has not published yet reads "": show its default.
 (def label-or (text default) (if (= text "") default text))
 (def launch-quantize () (label-or transport.launch-quantize "off"))
@@ -1253,7 +1270,8 @@
 ;; transport shows them bare).
 (def transport-meter-readouts ()
     (h-stack :align :center :gap 0.3
-      (box :width 1.2)
+      (box :width 0.8)
+      (master-record-button "transport-master-record-dot")
       (v-stack :gap 0.08 :padding 0.05
         (label "L"
           :font-size 5 :width 0.9
@@ -1621,6 +1639,7 @@
 ;; cell each.
 (def titlebar-meter-cells ()
   (list
+    (bar-cell (master-record-button "titlebar-master-record"))
     (bar-cell
       (h-stack (box :width 0.1)
       (v-stack :gap 0.12
