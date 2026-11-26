@@ -3812,6 +3812,34 @@ pub(crate) fn init_runtime(
         Ok(Value::Number(val as f64))
     });
 
+    // seq-track-step-param-stored — (seq-track-step-param-stored track step
+    // :param): the value the pattern holds, read now. A step's kind field
+    // shows the live print latch instead on the step the step panel edits
+    // (`shown_step_param`), so a view of every step's own value (the step
+    // param grid) reads that one step here while a print is held.
+    let st = state.clone();
+    runtime.register_native("seq-track-step-param-stored", move |args, _ctx| {
+        let (
+            Some(Value::Number(track)),
+            Some(Value::Number(step)),
+            Some(Value::Keyword(param_name)),
+        ) = (args.first(), args.get(1), args.get(2))
+        else {
+            return Err("seq-track-step-param-stored: expected (track step :param)".into());
+        };
+        let (track, step) = (*track as usize, *step as usize);
+        if track >= st.active_track_count() || step >= MAX_STEPS {
+            return Err(format!(
+                "seq-track-step-param-stored: track {track} step {step} out of range"
+            )
+            .into());
+        }
+        let Some(param) = step_param_named(param_name) else {
+            return Err(format!("seq-track-step-param-stored: unknown param :{param_name}").into());
+        };
+        Ok(Value::Number(f64::from(st.pattern.step_data[track].get(step, param))))
+    });
+
     // seq-print-step-param — live step-param printing (bead eseq-jc9): same
     // signature as seq-set-step-param, but while playing+recording the value
     // latches into print mode and lands on the steps the scheduler plays
@@ -7808,6 +7836,11 @@ fn document_metal_seq_natives(runtime: &mut Runtime) {
             "seq-set-track-step-param",
             "(seq-set-track-step-param track step :param value)",
             "Set one step's parameter (:velocity, :duration, :transpose, …) on any track.",
+        ),
+        (
+            "seq-track-step-param-stored",
+            "(seq-track-step-param-stored track step :param)",
+            "The value the pattern holds for one step's parameter, read now (a step's field shows a held print latch instead on the edit step).",
         ),
         (
             "seq-set-effect-param",

@@ -2,6 +2,10 @@
 //! registers on its Lisp runtime; the panel stubs each one.
 
 pub const APP_NATIVES: &[&str] = &[
+    ");
+                    let mut before = pieces.next().unwrap_or_default();
+                    for rest in pieces {
+                        // `",
     "__defscene-register",
     "__defscene-resolve",
     "__defscene-set",
@@ -14,6 +18,9 @@ pub const APP_NATIVES: &[&str] = &[
     "__process-state-set!",
     "__register-accumulator-preview",
     "__register-midi-fx-preview",
+    "` inside a string literal (this
+                        // test) is not a registration.
+                        let quoted = std::mem::replace(&mut before, rest).ends_with('",
     "agent/accept",
     "agent/artifact",
     "agent/cancel",
@@ -61,10 +68,10 @@ pub const APP_NATIVES: &[&str] = &[
     "seq-arrangement-action",
     "seq-arrangement-empty-take-create",
     "seq-arrangement-pattern",
-    "seq-audio-effect-tree",
     "seq-audio-drag-preview",
     "seq-audio-drag-preview-clear",
     "seq-audio-drag-preview-generation",
+    "seq-audio-effect-tree",
     "seq-audio-file-seconds",
     "seq-bar-transpose",
     "seq-bind-process-port",
@@ -113,16 +120,17 @@ pub const APP_NATIVES: &[&str] = &[
     "seq-remove-process-slot",
     "seq-resize-drum-rack-patterns",
     "seq-sample-browser",
+    "seq-sample-filter-source",
     "seq-sample-import-add-batch-tag",
     "seq-sample-import-add-selection-tag",
     "seq-sample-import-add-tag",
     "seq-sample-import-open?",
     "seq-sample-import-remove-batch-tag",
-    "seq-sample-import-set-packs",
     "seq-sample-import-remove-selection-tag",
     "seq-sample-import-remove-tag",
     "seq-sample-import-select",
     "seq-sample-import-selection",
+    "seq-sample-import-set-packs",
     "seq-sample-import-set-title",
     "seq-sample-import-stage",
     "seq-sample-import-summary",
@@ -130,7 +138,6 @@ pub const APP_NATIVES: &[&str] = &[
     "seq-sample-import-tree",
     "seq-sample-packs",
     "seq-sample-region",
-    "seq-sample-filter-source",
     "seq-sample-source",
     "seq-sample-source-kinds",
     "seq-sample-sources",
@@ -207,6 +214,7 @@ pub const APP_NATIVES: &[&str] = &[
     "seq-toggle-track-step",
     "seq-track-is-rack?",
     "seq-track-step-active?",
+    "seq-track-step-param-stored",
     "seq-tuning",
     "seq-unbind-process-port",
     "seq-unpublish-sequencer",
