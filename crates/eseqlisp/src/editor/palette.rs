@@ -101,12 +101,17 @@ enum StageKind {
     Commands,
     /// Picking `command`'s next argument, after the `picked` ones.
     /// `(palette-prompt ...)`: the field takes free text; the rows are
-    /// actions that run when the field is empty.
+    /// actions that run when the field is empty. With `choices` (the first
+    /// rows), the highlighted row decides instead: a choice submits the text
+    /// with its value, an action runs.
     Text {
         title: String,
         placeholder: String,
         on_submit: Value,
         actions: Vec<Value>,
+        choices: Vec<Value>,
+        /// The first row is the submit button (`:submit-label`).
+        submit_row: bool,
     },
     Choices {
         command: String,
@@ -126,6 +131,11 @@ enum StageKind {
 struct Preview {
     original: Option<Value>,
     shown: Option<usize>,
+    /// The command declares `:revert`: abandoning calls it instead of
+    /// previewing `original`.
+    reverts: bool,
+    /// Some choice was previewed since the stage opened.
+    previewed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +154,7 @@ struct PaletteEntry {
     name: String,
     name_lower: String,
     icon: Option<String>,
+    swatch: Option<crate::backend::Color>,
     group: Option<String>,
     pinned: bool,
     /// `:pinned N`: in the home list's top block, by `N`.
@@ -174,6 +185,7 @@ impl PaletteEntry {
             label,
             name,
             icon: None,
+            swatch: None,
             group: None,
             pinned: false,
             pin_rank: None,
@@ -449,6 +461,7 @@ impl PaletteState {
                     header: true,
                     label: name.clone(),
                     icon: self.group_icons.get(name).cloned(),
+                    swatch: None,
                     detail: None,
                     shortcut: None,
                     submenu: false,
@@ -461,6 +474,7 @@ impl PaletteState {
                         header: false,
                         label: entry.label.clone(),
                         icon: entry.icon.clone(),
+                        swatch: entry.swatch,
                         detail: entry.detail.clone(),
                         shortcut: entry.shortcut.clone(),
                         submenu: entry.submenu,
@@ -853,7 +867,13 @@ impl Editor {
             Value::String(text) => !text.is_empty(),
             _ => true,
         });
-        let preview = (previews && restorable).then_some(Preview { original, shown: None });
+        let reverts = self.runtime.definition_header(&command).is_some_and(|header| header.revert.is_some());
+        let preview = (previews && (restorable || reverts)).then_some(Preview {
+            original,
+            shown: None,
+            reverts,
+            previewed: false,
+        });
         let kind = StageKind::Choices { command, prompt, picked, picked_labels, values, preview };
         let mut stage = Stage::new(kind, entries);
         stage.refilter(&[]);
@@ -942,6 +962,7 @@ impl Editor {
             return;
         }
         preview.shown = Some(idx);
+        preview.previewed = true;
         state.preview_due = false;
         state.previewed_at = Some(now);
         let (command, value) = (command.clone(), values[idx].clone());
@@ -1046,6 +1067,15 @@ impl Editor {
         let StageKind::Choices { command, values, preview: Some(preview), .. } = &stage.kind else {
             return;
         };
+        if preview.reverts {
+            if preview.previewed {
+                if let Err(error) = self.runtime.command_revert(command) {
+                    self.show_transient_message(format!("Error: {error}"));
+                }
+                self.refresh_runtime_side_effects();
+            }
+            return;
+        }
         let Some(original) = preview.original.clone() else {
             return;
         };
@@ -1129,9 +1159,29 @@ impl Editor {
                 self.call_lisp_handler_with_args(&command, &args);
             }
             (StageKind::Choices { .. }, None) => self.store_palette(state),
-            (StageKind::Text { on_submit, actions, .. }, selected) => {
+            (StageKind::Text { on_submit, actions, choices, submit_row, .. }, selected) => {
                 let input = stage.input.trim().to_string();
-                let output = if !input.is_empty() {
+                let row = selected.as_ref().and_then(|_| stage.selected_index());
+                let first_choice = usize::from(*submit_row);
+                let output = if *submit_row || !choices.is_empty() {
+                    match row {
+                        Some(0) if *submit_row => Some(crate::widget_render::EventOutput {
+                            callback: on_submit.clone(),
+                            args: vec![Value::String(input)],
+                        }),
+                        Some(row) if row - first_choice < choices.len() => {
+                            Some(crate::widget_render::EventOutput {
+                                callback: on_submit.clone(),
+                                args: vec![Value::String(input), choices[row - first_choice].clone()],
+                            })
+                        }
+                        Some(row) => Some(crate::widget_render::EventOutput {
+                            callback: actions[row - first_choice - choices.len()].clone(),
+                            args: Vec::new(),
+                        }),
+                        None => None,
+                    }
+                } else if !input.is_empty() {
                     Some(crate::widget_render::EventOutput {
                         callback: on_submit.clone(),
                         args: vec![Value::String(input)],
@@ -1157,16 +1207,26 @@ impl Editor {
         self.completion = None;
         self.minibuffer = None;
         command_palette::clear_hit_map();
-        let entries = prompt
-            .actions
-            .iter()
-            .map(|(label, _)| PaletteEntry::new(label.clone(), String::new(), true))
-            .collect();
+        let choice_rows = prompt.choices.iter().map(|choice| {
+            let mut entry = PaletteEntry::new(choice.label.clone(), String::new(), true);
+            entry.swatch = choice.swatch;
+            entry
+        });
+        let action_rows =
+            prompt.actions.iter().map(|(label, _)| PaletteEntry::new(label.clone(), String::new(), true));
+        let submit_row = prompt.submit_label.iter().map(|label| {
+            let mut entry = PaletteEntry::new(label.clone(), String::new(), true);
+            entry.shortcut = Some("⏎".to_string());
+            entry
+        });
+        let entries = submit_row.chain(choice_rows).chain(action_rows).collect();
         let kind = StageKind::Text {
             title: prompt.title,
             placeholder: prompt.placeholder,
             on_submit: prompt.on_submit,
             actions: prompt.actions.into_iter().map(|(_, action)| action).collect(),
+            choices: prompt.choices.into_iter().map(|choice| choice.value).collect(),
+            submit_row: prompt.submit_label.is_some(),
         };
         let mut stage = Stage::new(kind, entries);
         stage.refilter(&[]);
@@ -1531,6 +1591,82 @@ mod tests {
     }
 
     #[test]
+    fn a_text_prompt_with_choices_submits_the_text_and_the_highlighted_choice() {
+        let mut editor = palette_editor();
+        let open = |editor: &mut Editor| {
+            editor
+                .runtime_mut()
+                .eval_str(
+                    r#"(palette-prompt "Save" :placeholder "Kick"
+                         :on-submit (lambda (text color) (set! ran (list text color)))
+                         :choices (list (dict :label "Pink" :value 0 :swatch '(rgb 1 0 0.5)) (dict :label "Orange" :value 1))
+                         :actions (list (dict :label "Overwrite" :on-select (lambda () (set! ran "over")))))"#,
+                )
+                .unwrap();
+            editor.refresh_runtime_side_effects();
+        };
+        let picked = |editor: &Editor| ran(editor).map(|value| format!("{value:?}"));
+
+        open(&mut editor);
+        assert_eq!(labels(&editor), ["Pink", "Orange", "Overwrite"]);
+        let swatches: Vec<bool> =
+            editor.palette_frame().unwrap().rows.iter().map(|row| row.swatch.is_some()).collect();
+        assert_eq!(swatches, [true, false, false], "a choice's :swatch is its row's color chip");
+        type_text(&mut editor, "Sub");
+        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Enter));
+        assert!(!editor.palette_is_open());
+        assert_eq!(picked(&editor).as_deref(), Some("(\"Sub\" 1)"));
+
+        // No text: the choice still submits, with an empty name to default.
+        open(&mut editor);
+        editor.handle_key(key(KeyCode::Enter));
+        assert_eq!(picked(&editor).as_deref(), Some("(\"\" 0)"));
+
+        // An action row runs whatever was typed.
+        open(&mut editor);
+        type_text(&mut editor, "x");
+        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Enter));
+        assert_eq!(ran(&editor), Some(Value::String("over".into())));
+    }
+
+    #[test]
+    fn a_text_prompt_with_a_submit_row_submits_from_it_and_runs_actions_below() {
+        let mut editor = palette_editor();
+        let open = |editor: &mut Editor| {
+            editor
+                .runtime_mut()
+                .eval_str(
+                    r#"(palette-prompt "Save Preset" :placeholder "Bass" :submit-label "Save"
+                         :on-submit (lambda (text) (set! ran (str "save:" text)))
+                         :actions (list (dict :label "Overwrite Bass" :on-select (lambda () (set! ran "over")))))"#,
+                )
+                .unwrap();
+            editor.refresh_runtime_side_effects();
+        };
+        open(&mut editor);
+        let frame = editor.palette_frame().unwrap();
+        assert_eq!(labels(&editor), ["Save", "Overwrite Bass"]);
+        assert_eq!(frame.rows[0].shortcut.as_deref(), Some("⏎"));
+        type_text(&mut editor, "Sub");
+        editor.handle_key(key(KeyCode::Enter));
+        assert_eq!(ran(&editor), Some(Value::String("save:Sub".into())));
+
+        // The button submits an empty field too; the caller decides.
+        open(&mut editor);
+        editor.handle_key(key(KeyCode::Enter));
+        assert_eq!(ran(&editor), Some(Value::String("save:".into())));
+
+        open(&mut editor);
+        type_text(&mut editor, "x");
+        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Enter));
+        assert_eq!(ran(&editor), Some(Value::String("over".into())));
+    }
+
+    #[test]
     fn prefix_beats_word_start_beats_substring() {
         let prefix = substring_score("change theme", "chan").unwrap();
         let word = substring_score("change theme", "them").unwrap();
@@ -1713,6 +1849,43 @@ mod tests {
         editor.handle_key(key(KeyCode::Enter));
         assert_eq!(previewed(&editor), ["a"], "a kept pick is not reverted");
         assert_eq!(ran(&editor), Some(Value::String("a".into())));
+    }
+
+    #[test]
+    fn a_revert_command_previews_without_a_current_value_and_reverts_through_its_hook() {
+        let mut editor = palette_editor();
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(def reverts 0)
+                   (def pal-revert () (set! reverts (+ reverts 1)))
+                   (def pal-no-preset "")
+                   (def pal-preset (preset) :command "Load Preset" :prompt "Preset"
+                     :choices pal-themes :current pal-no-preset
+                     :preview pal-preview :revert pal-revert
+                     (set! ran preset))"#,
+            )
+            .unwrap();
+        let reverts = |editor: &Editor| editor.runtime().global_value("reverts");
+        editor.runtime_mut().eval_str(r#"(command-palette "pal-preset")"#).unwrap();
+        editor.refresh_runtime_side_effects();
+        editor.handle_key(key(KeyCode::Esc));
+        assert_eq!(reverts(&editor), Some(Value::Number(0.0)), "nothing previewed, nothing to revert");
+
+        editor.runtime_mut().eval_str(r#"(command-palette "pal-preset")"#).unwrap();
+        editor.refresh_runtime_side_effects();
+        editor.handle_key(key(KeyCode::Down));
+        assert_eq!(previewed(&editor), ["b"], "an empty :current still previews");
+        editor.handle_key(key(KeyCode::Esc));
+        assert_eq!(reverts(&editor), Some(Value::Number(1.0)));
+        assert_eq!(previewed(&editor), ["b"], "Esc reverts through :revert, not :preview");
+
+        editor.runtime_mut().eval_str(r#"(command-palette "pal-preset")"#).unwrap();
+        editor.refresh_runtime_side_effects();
+        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Enter));
+        assert_eq!(reverts(&editor), Some(Value::Number(1.0)), "a kept pick is not reverted");
+        assert_eq!(ran(&editor), Some(Value::String("b".into())));
     }
 
     fn two_step_editor() -> Editor {

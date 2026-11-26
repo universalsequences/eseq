@@ -1769,8 +1769,8 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
 
     runtime.register_native_with_docs(
         "palette-prompt",
-        "(palette-prompt title &key placeholder on-submit actions)",
-        "Open the command palette as a text prompt titled `title` (the badge in the field). Enter with text calls `on-submit` with it; Enter on an empty field runs the highlighted entry of `actions`, a list of (dict :label \"…\" :on-select (lambda () …)). `placeholder` is shown in the empty field, e.g. the current name for a rename. Esc closes it. Example: (palette-prompt \"Rename\" :placeholder name :on-submit (lambda (text) (rename! text)) :actions (list (dict :label \"Restore Default Title\" :on-select reset!)))",
+        "(palette-prompt title &key placeholder on-submit actions choices submit-label)",
+        "Open the command palette as a text prompt titled `title` (the badge in the field). Enter with text calls `on-submit` with it; Enter on an empty field runs the highlighted entry of `actions`, a list of (dict :label \"…\" :on-select (lambda () …)). `placeholder` is shown in the empty field, e.g. the current name for a rename. With `choices`, a list of (dict :label \"…\" :value v) shown above the actions (an optional :swatch color draws a chip before the label), the highlighted row decides instead: Enter on a choice calls `on-submit` with the text (\"\" when empty) and that choice's value, Enter on an action runs it. `submit-label` (e.g. \"Save\") adds a first row with that label, the prompt's button: Enter or a click on it calls `on-submit` with the text, empty or not, and the actions run only from their own rows. Esc closes it. Example: (palette-prompt \"Rename\" :placeholder name :on-submit (lambda (text) (rename! text)) :actions (list (dict :label \"Restore Default Title\" :on-select reset!)))",
         |args, ctx| {
             let Some(Value::String(title)) = args.first() else {
                 return Err("palette-prompt expects a title string".to_string());
@@ -1780,6 +1780,8 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
                 placeholder: String::new(),
                 on_submit: Value::Nil,
                 actions: Vec::new(),
+                choices: Vec::new(),
+                submit_label: None,
             };
             let mut rest = args[1..].iter();
             while let Some(key) = rest.next() {
@@ -1799,7 +1801,25 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
                             prompt.actions.push((label, action));
                         }
                     }
-                    (Value::Keyword(key), Value::Nil) if key == "actions" => {}
+                    (Value::Keyword(key), Value::List(items)) if key == "choices" => {
+                        for item in items.iter() {
+                            let Value::Map(map) = &*item.borrow() else { continue };
+                            let label = match map.get("label").map(|v| v.borrow().clone()) {
+                                Some(Value::String(label)) => label,
+                                _ => continue,
+                            };
+                            let value = map.get("value").map(|v| v.borrow().clone()).unwrap_or(Value::Nil);
+                            let swatch = map
+                                .get("swatch")
+                                .and_then(|color| crate::theme::parse_color_value(&color.borrow()));
+                            prompt.choices.push(crate::runtime::PaletteChoice { label, value, swatch });
+                        }
+                    }
+                    (Value::Keyword(key), Value::String(label)) if key == "submit-label" => {
+                        prompt.submit_label = Some(label);
+                    }
+                    (Value::Keyword(key), Value::Nil)
+                        if key == "actions" || key == "choices" || key == "submit-label" => {}
                     (key, _) => return Err(format!("palette-prompt: unexpected argument {key:?}")),
                 }
             }

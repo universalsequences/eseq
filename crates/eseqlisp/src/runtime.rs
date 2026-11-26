@@ -1294,7 +1294,9 @@ pub struct SharedBufferInfo {
 
 /// `(palette-prompt title ...)`: the command palette as a one-line text
 /// prompt. Enter with text calls `on_submit` with it; with the field empty
-/// it runs the highlighted action instead.
+/// it runs the highlighted action instead. With `choices`, the highlighted
+/// row decides: a choice calls `on_submit` with the text (which may be
+/// empty) and the choice's value, an action runs.
 #[derive(Clone, Debug)]
 pub struct PalettePrompt {
     pub title: String,
@@ -1303,6 +1305,22 @@ pub struct PalettePrompt {
     pub on_submit: Value,
     /// Rows under the field: a label and a zero-argument callable.
     pub actions: Vec<(String, Value)>,
+    /// Rows above the actions, one of which goes with the text.
+    pub choices: Vec<PaletteChoice>,
+    /// A first row with this label that submits the field (`Save  ⏎`): the
+    /// prompt's button. Enter on it calls `on_submit` with the text, empty
+    /// or not.
+    pub submit_label: Option<String>,
+}
+
+/// A `palette-prompt` choice row.
+#[derive(Clone, Debug)]
+pub struct PaletteChoice {
+    pub label: String,
+    /// What `on_submit` gets as its second argument.
+    pub value: Value,
+    /// A color chip before the label.
+    pub swatch: Option<crate::backend::Color>,
 }
 
 #[derive(Clone, Default)]
@@ -4703,6 +4721,16 @@ impl Runtime {
         };
         let name = if symbol == "true" { command.to_string() } else { self.header_symbol_global(command, &symbol) };
         self.invoke_global(&name, vec![value]).map(|_| true).map_err(|error| format!("{symbol}: {error:?}"))
+    }
+
+    /// Calls `command`'s `:revert` (no arguments). Returns false when it
+    /// has none.
+    pub fn command_revert(&mut self, command: &str) -> Result<bool, String> {
+        let Some(symbol) = self.definition_header(command).and_then(|header| header.revert.clone()) else {
+            return Ok(false);
+        };
+        let name = self.header_symbol_global(command, &symbol);
+        self.invoke_global(&name, vec![]).map(|_| true).map_err(|error| format!("{symbol}: {error:?}"))
     }
 
     /// A command's `:current` value, if it declares one and it resolves.

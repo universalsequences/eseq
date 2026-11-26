@@ -58,6 +58,11 @@ pub struct DefinitionHeader {
     /// highlight lands on it, then with the `:current` value it opened on if
     /// the pick is abandoned — `true` names the command itself (spec §6).
     pub preview: Option<String>,
+    /// `:revert`: a function the palette calls with no arguments, instead
+    /// of `:preview` with the `:current` value, when a previewed pick is
+    /// abandoned. The host puts back whatever it saved before the first
+    /// preview, so previews run even when `:current` is empty.
+    pub revert: Option<String>,
 }
 
 /// One argument the palette picks for a command (see
@@ -145,6 +150,7 @@ impl DefinitionHeader {
             }
             "current" => put(&mut self.current, symbol()?, duplicate),
             "preview" => put(&mut self.preview, symbol()?, duplicate),
+            "revert" => put(&mut self.revert, symbol()?, duplicate),
             "pinned" => match value {
                 Expression::Number(rank) if *rank >= 0.0 && rank.fract() == 0.0 => {
                     self.pinned = true;

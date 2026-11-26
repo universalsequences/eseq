@@ -178,6 +178,9 @@ pub struct PaletteRowFrame {
     pub label: String,
     /// A `button-icon` glyph name drawn before the label.
     pub icon: Option<String>,
+    /// A color chip drawn before the label, for a row that stands for a
+    /// color.
+    pub swatch: Option<Color>,
     /// The current value (`Merino Dark`), dim, truncated from the left.
     pub detail: Option<String>,
     /// A key binding label (`⇧⌘P`).
