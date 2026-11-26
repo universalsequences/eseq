@@ -1,0 +1,8 @@
+{
+  "name": "alez/phasor",
+  "version": "0.1.0",
+  "entry": "alez.phasor.kind",
+  "kinds": [
+    { "name": "phasor", "module": "alez.phasor.kind" }
+  ]
+}

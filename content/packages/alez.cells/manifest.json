@@ -1,0 +1,8 @@
+{
+  "name": "alez/cells",
+  "version": "0.1.0",
+  "entry": "alez.cells.kind",
+  "kinds": [
+    { "name": "cells", "module": "alez.cells.kind" }
+  ]
+}

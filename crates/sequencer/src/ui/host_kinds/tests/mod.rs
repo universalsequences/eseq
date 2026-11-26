@@ -553,9 +553,10 @@ impl Harness {
     }
 }
 
+mod agent_project;
 mod analyzer_view;
-mod arrangement;
 mod mixer_kind_view;
+mod arrangement;
 mod arrangement_view;
 mod audio_lane_view;
 mod browser;
@@ -571,7 +572,9 @@ mod instance_parking_view;
 mod kit_parking_view;
 mod bank_scoped_view;
 mod lanes;
+mod macro_kind_view;
 mod mixer;
+mod midi_fm1;
 mod mixer_view;
 mod modals_view;
 mod neural;
@@ -585,6 +588,7 @@ mod params;
 mod pending;
 mod piano_roll;
 mod piano_roll_view;
+mod plock_sequencers_view;
 mod project_peek_view;
 mod rack_view;
 mod sampler_pads_view;
