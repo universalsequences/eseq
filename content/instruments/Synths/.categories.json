@@ -3,6 +3,7 @@
   "groups": [
     {"label": "Felucca", "instruments": ["Felucca CZ", "Felucca FM6"]},
     {"label": "Machines", "instruments": ["Grit", "Melt", "Vox"]},
+    {"label": "Mono 2K", "instruments": ["M2K Cymbal", "M2K Ensemble", "M2K FM Dynamic", "M2K FM Parallel", "M2K FM Static", "M2K Hat", "M2K Kick", "M2K Noise", "M2K Perc", "M2K Pulse", "M2K Saw", "M2K SID", "M2K Sine", "M2K Snare", "M2K Vox", "M2K Wave"]},
     {"label": "Mutable Instruments", "instruments": ["Beads", "Elements", "Plaits", "Rings"]}
   ]
 }
