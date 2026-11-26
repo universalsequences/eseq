@@ -191,3 +191,144 @@ fn dropped_preset_of_the_running_instrument_loads_in_place() {
         .get(track).and_then(|meta| meta.loaded_preset.clone());
     assert_eq!(loaded.as_deref(), Some(preset.name.as_str()));
 }
+
+/// Live preset browsing auditions presets without undo entries; abandoning
+/// restores the exact pre-preview sound (tweaks included) and committing
+/// leaves one undo step that returns to it.
+#[test]
+fn preset_preview_restores_tweaked_sound_and_commits_as_one_undo_step() {
+    let eng = engine::init_headless_engine(44_100, 2).unwrap();
+    struct GraphGuard(sequencer::audiograph::LiveGraphPtr);
+    impl Drop for GraphGuard {
+        fn drop(&mut self) {
+            unsafe {
+                sequencer::audiograph::engine_stop_workers();
+                sequencer::audiograph::destroy_live_graph(self.0.0);
+            }
+        }
+    }
+    let _guard = GraphGuard(eng.lg_ptr);
+    let mut app = app::App::new(eng.state, eng.lg_ptr, eng.sample_rate,
+        eng.buses, eng.master_recorder, eng.keyboard_tx);
+    let name = "factory:Synths/Digi Drift";
+    let track = app.add_saved_instrument_track_sync(name).unwrap();
+    let presets = sequencer::lisp_host::load_instrument_presets_shared(name).unwrap();
+    assert!(presets.len() >= 2, "need two presets to browse");
+    let values = |app: &app::App| -> Vec<u32> {
+        let slot = &app.state.pattern.instrument_slots[track];
+        (0..app.graph.instrument_descriptors[track].params.len())
+            .map(|idx| slot.defaults.get(idx).to_bits())
+            .collect()
+    };
+    let loaded = |app: &app::App| app.state.pattern.track_sound_state.lock().unwrap()
+        .get(track).and_then(|meta| meta.loaded_preset.clone());
+
+    // A tweaked sound with no preset loaded: nothing for a name to restore.
+    let tweaked = 0.123_f32;
+    app.state.pattern.instrument_slots[track].defaults.set(0, tweaked);
+    let before = values(&app);
+    let undo_before = app.history.undo_len();
+
+    let checkpoint = sequencer::app::edit::capture_instrument_values_checkpoint(&mut app, track, None).unwrap();
+    for preset in presets.iter().take(2) {
+        load_instrument_preset_into_track_as(&mut app, track, &preset.name, false).unwrap();
+        assert_eq!(loaded(&app).as_deref(), Some(preset.name.as_str()));
+    }
+    assert_ne!(values(&app), before, "the preview changed the sound");
+    assert_eq!(app.history.undo_len(), undo_before, "previews leave no undo entries");
+
+    // Abandon: the tweaked sound comes back, still with no preset.
+    sequencer::app::edit::restore_instrument_values_checkpoint(&mut app, &checkpoint).unwrap();
+    assert_eq!(values(&app), before);
+    assert_eq!(loaded(&app), None);
+    assert_eq!(app.history.undo_len(), undo_before);
+
+    // Commit: restore, then one recorded load; its undo returns to the tweak.
+    let checkpoint = sequencer::app::edit::capture_instrument_values_checkpoint(&mut app, track, None).unwrap();
+    load_instrument_preset_into_track_as(&mut app, track, &presets[0].name, false).unwrap();
+    load_instrument_preset_into_track_as(&mut app, track, &presets[1].name, false).unwrap();
+    sequencer::app::edit::restore_instrument_values_checkpoint(&mut app, &checkpoint).unwrap();
+    load_instrument_preset_into_track(&mut app, track, &presets[1].name).unwrap();
+    assert_eq!(app.history.undo_len(), undo_before + 1);
+    assert_eq!(loaded(&app).as_deref(), Some(presets[1].name.as_str()));
+    assert!(matches!(sequencer::app::edit::undo(&mut app), sequencer::app::history::HistoryReplay::Applied(_)));
+    assert_eq!(values(&app), before);
+    assert_eq!(loaded(&app), None);
+}
+
+/// A rack slot's own header preset menu lists, previews and loads that
+/// slot instrument's presets — never the rack's — whatever the browser's
+/// delete-target selection; the rack header's menu lists rack presets and
+/// does not preview.
+#[test]
+fn a_rack_slot_header_preset_menu_targets_its_own_instrument() {
+    let eng = engine::init_headless_engine(44_100, 2).unwrap();
+    struct GraphGuard(sequencer::audiograph::LiveGraphPtr);
+    impl Drop for GraphGuard {
+        fn drop(&mut self) {
+            unsafe {
+                sequencer::audiograph::engine_stop_workers();
+                sequencer::audiograph::destroy_live_graph(self.0.0);
+            }
+        }
+    }
+    let _guard = GraphGuard(eng.lg_ptr);
+    let mut app = app::App::new(eng.state, eng.lg_ptr, eng.sample_rate,
+        eng.buses, eng.master_recorder, eng.keyboard_tx);
+    let name = "factory:Synths/Digi Drift";
+    let track = app.add_saved_instrument_track_sync(name).unwrap();
+    app.graph_controller().group_track_to_instrument_rack(track).unwrap();
+    let presets = sequencer::lisp_host::load_instrument_preset_names(name).unwrap();
+    let preset = presets.first().expect("factory preset").clone();
+
+    let mut editor = browser_editor_on_instrument_tab();
+    register_test_delete_target_natives(&mut editor, app.tracks.len());
+    seed_browser_tracks(&mut editor, &vec!["rack"; app.tracks.len()], track);
+    sync_sidebar_browser(&app, track);
+    push_presented_sidebar(&mut editor);
+    let rt = editor.runtime_mut();
+    rt.eval_str("(import eseq.effects.instrument-panel)").expect("load instrument panel");
+    let prop = |rt: &mut Runtime, menu: &str, prop: &str| {
+        rt.eval_str(&format!("(get {menu} :{prop})")).unwrap()
+    };
+    rt.eval_str(r#"(def slot-menu (eseq.effects.instrument-panel/preset-menu "k" 0 true))"#).unwrap();
+    rt.eval_str(r#"(def rack-menu (eseq.effects.instrument-panel/preset-menu "r" nil false))"#).unwrap();
+    let slot_options = prop(rt, "slot-menu", "options").expect("slot options");
+    assert!(value_contains_string(&slot_options, &preset), "the slot lists its instrument's presets");
+    let rack_presets = rt.eval_str("(let ((b eseq.kinds/browser)) b.presets)").unwrap();
+    assert_ne!(Some(slot_options), rack_presets, "not the rack's presets");
+    assert_eq!(prop(rt, "rack-menu", "options"), rack_presets);
+    assert_eq!(prop(rt, "rack-menu", "on-highlight"), Some(Value::Nil), "rack presets do not preview");
+
+    // Previewing and picking address the slot.
+    editor.drain_host_commands();
+    let rt = editor.runtime_mut();
+    let highlight = prop(rt, "slot-menu", "on-highlight").unwrap();
+    rt.invoke(highlight, vec![Value::String(preset.clone())]).unwrap();
+    let change = prop(rt, "slot-menu", "on-change").unwrap();
+    rt.invoke(change, vec![Value::String(preset.clone())]).unwrap();
+    let commands = editor.drain_host_commands();
+    let sent: Vec<_> = commands.iter().filter_map(|command| match command {
+        eseqlisp::host::HostCommand::Custom { name, payload } => Some((name.clone(), payload.clone())),
+        _ => None,
+    }).collect();
+    assert_eq!(sent.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        ["preview-instrument-preset", "load-instrument-preset"]);
+    for (_, payload) in &sent {
+        assert_eq!(extract_usize_from_payload(payload, "rack-slot"), Some(0));
+        assert_eq!(extract_usize_from_payload(payload, "track"), Some(track));
+        assert_eq!(extract_string_from_payload(payload, "instrument").as_deref(), Some(name));
+    }
+
+    // "Save Preset…" opens the save form aimed at the slot's instrument, so
+    // the save does not become a rack preset.
+    let rt = editor.runtime_mut();
+    let change = prop(rt, "slot-menu", "on-change").unwrap();
+    rt.invoke(change, vec![Value::String("Save Preset…".to_string())]).unwrap();
+    let payload = rt.eval_str(r#"(eseq.browser/preset-save-payload "mine" false)"#).unwrap().unwrap();
+    assert_eq!(extract_usize_from_payload(&payload, "rack-slot"), Some(0));
+    let rack_change = prop(rt, "rack-menu", "on-change").unwrap();
+    rt.invoke(rack_change, vec![Value::String("Save Preset…".to_string())]).unwrap();
+    let payload = rt.eval_str(r#"(eseq.browser/preset-save-payload "mine" false)"#).unwrap().unwrap();
+    assert_eq!(extract_usize_from_payload(&payload, "rack-slot"), None);
+}

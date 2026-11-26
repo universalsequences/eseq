@@ -1200,6 +1200,16 @@ fn filter_instrument_tree_nodes(
     items: &[InstrumentTreeNode],
     query_lower: &str,
 ) -> Vec<InstrumentTreeNode> {
+    filter_instrument_tree_nodes_matching(items, query_lower, &|_| false)
+}
+
+/// [`filter_instrument_tree_nodes`], also keeping an instrument when
+/// `extra_match` accepts its name (one of its presets matches the search).
+fn filter_instrument_tree_nodes_matching(
+    items: &[InstrumentTreeNode],
+    query_lower: &str,
+    extra_match: &dyn Fn(&str) -> bool,
+) -> Vec<InstrumentTreeNode> {
     if query_lower.is_empty() {
         return items.to_vec();
     }
@@ -1213,11 +1223,11 @@ fn filter_instrument_tree_nodes(
             if label_matches {
                 return Some(item.clone());
             }
-            let children = filter_instrument_tree_nodes(&item.children, query_lower);
+            let children = filter_instrument_tree_nodes_matching(&item.children, query_lower, extra_match);
             let name_matches = item
                 .name
                 .as_ref()
-                .map(|name| name.to_lowercase().contains(query_lower))
+                .map(|name| name.to_lowercase().contains(query_lower) || extra_match(name))
                 .unwrap_or(false);
             if name_matches || !children.is_empty() {
                 let mut filtered = item.clone();
@@ -1362,6 +1372,82 @@ fn mark_favorite_instrument_value(
     }
 }
 
+/// Whether any of the instrument's presets matches a (lowercased) search.
+fn instrument_presets_match(instrument_id: &str, query_lower: &str) -> bool {
+    !query_lower.is_empty()
+        && sequencer::lisp_host::load_instrument_preset_names(instrument_id)
+            .is_ok_and(|names| names.iter().any(|name| name.to_lowercase().contains(query_lower)))
+}
+
+/// Nest each instrument row's presets under it, Ableton-style: the row
+/// stays an item (`:activate-parent`, so double-click loads it with no
+/// preset) and opens on its chevron onto `instrument-preset` rows that load
+/// it with that preset. Under a search, an instrument found by its own name
+/// lists every preset but stays closed (`:auto-expand false`); one found
+/// through its presets lists only the matching ones, open.
+fn attach_instrument_preset_values(items: &mut [Value], query_lower: &str) {
+    for item in items {
+        attach_instrument_preset_value(item, query_lower);
+    }
+}
+
+fn attach_instrument_preset_value(item: &mut Value, query_lower: &str) {
+    let Value::Map(map) = item else {
+        return;
+    };
+    let field = |key: &str| match map.get(key).map(|v| v.borrow().clone()) {
+        Some(Value::String(text)) => Some(text),
+        _ => None,
+    };
+    if field("kind").as_deref() != Some("instrument") {
+        if let Some(children) = map.get("children") {
+            if let Value::List(children) = &*children.borrow() {
+                for child in children {
+                    attach_instrument_preset_value(&mut child.borrow_mut(), query_lower);
+                }
+            }
+        }
+        return;
+    }
+    let (Some(name), Some(id)) = (field("name"), field("instrument-id")) else {
+        return;
+    };
+    let mut presets = sequencer::lisp_host::load_instrument_preset_names(&id).unwrap_or_default();
+    presets.sort_by_key(|preset| preset.to_lowercase());
+    let found_by_name = query_lower.is_empty()
+        || field("label").is_some_and(|label| label.to_lowercase().contains(query_lower))
+        || name.to_lowercase().contains(query_lower);
+    if !found_by_name {
+        presets.retain(|preset| preset.to_lowercase().contains(query_lower));
+    }
+    if presets.is_empty() {
+        return;
+    }
+    let cell = |value: Value| Rc::new(RefCell::new(value));
+    let text = |value: &str| cell(Value::String(value.to_string()));
+    let children = presets
+        .iter()
+        .map(|preset| {
+            let mut row = HashMap::new();
+            row.insert("label".to_string(), text(preset));
+            row.insert("kind".to_string(), text("instrument-preset"));
+            row.insert("name".to_string(), text(&name));
+            row.insert("instrument".to_string(), text(&id));
+            row.insert("preset".to_string(), text(preset));
+            // Identity for the tree's open/selection state, apart from the
+            // instrument row's `:name`.
+            row.insert("path".to_string(), text(&format!("preset:{id}/{preset}")));
+            row.insert("drag-type".to_string(), text("instrument-preset"));
+            cell(Value::Map(row))
+        })
+        .collect();
+    map.insert("children".to_string(), cell(Value::List(children)));
+    map.insert("activate-parent".to_string(), cell(Value::Bool(true)));
+    if found_by_name {
+        map.insert("auto-expand".to_string(), cell(Value::Bool(false)));
+    }
+}
+
 /// One tier's saved-instrument nodes: categorized unless `movable` (the user
 /// tier), package names qualified, deprecated rows pruned unless favorited.
 fn instrument_tier_nodes(
@@ -1409,11 +1495,19 @@ pub(crate) fn build_instrument_tree_value_with_favorites(
                       tier: &sequencer::app_paths::ContentTier,
                       qualify: Option<&sequencer::app_paths::ContentTier>| {
         let nodes = instrument_tier_nodes(&root, movable, tier, qualify, favorites)?;
-        let mut values = list_items(instrument_tree_nodes_to_value(&filter_instrument_tree_nodes(
+        let preset_match = |name: &str| {
+            instrument_presets_match(
+                &super::instrument_favorites::canonical_instrument_id(Some(tier), name),
+                &query_lower,
+            )
+        };
+        let mut values = list_items(instrument_tree_nodes_to_value(&filter_instrument_tree_nodes_matching(
             &narrow(nodes, Some(tier)),
             &query_lower,
+            &preset_match,
         )));
         mark_favorite_instrument_values(&mut values, favorites, Some(tier));
+        attach_instrument_preset_values(&mut values, &query_lower);
         Ok::<_, String>(values)
     };
     let factory = if instrument_origin_visible(origin_filter, "factory") {
@@ -1443,11 +1537,19 @@ pub(crate) fn build_instrument_tree_value_with_favorites(
     } else {
         builtin_instrument_values(&query_lower)
     };
-    let mut engines = list_items(instrument_tree_nodes_to_value(&filter_instrument_tree_nodes(
+    let engine_preset_match = |name: &str| {
+        instrument_presets_match(
+            &super::instrument_favorites::canonical_instrument_id(None, name),
+            &query_lower,
+        )
+    };
+    let mut engines = list_items(instrument_tree_nodes_to_value(&filter_instrument_tree_nodes_matching(
         &narrow(project_engine_nodes(project_engines), None),
         &query_lower,
+        &engine_preset_match,
     )));
     mark_favorite_instrument_values(&mut engines, favorites, None);
+    attach_instrument_preset_values(&mut engines, &query_lower);
 
     let mut items = Vec::new();
     if query_lower.is_empty() {
@@ -2392,6 +2494,67 @@ mod tests {
         assert!(!labels.iter().any(|label| label == "Built-in"));
         assert!(labels.iter().any(|label| label == "3d-drum"));
         assert!(!labels.iter().any(|label| label == "Other"));
+    }
+
+    /// Instrument rows carry their presets as `instrument-preset` children.
+    /// Found by its own name an instrument lists every preset but stays
+    /// closed; found through a preset name it lists only the matches, open.
+    #[test]
+    fn instrument_rows_nest_their_presets_and_search_finds_presets() {
+        fn find_instrument(items: &Value, id: &str) -> Option<HashMap<String, Value>> {
+            let Value::List(items) = items else { return None };
+            items.iter().find_map(|item| {
+                let Value::Map(map) = &*item.borrow() else { return None };
+                let get = |key: &str| map.get(key).map(|v| v.borrow().clone());
+                if get("instrument-id") == Some(Value::String(id.to_string())) {
+                    return Some(map.iter().map(|(k, v)| (k.clone(), v.borrow().clone())).collect());
+                }
+                get("children").and_then(|children| find_instrument(&children, id))
+            })
+        }
+        fn preset_labels(row: &HashMap<String, Value>) -> Vec<String> {
+            let Some(Value::List(children)) = row.get("children") else { return Vec::new() };
+            children
+                .iter()
+                .map(|child| {
+                    let Value::Map(map) = &*child.borrow() else { panic!("preset row") };
+                    assert_eq!(map.get("kind").map(|v| v.borrow().clone()), Some(Value::String("instrument-preset".into())));
+                    match map.get("preset").map(|v| v.borrow().clone()) {
+                        Some(Value::String(preset)) => preset,
+                        other => panic!("preset field: {other:?}"),
+                    }
+                })
+                .collect()
+        }
+        let id = "factory:Synths/Beads";
+        let presets = sequencer::lisp_host::load_instrument_preset_names(id).unwrap();
+        // A preset whose name the instrument's own name does not contain.
+        let target = presets
+            .iter()
+            .find(|name| !name.to_lowercase().contains("beads") && name.len() > 4)
+            .expect("Beads ships presets");
+        let preset_query = target.to_lowercase();
+        let matching: Vec<String> = {
+            let mut names: Vec<String> =
+                presets.iter().filter(|name| name.to_lowercase().contains(&preset_query)).cloned().collect();
+            names.sort_by_key(|name| name.to_lowercase());
+            names
+        };
+
+        let all = build_instrument_tree_value("", &[], "factory").unwrap();
+        let row = find_instrument(&all, id).expect("Beads row");
+        assert_eq!(row.get("activate-parent"), Some(&Value::Bool(true)));
+        assert_eq!(preset_labels(&row).len(), presets.len());
+
+        let by_name = build_instrument_tree_value("beads", &[], "factory").unwrap();
+        let row = find_instrument(&by_name, id).expect("found by name");
+        assert_eq!(preset_labels(&row).len(), presets.len(), "every preset");
+        assert_eq!(row.get("auto-expand"), Some(&Value::Bool(false)), "closed");
+
+        let by_preset = build_instrument_tree_value(&preset_query, &[], "factory").unwrap();
+        let row = find_instrument(&by_preset, id).expect("found through its preset");
+        assert_eq!(preset_labels(&row), matching, "only the matching presets");
+        assert_eq!(row.get("auto-expand"), None, "open under the search");
     }
 
     #[test]

@@ -11669,7 +11669,7 @@ use panel_kinds_seed::*;
             rack_panel_row.rect
         );
         assert!(
-            rack_panel.rect.width > 30.0 && rack_panel.rect.height > 8.0,
+            rack_panel.rect.width > 20.0 && rack_panel.rect.height > 8.0,
             "rack panel should occupy visible measured space, got {:?}",
             rack_panel.rect
         );
@@ -11719,7 +11719,7 @@ use panel_kinds_seed::*;
             selected_sampler_panel.rect
         );
         assert!(
-            chain_list.rect.width > 30.0 && chain_list.rect.height > 1.0,
+            chain_list.rect.width > 18.0 && chain_list.rect.height > 1.0,
             "rack chain list should have nonzero measured space, got {:?}",
             chain_list.rect
         );

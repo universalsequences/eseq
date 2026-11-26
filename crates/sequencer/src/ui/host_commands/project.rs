@@ -8,11 +8,15 @@ pub(super) const COMMANDS: &[&str] = &[
     "move-saved-instrument",
     "load-instrument-preset",
     "step-instrument-preset",
+    "preview-instrument-preset",
+    "end-instrument-preset-preview",
     "save-preset",
     "overwrite-preset",
     "new-project",
     "save-project",
     "promote-preset-to-sound",
+    "save-track-to-collection",
+    "rename-preset",
     "load-project",
 ];
 
@@ -93,6 +97,17 @@ pub(super) fn handle(
                     };
                     let is_rack = app.graph.track_instrument_types.get(track)
                         == Some(&sequencer::sequencer::InstrumentType::Rack);
+                    // Committing a live preview: put the pre-preview values
+                    // back first, so the recorded load's undo entry returns
+                    // to them rather than to the last previewed preset.
+                    if let Some(checkpoint) = app.preset_preview.take() {
+                        if checkpoint.track() == track && checkpoint.rack_slot() == rack_slot {
+                            let _ = sequencer::app::edit::restore_instrument_values_checkpoint(
+                                app,
+                                &checkpoint,
+                            );
+                        }
+                    }
                     let load_result = if let Some(slot) = rack_slot {
                         let instrument = extract_string_from_payload(&payload, "instrument")
                             .unwrap_or_default();
@@ -139,6 +154,64 @@ pub(super) fn handle(
                     }
                 }
             }
+        }
+        // Live preset browsing: load a preset without an undo entry, after
+        // checkpointing the instrument's values on the first preview. A
+        // later `load-instrument-preset` commits (one undo step); ending the
+        // preview without one restores the checkpoint. Whole-rack presets
+        // rebuild the rack and are not previewed.
+        "preview-instrument-preset" => {
+            let Some(preset_name) = extract_string_from_payload(&payload, "name") else {
+                return;
+            };
+            let rack_slot = extract_usize_from_payload(&payload, "rack-slot");
+            let track = if rack_slot.is_some() {
+                extract_usize_from_payload(&payload, "track")
+                    .unwrap_or_else(|| current_track.load(Ordering::Relaxed))
+            } else {
+                current_track.load(Ordering::Relaxed)
+            };
+            let is_rack = app.graph.track_instrument_types.get(track)
+                == Some(&sequencer::sequencer::InstrumentType::Rack);
+            if is_rack && rack_slot.is_none() {
+                return;
+            }
+            let same_target = app
+                .preset_preview
+                .as_ref()
+                .is_some_and(|checkpoint| checkpoint.track() == track && checkpoint.rack_slot() == rack_slot);
+            if !same_target {
+                match sequencer::app::edit::capture_instrument_values_checkpoint(app, track, rack_slot) {
+                    Ok(checkpoint) => app.preset_preview = Some(checkpoint),
+                    Err(error) => {
+                        editor.handle_host_event(HostEvent::Status(format!(
+                            "Error previewing preset: {error:?}"
+                        )));
+                        return;
+                    }
+                }
+            }
+            let result = if let Some(slot) = rack_slot {
+                let instrument = extract_string_from_payload(&payload, "instrument").unwrap_or_default();
+                load_instrument_preset_into_rack_slot_as(app, track, slot, &instrument, &preset_name, false)
+            } else {
+                load_instrument_preset_into_track_as(app, track, &preset_name, false)
+            };
+            if let Err(error) = result {
+                editor.handle_host_event(HostEvent::Status(format!("Error previewing preset: {error}")));
+                return;
+            }
+            sync_after_preset_preview(app, editor, track, &ui_epoch);
+        }
+        "end-instrument-preset-preview" => {
+            let Some(checkpoint) = app.preset_preview.take() else {
+                return;
+            };
+            let track = checkpoint.track();
+            if let Err(error) = sequencer::app::edit::restore_instrument_values_checkpoint(app, &checkpoint) {
+                editor.handle_host_event(HostEvent::Status(format!("Error restoring sound: {error:?}")));
+            }
+            sync_after_preset_preview(app, editor, track, &ui_epoch);
         }
         // Groovebox-style preset stepping: load the preset before (-1) or
         // after (+1) the track's loaded one in its preset list, wrapping.
@@ -199,8 +272,12 @@ pub(super) fn handle(
                     } else {
                         let track = current_track.load(Ordering::Relaxed);
                         app.ui.cursor_track = track;
-                        let save_result =
-                            app.save_current_track_as_preset(&name, overwrite);
+                        // A rack slot's own preset menu saves that slot's
+                        // instrument preset, not a preset of the whole rack.
+                        let save_result = match extract_usize_from_payload(&payload, "rack-slot") {
+                            Some(slot) => app.save_rack_slot_instrument_preset(track, slot, &name, overwrite),
+                            None => app.save_current_track_as_preset(&name, overwrite),
+                        };
                         // Refresh sidebar presets list
                         let rt = editor.runtime_mut();
                         sync_sidebar_browser(&app, track);
@@ -535,4 +612,17 @@ fn report_project_saved(editor: &mut Editor, save_name: &str) {
 fn report_project_save_failure(editor: &mut Editor, error: &str) {
     editor.handle_host_event(HostEvent::Status(format!("Error saving project: {error}")));
     editor.show_toast(format!("Save failed: {error}"), eseqlisp::ToastKind::Error);
+}
+
+/// The panel and sidebar refresh a preset load runs, for preview writes.
+fn sync_after_preset_preview(
+    app: &app::App,
+    editor: &mut Editor,
+    track: usize,
+    ui_epoch: &std::sync::atomic::AtomicUsize,
+) {
+    sync_sidebar_browser(app, track);
+    editor.runtime_mut().run_reactive_cycle();
+    editor.refresh_runtime_side_effects();
+    ui_epoch.fetch_add(1, Ordering::Relaxed);
 }

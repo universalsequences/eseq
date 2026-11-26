@@ -8506,27 +8506,8 @@ fn apply_recorded_instrument_target_values_mutation(
     mutate: impl FnOnce(&mut App) -> Result<(), String>,
 ) -> Result<EditOutcome, EditError> {
     let label = label.into();
-    let track_id = app
-        .track_registry
-        .id_at(track)
-        .ok_or(EditError::TrackOutOfRange { track })?;
-    // Preset loads follow the sound binding like any other device edit
-    // (takes spec 16.4); rule 3 is view-keyed (track-sound spec §2.2.2) —
-    // same resolution as `resolve_device_value_target`, materializing a
-    // bare Seq-context cell rather than writing the shared carrier.
-    let pattern = match app.bound_read_pattern(track) {
-        Some(pattern) if !app.track_sound_binding(track).is_scene() => pattern,
-        _ => rule_three_device_write_target(app, track).ok_or(EditError::MissingTrackPattern)?,
-    };
-    let target = ResolvedDeviceTarget {
-        id: match rack_slot {
-            Some(slot) => DeviceId::RackInstrument(app.device_registry.rack_slot(track_id, slot)),
-            None => DeviceId::TrackInstrument(track_id),
-        },
-        track,
-        pattern,
-        slot_idx: rack_slot,
-    };
+    let target = resolve_instrument_values_target(app, track, rack_slot)?;
+    let pattern = target.pattern;
     let before = capture_device_value_snapshot(app, target)?;
     finish_active_gesture(app);
     if let Err(error) = mutate(app) {
@@ -8562,6 +8543,112 @@ fn apply_recorded_instrument_target_values_mutation(
         retained_bytes,
     );
     Ok(EditOutcome::Applied(history_move))
+}
+
+/// The device a preset load on `track` (or one of its rack slots) writes.
+fn resolve_instrument_values_target(
+    app: &mut App,
+    track: usize,
+    rack_slot: Option<usize>,
+) -> Result<ResolvedDeviceTarget, EditError> {
+    let track_id = app
+        .track_registry
+        .id_at(track)
+        .ok_or(EditError::TrackOutOfRange { track })?;
+    // Preset loads follow the sound binding like any other device edit
+    // (takes spec 16.4); rule 3 is view-keyed (track-sound spec §2.2.2) —
+    // same resolution as `resolve_device_value_target`, materializing a
+    // bare Seq-context cell rather than writing the shared carrier.
+    let pattern = match app.bound_read_pattern(track) {
+        Some(pattern) if !app.track_sound_binding(track).is_scene() => pattern,
+        _ => rule_three_device_write_target(app, track).ok_or(EditError::MissingTrackPattern)?,
+    };
+    Ok(ResolvedDeviceTarget {
+        id: match rack_slot {
+            Some(slot) => DeviceId::RackInstrument(app.device_registry.rack_slot(track_id, slot)),
+            None => DeviceId::TrackInstrument(track_id),
+        },
+        track,
+        pattern,
+        slot_idx: rack_slot,
+    })
+}
+
+/// An instrument's (or rack slot instrument's) values as they stood before
+/// a run of unrecorded preview writes, to put back when the preview ends.
+/// Live preset browsing auditions each preset without filling undo history;
+/// the pick is then committed as one ordinary recorded load.
+#[derive(Debug, Clone)]
+pub struct InstrumentValuesCheckpoint {
+    target: ResolvedDeviceTarget,
+    before: DeviceValueSnapshot,
+}
+
+impl InstrumentValuesCheckpoint {
+    pub fn track(&self) -> usize {
+        self.target.track
+    }
+
+    pub fn rack_slot(&self) -> Option<usize> {
+        self.target.slot_idx
+    }
+}
+
+pub fn capture_instrument_values_checkpoint(
+    app: &mut App,
+    track: usize,
+    rack_slot: Option<usize>,
+) -> Result<InstrumentValuesCheckpoint, EditError> {
+    let target = resolve_instrument_values_target(app, track, rack_slot)?;
+    let before = capture_device_value_snapshot(app, target)?;
+    Ok(InstrumentValuesCheckpoint { target, before })
+}
+
+/// Writes instrument values the way a recorded load does, without an undo
+/// entry. Only for previews bracketed by a checkpoint.
+pub fn apply_unrecorded_instrument_values_mutation(
+    app: &mut App,
+    track: usize,
+    rack_slot: Option<usize>,
+    mutate: impl FnOnce(&mut App) -> Result<(), String>,
+) -> Result<(), EditError> {
+    let target = resolve_instrument_values_target(app, track, rack_slot)?;
+    let before = capture_device_value_snapshot(app, target)?;
+    finish_active_gesture(app);
+    if let Err(error) = mutate(app) {
+        let _ = restore_device_value_snapshot(app, target, &before);
+        let _ = push_live_device_values(app, target, Some(&before));
+        return Err(EditError::ReplayFailed(error));
+    }
+    app.state.reconcile_key_lock_variant_registry_for_track(track);
+    let after = capture_device_value_snapshot(app, target)?;
+    if before.bit_exact_eq(&after) {
+        return Ok(());
+    }
+    restore_device_value_snapshot(app, target, &after)?;
+    invalidate_song_rows_for_edit(app, target.track, target.pattern);
+    app.state.publish_scheduler_snapshot();
+    Ok(())
+}
+
+/// Puts the checkpointed values back, unrecorded, as undo would.
+pub fn restore_instrument_values_checkpoint(
+    app: &mut App,
+    checkpoint: &InstrumentValuesCheckpoint,
+) -> Result<(), EditError> {
+    let target = checkpoint.target;
+    let current = capture_device_value_snapshot(app, target)?;
+    if current.bit_exact_eq(&checkpoint.before) {
+        return Ok(());
+    }
+    let is_effective = restore_device_value_snapshot(app, target, &checkpoint.before)?;
+    invalidate_song_rows_for_edit(app, target.track, target.pattern);
+    if is_effective {
+        push_live_device_values(app, target, Some(&checkpoint.before))?;
+        app.state.schedule_mod_resync();
+        app.state.publish_scheduler_snapshot();
+    }
+    Ok(())
 }
 
 pub fn apply_recorded_track_effect_ir_mutation(

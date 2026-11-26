@@ -12,6 +12,7 @@
 (import eseq.effects.effect-panels :as ep)
 (import eseq.effects.panel-frame :as pf)
 (import eseq.effects.panel-bodies :as pb)
+(import eseq.kinds :refer (browser))
 (import eseq.effects.track-panels :as tp)
 ;; Mutual imports with the sampler/modulator panels (this file dispatches to
 ;; them; sampler-panel routes rack drops back through
@@ -20,6 +21,7 @@
 (import eseq.effects.modulator-panel :as mp)
 
 (export rack-panel-toggle-slot-list
+        preset-menu
         rack-panel-toggle-selected-chain
         rack-panel-toggle-macros
         rack-macro-arm
@@ -63,104 +65,44 @@
       (st/rack-panel-slot-list-open inst) open (st/rack-panel-selected-chain-open inst))
     (if (not open) (ms/rack-clear-mapping-arm) false)))
 
-(defwidget rack-macro-view-icon
-  :width 2.25 :height 1.05 :paint-margin 0.15 :state (active)
-  :shader
-  (let (
-      (disc-border (if (= active 1)
-          :rack-view-on
-          :white
-          ))
-      (disc-color (if (= active 1) :rack-view-on :rack-view-off))
-      (glyph-color (if (= active 1) :rack-view-on-fg :rack-macro-off-fg)))
-    (sdf/layer
-      (sdf/fill (sdf/circle 0.72) (material :color disc-border))
-      (sdf/fill (sdf/circle 0.68) (material :color disc-color))
-      (sdf/fill (sdf/circle 0.31) (material :color glyph-color))
-      (sdf/fill (sdf/circle 0.23) (material :color disc-color))
-      (sdf/fill (sdf/translate 0.18 -0.22 (sdf/rounded-rect 0.045 0.25 0.025))
-        (material :color glyph-color)))))
-
-(defwidget rack-chain-view-icon
-  :width 2.25 :height 1.05
-  :paint-margin 0.15
-  :state (active)
-  :shader
-  (let ((disc-color (if (= active 1)
-          :rack-view-on
-          :rack-view-off
-          ))
-      (disc-border (if (= active 1)
-          :rack-view-on
-          :white
-          ))
-      (glyph-color (if (= active 1)
-          :rack-view-on-fg
-          :rack-view-off-fg)))
-    (sdf/layer
-      (sdf/fill (sdf/circle 0.72)
-        (material :color disc-border))
-      (sdf/fill (sdf/circle 0.68)
-        (material :color disc-color))
-      (sdf/fill (sdf/rounded-rect 0.50 0.12 0.05)
-        (material :color glyph-color)))))
-
-(defwidget rack-slot-list-view-icon
-  :width 2.25 :height 1.05
-  :paint-margin 0.15
-  :state (active)
-  :shader
-  (let (
-      (disc-border (if (= active 1)
-          :rack-view-on
-          :white
-          ))
-      (disc-color (if (= active 1)
-          :rack-view-on
-          :rack-view-off))
-      (glyph-color (if (= active 1)
-          :rack-view-on-fg
-          :rack-view-off-fg)))
-    (sdf/layer
-      (sdf/fill (sdf/circle 0.72)
-        (material :color disc-border))
-      (sdf/fill (sdf/circle 0.68)
-        (material :color disc-color))
-      (sdf/fill (sdf/translate -0.39 -0.32 (sdf/circle 0.055))
-        (material :color glyph-color))
-      (sdf/fill (sdf/translate 0.12 -0.32 (sdf/rounded-rect 0.36 0.09 0.035))
-        (material :color glyph-color))
-      (sdf/fill (sdf/translate -0.39 0.0 (sdf/circle 0.055))
-        (material :color glyph-color))
-      (sdf/fill (sdf/translate 0.12 0.0 (sdf/rounded-rect 0.36 0.09 0.035))
-        (material :color glyph-color))
-      (sdf/fill (sdf/translate -0.39 0.32 (sdf/circle 0.055))
-        (material :color glyph-color))
-      (sdf/fill (sdf/translate 0.12 0.32 (sdf/rounded-rect 0.36 0.09 0.035))
-        (material :color glyph-color)))))
+;; Rack vertical tab button — shares the sidebar icon rail's chip and
+;; monochrome stroke tokens (`browser.lisp/icon-tab-button`), sized compactly
+;; for the rack rail.
+(def rack-view-tab (key icon active on-click)
+  (button ""
+    :key key
+    :debug-name key
+    :variant :ghost
+    :icon icon
+    :active active
+    :width 2.25
+    :height 1.12
+    :font-size 11
+    :background-color '(rgba 1 1 1 0.0)
+    :active-background-color :buffer-tab-selected-bg
+    :border-color '(rgba 1 1 1 0.0)
+    :highlight-color '(rgba 1 1 1 0.0)
+    :shadow-color '(rgba 0 0 0 0.0)
+    :corner-radius 6
+    :color :fg-muted
+    :active-color :fg
+    :on-click on-click))
 
 (def rack-panel-view-toolbar (inst)
   (box :debug-name "rack-view-toolbar"
-    :width 2.85 :height 9.7
-    :padding 0.2 :h-align :center :v-align :start
-    (v-stack :width 2.85 :height :fill :gap 0.18 :align :center
-      (box :width 2.35 :height 0.18)
-      (rack-chain-view-icon
-        :key "rack-chain-view-toggle"
-        :debug-name "rack-chain-view-toggle"
-        :active (if (st/rack-panel-selected-chain-open inst) 1 0)
-        :on-click |x y r| (rack-panel-toggle-selected-chain inst))
-      (rack-slot-list-view-icon
-        :key "rack-slot-list-view-toggle"
-        :debug-name "rack-slot-list-view-toggle"
-        :active (if (st/rack-panel-slot-list-open inst) 1 0)
-        :on-click |x y r| (rack-panel-toggle-slot-list inst))
-      (rack-macro-view-icon
-        :key "rack-macro-view-toggle"
-        :debug-name "rack-macro-view-toggle"
-        :active (if (st/rack-panel-macros-open inst) 1 0)
-        :on-click |x y r| (rack-panel-toggle-macros inst)))
-    ))
+    :width 2.65 :height 9.9
+    :padding 0.16 :h-align :center :v-align :start
+    (v-stack :width 2.25 :height :fill :gap 0.26 :align :center
+      (box :width 2.25 :height 0.16)
+      (rack-view-tab "rack-chain-view-toggle" :piano
+        (st/rack-panel-selected-chain-open inst)
+        |x y r| (rack-panel-toggle-selected-chain inst))
+      (rack-view-tab "rack-slot-list-view-toggle" :list
+        (st/rack-panel-slot-list-open inst)
+        |x y r| (rack-panel-toggle-slot-list inst))
+      (rack-view-tab "rack-macro-view-toggle" :knob
+        (st/rack-panel-macros-open inst)
+        |x y r| (rack-panel-toggle-macros inst)))))
 
 (def rack-macro-set (track rm value)
   (host-command (if (seq-has-selection?) "set-rack-macro-plock" "set-rack-macro-value")
@@ -184,15 +126,17 @@
 
 (def rack-macro-control (track rm)
   (let ((id rm.index)
-      (target (dict :track track :target "rack-macro" :param-idx rm.index)))
-    (box :key (str "rack-macro-" id) :width 5.7 :height 4.35 :padding 0.18
-      :corner-radius 9
-      :background-color :mixer-strip-bg :border-color
-      (if (= macro-arm.rack-index id) :rack-mapping-border :mixer-strip-border)
-      (v-stack :gap 0.08 :align :center
+        (armed (= macro-arm.rack-index id))
+        (target (dict :track track :target "rack-macro" :param-idx rm.index)))
+    (box :key (str "rack-macro-" id) :width 5.55 :height 4.55 :padding 0.18
+      :corner-radius 6
+      :background-color :instrument-group-bg
+      :border-width (if armed 1 0)
+      :border-color (if armed :rack-mapping-border :transparent)
+      (v-stack :gap 0.10 :align :center
         (subtree :key (str "rack-macro-name-" id)
           (text-input :debug-name (str "rack-macro-name-" id)
-            :width 5.2 :height 0.9 :font-size 8.5 :value rm.name
+            :width 5.0 :height 0.88 :font-size 8.4 :value rm.name
             :on-change (lambda (name) (set! rm.name name))))
         ;; The instrument panel has no subtree of its own, so a by-value
         ;; read here would sit in the *fx* root: the dot and the knob's lock
@@ -202,34 +146,35 @@
           :on-right-click (lambda (event) (pc/open-target-plock-menu event target rm.has-locks))
           (knob-number :debug-name (str "rack-macro-knob-" id)
             :value #'rm.value :min 0 :max 1 :decimals 2
-            :width 4.8 :height 2.45 :knob-size 1.8 :font-size 8 :label-font-size 8
+            :width 4.8 :height 2.5 :knob-size 1.85 :font-size 8 :label-font-size 8
             :plock-active #'rm.locked
             :text-color :fg
             :plock-default #'rm.base
-              :plock-color-r (pc/param-plock-color-r)
-              :plock-color-g (pc/param-plock-color-g)
-              :plock-color-b (pc/param-plock-color-b)
-              :on-change (lambda (value) (rack-macro-set track rm value))))
-          (button (str "map " (len rm.mappings)) :width 4.6 :height 0.7 :font-size 7.5
-            :active (if (= macro-arm.rack-index id) 1 0)
-            :background-color :mixer-control-bg
-            :active-background-color :rack-mapping-bg
-            :border-color :transparent
-            :color :dim :active-color :black
-            :on-click (lambda (event) (rack-macro-arm id)))))))
+            :plock-color-r (pc/param-plock-color-r)
+            :plock-color-g (pc/param-plock-color-g)
+            :plock-color-b (pc/param-plock-color-b)
+            :on-change (lambda (value) (rack-macro-set track rm value))))
+        (button (str "map " (len rm.mappings)) :width 4.4 :height 0.72 :font-size 7.5
+          :corner-radius 4
+          :active (if armed 1 0)
+          :background-color :fx-panel-bg
+          :active-background-color :rack-mapping-bg
+          :border-color :transparent
+          :color :dim :active-color :black
+          :on-click (lambda (event) (rack-macro-arm id)))))))
 
 ;; The rack's macros are its instrument device's (rack-macro instances).
 (def rack-macro-bank (inst)
   (let ((track (get inst :track))
         (rack (dv/inst-device inst))
         (macros (if rack rack.macros '())))
-    (box :debug-name "rack-macro-bank" :width 24 :height 9.7 :padding 0.2
-      :background-color :mixer-control-bg :border-color :buffer-bg :corner-radius 10
-      (v-stack :gap 0.15
-        (h-stack :gap 0.15
+    (box :debug-name "rack-macro-bank" :width 23.4 :height 9.9 :padding 0.20
+      :background-color :transparent :border-color :transparent
+      (v-stack :gap 0.18
+        (h-stack :gap 0.18
           (rack-macro-cell track macros 0) (rack-macro-cell track macros 1)
           (rack-macro-cell track macros 2) (rack-macro-cell track macros 3))
-        (h-stack :gap 0.15
+        (h-stack :gap 0.18
           (rack-macro-cell track macros 4) (rack-macro-cell track macros 5)
           (rack-macro-cell track macros 6) (rack-macro-cell track macros 7))))))
 
@@ -237,7 +182,7 @@
 ;; published.
 (def rack-macro-cell (track macros i)
   (let ((rm (nth macros i)))
-    (if rm (rack-macro-control track rm) (box :width 5.7 :height 4.35))))
+    (if rm (rack-macro-control track rm) (box :width 5.55 :height 4.55))))
 
 ;; ── Drop-to-swap, scoped to the viewed bank (docs/rig-spec.md §4) ──
 ;;
@@ -472,37 +417,58 @@
       :on-right-click (lambda (event) (pc/open-target-plock-menu event target has-locks))
       body)))
 
+;; Shared column geometry for the rack chain header and slot strips so
+;; controls align cleanly without repeating per-row labels.
+(def rack-toolbar-base-w 2.95)
+(def rack-list-panel-w 23.4)
+(def rack-macros-panel-w 23.6)
+(def rack-col-idx-w 1.15)
+(def rack-col-banks-w 1.2)
+(def rack-col-gain-w 3.95)
+(def rack-col-note-w 2.15)
+(def rack-col-pan-w 2.55)
+(def rack-col-btn-w 1.42)
+(def rack-row-gap 0.14)
+
+(def rack-chain-header ()
+  (box :debug-name "rack-chain-header" :width :fill :height 0.68 :padding 0.08
+    (h-stack :width :fill :height :fill :gap rack-row-gap :align :center
+      (box :width rack-col-idx-w)
+      (label "layer" :flex 1 :font-size 7.6 :color :dimmer :bg :transparent)
+      (box :width rack-col-banks-w)
+      (label "vol" :width rack-col-gain-w :h-align :center :font-size 7.6 :color :dimmer :bg :transparent)
+      (label "note" :width rack-col-note-w :h-align :center :font-size 7.6 :color :dimmer :bg :transparent)
+      (label "pan" :width rack-col-pan-w :h-align :center :font-size 7.6 :color :dimmer :bg :transparent)
+      (box :width rack-col-btn-w)
+      (box :width rack-col-btn-w))))
+
 ;; A rack slot's row: its strip, read from the slot device (an empty row
 ;; while the device is not published).
 (def rack-slot-row (inst slot)
   (let ((sd (slot-device slot)))
     (if sd
       (rack-slot-strip inst slot sd)
-      (box :key (str "rack-slot-row-" (get slot :idx)) :width 34.6 :height 1.65))))
+      (box :key (str "rack-slot-row-" (get slot :idx)) :width :fill :height 1.16))))
 
 ;; The delete-target highlight is bound (a box's :selected, a label's
 ;; :active).
 (def rack-slot-strip (inst slot sd)
   (let ((selected (get slot :selected))
-      (armed (rack-slot-armed? (get slot :track) (get slot :idx)))
-      (delete-target #'sd.delete-target)
-      (muted sd.muted-display)
-      (soloed sd.soloed-display))
+        (armed (rack-slot-armed? (get slot :track) (get slot :idx)))
+        (delete-target #'sd.delete-target)
+        (muted sd.muted-display)
+        (soloed sd.soloed-display))
     (box :key (str "rack-slot-row-" (get slot :idx))
-      :width 34.6
-      :height 1.65
-      :padding 0.18
+      :width :fill
+      :height 1.16
+      :padding 0.08
       :selected delete-target
-      :background-color (if selected
-        :mixer-strip-selected-bg
-        :mixer-strip-bg)
+      :background-color (if selected :instrument-group-bg :transparent)
       :selected-background-color :fx-panel-header-selected-bg
-      :border-width 1
-      :border-color (if selected
-        :rack-row-selected-border
-        :rack-row-border)
+      :border-width (if selected 0.5 0)
+      :border-color (if selected :mixer-strip-border :transparent)
       :selected-border-color :mixer-strip-selected-border
-      :corner-radius 10
+      :corner-radius 5
       :drop-types (list "audio-effect" "sample" "instrument" "instrument-preset")
       :drop-meta (dict :kind "rack-slot-fx"
         :track (get slot :track)
@@ -512,91 +478,81 @@
       :on-drop (lambda (event) (rack-slot-row-drop slot event))
       :on-click |x y r| (rack-slot-select slot)
       :on-right-click (lambda (event) (open-rack-slot-menu event slot))
-      (h-stack :width :fill :height :fill :gap 0.15 :align :center
-        (box :width 0.5)
+      (h-stack :width :fill :height :fill :gap rack-row-gap :align :center
         ;; The slot number doubles as the live-set enable toggle (eseq-bw9v):
         ;; a disabled slot gets no triggers and runs no DSP, so a set can park
         ;; one instrument per bank without paying for the parked ones.
         (button (str (+ (get slot :idx) 1))
-          :width 1.5 :height 1.02 :padding 0 :font-size 10
+          :width rack-col-idx-w :height 0.88 :padding 0 :font-size 8.8
+          :corner-radius 3
           :border-color :transparent
-          :background-color (if (get slot :enabled) :transparent :mixer-control-bg)
-          :color (if (get slot :enabled) (if selected :fg :gray) :dim)
+          :background-color (if (get slot :enabled) :transparent :fx-panel-header-bg)
+          :color (if (get slot :enabled) (if selected :fg :dim) :dimmer)
           :on-click |x y r| (rack-slot-set-enabled slot (not (get slot :enabled))))
-        (box :width 0.5)
         (box :key (str "rack-slot-label-" (get slot :idx))
-          :width 8.2 :height :fill  :padding 0
+          :flex 1 :height :fill :padding 0 :v-align :center
           :selected delete-target
           :background-color :transparent
           :selected-background-color :fx-panel-header-selected-bg
           :corner-radius 3
           :on-click |x y r| (rack-slot-select-delete-target slot)
-          (v-stack
-            (box :height 0.2)
-            (label (substring (get slot :display-name) 0 12)
-              :font-size 10.5
-              :color (if (get slot :enabled) :fg :dim)
-              :v-align :baseline
-              :active delete-target
-              :active-color :white
-              :bg :transparent)))
+          (label (get slot :display-name)
+            :width :fill
+            :font-size 9.4
+            :color (if (get slot :enabled) (if selected :fg :dim) :dimmer)
+            :v-align :center
+            :truncate true
+            :active delete-target
+            :active-color :white
+            :bg :transparent))
         ;; The banks that play this slot (recall: its power toggle turns it
         ;; on here); "all banks" while armed for a replace in all banks.
         (box :key (str "rack-slot-banks-" (get slot :idx))
           :debug-name (str "rack-slot-banks-" (get slot :idx))
-          :width 2.4 :height :fill :padding 0 :v-align :center
+          :width rack-col-banks-w :height :fill :padding 0 :v-align :center :h-align :center
           (if armed
-            (label "all" :font-size 7.5 :color :yellow :bg :transparent)
+            (label "all" :font-size 7.4 :color :yellow :bg :transparent)
             (rack-slot-bank-letters sd)))
-        
-        
         (rack-slot-param-wrapper inst slot sd "gain"
-          (v-stack :width 5.05 :height 1.9 :gap 0.05 :align :center
-            (label "Volume" :font-size 8.2 :color :dim :bg :transparent)
-            (number-picker :value #'sd.gain-display
-              :min (get slot :gain-min) :max (get slot :gain-max) :decimals 2
-              :mode :slider :font-size 9.4
-              :text-align :center :text-color :dim :edit-color :yellow
-              :corner-radius 0
-              :width 5.05 :height 0.84
-              :on-change (lambda (v) (rack-slot-set-gain slot v)))))
+          (number-picker :value #'sd.gain-display
+            :min (get slot :gain-min) :max (get slot :gain-max) :decimals 2
+            :mode :slider :font-size 8.4
+            :text-align :center :text-color :fg :edit-color :yellow
+            :background-color (if selected :fx-panel-bg :fx-panel-header-bg)
+            :border-width 0 :border-color :transparent
+            :corner-radius 4
+            :width rack-col-gain-w :height 0.78
+            :on-change (lambda (v) (rack-slot-set-gain slot v))))
         (rack-slot-param-wrapper inst slot sd "base-note"
-          (v-stack :width 5.05 :height 1.9 :gap 0.05 :align :center
-            (label "Note" :font-size 8.2 :color :dim :bg :transparent)
-            (number-picker :value #'sd.base-note-display
-              :min (get slot :base-note-min) :max (get slot :base-note-max) :decimals 0
-              :mode :slider :font-size 9.4
-              :text-align :center :text-color :dim :edit-color :yellow
-              :corner-radius 0
-              :width 5.05 :height 0.84
-              :on-change (lambda (v) (rack-slot-set-base-note slot v)))))        (rack-slot-param-wrapper inst slot sd "pan"
-          (v-stack :width 5.05 :height 1.9 :gap 0.05 :align :center
-            (label "Pan" :font-size 8.2 :color :dim :bg :transparent)
-            (number-picker :value #'sd.pan-display
-              :min (get slot :pan-min) :max (get slot :pan-max) :decimals 2
-              :mode :slider :font-size 9.4
-              :corner-radius 0
-              :text-align :center :text-color :dim :edit-color :yellow
-              :width 5.05 :height 0.84
-              :on-change (lambda (v) (rack-slot-set-pan slot v)))))
-        (box :flex 1 :height 1)
+          (number-picker :value #'sd.base-note-display
+            :min (get slot :base-note-min) :max (get slot :base-note-max) :decimals 0
+            :noui true :font-size 8.6
+            :text-align :center :text-color :dim :edit-color :yellow
+            :width rack-col-note-w :height 0.86
+            :on-change (lambda (v) (rack-slot-set-base-note slot v))))
+        (rack-slot-param-wrapper inst slot sd "pan"
+          (number-picker :value #'sd.pan-display
+            :min (get slot :pan-min) :max (get slot :pan-max) :decimals 2
+            :noui true :font-size 8.6
+            :text-align :center :text-color :dim :edit-color :yellow
+            :width rack-col-pan-w :height 0.86
+            :on-change (lambda (v) (rack-slot-set-pan slot v))))
         (rack-slot-param-wrapper inst slot sd "mute"
           (button "M"
-            :width 2.0 :height 1.02 :padding 0 :font-size 9
+            :width rack-col-btn-w :height 0.82 :padding 0 :font-size 8.2
+            :corner-radius 3
             :border-color :transparent
-            :background-color (if muted :control-on-bg :mixer-control-bg)
+            :background-color (if muted :control-on-bg (if selected :fx-panel-bg :fx-panel-header-bg))
             :color (if muted :control-on-fg :dim)
             :on-click |x y r| (rack-slot-set-mute slot (not muted))))
         (rack-slot-param-wrapper inst slot sd "solo"
           (button "S"
-            :width 2.0 :height 1.02 :padding 0 :font-size 9
+            :width rack-col-btn-w :height 0.82 :padding 0 :font-size 8.2
+            :corner-radius 3
             :border-color :transparent
-            :background-color (if soloed :control-on-bg :mixer-control-bg)
+            :background-color (if soloed :control-on-bg (if selected :fx-panel-bg :fx-panel-header-bg))
             :color (if soloed :control-on-fg :dim)
-            :on-click |x y r| (rack-slot-set-solo slot (not soloed)))
-          )
-        (box :width 0.2)
-        ))))
+            :on-click |x y r| (rack-slot-set-solo slot (not soloed))))))))
 
 ;; A bank's letter (its label before the name: "A — Verse" shows A).
 (def bank-letter (b) (first (string-split b.label " ")))
@@ -753,73 +709,106 @@
            :width 1.2 :height st/fx-fixed-panel-height :gap 0 :align :center
     (box :width 0.08 :flex 1 :background-color :mixer-strip-border)))
 
+;; The rack panel shows its full header (name, actions, presets) only while
+;; it has a body to title: the slot list or the macro bank. With both hidden
+;; it is the narrow toolbar strip, whether or not the selected slot's
+;; instrument shows beside it.
 (def rack-panel-expanded? (inst)
-  (or (st/rack-panel-macros-open inst) (st/rack-panel-slot-list-open inst) (st/rack-panel-selected-chain-open inst)))
+  (or (st/rack-panel-macros-open inst) (st/rack-panel-slot-list-open inst)))
+
+;; The rack's on/off dot. A rack has no enable of its own: it reads on while
+;; any slot plays, and a click switches every slot of the viewed bank off, or
+;; (from all-off) every slot on, as one undo step.
+(def rack-any-slot-enabled? (inst)
+  (> (len (filter (lambda (slot) (get slot :enabled)) (get inst :slots))) 0))
+
+(def rack-set-enabled (inst v)
+  (let ((b (scene-viewed-bank)))
+    (host-command "set-rack-enabled"
+      (if b
+        (dict :track (get inst :track) :value v :bank-id b.bid)
+        (dict :track (get inst :track) :value v)))))
+
+(def rack-enabled-toggle (inst)
+  (let ((on (rack-any-slot-enabled? inst)))
+    (box :debug-name "rack-enabled-toggle"
+      :width 1.55 :height 0.99 :v-align :center :h-align :center :padding 0
+      (fx-enabled-dot
+        :key (str "rack-enabled-dot-" (get inst :track))
+        :active (if on 1 0)
+        :on-click |x y r| (rack-set-enabled inst (not on))))))
 
 (def rack-panel (inst)
-  (box
-    (v-stack :debug-name "rack-panel-vstack" :gap 0 :height :fill
-      (box :debug-name "rack-header-box" :height 1 :padding 0 :v-align :center :h-align :start :width :fill
-        (h-stack :debug-name "rack-header-row" :gap 0.6 :align :center :width :fill
-          (pf/fx-panel-header-leading-spacer)
-          (if (rack-panel-expanded? inst)
-            (h-stack :debug-name "rack-expanded-header-content" :gap 0.6 :align :start :flex 1
-              (label (substring (get inst :display-name) 0 16)
-                :v-align :center
-                :font-size 11 :color :fg :bg :transparent)
-              (box :flex 1 :height 0.15))
+  (let ((expanded (rack-panel-expanded? inst))
+        (macros-open (st/rack-panel-macros-open inst))
+        (slots-open (st/rack-panel-slot-list-open inst)))
+    (box
+      (v-stack :debug-name "rack-panel-vstack" :gap 0 :height :fill
+        (box :debug-name "rack-header-box" :height 1 :padding 0 :v-align :center :h-align :start :width :fill
+          (if expanded
+            (h-stack :debug-name "rack-header-row" :gap 0.5 :align :center :width :fill
+              (pf/fx-panel-header-leading-spacer)
+              (h-stack :debug-name "rack-expanded-header-content" :gap 0.5 :align :center :flex 1
+                (rack-enabled-toggle inst)
+                (label (get inst :display-name)
+                  :flex 1
+                  :truncate true
+                  :v-align :center
+                  :font-size 11 :color :fg :bg :transparent))
+              (rack-actions-menu inst)
+              (box :debug-name "rack-preset-button" :padding 0 :align :center
+                (preset-menu (str "rack-preset-menu-" (get inst :track)) nil false))
+              (box :width 0.4))
             (box :debug-name "rack-compact-header-content"
-              :flex 1 :height 0.8 :padding 0 :h-align :center :v-align :center
-              (label "R" :width :fill :font-size 8 :text-align :center
-                :v-align :center
-                :color :dim :bg :transparent))
-            )
-          (if (rack-panel-expanded? inst)
-            (rack-actions-menu inst)
-            (box :width 0 :height 0))
-          (if (rack-panel-expanded? inst)
-            (box :debug-name "rack-preset-button" :padding 0 :width 2 :align :center
-              (v-stack
-                (box :width 1 :height 0.1)
-                (fx-mini-save-icon
-                  :on-click |x y r| (eseq.browser/enter-preset-save)
-                  :active 0)))
-            (box :width 0 :height 0))
-          (box :width 0.5)))
-      (pf/fx-panel-body "rack-content-box"
-        (h-stack :debug-name "rack-content-row" :gap 0.20
-          :width :fill :align :stretch
-          (rack-panel-view-toolbar inst)
-          (if (st/rack-panel-macros-open inst) (rack-macro-bank inst) (box :width 0 :height 0))
-          (if (st/rack-panel-slot-list-open inst)
-            (box
-              :background-color :mixer-control-bg
-              :border-color :buffer-bg
-              :corner-radius 10
-              (let ((shown (rack-shown-slots inst)))
-                (v-stack :debug-name "rack-chain-list" :gap 0.025 :height 5 :width :fill
-                  (rack-slot-context-menu)
-                  (if (> (len shown) 0)
-                    (each shown |slot idx|
-                      (rack-slot-row inst slot))
-                    (box :width :fill :height 9 :h-align :center :v-align :center
-                      (label "Drop an Instrument or Sample"
-                        :font-size 11 :color :dim :bg :transparent))))))
-            (box :width 0 :height 0)))))
-    :key (str "rack-panel-" (get inst :track)) :debug-name "rack-panel"
-    :drop-types (list "sample" "instrument" "instrument-preset" "sound")
-    :drop-meta (dict :track (get inst :track))
-    :drop-hover-border-color :mixer-strip-selected-border
-    :on-drop (lambda (event) (rack-panel-drop-on-container event))
-    :background (pf/panel-surface)
-    :color :instrument-panel-bg
-    :header :fx-panel-header-bg
-    :selected-header :fx-panel-header-selected-bg
-    :padding 0
-    :width (max (if (rack-panel-expanded? inst) 18 3.35)
-                (+ 3.35 (if (st/rack-panel-slot-list-open inst) 34.7 0) (if (st/rack-panel-macros-open inst) 24.2 0)))
-    :height st/fx-fixed-panel-height
-    :selected 0))
+              :width :fill :height 0.99 :padding 0 :h-align :center :v-align :center
+              (rack-enabled-toggle inst))))
+        (pf/fx-panel-body "rack-content-box"
+          (h-stack :debug-name "rack-content-row" :gap 0.14
+            :width :fill :align :stretch
+            (rack-panel-view-toolbar inst)
+            (if expanded
+              (box :width 0.04 :height 9.9 :background-color :mixer-strip-border)
+              (box :width 0 :height 0))
+            (if macros-open (rack-macro-bank inst) (box :width 0 :height 0))
+            (if (and macros-open slots-open)
+              (box :width 0.04 :height 9.9 :background-color :mixer-strip-border)
+              (box :width 0 :height 0))
+            (if slots-open
+              (box :width (- rack-list-panel-w 0.25) :height 9.9 :padding 0.20
+                :background-color :transparent
+                (let ((shown (rack-shown-slots inst)))
+                  (v-stack :debug-name "rack-chain-list" :gap 0.08 :height :fill :width :fill
+                    (rack-slot-context-menu)
+                    (if (> (len shown) 0)
+                      (v-stack :width :fill :flex 1 :gap 0.08
+                        (rack-chain-header)
+                        (box :width :fill :height 0.03 :background-color :mixer-strip-border)
+                        (scroll :key (str "rack-chain-scroll-" (get inst :track))
+                          :width :fill :flex 1
+                          :edge-fade-color :instrument-panel-bg
+                          (v-stack :width :fill :gap 0.12
+                            (each shown |slot idx|
+                              (rack-slot-row inst slot)))))
+                      (box :width :fill :flex 1 :h-align :center :v-align :center
+                        (label "Drop instrument or sample"
+                          :font-size 9.5 :color :dimmer :bg :transparent))))))
+              (box :width 0 :height 0)))))
+      :key (str "rack-panel-" (get inst :track)) :debug-name "rack-panel"
+      :drop-types (list "sample" "instrument" "instrument-preset" "sound")
+      :drop-meta (dict :track (get inst :track))
+      :drop-hover-border-color :mixer-strip-selected-border
+      :on-drop (lambda (event) (rack-panel-drop-on-container event))
+      :background (pf/panel-surface)
+      :color :instrument-panel-bg
+      :header :fx-panel-header-bg
+      :selected-header :fx-panel-header-selected-bg
+      :padding 0
+      :width (max rack-toolbar-base-w
+                  (+ rack-toolbar-base-w
+                     (if slots-open rack-list-panel-w 0)
+                     (if macros-open rack-macros-panel-w 0)))
+      :height st/fx-fixed-panel-height
+      :selected 0)))
 
 (def rack-instrument-panel-row (inst)
   (h-stack :debug-name "rack-instrument-panel-row"
@@ -870,6 +859,60 @@
     :height 0.9 :padding 0.4 :font-size 10
     :on-click |x y r| (host-command "draft-save-open" (dict :track (get inst :track)))))
 
+;; The header's preset menu: a waveform icon button opening onto the
+;; presets of THIS panel's instrument (filter by typing). A rack slot's
+;; panel lists and loads that slot instrument's presets, never the rack's.
+;; Up/Down audition each preset live without touching undo; Esc or a click
+;; away puts the sound back as it was, and a pick keeps it as one undo step.
+;; "Save Preset…" at the bottom saves the current sound. Whole-rack presets
+;; rebuild the rack, so the rack header's menu does not preview.
+(def preset-menu-save "Save Preset…")
+
+;; What the menu targets: nil for the track (or whole rack), else the slot's
+;; `browser.rack-slots` entry.
+(def preset-menu-slot (rack-slot)
+  (if (= rack-slot nil)
+    nil
+    (nth (filter |s| (= s.index rack-slot) browser.rack-slots) 0)))
+
+(def preset-menu-payload (slot name)
+  (if slot
+    (dict :name name :track slot.device.track.index :rack-slot slot.index
+      :instrument slot.instrument)
+    (dict :name name)))
+
+(def preset-menu (key rack-slot previews)
+  (let ((slot (preset-menu-slot rack-slot))
+        ;; A slot the browser does not list (yet) shows no presets rather
+        ;; than falling back to the rack's.
+        (for-slot (not (= rack-slot nil)))
+        (loaded (if slot slot.preset (if for-slot "" browser.preset))))
+    ;; An icon button (no selection text); the menu checks the loaded preset.
+    (menu-button :key key
+      :debug-name "preset-menu"
+      :icon :waveform
+      :value (if (= loaded nil) "" loaded)
+      :options (if slot slot.presets (if for-slot (list) browser.presets))
+      :filterable true
+      :filter-placeholder "Filter presets…"
+      :footer preset-menu-save
+      :bg-color :mixer-strip-bg
+      :menu-min-width 26
+      :width 2.2 :height 0.9 :font-size 10
+      :on-highlight (if previews
+                      (lambda (name)
+                        (host-command "preview-instrument-preset" (preset-menu-payload slot name)))
+                      nil)
+      :on-cancel (if previews
+                   (lambda () (host-command "end-instrument-preset-preview" (dict)))
+                   nil)
+      :on-change (lambda (name)
+        (if (= name preset-menu-save)
+          (do
+            (if previews (host-command "end-instrument-preset-preview" (dict)) nil)
+            (eseq.browser/enter-preset-save (if slot slot.index -1)))
+          (host-command "load-instrument-preset" (preset-menu-payload slot name)))))))
+
 (def instrument-panel (inst)
   (if (= (get inst :type) "sampler")
     (sp/sampler-panel inst)
@@ -884,7 +927,9 @@
                 (pf/fx-panel-header-leading-spacer)
                 (ep/enabled-toggle (ep/enabled-param (get inst :synth)) false "instrument-enabled")
                 (h-stack :v-align :center  :gap 1 :padding 0.1
-                  (label (substring (get inst :display-name) 0 12)
+                  (label (substring (get inst :display-name) 0 24)
+                    :width 7
+                    :truncate true
                     :v-align :baseline
                     :font-size 11  :color :fg :bg :transparent)
                   (ep/instrument-synth-button)
@@ -899,13 +944,10 @@
                 (pf/instrument-header-actions-menu inst)
                 (if (draft? inst)
                   (draft-save-button inst)
-                  (box :debug-name "instrument-preset-button" :padding 0.0 :width 2 :align :center
-                    (v-stack
-                      (box :width 1 :height 0.1)
-                      (fx-mini-save-icon
-                        :on-click |x y r| (eseq.browser/enter-preset-save)
-                        :active 0))
-                    ))
+                  (box :debug-name "instrument-preset-button" :padding 0.0 :align :center
+                    (preset-menu
+                      (str "instrument-preset-menu-" (get inst :track) "-" (get inst :rack-slot))
+                      (get inst :rack-slot) true)))
                 (box :width 0.5)
                 ))
             (pf/fx-panel-body "instrument-content-box"

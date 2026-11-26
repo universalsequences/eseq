@@ -138,3 +138,127 @@ fn resample_errors_and_prints_land_in_the_modal_state() {
     assert_eq!(view(&mut h, "open"), Value::Bool(false));
     assert_eq!(view(&mut h, "buffer"), Value::Bool(false));
 }
+
+/// Each sidebar tab keeps its own search text: hopping to Presets and back
+/// to Instruments finds the instrument search still typed.
+#[test]
+fn each_browser_tab_keeps_its_search_across_tab_switches() {
+    let mut h = distro();
+    let search = |h: &mut Harness| {
+        h.eval_browser("(let ((v eseq.browser/browser-view)) v.search)")
+    };
+    h.eval_browser("(eseq.browser/select-tab \"instruments\")");
+    h.eval_browser("(eseq.browser/set-search-filter \"mono-2k\")");
+    h.eval_browser("(eseq.browser/select-tab \"presets\")");
+    assert_eq!(search(&mut h), Value::String(String::new()), "a fresh tab starts empty");
+    h.eval_browser("(eseq.browser/set-search-filter \"bass\")");
+    h.eval_browser("(eseq.browser/select-tab \"instruments\")");
+    assert_eq!(search(&mut h), Value::String("mono-2k".into()));
+    h.eval_browser("(eseq.browser/select-tab \"presets\")");
+    assert_eq!(search(&mut h), Value::String("bass".into()));
+}
+
+/// The views-rail sidebar (`*samples*`) sits flush against the window's left
+/// edge so its search separator spans the full sidebar width from `col = 0`,
+/// while hiding the sidebar preserves the workspace's outer margin.
+#[test]
+fn views_rail_sidebar_is_flush_with_full_bleed_search_separator() {
+    fn find_key<'a>(
+        node: &'a eseqlisp::layout::LayoutNode,
+        key: &str,
+    ) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        if node
+            .stable_key
+            .as_deref()
+            .is_some_and(|k| k == key || k.ends_with(&format!("/{key}")))
+        {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find_key(child, key))
+    }
+    let settle = |h: &mut Harness| {
+        for _ in 0..3 {
+            h.drain();
+            h.sync();
+            h.show_all();
+            h.editor.update_tile_rects(200, 60);
+            let _ = eseqlisp::ui::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+        }
+    };
+    let tile_id_for = |h: &Harness, name: &str| {
+        h.editor
+            .tile_root
+            .content_leaf_ids()
+            .into_iter()
+            .find(|id| {
+                h.editor
+                    .tile_root
+                    .find_leaf(*id)
+                    .and_then(|leaf| h.editor.buffers.get(leaf.buffer_idx))
+                    .is_some_and(|buf| buf.name == name)
+            })
+    };
+
+    let mut h = distro();
+    h.eval(
+        "(setopt eseq.seq-layout/transport-row false) (setopt eseq.seq-layout/titlebar-corner true)
+         (setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)",
+    );
+    settle(&mut h);
+
+    let samples_id = tile_id_for(&h, "*samples*").expect("*samples* tile");
+    let seq_id = tile_id_for(&h, "*sequencer*").expect("*sequencer* tile");
+    let samples_rect = h.editor.tile_rect(samples_id).expect("*samples* rect");
+    let seq_rect = h.editor.tile_rect(seq_id).expect("*sequencer* rect");
+    assert!(
+        samples_rect.col.abs() < 1e-3,
+        "flush sidebar must start at col 0, got {}",
+        samples_rect.col
+    );
+    assert!(
+        seq_rect.col + seq_rect.width < 200.0 - 0.5,
+        "workspace must keep its right outer gap, got {}",
+        seq_rect.col + seq_rect.width
+    );
+
+    let layout = h
+        .editor
+        .tile_root
+        .find_leaf(samples_id)
+        .and_then(|leaf| leaf.cached_layout.clone())
+        .expect("*samples* layout");
+    let search = find_key(&layout, "search-input").expect("search-input node");
+    let sep = find_key(&layout, "sidebar-search-separator").expect("sidebar-search-separator node");
+    assert!(search.rect.width.is_finite() && search.rect.width > 1.0);
+    assert!(search.rect.height.is_finite() && search.rect.height > 0.5);
+    assert!(sep.rect.width.is_finite() && sep.rect.height.is_finite());
+    assert!(sep.rect.height > 0.0, "separator must have nonzero height");
+    assert!(
+        sep.rect.col.abs() < 1e-3,
+        "separator must start at local col 0 (flush left edge), got {}",
+        sep.rect.col
+    );
+    assert!(
+        sep.rect.width >= samples_rect.width - 0.2,
+        "separator must span full sidebar width ({} vs {})",
+        sep.rect.width,
+        samples_rect.width
+    );
+    assert!(
+        sep.rect.row >= search.rect.row + search.rect.height,
+        "separator must sit below the search bar ({} vs {})",
+        sep.rect.row,
+        search.rect.row + search.rect.height
+    );
+
+    // Hiding the sidebar keeps the workspace's left outer gap.
+    h.eval("(eseq.seq-layout/toggle-views-rail) (eseq.seq-layout/refresh-current-layout)");
+    settle(&mut h);
+    let seq_only_id = tile_id_for(&h, "*sequencer*").expect("*sequencer* tile after hide");
+    let seq_only_rect = h.editor.tile_rect(seq_only_id).expect("*sequencer* rect after hide");
+    assert!(
+        seq_only_rect.col > 0.5,
+        "hidden sidebar must leave workspace with its left outer gap, got {}",
+        seq_only_rect.col
+    );
+}
