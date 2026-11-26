@@ -121,6 +121,17 @@
 ;; this costs typing nothing).
 (bind-key "SPC /" "eseq.sequencer-keys/open-command-palette")
 
+;; Cmd+Left / Cmd+Right step the scene wherever the keyboard is (a module's
+;; view, the browser, an editor), and with Option the bank: the sequencer
+;; mode binds them too, but a tile in another mode would otherwise ignore
+;; them.
+;; Cmd+B shows or hides the sidebar, from any tile.
+(bind-key "s-b" "eseq.application-menus/toggle-browser")
+(bind-key "s-LEFT" "eseq.sequencer-keys/scene-previous")
+(bind-key "s-RIGHT" "eseq.sequencer-keys/scene-next")
+(bind-key "M-s-LEFT" "eseq.sequencer-keys/bank-previous")
+(bind-key "M-s-RIGHT" "eseq.sequencer-keys/bank-next")
+
 ;; What a sequencer view shows, for the agent pane's context: the current
 ;; track and selection, the scene and the transport. Every view inheriting
 ;; this mode says this much; one with more to say declares its own :describe.

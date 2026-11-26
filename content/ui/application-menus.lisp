@@ -99,13 +99,20 @@
 (def show-piano-roll () :doc "Show the piano roll for the selected track." :command "Go to Piano Roll"
   :group "View" :pinned true
   (eseq.seq-panels/seq-open-piano-roll-preferred))
-(def browser-visible? () eseq.seq-core-state/samples-sidebar-visible)
+;; With the views rail on, the sidebar is the rail (as the titlebar's sidebar
+;; button has it); otherwise it is the browser pane.
+(def browser-visible? ()
+  (if eseq.seq-layout/views-rail
+    (eseq.seq-layout/views-rail-showing?)
+    eseq.seq-core-state/samples-sidebar-visible))
 (def mixer-visible? () eseq.seq-core-state/mixer-panel-visible)
 (def track-fx-visible? () eseq.seq-core-state/lower-panel-visible)
 (def patch-macros-visible? () eseq.seq-core-state/patch-macros-panel-visible)
 (def toggle-browser () :doc "Show or hide the browser sidebar." :command "Show Browser" :group "View"
-  :current browser-visible? :pinned true
-  (eseq.seq-panels/seq-toggle-samples-sidebar))
+  :current browser-visible? :pinned true :shortcut "s-b"
+  (if eseq.seq-layout/views-rail
+    (eseq.seq-layout/toggle-views-rail)
+    (eseq.seq-panels/seq-toggle-samples-sidebar)))
 (def toggle-mixer () :doc "Show or hide the mixer." :command "Show Mixer" :group "View"
   :current mixer-visible? :pinned true
   (eseq.seq-panels/seq-toggle-mixer-panel))
