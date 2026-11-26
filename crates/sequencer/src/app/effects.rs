@@ -8263,6 +8263,9 @@ mod tests {
         app.record_scene_push_at(Value(1.0), 6.0);
         app.record_scene_push_at(End, 8.0);
         app.finish_song_capture_take(16.0).expect("commit");
+        // Capture stop / punch-out clears the scene latch taken during setup so
+        // the committed arrangement owns playback (song_transport.rs).
+        app.state.clear_song_manual_latch();
 
         let value = |app: &App| app.effective_slot_param_value(track, 0, 0).unwrap();
         app.drive_arrangement_scene_push(Some(2.0));
@@ -8282,6 +8285,101 @@ mod tests {
         app.end_scene_push();
         app.drive_arrangement_scene_push(None);
         assert!((value(&app) - lo).abs() < 1.0e-4, "stopped: nothing pushed");
+        graph.process_block();
+    }
+
+    /// Manual scene launch (`song_scene_latch`, Back to Arrangement lit)
+    /// suspends the arrangement's scene lane and must suspend its recorded
+    /// push lane too — including on group/bus effects — while keeping live
+    /// scene pushes working and resuming replay once the latch clears.
+    #[test]
+    fn scene_latch_suspends_arrangement_scene_push_replay() {
+        use crate::app::song_capture::ScenePushStep::{Begin, End, Value};
+        use crate::quantized_launch::PatternLaunchTarget;
+        let graph = TestLiveGraph::new("scene-push-latch", 64, 44_100, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        let track = app.graph_controller().add_blank_sampler_track().unwrap();
+        app.graph_controller().add_blank_sampler_track().unwrap();
+        let bus_id = app.group_tracks_recorded(vec![0, 1]).unwrap();
+        let bus_idx = app.buses.iter().position(|bus| bus.id == bus_id).unwrap();
+        app.add_builtin_effect_sync(track, "Filter").unwrap();
+        app.add_builtin_bus_effect_sync(bus_idx, "OTT").unwrap();
+
+        let track_desc = app.graph.effect_descriptors[track][0].params[0].clone();
+        let track_lo = track_desc.min + (track_desc.max - track_desc.min) * 0.2;
+        let track_hi = track_desc.min + (track_desc.max - track_desc.min) * 0.8;
+        let bus_desc = app.buses[bus_idx].effect_descriptors[0].params[0].clone();
+        let bus_lo = bus_desc.min + (bus_desc.max - bus_desc.min) * 0.2;
+        let bus_hi = bus_desc.min + (bus_desc.max - bus_desc.min) * 0.8;
+
+        let set_track = |app: &mut App, value: f32| {
+            crate::app::command::apply_command(app, crate::app::command::AppCommand::SetEffectParam {
+                track, slot_idx: 0, param_idx: 0, value,
+            });
+        };
+        set_track(&mut app, track_lo);
+        app.set_bus_effect_param(bus_idx, 0, 0, bus_lo).unwrap();
+        let second = app
+            .apply_recorded_scene_structure_mutation("Create scene", |app| {
+                Ok(crate::app::test_rig::new_scene(app))
+            })
+            .unwrap();
+        app.apply_pattern_launch(&PatternLaunchTarget::Scene { scene: second }).unwrap();
+        set_track(&mut app, track_hi);
+        app.set_bus_effect_param(bus_idx, 0, 0, bus_hi).unwrap();
+        app.apply_pattern_launch(&PatternLaunchTarget::Scene { scene: 0 }).unwrap();
+
+        app.begin_song_capture_take(0.0);
+        app.record_scene_push_at(Begin { target_scene: second, value: 0.0 }, 4.0);
+        app.record_scene_push_at(Value(1.0), 6.0);
+        app.record_scene_push_at(End, 8.0);
+        app.finish_song_capture_take(16.0).expect("commit");
+        app.state.clear_song_manual_latch();
+        assert!(!app.state.song_scene_latch(), "arrangement playback is unlatched");
+
+        let track_val = |app: &App| app.effective_slot_param_value(track, 0, 0).unwrap();
+        let bus_val = |app: &App| app.effective_bus_slot_param_value(bus_idx, 0, 0).unwrap();
+
+        // Unlatched: arrangement push replays on both track and group bus FX.
+        app.drive_arrangement_scene_push(Some(7.0));
+        assert!((track_val(&app) - track_hi).abs() < 1.0e-3, "unlatched track pushed");
+        assert!((bus_val(&app) - bus_hi).abs() < 1.0e-3, "unlatched bus pushed");
+
+        // Manually launching a scene latches `song_scene_latch`, ending the
+        // active replayed push and keeping subsequent ticks inside the push
+        // region from morphing either FX.
+        app.apply_pattern_launch(&PatternLaunchTarget::Scene { scene: 0 }).unwrap();
+        assert!(app.state.song_scene_latch(), "manual scene launch sets scene latch");
+        app.drive_arrangement_scene_push(Some(7.0));
+        assert!((track_val(&app) - track_lo).abs() < 1.0e-4, "latched track restored to base");
+        assert!((bus_val(&app) - bus_lo).abs() < 1.0e-4, "latched bus restored to base");
+        app.drive_arrangement_scene_push(Some(6.5));
+        assert!((track_val(&app) - track_lo).abs() < 1.0e-4, "latched track stays at base");
+        assert!((bus_val(&app) - bus_lo).abs() < 1.0e-4, "latched bus stays at base");
+
+        // A live scene push still works while scene-latched.
+        app.begin_scene_push(second, 1.0);
+        app.drive_arrangement_scene_push(Some(6.5));
+        assert!((track_val(&app) - track_hi).abs() < 1.0e-3, "live push still morphs track");
+        assert!((bus_val(&app) - bus_hi).abs() < 1.0e-3, "live push still morphs bus");
+        app.end_scene_push();
+        assert!((track_val(&app) - track_lo).abs() < 1.0e-4, "live push released track");
+        assert!((bus_val(&app) - bus_lo).abs() < 1.0e-4, "live push released bus");
+
+        // Back to Arrangement clears the latch and resumes recorded push replay.
+        app.state.clear_song_manual_latch();
+        app.drive_arrangement_scene_push(Some(7.0));
+        assert!((track_val(&app) - track_hi).abs() < 1.0e-3, "unlatched again: track replays");
+        assert!((bus_val(&app) - bus_hi).abs() < 1.0e-3, "unlatched again: bus replays");
+
+        // Latching directly while a replayed push is already active ends it
+        // on the next drive tick and restores base values.
+        app.state.latch_song_scene_override();
+        app.drive_arrangement_scene_push(Some(7.0));
+        assert!((track_val(&app) - track_lo).abs() < 1.0e-4, "direct latch ends track replay");
+        assert!((bus_val(&app) - bus_lo).abs() < 1.0e-4, "direct latch ends bus replay");
+
+        app.drive_arrangement_scene_push(None);
         graph.process_block();
     }
 

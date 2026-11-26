@@ -176,8 +176,9 @@ pub(super) fn with_live_macro_overrides(
     mut prebuilt: Arc<SequencerSnapshot>,
     base: &SequencerSnapshot,
     beat: f64,
+    scene_latched: bool,
 ) -> Arc<SequencerSnapshot> {
-    let table = match base.scene_push_schedule.as_deref() {
+    let table = match base.scene_push_schedule.as_deref().filter(|_| !scene_latched) {
         Some(schedule) => std::borrow::Cow::Owned(schedule.fold_at(&base.macro_overrides, beat)),
         None => std::borrow::Cow::Borrowed(base.macro_overrides.as_ref()),
     };
@@ -946,6 +947,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                     prebuilt,
                     base_snapshot,
                     song_beat,
+                    state.song_scene_latch(),
                 )
             });
         let snapshot: &SequencerSnapshot = prebuilt_snapshot.as_deref().unwrap_or(base_snapshot);

@@ -20399,15 +20399,15 @@ fn prebuilt_chunks_play_the_live_macro_layer() {
 
     let mut cache = None;
     let quiet = crate::sequencer::SequencerSnapshot::capture(&state);
-    let same = super::lookahead::with_live_macro_overrides(&mut cache, Arc::clone(&prebuilt), &quiet, 0.0);
+    let same = super::lookahead::with_live_macro_overrides(&mut cache, Arc::clone(&prebuilt), &quiet, 0.0, false);
     assert!(Arc::ptr_eq(&same, &prebuilt), "no overrides: the row as built");
 
     state.publish_macro_overrides(std::collections::HashMap::from([(key, pushed)]));
     let base = crate::sequencer::SequencerSnapshot::capture(&state);
-    let patched = super::lookahead::with_live_macro_overrides(&mut cache, Arc::clone(&prebuilt), &base, 0.0);
+    let patched = super::lookahead::with_live_macro_overrides(&mut cache, Arc::clone(&prebuilt), &base, 0.0, false);
     assert_eq!(patched.tracks[0].instrument_slot.defaults[0], pushed, "the push reaches the row");
     assert_eq!(prebuilt.tracks[0].instrument_slot.defaults[0], before, "the row itself is untouched");
-    let again = super::lookahead::with_live_macro_overrides(&mut cache, Arc::clone(&prebuilt), &base, 0.0);
+    let again = super::lookahead::with_live_macro_overrides(&mut cache, Arc::clone(&prebuilt), &base, 0.0, false);
     assert!(Arc::ptr_eq(&again, &patched), "one fold per (row, table)");
 }
 
@@ -20450,19 +20450,35 @@ fn prebuilt_chunks_play_scheduled_pushes_at_their_own_beat() {
             }],
         }],
     })));
-    let value_at = |state: &SequencerState, beat: f64| {
+    let value_at = |state: &SequencerState, beat: f64, scene_latched: bool| {
         let base = crate::sequencer::SequencerSnapshot::capture(state);
         let mut cache = None;
-        super::lookahead::with_live_macro_overrides(&mut cache, Arc::clone(&prebuilt), &base, beat)
+        super::lookahead::with_live_macro_overrides(
+            &mut cache,
+            Arc::clone(&prebuilt),
+            &base,
+            beat,
+            scene_latched,
+        )
             .tracks[0]
             .instrument_slot
             .defaults[0]
     };
-    assert_eq!(value_at(&state, 3.9), row_value, "before the push: the row");
-    assert_eq!(value_at(&state, 4.0), to, "inside: pushed, though the replay has not begun it");
+    assert_eq!(value_at(&state, 3.9, false), row_value, "before the push: the row");
+    assert_eq!(value_at(&state, 4.0, false), to, "inside: pushed, though the replay has not begun it");
+    assert_eq!(
+        value_at(&state, 4.0, true),
+        row_value,
+        "scene-latched: scheduled arrangement pushes are ignored"
+    );
     // The replay, a lookahead behind, still holds the push...
     state.publish_macro_overrides(std::collections::HashMap::from([(key, to)]));
-    assert_eq!(value_at(&state, 8.0), row_value, "...but past its end the row plays");
+    assert_eq!(value_at(&state, 8.0, false), row_value, "...but past its end the row plays");
+    assert_eq!(
+        value_at(&state, 8.0, true),
+        to,
+        "scene-latched: live macro overrides still apply"
+    );
 }
 
 /// A prebuilt chunk (a quantized launch, a song row) plays the live groove
