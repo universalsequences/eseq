@@ -265,7 +265,7 @@ fn first_badge_click(editor: &mut Editor, buffer: &str, key: &str) -> (f32, f32)
     let at = (
         tile.rect.col + badge.rect.col + badge.rect.width * 0.7
             - tile.frame.widget_layout_scroll_left,
-        tile.rect.row + badge.rect.row + badge.rect.height * 0.25
+        tile.rect.row + tile.header_rows + badge.rect.row + badge.rect.height * 0.25
             - tile.frame.widget_scroll_top,
     );
     assert!(at.0 >= tile.rect.col && at.0 < tile.rect.col + tile.rect.width);

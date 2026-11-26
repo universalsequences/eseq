@@ -212,12 +212,24 @@ impl Editor {
                 leaf.widget_scroll_limits_cache = None;
             }
         }
-        // A footer is never the active tile, but do not strand activity on
-        // one that just went away.
-        if self.tile_root.find_leaf(self.active_tile).is_none()
-            && let Some(first) = self.tile_root.content_leaf_ids().first().copied()
-        {
-            self.active_tile = first;
+        // A band is the active tile only while an event is routed to it. One
+        // whose own button closed its host (a tile header's close button) goes
+        // away mid-event: activity moves to a content tile, which takes its own
+        // widget tree back. Without that the runtime still holds the band's
+        // tree, and the next tile switch would save it into that tile's buffer.
+        if self.tile_root.find_leaf(self.active_tile).is_none() {
+            let content = self.tile_root.content_leaf_ids();
+            let next = (self.last_main_tile_id)
+                .filter(|id| content.contains(id))
+                .or_else(|| content.first().copied());
+            if let Some(next) = next {
+                self.active_tile = next;
+                let buffer_idx = self.active_buffer_idx();
+                self.record_buffer_access_by_idx(buffer_idx);
+                self.sync_runtime_context();
+                self.restore_buffer_widget_tree();
+                self.mark_needs_redraw();
+            }
         }
         mounted
     }
@@ -411,6 +423,72 @@ mod tests {
         assert_eq!(editor.active_tile, host, "keys go to the host buffer from here");
         assert_eq!(editor.active_buffer().name, "*main*");
         assert_eq!(editor.focused_widget_id(), None, "a button does not hold the keyboard");
+    }
+
+    /// A band's own button can close its host (a tile header's close
+    /// button): the band goes with the host, and no other tile takes the
+    /// band's buffer.
+    #[test]
+    fn a_band_button_that_closes_its_host_leaves_the_other_tiles_alone() {
+        let mut editor = editor_with_footer();
+        let host = tile_showing(&editor, "*main*");
+        eval(
+            &mut editor,
+            r#"
+            (effect-buffer "*strip*"
+              (box :key "strip-close" :width 4 :height 1
+                :on-click (lambda (event)
+                            (set! clicks (+ clicks 1))
+                            (set-buffer-footer "*main*" nil)
+                            (close-window-for "*main*"))))
+            "#,
+        );
+        editor.refresh_runtime_side_effects();
+        let _ = frame(&mut editor);
+        let footer_id = editor.tile_root.footer_of(host).unwrap();
+        let footer_rect = editor.tile_rect(footer_id).unwrap();
+
+        // As in the app: the press runs the button and a frame passes (the
+        // host closes) before the release arrives.
+        let (col, row) = (footer_rect.col + 1.5, footer_rect.row + 0.5);
+        editor.handle_tiled_mouse_precise(mouse(MouseEventKind::Down(MouseButton::Left), col, row), col, row, 0);
+        editor.refresh_runtime_side_effects();
+        let _ = frame(&mut editor);
+        editor.handle_tiled_mouse_precise(mouse(MouseEventKind::Up(MouseButton::Left), col, row), col, row, 0);
+        editor.refresh_runtime_side_effects();
+        let _ = frame(&mut editor);
+
+        // The pointer and the keyboard carry on after the close.
+        for (col, row) in [(40.0, 5.0), (5.0, 5.0)] {
+            editor.handle_tiled_mouse_precise(mouse(MouseEventKind::Moved, col, row), col, row, 0);
+        }
+        editor.refresh_runtime_side_effects();
+        let _ = frame(&mut editor);
+        assert_eq!(eval(&mut editor, "clicks"), Value::Number(1.0), "the band's button ran");
+        let showing: Vec<String> = editor
+            .tile_root
+            .content_leaf_ids()
+            .into_iter()
+            .map(|id| editor.buffers[editor.tile_root.find_leaf(id).unwrap().buffer_idx].name.clone())
+            .collect();
+        assert_eq!(showing, vec!["*other*".to_string()], "the host is gone, the other tile untouched");
+        // ... and it still draws its own widgets, not the band's.
+        fn keys(node: &crate::layout::LayoutNode, out: &mut Vec<String>) {
+            if let Some(key) = &node.stable_key {
+                out.push(key.clone());
+            }
+            node.children.iter().for_each(|child| keys(child, out));
+        }
+        let other = tile_showing(&editor, "*other*");
+        let mut drawn = Vec::new();
+        keys(editor.tile_root.find_leaf(other).unwrap().cached_layout.as_deref().expect("laid out"), &mut drawn);
+        assert!(drawn.iter().any(|key| key.ends_with("other-box")), "{drawn:?}");
+        assert!(!drawn.iter().any(|key| key.ends_with("strip-close")), "{drawn:?}");
+        let tree = format!("{:?}", editor.buffers.iter().find(|b| b.name == "*other*").unwrap().widget_tree);
+        assert!(tree.contains("other-box") && !tree.contains("strip-close"), "{tree}");
+        assert!(editor.tile_root.footers.is_empty(), "the band went with its host");
+        assert_eq!(editor.active_buffer().name, "*other*");
+        assert!(editor.tile_root.content_leaf_ids().contains(&editor.active_tile));
     }
 
     #[test]

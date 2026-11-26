@@ -9988,6 +9988,77 @@ fn side_pane_takes_the_layouts_tile_chrome() {
 }
 
 #[test]
+fn flush_tile_extends_to_outer_window_edges_while_siblings_keep_outer_gap() {
+    let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+    editor.open_scratch_buffer("*sidebar*", "");
+    editor.open_scratch_buffer("*main*", "");
+    let eval = |editor: &mut Editor, source: &str| {
+        editor.runtime_mut().eval_str(source).unwrap();
+        editor.refresh_runtime_side_effects();
+    };
+
+    // With the flush sidebar showing, it runs to col=0 and full bottom while
+    // *main* keeps the root :outer-gap on its right and bottom edges and the
+    // split divider between them stays hit-testable at *main*'s left edge.
+    eval(
+        &mut editor,
+        r#"(set-layout (list :cols :gap 1 :outer-gap 1
+             0.25 (list :buf "*sidebar*" :hide-status true :borderless true :flush true)
+             0.75 (list :buf "*main*" :hide-status true)))"#,
+    );
+    editor.update_tile_rects(120, 40);
+
+    let sidebar_id = editor
+        .tile_root
+        .leaf_ids()
+        .into_iter()
+        .find(|id| {
+            editor
+                .tile_root
+                .find_leaf(*id)
+                .and_then(|l| editor.buffers.get(l.buffer_idx))
+                .is_some_and(|b| b.name == "*sidebar*")
+        })
+        .expect("sidebar tile");
+    let main_id = editor
+        .tile_root
+        .leaf_ids()
+        .into_iter()
+        .find(|id| {
+            editor
+                .tile_root
+                .find_leaf(*id)
+                .and_then(|l| editor.buffers.get(l.buffer_idx))
+                .is_some_and(|b| b.name == "*main*")
+        })
+        .expect("main tile");
+
+    let sidebar = editor.tile_rect(sidebar_id).expect("sidebar rect");
+    let main = editor.tile_rect(main_id).expect("main rect");
+    assert!((sidebar.col - 0.0).abs() < 1e-4, "flush sidebar must start at window left edge, got {}", sidebar.col);
+    assert!(main.col > sidebar.col + sidebar.width, "split :gap between sidebar and main must remain");
+    assert!(main.col + main.width < 120.0 - 0.5, "sibling *main* must keep right outer gap, got {}", main.col + main.width);
+
+    // Split divider hit-testing still matches *main*'s left edge (not shifted by the flush bleed).
+    let divider_hit = editor
+        .tile_resize_hit_at_screen(main.col, main.row + main.height * 0.5, 0)
+        .expect("divider hit at main's left edge");
+    assert_eq!(divider_hit.dir, crate::tile::SplitDir::Vertical);
+
+    // When the sidebar is hidden, the remaining layout keeps its left outer gap.
+    eval(
+        &mut editor,
+        r#"(set-layout (list :rows :gap 1 :outer-gap 1
+             1.0 (list :buf "*main*" :hide-status true)))"#,
+    );
+    editor.update_tile_rects(120, 40);
+    let only_id = editor.tile_root.leaf_ids()[0];
+    let only = editor.tile_rect(only_id).expect("main-only rect");
+    assert!(only.col > 0.5, "without the flush sidebar, *main* must keep its left outer gap, got {}", only.col);
+    assert!(only.col + only.width < 120.0 - 0.5, "without the flush sidebar, *main* must keep its right outer gap");
+}
+
+#[test]
 fn buffers_shown_beside_the_side_pane_stack_to_its_right() {
     use crate::tile::{SplitDir, TileNode};
     let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
@@ -10226,6 +10297,75 @@ fn resize_window_remembers_the_constraint_clamped_ratio() {
         (restored_ratio - resized_ratio).abs() < f32::EPSILON,
         "restored layout should use the clamped ratio that was actually displayed: resized={resized_ratio}, restored={restored_ratio}"
     );
+}
+
+#[test]
+fn fixed_height_fx_panel_keeps_exact_height_and_no_vertical_scroll_across_resizes() {
+    use crate::ui::window_chrome::{self, WindowChrome};
+
+    let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+    editor.set_layout_cell_dimensions(18.0, 38.0);
+    editor
+        .runtime_mut()
+        .eval_str(
+            r#"
+            (effect-buffer "*transport*" (box :width :fill :height :fill))
+            (effect-buffer "*sequencer*" (box :width :fill :height :fill))
+            (effect-buffer "*fx*"
+              (v-stack :padding 0.05 :gap 1
+                (h-stack :gap 0.5 :height 11.2
+                  (box :width 30 :height 11.2))))
+            (set-layout
+              (list :rows :gap 1 :outer-gap 1
+                0.05 (list :buf "*transport*" :hide-status true :borderless true :min-height 3.4 :max-height 3.4)
+                0.95 (list :rows :gap 1
+                       0.95 (list :buf "*sequencer*" :hide-status true :border-width 2)
+                       0.33 (list :buf "*fx*" :hide-status true :border-width 2 :min-height 11.5 :max-height 11.5))))
+            "#,
+        )
+        .unwrap();
+    editor.refresh_runtime_side_effects();
+    assert!(editor.switch_active_tile_to_buffer_named("*fx*"));
+
+    let transport_id = editor
+        .tile_showing_buffer_named("*transport*")
+        .expect("transport tile");
+    let fx_id = editor.tile_showing_buffer_named("*fx*").expect("fx tile");
+
+    let heights = [42.02_f32, 42.37, 42.51, 42.84, 46.05, 46.84, 52.18, 52.55, 61.93];
+    for content_rows in heights {
+        window_chrome::set(WindowChrome {
+            titlebar_rows: 1.75,
+            leading_cols: 5.0,
+            content_rows,
+        });
+        let cols = 160;
+        let rows = content_rows.floor() as usize;
+        editor.update_tile_rects(cols as u16, rows as u16);
+        let _ = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, cols, rows);
+
+        let transport_rect = editor.tile_rect(transport_id).expect("transport rect");
+        let fx_rect = editor.tile_rect(fx_id).expect("fx rect");
+        assert!(
+            (transport_rect.height - 3.4).abs() < 1e-3,
+            "transport height drifted at content_rows={content_rows}: {}",
+            transport_rect.height
+        );
+        assert!(
+            (fx_rect.height - 11.5).abs() < 1e-3,
+            "fx height drifted at content_rows={content_rows}: {}",
+            fx_rect.height
+        );
+        assert_eq!(
+            editor.max_widget_vertical_scroll(),
+            0.0,
+            "fx panel must not become vertically scrollable at content_rows={content_rows} (rect={:?}, vp_h={})",
+            fx_rect,
+            editor.active_leaf().widget_viewport_height
+        );
+    }
+
+    window_chrome::set(WindowChrome::default());
 }
 
 #[test]

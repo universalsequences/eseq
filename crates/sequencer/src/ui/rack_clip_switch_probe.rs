@@ -46,7 +46,7 @@ fn clip_center(frame: &eseqlisp::backend::TiledRenderFrame, group: u64, clip: u6
     } else { 0.0 };
     let x = tile.body_rect.col + border / cell_w + cell.rect.col + cell.rect.width * 0.5
         - tile.frame.widget_layout_scroll_left;
-    let y = tile.body_rect.row + border / cell_h + cell.rect.row + cell.rect.height * 0.5
+    let y = tile.body_rect.row + tile.header_rows + border / cell_h + cell.rect.row + cell.rect.height * 0.5
         - tile.frame.widget_scroll_top - tile.frame.text_scroll_top as f32;
     assert!(x.is_finite() && y.is_finite()
         && x >= tile.body_rect.col && x < tile.body_rect.col + tile.body_rect.width

@@ -223,7 +223,7 @@ fn retrospective_modal_crops_unsnapped_time_and_sends_one_import_command() {
         editor.refresh_runtime_side_effects();
         let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
         let tile = frame.tiles.iter().find(|tile| tile.frame.buffer_name == buffer).unwrap();
-        let offset = (tile.rect.col, tile.rect.row);
+        let offset = (tile.rect.col, tile.rect.row + tile.header_rows);
         let layout = editor.widget_layout().unwrap();
         assert_finite_layout_tree(&layout);
         for key in ["/retrospective-roll", "/retrospective-start", "/retrospective-bpm",

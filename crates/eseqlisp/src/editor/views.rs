@@ -23,6 +23,16 @@ pub(super) struct StoredView {
     outer_gap: f32,
 }
 
+fn apply_remembered_ratios(node: &mut TileNode, remembered: &HashMap<String, f32>) {
+    if let TileNode::Split(split) = node {
+        if let Some(ratio) = split.remember_key.as_ref().and_then(|key| remembered.get(key)) {
+            split.ratio = *ratio;
+        }
+        apply_remembered_ratios(&mut split.a, remembered);
+        apply_remembered_ratios(&mut split.b, remembered);
+    }
+}
+
 impl Editor {
     /// Name of the view showing in the window.
     pub fn current_view(&self) -> &str {
@@ -78,6 +88,10 @@ impl Editor {
         let mut preferred = None;
         if let Some(stored) = self.stored_views.remove(&name) {
             self.tile_root.content = stored.content;
+            // A split with a remembered ratio is the same split in every
+            // view that has it (the sidebar's column): it comes back at the
+            // width it was last dragged to, in whichever view that was.
+            apply_remembered_ratios(&mut self.tile_root.content, &self.remembered_split_ratios);
             self.tile_outer_gap = stored.outer_gap;
             preferred = Some(stored.active_tile);
         } else if rebuild.is_none() {
@@ -289,6 +303,33 @@ mod tests {
         // A spec for a stashed view rebuilds it on the way in.
         eval(&mut editor, r#"(select-view "main") (select-view "viz" "*b*")"#);
         assert_eq!(shown_buffers(&editor), ["*b*"]);
+    }
+
+    /// A sidebar's column is in every view's tree under one `:remember` key:
+    /// dragged in one view, it is that wide in the others too.
+    #[test]
+    fn a_remembered_split_dragged_in_one_view_is_that_wide_in_the_others() {
+        let mut editor = editor();
+        let root = |editor: &Editor| match &editor.tile_root.content {
+            TileNode::Split(split) => (split.id, split.dir, split.ratio),
+            TileNode::Leaf(_) => panic!("a split"),
+        };
+        let drag_to = |editor: &mut Editor, col: f32| {
+            let (id, dir, _) = root(editor);
+            let whole = crate::layout::Rect { row: 0.0, col: 0.0, width: 100.0, height: 100.0 };
+            editor.update_tile_split_ratio(id, dir, whole, col, 0.0);
+        };
+        eval(&mut editor, r#"(select-view "one" (list :cols :remember "side" 0.2 "*c*" 0.8 "*a*"))"#);
+        drag_to(&mut editor, 30.0);
+        let one = root(&editor).2;
+        eval(&mut editor, r#"(select-view "two" (list :cols :remember "side" 0.2 "*c*" 0.8 "*b*"))"#);
+        assert_eq!(root(&editor).2, one, "a view built later starts at the dragged width");
+        drag_to(&mut editor, 45.0);
+        let two = root(&editor).2;
+        assert_ne!(two, one);
+        eval(&mut editor, r#"(select-view "one")"#);
+        assert_eq!(shown_buffers(&editor), ["*c*", "*a*"]);
+        assert_eq!(root(&editor).2, two, "the first view comes back at the width dragged in the second");
     }
 
     #[test]

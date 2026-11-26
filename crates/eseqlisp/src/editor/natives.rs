@@ -1956,7 +1956,9 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
          :remember \"stable-key\" to a split to restore its last user-resized ratio\n\
          when a later set-layout rebuilds that split. :gap sets the space between\n\
          a split's panes; on the root split it is also the margin to the window\n\
-         edges unless :outer-gap gives that margin separately.",
+         edges unless :outer-gap gives that margin separately. Add :flush true on\n\
+         a :buf pane to let that tile run through the outer gap to the window\n\
+         edges it touches while leaving other tiles inset.",
         |args, ctx| {
             let spec_val = args.first().ok_or("set-layout: expected spec argument")?;
             let spec = parse_layout_spec(spec_val).map_err(|e| format!("set-layout: {e}"))?;
@@ -3104,6 +3106,7 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
             tabs: Vec::new(),
             hide_status: false,
             borderless: false,
+            flush: false,
             border_width_px: 2.0,
             border_radius_px: 0.0,
             background_color: None,
@@ -3129,6 +3132,7 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
                 .ok_or("(:buf ...) requires a buffer name string")?;
             let mut hide_status = false;
             let mut borderless = false;
+            let mut flush = false;
             let mut border_width_px = 2.0f32;
             let mut border_radius_px = 0.0f32;
             let mut background_color = None;
@@ -3158,6 +3162,12 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
                                 Value::Bool(b) => borderless = *b,
                                 Value::Symbol(s) if s == "true" => borderless = true,
                                 Value::Symbol(s) if s == "false" => borderless = false,
+                                _ => {}
+                            },
+                            "flush" => match &*v {
+                                Value::Bool(b) => flush = *b,
+                                Value::Symbol(s) if s == "true" => flush = true,
+                                Value::Symbol(s) if s == "false" => flush = false,
                                 _ => {}
                             },
                             "border-radius" => {
@@ -3236,6 +3246,7 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
                 tabs,
                 hide_status,
                 borderless,
+                flush,
                 border_width_px,
                 border_radius_px,
                 background_color,

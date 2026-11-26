@@ -1187,6 +1187,7 @@ pub enum LayoutSpec {
         tabs: Vec<LayoutTabSpec>,
         hide_status: bool,
         borderless: bool,
+        flush: bool,
         border_width_px: f32,
         border_radius_px: f32,
         background_color: Option<Color>,

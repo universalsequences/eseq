@@ -765,3 +765,74 @@ fn rack_panel_layouts_are_saved_with_the_views_and_survive_the_project_reset() {
     h.eval("(eseq.effects.state/reset-rack-panel-views!)");
     assert_eq!(layout(&mut h), defaults);
 }
+
+/// Closing a tile with its own header's close button takes only that tile
+/// away: the header goes with it and no other tile draws it. (The press is
+/// routed to the header, which closes its host mid-event; the editor then
+/// has to hand activity to a content tile with that tile's own widgets.)
+#[test]
+fn a_tile_closed_from_its_header_leaves_the_other_tiles_their_own_widgets() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    fn find<'a>(node: &'a eseqlisp::layout::LayoutNode, ty: &str) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        if node.widget_type == ty {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find(child, ty))
+    }
+    // Each content tile's buffer, and whether it draws a tile header.
+    let tiles = |h: &Harness| -> Vec<(String, bool)> {
+        (h.editor.tile_root.content_leaf_ids().into_iter())
+            .map(|id| {
+                let buffer = &h.editor.buffers[h.editor.tile_root.find_leaf(id).unwrap().buffer_idx];
+                (buffer.name.clone(), format!("{:?}", buffer.widget_tree).contains("surface-header"))
+            })
+            .collect()
+    };
+    let settle = |h: &mut Harness| {
+        for _ in 0..3 {
+            h.drain();
+            h.sync();
+            h.show_all();
+            h.editor.update_tile_rects(200, 60);
+            let _ = eseqlisp::ui::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+        }
+    };
+    let mut h = distro();
+    h.eval(
+        "(setopt eseq.seq-layout/transport-row false) (setopt eseq.seq-layout/titlebar-corner true)
+         (setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)",
+    );
+    settle(&mut h);
+    h.eval(
+        "(eseq.views/add-view \"x\" \"X\" (list :rows 0.5 \"*sequencer*\" 0.5 \"*mixer*\"))
+         (eseq.views/show-view \"x\")",
+    );
+    settle(&mut h);
+    let before = tiles(&h);
+    assert!(before.iter().any(|(name, _)| name == "*mixer*"), "{before:?}");
+
+    let host = (h.editor.tile_root.content_leaf_ids().into_iter())
+        .find(|id| h.editor.buffers[h.editor.tile_root.find_leaf(*id).unwrap().buffer_idx].name == "*mixer*")
+        .unwrap();
+    let header = h.editor.tile_root.header_of(host).expect("the mixer tile's header");
+    let rect = h.editor.tile_rect(header).unwrap();
+    let layout = h.editor.tile_root.find_leaf(header).unwrap().cached_layout.clone().expect("laid out");
+    let icon = find(&layout, "header-close-icon").expect("the close button").rect;
+    let (col, row) = (rect.col + icon.col + icon.width * 0.5, rect.row + icon.row + icon.height * 0.5);
+    for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+        let event = MouseEvent { kind, column: col as u16, row: row as u16, modifiers: KeyModifiers::NONE };
+        h.editor.handle_tiled_mouse_precise(event, col, row, 0);
+        settle(&mut h);
+    }
+
+    let after = tiles(&h);
+    let expected: Vec<(String, bool)> = (before.iter())
+        .filter(|(name, _)| name != "*mixer*")
+        .map(|(name, _)| (name.clone(), false))
+        .collect();
+    assert_eq!(after, expected, "the mixer tile alone is gone, and no tile draws a header as its content");
+    let bands: Vec<&str> = (h.editor.tile_root.footers.iter())
+        .map(|band| h.editor.buffers[band.leaf.buffer_idx].name.as_str())
+        .collect();
+    assert!(!bands.iter().any(|name| name.contains("*mixer*")), "{bands:?}");
+}

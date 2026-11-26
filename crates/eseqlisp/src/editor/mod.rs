@@ -779,9 +779,11 @@ pub struct Editor {
     /// `set-titlebar … :corner true`: the titlebar band only spans the tiles
     /// under the native window buttons; every other tile runs to the top.
     titlebar_corner: bool,
-    /// The area the split tree was laid out in, when a corner band moved
-    /// tile tops off it (so the tiles' bounding box no longer matches).
-    corner_layout_area: Option<Rect>,
+    /// The area the split tree was laid out in (before any corner-band top
+    /// cut or `:flush` edge bleed moved individual tiles off it), so divider
+    /// hit-testing and min-size clamping always work against the split tree's
+    /// true root rect.
+    tile_layout_area: Option<Rect>,
     /// The view showing (`select-view`); `views::MAIN_VIEW` at startup.
     current_view: String,
     /// The trees of the views not showing, by name.
@@ -1010,7 +1012,7 @@ impl Editor {
             tile_outer_gap: 0.0,
             titlebar_height: 0.0,
             titlebar_corner: false,
-            corner_layout_area: None,
+            tile_layout_area: None,
             current_view: views::MAIN_VIEW.to_string(),
             stored_views: HashMap::new(),
             main_view_pending_layout: None,
@@ -1396,11 +1398,16 @@ impl Editor {
         // gap the sides keep; otherwise 1 row stays reserved for the global
         // status bar.
         let chrome = crate::ui::window_chrome::current();
+        let full_bottom = if chrome.content_rows > 0.0 {
+            chrome.content_rows
+        } else {
+            (total_height as f32 - 1.0).max(0.0)
+        };
         let bottom = if chrome.content_rows > 0.0 {
             let bottom_margin = horizontal_margin * cell_w.max(1.0) / cell_h.max(1.0);
             (chrome.content_rows - bottom_margin).max(0.0)
         } else {
-            (total_height as f32 - 1.0).max(0.0)
+            full_bottom
         };
         let titlebar_rows = if self.tile_root.titlebar.is_some() {
             chrome.titlebar_rows.max(self.titlebar_height)
@@ -1436,7 +1443,7 @@ impl Editor {
         );
         let leading = chrome.leading_cols.max(horizontal_margin);
         let mut titlebar_right = total_width as f32 - horizontal_margin;
-        self.corner_layout_area = None;
+        self.tile_layout_area = Some(area);
         if corner {
             titlebar_right = leading;
             for (_, rect) in &mut self.cached_tile_rects {
@@ -1451,7 +1458,36 @@ impl Editor {
                     titlebar_right = titlebar_right.max(rect.col + rect.width);
                 }
             }
-            self.corner_layout_area = Some(area);
+        }
+        // `:flush true` tiles extend through the root outer gap on any outer
+        // window edge they touch, while sibling tiles and split dividers keep
+        // their normal outer margins.
+        const FLUSH_EDGE_EPS: f32 = 1e-3;
+        let area_right = area.col + area.width;
+        let area_bottom = area.row + area.height;
+        let full_right = total_width as f32;
+        for (tile_id, rect) in &mut self.cached_tile_rects {
+            if !self
+                .tile_root
+                .find_leaf(*tile_id)
+                .is_some_and(|leaf| leaf.flush)
+            {
+                continue;
+            }
+            if (rect.col - area.col).abs() <= FLUSH_EDGE_EPS {
+                rect.width += rect.col;
+                rect.col = 0.0;
+            }
+            if ((rect.col + rect.width) - area_right).abs() <= FLUSH_EDGE_EPS {
+                rect.width = (full_right - rect.col).max(0.0);
+            }
+            if ((rect.row + rect.height) - area_bottom).abs() <= FLUSH_EDGE_EPS {
+                rect.height = (full_bottom - rect.row).max(0.0);
+            }
+            if corner && (rect.row - area.row).abs() <= FLUSH_EDGE_EPS {
+                rect.height += rect.row;
+                rect.row = 0.0;
+            }
         }
         // Footers go after the content tiles so each draws over its host.
         let footer_rects: Vec<(TileId, Rect)> = self
@@ -1672,7 +1708,7 @@ impl Editor {
     }
 
     fn tile_root_rect(&self) -> Option<Rect> {
-        if let Some(area) = self.corner_layout_area {
+        if let Some(area) = self.tile_layout_area {
             return Some(area);
         }
         let mut rects = self.cached_tile_rects.iter()
@@ -2129,6 +2165,7 @@ impl Editor {
                     tabs,
                     hide_status,
                     borderless,
+                    flush,
                     border_width_px,
                     border_radius_px,
                     background_color,
@@ -2194,6 +2231,7 @@ impl Editor {
                     }
                     leaf.show_status = !hide_status;
                     leaf.show_border = !borderless;
+                    leaf.flush = flush;
                     leaf.border_width_px = border_width_px;
                     leaf.border_radius_px = border_radius_px;
                     leaf.background_color = background_color;
@@ -2441,33 +2479,8 @@ impl Editor {
 
     /// Walk the tile tree and clamp split ratios to respect min-width/min-height.
     fn enforce_min_sizes_recursive(&mut self) {
-        let rects: Vec<_> = self
-            .cached_tile_rects
-            .iter()
-            .filter(|(id, _)| !self.tile_root.is_docked(*id))
-            .copied()
-            .collect();
-        if rects.is_empty() {
+        let Some(total_area) = self.tile_root_rect() else {
             return;
-        }
-        // Get the total area from the union of all tile rects
-        let total_area = {
-            let mut min_col = f32::MAX;
-            let mut min_row = f32::MAX;
-            let mut max_col = 0.0f32;
-            let mut max_row = 0.0f32;
-            for (_, r) in &rects {
-                min_col = min_col.min(r.col);
-                min_row = min_row.min(r.row);
-                max_col = max_col.max(r.col + r.width);
-                max_row = max_row.max(r.row + r.height);
-            }
-            Rect {
-                col: min_col,
-                row: min_row,
-                width: max_col - min_col,
-                height: max_row - min_row,
-            }
         };
         let (cell_w, cell_h) = self.runtime.layout_cell_dims();
         Self::enforce_min_sizes_node(&mut self.tile_root, total_area, cell_w, cell_h);
@@ -2475,50 +2488,9 @@ impl Editor {
 
     fn enforce_min_sizes_node(node: &mut TileNode, area: Rect, cell_w: f32, cell_h: f32) {
         let TileNode::Split(split) = node else { return };
-        let total = match split.dir {
-            SplitDir::Vertical => area.width,
-            SplitDir::Horizontal => area.height,
-        };
-        if total > 0.0 {
-            let a_min = match split.dir {
-                SplitDir::Vertical => split.a.min_width(),
-                SplitDir::Horizontal => split.a.min_height(),
-            };
-            let b_min = match split.dir {
-                SplitDir::Vertical => split.b.min_width(),
-                SplitDir::Horizontal => split.b.min_height(),
-            };
-            let a_max = match split.dir {
-                SplitDir::Vertical => split.a.max_width(),
-                SplitDir::Horizontal => split.a.max_height(),
-            };
-            let b_max = match split.dir {
-                SplitDir::Vertical => split.b.max_width(),
-                SplitDir::Horizontal => split.b.max_height(),
-            };
-            // Enforce minimums
-            if a_min > 0.0 {
-                split.ratio = split.ratio.max(a_min / total);
-            }
-            if b_min > 0.0 {
-                split.ratio = split.ratio.min(1.0 - b_min / total);
-            }
-            // Enforce maximums
-            if a_max < f32::MAX {
-                split.ratio = split.ratio.min(a_max / total);
-            }
-            if b_max < f32::MAX {
-                split.ratio = split.ratio.max(1.0 - b_max / total);
-            }
-        }
-        let gap =
-            crate::tile::gap_to_cells(
-                split.dir,
-                split.gap,
-                crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT),
-                cell_w,
-                cell_h,
-            );
+        let gap_px = crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT);
+        split.ratio = split.clamp_ratio(split.ratio, area, gap_px, cell_w, cell_h);
+        let gap = crate::tile::gap_to_cells(split.dir, split.gap, gap_px, cell_w, cell_h);
         let (a_rect, b_rect) = crate::tile::split_rect(area, split.dir, split.ratio, gap);
         Self::enforce_min_sizes_node(&mut split.a, a_rect, cell_w, cell_h);
         Self::enforce_min_sizes_node(&mut split.b, b_rect, cell_w, cell_h);
@@ -4286,6 +4258,8 @@ impl Editor {
         precise_row: f32,
     ) -> Option<TileCollapse> {
         let side_pane = self.inspect_source_tile_id;
+        let (cell_w, cell_h) = self.runtime.layout_cell_dims();
+        let gap_px = crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT);
         if let Some(split) = self.tile_root.find_split_mut(split_id) {
             let mut ratio = split_ratio_for_point(area, dir, precise_col, precise_row);
             // Enforce minimum sizes from layout spec
@@ -4293,7 +4267,9 @@ impl Editor {
                 SplitDir::Vertical => area.width,
                 SplitDir::Horizontal => area.height,
             };
-            let collapse_callback = if total > 0.0 {
+            let gap = crate::tile::gap_to_cells(dir, split.gap, gap_px, cell_w, cell_h);
+            let content = (total - gap.min(total.max(0.0))).max(0.0);
+            let collapse_callback = if content > 0.0 {
                 let collapse_for = |node: &TileNode, attempted_size: f32| {
                     let TileNode::Leaf(leaf) = node else {
                         return None;
@@ -4311,41 +4287,12 @@ impl Editor {
                         None => (side_pane == Some(leaf.id)).then_some(TileCollapse::CloseSidePane(leaf.id)),
                     }
                 };
-                collapse_for(&split.a, total * ratio)
-                    .or_else(|| collapse_for(&split.b, total * (1.0 - ratio)))
+                collapse_for(&split.a, content * ratio)
+                    .or_else(|| collapse_for(&split.b, content * (1.0 - ratio)))
             } else {
                 None
             };
-            if total > 0.0 {
-                let a_min = match dir {
-                    SplitDir::Vertical => split.a.min_width(),
-                    SplitDir::Horizontal => split.a.min_height(),
-                };
-                let b_min = match dir {
-                    SplitDir::Vertical => split.b.min_width(),
-                    SplitDir::Horizontal => split.b.min_height(),
-                };
-                let a_max = match dir {
-                    SplitDir::Vertical => split.a.max_width(),
-                    SplitDir::Horizontal => split.a.max_height(),
-                };
-                let b_max = match dir {
-                    SplitDir::Vertical => split.b.max_width(),
-                    SplitDir::Horizontal => split.b.max_height(),
-                };
-                if a_min > 0.0 {
-                    ratio = ratio.max(a_min / total);
-                }
-                if b_min > 0.0 {
-                    ratio = ratio.min(1.0 - b_min / total);
-                }
-                if a_max < f32::MAX {
-                    ratio = ratio.min(a_max / total);
-                }
-                if b_max < f32::MAX {
-                    ratio = ratio.max(1.0 - b_max / total);
-                }
-            }
+            ratio = split.clamp_ratio(ratio, area, gap_px, cell_w, cell_h);
             split.ratio = ratio;
             let remembered = split
                 .remember_key

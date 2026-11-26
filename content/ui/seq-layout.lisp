@@ -132,7 +132,7 @@
 ;; tabs). Resizable by its split: never narrower than views-rail-width, up
 ;; to twice that.
 (def views-rail-tile-spec ()
-  (list :buf "*samples*" :hide-status true :borderless true
+  (list :buf "*samples*" :hide-status true :borderless true :flush true
     :min-width views-rail-width :max-width (* 2 views-rail-width)))
 
 ;; Rows between the tab strip and the tiles under it: small, the strip
