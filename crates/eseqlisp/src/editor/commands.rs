@@ -322,7 +322,7 @@ impl Editor {
             }
             "save-buffer" => {
                 self.completion = None;
-                if let Some(handler) = self.active_mode_on_save() {
+                if let Some(handler) = self.active_save_handler() {
                     self.run_mode_save_handler(&handler);
                     self.refresh_runtime_side_effects();
                 } else if self.needs_save_as_prompt() {

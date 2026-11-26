@@ -761,6 +761,8 @@ pub struct Editor {
     kill_ring: Vec<String>,
     minibuffer_input: Option<MinibufferMode>,
     mode_registry: HashMap<String, MajorMode>,
+    /// Saves a buffer that has no file (see `set_pathless_save_handler`).
+    pathless_save_handler: Option<String>,
     vim_enabled: bool,
     vim_input_mode: VimInputMode,
     pending_vim: Option<VimPending>,
@@ -996,6 +998,7 @@ impl Editor {
             kill_ring: vec![],
             minibuffer_input: None,
             mode_registry: HashMap::new(),
+            pathless_save_handler: None,
             vim_enabled: config.vim_mode,
             vim_input_mode: if config.vim_mode {
                 VimInputMode::Normal
@@ -7326,6 +7329,21 @@ impl Editor {
             .find_map(|mode| mode.on_save.clone())
     }
 
+    /// Name the function that saves a buffer with no file: save-buffer calls
+    /// it (no arguments, the buffer active) instead of asking for a filename
+    /// in the working folder. A truthy result marks the buffer saved.
+    pub fn set_pathless_save_handler(&mut self, handler: Option<String>) {
+        self.pathless_save_handler = handler;
+    }
+
+    /// What saves the active buffer in place of a file write: its mode's
+    /// `:on-save`, or for a buffer with no file the pathless save handler.
+    fn active_save_handler(&self) -> Option<String> {
+        self.active_mode_on_save().or_else(|| {
+            self.active_buffer().path.is_none().then(|| self.pathless_save_handler.clone()).flatten()
+        })
+    }
+
     /// Save a buffer whose mode declares `:on-save` (an expr card's edit
     /// buffer commits its body): call the handler with the buffer active. A
     /// truthy result marks that buffer saved; false/nil or an error leaves
@@ -9201,6 +9219,16 @@ impl Editor {
         self.completion = None;
     }
 
+    /// Evaluate buffer `name` as C-x C-b would. False when no buffer has
+    /// that name.
+    pub fn evaluate_buffer_named(&mut self, name: &str) -> bool {
+        let Some(id) = self.buffers.iter().find(|buffer| buffer.name == name).map(|buffer| buffer.id) else {
+            return false;
+        };
+        self.evaluate_buffer_transactional(id);
+        true
+    }
+
     fn evaluate_buffer_transactional(&mut self, buffer_id: BufferId) {
         let Some(buffer_idx) = self
             .buffers
@@ -10874,7 +10902,7 @@ impl Editor {
                 }
             }
         } else if self.runtime.take_pending_save() {
-            if let Some(handler) = self.active_mode_on_save() {
+            if let Some(handler) = self.active_save_handler() {
                 self.run_mode_save_handler(&handler);
                 // The handler's own side effects (styles, cursor, status)
                 // may sit before this point in the pass; run a full pass

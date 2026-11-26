@@ -365,7 +365,7 @@ struct PackageEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum CreateTarget {
+pub(super) enum CreateTarget {
     Module { name: String, path: PathBuf },
     Directory(PathBuf),
 }
@@ -441,6 +441,7 @@ pub(super) fn handle(
             else {
                 return;
             };
+            super::new_file::release_untitled(editor, &buffer);
             close_source_tab(editor, &buffer);
         }
         "packages-open-init" => {
@@ -986,7 +987,7 @@ fn declared_module(source: &str) -> Option<String> {
     })
 }
 
-fn create_target(root: &Path, input: &str) -> Result<CreateTarget, String> {
+pub(super) fn create_target(root: &Path, input: &str) -> Result<CreateTarget, String> {
     let trimmed = input.trim();
     if trimmed.ends_with('/') {
         let relative = trimmed.trim_end_matches('/');
@@ -1814,7 +1815,7 @@ fn buffer_source(editor: &Editor, path: &Path, name: &str) -> Option<String> {
 // menu and the text view's keys. The same path serves init.lisp and the
 // project scratch from the File menu.
 
-fn source_tab_label(path: &Path) -> String {
+pub(super) fn source_tab_label(path: &Path) -> String {
     path.file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("source")
@@ -1847,7 +1848,7 @@ pub(crate) fn open_source_tab(
 
 /// Register `buffer` as a closable source tab in the sequencer tile and
 /// switch to it.
-fn register_source_tab(editor: &mut Editor, label: &str, buffer: &str) -> Result<String, String> {
+pub(super) fn register_source_tab(editor: &mut Editor, label: &str, buffer: &str) -> Result<String, String> {
     let label_literal = crate::edit_sessions::escape_lisp_string(label);
     let buffer_literal = crate::edit_sessions::escape_lisp_string(buffer);
     editor
@@ -1867,7 +1868,7 @@ fn register_source_tab(editor: &mut Editor, label: &str, buffer: &str) -> Result
 /// The tab's × handler: unregister the tab and drop the buffer. The project
 /// scratch is never dropped, and a buffer with unsaved edits is kept (with
 /// its tab gone) rather than silently saved or discarded.
-fn close_source_tab(editor: &mut Editor, buffer: &str) {
+pub(super) fn close_source_tab(editor: &mut Editor, buffer: &str) {
     let buffer_literal = crate::edit_sessions::escape_lisp_string(buffer);
     let _ = editor.runtime_mut().eval_str(&format!(
         "(eseq.seq-step-tabs/seq-unregister-step-sequencer-tab \"{buffer_literal}\")"

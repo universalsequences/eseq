@@ -8,7 +8,8 @@
 (import eseq.settings)
 (import eseq.customize)
 (import eseq.draft-save)
-(export open-confirm confirm-open? confirm-message accept-confirm panel open-save close-save save-open? save-draft commit-save
+(import eseq.new-file)
+(export open-confirm confirm-open? confirm-message accept-confirm panel open-save
         open-unsaved-prompt open-unsaved-quit-prompt close-unsaved-prompt unsaved-prompt-open?
         unsaved-prompt-save unsaved-prompt-discard
         open-about close-about about-open?
@@ -273,6 +274,7 @@
     (eseq.settings/panel)
     (eseq.customize/panel)
     (eseq.draft-save/panel)
+    (eseq.new-file/panel)
     (modal :is-open package-export-open? :on-close (lambda () (close-package-export))
         :width-px 1200 :height-px 820
       (box :debug-name "package-export-panel" :width :fill :height :fill :padding 0.6 :bg :transparent
