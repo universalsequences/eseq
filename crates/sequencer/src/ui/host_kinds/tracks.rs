@@ -91,6 +91,10 @@ impl HostKinds {
                 Value::String(track_instrument_id(app, track)),
             );
             pusher.push(id, f::TRACK_RACK, Value::Bool(racks[track]));
+            // Each rack keeps its own selected slot, whichever track is
+            // current: a rack's panel in a tile of its own shows it.
+            let rack_slot = rack_slot_selection(app, track).map_or(-1.0, |(slot, _)| slot as f64);
+            pusher.push(id, f::TRACK_RACK_SLOT, number(rack_slot));
             let sends = sync_sends(pusher, app, id, &self.buses);
             self.send_ids.extend_from_slice(&sends);
             pusher.push(id, f::TRACK_SENDS, instance_list(sends));

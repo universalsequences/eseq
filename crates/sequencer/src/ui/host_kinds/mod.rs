@@ -303,6 +303,7 @@ pub(crate) mod f {
     pub(crate) const TRACK_TIMEBASE: FieldKey = (TRACK, "timebase");
     pub(crate) const TRACK_INSTRUMENT_TYPE: FieldKey = (TRACK, "instrument-type");
     pub(crate) const TRACK_RACK: FieldKey = (TRACK, "rack");
+    pub(crate) const TRACK_RACK_SLOT: FieldKey = (TRACK, "rack-slot");
     pub(crate) const TRACK_GROUP: FieldKey = (TRACK, "group");
     pub(crate) const TRACK_SENDS: FieldKey = (TRACK, "sends");
     pub(crate) const TRACK_POLY: FieldKey = (TRACK, "poly");
@@ -1396,6 +1397,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRACK_TIMEBASE, ":string", Live),
     (f::TRACK_INSTRUMENT_TYPE, ":string", Model),
     (f::TRACK_RACK, ":bool", Model),
+    (f::TRACK_RACK_SLOT, ":int", Model),
     (f::TRACK_GROUP, "group", Model),
     (f::TRACK_SENDS, "(list-of send)", Model),
     // Track settings: read from the `App` at the model sync, pushed when

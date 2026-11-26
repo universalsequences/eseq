@@ -1117,6 +1117,7 @@
          (instrument-type :string :doc "Instrument kind: synth, sampler, rack, …")
          (instrument-id :string :doc "The instrument it plays, as the browser's Instruments tab names it (builtin:sampler, …); empty for an empty track or a drum rack")
          (rack      :bool   :doc "A drum rack track")
+         (rack-slot :int    :doc "A drum rack track's own selected slot, kept while another track is current; -1 for any other track")
          (group     group   :doc "The group holding the track, or nil")
          (sends     (list-of send))
          ;; Track settings (the track panel). Setters take what the field reads.

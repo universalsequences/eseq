@@ -237,7 +237,9 @@
 ;; The panel of t's drum rack `d`: its slots, the selected slot's
 ;; instrument.
 (def rack-panel (t d)
-  (let ((selected selection.rack-slot)
+  ;; The rack's own selected slot, not the selection's (the current track's):
+  ;; a rack's panel also shows in a tile of its own, whatever is selected.
+  (let ((selected t.rack-slot)
         (slots d.devices))
     (let ((sd (first (filter (lambda (sd) (= sd.slot selected)) slots))))
       (dict :type "rack" :track-id (str t.tid) :track t.index
