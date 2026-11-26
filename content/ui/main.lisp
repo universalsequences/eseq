@@ -37,6 +37,7 @@
 (import eseq.patcher)
 (import eseq.transport)
 (import eseq.midi-midimix)
+(import eseq.midi-fm1)
 (import eseq.agent)
 (import eseq.manual)
 ;; *shape-lab*: design a modal script's solids live (M-x Shape Lab).

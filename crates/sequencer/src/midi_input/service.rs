@@ -1,13 +1,13 @@
 //! Live device discovery and preferences. Only the worker touches MIDI drivers
 //! or disk; callbacks and lifecycle changes share one ordered event stream.
 use super::{parse_message, MidiInputEvent, MidiMessage, MidiNoteEvent, WakeFn, MAX_INPUT_PORTS};
-use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
+use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort, MidiOutput, MidiOutputConnection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 #[path = "service_run_loop.rs"]
@@ -41,6 +41,10 @@ pub enum Event {
 pub enum Command {
     Refresh,
     SetEnabled { id: String, enabled: bool },
+    /// Raw bytes (one complete message, SysEx included) to the output named
+    /// `device`: controller feedback such as LEDs and displays. Dropped when
+    /// no output has that name.
+    Send { device: String, bytes: Vec<u8> },
     Stop,
 }
 
@@ -377,6 +381,42 @@ impl<D: Driver> Manager<D> {
     }
 }
 
+/// Feedback outputs, opened by exact driver name on the first send and kept
+/// until a send fails or the name leaves the input scan (a controller that
+/// takes feedback is also an input, and its handle does not survive a replug).
+#[derive(Default)]
+struct Outputs {
+    open: BTreeMap<String, MidiOutputConnection>,
+}
+
+impl Outputs {
+    fn send(&mut self, device: &str, bytes: &[u8]) {
+        if !self.open.contains_key(device) {
+            let Some(connection) = Self::connect(device) else {
+                return;
+            };
+            self.open.insert(device.to_string(), connection);
+        }
+        if self.open.get_mut(device).is_some_and(|c| c.send(bytes).is_err()) {
+            self.open.remove(device);
+        }
+    }
+
+    fn connect(device: &str) -> Option<MidiOutputConnection> {
+        let output = MidiOutput::new("eseq-midi-output").ok()?;
+        let port = output
+            .ports()
+            .into_iter()
+            .find(|port| output.port_name(port).is_ok_and(|name| name == device))?;
+        output.connect(&port, "eseq-midi-output").ok()
+    }
+
+    fn retain_present(&mut self, snapshot: &Snapshot) {
+        self.open
+            .retain(|name, _| snapshot.devices.iter().any(|d| d.connected && &d.name == name));
+    }
+}
+
 /// midir's ALSA backend exposes client:port addresses, which can be assigned
 /// to unrelated devices on a later launch. Never persist those addresses.
 pub fn persistent_device_ids() -> bool {
@@ -422,12 +462,22 @@ impl Service {
                     persistent_device_ids(),
                 );
                 let mut previous = None;
+                let mut outputs = Outputs::default();
+                // A stream of sends (a playhead, eight a second) must neither
+                // enumerate the ports for every message nor starve the scan.
+                let mut scanned: Option<Instant> = None;
+                let mut sent = false;
                 loop {
-                    manager.scan();
-                    if previous.as_ref() != Some(&manager.snapshot) {
-                        sink.send(Event::Snapshot(manager.snapshot.clone()));
-                        previous = Some(manager.snapshot.clone());
+                    if !sent || scanned.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                        manager.scan();
+                        scanned = Some(Instant::now());
+                        outputs.retain_present(&manager.snapshot);
+                        if previous.as_ref() != Some(&manager.snapshot) {
+                            sink.send(Event::Snapshot(manager.snapshot.clone()));
+                            previous = Some(manager.snapshot.clone());
+                        }
                     }
+                    sent = false;
                     #[cfg(target_os = "macos")]
                     let command = native_loop.recv_timeout(&command_rx, Duration::from_secs(1));
                     #[cfg(not(target_os = "macos"))]
@@ -436,6 +486,10 @@ impl Service {
                         Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Ok(Command::SetEnabled { id, enabled }) => {
                             manager.set_enabled(&id, enabled, &path)
+                        }
+                        Ok(Command::Send { device, bytes }) => {
+                            outputs.send(&device, &bytes);
+                            sent = true;
                         }
                         Ok(Command::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
