@@ -3517,6 +3517,121 @@ use panel_kinds_seed::*;
         }
 
         let tree = patch_inspector_tree(&mut editor, &[("n3", "5")]);
+    /// The command palette's open prompt as text (its badge, placeholder and
+    /// rows): what the toolbar's Save and Done ask in place of a modal.
+    fn open_palette_prompt_text(editor: &mut Editor) -> String {
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        format!("{:?}", editor.palette_frame().expect("the palette is open as a prompt"))
+    }
+
+    /// The widest any node of `node` reaches, as (right edge, what it is).
+    fn widest_layout_node(node: &eseqlisp::layout::LayoutNode, best: &mut (f32, String)) {
+        let right = node.rect.col + node.rect.width;
+        if right > best.0 {
+            *best = (right, format!("{} {:?}", node.widget_type, node.rect));
+        }
+        for child in &node.children {
+            widest_layout_node(child, best);
+        }
+    }
+
+    /// With the views rail the macro sidebar carries the editor's toolbar,
+    /// in a column that can be as narrow as the rail's minimum width: every
+    /// state of it (a long draft name, a macro view open, a compile error,
+    /// the settings tab) has to lay out inside that width, or the whole
+    /// sidebar scrolls sideways.
+    #[test]
+    fn metal_seq_patch_sidebar_fits_the_rails_narrowest_width() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        editor
+            .runtime_mut()
+            .eval_str("(setopt eseq.seq-layout/views-rail true)")
+            .expect("views rail");
+        let width = 28.0_f32;
+        let states: [(&str, Vec<(&str, Value)>, &str); 4] = [
+            (
+                "a draft",
+                vec![
+                    ("mode", Value::String("new-instrument".into())),
+                    ("buffer", Value::String("*instrument-patcher:new-instrument*".into())),
+                    ("dirty", Value::Bool(true)),
+                ],
+                "macros",
+            ),
+            (
+                "a long saved name",
+                vec![
+                    ("mode", Value::String("edit-instrument".into())),
+                    ("title", Value::String("a very long instrument name that cannot fit".into())),
+                    ("dirty", Value::Bool(true)),
+                ],
+                "macros",
+            ),
+            (
+                "a macro view with an error",
+                vec![
+                    ("open-macro", Value::String("heat-pitch-envelope-with-a-long-name".into())),
+                    ("error", Value::String("unbound symbol: something-quite-long-that-must-wrap".into())),
+                ],
+                "macros",
+            ),
+            ("the settings tab", vec![("open-macro", Value::String(String::new()))], "settings"),
+        ];
+        for (what, fields, tab) in states {
+            for (field, value) in fields {
+                set_kind_field(&mut editor, "editor", field, value);
+            }
+            editor
+                .runtime_mut()
+                .eval_str(&format!(
+                    r#"(let ((m eseq.patch-macros/macro-sidebar)) (set! m.tab "{tab}"))"#
+                ))
+                .expect("select the tab");
+            let id = editor
+                .buffers
+                .iter()
+                .find(|buffer| buffer.name == "*patch-macros*")
+                .expect("patch macros buffer")
+                .id;
+            editor.set_active_buffer(id);
+            editor.runtime_mut().run_reactive_cycle();
+            editor.refresh_runtime_side_effects();
+            let tree = editor
+                .buffers
+                .iter()
+                .find(|buffer| buffer.name == "*patch-macros*")
+                .and_then(|buffer| buffer.widget_tree.as_ref())
+                .expect("patch macros widget tree")
+                .clone();
+            // Inside a macro view the header is the back button and the
+            // breadcrumb; anywhere else it carries Save and Done.
+            assert_eq!(
+                value_contains_string(&tree, "Done"),
+                !what.contains("macro view"),
+                "{what}: Save / Done show only outside a macro view"
+            );
+            let layout = eseqlisp::layout::LayoutEngine::new(width as u16, 60, 1.0)
+                .layout(&tree)
+                .expect("sidebar layout");
+            let mut widest = (0.0_f32, String::new());
+            widest_layout_node(&layout, &mut widest);
+            // The header is a line or two, whatever it says: the search field
+            // stays at the top (a wrapping error once took the whole height).
+            let search = find_layout_node_by_text(&layout, "Search macros...")
+                .or_else(|| find_layout_node_by_text(&layout, "Search assets..."));
+            if let Some(search) = search {
+                assert!(search.rect.row < 8.0, "{what}: the search field sits at row {}", search.rect.row);
+            }
+            assert!(
+                widest.0 <= width + 0.01,
+                "{what}: the sidebar is {} cells wide in a {width}-cell rail; widest: {}",
+                widest.0,
+                widest.1
+            );
+        }
+    }
+
         for text in ["constant", "5"] {
             assert!(value_contains_string(&tree, text), "a number box shows {text}");
         }
@@ -3708,7 +3823,7 @@ use panel_kinds_seed::*;
     }
 
     #[test]
-    fn metal_seq_patch_toolbar_naming_modal_lays_out_over_the_frame() {
+    fn metal_seq_patch_toolbar_draft_save_asks_its_name_in_the_palette() {
         let mut editor = full_grid_editor_for_scroll_tests();
         patch_toolbar_tree(
             &mut editor,
@@ -3722,25 +3837,17 @@ use panel_kinds_seed::*;
             .runtime_mut()
             .eval_str("(eseq.patch-toolbar/save!)")
             .expect("save");
-        editor.runtime_mut().run_reactive_cycle();
-        editor.refresh_runtime_side_effects();
-        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 90);
-        assert!(editor.switch_active_tile_to_buffer_named("*patch-toolbar*"));
-        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 90);
-        let layout = editor.widget_layout().expect("toolbar layout");
-        let title = find_layout_text_containing(&layout, "Cancel")
-            .expect("the naming modal's buttons lay out");
-        // The toolbar tile is a few rows tall; the modal lays out over the
-        // frame, far below it (a box root used to drop it entirely).
-        assert!(
-            title.rect.height > 0.0 && title.rect.row > 10.0,
-            "the modal centres on the frame, outside the toolbar: {:?}",
-            title.rect
-        );
+        let prompt = open_palette_prompt_text(&mut editor);
+        for text in ["Save Instrument", "Instrument name", "Save"] {
+            assert!(prompt.contains(text), "the name prompt should show {text}: {prompt}");
+        }
+        // No modal rides in the toolbar any more.
+        let tree = patch_toolbar_tree(&mut editor, &[]);
+        assert!(!value_contains_string(&tree, "Cancel"));
     }
 
     #[test]
-    fn metal_seq_patch_toolbar_save_as_opens_the_naming_modal_on_the_forked_draft() {
+    fn metal_seq_patch_toolbar_save_as_asks_the_forked_drafts_name_in_the_palette() {
         let mut editor = full_grid_editor_for_scroll_tests();
         patch_toolbar_tree(
             &mut editor,
@@ -3760,6 +3867,7 @@ use panel_kinds_seed::*;
             eseqlisp::host::HostCommand::Custom { name, .. } if name == "editor-save-as"
         )));
         // The host forks into a draft session (fork-editor-session).
+        assert!(!editor.palette_is_open());
         let tree = patch_toolbar_tree(
             &mut editor,
             &[
@@ -3768,8 +3876,10 @@ use panel_kinds_seed::*;
                 ("dirty", Value::Bool(true)),
             ],
         );
-        for text in ["instrument name", "Cancel"] {
-            assert!(value_contains_string(&tree, text), "Save as… should ask the fork's name: {text}");
+        let _ = tree;
+        let prompt = open_palette_prompt_text(&mut editor);
+        for text in ["Save Instrument", "Instrument name"] {
+            assert!(prompt.contains(text), "Save as… should ask the fork's name: {text}: {prompt}");
         }
     }
 
@@ -3778,7 +3888,7 @@ use panel_kinds_seed::*;
     /// that same buffer name. The modal must still open (it keyed on the
     /// buffer name alone and never did).
     #[test]
-    fn metal_seq_patch_toolbar_save_as_on_a_saved_draft_opens_the_naming_modal() {
+    fn metal_seq_patch_toolbar_save_as_on_a_saved_draft_asks_its_name_in_the_palette() {
         let mut editor = full_grid_editor_for_scroll_tests();
         let draft_buffer = "*instrument-patcher:new-instrument*";
         patch_toolbar_tree(
@@ -3812,8 +3922,10 @@ use panel_kinds_seed::*;
                 ("dirty", Value::Bool(true)),
             ],
         );
-        for text in ["instrument name", "Cancel"] {
-            assert!(value_contains_string(&tree, text), "Save as… must ask the fork's name: {text}");
+        let _ = tree;
+        let prompt = open_palette_prompt_text(&mut editor);
+        for text in ["Save Instrument", "Instrument name"] {
+            assert!(prompt.contains(text), "Save as… must ask the fork's name: {text}: {prompt}");
         }
     }
 
@@ -3840,9 +3952,9 @@ use panel_kinds_seed::*;
             )),
             "a draft has nothing to fork: the host's editor-save-as ignores it"
         );
-        let tree = patch_toolbar_tree(&mut editor, &[]);
-        for text in ["instrument name", "Cancel"] {
-            assert!(value_contains_string(&tree, text), "Save as… on a draft is its first Save: {text}");
+        let prompt = open_palette_prompt_text(&mut editor);
+        for text in ["Save Instrument", "Instrument name"] {
+            assert!(prompt.contains(text), "Save as… on a draft is its first Save: {text}: {prompt}");
         }
     }
 
@@ -3931,13 +4043,13 @@ use panel_kinds_seed::*;
             )),
             "a draft's Save asks for a name before it writes"
         );
-        let tree = patch_toolbar_tree(&mut editor, &[]);
-        for text in ["Save instrument", "instrument name", "Cancel", "Save"] {
-            assert!(value_contains_string(&tree, text), "naming modal should show {text}");
+        let prompt = open_palette_prompt_text(&mut editor);
+        for text in ["Save Instrument", "Instrument name", "Save"] {
+            assert!(prompt.contains(text), "the name prompt should show {text}: {prompt}");
         }
         editor
             .runtime_mut()
-            .eval_str(r#"(do (let ((v eseq.patch-toolbar/patch-toolbar)) (set! v.name "pad")) (eseq.patch-toolbar/commit-name!))"#)
+            .eval_str(r#"(eseq.patch-toolbar/commit-name! "pad" false)"#)
             .expect("commit name");
         let commands = editor.drain_host_commands();
         let saved = commands.iter().find_map(|command| match command {
@@ -3968,9 +4080,10 @@ use panel_kinds_seed::*;
             )),
             "Done must not leave with unsaved changes unconfirmed"
         );
-        let tree = patch_toolbar_tree(&mut editor, &[]);
-        for text in ["Unsaved changes", "Discard", "Keep editing"] {
-            assert!(value_contains_string(&tree, text), "Done should ask: {text}");
+        // The modal's three buttons are the prompt's rows.
+        let prompt = open_palette_prompt_text(&mut editor);
+        for text in ["Unsaved Changes", "Save & Close", "Discard Changes", "Keep Editing"] {
+            assert!(prompt.contains(text), "Done should ask: {text}: {prompt}");
         }
 
         // Clean: Done leaves straight away.
@@ -20788,6 +20901,11 @@ use panel_kinds_seed::*;
         let picker = find_picker(layout.as_ref()).expect("bpm picker");
         let click_col = transport.col + picker.rect.col + picker.rect.width * 0.5;
         let click_row = transport.row + picker.rect.row + picker.rect.height * 0.5;
+        // Assets are listed under the sidebar's Assets tab.
+        editor
+            .runtime_mut()
+            .eval_str(r#"(let ((m eseq.patch-macros/macro-sidebar)) (set! m.tab "assets"))"#)
+            .expect("show the assets tab");
 
         let mouse = |kind, col: f32, row: f32| MouseEvent {
             kind,

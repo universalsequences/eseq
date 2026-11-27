@@ -37,6 +37,10 @@
         apply-instrument-patcher-source-layout
         apply-instrument-patcher-learn-layout
         refresh-current-layout
+        refresh-patcher-layout
+        patcher-mode?
+        patch-view-showing?
+        close-patch-view
         toggle-titlebar-corner
         toggle-transport-row
         with-views-rail-always
@@ -129,10 +133,11 @@
   (str (views-rail-showing?) "/" views-rail-rows))
 
 ;; The rail column is the browser (*samples*, with its row of library
-;; tabs). Resizable by its split: never narrower than views-rail-width, up
-;; to twice that.
-(def views-rail-tile-spec ()
-  (list :buf "*samples*" :hide-status true :borderless true :flush true
+;; tabs) unless the view names a sidebar buffer of its own (ui/views.lisp,
+;; a view's :sidebar). Resizable by its split: never narrower than
+;; views-rail-width, up to twice that.
+(def views-rail-tile-spec (&optional (sidebar nil))
+  (list :buf (if sidebar sidebar "*samples*") :hide-status true :borderless true :flush true
     :min-width views-rail-width :max-width (* 2 views-rail-width)))
 
 ;; Rows between the tab strip and the tiles under it: small, the strip
@@ -150,11 +155,11 @@
       0.95 spec)
     spec))
 
-(def with-views-rail-always (spec)
+(def with-views-rail-always (spec &optional (sidebar nil))
   ;; The rail asks for next to nothing, so it starts at its minimum width;
   ;; a dragged width is remembered.
   (list :cols :gap tile-gap :outer-gap tile-gap :remember "views-rail-resizable-split"
-    0.01 (views-rail-tile-spec)
+    0.01 (views-rail-tile-spec sidebar)
     0.99 (with-view-tabs spec)))
 
 ;; The titlebar's sidebar toggle hides the rail without turning the
@@ -168,8 +173,8 @@
   (set! views-rail-hidden (not views-rail-hidden)))
 
 ;; The tab strip stays when the rail is hidden: it is how views are reached.
-(def with-views-rail (spec)
-  (if (views-rail-showing?) (with-views-rail-always spec) (with-view-tabs spec)))
+(def with-views-rail (spec &optional (sidebar nil))
+  (if (views-rail-showing?) (with-views-rail-always spec sidebar) (with-view-tabs spec)))
 
 ;; Every layout entry point goes through here so the titlebar is mounted
 ;; whichever layout comes up first.
@@ -284,7 +289,14 @@
           (if (= buffer "*sequencer*")
             (list :buf buffer :hide-status true :border-radius (eseq.seq-core-state/radius 12)
               :border-width eseq.seq-step-tabs/seq-tile-border-width :background-color :buffer-bg :min-width 25)
-            (panel-tile-spec buffer nil nil nil nil)))))))
+            ;; The patch tab's own tiles (see `patch-view-body`).
+            (if (= buffer "*patch-toolbar*")
+              (patch-toolbar-tile-spec)
+              (if (= buffer "*patch-mixer*")
+                (panel-tile-spec buffer 10 10 fx-h fx-h)
+                (if (= buffer "*patch-inspector*")
+                  (patch-inspector-tile-spec fx-h)
+                  (panel-tile-spec buffer nil nil nil nil))))))))))
 
 (defcustom groove-buffer-ratio 0.3
   :type :number :min 0.15 :max 0.6 :step 0.01
@@ -488,6 +500,94 @@
           0.16 (patcher-bottom-bar-layout-spec)))
       (with-transport main-layout))))
 
+;; ── The patch tab ──
+;; With the views rail, the patch editor is a view of its own ("patch")
+;; instead of a layout that replaces Main's: Main keeps the sequencer, the
+;; tab holds the canvas (with the source or Patch Learn beside it) and the
+;; strip / device / inspector row, and the rail column shows the editor's
+;; toolbar over the macros (*patch-macros*) in place of the browser while the
+;; tab is up. The
+;; body names bare buffers, so its tiles are the views' ordinary ones.
+(def patch-view-name "patch")
+
+(def patcher-mode? ()
+  (or (= eseq.seq-step-tabs/seq-layout-mode :instrument-patcher)
+      (= eseq.seq-step-tabs/seq-layout-mode :instrument-patcher-source)
+      (= eseq.seq-step-tabs/seq-layout-mode :instrument-patcher-learn)))
+
+(def patch-view-showing? ()
+  (and views-rail (patcher-mode?) (eseq.views/showing-view? patch-view-name)))
+
+(def patch-view-canvas ()
+  (let ((patcher eseq.seq-step-tabs/seq-patcher-buffer)
+        (source eseq.seq-step-tabs/seq-patcher-source-buffer)
+        (learn eseq.seq-step-tabs/seq-patcher-learn-buffer))
+    (if (not (= learn ""))
+      (list :cols 0.68 patcher 0.32 learn)
+      (if (not (= source ""))
+        (list :cols 0.62 patcher 0.38 source)
+        patcher))))
+
+(def patch-view-bottom ()
+  (if eseq.seq-core-state/patcher-lower-visible
+    (if eseq.seq-core-state/patcher-mixer-visible
+      (list :cols 0.08 "*patch-mixer*" 0.6 "*fx*" 0.32 "*patch-inspector*")
+      (list :cols 0.65 "*fx*" 0.35 "*patch-inspector*"))
+    (if eseq.seq-core-state/patcher-mixer-visible "*patch-mixer*" nil)))
+
+(def patch-view-body ()
+  ;; No toolbar row while the sidebar shows: its controls head the sidebar
+  ;; (ui/patch-toolbar.lisp, `sidebar-header`). With the sidebar hidden the
+  ;; toolbar row is back over the canvas, or Save and Done would be gone.
+  (let ((top (if (views-rail-showing?)
+               (patch-view-canvas)
+               (list :rows 0.06 "*patch-toolbar*" 0.94 (patch-view-canvas))))
+        (bottom (patch-view-bottom)))
+    (if bottom (list :rows 0.84 top 0.16 bottom) top)))
+
+;; The body the tab was last given: re-applying the same one (the host does
+;; on many session events) only shows the tab, keeping how its tiles were
+;; dragged; a different one (source opened, a panel toggled) rebuilds it.
+(def patch-view-body-shown "")
+
+(def show-patch-view ()
+  (let ((body (patch-view-body))
+        (shown (str (patch-view-body))))
+    (if (and (= shown patch-view-body-shown) (eseq.views/view-listed? patch-view-name))
+      ;; Already up as it is: nothing to do (the host re-applies often).
+      (if (eseq.views/showing-view? patch-view-name)
+        nil
+        (eseq.views/show-view patch-view-name))
+      (do
+        (set! patch-view-body-shown shown)
+        (eseq.views/add-view patch-view-name "Patch" body
+          :sidebar "*patch-macros*"
+          :transient true
+          ;; The toolbar and the transport's panel toggles are its chrome.
+          :headerless true
+          ;; Closing the tab is the editor's Done (it may ask to save).
+          :on-close (lambda ()
+                      (do
+                        (eseq.views/show-view patch-view-name)
+                        (eseq.patch-toolbar/done!))))))))
+
+;; The tab's body follows what it depends on (the sidebar shown or hidden)
+;; without bringing the tab up: it is rebuilt where it is.
+(def sync-patch-view-body ()
+  (let ((body (patch-view-body))
+        (shown (str (patch-view-body))))
+    (when (and (not (= shown patch-view-body-shown)) (eseq.views/view-listed? patch-view-name))
+      (do
+        (set! patch-view-body-shown shown)
+        (eseq.views/set-view-body patch-view-name body)
+        (when (eseq.views/showing-view? patch-view-name)
+          (eseq.views/show-view patch-view-name))))))
+
+(def close-patch-view ()
+  (do
+    (set! patch-view-body-shown "")
+    (eseq.views/drop-view patch-view-name)))
+
 ;; Patch Learn is a real sibling buffer in the editor's tile tree. Keeping it
 ;; outside the patcher render root prevents either pane from clipping, sizing,
 ;; or routing pointer input through the other one.
@@ -537,7 +637,9 @@
     (set! eseq.seq-step-tabs/seq-patcher-buffer patcher-buffer)
     (set! eseq.seq-step-tabs/seq-patcher-source-buffer "")
     (set! eseq.seq-step-tabs/seq-patcher-learn-buffer "")
-    (set-layout-with-transport (instrument-patcher-layout-spec patcher-buffer))
+    (if views-rail
+      (show-patch-view)
+      (set-layout-with-transport (instrument-patcher-layout-spec patcher-buffer)))
     (host-command "refresh-mixer-ui" (dict))))
 
 (def apply-instrument-patcher-source-layout (patcher-buffer source-buffer)
@@ -547,7 +649,9 @@
     (set! eseq.seq-step-tabs/seq-patcher-buffer patcher-buffer)
     (set! eseq.seq-step-tabs/seq-patcher-source-buffer source-buffer)
     (set! eseq.seq-step-tabs/seq-patcher-learn-buffer "")
-    (set-layout-with-transport (instrument-patcher-source-layout-spec patcher-buffer source-buffer))
+    (if views-rail
+      (show-patch-view)
+      (set-layout-with-transport (instrument-patcher-source-layout-spec patcher-buffer source-buffer)))
     (host-command "refresh-mixer-ui" (dict))))
 
 (def apply-instrument-patcher-learn-layout (patcher-buffer learn-buffer)
@@ -557,10 +661,34 @@
     (set! eseq.seq-step-tabs/seq-patcher-buffer patcher-buffer)
     (set! eseq.seq-step-tabs/seq-patcher-source-buffer "")
     (set! eseq.seq-step-tabs/seq-patcher-learn-buffer learn-buffer)
-    (set-layout-with-transport (instrument-patcher-learn-layout-spec patcher-buffer learn-buffer))
+    (if views-rail
+      (show-patch-view)
+      (set-layout-with-transport (instrument-patcher-learn-layout-spec patcher-buffer learn-buffer)))
     (host-command "refresh-mixer-ui" (dict))))
 
+;; Main's sequencer layout, without touching the layout mode: what Main
+;; holds while the patch editor is up in its own tab.
+(def relayout-main-sequencer ()
+  (let ((h eseq.seq-step-tabs/lower-fx-layout-height))
+    (set-layout-with-transport
+      (if (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")
+        (lower-panel-layout-spec "*piano-roll*" lower-panel-ratio h 50)
+        (lower-panel-layout-spec "*fx*" lower-panel-ratio h h)))))
+
+;; The patch editor's panels changed (a toggle): the tab's body with the
+;; rail, the whole layout without.
+(def refresh-patcher-layout ()
+  (if views-rail (show-patch-view) (refresh-current-layout)))
+
 (def refresh-current-layout ()
+  (if (and views-rail (patcher-mode?))
+    ;; The patch tab is the views' to rebuild; this is Main's layout.
+    (do
+      (relayout-main-sequencer)
+      (sync-patch-view-body))
+    (refresh-current-layout-without-patch-view)))
+
+(def refresh-current-layout-without-patch-view ()
   (if (and (= eseq.seq-step-tabs/seq-layout-mode :instrument-patcher-learn) (not (= eseq.seq-step-tabs/seq-patcher-buffer "")) (not (= eseq.seq-step-tabs/seq-patcher-learn-buffer "")))
     (apply-instrument-patcher-learn-layout eseq.seq-step-tabs/seq-patcher-buffer eseq.seq-step-tabs/seq-patcher-learn-buffer)
     (if (and (= eseq.seq-step-tabs/seq-layout-mode :instrument-patcher-source) (not (= eseq.seq-step-tabs/seq-patcher-buffer "")) (not (= eseq.seq-step-tabs/seq-patcher-source-buffer "")))

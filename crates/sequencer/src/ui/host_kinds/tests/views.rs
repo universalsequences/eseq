@@ -836,3 +836,89 @@ fn a_tile_closed_from_its_header_leaves_the_other_tiles_their_own_widgets() {
         .collect();
     assert!(!bands.iter().any(|name| name.contains("*mixer*")), "{bands:?}");
 }
+
+/// With the views rail the patch editor is a tab of its own: its rail column
+/// shows the editor's toolbar over the macros in place of the browser, Main keeps the sequencer, the
+/// transport's panel toggles drive the tab's panels only while it shows, the
+/// tab is not saved with the project, and leaving the editor takes it away.
+#[test]
+fn the_patch_editor_is_a_tab_with_the_macros_as_its_sidebar() {
+    let tiles = |h: &Harness| -> Vec<String> {
+        (h.editor.tile_root.content_leaf_ids().into_iter())
+            .map(|id| h.editor.buffers[h.editor.tile_root.find_leaf(id).unwrap().buffer_idx].name.clone())
+            .collect()
+    };
+    let has = |tiles: &[String], name: &str| tiles.iter().any(|tile| tile == name);
+    // A view switch lands with the editor's side effects, not in the eval.
+    let run = |h: &mut Harness, source: &str| {
+        h.eval(source);
+        for _ in 0..3 {
+            h.drain();
+            h.sync();
+            h.show_all();
+            h.editor.update_tile_rects(200, 60);
+            let _ = eseqlisp::ui::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+        }
+    };
+    let mut h = distro();
+    run(&mut h, "(setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)");
+    run(&mut h, "(effect-buffer \"*instrument-patcher:test*\" (label \"canvas\"))");
+    run(&mut h, "(eseq.seq-layout/apply-instrument-patcher-layout \"*instrument-patcher:test*\")");
+
+    assert_eq!(h.editor.current_view(), "patch");
+    let patch = tiles(&h);
+    for shown in ["*patch-macros*", "*instrument-patcher:test*", "*patch-mixer*", "*fx*", "*patch-inspector*"] {
+        assert!(has(&patch, shown), "{shown} missing from the patch tab: {patch:?}");
+    }
+    // No toolbar row over the canvas: its controls head the sidebar.
+    assert!(!has(&patch, "*patch-toolbar*"), "{patch:?}");
+    let sidebar = (h.editor.buffers.iter())
+        .find(|buffer| buffer.name == "*patch-macros*")
+        .and_then(|buffer| buffer.widget_tree.as_ref())
+        .map(|tree| format!("{tree:?}"))
+        .expect("the sidebar's widget tree");
+    for control in ["Save", "Done"] {
+        assert!(sidebar.contains(control), "the sidebar carries the toolbar's {control}");
+    }
+    assert!(!has(&patch, "*samples*"), "the macros replace the browser: {patch:?}");
+    assert_eq!(
+        patch.iter().filter(|tile| *tile == "*patch-macros*").count(),
+        1,
+        "one sidebar: {patch:?}"
+    );
+    let saved = eseqlisp::vm::format_lisp_value(&h.eval("(eseq.views/saved-state)"));
+    assert!(!saved.contains("patch"), "the patch tab is the session's, not the project's: {saved}");
+
+    // A panel toggle on the tab hides the tab's strip.
+    run(&mut h, "(eseq.seq-panels/seq-toggle-mixer-panel)");
+    assert!(!has(&tiles(&h), "*patch-mixer*"));
+    run(&mut h, "(eseq.seq-panels/seq-toggle-mixer-panel)");
+    assert!(has(&tiles(&h), "*patch-mixer*"));
+
+    // With the sidebar hidden the toolbar row is back over the canvas (Save
+    // and Done would be gone with the sidebar otherwise), and leaves again.
+    run(&mut h, "(eseq.seq-layout/toggle-views-rail)");
+    let hidden = tiles(&h);
+    assert!(has(&hidden, "*patch-toolbar*") && !has(&hidden, "*patch-macros*"), "{hidden:?}");
+    run(&mut h, "(eseq.seq-layout/toggle-views-rail)");
+    let shown = tiles(&h);
+    assert!(!has(&shown, "*patch-toolbar*") && has(&shown, "*patch-macros*"), "{shown:?}");
+
+    // Main still holds the sequencer and the browser, and its toggles are its own.
+    run(&mut h, "(eseq.views/show-view \"main\")");
+    let main = tiles(&h);
+    assert!(has(&main, "*sequencer*") && has(&main, "*samples*"), "{main:?}");
+    assert!(!has(&main, "*patch-macros*"), "{main:?}");
+    assert!(matches!(h.eval("(eseq.seq-panels/seq-patcher-layout?)"), Value::Bool(false) | Value::Nil));
+
+    // Leaving the editor closes the tab.
+    run(&mut h, "(eseq.views/show-view \"patch\")");
+    run(&mut h, "(eseq.seq-panels/seq-restore-instrument-patcher-layout)");
+    assert_eq!(h.editor.current_view(), "main");
+    assert!(matches!(h.eval("(eseq.views/view-listed? \"patch\")"), Value::Bool(false) | Value::Nil));
+    let main = tiles(&h);
+    assert!(has(&main, "*sequencer*") && has(&main, "*samples*"), "{main:?}");
+    // Nothing of the tab is left for the project to save.
+    let saved = eseqlisp::vm::format_lisp_value(&h.eval("(eseq.views/saved-state)"));
+    assert!(!saved.contains("patch"), "the closed patch tab left something saved: {saved}");
+}

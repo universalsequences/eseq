@@ -623,20 +623,7 @@ pub(crate) fn sync_reactive_tick(
             hasher.finish()
         };
         if sidebar_fingerprint != ctx.frame.prev_editor_macro_sidebar_fingerprint {
-            let scan = editor_patch_source
-                .map(scan_patch_macro_source)
-                .unwrap_or_else(|| scan_patch_macro_source(""));
-            let library_macros = if editor_patch_source.is_some() {
-                eseqlisp::widget_render::patcher::macro_library_sidebar_entries()
-            } else {
-                Vec::new()
-            };
-            let assets = eseqlisp::widget_render::patcher::asset_sidebar_entries(editor_patch_path);
-            present_editor_sidebar(editor.runtime_mut(), |sidebar| {
-                sidebar.patch_macros = patch_macro_sidebar(scan.locals);
-                sidebar.library_macros = library_macro_sidebar(library_macros, &scan.imports);
-                sidebar.assets = asset_sidebar(assets);
-            });
+            present_editor_macro_sidebar(editor, editor_patch_source, editor_patch_path);
             ctx.frame.prev_editor_macro_sidebar_fingerprint = sidebar_fingerprint;
             needs_reactive_cycle = true;
         }
@@ -978,4 +965,29 @@ pub(crate) fn reactive_tick_and_render(
         }
     }
     Ok(TickFlow::Continue)
+}
+
+/// Present the macro sidebar of the patch being edited: the defmacros in its
+/// `source`, the saved macro library, and the tensor assets beside `path`
+/// (no session: all empty). The tick republishes it when the session's
+/// source changes; a headless capture calls it when it opens a session.
+pub(super) fn present_editor_macro_sidebar(
+    editor: &mut Editor,
+    source: Option<&str>,
+    path: Option<&std::path::Path>,
+) {
+    let scan = source
+        .map(scan_patch_macro_source)
+        .unwrap_or_else(|| scan_patch_macro_source(""));
+    let library_macros = if source.is_some() {
+        eseqlisp::widget_render::patcher::macro_library_sidebar_entries()
+    } else {
+        Vec::new()
+    };
+    let assets = eseqlisp::widget_render::patcher::asset_sidebar_entries(path);
+    present_editor_sidebar(editor.runtime_mut(), |sidebar| {
+        sidebar.patch_macros = patch_macro_sidebar(scan.locals);
+        sidebar.library_macros = library_macro_sidebar(library_macros, &scan.imports);
+        sidebar.assets = asset_sidebar(assets);
+    });
 }

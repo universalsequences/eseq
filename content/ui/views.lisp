@@ -39,11 +39,15 @@
         pop-in
         popped-out?
         toggle-view-headers
+        set-view-body
         def-buffer-icon
         show-view
         def-view-shown-hook
         def-saved-state
         close-view
+        drop-view
+        view-listed?
+        showing-view?
         next-view
         previous-view
         views
@@ -362,6 +366,10 @@
             (let ((at (+ (index-in names target 0) (if below 1 0))))
               (append (take-n names at) (cons name (drop-n names at))))))
         (set! rail-revision (+ rail-revision 1))))))
+
+;; Whether a view of that name is listed.
+(def view-listed? (name)
+  (if (find-view name) true false))
 
 (def find-view (name)
   (first (filter (lambda (v) (= v.name name)) (all-views))))
@@ -782,11 +790,18 @@
 ;; The tree for the showing view's body, with the rail when it is showing.
 (def view-tree (body)
   (layout/with-views-rail
-    (tile-spec body (if (view-headerless? current-view-name) 0 kind-header-rows))))
+    (tile-spec body (if (view-headerless? current-view-name) 0 kind-header-rows))
+    (view-sidebar current-view-name)))
 
 (def built-rail (name)
   (let ((hit (first (filter (lambda (b) (= (first b) name)) built-views))))
     (if hit (nth hit 1) nil)))
+;; A view's own sidebar: the buffer its rail column shows in place of the
+;; browser (a view's :sidebar, e.g. the patch tab's macros), or nil.
+(def view-sidebar (name)
+  (let ((v (first (filter (lambda (w) (= w.name name)) views))))
+    (if v (get v :sidebar) nil)))
+
 
 (def mark-built (name)
   (set! built-views (cons (list name (layout/rail-signature))
@@ -794,7 +809,9 @@
 
 ;; The rail's own buffers, and whether a pane of a tree is the rail column
 ;; (one of them, or the two stacked).
-(def rail-buffer? (b) (or (= b "*views*") (= b "*samples*")))
+(def rail-buffer? (b)
+  (or (= b "*views*") (= b "*samples*")
+      (> (len (filter (lambda (v) (= (get v :sidebar) b)) views)) 0)))
 
 (def rail-pane? (pane)
   (let ((buffers (spec-buffers pane)))
@@ -951,10 +968,22 @@
                                             :body new-view-buffer))))
       (show-view name))))
 
-;; Close a view. A kind instance's view closes like its tab did: the
+;; Whether view `name` is the one showing (for modules that load before
+;; this one and reach it late-bound).
+(def showing-view? (name) (= current-view-name name))
+
+;; Closing a view from its tab. A view with an :on-close (the patch tab:
+;; closing it is the editor's Done, which may ask about unsaved changes)
+;; decides for itself; whoever owns it takes it away with `drop-view`.
+(def close-view (name)
+  (let ((v (find-view name)))
+    (let ((on-close (if v (get v :on-close) nil)))
+      (if on-close (on-close) (drop-view name)))))
+
+;; Take a view away. A kind instance's view closes like its tab did: the
 ;; instance, its buffer and its state live on (deleting one is a menu
 ;; action), and it comes back when the instance is opened again.
-(def close-view (name)
+(def drop-view (name)
   (let ((v (find-view name)))
     (when (and v (not (= name "main")))
       (do
@@ -966,6 +995,9 @@
             (delete-view name)
             (set! built-views (filter (lambda (b) (not (= (first b) name))) built-views))
             (set! views (filter (lambda (w) (not (= w.name name))) views))))))))
+        ;; A session's own view leaves nothing behind for the project to save.
+        (when (get v :transient)
+          (set! headerless-views (filter (lambda (n) (not (= n name))) headerless-views)))
 
 (def step-view (delta)
   ;; Next/previous view steps through the views, not the panels' chips.
@@ -998,16 +1030,28 @@
 
 ;; A view from a layout spec (without the rail), e.g. from init.lisp:
 ;; (eseq.views/add-view "mix" "Mixer + FX" (list :rows 0.5 "*sequencer*" 0.5 "*mixer*"))
-(def add-view (name label body)
+;; :sidebar names a buffer the rail column shows in place of the browser
+;; while this view is up. :transient keeps the view out of the saved project
+;; (it belongs to a session, like the patch tab); :on-close replaces what
+;; closing its tab does (see `close-view`).
+(def add-view (name label body &key (sidebar nil) (transient false) (on-close nil) (headerless false))
   (do
     (set! views (append (filter (lambda (v) (not (= v.name name))) views)
-                        (list (dict :name name :label label :icon nil :body body))))
+                        (list (dict :name name :label label :icon nil :body body
+                                    :sidebar sidebar :transient transient
+                                    :on-close on-close))))
+    ;; The body given here is the view's: not an arrangement kept from a
+    ;; view of this name before.
+    (set! body-overrides (filter (lambda (o) (not (= (first o) name))) body-overrides))
     (set! built-views (filter (lambda (b) (not (= (first b) name))) built-views))
     (show-view name)))
 
 ;; ── Moving tiles between views ─────────────────────────────────────────
 ;; A tile dragged (by its header, or a one-buffer view's rail tab) onto a
 ;; view's tab in the rail joins that view, split beside what it holds; the
+    ;; :headerless starts the view with its tiles' headers off.
+    (when (and headerless (not (view-headerless? name)))
+      (set! headerless-views (cons name headerless-views)))
 ;; view it came from loses it unless it was all that view held.
 
 ;; `spec` without the pane showing `buffer` (nil when nothing is left); a
@@ -1388,12 +1432,20 @@
 (def saved-state ()
   (do
     ;; Tiles dragged since a view was built are only in its tree.
-    (for-each (lambda (v) (keep-arrangement v)) (rest views))
+    (for-each (lambda (v) (keep-arrangement v)) (saved-views))
     (list 1
-      (map (lambda (v) (list v.name v.label (view-body v))) (rest views))
+      (map (lambda (v) (list v.name v.label (view-body v))) (saved-views))
       view-order
       label-overrides
-      headerless-views
+(def transient-view? (name)
+  (> (len (filter (lambda (v) (and (= v.name name) (get v :transient))) views)) 0))
+
+;; The views a project keeps: not Main, not a session's own (:transient).
+(def saved-views ()
+  (filter (lambda (v) (not (get v :transient))) (rest views)))
+
+      ;; Not a session's own view's (the patch tab starts headerless).
+      (filter (lambda (n) (not (transient-view? n))) headerless-views)
       listed-panels
       view-counter
       ;; Each rack panel's layout (folded slot list, macros, device).

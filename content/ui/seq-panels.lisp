@@ -140,23 +140,24 @@
 
 (bind-key "C-x m" "seq-toggle-patch-macros-panel")
 
+;; Whether the patch editor is what the window shows: its layout, or with
+;; the views rail its tab (on any other tab the toggles are the sequencer's).
 (def seq-patcher-layout? ()
-  (or (= eseq.seq-step-tabs/seq-layout-mode :instrument-patcher)
-      (= eseq.seq-step-tabs/seq-layout-mode :instrument-patcher-source)
-      (= eseq.seq-step-tabs/seq-layout-mode :instrument-patcher-learn)))
+  (and (eseq.seq-layout/patcher-mode?)
+       (or (not eseq.seq-layout/views-rail) (eseq.seq-layout/patch-view-showing?))))
 
 (def seq-hide-patcher-mixer-panel ()
   (if eseq.seq-core-state/patcher-mixer-visible
     (do
       (set! eseq.seq-core-state/patcher-mixer-visible false)
-      (eseq.seq-layout/refresh-current-layout))
+      (eseq.seq-layout/refresh-patcher-layout))
     nil))
 
 (def seq-hide-patcher-lower-panel ()
   (if eseq.seq-core-state/patcher-lower-visible
     (do
       (set! eseq.seq-core-state/patcher-lower-visible false)
-      (eseq.seq-layout/refresh-current-layout))
+      (eseq.seq-layout/refresh-patcher-layout))
     nil))
 
 ;; The transport's three panel toggles keep their positions but, while a
@@ -190,7 +191,7 @@
   (if (seq-patcher-layout?)
     (do
       (set! eseq.seq-core-state/patcher-mixer-visible (not eseq.seq-core-state/patcher-mixer-visible))
-      (eseq.seq-layout/refresh-current-layout))
+      (eseq.seq-layout/refresh-patcher-layout))
     (do
       (sync-step-panel-buffer-from-current-window)
       (set! eseq.seq-core-state/mixer-panel-visible (not eseq.seq-core-state/mixer-panel-visible))
@@ -200,13 +201,15 @@
   (if (seq-patcher-layout?)
     (do
       (set! eseq.seq-core-state/patcher-lower-visible (not eseq.seq-core-state/patcher-lower-visible))
-      (eseq.seq-layout/refresh-current-layout))
+      (eseq.seq-layout/refresh-patcher-layout))
     (do
       (set! eseq.seq-core-state/lower-panel-visible (not eseq.seq-core-state/lower-panel-visible))
       (eseq.seq-layout/refresh-current-layout))))
 
 (def seq-restore-instrument-patcher-layout ()
   (do
+    ;; With the views rail the editor was a tab: it goes, and Main shows.
+    (when eseq.seq-layout/views-rail (eseq.seq-layout/close-patch-view))
     (set! eseq.seq-step-tabs/step-panel-buffer eseq.seq-step-tabs/remembered-step-panel-buffer)
     (if (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")
       (eseq.seq-layout/apply-piano-roll-layout)

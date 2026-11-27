@@ -3617,7 +3617,7 @@ fn editor_release_struct(name: &str) -> Option<sequencer::lisp_host::InstrumentR
 /// The releases of `name`'s lineage (1..=current) and how many tracks of the
 /// open project play each, for the toolbar's release menu. Empty when
 /// unversioned.
-pub(super) fn instrument_release_listing(app: &app::App, name: &str) -> (Vec<i64>, Vec<i64>) {
+pub(crate) fn instrument_release_listing(app: &app::App, name: &str) -> (Vec<i64>, Vec<i64>) {
     let Some(subject) = editor_release_struct(name) else {
         return (Vec::new(), Vec::new());
     };
@@ -3773,7 +3773,7 @@ fn bind_engine_to_release(
 /// The release of instrument `name` the toolbar shows; 0 when unversioned. A
 /// bare user id names the folder's current files, so its release is the
 /// lineage's `current`.
-pub(super) fn editor_release_of(name: &str) -> u32 {
+pub(crate) fn editor_release_of(name: &str) -> u32 {
     editor_release_struct(name).map_or(0, |release| release.release)
 }
 

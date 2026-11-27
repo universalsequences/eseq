@@ -21,6 +21,7 @@ pub(crate) use file_menu::activate_dialog_tile;
 mod menu_actions;
 pub(crate) mod instances;
 mod instrument_authoring;
+pub(crate) use instrument_authoring::{editor_release_of, instrument_release_listing};
 mod instrument_params;
 mod lanes;
 mod learn;
@@ -814,7 +815,7 @@ fn new_track_group_target(
         .map(|(index, group)| (index, group.bus_id))
 }
 
-fn payload_name(payload: &Value) -> Option<String> {
+pub(crate) fn payload_name(payload: &Value) -> Option<String> {
     let Value::Map(map) = payload else {
         return None;
     };

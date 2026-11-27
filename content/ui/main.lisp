@@ -25,8 +25,10 @@
 
 (import eseq.browser)
 (import eseq.mixer)
-(import eseq.patch-macros)
+;; The toolbar first: with the views rail its controls head the macro
+;; sidebar (eseq.patch-toolbar/sidebar-header, reached late-bound).
 (import eseq.patch-toolbar)
+(import eseq.patch-macros)
 (import eseq.patch-inspector)
 (load "@/ui/effects.lisp")
 (import eseq.macros)

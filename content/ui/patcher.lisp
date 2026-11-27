@@ -21,6 +21,8 @@
 ;; open-macro edit-node delete-selection accept-suggestions insert-probe
 ;; insert-scope insert-spectrogram show-as-scope show-as-spectrogram show-as-number
 (module eseq.patcher)
+;; The editor session's state (which macro action the open macro view has).
+(import eseq.kinds :refer (editor))
 
 (export handle-focus-key
         bind-key
@@ -71,6 +73,15 @@
     :shortcut (shortcut-hint name)
     :on-select (lambda (event) (run-menu-command name))))
 
+;; An item that runs a host command instead of a patcher command.
+(def host-menu-entry (label name)
+  (menu-item label
+    :key (str "patcher-menu-host-" name)
+    :on-select (lambda (event)
+                 (do
+                   (set! menu-open false)
+                   (host-command name (dict))))))
+
 (def menu-entries ()
   (let ((event menu-event)
         (node (if (= menu-event nil) nil (get menu-event :node)))
@@ -84,6 +95,15 @@
       ;; this patch its own copy to edit.
       (if (and (not (= node nil)) (get node :library-macro?))
         (list (menu-entry "Fork into Patch" "fork-macro"))
+        (list))
+      ;; The macro whose view is open: saving it to the library when the
+      ;; patch defines it, forking it when it is the library's. (The editor's
+      ;; toolbar had a button for these.)
+      (if (= editor.active-macro-action "save-to-library")
+        (list (host-menu-entry "Save Macro to Library" "save-active-editor-macro"))
+        (list))
+      (if (= editor.active-macro-action "fork")
+        (list (host-menu-entry "Fork Macro" "save-active-editor-macro"))
         (list))
       (if (and (not (= node nil)) (not (get node :macro?)))
         (list (menu-entry "Edit" "edit-node"))
