@@ -66,6 +66,7 @@
 
 (def seq-clear-ui-selection ()
   (do
+    (eseq.effects.param-controls/plock-map-clear!)
     (seq-clear-selection)))
 
 ;; Ctrl+P used to toggle play here, which shadowed the arrangement's

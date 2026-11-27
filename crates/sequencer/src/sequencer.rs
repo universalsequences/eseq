@@ -54,7 +54,7 @@ pub use state::{
     validate_track_take_pool, LaneClip, LaneSource, ProjectSong, ProjectSongRow,
     ProjectSongTrackOverride, SerializedSongContext, SongProjectContext, SongRowId, TakeId,
     TrackTake, TrackTakePool,
-    ActiveNoteActivity, AudibleSongRowApplied, RuntimeSong, RuntimeSongRow, SongChunkPlan,
+    ActiveNoteActivity, AudibleSongRowApplied, LiveLockEntry, LiveLockTarget, RuntimeSong, RuntimeSongRow, SongChunkPlan,
     SongPlaybackCommand, SongPlaybackMailbox, SongPlaybackNotice, SongPlaybackRuntime,
     SongPositionShared, SongRenderMapping, AudioRegion, AudioSourceId, AudioSourceMeta, AudioLockView, RegionLock, RegionLockTarget,
     audio_frames_to_beats, crossfade_gains, crossfade_room, crossfade_window, fade_curve_for_midpoint,

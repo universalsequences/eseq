@@ -199,6 +199,7 @@
       (do
         (eseq.macro-state/clear-mapping-arm)
         (eseq.effects.param-controls/process-map-clear)
+        (eseq.effects.param-controls/plock-map-clear!)
         (eseq.macro-state/rack-clear-mapping-arm)))
     (set! instrument-view.mods-open (not instrument-view.mods-open))))
 
@@ -252,6 +253,7 @@
       (do
         (ms/clear-mapping-arm)
         (pc/process-map-clear)
+        (pc/plock-map-clear!)
         (ms/rack-clear-mapping-arm)
         (set! effect-mods.open true)
         (set! effect-mods.chain chain)

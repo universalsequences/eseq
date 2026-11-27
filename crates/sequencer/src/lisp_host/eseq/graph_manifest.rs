@@ -291,8 +291,10 @@ pub fn parse_graph_manifest_owned(
                 }
             }
             "before-steps" => {
-                before_steps = !matches!(value, EValue::Bool(false) | EValue::Nil)
-                    && !matches!(value, EValue::Number(n) if *n == 0.0);
+                // Graph forms can arrive unevaluated, so `false` / `nil` may
+                // be symbols rather than values.
+                before_steps = !eseqlisp::vm::is_falsey(value)
+                    && !matches!(value, EValue::Symbol(s) if s == "false" || s == "nil");
             }
             // Resolution is per-node, not sequencer-level.
             "resolution" | "res" => {}

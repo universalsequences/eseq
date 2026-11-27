@@ -632,6 +632,7 @@
             grid_beats: 0.0,
             node_index,
             lock: false,
+            lock_targets: Vec::new(),
             event: lisp_host::EmittedAccumulatorEvent {
                 origin_note: None,
                 offset_beats: 0.0,
@@ -4944,6 +4945,139 @@
         assert!(hits.iter().all(|hit| (hit.1 - 2.0).abs() > 1e-6), "{hits:?}");
     }
 
+    /// The step hits of a run where a self-firing graph emits a quarter-note
+    /// `:lock true` speed hold over a track stepping every eighth, as
+    /// `(sample, speed)`, plus the samples the graph's lock stamps landed on.
+    fn graph_lock_hold_step_hits(before_steps: bool) -> (Vec<(u64, f32)>, Vec<u64>) {
+        run_with_scheduler_stack(move || {
+            let state = Arc::new(SequencerState::new(1, vec![default_empty_effect_chain()]));
+            state.pattern.track_params[0].set_num_steps(16);
+            let sampler_desc = EffectDescriptor::builtin_sampler();
+            let speed_idx = sampler_desc
+                .params
+                .iter()
+                .position(|param| param.name == "speed")
+                .expect("sampler speed param");
+            state.pattern.instrument_slots[0].apply_descriptor(&sampler_desc, 12);
+            for step in (0..16).step_by(2) {
+                state.pattern.patterns[0].set_step_active(step, true);
+                state.pattern.instrument_slots[0].set_plock(step, speed_idx, 0.5);
+            }
+            let effect_descriptors = vec![EffectDescriptor::default_full_chain()];
+            let instrument_descriptors = vec![sampler_desc];
+            state.set_scratch_runtime_descriptors(
+                effect_descriptors.clone(),
+                instrument_descriptors.clone(),
+            );
+            let scratch = lisp_host::ScratchControlRuntime::new(
+                Arc::clone(&state),
+                effect_descriptors,
+                instrument_descriptors,
+                0,
+                0,
+            );
+            publish_test_graph_sequencer(
+                Arc::clone(&state),
+                &format!(
+                    r#"(def-sequencer "locker"
+                         :shape (line 1)
+                         :energy-decay 1.0
+                         :reset-every (bars 4)
+                         :seed-on-reset 1
+                         :before-steps {before_steps}
+                         (def-node n
+                           :resolution :4
+                           :delay 1
+                           :route 0
+                           :seed-from ()
+                           :params ((threshold :float 0 4 :default 0.5))
+                           :update (if (>= (energy) (param :threshold))
+                             (emit :lock true :dur 0.25
+                                   :params (list "instrument:speed" 2))
+                             nil))
+                         (edges :from n :to n :topology (all-to-all)
+                           :params ((weight :float 0 1 :default 1.0))))"#
+                ),
+            );
+            let manifests: Vec<_> = state
+                .published_sequencers()
+                .into_iter()
+                .filter_map(|seq| seq.graph)
+                .collect();
+            assert_eq!(manifests.len(), 1);
+            assert_eq!(manifests[0].before_steps, before_steps);
+            state.transport.playing.store(true, Ordering::Relaxed);
+            let mut scheduler = SchedulerLookaheadState::new(48_000);
+            scheduler.graph_manifests = manifests.clone();
+            scheduler.graph_runtimes = manifests.iter().map(|m| m.materialize()).collect();
+            let mut scratch_runtime = Some(scratch);
+            let snapshot = state.publish_scheduler_snapshot();
+            let queue = ScheduledEventQueue::<256>::new();
+            let live_midi_fx_tracks: [LiveMidiFxTrackState; MAX_TRACKS] =
+                std::array::from_fn(|_| LiveMidiFxTrackState::default());
+            schedule_playing_lookahead(
+                &mut scheduler,
+                &state,
+                &snapshot,
+                &queue,
+                &mut scratch_runtime,
+                &live_midi_fx_tracks,
+                snapshot.transport.pattern_epoch,
+                0,
+                96_000,
+                48_000,
+                // Chunks that do not end on the beat, so the lock's boundary
+                // and the step on it fall inside one chunk.
+                10_000,
+                24_000.0,
+                0,
+                false,
+                false,
+            );
+            let mut steps = Vec::new();
+            let mut stamps = Vec::new();
+            while let Some(event) = queue.pop_owned() {
+                match event.kind {
+                    ScheduledEventKind::ResolvedTrigger { sampler_params, .. } => {
+                        steps.push((event.sample_time, sampler_params.playback_speed))
+                    }
+                    ScheduledEventKind::InstrumentParams { .. } => stamps.push(event.sample_time),
+                    _ => {}
+                }
+            }
+            steps.sort_by(|a, b| a.0.cmp(&b.0));
+            stamps.sort();
+            stamps.dedup();
+            (steps, stamps)
+        })
+    }
+
+    #[test]
+    fn a_before_steps_graph_lock_covers_the_steps_on_its_boundary() {
+        let (steps, stamps) = graph_lock_hold_step_hits(true);
+        assert!(!stamps.is_empty(), "the graph must emit its locks");
+        let on_boundary: Vec<_> =
+            steps.iter().filter(|(sample, _)| stamps.contains(sample)).collect();
+        assert!(!on_boundary.is_empty(), "steps {steps:?} stamps {stamps:?}");
+        // The step on the lock's own boundary takes the held speed; the
+        // off-beat steps, outside the sixteenth window, keep their p-lock.
+        assert!(on_boundary.iter().all(|(_, speed)| (speed - 2.0).abs() < 1e-6), "{steps:?}");
+        assert!(
+            steps
+                .iter()
+                .filter(|(sample, _)| sample % 24_000 == 12_000)
+                .all(|(_, speed)| (speed - 2.0).abs() > 1e-6),
+            "{steps:?}"
+        );
+
+        // Without :before-steps the graph runs after the step stage, so a
+        // step sharing a chunk with the lock's boundary is already enqueued
+        // with its own p-lock.
+        let (steps, stamps) = graph_lock_hold_step_hits(false);
+        assert!(!stamps.is_empty());
+        assert!(steps.iter().all(|(_, speed)| (speed - 2.0).abs() > 1e-6), "{steps:?}");
+    }
+
     #[test]
     fn graph_seed_from_listens_to_other_graph_and_emits_trigless_locks_with_aux() {
         run_with_scheduler_stack(|| {
@@ -5192,15 +5326,25 @@
                 ],
             ));
             let sampler_desc = EffectDescriptor::builtin_sampler();
+            let speed_desc_idx = sampler_desc
+                .params
+                .iter()
+                .position(|p| p.name == "speed")
+                .expect("sampler speed param");
+            let speed_param_idx = sampler_desc.params[speed_desc_idx].node_param_idx;
             for t in 0..4 {
                 state.pattern.instrument_slots[t].apply_descriptor(&sampler_desc, 12);
                 state.pattern.track_params[t].set_num_steps(16);
             }
             // Seed steps on track 0 so `cascade` (seed-from 0) and `wake` (watching track 0)
             // observe live hits, while `phasor` targets track 0 directly (verifying route=0
-            // isn't treated as falsy).
+            // isn't treated as falsy). Also populate every 16th step on track 1 to prove
+            // `cascade` (`:before-steps true`, delay=1) p-locks same-beat step hits directly.
             state.pattern.patterns[0].set_step_active(0, true);
             state.pattern.patterns[0].set_step_active(4, true);
+            for step in 0..8 {
+                state.pattern.patterns[1].set_step_active(step, true);
+            }
 
             let effect_descriptors = vec![
                 EffectDescriptor::default_full_chain(),
@@ -5246,6 +5390,7 @@
                      :energy-decay 0.99
                      :reset-every (bars 4)
                      :seed-on-reset 1
+                     :before-steps true
                      :requires (alez.neural.cascade-core)
                      (def-node n
                        :resolution :16
@@ -5262,8 +5407,12 @@
                          (recovery :float 0 1 :default 0.9))
                        :update (alez.neural.cascade-core/csc-update
                                  (dict :targets (list
-                                   (dict :param "instrument:speed" :carrier "acc" :lo 0.5 :hi 2.0 :curve "lin")
-                                   (dict :param "instrument:speed" :carrier "dec" :lo 0.5 :hi 2.0 :curve "lin")))))
+                                   (list
+                                     (dict :track 1 :param "instrument:speed" :carrier "acc" :lo 0.5 :hi 2.0 :curve "lin")
+                                     (dict :track 1 :param "instrument:attack" :carrier "dec" :lo 1.0 :hi 20.0 :curve "lin"))
+                                   (list
+                                     (dict :track 1 :param "instrument:speed" :carrier "dec" :lo 0.5 :hi 2.0 :curve "lin")
+                                     (dict :track 2 :param "instrument:attack" :carrier "acc" :lo 2.0 :hi 40.0 :curve "lin"))))))
                      (edges :from n :to n :topology (all-to-all)
                        :params ((weight :float 0 1 :default 1.0))))"#,
             );
@@ -5331,6 +5480,8 @@
             // Advance in realistic 16th-note chunks (6000 samples @ 120 BPM / 48 kHz)
             // so cross-chunk track hits (e.g., track 0 seeding cells row 4) behave
             // identically to live playback.
+            let mut saw_live_cascade_speed = false;
+            let mut saw_live_cascade_attack = false;
             for step in 0..8u64 {
                 let from = step * 6_000;
                 let to = (step + 1) * 6_000;
@@ -5351,20 +5502,60 @@
                     false,
                     false,
                 );
+                let active = state.active_live_lock_values_at(from);
+                if active.contains_key(&crate::sequencer::LiveLockTarget::Instrument {
+                    track: 1,
+                    param_idx: speed_desc_idx,
+                }) {
+                    saw_live_cascade_speed = true;
+                }
+                if active.contains_key(&crate::sequencer::LiveLockTarget::Instrument {
+                    track: 2,
+                    param_idx: 0,
+                }) {
+                    saw_live_cascade_attack = true;
+                }
             }
             let errors = state.drain_generator_tick_errors();
             assert!(errors.is_empty(), "generator tick errors: {errors:?}");
 
             let mut per_track: [Vec<f32>; 4] = Default::default();
+            let mut cascade_step_hit_speeds: Vec<f32> = Vec::new();
+            let mut cascade_track2_attacks: Vec<f32> = Vec::new();
             while let Some(ev) = queue.pop_owned() {
-                if let ScheduledEventKind::InstrumentParams { track, instrument_params, .. } = ev.kind {
-                    if track < 4 {
-                        for p in instrument_params {
-                            per_track[track].push(p.value);
+                match ev.kind {
+                    ScheduledEventKind::InstrumentParams { track, instrument_params, .. } => {
+                        if track < 4 {
+                            for p in instrument_params {
+                                per_track[track].push(p.value);
+                                if track == 2 && p.idx == 0 {
+                                    cascade_track2_attacks.push(p.value);
+                                }
+                            }
                         }
                     }
+                    ScheduledEventKind::ResolvedTrigger { track: 1, instrument_params, .. } => {
+                        if let Some(speed) = instrument_params.iter().find(|p| p.idx == speed_param_idx as u64) {
+                            cascade_step_hit_speeds.push(speed.value);
+                        }
+                    }
+                    _ => {}
                 }
             }
+            assert!(
+                !cascade_track2_attacks.is_empty(),
+                "expected cascade node 1 to emit cross-track multi-target attack p-locks onto track 2"
+            );
+            assert!(
+                cascade_step_hit_speeds.len() >= 4,
+                "expected track-1 step hits to carry resolved speed params: {cascade_step_hit_speeds:?}"
+            );
+            let hit_min = cascade_step_hit_speeds.iter().copied().fold(f32::INFINITY, f32::min);
+            let hit_max = cascade_step_hit_speeds.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                hit_max - hit_min > 0.05,
+                "expected cascade (:before-steps true, delay=1) to p-lock consecutive step hits on track 1, got {cascade_step_hit_speeds:?}"
+            );
             for (track, name) in [(0, "phasor"), (1, "cascade"), (2, "cells"), (3, "wake")] {
                 let vals = &per_track[track];
                 assert!(
@@ -5380,6 +5571,14 @@
                     vals
                 );
             }
+            assert!(
+                state.has_live_lock_holds(),
+                "scheduler must mirror active trigless lock holds to SequencerState for live knob feedback"
+            );
+            assert!(
+                saw_live_cascade_speed && saw_live_cascade_attack,
+                "expected active_live_lock_values_at during playback to expose cascade's track-1 speed ({saw_live_cascade_speed}) and track-2 attack ({saw_live_cascade_attack}) lock holds"
+            );
         });
     }
 

@@ -470,6 +470,11 @@ pub struct ScratchControlRuntime {
     pub(super) process_eval: SharedProcessEvalContext,
     pub(super) graph_node: SharedGraphNodeContext,
     pub(super) graph_updates: HashMap<u64, CompiledGraphUpdate>,
+    /// A graph's failed `:requires` import, by graph id, with the module list
+    /// it failed for: `graph_update_callback` answers from here rather than
+    /// re-importing on every node evaluation. Cleared when the sequencer is
+    /// published again (`import_required_modules`).
+    pub(super) graph_require_failures: HashMap<u64, (Vec<String>, String)>,
     sequencer_tick_callbacks: HashMap<u64, CompiledSequencerTick>,
     /// Generator id → its compiled `:trigger` (a project track index, or
     /// negative for none), read once per chunk.
@@ -639,6 +644,7 @@ impl ScratchControlRuntime {
             process_eval,
             graph_node,
             graph_updates: HashMap::new(),
+            graph_require_failures: HashMap::new(),
             sequencer_tick_callbacks: HashMap::new(),
             sequencer_triggers: HashMap::new(),
             process_run_callbacks: HashMap::new(),
@@ -1152,6 +1158,7 @@ impl ScratchControlRuntime {
             process_eval,
             graph_node,
             graph_updates: HashMap::new(),
+            graph_require_failures: HashMap::new(),
             sequencer_tick_callbacks: HashMap::new(),
             sequencer_triggers: HashMap::new(),
             process_run_callbacks: HashMap::new(),
@@ -1176,6 +1183,8 @@ impl ScratchControlRuntime {
         id: u64,
         requires: &[String],
     ) -> Result<(), String> {
+        // A fresh publish (or the first node evaluation) tries again.
+        self.graph_require_failures.remove(&id);
         for module in requires {
             if !eseqlisp::modules::is_valid_module_name(module) {
                 return Err(format!(

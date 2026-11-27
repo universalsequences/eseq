@@ -116,6 +116,7 @@
     (do
       (ms/clear-mapping-arm)
       (pc/process-map-clear)
+      (pc/plock-map-clear!)
       (set! instrument-view.mods-open false)
       (set! effect-mods.open false)
       (set! macro-arm.rack-index index)
@@ -141,19 +142,30 @@
         ;; The instrument panel has no subtree of its own, so a by-value
         ;; read here would sit in the *fx* root: the dot and the knob's lock
         ;; state are bound (the menu reads has-locks on the click).
-        (box :debug-name (str "rack-macro-control-" id)
-          :plock-any #'rm.has-locks
-          :on-right-click (lambda (event) (pc/open-target-plock-menu event target rm.has-locks))
-          (knob-number :debug-name (str "rack-macro-knob-" id)
-            :value #'rm.value :min 0 :max 1 :decimals 2
-            :width 4.8 :height 2.5 :knob-size 1.85 :font-size 8 :label-font-size 8
-            :plock-active #'rm.locked
-            :text-color :fg
-            :plock-default #'rm.base
-            :plock-color-r (pc/param-plock-color-r)
-            :plock-color-g (pc/param-plock-color-g)
-            :plock-color-b (pc/param-plock-color-b)
-            :on-change (lambda (value) (rack-macro-set track rm value))))
+        (let ((knob-box
+                (box :debug-name (str "rack-macro-control-" id)
+                  :plock-any #'rm.has-locks
+                  :on-right-click (lambda (event) (pc/open-target-plock-menu event target rm.has-locks))
+                  (knob-number :debug-name (str "rack-macro-knob-" id)
+                    :value #'rm.value :min 0 :max 1 :decimals 2
+                    :width 4.8 :height 2.5 :knob-size 1.85 :font-size 8 :label-font-size 8
+                    :plock-active #'rm.locked
+                    :text-color :fg
+                    :plock-default #'rm.base
+                    :plock-color-r (pc/param-plock-color-r)
+                    :plock-color-g (pc/param-plock-color-g)
+                    :plock-color-b (pc/param-plock-color-b)
+                    :on-change (lambda (value) (rack-macro-set track rm value))))))
+          (if (pc/plock-map-active?)
+            (pc/plock-map-box (str "rack-macro-" track "-" id)
+              (dict :track track
+                    :param (str "rack-macro:macro_" (+ id 1))
+                    :display rm.name
+                    :min 0 :max 1 :exp false)
+              0.04
+              (lambda (event) (pc/open-target-plock-menu event target rm.has-locks))
+              knob-box)
+            knob-box))
         (button (str "map " (len rm.mappings)) :width 4.4 :height 0.72 :font-size 7.5
           :corner-radius 4
           :active (if armed 1 0)
@@ -408,14 +420,25 @@
 (def rack-slot-param-wrapper (inst slot sd param body)
   (let ((target (nth (filter |target| (= (get target :name) param)
                       (get slot :param-targets)) 0))
-        (has-locks (listed? param sd.strip-locks)))
-    (box :key (str "rack-slot-control-" (get slot :track) "-" (get slot :idx) "-" param)
-      :debug-name (str "rack-slot-control-" (get slot :idx) "-" param)
-      :background-color :transparent
-      :macro-owned (if (listed? param sd.strip-macros) 1 0)
-      :plock-any (if has-locks 1 0)
-      :on-right-click (lambda (event) (pc/open-target-plock-menu event target has-locks))
-      body)))
+        (has-locks (listed? param sd.strip-locks))
+        (inner
+          (box :key (str "rack-slot-control-" (get slot :track) "-" (get slot :idx) "-" param)
+            :debug-name (str "rack-slot-control-" (get slot :idx) "-" param)
+            :background-color :transparent
+            :macro-owned (if (listed? param sd.strip-macros) 1 0)
+            :plock-any (if has-locks 1 0)
+            :on-right-click (lambda (event) (pc/open-target-plock-menu event target has-locks))
+            body)))
+    (if (pc/plock-map-active?)
+      (pc/plock-map-box (str "rack-slot-" (get slot :track) "-" (get slot :idx) "-" param)
+        (dict :track (get slot :track)
+              :param (str "rack" (+ (get slot :idx) 1) ":" param)
+              :display (str "slot " (+ (get slot :idx) 1) " " param)
+              :min 0 :max 1 :exp false)
+        0.0
+        (lambda (event) (pc/open-target-plock-menu event target has-locks))
+        inner)
+      inner)))
 
 ;; Shared column geometry for the rack chain header and slot strips so
 ;; controls align cleanly without repeating per-row labels.

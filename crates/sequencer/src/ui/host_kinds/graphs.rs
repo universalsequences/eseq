@@ -50,7 +50,7 @@
 use super::*;
 use sequencer::graph::{
     graph_group_cells, GraphManifest, GraphRuntimeConfig, ParamSpec, ProjectGraphOverrides,
-    NEURAL_GROUP_MAX, NODE_SOUNDING_DISPLAY,
+    NEURAL_GROUP_MAX, NODE_LOCK_VALUES_DISPLAY, NODE_SOUNDING_DISPLAY,
 };
 use sequencer::lisp_host::{
     graph_config_field_value, graph_edge_param_value, graph_node_intrinsic_value,
@@ -198,9 +198,10 @@ pub(crate) struct GraphState {
     events: HashMap<InstanceId, GraphEvents>,
     no_events: GraphEvents,
     sounding: HashMap<InstanceId, Vec<f32>>,
+    lock_values: HashMap<InstanceId, Vec<f32>>,
     /// The observed nodes' reads this tick, (graph sequencer id, node
-    /// index, node instance), grouped by graph; their (note, velocity)
-    /// pairs flattened, each node's ending at its `sounding_ends` entry.
+    /// index, node instance), grouped by graph; their `(a, b)` pairs
+    /// flattened, each node's ending at its `sounding_ends` entry.
     sounding_reads: Vec<(u64, usize, InstanceId)>,
     sounding_scratch: Vec<f32>,
     sounding_ends: Vec<usize>,
@@ -223,6 +224,7 @@ impl GraphState {
         self.live.clear();
         self.events.clear();
         self.sounding.clear();
+        self.lock_values.clear();
         self.active_notes.clear();
         self.node_observed.reset();
         shared.borrow_mut().graphs.sources.clear();
@@ -600,6 +602,24 @@ fn node_sounding(
     }
 }
 
+/// The effective parameter-lock values node `index` of `snapshot`'s graph
+/// holds at `sample`, as `(value, level)` pairs appended to `out` (at most
+/// `NODE_LOCK_VALUES_DISPLAY`).
+fn node_lock_values(
+    snapshot: Option<&sequencer::graph::GraphVisualizationSnapshot>,
+    index: usize,
+    sample: u64,
+    out: &mut Vec<f32>,
+) {
+    let Some(values) = snapshot.and_then(|snapshot| snapshot.node_lock_values.get(index)) else {
+        return;
+    };
+    let active = values.iter().filter(|entry| entry.is_active_at(sample));
+    for entry in active.take(NODE_LOCK_VALUES_DISPLAY) {
+        out.extend([entry.value, entry.level]);
+    }
+}
+
 fn active_note_rows(notes: &[ActiveNoteActivity]) -> Value {
     list_value(notes.iter().map(|activity| {
         list_value([
@@ -628,6 +648,18 @@ pub(super) fn graph_live_value<S: KindStore>(
                 let sample = state.audio_rendered_sample();
                 state.with_graph_visualization(src.manifest.id, |snapshot| {
                     node_sounding(snapshot, index, sample, &mut pairs)
+                });
+            }
+            Some(matrix(&pairs, 2))
+        }
+        f::GRAPH_NODE_LOCK_VALUES => {
+            let (_, index, src) = node_source(store, shared, id)?;
+            let mut pairs = Vec::new();
+            let state = &sources.state;
+            if state.is_playing() {
+                let sample = state.audio_rendered_sample();
+                state.with_graph_visualization(src.manifest.id, |snapshot| {
+                    node_lock_values(snapshot, index, sample, &mut pairs)
                 });
             }
             Some(matrix(&pairs, 2))
@@ -1002,57 +1034,26 @@ impl HostKinds {
         graphs
             .node_observed
             .refresh(pusher.rt, names, || nodes.clone());
-        // The nodes whose `sounding` is observed, grouped by graph, each
-        // graph's read under one snapshot lock.
-        let sounding_bit = GRAPH_NODE_LIVE.bit(f::GRAPH_NODE_SOUNDING);
-        let reads = &mut graphs.sounding_reads;
-        reads.clear();
-        for (id, mask, _) in &graphs.node_observed.entries {
-            if mask & sounding_bit == 0 {
-                continue;
-            }
-            if let Some((_, index, src)) = node_source(&*pusher.rt, pusher.shared, *id) {
-                reads.push((src.manifest.id, index, *id));
-            }
-        }
-        graphs
-            .sounding
-            .retain(|id, _| reads.iter().any(|read| read.2 == *id));
-        if reads.is_empty() {
-            return;
-        }
-        reads.sort_unstable_by_key(|read| read.0);
-        let (pairs, ends) = (&mut graphs.sounding_scratch, &mut graphs.sounding_ends);
-        pairs.clear();
-        ends.clear();
-        let state = &pusher.sources.state;
-        let (playing, sample) = (state.is_playing(), state.audio_rendered_sample());
-        for group in reads.chunk_by(|a, b| a.0 == b.0) {
-            if !playing {
-                // None while stopped.
-                ends.extend(group.iter().map(|_| pairs.len()));
-                continue;
-            }
-            state.with_graph_visualization(group[0].0, |snapshot| {
-                for (_, index, _) in group {
-                    node_sounding(snapshot, *index, sample, pairs);
-                    ends.push(pairs.len());
-                }
-            });
-        }
-        let mut start = 0;
-        for ((_, _, id), end) in reads.iter().zip(ends.iter()) {
-            let node = &pairs[start..*end];
-            start = *end;
-            let changed = (graphs.sounding.get(id)).is_none_or(|last| last != node);
-            let key = f::GRAPH_NODE_SOUNDING;
-            pusher.push_computed_if(*id, key, changed, || matrix(node, 2));
-            if changed {
-                let last = graphs.sounding.entry(*id).or_default();
-                last.clear();
-                last.extend_from_slice(node);
-            }
-        }
+        sync_node_sample_pairs(
+            pusher,
+            &graphs.node_observed,
+            f::GRAPH_NODE_SOUNDING,
+            &mut graphs.sounding,
+            &mut graphs.sounding_reads,
+            &mut graphs.sounding_scratch,
+            &mut graphs.sounding_ends,
+            node_sounding,
+        );
+        sync_node_sample_pairs(
+            pusher,
+            &graphs.node_observed,
+            f::GRAPH_NODE_LOCK_VALUES,
+            &mut graphs.lock_values,
+            &mut graphs.sounding_reads,
+            &mut graphs.sounding_scratch,
+            &mut graphs.sounding_ends,
+            node_lock_values,
+        );
     }
 
     /// `t.active-notes` while observed: pushed when the track's sounding
@@ -1072,6 +1073,66 @@ impl HostKinds {
         pusher.push_computed_if(id, key, changed, || active_note_rows(notes));
         if changed {
             std::mem::swap(graphs.active_notes.entry(id).or_default(), notes);
+        }
+    }
+}
+
+/// Sync one audio-clock per-node pair list (`sounding` or `lock-values`) across
+/// all observed nodes, grouping reads by graph so each graph takes one snapshot
+/// lock and pushing only for nodes whose active pairs changed.
+#[allow(clippy::too_many_arguments)]
+fn sync_node_sample_pairs(
+    pusher: &mut Pusher<'_>,
+    observed: &ObservedList,
+    key: FieldKey,
+    cache: &mut HashMap<InstanceId, Vec<f32>>,
+    reads: &mut Vec<(u64, usize, InstanceId)>,
+    pairs: &mut Vec<f32>,
+    ends: &mut Vec<usize>,
+    read_node: fn(Option<&sequencer::graph::GraphVisualizationSnapshot>, usize, u64, &mut Vec<f32>),
+) {
+    let bit = GRAPH_NODE_LIVE.bit(key);
+    reads.clear();
+    for (id, mask, _) in &observed.entries {
+        if mask & bit == 0 {
+            continue;
+        }
+        if let Some((_, index, src)) = node_source(&*pusher.rt, pusher.shared, *id) {
+            reads.push((src.manifest.id, index, *id));
+        }
+    }
+    cache.retain(|id, _| reads.iter().any(|read| read.2 == *id));
+    if reads.is_empty() {
+        return;
+    }
+    reads.sort_unstable_by_key(|read| read.0);
+    pairs.clear();
+    ends.clear();
+    let state = &pusher.sources.state;
+    let (playing, sample) = (state.is_playing(), state.audio_rendered_sample());
+    for group in reads.chunk_by(|a, b| a.0 == b.0) {
+        if !playing {
+            // None while stopped.
+            ends.extend(group.iter().map(|_| pairs.len()));
+            continue;
+        }
+        state.with_graph_visualization(group[0].0, |snapshot| {
+            for (_, index, _) in group {
+                read_node(snapshot, *index, sample, pairs);
+                ends.push(pairs.len());
+            }
+        });
+    }
+    let mut start = 0;
+    for ((_, _, id), end) in reads.iter().zip(ends.iter()) {
+        let node = &pairs[start..*end];
+        start = *end;
+        let changed = cache.get(id).is_none_or(|last| last != node);
+        pusher.push_computed_if(*id, key, changed, || matrix(node, 2));
+        if changed {
+            let last = cache.entry(*id).or_default();
+            last.clear();
+            last.extend_from_slice(node);
         }
     }
 }

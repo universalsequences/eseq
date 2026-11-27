@@ -40,7 +40,7 @@ impl GraphDriver for SchedulerGraphDriver<'_> {
         match scratch.invoke_graph_update(self.manifest, eval) {
             Ok(decision) => decision,
             Err(error) => {
-                if self.debug_graph || std::env::var_os("TINYSEQ_DEBUG_GRAPH").is_some() {
+                if self.debug_graph {
                     eprintln!(
                         "[graph-update-error] graph={} node={} beat={:.6} error={}",
                         self.manifest.name, eval.node_index, eval.beat, error

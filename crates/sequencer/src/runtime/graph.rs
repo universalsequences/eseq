@@ -279,6 +279,23 @@ impl GraphSoundingNote {
     }
 }
 
+/// One active parameter-lock emission's effective value and hold window, in
+/// the scheduler's absolute sample clock, so p-lock graph UIs can show the
+/// effective parameter values each node is sending right now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GraphActiveLockValue {
+    pub value: f32,
+    pub level: f32,
+    pub start_sample: u64,
+    pub end_sample: u64,
+}
+
+impl GraphActiveLockValue {
+    pub fn is_active_at(&self, sample: u64) -> bool {
+        self.start_sample <= sample && sample < self.end_sample
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GraphVisualizationSnapshot {
     pub id: u64,
@@ -301,6 +318,9 @@ pub struct GraphVisualizationSnapshot {
     /// Per node, its recent audible notes with gate windows (oldest first,
     /// at most `NODE_SOUNDING_CAP`); filter with `is_sounding_at`.
     pub node_sounding: Vec<Vec<GraphSoundingNote>>,
+    /// Per node, its recent effective parameter-lock values with hold windows
+    /// (at most `NODE_LOCK_VALUES_CAP`); filter with `is_active_at`.
+    pub node_lock_values: Vec<Vec<GraphActiveLockValue>>,
     pub edges: Vec<GraphVisualizationEdge>,
     pub deltas: Vec<GraphDeltaEntry>,
     pub delta_leak_per_beat: f32,
@@ -328,6 +348,12 @@ pub const NODE_SOUNDING_CAP: usize = 16;
 /// How many sounding notes per node the UI readout shows
 /// (`graph-node.sounding`).
 pub const NODE_SOUNDING_DISPLAY: usize = 8;
+/// How many scheduled parameter-lock value entries per node the readout tracks
+/// across lookahead windows.
+pub const NODE_LOCK_VALUES_CAP: usize = 64;
+/// How many active parameter-lock values per node the UI readout shows
+/// (`graph-node.lock-values`).
+pub const NODE_LOCK_VALUES_DISPLAY: usize = 8;
 
 impl GraphEdge {
     pub fn new(from: usize, to: usize, weight: f64) -> Self {
@@ -973,8 +999,12 @@ pub struct EmitSpec {
     pub aux: [Option<f32>; 4],
     /// When true, emit a trigless / hit-window parameter lock instead of triggering a note.
     pub lock: bool,
-    /// Named parameter locks (`:params (list label value ...)`) attached to this emission.
+    /// Named parameter locks (`:params (list label value ...)`) attached to this emission
+    /// (targeting the node's own routed track).
     pub named_params: Vec<(crate::process::ParamRef, f32)>,
+    /// Explicit per-track parameter locks (`:targets (list (list track label value) ...)`)
+    /// so a single `:lock true` firing can modulate multiple parameters across multiple tracks.
+    pub lock_targets: Vec<(usize, crate::process::ParamRef, f32)>,
 }
 
 /// Context passed to the per-node `:update` predicate at one evaluation boundary.
@@ -1113,6 +1143,8 @@ pub struct GraphEmission {
     /// When true, this emission is a trigless / hit-window parameter lock rather
     /// than a note trigger.
     pub lock: bool,
+    /// Explicit per-track parameter locks from `(emit :lock true :targets ...)`.
+    pub lock_targets: Vec<(usize, crate::process::ParamRef, f32)>,
     pub event: EmittedAccumulatorEvent,
 }
 
@@ -1271,6 +1303,9 @@ pub struct GraphRuntime {
     /// clock. Deliberately untouched by resets: a reset does not cut notes
     /// that are already scheduled.
     node_sounding: Vec<Vec<GraphSoundingNote>>,
+    /// Per node, effective parameter-lock values whose hold window may still be
+    /// active at the audio clock. Untouched by resets for the same reason.
+    node_lock_values: Vec<Vec<GraphActiveLockValue>>,
     /// `samples_per_quarter` of the block being processed, for gate ends.
     block_samples_per_quarter: f64,
     /// Per node: a reset (periodic, fire-authored or `graph-reset!`) happened
@@ -1446,6 +1481,7 @@ impl GraphRuntime {
             last_accepted: vec![false; num_nodes],
             node_recent_notes: vec![Vec::new(); num_nodes],
             node_sounding: vec![Vec::new(); num_nodes],
+            node_lock_values: vec![Vec::new(); num_nodes],
             block_samples_per_quarter: 0.0,
             after_reset: vec![false; num_nodes],
             rewound_at: None,
@@ -1522,6 +1558,7 @@ impl GraphRuntime {
             history_stamp: self.history_stamp,
             node_events_stamp: self.node_events_stamp,
             node_sounding: self.node_sounding.clone(),
+            node_lock_values: self.node_lock_values.clone(),
             edges: self
                 .edges
                 .iter()
@@ -2812,6 +2849,61 @@ impl GraphRuntime {
         });
     }
 
+    fn record_lock_values(
+        &mut self,
+        node_index: usize,
+        sample_time: u64,
+        payload: GraphPayload,
+        named_params: &[(crate::process::ParamRef, f32)],
+        lock_targets: &[(usize, crate::process::ParamRef, f32)],
+    ) {
+        if self.node_lock_values.len() != self.num_nodes {
+            self.node_lock_values.resize(self.num_nodes, Vec::new());
+        }
+        let spq = self.block_samples_per_quarter;
+        if !spq.is_finite() || spq <= 0.0 {
+            return;
+        }
+        let hold_samples = (payload.duration_beats.max(0.0) as f64 * spq).round() as u64;
+        let end_sample = sample_time.saturating_add(hold_samples.max(1));
+        let stale_before = sample_time.saturating_sub((2.0 * spq) as u64);
+        let level = payload.velocity.clamp(0.0, 1.0);
+        let entries = &mut self.node_lock_values[node_index];
+        // A newer lock fire from the same node supersedes its previous hold at
+        // `sample_time`, while keeping earlier values visible until the audio
+        // clock reaches `sample_time`.
+        for entry in entries.iter_mut() {
+            if entry.end_sample > sample_time {
+                entry.end_sample = sample_time;
+            }
+        }
+        entries.retain(|entry| entry.end_sample > entry.start_sample && entry.end_sample >= stale_before);
+        for (_, _, value) in lock_targets {
+            if value.is_finite() {
+                entries.push(GraphActiveLockValue {
+                    value: *value,
+                    level,
+                    start_sample: sample_time,
+                    end_sample,
+                });
+            }
+        }
+        for (_, value) in named_params {
+            if value.is_finite() {
+                entries.push(GraphActiveLockValue {
+                    value: *value,
+                    level,
+                    start_sample: sample_time,
+                    end_sample,
+                });
+            }
+        }
+        let overflow = entries.len().saturating_sub(NODE_LOCK_VALUES_CAP);
+        if overflow > 0 {
+            entries.drain(0..overflow);
+        }
+    }
+
     fn resolve_emission_payload(&self, node_index: usize, emit: Option<&EmitSpec>) -> GraphPayload {
         let incoming = self.source_event[node_index].unwrap_or_default();
         match emit {
@@ -2898,6 +2990,9 @@ impl GraphRuntime {
             velocity: payload.velocity,
         };
         self.node_events[node_index] = Some(visualization_event);
+        let lock_targets = emit
+            .map(|spec| spec.lock_targets.clone())
+            .unwrap_or_default();
         if !lock {
             if self.node_recent_notes.len() != self.num_nodes {
                 self.node_recent_notes.resize(self.num_nodes, Vec::new());
@@ -2908,6 +3003,14 @@ impl GraphRuntime {
                 recent.remove(0);
             }
             self.record_sounding_note(node_index, sample_time, payload);
+        } else {
+            self.record_lock_values(
+                node_index,
+                sample_time,
+                payload,
+                &event.named_params,
+                &lock_targets,
+            );
         }
         self.event_history.push(visualization_event);
         let overflow = self
@@ -2924,6 +3027,7 @@ impl GraphRuntime {
             grid_beats,
             node_index,
             lock,
+            lock_targets,
             event,
         });
         self.trigger_activity[node_index] = 1.0;
@@ -5909,6 +6013,115 @@ mod tests {
         }
         let snapshot = runtime.visualization_snapshot();
         assert_eq!(snapshot.node_sounding[1].len(), NODE_SOUNDING_CAP);
+    }
+
+    #[test]
+    fn node_lock_values_records_multi_target_holds_and_supersedes_at_next_fire() {
+        let nodes = vec![node(Timebase::Quarter), node(Timebase::Quarter)];
+        let edges = vec![GraphEdge::new(0, 1, 1.0)];
+        let mut runtime = GraphRuntime::new(1, "g".into(), nodes, edges, 1.0, 0.0);
+        let mut out = Vec::new();
+        let param_a = crate::process::ParamRef::Instrument {
+            param: "a_ratio".to_string(),
+        };
+        let param_b = crate::process::ParamRef::Instrument {
+            param: "harmonics".to_string(),
+        };
+
+        // Fire 1: propagation from node 0 at beat 0 arrives at node 1 at beat 1
+        // (sample 48,000) with hold = 2 beats (96,000 samples -> [48k, 144k)).
+        let payload = GraphPayload { velocity: 0.8, ..GraphPayload::default() };
+        runtime.push_propagation(0, 0.0, payload);
+        runtime.process_block(
+            0.0,
+            1.5,
+            0,
+            48_000.0,
+            0,
+            |eval: &NodeEval| {
+                if eval.node_index == 1 && eval.input > 0.0 {
+                    NodeFire {
+                        fired: true,
+                        emit: Some(EmitSpec {
+                            lock: true,
+                            duration: Some(GraphDurationSpec::Beats { value: 2.0 }),
+                            velocity: Some(0.8),
+                            lock_targets: vec![
+                                (0, param_a.clone(), 2.5),
+                                (1, param_b.clone(), -1.25),
+                            ],
+                            ..EmitSpec::default()
+                        }),
+                        ..NodeFire::default()
+                    }
+                } else {
+                    NodeFire::default()
+                }
+            },
+            &mut out,
+        );
+
+        // Fire 2: propagation from node 0 at beat 1 arrives at node 1 at beat 2
+        // (sample 96,000), overlapping Fire 1's hold ([96k, 192k)).
+        runtime.push_propagation(0, 1.0, payload);
+        runtime.process_block(
+            1.5,
+            2.5,
+            72_000,
+            48_000.0,
+            0,
+            |eval: &NodeEval| {
+                if eval.node_index == 1 && eval.input > 0.0 {
+                    NodeFire {
+                        fired: true,
+                        emit: Some(EmitSpec {
+                            lock: true,
+                            duration: Some(GraphDurationSpec::Beats { value: 2.0 }),
+                            velocity: Some(0.5),
+                            lock_targets: vec![
+                                (0, param_a.clone(), 8.0),
+                                (1, param_b.clone(), 3.75),
+                            ],
+                            ..EmitSpec::default()
+                        }),
+                        ..NodeFire::default()
+                    }
+                } else {
+                    NodeFire::default()
+                }
+            },
+            &mut out,
+        );
+
+        runtime.reset(3.0);
+        let snapshot = runtime.visualization_snapshot();
+        assert!(
+            snapshot.node_sounding[1].is_empty(),
+            "lock-only emissions must not pollute node_sounding"
+        );
+        let at_72k: Vec<(f32, f32)> = snapshot.node_lock_values[1]
+            .iter()
+            .filter(|e| e.is_active_at(72_000))
+            .map(|e| (e.value, e.level))
+            .collect();
+        assert_eq!(at_72k, vec![(2.5, 0.8), (-1.25, 0.8)]);
+
+        let at_108k: Vec<(f32, f32)> = snapshot.node_lock_values[1]
+            .iter()
+            .filter(|e| e.is_active_at(108_000))
+            .map(|e| (e.value, e.level))
+            .collect();
+        assert_eq!(
+            at_108k,
+            vec![(8.0, 0.5), (3.75, 0.5)],
+            "second fire must supersede first hold cleanly at sample 96,000"
+        );
+
+        let after_end: Vec<_> = snapshot.node_lock_values[1]
+            .iter()
+            .filter(|e| e.is_active_at(192_000))
+            .collect();
+        assert!(after_end.is_empty());
     }
 
     #[test]

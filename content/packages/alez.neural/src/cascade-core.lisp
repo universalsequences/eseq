@@ -6,7 +6,7 @@
 (export csc-max-nodes csc-acc-modes csc-carriers csc-curves
         csc-num-or csc-str-or
         csc-clamp csc-wrap01 csc-fold01 csc-apply-acc csc-shape
-        csc-map-value csc-default-target csc-default-targets csc-target-at csc-update)
+        csc-map-value csc-default-targets csc-node-targets csc-emit-targets csc-update)
 
 (def csc-max-nodes 16)
 (def csc-acc-modes (list "fold" "wrap" "clamp" "reset"))
@@ -60,16 +60,30 @@
                    (if (= carrier "inv") (- 1 acc) acc)))))
       (+ lo (* (- hi lo) (csc-shape raw curve))))))
 
-(def csc-default-target ()
-  (dict :param "" :carrier "acc" :lo 0 :hi 1 :curve "lin"))
-
+;; Each node slot stores a list of mapped target dicts:
+;;   (dict :track <idx> :param "<ParamRef>" :carrier "acc"|"dec"|"mul"|"inv"
+;;         :lo <min> :hi <max> :curve "lin"|"exp"|"log"|"inv")
 (def csc-default-targets ()
-  (map (lambda (i) (csc-default-target)) (range 0 csc-max-nodes)))
+  (map (lambda (i) (list)) (range 0 csc-max-nodes)))
 
-(def csc-target-at (targets idx)
-  (if (and targets (< idx (len targets)))
-    (nth targets idx)
-    (csc-default-target)))
+(def csc-node-targets (targets idx)
+  (if (and (list? targets) (< idx (len targets)))
+    (let ((entry (nth targets idx)))
+      (if (list? entry) entry (list)))
+    (list)))
+
+;; Convert a node's mapped target dicts into `(track param value)` tuples
+;; accepted by `(emit :lock true :targets ...)`.
+(def csc-emit-targets (acc dec node-targets)
+  (reduce
+    (lambda (out t)
+      (let ((track (round (csc-num-or (get t :track) -1)))
+            (pname (csc-str-or (get t :param) "")))
+        (if (and (>= track 0) (not (= pname "")))
+          (append out (list (list track pname (csc-map-value acc dec t))))
+          out)))
+    (list)
+    node-targets))
 
 ;; Scheduler-side `:update` body entry point (imported via `:requires`).
 (def csc-update (doc)
@@ -80,15 +94,11 @@
           (acc (csc-apply-acc in-a (param :acc-delta) (param :acc-mode)))
           (dec (csc-clamp (if (>= (param :dec-reset) 1) 1.0 (* in-d (param :dec-decay))) 0 1))
           (dur (max 0.0625 (* (delay) (param :dur-factor))))
-          (target (csc-target-at (get doc :targets) idx)))
-      (let ((pname (csc-str-or (get target :param) "")))
-        (do
-          (dampen-incoming (param :dampening))
-          (set-state! :last-acc acc)
-          (set-state! :last-dec dec)
-          (if (= pname "")
-            (emit :lock true :dur dur :aux0 acc :aux1 dec :vel (max 0.15 dec) :note (* acc 12) :params (list))
-            (let ((val (csc-map-value acc dec target)))
-              (emit :lock true :dur dur :aux0 acc :aux1 dec :vel (max 0.15 dec) :note (* acc 12)
-                    :params (list pname val)))))))
+          (emits (csc-emit-targets acc dec (csc-node-targets (get doc :targets) idx))))
+      (do
+        (dampen-incoming (param :dampening))
+        (set-state! :last-acc acc)
+        (set-state! :last-dec dec)
+        (emit :lock true :dur dur :aux0 acc :aux1 dec :vel (max 0.15 dec) :note (* acc 12)
+              :targets emits)))
     (recover-incoming (param :recovery))))

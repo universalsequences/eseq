@@ -392,6 +392,10 @@ pub(super) fn apply_named_params(
 /// enqueue trigless / sustain update events (`InstrumentParams`, `EffectParams`,
 /// `RackParamValues`) at `sample_time` so already-sustaining voices and live
 /// FX chains jump to those values without retriggering envelopes.
+/// When `live_mirror` is provided (`(state, owner_id, release_sample)` with
+/// `release_sample > sample_time`), also publishes resolved [`LiveLockEntry`]
+/// items so UI knobs reflect the locked values at the audio sample clock.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn enqueue_named_param_stamp(
     queue: &impl ScheduledEventSink,
     snapshot: &SequencerSnapshot,
@@ -399,8 +403,10 @@ pub(super) fn enqueue_named_param_stamp(
     sample_time: u64,
     track_idx: usize,
     named: &[(crate::process::ParamRef, f32)],
+    live_mirror: Option<(&crate::sequencer::SequencerState, u64, u64)>,
 ) -> bool {
     use crate::process::ParamRef;
+    use crate::sequencer::{LiveLockEntry, LiveLockTarget};
     if named.is_empty() {
         return true;
     }
@@ -413,6 +419,9 @@ pub(super) fn enqueue_named_param_stamp(
         [None; crate::sequencer::RACK_MACRO_COUNT];
     let mut rack_slot_params = ScheduledRackSlotParams::new();
     let mut has_rack_macro = false;
+    let mut live_entries: Vec<LiveLockEntry> = Vec::new();
+    let record_live = live_mirror
+        .filter(|(_, _, release_sample)| *release_sample > sample_time);
 
     for (param_ref, value) in named {
         let value = *value;
@@ -430,6 +439,18 @@ pub(super) fn enqueue_named_param_stamp(
                     process_scheduled_instrument_param(&track.instrument_slot, param_idx, value)
                 {
                     upsert_instrument_params(&mut instrument_params, [scheduled]);
+                    if let Some((_, owner_id, release_sample)) = record_live {
+                        live_entries.push(LiveLockEntry {
+                            owner_id,
+                            target: LiveLockTarget::Instrument {
+                                track: track_idx,
+                                param_idx,
+                            },
+                            value,
+                            engage_sample: sample_time,
+                            release_sample,
+                        });
+                    }
                 }
             }
             ParamRef::Effect {
@@ -463,6 +484,19 @@ pub(super) fn enqueue_named_param_stamp(
                     process_scheduled_effect_param(slot_snapshot, param_idx, value)
                 {
                     upsert_effect_params(&mut effect_params, [scheduled]);
+                    if let Some((_, owner_id, release_sample)) = record_live {
+                        live_entries.push(LiveLockEntry {
+                            owner_id,
+                            target: LiveLockTarget::Effect {
+                                track: track_idx,
+                                slot: slot_idx,
+                                param_idx,
+                            },
+                            value,
+                            engage_sample: sample_time,
+                            release_sample,
+                        });
+                    }
                 }
             }
             ParamRef::RackMacro { macro_idx } => {
@@ -471,9 +505,22 @@ pub(super) fn enqueue_named_param_stamp(
                     .as_ref()
                     .is_some_and(|rack| rack.macros.get(*macro_idx).is_some());
                 if has_macro {
+                    let clamped = value.clamp(0.0, 1.0);
                     if let Some(slot) = rack_macro_values.get_mut(*macro_idx) {
-                        *slot = Some(value.clamp(0.0, 1.0));
+                        *slot = Some(clamped);
                         has_rack_macro = true;
+                        if let Some((_, owner_id, release_sample)) = record_live {
+                            live_entries.push(LiveLockEntry {
+                                owner_id,
+                                target: LiveLockTarget::RackMacro {
+                                    track: track_idx,
+                                    macro_idx: *macro_idx,
+                                },
+                                value: clamped,
+                                engage_sample: sample_time,
+                                release_sample,
+                            });
+                        }
                     }
                 }
             }
@@ -512,14 +559,28 @@ pub(super) fn enqueue_named_param_stamp(
                 else {
                     continue;
                 };
+                let clamped = named_param_value(&desc.params[param_idx], value);
                 scheduled_event::upsert_rack_slot_param(
                     &mut rack_slot_params,
                     ScheduledRackSlotParam {
                         slot: *slot,
                         target: ScheduledRackSlotTarget::Instrument { param_idx },
-                        value: named_param_value(&desc.params[param_idx], value),
+                        value: clamped,
                     },
                 );
+                if let Some((_, owner_id, release_sample)) = record_live {
+                    live_entries.push(LiveLockEntry {
+                        owner_id,
+                        target: LiveLockTarget::RackSlotInstrument {
+                            track: track_idx,
+                            slot: *slot,
+                            param_idx,
+                        },
+                        value: clamped,
+                        engage_sample: sample_time,
+                        release_sample,
+                    });
+                }
             }
             ParamRef::MidiFx { .. } | ParamRef::Step { .. } | ParamRef::Send { .. } => {}
         }
@@ -561,6 +622,11 @@ pub(super) fn enqueue_named_param_stamp(
                 },
             })
             .is_ok();
+    }
+    if ok && !live_entries.is_empty() {
+        if let Some((state, _, _)) = record_live {
+            state.push_live_lock_holds(&live_entries);
+        }
     }
     ok
 }

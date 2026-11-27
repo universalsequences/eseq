@@ -468,6 +468,109 @@ impl SequencerState {
         let published = self.process_effective_params.lock().unwrap();
         published.get(&(track, param_idx)).copied()
     }
+
+    pub fn has_live_lock_holds(&self) -> bool {
+        self.has_live_lock_holds.load(Ordering::Acquire)
+    }
+
+    /// Record resolved trigless lock holds in `engage_sample` order so the UI
+    /// can reflect active p-locked knob values against `audio_rendered_sample`.
+    pub fn push_live_lock_holds(&self, entries: &[LiveLockEntry]) {
+        const MAX_LIVE_LOCK_HOLDS: usize = 1024;
+        if entries.is_empty() {
+            return;
+        }
+        let mut holds = self.live_lock_holds.lock().unwrap();
+        for &entry in entries {
+            if entry.release_sample <= entry.engage_sample || !entry.value.is_finite() {
+                continue;
+            }
+            if holds.len() >= MAX_LIVE_LOCK_HOLDS {
+                holds.remove(0);
+            }
+            let at = holds.partition_point(|h| h.engage_sample <= entry.engage_sample);
+            holds.insert(at, entry);
+        }
+        self.has_live_lock_holds
+            .store(!holds.is_empty(), Ordering::Release);
+    }
+
+    /// Drop live lock holds that finished at or before `sample`.
+    pub fn prune_live_lock_holds_through(&self, sample: u64) {
+        if !self.has_live_lock_holds() {
+            return;
+        }
+        let mut holds = self.live_lock_holds.lock().unwrap();
+        holds.retain(|h| h.release_sample > sample);
+        self.has_live_lock_holds
+            .store(!holds.is_empty(), Ordering::Release);
+    }
+
+    /// End every live lock hold at `sample` (mirrors `LockHolds::end_at` on resync).
+    pub fn truncate_live_lock_holds_at(&self, sample: u64) {
+        if !self.has_live_lock_holds() {
+            return;
+        }
+        let mut holds = self.live_lock_holds.lock().unwrap();
+        holds.retain_mut(|h| {
+            h.release_sample = h.release_sample.min(sample);
+            h.engage_sample < h.release_sample
+        });
+        self.has_live_lock_holds
+            .store(!holds.is_empty(), Ordering::Release);
+    }
+
+    /// Keep only live lock holds whose sequencer owner is still published.
+    pub fn retain_live_lock_holds_by_owner(&self, live: impl Fn(u64) -> bool) {
+        if !self.has_live_lock_holds() {
+            return;
+        }
+        let mut holds = self.live_lock_holds.lock().unwrap();
+        holds.retain(|h| live(h.owner_id));
+        self.has_live_lock_holds
+            .store(!holds.is_empty(), Ordering::Release);
+    }
+
+    /// Clear all live lock holds (transport stop / rewind).
+    pub fn clear_live_lock_holds(&self) {
+        if !self.has_live_lock_holds() {
+            return;
+        }
+        let mut holds = self.live_lock_holds.lock().unwrap();
+        holds.clear();
+        self.has_live_lock_holds.store(false, Ordering::Release);
+    }
+
+    /// Snapshot all live lock-hold values active at `sample` (in engage order,
+    /// so a later overlapping hold wins any shared target).
+    pub fn active_live_lock_values_at(&self, sample: u64) -> HashMap<LiveLockTarget, f32> {
+        let mut active = HashMap::new();
+        if !self.has_live_lock_holds() {
+            return active;
+        }
+        let holds = self.live_lock_holds.lock().unwrap();
+        for hold in holds.iter().take_while(|h| h.engage_sample <= sample) {
+            if sample < hold.release_sample {
+                active.insert(hold.target, hold.value);
+            }
+        }
+        active
+    }
+
+    /// Cold single-target lookup of the active live lock value at `sample`.
+    pub fn live_lock_value_at(&self, target: LiveLockTarget, sample: u64) -> Option<f32> {
+        if !self.has_live_lock_holds() {
+            return None;
+        }
+        let holds = self.live_lock_holds.lock().unwrap();
+        let mut found = None;
+        for hold in holds.iter().take_while(|h| h.engage_sample <= sample) {
+            if hold.target == target && sample < hold.release_sample {
+                found = Some(hold.value);
+            }
+        }
+        found
+    }
     pub fn process_scope_values_version(&self) -> u64 {
         self.process_scope_values_version.load(Ordering::Acquire)
     }

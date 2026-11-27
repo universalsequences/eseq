@@ -360,6 +360,8 @@ impl SequencerState {
             process_effective_params: Mutex::new(HashMap::new()),
             process_effective_params_version: AtomicU64::new(0),
             process_effective_sends: Mutex::new(HashMap::new()),
+            live_lock_holds: Mutex::new(Vec::new()),
+            has_live_lock_holds: AtomicBool::new(false),
             scratch_effect_descriptors: Mutex::new(Vec::new()),
             scratch_instrument_descriptors: Mutex::new(Vec::new()),
             engine_instrument_descriptors: Mutex::new((0, Arc::new(Vec::new()))),

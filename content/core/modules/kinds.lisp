@@ -973,7 +973,9 @@
          (edges      (list-of graph-edge) :doc "Its outgoing edges, by target index")
          (processes  (list-of process) :doc "Its process patch, in run order (each fire runs it)")
          (sounding   (list-of (list-of :number))
-                     :doc "The notes it sounds now, (note velocity) per open gate, oldest first; empty while stopped")))
+                     :doc "The notes it sounds now, (note velocity) per open gate, oldest first; empty while stopped")
+         (lock-values (list-of (list-of :number))
+                     :doc "The effective parameter-lock values it is holding now, (value level) per active lock; empty while stopped")))
 
 ;; One neuron of a native neural network: (nth nw.neurons 3). Positional
 ;; (the network numbers them).

@@ -590,13 +590,26 @@ fn rack_macro_field(
     key: FieldKey,
 ) -> Option<Value> {
     let lock_at = |step: usize| rack_macro.plocks.get(step).copied().flatten();
+    let macro_idx = rack_macro.id.index();
+    let live_lock = || {
+        live::live_lock_value(
+            sources,
+            shared,
+            track,
+            sequencer::sequencer::LiveLockTarget::RackMacro { track, macro_idx },
+        )
+    };
     Some(match key {
         f::RACK_MACRO_VALUE => {
             let state = &sources.state;
-            let macro_idx = rack_macro.id.index();
             let take = state.take_rack_macro_override.values_for_track(track)[macro_idx];
             let take =
                 take.or_else(|| sources.print_latch(track, PrintTarget::RackMacro { macro_idx }));
+            if take.is_none() {
+                if let Some(locked_value) = live_lock() {
+                    return Some(number(locked_value));
+                }
+            }
             let step = sources.plock_display_step(track);
             let overrides = &shared.borrow().macro_overrides;
             number(app::rack_macro_shown_value(
@@ -605,6 +618,9 @@ fn rack_macro_field(
         }
         f::RACK_MACRO_BASE => number(rack_macro.value),
         f::RACK_MACRO_LOCKED => {
+            if live_lock().is_some() {
+                return Some(Value::Bool(true));
+            }
             let step = sources.plock_display_step(track);
             Value::Bool(step.and_then(lock_at).is_some())
         }

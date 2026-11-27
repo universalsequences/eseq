@@ -59,7 +59,21 @@ impl ScratchControlRuntime {
             }
         }
         if !manifest.requires.is_empty() {
-            self.import_required_modules(&manifest.name, manifest.id, &manifest.requires)?;
+            // A missing module fails once, not on every node evaluation of
+            // every boundary: the failure stands until the sequencer is
+            // published again or its `:requires` changes.
+            if let Some((requires, error)) = self.graph_require_failures.get(&manifest.id) {
+                if *requires == manifest.requires {
+                    return Err(error.clone());
+                }
+            }
+            if let Err(error) =
+                self.import_required_modules(&manifest.name, manifest.id, &manifest.requires)
+            {
+                self.graph_require_failures
+                    .insert(manifest.id, (manifest.requires.clone(), error.clone()));
+                return Err(error);
+            }
         }
 
         let wrapped = format!("(lambda (self) {source})");
@@ -216,6 +230,10 @@ fn parse_emit_spec(value: &EValue) -> Option<crate::graph::EmitSpec> {
         .get("params")
         .and_then(|cell| super::sequencer_natives::parse_seq_emit_named_params(&cell.borrow()).ok())
         .unwrap_or_default();
+    let lock_targets = map
+        .get("targets")
+        .and_then(|cell| parse_graph_lock_targets(&cell.borrow()).ok())
+        .unwrap_or_default();
     Some(crate::graph::EmitSpec {
         note: field("note"),
         velocity: field("vel"),
@@ -232,7 +250,47 @@ fn parse_emit_spec(value: &EValue) -> Option<crate::graph::EmitSpec> {
         aux: [field("aux0"), field("aux1"), field("aux2"), field("aux3")],
         lock,
         named_params,
+        lock_targets,
     })
+}
+
+fn parse_graph_lock_targets(
+    value: &EValue,
+) -> Result<Vec<(usize, crate::process::ParamRef, f32)>, String> {
+    let items = match value {
+        EValue::Nil => return Ok(Vec::new()),
+        EValue::List(items) => items,
+        _ => {
+            return Err(
+                "emit :targets expects a list of (track label value) lists".to_string(),
+            );
+        }
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items {
+        let EValue::List(tuple) = &*entry.borrow() else {
+            return Err("emit :targets entry must be a (track label value) list".to_string());
+        };
+        if tuple.len() != 3 {
+            return Err("emit :targets entry must have 3 elements: (track label value)".to_string());
+        }
+        let track = match &*tuple[0].borrow() {
+            EValue::Number(n) if n.is_finite() && *n >= 0.0 => n.round() as usize,
+            _ => return Err("emit :targets track must be a non-negative track index".to_string()),
+        };
+        let label = match &*tuple[1].borrow() {
+            EValue::String(s) | EValue::Symbol(s) | EValue::Keyword(s) => s.clone(),
+            _ => return Err("emit :targets param label must be a string".to_string()),
+        };
+        let param_ref = crate::process::ParamRef::parse(&label)
+            .map_err(|error| format!("emit :targets {error}"))?;
+        let val = match &*tuple[2].borrow() {
+            EValue::Number(n) if n.is_finite() => *n as f32,
+            _ => return Err(format!("emit :targets value for \"{label}\" must be a number")),
+        };
+        out.push((track, param_ref, val));
+    }
+    Ok(out)
 }
 
 pub(in crate::lisp_host) fn build_graph_emit_value(args: &[EValue]) -> Result<EValue, String> {
@@ -256,6 +314,7 @@ pub(in crate::lisp_host) fn build_graph_emit_value(args: &[EValue]) -> Result<EV
             "aux3" => "aux3",
             "lock" => "lock",
             "params" => "params",
+            "targets" => "targets",
             other => return Err(format!("emit: unknown field :{other}")),
         };
         let value = args
@@ -298,6 +357,13 @@ pub(in crate::lisp_host) fn build_graph_emit_value(args: &[EValue]) -> Result<EV
             }
             "params" => {
                 super::sequencer_natives::parse_seq_emit_named_params(value)?;
+                map.insert(
+                    field.to_string(),
+                    std::rc::Rc::new(std::cell::RefCell::new(value.clone())),
+                );
+            }
+            "targets" => {
+                parse_graph_lock_targets(value)?;
                 map.insert(
                     field.to_string(),
                     std::rc::Rc::new(std::cell::RefCell::new(value.clone())),

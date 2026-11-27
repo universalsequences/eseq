@@ -6,8 +6,8 @@
 
 use super::*;
 use sequencer::graph::{
-    GraphDeltaEntry, GraphDeltaKey, GraphSoundingNote, GraphVisualizationEdge,
-    GraphVisualizationEvent, GraphVisualizationSnapshot,
+    GraphActiveLockValue, GraphDeltaEntry, GraphDeltaKey, GraphSoundingNote,
+    GraphVisualizationEdge, GraphVisualizationEvent, GraphVisualizationSnapshot,
 };
 use sequencer::sequencer::{PlockOutputEvent, TrackOutputEvent};
 
@@ -592,6 +592,23 @@ fn graph_syncs_follow_their_key_and_live_fields_are_observed_gated() {
                 },
             ],
         ],
+        node_lock_values: vec![
+            Vec::new(),
+            vec![
+                GraphActiveLockValue {
+                    value: 2.5,
+                    level: 0.8,
+                    start_sample: 0,
+                    end_sample: 100,
+                },
+                GraphActiveLockValue {
+                    value: 4200.0,
+                    level: 0.6,
+                    start_sample: 200,
+                    end_sample: 300,
+                },
+            ],
+        ],
         ..Default::default()
     };
     h.shared
@@ -602,6 +619,7 @@ fn graph_syncs_follow_their_key_and_live_fields_are_observed_gated() {
     }
     assert_eq!(h.computed(f::GRAPH_ENERGY), 0);
     assert_eq!(h.computed(f::GRAPH_NODE_SOUNDING), 0);
+    assert_eq!(h.computed(f::GRAPH_NODE_LOCK_VALUES), 0);
     assert_eq!(h.computed(f::TRACK_ACTIVE_NOTES), 0);
     // A cold read asks the host (the legacy display transforms: energy and
     // triggers clamped, dampening by from row and to column).
@@ -620,9 +638,14 @@ fn graph_syncs_follow_their_key_and_live_fields_are_observed_gated() {
         h.eval_graph("(list)"),
         "stopped"
     );
+    assert_eq!(
+        h.eval_graph("n1.lock-values"),
+        h.eval_graph("(list)"),
+        "stopped"
+    );
     // Observed: pushed when the snapshot moves.
     h.eval_graph(
-        r#"(effect-buffer "*graph*" (label (str (len g.energy) g.beat (len n1.sounding) (len t0.active-notes))))"#,
+        r#"(effect-buffer "*graph*" (label (str (len g.energy) g.beat (len n1.sounding) (len n1.lock-values) (len t0.active-notes))))"#,
     );
     h.editor.runtime_mut().run_reactive_cycle();
     let g = h.graph_instance("g");
@@ -649,13 +672,22 @@ fn graph_syncs_follow_their_key_and_live_fields_are_observed_gated() {
         h.eval_graph("n1.sounding"),
         h.eval_graph("(list (list 7 0.5))")
     );
+    assert_eq!(
+        h.eval_graph("n1.lock-values"),
+        h.eval_graph("(list (list 2.5 0.8))")
+    );
     h.shared.state.set_audio_rendered_sample(250);
     h.sync();
     assert_eq!(
         h.eval_graph("n1.sounding"),
         h.eval_graph("(list (list 9 0.75))")
     );
+    assert_eq!(
+        h.eval_graph("n1.lock-values"),
+        h.eval_graph("(list (list 4200 0.6))")
+    );
     assert!(h.computed(f::GRAPH_NODE_SOUNDING) > 0);
+    assert!(h.computed(f::GRAPH_NODE_LOCK_VALUES) > 0);
     assert!(h.computed(f::TRACK_ACTIVE_NOTES) > 0);
     assert_eq!(h.eval_graph("t0.active-notes"), h.eval_graph("(list)"));
     h.shared

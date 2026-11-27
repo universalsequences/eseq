@@ -368,6 +368,10 @@
     ;; Mapping changes the wrapper structure of every compatible parameter.
     ;; A distinct root forces those cached parameter subtrees to be rebuilt
     ;; immediately when mapping is armed from this same panel.
+    (if (pc/plock-map-active?)
+      (box :debug-name "fx-plock-map-active-root" :padding 0
+        (subtree :key (pc/plock-map-structure-key)
+          (track-selection-panel)))
     (if (pc/param-macro-mapping-active?)
       (box :debug-name "fx-param-map-active-root" :padding 0
         (subtree :key (pc/param-macro-structure-key)
@@ -375,7 +379,7 @@
     (if (pc/process-map-active?)
       (box :debug-name "fx-param-map-active-root" :padding 0
         (track-selection-panel))
-      (track-selection-panel)))))
+      (track-selection-panel))))))
   (subtree :key "fx-param-plock-menu" (pc/param-plock-context-menu "fx"))
   (subtree :key "fx-polyphony-menu" (tp/polyphony-context-menu))))
 

@@ -476,6 +476,91 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
     }
 
     #[test]
+    fn a_failed_graph_requires_import_is_remembered_until_the_next_publish() {
+        use crate::graph::{EdgeSetSpec, GraphManifest, NodeProto, ShapeSpec, Topology};
+        use crate::sequencer::Timebase;
+
+        let manifest = GraphManifest {
+            id: 99,
+            name: "g".into(),
+            owner_rack: None,
+            shape: ShapeSpec::Line(1),
+            energy_decay: 1.0,
+            reset_every_beats: 0.0,
+            seed_on_reset: 2.0,
+            max_poly: 0,
+            max_poly_selection: NeuralMaxPolySelection::Deterministic,
+            duration: crate::graph::GraphDurationSpec::default(),
+            swing: crate::graph::GraphSwingSpec::default(),
+            requires: vec!["eseq.no-such-module-for-this-test".into()],
+            before_steps: false,
+            node: NodeProto {
+                name: "n".into(),
+                resolution: Timebase::Quarter,
+                update_source: Some("true".into()),
+                ..NodeProto::default()
+            },
+            edge_sets: vec![EdgeSetSpec {
+                from: "n".into(),
+                to: "n".into(),
+                topology: Topology::AllToAll,
+                distribution: crate::graph::EdgeDistribution::BroadcastWeighted,
+                gather_source: None,
+                params: Vec::new(),
+            }],
+        };
+        let state = Arc::new(SequencerState::new(1, vec![default_empty_effect_chain()]));
+        let mut scratch = ScratchControlRuntime::new(
+            Arc::clone(&state),
+            fallback_effect_descriptors(1),
+            fallback_instrument_descriptors(1),
+            0,
+            0,
+        );
+        let mut runtime = manifest.materialize();
+        let mut errors = Vec::new();
+        runtime.process_block(
+            0.0,
+            4.0,
+            0,
+            48_000.0,
+            manifest.max_poly,
+            |eval| match scratch.invoke_graph_update(&manifest, eval) {
+                Ok(fire) => fire,
+                Err(error) => {
+                    errors.push(error);
+                    Default::default()
+                }
+            },
+            &mut Vec::new(),
+        );
+        // Every evaluation reports the same failure, from the one import.
+        assert!(errors.len() > 1, "{errors:?}");
+        assert!(errors.iter().all(|error| error == &errors[0]), "{errors:?}");
+        assert!(errors[0].contains("eseq.no-such-module-for-this-test"), "{errors:?}");
+        let (requires, error) = scratch.graph_require_failures.get(&99).expect("remembered");
+        assert_eq!((requires, error), (&manifest.requires, &errors[0]));
+        // A different module list is not answered from the old failure.
+        let mut edited = manifest.clone();
+        edited.requires = vec!["eseq.another-missing-module".into()];
+        let eval_error = {
+            let mut runtime = edited.materialize();
+            let mut first = None;
+            runtime.process_block(0.0, 1.0, 0, 48_000.0, 0, |eval| {
+                if let Err(error) = scratch.invoke_graph_update(&edited, eval) {
+                    first.get_or_insert(error);
+                }
+                Default::default()
+            }, &mut Vec::new());
+            first.expect("the edited graph fails too")
+        };
+        assert!(eval_error.contains("eseq.another-missing-module"), "{eval_error}");
+        // Publishing again clears it, so the import is tried afresh.
+        let _ = scratch.import_required_modules("g", 99, &manifest.requires);
+        assert!(!scratch.graph_require_failures.contains_key(&99));
+    }
+
+    #[test]
     fn graph_update_reads_input_event_through_vm() {
         use crate::graph::{
             EdgeSetSpec, GraphManifest, GraphPayload, NodeProto, ParamSpec, SeedFrom, ShapeSpec,

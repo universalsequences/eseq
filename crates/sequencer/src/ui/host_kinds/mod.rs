@@ -423,6 +423,7 @@ pub(crate) mod f {
     pub(crate) const GRAPH_NODE_EDGES: FieldKey = (GRAPH_NODE, "edges");
     pub(crate) const GRAPH_NODE_PROCESSES: FieldKey = (GRAPH_NODE, "processes");
     pub(crate) const GRAPH_NODE_SOUNDING: FieldKey = (GRAPH_NODE, "sounding");
+    pub(crate) const GRAPH_NODE_LOCK_VALUES: FieldKey = (GRAPH_NODE, "lock-values");
 
     pub(crate) const GRAPH_EDGE_FROM: FieldKey = (GRAPH_EDGE, "from");
     pub(crate) const GRAPH_EDGE_TO: FieldKey = (GRAPH_EDGE, "to");
@@ -2407,6 +2408,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::GRAPH_NODE_EDGES, "(list-of graph-edge)", Model),
     (f::GRAPH_NODE_PROCESSES, "(list-of process)", Model),
     (f::GRAPH_NODE_SOUNDING, "(list-of (list-of :number))", Live),
+    (f::GRAPH_NODE_LOCK_VALUES, "(list-of (list-of :number))", Live),
     (f::GRAPH_EDGE_FROM, "graph-node", Model),
     (f::GRAPH_EDGE_TO, "graph-node", Model),
     (f::GRAPH_EDGE_PARAMS, "(list-of graph-param)", Model),
