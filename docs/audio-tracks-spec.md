@@ -258,6 +258,21 @@ Dragging files in from Finder uses the same pipeline (later slice).
   that collapses its lane to a title-bar strip (`arr-lane` by track id; UI
   state, not saved). Rows differ in height, so a region drag's vertical
   travel is measured against the rows it crosses (`row-at-offset`).
+- *As built (2026-11-30, eseq-audio.25 part):* every track kind, audio
+  included, now starts at the same lane height (`track-lane-height`, 4.0
+  cells; `arrangement-audio-lane-height` is gone). Dragging a header's
+  horizontal separator resizes a lane in 0.75-cell steps from
+  `collapsed-lane-height` (1.75) to 16; dragging down to 1.75 collapses
+  it (the disclosure flips) and the disclosure restores the last expanded
+  height. A collapsed lane passes `:collapsed true` to its timeline, which
+  draws each clip as a label-only strip (no notes, waveform or fade
+  handles), with the whole strip moving/trimming like a title bar.
+  Collapse and height are saved with the project through the views state
+  (`eseq.views/def-saved-state` key `eseq.arrangement.lanes`: rows of
+  `(tid collapsed height)`, by stable track id, only lanes off the
+  defaults); opening a project, or starting a new one, resets every lane
+  touched this session before applying what the file carried. Like the
+  views rail, a height change alone does not mark the project unsaved.
 
 ### 8.1.1 Fades and crossfades (as built, rev 2.3)
 

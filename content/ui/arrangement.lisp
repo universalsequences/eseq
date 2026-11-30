@@ -38,6 +38,8 @@
 (import eseq.factory-promote)
 (import eseq.export-song)
 (import eseq.file-dialogs)
+(import eseq.views :as views)
+(import eseq.gestures :refer (drag-gesture))
 (import eseq.view-kit :refer (open-menu! menu-of nothing listed? index-of rgb-part))
 (import eseq.kinds :refer (track tracks ordered-tracks track-order groups scenes banks song transport selection project
                            select-region! clear-region!))
@@ -52,6 +54,9 @@
         arr-scene-menu
         arr-pattern-menu
         track-row-pitch
+        collapsed-lane-height
+        lane-height-for
+        lane-collapsed?
         scroll-extent
         set-view-start
         view-action
@@ -244,13 +249,11 @@
           (snapped 0)))
 
 ;; Pattern placement is a sticky mode: it stays active across clicks until
-;; Place (or Command-P) toggles it off, Escape cancels it, or the track list
-;; changes. `active` holds the tracks and each one's source, captured on
-;; activation; `choice` is the cell the pattern dropdown picked.
+;; Command-P toggles it off, Escape cancels it, or the track list changes.
+;; `active` holds the tracks and each one's source, captured on activation.
 (def-kind arr-placement
   :key ()
-  :state ((active :any :default nil)
-          (choice cell :default nil)))
+  :state ((active :any :default nil)))
 
 ;; The scene lane's context menu: the beat it opened at and the span under
 ;; the pointer, with the beat that span started at then (spans are
@@ -292,7 +295,15 @@
 ;; scene lane. The transport-start triangle lives in this gutter.
 (def cursor-gutter-height 0.5)
 (def scene-lane-height 4.6)
-(def track-lane-height 3.85)
+(def scene-ruler-band-height (+ header-height cursor-gutter-height))
+(def scene-row-band-height (- scene-lane-height scene-ruler-band-height))
+;; All tracks (MIDI, sampler, instrument, audio, modulator) default to the same
+;; lane height and resize in rounded steps down to `collapsed-lane-height`.
+(def collapsed-lane-height 1.75)
+(def lane-resize-step 0.75)
+(def track-lane-height 4.0)
+(def max-lane-height 16.0)
+(def audio-input-row-min-height 3.25)
 ;; Timeline borders are drawn inside the widget, in physical pixels, without
 ;; changing row pitch or the shared ruler/grid alignment. Lanes that stack
 ;; flush (the track rows) must draw only ONE of the two edges, otherwise two
@@ -309,38 +320,199 @@
 ;; measures the rendered rows and fails if they ever drift apart.
 (def track-row-pitch track-lane-height)
 
-;; Audio lanes stand taller so a waveform (two, for a stereo file) reads at
-;; a glance, as Ableton's audio tracks do; any lane collapses to a strip
-;; holding just its clips' title bars.
-(defcustom arrangement-audio-lane-height 6.8
-  :type :number :min 3 :max 16 :step 0.1
-  :doc "Height (cells) of an audio track's lane in the arrangement.")
-(def collapsed-lane-height 1.75)
-
-;; Per-track lane state, by track id: collapsed to a strip.
+;; Per-track lane state, by track id: collapsed to a strip, plus custom
+;; expanded height in cells (0 means the default `track-lane-height`), and
+;; `resizing` (1 while this track's header separator is being dragged).
+;; Collapse and height are saved with the project (`lane-saved-rows`,
+;; below); `resizing` is transient.
 (def-kind arr-lane
   :key (tid)
-  :state ((collapsed false)))
+  :state ((collapsed false)
+          (height 0)
+          (resizing 0)))
 
-;; Track t's lane height: collapsed, audio or the stock pattern lane.
+;; ── Saving lane heights with the project ──
+;; Kinds cannot list their instances, so this remembers every track id whose
+;; lane was collapsed or resized: those are the lanes a save writes and an
+;; open resets before applying what the project carried (track ids repeat
+;; across projects, so one project's heights must not leak into the next).
+(def-kind arr-lane-store
+  :key ()
+  :state ((tids '())))
+
+(def touch-lane! (tid)
+  (unless (listed? tid arr-lane-store.tids)
+    (set! arr-lane-store.tids (cons tid arr-lane-store.tids))))
+
+;; `(tid collapsed height)` per live track's lane off the defaults;
+;; collapsed is 1/0 (a printed boolean reads back as a symbol), height 0
+;; means the default. Deleted tracks' lanes are dropped from the store here.
+(def lane-saved-rows ()
+  (let ((live (map |t| t.tid (tracks))))
+    (do
+      (set! arr-lane-store.tids (filter |tid| (listed? tid live) arr-lane-store.tids))
+      (filter (lambda (r) (or (= (nth r 1) 1) (> (nth r 2) 0)))
+        (map (lambda (tid)
+               (let ((h (arr-lane tid)))
+                 (list tid (if h.collapsed 1 0) h.height)))
+             arr-lane-store.tids)))))
+
+(def valid-lane-row? (r)
+  (and (list? r) (= (len r) 3) (number? (nth r 0)) (number? (nth r 1)) (number? (nth r 2))))
+
+(def restore-lane-rows! (rows)
+  (do
+    (for-each (lambda (tid)
+                (let ((h (arr-lane tid)))
+                  (do (set! h.collapsed false) (set! h.height 0) (set! h.resizing 0))))
+              arr-lane-store.tids)
+    (let ((valid (filter valid-lane-row? (if (list? rows) rows (list)))))
+      (do
+        (for-each (lambda (r)
+                    (let ((h (arr-lane (nth r 0)))
+                          (height (nth r 2)))
+                      (do
+                        (set! h.collapsed (= (nth r 1) 1))
+                        (set! h.height (if (> height collapsed-lane-height)
+                                         (snap-lane-height height)
+                                         0)))))
+                  valid)
+        (set! arr-lane-store.tids (map (lambda (r) (nth r 0)) valid))))))
+
+(def expanded-lane-height (h)
+  (if (> h.height collapsed-lane-height) h.height track-lane-height))
+
+(def lane-collapsed? (t)
+  (and (not (= t nil)) (let ((h (arr-lane t.tid))) h.collapsed)))
+
+;; Snap a raw cell height onto the discrete resize ladder anchored at
+;; `collapsed-lane-height` (1.75, 2.5, 3.25, 4.0, ... 16.0).
+(def snap-lane-height (raw)
+  (let ((clamped (clamp raw collapsed-lane-height max-lane-height))
+        (steps (round (/ (- clamped collapsed-lane-height) lane-resize-step))))
+    (+ collapsed-lane-height (* steps lane-resize-step))))
+
+;; Track t's lane height: collapsed strip or expanded (custom or default).
 (def lane-height-for (t)
   (cond
     ((= t nil) track-lane-height)
-    ((let ((h (arr-lane t.tid))) h.collapsed) collapsed-lane-height)
-    ((audio-track? t) arrangement-audio-lane-height)
-    (else track-lane-height)))
+    ((lane-collapsed? t) collapsed-lane-height)
+    (else (expanded-lane-height (arr-lane t.tid)))))
+
+(views/def-saved-state "eseq.arrangement.lanes"
+  (lambda () (lane-saved-rows))
+  (lambda (rows) (restore-lane-rows! rows)))
+
+;; A header-separator drag on track t's lane: what the drag starts from, the
+;; height shown and the expanded height a collapse keeps (0: the default).
+(def lane-resize-start (t)
+  (let ((h (arr-lane t.tid)))
+    (do
+      (touch-lane! t.tid)
+      (set! h.resizing 1)
+      (dict :start (lane-height-for t) :restore h.height))))
+
+;; Resize track t's lane to `start` + `rows`, snapped to the ladder. At the
+;; minimum the lane collapses (its disclosure flips) and keeps `restore` for
+;; the disclosure to expand back to. A snap onto the default stores 0, so the
+;; lane follows the default and is not saved as a custom height.
+(def resize-lane! (t start restore rows)
+  (let ((h (arr-lane t.tid))
+        (snapped (snap-lane-height (+ start rows)))
+        (height (if (= snapped track-lane-height) 0 snapped)))
+    (if (<= snapped collapsed-lane-height)
+      (do
+        (unless h.collapsed (set! h.collapsed true))
+        (unless (= h.height restore) (set! h.height restore)))
+      (do
+        (when h.collapsed (set! h.collapsed false))
+        (unless (= h.height height) (set! h.height height))))))
+
+;; Subtle highlight drawn along a track header's horizontal separator on hover
+;; or while resizing that track's height.
+(defwidget arr-lane-resize-handle
+  :width 1 :height 1
+  :state (edge active)
+  :shader
+  (if (or hit/hover (> active 0))
+    (let ((cy (if (> edge 0) 0.78 -0.78)))
+      (sdf/fill (sdf/translate 0.0 cy (sdf/rect width 0.22))
+        (material :color :mixer-strip-selected-border)))
+    (rgba 0 0 0 0)))
+
+;; Interactive horizontal separator overlay for track t (`edge`: 1 for t's
+;; bottom seam, -1 for the top seam of the row immediately below t).
+(def lane-resize-handle (t edge)
+  (let ((h (arr-lane t.tid)))
+    (apply box
+      :key (str "arr-lane-resize-" t.tid (if (> edge 0) "-bottom" "-top"))
+      :width :fill
+      :height (if (> edge 0) 0.28 0.18)
+      :background "arr-lane-resize-handle"
+      :edge edge
+      :active #'h.resizing
+      :cursor :ns-resize
+      (drag-gesture
+        :begin (lambda (e) (lane-resize-start t))
+        :move (lambda (e s rows cols)
+                (resize-lane! t (get s :start) (get s :restore) rows))
+        :end (lambda (e s) (set! h.resizing 0))))))
+
+;; Scene row header icon: three scene pads, styled after the transport's.
+(defwidget arr-scene-icon
+  :width 2.4 :height 1.0
+  :shader
+  (let ((pw (* 0.25 width))
+        (ph 0.56)
+        (rad 0.18)
+        (step (* 0.62 width))
+        (c-lit :scene-clip-bg)
+        (c-mid (rgba 0.52 0.55 0.62 0.72))
+        (c-dim (rgba 0.52 0.55 0.62 0.38)))
+    (sdf/layer
+      (sdf/fill (sdf/translate (- step) 0.0 (sdf/rounded-rect pw ph rad))
+        (material :color c-lit))
+      (sdf/fill (sdf/rounded-rect pw ph rad)
+        (material :color c-mid))
+      (sdf/fill (sdf/translate step 0.0 (sdf/rounded-rect pw ph rad))
+        (material :color c-dim)))))
+
+;; Scene push row header icon: a source orb melting along a thread into a
+;; glowing target orb, styled after the transport's `scene-morph-bg`.
+(defwidget arr-scene-push-icon
+  :width 2.4 :height 1.0
+  :paint-margin 0.15
+  :shader
+  (let ((cx0 (* -0.56 width))
+        (cx1 (* 0.48 width))
+        (src (sdf/translate cx0 0.0 (sdf/circle 0.34)))
+        (tgt (sdf/translate cx1 0.0 (sdf/circle 0.56)))
+        (drop (sdf/translate (* 0.02 width) 0.0 (sdf/circle 0.23)))
+        (thread (- (sdf/line cx0 0.0 cx1 0.0) 0.10))
+        (shape (sdf/smooth-union 0.30
+                 (sdf/smooth-union 0.30 src drop)
+                 (sdf/smooth-union 0.30 tgt thread)))
+        (along (clamp (/ (- x cx0) (- cx1 cx0)) 0.0 1.0))
+        (from (rgba 0.58 0.62 0.72 0.88))
+        (to (+ :scene-push-base (rgba 0.20 0.30 0.36 0.0)))
+        (hi (sdf/translate (+ cx1 -0.14) -0.16 (sdf/circle 0.16))))
+    (sdf/layer
+      (sdf/fill shape
+        (material :color (mix from to along)))
+      (sdf/fill hi
+        (material :color (rgba 1.0 1.0 1.0 0.28))))))
 
 ;; The disclosure that collapses track t's lane, in its header.
 (def lane-collapse-toggle (t)
   (let ((h (arr-lane t.tid)))
     (box :background "disclosure-button"
       :key (str "arr-lane-collapse-" t.tid)
-      :width 1.55 :height 1.25
+      :width 1.55 :height 1.2
       :collapsed #'h.collapsed
-      :col 0.9
+      :col 0.7
       :surface-alpha 1.0
-      :stroke-width 0.12
-      :on-click (lambda (event) (toggle! h.collapsed)))))
+      :stroke-width 0.18
+      :on-click (lambda (event) (do (touch-lane! t.tid) (toggle! h.collapsed))))))
 ;; Clip title-bar height in cells (region spec 3.1): the move/resize strip
 ;; above each clip's body. Fixed rather than proportional so clips read the
 ;; same at any lane height; tune by eye against the Ableton reference.
@@ -1660,15 +1832,13 @@
 ;; The pattern placement would put on track t: the chosen cell when it is
 ;; t's, else the track's playing pattern (nil without patterns).
 (def placement-source (t)
-  ;; These reads invalidate the selector when the scene or a pattern's
+  ;; These reads invalidate the source when the scene or a pattern's
   ;; activity changes.
   transport.scene
   (let ((cells (if (audio-track? t) '() t.cells)))
     (unless (empty? cells)
       (map |c| c.active cells)
-      (let ((choice arr-placement.choice)
-            (source (seq-arrangement-pattern t.index
-                      (if (listed? choice cells) choice.pid nil))))
+      (let ((source (seq-arrangement-pattern t.index nil)))
         (when source (merge source :track t))))))
 
 (def placement-label (pid) (str pid))
@@ -1845,20 +2015,6 @@
   (host-command "arrangement-scene-insert"
     (dict :beat beat :scene s.index :place-patterns true)))
 
-(def starting-scene-control ()
-  (let ((span (first song.spans))
-        (choices (scenes)))
-    (h-stack :padding 0.6 :gap 0 :align :center
-      (dropdown :key "arr-starting-scene" :width 15 :height 1.15 :font-size 9
-        :bg-color :mixer-strip-bg :border-color :mixer-strip-selected-bg
-        :badge-color :transparent
-        :value (if (and (not (= span nil)) (= span.start 0) (not (= span.scene nil)))
-                 (str "Start: " (scene-choice-label span.scene))
-                 "Set starting scene")
-        :options (map |s| (scene-choice-label s) choices)
-        :on-change |label|
-          (let ((s (first (filter |s| (= (scene-choice-label s) label) choices))))
-            (unless (= s nil) (set-scene-at 0 s)))))))
 
 (def open-scene-menu (event)
   (cancel-placement)
@@ -1974,34 +2130,7 @@
             :on-select |event|
               (close-scene-menu-with "arrangement-scene-remove" (dict :beat beat))))))))
 
-(def placement-toolbar ()
-  (let ((t selection.track)
-        (source (if (= t nil) nil (placement-source t)))
-        (cells (if (= t nil) '() t.cells)))
-    (h-stack :key "arr-placement-toolbar" :gap 0.4 :padding 0.6 :align :center
-      (button "Place" :key "arr-place-pattern" :width 4.2 :height 1.15 :font-size 9
-        :corner-radius 8
-        :background-color :mixer-strip-bg :color :fg
-        :border-color :mixer-strip-selected-bg
-        :highlight-color :transparent :shadow-color :transparent
-        :active-background-color (rgba 0.88 0.69 0.28 1)
-        :active-color (rgba 0.16 0.14 0.10 1)
-        :disabled (= source nil)
-        :active (if (= arr-placement.active nil) 0 1)
-        :on-click |event| (begin-placement))
-      (dropdown :key "arr-placement-pattern" :width 6.5 :height 1.15 :font-size 9
-        :bg-color :mixer-strip-bg
-        :border-color :mixer-strip-selected-bg
-        :badge-color :transparent
-        :value (if (= source nil) "—" (placement-label (get source :pattern-id)))
-        :options (map |c| (placement-label c.pid) cells)
-        :on-change |label|
-          (let ((cell (first (filter |c| (= (placement-label c.pid) label) cells))))
-            (unless (= cell nil)
-              (cancel-placement)
-              (set! arr-placement.choice cell)))))))
-
-;; The hint under the toolbar while placing.
+;; The hint in the scene ruler gutter while placing via Cmd+P.
 (def placement-hint ()
   (if (= arr-placement.active nil)
     (nothing)
@@ -2424,13 +2553,16 @@
     :scroll-mode :smooth
     :on-action |event| (push-lane-action event)))
 
-;; The row: a labeled header and the lane. Always shown, so the layout
-;; does not jump the moment a take records its first push.
+;; The row: a labeled header with the scene-push icon and the lane. Always
+;; shown, so the layout does not jump the moment a take records its first push.
 (def push-row ()
   (h-stack :width :fill :align :start :gap 0
     (box :key "push-header" :width header-width :height push-lane-height
-      :padding 0.4
-      (label "Scene pushes" :font-size 9.5 :color :gray :bg :transparent))
+      :padding 0.5 :v-align :center
+      (h-stack :gap 0.6 :align :center
+        (box :key "arr-push-icon" :width 2.4 :height 1.0
+          :background "arr-scene-push-icon")
+        (label "Scene pushes" :font-size 9.5 :color :gray :bg :transparent)))
     (h-stack :width 0 :flex 1 :align :start :gap 0
       (push-lane))))
 
@@ -2788,6 +2920,7 @@
     :border-width lane-border-width
     :width 0 :flex 1
     :height (lane-height-for t)
+    :collapsed (lane-collapsed? t)
     ;; Vertical scrolling belongs to the enclosing track scroll container;
     ;; horizontal deltas still pan the shared time axis.
     :scroll-passthrough :vertical
@@ -3495,14 +3628,19 @@
         :level-r #'t.input-peak
         :volume 1.0))))
 
-(def track-header (i)
-  (let ((t (track i)))
+(def track-header (i prev-t)
+  (let ((t (track i))
+        (height (lane-height-for t)))
     ;; The header's height is the lane's, read here rather than filled:
-    ;; collapsing a lane must re-lay out the whole row, or the header keeps
-    ;; its old cached size beside the resized lane.
+    ;; collapsing or resizing a lane must re-lay out the whole row, or the
+    ;; header keeps its old cached size beside the resized lane.
+    ;; `:overlay true` floats the horizontal separator resize handles flush on
+    ;; the bottom (and top, when directly below another track) without stealing
+    ;; vertical space from the collapsed strip.
     (box
       :key (str "track-header-" i)
-      :height (lane-height-for t) :width header-width
+      :height height :width header-width
+      :overlay true
       ;; Drop a track's name (or a group) here to reorder (eseq-ssd6); the
       ;; name in the header is the drag source.
       :drop-hover-border-color :mixer-strip-selected-border
@@ -3512,11 +3650,18 @@
       :selected (eseq.seq-core-state/track-selected-ref t)
       :background-color :buffer-bg
       :selected-background-color :mixer-strip-selected-bg
-      (if (and (audio-track? t) (not (let ((h (arr-lane t.tid))) h.collapsed)))
+      :on-click (lambda (event) (eseq.sequencer/track-click event t))
+      :on-double-click (lambda (event) (eseq.sequencer/open-piano-roll-for-track t))
+      (if (and (audio-track? t) (>= height audio-input-row-min-height))
         (v-stack :gap 0
           (eseq.sequencer/track-header t true :toggle (lane-collapse-toggle t))
           (input-row i t))
-        (eseq.sequencer/track-header t true :toggle (lane-collapse-toggle t))))))
+        (eseq.sequencer/track-header t true :toggle (lane-collapse-toggle t)))
+      (box :width :fill :height :fill :v-align :end
+        (lane-resize-handle t 1))
+      (if (= prev-t nil)
+        (nothing)
+        (lane-resize-handle prev-t -1)))))
 
 ;; Rows wrap their h-stack in a :width :fill box (the sequencer.lisp track-row
 ;; idiom): the box stretches to the pane, which gives the inner h-stack a
@@ -3527,10 +3672,10 @@
 ;; recording's growing take) leaves the header alone. A subtree's key names
 ;; its root widget, so the lane's root is an unkeyed flex row around the
 ;; `track-lane-<i>` timeline.
-(def track-row (i t top?)
+(def track-row (i t top? prev-t)
   (box :width :fill :border-color :bg :border-width 3
     (h-stack :width :fill :align :start :gap 0
-      (track-header i)
+      (track-header i prev-t)
       (subtree :key (str "arr-lane-" t.tid)
         (h-stack :width 0 :flex 1 :align :start :gap 0
           (track-lane i t top?))))))
@@ -3538,19 +3683,21 @@
 ;; The visible tracks' rows, keyed by track so a reorder moves them, with a
 ;; rack row above each clip-bearing rack's first member.
 (def track-rows ()
-  (let ((items (arr-row-items))
-        (top (first items)))
-    (each items |item|
+  (let ((items (arr-row-items)))
+    (each items |item idx|
       (let ((g (get item :rack)))
         (if (not (= g nil))
           (subtree :key (str "arr-rack-" g.gid)
-            (rack-row g (= item top)))
+            (rack-row g (= idx 0)))
           (let ((i (get item :track))
-                (t (track i)))
+                (t (track i))
+                (prev-item (when (> idx 0) (nth items (- idx 1))))
+                (prev-t (when (and prev-item (= (get prev-item :rack) nil))
+                          (track (get prev-item :track)))))
             (if (= t nil)
               (nothing)
               (subtree :key (str "arr-track-" t.tid)
-                (track-row i t (= item top))))))))))
+                (track-row i t (= idx 0) prev-t)))))))))
 
 ;; The step tile hides the global status line, so song-primitive rejections
 ;; (including "song editing is unavailable during arrangement capture")
@@ -3692,27 +3839,30 @@
       (eseq.sample-region/new-pack-panel))
     (subtree :key "arr-factory-promote"
       (eseq.factory-promote/panel))
-    ;; The scene row: the placement toolbar (with its hint), the starting
-    ;; scene and the scene lane each re-render on their own (a selection, a
-    ;; scene change, a scene-lane edit).
+    ;; The scene row: empty ruler gutter (with Cmd+P placement hint when active)
+    ;; above the aligned Scenes header beside the scene lane.
     (box :width :fill
       (h-stack :width :fill :align :start :gap 0
         (box :key "scene-header-spacer"
           :width header-width :height scene-lane-height
-          (v-stack :width :fill :align :start :gap 0
-            (subtree :key "arr-scene-row-placement"
-              (placement-toolbar))
-            (subtree :key "arr-scene-row-start"
-              (starting-scene-control))
-            (subtree :key "arr-scene-row-hint"
-              (placement-hint))))
+          (v-stack :width :fill :height :fill :align :start :gap 0
+            (box :width :fill :height scene-ruler-band-height :v-align :end
+              (subtree :key "arr-scene-row-hint"
+                (placement-hint)))
+            (box :key "scene-row-header"
+              :width :fill :height scene-row-band-height
+              :padding 0.5 :v-align :center
+              (h-stack :gap 0.6 :align :center
+                (box :key "arr-scene-icon" :width 2.4 :height 1.0
+                  :background "arr-scene-icon")
+                (label "Scenes" :font-size 9.5 :color :gray :bg :transparent)))))
         (subtree :key "arr-scene-row-lane"
           (h-stack :width 0 :flex 1 :align :start :gap 0
             (scene-lane)))))
     ;; Recorded scene pushes, pinned under the scene lane (eseq-vum0).
     (subtree :key "arr-push-row"
       (push-row))
-    (scroll :key "track-scroll" :width :fill :flex 1
+    (scroll :key "track-scroll" :width :fill :flex 1 :edge-fade false
       (v-stack :width :fill :height :fill :gap 0.0
         (track-rows)
         ;; New-track drop zone (the *sequencer* buffer's idiom): the mixer is

@@ -335,6 +335,11 @@ struct TimelineView {
     /// what the piano roll passes — reproduces the pre-title-bar behavior
     /// exactly: no title-bar zone, no start-edge handle, body drags move.
     title_bar_height: f32,
+    /// Ableton-style collapsed lane: clips render as solid title-bar strips
+    /// (label only, no inner MIDI/waveform/curve body or fade handles) while
+    /// keeping title-bar move/trim/select/double-click interaction across the
+    /// full clip height.
+    collapsed: bool,
     scroll_viewport_height: Option<f32>,
     snap: f64,
     resize_snap: f64,
@@ -666,7 +671,7 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
             "content-length-max", "selection", "selection-rect", "selection-rect-style",
             "double-click-items", "band-slide", "window-marker", "window-span", "window-repeat",
             "lane-scroll", "lane-center", "lane-height", "scroll-viewport-height", "scroll-mode",
-            "scroll-passthrough", "title-bar-height", "item-corner-radius", "item-color",
+            "scroll-passthrough", "title-bar-height", "collapsed", "item-corner-radius", "item-color",
             "item-label-color", "item-label-font-size", "item-content-color", "loop-color",
             "loop-visible", "loop-brace", "loop-start", "loop-end", "loop-on",
             "open-ended", "cursor-color", "cursor-marker-visible", "cursor-line-visible",
@@ -1856,7 +1861,7 @@ fn build_primitives(
                 );
             }
         }
-        if let Some(bar_height) = title_bar_height {
+        if let Some(bar_height) = title_bar_height.filter(|_| !view.collapsed) {
             // The bar rounds only its top corners: the arc rows are laid out
             // over a rect that runs one radius past the bar, then the draw is
             // cut at the bar's bottom, so no bottom arc is ever emitted.
@@ -1907,29 +1912,35 @@ fn build_primitives(
         // their content. The title bar is deliberately excluded so the label
         // remains a clean visual band; loop boundaries are expressed by the
         // abutting rounded segment fills instead.
-        for &(grid_x, is_major) in &grid_lines {
-            if grid_x <= x + 0.1 || grid_x >= x + width - 0.1 {
-                continue;
+        if !view.collapsed {
+            for &(grid_x, is_major) in &grid_lines {
+                if grid_x <= x + 0.1 || grid_x >= x + width - 0.1 {
+                    continue;
+                }
+                primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                    x: grid_x - 0.0625,
+                    y: content_rect.1,
+                    width: 0.125,
+                    height: content_rect.3,
+                    color: crate::backend::Color {
+                        r: 0.02,
+                        g: 0.025,
+                        b: 0.03,
+                        a: if is_major { 0.22 } else { 0.10 },
+                    },
+                }));
             }
-            primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-                x: grid_x - 0.0625,
-                y: content_rect.1,
-                width: 0.125,
-                height: content_rect.3,
-                color: crate::backend::Color {
-                    r: 0.02,
-                    g: 0.025,
-                    b: 0.03,
-                    a: if is_major { 0.22 } else { 0.10 },
-                },
-            }));
         }
         // Labels live in the title bar when there is one; content (notes)
         // draws in the body below it. The text run is explicitly scissored
         // to the visible item/title-bar rect: proportional text has no
         // intrinsic width constraint, and a short clip must never paint its
         // label over the next clip or an empty part of the lane.
-        let label_height = title_bar_height.unwrap_or(height);
+        let label_height = if view.collapsed {
+            height
+        } else {
+            title_bar_height.unwrap_or(height)
+        };
         // Sound-identity square (takes spec §17.6): a letter-sized colored
         // square at the title bar's left edge — deliberately large enough to
         // read as a click target (a future palette-overlay trigger). Sized
@@ -1980,7 +1991,7 @@ fn build_primitives(
                         font_size: view.item_label_font_size,
                         scale: 1.0,
                         fg: view.item_label_color,
-                        bg: item_color,
+                        bg: if view.collapsed { body_color } else { item_color },
                         face: crate::ui::glyph_atlas::TextFace::Regular,
                         fade_width: 0.0,
                     },
@@ -1988,25 +1999,27 @@ fn build_primitives(
                 primitives.push(GpuPrimitive::PopClipRect);
             }
         }
-        push_item_content_primitives(
-            &mut primitives,
-            &view,
-            item,
-            content_rect,
-            title_bar,
-            loops_segmented,
-            viewport,
-        );
-        if let Some(item_fades) = item.fades.as_ref() {
-            fades::push_fades(
+        if !view.collapsed {
+            push_item_content_primitives(
                 &mut primitives,
                 &view,
                 item,
-                item_fades,
-                item_color,
-                timeline_hover_fade_for(node.widget_id, &item.id),
+                content_rect,
+                title_bar,
+                loops_segmented,
                 viewport,
             );
+            if let Some(item_fades) = item.fades.as_ref() {
+                fades::push_fades(
+                    &mut primitives,
+                    &view,
+                    item,
+                    item_fades,
+                    item_color,
+                    timeline_hover_fade_for(node.widget_id, &item.id),
+                    viewport,
+                );
+            }
         }
         item_rects.push((
             x,
@@ -3089,6 +3102,7 @@ impl TimelineView {
                 .map(|height| height.max(0.2) as f32),
             item_corner_radius: get_num(props, "item-corner-radius", 0.0).max(0.0) as f32,
             title_bar_height: get_num(props, "title-bar-height", 0.0).max(0.0) as f32,
+            collapsed: props.get("collapsed").and_then(as_bool).unwrap_or(false),
             scroll_viewport_height: props
                 .get("scroll-viewport-height")
                 .and_then(as_number)
@@ -4020,6 +4034,9 @@ impl TimelineView {
     fn item_title_bar_bottom(&self, rect: &Rect) -> Option<f32> {
         if !self.has_title_bar() {
             return None;
+        }
+        if self.collapsed {
+            return Some(rect.row + rect.height);
         }
         let height = self.title_bar_height.min(rect.height * 0.5);
         (height > 0.0).then(|| rect.row + height)
@@ -7831,6 +7848,105 @@ mod tests {
             Some(CLIP),
             "the marquee style never repaints a clip body"
         );
+    }
+
+    /// Ableton-style collapsed lane (`:collapsed true`): each clip is a
+    /// label-only strip filling the lane, with no inner MIDI/waveform body,
+    /// and the whole strip acts as the title bar.
+    #[test]
+    fn collapsed_lane_draws_clip_labels_without_inner_content() {
+        let props_for = |collapsed: bool| {
+            HashMap::from([
+                (
+                    "items".to_string(),
+                    list_value_raw(vec![map_value_raw(vec![
+                        ("id", number_value(1.0)),
+                        ("lane", number_value(0.0)),
+                        ("start", number_value(4.0)),
+                        ("end", number_value(12.0)),
+                        ("label", Value::String("Verse".into())),
+                        (
+                            "content",
+                            map_value_raw(vec![
+                                (
+                                    "dots",
+                                    list_value_raw(vec![map_value_raw(vec![
+                                        ("offset", number_value(0.25)),
+                                        ("value", number_value(0.5)),
+                                    ])]),
+                                ),
+                                ("cycle", number_value(1.0)),
+                            ]),
+                        ),
+                    ])]),
+                ),
+                ("title-bar-height".to_string(), number_value(1.0)),
+                ("collapsed".to_string(), Value::Bool(collapsed)),
+                ("view-start".to_string(), number_value(0.0)),
+                ("view-duration".to_string(), number_value(16.0)),
+                ("header-height".to_string(), number_value(0.0)),
+            ])
+        };
+        let rect = Rect { row: 0.0, col: 0.0, width: 160.0, height: 1.75 };
+        let viewport = WidgetViewport {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            vp_w: 1920.0,
+            vp_h: 1080.0,
+            time_seconds: 0.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            overlay_viewport_bottom: 12.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            inherited_hover: false,
+        };
+        let render = |collapsed: bool| {
+            let node = LayoutNode {
+                widget_id: 1,
+                stable_widget_id: None,
+                subtree_root_id: None,
+                parent_subtree_root_id: None,
+                stable_key: None,
+                widget_type: "timeline".to_string(),
+                rect,
+                props: props_for(collapsed),
+                children: Vec::new(),
+                focusable: false,
+                animation: Default::default(),
+            };
+            build_primitives(&node, viewport)
+        };
+        let dots = |primitives: &[GpuPrimitive]| {
+            primitives
+                .iter()
+                .filter(|p| matches!(p, GpuPrimitive::Quad(q)
+                    if (q.color.a - 0.78).abs() < f32::EPSILON
+                        && (q.color.r - 0.02).abs() < f32::EPSILON))
+                .count()
+        };
+        let label_rows = |primitives: &[GpuPrimitive]| {
+            primitives
+                .iter()
+                .filter_map(|p| match p {
+                    GpuPrimitive::ProportionalText(t) if t.text == "Verse" => Some(t.row),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let expanded = render(false);
+        assert_eq!(dots(&expanded), 1, "an expanded lane draws the clip's notes");
+        let collapsed = render(true);
+        assert_eq!(dots(&collapsed), 0, "a collapsed lane hides the clip's notes");
+        let rows = label_rows(&collapsed);
+        assert_eq!(rows.len(), 1, "a collapsed clip still shows its label");
+        assert!(rows[0] > 0.2, "the label centers in the full collapsed strip, got row {}", rows[0]);
+
+        let view = TimelineView::from_props(&props_for(true), rect);
+        let item_rect = Rect { row: 0.0, col: 40.0, width: 80.0, height: 1.75 };
+        assert_eq!(view.item_title_bar_bottom(&item_rect), Some(1.75),
+            "the whole collapsed strip moves/trims like a title bar");
     }
 
     /// A take stretched past its source end (`:wrap false`, cycle < 1 —

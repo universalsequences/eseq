@@ -155,6 +155,9 @@ pub(super) fn hit(
     local_col: f32,
     local_row: f32,
 ) -> Option<(TimelineItem, HandleSpot, (f32, f32))> {
+    if view.collapsed {
+        return None;
+    }
     let mut best: Option<(f32, usize, HandleSpot, (f32, f32))> = None;
     for (index, item) in view.items.iter().enumerate().rev() {
         let Some(fades) = item.fades.as_ref() else {

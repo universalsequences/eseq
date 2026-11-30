@@ -25628,21 +25628,17 @@ use panel_kinds_seed::*;
         seed_kind_spans(&mut editor, &[]);
         editor.refresh_runtime_side_effects();
         let layout = editor.widget_layout().unwrap();
-        let selector = find_layout_node_by_stable_key_suffix(&layout, "/arr-starting-scene").unwrap();
-        assert_eq!(selector.widget_type, "dropdown");
-        assert!(selector.rect.width.is_finite() && selector.rect.width > 0.0);
-        assert!(selector.rect.height.is_finite() && selector.rect.height > 0.0);
-        let callback = selector.props.get("on-change").unwrap().clone();
-        let Value::List(options) = selector.props.get("options").unwrap() else { panic!("scene options"); };
-        let choice = options[1].borrow().clone();
+        // The starting-scene dropdown is gone; the scene row carries a
+        // labeled header (icon + "Scenes") aligned with the scene lane.
+        assert!(find_layout_node_by_stable_key_suffix(&layout, "/arr-starting-scene").is_none());
+        let header = find_layout_node_by_stable_key_suffix(&layout, "/scene-row-header")
+            .expect("labeled scene row header");
+        let lane = find_layout_node_by_stable_key_suffix(&layout, "/scene-lane").unwrap();
+        assert!(header.rect.row >= lane.rect.row - 0.01,
+            "scene label sits in the scene band, not the ruler gutter");
+        assert!(find_layout_node_by_stable_key_suffix(&layout, "/arr-scene-icon").is_some());
+        assert!(find_layout_node_by_stable_key_suffix(&layout, "/arr-push-icon").is_some());
         editor.drain_host_commands();
-        editor.runtime_mut().invoke(callback, vec![choice]).unwrap();
-        let commands = editor.drain_host_commands();
-        assert!(commands.iter().any(|command| matches!(command,
-            eseqlisp::host::HostCommand::Custom { name, payload }
-                if name == "arrangement-scene-insert" && *payload == map_value([
-                    ("beat", Value::Number(0.0)), ("scene", Value::Number(1.0)),
-                    ("place-patterns", Value::Bool(true))]))));
 
         let right_click = |editor: &mut eseqlisp::Editor| {
             eseqlisp::widget_render::clear_overlay();
@@ -25785,11 +25781,16 @@ use panel_kinds_seed::*;
         };
 
         // Hit the full-height header body's exposed lower area, outside its
-        // compact row of controls.
+        // compact row of controls but above the bottom-separator resize
+        // handle (a press there starts a track-height drag instead).
+        let resize_top = find_layout_node_by_stable_key_suffix(header, "/arr-lane-resize-1-bottom")
+            .expect("bottom separator resize handle")
+            .rect
+            .row;
         click(
             &mut editor,
             header_body.rect.col + header_body.rect.width * 0.5,
-            (header_content_bottom + header_body_bottom) * 0.5,
+            ((header_content_bottom + header_body_bottom) * 0.5).min(resize_top - 0.05),
         );
         assert_eq!(
             selected_tracks.lock().unwrap().last().copied(),
@@ -25813,6 +25814,105 @@ use panel_kinds_seed::*;
     }
 
     #[test]
+    fn metal_seq_arrangement_track_header_double_click_works_across_whole_header() {
+        let mut editor = arrangement_region_editor(2, &[]);
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(do
+                     (def arr-header-dbl-tracks '())
+                     (def eseq.sequencer/open-piano-roll-for-track (t)
+                       (set! arr-header-dbl-tracks (append arr-header-dbl-tracks (list t.index)))))"#,
+            )
+            .expect("instrument open-piano-roll-for-track");
+
+        let layout = editor.widget_layout().expect("arrangement layout");
+        let header = find_layout_node_by_stable_key_suffix(&layout, "/track-header-1")
+            .expect("track header container");
+        let header_body = find_layout_node_by_stable_key(header, "seqv-track-header-1")
+            .expect("track header body");
+        let color_badge = find_layout_node_by_stable_key_suffix(header, "/color-badge-1")
+            .expect("color badge inside track header");
+        let track_name = find_layout_node_by_stable_key_suffix(header, "/select-1")
+            .expect("track name inside track header");
+        let header_content = header_body.children.first().expect("track header content");
+        let header_bottom = header.rect.row + header.rect.height;
+        let header_body_bottom = header_body.rect.row + header_body.rect.height;
+        let header_content_bottom = header_content.rect.row + header_content.rect.height;
+
+        let click = |editor: &mut eseqlisp::Editor, col: f32, row: f32| {
+            for kind in [
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            ] {
+                editor.handle_mouse_precise(
+                    crossterm::event::MouseEvent {
+                        kind,
+                        column: col as u16,
+                        row: row as u16,
+                        modifiers: crossterm::event::KeyModifiers::NONE,
+                    },
+                    0,
+                    0,
+                    96,
+                    40,
+                    col,
+                    row,
+                );
+            }
+        };
+
+        // 1. Empty area inside the header body below the controls (outside the track name).
+        let body_empty_col = header_body.rect.col + header_body.rect.width * 0.85;
+        let body_empty_row = (header_content_bottom + header_body_bottom) * 0.5;
+        assert!(
+            body_empty_col > track_name.rect.col + track_name.rect.width
+                || body_empty_row > track_name.rect.row + track_name.rect.height,
+            "target point must lie outside the literal track name box"
+        );
+        click(&mut editor, body_empty_col, body_empty_row);
+        click(&mut editor, body_empty_col, body_empty_row);
+        assert_eq!(
+            editor.runtime_mut().eval_str("arr-header-dbl-tracks").unwrap(),
+            Some(Value::List(vec![Rc::new(RefCell::new(Value::Number(1.0)))])),
+            "double-clicking empty space in track-header body should open track 1"
+        );
+
+        // 2. Outer track-header area below header_body (when the lane is taller than header_body).
+        let outer_col = header.rect.col + header.rect.width * 0.5;
+        let outer_row = if header_bottom > header_body_bottom + 0.05 {
+            (header_body_bottom + header_bottom) * 0.5
+        } else {
+            header.rect.row + header.rect.height * 0.9
+        };
+        click(&mut editor, outer_col, outer_row);
+        click(&mut editor, outer_col, outer_row);
+        assert_eq!(
+            editor.runtime_mut().eval_str("arr-header-dbl-tracks").unwrap(),
+            Some(Value::List(vec![
+                Rc::new(RefCell::new(Value::Number(1.0))),
+                Rc::new(RefCell::new(Value::Number(1.0))),
+            ])),
+            "double-clicking the outer arrangement track-header container should open track 1"
+        );
+
+        // 3. Color badge child (no own :on-double-click -> bubbles to enclosing header).
+        let badge_col = color_badge.rect.col + color_badge.rect.width * 0.5;
+        let badge_row = color_badge.rect.row + color_badge.rect.height * 0.5;
+        click(&mut editor, badge_col, badge_row);
+        click(&mut editor, badge_col, badge_row);
+        assert_eq!(
+            editor.runtime_mut().eval_str("arr-header-dbl-tracks").unwrap(),
+            Some(Value::List(vec![
+                Rc::new(RefCell::new(Value::Number(1.0))),
+                Rc::new(RefCell::new(Value::Number(1.0))),
+                Rc::new(RefCell::new(Value::Number(1.0))),
+            ])),
+            "double-clicking the track color badge should bubble to the header double-click"
+        );
+    }
+
+    #[test]
     fn metal_seq_arrangement_pattern_placement_controls_and_dispatch() {
         let mut editor = arrangement_region_editor(2, &[]);
         editor.runtime_mut().register_native("seq-arrangement-pattern", |args, _ctx| {
@@ -25828,10 +25928,9 @@ use panel_kinds_seed::*;
         seed_kind_cells(&mut editor, 1, &[1, 2]);
         editor.refresh_runtime_side_effects();
         let layout = editor.widget_layout().unwrap();
+        // The Place button and its pattern dropdown are gone; Cmd+P places.
         for key in ["/arr-place-pattern", "/arr-placement-pattern"] {
-            let node = find_layout_node_by_stable_key_suffix(&layout, key).expect("placement control");
-            assert!(node.rect.width.is_finite() && node.rect.width > 0.0);
-            assert!(node.rect.height.is_finite() && node.rect.height > 0.0);
+            assert!(find_layout_node_by_stable_key_suffix(&layout, key).is_none(), "{key} removed");
         }
         let _ = editor.drain_host_commands();
         for modifiers in [
@@ -26242,6 +26341,202 @@ use panel_kinds_seed::*;
             "eseq.arrangement/track-row-pitch ({pitch}) must match the rendered row \
              pitch ({measured}); update the constant next to the lane heights"
         );
+    }
+
+    /// Arrangement track heights: every track kind (an audio track included)
+    /// starts at the same lane height; dragging a header's bottom separator
+    /// resizes in rounded steps; dragging down to the collapsed height
+    /// collapses the lane (the disclosure flips), and a collapsed lane tells
+    /// its timeline to draw clips as label-only strips.
+    #[test]
+    fn metal_seq_arrangement_track_height_resize_snaps_and_collapses() {
+        let mut editor = arrangement_region_editor(3, &[]);
+        {
+            let rt = editor.runtime_mut();
+            let id = kind_track(rt, 1);
+            set_field(rt, id, "instrument-type", Value::String("audio".into()));
+            rt.run_reactive_cycle();
+        }
+        editor.refresh_runtime_side_effects();
+        let num = |editor: &mut eseqlisp::Editor, src: &str| match editor
+            .runtime_mut()
+            .eval_str(src)
+            .expect("evaluates")
+        {
+            Some(Value::Number(n)) => n,
+            other => panic!("{src} -> {other:?}"),
+        };
+        let truthy = |editor: &mut eseqlisp::Editor, src: &str| {
+            matches!(editor.runtime_mut().eval_str(src).expect("evaluates"), Some(Value::Bool(true)))
+        };
+        let lane_of = |layout: &eseqlisp::layout::LayoutNode, i: usize| {
+            let container = find_layout_node_by_stable_key_suffix(layout, &format!("/track-lane-{i}"))
+                .expect("track lane container");
+            find_layout_node_by_widget_type(container, "timeline").expect("timeline").clone()
+        };
+        let default_height = num(&mut editor, "eseq.arrangement/track-row-pitch");
+        let collapsed_height = num(&mut editor, "eseq.arrangement/collapsed-lane-height");
+        let layout = editor.widget_layout().unwrap();
+        for i in 0..3 {
+            let lane = lane_of(&layout, i);
+            assert!((lane.rect.height as f64 - default_height).abs() < 0.01,
+                "track {i} lane height {} != default {default_height}", lane.rect.height);
+            let header = find_layout_node_by_stable_key_suffix(&layout, &format!("/track-header-{i}"))
+                .expect("track header");
+            assert!((header.rect.height - lane.rect.height).abs() < 0.01,
+                "track {i} header must match its lane height");
+        }
+
+        let drag_bottom_edge = |editor: &mut eseqlisp::Editor, delta_rows: f32| {
+            let layout = editor.widget_layout().unwrap();
+            let handle = find_layout_node_by_stable_key_suffix(&layout, "/arr-lane-resize-0-bottom")
+                .expect("bottom separator resize handle");
+            assert_eq!(handle.props.get("cursor"), Some(&Value::Keyword("ns-resize".into())));
+            let col = handle.rect.col + handle.rect.width * 0.5;
+            let row = handle.rect.row + handle.rect.height * 0.5;
+            let left = crossterm::event::MouseButton::Left;
+            for (kind, r) in [
+                (crossterm::event::MouseEventKind::Down(left), row),
+                (crossterm::event::MouseEventKind::Drag(left), row + delta_rows * 0.5),
+                (crossterm::event::MouseEventKind::Drag(left), row + delta_rows),
+                (crossterm::event::MouseEventKind::Up(left), row + delta_rows),
+            ] {
+                editor.handle_mouse_precise(crossterm::event::MouseEvent {
+                    kind, column: col as u16, row: r.max(0.0) as u16,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                }, 0, 0, 96, 40, col, r.max(0.0));
+                editor.refresh_runtime_side_effects();
+            }
+        };
+        let height0 = |editor: &mut eseqlisp::Editor| {
+            num(editor, "(eseq.arrangement/lane-height-for (eseq.kinds/track 0))")
+        };
+        let collapsed0 = |editor: &mut eseqlisp::Editor| {
+            truthy(editor, "(eseq.arrangement/lane-collapsed? (eseq.kinds/track 0))")
+        };
+
+        // 4.0 + 2.6 = 6.6 snaps onto the 0.75-cell ladder from 1.75: 6.25.
+        drag_bottom_edge(&mut editor, 2.6);
+        assert!((height0(&mut editor) - 6.25).abs() < 1e-6, "snapped to {}", height0(&mut editor));
+        assert!(!collapsed0(&mut editor));
+        let layout = editor.widget_layout().unwrap();
+        assert!((lane_of(&layout, 0).rect.height - 6.25).abs() < 0.01, "lane follows the drag");
+        assert!((lane_of(&layout, 1).rect.height as f64 - default_height).abs() < 0.01,
+            "other tracks keep their height");
+
+        // Dragging past the minimum collapses the lane.
+        drag_bottom_edge(&mut editor, -20.0);
+        assert!(collapsed0(&mut editor), "minimum height toggles the collapse");
+        assert!((height0(&mut editor) - collapsed_height).abs() < 1e-6);
+        let layout = editor.widget_layout().unwrap();
+        let lane = lane_of(&layout, 0);
+        assert!((lane.rect.height as f64 - collapsed_height).abs() < 0.01);
+        assert_eq!(lane.props.get("collapsed"), Some(&Value::Bool(true)),
+            "a collapsed lane draws label-only clips");
+        let toggle = find_layout_node_by_stable_key_suffix(&layout, "/arr-lane-collapse-0").unwrap();
+
+        // The disclosure expands back to the height the lane had before the
+        // drag collapsed it.
+        let callback = toggle.props.get("on-click").expect("disclosure on-click").clone();
+        editor.runtime_mut().invoke(callback, vec![Value::Nil]).unwrap();
+        editor.refresh_runtime_side_effects();
+        assert!(!collapsed0(&mut editor));
+        assert!((height0(&mut editor) - 6.25).abs() < 1e-6, "restored {}", height0(&mut editor));
+    }
+
+    /// Arrangement lane collapse and height ride the project's views state
+    /// (`eseq.views/saved-state`, key "eseq.arrangement.lanes"): they survive
+    /// the print/read-back a save and open go through, and a new project
+    /// (nil) resets every lane to the default.
+    #[test]
+    fn metal_seq_arrangement_lane_heights_save_and_restore_with_the_project() {
+        let mut editor = arrangement_region_editor(3, &[]);
+        let num = |editor: &mut eseqlisp::Editor, src: &str| match editor
+            .runtime_mut()
+            .eval_str(src)
+            .expect("evaluates")
+        {
+            Some(Value::Number(n)) => n,
+            other => panic!("{src} -> {other:?}"),
+        };
+        let height = |editor: &mut eseqlisp::Editor, i: usize| {
+            num(editor, &format!("(eseq.arrangement/lane-height-for (eseq.kinds/track {i}))"))
+        };
+        let default_height = num(&mut editor, "eseq.arrangement/track-row-pitch");
+        let collapsed_height = num(&mut editor, "eseq.arrangement/collapsed-lane-height");
+
+        // Collapse track 0 with its disclosure; resize track 2 as a drag does.
+        let layout = editor.widget_layout().unwrap();
+        let toggle = find_layout_node_by_stable_key_suffix(&layout, "/arr-lane-collapse-0").unwrap();
+        let callback = toggle.props.get("on-click").unwrap().clone();
+        editor.runtime_mut().invoke(callback, vec![Value::Nil]).unwrap();
+        editor
+            .runtime_mut()
+            .eval_str(
+                "(let ((t (eseq.kinds/track 2)) \
+                       (s (eseq.arrangement/lane-resize-start t))) \
+                   (eseq.arrangement/resize-lane! t (get s :start) (get s :restore) 3))",
+            )
+            .expect("resize track 2");
+        assert!((height(&mut editor, 0) - collapsed_height).abs() < 1e-6);
+        assert!((height(&mut editor, 2) - 7.0).abs() < 1e-6, "got {}", height(&mut editor, 2));
+
+        // Save as the host does: printed into ProjectFile::views.
+        let saved = editor.runtime_mut().eval_str("(eseq.views/saved-state)").unwrap().unwrap();
+        let printed = eseqlisp::vm::format_lisp_value(&saved);
+        assert!(printed.contains("eseq.arrangement.lanes"), "lanes are in the saved state: {printed}");
+
+        // A new project: every lane back to the default.
+        editor.runtime_mut().eval_str("(eseq.views/restore-state nil)").unwrap();
+        editor.refresh_runtime_side_effects();
+        for i in 0..3 {
+            assert!((height(&mut editor, i) - default_height).abs() < 1e-6,
+                "track {i} resets for a new project, got {}", height(&mut editor, i));
+        }
+
+        // Reopen the saved project.
+        editor
+            .runtime_mut()
+            .eval_str(&format!("(eseq.views/restore-state '{printed})"))
+            .unwrap();
+        editor.refresh_runtime_side_effects();
+        assert!((height(&mut editor, 0) - collapsed_height).abs() < 1e-6, "collapse restored");
+        assert!((height(&mut editor, 1) - default_height).abs() < 1e-6);
+        assert!((height(&mut editor, 2) - 7.0).abs() < 1e-6, "height restored");
+        let layout = editor.widget_layout().unwrap();
+        let lane = find_layout_node_by_widget_type(
+            find_layout_node_by_stable_key_suffix(&layout, "/track-lane-2").unwrap(),
+            "timeline",
+        )
+        .unwrap();
+        assert!((lane.rect.height as f64 - 7.0).abs() < 0.01, "the restored height lays out");
+
+        // Uncollapsing restores the height the lane had before (the default).
+        let toggle = find_layout_node_by_stable_key_suffix(&layout, "/arr-lane-collapse-0").unwrap();
+        let callback = toggle.props.get("on-click").unwrap().clone();
+        editor.runtime_mut().invoke(callback, vec![Value::Nil]).unwrap();
+        assert!((height(&mut editor, 0) - default_height).abs() < 1e-6);
+
+        // A default lane drag-collapsed and dragged back onto the default
+        // keeps height 0 (follows the default), never a pinned custom height.
+        let stored = |editor: &mut eseqlisp::Editor| {
+            num(editor, "(let ((h (eseq.arrangement/arr-lane 1))) h.height)")
+        };
+        let drag = |editor: &mut eseqlisp::Editor, rows: f64| {
+            editor
+                .runtime_mut()
+                .eval_str(&format!(
+                    "(let ((t (eseq.kinds/track 1)) (s (eseq.arrangement/lane-resize-start t))) \
+                       (eseq.arrangement/resize-lane! t (get s :start) (get s :restore) {rows}))"
+                ))
+                .expect("resize track 1");
+        };
+        drag(&mut editor, -20.0);
+        assert!((height(&mut editor, 1) - collapsed_height).abs() < 1e-6);
+        assert_eq!(stored(&mut editor), 0.0, "collapsing a default lane keeps it on the default");
+        drag(&mut editor, default_height - collapsed_height);
+        assert!((height(&mut editor, 1) - default_height).abs() < 1e-6);
+        assert_eq!(stored(&mut editor), 0.0, "a snap onto the default stores the default");
     }
 
     /// Ordinal <-> track mapping for a cross-track region drag (region spec
@@ -26867,6 +27162,28 @@ use panel_kinds_seed::*;
             read(&mut editor, "(len (eseq.arrangement/lane-selection 1))"),
             Value::Number(0.0),
             "and drops the clip selection"
+        );
+    }
+
+    #[test]
+    fn metal_seq_arrangement_track_scroll_disables_edge_fade() {
+        let editor = arrangement_region_editor(5, &[]);
+        let layout = editor.widget_layout().expect("arrangement layout");
+        let scroll = find_layout_node_by_stable_key_suffix(&layout, "/track-scroll")
+            .expect("arrangement track-scroll container");
+        assert_eq!(scroll.widget_type, "scroll");
+        assert!(
+            scroll.rect.width.is_finite()
+                && scroll.rect.width > 0.0
+                && scroll.rect.height.is_finite()
+                && scroll.rect.height > 0.0,
+            "track-scroll must measure to a finite nonzero rect: {:?}",
+            scroll.rect
+        );
+        assert_eq!(
+            scroll.props.get("edge-fade"),
+            Some(&Value::Bool(false)),
+            "arrangement track-scroll must opt out of scroll edge fade"
         );
     }
 

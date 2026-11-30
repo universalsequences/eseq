@@ -304,7 +304,7 @@ name) (label detail :color :dim)))"
             "overlay", "selected", "selected-background-color", "selected-border-color", "muted",
             "muted-background-color", "muted-border-color", "drop-hover-background-color",
             "drop-hover-border-color", "drag-type", "drag-payload", "drag-modifier",
-            "capture-pointer", "hidden-drag", "focusable", "focus-decoration", "focus-color",
+            "capture-pointer", "hidden-drag", "cursor", "focusable", "focus-decoration", "focus-color",
             "key", "on-click", "on-right-click",
             "on-double-click", "on-drag", "on-drop", "on-mouse-down", "on-mouse-up",
             "drop-types", "drop-meta", "macro-owned", "plock-any",
@@ -533,6 +533,18 @@ name) (label detail :color :dim)))"
                 )))
             }
             _ => super::FocusDecoration::None,
+        }
+    }
+
+    fn cursor(&self, node: &LayoutNode, _local_col: f32, _local_row: f32) -> super::WidgetCursor {
+        match node.props.get("cursor") {
+            Some(Value::Keyword(kind) | Value::String(kind)) => match kind.as_str() {
+                "ns-resize" => super::WidgetCursor::NsResize,
+                "ew-resize" => super::WidgetCursor::EwResize,
+                "grab" => super::WidgetCursor::Grab,
+                _ => super::WidgetCursor::Default,
+            },
+            _ => super::WidgetCursor::Default,
         }
     }
 

@@ -58,14 +58,14 @@ Two other things hand every track back. Ending a recording pass in the arrangeme
 
 Press Tab to switch between the session view and the arrangement view. The two view buttons at the right end of the transport and **View > Arrangement** do the same.
 
-![The arrangement view. At the top left are Place, the pattern selector and the starting scene. The shaded band in the ruler marks the arrangement's length; the scene lane and the track lanes sit below it.](images/arrangement.png)
+![The arrangement view. The shaded band in the ruler marks the arrangement's length; the scene lane and the track lanes sit below it.](images/arrangement.png)
 
 The view has these parts, from top to bottom:
 
-- **Place**, the pattern selector beside it, and the starting-scene menu. These are described in the sections below.
 - The ruler, numbered in bars. The shaded band shows the arrangement's length; drag its right end to change the end. The end cannot be moved before the last clip or onto the last scene marker.
-- The scene lane.
+- The scene lane, labeled **Scenes**, and below it the **Scene pushes** lane, which shows recorded scene pushes.
 - One row per track, in the same order as the sequencer. The header on the left is the same as in the session view: the record-arm circle, the numbered mute button, **S** for solo, the track name and a volume control. Collapsed tracks are hidden here too. Drag a track's name onto another track's header to move it; see "Reordering tracks" in [Step sequencer](sequencer-tour).
+  Every track starts at the same height. Drag the line between two track headers to make the upper track taller or shorter; the height moves in small fixed steps. Drag it all the way down to collapse the track, the same as its collapse button: a collapsed track shows each clip as a strip with just its name, without the notes or waveform inside. The collapse button brings back the height the track had before. Heights and collapsed tracks are saved with the project.
 - **Drop sounds here to add a track**, a drop target for a sample, an instrument or a Sound.
 - A second ruler at the bottom.
 
@@ -83,20 +83,19 @@ Edits snap to a grid that follows the zoom level, and moved or resized clip edge
 
 ## Placing patterns
 
-**Place** puts one full cycle of a pattern on a track lane.
+Place mode puts one full cycle of a pattern on a track lane.
 
 1. Select the track.
-2. Choose a pattern in the selector beside **Place**. If you choose nothing, the selector shows the pattern the track is currently playing.
-3. Click **Place**, or press Command-P. The button lights, and a preview of the pattern follows the pointer in each lane.
-4. Click in a lane where the clip should start. Each track places its own current pattern, or the one chosen in the selector. Place mode stays on, so you can keep clicking.
-5. Press Command-P, click **Place**, or press Escape to leave place mode.
+2. Press Command-P. A preview of the track's current pattern follows the pointer in each lane.
+3. Click in a lane where the clip should start. Each track places its own current pattern. Place mode stays on, so you can keep clicking.
+4. Press Command-P again, or press Escape, to leave place mode.
 
-The new clip is exactly one cycle of the pattern long, and it starts at the pattern's first step. Place never overwrites: if the cycle would overlap an existing clip, the placement is refused. Make room first, or lengthen a clip that is already there.
+The new clip is exactly one cycle of the pattern long, and it starts at the pattern's first step. Placing never overwrites: if the cycle would overlap an existing clip, the placement is refused. Make room first, or lengthen a clip that is already there.
 
 There are two other ways to place a pattern:
 
 - Drag a pattern cell from the track's mixer strip onto the same track's lane. The clip starts at the bar where you drop it.
-- Right-click empty space in a lane and choose **Insert Pattern** *n* **here**, where *n* is the pattern shown in the selector.
+- Right-click empty space in a lane and choose **Insert Pattern** *n* **here**, where *n* is the track's current pattern.
 
 To swap the source of an existing clip, right-click it and choose a pattern from **Change Pattern**. The clip keeps its position and length.
 
@@ -139,7 +138,6 @@ Note: paste and duplicate treat the two kinds of source differently. A pasted pa
 
 Scene markers are placed and edited in the scene lane:
 
-- **Set starting scene**, below **Place**, sets the marker at bar 1. Once set, it reads **Start:** followed by the scene.
 - Right-click the scene lane and choose a scene from **Set Scene Here**. The marker lands on the bar you clicked. Past the end, this extends the arrangement to the next bar line.
 - Double-click empty space in the scene lane to set the current scene there.
 - Drag a scene's button from the transport onto any lane. The marker lands on the bar under the pointer. Dropping at or past the end moves the end to four bars after the drop point.
@@ -157,7 +155,7 @@ A clip written by Place Scene Patterns starts at the point its pattern would hav
 This example continues the project from [The eseq concept](concepts): four tracks (Kick, Hat, Bass, Keys), a reverb on Bus A, and two scenes. Scene 1 plays each track's first pattern with a long reverb. Scene 2 has busier hats, a brighter bass and a short reverb, and it shares the Keys 1 pattern with scene 1.
 
 1. Press Tab to open the arrangement view. The arrangement is empty and 16 bars long.
-2. Choose Scene 1 in **Set starting scene**.
+2. Right-click the scene lane at bar 1 and choose Scene 1 from **Set Scene Here**.
 3. Drag the transport's scene 2 button onto the scene lane at bar 9. The scene lane now reads Scene 1 for bars 1–8 and Scene 2 for bars 9–16. The track lanes are still empty, so Play at this point gives silence: the markers recall state but place no notes.
 4. Right-click the Scene 1 span and choose **Place Scene Patterns**. Do the same on the Scene 2 span.
 5. Click the title bar of the Kick clip at bar 1 and drag its left edge to bar 5.
