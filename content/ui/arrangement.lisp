@@ -42,7 +42,7 @@
 (import eseq.gestures :refer (drag-gesture))
 (import eseq.view-kit :refer (open-menu! menu-of nothing listed? index-of rgb-part))
 (import eseq.kinds :refer (track tracks ordered-tracks track-order groups scenes banks song transport selection project
-                           select-region! clear-region!))
+                           select-region! clear-region! fork-sound!))
 
 (export arr-view
         arr-select
@@ -2015,6 +2015,13 @@
   (host-command "arrangement-scene-insert"
     (dict :beat beat :scene s.index :place-patterns true)))
 
+;; Close the clip menu, then run (f) if track t and its clip c still exist
+;; (a menu stays open across edits that can delete either).
+(def with-menu-clip (t c f)
+  (do
+    (set! arr-pattern-menu.open false)
+    (when (and (listed? t (tracks)) (listed? c t.clips))
+      (f))))
 
 (def open-scene-menu (event)
   (cancel-placement)
@@ -2200,12 +2207,28 @@
                   (when (listed? t (tracks))
                     (rack-member-delete t.index item))))))
       (if (not (= c nil))
-        (list
-          (menu-item "Change Pattern" :key "arr-change-pattern"
-            (each (if (= t nil) '() t.cells) |cell|
-              (menu-item (pattern-label cell.pid) :key (str "arr-change-pattern-" cell.pid)
-                :checked (= c.cell cell)
-                :on-select |event| (change-clip-pattern c cell)))))
+        (if (>= c.take 0)
+          (list
+            (menu-item "Fork Sound" :key "arr-take-fork-sound"
+              :on-select |event|
+                (with-menu-clip t c (lambda ()
+                  (do (set! song.bound-clip c)
+                      (fork-sound! t :target "take" :id c.take)))))
+            (menu-item "Sound Palette…" :key "arr-take-sound-palette"
+              :on-select |event|
+                (with-menu-clip t c (lambda ()
+                  (do (set! song.bound-clip c)
+                      (eseq.sound-palette/open-for-clip t c))))))
+          (list
+            (menu-item "Change Pattern" :key "arr-change-pattern"
+              (each (if (= t nil) '() t.cells) |cell|
+                (menu-item (pattern-label cell.pid) :key (str "arr-change-pattern-" cell.pid)
+                  :checked (= c.cell cell)
+                  :on-select |event| (change-clip-pattern c cell))))
+            (menu-item "Sound Palette…" :key "arr-pattern-sound-palette"
+              :on-select |event|
+                (with-menu-clip t c (lambda ()
+                  (eseq.sound-palette/open-for-clip t c))))))
         (list
           (menu-item "Create empty take here" :key "arr-create-empty-take"
             :on-select |event|

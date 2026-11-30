@@ -1715,6 +1715,19 @@ pub struct TrackParamsSnapshot {
     pub mod_roles: ModInputRoles,
 }
 
+impl TrackParamsSnapshot {
+    /// Take the step-grid fields (`num_steps`, `timebase`, `swing`,
+    /// `swing_resolution`) from `other`, keeping every sound/mixer field.
+    /// They belong to the sequence, so a sound written through a different
+    /// pattern (a bound take, the track's active sound) must not move them.
+    pub fn keep_step_grid_of(&mut self, other: &TrackParamsSnapshot) {
+        self.num_steps = other.num_steps;
+        self.timebase = other.timebase.clone();
+        self.swing = other.swing;
+        self.swing_resolution = other.swing_resolution;
+    }
+}
+
 impl Default for TrackParamsSnapshot {
     fn default() -> Self {
         Self {

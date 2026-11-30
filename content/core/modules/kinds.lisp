@@ -720,6 +720,7 @@
          (banks (list-of bank) :doc "An Instrument Rack slot's banks: those with a scene that plays it; empty when no scene does (unused) and for any other device (docs/rig-spec.md §4 recall)")
          (node-id :int :doc "An effect's graph node (a track chain, bus or drum rack slot effect's), which the effect commands check; 0 while it has none and for any other device")
          (sound-binding :string :doc "A track instrument's bound sound (the header badge): the patch name, else the binding's (Take 2 · bars 0-2, Pattern 2); empty when unbound or for any other device. Computed while observed (an unobserved one reads its last value, empty before)")
+         (sound-binding-color :rgb :doc "A track instrument's bound sound palette color (RGB) for tinting the header Sound badge; falls back to a soft blue when uncolored. Computed while observed alongside sound-binding")
          (meter :any :doc "The device's output meter selector, a device-meter's :source (names the device, not a node); nil for a MIDI effect")
          (modulators (list-of modulator) :doc "An instrument's fixed modulation sources (its descriptor's); empty otherwise")
          (modulator-phase :number :doc "A modulator instrument's envelope phase; 0 for any other device")
@@ -2526,11 +2527,15 @@
 
 ;; Open the sound palette on track t's sounds; target is take, pattern or
 ;; cell (the track's bound sound when nil), id the take or pattern id.
+;; A palette command's payload: track t, with an explicit target
+;; ("take"/"pattern"/"cell" and its id) when one is given.
+(def palette-target-payload (t target id)
+  (if target
+    (dict :track-id t.tid :target-kind target :target-id id)
+    (dict :track-id t.tid)))
+
 (def open-sound-palette! (t &key (target nil) (id nil))
-  (host-command "sound-palette-open"
-    (if target
-      (dict :track-id t.tid :target-kind target :target-id id)
-      (dict :track-id t.tid))))
+  (host-command "sound-palette-open" (palette-target-payload t target id)))
 (def close-sound-palette! () (host-command "sound-palette-close" (dict)))
 
 ;; Make sound s what the palette's target plays (by reference: later edits
@@ -2543,8 +2548,10 @@
   (host-command "sound-apply-with-mix"
     (dict :track-id s.track.tid :patch s.patch-id :mix s.mix-id)))
 
-;; Give track t's palette target its own copy of its current sound.
-(def fork-sound! (t) (host-command "sound-fork" (dict :track-id t.tid)))
+;; Give track t's palette target (or an explicit take/pattern/cell target)
+;; its own copy of its current sound.
+(def fork-sound! (t &key (target nil) (id nil))
+  (host-command "sound-fork" (palette-target-payload t target id)))
 
 ;; Patch Learn's methods and shortlist execution modes (the host checks they
 ;; match its own).

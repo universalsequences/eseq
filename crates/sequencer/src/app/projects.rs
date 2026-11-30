@@ -5359,11 +5359,13 @@ impl App {
             self.effective_sidebar_mode()
         };
 
-        // Track-sound spec §5.3.1: the state's ownership context is a mirror
-        // of the App's view flag. A load can hand us a fresh `SequencerState`
-        // (default `false`), so re-assert before anything reads the masks.
-        self.state
-            .set_arrangement_context(self.arrangement_view_visible);
+        // Track-sound spec §2.10 (v22): older files kept `track_sounds`
+        // dormant outside the arrangement view, so the mirror must load the
+        // current scene's sound, not a stock carrier forked at track-add time.
+        if file_version < crate::project::ACTIVE_TRACK_SOUND_VERSION {
+            self.state
+                .with_scenes_mut(|scenes| scenes.adopt_effective_pattern_sounds());
+        }
         let current_sample_ids = self
             .state
             .restore_current_pattern_from_repository()

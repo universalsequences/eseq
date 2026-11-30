@@ -84,11 +84,6 @@ impl SequencerState {
         // semantics: the latch survives transport stop) — their live grid
         // must not be re-launched from the scene until the latch clears.
         let latched = self.song_manual_latch_mask();
-        // Read the ownership mask BEFORE `launch_scene` so a lane's held-ness
-        // is decided by the state Play left it in, not by anything the launch
-        // path mutates on the way through. Empty in Seq context — there the
-        // rev-1 behavior returns and every lane resyncs from its cell.
-        let track_owned = self.track_owned_lane_mask();
         let mut scenes = self.pattern.scenes.lock().unwrap();
         // The latch survives the stop, and so must its override pin:
         // `launch_scene` clears every override, but a latched lane that
@@ -116,19 +111,6 @@ impl SequencerState {
             if latched >> track.min(63) & 1 == 1 {
                 continue;
             }
-            // Held like a latched lane (track-sound spec §2.2.2/§2.3, rev 4):
-            // in ARRANGEMENT context the lane's owner is the track sound, so
-            // `restore_to` would push a cell's sound the user never heard over
-            // the one they did (the audible snap at Stop). Restore the owner
-            // instead and leave the cell unlaunched (dot off), so the binding
-            // keeps resolving the track sound until an explicit launch or a
-            // switch to Seq view re-installs the cell. Holding IS restoring
-            // the owner here: §2.8's invariant says the mirror already holds
-            // the track sound on a track-owned lane, so touching it would
-            // only risk clobbering a live edit the next save-back owes to it.
-            if track_owned >> track.min(63) & 1 == 1 {
-                continue;
-            }
             match data {
                 Some(data) => {
                     data.restore_to(self, track);
@@ -137,6 +119,17 @@ impl SequencerState {
                 None => {
                     self.clear_live_track_note_content(track);
                     self.set_scene_silenced(track, true);
+                }
+            }
+            // View-independent active sound (§2.10): Stop restores the current
+            // scene cell's note grid above, while preserving the track's own
+            // `active_sound` (`track_sounds[track]`) in the device mirror so
+            // stopping playback never snaps an explicitly forked sound back to
+            // an older scene. When `track_sounds[track]` shares refs with the
+            // cell (the common case), `restore_to` above already installed it.
+            if scenes.track_sound_diverges_from_effective(track) {
+                if let Some(active) = scenes.track_sound_data(track) {
+                    active.restore_device_state_to(self, track);
                 }
             }
         }
@@ -260,6 +253,9 @@ impl SequencerState {
 
             let started = Instant::now();
             let launched = scenes.launch_scene(scene_idx)?;
+            // Explicit scene launch updates every track's active sound to the
+            // launched scene's sounds (§2.10).
+            scenes.sync_all_track_sounds_to_effective();
             profile.launch_scene_data = started.elapsed();
 
             let started = Instant::now();
@@ -269,9 +265,13 @@ impl SequencerState {
                     self.set_scene_silenced(track, false);
                 } else {
                     // No pattern in this scene (bare/cleared cell): present
-                    // an empty step grid, not the previous scene's notes.
+                    // an empty step grid, not the previous scene's notes, and
+                    // keep the mirror synced with the cell's active sound.
                     self.clear_live_track_note_content(track);
                     self.set_scene_silenced(track, true);
+                    if let Some(active) = scenes.track_sound_data(track) {
+                        active.restore_device_state_to(self, track);
+                    }
                 }
             }
             profile.restore_tracks = started.elapsed();
@@ -385,7 +385,11 @@ impl SequencerState {
             if !scenes.save_scene_snapshot_masked(current_scene, current_snapshot, save_masks.0, save_masks.1, save_masks.2) {
                 return false;
             }
-            scenes.launch_track_pattern(track, pattern_id)
+            let launched = scenes.launch_track_pattern(track, pattern_id);
+            if launched.is_some() {
+                scenes.sync_track_sound_to_effective(track);
+            }
+            launched
         };
         let Some(data) = launched else {
             return false;
@@ -498,7 +502,13 @@ impl SequencerState {
             if !scenes.save_scene_snapshot_masked(current_scene, current_snapshot, save_masks.0, save_masks.1, save_masks.2) {
                 return false;
             }
-            scenes.launch_scene_tracks(scene, tracks)
+            let launched = scenes.launch_scene_tracks(scene, tracks);
+            if launched.is_some() {
+                for &track in tracks {
+                    scenes.sync_track_sound_to_effective(track);
+                }
+            }
+            launched
         };
         let Some(launched) = launched else {
             return false;
@@ -1794,6 +1804,7 @@ impl SequencerState {
             let launched = scenes
                 .launch_scene(new_idx)
                 .ok_or_else(|| "Could not launch the replacement scene".to_string())?;
+            scenes.sync_all_track_sounds_to_effective();
             for (track, data) in launched.into_iter().enumerate() {
                 if let Some(data) = data {
                     data.restore_to(self, track);

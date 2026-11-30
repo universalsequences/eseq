@@ -1107,6 +1107,7 @@ pub(super) fn handle(
                     if new_idx != old_scene_count {
                         app.handle_scene_reordered(old_scene_count, new_idx);
                     }
+                    app.set_song_clip_selection(None);
                     app.graph_controller().sync_current_pattern_mod_routes();
                     // ProjectScenes::new_scene_in_bank cloned the source
                     // scene's bus pattern before inserting it. Re-reading by

@@ -1,6 +1,6 @@
 # Track Sound Binding — bare lanes, sticky sounds, and intentional arrangement editing
 
-Status: DESIGN (rev 4, 2026-08-06). Direction confirmed with user.
+Status: DESIGN (rev 6, 2026-11-29). Direction confirmed with user.
 Rev 2: rule 3a's predicate changes from *cell existence* to *cell audibility*
 (§2.2.1) after symptom 6 was reproduced on a lane that is timeline-bare but
 still owns session cells. Matching edits in §2.3 (resync hold, save-back).
@@ -10,13 +10,18 @@ palette clone, user-confirmed UX). §3's "frozen per-take" layer is amended
 accordingly. The reload flip-flop (symptom 7) is therefore NOT a sharing bug
 but a broken invariant: a seam rebuilt the mirror without installing the
 track sound (§2.8).
-Rev 4 (user-designed): ownership is **view-keyed** (§2.2.2), replacing
-§2.2.1's `scene_silenced` predicate. Symptom 8 showed that ANY
-transport-history-derived predicate mis-targets edits made while stopped;
-the durable intent signal is the view the user is standing in. Arrangement
-view → the track owns the sound (rules 1/2 excepted); Seq view → pure
-scene+pattern world. Adds §2.9 (view-switch seam + track-param
-write-through) and §5.3 (build delta).
+Rev 4 (user-designed — SUPERSEDED by rev 6): ownership was **view-keyed**
+(§2.2.2), replacing §2.2.1's `scene_silenced` predicate.
+Rev 6 (user-designed, 2026-11-29): **view-independent active sound** (§2.10,
+superseding §2.2.2 and §2.9's view-switch mirror swap). Switching views
+(Session ↔ Arrangement) is a pure camera change and NEVER changes the loaded
+sound. New tracks share Scene 1's `(Patch, Mix)` instead of eagerly forking a
+second disconnected default `track_sound`. `track_sounds[track]` becomes the
+track's **active sound pointer**, updated only on explicit musical intent
+(track creation, scene create, scene/pattern launch, or palette Apply/Fork).
+`New Scene` keeps eager per-track forking (Max/MSP / Autechre rig-variation
+workflow). Take clips gain a right-click **Fork Sound** action, and the
+instrument header displays a compact always-visible Sound chip.
 Builds on: `docs/takes-and-additive-arrangement-recording-spec.md` (§16 sound binding),
 `docs/unified-transport-spec.md`, Sounds S1–S3 (pool Patch/Mix entities, palette UI).
 
@@ -169,7 +174,7 @@ cell genuinely becomes the monitor, so rules 2/3a bind to it, recording stamps
 it, and everything agrees. Launch is exactly the gesture that says "scenes
 again, please."
 
-#### 2.2.2 View-keyed ownership (rev 4, user-designed)
+#### 2.2.2 View-keyed ownership (rev 4, user-designed) — SUPERSEDED by §2.10
 
 **The view the user is standing in IS the intent signal.** No inference from
 deletion history, playback history, cursor position, or cell existence — all
@@ -320,6 +325,13 @@ each track's sound by cloning the refs of the first resolving cell
 (scene-0-first scan), else mint a fresh default Patch. No project rewrite pass;
 the field serializes forward on next save.
 
+*Rev 6 (§2.10):* seeding SHARES those refs instead of cloning them (the current
+scene's cell first, then the scene-0-first scan, then the newest take). Files
+below v22 kept the track sound dormant outside the arrangement view, usually a
+stock fork from track-add time, so the loader points each track's sound at its
+current scene's resolving pattern before installing the mirror
+(`ProjectScenes::adopt_effective_pattern_sounds`); bare lanes keep theirs.
+
 ### 2.7 Identity and mirror move together
 
 With §2.2–2.3, the Play/Stop split disappears for bare lanes: Play has nothing
@@ -411,7 +423,7 @@ is written into the shared track-sound entities (the first-Play-after-
 recording poisoning). Every capture→release→save trio reads
 `masked_save_masks()` before the release.
 
-### 2.9 View switching and write-through (rev 4)
+### 2.9 View switching and write-through (rev 4) — view swap SUPERSEDED by §2.10
 
 **The view switch is a first-class mirror seam** — the one place ownership
 legitimately changes wholesale, so it must move edits out and owners in, in
@@ -442,6 +454,106 @@ With §2.2.2 + §2.9, the §2.8 invariant simplifies to: **the mirror always
 holds the current owner per resolution**, and the seam inventory's fixes
 (load, borrow-release, punch-in template) survive re-keyed — each installs
 or clones "the owner", which in arrangement view is the track sound.
+
+### 2.10 View-independent active sound (rev 6, supersedes §2.2.2 & §2.9 view swap)
+
+Symptom 9 (reported 2026-11-28): open the app (starts in Session view), add an
+instrument (`modal-sitar`) and FX, sculpt the sound, switch to Arrangement view,
+and hit Record → the synth silently snaps back to stock defaults and the take
+records the boring default patch.
+
+Root causes in rev 4:
+1. `seed_track_sound` eagerly **forked** a separate `Patch 2` for `track_sound`
+   when a track was added, leaving `Patch 2` frozen at stock defaults while all
+   Session edits went to Scene 1's `Patch 1`.
+2. View-keyed ownership (`§2.2.2` / `§2.9`) installed `track_sound` into the
+   live mirror on `Session → Arrangement`, turning a tab switch into an
+   involuntary patch change.
+
+**Core rule:** Switching views (`Session ↔ Arrangement`) is a **pure camera
+change** — it never changes the loaded sound, never wipes the mirror, and never
+deselects a bound clip's sound.
+
+#### Model
+
+Every track's `TrackSoundPool` is a per-track bank of sound slots (`Patch 1`,
+`Patch 2`, …). Scenes, patterns, takes, and the track's own `track_sounds[track]`
+carrier (`active_sound`) simply hold `(PatchId, MixId)` refs into that pool.
+
+- **No eager fork on track creation / seeding.** `seed_track_sound` **shares**
+  the current scene's (or scene 0's) cell refs instead of forking them. A fresh
+  track has ONE `(Patch 1, Mix 1)` shared by Scene 1 and `track_sounds[track]`.
+- **Scenes keep auto-forking (`New Scene`).** Creating a new scene still forks
+  per-track sounds (Max/MSP `pattrstorage` / Autechre rig-variation workflow)
+  and updates `track_sounds[track]` to the new scene's forked refs.
+- **What updates `track_sounds[track]` (`active_sound`):**
+  1. **Track creation / seeding** → shares Scene 1's refs.
+  2. **New Scene (`new_scene_in_bank`)** → syncs all tracks to the new scene's
+     effective refs (and clears `song_clip_selection` at the App seam).
+  3. **Explicit scene / pattern launch** (`launch_scene`, `launch_scene_tracks`,
+     `launch_track_pattern`, `delete_current_scene`) → syncs launched track(s)
+     to their newly effective refs, and clears `song_clip_selection` on those
+     tracks. *(Transport Stop's internal `resync_live_grid_to_current_scene` is
+     NOT a user launch and NEVER overwrites `track_sounds`.)*
+  4. **Sound Palette `Apply` / `Fork`** on a track-level target (`Cell`) →
+     updates `track_sounds[track]` (in Session view, also updates the effective
+     scene cell so "make Scene 2 share Scene 1's patch" still works).
+- **What NEVER updates `track_sounds[track]`:**
+  - Switching views (`Session ↔ Arrangement`).
+  - Song playback passing over clips, or pressing Play / Stop (preroll over
+    earlier clips never clobbers a sound the user chose or forked).
+  - Selecting or deselecting a timeline clip (Rule 1 remains a temporary borrow).
+
+#### Resolution & Save-back (view-independent)
+
+- **Rule 1 (Selected clip):** `selected_bound_source(track)` no longer gates on
+  `arrangement_view_visible`. A selected Take/Clip stays bound to the devices
+  panel across `Arrangement → Session` until cleared by an explicit scene or
+  pattern launch, clicking empty timeline space, or clicking the Sound chip's
+  clear/palette control. *(Note editors — `EditFocus` in `app/focus.rs` — still
+  return `EditFocus::Live` when `!arrangement_view_visible` so the Session step
+  grid and Session piano roll always edit the current scene's notes.)*
+- **Rule 2 (Audible song clip):** unchanged (with gap-hold).
+- **Rule 3 (`active_sound`):** always `track_sounds[track]`. No
+  `arrangement_context` flag, no `track_owns_its_sound()` view branch.
+  - Device edits, preset loads, and non-structural (sound/mix) track-param edits
+    write through to Rule 1/2's bound pattern, else `track_sounds[track]`
+    (updating the shared Patch/Mix entity in place — never minting a ghost cell).
+  - Structural step-machine track-param edits (`num_steps`, `timebase`, `swing`,
+    `swing_resolution`) always target `ensure_effective_track_pattern` (the scene
+    pattern's `seq` half), never the carrier.
+- **Save-back split (`save_scene_snapshot_masked`):**
+  - Sequence half (`seq`) saves to the resolved scene/override pattern whenever
+    installed (`!(stale && !pinned)`), never minting a cell on a bare lane.
+  - Sound half (`patch`, `mix`) saves to `track_sounds[track]` whenever the lane
+    is neither borrowed nor unpinned-latched (on a pinned latched lane it saves
+    to the pinned pattern's sound refs, which already match `track_sounds`).
+- **Stop resync (`resync_live_grid_to_current_scene`):**
+  - Restores the current scene cell's **sequence half** (notes/chords/steps) for
+    unlatched lanes (blanking on `None`), while restoring `track_sounds[track]`'s
+    **device half** (so Stop never snaps a forked `active_sound` back to an older
+    scene, and never leaves stale arrangement steps in the live grid).
+- **Project load (`restore_current_pattern_from_repository`):**
+  - Restores `current_scene`'s sequence half into the live grid, and installs
+    `track_sounds[track]`'s device half into the live mirror (which matches
+    `current_scene` unless the user explicitly forked).
+
+#### UI affordances
+
+1. **Take clip right-click → `Fork Sound`** (and `Sound Palette…`):
+   - Offered on **Take clips** in `pattern-context-menu` (`arrangement.lisp`).
+     Pattern clips do NOT offer `Fork Sound` (a pattern clip is a reference to a
+     session pattern; variations belong to scenes/`Change Pattern`).
+   - Forking a take clones its `(Patch, Mix)` into a new pool slot, repoints the
+     take to it, and selects the take so the user can immediately tweak its knobs.
+2. **Always-visible instrument header Sound chip:**
+   - Re-enable and polish `instrument-sound-binding-badge` in
+     `instrument-panel.lisp` (and `sampler-panel.lisp`), backed by
+     `device.sound-binding` (invalidated on `sound_binding_epoch` and scenes
+     revision as well as `model_syncs`).
+   - Clicking the chip opens the Sound Palette on that track/binding; when a
+     clip is explicitly selected (Rule 1), a small `×` affordance or any scene
+     launch returns the panel to `active_sound`.
 
 ## 3. Phase 2 — per-clip sound clone (user-requested workflow)
 
@@ -580,3 +692,30 @@ track's instrument descriptor once it exists. Takes recorded under revs 1–3 ma
 (symptom 8's third mechanism); §2.9's install rules stop them from
 poisoning the mirror's owners, but their frozen snapshots stay stock until
 re-recorded or palette-relinked.
+
+### 5.4 Rev 6 build delta
+
+1. `scenes.rs`: share refs in `seed_track_sound`; add `set_track_sound_refs` /
+   `sync_track_sound_to_effective` / `sync_all_track_sounds_to_effective`; sync
+   in `new_scene_in_bank`; split seq vs sound save-back in
+   `save_scene_snapshot_masked`.
+2. `sequencer_state/`: delete `arrangement_context`; simplify
+   `track_owned_lane_mask`, `stale_live_lane_mask`, `mirror_device_pattern_id`,
+   `release_borrowed_lanes`, `resync_live_grid_to_current_scene`, and
+   `restore_current_pattern_from_repository`; sync `track_sounds` in explicit
+   launches (`launch_scene_profiled_with_epoch`, `launch_scene_tracks_with_epoch`,
+   `launch_track_pattern`, `delete_current_scene`); restore live device params
+   on mirror-device undo/redo in `step_edit.rs`.
+3. `app/`: make `set_arrangement_view_visible` a pure camera flag; drop
+   `!arrangement_view_visible` guard from `selected_bound_source` (keep it in
+   `focus.rs::track_edit_focus`); delete `track_owns_its_sound`; clear
+   `song_clip_selection` on affected tracks in `apply_pattern_launch_inner` and
+   scene creation; route structural vs non-structural track-param writes
+   cleanly in `edit.rs`; keep `take_recording.rs` & `sound_palette.rs` aligned.
+4. UI: add `Fork Sound` + `Sound Palette…` to Take clip right-click menu in
+   `arrangement.lisp` (plus `fork-sound!` target support in `kinds.lisp` /
+   `host_commands/song.rs`); re-enable & refresh the Sound chip in
+   `instrument-panel.lisp` / `panel-data.lisp` / `host_kinds/devices.rs`.
+5. Update & add unit tests covering every workflow (Session tweak → Arrangement
+   Take, Scene 1 vs Scene 2 takes, Fork Take → Session camera change → Scene
+   launch → Arrangement Play, preroll preservation, and layout tests).

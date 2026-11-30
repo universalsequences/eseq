@@ -298,14 +298,13 @@ mod tests {
     /// explicit-empty row, no playback history.
     fn stand_in_the_arrangement_view(app: &mut App) {
         app.arrangement_view_visible = true;
-        app.state.set_arrangement_context(true);
         assert!(
             !app.state.is_scene_silenced(0),
-            "rev 4 owns this lane without any transport-derived flag"
+            "active sound owns this lane without any transport-derived flag"
         );
         assert!(
             app.state.effective_track_pattern_id(0).is_some(),
-            "the session cell resolves — it is inert-but-visible, not absent"
+            "the session cell resolves"
         );
     }
 
@@ -388,14 +387,16 @@ mod tests {
         assert_automation(&app);
     }
 
-    /// Track-sound spec §2.2.2 (symptom 8): in arrangement context the cell
-    /// owns nothing, so punch-in stamps the TRACK SOUND even though rule 3a's
-    /// cell resolves and the lane was never silenced. Under rev 2/3 this lane
-    /// took the cursor row's cell sound while the ear followed the mirror.
+    /// Track-sound spec §2.10: when the track's `active_sound` has been
+    /// explicitly forked away from Scene 1's cell, punch-in stamps
+    /// `active_sound` (what the monitor plays) rather than the cell.
     #[test]
     fn punch_in_in_arrangement_context_stamps_the_track_sound_not_the_cell() {
         let (mut app, anchor) = capture_app();
         stand_in_the_arrangement_view(&mut app);
+        // Explicitly fork active_sound away from Scene 1 so divergence is observable.
+        app.palette_fork(0, crate::app::sound_palette::PaletteTarget::Cell)
+            .expect("fork active sound");
         let track_sound = app
             .state
             .with_project_scenes(|scenes| scenes.track_sound_refs(0))
@@ -434,14 +435,15 @@ mod tests {
         );
     }
 
-    /// Track-sound spec §2.3/§2.2.2 (symptom 8): mid-record device tweaks on
-    /// a track-owned lane persist into the TRACK SOUND, and the inert cell's
-    /// entities stay untouched. Under rev 1 the masked save-back skipped the
-    /// lane entirely (stale, but not cell-less) and the edits were dropped.
+    /// Track-sound spec §2.10: mid-record device tweaks persist into the
+    /// track's `active_sound`; when `active_sound` was explicitly forked away
+    /// from the scene cell, the cell's own entities stay untouched.
     #[test]
     fn device_tweaks_in_arrangement_context_persist_into_the_track_sound() {
         let (mut app, _anchor) = capture_app();
         stand_in_the_arrangement_view(&mut app);
+        app.palette_fork(0, crate::app::sound_palette::PaletteTarget::Cell)
+            .expect("fork active sound");
         let cell = app
             .state
             .effective_track_pattern_id(0)
@@ -794,11 +796,15 @@ mod tests {
         );
 
         // Stop-commit: the launch splices into the song rows; the latch ends.
+        // Under rev 6 (§2.10), launching `launch_pattern` repointed
+        // `active_sound` to `launch_pattern`'s refs — so the PREVIOUS take's
+        // shared sound (`carrier_refs`, 0.77) is completely detached and can
+        // never be poisoned by any subsequent save-back!
         app.song_transport_stop().expect("capture stop commits the launch");
         assert_eq!(
             volume_of(&app).to_bits(),
             0.77f32.to_bits(),
-            "the stop's own save is masked — the shared sound survives the stop"
+            "the earlier take's shared sound survives the stop untouched"
         );
         assert_eq!(app.state.song_manual_latch_mask(), 0, "the latch cleared");
         assert_eq!(
@@ -811,16 +817,14 @@ mod tests {
             1,
             "the lane is track-owned again — the claim ended"
         );
-        // The invariant under test: ending the claim reinstalled the OWNER.
         assert_eq!(
             app.state.pattern.track_params[0].get_volume().to_bits(),
-            0.77f32.to_bits(),
-            "ending the latch must reinstall the track sound into the mirror \
-             (§2.8) — a mirror still holding the launch's stock state is what \
-             the next save-back persists into the shared entities"
+            stock_volume.to_bits(),
+            "active_sound followed the explicit pattern launch (§2.10), no audible snap on stop"
         );
 
-        // Any later gesture's save-back must find nothing to poison.
+        // Any later gesture's save-back must still never poison the earlier
+        // take's sound (`carrier_refs`, 0.77).
         app.state.save_current_pattern_snapshot(
             app.tracks.len(),
             &app.graph.track_buffer_ids,
@@ -831,8 +835,7 @@ mod tests {
         assert_eq!(
             volume_of(&app).to_bits(),
             0.77f32.to_bits(),
-            "the subsequent save-back must not write the launch's stock device \
-             state into the shared track-sound entities (§2.8 litmus)"
+            "the subsequent save-back must not poison the earlier take's sound (§2.8/§2.10)"
         );
     }
 
@@ -852,6 +855,10 @@ mod tests {
     fn verification_playback_with_the_take_selected_does_not_poison_the_track_sound() {
         let (mut app, anchor) = capture_app();
         stand_in_the_arrangement_view(&mut app);
+        // Explicitly fork active_sound away from Scene 1's cell so a leak from
+        // the cell's stock volume into the shared take sound would be observable.
+        app.palette_fork(0, crate::app::sound_palette::PaletteTarget::Cell)
+            .expect("fork active sound");
         // "Choose a preset": the carrier entity and the live mirror agree.
         set_track_sound_volume(&mut app, 0.77);
         app.state.pattern.track_params[0].set_volume(0.77);
@@ -1639,12 +1646,9 @@ impl App {
         // SHARED via the bound refs (§17.3), not cloned.
         let bound = self.bound_read_pattern(track);
         let bound_sound = self.bound_sound_refs(track);
-        // §2.4/§2.8/§2.9: with no bound pattern the monitor is whoever OWNS
-        // the lane — the track sound in arrangement context (where recording
-        // happens), the effective cell in Seq context. The frozen chunk
-        // snapshots must clone that, not a stock default (selecting the take
-        // later would audibly revert the lane).
-        let arrangement = self.arrangement_view_visible;
+        // §2.4/§2.10: with no bound pattern the monitor is the track's
+        // `active_sound` (`track_sounds[track]`), view-independently. The
+        // frozen chunk snapshots clone that, never a stock default.
         let template = || {
             let mut data = self
                 .state
@@ -1653,13 +1657,10 @@ impl App {
                     let carrier =
                         || scenes.track_sound_pattern(track).and_then(|id| pool.get(id));
                     let cell = || scenes.effective_track_pattern(track);
-                    bound.and_then(|id| pool.get(id)).or_else(|| {
-                        if arrangement {
-                            carrier().or_else(cell)
-                        } else {
-                            cell().or_else(carrier)
-                        }
-                    })
+                    bound
+                        .and_then(|id| pool.get(id))
+                        .or_else(carrier)
+                        .or_else(cell)
                 })
                 .or_else(|| {
                     PatternSnapshot::new_default(1, &[]).track_pattern_data(0)

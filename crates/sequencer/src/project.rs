@@ -133,7 +133,21 @@ pub use crate::groove::{
 //       and the arrangement's `audio_lanes`/`audio_sources` naming files in
 //       the user-data audio store. Older files have neither. Older builds
 //       cannot parse the track kind, so they refuse the file.
-const PROJECT_FILE_VERSION: u32 = 21;
+//  22 - view-independent active sound (docs/track-sound-binding-spec.md
+//       §2.10): `track_sounds` is the sound every lane's mirror loads with,
+//       in either view. Older files kept it dormant outside the arrangement
+//       view, usually as a stock fork made when the track was added, while
+//       Session edits went to the scene cells. The loader points each
+//       track's sound at its current scene's resolving pattern
+//       (`ProjectScenes::adopt_effective_pattern_sounds`) so those projects
+//       open sounding as they did; bare lanes keep their saved track sound.
+//       Older builds would read the shared sound as dormant again, so they
+//       refuse the file.
+const PROJECT_FILE_VERSION: u32 = 22;
+
+/// The first file version whose `track_sounds` is the lane's loaded sound in
+/// either view (version history entry 22).
+pub const ACTIVE_TRACK_SOUND_VERSION: u32 = 22;
 
 /// The first file version whose rack slots and scenes carry the scene-owned
 /// swap state (version history entry 18).

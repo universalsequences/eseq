@@ -137,12 +137,13 @@ impl App {
     /// exists (16.6 cause 4 — deleting the selected clip falls back without
     /// any explicit unbinding).
     pub(crate) fn selected_bound_source(&self, track: usize) -> Option<BoundSource> {
-        // Dormant while the timeline is off screen (16.6): in the Seq tab
-        // nothing renders the bound clip, so a selection silently owning the
-        // device panel reads as the panel showing the wrong sound. An audio
-        // track never binds a clip's sound: it has one (per-region locks
-        // are a separate layer, bead eseq-a921).
-        if !self.arrangement_view_visible || self.is_audio_track(track) {
+        // View-independent active sound (track-sound spec §2.10): switching
+        // between Arrangement and Session is a pure camera change and does NOT
+        // drop or hide a selected clip's sound binding. An explicit scene or
+        // pattern launch (or clicking empty space / the chip's clear control)
+        // clears it. An audio track never binds a clip's sound: it has one
+        // (per-region locks are a separate layer, bead eseq-a921).
+        if self.is_audio_track(track) {
             return None;
         }
         // Dormant on a latched lane while the song sounds (takes spec 10):
@@ -285,20 +286,15 @@ impl App {
         mask
     }
 
-    /// The track's bound source (16.3). Cheap enough for per-frame reads:
-    /// one scenes lock, no pattern clones.
+    /// The track's bound source (16.3, view-independent since rev 6 §2.10).
+    /// Cheap enough for per-frame reads: one scenes lock, no pattern clones.
+    ///
+    /// Rules 1 (explicit clip selection) and 2 (audible/held arrangement clip)
+    /// claim the lane when present; rule 3 always resolves to the track's own
+    /// `active_sound` (`track_sounds[track]`), represented here as `source:
+    /// None` with `BindingOrigin::Scene` so nothing is borrowed and the live
+    /// mirror IS the active sound.
     pub fn track_sound_binding(&self, track: usize) -> TrackBinding {
-        // Rule 3 is VIEW-KEYED (track-sound spec §2.2.2): in arrangement
-        // context the TRACK owns the sound, so rule 3a sits out entirely —
-        // whatever cells exist are inert-but-visible. Dropping the candidate
-        // keeps the origin `Scene` with no source, and every consumer falls
-        // to the track sound (rule 3b) — what the lane is monitoring. Seq
-        // context is the classic scene+pattern world.
-        let effective = if self.track_owns_its_sound(track) {
-            None
-        } else {
-            self.state.effective_track_pattern_id(track)
-        };
         // An audio track has ONE sound (docs/audio-tracks-spec.md): no row,
         // take or scene cell ever lends it another, so the panel, the edit
         // target and what plays are always the track sound.
@@ -307,14 +303,7 @@ impl App {
         } else {
             self.audible_or_held_lane_source(track)
         };
-        resolve_binding(self.selected_bound_source(track), audible, effective)
-    }
-
-    /// Whether the TRACK owns `track`'s sound (track-sound spec §2.2.2):
-    /// every lane in arrangement context, and an audio track always — it
-    /// has no session sound for a scene cell to own.
-    pub(crate) fn track_owns_its_sound(&self, track: usize) -> bool {
-        self.arrangement_view_visible || self.is_audio_track(track)
+        resolve_binding(self.selected_bound_source(track), audible, None)
     }
 
     /// Every pool pattern referencing the bound source's sound: one id for
@@ -349,18 +338,14 @@ impl App {
         }
     }
 
-    /// The bound source's sound (§17.2): the `(patch_ref, mix_ref)` pair the
-    /// binding resolves to. Rule 3 splits on a bare lane (track-sound spec
-    /// §2.2): the effective scene pattern's refs when the cell (or override)
-    /// actually resolves a pattern — rule 3a — else the TRACK SOUND's — rule
-    /// 3b. Always resolves ("no steps" never means "no sound"), so this is
-    /// `None` only for an out-of-range track.
+    /// The bound source's sound (§17.2 / §2.10): the `(patch_ref, mix_ref)`
+    /// pair the binding resolves to. Rules 1/2 read the selected or audible
+    /// clip/take's refs; rule 3 always reads the track's `active_sound`
+    /// (`track_sounds[track]`), falling back to `effective_sound_refs` only
+    /// if the carrier is absent. Always resolves ("no steps" never means "no
+    /// sound"), so this is `None` only for an out-of-range track.
     pub(crate) fn bound_sound_refs(&self, track: usize) -> Option<SoundRefs> {
         let source = self.track_sound_binding(track).source;
-        // §2.2.2 (rev 4): the cell-refs fallback is rule 3a by another name,
-        // so it obeys the same view rule — in arrangement context the
-        // `track_sound_refs` fallback below supplies the owner instead.
-        let arrangement = self.track_owns_its_sound(track);
         self.state.with_project_scenes(|scenes| {
             let from_source = match source {
                 Some(BoundSource::Take(id)) => scenes
@@ -375,14 +360,6 @@ impl App {
                 None => None,
             };
             from_source
-                .or_else(|| {
-                    if arrangement {
-                        return None;
-                    }
-                    scenes
-                        .effective_pattern_id(track)
-                        .and_then(|id| scenes.track_pools.get(track)?.refs(id))
-                })
                 .or_else(|| scenes.track_sound_refs(track))
                 .or_else(|| scenes.effective_sound_refs(track))
         })
@@ -437,62 +414,15 @@ impl App {
         Some((bar(first), bar((last - 1e-9).max(first))))
     }
 
-    /// Follow the arrangement view on/off screen (16.6 dormancy). Called
-    /// from the reactive tick before the bindings resolve; re-resolves only
-    /// on a real transition, where the panel and monitor must both move.
+    /// Track whether the arrangement view is on screen (used by recording-kind
+    /// selection and note-editor `EditFocus`, NEVER for sound ownership).
     ///
-    /// Since rev 4 this is also the OWNERSHIP switch (track-sound spec
-    /// §2.2.2/§2.9): the one seam where ownership legitimately changes
-    /// wholesale, so it moves edits OUT to the old owners and the new owners
-    /// IN, in that order.
+    /// View-independent active sound (track-sound spec §2.10): switching
+    /// between Session and Arrangement is a pure camera change — it never
+    /// swaps sounds, never wipes the mirror, and never hides a bound clip's
+    /// sound.
     pub fn set_arrangement_view_visible(&mut self, visible: bool) {
-        if self.arrangement_view_visible == visible {
-            // The state-side mirror of the flag can still be stale (a fresh
-            // `SequencerState` after a project load starts at `false`), so
-            // re-assert it unconditionally — cheap, and the ownership masks
-            // are read from it.
-            self.state.set_arrangement_context(visible);
-            return;
-        }
-        // (a) Leaving a view: save back to THAT view's owners (§2.9.1). The
-        // masks are still derived from the old context flag, so track-owned
-        // lanes persist into their track sounds. Only the arrangement→Seq
-        // direction runs it: Seq-context edits already write through to the
-        // cell at edit time (device values and — since rev 4 — track params),
-        // so a blind mirror→cell save on the way OUT of Seq view would add no
-        // durability and could only clobber a cell from a mirror that some
-        // borrow or row apply desynced (the §2.8 litmus).
-        if self.arrangement_view_visible {
-            self.state.save_current_pattern_snapshot(
-                self.tracks.len(),
-                &self.graph.track_buffer_ids,
-                &self.graph.track_sample_rates,
-                &self.tracks,
-                &self.graph.track_instrument_types,
-            );
-        }
-        // (b) Flip the context. Both copies move together: the App's own
-        // reads (rule 3, device-edit targets) and the state's (save-back
-        // masks, resync, `mirror_device_pattern_id`).
         self.arrangement_view_visible = visible;
-        self.state.set_arrangement_context(visible);
-        // (c) Entering a view: install the new owners into the mirror. Skipped
-        // while song playback holds authority — the rows own the lanes there
-        // and a wholesale repaint would fight the scheduler; the next stop's
-        // resync installs the owners anyway.
-        if !self.song_playback_authority_active() {
-            if visible {
-                // Arrangement: the track sound on every lane rules 1/2 do not
-                // claim. Note content is untouched — only the device half.
-                self.state.install_track_sounds_into_mirror();
-            } else {
-                // Seq: an ordinary resync installs the current scene's cells,
-                // restoring rev-1 session behavior wholesale (including
-                // clearing any track-sound hold).
-                self.state.resync_live_grid_to_current_scene();
-            }
-        }
-        self.sync_track_sound_bindings();
     }
 
     /// Set/clear the timeline clip selection (16.6). Returns true when the
@@ -503,6 +433,7 @@ impl App {
             return false;
         }
         self.song_clip_selection = selection;
+        self.sound_binding_epoch += 1;
         self.sync_track_sound_bindings();
         true
     }
@@ -842,26 +773,14 @@ impl App {
         if track < self.loaded_sound_binding.len() {
             self.loaded_sound_binding[track] = None;
         }
+        self.sound_binding_epoch += 1;
         self.state.release_bound_track_device_state(track);
-        // Bare or track-owned lane (track-sound spec §2.2 rule 3b / §2.2.2):
-        // the mirror is the track sound and no cell restore exists to
-        // re-load it after a repoint — do it here so a palette Apply/Fork on
-        // such a lane is audible. In arrangement context this includes lanes
-        // whose cell resolves (inert-but-visible); read the mask AFTER the
-        // release above so a just-released borrow counts as track-owned.
-        let track_owned = track < 64 && self.state.track_owned_lane_mask() >> track & 1 == 1;
-        if track_owned || self.state.effective_track_pattern_id(track).is_none() {
-            self.state.restore_track_sound_to_mirror(track);
-        } else {
-            // Cell-owned lane (Seq context, §2.2 rule 3): the repoint moved
-            // the cell onto a DIFFERENT Patch and nothing else repaints the
-            // mirror — the release above only restores a lane that was
-            // actually borrowed. Leaving the outgoing sound in the mirror
-            // makes the next save-back (`capture_synchronized_scene_
-            // structure_state`, a scene switch, a save) write it into
-            // whatever the cell resolves to NOW, clobbering the incoming
-            // pool Patch: the palette-Apply data loss of eseq-md9, where
-            // auditioning entries converged every sound onto one content.
+        // Restore the lane's active sound (`track_sounds[track]`) into the
+        // mirror (falling back to the effective cell only if no carrier
+        // exists). On a cell repoint in Session view, `track_sounds[track]`
+        // was repointed alongside the cell, so restoring it installs the
+        // incoming Patch and keeps mirror and pool converged (§2.10 / eseq-md9).
+        if !self.state.restore_track_sound_to_mirror(track) {
             self.state.restore_effective_cell_sound_to_mirror(track);
         }
         self.sync_track_sound_bindings();
@@ -1240,14 +1159,7 @@ pub(crate) mod tests {
         app.tracks = vec!["Track 1".to_string()];
         app.track_registry = crate::sequencer::TrackRegistry::for_legacy_track_count(1).unwrap();
         app.graph.instrument_descriptors = vec![descriptor];
-        // These cases are all "the user is looking at the timeline": rule 1
-        // is dormant while the arrangement view is off screen (16.6).
         app.arrangement_view_visible = true;
-        // Rev 4: ownership is view-keyed, and the state-side consumers read
-        // their own copy of the flag (§2.2.2). Set both directly — the
-        // public setter runs the view-switch seam (§2.9), which a fixture
-        // has no business firing.
-        app.state.set_arrangement_context(true);
         (app, take, scene_pattern, chunks)
     }
 
@@ -1348,45 +1260,50 @@ pub(crate) mod tests {
         assert_eq!(
             instrument_default(&app, carrier),
             target,
-            "arrangement view: rule 3 is the track sound"
+            "rule 3 writes the track's active sound"
         );
         assert_eq!(
             instrument_default(&app, scene_pattern),
-            scene_before,
-            "the cell is inert-but-visible in arrangement view"
+            target,
+            "by default active_sound shares Scene 1's patch (§2.10), so both stay in sync"
         );
         assert_eq!(
             instrument_default(&app, chunks[0]),
             chunk_before,
-            "an unbound take keeps its frozen sound"
+            "an unbound take with its own sound keeps it"
         );
     }
 
-    /// 16.6 dormancy: leaving the arrangement view hands the panel — and the
-    /// edit target — back to the scene pattern; returning re-binds the same
-    /// selection. Without this the Seq tab keeps showing a take's devices
-    /// with nothing on screen explaining why.
+    /// §2.10 pure camera change: switching from Arrangement to Session does NOT
+    /// drop or hide a selected clip's sound binding — the synth stays on the
+    /// selected clip until an explicit scene/pattern launch or deselect.
     #[test]
-    fn selection_is_dormant_while_the_arrangement_view_is_hidden() {
-        let (mut app, take, scene_pattern, _chunks) = app_with_take();
+    fn selection_survives_view_switch_until_explicit_launch_or_deselect() {
+        let (mut app, take, _scene_pattern, _chunks) = app_with_take();
         app.select_song_clip(0, ClipId(0))
             .expect("clip selects");
 
         app.set_arrangement_view_visible(false);
-        let binding = app.track_sound_binding(0);
-        assert!(binding.is_scene(), "the Seq tab binds the scene pattern");
-        assert_eq!(binding.source, Some(BoundSource::Pattern(scene_pattern)));
-        assert!(
-            app.song_clip_selection.is_some(),
-            "dormant, not cleared: the timeline selection survives the switch"
+        assert_eq!(
+            app.track_sound_binding(0).source,
+            Some(BoundSource::Take(take)),
+            "switching to Session view is a pure camera change: Take stays bound"
         );
 
         app.set_arrangement_view_visible(true);
         assert_eq!(
             app.track_sound_binding(0).source,
             Some(BoundSource::Take(take)),
-            "returning to the timeline re-binds the selection"
+            "returning to Arrangement keeps the exact same binding"
         );
+
+        // Explicit scene launch clears the selection and returns to Scene 1.
+        app.apply_pattern_launch(&crate::quantized_launch::PatternLaunchTarget::Scene {
+            scene: 0,
+        })
+        .expect("scene launch succeeds");
+        assert!(app.song_clip_selection.is_none());
+        assert!(app.track_sound_binding(0).is_scene());
     }
 
     /// 16.7: while the song plays, selecting a clip the playhead is NOT on
@@ -1523,6 +1440,15 @@ pub(crate) mod tests {
             .expect("carrier refs");
         // A take that SHARES the track sound, like every take punch-in mints
         // (takes spec §17.3 "record → share").
+        // Explicitly fork active_sound away from Scene 1's cell, then record
+        // a take sharing the forked active_sound. Launching Scene 1 mid-capture
+        // must never overwrite the earlier take's forked sound.
+        app.palette_fork(0, crate::app::sound_palette::PaletteTarget::Cell)
+            .expect("fork active sound");
+        let carrier_refs = app
+            .state
+            .with_project_scenes(|scenes| scenes.track_sound_refs(0))
+            .expect("forked carrier refs");
         let chunk = app
             .state
             .with_project_scenes(|scenes| scenes.effective_track_pattern(0))
@@ -1530,39 +1456,27 @@ pub(crate) mod tests {
         let shared_take = app
             .state
             .register_track_take(0, None, vec![chunk], 300, Some(carrier_refs))
-            .expect("take registers sharing the carrier");
+            .expect("take registers sharing the forked active sound");
         let shared_chunk = app.state.with_project_scenes(|scenes| {
             scenes.take_pools[0].get(shared_take).expect("take").chunks[0]
         });
-        let carrier_before = instrument_default(&app, carrier);
+        let forked_value = instrument_default(&app, shared_chunk);
+
+        // Give Scene 1's cell a distinct sound value.
+        let cell_value = forked_value - 0.25;
+        app.state.with_scenes_mut(|scenes| {
+            let cell = scenes.scenes[0].cells[0].expect("scene 0 cell");
+            assert!(scenes.track_pools[0].edit(cell, |data| {
+                data.instrument_slot.defaults[0] = cell_value;
+            }));
+        });
         assert_eq!(
             instrument_default(&app, shared_chunk),
-            carrier_before,
-            "the take and the track sound are one entity"
+            forked_value,
+            "the forked take's sound is distinct from Scene 1's cell"
         );
 
-        // The user dials a DIFFERENT sound into the scene cell from the Seq
-        // view — legitimately the cell's, never the track's.
-        app.set_arrangement_view_visible(false);
-        let cell_value = carrier_before - 0.25;
-        try_apply_command(
-            &mut app,
-            AppCommand::SetInstrumentParam {
-                track: 0,
-                param_idx: 0,
-                value: cell_value,
-            },
-        )
-        .expect("device edit applies");
-        crate::app::edit::finish_active_gesture(&mut app);
-        app.set_arrangement_view_visible(true);
-        assert_eq!(
-            instrument_default(&app, carrier),
-            carrier_before,
-            "the Seq-view edit stayed on the cell"
-        );
-
-        // Record, press the scene mid-pass, stop.
+        // Record, press Scene 1 mid-pass, stop.
         app.song_transport_play(true).expect("capture starts");
         app.apply_pattern_launch(&crate::quantized_launch::PatternLaunchTarget::Scene {
             scene: 0,
@@ -1576,64 +1490,24 @@ pub(crate) mod tests {
         let _ = app.song_transport_stop();
 
         assert_eq!(
-            instrument_default(&app, carrier),
-            carrier_before,
-            "the stop save-back must not write the scene cell's sound into the track sound"
-        );
-        assert_eq!(
             instrument_default(&app, shared_chunk),
-            carrier_before,
-            "so the takes sharing it keep the sound they were recorded with"
+            forked_value,
+            "the takes sharing the forked sound keep the sound they were recorded with"
         );
     }
 
-    /// eseq-2lji / track-sound spec §2.5 rev 5: dialing a sound into a scene
-    /// whose cell is EMPTY must stay scene-local.
-    ///
-    /// Rule 3's Seq-context fallback used to hand a bare lane's device edit
-    /// to the track-sound CARRIER. Every take the track has recorded shares
-    /// that carrier (§2.4.1), so one knob turn silently retuned the whole
-    /// track's history — and nothing in the Seq view said the lane was bare,
-    /// so the edit looked like it belonged to the scene the user was
-    /// standing in. The edit now materializes the cell instead, forking the
-    /// sound off the track sound.
+    /// §2.10: a device edit on a bare lane never mints a ghost scene cell in
+    /// EITHER view — it writes directly to `active_sound` (`track_sounds[0]`).
     #[test]
-    fn a_seq_view_edit_on_a_bare_cell_materializes_it_instead_of_the_track_sound() {
+    fn a_seq_view_edit_on_a_bare_cell_edits_active_sound_without_minting_a_cell() {
         let (mut app, _take, _take_value, _carrier_value) = app_with_take_then_gap();
+        empty_track_lane(&mut app);
         let carrier = app
             .state
             .track_sound_pattern_id(0)
             .expect("the track sound resolves");
-        let carrier_refs = app
-            .state
-            .with_project_scenes(|scenes| scenes.track_pools[0].refs(carrier))
-            .expect("carrier refs");
-        // A take that SHARES the track sound, as every punch-in mints
-        // (§17.3 "record → share").
-        let chunk = app
-            .state
-            .with_project_scenes(|scenes| scenes.effective_track_pattern(0))
-            .expect("effective pattern");
-        let shared_take = app
-            .state
-            .register_track_take(0, None, vec![chunk], 300, Some(carrier_refs))
-            .expect("take registers sharing the carrier");
-        let shared_chunk = app.state.with_project_scenes(|scenes| {
-            scenes.take_pools[0].get(shared_take).expect("take").chunks[0]
-        });
-        // The scene's cell for this lane is empty: the user dials the sound
-        // in BEFORE punching a pattern into it.
-        app.state.with_scenes_mut(|scenes| {
-            scenes.scenes[0].cells[0] = None;
-        });
-        let carrier_before = instrument_default(&app, carrier);
-        assert!(
-            app.state.effective_track_pattern_id(0).is_none(),
-            "the lane is bare in this scene"
-        );
-
         app.set_arrangement_view_visible(false);
-        let target = carrier_before - 0.25;
+        let target = instrument_default(&app, carrier) - 0.25;
         try_apply_command(
             &mut app,
             AppCommand::SetInstrumentParam {
@@ -1643,36 +1517,15 @@ pub(crate) mod tests {
             },
         )
         .expect("device edit applies");
-        crate::app::edit::finish_active_gesture(&mut app);
-
-        let cell = app
-            .state
-            .effective_track_pattern_id(0)
-            .expect("the edit materialized the scene's cell");
-        assert_eq!(
-            instrument_default(&app, cell),
-            target,
-            "the edit landed on the new cell"
+        assert!(
+            app.state.effective_track_pattern_id(0).is_none(),
+            "device edits never mint a ghost cell on a bare lane"
         );
         assert_eq!(
             instrument_default(&app, carrier),
-            carrier_before,
-            "the track sound is untouched"
+            target,
+            "the edit landed on active_sound"
         );
-        assert_eq!(
-            instrument_default(&app, shared_chunk),
-            carrier_before,
-            "so every take sharing it keeps the sound it was recorded with"
-        );
-        // The fork is the point: the new cell must own its Patch/Mix, or the
-        // NEXT edit would poison the takes instead of this one.
-        app.state.with_project_scenes(|scenes| {
-            assert_ne!(
-                scenes.track_pools[0].refs(cell),
-                scenes.track_pools[0].refs(carrier),
-                "the materialized cell forked its sound off the track sound"
-            );
-        });
     }
 
     /// eseq-wypz: a row's take lane must put the TAKE's sound behind the
@@ -2147,10 +2000,13 @@ pub(crate) mod tests {
         );
         app.song_transport_stop().expect("stop succeeds");
         app.sync_track_sound_bindings();
-        assert_eq!(
-            app.track_sound_binding(0).source,
-            Some(BoundSource::Take(take)),
-            "stopping re-binds the dormant selection for tuning"
+        assert!(
+            app.song_clip_selection.is_none(),
+            "explicit manual scene launch cleared the prior clip selection (§2.10)"
+        );
+        assert!(
+            app.track_sound_binding(0).is_scene(),
+            "stopping stays on the launched scene's sound instead of snapping back to the take"
         );
     }
 
@@ -2335,21 +2191,13 @@ pub(crate) mod tests {
         });
     }
 
-    /// Move the ownership context without firing the §2.9 view-switch seam:
-    /// resolution pins want the rule, not the seam's mirror traffic.
-    pub(crate) fn set_view_context(app: &mut App, arrangement: bool) {
-        app.arrangement_view_visible = arrangement;
-        app.state.set_arrangement_context(arrangement);
-    }
-
-    /// Track-sound spec §2.2.2 (symptom 8, the 8-bar scenario): ownership is
-    /// keyed to the VIEW, not to transport history. STOPPED, nothing ever
-    /// played, cells resolving — in arrangement view rule 3a sits out and the
-    /// TRACK SOUND owns the lane; in Seq view the classic cell owns it. No
-    /// silencing, no playback, no cursor involved.
+    /// Track-sound spec §2.10: ownership is VIEW-INDEPENDENT. Switching
+    /// between Arrangement and Session never swaps the bound sound; both views
+    /// resolve rule 3 to `active_sound` (`track_sounds[0]`).
     #[test]
-    fn ownership_follows_the_view_not_the_transport() {
+    fn ownership_is_view_independent_and_switches_are_pure_camera_changes() {
         let (mut app, _take, scene_pattern, _chunks) = app_with_take();
+        // By default Scene 1 and active_sound SHARE one sound (no hidden fork).
         let cell_refs = app
             .state
             .with_project_scenes(|scenes| scenes.track_pools[0].refs(scene_pattern))
@@ -2357,53 +2205,35 @@ pub(crate) mod tests {
         let track_sound = app
             .state
             .with_project_scenes(|scenes| scenes.track_sound_refs(0))
-            .expect("track sound resolves");
-        assert_ne!(cell_refs, track_sound, "a leak must be observable");
-        assert!(!app.state.is_playing(), "the whole point: stopped");
-        assert!(
-            !app.state.is_scene_silenced(0),
-            "and never silenced — rev 2/3's predicate would bind the cell here"
-        );
-        assert_eq!(
-            app.state.effective_track_pattern_id(0),
-            Some(scene_pattern),
-            "the cell resolves; it is inert-but-visible, not absent"
-        );
+            .expect("active sound resolves");
+        assert_eq!(cell_refs, track_sound, "Scene 1 and active_sound start shared (§2.10)");
 
-        set_view_context(&mut app, true);
-        assert_eq!(
-            app.track_sound_binding(0).source,
-            None,
-            "arrangement view: rule 3a sits out"
-        );
-        assert_eq!(
-            app.bound_sound_refs(0),
-            Some(track_sound),
-            "arrangement view: the track owns the sound (rule 3b)"
-        );
+        // Even after explicitly forking active_sound away from Scene 1,
+        // flipping views NEVER changes which sound is bound.
+        app.palette_fork(0, crate::app::sound_palette::PaletteTarget::Cell)
+            .expect("fork active sound");
+        let forked = app
+            .state
+            .with_project_scenes(|scenes| scenes.track_sound_refs(0))
+            .expect("forked active sound");
+        assert_ne!(forked, cell_refs);
 
-        set_view_context(&mut app, false);
-        assert_eq!(
-            app.track_sound_binding(0).source,
-            Some(BoundSource::Pattern(scene_pattern)),
-            "Seq view: the pure scene+pattern world returns"
-        );
-        assert_eq!(app.bound_sound_refs(0), Some(cell_refs));
+        app.set_arrangement_view_visible(true);
+        assert_eq!(app.bound_sound_refs(0), Some(forked));
+        app.set_arrangement_view_visible(false);
+        assert_eq!(app.bound_sound_refs(0), Some(forked));
     }
 
-    /// Track-sound spec §5.3.6d: in SEQ context nothing about rev 4 is
-    /// visible — a device edit on a lane with a cell writes the CELL, and the
-    /// track sound stays dormant. The twin of
-    /// `deselecting_returns_edits_to_the_view_owner`.
+    /// §2.10: sculpting in Session view edits the shared active_sound; moving
+    /// to Arrangement view keeps the exact sculpted value (no reset to stock!).
     #[test]
-    fn seq_context_device_edits_still_write_the_cell() {
+    fn seq_context_device_edits_update_shared_active_sound_for_arrangement() {
         let (mut app, _take, scene_pattern, _chunks) = app_with_take();
-        set_view_context(&mut app, false);
+        app.set_arrangement_view_visible(false);
         let carrier = app
             .state
             .track_sound_pattern_id(0)
-            .expect("the track sound resolves");
-        let carrier_before = instrument_default(&app, carrier);
+            .expect("the active sound resolves");
         let target = instrument_default(&app, scene_pattern) - 0.25;
 
         try_apply_command(
@@ -2416,44 +2246,35 @@ pub(crate) mod tests {
         )
         .expect("device edit applies");
 
-        assert_eq!(
-            instrument_default(&app, scene_pattern),
-            target,
-            "Seq view: the classic cell owns the edit"
-        );
-        assert_eq!(
-            instrument_default(&app, carrier),
-            carrier_before,
-            "the track sound is dormant in Seq view"
-        );
+        assert_eq!(instrument_default(&app, scene_pattern), target);
+        assert_eq!(instrument_default(&app, carrier), target);
+
+        // Switching to Arrangement view preserves the exact live sound.
+        app.set_arrangement_view_visible(true);
+        assert_eq!(live_instrument_default(&app), target);
+        assert_eq!(instrument_default(&app, carrier), target);
     }
 
     /// A latched lane is the performer's launch in either view (rule 2):
     /// releasing a clip selection on it puts the latched PATTERN back in the
-    /// mirror, not the track sound. With the track sound there, the latch's
-    /// override pin made the next save-back a self-write of stock devices
-    /// over the pattern (the scene-clone repro: a session sound "reverting
-    /// to defaults" after a clip click in the arrangement).
+    /// mirror, even if `active_sound` was diverged earlier.
     #[test]
     fn releasing_a_selection_on_a_latched_lane_restores_the_latched_pattern() {
         let (mut app, _take, scene_pattern, _chunks) = app_with_take();
-        set_view_context(&mut app, false);
-        let carrier = app.state.track_sound_pattern_id(0).expect("track sound");
         let target = instrument_default(&app, scene_pattern) - 0.25;
-        try_apply_command(
-            &mut app,
-            AppCommand::SetInstrumentParam {
-                track: 0,
-                param_idx: 0,
-                value: target,
-            },
-        )
-        .expect("device edit applies");
+        // Explicitly fork active_sound away from Scene 1 so divergence shows.
+        app.palette_fork(0, crate::app::sound_palette::PaletteTarget::Cell)
+            .expect("fork active sound");
+        app.state.with_scenes_mut(|scenes| {
+            assert!(scenes.track_pools[0].edit(scene_pattern, |data| {
+                data.instrument_slot.defaults[0] = target;
+            }));
+        });
+        let carrier = app.state.track_sound_pattern_id(0).expect("track sound");
         assert_ne!(instrument_default(&app, carrier), target, "a leak must show");
         // A scene-pill click: the lane is latched and pinned to its pattern.
         app.state.latch_song_manual_override([0]);
         assert!(app.state.pin_track_override_to_effective(0));
-        set_view_context(&mut app, true);
 
         app.select_song_clip(0, ClipId(0)).expect("clip selects");
         assert_eq!(app.state.sound_binding_borrowed_mask(), 1);
@@ -2462,7 +2283,7 @@ pub(crate) mod tests {
         assert_eq!(
             app.state.pattern.instrument_slots[0].defaults.get(0),
             target,
-            "the latched pattern's sound is back, not the track sound"
+            "the latched pattern's sound is back, not the diverged carrier"
         );
         assert!(app.state.save_current_pattern_snapshot(
             1,
@@ -2478,51 +2299,166 @@ pub(crate) mod tests {
         );
     }
 
-    /// Track-sound spec §2.9/§5.3.6b: the view switch is a first-class mirror
-    /// seam. Leaving arrangement view persists the mirror into the TRACK
-    /// SOUND and entering Seq view installs the scene's cells; switching back
-    /// reinstalls the track sound with the edit still on it.
+    /// Track-sound spec §2.10: switching views is a pure camera change — it
+    /// never wipes the mirror or swaps sounds in either direction.
     #[test]
-    fn a_view_switch_roundtrip_moves_edits_out_and_owners_in() {
-        let (mut app, _take, scene_pattern, _chunks) = app_with_take();
-        let carrier = app
-            .state
-            .track_sound_pattern_id(0)
-            .expect("the track sound resolves");
-        let pool_volume = |app: &App, id: PatternId| {
-            app.state.with_project_scenes(|scenes| {
-                scenes.track_pools[0]
-                    .get(id)
-                    .expect("pattern resolves")
-                    .track_params
-                    .volume
-            })
-        };
-        let cell_volume = pool_volume(&app, scene_pattern);
-        assert_ne!(cell_volume.to_bits(), 0.77f32.to_bits());
-        // A live mixer move in arrangement context: unsaved, mirror-only.
+    fn a_view_switch_roundtrip_is_a_pure_camera_change() {
+        let (mut app, _take, _scene_pattern, _chunks) = app_with_take();
         app.state.pattern.track_params[0].set_volume(0.77);
 
         app.set_arrangement_view_visible(false);
-
-        assert_eq!(
-            pool_volume(&app, carrier).to_bits(),
-            0.77f32.to_bits(),
-            "leaving arrangement view saves back to the track sound (§2.9.1)"
-        );
         assert_eq!(
             app.state.pattern.track_params[0].get_volume().to_bits(),
-            cell_volume.to_bits(),
-            "entering Seq view installs the scene's cells (§2.9.2)"
+            0.77f32.to_bits(),
+            "switching Arrangement → Session never changes the sound"
         );
 
         app.set_arrangement_view_visible(true);
-
         assert_eq!(
             app.state.pattern.track_params[0].get_volume().to_bits(),
             0.77f32.to_bits(),
-            "entering arrangement view reinstalls the track sound, edit intact"
+            "switching Session → Arrangement never changes the sound"
         );
+    }
+
+    /// End-to-end user walkthrough (§2.10):
+    /// 1. Scene 1 (param = 0.30) and Scene 2 (param = 0.50).
+    /// 2. From Scene 1 → switch to Arrangement → record Take 1 (gets 0.30).
+    /// 3. Fork Take 1's sound and edit it to 0.90 (Take 1 selected).
+    /// 4. Flip to Session view (pure camera change): Take 1 stays bound (0.90).
+    /// 5. Explicitly launch Scene 2: clears selection, loads Scene 2 (0.50).
+    /// 6. Flip to Arrangement: still 0.50; recording Take 2 stamps 0.50!
+    /// 7. Meanwhile Take 1 still has 0.90 and Scene 1 still has 0.30.
+    #[test]
+    fn scene_variations_takes_and_fork_walkthrough_end_to_end() {
+        let (mut app, _initial_take, scene0_pattern, _chunks) = app_with_take();
+        // Start in Session view on Scene 1 and dial cutoff = 0.30.
+        app.set_arrangement_view_visible(false);
+        try_apply_command(
+            &mut app,
+            AppCommand::SetInstrumentParam {
+                track: 0,
+                param_idx: 0,
+                value: 0.30,
+            },
+        )
+        .expect("scene 1 sculpt");
+        crate::app::edit::finish_active_gesture(&mut app);
+        let scene0_refs = app
+            .state
+            .with_project_scenes(|scenes| scenes.track_pools[0].refs(scene0_pattern))
+            .expect("scene 0 refs");
+        assert_eq!(app.bound_sound_refs(0), Some(scene0_refs));
+
+        // Create Scene 2 (auto-forks), dial cutoff = 0.50.
+        let scene1 = app.state.with_scenes_mut(|scenes| scenes.new_scene());
+        let scene1_pattern = app
+            .state
+            .with_project_scenes(|scenes| scenes.scenes[scene1].cells[0])
+            .expect("scene 2 cell");
+        let scene1_refs = app
+            .state
+            .with_project_scenes(|scenes| scenes.track_pools[0].refs(scene1_pattern))
+            .expect("scene 2 refs");
+        assert_ne!(scene1_refs, scene0_refs, "New Scene auto-forks");
+        assert_eq!(
+            app.bound_sound_refs(0),
+            Some(scene1_refs),
+            "New Scene updates active_sound to Scene 2"
+        );
+        try_apply_command(
+            &mut app,
+            AppCommand::SetInstrumentParam {
+                track: 0,
+                param_idx: 0,
+                value: 0.50,
+            },
+        )
+        .expect("scene 2 sculpt");
+        crate::app::edit::finish_active_gesture(&mut app);
+
+        // Switch back to Scene 1 (0.30) via explicit launch.
+        app.apply_pattern_launch(&crate::quantized_launch::PatternLaunchTarget::Scene {
+            scene: 0,
+        })
+        .expect("launch scene 1");
+        assert_eq!(live_instrument_default(&app), 0.30);
+        assert_eq!(app.bound_sound_refs(0), Some(scene0_refs));
+
+        // Flip to Arrangement view: pure camera change, still 0.30!
+        app.set_arrangement_view_visible(true);
+        assert_eq!(live_instrument_default(&app), 0.30);
+        assert_eq!(app.bound_sound_refs(0), Some(scene0_refs));
+
+        // Record Take 1: bound to Scene 1's sound (0.30).
+        let take1_refs = app.bound_sound_refs(0).expect("take 1 refs");
+        let chunk1 = app
+            .state
+            .with_project_scenes(|scenes| scenes.effective_track_pattern(0))
+            .expect("chunk template");
+        let take1 = app
+            .state
+            .register_track_take(0, None, vec![chunk1], 16, Some(take1_refs))
+            .expect("take 1");
+        let mut arrangement = crate::sequencer::ProjectArrangement::new(1, 32.0);
+        arrangement.track_lanes[0].push(crate::sequencer::ArrClip::new_take(
+            ClipId(10),
+            0.0,
+            4.0,
+            take1.0,
+            0.0,
+        ));
+        arrangement.next_clip_id = 11;
+        app.state
+            .set_committed_arrangement(Some(arrangement))
+            .expect("arrangement");
+        // Select Take 1, right-click Fork Sound, edit to 0.90.
+        app.select_song_clip(0, ClipId(10)).expect("select take 1");
+        app.palette_fork(0, crate::app::sound_palette::PaletteTarget::Take(take1))
+            .expect("fork take 1");
+        try_apply_command(
+            &mut app,
+            AppCommand::SetInstrumentParam {
+                track: 0,
+                param_idx: 0,
+                value: 0.90,
+            },
+        )
+        .expect("edit forked take 1");
+        crate::app::edit::finish_active_gesture(&mut app);
+        let take1_chunk = app.state.with_project_scenes(|scenes| {
+            scenes.take_pools[0].get(take1).expect("take 1").chunks[0]
+        });
+        assert_eq!(instrument_default(&app, take1_chunk), 0.90);
+        assert_eq!(instrument_default(&app, scene0_pattern), 0.30);
+
+        // Flip to Session view with Take 1 still selected: pure camera change!
+        app.set_arrangement_view_visible(false);
+        assert_eq!(
+            app.track_sound_binding(0).source,
+            Some(BoundSource::Take(take1)),
+            "view switch does not deselect Take 1"
+        );
+        assert_eq!(live_instrument_default(&app), 0.90);
+
+        // Explicitly launch Scene 2: clears clip selection, loads Scene 2 (0.50).
+        app.apply_pattern_launch(&crate::quantized_launch::PatternLaunchTarget::Scene {
+            scene: scene1,
+        })
+        .expect("launch scene 2");
+        assert!(app.song_clip_selection.is_none());
+        assert_eq!(live_instrument_default(&app), 0.50);
+        assert_eq!(app.bound_sound_refs(0), Some(scene1_refs));
+
+        // Flip back to Arrangement view: still Scene 2 (0.50)!
+        app.set_arrangement_view_visible(true);
+        assert_eq!(live_instrument_default(&app), 0.50);
+        assert_eq!(app.bound_sound_refs(0), Some(scene1_refs));
+
+        // Take 1 still has 0.90, Scene 1 still has 0.30, Scene 2 has 0.50!
+        assert_eq!(instrument_default(&app, take1_chunk), 0.90);
+        assert_eq!(instrument_default(&app, scene0_pattern), 0.30);
+        assert_eq!(instrument_default(&app, scene1_pattern), 0.50);
     }
 
     /// Track-sound spec §2.9/§5.3.6c (symptom 8's second half): track params
@@ -2554,7 +2490,7 @@ pub(crate) mod tests {
 
         // A mirror repaint with no save-back in between.
         app.state.release_bound_device_state();
-        app.state.install_track_sounds_into_mirror();
+        app.state.restore_track_sounds_to_mirror_masked(u64::MAX);
 
         assert_eq!(
             app.state.pattern.track_params[0].is_polyphonic(),
@@ -2666,7 +2602,6 @@ pub(crate) mod tests {
     fn auditioning_samples_in_seq_view_updates_the_playing_pattern_every_time() {
         let (mut app, _take, scene_pattern, _chunks) = sampler_app_with_take();
         app.arrangement_view_visible = false;
-        app.state.set_arrangement_context(false);
         app.load_sample_into_sampler_track(0, 11, 44_100, "first".to_string());
         app.load_sample_into_sampler_track(0, 22, 44_100, "second".to_string());
         assert_eq!(pattern_sample(&app, scene_pattern), 22);

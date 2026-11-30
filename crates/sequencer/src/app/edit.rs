@@ -7810,50 +7810,19 @@ fn ensure_effective_track_pattern(
     app.state.materialize_current_scene_pattern(track, data)
 }
 
-/// Rule 3's READ target, view-keyed (track-sound spec §2.2.2): in
-/// ARRANGEMENT context the track owns the sound, so it resolves to the
-/// track-sound carrier wherever the cursor sits and whatever cells exist
-/// (symptom 8's stopped-time preset). In SEQ context it is the classic
-/// effective cell, with the carrier as the bare-lane fallback.
+/// Rule 3's target for device/sound/mixer reads and writes (track-sound spec
+/// §2.10, view-independent): the track's `active_sound` carrier
+/// (`track_sounds[track]`), falling back to the effective cell only if the
+/// carrier is absent. Never mints a cell on a bare lane: new tracks share
+/// Scene 1's refs and launches repoint the carrier, so writing it updates the
+/// shared Patch/Mix in place.
 ///
-/// Anything that WRITES wants `rule_three_device_write_target` instead —
-/// the read fallback is not a legal write target on a bare Seq lane.
+/// When the carrier shares the effective cell's sound (the usual case) the
+/// cell is the target: same entities, but a pattern id that a later launch
+/// never repoints, so history entries keep naming the sound they edited.
 fn rule_three_device_target(app: &App, track: usize) -> Option<crate::sequencer::PatternId> {
-    if app.track_owns_its_sound(track) {
-        return app.state.track_sound_pattern_id(track);
-    }
     app.state
-        .effective_track_pattern_id(track)
-        .or_else(|| app.state.track_sound_pattern_id(track))
-}
-
-/// Rule 3's WRITE target. Same view-keying as `rule_three_device_target`,
-/// except that a BARE lane in Seq context materializes its scene cell
-/// (seeded from the track sound per track-sound spec §2.5) instead of
-/// falling through to the carrier.
-///
-/// The read fallback cannot be a write target here (bead eseq-2lji): the
-/// carrier is shared by every take the track has recorded (§2.4.1), so
-/// dialing a sound into a scene whose cell happens to be empty silently
-/// retuned the whole track's history — and the Seq view gives no signal
-/// that the lane is bare, so the edit looked scene-local. Materializing
-/// forks the sound (`materialize_current_scene_pattern`), so the new cell
-/// owns its own Patch/Mix and nothing else moves.
-///
-/// §2.5 says device edits do not materialize a pattern; rev 5 narrows that
-/// to ARRANGEMENT context, where the track legitimately owns the sound and
-/// there is nothing to make scene-local. The carrier stays as a last-resort
-/// fallback so a lane with no scene to materialize into keeps live knobs
-/// rather than erroring out.
-fn rule_three_device_write_target(
-    app: &mut App,
-    track: usize,
-) -> Option<crate::sequencer::PatternId> {
-    if app.track_owns_its_sound(track) {
-        return app.state.track_sound_pattern_id(track);
-    }
-    ensure_effective_track_pattern(app, track)
-        .or_else(|| app.state.track_sound_pattern_id(track))
+        .with_project_scenes(|scenes| scenes.active_sound_pattern(track))
 }
 
 fn resolve_device_value_target(
@@ -7866,15 +7835,12 @@ fn resolve_device_value_target(
         .id_at(track)
         .ok_or(EditError::TrackOutOfRange { track })?;
     // Device edits follow the track's sound binding (takes spec 16.4): a
-    // bound take or track clip owns them, and only rule 3 falls back to the
-    // view's owner (track-sound spec §2.2.2) — the TRACK SOUND's carrier in
-    // arrangement context, the effective cell in Seq context. A device edit
-    // materializes a bare Seq-context cell rather than writing the shared
-    // carrier (rev 5, eseq-2lji). No dual-write — a bound edit never
-    // touches the scene pattern.
+    // bound take or track clip owns them, and rule 3 falls back to the
+    // track's active sound (track-sound spec §2.10). No dual-write — a bound
+    // edit never touches the scene pattern.
     let pattern = match app.bound_read_pattern(track) {
         Some(pattern) if !app.track_sound_binding(track).is_scene() => pattern,
-        _ => rule_three_device_write_target(app, track).ok_or(EditError::MissingTrackPattern)?,
+        _ => rule_three_device_target(app, track).ok_or(EditError::MissingTrackPattern)?,
     };
     let (id, slot_idx) = match cmd {
         AppCommand::SetEffectParam { slot_idx, .. }
@@ -8410,7 +8376,7 @@ pub fn apply_coalesced_sampler_slice_mutation(
         .ok_or(EditError::TrackOutOfRange { track })?;
     let pattern = match app.bound_read_pattern(track) {
         Some(pattern) if !app.track_sound_binding(track).is_scene() => pattern,
-        _ => rule_three_device_write_target(app, track).ok_or(EditError::MissingTrackPattern)?,
+        _ => rule_three_device_target(app, track).ok_or(EditError::MissingTrackPattern)?,
     };
     let id = rack_slot.map_or(DeviceId::TrackInstrument(track_id), |slot| {
         DeviceId::RackInstrument(app.device_registry.rack_slot(track_id, slot))
@@ -8560,12 +8526,10 @@ fn resolve_instrument_values_target(
         .id_at(track)
         .ok_or(EditError::TrackOutOfRange { track })?;
     // Preset loads follow the sound binding like any other device edit
-    // (takes spec 16.4); rule 3 is view-keyed (track-sound spec §2.2.2) —
-    // same resolution as `resolve_device_value_target`, materializing a
-    // bare Seq-context cell rather than writing the shared carrier.
+    // (takes spec 16.4) — same resolution as `resolve_device_value_target`.
     let pattern = match app.bound_read_pattern(track) {
         Some(pattern) if !app.track_sound_binding(track).is_scene() => pattern,
-        _ => rule_three_device_write_target(app, track).ok_or(EditError::MissingTrackPattern)?,
+        _ => rule_three_device_target(app, track).ok_or(EditError::MissingTrackPattern)?,
     };
     Ok(ResolvedDeviceTarget {
         id: match rack_slot {
@@ -9376,11 +9340,11 @@ fn apply_recorded_track_params_command(
         None
     } else {
         match app.bound_read_pattern(track) {
-            // Only a binding to rule 3's own target is rule 3. Where the
-            // track owns its sound, a row clip whose pattern is also the
-            // scene cell is still the bound source: writing rule 3 there
-            // lands on the track sound while the mirror plays the clip, and
-            // the next row apply (a loop wrap) restores the clip's value.
+            // Only a binding to rule 3's own target is rule 3. A row clip
+            // whose pattern is also the scene cell is still the bound
+            // source: writing rule 3 there lands on the track sound while
+            // the mirror plays the clip, and the next row apply (a loop
+            // wrap) restores the clip's value.
             Some(pattern)
                 if !app.track_sound_binding(track).is_scene()
                     && Some(pattern) != rule_three_device_target(app, track)
@@ -9391,16 +9355,21 @@ fn apply_recorded_track_params_command(
             _ => None,
         }
     };
-    // Track-param write-through (track-sound spec §2.9): the edit persists
-    // into the OWNING entity at edit time, exactly like a device value —
-    // never parked in the mirror awaiting a stop save-back that a
-    // borrow/release/row-apply may preempt (the `polyphonic` reset, symptom
-    // 8). Rule 3's owner is view-keyed, so a bare lane in Seq context and
-    // every unclaimed lane in arrangement context reach the track-sound
-    // carrier instead of erroring out with no target.
-    let pattern_id = match bound_pattern {
-        Some(pattern) => pattern,
-        None => rule_three_device_write_target(app, track).ok_or(EditError::MissingTrackPattern)?,
+    // Track-param write-through (track-sound spec §2.9/§2.10): step-grid
+    // edits (`timebase`, `swing`, `swing_resolution`) target the scene
+    // pattern (`ensure_effective_track_pattern`), falling back to rule 3 only
+    // where no pattern can be materialized. Sound/mixer edits target the
+    // bound source (rules 1/2), else the track's active sound (rule 3).
+    let pattern_id = if track_params_command_is_structural(cmd) {
+        ensure_effective_track_pattern(app, track)
+            .or_else(|| rule_three_device_target(app, track))
+            .ok_or(EditError::MissingTrackPattern)?
+    } else {
+        match bound_pattern {
+            Some(pattern) => pattern,
+            None => rule_three_device_target(app, track)
+                .ok_or(EditError::MissingTrackPattern)?,
+        }
     };
     let target = TrackPatternId { track: track_id, pattern: pattern_id };
     let merge_key = merge_key.map(|_| {
@@ -9457,19 +9426,16 @@ fn apply_recorded_track_params_command(
 
     super::command::execute_command(app, cmd.clone());
     // The command executed against the LIVE surface. For the effective
-    // pattern the live surface IS the pattern; for a bound pool target the
-    // live surface is the borrowed mirror of that source, so merge the live
-    // values onto the pool snapshot — preserving the structural fields the
-    // borrow never loads (a take chunk must keep its MAX_STEPS width).
-    let after = if bound_pattern.is_some() {
+    // pattern the live surface IS the pattern; for a bound pool target (or any
+    // non-structural sound/mixer edit whose live surface hasn't yet released a
+    // stale borrow after a latch) merge the live sound/mixer values onto the
+    // pool snapshot — preserving its structural step-grid fields.
+    let is_structural = track_params_command_is_structural(cmd);
+    let after = if bound_pattern.is_some() || (!is_structural && !mirror_holds_target) {
         match app.state.capture_live_track_params(track) {
-            Ok(live) => {
-                let mut merged = live;
-                merged.num_steps = current_before.num_steps;
-                merged.timebase = current_before.timebase.clone();
-                merged.swing = current_before.swing;
-                merged.swing_resolution = current_before.swing_resolution;
-                merged
+            Ok(mut live) => {
+                live.keep_step_grid_of(&current_before);
+                live
             }
             Err(error) => return Err(rollback_track_params_edit(
                 app,
@@ -9499,10 +9465,7 @@ fn apply_recorded_track_params_command(
         match app.state.capture_live_track_params(track) {
             Ok(live) => {
                 let mut merged = current_before.clone();
-                merged.num_steps = live.num_steps;
-                merged.timebase = live.timebase.clone();
-                merged.swing = live.swing;
-                merged.swing_resolution = live.swing_resolution;
+                merged.keep_step_grid_of(&live);
                 merged
             }
             Err(error) => return Err(rollback_track_params_edit(
@@ -9725,7 +9688,7 @@ pub fn apply_recorded_track_params_batch(
         // Same view-keyed owner as the single-command path (§2.9
         // write-through); batches are solo/mute-style mixer gestures, which
         // are never bound-source edits.
-        let pattern_id = rule_three_device_write_target(app, track)
+        let pattern_id = rule_three_device_target(app, track)
             .ok_or(EditError::MissingTrackPattern)?;
         let target = TrackPatternId { track: track_id, pattern: pattern_id };
         let before = app
@@ -12963,36 +12926,22 @@ mod tests {
             .expect("launch scene 1");
         assert!(app.state.effective_track_pattern_id(1).is_none());
 
-        // Arrangement context: the track owns the sound, so the carrier is
-        // the target and nothing is minted.
-        app.arrangement_view_visible = true;
-        app.state.set_arrangement_context(true);
-        apply_recorded_instrument_values_mutation(&mut app, 1, "Load preset", |_app| Ok(()))
-            .expect("the preset load resolves the track sound on a bare lane");
-        assert!(
-            app.state.effective_track_pattern_id(1).is_none(),
-            "arrangement context never mints a cell — the track owns the sound"
-        );
-        assert!(
-            app.state.track_sound_pattern_id(1).is_some(),
-            "the track sound is the resolved write target"
-        );
-
-        // Seq context: the cell owns the sound, so a bare lane materializes
-        // one rather than writing through to the shared carrier.
-        app.arrangement_view_visible = false;
-        app.state.set_arrangement_context(false);
-        let carrier = app
-            .state
-            .track_sound_pattern_id(1)
-            .expect("the track sound resolves");
-        apply_recorded_instrument_values_mutation(&mut app, 1, "Load preset", |_app| Ok(()))
-            .expect("the preset load resolves a target on a bare Seq lane");
-        let cell = app
-            .state
-            .effective_track_pattern_id(1)
-            .expect("Seq context materialized the scene's cell");
-        assert_ne!(cell, carrier, "and it is not the carrier itself");
+        // View-independent active sound (§2.10): a device/preset edit on a bare
+        // lane always targets `track_sounds[track]` (`active_sound`) in EITHER
+        // view — never minting a ghost cell behind the user's back.
+        for arrangement in [true, false] {
+            app.arrangement_view_visible = arrangement;
+            apply_recorded_instrument_values_mutation(&mut app, 1, "Load preset", |_app| Ok(()))
+                .expect("the preset load resolves the active sound on a bare lane");
+            assert!(
+                app.state.effective_track_pattern_id(1).is_none(),
+                "a device edit on a bare lane never mints a ghost cell (arrangement={arrangement})"
+            );
+            assert!(
+                app.state.track_sound_pattern_id(1).is_some(),
+                "the active sound carrier is the resolved write target"
+            );
+        }
     }
 
     fn configure_test_sampler_project(app: &mut App, sample_path: &str) {

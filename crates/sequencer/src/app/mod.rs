@@ -2368,6 +2368,22 @@ impl App {
                 }
             }
         }
+        // Explicit scene/pattern launch clears any timeline clip selection on
+        // the launched tracks so the devices panel immediately reflects the
+        // launched scene/pattern's sound (track-sound spec §2.10).
+        let clear_selection = match (self.song_clip_selection, target) {
+            (Some(_), PatternLaunchTarget::Scene { .. }) => true,
+            (Some(sel), PatternLaunchTarget::SceneTracks { tracks, .. }) => {
+                tracks.contains(&sel.track)
+            }
+            (Some(sel), PatternLaunchTarget::TrackPattern { track, .. }) => sel.track == *track,
+            _ => false,
+        };
+        // The setter resyncs the bindings itself; a launch that clears
+        // nothing still resyncs, since the launched tracks' sounds moved.
+        if !(clear_selection && self.set_song_clip_selection(None)) {
+            self.sync_track_sound_bindings();
+        }
         // Slice C capture observation (spec 8.1/10.3): record the audible
         // launch after it successfully applied. Cheap control-thread Vec
         // push; no-op unless an arrangement-capture take is active.

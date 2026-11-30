@@ -1112,6 +1112,7 @@ pub(crate) mod f {
     pub(crate) const DEVICE_NODE_ID: FieldKey = (DEVICE, "node-id");
     pub(crate) const DEVICE_STRIP_MACROS: FieldKey = (DEVICE, "strip-macros");
     pub(crate) const DEVICE_SOUND_BINDING: FieldKey = (DEVICE, "sound-binding");
+    pub(crate) const DEVICE_SOUND_BINDING_COLOR: FieldKey = (DEVICE, "sound-binding-color");
     pub(crate) const DEVICE_METER: FieldKey = (DEVICE, "meter");
     pub(crate) const DEVICE_MODULATORS: FieldKey = (DEVICE, "modulators");
     pub(crate) const DEVICE_MODULATOR_PHASE: FieldKey = (DEVICE, "modulator-phase");
@@ -1690,6 +1691,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::DEVICE_NODE_ID, ":int", Live),
     // Computed while observed (`devices::sync_sound_bindings`).
     (f::DEVICE_SOUND_BINDING, ":string", Model),
+    (f::DEVICE_SOUND_BINDING_COLOR, ":rgb", Model),
     (f::DEVICE_METER, ":any", Model),
     (f::DEVICE_MODULATORS, "(list-of modulator)", Model),
     // The meter cache's modulator envelope (`KindsShared::modulator_phases`).

@@ -365,39 +365,48 @@ fn push_device(
         // A track instrument's is computed while observed
         // (`HostKinds::sync_sound_bindings`).
         pusher.push(id, f::DEVICE_SOUND_BINDING, Value::String(String::new()));
+        pusher.push(id, f::DEVICE_SOUND_BINDING_COLOR, rgb3(SOUND_BINDING_FALLBACK_RGB));
     }
     pusher.push(id, f::DEVICE_METER, device_meter(app, owner, model.device));
     let desc = (model.desc, model.sampler);
     HostKinds::sync_device_source(pusher, app, id, owner, model.device, desc)
 }
 
+/// The Sound chip's tint when the bound Patch has no palette color.
+const SOUND_BINDING_FALLBACK_RGB: [f32; 3] = [0.46, 0.70, 0.98];
+
 impl HostKinds {
-    /// Each observed track instrument's `sound-binding`
-    /// (`App::sound_binding_label`, which takes the scenes lock): recomputed
-    /// at each model sync or when it
-    /// starts being observed; an unobserved one keeps its last value ("" from
-    /// its registration). Any other device's is empty, pushed with its model
-    /// fields.
+    /// Each observed track instrument's `sound-binding` and `sound-binding-color`
+    /// (`App::sound_binding_label_and_color`, which takes the scenes lock):
+    /// recomputed at each model sync, sound-binding epoch bump,
+    /// scenes revision bump, or when observation starts.
     pub(super) fn sync_sound_bindings(&mut self, pusher: &mut Pusher<'_>, app: &app::App) {
         let devices = all_device_ids(&self.device_ids, &self.devices);
         let panel = &mut self.panel;
-        let names = [f::DEVICE_SOUND_BINDING.1];
+        let names = [f::DEVICE_SOUND_BINDING.1, f::DEVICE_SOUND_BINDING_COLOR.1];
         (panel.sound_binding_observed).refresh(&*pusher.rt, &names, || devices.collect());
         let entries = &panel.sound_binding_observed.entries;
         if panel.sound_bindings.len() > entries.len() {
             (panel.sound_bindings).retain(|id, _| entries.iter().any(|(entry, ..)| entry == id));
         }
-        let syncs = pusher.shared.borrow().model_syncs;
+        let key = (
+            pusher.shared.borrow().model_syncs,
+            app.sound_binding_epoch,
+            app.state.project_scenes_revision(),
+        );
         for &(id, ..) in entries {
-            if panel.sound_bindings.insert(id, syncs) == Some(syncs) {
+            if panel.sound_bindings.insert(id, key) == Some(key) {
                 continue;
             }
             let owner = match pusher.shared.borrow().devices.get(&id) {
                 Some(source) if source.device == DeviceSlot::Instrument => source.owner,
                 _ => continue,
             };
-            let label = app.sound_binding_label(owner).unwrap_or_default();
-            pusher.push(id, f::DEVICE_SOUND_BINDING, Value::String(label));
+            let (label, color) = app.sound_binding_label_and_color(owner);
+            let rgb = crate::state_values::sound_palette_rgb(color)
+                .map_or(SOUND_BINDING_FALLBACK_RGB, |(_, rgb)| rgb);
+            pusher.push(id, f::DEVICE_SOUND_BINDING, Value::String(label.unwrap_or_default()));
+            pusher.push(id, f::DEVICE_SOUND_BINDING_COLOR, rgb3(rgb));
         }
     }
 }
