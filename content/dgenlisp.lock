@@ -15,9 +15,9 @@ glibc_floor 2.35
 container_image swift:6.3.3-jammy
 
 target macos-arm64
-version dgenlisp-v0.1.46
-url https://github.com/universalsequences/dgen-audio/releases/download/dgenlisp-v0.1.46/DGenLisp-macos-arm64.tar.gz
-sha256 4f335f91f1c24136dd8ec6df3b1759fb8b4e44ce2d1852e2bade6bc359060044
+version dgenlisp-v0.1.47
+url https://github.com/universalsequences/dgen-audio/releases/download/dgenlisp-v0.1.47/DGenLisp-macos-arm64.tar.gz
+sha256 8ea7c89cb61640904e5b79315e9be647a46a046680f49267a7ca59387c100930
 format tar.gz
 executable_path dgenlisp-macos-arm64/DGenLisp
-upstream_commit 39a300e2b8f1870d6b9016a88224268a9d08b114
+upstream_commit 28436fbe1d5ab59cdd02cf8bde423dca20b8c167
