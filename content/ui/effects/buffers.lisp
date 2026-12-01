@@ -376,10 +376,14 @@
       (box :debug-name "fx-param-map-active-root" :padding 0
         (subtree :key (pc/param-macro-structure-key)
           (track-selection-panel)))
+    (if (pc/explorer-map-active?)
+      (box :debug-name "fx-explorer-map-active-root" :padding 0
+        (subtree :key (pc/explorer-map-structure-key)
+          (track-selection-panel)))
     (if (pc/process-map-active?)
       (box :debug-name "fx-param-map-active-root" :padding 0
         (track-selection-panel))
-      (track-selection-panel))))))
+      (track-selection-panel)))))))
   (subtree :key "fx-param-plock-menu" (pc/param-plock-context-menu "fx"))
   (subtree :key "fx-polyphony-menu" (tp/polyphony-context-menu))))
 

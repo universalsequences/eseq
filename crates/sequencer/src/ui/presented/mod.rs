@@ -62,6 +62,7 @@ pub(crate) struct Presented {
     pub(crate) editor: Area<EditorView>,
     pub(crate) editor_sidebar: Area<EditorSidebar>,
     pub(crate) learn: Area<LearnView>,
+    pub(crate) explorer: Area<ExplorerView>,
     pub(crate) retro: Area<RetroView>,
     pub(crate) export: Area<ExportView>,
     pub(crate) settings: Area<SettingsView>,
@@ -124,6 +125,11 @@ pub(crate) fn present_editor_sidebar(
 /// Edit Patch Learn.
 pub(crate) fn present_learn(_rt: &mut Runtime, edit: impl FnOnce(&mut LearnView)) -> bool {
     present(|p| &mut p.learn, edit)
+}
+
+/// Edit the Synth Explorer view.
+pub(crate) fn present_explorer(_rt: &mut Runtime, edit: impl FnOnce(&mut ExplorerView)) -> bool {
+    present(|p| &mut p.explorer, edit)
 }
 
 /// Edit the MIDI capture.
@@ -740,6 +746,78 @@ pub(crate) struct MidiDevice {
     pub(crate) enabled: bool,
     pub(crate) connected: bool,
     pub(crate) status: String,
+}
+
+/// Synth Explorer: Synplant-style timbral exploration & sample matching state.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExplorerView {
+    pub(crate) status: String,
+    pub(crate) status_message: String,
+    pub(crate) track_index: i64,
+    pub(crate) instrument_name: String,
+    pub(crate) target_path: String,
+    pub(crate) target_name: String,
+    pub(crate) pitch_hz: f64,
+    pub(crate) start_hz: f64,
+    pub(crate) decay_ms: f64,
+    pub(crate) mode_count: i64,
+    pub(crate) generation: i64,
+    pub(crate) total_generations: i64,
+    pub(crate) best_band_db: f64,
+    pub(crate) best_mr: f64,
+    pub(crate) selected_id: i64,
+    pub(crate) selected_label: String,
+    pub(crate) selected_band_db: f64,
+    pub(crate) selected_mr: f64,
+    pub(crate) node_count: i64,
+    pub(crate) nodes_x: Vec<f64>,
+    pub(crate) nodes_y: Vec<f64>,
+    pub(crate) nodes_fit: Vec<f64>,
+    pub(crate) nodes_basin: Vec<f64>,
+    pub(crate) nodes_parent: Vec<f64>,
+    pub(crate) map_mode: String,
+    pub(crate) pitch_params: Vec<String>,
+    pub(crate) decay_params: Vec<String>,
+    pub(crate) locked_params: Vec<String>,
+    pub(crate) focus_params: Vec<String>,
+    pub(crate) error: String,
+}
+
+impl Default for ExplorerView {
+    fn default() -> Self {
+        Self {
+            status: "idle".to_string(),
+            status_message: "Drop a sample to explore this synth".to_string(),
+            track_index: -1,
+            instrument_name: String::new(),
+            target_path: String::new(),
+            target_name: String::new(),
+            pitch_hz: 0.0,
+            start_hz: 0.0,
+            decay_ms: 0.0,
+            mode_count: 0,
+            generation: 0,
+            total_generations: 0,
+            best_band_db: 0.0,
+            best_mr: 0.0,
+            selected_id: -1,
+            selected_label: String::new(),
+            selected_band_db: 0.0,
+            selected_mr: 0.0,
+            node_count: 0,
+            nodes_x: Vec::new(),
+            nodes_y: Vec::new(),
+            nodes_fit: Vec::new(),
+            nodes_basin: Vec::new(),
+            nodes_parent: Vec::new(),
+            map_mode: String::new(),
+            pitch_params: Vec::new(),
+            decay_params: Vec::new(),
+            locked_params: Vec::new(),
+            focus_params: Vec::new(),
+            error: String::new(),
+        }
+    }
 }
 
 #[cfg(test)]

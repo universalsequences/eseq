@@ -1143,10 +1143,21 @@ fn apply_capture_host_commands(
 ) -> Result<(bool, Vec<String>), String> {
     let mut dropped: Vec<String> = Vec::new();
     let mut applied = false;
+    let mut explorer_state = crate::explorer::ExplorerSessionState::default();
+    let mut explorer_dirty = false;
     for command in editor.drain_host_commands() {
         let HostCommand::Custom { name, payload } = command else {
             continue;
         };
+        if crate::host_commands::apply_explorer_role_command(
+            &name,
+            &payload,
+            &mut explorer_state,
+        ) {
+            explorer_dirty = true;
+            applied = true;
+            continue;
+        }
         // An instrument param edit on the capture track, so a fixture can
         // show a panel in a state other than its defaults (a mode, a shape).
         if name == "set-instrument-param" {
@@ -1335,6 +1346,9 @@ fn apply_capture_host_commands(
                 }
             }
         }
+    }
+    if explorer_dirty {
+        crate::explorer::sync_roles_to_view(editor, &explorer_state);
     }
     Ok((applied, dropped))
 }

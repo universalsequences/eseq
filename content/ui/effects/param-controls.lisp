@@ -13,7 +13,7 @@
 ;; module's view state: `:key ()` singletons below.
 (module eseq.effects.param-controls)
 
-(import eseq.kinds :refer (selection macros))
+(import eseq.kinds :refer (selection macros explorer))
 (import eseq.macro-state :as ms :refer (macro-arm rack-armed?))
 (import eseq.effects.state :refer (instrument-view key-lock-view effect-mods))
 (import eseq.effects.pad-variants :as pv)
@@ -47,6 +47,9 @@
         plock-map-box
         param-macro-mapping-active?
         param-macro-structure-key
+        explorer-map-active?
+        explorer-map-structure-key
+        explorer-param-tagged?
         instrument-key-lock-has-selection?
         instrument-key-lock-authoring-active?
         instrument-param-base-value
@@ -397,6 +400,69 @@
         (seq-bind-process-port process-map.track process-map.instance-id process-map.port target)
         (process-map-clear))
       nil)))
+
+(def explorer-map-active? ()
+  (not (= explorer.map-mode "")))
+
+;; Names the active explorer role brush and tagged param lists so the *fx*
+;; buffer rebuilds cached parameter subtrees immediately when arming a brush
+;; or clicking a knob to tag/untag it.
+(def explorer-map-structure-key ()
+  (str "fx-explorer-map-" explorer.map-mode
+       "-l:" explorer.locked-params
+       "-f:" explorer.focus-params
+       "-p:" explorer.pitch-params
+       "-d:" explorer.decay-params))
+
+(def explorer-param-in-list? (items name)
+  (and items (not (empty? (filter (lambda (x) (= x name)) items)))))
+
+(def explorer-param-tagged? (p)
+  (let ((nm (get p :name))
+        (m explorer.map-mode))
+    (match m
+      "lock"  (explorer-param-in-list? explorer.locked-params nm)
+      "focus" (explorer-param-in-list? explorer.focus-params nm)
+      "pitch" (explorer-param-in-list? explorer.pitch-params nm)
+      "decay" (explorer-param-in-list? explorer.decay-params nm)
+      _ false)))
+
+(def explorer-param-map-bg (p)
+  (let ((tagged (explorer-param-tagged? p))
+        (m explorer.map-mode))
+    (match m
+      "lock"  (if tagged (rgba 0.30 0.10 0.10 0.96) (rgba 0.14 0.11 0.11 0.88))
+      "focus" (if tagged (rgba 0.08 0.27 0.17 0.96) (rgba 0.10 0.13 0.12 0.88))
+      "pitch" (if tagged (rgba 0.07 0.22 0.32 0.96) (rgba 0.10 0.12 0.14 0.88))
+      "decay" (if tagged (rgba 0.20 0.11 0.32 0.96) (rgba 0.12 0.11 0.14 0.88))
+      _ :transparent)))
+
+(def explorer-param-map-border (p)
+  (let ((tagged (explorer-param-tagged? p))
+        (m explorer.map-mode))
+    (match m
+      "lock"  (if tagged (rgba 1.00 0.42 0.34 1.00) (rgba 0.96 0.32 0.26 0.36))
+      "focus" (if tagged (rgba 0.24 0.98 0.60 1.00) (rgba 0.16 0.84 0.48 0.36))
+      "pitch" (if tagged (rgba 0.32 0.86 1.00 1.00) (rgba 0.20 0.72 0.96 0.36))
+      "decay" (if tagged (rgba 0.82 0.56 1.00 1.00) (rgba 0.68 0.42 0.96 0.36))
+      _ :transparent)))
+
+(def explorer-toggle-param (p)
+  (host-command "explorer-toggle-param-role"
+    (dict :param (get p :name) :role explorer.map-mode)))
+
+(def explorer-param-map-box (p key body)
+  (let ((tagged (explorer-param-tagged? p)))
+    (subtree :key (str key "-explorer-map-" explorer.map-mode "-" (if tagged "1" "0"))
+      (box :background-color (explorer-param-map-bg p)
+        :border-color (explorer-param-map-border p)
+        :debug-name (if tagged "explorer-param-tagged-wrapper" "explorer-param-map-wrapper")
+        :corner-radius 8
+        :border-width (if tagged 2 1)
+        :padding 0.08
+        :capture-pointer true
+        :on-click (lambda (info) (explorer-toggle-param p))
+        body))))
 
 (def process-param-map-bg (fx p)
   (if (and (process-map-active?) (process-param-bindable? fx p))
@@ -1351,7 +1417,9 @@
           :on-click (lambda (info) false)
           :on-right-click (lambda (event) (open-param-plock-menu event fx p))
           body))
-      (if (process-map-active?)
+      (if (and (not fx) (explorer-map-active?))
+        (explorer-param-map-box p key body)
+        (if (process-map-active?)
         (if (process-param-bindable? fx p)
           (subtree :key (str key "-process-map")
             (box :background-color (process-param-map-bg fx p)
@@ -1381,7 +1449,7 @@
               :on-double-click (lambda (info) (param-toggle-modulation fx p))
               :on-right-click (lambda (event) (open-param-plock-menu event fx p))
               body))
-          (param-plock-wrapper fx p body)))))))
+          (param-plock-wrapper fx p body))))))))
 
 ;; A param control's neutral wrapper: a borderless box carrying the bound
 ;; p-lock dot and print overlay, so a param's first p-lock or a print latch
@@ -1611,6 +1679,8 @@
            :on-click (lambda (info) false)
            :on-right-click (lambda (event) (open-param-plock-menu event false p))
         body))
+  (if (explorer-map-active?)
+    (explorer-param-map-box p key body)
   (if (process-map-active?)
     (if (process-param-bindable? false p)
       (subtree :key (str key "-process-map")
@@ -1638,4 +1708,4 @@
              :on-double-click (lambda (info) (param-toggle-modulation false p))
              :on-right-click (lambda (event) (open-param-plock-menu event false p))
           body))
-      (param-plock-wrapper false p body)))))))
+      (param-plock-wrapper false p body))))))))

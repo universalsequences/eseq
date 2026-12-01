@@ -24,6 +24,8 @@ mod instrument_authoring;
 pub(crate) use instrument_authoring::{editor_release_of, instrument_release_listing};
 mod instrument_params;
 mod lanes;
+mod explorer;
+pub(crate) use explorer::apply_explorer_role_command;
 mod learn;
 mod misc;
 pub(crate) mod drafts;

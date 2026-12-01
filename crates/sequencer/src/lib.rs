@@ -71,6 +71,7 @@ pub mod custom_ui_codegen;
 pub mod groove;
 #[allow(dead_code)]
 pub mod effects;
+pub mod explorer;
 pub mod factory_promote;
 pub mod instruments;
 pub mod learn_job;

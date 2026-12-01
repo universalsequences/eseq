@@ -41,6 +41,7 @@ pub(crate) fn dispatch_custom_host_command(
         n if super::instances::COMMANDS.contains(&n) => super::instances::handle(name, payload, app, editor, ctx),
         n if super::instrument_params::COMMANDS.contains(&n) => super::instrument_params::handle(name, payload, app, editor, ctx),
         n if super::learn::COMMANDS.contains(&n) => super::learn::handle(name, payload, app, editor, ctx),
+        n if super::explorer::COMMANDS.contains(&n) => super::explorer::handle(name, payload, app, editor, ctx),
         n if super::devices::COMMANDS.contains(&n) => super::devices::handle(name, payload, app, editor, ctx),
         n if super::lanes::COMMANDS.contains(&n) => super::lanes::handle(name, payload, app, editor, ctx),
         n if super::notes::COMMANDS.contains(&n) => super::notes::handle(name, payload, app, editor, ctx),

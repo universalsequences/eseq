@@ -61,7 +61,7 @@
         process-library set-process-enabled! set-inlet! set-fanout! set-lane-steps! move-process!
         add-process! remove-process! bind-port! add-fanout! unbind-port! clear-port!
         remove-fanout!
-        browser sound-palette editor learn retro song-export settings agent
+        browser sound-palette editor learn explorer retro song-export settings agent
         factory-promote
         apply-sound! apply-sound-with-mix! fork-sound! open-sound-palette! close-sound-palette!
         learn-method-options learn-refine-mode-options
@@ -1772,6 +1772,40 @@
          (seeded-wav :string)
          (final-wav :string)
          (applied :bool :doc "The result was applied to the instrument")
+         (error :string)))
+
+;; Synth Explorer: Synplant-style timbral exploration & sample matching state.
+(def-kind explorer
+  :key ()
+  :host ((status :string :doc "idle, analyzing, compiling, screening, evolving, ready or error")
+         (status-message :string)
+         (track-index :int)
+         (instrument-name :string)
+         (target-path :string)
+         (target-name :string)
+         (pitch-hz :number)
+         (start-hz :number)
+         (decay-ms :number)
+         (mode-count :int)
+         (generation :int)
+         (total-generations :int)
+         (best-band-db :number)
+         (best-mr :number)
+         (selected-id :int)
+         (selected-label :string)
+         (selected-band-db :number)
+         (selected-mr :number)
+         (node-count :int)
+         (nodes-x (list-of :number))
+         (nodes-y (list-of :number))
+         (nodes-fit (list-of :number))
+         (nodes-basin (list-of :number))
+         (nodes-parent (list-of :number))
+         (map-mode :string :doc "Active parameter role brush: empty, lock, focus, pitch or decay")
+         (pitch-params (list-of :string))
+         (decay-params (list-of :string))
+         (locked-params (list-of :string))
+         (focus-params (list-of :string))
          (error :string)))
 
 ;; A frozen MIDI capture's lane (one per played track and pitch) and note.

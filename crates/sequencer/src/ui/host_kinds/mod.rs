@@ -224,6 +224,7 @@ pub(crate) const EDITOR_MACRO: &str = "eseq.kinds:editor-macro";
 pub(crate) const EDITOR_ASSET: &str = "eseq.kinds:editor-asset";
 pub(crate) const ASSET_INFO: &str = "eseq.kinds:asset-info";
 pub(crate) const LEARN: &str = "eseq.kinds:learn";
+pub(crate) const EXPLORER: &str = "eseq.kinds:explorer";
 pub(crate) const LEARN_PLAN_PARAM: &str = "eseq.kinds:learn-plan-param";
 pub(crate) const LEARN_EPOCH_PARAM: &str = "eseq.kinds:learn-epoch-param";
 pub(crate) const LEARN_DELTA: &str = "eseq.kinds:learn-delta";
@@ -614,6 +615,37 @@ pub(crate) mod f {
     pub(crate) const LEARN_FINAL_WAV: FieldKey = (LEARN, "final-wav");
     pub(crate) const LEARN_APPLIED: FieldKey = (LEARN, "applied");
     pub(crate) const LEARN_ERROR: FieldKey = (LEARN, "error");
+
+    pub(crate) const EXPLORER_STATUS: FieldKey = (EXPLORER, "status");
+    pub(crate) const EXPLORER_STATUS_MESSAGE: FieldKey = (EXPLORER, "status-message");
+    pub(crate) const EXPLORER_TRACK_INDEX: FieldKey = (EXPLORER, "track-index");
+    pub(crate) const EXPLORER_INSTRUMENT_NAME: FieldKey = (EXPLORER, "instrument-name");
+    pub(crate) const EXPLORER_TARGET_PATH: FieldKey = (EXPLORER, "target-path");
+    pub(crate) const EXPLORER_TARGET_NAME: FieldKey = (EXPLORER, "target-name");
+    pub(crate) const EXPLORER_PITCH_HZ: FieldKey = (EXPLORER, "pitch-hz");
+    pub(crate) const EXPLORER_START_HZ: FieldKey = (EXPLORER, "start-hz");
+    pub(crate) const EXPLORER_DECAY_MS: FieldKey = (EXPLORER, "decay-ms");
+    pub(crate) const EXPLORER_MODE_COUNT: FieldKey = (EXPLORER, "mode-count");
+    pub(crate) const EXPLORER_GENERATION: FieldKey = (EXPLORER, "generation");
+    pub(crate) const EXPLORER_TOTAL_GENERATIONS: FieldKey = (EXPLORER, "total-generations");
+    pub(crate) const EXPLORER_BEST_BAND_DB: FieldKey = (EXPLORER, "best-band-db");
+    pub(crate) const EXPLORER_BEST_MR: FieldKey = (EXPLORER, "best-mr");
+    pub(crate) const EXPLORER_SELECTED_ID: FieldKey = (EXPLORER, "selected-id");
+    pub(crate) const EXPLORER_SELECTED_LABEL: FieldKey = (EXPLORER, "selected-label");
+    pub(crate) const EXPLORER_SELECTED_BAND_DB: FieldKey = (EXPLORER, "selected-band-db");
+    pub(crate) const EXPLORER_SELECTED_MR: FieldKey = (EXPLORER, "selected-mr");
+    pub(crate) const EXPLORER_NODE_COUNT: FieldKey = (EXPLORER, "node-count");
+    pub(crate) const EXPLORER_NODES_X: FieldKey = (EXPLORER, "nodes-x");
+    pub(crate) const EXPLORER_NODES_Y: FieldKey = (EXPLORER, "nodes-y");
+    pub(crate) const EXPLORER_NODES_FIT: FieldKey = (EXPLORER, "nodes-fit");
+    pub(crate) const EXPLORER_NODES_BASIN: FieldKey = (EXPLORER, "nodes-basin");
+    pub(crate) const EXPLORER_NODES_PARENT: FieldKey = (EXPLORER, "nodes-parent");
+    pub(crate) const EXPLORER_MAP_MODE: FieldKey = (EXPLORER, "map-mode");
+    pub(crate) const EXPLORER_PITCH_PARAMS: FieldKey = (EXPLORER, "pitch-params");
+    pub(crate) const EXPLORER_DECAY_PARAMS: FieldKey = (EXPLORER, "decay-params");
+    pub(crate) const EXPLORER_LOCKED_PARAMS: FieldKey = (EXPLORER, "locked-params");
+    pub(crate) const EXPLORER_FOCUS_PARAMS: FieldKey = (EXPLORER, "focus-params");
+    pub(crate) const EXPLORER_ERROR: FieldKey = (EXPLORER, "error");
 
     pub(crate) const PLAN_PARAM_INDEX: FieldKey = (LEARN_PLAN_PARAM, "index");
     pub(crate) const PLAN_PARAM_NAME: FieldKey = (LEARN_PLAN_PARAM, "name");
@@ -2252,6 +2284,36 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::LEARN_FINAL_WAV, ":string", Model),
     (f::LEARN_APPLIED, ":bool", Model),
     (f::LEARN_ERROR, ":string", Model),
+    (f::EXPLORER_STATUS, ":string", Model),
+    (f::EXPLORER_STATUS_MESSAGE, ":string", Model),
+    (f::EXPLORER_TRACK_INDEX, ":int", Model),
+    (f::EXPLORER_INSTRUMENT_NAME, ":string", Model),
+    (f::EXPLORER_TARGET_PATH, ":string", Model),
+    (f::EXPLORER_TARGET_NAME, ":string", Model),
+    (f::EXPLORER_PITCH_HZ, ":number", Model),
+    (f::EXPLORER_START_HZ, ":number", Model),
+    (f::EXPLORER_DECAY_MS, ":number", Model),
+    (f::EXPLORER_MODE_COUNT, ":int", Model),
+    (f::EXPLORER_GENERATION, ":int", Model),
+    (f::EXPLORER_TOTAL_GENERATIONS, ":int", Model),
+    (f::EXPLORER_BEST_BAND_DB, ":number", Model),
+    (f::EXPLORER_BEST_MR, ":number", Model),
+    (f::EXPLORER_SELECTED_ID, ":int", Model),
+    (f::EXPLORER_SELECTED_LABEL, ":string", Model),
+    (f::EXPLORER_SELECTED_BAND_DB, ":number", Model),
+    (f::EXPLORER_SELECTED_MR, ":number", Model),
+    (f::EXPLORER_NODE_COUNT, ":int", Model),
+    (f::EXPLORER_NODES_X, "(list-of :number)", Model),
+    (f::EXPLORER_NODES_Y, "(list-of :number)", Model),
+    (f::EXPLORER_NODES_FIT, "(list-of :number)", Model),
+    (f::EXPLORER_NODES_BASIN, "(list-of :number)", Model),
+    (f::EXPLORER_NODES_PARENT, "(list-of :number)", Model),
+    (f::EXPLORER_MAP_MODE, ":string", Model),
+    (f::EXPLORER_PITCH_PARAMS, "(list-of :string)", Model),
+    (f::EXPLORER_DECAY_PARAMS, "(list-of :string)", Model),
+    (f::EXPLORER_LOCKED_PARAMS, "(list-of :string)", Model),
+    (f::EXPLORER_FOCUS_PARAMS, "(list-of :string)", Model),
+    (f::EXPLORER_ERROR, ":string", Model),
     (f::PLAN_PARAM_INDEX, ":int", Model),
     (f::PLAN_PARAM_NAME, ":string", Model),
     (f::PLAN_PARAM_STATUS, ":string", Model),

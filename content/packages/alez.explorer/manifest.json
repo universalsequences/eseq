@@ -1,0 +1,12 @@
+{
+  "name": "alez/explorer",
+  "version": "0.1.0",
+  "entry": "alez.explorer.kind",
+  "tags": ["sound-design", "synthesis"],
+  "kinds": [
+    {
+      "name": "synth-explorer",
+      "module": "alez.explorer.kind"
+    }
+  ]
+}

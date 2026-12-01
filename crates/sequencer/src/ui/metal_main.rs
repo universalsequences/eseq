@@ -22,6 +22,7 @@ mod noui;
 mod param_words;
 mod piano_roll;
 mod presented;
+mod explorer;
 mod patch_learn;
 mod profile;
 mod project_import_ui;

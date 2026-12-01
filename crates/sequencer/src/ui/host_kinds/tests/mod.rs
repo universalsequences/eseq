@@ -563,6 +563,7 @@ mod browser;
 mod browser_view;
 mod chop_to_pads_view;
 mod devices;
+mod explorer_kind_view;
 mod focus_steps;
 mod generator;
 mod glance_view;

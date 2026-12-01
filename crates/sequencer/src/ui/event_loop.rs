@@ -403,6 +403,7 @@ pub(crate) fn run_event_loop(
         queued_jev_suggestions: Vec::new(),
         pending_learn_job: None,
         learn_param_preview: None,
+        explorer: Default::default(),
         quit_confirmed: false,
         pending_lisp_history_transactions: HashMap::new(),
     };
@@ -720,7 +721,7 @@ pub(crate) fn run_event_loop(
         #[cfg(not(target_os = "macos"))]
         let timeout = {
             let now = Instant::now();
-            frame_pacer.next_host_tick(now, editor.needs_redraw(), playing_now || sessions.pending_learn_job.is_some() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty())
+            frame_pacer.next_host_tick(now, editor.needs_redraw(), playing_now || sessions.pending_learn_job.is_some() || sessions.explorer.is_active() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty())
                 .saturating_duration_since(now)
         };
         let mut input_batch = live_input_batch::LiveInputBatch::new();
@@ -2169,6 +2170,7 @@ pub(crate) fn run_event_loop(
             &mut sessions,
             &mut editor,
         );
+        crate::explorer::poll_explorer_job(&app, &mut sessions, &shared, &mut editor);
         // Jev ghost-cable suggestions (eseq-c049): the patcher render pass
         // queues one request per newly selected node. Hold each until the
         // selection has settled on it (clicking through nodes sends one call,
@@ -2506,7 +2508,7 @@ pub(crate) fn run_event_loop(
         Ok(HostLoopControl::WaitUntil(frame_pacer.next_host_tick(
             Instant::now(),
             editor.needs_redraw() || host_animation_active(&editor, backend, &gesture),
-            shared.state.transport.playing.load(Ordering::Relaxed) || sessions.pending_learn_job.is_some() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty()
+            shared.state.transport.playing.load(Ordering::Relaxed) || sessions.pending_learn_job.is_some() || sessions.explorer.is_active() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty()
                 || sessions.shape_solves.busy() || sessions.script_solves.busy() || !sessions.pending_draft_compiles.is_empty(),
         )))
     })?;
