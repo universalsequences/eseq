@@ -2016,6 +2016,7 @@ mod tests {
             swing: Some(62.0),
             swing_resolution: Some(SwingResolution::Eighth),
             track_send_plocks: Vec::new(),
+            sequencer_plocks: Vec::new(),
             midi_fx_plocks: vec![StepSlotPlocks {
                 params: vec![Some(0.5)],
                 tensor_params: vec![Some(vec![0.1, 0.2])],
@@ -2102,6 +2103,7 @@ mod tests {
             swing: None,
             swing_resolution: None,
             track_send_plocks: Vec::new(),
+            sequencer_plocks: Vec::new(),
             midi_fx_plocks: vec![StepSlotPlocks {
                 params: vec![Some(0.5)],
                 tensor_params: vec![Some(vec![0.1, 0.2])],

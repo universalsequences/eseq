@@ -126,6 +126,8 @@ mod racks;
 mod registry;
 mod scenes;
 mod settings;
+#[cfg(test)]
+pub(crate) use settings::track_sequencers_value;
 mod steps;
 mod table_editor;
 mod tracks;
@@ -341,6 +343,8 @@ pub(crate) mod f {
     pub(crate) const TRACK_MODULE: FieldKey = (TRACK, "module");
     /// Labels of ext inputs 1-4, "" when the patch names none.
     pub(crate) const TRACK_EXT_INPUT_NAMES: FieldKey = (TRACK, "ext-input-names");
+    /// Pre-instrument sequencer device slots (docs/sequencer-devices-spec.md).
+    pub(crate) const TRACK_SEQUENCERS: FieldKey = (TRACK, "sequencers");
     pub(crate) const TRACK_MOD_IN: [FieldKey; 4] = [
         (TRACK, "mod-in-1"),
         (TRACK, "mod-in-2"),
@@ -1376,6 +1380,7 @@ pub(crate) mod f {
     pub(crate) const PROJECT_FTS_OPTIONS: FieldKey = (PROJECT, "fts-options");
     pub(crate) const PROJECT_SYNC_OPTIONS: FieldKey = (PROJECT, "sync-options");
     pub(crate) const PROJECT_ACCUMULATOR_OPTIONS: FieldKey = (PROJECT, "accumulator-options");
+    pub(crate) const PROJECT_SEQUENCER_OPTIONS: FieldKey = (PROJECT, "sequencer-options");
     pub(crate) const PROJECT_OUTPUT_OPTIONS: FieldKey = (PROJECT, "output-options");
     pub(crate) const PROJECT_STEP_PARAM_OPTIONS: FieldKey = (PROJECT, "step-param-options");
     pub(crate) const PROJECT_FOCUS_STEP_PARAMS: FieldKey = (PROJECT, "focus-step-params");
@@ -1460,6 +1465,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRACK_MOD_OUTPUT_NAMES, "(list-of :string)", Model),
     (f::TRACK_MODULE, ":bool", Model),
     (f::TRACK_EXT_INPUT_NAMES, "(list-of :string)", Model),
+    (f::TRACK_SEQUENCERS, "(list-of :any)", Model),
     (f::TRACK_MOD_OUT_LEVEL, ":number", Live),
     (f::TRACK_MOD_OUT[0], ":number", Live),
     (f::TRACK_MOD_OUT[1], ":number", Live),
@@ -2035,6 +2041,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::PROJECT_FTS_OPTIONS, "(list-of :string)", Model),
     (f::PROJECT_SYNC_OPTIONS, "(list-of :string)", Model),
     (f::PROJECT_ACCUMULATOR_OPTIONS, "(list-of :string)", Model),
+    (f::PROJECT_SEQUENCER_OPTIONS, "(list-of :string)", Model),
     (f::PROJECT_OUTPUT_OPTIONS, "(list-of bus)", Model),
     (f::PROJECT_STEP_PARAM_OPTIONS, "(list-of :string)", Model),
     (f::PROJECT_GROOVE_POOL, "(list-of pool-groove)", Model),

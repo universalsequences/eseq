@@ -39,6 +39,19 @@ impl SequencerState {
             chord_ids.push(self.pattern.chord_data[track].get_id(step, note_idx));
         }
 
+        let sequencer_plocks = self
+            .pattern
+            .sequencer_slots
+            .lock()
+            .unwrap()
+            .get(track)
+            .map(|slots| {
+                slots
+                    .iter()
+                    .map(|slot| capture_snapshot_slot_step_plocks(&slot.params, step))
+                    .collect()
+            })
+            .unwrap_or_default();
         let midi_fx_plocks = self.pattern.midi_fx_slots[track]
             .iter()
             .map(|slot| capture_live_slot_step_plocks(slot, step))
@@ -115,6 +128,7 @@ impl SequencerState {
                 .get(step)
                 .cloned()
                 .unwrap_or_default(),
+            sequencer_plocks,
             midi_fx_plocks,
             effect_plocks,
             instrument_plocks,
@@ -2119,6 +2133,15 @@ impl SequencerState {
                 .set(step, send.destination, send.amount);
         }
 
+        if let Some(seq_slots) = self.pattern.sequencer_slots.lock().unwrap().get_mut(track) {
+            for (slot_idx, slot) in seq_slots.iter_mut().enumerate() {
+                restore_snapshot_slot_step_plocks(
+                    &mut slot.params,
+                    step,
+                    snapshot.sequencer_plocks.get(slot_idx),
+                );
+            }
+        }
         for (slot_idx, slot) in self.pattern.midi_fx_slots[track].iter().enumerate() {
             restore_live_slot_step_plocks(slot, step, snapshot.midi_fx_plocks.get(slot_idx));
         }

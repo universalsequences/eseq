@@ -184,6 +184,9 @@ impl HostKinds {
                 observed & steps_bit != 0,
                 selection_changed,
             );
+            if selection_changed {
+                self.sync_track_sequencers_selection(pusher, track, id);
+            }
         }
         self.peaks_observed = peaks_observed;
         self.track_mod_levels_observed = mod_levels_observed;

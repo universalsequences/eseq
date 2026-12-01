@@ -263,6 +263,9 @@ pub(super) struct AudioCallbackData {
     /// Mod input roles: detection state, pending cable triggers and latches
     /// (docs/mod-input-roles-spec.md).
     pub(super) mod_triggers: Box<ModTriggerRuntime>,
+    /// Zero-block-latency pre-dispatch sequencer stage
+    /// (docs/sequencer-devices-spec.md).
+    pub(super) sequencer_stage: Box<SequencerStageRuntime>,
     /// Bit per rack slot that the last seen scheduler snapshot had disabled
     /// (eseq-bw9v). A slot whose bit newly sets has its sounding voices
     /// released, so parking a slot mid-note cannot leave it ringing dry

@@ -12,7 +12,9 @@ use super::data::{
     Timebase, TrackParamsSnapshot, TrackSendBaseline, TrackSendRuntimeTarget, TrackSendSnapshot,
     BARS_PER_PATTERN, MAX_STEPS, MAX_TRACKS, NUM_PARAMS,
 };
-use super::state::{RackTrackSnapshot, SceneSlotStore, SequencerState, TrackPatternData};
+use super::state::{
+    RackTrackSnapshot, SceneSlotStore, SequencerSlotSnapshot, SequencerState, TrackPatternData,
+};
 
 #[derive(Clone, Debug)]
 pub struct SequencerTransportSnapshot {
@@ -93,6 +95,7 @@ pub struct SequencerTrackSnapshot {
     pub effect_descriptors: Vec<EffectDescriptor>,
     pub effect_slots: Vec<EffectSlotSnapshot>,
     pub midi_fx_slots: Vec<EffectSlotSnapshot>,
+    pub sequencer_slots: Vec<SequencerSlotSnapshot>,
     pub instrument_descriptor: EffectDescriptor,
     pub instrument_slot: EffectSlotSnapshot,
     pub track_send_runtime_targets: Vec<TrackSendRuntimeTarget>,
@@ -645,6 +648,14 @@ fn capture_live_track(
         .iter()
         .map(EffectSlotSnapshot::capture)
         .collect();
+    let sequencer_slots = state
+        .pattern
+        .sequencer_slots
+        .lock()
+        .unwrap()
+        .get(track)
+        .cloned()
+        .unwrap_or_default();
     let instrument_descriptor =
         instrument_descriptor.unwrap_or_else(EffectDescriptor::builtin_sampler);
     let mut instrument_slot = EffectSlotSnapshot::capture(&state.pattern.instrument_slots[track]);
@@ -698,6 +709,7 @@ fn capture_live_track(
         effect_descriptors,
         effect_slots,
         midi_fx_slots,
+        sequencer_slots,
         instrument_descriptor,
         instrument_slot,
         track_send_runtime_targets,
@@ -873,6 +885,7 @@ fn track_snapshot_from_pattern_data(
         effect_descriptors,
         effect_slots: data.effect_slots.clone(),
         midi_fx_slots: data.midi_fx_slots.clone(),
+        sequencer_slots: data.sequencer_slots.clone(),
         instrument_slot,
         instrument_descriptor,
         track_send_runtime_targets: Vec::new(),

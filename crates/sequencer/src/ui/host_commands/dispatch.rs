@@ -35,6 +35,9 @@ pub(crate) fn dispatch_custom_host_command(
         n if super::audio_tracks::COMMANDS.contains(&n) => super::audio_tracks::handle(name, payload, app, editor, ctx),
         n if super::arrangement::COMMANDS.contains(&n) => super::arrangement::handle(name, payload, app, editor, ctx),
         n if super::rack::COMMANDS.contains(&n) => super::rack::handle(name, payload, app, editor, ctx),
+        n if super::sequencer_devices::COMMANDS.contains(&n) => {
+            super::sequencer_devices::handle(name, payload, app, editor, ctx)
+        }
         n if super::drum_rack_v2::COMMANDS.contains(&n) => super::drum_rack_v2::handle(name, payload, app, editor, ctx),
         n if super::rack_grooves::COMMANDS.contains(&n) => super::rack_grooves::handle(name, payload, app, editor, ctx),
         n if super::rack_kinds::COMMANDS.contains(&n) => super::rack_kinds::handle(name, payload, app, editor, ctx),

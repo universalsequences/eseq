@@ -12,7 +12,191 @@
 
 use super::*;
 use sequencer::scale::TrackTuning;
-use sequencer::sequencer::{ModInputRoles, MonoTrigger, SwingResolution, TrackOutput, VoicePriority};
+use sequencer::sequencer::{
+    ModInputRoles, MonoTrigger, SequencerChainMode, SequencerSlotSnapshot, SwingResolution,
+    TrackOutput, VoicePriority, MAX_STEPS,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+fn map_value(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
+    let mut m = std::collections::HashMap::new();
+    for (k, v) in entries {
+        m.insert(k.to_string(), Rc::new(RefCell::new(v)));
+    }
+    Value::Map(m)
+}
+
+#[derive(Clone, PartialEq)]
+struct SequencerRouteView {
+    mod_slot: usize,
+    name: String,
+    role: String,
+    target_label: String,
+}
+
+#[derive(Clone, PartialEq)]
+struct SequencerParamView {
+    idx: usize,
+    name: String,
+    value: f32,
+    base: f32,
+    min: f32,
+    max: f32,
+    default: f32,
+    unit: String,
+    locked: bool,
+    has_locks: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct SequencerSlotView {
+    slot: usize,
+    id: u64,
+    name: String,
+    display_name: String,
+    mode: SequencerChainMode,
+    enabled: bool,
+    routes: Vec<SequencerRouteView>,
+    params: Vec<SequencerParamView>,
+}
+
+impl SequencerSlotView {
+    fn from_snapshot(
+        slot_idx: usize,
+        slot: &SequencerSlotSnapshot,
+        selected_step: Option<usize>,
+    ) -> Self {
+        let routes = slot
+            .output_routes
+            .iter()
+            .map(|r| SequencerRouteView {
+                mod_slot: r.mod_slot,
+                name: if r.name.is_empty() {
+                    format!("out {}", r.mod_slot)
+                } else {
+                    r.name.clone()
+                },
+                role: r.declared_role.as_str().to_string(),
+                target_label: r.target.label(),
+            })
+            .collect();
+        let params = slot
+            .descriptor
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.name != "enabled" && p.host_control.is_none())
+            .map(|(idx, p)| {
+                let base = slot.param_default(idx);
+                let locked_val = selected_step.and_then(|s| slot.params.plocks.cell(s, idx).copied());
+                let has_locks = (0..MAX_STEPS).any(|s| slot.params.plocks.cell(s, idx).is_some());
+                let unit = match &p.kind {
+                    sequencer::effects::ParamKind::Continuous { unit } => {
+                        unit.clone().unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                SequencerParamView {
+                    idx,
+                    name: p.name.clone(),
+                    value: locked_val.unwrap_or(base),
+                    base,
+                    min: p.min,
+                    max: p.max,
+                    default: p.default,
+                    unit,
+                    locked: locked_val.is_some(),
+                    has_locks,
+                }
+            })
+            .collect();
+        let full_name = slot
+            .kind
+            .dgen_name()
+            .unwrap_or(slot.kind.display_name())
+            .to_string();
+        Self {
+            slot: slot_idx,
+            id: slot.id,
+            name: full_name,
+            display_name: slot.kind.display_name().to_string(),
+            mode: slot.mode,
+            enabled: slot.enabled,
+            routes,
+            params,
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        let routes = list_value(self.routes.iter().map(|r| {
+            map_value([
+                ("mod-slot", number(r.mod_slot as f64)),
+                ("name", text(&r.name)),
+                ("role", text(&r.role)),
+                ("target", text(&r.target_label)),
+            ])
+        }));
+        let params = list_value(self.params.iter().map(|p| {
+            map_value([
+                ("idx", number(p.idx as f64)),
+                ("name", text(&p.name)),
+                ("value", number(p.value as f64)),
+                ("base", number(p.base as f64)),
+                ("min", number(p.min as f64)),
+                ("max", number(p.max as f64)),
+                ("default", number(p.default as f64)),
+                ("unit", text(&p.unit)),
+                ("locked", Value::Bool(p.locked)),
+                ("has-locks", Value::Bool(p.has_locks)),
+            ])
+        }));
+        map_value([
+            ("slot", number(self.slot as f64)),
+            ("id", number(self.id as f64)),
+            ("name", text(&self.name)),
+            ("display-name", text(&self.display_name)),
+            ("mode", text(self.mode.label())),
+            ("enabled", Value::Bool(self.enabled)),
+            ("routes", routes),
+            ("params", params),
+        ])
+    }
+}
+
+pub(crate) fn track_sequencers_value(
+    state: &sequencer::sequencer::SequencerState,
+    track: usize,
+    selected_step: Option<usize>,
+) -> Value {
+    let slots = state.pattern.sequencer_slots.lock().unwrap();
+    let views: Vec<SequencerSlotView> = slots
+        .get(track)
+        .map(|track_slots| {
+            track_slots
+                .iter()
+                .enumerate()
+                .map(|(idx, slot)| SequencerSlotView::from_snapshot(idx, slot, selected_step))
+                .collect()
+        })
+        .unwrap_or_default();
+    list_value(views.iter().map(SequencerSlotView::to_value))
+}
+
+fn sequencer_device_options() -> Vec<String> {
+    let mut names: Vec<String> = sequencer::lisp_host::list_saved_instruments()
+        .into_iter()
+        .filter(|name| {
+            name.starts_with("Sequencers/")
+                || sequencer::lisp_host::load_instrument_source(name)
+                    .map(|src| src.contains("@role "))
+                    .unwrap_or(false)
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
 
 /// One track's settings as last pushed.
 #[derive(Clone, PartialEq)]
@@ -36,11 +220,12 @@ pub(super) struct TrackSettings {
     mod_output_names: Vec<String>,
     module: bool,
     ext_input_names: Vec<String>,
+    sequencers: Vec<SequencerSlotView>,
 }
 
 impl TrackSettings {
     /// `track`'s own settings (a drum rack's voices are per slot, not here).
-    fn of(app: &app::App, track: usize) -> Self {
+    fn of(app: &app::App, track: usize, selected_step: Option<usize>) -> Self {
         let tp = &app.state.pattern.track_params[track];
         Self {
             poly: tp.is_polyphonic(),
@@ -61,6 +246,23 @@ impl TrackSettings {
             mod_output_names: app.graph.track_mod_output_names(track),
             module: app.graph.track_is_module(track),
             ext_input_names: app.graph.track_ext_input_names(track),
+            sequencers: app
+                .state
+                .pattern
+                .sequencer_slots
+                .lock()
+                .unwrap()
+                .get(track)
+                .map(|slots| {
+                    slots
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, slot)| {
+                            SequencerSlotView::from_snapshot(idx, slot, selected_step)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -100,6 +302,8 @@ impl TrackSettings {
         pusher.push(id, f::TRACK_MODULE, Value::Bool(self.module));
         let names = list_value(self.ext_input_names.iter().map(|name| text(name)));
         pusher.push(id, f::TRACK_EXT_INPUT_NAMES, names);
+        let sequencers = list_value(self.sequencers.iter().map(SequencerSlotView::to_value));
+        pusher.push(id, f::TRACK_SEQUENCERS, sequencers);
     }
 }
 
@@ -174,7 +378,12 @@ impl HostKinds {
         accumulators: &[String],
         accumulators_changed: bool,
     ) {
-        let settings = TrackSettings::of(app, track);
+        let selected_step = if pusher.sources.current_track.load(Ordering::Relaxed) == track {
+            selected_plock_step(&pusher.sources.selected_steps)
+        } else {
+            None
+        };
+        let settings = TrackSettings::of(app, track, selected_step);
         let previous = self.settings.get(&id);
         if previous != Some(&settings) || accumulators_changed {
             settings.push(pusher, id, accumulators);
@@ -267,6 +476,8 @@ impl HostKinds {
                 f::PROJECT_FOCUS_STEP_PARAMS,
                 focus_step_params_value(),
             );
+            let seq_opts = list_value(sequencer_device_options().into_iter().map(Value::String));
+            pusher.push(project, f::PROJECT_SEQUENCER_OPTIONS, seq_opts);
             options.pushed = true;
         }
         let list = list_value(accumulators.iter().cloned().map(Value::String));
@@ -308,6 +519,49 @@ impl HostKinds {
     pub(super) fn reset_project_options(&mut self) {
         self.project_options.pushed = false;
         self.project_options.outputs = None;
+    }
+
+    /// Refresh `t.sequencers` when the user's selected steps change so knob
+    /// p-lock values and highlight flags update immediately without waiting
+    /// for a model revision. Zero-cost on tracks with no sequencer devices.
+    pub(super) fn sync_track_sequencers_selection(
+        &mut self,
+        pusher: &mut Pusher<'_>,
+        track: usize,
+        id: InstanceId,
+    ) {
+        let Some(settings) = self.settings.get_mut(&id) else {
+            return;
+        };
+        if settings.sequencers.is_empty() {
+            return;
+        }
+        let selected_step = if pusher.sources.current_track.load(Ordering::Relaxed) == track {
+            selected_plock_step(&pusher.sources.selected_steps)
+        } else {
+            None
+        };
+        let next: Vec<SequencerSlotView> = pusher
+            .sources
+            .state
+            .pattern
+            .sequencer_slots
+            .lock()
+            .unwrap()
+            .get(track)
+            .map(|slots| {
+                slots
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, slot)| SequencerSlotView::from_snapshot(idx, slot, selected_step))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if settings.sequencers != next {
+            let sequencers = list_value(next.iter().map(SequencerSlotView::to_value));
+            pusher.push(id, f::TRACK_SEQUENCERS, sequencers);
+            settings.sequencers = next;
+        }
     }
 
     /// `t.bar-transposes` of an observing track, pushed when a bar moved

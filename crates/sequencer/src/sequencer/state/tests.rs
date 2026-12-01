@@ -532,6 +532,7 @@
             midi_fx_slots: (0..num_tracks)
                 .map(|_| vec![EffectSlotSnapshot::new_empty(); crate::lisp_host::MAX_MIDI_FX_SLOTS])
                 .collect(),
+            sequencer_slots: (0..num_tracks).map(|_| Vec::new()).collect(),
             instrument_slots: (0..num_tracks)
                 .map(|track| sample_effect_slot_snapshot(track + 10))
                 .collect(),
@@ -3150,6 +3151,7 @@
                 ];
                 4
             ],
+            sequencer_slots: vec![Vec::new(); 4],
             instrument_slots: vec![EffectSlotSnapshot::new_empty(); 4],
             instrument_base_note_offsets: vec![0.0; 4],
             track_sound_states: vec![TrackSoundState::default(); 4],

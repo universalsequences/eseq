@@ -228,6 +228,9 @@ fn apply_rack_macro_mappings(
                         }
                     }
                 }
+                crate::sequencer::RackMacroTarget::SequencerParam { .. } => {
+                    // Applied directly by the pre-dispatch sequencer stage.
+                }
             }
         }
     }

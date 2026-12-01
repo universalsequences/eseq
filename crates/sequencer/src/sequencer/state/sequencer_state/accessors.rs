@@ -132,6 +132,9 @@ impl SequencerState {
                         .collect(),
                 ),
                 rack_tracks: RevisionedMutex::new((0..MAX_TRACKS).map(|_| None).collect()),
+                sequencer_slots: RevisionedMutex::new(
+                    (0..MAX_TRACKS).map(|_| Vec::new()).collect(),
+                ),
                 process_chains: Mutex::new(
                     (0..MAX_TRACKS)
                         .map(|_| crate::process::TrackProcessChain::default())
@@ -289,6 +292,7 @@ impl SequencerState {
             scheduler_snapshot: Mutex::new(Arc::new(SequencerSnapshot::empty())),
             scheduler_snapshot_version: AtomicU64::new(0),
             snapshot_handoff: SchedulerSnapshotHandoff::new(),
+            sequencer_runtime_handoff: crate::audio::sequencer_stage::SequencerRuntimeHandoff::new(),
             live_instrument_params: crate::audio::live_params::LiveInstrumentParams::default(),
             publish_coalesce_depth: AtomicU64::new(0),
             pending_coalesced_publish: AtomicBool::new(false),
@@ -2147,6 +2151,23 @@ impl SequencerState {
             }
         }
         patterns.len()
+    }
+
+    pub fn save_live_sequencer_chain_to_active_pattern(
+        &self,
+        track: usize,
+        chain: Vec<SequencerSlotSnapshot>,
+    ) {
+        let mut scenes = self.pattern.scenes.lock().unwrap();
+        let Some(pattern_id) = scenes.effective_pattern_id(track) else {
+            return;
+        };
+        if let Some(patch) = scenes.track_pools.get_mut(track).and_then(|pool| {
+            let refs = pool.refs(pattern_id)?;
+            pool.sounds.patches.get_mut(&refs.patch).map(Arc::make_mut)
+        }) {
+            patch.sequencer_slots = chain;
+        }
     }
 
 }

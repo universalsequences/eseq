@@ -3309,10 +3309,60 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                     output.slot,
                     output.channel,
                     output.name.as_str(),
-                    output.range.as_str()
+                    output.range.as_str(),
+                    output.role,
                 ))
                 .collect::<Vec<_>>(),
-            vec![(1, 2, "macro-a", "unipolar"), (2, 3, "macro-b", "unipolar")]
+            vec![
+                (1, 2, "macro-a", "unipolar", super::DGenModOutputRole::Mod),
+                (2, 3, "macro-b", "unipolar", super::DGenModOutputRole::Mod),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_manifest_reads_modulation_output_roles() {
+        let json = r#"
+        {
+          "processAbi": "dgen-host-abi-v1",
+          "totalMemorySlots": 64,
+          "inputs": [],
+          "outputs": [
+            { "channel": 0, "name": "trig" },
+            { "channel": 1, "name": "gate" },
+            { "channel": 2, "name": "vel" },
+            { "channel": 3, "name": "dur" },
+            { "channel": 4, "name": "note" },
+            { "channel": 5, "name": "lfo" },
+            { "channel": 6, "name": "plain" }
+          ],
+          "modOutputs": [
+            { "slot": 1, "channel": 0, "name": "trig", "range": "unipolar", "role": "trigger" },
+            { "slot": 2, "channel": 1, "name": "gate", "range": "unipolar", "role": "gate" },
+            { "slot": 3, "channel": 2, "name": "vel", "range": "unipolar", "role": "velocity" },
+            { "slot": 4, "channel": 3, "name": "dur", "range": "unipolar", "role": "duration" },
+            { "slot": 5, "channel": 4, "name": "note", "range": "unipolar", "role": "note" },
+            { "slot": 6, "channel": 5, "name": "lfo", "range": "unipolar", "role": "mod" },
+            { "slot": 7, "channel": 6, "name": "plain", "range": "unipolar" }
+          ],
+          "tensors": [],
+          "tensorInitData": []
+        }
+        "#;
+
+        let manifest = parse_manifest(json).expect("manifest parses");
+        let roles: Vec<_> = manifest.mod_outputs.iter().map(|o| o.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                super::DGenModOutputRole::Trigger,
+                super::DGenModOutputRole::Gate,
+                super::DGenModOutputRole::Velocity,
+                super::DGenModOutputRole::Duration,
+                super::DGenModOutputRole::Note,
+                super::DGenModOutputRole::Mod,
+                super::DGenModOutputRole::Mod,
+            ]
         );
     }
 

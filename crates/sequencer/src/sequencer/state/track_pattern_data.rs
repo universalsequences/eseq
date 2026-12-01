@@ -8,6 +8,7 @@ pub struct TrackPatternData {
     pub track_params: TrackParamsSnapshot,
     pub effect_slots: Vec<EffectSlotSnapshot>,
     pub midi_fx_slots: Vec<EffectSlotSnapshot>,
+    pub sequencer_slots: Vec<SequencerSlotSnapshot>,
     pub instrument_slot: EffectSlotSnapshot,
     pub instrument_base_note_offset: f32,
     pub track_sound_state: TrackSoundState,
@@ -410,6 +411,11 @@ impl TrackPatternData {
                 .get(step)
                 .cloned()
                 .unwrap_or_default(),
+            sequencer_plocks: self
+                .sequencer_slots
+                .iter()
+                .map(|slot| capture_snapshot_slot_step_plocks(&slot.params, step))
+                .collect(),
             midi_fx_plocks: self
                 .midi_fx_slots
                 .iter()
@@ -507,6 +513,13 @@ impl TrackPatternData {
             snapshot.swing_resolution.map(|value| value as u32);
         self.track_send_plock_snapshot[step] = snapshot.track_send_plocks.clone();
 
+        for (slot_idx, slot) in self.sequencer_slots.iter_mut().enumerate() {
+            restore_snapshot_slot_step_plocks(
+                &mut slot.params,
+                step,
+                snapshot.sequencer_plocks.get(slot_idx),
+            );
+        }
         for (slot_idx, slot) in self.midi_fx_slots.iter_mut().enumerate() {
             restore_snapshot_slot_step_plocks(slot, step, snapshot.midi_fx_plocks.get(slot_idx));
         }
@@ -640,6 +653,7 @@ impl TrackPatternData {
 
         self.effect_slots = source.effect_slots.clone();
         self.midi_fx_slots = source.midi_fx_slots.clone();
+        self.sequencer_slots = source.sequencer_slots.clone();
         self.instrument_slot = source.instrument_slot.clone();
         self.instrument_base_note_offset = source.instrument_base_note_offset;
         self.instrument_type = source.instrument_type;
@@ -778,6 +792,12 @@ impl TrackPatternData {
                     self.rack_track.clone(),
                     live.as_ref(),
                 );
+            }
+        }
+        {
+            let mut sequencer_slots = state.pattern.sequencer_slots.lock().unwrap();
+            if track < sequencer_slots.len() {
+                sequencer_slots[track] = self.sequencer_slots.clone();
             }
         }
         let refreshed_process_chain = {
@@ -921,6 +941,12 @@ impl TrackPatternData {
                 } else {
                     self.rack_track.clone()
                 };
+            }
+        }
+        {
+            let mut sequencer_slots = state.pattern.sequencer_slots.lock().unwrap();
+            if track < sequencer_slots.len() {
+                sequencer_slots[track] = self.sequencer_slots.clone();
             }
         }
         let refreshed_process_chain = {

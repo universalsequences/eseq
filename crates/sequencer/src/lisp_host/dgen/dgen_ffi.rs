@@ -73,6 +73,32 @@ pub(in crate::lisp_host) fn dgen_process_context_v1(sample_rate: f32) -> DGenPro
     DGenProcessContextV1::v1(sample_rate)
 }
 
+/// Invoke a compiled DGenLisp `process_fn` directly with host ABI v1 context
+/// and services (used by the pre-dispatch sequencer stage).
+///
+/// # Safety
+/// `inputs` must hold at least `n_inputs` readable pointers of length `nframes`,
+/// `outputs` must hold at least `n_outputs` writable pointers of length `nframes`,
+/// and `memory` must be sized to at least `manifest.total_memory_slots`.
+pub unsafe fn invoke_dgen_process(
+    process_fn: DGenProcessFn,
+    inputs: *const *const f32,
+    outputs: *const *mut f32,
+    nframes: u32,
+    memory: *mut f32,
+    sample_rate: f32,
+) {
+    let context = dgen_process_context_v1(sample_rate);
+    process_fn(
+        inputs,
+        outputs,
+        nframes,
+        memory as *mut c_void,
+        &context,
+        dgen_host_services_v1(),
+    );
+}
+
 pub const MAX_CUSTOM_FX: usize = 8;
 pub const MAX_MIDI_FX_SLOTS: usize = 4;
 pub const MAX_BUS_FX_CHAINS: usize = 64;

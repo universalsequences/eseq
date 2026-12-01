@@ -43,6 +43,7 @@ pub(crate) use drum_rack_v2::finish_imported_racks;
 pub(crate) use drum_rack_v2::apply_kit_command;
 pub(crate) use project::{report_finished_project_saves, wait_and_report_project_saves};
 mod rack;
+mod sequencer_devices;
 pub(crate) mod rack_kinds;
 pub(crate) mod rack_grooves;
 pub(crate) mod factory_promote;

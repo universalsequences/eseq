@@ -160,3 +160,114 @@ fn rack_preset_and_sound_loads_initialize_only_the_loaded_tracks_view() {
     show_track(&mut editor, &app, track);
     assert_view(&mut editor, true, true, false);
 }
+
+#[test]
+fn rack_sequencer_strip_renders_to_left_of_rack_with_params_and_routes() {
+    use sequencer::lisp_host::parse_manifest;
+    use sequencer::sequencer::SequencerSlotSnapshot;
+
+    let (app, mut editor) = rack_slot_indicator_tests::rack_slot_indicator_editor();
+    show_track(&mut editor, &app, 0);
+
+    // Initially no sequencers and seq tab closed -> empty card absent.
+    let initial = editor.widget_layout().expect("initial layout");
+    assert_finite_layout_tree(&initial);
+    assert!(find_layout_node_by_debug_name(&initial, "sequencer-device-empty-card").is_none());
+    assert!(find_layout_node_by_debug_name(&initial, "sequencer-devices-strip").is_none());
+
+    // Clicking the Rack rail's Seq tab reveals the empty add/drop card flush left of rack-panel.
+    click_toggle(&mut editor, "rack-seq-view-toggle");
+    editor.refresh_runtime_side_effects();
+    let empty_layout = editor.widget_layout().expect("empty seq layout");
+    assert_finite_layout_tree(&empty_layout);
+    let empty_card = find_layout_node_by_debug_name(&empty_layout, "sequencer-device-empty-card")
+        .expect("empty sequencer card");
+    let rack = find_layout_node_by_debug_name(&empty_layout, "rack-panel").expect("rack panel");
+    assert_finite_nonzero_rect(empty_card, "sequencer empty card");
+    assert!(
+        empty_card.rect.col + empty_card.rect.width <= rack.rect.col + 1.0,
+        "empty sequencer card ({:?}) should sit to the left of rack-panel ({:?})",
+        empty_card.rect,
+        rack.rect
+    );
+
+    // Attach a SequencerSlotSnapshot parsed from a realistic @role manifest.
+    let manifest_json = r#"{
+      "version": 1,
+      "processAbi": "dgen-host-abi-v1",
+      "totalMemorySlots": 8,
+      "nInputs": 4,
+      "nOutputs": 4,
+      "params": [
+        {"name": "rate", "cellId": 0, "default": 8.0, "min": 0.25, "max": 64.0, "unit": "Hz"},
+        {"name": "burst", "cellId": 1, "default": 4.0, "min": 1.0, "max": 16.0},
+        {"name": "step_semi", "cellId": 2, "default": 0.0, "min": -12.0, "max": 12.0, "unit": "st"},
+        {"name": "vel_decay", "cellId": 3, "default": 0.15, "min": 0.0, "max": 1.0}
+      ],
+      "modOutputs": [
+        {"slot": 1, "outputChannel": 0, "name": "trig", "role": "trigger"},
+        {"slot": 2, "outputChannel": 1, "name": "note", "role": "note"},
+        {"slot": 3, "outputChannel": 2, "name": "vel", "role": "velocity"},
+        {"slot": 4, "outputChannel": 3, "name": "env", "role": "mod"}
+      ]
+    }"#;
+    let manifest = parse_manifest(manifest_json).expect("parse sequencer manifest");
+    let desc = sequencer::lisp_host::instrument_descriptor_from_manifest(
+        "Sequencers/Ratchet",
+        &manifest,
+    );
+    let slot = SequencerSlotSnapshot::new_dgen("Sequencers/Ratchet".to_string(), &manifest, desc);
+    {
+        let mut seqs = app.state.pattern.sequencer_slots.lock().unwrap();
+        if seqs.is_empty() {
+            seqs.resize_with(1, Vec::new);
+        }
+        seqs[0].push(slot);
+    }
+
+    show_track(&mut editor, &app, 0);
+    let populated = editor.widget_layout().expect("populated seq layout");
+    assert_finite_layout_tree(&populated);
+    let strip = find_layout_node_by_debug_name(&populated, "sequencer-devices-strip")
+        .expect("sequencer strip");
+    let card = find_layout_node_by_debug_name(&populated, "sequencer-device-card-0")
+        .expect("sequencer card 0");
+    let rack = find_layout_node_by_debug_name(&populated, "rack-panel").expect("rack panel");
+    assert_finite_nonzero_rect(strip, "sequencer strip");
+    assert_finite_nonzero_rect(card, "sequencer card 0");
+    assert!(
+        card.rect.col + card.rect.width <= rack.rect.col + 1.0,
+        "sequencer card ({:?}) should sit to the left of rack-panel ({:?})",
+        card.rect,
+        rack.rect
+    );
+    let mode = find_layout_node_by_debug_name(&populated, "sequencer-device-mode-0")
+        .expect("mode dropdown");
+    assert_finite_nonzero_rect(mode, "mode dropdown");
+    assert_layout_inside(mode, card, "mode dropdown");
+    for idx in 0..4 {
+        let name = format!("seq-param-knob-0-{idx}");
+        let knob = find_layout_node_by_debug_name(card, &name).unwrap_or_else(|| panic!("missing {name}"));
+        assert_finite_nonzero_rect(knob, &name);
+        assert_layout_inside(knob, card, &name);
+    }
+    let summary = find_layout_node_by_debug_name(card, "seq-routes-summary-0")
+        .expect("route summary bar");
+    assert_finite_nonzero_rect(summary, "route summary bar");
+    assert_layout_inside(summary, card, "route summary bar");
+
+    // Toggle IO view -> routes table renders dropdowns inside card with finite nonzero rects.
+    click_toggle(&mut editor, "sequencer-device-io-toggle-0");
+    editor.refresh_runtime_side_effects();
+    let routes_layout = editor.widget_layout().expect("routes layout");
+    assert_finite_layout_tree(&routes_layout);
+    let card = find_layout_node_by_debug_name(&routes_layout, "sequencer-device-card-0")
+        .expect("sequencer card 0 in routes view");
+    for mod_slot in 1..=4 {
+        let name = format!("seq-route-target-0-{mod_slot}");
+        let dropdown = find_layout_node_by_debug_name(card, &name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_finite_nonzero_rect(dropdown, &name);
+        assert_layout_inside(dropdown, card, &name);
+    }
+}

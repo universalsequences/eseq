@@ -21,7 +21,9 @@
         rack-panel-slot-list-open
         rack-panel-selected-chain-open
         rack-panel-macros-open
+        rack-panel-seq-open
         rack-panel-set-view
+        rack-panel-set-seq-open
         reset-rack-panel-views!
         saved-rack-panel-views
         restore-rack-panel-views!
@@ -107,18 +109,34 @@
 (def rack-view-of (inst)
   (let ((view (first (filter (lambda (view) (= (get view :track-id) (get inst :track-id)))
                        rack-panel-view.views))))
-    (or view (dict :slots true :macros false :device true))))
+    (or view (dict :slots true :macros false :device true :seq false))))
 
 (def rack-panel-slot-list-open (inst) (get (rack-view-of inst) :slots))
 (def rack-panel-selected-chain-open (inst) (get (rack-view-of inst) :device))
 (def rack-panel-macros-open (inst) (get (rack-view-of inst) :macros))
+(def rack-panel-seq-open (inst) (if (get (rack-view-of inst) :seq) true false))
 
 ;; Also called by the host after successfully loading a rack preset or Sound.
 (def rack-panel-set-view (track-id slots macros device)
-  (set! rack-panel-view.views
-    (append
-      (filter (lambda (view) (not (= (get view :track-id) track-id))) rack-panel-view.views)
-      (list (dict :track-id track-id :slots slots :macros macros :device device)))))
+  (let ((prev (first (filter (lambda (view) (= (get view :track-id) track-id))
+                       rack-panel-view.views))))
+    (set! rack-panel-view.views
+      (append
+        (filter (lambda (view) (not (= (get view :track-id) track-id))) rack-panel-view.views)
+        (list (dict :track-id track-id :slots slots :macros macros :device device
+                    :seq (if prev (if (get prev :seq) true false) false)))))))
+
+(def rack-panel-set-seq-open (inst open)
+  (let ((v (rack-view-of inst))
+        (track-id (get inst :track-id)))
+    (set! rack-panel-view.views
+      (append
+        (filter (lambda (view) (not (= (get view :track-id) track-id))) rack-panel-view.views)
+        (list (dict :track-id track-id
+                    :slots (get v :slots)
+                    :macros (get v :macros)
+                    :device (get v :device)
+                    :seq (if open true false)))))))
 
 ;; The rack panel layouts as the project file keeps them (through
 ;; eseq.views/saved-state): plain `(track-id slots macros device)` rows

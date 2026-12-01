@@ -873,6 +873,11 @@ pub(crate) fn sound_preset_from_project(
         track: track_payload,
         rack: rack_payload,
         voice: pattern.track_params.get(track).map(crate::project::ProjectSoundVoice::from),
+        sequencers: pattern
+            .sequencer_slots
+            .get(track)
+            .cloned()
+            .unwrap_or_default(),
     };
     Ok(sound)
 }
@@ -1908,6 +1913,7 @@ impl App {
         sound: crate::project::ProjectSoundPreset,
         fallback_name: &str,
     ) -> Result<(), String> {
+        let saved_sequencers = sound.sequencers;
         let source_slots = match &sound.track.kind {
             ProjectTrackKind::Rack { slots, .. } => slots.clone(),
             _ => return Err("Container preset does not contain a rack".to_string()),
@@ -2049,6 +2055,9 @@ impl App {
                 return Err("Failed to restore Sound effect parameters".to_string());
             }
             self.push_rack_slot_effect_defaults(track, rack_slot, effect_slot);
+        }
+        if !saved_sequencers.is_empty() {
+            self.restore_sequencer_slots_from_project(track, saved_sequencers)?;
         }
         self.push_all_restored_defaults();
         Ok(())
@@ -5692,6 +5701,7 @@ impl App {
                                 param,
                                 param_index,
                             ),
+                            crate::sequencer::RackMacroTarget::SequencerParam { .. } => return true,
                         };
                         // Only a genuinely ambiguous legacy name is dropped.
                         // A descriptor that is not loadable here (an engine that
@@ -5836,6 +5846,7 @@ impl App {
             track_params,
             effect_slots,
             midi_fx_slots,
+            sequencer_slots,
             instrument_slots,
             instrument_base_note_offsets,
             track_sound_states,
@@ -5931,6 +5942,17 @@ impl App {
                                     .map(String::as_str),
                             )
                         })
+                        .collect()
+                })
+                .collect(),
+            sequencer_slots: (0..num_tracks)
+                .map(|track_idx| {
+                    sequencer_slots
+                        .get(track_idx)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(crate::project::ProjectSequencerSlot::into_snapshot_placeholder)
                         .collect()
                 })
                 .collect(),
@@ -7212,6 +7234,7 @@ mod tests {
                 track_params: Vec::new(),
                 effect_slots: vec![effect_slots],
                 midi_fx_slots: Vec::new(),
+                sequencer_slots: Vec::new(),
                 instrument_slots: Vec::new(),
                 instrument_base_note_offsets: Vec::new(),
                 instrument_run_modes: Vec::new(),

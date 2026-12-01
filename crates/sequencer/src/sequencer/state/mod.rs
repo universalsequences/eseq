@@ -65,6 +65,8 @@ mod rack_macro;
 pub use rack_macro::*;
 mod rack_slot;
 pub use rack_slot::*;
+mod sequencer_slot;
+pub use sequencer_slot::*;
 mod bus_pattern;
 pub use bus_pattern::*;
 mod step_snapshot;

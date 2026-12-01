@@ -14,6 +14,7 @@
 (import eseq.effects.drag-drop :as dd)
 (import eseq.effects.effect-panels :as ep)
 (import eseq.effects.instrument-panel :as ip)
+(import eseq.effects.sequencer-panel :as seqp)
 (import eseq.effects.panel-data :as pd)
 (import eseq.effects.panel-frame :as pf)
 (import eseq.effects.panel-widgets :as pw)
@@ -288,7 +289,9 @@
                       (ip/rack-slot-fx-drop-panel inst)
                       (ip/rack-slot-track-fx-divider))
                     (box :width 0 :height 0)))
-                (ip/instrument-panel inst))))
+                (h-stack :gap 0.2 :height st/fx-fixed-panel-height :align :stretch
+                  (seqp/sequencer-devices-strip d.track.index false)
+                  (ip/instrument-panel inst)))))
           (pf/device-output-meter d.meter)))
       (each (pd/track-midi-effects selection.track) |d slot-idx|
         (subtree :key (str "midi-fx-panel-" d.slot "-" d.name)

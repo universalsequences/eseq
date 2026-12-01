@@ -543,6 +543,12 @@ impl SequencerState {
         &self.snapshot_handoff
     }
 
+    pub fn sequencer_runtime_handoff(
+        &self,
+    ) -> &crate::audio::sequencer_stage::SequencerRuntimeHandoff {
+        &self.sequencer_runtime_handoff
+    }
+
     /// Publish one complete track through a copy-on-write scheduler snapshot.
     /// Unchanged tracks keep their existing `Arc`, while the edited track is
     /// recaptured with its step payloads, device p-locks, and process state.

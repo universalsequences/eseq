@@ -275,6 +275,7 @@ struct CaptureTrackSpec {
     /// beats in, after its samples.
     recording: Option<usize>,
     instruments: Vec<String>,
+    sequencers: Vec<String>,
     midi_fx: Vec<String>,
     audio_fx: Vec<String>,
     rack_slot_audio_fx: Vec<String>,
@@ -548,6 +549,7 @@ fn parse_capture_track(expression: &Expression) -> Result<CaptureTrackSpec, Stri
     let mut samples = Vec::new();
     let mut recording = None;
     let mut instruments = Vec::new();
+    let mut sequencers = Vec::new();
     let mut midi_fx = Vec::new();
     let mut audio_fx = Vec::new();
     let mut rack_slot_audio_fx = Vec::new();
@@ -607,6 +609,7 @@ fn parse_capture_track(expression: &Expression) -> Result<CaptureTrackSpec, Stri
             "rack-slot-audio-fx" => {
                 rack_slot_audio_fx = expression_string_list(value, ":rack-slot-audio-fx")?
             }
+            "sequencers" => sequencers = expression_string_list(value, ":sequencers")?,
             "filter-table-editor" => {
                 filter_table_editor = expression_bool(value)
                     .ok_or_else(|| ":filter-table-editor expects true or false".to_string())?;
@@ -657,6 +660,7 @@ fn parse_capture_track(expression: &Expression) -> Result<CaptureTrackSpec, Stri
         samples,
         recording,
         instruments,
+        sequencers,
         midi_fx,
         audio_fx,
         rack_slot_audio_fx,
@@ -885,6 +889,15 @@ fn apply_capture_project(app: &mut app::App, project: &CaptureProjectSpec) -> Re
                 .map_err(|error| {
                     format!(
                         "failed to add rack-slot Audio FX {effect:?} to track {}: {error}",
+                        track + 1
+                    )
+                })?;
+        }
+        for seq_name in &spec.sequencers {
+            app.add_dgen_sequencer_device_sync(track, seq_name)
+                .map_err(|error| {
+                    format!(
+                        "failed to add sequencer device {seq_name:?} to track {}: {error}",
                         track + 1
                     )
                 })?;
@@ -2305,6 +2318,7 @@ mod tests {
                 samples: vec![],
                 recording: None,
                 instruments: vec![],
+                sequencers: vec![],
                 midi_fx: vec!["arp".to_string()],
                 audio_fx: vec!["filter".to_string()],
                 rack_slot_audio_fx: vec![],

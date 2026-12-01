@@ -67,6 +67,8 @@ pub use state::{
     rack_choke_key,
     RackMacroField, RackMacroId, RackMacroMapping, RackMacroTarget, RackSlotId, RackSlotParam,
     RackSlotParamPlocks, RackSlotSnapshot, RackSlotValuesSnapshot, RackTrackSnapshot,
+    auto_wire_sequencer_outputs, next_sequencer_slot_id, NoteCombineMode, SequencerChainMode,
+    SequencerDeviceKind, SequencerOutputRoute, SequencerOutputTarget, SequencerSlotSnapshot,
     RackMacroPatternStateSnapshot, RackSlotPatternStateSnapshot, RecordPosition, SequencerState,
     StepCellSnapshot,
     StepSlotPlocks, StepSnapshot, TrackId,

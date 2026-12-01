@@ -120,6 +120,9 @@ pub struct PatternState {
     pub instrument_run_modes: Vec<AtomicU32>,
     pub track_sound_state: Mutex<Vec<TrackSoundState>>,
     pub rack_tracks: RevisionedMutex<Vec<Option<RackTrackSnapshot>>>,
+    /// Per-track pre-instrument sequencer device chains
+    /// (`docs/sequencer-devices-spec.md`).
+    pub sequencer_slots: RevisionedMutex<Vec<Vec<SequencerSlotSnapshot>>>,
     pub process_chains: Mutex<Vec<crate::process::TrackProcessChain>>,
     /// Per-track roster of user-added process slots (eseq-53y7): the
     /// scene-INDEPENDENT structure half of a track's own process chain.
@@ -907,6 +910,9 @@ pub struct SequencerState {
     /// and of the outgoing snapshot back to a non-realtime thread that frees it
     /// (bead eseq-sj01). The audio thread never touches `scheduler_snapshot`.
     pub(super) snapshot_handoff: SchedulerSnapshotHandoff,
+    /// Lock-free control -> audio handoff for compiled pre-instrument sequencer
+    /// runtimes (`docs/sequencer-devices-spec.md`).
+    pub(super) sequencer_runtime_handoff: crate::audio::sequencer_stage::SequencerRuntimeHandoff,
     /// Depth of the active `publish coalescing` scopes. While non-zero,
     /// `publish_scheduler_snapshot` records the intent in
     /// `pending_coalesced_publish` instead of capturing, and the scope's exit

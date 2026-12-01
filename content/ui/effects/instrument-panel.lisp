@@ -19,11 +19,13 @@
 ;; rack-selected-instrument-drop). Load-once terminates the cycle.
 (import eseq.effects.sampler-panel :as sp)
 (import eseq.effects.modulator-panel :as mp)
+(import eseq.effects.sequencer-panel :as seqp)
 
 (export rack-panel-toggle-slot-list
         preset-menu
         rack-panel-toggle-selected-chain
         rack-panel-toggle-macros
+        rack-panel-toggle-seq
         rack-macro-arm
         rack-panel-drop-on-rack
         rack-selected-instrument-drop
@@ -65,6 +67,9 @@
       (st/rack-panel-slot-list-open inst) open (st/rack-panel-selected-chain-open inst))
     (if (not open) (ms/rack-clear-mapping-arm) false)))
 
+(def rack-panel-toggle-seq (inst)
+  (st/rack-panel-set-seq-open inst (not (st/rack-panel-seq-open inst))))
+
 ;; Rack vertical tab button — shares the sidebar icon rail's chip and
 ;; monochrome stroke tokens (`browser.lisp/icon-tab-button`), sized compactly
 ;; for the rack rail.
@@ -102,7 +107,10 @@
         |x y r| (rack-panel-toggle-slot-list inst))
       (rack-view-tab "rack-macro-view-toggle" :knob
         (st/rack-panel-macros-open inst)
-        |x y r| (rack-panel-toggle-macros inst)))))
+        |x y r| (rack-panel-toggle-macros inst))
+      (rack-view-tab "rack-seq-view-toggle" :note-arrow
+        (st/rack-panel-seq-open inst)
+        |x y r| (rack-panel-toggle-seq inst)))))
 
 (def rack-macro-set (track rm value)
   (host-command (if (seq-has-selection?) "set-rack-macro-plock" "set-rack-macro-value")
@@ -838,6 +846,7 @@
            :gap 0.2
            :height st/fx-fixed-panel-height
            :align :stretch
+    (seqp/sequencer-devices-strip (get inst :track) (st/rack-panel-seq-open inst))
     (rack-panel inst)
     (if (st/rack-panel-selected-chain-open inst)
       (rack-selected-instrument-panel inst)

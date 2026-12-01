@@ -225,6 +225,17 @@ pub(crate) fn track_pattern_device_state_agrees(
             .iter()
             .zip(&b.midi_fx_slots)
             .all(|(left, right)| left.authoring_values().bit_exact_eq(&right.authoring_values()))
+        && a.sequencer_slots.len() == b.sequencer_slots.len()
+        && a.sequencer_slots
+            .iter()
+            .zip(&b.sequencer_slots)
+            .all(|(left, right)| {
+                left.kind == right.kind
+                    && left.mode == right.mode
+                    && left.enabled == right.enabled
+                    && left.output_routes == right.output_routes
+                    && left.params.authoring_values().bit_exact_eq(&right.params.authoring_values())
+            })
 }
 
 #[cfg(test)]

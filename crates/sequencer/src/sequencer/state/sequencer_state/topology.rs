@@ -151,6 +151,9 @@ impl SequencerState {
         if let Some(rack_track) = self.pattern.rack_tracks.lock().unwrap().get_mut(track) {
             *rack_track = None;
         }
+        if let Some(seq_slots) = self.pattern.sequencer_slots.lock().unwrap().get_mut(track) {
+            seq_slots.clear();
+        }
         if let Some(chain) = self.pattern.process_chains.lock().unwrap().get_mut(track) {
             *chain = crate::process::TrackProcessChain::default();
         }

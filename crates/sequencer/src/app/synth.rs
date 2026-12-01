@@ -1485,6 +1485,7 @@ impl App {
                             effect_slot: *effect_slot,
                             param_index: *param_index,
                         },
+                        crate::sequencer::RackMacroTarget::SequencerParam { .. } => return None,
                     };
                     Some(TransientRackMacroMapping {
                         target,

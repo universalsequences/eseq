@@ -5932,6 +5932,7 @@
                 }],
             },
             voice: None,
+            sequencers: Vec::new(),
         };
         let sound_path = std::env::temp_dir().join(format!(
             "eseq-sound-swap-{}-{}.sound",
@@ -6067,6 +6068,7 @@
                 }).collect(),
             },
             voice: None,
+            sequencers: Vec::new(),
         };
         let sound_path = std::env::temp_dir().join(format!(
             "eseq-sound-rack-history-{}-{}.sound",
@@ -6189,6 +6191,7 @@
                 }],
             },
             voice: None,
+            sequencers: Vec::new(),
         };
         let sound_path = std::env::temp_dir().join(format!(
             "eseq-sound-rack-over-custom-history-{}.sound",

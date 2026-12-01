@@ -164,6 +164,10 @@ pub struct ProjectSoundPreset {
     /// target track's settings alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<ProjectSoundVoice>,
+    /// Pre-instrument sequencer devices attached to this Sound/Rack
+    /// (`docs/sequencer-devices-spec.md`). Absent when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sequencers: Vec<ProjectSequencerSlot>,
 }
 
 /// The device-shaped track params a Sound carries: how the track voices a
@@ -2553,6 +2557,13 @@ pub struct ProjectPattern {
     pub effect_slots: Vec<Vec<ProjectEffectSlot>>,
     #[serde(default, serialize_with = "lane_table::serialize", deserialize_with = "lane_table::deserialize")]
     pub midi_fx_slots: Vec<Vec<ProjectEffectSlot>>,
+    #[serde(
+        default,
+        skip_serializing_if = "sequencer_slots_are_empty",
+        serialize_with = "lane_table::serialize",
+        deserialize_with = "lane_table::deserialize"
+    )]
+    pub sequencer_slots: Vec<Vec<ProjectSequencerSlot>>,
     #[serde(serialize_with = "lane_table::serialize", deserialize_with = "lane_table::deserialize")]
     pub instrument_slots: Vec<ProjectEffectSlot>,
     pub instrument_base_note_offsets: Vec<f32>,
@@ -2828,6 +2839,68 @@ pub enum ProjectRackMacroTarget {
         param: String,
         param_index: usize,
     },
+    SequencerParam {
+        seq_slot: usize,
+        param: String,
+        param_index: usize,
+    },
+}
+
+fn default_sequencer_slot_enabled() -> bool {
+    true
+}
+
+fn sequencer_slots_are_empty(lanes: &[Vec<ProjectSequencerSlot>]) -> bool {
+    lanes.iter().all(Vec::is_empty)
+}
+
+/// Persisted pre-instrument sequencer slot (`docs/sequencer-devices-spec.md`).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProjectSequencerSlot {
+    pub kind: crate::sequencer::SequencerDeviceKind,
+    #[serde(default)]
+    pub mode: crate::sequencer::SequencerChainMode,
+    #[serde(default = "default_sequencer_slot_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_routes: Vec<crate::sequencer::SequencerOutputRoute>,
+    pub params: ProjectEffectSlot,
+}
+
+impl From<&crate::sequencer::SequencerSlotSnapshot> for ProjectSequencerSlot {
+    fn from(slot: &crate::sequencer::SequencerSlotSnapshot) -> Self {
+        Self {
+            kind: slot.kind.clone(),
+            mode: slot.mode,
+            enabled: slot.enabled,
+            output_routes: slot.output_routes.clone(),
+            params: ProjectEffectSlot::from(&slot.params),
+        }
+    }
+}
+
+impl ProjectSequencerSlot {
+    /// Convert to a runtime slot snapshot before its compiled descriptor is
+    /// hydrated by the app loader (preserves persisted routes and params).
+    pub fn into_snapshot_placeholder(self) -> crate::sequencer::SequencerSlotSnapshot {
+        let descriptor = crate::effects::EffectDescriptor::from_lisp_manifest(
+            self.kind.display_name(),
+            &[],
+            0,
+            0,
+            None,
+        );
+        let params = self.params.into_snapshot_with_node_id(0);
+        crate::sequencer::SequencerSlotSnapshot {
+            id: crate::sequencer::next_sequencer_slot_id(),
+            kind: self.kind,
+            mode: self.mode,
+            enabled: self.enabled,
+            output_routes: self.output_routes,
+            params,
+            descriptor,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -2970,6 +3043,7 @@ impl ProjectPattern {
             track_params,
             effect_slots,
             midi_fx_slots,
+            sequencer_slots,
             instrument_slots,
             instrument_base_note_offsets,
             track_sound_states,
@@ -3018,6 +3092,7 @@ impl ProjectPattern {
             track_params,
             effect_slots,
             midi_fx_slots,
+            sequencer_slots,
             instrument_slots,
             instrument_base_note_offsets,
             track_sound_states,
@@ -3072,6 +3147,7 @@ impl ProjectPattern {
             track_params,
             effect_slots,
             midi_fx_slots,
+            sequencer_slots,
             instrument_slots,
             instrument_base_note_offsets,
             track_sound_states,
@@ -3120,6 +3196,7 @@ impl ProjectPattern {
             track_params,
             effect_slots,
             midi_fx_slots,
+            sequencer_slots,
             instrument_slots,
             instrument_base_note_offsets,
             track_sound_states,
@@ -3177,6 +3254,11 @@ impl ProjectPattern {
                 .midi_fx_slots
                 .iter()
                 .map(|slots| slots.iter().map(ProjectEffectSlot::from).collect())
+                .collect(),
+            sequencer_slots: snapshot
+                .sequencer_slots
+                .iter()
+                .map(|slots| slots.iter().map(ProjectSequencerSlot::from).collect())
                 .collect(),
             instrument_slots: snapshot
                 .instrument_slots
@@ -3780,6 +3862,15 @@ impl From<crate::sequencer::RackMacroTarget> for ProjectRackMacroTarget {
                 param,
                 param_index,
             },
+            crate::sequencer::RackMacroTarget::SequencerParam {
+                seq_slot,
+                param,
+                param_index,
+            } => Self::SequencerParam {
+                seq_slot,
+                param,
+                param_index,
+            },
         }
     }
 }
@@ -3804,6 +3895,15 @@ impl From<ProjectRackMacroTarget> for crate::sequencer::RackMacroTarget {
             } => Self::SlotEffectParam {
                 slot,
                 effect_slot,
+                param,
+                param_index,
+            },
+            ProjectRackMacroTarget::SequencerParam {
+                seq_slot,
+                param,
+                param_index,
+            } => Self::SequencerParam {
+                seq_slot,
                 param,
                 param_index,
             },
@@ -5521,6 +5621,7 @@ mod tests {
                 ],
                 effect_slots: vec![vec![], vec![]],
                 midi_fx_slots: vec![vec![], vec![]],
+                sequencer_slots: vec![vec![], vec![]],
                 instrument_slots: vec![
                     ProjectEffectSlot {
                         num_params: 2,
@@ -8496,6 +8597,7 @@ mod tests {
                 }],
             },
             voice: None,
+            sequencers: Vec::new(),
         };
         let json = serde_json::to_string(&sound).expect("serialize Sound preset");
         let restored: ProjectSoundPreset =
@@ -8539,6 +8641,7 @@ mod tests {
                 slots: Vec::new(),
             },
             voice: None,
+            sequencers: Vec::new(),
         };
         let kit = ProjectKitPreset {
             version: project_file_version(),
@@ -8819,6 +8922,7 @@ mod tests {
                 slots: Vec::new(),
             },
             voice: None,
+            sequencers: Vec::new(),
         };
 
         let path =

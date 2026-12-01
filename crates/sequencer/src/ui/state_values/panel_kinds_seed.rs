@@ -1375,6 +1375,8 @@ pub(super) fn seed_app_panels(editor: &mut Editor, app: &app::App, track: usize)
         let name = app.tracks.get(index).cloned().unwrap_or_default();
         set_field(rt, id, "name", Value::String(name));
         set_field(rt, id, "selected", Value::Bool(index == track));
+        let seqs = crate::host_kinds::track_sequencers_value(&app.state, index, None);
+        set_field(rt, id, "sequencers", seqs);
     }
     let selection = kind_singleton_rt(rt, "selection");
     let track_id = tracks[track];

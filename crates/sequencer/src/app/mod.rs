@@ -65,6 +65,7 @@ pub mod rack_grooves;
 pub mod rack_chop;
 pub mod rack_pad_variants;
 mod rack_sequencers;
+pub mod sequencer_devices;
 mod rack_swap;
 #[cfg(test)]
 pub(crate) mod test_rig;

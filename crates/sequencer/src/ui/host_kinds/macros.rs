@@ -483,7 +483,8 @@ impl HostKinds {
                                 },
                                 *param_index,
                             )),
-                            RackMacroTarget::SlotParam { .. } => None,
+                            RackMacroTarget::SlotParam { .. }
+                            | RackMacroTarget::SequencerParam { .. } => None,
                         };
                         MappingModel {
                             target: device

@@ -26,6 +26,7 @@ fn manifest(mod_outputs: usize) -> DGenManifest {
                 channel: index + 1,
                 name: format!("mod{}", index + 1),
                 range: "unipolar".into(),
+                role: Default::default(),
             })
             .collect(),
         amp_output_channel: None, probes: vec![], mod_destinations: vec![],
