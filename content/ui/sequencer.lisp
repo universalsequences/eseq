@@ -1168,6 +1168,7 @@
       :padding 0.1
 
       :on-click (lambda (event) (track-click event t))
+      :on-double-click (lambda (evt) (open-piano-roll-for-track t))
       (h-stack :gap 0.4 :align :center
         (box
           :key (str "color-badge-" i)

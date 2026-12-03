@@ -163,19 +163,18 @@ fn widget_drag_threshold_reached(
     dx.hypot(dy) >= WIDGET_DRAG_START_THRESHOLD_ROWS
 }
 
-fn deepest_double_click_node(node: &LayoutNode, row: f32, col: f32) -> Option<LayoutNode> {
-    if !node_contains_point(node, row, col) {
+/// Double-clicks fall back to the nearest ancestor of the hit node carrying an
+/// `:on-double-click` handler when the hit node itself handles none (mirrors
+/// `right_click_dispatch_node` and preserves scroll-adjusted hit-testing).
+fn double_click_dispatch_node(layout: &LayoutNode, hit_node: &LayoutNode) -> Option<LayoutNode> {
+    let mut path = Vec::new();
+    if !path_to_widget_id(layout, hit_node.widget_id, &mut path) {
         return None;
     }
-    node.children
-        .iter()
+    path.into_iter()
         .rev()
-        .find_map(|child| deepest_double_click_node(child, row, col))
-        .or_else(|| {
-            node.props
-                .contains_key("on-double-click")
-                .then(|| node.clone())
-        })
+        .find(|node| node.props.contains_key("on-double-click"))
+        .cloned()
 }
 
 fn path_to_widget_id<'a>(
@@ -1461,11 +1460,16 @@ impl Editor {
             .runtime
             .current_layout
             .as_ref()
-            .and_then(|layout| deepest_double_click_node(layout, scrolled_row, scrolled_col))
+            .and_then(|layout| double_click_dispatch_node(layout, &node))
         else {
             crate::widget_render::scroll::set_current_event_scroll_offset(None);
             return false;
         };
+        let double_click_scroll_offset = event_scroll_offset_for(
+            self.runtime.current_layout.as_deref(),
+            double_click_node.widget_id,
+        );
+        crate::widget_render::scroll::set_current_event_scroll_offset(double_click_scroll_offset);
         let Some(widget_event) =
             map_double_click_event(&double_click_node, scrolled_col, scrolled_row, modifiers)
         else {
