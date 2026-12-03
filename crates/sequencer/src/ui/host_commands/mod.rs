@@ -39,8 +39,9 @@ mod panel;
 mod process_edit;
 mod project;
 mod project_import;
-pub(crate) use drum_rack_v2::finish_imported_racks;
-pub(crate) use drum_rack_v2::apply_kit_command;
+pub(crate) use drum_rack_v2::{
+    apply_kit_command, finish_imported_racks, poll_pending_kit_load, PendingKitLoad,
+};
 pub(crate) use project::{report_finished_project_saves, wait_and_report_project_saves};
 mod rack;
 mod sequencer_devices;

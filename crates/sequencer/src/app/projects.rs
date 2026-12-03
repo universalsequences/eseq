@@ -2397,11 +2397,29 @@ impl App {
     /// failed to load — a kit missing one sample still loads the rest — and the
     /// whole load squashes into one undo entry.
     pub fn load_kit_as_rack(&mut self, path: &Path) -> Result<(u64, Vec<String>), String> {
+        let kit = crate::project::load_kit_preset(path).map_err(|error| error.to_string())?;
+        let fallback_name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("Kit");
+        self.load_kit_preset_as_rack_recorded(kit, fallback_name)
+    }
+
+    /// [`App::load_kit_as_rack`] for a kit already parsed into memory (used by
+    /// the UI after background DSP precompilation so the `.kit` file is read
+    /// once). Squashes into one undo entry and syncs imported expr classes.
+    pub fn load_kit_preset_as_rack_recorded(
+        &mut self,
+        kit: crate::project::ProjectKitPreset,
+        fallback_name: &str,
+    ) -> Result<(u64, Vec<String>), String> {
         let history_len = self.history.undo_len();
         // As a controlled import: the load's patches must all survive until
         // the squash, whatever the byte budget.
         self.history.hold_budget();
-        let result = self.load_kit_as_rack_inner(path);
+        let result = self
+            .load_kit_preset_as_rack(kit, fallback_name)
+            .map(|(group_id, failures, _)| (group_id, failures));
         if result.is_ok() {
             crate::app::edit::squash_history_since(self, history_len, "Load kit");
             self.sync_expr_process_classes_after_import();
@@ -2419,16 +2437,6 @@ impl App {
         for (source, error) in crate::lisp_host::sync_expr_process_classes(&self.state) {
             eprintln!("[expr] imported body does not compile ({error}): {source}");
         }
-    }
-
-    fn load_kit_as_rack_inner(&mut self, path: &Path) -> Result<(u64, Vec<String>), String> {
-        let kit = crate::project::load_kit_preset(path).map_err(|error| error.to_string())?;
-        let fallback_name = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("Kit");
-        self.load_kit_preset_as_rack(kit, fallback_name)
-            .map(|(group_id, failures, _)| (group_id, failures))
     }
 
     /// [`App::load_kit_as_rack`] for a kit already in hand (one read from a
@@ -2665,16 +2673,27 @@ impl App {
     /// and new notes receive new, empty member lanes. Undo restores the exact
     /// previous rack topology and every member instrument.
     pub fn load_kit_onto_rack(&mut self, group_id: u64, path: &Path) -> Result<String, String> {
-        let mut kit = crate::project::load_kit_preset(path).map_err(|error| error.to_string())?;
+        let kit = crate::project::load_kit_preset(path).map_err(|error| error.to_string())?;
+        let fallback_name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("Kit");
+        self.load_kit_preset_onto_rack(group_id, kit, fallback_name)
+    }
+
+    /// [`App::load_kit_onto_rack`] for a kit already parsed into memory (used
+    /// by the UI after background DSP precompilation).
+    pub fn load_kit_preset_onto_rack(
+        &mut self,
+        group_id: u64,
+        mut kit: crate::project::ProjectKitPreset,
+        fallback_name: &str,
+    ) -> Result<String, String> {
         let migration_notes = super::break_kits::migrate_kit_sequencers(
             &mut kit,
             crate::lisp_host::declared_kinds_for_module,
         );
         super::break_kits::lift_plain_pad_clip_lanes(&mut kit);
-        let fallback_name = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("Kit");
         let kit_name = if kit.metadata.name.trim().is_empty() {
             fallback_name.to_string()
         } else {

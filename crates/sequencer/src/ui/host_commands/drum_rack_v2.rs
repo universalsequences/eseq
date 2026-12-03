@@ -53,6 +53,140 @@ fn set_kit_parked(payload: &Value, app: &mut app::App) -> Result<(), String> {
         .map_err(|error| format!("Could not switch the kit: {error}"))
 }
 
+/// In-flight background DSP precompilation for a `.kit` load triggered from the
+/// UI (`load-kit`). While `job` runs off-thread on a bounded worker pool, the
+/// event loop polls [`poll_pending_kit_load`] non-blockingly and updates the
+/// loading toast so the window never freezes.
+pub(crate) struct PendingKitLoad {
+    kit: sequencer::project::ProjectKitPreset,
+    fallback_name: String,
+    display_name: String,
+    target: PendingKitLoadTarget,
+    job: sequencer::app::project_precompile::ProjectPrecompileJob,
+}
+
+enum PendingKitLoadTarget {
+    AsRack,
+    OntoRack(u64),
+}
+
+pub(crate) fn poll_pending_kit_load(
+    app: &mut app::App,
+    editor: &mut Editor,
+    ctx: &mut LoopCtx<'_>,
+) {
+    if app.has_pending_project_load() {
+        if ctx.sessions.pending_kit_load.take().is_some() {
+            editor.dismiss_loading_toast();
+        }
+        return;
+    }
+    let Some(pending) = ctx.sessions.pending_kit_load.as_mut() else {
+        return;
+    };
+    match pending.job.poll_nonblocking() {
+        sequencer::app::project_precompile::PrecompilePoll::Pending => {
+            let (msg, progress) =
+                pending.job.toast_progress(&format!("Loading {}", pending.display_name));
+            editor.show_loading_toast(msg, Some(progress));
+        }
+        sequencer::app::project_precompile::PrecompilePoll::Done
+        | sequencer::app::project_precompile::PrecompilePoll::Failed(_) => {
+            if let Some(pending) = ctx.sessions.pending_kit_load.take() {
+                finish_kit_load(
+                    pending.kit,
+                    &pending.fallback_name,
+                    pending.target,
+                    app,
+                    editor,
+                    ctx,
+                );
+            }
+        }
+    }
+}
+
+fn finish_kit_load(
+    kit: sequencer::project::ProjectKitPreset,
+    fallback_name: &str,
+    target: PendingKitLoadTarget,
+    app: &mut app::App,
+    editor: &mut Editor,
+    ctx: &mut LoopCtx<'_>,
+) {
+    match target {
+        PendingKitLoadTarget::OntoRack(group_id) => {
+            match app.load_kit_preset_onto_rack(group_id, kit, fallback_name) {
+                Ok(name) => {
+                    // Share the rebuilt rack and publish the track
+                    // topology BEFORE running its scripts: a rack-owned
+                    // script reads its rack's group (its tab wears the
+                    // rack's name) and must see the members it now has.
+                    let ids = rack_instance_ids(app, group_id);
+                    let failures = finish_imported_racks(app, editor, ctx, &[group_id], &ids, None);
+                    let mut status = format!("Auditioned kit '{name}'");
+                    if !failures.is_empty() {
+                        status = format!("{status} ({})", failures.join("; "));
+                    }
+                    editor.show_toast(format!("Loaded kit '{name}'"), eseqlisp::ToastKind::Success);
+                    editor.handle_host_event(HostEvent::Status(status));
+                }
+                Err(error) => {
+                    editor.show_toast(
+                        format!("Couldn't load kit: {error}"),
+                        eseqlisp::ToastKind::Error,
+                    );
+                    editor.handle_host_event(HostEvent::Status(error));
+                }
+            }
+        }
+        PendingKitLoadTarget::AsRack => {
+            let tracks_before = app.tracks.len();
+            match app.load_kit_preset_as_rack_recorded(kit, fallback_name) {
+                Ok((group_id, mut failures)) => {
+                    let name = group_name(app, group_id).unwrap_or_else(|| "Kit".to_string());
+                    let focus = (app.tracks.len() > tracks_before).then(|| app.tracks.len() - 1);
+                    // The App recorded the kit's sequencers but cannot run
+                    // Lisp; evaluating each recorded source under the new
+                    // rack is the host half of the import (§7.3). A module
+                    // that is not installed is reported and its entry stays
+                    // recorded, so a later re-import brings it back.
+                    //
+                    // The new rack is shared with the UI runtime FIRST: a
+                    // rack-owned script reads its rack's group on evaluation
+                    // (its tab is named after the rack), and a group the
+                    // runtime has not heard of yet fails that eval, which
+                    // rolls the script's panel and tab back while the
+                    // def-sequencer it already published stays behind.
+                    let ids = rack_instance_ids(app, group_id);
+                    failures.extend(finish_imported_racks(
+                        app,
+                        editor,
+                        ctx,
+                        &[group_id],
+                        &ids,
+                        focus,
+                    ));
+                    let status = if failures.is_empty() {
+                        format!("Loaded kit '{name}'")
+                    } else {
+                        format!("Loaded kit '{name}' ({})", failures.join("; "))
+                    };
+                    editor.show_toast(format!("Loaded kit '{name}'"), eseqlisp::ToastKind::Success);
+                    editor.handle_host_event(HostEvent::Status(status));
+                }
+                Err(error) => {
+                    editor.show_toast(
+                        format!("Couldn't load kit: {error}"),
+                        eseqlisp::ToastKind::Error,
+                    );
+                    editor.handle_host_event(HostEvent::Status(error));
+                }
+            }
+        }
+    }
+}
+
 /// The model edit of kit command `name` (`set-kit-parked`,
 /// `convert-rack-to-clips`), without the live handler's UI follow-up: the
 /// capture harness's route. `None` for any other command.
@@ -451,6 +585,10 @@ pub(super) fn handle(
         // pad/sound assignment in one undo entry. With no addressed rack the
         // browser's create behavior remains: append a new rack.
         "load-kit" => {
+            if ctx.sessions.pending_kit_load.is_some() {
+                editor.show_toast("A kit is already loading", eseqlisp::ToastKind::Error);
+                return;
+            }
             let Some(path) = extract_path_from_payload(&payload) else {
                 editor.handle_host_event(HostEvent::Status(
                     "Kit drop is missing a path".to_string(),
@@ -459,54 +597,52 @@ pub(super) fn handle(
             };
             let selected_rack = extract_usize_from_payload(&payload, "group-id")
                 .map(|id| id as u64);
-            if let Some(group_id) = selected_rack {
-                match app.load_kit_onto_rack(group_id, Path::new(&path)) {
-                    Ok(name) => {
-                        // Share the rebuilt rack and publish the track
-                        // topology BEFORE running its scripts: a rack-owned
-                        // script reads its rack's group (its tab wears the
-                        // rack's name) and must see the members it now has.
-                        let ids = rack_instance_ids(app, group_id);
-                        let failures = finish_imported_racks(app, editor, ctx, &[group_id], &ids, None);
-                        let mut status = format!("Auditioned kit '{name}'");
-                        if !failures.is_empty() {
-                            status = format!("{status} ({})", failures.join("; "));
-                        }
-                        editor.handle_host_event(HostEvent::Status(status));
-                    }
-                    Err(error) => editor.handle_host_event(HostEvent::Status(error)),
+            let target = match selected_rack {
+                Some(group_id) => PendingKitLoadTarget::OntoRack(group_id),
+                None => PendingKitLoadTarget::AsRack,
+            };
+            let kit_path = Path::new(&path);
+            let kit = match sequencer::project::load_kit_preset(kit_path) {
+                Ok(kit) => kit,
+                Err(error) => {
+                    let message = error.to_string();
+                    editor.show_toast(
+                        format!("Couldn't load kit: {message}"),
+                        eseqlisp::ToastKind::Error,
+                    );
+                    editor.handle_host_event(HostEvent::Status(message));
+                    return;
                 }
+            };
+            let fallback_name = kit_path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("Kit")
+                .to_string();
+            let display_name = if kit.metadata.name.trim().is_empty() {
+                fallback_name.clone()
             } else {
-                let tracks_before = app.tracks.len();
-                match app.load_kit_as_rack(Path::new(&path)) {
-                    Ok((group_id, mut failures)) => {
-                        let name = group_name(app, group_id).unwrap_or_else(|| "Kit".to_string());
-                        let focus = (app.tracks.len() > tracks_before)
-                            .then(|| app.tracks.len() - 1);
-                        // The App recorded the kit's sequencers but cannot run
-                        // Lisp; evaluating each recorded source under the new
-                        // rack is the host half of the import (§7.3). A module
-                        // that is not installed is reported and its entry stays
-                        // recorded, so a later re-import brings it back.
-                        //
-                        // The new rack is shared with the UI runtime FIRST: a
-                        // rack-owned script reads its rack's group on evaluation
-                        // (its tab is named after the rack), and a group the
-                        // runtime has not heard of yet fails that eval, which
-                        // rolls the script's panel and tab back while the
-                        // def-sequencer it already published stays behind.
-                        let ids = rack_instance_ids(app, group_id);
-                        failures.extend(finish_imported_racks(app, editor, ctx, &[group_id], &ids, focus));
-                        let status = if failures.is_empty() {
-                            format!("Loaded kit '{name}'")
-                        } else {
-                            format!("Loaded kit '{name}' ({})", failures.join("; "))
-                        };
-                        editor.handle_host_event(HostEvent::Status(status));
-                    }
-                    Err(error) => editor.handle_host_event(HostEvent::Status(error)),
-                }
+                kit.metadata.name.trim().to_string()
+            };
+            let tasks = sequencer::app::project_precompile::collect_kit_precompile_tasks(&kit);
+            if tasks.is_empty() {
+                finish_kit_load(kit, &fallback_name, target, app, editor, ctx);
+                return;
             }
+            let job = sequencer::app::project_precompile::ProjectPrecompileJob::start(
+                tasks,
+                app.editor.dylib_cache.clone(),
+                app.graph.sample_rate,
+            );
+            let (msg, progress) = job.toast_progress(&format!("Loading {display_name}"));
+            editor.show_loading_toast(msg, Some(progress));
+            ctx.sessions.pending_kit_load = Some(PendingKitLoad {
+                kit,
+                fallback_name,
+                display_name,
+                target,
+                job,
+            });
         }
         "audition-sound-on-rack" => {
             let group_id = extract_usize_from_payload(&payload, "group-id").map(|id| id as u64);

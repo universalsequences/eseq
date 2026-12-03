@@ -46,6 +46,9 @@ pub(crate) struct EditSessionState {
     pub(crate) pending_instrument_preview: Option<PendingInstrumentPreview>,
     pub(crate) pending_instrument_cancel_restore: Option<PendingInstrumentCancelRestore>,
     pub(crate) pending_saved_instrument_load: Option<PendingSavedInstrumentLoad>,
+    /// A `.kit` file load whose DGenLisp instruments/effects are compiling
+    /// concurrently off-thread (`host_commands::drum_rack_v2`).
+    pub(crate) pending_kit_load: Option<super::host_commands::PendingKitLoad>,
     /// A project import the Projects tab asked for, run a loop turn later
     /// so its loading toast draws first (`project_import_ui`).
     pub(crate) pending_project_import: Option<crate::project_import_ui::PendingImport>,

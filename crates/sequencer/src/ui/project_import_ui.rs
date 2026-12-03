@@ -45,6 +45,11 @@ thread_local! {
 /// An import the view asked for (`EditSessionState::pending_project_import`).
 pub(crate) struct PendingImport {
     payload: Value,
+    label: String,
+    /// Concurrent off-thread DSP precompile for the selected kits/tracks/buses.
+    /// `None` when the import references no DGenLisp DSP (keeps the 1-turn
+    /// toast-arming delay).
+    precompile: Option<sequencer::app::project_precompile::ProjectPrecompileJob>,
     /// Set once a loop turn has passed (and drawn the loading toast).
     armed: bool,
 }
@@ -260,9 +265,14 @@ fn picks(payload: &Value, kind: &str) -> Vec<(u64, String)> {
 
 /// `import-from-project {:name n :picks {:kit ({:id :name} ...) :group
 /// :track :bank :sequencer} :target :bank|:new-bank :bank-id b}`: shows a
-/// loading toast and queues the import; [`run_pending_import`] runs it once
-/// a frame has drawn the toast.
-pub(crate) fn handle_import_from_project(payload: Value, editor: &mut Editor, ctx: &mut LoopCtx<'_>) {
+/// loading toast and queues the import (precompiling any referenced DGenLisp
+/// DSP off the UI thread first); [`run_pending_import`] runs it once ready.
+pub(crate) fn handle_import_from_project(
+    payload: Value,
+    app: &app::App,
+    editor: &mut Editor,
+    ctx: &mut LoopCtx<'_>,
+) {
     if ctx.sessions.pending_project_import.is_some() {
         editor.show_toast("An import is already running", eseqlisp::ToastKind::Error);
         return;
@@ -271,23 +281,101 @@ pub(crate) fn handle_import_from_project(payload: Value, editor: &mut Editor, ct
         .iter()
         .flat_map(|(_, key)| picks(&payload, key).into_iter().map(|(_, name)| name))
         .collect();
-    editor.show_loading_toast(format!("Importing {}…", pick_names(&names)), None);
-    ctx.sessions.pending_project_import = Some(PendingImport { payload, armed: false });
+    let label = pick_names(&names);
+    let precompile = build_import_request(&payload)
+        .and_then(|(path, request, _)| {
+            let source = with_source(&path, |cached| cached.source.clone()).ok()?;
+            let tasks = sequencer::app::project_import::precompile_tasks(&source, &request).ok()?;
+            if tasks.is_empty() {
+                None
+            } else {
+                Some(sequencer::app::project_precompile::ProjectPrecompileJob::start(
+                    tasks,
+                    app.editor.dylib_cache.clone(),
+                    app.graph.sample_rate,
+                ))
+            }
+        });
+    if let Some(job) = &precompile {
+        let (msg, progress) = job.toast_progress(&format!("Importing {label}"));
+        editor.show_loading_toast(msg, Some(progress));
+    } else {
+        editor.show_loading_toast(format!("Importing {label}…"), None);
+    }
+    ctx.sessions.pending_project_import = Some(PendingImport {
+        payload,
+        label,
+        precompile,
+        armed: false,
+    });
 }
 
-/// Once per loop turn: runs the queued import on the turn after it was
-/// asked for (the first turn only arms it, so the loading toast draws).
+/// Once per loop turn: polls any background DSP precompile for the queued
+/// import, and runs the import once warm (or after one turn when no DSP
+/// needed compiling, so the loading toast draws first).
 pub(crate) fn run_pending_import(app: &mut app::App, editor: &mut Editor, ctx: &mut LoopCtx<'_>) {
+    if app.has_pending_project_load() {
+        if ctx.sessions.pending_project_import.take().is_some() {
+            editor.dismiss_loading_toast();
+        }
+        return;
+    }
     let Some(pending) = ctx.sessions.pending_project_import.as_mut() else {
         return;
     };
-    if !pending.armed {
+    if let Some(job) = pending.precompile.as_mut() {
+        match job.poll_nonblocking() {
+            sequencer::app::project_precompile::PrecompilePoll::Pending => {
+                let (msg, progress) = job.toast_progress(&format!("Importing {}", pending.label));
+                editor.show_loading_toast(msg, Some(progress));
+                return;
+            }
+            sequencer::app::project_precompile::PrecompilePoll::Done
+            | sequencer::app::project_precompile::PrecompilePoll::Failed(_) => {}
+        }
+    } else if !pending.armed {
         pending.armed = true;
         return;
     }
     if let Some(pending) = ctx.sessions.pending_project_import.take() {
         run_import(pending.payload, app, editor, ctx);
     }
+}
+
+fn build_import_request(
+    payload: &Value,
+) -> Option<(PathBuf, ImportRequest, Vec<(&'static str, u64, String)>)> {
+    let name = extract_string_from_payload(payload, "path")
+        .or_else(|| extract_string_from_payload(payload, "name"))?;
+    let path = project_path(&name);
+    let target = match payload {
+        Value::Map(map) => map.get("target").map(|cell| cell.borrow().clone()),
+        _ => None,
+    };
+    let target = match target {
+        Some(Value::Keyword(keyword)) if keyword == "new-bank" => ImportTarget::NewBank,
+        _ => ImportTarget::Bank(
+            extract_usize_from_payload(payload, "bank-id")
+                .filter(|id| *id > 0)
+                .map(|id| sequencer::sequencer::SceneBankId(id as u64)),
+        ),
+    };
+    let mut request = ImportRequest { target, ..Default::default() };
+    let mut picked = Vec::new();
+    for (kind, key) in PICK_KINDS {
+        for (id, name) in picks(payload, key) {
+            match kind {
+                PickKind::Kit => request.kits.push(id),
+                PickKind::Group => request.groups.push(id),
+                PickKind::Track => request.tracks.push(id as usize),
+                PickKind::Bank => request.banks.push(id),
+                PickKind::Sequencer => request.sequencers.push(id),
+            }
+            picked.push((key, id, name.clone()));
+            request.expected_names.push((kind, id, name));
+        }
+    }
+    Some((path, request, picked))
 }
 
 /// "Group 1", "Group 1 and Drum Rack 2", "Group 1 and 2 more".
@@ -305,13 +393,10 @@ fn run_import(payload: Value, app: &mut app::App, editor: &mut Editor, ctx: &mut
         editor.handle_host_event(HostEvent::Status(format!("Import failed: {error}")));
         editor.show_toast(format!("Import failed: {error}"), eseqlisp::ToastKind::Error);
     };
-    let Some(name) = extract_string_from_payload(&payload, "path")
-        .or_else(|| extract_string_from_payload(&payload, "name"))
-    else {
+    let Some((path, request, picked)) = build_import_request(&payload) else {
         fail(editor, "no project".to_string());
         return;
     };
-    let path = project_path(&name);
     let source = match with_source(&path, |cached| cached.source.clone()) {
         Ok(source) => source,
         Err(error) => {
@@ -319,33 +404,6 @@ fn run_import(payload: Value, app: &mut app::App, editor: &mut Editor, ctx: &mut
             return;
         }
     };
-    let target = match &payload {
-        Value::Map(map) => map.get("target").map(|cell| cell.borrow().clone()),
-        _ => None,
-    };
-    let target = match target {
-        Some(Value::Keyword(keyword)) if keyword == "new-bank" => ImportTarget::NewBank,
-        _ => ImportTarget::Bank(
-            extract_usize_from_payload(&payload, "bank-id")
-                .filter(|id| *id > 0)
-                .map(|id| sequencer::sequencer::SceneBankId(id as u64)),
-        ),
-    };
-    let mut request = ImportRequest { target, ..Default::default() };
-    let mut picked = Vec::new();
-    for (kind, key) in PICK_KINDS {
-        for (id, name) in picks(&payload, key) {
-            match kind {
-                PickKind::Kit => request.kits.push(id),
-                PickKind::Group => request.groups.push(id),
-                PickKind::Track => request.tracks.push(id as usize),
-                PickKind::Bank => request.banks.push(id),
-                PickKind::Sequencer => request.sequencers.push(id),
-            }
-            picked.push((key, id, name.clone()));
-            request.expected_names.push((kind, id, name));
-        }
-    }
     let tracks_before = app.tracks.len();
     let shape_before = (app.tracks.len(), app.buses.len(), app.groups.len());
     let result = app.import_from_project_then(&source, &request, |app, summary| {

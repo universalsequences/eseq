@@ -14,7 +14,7 @@
 //! window movement/resize, and the loading toast stay fluid; headless callers
 //! wait on the completion channel without busy-spinning.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -24,7 +24,8 @@ use crate::lisp_host::{
     dylib_cache::DylibCacheManager, DGenCompileKind, DGenSourceOrigin,
 };
 use crate::project::{
-    ProjectFile, ProjectInstrumentType, ProjectTrackKind,
+    ProjectBusChannel, ProjectFile, ProjectInstrumentType, ProjectKitPreset,
+    ProjectRackTrackPattern, ProjectSoundPreset, ProjectTrackKind,
 };
 use crate::sequencer::SequencerDeviceKind;
 
@@ -34,7 +35,7 @@ use crate::sequencer::SequencerDeviceKind;
 const MAX_PRECOMPILE_WORKERS: usize = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum PrecompileTarget {
+pub enum PrecompileTarget {
     SavedInstrument(String),
     SavedEffect(String),
     DgenBuiltinEffect(String),
@@ -42,17 +43,17 @@ pub(super) enum PrecompileTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PrecompileTask {
-    pub(super) target: PrecompileTarget,
-    pub(super) label: String,
+pub struct PrecompileTask {
+    pub target: PrecompileTarget,
+    pub label: String,
     /// True for track/rack/bus DSP whose compile failure aborts project load;
-    /// false for best-effort sequencer devices whose runtime sync ignores
-    /// compile errors.
-    pub(super) fatal_on_error: bool,
+    /// false for best-effort paths (sequencer devices, kit pads, project
+    /// imports) whose caller handles per-item failures cleanly.
+    pub fatal_on_error: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum PrecompilePoll {
+pub enum PrecompilePoll {
     Pending,
     Done,
     Failed(String),
@@ -70,7 +71,7 @@ enum PrecompileEvent {
     },
 }
 
-pub(super) struct ProjectPrecompileJob {
+pub struct ProjectPrecompileJob {
     total: usize,
     completed: usize,
     compiled_count: usize,
@@ -88,7 +89,7 @@ impl Drop for ProjectPrecompileJob {
 }
 
 impl ProjectPrecompileJob {
-    pub(super) fn start(
+    pub fn start(
         tasks: Vec<PrecompileTask>,
         cache: DylibCacheManager,
         sample_rate: u32,
@@ -98,7 +99,7 @@ impl ProjectPrecompileJob {
         })
     }
 
-    pub(super) fn start_with_runner<F>(tasks: Vec<PrecompileTask>, runner: F) -> Self
+    pub(crate) fn start_with_runner<F>(tasks: Vec<PrecompileTask>, runner: F) -> Self
     where
         F: Fn(&PrecompileTarget) -> Result<bool, String> + Send + Sync + 'static,
     {
@@ -140,24 +141,42 @@ impl ProjectPrecompileJob {
         }
     }
 
-    pub(super) fn total(&self) -> usize {
+    pub fn total(&self) -> usize {
         self.total
     }
 
-    pub(super) fn completed(&self) -> usize {
+    pub fn completed(&self) -> usize {
         self.completed
     }
 
-    pub(super) fn compiled_count(&self) -> usize {
+    pub fn compiled_count(&self) -> usize {
         self.compiled_count
     }
 
-    pub(super) fn active_label(&self) -> Option<&str> {
+    pub fn active_label(&self) -> Option<&str> {
         self.in_flight.first().map(String::as_str)
     }
 
+    /// Human-readable loading-toast suffix and fraction in `[0.0, 1.0)` for
+    /// callers displaying standalone precompile progress (kits, imports).
+    pub fn toast_progress(&self, prefix: &str) -> (String, f32) {
+        let total_jobs = self.total.max(1);
+        let completed = self.completed.min(total_jobs);
+        let step = match self.active_label() {
+            Some(label) => format!(
+                " · compiling {}/{total_jobs} · {label}",
+                (completed + 1).min(total_jobs)
+            ),
+            None => format!(" · compiling {completed}/{total_jobs}"),
+        };
+        // Reserve the final slice for the main-thread graph attach step so the
+        // bar never reads 100% before the kit/import finishes attaching.
+        let fraction = (completed as f32 / (total_jobs + 1) as f32).clamp(0.0, 0.99);
+        (format!("{prefix}{step}"), fraction)
+    }
+
     /// Drain completed worker events without blocking the calling thread.
-    pub(super) fn poll_nonblocking(&mut self) -> PrecompilePoll {
+    pub fn poll_nonblocking(&mut self) -> PrecompilePoll {
         loop {
             match self.receiver.try_recv() {
                 Ok(event) => {
@@ -185,7 +204,7 @@ impl ProjectPrecompileJob {
 
     /// Block until every worker task finishes (used by headless/test/bounce
     /// callers so they benefit from parallel compilation without busy-spinning).
-    pub(super) fn wait_all(&mut self) -> Result<(), String> {
+    pub fn wait_all(&mut self) -> Result<(), String> {
         while self.completed < self.total {
             match self.receiver.recv() {
                 Ok(event) => self.apply_event(event)?,
@@ -317,7 +336,7 @@ impl PrecompileCollector {
         });
     }
 
-    fn push_effect(&mut self, raw_name: &str, saved_table: Option<&str>) {
+    fn push_effect(&mut self, raw_name: &str, saved_table: Option<&str>, fatal_on_error: bool) {
         let name = raw_name.trim();
         if name.is_empty() {
             return;
@@ -327,7 +346,7 @@ impl PrecompileCollector {
                 self.push_task(
                     PrecompileTarget::DgenBuiltinEffect(builtin_name.to_string()),
                     builtin_name.to_string(),
-                    true,
+                    fatal_on_error,
                 );
                 if builtin_name == crate::effects::filter_table::NAME {
                     if let Some(table_ref) = saved_table {
@@ -336,7 +355,7 @@ impl PrecompileCollector {
                             self.push_task(
                                 PrecompileTarget::FilterTableEngine(engine),
                                 crate::effects::filter_table::NAME.to_string(),
-                                true,
+                                fatal_on_error,
                             );
                         }
                     }
@@ -346,69 +365,48 @@ impl PrecompileCollector {
             self.push_task(
                 PrecompileTarget::SavedEffect(name.to_string()),
                 short_display_name(name),
-                true,
+                fatal_on_error,
             );
         }
     }
-}
 
-/// Collect every deduplicated DGenLisp DSP unit that loading `project` may
-/// compile: custom track instruments, rack-slot custom instruments, track /
-/// rack-slot / bus custom & DGenLisp-builtin effects (including non-default
-/// Filter Table engines), and DGenLisp sequencer devices.
-pub(super) fn collect_project_precompile_tasks(project: &ProjectFile) -> Vec<PrecompileTask> {
-    let mut collector = PrecompileCollector::default();
+    fn push_rack_pattern_effects(
+        &mut self,
+        rack: &ProjectRackTrackPattern,
+        fatal_on_error: bool,
+    ) {
+        for slot in &rack.slots {
+            for (effect_slot, name) in slot.custom_effects.iter().enumerate() {
+                let Some(name) = name.as_deref() else {
+                    continue;
+                };
+                let saved_table = slot
+                    .effect_slots
+                    .get(effect_slot)
+                    .and_then(|s| s.table.as_deref());
+                self.push_effect(name, saved_table, fatal_on_error);
+            }
+        }
+    }
 
-    let current_pattern_idx = project
-        .current_pattern
-        .min(project.patterns.len().saturating_sub(1));
-
-    // 1. Track instruments and rack-slot instruments + rack-slot effects.
-    for (track_idx, track) in project.tracks.iter().enumerate() {
-        match &track.kind {
+    fn push_track_kind_instruments(&mut self, kind: &ProjectTrackKind, fatal_on_error: bool) {
+        match kind {
             ProjectTrackKind::Custom { instrument_name } => {
-                collector.push_task(
+                self.push_task(
                     PrecompileTarget::SavedInstrument(instrument_name.clone()),
                     short_display_name(instrument_name),
-                    true,
+                    fatal_on_error,
                 );
             }
             ProjectTrackKind::Rack { slots, .. } => {
                 for slot in slots {
                     if matches!(slot.instrument_type, ProjectInstrumentType::Custom) {
                         if let Some(instrument_name) = slot.instrument_name.as_deref() {
-                            collector.push_task(
+                            self.push_task(
                                 PrecompileTarget::SavedInstrument(instrument_name.to_string()),
                                 short_display_name(instrument_name),
-                                true,
+                                fatal_on_error,
                             );
-                        }
-                    }
-                }
-                let rack_pattern = project
-                    .patterns
-                    .get(current_pattern_idx)
-                    .and_then(|pattern| pattern.rack_tracks.get(track_idx))
-                    .and_then(Option::as_ref)
-                    .or_else(|| {
-                        project.patterns.iter().find_map(|pattern| {
-                            pattern
-                                .rack_tracks
-                                .get(track_idx)
-                                .and_then(Option::as_ref)
-                        })
-                    });
-                if let Some(rack) = rack_pattern {
-                    for slot in &rack.slots {
-                        for (effect_slot, name) in slot.custom_effects.iter().enumerate() {
-                            let Some(name) = name.as_deref() else {
-                                continue;
-                            };
-                            let saved_table = slot
-                                .effect_slots
-                                .get(effect_slot)
-                                .and_then(|s| s.table.as_deref());
-                            collector.push_effect(name, saved_table);
                         }
                     }
                 }
@@ -417,6 +415,124 @@ pub(super) fn collect_project_precompile_tasks(project: &ProjectFile) -> Vec<Pre
             | ProjectTrackKind::Sampler { .. }
             | ProjectTrackKind::Modulator
             | ProjectTrackKind::Audio => {}
+        }
+    }
+
+    fn push_project_track(
+        &mut self,
+        project: &ProjectFile,
+        track_idx: usize,
+        current_pattern_idx: usize,
+        fatal_on_error: bool,
+    ) {
+        let Some(track) = project.tracks.get(track_idx) else {
+            return;
+        };
+        self.push_track_kind_instruments(&track.kind, fatal_on_error);
+        if matches!(track.kind, ProjectTrackKind::Rack { .. }) {
+            let rack_pattern = project
+                .patterns
+                .get(current_pattern_idx)
+                .and_then(|pattern| pattern.rack_tracks.get(track_idx))
+                .and_then(Option::as_ref)
+                .or_else(|| {
+                    project.patterns.iter().find_map(|pattern| {
+                        pattern
+                            .rack_tracks
+                            .get(track_idx)
+                            .and_then(Option::as_ref)
+                    })
+                });
+            if let Some(rack) = rack_pattern {
+                self.push_rack_pattern_effects(rack, fatal_on_error);
+            }
+        }
+        if let Some(track_effects) = project.custom_effects.get(track_idx) {
+            for (offset, name) in track_effects.iter().enumerate() {
+                let Some(name) = name.as_deref() else {
+                    continue;
+                };
+                let saved_table = project.patterns.iter().find_map(|pattern| {
+                    pattern
+                        .effect_slots
+                        .get(track_idx)
+                        .and_then(|slots| slots.get(offset))
+                        .and_then(|slot| slot.table.as_deref())
+                });
+                self.push_effect(name, saved_table, fatal_on_error);
+            }
+        }
+    }
+
+    fn push_project_bus(&mut self, bus: &ProjectBusChannel, fatal_on_error: bool) {
+        for (slot_idx, name) in bus.custom_effects.iter().enumerate() {
+            let Some(name) = name.as_deref() else {
+                continue;
+            };
+            let saved_table = bus
+                .effect_slots
+                .get(slot_idx)
+                .and_then(|slot| slot.table.as_deref());
+            self.push_effect(name, saved_table, fatal_on_error);
+        }
+    }
+
+    fn push_sequencer_slots(
+        &mut self,
+        slots: &[crate::project::ProjectSequencerSlot],
+        fatal_on_error: bool,
+    ) {
+        for slot in slots {
+            match &slot.kind {
+                SequencerDeviceKind::DGen { name } => {
+                    self.push_task(
+                        PrecompileTarget::SavedInstrument(name.clone()),
+                        short_display_name(name),
+                        fatal_on_error,
+                    );
+                }
+            }
+        }
+    }
+
+    fn push_sound_preset(&mut self, sound: &ProjectSoundPreset, fatal_on_error: bool) {
+        self.push_track_kind_instruments(&sound.track.kind, fatal_on_error);
+        self.push_rack_pattern_effects(&sound.rack, fatal_on_error);
+        self.push_sequencer_slots(&sound.sequencers, false);
+    }
+}
+
+/// Collect every deduplicated DGenLisp DSP unit that loading `project` may
+/// compile: custom track instruments, rack-slot custom instruments, track /
+/// rack-slot / bus custom & DGenLisp-builtin effects (including non-default
+/// Filter Table engines), and DGenLisp sequencer devices.
+pub fn collect_project_precompile_tasks(project: &ProjectFile) -> Vec<PrecompileTask> {
+    let mut collector = PrecompileCollector::default();
+
+    let current_pattern_idx = project
+        .current_pattern
+        .min(project.patterns.len().saturating_sub(1));
+
+    // 1. Track instruments and rack-slot instruments + rack-slot effects.
+    for (track_idx, track) in project.tracks.iter().enumerate() {
+        collector.push_track_kind_instruments(&track.kind, true);
+        if matches!(track.kind, ProjectTrackKind::Rack { .. }) {
+            let rack_pattern = project
+                .patterns
+                .get(current_pattern_idx)
+                .and_then(|pattern| pattern.rack_tracks.get(track_idx))
+                .and_then(Option::as_ref)
+                .or_else(|| {
+                    project.patterns.iter().find_map(|pattern| {
+                        pattern
+                            .rack_tracks
+                            .get(track_idx)
+                            .and_then(Option::as_ref)
+                    })
+                });
+            if let Some(rack) = rack_pattern {
+                collector.push_rack_pattern_effects(rack, true);
+            }
         }
     }
 
@@ -433,41 +549,89 @@ pub(super) fn collect_project_precompile_tasks(project: &ProjectFile) -> Vec<Pre
                     .and_then(|slots| slots.get(offset))
                     .and_then(|slot| slot.table.as_deref())
             });
-            collector.push_effect(name, saved_table);
+            collector.push_effect(name, saved_table, true);
         }
     }
 
     // 3. Bus custom and DGenLisp-builtin effects.
     for bus in &project.buses {
-        for (slot_idx, name) in bus.custom_effects.iter().enumerate() {
-            let Some(name) = name.as_deref() else {
-                continue;
-            };
-            let saved_table = bus
-                .effect_slots
-                .get(slot_idx)
-                .and_then(|slot| slot.table.as_deref());
-            collector.push_effect(name, saved_table);
-        }
+        collector.push_project_bus(bus, true);
     }
 
     // 4. DGenLisp sequencer devices (best-effort, matching runtime sync).
     for pattern in &project.patterns {
         for track_slots in &pattern.sequencer_slots {
-            for slot in track_slots {
-                match &slot.kind {
-                    SequencerDeviceKind::DGen { name } => {
-                        collector.push_task(
-                            PrecompileTarget::SavedInstrument(name.clone()),
-                            short_display_name(name),
-                            false,
-                        );
-                    }
-                }
+            collector.push_sequencer_slots(track_slots, false);
+        }
+    }
+
+    collector.tasks
+}
+
+/// Collect deduplicated DSP units for a selected subset of tracks and buses
+/// inside `project` (used when importing kits, groups, tracks, or banks from
+/// another project). Uses `fatal_on_error = false` so every valid target warms
+/// and the importer's own error/rollback path handles any bad item.
+pub fn collect_project_subset_precompile_tasks(
+    project: &ProjectFile,
+    track_indices: &BTreeSet<usize>,
+    bus_ids: &BTreeSet<u64>,
+) -> Vec<PrecompileTask> {
+    let mut collector = PrecompileCollector::default();
+    let current_pattern_idx = project
+        .current_pattern
+        .min(project.patterns.len().saturating_sub(1));
+
+    for &track_idx in track_indices {
+        collector.push_project_track(project, track_idx, current_pattern_idx, false);
+    }
+    for bus in &project.buses {
+        if bus_ids.contains(&bus.id) {
+            collector.push_project_bus(bus, false);
+        }
+    }
+    for pattern in &project.patterns {
+        for &track_idx in track_indices {
+            if let Some(track_slots) = pattern.sequencer_slots.get(track_idx) {
+                collector.push_sequencer_slots(track_slots, false);
             }
         }
     }
 
+    collector.tasks
+}
+
+/// Collect every deduplicated DGenLisp DSP unit inside a [`ProjectKitPreset`]:
+/// its rack bus insert chain, every pad Sound's instruments, rack-slot effects
+/// (including non-default Filter Table engines), and DGenLisp sequencer devices.
+/// Uses `fatal_on_error = false` so one broken pad does not prevent warming
+/// the rest of the kit before the kit loader's per-pad error handling runs.
+pub fn collect_kit_precompile_tasks(kit: &ProjectKitPreset) -> Vec<PrecompileTask> {
+    let mut collector = PrecompileCollector::default();
+
+    if let Some(chain) = &kit.bus_chain {
+        for effect in &chain.effects {
+            collector.push_effect(&effect.name, effect.slot.table.as_deref(), false);
+        }
+    }
+    for pad in &kit.pads {
+        if let Some(sound) = &pad.sound {
+            collector.push_sound_preset(sound, false);
+        }
+    }
+    for clip in &kit.clips {
+        for track_slots in &clip.pattern.sequencer_slots {
+            collector.push_sequencer_slots(track_slots, false);
+        }
+    }
+
+    collector.tasks
+}
+
+/// Collect every deduplicated DGenLisp DSP unit inside a [`ProjectSoundPreset`].
+pub fn collect_sound_precompile_tasks(sound: &ProjectSoundPreset) -> Vec<PrecompileTask> {
+    let mut collector = PrecompileCollector::default();
+    collector.push_sound_preset(sound, false);
     collector.tasks
 }
 
@@ -881,5 +1045,250 @@ mod tests {
         assert!(err.contains("broken"), "{err}");
         assert!(err.contains("compile failed"), "{err}");
         assert_eq!(ran.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn collect_kit_precompile_tasks_collects_bus_chain_pad_sounds_and_sequencers() {
+        use crate::project::{
+            ProjectKitBusChain, ProjectKitBusEffect, ProjectKitPad, ProjectSoundMetadata,
+        };
+
+        let filter_table_project_name =
+            crate::effects::builtin_effect_project_name(crate::effects::filter_table::NAME)
+                .expect("filter table project name");
+        let native_filter_project_name =
+            crate::effects::builtin_effect_project_name("Filter").expect("native filter name");
+        let es_comp_project_name =
+            crate::effects::builtin_effect_project_name(crate::effects::es_compressor::NAME)
+                .expect("es compressor project name");
+        let causal_table_ref = crate::effects::filter_table::compose_engine_ref(
+            crate::effects::filter_table::DEFAULT_TABLE_REF,
+            TableEngine::Causal,
+        );
+
+        let make_sound = |instrument: &str, effects: Vec<Option<String>>, seq: Option<&str>| {
+            ProjectSoundPreset {
+                version: crate::project::project_file_version(),
+                metadata: ProjectSoundMetadata {
+                    name: instrument.to_string(),
+                    tags: Vec::new(),
+                    author: String::new(),
+                },
+                track: ProjectTrack {
+                    id: TrackId(1),
+                    name: Some(instrument.to_string()),
+                    name_user_authored: false,
+                    color: None,
+                    collapsed: false,
+                    kind: ProjectTrackKind::Rack {
+                        routing: ProjectRackRouting::default(),
+                        slots: vec![
+                            ProjectRackTrackSlot {
+                                instrument_type: ProjectInstrumentType::Custom,
+                                instrument_name: Some(instrument.to_string()),
+                                sample_path: None,
+                                sample_name: None,
+                            },
+                            ProjectRackTrackSlot {
+                                instrument_type: ProjectInstrumentType::Sampler,
+                                instrument_name: None,
+                                sample_path: None,
+                                sample_name: None,
+                            },
+                        ],
+                    },
+                },
+                rack: ProjectRackTrackPattern {
+                    routing: ProjectRackRouting::default(),
+                    slots: vec![ProjectRackSlotPattern {
+                        id: 1,
+                        instrument_type: ProjectInstrumentType::Custom,
+                        instrument_run_mode: Default::default(),
+                        sample_path: None,
+                        sample_name: None,
+                        instrument_base_note_offset: 0.0,
+                        choke_group: None,
+                        gain: 1.0,
+                        pan: 0.0,
+                        mute: false,
+                        solo: false,
+                        enabled: true,
+                        max_polyphony: 8,
+                        param_plocks: Vec::new(),
+                        instrument_slot: empty_effect_slot(None),
+                        effect_slots: effects.iter().map(|_| empty_effect_slot(None)).collect(),
+                        custom_effects: effects,
+                        track_sound_state: Default::default(),
+                    }],
+                    macros: Vec::new(),
+                },
+                voice: None,
+                sequencers: seq
+                    .into_iter()
+                    .map(|name| ProjectSequencerSlot {
+                        kind: SequencerDeviceKind::DGen {
+                            name: name.to_string(),
+                        },
+                        mode: Default::default(),
+                        quantize: Default::default(),
+                        reset_mode: Default::default(),
+                        enabled: true,
+                        output_routes: Vec::new(),
+                        params: empty_effect_slot(None),
+                    })
+                    .collect(),
+            }
+        };
+
+        let kit = ProjectKitPreset {
+            version: crate::project::project_file_version(),
+            metadata: ProjectSoundMetadata {
+                name: "Synth Kit".to_string(),
+                tags: Vec::new(),
+                author: String::new(),
+            },
+            color: [0.5, 0.5, 0.5],
+            pads: vec![
+                ProjectKitPad {
+                    pad_note: 36,
+                    choke_group: None,
+                    role: None,
+                    name: "Kick".to_string(),
+                    sound: Some(make_sound(
+                        "core/triton",
+                        vec![
+                            Some(native_filter_project_name.clone()),
+                            Some("lexilush".to_string()),
+                            Some(es_comp_project_name),
+                        ],
+                        Some("factory:Sequencers/Turing Shift"),
+                    )),
+                    modulator: None,
+                    variants: Vec::new(),
+                },
+                ProjectKitPad {
+                    pad_note: 38,
+                    choke_group: None,
+                    role: None,
+                    name: "Snare".to_string(),
+                    sound: Some(make_sound(
+                        "core/triton",
+                        vec![Some("lexilush".to_string())],
+                        None,
+                    )),
+                    modulator: None,
+                    variants: Vec::new(),
+                },
+                ProjectKitPad {
+                    pad_note: 40,
+                    choke_group: None,
+                    role: None,
+                    name: "Lead".to_string(),
+                    sound: Some(make_sound("factory:Synths/Digi Drift", Vec::new(), None)),
+                    modulator: None,
+                    variants: Vec::new(),
+                },
+                ProjectKitPad {
+                    pad_note: 42,
+                    choke_group: None,
+                    role: None,
+                    name: "LFO".to_string(),
+                    sound: None,
+                    modulator: Some(empty_effect_slot(None)),
+                    variants: Vec::new(),
+                },
+            ],
+            bus_chain: Some(ProjectKitBusChain {
+                effects: vec![
+                    ProjectKitBusEffect {
+                        name: native_filter_project_name,
+                        slot: empty_effect_slot(None),
+                    },
+                    ProjectKitBusEffect {
+                        name: filter_table_project_name,
+                        slot: empty_effect_slot(Some(&causal_table_ref)),
+                    },
+                    ProjectKitBusEffect {
+                        name: "tape-sat".to_string(),
+                        slot: empty_effect_slot(None),
+                    },
+                ],
+            }),
+            kit_version: crate::project::KIT_PRESET_VERSION,
+            sequencers: Vec::new(),
+            instances: Vec::new(),
+            mod_connections: Vec::new(),
+            clips: Vec::new(),
+            groove: None,
+            legacy_grooves: Vec::new(),
+        };
+
+        let tasks = collect_kit_precompile_tasks(&kit);
+        assert!(tasks.iter().all(|task| !task.fatal_on_error));
+        let targets: Vec<&PrecompileTarget> = tasks.iter().map(|task| &task.target).collect();
+        assert_eq!(
+            targets,
+            vec![
+                &PrecompileTarget::DgenBuiltinEffect(
+                    crate::effects::filter_table::NAME.to_string()
+                ),
+                &PrecompileTarget::FilterTableEngine(TableEngine::Causal),
+                &PrecompileTarget::SavedEffect("tape-sat".to_string()),
+                &PrecompileTarget::SavedInstrument("core/triton".to_string()),
+                &PrecompileTarget::SavedEffect("lexilush".to_string()),
+                &PrecompileTarget::DgenBuiltinEffect(
+                    crate::effects::es_compressor::NAME.to_string()
+                ),
+                &PrecompileTarget::SavedInstrument("factory:Sequencers/Turing Shift".to_string()),
+                &PrecompileTarget::SavedInstrument("factory:Synths/Digi Drift".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_project_subset_scopes_to_picked_tracks_and_buses() {
+        let mut project = minimal_project();
+        project.tracks.push(ProjectTrack {
+            id: TrackId(1),
+            name: Some("Unpicked".to_string()),
+            name_user_authored: false,
+            color: None,
+            collapsed: false,
+            kind: ProjectTrackKind::Custom {
+                instrument_name: "core/triton".to_string(),
+            },
+        });
+        project.tracks.push(ProjectTrack {
+            id: TrackId(2),
+            name: Some("Picked".to_string()),
+            name_user_authored: false,
+            color: None,
+            collapsed: false,
+            kind: ProjectTrackKind::Custom {
+                instrument_name: "factory:Synths/Digi Drift".to_string(),
+            },
+        });
+        project.custom_effects = vec![
+            vec![Some("unpicked-fx".to_string())],
+            vec![Some("picked-fx".to_string())],
+        ];
+        project.buses[0].custom_effects = vec![Some("mix-fx".to_string())];
+        project.buses[1].custom_effects = vec![Some("kit-bus-fx".to_string())];
+        let picked_bus_id = project.buses[1].id;
+
+        let tasks = collect_project_subset_precompile_tasks(
+            &project,
+            &BTreeSet::from([1]),
+            &BTreeSet::from([picked_bus_id]),
+        );
+        let targets: Vec<&PrecompileTarget> = tasks.iter().map(|task| &task.target).collect();
+        assert_eq!(
+            targets,
+            vec![
+                &PrecompileTarget::SavedInstrument("factory:Synths/Digi Drift".to_string()),
+                &PrecompileTarget::SavedEffect("picked-fx".to_string()),
+                &PrecompileTarget::SavedEffect("kit-bus-fx".to_string()),
+            ]
+        );
     }
 }

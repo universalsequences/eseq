@@ -388,6 +388,7 @@ pub(crate) fn run_event_loop(
         pending_instrument_preview: None,
         pending_instrument_cancel_restore: None,
         pending_saved_instrument_load: None,
+        pending_kit_load: None,
         pending_project_import: None,
         pending_key_lock_auditions: Vec::new(),
         effect_edit_session: None,
@@ -721,7 +722,7 @@ pub(crate) fn run_event_loop(
         #[cfg(not(target_os = "macos"))]
         let timeout = {
             let now = Instant::now();
-            frame_pacer.next_host_tick(now, editor.needs_redraw(), playing_now || sessions.pending_learn_job.is_some() || sessions.explorer.is_active() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty())
+            frame_pacer.next_host_tick(now, editor.needs_redraw(), playing_now || sessions.pending_learn_job.is_some() || sessions.explorer.is_active() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty() || sessions.pending_kit_load.is_some() || sessions.pending_project_import.is_some() || sessions.pending_saved_instrument_load.is_some())
                 .saturating_duration_since(now)
         };
         let mut input_batch = live_input_batch::LiveInputBatch::new();
@@ -1476,9 +1477,10 @@ pub(crate) fn run_event_loop(
                 shared: &shared,
             };
             host_commands::notes::flush_note_drag(&mut app, &mut editor, &mut ctx);
-            // A queued project import runs one turn after it was asked for,
-            // so its loading toast draws first.
+            // A queued project import or kit load runs once its off-thread DSP
+            // precompilation finishes (or one turn later so its toast draws).
             crate::project_import_ui::run_pending_import(&mut app, &mut editor, &mut ctx);
+            host_commands::poll_pending_kit_load(&mut app, &mut editor, &mut ctx);
         }
 
         let mut project_load_still_pending = false;
@@ -2521,7 +2523,10 @@ pub(crate) fn run_event_loop(
             Instant::now(),
             editor.needs_redraw() || host_animation_active(&editor, backend, &gesture),
             shared.state.transport.playing.load(Ordering::Relaxed) || sessions.pending_learn_job.is_some() || sessions.explorer.is_active() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty()
-                || sessions.shape_solves.busy() || sessions.script_solves.busy() || !sessions.pending_draft_compiles.is_empty(),
+                || sessions.shape_solves.busy() || sessions.script_solves.busy() || !sessions.pending_draft_compiles.is_empty()
+                || sessions.pending_kit_load.is_some()
+                || sessions.pending_project_import.is_some()
+                || sessions.pending_saved_instrument_load.is_some(),
         )))
     })?;
 

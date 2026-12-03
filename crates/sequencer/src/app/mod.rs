@@ -51,7 +51,7 @@ pub use instances::{
 };
 pub mod mixer_controls;
 mod params;
-mod project_precompile;
+pub mod project_precompile;
 mod projects;
 mod project_save;
 pub use project_save::ProjectSaveOutcome;
