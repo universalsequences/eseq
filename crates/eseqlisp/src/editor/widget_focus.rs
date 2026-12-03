@@ -641,6 +641,7 @@ impl Editor {
             return false;
         }
         let gen_before = crate::widget_render::widget_state_generation();
+        let layout_gen_before = crate::widget_render::widget_layout_state_generation();
         let widget_event = map_key_event(
             &node,
             WidgetKeyEvent {
@@ -656,8 +657,10 @@ impl Editor {
             return false;
         }
         let _ = self.apply_widget_output(output);
-        if crate::widget_render::widget_state_generation() != gen_before {
+        if crate::widget_render::widget_layout_state_generation() != layout_gen_before {
             self.runtime.invalidate_layout_deferred();
+            self.mark_needs_redraw();
+        } else if crate::widget_render::widget_state_generation() != gen_before {
             self.mark_needs_redraw();
         }
         true
@@ -851,6 +854,7 @@ impl Editor {
     /// widget produced. Returns whether the widget consumed the key.
     fn forward_key_to_widget(&mut self, node: &LayoutNode, key: KeyEvent) -> bool {
         let gen_before = crate::widget_render::widget_state_generation();
+        let layout_gen_before = crate::widget_render::widget_layout_state_generation();
         let widget_event = map_key_event(
             node,
             WidgetKeyEvent {
@@ -864,8 +868,10 @@ impl Editor {
             return false;
         }
         let _ = self.apply_widget_output(output);
-        if crate::widget_render::widget_state_generation() != gen_before {
+        if crate::widget_render::widget_layout_state_generation() != layout_gen_before {
             self.runtime.invalidate_layout_deferred();
+            self.mark_needs_redraw();
+        } else if crate::widget_render::widget_state_generation() != gen_before {
             self.mark_needs_redraw();
         }
         true
@@ -929,7 +935,7 @@ impl Editor {
         })
     }
 
-    fn focused_widget_captures_text_input(&self) -> bool {
+    pub fn focused_widget_captures_text_input(&self) -> bool {
         self.focused_widget_node()
             .is_some_and(|node| node_captures_text_input(&node))
     }

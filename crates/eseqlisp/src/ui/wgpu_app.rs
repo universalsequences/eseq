@@ -146,6 +146,11 @@ impl TextMeasurer for PropTextMeasurer {
         let size_tenths = (font_size * 10.0).round() as u16;
         self.fonts.borrow_mut().get_mut(face).measure_text(text, size_tenths)
     }
+    fn char_advance_face_px(&self, ch: char, font_size: f32, face: TextFace) -> f32 {
+        self.sync_scale();
+        let size_tenths = (font_size * 10.0).round() as u16;
+        self.fonts.borrow_mut().get_mut(face).char_advance(ch, size_tenths)
+    }
     fn cap_height_face_px(&self, font_size: f32, face: TextFace) -> f32 {
         self.sync_scale();
         let size_tenths = (font_size * 10.0).round() as u16;

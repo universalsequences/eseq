@@ -55,12 +55,24 @@ fn get_tree_state(widget_id: u64) -> TreeState {
 fn set_tree_state(widget_id: u64, state: TreeState) {
     // Always sync LAST_EXPANDED so measure() picks up the latest state
     update_last_known_expanded(widget_id, &state.expanded);
-    let changed = TREE_STATES.with(|s| {
+    let (changed, expanded_changed) = TREE_STATES.with(|s| {
         let mut states = s.borrow_mut();
-        if states.get(&widget_id) == Some(&state) { return false; }
-        states.insert(widget_id, state);
-        true
+        if let Some(old) = states.get(&widget_id) {
+            if old == &state {
+                return (false, false);
+            }
+            let expanded_changed = old.expanded != state.expanded;
+            states.insert(widget_id, state);
+            (true, expanded_changed)
+        } else {
+            let expanded_changed = !state.expanded.is_empty();
+            states.insert(widget_id, state);
+            (true, expanded_changed)
+        }
     });
+    if expanded_changed {
+        super::bump_widget_layout_state_generation();
+    }
     if changed { super::bump_widget_state_revision(widget_id); }
 }
 

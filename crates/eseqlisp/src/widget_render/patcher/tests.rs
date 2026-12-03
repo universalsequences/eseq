@@ -13557,7 +13557,7 @@ fn patcher_output_port_hit_testing_matches_rendered_circle() {
     let node_rect = *patch_node_rects(&patch, rect, &pan).get("pitch").unwrap();
     let output_counts = patch_output_counts(&patch);
     let center = port_center(node_rect, 0, output_counts["pitch"], false);
-    let radius_rows = (PORT_OUTER_DIAMETER_PX * 0.5) / 20.0;
+    let radius_rows = port_outer_radius_px(patcher_zoom(&pan)) / 20.0;
     let state = PatcherInteractionState::default();
     let ordered_nodes = ordered_patch_nodes(&patch, &state, "root");
 
@@ -13592,6 +13592,219 @@ fn patcher_output_port_hit_testing_matches_rendered_circle() {
         20.0,
     );
     assert_eq!(inside_node_body_but_outside_port_circle, None);
+}
+
+#[test]
+fn patcher_port_hit_radius_scales_with_zoom_and_leaves_node_body_grabbable() {
+    let patch = parse("(def pitch (in 1 @name pitch))");
+    let pan = PatcherPanState {
+        zoom: 0.5,
+        ..PatcherPanState::default()
+    };
+    let rect = Rect {
+        row: 0.0,
+        col: 0.0,
+        width: 80.0,
+        height: 30.0,
+    };
+    let node_rect = *patch_node_rects(&patch, rect, &pan).get("pitch").unwrap();
+    let output_counts = patch_output_counts(&patch);
+    let center = port_center_at(node_rect, 0, output_counts["pitch"], false, pan.zoom);
+    let state = PatcherInteractionState::default();
+    let ordered_nodes = ordered_patch_nodes(&patch, &state, "root");
+
+    // Vertical midpoint of the node directly above the output port must NOT be
+    // stolen by the output port hitbox when zoomed out.
+    let mid_row = node_rect.row + node_rect.height * 0.5;
+    assert_eq!(
+        hit_patcher_output_port(
+            &patch,
+            &ordered_nodes,
+            rect,
+            &pan,
+            &output_counts,
+            center.0,
+            mid_row,
+            10.0,
+            20.0,
+        ),
+        None
+    );
+
+    // Clicking inside the scaled rendered port circle still hits the port.
+    let scaled_radius_rows = port_outer_radius_px(pan.zoom) / 20.0;
+    assert_eq!(
+        hit_patcher_output_port(
+            &patch,
+            &ordered_nodes,
+            rect,
+            &pan,
+            &output_counts,
+            center.0,
+            center.1 - scaled_radius_rows * 0.5,
+            10.0,
+            20.0,
+        ),
+        Some(OutputPortRef {
+            node_id: "pitch".to_string(),
+            output_index: 0,
+        })
+    );
+}
+
+#[test]
+fn patcher_resize_handle_hit_leaves_selected_node_vertical_interior_grabbable() {
+    let patch = parse("(def pitch (in 1 @name pitch))");
+    let pan = PatcherPanState::default();
+    let rect = Rect {
+        row: 0.0,
+        col: 0.0,
+        width: 80.0,
+        height: 30.0,
+    };
+    let node_rect = *patch_node_rects(&patch, rect, &pan).get("pitch").unwrap();
+    let mut state = PatcherInteractionState::default();
+    state.selected_nodes.insert("pitch".to_string());
+    let ordered_nodes = ordered_patch_nodes(&patch, &state, "root");
+
+    // Corner itself hits TopLeft handle.
+    assert_eq!(
+        hit_patcher_node_resize_handle(
+            &patch,
+            &ordered_nodes,
+            &state.selected_nodes,
+            rect,
+            &pan,
+            node_rect.col,
+            node_rect.row,
+            10.0,
+            20.0,
+        ),
+        Some(("pitch".to_string(), NodeResizeCorner::TopLeft))
+    );
+
+    // Mid-height on the left edge must NOT hit a corner resize handle so the
+    // user can still drag the selected node cleanly.
+    assert_eq!(
+        hit_patcher_node_resize_handle(
+            &patch,
+            &ordered_nodes,
+            &state.selected_nodes,
+            rect,
+            &pan,
+            node_rect.col + 0.1,
+            node_rect.row + node_rect.height * 0.5,
+            10.0,
+            20.0,
+        ),
+        None
+    );
+}
+
+#[test]
+fn patcher_hover_and_pointer_updates_do_not_bump_layout_or_shared_generation() {
+    let key = 0x5041_5443_4845_5201u64;
+    reset_patcher_widget_state(key);
+
+    // Seed initial hover state.
+    update_patcher_hover_state(key, (1.0, 1.0), false, None, None, None, None);
+
+    let gen_before = crate::widget_render::widget_state_generation();
+    let layout_gen_before = crate::widget_render::widget_layout_state_generation();
+
+    // Moving the pointer across empty canvas updates only last_pointer_model_position:
+    // neither widget_state_generation nor widget_layout_state_generation should move.
+    update_patcher_hover_state(key, (5.5, 9.25), false, None, None, None, None);
+    assert_eq!(
+        crate::widget_render::widget_state_generation(),
+        gen_before,
+        "pointer move without hover change must not bump widget_state_generation"
+    );
+    assert_eq!(
+        crate::widget_render::widget_layout_state_generation(),
+        layout_gen_before,
+        "pointer move without hover change must not bump widget_layout_state_generation"
+    );
+    assert_eq!(
+        get_patcher_interaction_state(key).last_pointer_model_position,
+        Some((5.5, 9.25))
+    );
+
+    // Entering a node bumps only the per-widget revision — NOT layout/shared generation.
+    update_patcher_hover_state(
+        key,
+        (6.0, 10.0),
+        false,
+        Some("pitch".to_string()),
+        None,
+        None,
+        None,
+    );
+    assert_ne!(
+        crate::widget_render::widget_state_generation(),
+        gen_before,
+        "hover transition must bump per-widget revision so the patcher repaints"
+    );
+    assert_eq!(
+        crate::widget_render::widget_layout_state_generation(),
+        layout_gen_before,
+        "hover transition must not trigger layout invalidation or cross-tile epoch bumps"
+    );
+    reset_patcher_widget_state(key);
+}
+
+#[test]
+fn hovered_port_tooltip_renders_via_render_measurer_without_prior_measure_pass() {
+    let patch = parse(inline_arg_tooltip_patch_source());
+    crate::widget_render::set_render_text_measurer(std::rc::Rc::new(VariableWidthTextMeasurer));
+
+    let state = PatcherInteractionState {
+        hovered_input_port: Some(InputPortRef {
+            node_id: "fm1".to_string(),
+            input_index: 1,
+        }),
+        ..PatcherInteractionState::default()
+    };
+    let expected = input_port_tooltip(&patch, state.hovered_input_port.as_ref().unwrap())
+        .expect("port tooltip");
+    let draw_rect = Rect {
+        row: 0.0,
+        col: 0.0,
+        width: 100.0,
+        height: 100.0,
+    };
+    let pan = PatcherPanState::default();
+    let mut prims = Vec::new();
+    draw_patch(
+        &mut prims,
+        &patch,
+        draw_rect,
+        WidgetViewport {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            vp_w: 1000.0,
+            vp_h: 2000.0,
+            time_seconds: 0.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            overlay_viewport_bottom: 100.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            inherited_hover: false,
+        },
+        &pan,
+        &state,
+    );
+
+    assert!(
+        prims.iter().any(|prim| {
+            matches!(
+                inner_prim(prim),
+                GpuPrimitive::ProportionalText(text) if text.text == preview(&expected, 48)
+            )
+        }),
+        "port tooltip '{expected}' must render on hover without a measure pass"
+    );
 }
 
 #[test]

@@ -6,6 +6,7 @@ use super::display::{
     node_display_label_arg_spans, node_font_size, node_header_label, node_size_for_ports,
     node_size_for_ports_with_probe,
 };
+use super::super::ui_design_px;
 use super::metrics::{
     CABLE_HANDLE_DISTANCE_CELLS, CABLE_HANDLE_HIT_RADIUS_CELLS, CABLE_HANDLE_MAX_SPAN_FRACTION,
     CABLE_HIT_RADIUS_CELLS, CABLE_TARGET_RADIUS_CELLS, MIN_ZOOM, NODE_RESIZE_HANDLE_HIT_SIZE_CELLS,
@@ -208,6 +209,18 @@ pub(super) fn patch_output_counts(patch: &Patch) -> HashMap<String, usize> {
     counts
 }
 
+pub(super) fn hit_patcher_node_with_rects(
+    node_rects: &HashMap<String, Rect>,
+    ordered_nodes: &[&PatchNode],
+    local_col: f32,
+    local_row: f32,
+) -> Option<String> {
+    ordered_nodes.iter().rev().find_map(|node| {
+        let node_rect = node_rects.get(&node.id)?;
+        rect_contains(*node_rect, local_col, local_row).then(|| node.id.clone())
+    })
+}
+
 pub(super) fn hit_patcher_node(
     patch: &Patch,
     ordered_nodes: &[&PatchNode],
@@ -217,10 +230,7 @@ pub(super) fn hit_patcher_node(
     local_row: f32,
 ) -> Option<String> {
     let node_rects = patch_node_rects(patch, rect, pan_state);
-    ordered_nodes.iter().rev().find_map(|node| {
-        let node_rect = node_rects.get(&node.id)?;
-        rect_contains(*node_rect, local_col, local_row).then(|| node.id.clone())
-    })
+    hit_patcher_node_with_rects(&node_rects, ordered_nodes, local_col, local_row)
 }
 
 pub(super) fn node_resize_handle_centers(rect: Rect) -> [(NodeResizeCorner, (f32, f32)); 4] {
@@ -241,6 +251,10 @@ pub(super) fn node_resize_handle_centers(rect: Rect) -> [(NodeResizeCorner, (f32
     ]
 }
 
+pub(super) fn port_outer_radius_px(zoom: f32) -> f32 {
+    ui_design_px(PORT_OUTER_DIAMETER_PX) * 0.5 * zoom.max(MIN_ZOOM)
+}
+
 pub(super) fn hit_patcher_node_resize_handle(
     patch: &Patch,
     ordered_nodes: &[&PatchNode],
@@ -249,12 +263,42 @@ pub(super) fn hit_patcher_node_resize_handle(
     pan_state: &PatcherPanState,
     local_col: f32,
     local_row: f32,
+    cell_w: f32,
+    cell_h: f32,
 ) -> Option<(String, NodeResizeCorner)> {
     if selected_nodes.is_empty() {
         return None;
     }
     let node_rects = patch_node_rects(patch, rect, pan_state);
-    let half_size = NODE_RESIZE_HANDLE_HIT_SIZE_CELLS * patcher_zoom(pan_state) * 0.5;
+    hit_patcher_node_resize_handle_with_rects(
+        &node_rects,
+        ordered_nodes,
+        selected_nodes,
+        pan_state,
+        local_col,
+        local_row,
+        cell_w,
+        cell_h,
+    )
+}
+
+pub(super) fn hit_patcher_node_resize_handle_with_rects(
+    node_rects: &HashMap<String, Rect>,
+    ordered_nodes: &[&PatchNode],
+    selected_nodes: &HashSet<String>,
+    pan_state: &PatcherPanState,
+    local_col: f32,
+    local_row: f32,
+    cell_w: f32,
+    cell_h: f32,
+) -> Option<(String, NodeResizeCorner)> {
+    if selected_nodes.is_empty() {
+        return None;
+    }
+    let zoom = patcher_zoom(pan_state);
+    let size_px = NODE_RESIZE_HANDLE_HIT_SIZE_CELLS * zoom * cell_h.max(1.0);
+    let half_w = (size_px / cell_w.max(1.0)) * 0.5;
+    let half_h = (size_px / cell_h.max(1.0)) * 0.5;
     ordered_nodes.iter().rev().find_map(|node| {
         if !selected_nodes.contains(&node.id) {
             return None;
@@ -264,10 +308,10 @@ pub(super) fn hit_patcher_node_resize_handle(
             .into_iter()
             .find_map(|(corner, center)| {
                 let handle_rect = Rect {
-                    col: center.0 - half_size,
-                    row: center.1 - half_size,
-                    width: half_size * 2.0,
-                    height: half_size * 2.0,
+                    col: center.0 - half_w,
+                    row: center.1 - half_h,
+                    width: half_w * 2.0,
+                    height: half_h * 2.0,
                 };
                 rect_contains(handle_rect, local_col, local_row).then(|| (node.id.clone(), corner))
             })
@@ -365,8 +409,30 @@ pub(super) fn hit_patcher_output_port(
     cell_h: f32,
 ) -> Option<OutputPortRef> {
     let node_rects = patch_node_rects(patch, rect, pan_state);
+    hit_patcher_output_port_with_rects(
+        &node_rects,
+        ordered_nodes,
+        pan_state,
+        output_counts,
+        local_col,
+        local_row,
+        cell_w,
+        cell_h,
+    )
+}
+
+pub(super) fn hit_patcher_output_port_with_rects(
+    node_rects: &HashMap<String, Rect>,
+    ordered_nodes: &[&PatchNode],
+    pan_state: &PatcherPanState,
+    output_counts: &HashMap<String, usize>,
+    local_col: f32,
+    local_row: f32,
+    cell_w: f32,
+    cell_h: f32,
+) -> Option<OutputPortRef> {
     let zoom = patcher_zoom(pan_state);
-    let radius_px = PORT_OUTER_DIAMETER_PX * 0.5;
+    let radius_px = port_outer_radius_px(zoom);
     let threshold_px = radius_px * radius_px;
     ordered_nodes.iter().rev().find_map(|node| {
         let node_rect = *node_rects.get(&node.id)?;
@@ -396,8 +462,32 @@ pub(super) fn hit_patcher_input_port(
     cell_h: f32,
 ) -> Option<InputPortRef> {
     let node_rects = patch_node_rects(patch, rect, pan_state);
+    hit_patcher_input_port_with_rects(
+        &node_rects,
+        ordered_nodes,
+        pan_state,
+        input_indices,
+        input_slot_counts,
+        local_col,
+        local_row,
+        cell_w,
+        cell_h,
+    )
+}
+
+pub(super) fn hit_patcher_input_port_with_rects(
+    node_rects: &HashMap<String, Rect>,
+    ordered_nodes: &[&PatchNode],
+    pan_state: &PatcherPanState,
+    input_indices: &HashMap<String, Vec<usize>>,
+    input_slot_counts: &HashMap<String, usize>,
+    local_col: f32,
+    local_row: f32,
+    cell_w: f32,
+    cell_h: f32,
+) -> Option<InputPortRef> {
     let zoom = patcher_zoom(pan_state);
-    let radius_px = PORT_OUTER_DIAMETER_PX * 0.5;
+    let radius_px = port_outer_radius_px(zoom);
     let threshold_px = radius_px * radius_px;
     ordered_nodes.iter().rev().find_map(|node| {
         let node_rect = *node_rects.get(&node.id)?;
@@ -430,6 +520,16 @@ pub(super) fn hit_patcher_label_arg(
     local_row: f32,
 ) -> Option<InputPortRef> {
     let node_rects = patch_node_rects(patch, rect, pan_state);
+    hit_patcher_label_arg_with_rects(&node_rects, ordered_nodes, pan_state, local_col, local_row)
+}
+
+pub(super) fn hit_patcher_label_arg_with_rects(
+    node_rects: &HashMap<String, Rect>,
+    ordered_nodes: &[&PatchNode],
+    pan_state: &PatcherPanState,
+    local_col: f32,
+    local_row: f32,
+) -> Option<InputPortRef> {
     let zoom = patcher_zoom(pan_state);
     ordered_nodes.iter().rev().find_map(|node| {
         let node_rect = *node_rects.get(&node.id)?;

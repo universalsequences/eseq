@@ -1127,6 +1127,7 @@ impl Editor {
         }
 
         let gen_before = widget_render::widget_state_generation();
+        let layout_gen_before = widget_render::widget_layout_state_generation();
         // The widget under a left press, hit-tested before on-patch-miss runs:
         // the miss callback re-lays out, and a control it hides (the patch
         // bay's "× cable" chip, shown only while a cable is selected) must
@@ -1205,8 +1206,11 @@ impl Editor {
         };
         if self.apply_widget_output(output) {
             true
-        } else if widget_render::widget_state_generation() != gen_before {
+        } else if widget_render::widget_layout_state_generation() != layout_gen_before {
             self.runtime.invalidate_layout_deferred();
+            self.mark_needs_redraw();
+            true
+        } else if widget_render::widget_state_generation() != gen_before {
             self.mark_needs_redraw();
             true
         } else if matches!(
@@ -2453,7 +2457,7 @@ impl Editor {
         if !self.apply_widget_output(output) {
             self.mark_needs_redraw();
         }
-        if widget_render::widget_state_generation() != gen_before {
+        if widget_render::widget_layout_state_generation() != layout_gen_before {
             self.runtime.invalidate_layout_deferred();
             self.mark_needs_redraw();
         }
@@ -2465,6 +2469,7 @@ impl Editor {
         content_row: u16,
         precise_col: f32,
         precise_row: f32,
+        let layout_gen_before = widget_render::widget_layout_state_generation();
         delta_x: f32,
         delta_y: f32,
     ) -> bool {
@@ -2480,6 +2485,8 @@ impl Editor {
             match entry.kind {
                 widget_render::OverlayKind::Dropdown => {
                     if widget_render::dropdown::scroll_overlay(entry.widget_id, delta_y) {
+        } else if widget_render::widget_state_generation() != gen_before {
+            self.mark_needs_redraw();
                         self.mark_needs_redraw();
                         return true;
                     }
@@ -2535,14 +2542,14 @@ impl Editor {
             map_scroll_gesture_event(&node, scrolled_col, scrolled_row, delta_x, delta_y);
         crate::widget_render::scroll::set_current_event_scroll_offset(None);
         if let Some(widget_event) = leaf_event {
-            let gen_before = widget_render::widget_state_generation();
+            let layout_gen_before = widget_render::widget_layout_state_generation();
             let output = handle_event(&node, widget_event);
             if !self.apply_widget_output(output) {
                 // Scroll widgets update internal state without a Lisp callback,
                 // so we still need to redraw even when there's no EventOutput.
                 self.mark_needs_redraw();
             }
-            if widget_render::widget_state_generation() != gen_before
+            if widget_render::widget_layout_state_generation() != layout_gen_before
                 || (node.widget_type == "scroll" && scroll_layout_depends_on_offset(&node))
             {
                 self.runtime.invalidate_layout_deferred();
@@ -2573,12 +2580,12 @@ impl Editor {
                 );
                 crate::widget_render::scroll::set_current_event_scroll_offset(None);
                 if let Some(widget_event) = ancestor_event {
-                    let gen_before = widget_render::widget_state_generation();
+                    let layout_gen_before = widget_render::widget_layout_state_generation();
                     let output = handle_event(&scroll_node, widget_event);
                     if !self.apply_widget_output(output) {
                         self.mark_needs_redraw();
                     }
-                    if widget_render::widget_state_generation() != gen_before
+                    if widget_render::widget_layout_state_generation() != layout_gen_before
                         || (scroll_node.widget_type == "scroll"
                             && scroll_layout_depends_on_offset(&scroll_node))
                     {

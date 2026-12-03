@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::super::bump_widget_state_generation;
+use super::super::{bump_widget_state_generation, bump_widget_state_revision};
 use super::super::text_input::TextInputState;
 use crate::layout::LayoutNode;
 use crate::parser::{ASTParser, Expression, Parser};
@@ -73,7 +73,7 @@ thread_local! {
         RefCell::new(None);
 }
 
-pub(super) fn patcher_state_key(node: &LayoutNode) -> u64 {
+pub(crate) fn patcher_state_key(node: &LayoutNode) -> u64 {
     let key = patcher_state_key_from_parts(node.stable_widget_id, &node.props);
     if let Some(path) = prop_str(&node.props, "path").or_else(|| prop_str(&node.props, "file")) {
         register_patcher_path_key(path, key);
@@ -106,7 +106,7 @@ pub(super) fn set_patcher_pan_state(key: u64, mut state: PatcherPanState) {
         old.as_ref() != Some(&state)
     });
     if changed {
-        bump_widget_state_generation();
+        bump_widget_state_revision(key);
     }
 }
 
@@ -780,16 +780,111 @@ pub(super) fn selected_asset_for_key(key: u64) -> Option<String> {
     PATCHER_SELECTED_ASSETS.with(|assets| assets.borrow().get(&key).cloned())
 }
 
+thread_local! {
+    /// Monotonic revision per patcher state key that advances whenever the
+    /// materialized patch structure (`edit_state`, `active_macro`, `text_edit`)
+    /// may have changed. Pure hover / selection / pointer-position updates do
+    /// not advance it, keeping the materialized patch cache warm.
+    static PATCHER_PATCH_REVISIONS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
+}
+
+pub(super) fn patcher_patch_revision(key: u64) -> u64 {
+    PATCHER_PATCH_REVISIONS.with(|revs| revs.borrow().get(&key).copied().unwrap_or(0))
+}
+
+fn bump_patcher_patch_revision(key: u64) {
+    PATCHER_PATCH_REVISIONS.with(|revs| {
+        let mut revs = revs.borrow_mut();
+        let rev = revs.entry(key).or_insert(0);
+        *rev = rev.wrapping_add(1);
+    });
+}
+
+fn patch_materialization_changed(
+    previous: Option<&PatcherInteractionState>,
+    next: &PatcherInteractionState,
+) -> bool {
+    let Some(previous) = previous else {
+        return true;
+    };
+    previous.active_macro != next.active_macro
+        || previous.text_edit != next.text_edit
+        || previous.edit_state != next.edit_state
+}
+
+fn interaction_state_visually_changed(
+    previous: Option<&PatcherInteractionState>,
+    next: &PatcherInteractionState,
+) -> bool {
+    let Some(previous) = previous else {
+        return true;
+    };
+    if previous.last_pointer_model_position == next.last_pointer_model_position {
+        previous != next
+    } else {
+        let mut adjusted = next.clone();
+        adjusted.last_pointer_model_position = previous.last_pointer_model_position;
+        previous != &adjusted
+    }
+}
+
+/// Update pointer hover and last-pointer-model-position in place without
+/// cloning `PatchEditState` or bumping the widget state revision when only
+/// `last_pointer_model_position` changed.
+pub(super) fn update_patcher_hover_state(
+    key: u64,
+    pointer_pos: (f32, f32),
+    hover_back_button: bool,
+    hovered_node: Option<String>,
+    hovered_input_port: Option<InputPortRef>,
+    hovered_output_port: Option<OutputPortRef>,
+    hovered_label_arg: Option<InputPortRef>,
+) {
+    let visual_changed = PATCHER_INTERACTION_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let entry = states.entry(key).or_default();
+        entry.last_pointer_model_position = Some(pointer_pos);
+        let changed = entry.hover_back_button != hover_back_button
+            || entry.hovered_node != hovered_node
+            || entry.hovered_input_port != hovered_input_port
+            || entry.hovered_output_port != hovered_output_port
+            || entry.hovered_label_arg != hovered_label_arg;
+        if changed {
+            entry.hover_back_button = hover_back_button;
+            entry.hovered_node = hovered_node;
+            entry.hovered_input_port = hovered_input_port;
+            entry.hovered_output_port = hovered_output_port;
+            entry.hovered_label_arg = hovered_label_arg;
+        }
+        changed
+    });
+    if visual_changed {
+        bump_widget_state_revision(key);
+    }
+}
+
 pub(super) fn set_patcher_interaction_state(key: u64, mut state: PatcherInteractionState) {
     prune_closed_agentic_bubbles(&mut state);
-    let changed = PATCHER_INTERACTION_STATES.with(|states| {
+    let (visual_changed, patch_changed) = PATCHER_INTERACTION_STATES.with(|states| {
         let mut states = states.borrow_mut();
-        record_patcher_history_transition(key, states.get(&key), &state);
-        let old = states.insert(key, state.clone());
-        old.as_ref() != Some(&state)
+        let previous = states.get(&key);
+        let visual_changed = interaction_state_visually_changed(previous, &state);
+        if !visual_changed {
+            if let Some(prev) = states.get_mut(&key) {
+                prev.last_pointer_model_position = state.last_pointer_model_position;
+            }
+            return (false, false);
+        }
+        let patch_changed = patch_materialization_changed(previous, &state);
+        record_patcher_history_transition(key, previous, &state);
+        states.insert(key, state);
+        (true, patch_changed)
     });
-    if changed {
-        bump_widget_state_generation();
+    if patch_changed {
+        bump_patcher_patch_revision(key);
+    }
+    if visual_changed {
+        bump_widget_state_revision(key);
     }
 }
 
@@ -816,13 +911,25 @@ pub(super) fn set_patcher_interaction_state_without_history(
     key: u64,
     state: PatcherInteractionState,
 ) {
-    let changed = PATCHER_INTERACTION_STATES.with(|states| {
+    let (visual_changed, patch_changed) = PATCHER_INTERACTION_STATES.with(|states| {
         let mut states = states.borrow_mut();
-        let old = states.insert(key, state.clone());
-        old.as_ref() != Some(&state)
+        let previous = states.get(&key);
+        let visual_changed = interaction_state_visually_changed(previous, &state);
+        if !visual_changed {
+            if let Some(prev) = states.get_mut(&key) {
+                prev.last_pointer_model_position = state.last_pointer_model_position;
+            }
+            return (false, false);
+        }
+        let patch_changed = patch_materialization_changed(previous, &state);
+        states.insert(key, state);
+        (true, patch_changed)
     });
-    if changed {
-        bump_widget_state_generation();
+    if patch_changed {
+        bump_patcher_patch_revision(key);
+    }
+    if visual_changed {
+        bump_widget_state_revision(key);
     }
 }
 
@@ -831,8 +938,9 @@ pub(super) fn reset_patcher_widget_state(key: u64) {
     let interaction_changed =
         PATCHER_INTERACTION_STATES.with(|states| states.borrow_mut().remove(&key).is_some());
     PATCHER_HISTORIES.with(|histories| histories.borrow_mut().remove(&key));
+    bump_patcher_patch_revision(key);
     if pan_changed || interaction_changed {
-        bump_widget_state_generation();
+        bump_widget_state_revision(key);
     }
 }
 
@@ -1173,14 +1281,16 @@ pub(super) fn sync_patcher_z_order(
     state: &mut PatcherInteractionState,
     view_key: &str,
     patch: &Patch,
-) {
+) -> bool {
     let live_ids = patch
         .nodes
         .iter()
         .map(|node| node.id.as_str())
         .collect::<HashSet<_>>();
     let stack = state.z_order.entry(view_key.to_string()).or_default();
+    let before_len = stack.len();
     stack.retain(|node_id| live_ids.contains(node_id.as_str()));
+    let mut changed = stack.len() != before_len;
     let present = stack.iter().map(String::as_str).collect::<HashSet<_>>();
     let missing = patch
         .nodes
@@ -1188,7 +1298,11 @@ pub(super) fn sync_patcher_z_order(
         .filter(|node| !present.contains(node.id.as_str()))
         .map(|node| node.id.clone())
         .collect::<Vec<_>>();
-    stack.extend(missing);
+    if !missing.is_empty() {
+        changed = true;
+        stack.extend(missing);
+    }
+    changed
 }
 
 pub(super) fn bring_nodes_to_front(
@@ -1815,14 +1929,15 @@ pub(super) fn active_patcher_patch(
         .active_macro
         .as_deref()
         .and_then(|name| {
-            patch_with_created_macros(root_patch.clone(), interaction_state)
+            let with_macros = patch_with_created_macros(root_patch.clone(), interaction_state);
+            let all_macros = with_macros.macros.clone();
+            with_macros
                 .macros
                 .into_iter()
                 .find(|macro_patch| macro_patch.name == name)
                 .map(|macro_patch| {
                     let mut patch = macro_patch.patch;
-                    patch.macros =
-                        patch_with_created_macros(root_patch.clone(), interaction_state).macros;
+                    patch.macros = all_macros;
                     patch
                 })
         })
@@ -2780,8 +2895,26 @@ fn default_output_names(count: usize) -> Vec<String> {
         .collect()
 }
 
+thread_local! {
+    /// Memoized parsed + Sugiyama-laid-out created/replaced macro patches keyed by
+    /// `(library_fingerprint, macro_name, source)`. Avoids re-parsing and running
+    /// full Sugiyama layout on every mouse move/drag/render while unsaved agent
+    /// or user macros are in memory.
+    static CREATED_MACRO_PATCH_CACHE: RefCell<HashMap<(u64, String, String), Option<MacroPatch>>> =
+        RefCell::new(HashMap::new());
+}
+
+const CREATED_MACRO_PATCH_CACHE_LIMIT: usize = 64;
+
 fn created_macro_patch_from_source(name: &str, source: &str) -> Option<MacroPatch> {
-    super::parse_source_with_default_library(source, PatcherIntent::Instrument)
+    let library_fp = crate::defmacro_library::default_library_root()
+        .map(|root| super::cached_defmacro_library(&root).0)
+        .unwrap_or(0);
+    let cache_key = (library_fp, name.to_string(), source.to_string());
+    if let Some(cached) = CREATED_MACRO_PATCH_CACHE.with(|cache| cache.borrow().get(&cache_key).cloned()) {
+        return cached;
+    }
+    let result = super::parse_source_with_default_library(source, PatcherIntent::Instrument)
         .ok()
         .and_then(|parsed| {
             parsed
@@ -2793,7 +2926,15 @@ fn created_macro_patch_from_source(name: &str, source: &str) -> Option<MacroPatc
             super::agent_edit::inline_anonymous_slot_constants(&mut macro_patch.patch);
             super::layout::assign_layout(&mut macro_patch.patch);
             macro_patch
-        })
+        });
+    CREATED_MACRO_PATCH_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= CREATED_MACRO_PATCH_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(cache_key, result.clone());
+    });
+    result
 }
 
 pub(super) fn default_created_macro_source(name: &str) -> String {

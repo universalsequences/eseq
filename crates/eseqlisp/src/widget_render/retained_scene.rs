@@ -325,6 +325,11 @@ impl RetainedScene {
         if let Some(id) = layout.stable_widget_id.filter(|id| *id != layout.widget_id) {
             self.state_owners.entry(id).or_default().push(index);
         }
+        if let Some(owner_key) = widget_state_owner_key(layout)
+            .filter(|id| *id != layout.widget_id && Some(*id) != layout.stable_widget_id)
+        {
+            self.state_owners.entry(owner_key).or_default().push(index);
+        }
         self.nodes.push(SceneNode {
             needs_visit: true, presentation: None, run_offset: 0, run_count: 0,
             children_prepared: false,
@@ -408,6 +413,9 @@ impl RetainedScene {
         let context = PaintContext {
             epoch: self.epoch, state_revision: widget_state_revision(layout.widget_id)
                 .wrapping_add(layout.stable_widget_id.filter(|id| *id != layout.widget_id)
+                    .map(widget_state_revision).unwrap_or(0))
+                .wrapping_add(widget_state_owner_key(layout)
+                    .filter(|id| *id != layout.widget_id && Some(*id) != layout.stable_widget_id)
                     .map(widget_state_revision).unwrap_or(0)),
             focused, focused_branch: viewport.focused_branch,
             inherited_hover: viewport.inherited_hover,
@@ -544,16 +552,55 @@ fn retain_paint(previous: &mut Rc<Vec<GpuPrimitive>>, revision: &mut u64, mut pa
 fn conservative_bounds(layout: &LayoutNode, children: &[usize], nodes: &[SceneNode], viewport: WidgetViewport, box_background_rect: Option<Rect>) -> Option<Rect> {
     if !finite_bounds(layout.rect) { return None; }
     if layout.widget_type == "scroll" { return Some(layout.rect); }
+    if layout.widget_type == "label" {
+        // Vertically a label never draws beyond its laid-out row span plus
+        // slight glyph ascender/descender overhang. Horizontally, wrapped or
+        // faded labels stay inside `layout.rect`; unwrapped labels without fade
+        // may extend past `layout.rect.width`, so widen conservatively along X
+        // while keeping vertical bounds tight for vertical scroll culling.
+        let mut rect = layout.rect;
+        rect.row -= 0.5;
+        rect.height += 1.0;
+        let wrapped = matches!(layout.props.get("wrap"), Some(Value::Bool(true)));
+        let faded = layout.props.contains_key("fade");
+        if !wrapped && !faded {
+            if let Some(Value::String(text)) = layout.props.get("text") {
+                let font_size = layout
+                    .props
+                    .get("font-size")
+                    .and_then(|v| match v {
+                        Value::Number(n) => Some(*n as f32),
+                        _ => None,
+                    })
+                    .unwrap_or(13.0);
+                let max_char_cells = (font_size / viewport.cell_w.max(1.0)).max(1.2);
+                let conservative_w = text.chars().count() as f32 * max_char_cells;
+                rect.width = rect.width.max(conservative_w);
+            }
+        }
+        return Some(rect);
+    }
+    if layout.widget_type == "button" {
+        return Some(layout.rect);
+    }
     if let Some(definition) = sdf_widget::sdf_widget_def(&layout.widget_type) {
         let mut bounds = sdf_widget::visual_style_paint_bounds(layout.widget_id, &layout.props,
             sdf_widget::sdf_widget_paint_rect(layout.rect, definition.paint_margin))?;
         for &child in children { bounds = union(bounds, nodes[child].bounds?); }
         return Some(bounds);
     }
-    if layout.widget_type == "box" && layout.props.contains_key("background") {
-        // Children are clipped to the background rect, so it bounds them too.
-        let background = box_background_rect?;
-        return box_widget::paint_bounds(layout, viewport, background).map(|paint| union(paint, background));
+    if layout.widget_type == "box" {
+        let background = box_background_rect.unwrap_or(layout.rect);
+        if layout.props.contains_key("background") {
+            // Children are clipped to the background rect, so it bounds them too.
+            let background = box_background_rect?;
+            return box_widget::paint_bounds(layout, viewport, background).map(|paint| union(paint, background));
+        }
+        // Plain boxes without `:background` do not clip children, so union the
+        // box's own paint bounds with every child's bounds (just like stacks).
+        let mut bounds = box_widget::paint_bounds(layout, viewport, background)?;
+        for &child in children { bounds = union(bounds, nodes[child].bounds?); }
+        return Some(bounds);
     }
     if matches!(layout.widget_type.as_str(), "h-stack" | "hstack" | "v-stack" | "vstack"
         | "grid" | "wrap" | "virtual-v-stack")
@@ -701,6 +748,28 @@ mod tests {
         assert!(Rc::ptr_eq(&first_label.primitives, &moved_label.primitives));
         let entered = cache.prepare(&root, 1, 1, &[], vp, rect(100.0, 0.0, 40.0, 20.0));
         assert!(entered.runs.iter().any(|run| run.widget_id == 80021));
+    }
+
+    #[test]
+    fn vertical_scroll_culls_offscreen_plain_box_and_label_messages() {
+        let mut msg1_label = node(80051, "label", rect(0.0, 0.0, 30.0, 2.0), vec![]);
+        msg1_label.props.insert("text".into(), Value::String("top message".into()));
+        msg1_label.props.insert("wrap".into(), Value::Bool(true));
+        let msg1 = node(80050, "box", rect(0.0, 0.0, 30.0, 2.0), vec![msg1_label]);
+
+        let mut msg2_label = node(80061, "label", rect(0.0, 80.0, 30.0, 2.0), vec![]);
+        msg2_label.props.insert("text".into(), Value::String("bottom message".into()));
+        msg2_label.props.insert("wrap".into(), Value::Bool(true));
+        let msg2 = node(80060, "box", rect(0.0, 80.0, 30.0, 2.0), vec![msg2_label]);
+
+        let stack = node(80045, "v-stack", rect(0.0, 0.0, 30.0, 82.0), vec![msg1, msg2]);
+        let scroll = node(80040, "scroll", rect(0.0, 0.0, 30.0, 20.0), vec![stack]);
+
+        let mut cache = RetainedScene::default();
+        let prepared = cache.prepare(&scroll, 1, 1, &[], viewport(), rect(0.0, 0.0, 30.0, 20.0));
+        assert!(prepared.culled_nodes >= 2, "offscreen message box + label must be culled, got {}", prepared.culled_nodes);
+        assert!(prepared.runs.iter().any(|run| run.widget_id == 80051));
+        assert!(!prepared.runs.iter().any(|run| run.widget_id == 80061));
     }
 
     #[test]

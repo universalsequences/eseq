@@ -194,6 +194,21 @@ pub trait TextMeasurer {
     ) -> f32 {
         self.measure_text_px(text, font_size)
     }
+    /// Advance width in pixels of a single character for the requested face.
+    /// Backends backed by a per-glyph advance cache override this to avoid
+    /// allocating temporary strings per character.
+    fn char_advance_face_px(
+        &self,
+        ch: char,
+        font_size: f32,
+        face: crate::ui::glyph_atlas::TextFace,
+    ) -> f32 {
+        let mut buf = [0u8; 4];
+        self.measure_text_face_px(ch.encode_utf8(&mut buf), font_size, face)
+    }
+    fn char_advance_px(&self, ch: char, font_size: f32) -> f32 {
+        self.char_advance_face_px(ch, font_size, crate::ui::glyph_atlas::TextFace::Regular)
+    }
     fn cap_height_face_px(&self, font_size: f32, _face: crate::ui::glyph_atlas::TextFace) -> f32 {
         self.cap_height_px(font_size)
     }

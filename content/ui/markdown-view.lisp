@@ -58,14 +58,25 @@
       (else (label text :font-size size :color :fg :bg :transparent)))))
 
 (def render-group (group opts)
-  (h-stack :gap 0
-    (each (range 0 (len group)) |i| (render-fragment (nth group i) opts))))
+  (if (= (len group) 1)
+    (render-fragment (nth group 0) opts)
+    (h-stack :gap 0
+      (each (range 0 (len group)) |i| (render-fragment (nth group i) opts)))))
 
-;; Prose: one widget per glued word group, flowing in a wrap container.
+(def plain-span? (inlines)
+  (and (= (len inlines) 1)
+       (list? (nth inlines 0))
+       (= (nth (nth inlines 0) 0) 'span)))
+
+;; Prose: pure plain paragraphs render as a single wrapped label; paragraphs
+;; with inline code, emphasis, or links flow as glued word groups in a wrap.
 (def render-inlines (inlines opts)
-  (let ((groups (manual-wrap-runs inlines)))
-    (wrap :width :fill :gap 0.35 :row-gap 0.12
-      (each (range 0 (len groups)) |i| (render-group (nth groups i) opts)))))
+  (if (plain-span? inlines)
+    (label (nth (nth inlines 0) 1) :font-size (body-size opts) :color :fg :bg :transparent
+      :width :fill :wrap true)
+    (let ((groups (manual-wrap-runs inlines)))
+      (wrap :width :fill :gap 0.35 :row-gap 0.12
+        (each (range 0 (len groups)) |i| (render-group (nth groups i) opts))))))
 
 ;; Headings scale with the body size: 13 gives the manual's 24 / 17 / 15.
 (def heading-size (head opts)

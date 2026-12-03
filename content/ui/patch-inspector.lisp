@@ -32,25 +32,20 @@
 (def selection-key ()
   (str editor.selected-node-ids))
 
-(def sync-selection! ()
-  (if (= patch-inspector.selection (selection-key))
-    nil
-    (do
-      (set! patch-inspector.selection (selection-key))
-      (set! patch-inspector.field "")
-      (set! patch-inspector.draft ""))))
+;; Guard inspector-local draft state against the active selection key on read
+;; instead of mutating `def-kind` state inside render bodies (which triggered
+;; a second reactive pass on every node selection).
+(def selection-matches? ()
+  (= patch-inspector.selection (selection-key)))
 
 (def selected-count () (len editor.selected-node-ids))
 
 (def all? (pred xs)
   (= (len (filter (lambda (x) (not (pred x))) xs)) 0))
 
-(def parsed (i) (patcher-node-parse (nth editor.selected-node-texts i)))
-
 ;; Every selected box is a number literal.
-(def constants? ()
-  (all? (lambda (i) (let ((p (parsed i))) (and p (get p :constant))))
-        (range 0 (selected-count))))
+(def constants? (parsed-nodes)
+  (all? (lambda (p) (and p (get p :constant))) parsed-nodes))
 
 (def constant-badge (text)
   (box :padding 0.25 :corner-radius 6 :background-color :mixer-control-bg
@@ -65,32 +60,30 @@
   (box :padding 0.2 :corner-radius 6 :background-color :mixer-control-bg
     (label text :font-size 9.5 :color :dim :bg :transparent)))
 
-(def op-of (i)
-  (let ((p (parsed i)))
-    (if p (get p :op) "")))
+(def op-of-parsed (p)
+  (if p (get p :op) ""))
 
 ;; The one operator every selected box shares, or "".
-(def shared-op ()
-  (let ((op (op-of 0)))
-    (if (all? (lambda (i) (= (op-of i) op)) (range 0 (selected-count))) op "")))
+(def shared-op (parsed-nodes)
+  (let ((op (op-of-parsed (nth parsed-nodes 0))))
+    (if (all? (lambda (p) (= (op-of-parsed p) op)) parsed-nodes) op "")))
 
-(def attr-value (i key)
-  (let ((p (parsed i)))
-    (if p
-      (let ((hit (filter (lambda (kv) (= (nth kv 0) key)) (get p :attrs))))
-        (if (> (len hit) 0) (nth (nth hit 0) 1) ""))
-      "")))
+(def attr-value-of (p key)
+  (if p
+    (let ((hit (filter (lambda (kv) (= (nth kv 0) key)) (get p :attrs))))
+      (if (> (len hit) 0) (nth (nth hit 0) 1) ""))
+    ""))
 
 ;; The selected boxes' shared value for `key`, or nil when they differ.
-(def shared-value (key)
-  (let ((v (attr-value 0 key)))
-    (if (all? (lambda (i) (= (attr-value i key) v)) (range 0 (selected-count))) v nil)))
+(def shared-value (parsed-nodes key)
+  (let ((v (attr-value-of (nth parsed-nodes 0) key)))
+    (if (all? (lambda (p) (= (attr-value-of p key) v)) parsed-nodes) v nil)))
 
 ;; The attribute keys to show: the operator's declared ones, then any other
 ;; the first box carries.
-(def attribute-keys (op)
+(def attribute-keys (op parsed-nodes)
   (let ((declared (patcher-operator-attributes op))
-        (p (parsed 0))
+        (p (nth parsed-nodes 0))
         (carried (if p (map (lambda (kv) (nth kv 0)) (get p :attrs)) '())))
     (reduce (lambda (keys k) (if (all? (lambda (x) (not (= x k))) keys) (append keys (list k)) keys))
       declared carried)))
@@ -100,6 +93,7 @@
 (def set-attribute! (key value)
   :doc "Set attribute `key` (such as @min) of every selected box to `value`; empty removes it."
   (do
+    (set! patch-inspector.selection (selection-key))
     (set! patch-inspector.field "")
     (patcher-set-node-texts
       (map (lambda (i)
@@ -110,7 +104,7 @@
 ;; ── Pieces ──
 
 (def field-value (field current)
-  (if (= patch-inspector.field field) patch-inspector.draft current))
+  (if (and (selection-matches?) (= patch-inspector.field field)) patch-inspector.draft current))
 
 (def field-input (field current placeholder commit)
   (text-input
@@ -119,7 +113,8 @@
     :value (field-value field current)
     :placeholder placeholder
     :on-change (lambda (v)
-                 (do (set! patch-inspector.field field)
+                 (do (set! patch-inspector.selection (selection-key))
+                     (set! patch-inspector.field field)
                      (set! patch-inspector.draft v)))
     :on-submit (lambda () (commit (field-value field current)))
     :height 1.4
@@ -134,8 +129,8 @@
     ;; widen every row past the tile.
     (box :flex 1 :width 1 input)))
 
-(def attribute-row (key)
-  (let ((v (shared-value key)))
+(def attribute-row (parsed-nodes key)
+  (let ((v (shared-value parsed-nodes key)))
     (row key
       (field-input key (if (= v nil) "" v) (if (= v nil) "mixed" "")
         (lambda (value) (set-attribute! key value))))))
@@ -205,11 +200,11 @@
       (map (lambda (p) (dict :name p :kind "" :required true :summary "")) m.outputs) false)))
 
 ;; A number box: "constant" with its value (one box) or a count (several).
-(def constant-body ()
+(def constant-body (parsed-nodes)
   (h-stack :width :fill :gap 0.5 :align :center
     (label "constant" :font-size 12 :color :fg :bg :transparent)
     (if (= (selected-count) 1)
-      (constant-badge (get (parsed 0) :op))
+      (constant-badge (get (nth parsed-nodes 0) :op))
       (label (str (selected-count) " boxes") :font-size 10 :color :dim :bg :transparent))))
 
 ;; A compiled shape, `kind|dims|lanes` from the host: the kind as text, the
@@ -254,36 +249,37 @@
 (def inspector-body ()
   (if (= (selected-count) 0)
     (if (cable-selected?) (cable-body) (hint "No nodes selected"))
-    (if (constants?)
-      (constant-body)
-    (if (and (= (selected-count) 1) (macro-of (shared-op)))
-      (macro-body (shared-op) (macro-of (shared-op)))
-    (let ((op (shared-op)))
-      (v-stack :width :fill :gap 0.35
-        (h-stack :width :fill :gap 0.5 :align :center
-          (label (if (= op "") "mixed selection" op) :font-size 12 :color :fg :bg :transparent)
-          (if (> (selected-count) 1)
-            (label (str (selected-count) " boxes") :font-size 10 :color :dim :bg :transparent)
-            (box :width 0 :height 0)))
-        (output-row)
-        (docs-section op)
-        (if (or (= op "") (= (len (attribute-keys op)) 0))
-          (box :width 0 :height 0)
-          (v-stack :width :fill :gap 0.35
-            (section "Attributes")
-            (each (attribute-keys op) |key| (attribute-row key))))))))))
+    (let ((parsed-nodes (map patcher-node-parse editor.selected-node-texts)))
+      (if (constants? parsed-nodes)
+        (constant-body parsed-nodes)
+        (let ((op (shared-op parsed-nodes))
+              (macro (if (= (selected-count) 1) (macro-of (shared-op parsed-nodes)) nil)))
+          (if macro
+            (macro-body op macro)
+            (let ((keys (if (= op "") '() (attribute-keys op parsed-nodes))))
+              (v-stack :width :fill :gap 0.35
+                (h-stack :width :fill :gap 0.5 :align :center
+                  (label (if (= op "") "mixed selection" op) :font-size 12 :color :fg :bg :transparent)
+                  (if (> (selected-count) 1)
+                    (label (str (selected-count) " boxes") :font-size 10 :color :dim :bg :transparent)
+                    (box :width 0 :height 0)))
+                (output-row)
+                (docs-section op)
+                (if (= (len keys) 0)
+                  (box :width 0 :height 0)
+                  (v-stack :width :fill :gap 0.35
+                    (section "Attributes")
+                    (each keys |key| (attribute-row parsed-nodes key))))))))))))
 
 (set-buffer-mode-for "*patch-inspector*" "eseq.sequencer-keys/sequencer-keys")
 (effect-buffer "*patch-inspector*"
-  (do
-    (sync-selection!)
-    (box :width :fill :height :fill :padding 0.6 :background-color :buffer-bg
-      ;; The empty hint centers in the tile; a scroll has no height to center in.
-      (if (and (= (selected-count) 0) (not (cable-selected?)))
-        (hint "No nodes selected")
-      (scroll :key "patch-inspector-scroll" :width :fill :flex 1
-        ;; Clear of the tile's rounded edge, and of the scrollbar on the right.
-        (h-stack :width :fill :gap 0 :padding-top 0.6 :padding-bottom 0.6
-          (box :width 0.8 :height 1)
-          (box :flex 1 :width 1 (inspector-body))
-          (box :width 1.6 :height 1)))))))
+  (box :width :fill :height :fill :padding 0.6 :background-color :buffer-bg
+    ;; The empty hint centers in the tile; a scroll has no height to center in.
+    (if (and (= (selected-count) 0) (not (cable-selected?)))
+      (hint "No nodes selected")
+    (scroll :key "patch-inspector-scroll" :width :fill :flex 1
+      ;; Clear of the tile's rounded edge, and of the scrollbar on the right.
+      (h-stack :width :fill :gap 0 :padding-top 0.6 :padding-bottom 0.6
+        (box :width 0.8 :height 1)
+        (box :flex 1 :width 1 (inspector-body))
+        (box :width 1.6 :height 1))))))

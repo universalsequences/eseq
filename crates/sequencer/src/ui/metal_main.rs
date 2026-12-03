@@ -184,6 +184,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return agent_pane::bench::run(messages);
     }
 
+    // Promote the main UI thread to user-interactive QoS on macOS so terminal
+    // launches stay responsive alongside heavy background builds (e.g. rustc),
+    // matching the scheduler thread's QoS. `ESEQ_UI_QOS=0` opts out for A/B.
+    #[cfg(target_os = "macos")]
+    if std::env::var("ESEQ_UI_QOS").as_deref() != Ok("0") {
+        unsafe {
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    }
+
     // 1. Init audio engine
     let eng = engine::init_engine()?;
     let lg_ptr = eng.lg_ptr;

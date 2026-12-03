@@ -120,6 +120,10 @@ mod inner {
             let size_tenths = (font_size * 10.0).round() as u16;
             self.fonts.borrow_mut().get_mut(face).measure_text(text, size_tenths)
         }
+        fn char_advance_face_px(&self, ch: char, font_size: f32, face: TextFace) -> f32 {
+            let size_tenths = (font_size * 10.0).round() as u16;
+            self.fonts.borrow_mut().get_mut(face).char_advance(ch, size_tenths)
+        }
         fn cap_height_face_px(&self, font_size: f32, face: TextFace) -> f32 {
             let size_tenths = (font_size * 10.0).round() as u16;
             self.fonts.borrow_mut().get_mut(face).cap_height(size_tenths)
@@ -2757,6 +2761,7 @@ fragment float4 live_spectrogram_frag(
         /// Time and cell of the last titlebar press, for double-click zoom.
         last_titlebar_press: Option<(Instant, (f32, f32))>,
         last_window_bg: Option<Color>,
+        last_chrome_stamp: std::cell::Cell<Option<(u32, u32, u64, usize, usize, bool)>>,
         start_time: Instant,
         initial_window_size: LogicalSize<f64>,
         initial_window_visible: bool,
@@ -2961,6 +2966,7 @@ fragment float4 live_spectrogram_frag(
                 swallow_release: None,
                 last_titlebar_press: None,
                 last_window_bg: None,
+                last_chrome_stamp: std::cell::Cell::new(None),
                 start_time: Instant::now(),
                 initial_window_size: LogicalSize::new(width as f64, height as f64),
                 initial_window_visible: visible,
@@ -4289,25 +4295,49 @@ fragment float4 live_spectrogram_frag(
                 WidgetRunCommandPhase::ProportionalTextVertices,
             ];
 
-            let mut layers: Vec<_> = groups.iter().map(|(z, ..)| *z).collect();
-            layers.sort_unstable();
-            layers.dedup();
-            let single_layer = layers.len() == 1;
-            for z in layers {
+            // Bucket groups by z-layer in one O(G) pass instead of scanning all
+            // groups across 6 phases per layer (O(6 × L × G)).
+            let mut groups_by_z: std::collections::BTreeMap<i32, Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for (idx, (z, ..)) in groups.iter().enumerate() {
+                groups_by_z.entry(*z).or_default().push(idx);
+            }
+            let single_layer = groups_by_z.len() == 1;
+            // Bucket only special non-compiled primitives (images, cables,
+            // waveforms, wavetables, spectrograms) by z-layer in one O(P) pass.
+            // Most patcher node z-layers have none, eliminating O(L × P) clones.
+            let mut special_by_z: HashMap<i32, Vec<widget_render::GpuPrimitive>> = HashMap::new();
+            if !single_layer {
+                for primitive in &offset_prims[segment_range.clone()] {
+                    let mut inner = primitive;
+                    while let widget_render::GpuPrimitive::ZLayer { primitive, .. } = inner {
+                        inner = primitive;
+                    }
+                    if matches!(
+                        inner,
+                        widget_render::GpuPrimitive::Image(_)
+                            | widget_render::GpuPrimitive::PatchCable(_)
+                            | widget_render::GpuPrimitive::Waveform(_)
+                            | widget_render::GpuPrimitive::Wavetable(_)
+                            | widget_render::GpuPrimitive::LiveSpectrogram(_)
+                    ) {
+                        let z = widget_render::effective_z_index(primitive);
+                        special_by_z.entry(z).or_default().push(primitive.clone());
+                    }
+                }
+            }
+            for (z, group_indices) in groups_by_z {
                 // Preserve the existing painter contract: all phases of a lower
                 // z layer complete before any phase of the next layer.
-                let layer_primitives: std::borrow::Cow<'_, [widget_render::GpuPrimitive]> =
-                    if single_layer {
-                        std::borrow::Cow::Borrowed(&offset_prims[segment_range.clone()])
-                    } else {
-                        std::borrow::Cow::Owned(offset_prims[segment_range.clone()].iter()
-                            .filter(|primitive| widget_render::effective_z_index(primitive) == z)
-                            .cloned().collect())
-                    };
+                let layer_special: &[widget_render::GpuPrimitive] = if single_layer {
+                    &offset_prims[segment_range.clone()]
+                } else {
+                    special_by_z.get(&z).map(Vec::as_slice).unwrap_or(&[])
+                };
                 for (phase_idx, phase) in PHASES.iter().copied().enumerate() {
-                    if phase_idx == 1 {
+                    if phase_idx == 1 && !layer_special.is_empty() {
                         if let Some(image_pipeline) = self.image_pipeline.clone() {
-                            let images = collect_image_primitives(&layer_primitives);
+                            let images = collect_image_primitives(layer_special);
                             self.draw_image_primitives(
                                 enc,
                                 &image_pipeline,
@@ -4322,10 +4352,10 @@ fragment float4 live_spectrogram_frag(
                             );
                         }
                     }
-                    if phase_idx == 2 {
+                    if phase_idx == 2 && !layer_special.is_empty() {
                         if let Some(cable_pipeline) = self.patch_cable_pipeline.clone() {
                             let cables = collect_patch_cable_primitives(
-                                &layer_primitives,
+                                layer_special,
                                 seg_scissor,
                                 cell_w,
                                 cell_h,
@@ -4345,7 +4375,7 @@ fragment float4 live_spectrogram_frag(
 
                         if let Some(waveform_pipeline) = self.waveform_pipeline.clone() {
                             let waveforms =
-                                collect_waveform_primitives(&layer_primitives);
+                                collect_waveform_primitives(layer_special);
                             self.draw_waveform_primitives(
                                 enc,
                                 &waveform_pipeline,
@@ -4359,7 +4389,7 @@ fragment float4 live_spectrogram_frag(
 
                         if let Some(wavetable_pipeline) = self.wavetable_pipeline.clone() {
                             let wavetables =
-                                collect_wavetable_primitives(&layer_primitives);
+                                collect_wavetable_primitives(layer_special);
                             self.draw_wavetable_primitives(
                                 enc,
                                 &wavetable_pipeline,
@@ -4374,7 +4404,7 @@ fragment float4 live_spectrogram_frag(
                         if let Some(live_spectrogram_pipeline) = self.live_spectrogram_pipeline.clone()
                         {
                             let spectrograms = collect_live_spectrogram_primitives(
-                                &layer_primitives,
+                                layer_special,
                             );
                             self.draw_live_spectrogram_primitives(
                                 enc,
@@ -4389,7 +4419,8 @@ fragment float4 live_spectrogram_frag(
                     }
 
                     let mut encoded_state = EncodedWidgetState::default();
-                    for (_, compiled, range, translation) in groups.iter().filter(|(layer, ..)| *layer == z) {
+                    for &group_idx in &group_indices {
+                        let (_, compiled, range, translation) = &groups[group_idx];
                         if let Some(compiled) = compiled {
                             self.draw_compiled_widget_run_phase(
                                 enc, compiled, phase, atlas_texture,
@@ -4867,18 +4898,32 @@ fragment float4 live_spectrogram_frag(
         }
 
         /// Publish the native titlebar band (in cells) for the editor's tile
-        /// layout. Cheap AppKit reads; runs whenever the host asks the size.
+        /// layout. Memoized on window/cell geometry so idle ticks do not force
+        /// AppKit `layoutSubtreeIfNeeded()` 40×/sec.
         fn sync_window_chrome(&self) {
             let (Some(window), Some(atlas)) = (self.window.as_ref(), self.atlas.as_ref()) else {
                 return;
             };
+            let size = window.inner_size();
+            let scale = window.scale_factor();
+            let stamp = (
+                size.width,
+                size.height,
+                scale.to_bits(),
+                atlas.cell_w,
+                atlas.cell_h,
+                window.fullscreen().is_some(),
+            );
+            if self.last_chrome_stamp.get() == Some(stamp) {
+                return;
+            }
+            self.last_chrome_stamp.set(Some(stamp));
             crate::ui::platform::inset_traffic_lights(window);
             let (band_pt, leading_pt) = crate::ui::platform::native_titlebar_metrics(window);
-            let scale = window.scale_factor();
             crate::ui::window_chrome::set(crate::ui::window_chrome::WindowChrome {
                 titlebar_rows: (band_pt * scale / atlas.cell_h.max(1) as f64) as f32,
                 leading_cols: (leading_pt * scale / atlas.cell_w.max(1) as f64) as f32,
-                content_rows: window.inner_size().height as f32 / atlas.cell_h.max(1) as f32,
+                content_rows: size.height as f32 / atlas.cell_h.max(1) as f32,
             });
         }
 

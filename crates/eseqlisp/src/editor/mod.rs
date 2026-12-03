@@ -9567,8 +9567,13 @@ impl Editor {
                 None;
             if let Some((layout, current_tree, current_viewport)) = existing_layout {
                 if current_viewport && current_tree {
-                    mode = "cached";
-                    reconciled = Some((layout, Vec::new()));
+                    self.record_layout_refresh_timing(
+                        &buffer_name,
+                        Some(tile_id),
+                        "cached",
+                        layout_started.elapsed(),
+                    );
+                    continue;
                 } else if current_viewport && let Some(tree) = tree.as_ref() {
                     // Reconcile against the cached layout before falling back
                     // to a full relayout: unchanged descendants are reused,

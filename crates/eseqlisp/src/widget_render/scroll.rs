@@ -432,17 +432,25 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
         // Width: use explicit :width, or fill available space (like a block element).
         // Falls back to child width only if max_width is unbounded.
         let explicit_width = get_prop_num(node, "width").map(f64_to_f32);
-        let child_max_width = explicit_width.unwrap_or(constraints.max_width);
-        let child_size = children.first().and_then(|child| {
-            measure_child(
-                child,
-                Constraints {
-                    max_width: child_max_width,
-                    max_height: f32::INFINITY,
-                    ..constraints
-                },
-            )
-        });
+        let explicit_height = get_prop_num(node, "height").map(f64_to_f32);
+        let fit_content = prop_is_true(node, "fit-content");
+        let needs_child_width = explicit_width.is_none() && constraints.max_width >= f32::MAX;
+        let needs_child_height = explicit_height.is_none() && fit_content;
+        let child_size = if needs_child_width || needs_child_height {
+            let child_max_width = explicit_width.unwrap_or(constraints.max_width);
+            children.first().and_then(|child| {
+                measure_child(
+                    child,
+                    Constraints {
+                        max_width: child_max_width,
+                        max_height: f32::INFINITY,
+                        ..constraints
+                    },
+                )
+            })
+        } else {
+            None
+        };
         let width = explicit_width.unwrap_or_else(|| {
             if constraints.max_width < f32::MAX {
                 constraints.max_width
@@ -453,11 +461,9 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
         // `:fit-content true` reports the content height as the natural height,
         // so a parent can size the scroll to its content and only clip (via
         // `:shrink`) when space runs out.
-        let height = match get_prop_num(node, "height").map(f64_to_f32) {
+        let height = match explicit_height {
             Some(height) => height,
-            None if prop_is_true(node, "fit-content") => {
-                child_size.map(|s| s.height).unwrap_or(0.0)
-            }
+            None if fit_content => child_size.map(|s| s.height).unwrap_or(0.0),
             None => 0.0,
         };
         Some(Size { width, height })

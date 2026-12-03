@@ -2,33 +2,86 @@ use crate::layout::MeasureCtx;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+/// Bounded per-character advance table in layout cells for one `(font_size, cell_w)`.
+/// Measuring per character rather than per full string avoids O(N²) memory growth
+/// and eliminates redundant re-measurement of every node label on each layout pass.
+#[derive(Clone, Debug)]
+struct CharAdvanceTable {
+    cell_w: f32,
+    ascii: [f32; 128],
+    other: HashMap<char, f32>,
+    /// Running sample totals across characters seen by `cache_text_widths`, used
+    /// by `measured_average_advance_cells_per_point`.
+    sample_sum_cells: f32,
+    sample_chars: usize,
+}
+
+impl CharAdvanceTable {
+    fn new(cell_w: f32) -> Self {
+        Self {
+            cell_w,
+            ascii: [f32::NAN; 128],
+            other: HashMap::new(),
+            sample_sum_cells: 0.0,
+            sample_chars: 0,
+        }
+    }
+
+    fn get(&self, ch: char) -> Option<f32> {
+        if let Some(&w) = self.ascii.get(ch as usize) {
+            (!w.is_nan()).then_some(w)
+        } else {
+            self.other.get(&ch).copied()
+        }
+    }
+
+    fn insert(&mut self, ch: char, width: f32) {
+        if let Some(slot) = self.ascii.get_mut(ch as usize) {
+            *slot = width;
+        } else {
+            self.other.insert(ch, width);
+        }
+    }
+}
+
 thread_local! {
-    /// Exact per-glyph advances in layout cells, populated by patcher measure.
-    /// Entries are replaced on every measurement so a cell-size change cannot
-    /// leave geometry from an older viewport behind.
-    static GLYPH_ADVANCES: RefCell<HashMap<(u32, String), Vec<f32>>> =
+    /// Exact per-character advances in layout cells, keyed by `font_size.to_bits()`.
+    /// A cell-width change resets the table for that font size so geometry from
+    /// an older viewport is never reused.
+    static CHAR_ADVANCES: RefCell<HashMap<u32, CharAdvanceTable>> =
         RefCell::new(HashMap::new());
+    /// Most recent viewport `cell_w` observed during measure or render, used to
+    /// lazily initialize font-size tables (e.g. 10.5pt port tooltips or 13pt
+    /// agentic bubbles) that first appear on a paint-only interaction without a
+    /// full relayout.
+    static LAST_RENDER_CELL_W: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+pub(super) fn note_render_cell_w(cell_w: f32) {
+    if cell_w.is_finite() && cell_w > 0.0 {
+        LAST_RENDER_CELL_W.with(|c| c.set(cell_w));
+    }
 }
 
 /// The measured geometry used by a preview belongs to the editing viewport,
 /// even when source/layout preparation runs on a worker.
-pub(super) struct TextMetricsSnapshot(HashMap<(u32, String), Vec<f32>>);
+pub(super) struct TextMetricsSnapshot(HashMap<u32, CharAdvanceTable>);
 
 impl TextMetricsSnapshot {
     pub(super) fn capture() -> Self {
-        Self(GLYPH_ADVANCES.with(|cache| cache.borrow().clone()))
+        Self(CHAR_ADVANCES.with(|cache| cache.borrow().clone()))
     }
 
     pub(super) fn with<R>(self, work: impl FnOnce() -> R) -> R {
         struct Restore(TextMetricsSnapshot);
         impl Drop for Restore {
             fn drop(&mut self) {
-                GLYPH_ADVANCES.with(|cache| {
+                CHAR_ADVANCES.with(|cache| {
                     *cache.borrow_mut() = std::mem::take(&mut self.0.0);
                 });
             }
         }
-        let previous = GLYPH_ADVANCES.with(|cache| {
+        let previous = CHAR_ADVANCES.with(|cache| {
             std::mem::replace(&mut *cache.borrow_mut(), self.0)
         });
         let _restore = Restore(TextMetricsSnapshot(previous));
@@ -44,31 +97,100 @@ pub(super) struct MeasuredLine {
 }
 
 pub(super) fn cache_text_widths(text: String, font_size: f32, ctx: &MeasureCtx<'_>) {
+    cache_text_widths_str(&text, font_size, ctx);
+}
+
+pub(super) fn cache_text_widths_str(text: &str, font_size: f32, ctx: &MeasureCtx<'_>) {
     let Some(measurer) = ctx.text_measurer else {
         return;
     };
-    let widths = text
-        .chars()
-        .map(|ch| measurer.measure_text_px(&ch.to_string(), font_size) / ctx.cell_w.max(1.0))
-        .collect();
-    GLYPH_ADVANCES.with(|cache| {
-        cache
-            .borrow_mut()
-            .insert((font_size.to_bits(), text), widths);
+    let cell_w = ctx.cell_w.max(1.0);
+    note_render_cell_w(cell_w);
+    let font_bits = font_size.to_bits();
+    CHAR_ADVANCES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let table = cache
+            .entry(font_bits)
+            .or_insert_with(|| CharAdvanceTable::new(cell_w));
+        if table.cell_w.to_bits() != cell_w.to_bits() {
+            *table = CharAdvanceTable::new(cell_w);
+        }
+        for ch in text.chars() {
+            let width = match table.get(ch) {
+                Some(existing) => existing,
+                None => {
+                    let measured = measurer.char_advance_px(ch, font_size) / cell_w;
+                    table.insert(ch, measured);
+                    measured
+                }
+            };
+            if width.is_finite() && width > 0.0 && table.sample_chars < 4096 {
+                table.sample_sum_cells += width;
+                table.sample_chars += 1;
+            }
+        }
     });
 }
 
-pub(super) fn measured_cursor_offset(text: &str, font_size: f32, cursor_pos: usize) -> Option<f32> {
-    GLYPH_ADVANCES.with(|cache| {
+fn ensure_table_mut(
+    cache: &mut HashMap<u32, CharAdvanceTable>,
+    font_size: f32,
+) -> Option<&mut CharAdvanceTable> {
+    let font_bits = font_size.to_bits();
+    if cache.contains_key(&font_bits) {
+        return cache.get_mut(&font_bits);
+    }
+    let cell_w = LAST_RENDER_CELL_W.with(std::cell::Cell::get);
+    if !(cell_w.is_finite() && cell_w > 0.0) {
+        return None;
+    }
+    // Only lazily initialize a font-size table when a live render text measurer
+    // is registered; headless tests without a measurer keep returning `None`.
+    let has_measurer = super::super::with_render_text_measurer(|_| ()).is_some();
+    if !has_measurer {
+        return None;
+    }
+    Some(
         cache
-            .borrow()
-            .get(&(font_size.to_bits(), text.to_string()))
-            .map(|widths| widths.iter().take(cursor_pos).sum())
+            .entry(font_bits)
+            .or_insert_with(|| CharAdvanceTable::new(cell_w.max(1.0))),
+    )
+}
+
+fn char_width_in_table(table: &mut CharAdvanceTable, ch: char, font_size: f32) -> Option<f32> {
+    if let Some(width) = table.get(ch) {
+        return Some(width);
+    }
+    let cell_w = table.cell_w.max(1.0);
+    let measured = super::super::with_render_text_measurer(|measurer| {
+        measurer.char_advance_px(ch, font_size) / cell_w
+    })?;
+    table.insert(ch, measured);
+    Some(measured)
+}
+
+pub(super) fn measured_cursor_offset(text: &str, font_size: f32, cursor_pos: usize) -> Option<f32> {
+    CHAR_ADVANCES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let table = ensure_table_mut(&mut cache, font_size)?;
+        let mut sum = 0.0f32;
+        for ch in text.chars().take(cursor_pos) {
+            sum += char_width_in_table(table, ch, font_size)?;
+        }
+        Some(sum)
     })
 }
 
 pub(super) fn measured_text_width(text: &str, font_size: f32) -> Option<f32> {
-    measured_cursor_offset(text, font_size, text.chars().count())
+    CHAR_ADVANCES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let table = ensure_table_mut(&mut cache, font_size)?;
+        let mut sum = 0.0f32;
+        for ch in text.chars() {
+            sum += char_width_in_table(table, ch, font_size)?;
+        }
+        Some(sum)
+    })
 }
 
 /// Sane bounds for an average glyph advance expressed in layout cells per point
@@ -86,21 +208,20 @@ const MIN_ADVANCE_SAMPLE_CHARS: usize = 8;
 /// units and is therefore immune to the display scale factor. Returns `None`
 /// until enough text has been measured to sample.
 pub(super) fn measured_average_advance_cells_per_point() -> Option<f32> {
-    GLYPH_ADVANCES.with(|cache| {
+    CHAR_ADVANCES.with(|cache| {
         let cache = cache.borrow();
         let mut cells_per_point = 0.0_f32;
         let mut chars = 0usize;
-        for ((font_bits, _), widths) in cache.iter() {
+        for (font_bits, table) in cache.iter() {
             let font_size = f32::from_bits(*font_bits);
-            if !font_size.is_finite() || font_size <= 0.0 {
+            if !font_size.is_finite() || font_size <= 0.0 || table.sample_chars == 0 {
                 continue;
             }
-            let sum = widths.iter().sum::<f32>();
-            if !sum.is_finite() || sum <= 0.0 {
+            if !table.sample_sum_cells.is_finite() || table.sample_sum_cells <= 0.0 {
                 continue;
             }
-            cells_per_point += sum / font_size;
-            chars += widths.len();
+            cells_per_point += table.sample_sum_cells / font_size;
+            chars += table.sample_chars;
         }
         (chars >= MIN_ADVANCE_SAMPLE_CHARS)
             .then(|| cells_per_point / chars as f32)
@@ -115,17 +236,20 @@ pub(super) fn measured_closest_char_index(
     font_size: f32,
     target_x: f32,
 ) -> Option<usize> {
-    GLYPH_ADVANCES.with(|cache| {
-        let cache = cache.borrow();
-        let widths = cache.get(&(font_size.to_bits(), text.to_string()))?;
-        let mut x = 0.0;
-        for (idx, width) in widths.iter().enumerate() {
+    CHAR_ADVANCES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let table = ensure_table_mut(&mut cache, font_size)?;
+        let mut x = 0.0f32;
+        let mut count = 0usize;
+        for (idx, ch) in text.chars().enumerate() {
+            let width = char_width_in_table(table, ch, font_size)?;
             if target_x < x + width * 0.5 {
                 return Some(idx);
             }
             x += width;
+            count = idx + 1;
         }
-        Some(widths.len())
+        Some(count)
     })
 }
 
@@ -141,11 +265,14 @@ pub(super) fn wrap_measured_text(
 /// Per-glyph advances of `text` in layout cells, as the measure pass cached
 /// them.
 pub(super) fn measured_glyph_widths(text: &str, font_size: f32) -> Option<Vec<f32>> {
-    GLYPH_ADVANCES.with(|cache| {
-        cache
-            .borrow()
-            .get(&(font_size.to_bits(), text.to_string()))
-            .cloned()
+    CHAR_ADVANCES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let table = ensure_table_mut(&mut cache, font_size)?;
+        let mut widths = Vec::with_capacity(text.len());
+        for ch in text.chars() {
+            widths.push(char_width_in_table(table, ch, font_size)?);
+        }
+        Some(widths)
     })
 }
 

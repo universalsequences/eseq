@@ -57,9 +57,9 @@ use super::state::{
     AgenticBubblePose, AgenticBubbleState, AgenticBubbleTarget, AgenticMorph, AgenticBubbleButton,
     AgenticButtonKind, AlignmentGuide,
     AlignmentGuideKind, PATCHER_Z_SLOTS_PER_NODE, PatcherDragState, PatcherInteractionState,
-    PatcherPanState, PatcherTextEdit, PatcherZSlot, active_patcher_patch, active_patcher_view_key,
+    PatcherPanState, PatcherTextEdit, PatcherZSlot,
     get_patcher_interaction_state, get_patcher_pan_state, max_node_z_index, node_z_index,
-    ordered_patch_nodes, patch_with_interaction_state, patcher_breadcrumb, patcher_state_key,
+    ordered_patch_nodes, patcher_breadcrumb, patcher_state_key,
     breadcrumb_overlay_enabled, record_rendered_patcher,
     set_patcher_pan_state, set_selected_asset_for_key, source_connection_id,
     sync_patcher_z_order,
@@ -156,14 +156,13 @@ pub(super) fn build_primitives_for_patcher(
     pan_state.viewport_width = node.rect.width;
     pan_state.viewport_height = node.rect.height;
 
-    let loaded = load_patch_from_props(&node.props);
+    let mut interaction_state = get_patcher_interaction_state(key);
+    let loaded =
+        super::load_materialized_patch_for_props(key, &node.props, &interaction_state);
     match loaded {
-        Ok((path, root_patch)) => {
+        Ok((path, root_patch, materialized_patch, view_key)) => {
             record_rendered_patcher(&path, key);
-            let mut interaction_state = get_patcher_interaction_state(key);
-            let view_key = active_patcher_view_key(&interaction_state);
-            let patch = active_patcher_patch(&root_patch, &interaction_state);
-            let mut patch = patch_with_interaction_state(patch, &interaction_state, &view_key);
+            let mut patch = (*materialized_patch).clone();
             // Derived, never stored: the latest compile's failed form marks its
             // node (spec §5) until a newer result lands or the node is edited.
             super::shapes::apply_compile_failure_diagnostic(&path, &view_key, &mut patch);
@@ -207,14 +206,17 @@ pub(super) fn build_primitives_for_patcher(
                     );
                 }
             }
-            // Mirror the selected file-backed tensor for the sidebar's asset
-            // inspector: the render pass is the one place that holds both the
-            // effective patch and the selection every frame.
-            set_selected_asset_for_key(
-                key,
-                selected_file_asset_reference(&patch, &interaction_state),
-            );
-            super::inspector::mirror_selection(key, node, &patch, &interaction_state);
+            // Mirror selection and file-backed tensor into the sidebar only
+            // when no drag is in progress (matching `jev::sync_for_render`) so
+            // grabbing/dragging a node never triggers a reactive sidebar
+            // relayout mid-gesture.
+            if interaction_state.drag.is_none() {
+                set_selected_asset_for_key(
+                    key,
+                    selected_file_asset_reference(&patch, &interaction_state),
+                );
+                super::inspector::mirror_selection(key, node, &patch, &interaction_state);
+            }
             let content_size = patch_content_size(&patch);
             if pan_uninitialized && patcher_fit_enabled(&node.props) {
                 pan_state.zoom = fit_zoom(content_size, node.rect);
@@ -433,6 +435,9 @@ fn draw_agentic_bubbles(
     interaction_state: &PatcherInteractionState,
     agent_model: Option<&str>,
 ) {
+    if interaction_state.agentic_bubbles.is_empty() {
+        return;
+    }
     let origin = super::geometry::patcher_origin(rect, pan_state);
     let zoom = patcher_zoom(pan_state);
     let node_rects = patch_node_rects(patch, rect, pan_state);
@@ -1326,6 +1331,7 @@ fn draw_patch_with_view_key(
     library_macros: &HashSet<String>,
 ) {
     super::ties::note_cell_size(viewport.cell_w, viewport.cell_h);
+    super::text_metrics::note_render_cell_w(viewport.cell_w);
     // Each probe node's `@id`/`@view`, parsed once for this paint.
     let probe_attrs = probe_attrs_by_node(patch);
     let autocomplete_symbols = interaction_state
@@ -4088,7 +4094,7 @@ fn push_port(
     } else {
         theme::PATCHER_PORT_OUTPUT()
     };
-    let outer_radius_px = ui_design_px(PORT_OUTER_DIAMETER_PX) * 0.5 * zoom;
+    let outer_radius_px = super::geometry::port_outer_radius_px(zoom);
     let rect = Rect {
         row: center.1 - outer_radius_px / viewport.cell_h.max(1.0),
         col: center.0 - outer_radius_px / viewport.cell_w.max(1.0),

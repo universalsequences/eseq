@@ -173,6 +173,7 @@ pub(crate) fn pointer_modifier_info(
 
 static WIDGET_STATE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+static WIDGET_LAYOUT_STATE_GENERATION: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static POINTER_HOVER_WIDGET_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
     /// The widget with an `:on-hover` the pointer is over, and its callback
@@ -192,6 +193,32 @@ pub fn bump_widget_state_generation() {
 }
 
 /// Global widget-state change stamp: advances on every shared-state bump AND
+/// Signal that an internal widget state change affects measured layout
+/// (e.g. expanding a tree branch) and requires a deferred relayout. Paint-only
+/// per-widget state changes (carets, hover, pan/zoom, drags) should call
+/// `bump_widget_state_revision(widget_id)` without bumping this.
+pub fn bump_widget_layout_state_generation() {
+    WIDGET_LAYOUT_STATE_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Generation stamp that advances only when widget state changes may affect
+/// layout (shared/overlay state or explicit layout-affecting per-widget state).
+pub fn widget_layout_state_generation() -> u64 {
+    WIDGET_STATE_GENERATION
+        .load(Ordering::Relaxed)
+        .wrapping_add(WIDGET_LAYOUT_STATE_GENERATION.load(Ordering::Relaxed))
+}
+
+/// Optional secondary state-owner key for widgets whose per-widget revision
+/// bumps use a derived key rather than `layout.widget_id` / `stable_widget_id`.
+pub(crate) fn widget_state_owner_key(layout: &LayoutNode) -> Option<u64> {
+    if layout.widget_type == "patcher" {
+        Some(patcher::patcher_state_key(layout))
+    } else {
+        None
+    }
+}
+
 /// on every per-widget revision bump. Redraw-scheduling diffs and tile-scene
 /// fingerprints observe this, so any widget-state mutation still schedules a
 /// repaint and invalidates whole-tile scene caches.

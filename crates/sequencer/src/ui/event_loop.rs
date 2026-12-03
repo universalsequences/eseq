@@ -1137,6 +1137,7 @@ pub(crate) fn run_event_loop(
                         .unwrap_or((mouse.column as f32, mouse.row as f32));
                     if matches!(
                         mouse.kind,
+                        let was_text_input = editor.focused_widget_captures_text_input();
                         crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left)
                     ) {
                         pending_drag = Some((mouse, (precise_col, precise_row)));
@@ -1149,6 +1150,31 @@ pub(crate) fn run_event_loop(
                                 &mut pending_drag,
                                 |pending_mouse, pending_col, pending_row| {
                                     editor.handle_tiled_mouse_precise(
+                        // Plain typing / caret navigation inside a focused text
+                        // input can drain queued bursts before rendering one
+                        // frame so heavy CPU load doesn't snowball input lag.
+                        if was_text_input
+                            && !should_reload_custom_ui
+                            && editor.focused_widget_captures_text_input()
+                            && !key.modifiers.intersects(
+                                crossterm::event::KeyModifiers::CONTROL
+                                    | crossterm::event::KeyModifiers::SUPER,
+                            )
+                            && matches!(
+                                key.code,
+                                crossterm::event::KeyCode::Char(_)
+                                    | crossterm::event::KeyCode::Backspace
+                                    | crossterm::event::KeyCode::Delete
+                                    | crossterm::event::KeyCode::Left
+                                    | crossterm::event::KeyCode::Right
+                                    | crossterm::event::KeyCode::Up
+                                    | crossterm::event::KeyCode::Down
+                                    | crossterm::event::KeyCode::Home
+                                    | crossterm::event::KeyCode::End
+                            )
+                        {
+                            live_key_consumed = true;
+                        }
                                         pending_mouse,
                                         pending_col,
                                         pending_row,
@@ -1165,7 +1191,11 @@ pub(crate) fn run_event_loop(
                         editor.handle_tiled_mouse_precise(mouse, precise_col, precise_row, 0);
                         backend.set_widget_cursor(editor.widget_cursor());
                     }
+                        live_key_consumed = true;
                 }
+                        if matches!(mouse.kind, crossterm::event::MouseEventKind::Moved) {
+                            live_key_consumed = true;
+                        }
                 BackendEvent::Terminal(Event::Resize(_, _)) => editor.mark_needs_redraw(),
                 _ => {}
             }
@@ -1312,21 +1342,22 @@ pub(crate) fn run_event_loop(
             gesture.scroll_inertia.cancel();
         }
         let line_px = backend.viewport_size().1.max(1) as f32 / (rows.max(1) as f32);
-        while let Some(((delta_x, delta_y), (precise_col, precise_row))) =
-            backend.take_pending_scroll()
-        {
-            gesture.scroll_inertia.note_scroll(
-                Instant::now(),
-                (delta_x, delta_y),
-                (precise_col, precise_row),
-            );
+        let mut coalesced_scroll: Option<((f32, f32), (f32, f32))> = None;
+        while let Some(((delta_x, delta_y), pos)) = backend.take_pending_scroll() {
+            coalesced_scroll = Some(match coalesced_scroll {
+                Some(((acc_x, acc_y), _)) => ((acc_x + delta_x, acc_y + delta_y), pos),
+                None => ((delta_x, delta_y), pos),
+            });
+        }
+        if let Some((delta, pos)) = coalesced_scroll {
+            gesture.scroll_inertia.note_scroll(Instant::now(), delta, pos);
             apply_touchpad_scroll_delta(
                 &mut editor,
                 line_px,
                 &mut scroll_accum_x,
                 &mut scroll_accum_y,
-                (delta_x, delta_y),
-                (precise_col, precise_row),
+                delta,
+                pos,
             );
         }
         if backend.take_scroll_phase_ended() {
