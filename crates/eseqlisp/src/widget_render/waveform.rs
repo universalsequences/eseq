@@ -145,6 +145,7 @@ struct WaveformView {
     /// marker chosen by wherever the transport happened to be.
     selected_slice: Option<usize>,
     slice_select: bool,
+    gain: f32,
     buffer: Option<WaveformBuffer>,
 }
 
@@ -205,7 +206,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
             "ruler-font-size", "ruler-color", "ruler-bg", "grid-major-color",
             "grid-minor-color", "bg", "background-color", "waveform-color",
             "inactive-waveform-color", "marker-color", "active-marker-color",
-            "selection-color", "cursor-color", "playhead-color", "focusable", "width",
+            "selection-color", "cursor-color", "playhead-color", "gain", "focusable", "width",
             "height",
         ]
     }
@@ -871,6 +872,7 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
             active_selection_start: view.active_marker_is("start"),
             active_selection_end: view.active_marker_is("end"),
             selection_color: selection_color(&node.props),
+            gain: view.gain,
         }));
     }
 
@@ -983,12 +985,31 @@ fn mapped_playhead(props: &HashMap<String, Value>) -> Option<f64> {
     if !(beat >= start && beat < end) || end <= start {
         return None;
     }
-    let mut second = offset + (beat - start) / (end - start) * span;
-    if let (Some(loop_start), Some(loop_end)) = (number("loop-start"), number("loop-end")) {
-        if loop_end > loop_start && second >= loop_end {
-            second = loop_start + (second - loop_end).rem_euclid(loop_end - loop_start);
+    let reversed = matches!(map.get("reversed"), Some(Value::Bool(true)));
+    let elapsed = (beat - start) / (end - start) * span;
+    let loop_window = match (number("loop-start"), number("loop-end")) {
+        (Some(loop_start), Some(loop_end)) if loop_end > loop_start => Some((loop_start, loop_end)),
+        _ => None,
+    };
+    let second = if reversed {
+        match loop_window {
+            Some((loop_start, loop_end)) => {
+                let len = loop_end - loop_start;
+                let into = (offset - loop_start).rem_euclid(len);
+                let pos = loop_end - into - elapsed;
+                loop_start + (pos - loop_start).rem_euclid(len)
+            }
+            None => (offset + span - elapsed).max(0.0),
         }
-    }
+    } else {
+        let mut s = offset + elapsed;
+        if let Some((loop_start, loop_end)) = loop_window {
+            if s >= loop_end {
+                s = loop_start + (s - loop_end).rem_euclid(loop_end - loop_start);
+            }
+        }
+        s
+    };
     Some(second)
 }
 
@@ -1048,6 +1069,7 @@ impl WaveformView {
             active_slice,
             selected_slice,
             slice_select: get_bool(props, "slice-select", false),
+            gain: (get_num(props, "gain", 1.0) as f32).max(0.0),
             buffer: props.get("buffer").and_then(parse_waveform_buffer),
         }
     }

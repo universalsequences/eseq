@@ -4069,6 +4069,64 @@ impl Editor {
         })
     }
 
+    /// Routes an OS file drop (e.g. a `.wav`/`.aif`/`.flac`/`.mp3` dragged from
+    /// Finder) onto any widget under `drop_position` accepting `:drop-types`
+    /// `"sample"` (such as ConVerb's IR waveform or Filter Table). Returns
+    /// `true` if a widget consumed the drop.
+    pub fn handle_widget_sample_file_drop(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        drop_position: Option<(f32, f32)>,
+        border_inset: u16,
+    ) -> bool {
+        let audio_paths: Vec<std::path::PathBuf> = paths
+            .iter()
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .is_some_and(|e| matches!(e.as_str(), "wav" | "aif" | "aiff" | "flac" | "mp3"))
+            })
+            .cloned()
+            .collect();
+        if audio_paths.is_empty() {
+            return false;
+        }
+        let Some((screen_col, screen_row)) = drop_position.or(self.last_pointer_screen) else {
+            return false;
+        };
+        let Some(tile_id) = self.tile_at_screen(screen_col, screen_row) else {
+            return false;
+        };
+        let Some((content_col, content_row, _, _)) =
+            self.tile_content_area(tile_id, border_inset)
+        else {
+            return false;
+        };
+        let (event_col, event_row) = self
+            .tile_content_precise_event_position(
+                tile_id,
+                border_inset,
+                content_col,
+                content_row,
+                screen_col,
+                screen_row,
+            )
+            .unwrap_or((screen_col, screen_row));
+        self.route_event_to_tile(tile_id, border_inset, false, |editor| {
+            let output = editor.dispatch_external_file_drop_at(
+                "sample",
+                &audio_paths,
+                content_col,
+                content_row,
+                event_col,
+                event_row,
+            );
+            editor.apply_widget_output(output)
+        })
+    }
+
     fn route_event_to_tile<R>(
         &mut self,
         tile_id: TileId,

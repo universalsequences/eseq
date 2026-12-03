@@ -108,7 +108,7 @@ pub const WAVETABLE_ATTRIBUTES: [VertexAttribute; 10] = [
 ];
 
 /// [`WaveformInstance`], stepped per instance.
-pub const WAVEFORM_ATTRIBUTES: [VertexAttribute; 15] = [
+pub const WAVEFORM_ATTRIBUTES: [VertexAttribute; 16] = [
     attribute(0, 0, wgpu::VertexFormat::Float32x4),
     attribute(16, 1, wgpu::VertexFormat::Float32x2),
     attribute(24, 2, wgpu::VertexFormat::Uint32),
@@ -124,6 +124,7 @@ pub const WAVEFORM_ATTRIBUTES: [VertexAttribute; 15] = [
     attribute(128, 12, wgpu::VertexFormat::Float32x4),
     attribute(144, 13, wgpu::VertexFormat::Float32x4),
     attribute(160, 14, wgpu::VertexFormat::Float32x4),
+    attribute(176, 15, wgpu::VertexFormat::Float32),
 ];
 
 /// [`LiveSpectrogramInstance`], stepped per instance.

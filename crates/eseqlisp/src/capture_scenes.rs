@@ -498,6 +498,7 @@ pub fn waveform_instance() -> WaveformInstance {
         selection_color: [0.55, 0.70, 1.00, 1.0],
         bg_color: [0.05, 0.06, 0.09, 1.0],
         border_color: [0.35, 0.40, 0.50, 1.0],
+        gain: 1.0,
     }
 }
 

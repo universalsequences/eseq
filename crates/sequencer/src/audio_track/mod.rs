@@ -32,8 +32,11 @@ use std::sync::Arc;
 
 use crate::audio_input::InputRing;
 use crate::audiograph::NodeVTable;
-use crate::instruments::sample_core;
-use crate::sequencer::{crossfade_gains, fade_shape, SongPositionShared, SongRenderMapping};
+use crate::instruments::beats_warp::{
+    one_pole_coeff, BeatsBlock, BeatsFrame, BeatsWarp, RATIO_SMOOTH_SECONDS,
+};
+use crate::instruments::{sample_core, warp_grid};
+use crate::sequencer::{crossfade_gains, fade_shape, ChannelMode, SongPositionShared, SongRenderMapping};
 
 /// Shortest fade at every region edge and on transport start/stop, so no
 /// edge ever clicks (about 1.5 ms at 44.1 kHz).
@@ -51,19 +54,61 @@ impl SourcePcm {
     }
 }
 
+/// Beats-mode warp parameters precomputed on the control thread for one
+/// [`PlaybackRegion`]. All positions live in virtual forward coordinates
+/// (mirrored when `PlaybackRegion::reversed` is true) so [`BeatsWarp`] runs
+/// unmodified for forward, reversed, and looped clips.
+#[derive(Clone)]
+pub struct BeatsWarpConfig {
+    pub sample_bpm: f64,
+    pub anchor_frame: f64,
+    pub preserve: i32,
+    pub fill: i32,
+    pub decay: f32,
+    /// Voice read speed in source frames per host frame (`playback_ratio * speed`).
+    pub voice_step: f32,
+    /// Virtual forward position at `start_beat`.
+    pub start_pos: f64,
+    /// Virtual forward bounds `[start, end)`: loop window when looping, else
+    /// `[0, pcm.frames())`.
+    pub bounds: (f64, f64),
+    /// When `reversed`, real source frame = `mirror_sum - virtual_pos`.
+    pub mirror_sum: f64,
+    /// Sorted ascending onset frames in virtual forward coordinates.
+    pub onsets: Arc<[u32]>,
+    /// Structural fingerprint (`source_offset`, `reversed`, `loop_window`,
+    /// `pcm` length). Changes here reset the warp voice; live BPM/preserve/fill/
+    /// decay edits leave it unchanged so ratio smoothing and `refresh_grid`
+    /// transition without clicking.
+    pub config_tag: u64,
+}
+
 /// One region as the audio thread plays it, precomputed so the per-frame
 /// work is a lookup, two multiplies and an interpolated read.
 #[derive(Clone)]
 pub struct PlaybackRegion {
+    pub id: u64,
     pub start_beat: f64,
     pub end_beat: f64,
     /// Source frame heard at `start_beat`.
     pub source_offset: f64,
-    /// Source frames per host frame: `sample_core::playback_ratio` times the
-    /// region's pitch speed.
+    /// Source frames per host frame when unwarped:
+    /// `sample_core::playback_ratio` times the region's pitch speed.
     pub step: f64,
+    /// When `Some(fpb)` (Warp Re-Pitch mode), source frames traversed per
+    /// musical beat (`(60 / sample_bpm) * src_sr * speed`). Tempo-locked
+    /// directly to `beat`, even across live BPM changes.
+    pub repitch_frames_per_beat: Option<f64>,
+    /// When `Some`, plays through [`BeatsWarp`] (pitch-independent time stretch).
+    pub beats_warp: Option<BeatsWarpConfig>,
     /// `[start, end)` source frames the region loops over, if it loops.
     pub loop_window: Option<(f64, f64)>,
+    /// True when playback reads backwards from `reverse_anchor`.
+    pub reversed: bool,
+    /// Source frame heard at `start_beat` when `reversed` is true.
+    pub reverse_anchor: f64,
+    pub polarity_invert: bool,
+    pub channel_mode: ChannelMode,
     pub gain: f32,
     /// Host frames of fade at each edge (0: none); every edge also gets a
     /// [`DECLICK_FRAMES`] ramp.
@@ -128,7 +173,14 @@ impl AudioTrackPlayback {
 
     /// The stereo frame heard at `beat`. `beats_per_sample` converts song
     /// time to host frames.
-    fn frame_at(&self, beat: f64, beats_per_sample: f64, hint: &mut usize) -> (f32, f32) {
+    fn frame_at(
+        &self,
+        beat: f64,
+        beats_per_sample: f64,
+        host_rate: f32,
+        hint: &mut usize,
+        voices: &mut [BeatsVoiceSlot; 2],
+    ) -> (f32, f32) {
         let Some(index) = self.region_at(beat, *hint) else {
             return (0.0, 0.0);
         };
@@ -138,13 +190,16 @@ impl AudioTrackPlayback {
         let until_end = (region.end_beat - beat) / beats_per_sample;
         let (mut left, mut right) = (0.0, 0.0);
         let mut envelope = 1.0f32;
+        let mut partner_id: Option<u64> = None;
         // The head: a crossfade with the region before, else the fade-in.
         let crossfade_in = region.crossfade_frames() > 0.0 && index > 0;
         if crossfade_in && since_start < region.xfade_post {
             let (outgoing, incoming) =
                 crossfade_gains((since_start + region.xfade_pre) / region.crossfade_frames());
             envelope *= incoming;
-            let (l, r) = self.regions[index - 1].voice_at(beat, beats_per_sample);
+            let prev = &self.regions[index - 1];
+            partner_id = Some(prev.id);
+            let (l, r) = prev.voice_at(beat, beats_per_sample, host_rate, voices, Some(region.id));
             left += l * outgoing;
             right += r * outgoing;
         } else if !crossfade_in {
@@ -157,16 +212,125 @@ impl AudioTrackPlayback {
                     let (outgoing, incoming) =
                         crossfade_gains((next.xfade_pre - until_end) / next.crossfade_frames());
                     envelope *= outgoing;
-                    let (l, r) = next.voice_at(beat, beats_per_sample);
+                    partner_id = Some(next.id);
+                    let (l, r) = next.voice_at(beat, beats_per_sample, host_rate, voices, Some(region.id));
                     left += l * incoming;
                     right += r * incoming;
                 }
             }
             None => envelope *= edge_gain(until_end, region.fade_out, region.fade_out_power),
         }
-        let (l, r) = region.voice_at(beat, beats_per_sample);
+        let (l, r) = region.voice_at(beat, beats_per_sample, host_rate, voices, partner_id);
         (left + l * envelope, right + r * envelope)
     }
+    /// Render `[start_beat, end_beat)` offline at `bpm` and `host_rate` through
+    /// the exact production [`render_block`] path (fades, crossfades, clip gain,
+    /// pitch, polarity, channel mode, reverse, warp, and silent gaps).
+    /// Returns interleaved stereo f32 PCM at `host_rate`.
+    pub fn render_offline(
+        &self,
+        start_beat: f64,
+        end_beat: f64,
+        bpm: f64,
+        host_rate: u32,
+    ) -> Vec<f32> {
+        let rate = host_rate.max(1) as f64;
+        let bpm = bpm.clamp(1.0, 999.0);
+        if !start_beat.is_finite() || !end_beat.is_finite() || !(end_beat > start_beat) {
+            return Vec::new();
+        }
+        let beats_per_sample = bpm / (60.0 * rate);
+        let total_frames = ((end_beat - start_beat) / beats_per_sample).round().max(1.0) as usize;
+        let block_cap = crate::audio::engine::ENGINE_BLOCK_FRAMES.max(64);
+        let mut left = vec![0.0_f32; block_cap];
+        let mut right = vec![0.0_f32; block_cap];
+        let mut out = Vec::with_capacity(total_frames * 2);
+        let mut player = RegionPlayerState {
+            slot: std::ptr::null(),
+            host_rate: rate as f32,
+            ramp: 1.0,
+            last_beat: start_beat - beats_per_sample,
+            last_beats_per_sample: beats_per_sample,
+            region_hint: 0,
+            monitor_seen: std::ptr::null(),
+            monitor_cursor: 0,
+            monitor_ramp: 0.0,
+            beats_voices: [BeatsVoiceSlot::default(); 2],
+        };
+        let mut rendered = 0usize;
+        while rendered < total_frames {
+            let chunk = (total_frames - rendered).min(block_cap);
+            let block_beat = start_beat + rendered as f64 * beats_per_sample;
+            let mapping = SongRenderMapping {
+                beat: block_beat,
+                beats_per_sample,
+                pass_start_sample: 0,
+                end_beat,
+                anchor_beat: start_beat,
+                anchor_wrapped: false,
+                loop_window: None,
+                open_ended: true,
+            };
+            render_block(
+                &mut player,
+                Some(self),
+                Some(mapping),
+                rendered as u64,
+                &mut left[..chunk],
+                &mut right[..chunk],
+            );
+            for i in 0..chunk {
+                out.push(left[i]);
+                out.push(right[i]);
+            }
+            rendered += chunk;
+        }
+        out
+    }
+}
+
+/// One inline stateful [`BeatsWarp`] slot in [`RegionPlayerState`]. Two slots
+/// cover the active region and its crossfade partner with zero RT allocations.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BeatsVoiceSlot {
+    active: bool,
+    region_id: u64,
+    config_tag: u64,
+    last_beat: f64,
+    warp: BeatsWarp,
+}
+
+impl Default for BeatsVoiceSlot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            region_id: 0,
+            config_tag: 0,
+            last_beat: 0.0,
+            warp: BeatsWarp::default(),
+        }
+    }
+}
+
+fn acquire_beats_voice<'a>(
+    voices: &'a mut [BeatsVoiceSlot; 2],
+    region_id: u64,
+    avoid_id: Option<u64>,
+) -> &'a mut BeatsVoiceSlot {
+    if voices[0].active && voices[0].region_id == region_id {
+        return &mut voices[0];
+    }
+    if voices[1].active && voices[1].region_id == region_id {
+        return &mut voices[1];
+    }
+    if !voices[0].active || (avoid_id.is_some_and(|id| voices[1].active && voices[1].region_id == id)) {
+        return &mut voices[0];
+    }
+    if !voices[1].active || (avoid_id.is_some_and(|id| voices[0].active && voices[0].region_id == id)) {
+        return &mut voices[1];
+    }
+    &mut voices[0]
 }
 
 /// The level `distance` host frames into an edge fade of `length` frames
@@ -190,17 +354,180 @@ impl PlaybackRegion {
     /// What the region's source plays at `beat` at its clip gain, before
     /// any envelope. A crossfade reads it past either edge; there is
     /// silence where the source has no audio.
-    fn voice_at(&self, beat: f64, beats_per_sample: f64) -> (f32, f32) {
-        let since_start = (beat - self.start_beat) / beats_per_sample;
-        let mut position = self.source_offset + since_start * self.step;
-        if let Some((start, end)) = self.loop_window {
-            if position >= end {
-                position = start + (position - end).rem_euclid(end - start);
-            }
+    fn voice_at(
+        &self,
+        beat: f64,
+        beats_per_sample: f64,
+        host_rate: f32,
+        voices: &mut [BeatsVoiceSlot; 2],
+        avoid_partner: Option<u64>,
+    ) -> (f32, f32) {
+        if let Some(cfg) = self.beats_warp.as_ref() {
+            let slot = acquire_beats_voice(voices, self.id, avoid_partner);
+            return self.voice_at_beats(cfg, beat, beats_per_sample, host_rate, slot);
         }
-        let (left, right) = sample_core::read_stereo_at(&self.pcm.samples, position);
-        (left * self.gain, right * self.gain)
+        let elapsed = match self.repitch_frames_per_beat {
+            Some(fpb) => (beat - self.start_beat) * fpb,
+            None => ((beat - self.start_beat) / beats_per_sample) * self.step,
+        };
+        let position = if self.reversed {
+            self.reverse_anchor - elapsed
+        } else {
+            self.source_offset + elapsed
+        };
+        let (left, right) = match self.loop_window {
+            Some((start, end)) => read_looped_stereo_at(&self.pcm.samples, position, start, end, self.reversed),
+            None => sample_core::read_stereo_at(&self.pcm.samples, position),
+        };
+        let (left, right) = self.channel_mode.apply(left, right);
+        let gain = if self.polarity_invert { -self.gain } else { self.gain };
+        (left * gain, right * gain)
     }
+
+    fn voice_at_beats(
+        &self,
+        cfg: &BeatsWarpConfig,
+        beat: f64,
+        beats_per_sample: f64,
+        host_rate: f32,
+        slot: &mut BeatsVoiceSlot,
+    ) -> (f32, f32) {
+        let total_frames = self.pcm.frames();
+        if total_frames == 0 {
+            return (0.0, 0.0);
+        }
+        let (b_start, b_end) = cfg.bounds;
+        let b_len = b_end - b_start;
+        if !(b_len > 0.0) {
+            return (0.0, 0.0);
+        }
+        let src_rate = self.pcm.sample_rate.max(1) as f64;
+        let sample_bpm = cfg.sample_bpm.clamp(20.0, 400.0);
+        let elapsed = (beat - self.start_beat) * (60.0 / sample_bpm) * src_rate;
+        let raw_tl = cfg.start_pos + elapsed;
+        let expected_tl = if self.loop_window.is_some() {
+            b_start + (raw_tl - b_start).rem_euclid(b_len)
+        } else {
+            if raw_tl < b_start || raw_tl >= b_end {
+                return (0.0, 0.0);
+            }
+            raw_tl
+        };
+
+        let safe_host_rate = host_rate.max(1.0);
+        let live_project_bpm = (beats_per_sample * safe_host_rate as f64 * 60.0).clamp(1.0, 999.0);
+        let target_ratio = (live_project_bpm / sample_bpm).clamp(0.05, 16.0) as f32;
+        let src_per_host = (src_rate / safe_host_rate as f64) as f32;
+        let block = BeatsBlock {
+            start: b_start,
+            end: b_end,
+            host_sample_rate: safe_host_rate,
+            src_per_host,
+            target_ratio,
+            ratio_coeff: one_pole_coeff(safe_host_rate, RATIO_SMOOTH_SECONDS),
+            fill: cfg.fill,
+            decay: cfg.decay,
+            region_loop: self.loop_window.is_some(),
+        };
+        let next_boundary = |after: f64| {
+            warp_grid::next_segment_boundary(
+                after,
+                cfg.anchor_frame,
+                sample_bpm,
+                src_rate,
+                cfg.preserve,
+                &cfg.onsets,
+            )
+        };
+        let jumped = (beat - slot.last_beat).abs() > 2.5 * beats_per_sample.max(1e-9);
+        let needs_reset = !slot.active
+            || slot.region_id != self.id
+            || slot.config_tag != cfg.config_tag
+            || jumped
+            || slot.warp.is_stale(&block);
+        if needs_reset {
+            slot.warp.reset(expected_tl, target_ratio, &next_boundary);
+            slot.active = true;
+            slot.region_id = self.id;
+            slot.config_tag = cfg.config_tag;
+        } else {
+            slot.warp.refresh_grid(&next_boundary);
+        }
+        slot.last_beat = beat;
+
+        let frame = BeatsFrame {
+            read_step: cfg.voice_step,
+            timeline_mul: 1.0,
+            scrub_frames: 0.0,
+        };
+        let read = |pos: f64| -> (f32, f32) {
+            let src_pos = if self.reversed {
+                cfg.mirror_sum - pos
+            } else {
+                pos
+            };
+            match self.loop_window {
+                Some((ls, le)) => read_looped_stereo_at(&self.pcm.samples, src_pos, ls, le, self.reversed),
+                None => sample_core::read_stereo_at(&self.pcm.samples, src_pos),
+            }
+        };
+        let out = slot.warp.tick(&block, &frame, &next_boundary, &read);
+        let (left, right) = self.channel_mode.apply(out.left, out.right);
+        let gain = if self.polarity_invert { -self.gain } else { self.gain };
+        (left * gain, right * gain)
+    }
+}
+
+/// Linear-interpolated stereo read inside a loop window `[start, end)`.
+/// Folding both the position and the upper interpolation neighbor inside
+/// `[start, end)` prevents out-of-loop sample leakage and floating-point
+/// boundary glitches at the wrap seam in both forward and reversed playback.
+fn read_looped_stereo_at(
+    samples: &[f32],
+    position: f64,
+    start: f64,
+    end: f64,
+    reversed: bool,
+) -> (f32, f32) {
+    let total_frames = samples.len() / 2;
+    let len = end - start;
+    if total_frames == 0 || !(len > 0.0) {
+        return (0.0, 0.0);
+    }
+    let pos = if reversed {
+        if position < start || position >= end {
+            start + (position - start).rem_euclid(len)
+        } else {
+            position
+        }
+    } else if position >= end {
+        start + (position - end).rem_euclid(len)
+    } else {
+        position
+    };
+    if pos < 0.0 {
+        return (0.0, 0.0);
+    }
+    let start_idx = (start.max(0.0) as usize).min(total_frames - 1);
+    let end_idx = (end.max(0.0) as usize).min(total_frames);
+    if end_idx <= start_idx {
+        return (0.0, 0.0);
+    }
+    let idx0 = pos.floor() as usize;
+    if idx0 >= total_frames {
+        return (0.0, 0.0);
+    }
+    let frac = (pos - idx0 as f64) as f32;
+    let idx1 = if idx0 + 1 >= end_idx {
+        start_idx
+    } else {
+        idx0 + 1
+    };
+    let l0 = samples[idx0 * 2];
+    let r0 = samples[idx0 * 2 + 1];
+    let l1 = samples[idx1 * 2];
+    let r1 = samples[idx1 * 2 + 1];
+    (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
 }
 
 /// The per-track seam between the control thread and a region player node.
@@ -248,6 +575,8 @@ struct RegionPlayerState {
     /// 0..1 ramp in after a resync, so joining the input never clicks;
     /// negative after a block the ring could not cover.
     monitor_ramp: f32,
+    /// Two inline Beats-mode warp voices (active region + crossfade partner).
+    beats_voices: [BeatsVoiceSlot; 2],
 }
 
 const STATE_SIZE: usize = std::mem::size_of::<RegionPlayerState>();
@@ -274,6 +603,7 @@ unsafe extern "C" fn region_player_init(
             monitor_seen: std::ptr::null(),
             monitor_cursor: 0,
             monitor_ramp: 0.0,
+            beats_voices: [BeatsVoiceSlot::default(); 2],
         },
     );
 }
@@ -394,6 +724,7 @@ fn render_block(
                     && (beat - expected).abs() > 2.0 * beats_per_sample
                 {
                     player.ramp = 0.0;
+                    player.beats_voices = [BeatsVoiceSlot::default(); 2];
                 }
                 player.ramp = (player.ramp + ramp_step).min(1.0);
                 (beat, beats_per_sample)
@@ -405,6 +736,7 @@ fn render_block(
             }
             None => {
                 player.ramp = 0.0;
+                player.beats_voices = [BeatsVoiceSlot::default(); 2];
                 *left = 0.0;
                 *right = 0.0;
                 continue;
@@ -412,7 +744,13 @@ fn render_block(
         };
         player.last_beat = beat;
         player.last_beats_per_sample = beats_per_sample;
-        let (l, r) = playback.frame_at(beat, beats_per_sample, &mut hint);
+        let (l, r) = playback.frame_at(
+            beat,
+            beats_per_sample,
+            player.host_rate,
+            &mut hint,
+            &mut player.beats_voices,
+        );
         *left = l * player.ramp;
         *right = r * player.ramp;
     }

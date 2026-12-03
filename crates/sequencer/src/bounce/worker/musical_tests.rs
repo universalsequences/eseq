@@ -59,6 +59,7 @@ fn render(folder: &Path, name: &str, project: &ProjectFile,
     let options = ExportOptions {
         project: path, destination: destination.clone(), sample_rate: SAMPLE_RATE,
         tail_seconds, selection, replace: false, cancel_path: None, analysis_path: None,
+        target: BounceTarget::Master,
     };
     let summary = export_project(&options, &BounceCancellation::default(), |_| {}).unwrap();
     let mut wav = hound::WavReader::open(destination).unwrap();
@@ -371,6 +372,7 @@ fn saved_kind_instance_plays_after_the_worker_registers_its_scratch_kind() {
         project: path, destination: folder.path().join("kind-missing.wav"),
         sample_rate: SAMPLE_RATE, tail_seconds: 0.0, selection: None,
         replace: false, cancel_path: None, analysis_path: None,
+        target: BounceTarget::Master,
     };
     let error = export_project(&options, &BounceCancellation::default(), |_| {}).unwrap_err();
     assert_eq!(error.stage(), ExportStage::Preparation);
@@ -500,4 +502,139 @@ fn a_region_lock_changes_only_its_region_in_the_export() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(difference > 0.01, "the locked region sounds different: {difference}");
+}
+
+#[test]
+fn bounce_target_isolates_track_and_bakes_group_effects_without_cross_leaking() {
+    let folder = tempfile::tempdir().unwrap();
+    // Two distinct tones: Track 0 plays at beat 0, Track 1 at beat 1 (both in Group G),
+    // and loose Track 2 plays at beat 2 (outside Group G).
+    let make_tone = |name: &str, freq: f32| {
+        let path = folder.path().join(name);
+        let mut writer = hound::WavWriter::create(&path, hound::WavSpec {
+            channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        }).unwrap();
+        for frame in 0..8_000 {
+            let value = 0.5 * (std::f32::consts::TAU * freq * frame as f32 / SAMPLE_RATE as f32).sin();
+            writer.write_sample(value).unwrap();
+        }
+        writer.finalize().unwrap();
+        path
+    };
+    let tone0 = make_tone("t0.wav", 440.0);
+    let tone1 = make_tone("t1.wav", 880.0);
+    let tone2 = make_tone("t2.wav", 220.0);
+
+    let (project, group_bus_id) = {
+        let owner = WorkerEngine(engine::init_headless_engine(SAMPLE_RATE, 2).unwrap());
+        let engine = &owner.0;
+        let mut app = App::new(Arc::clone(&engine.state), engine.lg_ptr, SAMPLE_RATE,
+            engine.buses.clone(), Arc::clone(&engine.master_recorder), engine.keyboard_tx.clone());
+        app.graph_controller().add_track(&tone0).unwrap();
+        app.graph_controller().add_track(&tone1).unwrap();
+        app.graph_controller().add_track(&tone2).unwrap();
+        app.state.pattern.patterns[0].set_step_active(0, true); // beat 0
+        app.state.pattern.patterns[1].set_step_active(4, true); // beat 1
+        app.state.pattern.patterns[2].set_step_active(8, true); // beat 2
+
+        // Put a wet Reverb on Track 0 (track-level FX).
+        let t0_rev = app.add_builtin_effect_sync(0, "Reverb").unwrap();
+        let t0_mix = app.graph.effect_descriptors[0][t0_rev]
+            .params.iter().position(|p| p.name == "mix").unwrap();
+        crate::app::edit::try_apply_command(
+            &mut app,
+            crate::app::AppCommand::SetEffectParam { track: 0, slot_idx: t0_rev, param_idx: t0_mix, value: 0.7 },
+        ).unwrap();
+
+        // Group tracks 0 & 1 and add a heavy Compressor on the group bus (group-level FX).
+        let bus_id = app.group_tracks_recorded(vec![0, 1]).unwrap();
+        let bus_idx = app.buses.iter().position(|b| b.id == bus_id).unwrap();
+        let grp_comp = app.add_builtin_bus_effect_sync(bus_idx, "Compressor").unwrap();
+        for (pname, val) in [("threshold", -40.0_f32), ("ratio", 10.0_f32)] {
+            let pidx = app.buses[bus_idx].effect_descriptors[grp_comp]
+                .params.iter().position(|p| p.name == pname).unwrap();
+            app.set_bus_effect_param(bus_idx, grp_comp, pidx, val).unwrap();
+        }
+
+        let scenes = app.state.capture_project_scenes();
+        let mut arrangement = ProjectArrangement::new(3, 3.0);
+        for track in 0..3 {
+            let pat = scenes.scenes[0].cells[track].unwrap();
+            let cid = arrangement.allocate_clip_id().unwrap();
+            arrangement.track_lanes[track].push(crate::sequencer::ArrClip::new(cid, 0.0, 3.0, Some(pat.0)));
+        }
+        app.state.set_committed_arrangement(Some(arrangement)).unwrap();
+        let project = app.capture_project("bounce-target-test").unwrap();
+        (project, bus_id.0)
+    };
+
+    let render_target = |name: &str, proj: &crate::project::ProjectFile, target: BounceTarget| -> Vec<f32> {
+        let path = folder.path().join(format!("{name}.json"));
+        serde_json::to_writer(File::create(&path).unwrap(), proj).unwrap();
+        let destination = folder.path().join(format!("{name}.wav"));
+        let options = ExportOptions {
+            project: path,
+            destination: destination.clone(),
+            sample_rate: SAMPLE_RATE,
+            tail_seconds: 0.0,
+            selection: None,
+            replace: true,
+            cancel_path: None,
+            analysis_path: None,
+            target,
+        };
+        export_project(&options, &BounceCancellation::default(), |_| {}).unwrap();
+        let mut wav = hound::WavReader::open(destination).unwrap();
+        wav.samples::<f32>().collect::<Result<_, _>>().unwrap()
+    };
+
+    // 1. Track 0 post-FX (even when muted in the saved project):
+    //    - hears Track 0 + its own Reverb (differs from pre-FX)
+    //    - is bit-for-bit identical when Track 1, Track 2, and Group G's Compressor
+    //      are muted/removed (proving ZERO leakage from sibling tracks, loose tracks,
+    //      or the parent group's effects!).
+    let mut muted_t0 = project.clone();
+    muted_t0.patterns[0].track_params[0].mute = true;
+    let t0_post = render_target("t0-post", &muted_t0, BounceTarget::Track { index: 0, pre_fx: false });
+    let t0_pre = render_target("t0-pre", &muted_t0, BounceTarget::Track { index: 0, pre_fx: true });
+
+    let mut isolated_t0 = project.clone();
+    isolated_t0.patterns[0].track_params[1].mute = true;
+    isolated_t0.patterns[0].track_params[2].mute = true;
+    isolated_t0.buses.iter_mut().find(|b| b.id == group_bus_id).unwrap().effect_slots.clear();
+    let t0_post_isolated = render_target("t0-isolated", &isolated_t0, BounceTarget::Track { index: 0, pre_fx: false });
+
+    let beat0 = 0..FRAMES_PER_BEAT * 2;
+    let beat1 = FRAMES_PER_BEAT * 2..FRAMES_PER_BEAT * 4;
+    let beat2 = FRAMES_PER_BEAT * 4..FRAMES_PER_BEAT * 6;
+    assert!(peak(&t0_post[beat0.clone()]) > 0.01, "Track 0 post-FX must sound even if muted");
+    assert!(peak(&t0_pre[beat0.clone()]) > 0.01, "Track 0 pre-FX must sound");
+    // Pre-FX has no reverb tail after 8,000 frames; post-FX reverb rings past frame 12,000!
+    assert!(peak(&t0_pre[12_000 * 2..20_000 * 2]) < 1e-5, "pre-FX must exclude track reverb tail");
+    assert!(peak(&t0_post[12_000 * 2..20_000 * 2]) > 1e-4, "post-FX must include track reverb tail");
+    assert!(peak(&t0_pre[beat1.clone()]) < 1e-5, "Track 0 pre-FX must not leak Track 1");
+    assert!(peak(&t0_pre[beat2.clone()]) < 1e-5, "Track 0 pre-FX must not leak Track 2");
+    assert_audio_matches(&t0_post, &t0_post_isolated);
+
+    // 2. Group bounce (even when group bus is muted):
+    //    - hears BOTH Track 0 (beat 0) AND Track 1 (beat 1)
+    //    - bakes the group Compressor (beat 1 peak is compressed below dry Track 1)
+    //    - is bit-for-bit identical when loose Track 2 is muted (ZERO cross-leakage!).
+    let mut muted_grp = project.clone();
+    muted_grp.buses.iter_mut().find(|b| b.id == group_bus_id).unwrap().mute = true;
+    let grp = render_target("grp", &muted_grp, BounceTarget::Group { bus_id: group_bus_id });
+    let mut grp_no_t2_proj = muted_grp.clone();
+    grp_no_t2_proj.patterns[0].track_params[2].mute = true;
+    let grp_no_t2 = render_target("grp-no-t2", &grp_no_t2_proj, BounceTarget::Group { bus_id: group_bus_id });
+    let t1_only = render_target("t1-only", &project, BounceTarget::Track { index: 1, pre_fx: false });
+    assert!(peak(&grp[beat0.clone()]) > 0.01, "Group bounce must hear member Track 0");
+    assert!(peak(&grp[beat1.clone()]) > 0.01, "Group bounce must hear member Track 1");
+    assert!(
+        peak(&grp[beat1.clone()]) < peak(&t1_only[beat1.clone()]) * 0.75,
+        "Group bounce must bake group bus Compressor (grp={} vs dry t1={})",
+        peak(&grp[beat1.clone()]),
+        peak(&t1_only[beat1.clone()]),
+    );
+    assert_audio_matches(&grp, &grp_no_t2);
 }

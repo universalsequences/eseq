@@ -1421,6 +1421,7 @@ struct WaveformInstance {
     packed_float4 selection_color;
     packed_float4 bg_color;
     packed_float4 border_color;
+    float gain;
 };
 
 struct WaveformVaryings {
@@ -1445,6 +1446,7 @@ struct WaveformVaryings {
     float4 selection_color [[flat]];
     float4 bg_color [[flat]];
     float4 border_color [[flat]];
+    float gain [[flat]];
 };
 
 vertex WaveformVaryings waveform_vert(
@@ -1481,6 +1483,7 @@ vertex WaveformVaryings waveform_vert(
     out.selection_color = inst.selection_color;
     out.bg_color = inst.bg_color;
     out.border_color = inst.border_color;
+    out.gain = inst.gain;
     return out;
 }
 
@@ -1576,7 +1579,7 @@ fragment float4 waveform_frag(
 
     float min_val = min(min_center, min(min_left, min_right));
     float max_val = max(max_center, max(max_left, max_right));
-    float amplitude = max(abs(min_val), abs(max_val));
+    float amplitude = max(abs(min_val), abs(max_val)) * max(in.gain, 0.0);
     amplitude = clamp(amplitude, 0.0, 1.0);
     float y_min = 0.5 - amplitude * 0.5;
     float y_max = 0.5 + amplitude * 0.5;

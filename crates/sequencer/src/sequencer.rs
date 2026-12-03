@@ -56,7 +56,7 @@ pub use state::{
     TrackTake, TrackTakePool,
     ActiveNoteActivity, AudibleSongRowApplied, LiveLockEntry, LiveLockTarget, RuntimeSong, RuntimeSongRow, SongChunkPlan,
     SongPlaybackCommand, SongPlaybackMailbox, SongPlaybackNotice, SongPlaybackRuntime,
-    SongPositionShared, SongRenderMapping, AudioRegion, AudioSourceId, AudioSourceMeta, AudioLockView, RegionLock, RegionLockTarget,
+    SongPositionShared, SongRenderMapping, AudioRegion, AudioSourceId, AudioSourceMeta, AudioLockView, ChannelMode, RegionLock, RegionLockTarget, RegionWarp, WarpMode,
     audio_frames_to_beats, crossfade_gains, crossfade_room, crossfade_window, fade_curve_for_midpoint,
     fade_curve_power, fade_shape, regions_abut, FadeHandle,
     DeviceParamPrintOverride, DeviceParamPrintTarget, DeviceParamPrintValues, RackMacroPrintOverride,

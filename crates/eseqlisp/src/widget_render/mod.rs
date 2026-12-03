@@ -899,6 +899,8 @@ pub struct GpuWaveformPrimitive {
     pub active_selection_start: bool,
     pub active_selection_end: bool,
     pub selection_color: Color,
+    /// Visual amplitude multiplier (`1.0` = unity).
+    pub gain: f32,
 }
 
 #[derive(Clone)]

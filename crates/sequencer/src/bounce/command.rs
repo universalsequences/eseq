@@ -1,6 +1,6 @@
 use crate::bounce::{
     worker::{export_project, ExportOptions},
-    BounceCancellation,
+    BounceCancellation, BounceTarget,
 };
 use std::path::PathBuf;
 
@@ -21,6 +21,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
     let mut cancel_path = None;
     let mut status_path = None;
     let mut analysis_path = None;
+    let mut target_track: Option<usize> = None;
+    let mut target_group_bus: Option<u64> = None;
+    let mut pre_fx = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--project" => {
@@ -32,6 +35,21 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
             }
             "--tail" => tail_seconds = args.next().ok_or("--tail needs seconds")?.parse()?,
             "--replace" => replace = true,
+            "--target-track" => {
+                target_track = Some(
+                    args.next()
+                        .ok_or("--target-track needs an index")?
+                        .parse::<usize>()?,
+                )
+            }
+            "--target-group-bus" => {
+                target_group_bus = Some(
+                    args.next()
+                        .ok_or("--target-group-bus needs a bus id")?
+                        .parse::<u64>()?,
+                )
+            }
+            "--pre-fx" => pre_fx = true,
             "--start-beat" => {
                 start = Some(
                     args.next()
@@ -73,6 +91,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
         (Some(start), Some(end)) => Some((start, end)),
         _ => return Err("--start-beat and --end-beat must be supplied together".into()),
     };
+    let target = match (target_track, target_group_bus) {
+        (Some(_), Some(_)) => {
+            return Err("--target-track and --target-group-bus are mutually exclusive".into())
+        }
+        (Some(index), None) => BounceTarget::Track { index, pre_fx },
+        (None, Some(bus_id)) => BounceTarget::Group { bus_id },
+        (None, None) => BounceTarget::Master,
+    };
     let options = ExportOptions {
         project: std::path::absolute(project.ok_or("--project is required")?)?,
         destination: std::path::absolute(destination.ok_or("--out is required")?)?,
@@ -82,6 +108,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
         replace,
         cancel_path,
         analysis_path,
+        target,
     };
     crate::app_paths::init()?;
     // The signal handler only stores a lock-free atomic flag. Cooperative

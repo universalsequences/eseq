@@ -34,6 +34,152 @@ impl AudioSourceMeta {
     }
 }
 
+/// Stereo channel routing applied non-destructively per audio region
+/// (docs/audio-tracks-daw-parity-spec.md §2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChannelMode {
+    #[default]
+    Stereo,
+    Mono,
+    Left,
+    Right,
+    Swap,
+}
+
+impl ChannelMode {
+    pub fn apply(self, left: f32, right: f32) -> (f32, f32) {
+        match self {
+            Self::Stereo => (left, right),
+            Self::Mono => {
+                let mono = 0.5 * (left + right);
+                (mono, mono)
+            }
+            Self::Left => (left, left),
+            Self::Right => (right, right),
+            Self::Swap => (right, left),
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "stereo" => Some(Self::Stereo),
+            "mono" => Some(Self::Mono),
+            "left" | "l" => Some(Self::Left),
+            "right" | "r" => Some(Self::Right),
+            "swap" => Some(Self::Swap),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stereo => "stereo",
+            Self::Mono => "mono",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Swap => "swap",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::Stereo
+    }
+}
+
+/// Time-stretching mode for a warped [`AudioRegion`]
+/// (docs/audio-tracks-daw-parity-spec.md §3.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WarpMode {
+    #[default]
+    Beats,
+    Repitch,
+}
+
+impl WarpMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "beats" => Some(Self::Beats),
+            "repitch" | "re-pitch" => Some(Self::Repitch),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Beats => "beats",
+            Self::Repitch => "repitch",
+        }
+    }
+}
+
+fn default_warp_preserve() -> i32 {
+    crate::instruments::warp_grid::PRESERVE_TRANSIENTS
+}
+
+fn default_warp_fill() -> i32 {
+    crate::instruments::beats_warp::FILL_LOOP
+}
+
+/// Non-destructive warp settings on an [`AudioRegion`].
+///
+/// Uniform `sample_bpm` + `anchor_frame` ship in P3; all beat↔frame math
+/// routes through [`AudioRegion::source_frames_per_beat`] /
+/// [`AudioRegion::source_frame_delta`] so piecewise-linear warp markers (P8)
+/// can slot into the same seam without rewriting playback or editing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RegionWarp {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: WarpMode,
+    /// Detected or user-edited native tempo of the audio source (20..=400 BPM).
+    /// `None` uses the project BPM until initialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_bpm: Option<f32>,
+    /// Source frame of the downbeat anchor for the Beats grid.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub anchor_frame: u64,
+    /// `warp_grid::PRESERVE_*` (0..=6; default 6 = Transients).
+    #[serde(default = "default_warp_preserve")]
+    pub preserve: i32,
+    /// `beats_warp::FILL_*` (0 = Off, 1 = Loop, 2 = PingPong; default 1 = Loop).
+    #[serde(default = "default_warp_fill")]
+    pub fill: i32,
+    /// Beats-mode segment transient envelope decay (0.0..=1.0).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub decay: f32,
+}
+
+impl Default for RegionWarp {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: WarpMode::Beats,
+            sample_bpm: None,
+            anchor_frame: 0,
+            preserve: default_warp_preserve(),
+            fill: default_warp_fill(),
+            decay: 0.0,
+        }
+    }
+}
+
+impl RegionWarp {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Effective native BPM of the sample, clamped to `[20, 400]`.
+    pub fn effective_sample_bpm(&self, project_bpm: f64) -> f64 {
+        self.sample_bpm
+            .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
+            .map(|bpm| (bpm as f64).clamp(20.0, 400.0))
+            .unwrap_or_else(|| project_bpm.clamp(20.0, 400.0))
+    }
+}
+
 /// One region on an audio lane: over `[start_beat, end_beat)` the track plays
 /// its source from `source_offset` at native speed, repitched by `transpose`
 /// (warp off: pitch and speed move together). A looping region jumps back to
@@ -91,6 +237,21 @@ pub struct AudioRegion {
     /// lock per target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locks: Vec<RegionLock>,
+    /// Optional per-clip display name; overrides `AudioSourceMeta::name` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Non-destructive reverse playback across the region's active window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reversed: bool,
+    /// Non-destructive phase / polarity inversion (`-1` multiplier).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub polarity_invert: bool,
+    /// Non-destructive stereo channel mode (`Stereo`, `Mono`, `Left`, `Right`, `Swap`).
+    #[serde(default, skip_serializing_if = "ChannelMode::is_default")]
+    pub channel_mode: ChannelMode,
+    /// Non-destructive time-stretching (Warp: Beats / Re-Pitch).
+    #[serde(default, skip_serializing_if = "RegionWarp::is_default")]
+    pub warp: RegionWarp,
 }
 
 /// What a region lock sets.
@@ -211,12 +372,50 @@ impl AudioRegion {
             loop_start: 0,
             loop_end: 0,
             locks: Vec::new(),
+            name: None,
+            reversed: false,
+            polarity_invert: false,
+            channel_mode: ChannelMode::Stereo,
+            warp: RegionWarp::default(),
         }
     }
 
     /// Source frames per second of playback: the pitch's speed factor.
     pub fn speed(&self) -> f64 {
         2f64.powf(self.transpose as f64 / 12.0)
+    }
+
+    /// Source frames traversed per musical beat of timeline playback.
+    ///
+    /// - Warp off: depends on project tempo (`seconds_per_beat`) and pitch (`speed()`).
+    /// - Warp Beats: locked to `sample_bpm` (independent of project tempo and `transpose`).
+    /// - Warp Re-Pitch: locked to `sample_bpm`, scaled by `speed()`.
+    pub fn source_frames_per_beat(&self, seconds_per_beat: f64, source_rate: u32) -> f64 {
+        let rate = source_rate.max(1) as f64;
+        if self.warp.enabled {
+            let project_bpm = 60.0 / seconds_per_beat.max(1e-6);
+            let sample_bpm = self.warp.effective_sample_bpm(project_bpm);
+            let base = (60.0 / sample_bpm) * rate;
+            match self.warp.mode {
+                WarpMode::Beats => base,
+                WarpMode::Repitch => base * self.speed(),
+            }
+        } else {
+            seconds_per_beat * rate * self.speed()
+        }
+    }
+
+    /// Source frames traversed per wall-clock timeline second at `seconds_per_beat`.
+    pub fn source_frames_per_second(&self, seconds_per_beat: f64, source_rate: u32) -> f64 {
+        self.source_frames_per_beat(seconds_per_beat, source_rate) / seconds_per_beat.max(1e-6)
+    }
+
+    /// Source frames traversed across `delta_beats` at `seconds_per_beat` and
+    /// `source_rate`, accounting for warp and pitch speed. Shared by split
+    /// (`head_at`/`tail_at`), left-edge resize, slip editing, clip views, and
+    /// playback so every edit agrees with audio output.
+    pub fn source_frame_delta(&self, delta_beats: f64, seconds_per_beat: f64, source_rate: u32) -> f64 {
+        delta_beats * self.source_frames_per_beat(seconds_per_beat, source_rate)
     }
 
     /// The loop window, when looping over a non-empty one.
@@ -234,20 +433,37 @@ impl AudioRegion {
         }
     }
 
-    /// The part of this region from `beat` on: the same audio, so the source
-    /// offset advances by the frames that played before `beat` (at its
-    /// pitch, folded into its loop).
+    /// The part of this region up to `beat` (head of a split or right-trim):
+    /// for a forward (or looping) region this only shortens `end_beat`; for a
+    /// non-looping reversed region the head plays the UPPER sub-window, so its
+    /// `source_offset` advances by the frames dropped from the tail.
+    pub fn head_at(&self, beat: f64, seconds_per_beat: f64, source_rate: u32) -> Self {
+        let mut head = self.clone();
+        if self.reversed && self.loop_window().is_none() {
+            let dropped = self.source_frame_delta((self.end_beat - beat).max(0.0), seconds_per_beat, source_rate);
+            head.source_offset = (self.source_offset as f64 + dropped).round() as u64;
+        }
+        head.end_beat = beat;
+        head
+    }
+
+    /// The part of this region from `beat` on: the same audio, so for a forward
+    /// (or looping) region `source_offset` advances by the frames that played
+    /// before `beat` (at its pitch, folded into its loop). For a non-looping
+    /// reversed region the tail plays the LOWER sub-window, so `source_offset`
+    /// stays anchored at the window bottom.
     pub fn tail_at(&self, beat: f64, seconds_per_beat: f64, source_rate: u32) -> Self {
-        let played = (beat - self.start_beat).max(0.0)
-            * seconds_per_beat
-            * source_rate as f64
-            * self.speed();
-        let position = self.fold_into_loop(self.source_offset as f64 + played);
+        let source_offset = if self.reversed && self.loop_window().is_none() {
+            self.source_offset
+        } else {
+            let played = self.source_frame_delta((beat - self.start_beat).max(0.0), seconds_per_beat, source_rate);
+            self.fold_into_loop(self.source_offset as f64 + played).round() as u64
+        };
         // A cut has no fade-in or crossfade of its own: those belonged to
         // the region's start.
         Self {
             start_beat: beat,
-            source_offset: position.round() as u64,
+            source_offset,
             fade_in_seconds: 0.0,
             fade_in_curve: 0.0,
             crossfade_pre_seconds: 0.0,
@@ -271,21 +487,51 @@ impl AudioRegion {
     }
 
     /// Timeline seconds of audio before the region's start that it could
-    /// play (the material a crossfade into it pre-rolls).
-    pub fn seconds_before_start(&self, source_rate: u32) -> f64 {
-        self.source_offset as f64 / source_rate.max(1) as f64 / self.speed()
+    /// play (the material a crossfade into it pre-rolls). For a reversed
+    /// non-looping region, playback reads downwards from the window's upper
+    /// edge, so pre-roll material sits *after* that upper edge in the source.
+    pub fn seconds_before_start(&self, meta: &AudioSourceMeta, seconds_per_beat: f64) -> f64 {
+        let frames_per_sec = self.source_frames_per_second(seconds_per_beat, meta.sample_rate);
+        if !(frames_per_sec > 0.0) {
+            return 0.0;
+        }
+        if self.reversed {
+            if self.loop_window().is_some() {
+                return f64::INFINITY;
+            }
+            let end = self.source_offset as f64
+                + self.source_frame_delta(
+                    (self.end_beat - self.start_beat).max(0.0),
+                    seconds_per_beat,
+                    meta.sample_rate,
+                );
+            return ((meta.frames as f64 - end) / frames_per_sec).max(0.0);
+        }
+        self.source_offset as f64 / frames_per_sec
     }
 
     /// Timeline seconds of audio past the region's end that it could keep
     /// playing (the material a crossfade out of it runs on); a looping
-    /// region never runs out.
+    /// region never runs out. For a reversed non-looping region, post-roll
+    /// material sits *before* `source_offset`.
     pub fn seconds_after_end(&self, meta: &AudioSourceMeta, seconds_per_beat: f64) -> f64 {
         if self.loop_window().is_some() {
             return f64::INFINITY;
         }
-        let rate = meta.sample_rate.max(1) as f64;
-        let end = self.source_offset as f64 + self.length_seconds(seconds_per_beat) * rate * self.speed();
-        ((meta.frames as f64 - end) / rate / self.speed()).max(0.0)
+        let frames_per_sec = self.source_frames_per_second(seconds_per_beat, meta.sample_rate);
+        if !(frames_per_sec > 0.0) {
+            return 0.0;
+        }
+        if self.reversed {
+            return self.source_offset as f64 / frames_per_sec;
+        }
+        let end = self.source_offset as f64
+            + self.source_frame_delta(
+                (self.end_beat - self.start_beat).max(0.0),
+                seconds_per_beat,
+                meta.sample_rate,
+            );
+        ((meta.frames as f64 - end) / frames_per_sec).max(0.0)
     }
 }
 
@@ -330,7 +576,9 @@ pub fn crossfade_room(
     next_meta: &AudioSourceMeta,
     seconds_per_beat: f64,
 ) -> (f64, f64) {
-    let pre = next.seconds_before_start(next_meta.sample_rate).min(prev.length_seconds(seconds_per_beat));
+    let pre = next
+        .seconds_before_start(next_meta, seconds_per_beat)
+        .min(prev.length_seconds(seconds_per_beat));
     let post = prev.seconds_after_end(prev_meta, seconds_per_beat).min(next.length_seconds(seconds_per_beat));
     (pre, post)
 }
@@ -422,6 +670,22 @@ impl ProjectArrangement {
             .filter(|region| region.start_beat < start && region.end_beat > end)
             .map(|region| region.id)
             .collect();
+        // Track original end_beats of non-looping reversed regions whose tails
+        // are about to be trimmed so we can advance their `source_offset` to
+        // keep playing the upper sub-window.
+        let right_trimmed_reversed: Vec<(ClipId, f64, u32)> = lane
+            .iter()
+            .filter(|region| {
+                region.reversed
+                    && region.loop_window().is_none()
+                    && region.start_beat < start
+                    && region.end_beat > start
+            })
+            .filter_map(|region| {
+                let rate = self.audio_sources.get(&region.source.0)?.sample_rate;
+                Some((region.id, region.end_beat, rate))
+            })
+            .collect();
         let sources = &self.audio_sources;
         let mut next_clip_id = self.next_clip_id;
         let kept = occlude_lane(
@@ -443,6 +707,12 @@ impl ProjectArrangement {
         self.next_clip_id = next_clip_id;
         let mut kept = kept?;
         for region in &mut kept {
+            if let Some(&(_, old_end, rate)) =
+                right_trimmed_reversed.iter().find(|&&(id, _, _)| id == region.id)
+            {
+                let dropped = region.source_frame_delta((old_end - region.end_beat).max(0.0), seconds_per_beat, rate);
+                region.source_offset = (region.source_offset as f64 + dropped).round() as u64;
+            }
             if straddling.contains(&region.id) {
                 region.fade_out_seconds = 0.0;
                 region.fade_out_curve = 0.0;

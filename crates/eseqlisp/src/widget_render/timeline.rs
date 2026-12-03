@@ -149,6 +149,10 @@ enum TimelineItemContent {
         span: f64,
         /// `[start, end)` source seconds a looping region repeats.
         loop_window: Option<(f64, f64)>,
+        /// Linear amplitude multiplier (`1.0` = unity) for visual clip gain.
+        gain: f32,
+        /// Draw waveform mirrored left-to-right (non-destructive reverse).
+        reversed: bool,
     },
     /// A rack-lane clip's ring summary (docs/arrangement-rack-lanes-spec.md
     /// §6, after Logic's Drum Machine Designer cells): one concentric ring
@@ -967,7 +971,7 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
         if modifiers.contains(KeyModifiers::SHIFT) && view.shift_toggle_target(local_col, local_row).is_some() {
             return None;
         }
-        view.begin_gesture(local_col, local_row)
+        view.begin_gesture_with_modifiers(local_col, local_row, modifiers)
     }
 
     fn mouse_event(
@@ -1036,16 +1040,22 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
                 set_timeline_hover_fade(node.widget_id, hovered_fade);
                 MouseEventOutcome::Consume
             }
-            MouseEventKind::Down(MouseButton::Left) => view
-                .shift_toggle_target(local_col, local_row)
-                .filter(|_| modifiers.contains(KeyModifiers::SHIFT))
-                .map(|item| view.select_action(item.id, ":toggle", local_col))
-                .or_else(|| view.handle_pointer_down(local_col, local_row))
-                .map(WidgetEvent::Custom)
-                .map(MouseEventOutcome::Dispatch)
-                .unwrap_or(MouseEventOutcome::Consume),
+            MouseEventKind::Down(MouseButton::Left) => {
+                // Opt+Cmd (or Opt+Ctrl) on a waveform item starts a slip drag
+                // instead of clearing selection or starting a marquee.
+                if view.slip_target(local_col, local_row, modifiers).is_some() {
+                    return MouseEventOutcome::Consume;
+                }
+                view.shift_toggle_target(local_col, local_row)
+                    .filter(|_| modifiers.contains(KeyModifiers::SHIFT))
+                    .map(|item| view.select_action(item.id, ":toggle", local_col))
+                    .or_else(|| view.handle_pointer_down(local_col, local_row))
+                    .map(WidgetEvent::Custom)
+                    .map(MouseEventOutcome::Dispatch)
+                    .unwrap_or(MouseEventOutcome::Consume)
+            }
             MouseEventKind::Drag(MouseButton::Left) => view
-                .handle_pointer_drag(local_col, local_row, gesture)
+                .handle_pointer_drag_with_modifiers(local_col, local_row, gesture, modifiers)
                 .map(WidgetEvent::Custom)
                 .map(MouseEventOutcome::Dispatch)
                 .unwrap_or(MouseEventOutcome::Consume),
@@ -1058,7 +1068,7 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
                 .map(MouseEventOutcome::Dispatch)
                 .unwrap_or(MouseEventOutcome::Consume),
             MouseEventKind::Up(MouseButton::Left) => view
-                .handle_pointer_up(local_col, local_row, gesture)
+                .handle_pointer_up_with_modifiers(local_col, local_row, gesture, modifiers)
                 .map(WidgetEvent::Custom)
                 .map(MouseEventOutcome::Dispatch)
                 .unwrap_or(MouseEventOutcome::Consume),
@@ -2624,7 +2634,7 @@ fn push_item_content_primitives(
         Some(TimelineItemContent::Rings { rings, .. }) => {
             push_ring_glyphs(primitives, view, item, rect, rings, viewport);
         }
-        Some(TimelineItemContent::Waveform { sample, channels, offset, span, loop_window }) => {
+        Some(TimelineItemContent::Waveform { sample, channels, offset, span, loop_window, gain, reversed }) => {
             let Some((body_y, body_height)) = item_body(rect, title_bar, viewport) else {
                 return;
             };
@@ -2636,13 +2646,13 @@ fn push_item_content_primitives(
                     for (channel, row_y) in [(left, body_y), (right, body_y + row_height + gap)] {
                         push_waveform_columns(
                             primitives, view, item, rect, (row_y, row_height), channel, *offset, *span,
-                            *loop_window, viewport,
+                            *loop_window, *gain, *reversed, viewport,
                         );
                     }
                 }
                 _ => push_waveform_columns(
                     primitives, view, item, rect, (body_y, body_height), sample, *offset, *span,
-                    *loop_window, viewport,
+                    *loop_window, *gain, *reversed, viewport,
                 ),
             }
         }
@@ -2780,6 +2790,8 @@ fn push_waveform_columns(
     offset: f64,
     span: f64,
     loop_window: Option<(f64, f64)>,
+    gain: f32,
+    reversed: bool,
     viewport: super::WidgetViewport,
 ) {
     let duration = sample.duration_seconds;
@@ -2826,26 +2838,43 @@ fn push_waveform_columns(
         if audible_end <= audible_start {
             continue;
         }
-        let pass_x = |source: f64| item_x0 + ((played + source - source_start) / seconds_per_col) as f32;
-        let (mut sx0, mut sx1) = (pass_x(audible_start), pass_x(audible_end));
-        let (mut s0, mut s1) = (audible_start, audible_end);
+        let (mut sx0, mut sx1, mut s_left, mut s_right) = if reversed {
+            let x0 = item_x0 + ((played + source_end - audible_end) / seconds_per_col) as f32;
+            let x1 = item_x0 + ((played + source_end - audible_start) / seconds_per_col) as f32;
+            (x0, x1, audible_end, audible_start)
+        } else {
+            let x0 = item_x0 + ((played + audible_start - source_start) / seconds_per_col) as f32;
+            let x1 = item_x0 + ((played + audible_end - source_start) / seconds_per_col) as f32;
+            (x0, x1, audible_start, audible_end)
+        };
         if sx1 <= clip_x0 || sx0 >= clip_x1 {
             continue;
         }
         if sx0 < clip_x0 {
-            s0 += (clip_x0 - sx0) as f64 * seconds_per_col;
+            let delta = (clip_x0 - sx0) as f64 * seconds_per_col;
+            if reversed {
+                s_left -= delta;
+            } else {
+                s_left += delta;
+            }
             sx0 = clip_x0;
         }
         if sx1 > clip_x1 {
-            s1 -= (sx1 - clip_x1) as f64 * seconds_per_col;
+            let delta = (sx1 - clip_x1) as f64 * seconds_per_col;
+            if reversed {
+                s_right += delta;
+            } else {
+                s_right -= delta;
+            }
             sx1 = clip_x1;
         }
-        if sx1 - sx0 <= 0.0 || s1 <= s0 {
+        let s_span = (s_right - s_left).abs();
+        if sx1 - sx0 <= 0.0 || s_span <= 0.0 {
             continue;
         }
         // The coarsest peak level that still resolves half a pixel.
         let frames_per_px =
-            (s1 - s0) * sample.sample_rate as f64 / ((sx1 - sx0) * viewport.cell_w).max(1.0) as f64;
+            s_span * sample.sample_rate as f64 / ((sx1 - sx0) * viewport.cell_w).max(1.0) as f64;
         let level = sample
             .peaks
             .iter()
@@ -2855,8 +2884,8 @@ fn push_waveform_columns(
         primitives.push(GpuPrimitive::Waveform(super::GpuWaveformPrimitive {
             rect: Rect { row: body_y, col: sx0, width: sx1 - sx0, height: body_height },
             sample_key: sample.cache_key(),
-            sample_start: (s0 / duration) as f32,
-            sample_end: (s1 / duration) as f32,
+            sample_start: (s_left / duration) as f32,
+            sample_end: (s_right / duration) as f32,
             samples_per_bucket: level.samples_per_bucket as u32,
             bucket_count: level.buckets.len() as u32,
             selection_start: 0.0,
@@ -2872,6 +2901,7 @@ fn push_waveform_columns(
             active_selection_start: false,
             active_selection_end: false,
             selection_color: transparent,
+            gain,
         }));
     }
 }
@@ -4154,7 +4184,39 @@ impl TimelineView {
         }))
     }
 
+    fn slip_target(&self, local_col: f32, local_row: f32, modifiers: KeyModifiers) -> Option<TimelineItem> {
+        if self.tool != TimelineTool::Pointer
+            || !(modifiers.contains(KeyModifiers::ALT) && snap_bypassed(modifiers))
+        {
+            return None;
+        }
+        match self.hit_test(local_col, local_row)? {
+            HitRegion::ItemBody { item } | HitRegion::ItemTitleBar { item }
+                if matches!(item.content, Some(TimelineItemContent::Waveform { .. })) =>
+            {
+                Some(item)
+            }
+            _ => None,
+        }
+    }
+
     fn begin_gesture(&self, local_col: f32, local_row: f32) -> Option<Value> {
+        self.begin_gesture_with_modifiers(local_col, local_row, KeyModifiers::NONE)
+    }
+
+    fn begin_gesture_with_modifiers(
+        &self,
+        local_col: f32,
+        local_row: f32,
+        modifiers: KeyModifiers,
+    ) -> Option<Value> {
+        if let Some(item) = self.slip_target(local_col, local_row, modifiers) {
+            return Some(map_value(vec![
+                ("kind", keyword(":slip")),
+                ("id", item.id),
+                ("last-time", Value::Number(self.time_at_col(local_col))),
+            ]));
+        }
         if self.tool == TimelineTool::Pointer {
             if let Some((item, spot, (body_top, body_height))) = fades::hit(self, local_col, local_row) {
                 return Some(map_value(vec![
@@ -4222,6 +4284,7 @@ impl TimelineView {
                             "lane-offset",
                             Value::Number(current_lane as f64 - item.lane as f64),
                         ),
+                        ("row", Value::Number(local_row as f64)),
                     ]))
                 }
                 HitRegion::ItemEdgeEnd { item } => {
@@ -4474,28 +4537,51 @@ impl TimelineView {
         local_row: f32,
         gesture: Option<&Value>,
     ) -> Option<Value> {
+        self.handle_pointer_drag_with_modifiers(local_col, local_row, gesture, KeyModifiers::NONE)
+    }
+
+    fn handle_pointer_drag_with_modifiers(
+        &self,
+        local_col: f32,
+        local_row: f32,
+        gesture: Option<&Value>,
+        modifiers: KeyModifiers,
+    ) -> Option<Value> {
         let current_hit = self.hit_test(local_col, local_row);
         let raw_time = self.time_at_col(local_col);
         let current_time = self.snap_time(raw_time);
         let current_resize_time = self.snap_resize_time(raw_time);
         let current_marquee_time = raw_time;
         let current_lane = self.lane_at_row(local_row);
+        let bypass_snap = snap_bypassed(modifiers);
         let gesture_value = gesture?;
         let gesture = get_map(gesture_value)?;
-        // A marquee in progress must survive the pointer leaving this
-        // instance: with one widget instance per arrangement track, the
-        // vertical travel that names OTHER tracks is exactly the travel that
-        // leaves this lane's rect (region spec 4.2), and drag capture means
-        // no other instance will report it. Every other gesture still
-        // requires a hit, as before.
-        let is_marquee =
-            matches!(gesture.get("kind"), Some(Value::Keyword(kind)) if kind == "marquee");
-        // A fade drag keeps following the pointer off the item, too.
-        let is_fade = matches!(gesture.get("kind"), Some(Value::Keyword(kind)) if kind == "fade");
-        if current_hit.is_none() && !is_marquee && !is_fade {
+        // A marquee, fade, move, resize, or slip in progress must survive the
+        // pointer leaving this instance: with one widget instance per
+        // arrangement track, vertical travel onto another track leaves this
+        // lane's rect while drag capture keeps routing events here.
+        let survives_outside = matches!(
+            gesture.get("kind"),
+            Some(Value::Keyword(kind))
+                if matches!(kind.as_str(), "marquee" | "fade" | "move" | "resize-start" | "resize-end" | "slip")
+        );
+        if current_hit.is_none() && !survives_outside {
             return None;
         }
         match gesture.get("kind") {
+            Some(Value::Keyword(kind)) if kind == "slip" => {
+                let last_time = as_number(gesture.get("last-time")?)?;
+                let delta = raw_time - last_time;
+                if delta.abs() <= 1e-9 {
+                    return None;
+                }
+                set_map_number(gesture_value, "last-time", raw_time);
+                Some(action_map(vec![
+                    ("type", keyword(":slip-item")),
+                    ("id", gesture.get("id")?.clone()),
+                    ("delta-beats", Value::Number(delta)),
+                ]))
+            }
             Some(Value::Keyword(kind)) if kind == "fade" => {
                 let value = if map_bool(gesture_value, "curve") {
                     // The level the curve should pass at its midpoint.
@@ -4534,13 +4620,22 @@ impl TimelineView {
                     .get("anchor-start")
                     .and_then(as_number)
                     .unwrap_or(anchor_start);
-                let unclamped_start = self.move_start_for_drag(
-                    raw_time,
-                    current_time,
-                    gesture_value,
-                    &gesture,
-                    anchor_start,
-                )?;
+                let unclamped_start = if bypass_snap {
+                    let raw_time_offset = as_number(
+                        gesture
+                            .get("raw-time-offset")
+                            .or_else(|| gesture.get("time-offset"))?,
+                    )?;
+                    raw_time - raw_time_offset
+                } else {
+                    self.move_start_for_drag(
+                        raw_time,
+                        current_time,
+                        gesture_value,
+                        &gesture,
+                        anchor_start,
+                    )?
+                };
                 // The leftmost selected start as of the press. Hosts that
                 // preview the drag by projecting a ghost into `items` (the
                 // arrangement) move the anchor itself, so recomputing this
@@ -4562,6 +4657,8 @@ impl TimelineView {
                     .find(|item| item.id == anchor_id)
                     .map(|item| item.lane as f64)
                     .unwrap_or(next_lane);
+                let row_delta = marquee_row_delta(&gesture, local_row);
+                let copy = modifiers.contains(KeyModifiers::ALT);
                 // A drag that never left home is a no-op and emits nothing
                 // (a click must not become a move). Once it HAS moved, a
                 // return to the original start is a real update: the host's
@@ -4569,12 +4666,13 @@ impl TimelineView {
                 // back, otherwise the original slot is the one position the
                 // clip can never be dragged to.
                 let at_home = (clamped_start - anchor_start).abs() < f64::EPSILON
-                    && (next_lane - anchor_lane).abs() < f64::EPSILON;
+                    && (next_lane - anchor_lane).abs() < f64::EPSILON
+                    && row_delta.abs() < 0.25;
                 if at_home && !map_bool(gesture_value, "moved") {
                     return None;
                 }
                 set_map_bool(gesture_value, "moved", true);
-                if self.move_mouse_delta {
+                if self.move_mouse_delta && !bypass_snap {
                     // A snapped note sits still while the pointer travels;
                     // re-sending the same position would make the host redo
                     // a whole edit frame per mouse move for nothing.
@@ -4592,6 +4690,8 @@ impl TimelineView {
                     ("anchor-id", anchor_id),
                     ("start", Value::Number(clamped_start)),
                     ("lane", Value::Number(next_lane)),
+                    ("row-delta", Value::Number(row_delta)),
+                    ("copy", Value::Bool(copy)),
                 ]))
             }
             Some(Value::Keyword(kind)) if kind == "resize-end" => {
@@ -4601,7 +4701,13 @@ impl TimelineView {
                     .get("anchor-end")
                     .and_then(as_number)
                     .unwrap_or(item.end);
-                let next_time = if self.resize_direction_lock {
+                let next_time = if bypass_snap {
+                    let raw_time_offset = gesture
+                        .get("raw-time-offset")
+                        .and_then(as_number)
+                        .unwrap_or(0.0);
+                    raw_time - raw_time_offset
+                } else if self.resize_direction_lock {
                     self.direction_locked_resize_end(
                         raw_time,
                         gesture_value,
@@ -4627,6 +4733,7 @@ impl TimelineView {
                     ("time", Value::Number(next_time)),
                     ("duration", Value::Number(next_time - item.start)),
                     ("duration-delta", Value::Number(next_time - item.end)),
+                    ("stretch", Value::Bool(modifiers.contains(KeyModifiers::SHIFT))),
                 ]))
             }
             Some(Value::Keyword(kind)) if kind == "resize-start" => {
@@ -4636,16 +4743,23 @@ impl TimelineView {
                     .get("anchor-start")
                     .and_then(as_number)
                     .unwrap_or(item.start);
-                let next_time = self
-                    .resize_start_for_drag(
+                let next_time = if bypass_snap {
+                    let raw_time_offset = gesture
+                        .get("raw-time-offset")
+                        .and_then(as_number)
+                        .unwrap_or(0.0);
+                    raw_time - raw_time_offset
+                } else {
+                    self.resize_start_for_drag(
                         raw_time,
                         current_resize_time,
                         gesture_value,
                         &gesture,
                         anchor_start,
                     )?
-                    .max(0.0)
-                    .min(item.end - self.minimum_duration());
+                }
+                .max(0.0)
+                .min(item.end - self.minimum_duration());
                 Some(action_map(vec![
                     ("type", keyword(":resize-item-absolute")),
                     ("id", id.clone()),
@@ -4931,12 +5045,26 @@ impl TimelineView {
         local_row: f32,
         gesture: Option<&Value>,
     ) -> Option<Value> {
+        self.handle_pointer_up_with_modifiers(local_col, local_row, gesture, KeyModifiers::NONE)
+    }
+
+    fn handle_pointer_up_with_modifiers(
+        &self,
+        local_col: f32,
+        local_row: f32,
+        gesture: Option<&Value>,
+        modifiers: KeyModifiers,
+    ) -> Option<Value> {
         let raw_time = self.time_at_col(local_col);
         let current_resize_time = self.snap_resize_time(raw_time);
         let current_marquee_time = raw_time;
         let current_lane = self.lane_at_row(local_row);
         let gesture = get_map(gesture?)?;
         match gesture.get("kind") {
+            Some(Value::Keyword(kind)) if kind == "slip" => Some(action_map(vec![
+                ("type", keyword(":finish-slip-item")),
+                ("id", gesture.get("id")?.clone()),
+            ])),
             Some(Value::Keyword(kind)) if kind == "fade" => Some(action_map(vec![
                 ("type", keyword(":finish-fade-item")),
                 ("id", gesture.get("id")?.clone()),
@@ -5002,6 +5130,8 @@ impl TimelineView {
                 ("type", keyword(":finish-move-items")),
                 ("ids", gesture.get("ids")?.clone()),
                 ("anchor-id", gesture.get("anchor-id")?.clone()),
+                ("row-delta", Value::Number(marquee_row_delta(&gesture, local_row))),
+                ("copy", Value::Bool(modifiers.contains(KeyModifiers::ALT))),
             ])),
             Some(Value::Keyword(kind)) if kind == "resize-end" || kind == "resize-start" => {
                 Some(action_map(vec![
@@ -5286,6 +5416,10 @@ fn marquee_from_item_body(gesture: &HashMap<String, Value>) -> bool {
 ///
 /// Both rows are already scroll-adjusted (`scroll::event_content_row`), so the
 /// difference is free of any scroll the container did mid-drag.
+fn snap_bypassed(modifiers: KeyModifiers) -> bool {
+    modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL)
+}
+
 fn marquee_row_delta(gesture: &HashMap<String, Value>, local_row: f32) -> f64 {
     // A gesture map without a start row cannot say how far the pointer
     // travelled; report no travel rather than the raw row.
@@ -5798,6 +5932,8 @@ fn parse_item_content(value: &Value) -> Option<TimelineItemContent> {
             offset: number("offset").unwrap_or(0.0).max(0.0),
             span: number("span").filter(|span| *span > 0.0)?,
             loop_window,
+            gain: number("gain").map_or(1.0, |g| (g as f32).max(0.0)),
+            reversed: matches!(map.get("reversed"), Some(Value::Bool(true))),
         });
     }
     if let Some(Value::List(entries)) = map.get("curve") {
@@ -11691,9 +11827,11 @@ mod tests {
             offset: 0.25,
             span: 4.0,
             loop_window: Some((0.25, 0.75)),
+            gain: 1.0,
+            reversed: false,
         };
         assert_eq!(looping.cycle(), Some((0.125, 0.0, true)), "eight half-second repeats");
-        let one_shot = TimelineItemContent::Waveform { sample, channels: None, offset: 0.0, span: 1.0, loop_window: None };
+        let one_shot = TimelineItemContent::Waveform { sample, channels: None, offset: 0.0, span: 1.0, loop_window: None, gain: 1.0, reversed: false };
         assert_eq!(one_shot.cycle(), None);
     }
 
@@ -11744,5 +11882,78 @@ mod tests {
         assert_eq!(window(&trimmed), (2.0, 1.0), "the start edge skips the audio under it");
         let moved = TimelineView::build(&props(1.0, 10.0), rect, None);
         assert_eq!(window(&moved), (1.0, 2.0), "a move carries the audio unchanged");
+    }
+
+    #[test]
+    fn move_and_resize_support_snap_bypass_copy_cross_track_and_slip() {
+        crate::audio::sample::SampleBuffer::from_pcm(
+            std::path::PathBuf::from("gesture-p1-test"),
+            48_000,
+            1,
+            vec![0.25; 48_000 * 4],
+        )
+        .register();
+        let rect = Rect { row: 0.0, col: 0.0, width: 32.0, height: 4.0 };
+        let props = HashMap::from([
+            (
+                "items".to_string(),
+                list_value_raw(vec![map_value_raw(vec![
+                    ("id", number_value(9.0)),
+                    ("start", number_value(4.0)),
+                    ("end", number_value(8.0)),
+                    (
+                        "content",
+                        map_value_raw(vec![
+                            ("sample", Value::String("gesture-p1-test".to_string())),
+                            ("offset", number_value(0.5)),
+                            ("span", number_value(2.0)),
+                            ("gain", number_value(0.5)),
+                        ]),
+                    ),
+                ])]),
+            ),
+            ("view-duration".to_string(), number_value(32.0)),
+            ("snap".to_string(), number_value(4.0)),
+            ("title-bar-height".to_string(), number_value(1.0)),
+            ("header-height".to_string(), number_value(0.0)),
+            ("sidebar-width".to_string(), number_value(0.0)),
+            ("move-snap-mode".to_string(), keyword_value("alignment-helper")),
+            ("resize-snap-mode".to_string(), keyword_value("alignment-helper")),
+        ]);
+        let view = TimelineView::from_props(&props, rect);
+        // Waveform gain parsed from :content.
+        match view.items[0].content.as_ref() {
+            Some(TimelineItemContent::Waveform { gain, .. }) => assert!((*gain - 0.5).abs() < 1e-6),
+            _ => panic!("expected waveform content"),
+        }
+
+        // Cmd+drag move bypasses grid snap, survives leaving the lane vertically,
+        // and reports :row-delta + :copy when Alt is also held.
+        let gesture = view.begin_gesture_with_modifiers(5.0, 0.5, KeyModifiers::NONE).expect("move gesture");
+        let action = view
+            .handle_pointer_drag_with_modifiers(5.3, 6.5, Some(&gesture), KeyModifiers::SUPER | KeyModifiers::ALT)
+            .expect("unsnapped cross-track copy move");
+        let Value::Map(map) = action else { panic!("expected action map") };
+        assert_eq!(map["type"].borrow().clone(), keyword(":move-items-absolute"));
+        let start = as_number(&map["start"].borrow()).unwrap();
+        assert!((start - 4.3).abs() < 1e-6, "snap bypassed: got {start}");
+        assert!((as_number(&map["row-delta"].borrow()).unwrap() - 6.0).abs() < 1e-6);
+        assert_eq!(map["copy"].borrow().clone(), Value::Bool(true));
+
+        // Opt+Cmd drag on a waveform item body emits :slip-item and :finish-slip-item.
+        let slip = view
+            .begin_gesture_with_modifiers(6.0, 2.5, KeyModifiers::ALT | KeyModifiers::SUPER)
+            .expect("slip gesture");
+        let slip_evt = view
+            .handle_pointer_drag_with_modifiers(7.25, 2.5, Some(&slip), KeyModifiers::ALT | KeyModifiers::SUPER)
+            .expect("slip drag");
+        let Value::Map(slip_map) = slip_evt else { panic!("expected slip map") };
+        assert_eq!(slip_map["type"].borrow().clone(), keyword(":slip-item"));
+        assert!((as_number(&slip_map["delta-beats"].borrow()).unwrap() - 1.25).abs() < 1e-6);
+        let done = view
+            .handle_pointer_up_with_modifiers(7.25, 2.5, Some(&slip), KeyModifiers::ALT | KeyModifiers::SUPER)
+            .expect("slip finish");
+        let Value::Map(done_map) = done else { panic!("expected finish slip map") };
+        assert_eq!(done_map["type"].borrow().clone(), keyword(":finish-slip-item"));
     }
 }

@@ -1,6 +1,6 @@
 mod agent;
 mod arrangement;
-mod audio_tracks;
+pub(crate) mod audio_tracks;
 pub(crate) mod content_reload;
 pub(crate) mod audio_settings;
 pub(crate) mod customize;

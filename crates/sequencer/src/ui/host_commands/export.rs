@@ -150,6 +150,8 @@ pub(super) fn handle(
                         sample_rate: rate,
                         tail_seconds: tail,
                         selection,
+                        target: sequencer::bounce::BounceTarget::Master,
+                        audio_store_dir: Some(app.audio_store_dir()),
                     },
                 )
                 .map_err(|e| e.to_string())?;

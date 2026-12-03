@@ -13,8 +13,22 @@ pub mod job;
 mod error;
 mod dynamics;
 mod session;
+mod tap;
 pub use error::{ExportError, ExportStage};
 pub use plan::{BouncePlan, BouncePhase, BounceProgress, render_to_wav};
+
+/// Signal tap point for an offline bounce (docs/audio-tracks-daw-parity-spec.md §5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum BounceTarget {
+    #[default]
+    Master,
+    /// One track's output: post-FX (`pdc_id`, default — never includes a parent
+    /// group bus's effects) or pre-FX (`voice_sum_id`/`voice_sum_r_id`).
+    Track { index: usize, pre_fx: bool },
+    /// One group bus's post-FX output (`bus_node_ids[b].pdc_id`), baking the
+    /// group's insert FX chain while staying pre-aux-sends.
+    Group { bus_id: u64 },
+}
 
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};

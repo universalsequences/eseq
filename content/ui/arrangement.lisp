@@ -53,6 +53,15 @@
         arr-placement
         arr-scene-menu
         arr-pattern-menu
+        arr-audio-menu
+        arr-audio-rename
+        open-audio-menu
+        audio-toggle-mute-selected
+        audio-toggle-reverse-selected
+        audio-consolidate-selected
+        audio-nudge-selected
+        begin-audio-rename
+        finish-audio-rename
         track-row-pitch
         collapsed-lane-height
         lane-height-for
@@ -281,6 +290,24 @@
           (clip clip :default nil)
           ;; The rack member item under the pointer when no clip is.
           (rack-item :any :default nil)))
+
+;; An audio lane's right-click context menu: its track, the beat it opened at,
+;; and the audio region under the pointer (nil: empty lane).
+(def-kind arr-audio-menu
+  :key ()
+  :state ((open false)
+          (at :point :default nil)
+          (track track :default nil)
+          (time 0)
+          (region :any :default nil)))
+
+;; Rename modal for an audio region.
+(def-kind arr-audio-rename
+  :key ()
+  :state ((open false)
+          (cid -1)
+          (draft "")
+          (placeholder "")))
 
 ;; The narrowest view, in beats: a sixteenth of a beat across the whole lane
 ;; (Ableton zooms to a few ms), so grid-quantized moves and trims — the grid
@@ -545,7 +572,7 @@
 ;; Fixed width for the composed seqv-track-header column so every lane's time
 ;; axis starts at the same x; the scene lane leads with a spacer of the same
 ;; width (spec 4.2: the per-track sidebar role is played by the header).
-(def header-width 30.0)
+(def header-width 34.0)
 
 ;; Whether lane i is within lanes a..b (inclusive, either order).
 (def lane-in? (i a b)
@@ -2156,6 +2183,7 @@
 
 (def open-placement-menu (i event)
   (set! arr-scene-menu.open false)
+  (set! arr-audio-menu.open false)
   (cancel-placement)
   (let ((t (track i))
         (at (pointer-time event)))
@@ -2718,50 +2746,88 @@
   (when (audio-select i event)
     (eseq.seq-panels/seq-open-arrangement-piano-roll-bottom-for-track i)))
 
+;; The audio track an audio region drag lands on, given vertical travel
+;; `row-delta` from lane i: stays on source lane i whenever the pointer is over
+;; a non-audio row.
+(def audio-drag-target (i row-delta)
+  (let ((delta (or row-delta 0)))
+    (if (< (abs delta) 0.25)
+      i
+      (let ((other (region-other-track i delta)))
+        (if (and (>= other 0) (audio-track? (track other))) other i)))))
+
 (def audio-move-ghost (i event)
   (let ((r (find-audio-region i (get event :anchor-id)))
-        (start (max 0 (get event :start))))
+        (start (max 0 (get event :start)))
+        (target (audio-drag-target i (get event :row-delta)))
+        (copy (= (get event :copy) true)))
     (if (= r nil)
-      (set! arr-drag.track nil)
+      (do
+        (set! arr-drag.track nil)
+        (set! arr-drop.lane -1))
       (do
         (set! arr-drag.track
-          (dict :kind :audio-move :track i :id r.cid :ids (real-region-ids i (get event :ids)) :start start))
-        (ghost-clip! i 1 r.cid start)))))
+          (dict :kind :audio-move :track i :target target :copy copy
+            :id r.cid :ids (real-region-ids i (get event :ids)) :start start))
+        (if (and (= target i) (not copy))
+          (do
+            (set! arr-drop.lane -1)
+            (ghost-clip! i 1 r.cid start))
+          (do
+            (clear-ghost!)
+            (set! arr-drop.lane target)
+            (set! arr-drop.start start)
+            (set! arr-drop.end (+ start (- r.end r.start)))
+            (set! arr-drop.sample -1)))))))
 
-(def audio-move-finish (i)
+(def audio-move-finish (i event)
   (let ((drag arr-drag.track)
         (mine (and drag (= (get drag :kind) :audio-move) (= (get drag :track) i)))
         (r (when mine (find-audio-region i (get drag :id)))))
     (set! arr-drag.track nil)
+    (set! arr-drop.lane -1)
     (clear-region-ghost!)
-    (unless (or (= r nil) (= (get drag :start) r.start))
-      (let ((ids (get drag :ids))
-            (delta (- (get drag :start) r.start)))
-        (if (> (len ids) 1)
-          ;; A multi-selection moves together; it stays selected, and its
-          ;; span moves with it.
-          (let ((span (audio-span i ids)))
-            (host-command "audio-regions-move" (dict :ids ids :delta delta))
-            (select-region! (track i) (track i)
-              (+ delta (get span :start)) (+ delta (get span :end))))
-          (do
-            (host-command "audio-region-move" (dict :id r.cid :start (get drag :start)))
-            ;; The selected span follows the region to where it landed.
-            (select-region! (track i) (track i) (get drag :start) (+ (get drag :start) (- r.end r.start)))))))))
+    (unless (= r nil)
+      (let ((target (if (= (get event :row-delta) nil)
+                      (or (get drag :target) i)
+                      (audio-drag-target i (get event :row-delta))))
+            (copy (if (= (get event :copy) nil)
+                    (= (get drag :copy) true)
+                    (= (get event :copy) true)))
+            (start (get drag :start))
+            (ids (get drag :ids)))
+        (unless (and (= target i) (not copy) (= start r.start))
+          (let ((delta (- start r.start)))
+            (if (> (len ids) 1)
+              ;; A multi-selection moves (or copies) together; its span follows.
+              (let ((span (audio-span i ids)))
+                (host-command "audio-regions-move"
+                  (dict :ids ids :delta delta :track target :copy copy))
+                (select-region! (track target) (track target)
+                  (+ delta (get span :start)) (+ delta (get span :end))))
+              (do
+                (host-command "audio-region-move"
+                  (dict :id r.cid :start start :track target :copy copy))
+                ;; The selected span follows the region to where it landed.
+                (select-region! (track target) (track target)
+                  start (+ start (- r.end r.start)))))))))))
 
 (def audio-resize-ghost (i event)
   (let ((edge (if (= (get event :edge) :start) :start :end))
-        (id (get event :id)))
+        (id (get event :id))
+        (stretch (and (= edge :end) (if (get event :stretch) true false))))
     (set! arr-drag.track
-      (dict :kind :audio-resize :track i :id id :edge edge :time (get event :time)))
+      (dict :kind :audio-resize :track i :id id :edge edge :time (get event :time) :stretch stretch))
     (ghost-clip! i (if (= edge :start) 2 3) (if (= id nil) -1 id) (get event :time))))
 
 ;; An edge dragged past the other one deletes the region, as for clips.
+;; Shift+drag on a warped region's right edge stretches `sample-bpm` to fit.
 (def audio-resize-finish (i)
   (let ((drag arr-drag.track)
         (mine (and drag (= (get drag :kind) :audio-resize) (= (get drag :track) i)))
         (r (when mine (find-audio-region i (get drag :id))))
-        (time (when mine (max 0 (get drag :time)))))
+        (time (when mine (max 0 (get drag :time))))
+        (stretch (when mine (get drag :stretch))))
     (set! arr-drag.track nil)
     (clear-ghost!)
     (unless (= r nil)
@@ -2770,7 +2836,9 @@
         (if (>= start end)
           (audio-delete i (list r.cid))
           (unless (and (= start r.start) (= end r.end))
-            (host-command "audio-region-resize" (dict :id r.cid :start start :end end))))))))
+            (if (and stretch r.warp (= (get drag :edge) :end))
+              (host-command "audio-region-resize" (dict :id r.cid :start start :end end :stretch true))
+              (host-command "audio-region-resize" (dict :id r.cid :start start :end end)))))))))
 
 (def audio-delete (i ids)
   (let ((ids (real-region-ids i ids)))
@@ -2873,7 +2941,9 @@
         ;; loop-start/-end are 0 (no loop) unless the region loops.
         :content (when r.loaded
                    (dict :sample r.sample :offset r.offset :span r.span
-                     :loop-start r.loop-start :loop-end r.loop-end))
+                     :loop-start r.loop-start :loop-end r.loop-end
+                     :gain (pow 10 (/ r.gain 20))
+                     :reversed r.reversed))
         ;; Fade and crossfade handles (beats), dragged as :fade-item.
         :fades (dict :in r.fade-in-beats :out r.fade-out-beats
                  :in-curve r.fade-in-curve :out-curve r.fade-out-curve
@@ -2899,7 +2969,12 @@
       :move-items-absolute
       (audio-move-ghost i event)
       :finish-move-items
-      (audio-move-finish i)
+      (audio-move-finish i event)
+      :slip-item
+      (host-command "audio-region-slip"
+        (dict :id (get event :id) :delta (get event :delta-beats) :live true))
+      :finish-slip-item
+      (host-command "audio-region-slip-end" (dict :id (get event :id)))
       :resize-item-absolute
       (audio-resize-ghost i event)
       :finish-resize-items
@@ -2930,6 +3005,274 @@
       (region-commit (region-from-event i event))
       ;; Background double-clicks create nothing: there is no empty audio.
       _ nil)))
+
+;; ── Audio clip shortcuts & context menu (docs/audio-tracks-daw-parity-spec.md §6) ──
+
+(def selected-audio-ids ()
+  (let ((i arr-select.lane))
+    (if (and (>= i 0) (audio-track? (track i)))
+      (real-region-ids i arr-select.clips)
+      '())))
+
+;; Audio regions on lane `i` overlapping `[start, end)`.
+(def audio-regions-in-span (i start end)
+  (filter |r| (and (> r.end start) (< r.start end)) (audio-regions i)))
+
+;; True when `song.region` is active and covers lane `i` at beat `at`.
+(def audio-in-time-selection? (i at)
+  (let ((sel song.region))
+    (and (not (= sel nil))
+         (> sel.end sel.start)
+         (lane-in? i (region-lane-a sel) (region-lane-b sel))
+         (>= at sel.start)
+         (<= at sel.end))))
+
+;; Regions currently targeted by clip-level shortcuts (`0`, `r`): explicit
+;; clip selection first, else every audio region covered by `song.region`.
+(def selected-audio-regions ()
+  (let ((ids (selected-audio-ids))
+        (i arr-select.lane))
+    (if (not (empty? ids))
+      (filter |r| (not (= r nil)) (map |id| (find-audio-region i id) ids))
+      (let ((sel song.region))
+        (if (and (not (= sel nil)) (> sel.end sel.start))
+          (let ((a (region-lane-a sel))
+                (b (region-lane-b sel))
+                (covered (filter |t| (and (audio-track? t) (lane-in? t.index a b)) (tracks))))
+            (reduce |acc t| (append acc (audio-regions-in-span t.index sel.start sel.end)) '() covered))
+          '())))))
+
+;; Toggle mute on all selected audio regions (`0` key or context menu). If every
+;; selected region is already muted, unmute them all; otherwise mute them all.
+(def audio-toggle-mute-selected ()
+  (let ((rs (selected-audio-regions)))
+    (if (empty? rs)
+      false
+      (let ((ids (map |r| r.cid rs))
+            (all-muted (reduce |acc r| (and acc r.muted) true rs)))
+        (host-command "audio-region-set" (dict :ids ids :muted (not all-muted)))
+        true))))
+
+;; Toggle reverse on all selected audio regions (`r` key or context menu).
+(def audio-toggle-reverse-selected ()
+  (let ((rs (selected-audio-regions)))
+    (if (empty? rs)
+      false
+      (let ((ids (map |r| r.cid rs))
+            (all-rev (reduce |acc r| (and acc r.reversed) true rs)))
+        (host-command "audio-region-set" (dict :ids ids :reversed (not all-rev)))
+        true))))
+
+;; Consolidate (`Cmd+J`) selected audio regions or the swept time selection on
+;; covered audio tracks into one merged clip.
+(def audio-consolidate-selected ()
+  (let ((r song.region))
+    (if (and (not (= r nil)) (> r.end r.start))
+      (let ((a (region-lane-a r))
+            (b (region-lane-b r))
+            (covered (filter |t| (and (audio-track? t) (lane-in? t.index a b)) (tracks)))
+            (idxs (map |t| t.index covered)))
+        (if (empty? idxs)
+          false
+          (do
+            (host-command "audio-consolidate" (dict :tracks idxs :start r.start :end r.end))
+            true)))
+      (let ((ids (selected-audio-ids)))
+        (if (empty? ids)
+          false
+          (do
+            (host-command "audio-consolidate" (dict :ids ids))
+            true))))))
+
+;; Nudge selected audio regions left (`dir` = -1) or right (`dir` = +1) by
+;; `step` beats (default 1/16 beat = 0.25), clamping at beat 0.
+(def audio-nudge-selected (dir step)
+  (let ((ids (selected-audio-ids))
+        (i arr-select.lane))
+    (if (empty? ids)
+      false
+      (let ((span (audio-span i ids))
+            (raw (* dir (or step 0.25)))
+            (delta (max (- 0 (get span :start)) raw)))
+        (unless (= delta 0)
+          (host-command "audio-regions-move" (dict :ids ids :delta delta))
+          (select-region! (track i) (track i)
+            (+ delta (get span :start)) (+ delta (get span :end))))
+        true))))
+
+(def begin-audio-rename (r)
+  (set! arr-audio-menu.open false)
+  (when (not (= r nil))
+    (set! arr-audio-rename.cid r.cid)
+    (set! arr-audio-rename.draft r.name)
+    (set! arr-audio-rename.placeholder r.name)
+    (set! arr-audio-rename.open true)))
+
+(def finish-audio-rename (commit)
+  (let ((cid arr-audio-rename.cid))
+    (when (and commit (>= cid 0))
+      (host-command "audio-region-set" (dict :id cid :name arr-audio-rename.draft)))
+    (set! arr-audio-rename.open false)
+    (set! arr-audio-rename.cid -1)
+    (set! arr-audio-rename.draft "")))
+
+(def audio-rename-modal ()
+  (let ((open arr-audio-rename.open))
+    (modal :key "arr-audio-rename-modal" :is-open open
+      :on-close (lambda () (finish-audio-rename false))
+      :title "Rename Audio Clip"
+      :width-px 460 :height-px 220
+      (if open
+        (v-stack :width :fill :height :fill :gap 0.6
+          (v-stack :width :fill :gap 0.3
+            (label "Name" :bg :transparent :font-size 11)
+            (text-input :key "arr-audio-rename-input" :width :fill :height 1.35 :font-size 11
+              :value arr-audio-rename.draft
+              :placeholder arr-audio-rename.placeholder
+              :auto-focus true
+              :select-all-on-focus true
+              :on-change (lambda (v) (set! arr-audio-rename.draft v))
+              :on-submit (lambda () (finish-audio-rename true))
+              :on-cancel (lambda () (finish-audio-rename false))))
+          (label "Leave blank to restore the source file name."
+            :key "arr-audio-rename-hint" :bg :transparent :font-size 10.5 :color :dim :flex 1)
+          (h-stack :width :fill :gap 0.8 :align :center
+            (box :height 0 :flex 1)
+            (button "Cancel" :key "arr-audio-rename-cancel" :variant :ghost
+              :on-click |event| (finish-audio-rename false))
+            (button "Rename" :key "arr-audio-rename-commit"
+              :on-click |event| (finish-audio-rename true))))
+        (nothing)))))
+
+(def open-audio-menu (i event)
+  (set! arr-scene-menu.open false)
+  (set! arr-pattern-menu.open false)
+  (cancel-placement)
+  (let ((t (track i))
+        (at (pointer-time event))
+        (in-time-sel (audio-in-time-selection? i at))
+        (r (first (filter |r| (and (<= r.start at) (> r.end at)) (audio-regions i)))))
+    ;; Keep an existing swept time selection or multi-clip selection intact
+    ;; when right-clicking inside it; only collapse to the single clicked clip
+    ;; when right-clicking outside the active selection.
+    (when (and (not (= r nil))
+               (not in-time-sel)
+               (not (and (= arr-select.lane i) (listed? r.cid arr-select.clips))))
+      (audio-select-one i (list r.cid) (dict :time at)))
+    (set! arr-audio-menu.track t)
+    (set! arr-audio-menu.time at)
+    (set! arr-audio-menu.region r)
+    (open-menu! arr-audio-menu event)))
+
+(def audio-context-menu ()
+  (let ((t arr-audio-menu.track)
+        (r arr-audio-menu.region)
+        (at arr-audio-menu.time)
+        (in-time-sel (and (listed? t (tracks)) (audio-in-time-selection? t.index at)))
+        (sel-region song.region))
+    (apply menu-of arr-audio-menu
+      (if (not (= r nil))
+        (let ((ids (if in-time-sel
+                     (let ((covered (map |c| c.cid
+                                      (audio-regions-in-span t.index sel-region.start sel-region.end))))
+                       (if (empty? covered) (list r.cid) covered))
+                     (let ((sel (selected-audio-ids)))
+                       (if (and (not (empty? sel)) (listed? r.cid sel)) sel (list r.cid)))))
+              (can-split (and (> at r.start) (< at r.end))))
+          (list
+            (menu-item (if r.muted "Unmute" "Mute") :key "arr-audio-menu-mute"
+              :shortcut "0"
+              :on-select |event|
+                (do
+                  (set! arr-audio-menu.open false)
+                  (host-command "audio-region-set" (dict :ids ids :muted (not r.muted)))))
+            (menu-item "Warp" :key "arr-audio-menu-warp"
+              :checked r.warp
+              :on-select |event|
+                (do
+                  (set! arr-audio-menu.open false)
+                  (host-command "audio-region-set" (dict :ids ids :warp (not r.warp)))))
+            (menu-item "Reverse" :key "arr-audio-menu-reverse"
+              :shortcut "R"
+              :checked r.reversed
+              :on-select |event|
+                (do
+                  (set! arr-audio-menu.open false)
+                  (host-command "audio-region-set" (dict :ids ids :reversed (not r.reversed)))))
+            (menu-item "Normalize (-0.3 dB)" :key "arr-audio-menu-normalize"
+              :on-select |event|
+                (do
+                  (set! arr-audio-menu.open false)
+                  (host-command "audio-regions-normalize" (dict :ids ids :target-db -0.3))))
+            (menu-item "Invert Polarity (Ø)" :key "arr-audio-menu-polarity"
+              :checked r.polarity-invert
+              :on-select |event|
+                (do
+                  (set! arr-audio-menu.open false)
+                  (host-command "audio-region-set"
+                    (dict :ids ids :polarity-invert (not r.polarity-invert)))))
+            (menu-item "Channel Mode" :key "arr-audio-menu-channel-mode"
+              (each (list (dict :id "stereo" :label "Stereo")
+                          (dict :id "mono" :label "Mono")
+                          (dict :id "left" :label "Left")
+                          (dict :id "right" :label "Right")
+                          (dict :id "swap" :label "Swap L/R")) |entry|
+                (menu-item (get entry :label) :key (str "arr-audio-menu-ch-" (get entry :id))
+                  :checked (= r.channel-mode (get entry :id))
+                  :on-select |event|
+                    (do
+                      (set! arr-audio-menu.open false)
+                      (host-command "audio-region-set"
+                        (dict :ids ids :channel-mode (get entry :id)))))))
+            (menu-item "Split Here" :key "arr-audio-menu-split"
+              :disabled (not can-split)
+              :on-select |event|
+                (do
+                  (set! arr-audio-menu.open false)
+                  (when can-split
+                    (host-command "audio-region-split" (dict :id r.cid :beat at)))))
+            (menu-item "Consolidate" :key "arr-audio-menu-consolidate"
+              :shortcut "Cmd+J"
+              :on-select |event|
+                (do
+                  (set! arr-audio-menu.open false)
+                  (if in-time-sel
+                    (audio-consolidate-selected)
+                    (host-command "audio-consolidate" (dict :ids ids)))))
+            (menu-item "Duplicate" :key "arr-audio-menu-duplicate"
+              :shortcut "Cmd+D"
+              :on-select |event|
+                (do
+                  (set! arr-audio-menu.open false)
+                  (host-command "audio-region-duplicate" (dict :id r.cid))))
+            (menu-item "Rename…" :key "arr-audio-menu-rename"
+              :on-select |event| (begin-audio-rename r))
+            (menu-item "Delete" :key "arr-audio-menu-delete"
+              :shortcut "Backspace"
+              :on-select |event|
+                (do
+                  (set! arr-audio-menu.open false)
+                  (when (listed? t (tracks))
+                    (audio-delete t.index ids))))))
+        (append
+          (if in-time-sel
+            (list
+              (menu-item "Consolidate" :key "arr-audio-menu-consolidate"
+                :shortcut "Cmd+J"
+                :on-select |event|
+                  (do
+                    (set! arr-audio-menu.open false)
+                    (audio-consolidate-selected))))
+            '())
+          (list
+            (menu-item "Paste Here" :key "arr-audio-menu-paste"
+              :shortcut "Cmd+V"
+              :on-select |event|
+                (do
+                  (set! arr-audio-menu.open false)
+                  (when (listed? t (tracks))
+                    (set-cursor at t.index)
+                    (seq-song-region-paste at))))))))))
 
 (def track-lane (i t top?)
   (timeline
@@ -2987,7 +3330,7 @@
     :cursor-line-width track-cursor-width
     :placement-active (if (= (placement-target-source i) nil) 0 1)
     :placement-item (placement-item i)
-    :on-right-click |event| (unless (audio-track? t) (open-placement-menu i event))
+    :on-right-click |event| (if (audio-track? t) (open-audio-menu i event) (open-placement-menu i event))
     :drop-types (if (audio-track? t)
                   (list "sample" "transport-scene")
                   (list "transport-scene" (str "track-pattern-" t.tid)))
@@ -3835,6 +4178,10 @@
       (pattern-context-menu))
     (subtree :key "arr-rack-context-menu"
       (rack-context-menu))
+    (subtree :key "arr-audio-context-menu"
+      (audio-context-menu))
+    (subtree :key "arr-audio-rename-modal"
+      (audio-rename-modal))
     (subtree :key "arr-error-banner"
       (error-banner))
     ;; Sound palette overlay (takes spec 17.6): opened from a clip via the
@@ -3913,11 +4260,24 @@
 (def arrangement-region-copy-key () (song-region-copy))
 (def arrangement-region-paste-key () (song-region-paste))
 (def arrangement-region-duplicate-key () (song-region-duplicate))
+(def arrangement-audio-mute-key () (audio-toggle-mute-selected))
+(def arrangement-audio-reverse-key () (audio-toggle-reverse-selected))
+(def arrangement-audio-consolidate-key () (audio-consolidate-selected))
+(def arrangement-audio-nudge-left-key () (audio-nudge-selected -1 0.25))
+(def arrangement-audio-nudge-right-key () (audio-nudge-selected 1 0.25))
 
 ;; Edit > Copy/Paste/Duplicate reach a focused lane first; the lane widget
 ;; copies selected clips itself but refuses the keys for a swept time region
 ;; (no clip ids), which then arrive here through its :on-focus-key.
-(def lane-focus-key (key text) (song-region-key key))
+(def lane-focus-key (key text)
+  (match key
+    "0" (audio-toggle-mute-selected)
+    "r" (audio-toggle-reverse-selected)
+    "s-j" (audio-consolidate-selected)
+    "C-j" (audio-consolidate-selected)
+    "," (audio-nudge-selected -1 0.25)
+    "." (audio-nudge-selected 1 0.25)
+    _ (song-region-key key)))
 
 (define-mode "arrangement-mode" :read-only true :live-keys true
   :inherit "eseq.sequencer-keys/sequencer-keys")
@@ -3931,4 +4291,10 @@
 (mode-bind-key "arrangement-mode" "C-S-v" "arrangement-region-paste-key")
 (mode-bind-key "arrangement-mode" "s-d" "arrangement-region-duplicate-key")
 (mode-bind-key "arrangement-mode" "C-d" "arrangement-region-duplicate-key")
+(mode-bind-key "arrangement-mode" "s-j" "arrangement-audio-consolidate-key")
+(mode-bind-key "arrangement-mode" "C-j" "arrangement-audio-consolidate-key")
+(mode-bind-key "arrangement-mode" "0" "arrangement-audio-mute-key")
+(mode-bind-key "arrangement-mode" "r" "arrangement-audio-reverse-key")
+(mode-bind-key "arrangement-mode" "," "arrangement-audio-nudge-left-key")
+(mode-bind-key "arrangement-mode" "." "arrangement-audio-nudge-right-key")
 (set-buffer-mode-for "*arrangement*" "arrangement-mode")

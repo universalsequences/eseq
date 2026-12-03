@@ -2227,6 +2227,64 @@ impl Editor {
         })
     }
 
+    /// Build a widget drop event for an OS file drop (e.g. from macOS Finder)
+    /// landing on the deepest widget under `(precise_col, precise_row)` whose
+    /// `:drop-types` accepts `drag_type` (such as `"sample"`).
+    pub(super) fn dispatch_external_file_drop_at(
+        &self,
+        drag_type: &str,
+        paths: &[std::path::PathBuf],
+        content_col: u16,
+        content_row: u16,
+        precise_col: f32,
+        precise_row: f32,
+    ) -> Option<crate::widget_render::EventOutput> {
+        let first_path = paths.first()?;
+        let layout = self.runtime.current_layout.as_ref()?;
+        let local_col = precise_col - content_col as f32 + self.widget_layout_scroll_left();
+        let local_row = precise_row - content_row as f32 + self.total_scroll_top();
+        let (target, hit_row, hit_col) =
+            deepest_drop_target(layout, local_row, local_col, drag_type)?;
+        if target.widget_type == "patcher" {
+            return None;
+        }
+        let callback = target.props.get("on-drop")?.clone();
+        let mut payload_map = std::collections::HashMap::new();
+        payload_map.insert(
+            "path".to_string(),
+            std::rc::Rc::new(std::cell::RefCell::new(Value::String(
+                first_path.to_string_lossy().to_string(),
+            ))),
+        );
+        payload_map.insert(
+            "paths".to_string(),
+            std::rc::Rc::new(std::cell::RefCell::new(Value::List(
+                paths
+                    .iter()
+                    .map(|p| {
+                        std::rc::Rc::new(std::cell::RefCell::new(Value::String(
+                            p.to_string_lossy().to_string(),
+                        )))
+                    })
+                    .collect(),
+            ))),
+        );
+        payload_map.insert(
+            "type".to_string(),
+            std::rc::Rc::new(std::cell::RefCell::new(Value::String(drag_type.to_string()))),
+        );
+        Some(crate::widget_render::EventOutput {
+            callback,
+            args: vec![drop_event(
+                &target,
+                drag_type,
+                Value::Map(payload_map),
+                hit_col,
+                hit_row,
+            )],
+        })
+    }
+
     /// Apply a `grab-pointer` a handler asked for during the event just
     /// dispatched: the gesture in progress becomes a captured one (drags go
     /// to its widget instead of hit-testing across boxes) and, when asked,

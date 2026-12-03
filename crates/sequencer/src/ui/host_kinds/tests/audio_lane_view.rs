@@ -608,3 +608,255 @@ fn an_effect_edit_with_a_region_selected_locks_the_region() {
     assert!(f.h.app.audio_region_effect_locks(f.track, slot, param).is_empty());
     assert_eq!(f.h.eval_all("prm.has-locks"), Value::Bool(false));
 }
+
+#[test]
+fn audio_lane_supports_cross_track_copy_slip_mute_nudge_gain_and_context_menu() {
+    let mut f = fixture();
+    let target = f.h.app.add_audio_track().unwrap();
+    let wav = write_wav(f.dir.path(), "lead.wav", 48_000 * 4);
+    let id = f.h.app.audio_regions_drop(f.track, 4.0, &[wav]).unwrap()[0];
+    // Trim head by 2 beats so slip has room to pull earlier audio in.
+    f.h.app.audio_region_resize(id, 6.0, 12.0).unwrap();
+    // -6 dB gain -> visual waveform gain ~0.501.
+    f.h.app
+        .audio_region_update(
+            id,
+            sequencer::app::audio_tracks::AudioRegionPatch { gain_db: Some(-6.0), ..Default::default() },
+            false,
+        )
+        .unwrap();
+    audio_settle(&mut f.h);
+
+    // Visual clip gain passed in :content.
+    let items = f.h.lane_items(f.track);
+    let Some(Value::Map(content)) = items[0].get("content") else {
+        panic!("expected waveform content: {items:?}");
+    };
+    let gain = number(Some(&content["gain"].borrow()));
+    assert!((gain - 10f64.powf(-6.0 / 20.0)).abs() < 1e-3, "gain={gain}");
+
+    // Select, mute via `0` helper, unmute, and nudge right +0.25 beats.
+    f.h.eval(&format!(
+        "(eseq.arrangement/audio-lane-action {} (dict :type :select :ids (list {}) :time 6))",
+        f.track, id.0
+    ));
+    audio_settle(&mut f.h);
+    f.h.eval("(eseq.arrangement/audio-toggle-mute-selected)");
+    audio_settle(&mut f.h);
+    assert!(f.h.app.audio_region_views()[f.track][0].muted);
+    f.h.eval("(eseq.arrangement/audio-toggle-mute-selected)");
+    audio_settle(&mut f.h);
+    assert!(!f.h.app.audio_region_views()[f.track][0].muted);
+
+    f.h.eval("(eseq.arrangement/audio-nudge-selected 1 0.25)");
+    audio_settle(&mut f.h);
+    assert!((f.h.app.audio_region_views()[f.track][0].start_beat - 6.25).abs() < 1e-6);
+
+    // Slip edit shifts offset without changing start_beat/end_beat.
+    let before_offset = f.h.app.audio_region_views()[f.track][0].offset_seconds;
+    f.h.eval(&format!(
+        "(eseq.arrangement/audio-lane-action {} (dict :type :slip-item :id {} :delta-beats 0.5))",
+        f.track, id.0
+    ));
+    f.h.eval(&format!(
+        "(eseq.arrangement/audio-lane-action {} (dict :type :finish-slip-item :id {}))",
+        f.track, id.0
+    ));
+    audio_settle(&mut f.h);
+    let after_view = &f.h.app.audio_region_views()[f.track][0];
+    assert!((after_view.start_beat - 6.25).abs() < 1e-6);
+    assert!((after_view.offset_seconds - (before_offset - 0.25)).abs() < 1e-3);
+
+    // Cross-track Alt-drag copy onto `target` (row-delta +4 cells crosses down one lane).
+    f.h.eval(&format!(
+        "(eseq.arrangement/audio-lane-action {} (dict :type :move-items-absolute :anchor-id {} :ids (list {}) :start 8 :row-delta 4.0 :copy true))",
+        f.track, id.0, id.0
+    ));
+    f.h.eval(&format!(
+        "(eseq.arrangement/audio-lane-action {} (dict :type :finish-move-items :anchor-id {} :ids (list {}) :row-delta 4.0 :copy true))",
+        f.track, id.0, id.0
+    ));
+    audio_settle(&mut f.h);
+    assert_eq!(f.h.lane_items(f.track).len(), 1, "original remains on source track");
+    assert_eq!(f.h.lane_items(target).len(), 1, "copy landed on target audio track");
+    assert!((number(f.h.lane_items(target)[0].get("start")) - 8.0).abs() < 1e-6);
+
+    // Right-click opens audio context menu; rename updates region label.
+    f.h.eval(&format!(
+        "(eseq.arrangement/open-audio-menu {} (dict :sx -0.8 :x 10 :y 10))",
+        f.track
+    ));
+    audio_settle(&mut f.h);
+    assert_eq!(f.h.eval("(let ((m eseq.arrangement/arr-audio-menu)) m.open)"), Value::Bool(true));
+
+    f.h.eval(&format!(
+        "(let ((t (eseq.kinds/track {}))) (eseq.arrangement/begin-audio-rename (first t.audio-regions)))",
+        f.track
+    ));
+    f.h.eval(r#"(let ((rn eseq.arrangement/arr-audio-rename)) (set! rn.draft "Lead Take"))"#);
+    f.h.eval("(eseq.arrangement/finish-audio-rename true)");
+    audio_settle(&mut f.h);
+    assert_eq!(f.h.app.audio_region_views()[f.track][0].name, "Lead Take");
+}
+
+#[test]
+fn audio_clip_editor_and_lane_expose_reverse_normalize_polarity_and_channel_mode() {
+    let mut f = fixture();
+    let wav = write_wav(f.dir.path(), "vox.wav", 48_000 * 2);
+    let id = f.h.app.audio_regions_drop(f.track, 0.0, &[wav]).unwrap()[0];
+    audio_settle(&mut f.h);
+
+    // Open clip editor.
+    f.h.eval(&format!(
+        "(eseq.arrangement/audio-lane-action {} (dict :type :double-click-item :ids (list {}) :time 0))",
+        f.track, id.0
+    ));
+    audio_settle(&mut f.h);
+    audio_settle(&mut f.h);
+    for key in [
+        "audio-clip-reverse",
+        "audio-clip-audition",
+        "audio-clip-polarity",
+        "audio-clip-normalize",
+        "audio-clip-channel-mode",
+    ] {
+        assert!(f.h.has_widget_key("*piano-roll*", key), "missing widget {key}");
+    }
+
+    // Toggle reverse, polarity, and channel mode via host commands and verify lane + view updates.
+    f.h.eval("(eseq.audio-clip/toggle-reverse!)");
+    audio_settle(&mut f.h);
+    assert!(f.h.app.audio_region_views()[f.track][0].reversed);
+    let items = f.h.lane_items(f.track);
+    let Some(Value::Map(content)) = items[0].get("content") else {
+        panic!("expected waveform content");
+    };
+    assert_eq!(content["reversed"].borrow().clone(), Value::Bool(true));
+
+    let payload = f.h.eval_all(&format!(
+        r#"(dict :id {} :polarity-invert true :channel-mode "mono")"#,
+        id.0
+    ));
+    f.h.command("audio-region-set", payload);
+    audio_settle(&mut f.h);
+    let view = &f.h.app.audio_region_views()[f.track][0];
+    assert!(view.polarity_invert);
+    assert_eq!(view.channel_mode, sequencer::sequencer::ChannelMode::Mono);
+
+    let norm_payload = f.h.eval_all(&format!("(dict :id {} :target-db -0.3)", id.0));
+    f.h.command("audio-regions-normalize", norm_payload);
+    audio_settle(&mut f.h);
+    assert!(f.h.app.audio_region_views()[f.track][0].gain_db > 0.0);
+}
+
+#[test]
+fn audio_clip_editor_exposes_warp_controls_and_stretch_resize() {
+    let mut f = fixture();
+    let wav = write_wav(f.dir.path(), "break.wav", 48_000 * 2);
+    let id = f.h.app.audio_regions_drop(f.track, 0.0, &[wav]).unwrap()[0];
+    audio_settle(&mut f.h);
+
+    // Open clip editor.
+    f.h.eval(&format!(
+        "(eseq.arrangement/audio-lane-action {} (dict :type :double-click-item :ids (list {}) :time 0))",
+        f.track, id.0
+    ));
+    audio_settle(&mut f.h);
+    audio_settle(&mut f.h);
+    assert!(f.h.has_widget_key("*piano-roll*", "audio-clip-warp"));
+    assert!(!f.h.has_widget_key("*piano-roll*", "audio-clip-warp-controls"));
+
+    // Toggle Warp ON via clip editor helper -> reveals Beats mode controls.
+    f.h.eval("(eseq.audio-clip/toggle-warp!)");
+    audio_settle(&mut f.h);
+    audio_settle(&mut f.h);
+    assert!(f.h.app.audio_region_views()[f.track][0].warp_enabled);
+    for key in [
+        "audio-clip-warp-controls",
+        "audio-clip-warp-mode",
+        "audio-clip-warp-bpm",
+        "audio-clip-warp-half",
+        "audio-clip-warp-double",
+        "audio-clip-warp-preserve",
+        "audio-clip-warp-fill",
+        "audio-clip-warp-decay",
+    ] {
+        assert!(f.h.has_widget_key("*piano-roll*", key), "missing warp widget {key}");
+    }
+
+    // Switch to Re-Pitch mode -> hides Beats-only preserve/fill/decay controls.
+    let repitch = f.h.eval_all(&format!(r#"(dict :id {} :warp-mode "repitch")"#, id.0));
+    f.h.command("audio-region-set", repitch);
+    audio_settle(&mut f.h);
+    audio_settle(&mut f.h);
+    assert_eq!(
+        f.h.app.audio_region_views()[f.track][0].warp_mode,
+        sequencer::sequencer::WarpMode::Repitch
+    );
+    assert!(f.h.has_widget_key("*piano-roll*", "audio-clip-warp-bpm"));
+    assert!(!f.h.has_widget_key("*piano-roll*", "audio-clip-warp-preserve"));
+
+    // Shift+drag resize on timeline stretches sample_bpm instead of trimming.
+    let before_bpm = f.h.app.audio_region_views()[f.track][0].sample_bpm;
+    let before_end = f.h.app.audio_region_views()[f.track][0].end_beat;
+    f.h.eval(&format!(
+        "(eseq.arrangement/audio-lane-action {} (dict :type :resize-item-absolute :id {} :edge :end :time {} :stretch true))",
+        f.track,
+        id.0,
+        before_end * 2.0
+    ));
+    f.h.eval(&format!(
+        "(eseq.arrangement/audio-lane-action {} (dict :type :finish-resize-items :id {}))",
+        f.track, id.0
+    ));
+    audio_settle(&mut f.h);
+    let after = &f.h.app.audio_region_views()[f.track][0];
+    assert!((after.end_beat - before_end * 2.0).abs() < 1e-2);
+    assert!((after.sample_bpm - before_bpm * 2.0).abs() < 1.0);
+}
+
+#[test]
+fn audio_consolidate_merges_selected_regions_and_time_selection() {
+    let mut f = fixture();
+    let wav_a = write_wav(f.dir.path(), "c1.wav", 24_000);
+    let wav_b = write_wav(f.dir.path(), "c2.wav", 24_000);
+    let id_a = f.h.app.audio_regions_drop(f.track, 0.0, &[wav_a]).unwrap()[0];
+    let id_b = f.h.app.audio_regions_drop(f.track, 2.0, &[wav_b]).unwrap()[0];
+    audio_settle(&mut f.h);
+    assert_eq!(f.h.app.audio_region_views()[f.track].len(), 2);
+
+    // Sweep a time selection across both clips and right-click inside clip 1:
+    // the context menu must preserve the swept time selection instead of collapsing to 1 clip.
+    f.h.eval(&format!(
+        "(let ((t (eseq.kinds/track {}))) (eseq.kinds/select-region! t t 0.0 3.0))",
+        f.track
+    ));
+    audio_settle(&mut f.h);
+    f.h.eval(&format!(
+        "(eseq.arrangement/open-audio-menu {} (dict :time 0.5 :widget-x 20 :widget-y 20))",
+        f.track
+    ));
+    audio_settle(&mut f.h);
+    assert_eq!(
+        f.h.eval("(let ((s eseq.kinds/song)) (let ((r s.region)) (list r.start r.end)))"),
+        f.h.eval("(list 0.0 3.0)"),
+        "right-clicking inside a swept time selection must not collapse it"
+    );
+
+    // Consolidate via audio-consolidate host command (selected ids) and wait for worker.
+    let payload = f.h.eval_all(&format!("(dict :ids (list {} {}))", id_a.0, id_b.0));
+    f.h.command("audio-consolidate", payload);
+    for _ in 0..200 {
+        let done = f.h.app.poll_audio_consolidates();
+        if !done.is_empty() {
+            assert!(done[0].is_ok(), "{:?}", done[0]);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    audio_settle(&mut f.h);
+    let views = &f.h.app.audio_region_views()[f.track];
+    assert_eq!(views.len(), 1);
+    assert!((views[0].start_beat - 0.0).abs() < 1e-4);
+    assert!((views[0].end_beat - 3.0).abs() < 1e-4);
+}

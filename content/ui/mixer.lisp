@@ -38,7 +38,7 @@
                                  bank-tracks))
 (import eseq.view-kit :refer (open-menu! menu-of nothing listed? index-of prop-if bare-text palette-color-names
                               rgb-part color-rgba track-color-part find))
-(import eseq.kinds :refer (track tracks buses groups routes graphs selection master project
+(import eseq.kinds :refer (track tracks buses groups routes graphs selection master project song
                            delete-rack-clip!
                            mod-in-level mod-out-signal launch-cell! stop-track-cell! launch-rack-clip! silence-rack! save-rack-clip-as!
                            convert-rack-to-clips!))
@@ -1546,6 +1546,15 @@
   (set! strip-rename.track t)
   (set! strip-rename.group g))
 
+(def bounce-payload (t g mute-source pre-fx)
+  (let ((base (if g
+                (dict :group-id g.gid :mute-source mute-source)
+                (dict :track t.index :mute-source mute-source :pre-fx pre-fx)))
+        (r song.region))
+    (if (and (not (= r nil)) (> r.end r.start))
+      (merge base :start r.start :end r.end)
+      base)))
+
 (def track-context-menu-actions ()
   (let ((g strip-menu.group)
         (t strip-menu.track))
@@ -1553,12 +1562,19 @@
       (if (listed? g (groups))
         (append
           (if g.rack (rack-group-menu-actions g) group-menu-actions)
+          (list
+            (dict :id :bounce-to-audio :label "Bounce Group to Audio" :icon :export)
+            (dict :id :bounce-to-audio-mute :label "Bounce Group & Mute" :icon :export))
           (if g.rack (list collect-menu-action) (list))
           (list (color-menu-action g.color)))
         (list))
       (if (and t (listed? t (tracks)))
         (append
           track-menu-actions
+          (list
+            (dict :id :bounce-to-audio :label "Bounce to Audio Track" :icon :export)
+            (dict :id :bounce-to-audio-mute :label "Bounce to Audio & Mute" :icon :export)
+            (dict :id :bounce-to-audio-prefx :label "Bounce Pre-FX to Audio" :icon :export))
           (list collect-menu-action (color-menu-action t.color))
           (if t.group
             (list (dict :id :ungroup-track :label "Ungroup track" :icon :ungroup))
@@ -1577,6 +1593,9 @@
     (match (get action :id)
       :rename (begin-rename t g)
       :duplicate (duplicate-track t)
+      :bounce-to-audio (host-command "bounce-to-audio" (bounce-payload t g false false))
+      :bounce-to-audio-mute (host-command "bounce-to-audio" (bounce-payload t g true false))
+      :bounce-to-audio-prefx (host-command "bounce-to-audio" (bounce-payload t g false true))
       :set-color
       (if g
         (host-command "set-group-color" (dict :group-id g.gid :color (get action :color)))
@@ -1617,7 +1636,8 @@
 ;; clips, the modules a rack could own, its kit, grouping, colour. A rule
 ;; goes between two sections, so related rows read as one block.
 (def track-menu-sections
-  (list (list :move-sequencer-into-rack :detach-sequencer)
+  (list (list :bounce-to-audio :bounce-to-audio-mute :bounce-to-audio-prefx)
+        (list :move-sequencer-into-rack :detach-sequencer)
         (list :export-kit :kit-on :kit-off)
         (list :ungroup :ungroup-track :group)
         (list :collect :color-menu)))

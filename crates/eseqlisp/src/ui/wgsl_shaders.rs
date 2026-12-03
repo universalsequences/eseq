@@ -1040,6 +1040,7 @@ struct WaveformInstance {
     @location(12) selection_color: vec4<f32>,
     @location(13) bg_color: vec4<f32>,
     @location(14) border_color: vec4<f32>,
+    @location(15) gain: f32,
 };
 
 struct WaveformVaryings {
@@ -1047,8 +1048,8 @@ struct WaveformVaryings {
     @location(0) uv: vec2<f32>,
     // sample_start, sample_end, selection_start, selection_end
     @location(1) @interpolate(flat) ranges: vec4<f32>,
-    // aspect_ratio, playhead_position
-    @location(2) @interpolate(flat) misc: vec2<f32>,
+    // aspect_ratio, playhead_position, gain
+    @location(2) @interpolate(flat) misc: vec3<f32>,
     @location(3) @interpolate(flat) bucket_count: u32,
     // show_selection_start, show_selection_end, show_playhead, active_selection_start
     @location(4) @interpolate(flat) flags: vec4<i32>,
@@ -1084,7 +1085,7 @@ fn waveform_vert(
         inst.sample_range.y,
         inst.aspect_and_selection.y,
         inst.aspect_and_selection.z);
-    out.misc = vec2<f32>(inst.aspect_and_selection.x, inst.playhead_position);
+    out.misc = vec3<f32>(inst.aspect_and_selection.x, inst.playhead_position, inst.gain);
     out.bucket_count = inst.bucket_count;
     out.flags = vec4<i32>(
         inst.show_selection.x,
@@ -1212,7 +1213,7 @@ fn waveform_frag(input: WaveformVaryings) -> @location(0) vec4<f32> {
 
     let min_val = min(min_center, min(min_left, min_right));
     let max_val = max(max_center, max(max_left, max_right));
-    let amplitude = clamp(max(abs(min_val), abs(max_val)), 0.0, 1.0);
+    let amplitude = clamp(max(abs(min_val), abs(max_val)) * max(input.misc.z, 0.0), 0.0, 1.0);
     var y_min = 0.5 - amplitude * 0.5;
     var y_max = 0.5 + amplitude * 0.5;
 

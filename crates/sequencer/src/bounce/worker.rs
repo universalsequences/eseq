@@ -19,6 +19,8 @@ pub struct ExportOptions {
     /// Where to write what each track and bus measured during the render
     /// (see [`crate::mix_analysis::tap`]); `None` renders the master alone.
     pub analysis_path: Option<PathBuf>,
+    /// Signal tap point to capture (Master, Track, or Group bus).
+    pub target: BounceTarget,
 }
 
 pub(super) fn check_cancel_file(options: &ExportOptions, cancel: &BounceCancellation) -> io::Result<()> {
@@ -73,6 +75,7 @@ mod tests {
         let options = ExportOptions {
             project, destination: destination.clone(), sample_rate: 48_000,
             tail_seconds: 0.0, selection: None, replace: true, cancel_path: None, analysis_path: None,
+            target: BounceTarget::Master,
         };
         let error = export_project(&options, &BounceCancellation::default(),
             |_| panic!("invalid input must not render")).unwrap_err();
@@ -127,6 +130,7 @@ mod tests {
             let options = ExportOptions {
                 project: project_path, destination: destination.clone(), sample_rate: 48_000,
                 tail_seconds: 0.0, selection: None, replace: true, cancel_path: None, analysis_path: None,
+                target: BounceTarget::Master,
             };
             let error = export_project(&options, &BounceCancellation::default(), |_| {}).unwrap_err();
             assert_eq!(error.stage(), ExportStage::Preparation);
@@ -200,6 +204,7 @@ mod tests {
             replace: false,
             cancel_path: None,
             analysis_path: Some(analysis.clone()),
+            target: BounceTarget::Master,
         };
         export_project(&options, &BounceCancellation::default(), |_| {}).unwrap();
         let measured: serde_json::Value = serde_json::from_slice(&std::fs::read(&analysis).unwrap()).unwrap();
@@ -277,6 +282,7 @@ mod tests {
             replace: false,
             cancel_path: None,
             analysis_path: None,
+            target: BounceTarget::Master,
         };
         let summary = export_project(&options, &BounceCancellation::default(), |_| {}).unwrap();
         assert_eq!(summary.frames, 24_000);

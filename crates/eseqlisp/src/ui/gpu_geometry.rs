@@ -284,6 +284,7 @@ pub(crate) struct WaveformInstance {
     pub selection_color: [f32; 4],
     pub bg_color: [f32; 4],
     pub border_color: [f32; 4],
+    pub gain: f32,
 }
 
 impl WaveformInstance {
@@ -332,6 +333,7 @@ impl WaveformInstance {
             selection_color: primitive.selection_color.to_rgba(),
             bg_color: crate::ui::theme::BG().to_rgba(),
             border_color: crate::ui::theme::BORDER_INACTIVE().to_rgba(),
+            gain: primitive.gain.max(0.0),
         }
     }
 }
