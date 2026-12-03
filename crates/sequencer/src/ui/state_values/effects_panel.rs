@@ -13,20 +13,49 @@ pub(crate) struct EffectTableFields {
     pub(crate) mode: Option<String>,
     pub(crate) engine: Option<String>,
     pub(crate) data_key: Option<String>,
-    /// A Convolution Reverb's `ir-name`.
+    /// A Convolution Reverb or ConVerb's `ir-name`.
     pub(crate) ir_name: Option<String>,
+    /// ConVerb's IR metadata & waveform key.
+    pub(crate) ir_category: Option<String>,
+    pub(crate) ir_duration: Option<String>,
+    pub(crate) ir_waveform_key: Option<String>,
+    pub(crate) is_converb: bool,
 }
 
 impl EffectTableFields {
-    /// Whether an effect named `desc_name` has table fields.
+    /// Whether an effect named `desc_name` has table or IR fields.
     pub(crate) fn applies(desc_name: &str) -> bool {
-        use sequencer::effects::{conv_reverb, filter_table};
-        desc_name == filter_table::NAME || desc_name == conv_reverb::NAME
+        use sequencer::effects::{conv_reverb, converb, filter_table};
+        desc_name == filter_table::NAME
+            || desc_name == conv_reverb::NAME
+            || desc_name == converb::NAME
     }
 
-    /// The table fields of effect `desc_name` at graph node `node_id`.
+    /// The table / IR fields of effect `desc_name` at graph node `node_id`.
     pub(crate) fn of(desc_name: &str, node_id: i32) -> Self {
-        use sequencer::effects::{conv_reverb, filter_table};
+        use sequencer::effects::{conv_reverb, converb, filter_table};
+        if desc_name == converb::NAME {
+            let info = converb::ui_info_for(node_id);
+            let ir_name = info
+                .as_ref()
+                .map(|i| i.ir_name.clone())
+                .unwrap_or_else(|| "No IR".to_string());
+            let ir_category = info
+                .as_ref()
+                .map(|i| i.ir_category.clone())
+                .unwrap_or_else(|| "Factory".to_string());
+            let ir_duration = converb::ir_duration_label_for(node_id)
+                .unwrap_or_else(|| "100% / 0.00 s".to_string());
+            let ir_waveform_key = converb::waveform_key_for(node_id).unwrap_or_default();
+            return Self {
+                ir_name: Some(ir_name),
+                ir_category: Some(ir_category),
+                ir_duration: Some(ir_duration),
+                ir_waveform_key: Some(ir_waveform_key),
+                is_converb: true,
+                ..Self::default()
+            };
+        }
         if desc_name == conv_reverb::NAME {
             let ir_name = conv_reverb::ir_name_for(node_id).unwrap_or_else(|| "No IR".to_string());
             return Self {
@@ -49,12 +78,18 @@ impl EffectTableFields {
             data_key: (filter_table::prepared_table_for(node_id).is_some())
                 .then(|| filter_table::visualization_key(node_id)),
             ir_name: None,
+            ..Self::default()
         }
     }
 
     /// Whether these are a Filter Table's (it lists `table-options`).
     pub(crate) fn is_table(&self) -> bool {
         self.name.is_some()
+    }
+
+    /// Whether these are a ConVerb's (it lists `ir-options`).
+    pub(crate) fn is_converb(&self) -> bool {
+        self.is_converb
     }
 
 }

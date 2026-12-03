@@ -2,6 +2,8 @@ use crate::*;
 
 pub(super) const COMMANDS: &[&str] = &[
     "set-convolution-reverb-ir",
+    "set-converb-ir",
+    "step-converb-ir",
     "set-filter-table-source",
     "set-filter-table-mode",
     "set-filter-table-engine",
@@ -105,6 +107,69 @@ pub(super) fn handle(
     let ui_invalidations = ctx.shared.ui_invalidations.clone();
     let bus_state = ctx.shared.bus_state.clone();
     match name {
+        "set-converb-ir" => {
+            let path_or_ref = extract_string_from_payload(&payload, "ref")
+                .or_else(|| extract_path_from_payload(&payload));
+            let bus = extract_usize_from_payload(&payload, "bus");
+            let track = extract_usize_from_payload(&payload, "track");
+            let rack_slot = extract_usize_from_payload(&payload, "rack-slot");
+            let slot = extract_usize_from_payload(&payload, "slot");
+            match (slot, path_or_ref) {
+                (Some(slot), Some(path_or_ref)) => {
+                    match app.set_converb_ir_target(track, bus, rack_slot, slot, &path_or_ref) {
+                        Ok(display) => {
+                            fx_epoch.fetch_add(1, Ordering::Relaxed);
+                            ui_epoch.fetch_add(1, Ordering::Relaxed);
+                            if let (Some(_), Some(_)) = (track, rack_slot) {
+                                refresh_instrument_panel_reactive(&ui_epoch);
+                            } else {
+                                queue_effect_panel_tree_invalidation(
+                                    &ui_invalidations,
+                                    track,
+                                    bus,
+                                );
+                            }
+                            editor.handle_host_event(HostEvent::Status(format!(
+                                "Loaded IR: {display}"
+                            )));
+                        }
+                        Err(e) => editor.handle_host_event(HostEvent::Status(format!(
+                            "Error loading IR: {e}"
+                        ))),
+                    }
+                }
+                _ => editor.handle_host_event(HostEvent::Status(
+                    "set-converb-ir: need slot and path or ref".to_string(),
+                )),
+            }
+        }
+        "step-converb-ir" => {
+            let bus = extract_usize_from_payload(&payload, "bus");
+            let track = extract_usize_from_payload(&payload, "track");
+            let rack_slot = extract_usize_from_payload(&payload, "rack-slot");
+            let slot = extract_usize_from_payload(&payload, "slot");
+            let delta = extract_i32_from_payload(&payload, "delta").unwrap_or(1);
+            match slot {
+                Some(slot) => match app.step_converb_ir_target(track, bus, rack_slot, slot, delta) {
+                    Ok(display) => {
+                        fx_epoch.fetch_add(1, Ordering::Relaxed);
+                        ui_epoch.fetch_add(1, Ordering::Relaxed);
+                        if let (Some(_), Some(_)) = (track, rack_slot) {
+                            refresh_instrument_panel_reactive(&ui_epoch);
+                        } else {
+                            queue_effect_panel_tree_invalidation(&ui_invalidations, track, bus);
+                        }
+                        editor.handle_host_event(HostEvent::Status(format!("IR: {display}")));
+                    }
+                    Err(e) => editor.handle_host_event(HostEvent::Status(format!(
+                        "Error stepping IR: {e}"
+                    ))),
+                },
+                None => editor.handle_host_event(HostEvent::Status(
+                    "step-converb-ir: need slot".to_string(),
+                )),
+            }
+        }
         "set-convolution-reverb-ir" => {
             let path_str = extract_path_from_payload(&payload);
             // bus >= 0 means a bus effect; absent/-1 means a track effect.

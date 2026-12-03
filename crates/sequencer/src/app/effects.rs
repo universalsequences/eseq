@@ -1733,6 +1733,28 @@ impl App {
         slot_id: usize,
         desc: &EffectDescriptor,
     ) -> Result<i32, String> {
+        if desc.name == crate::effects::converb::NAME {
+            let pending = crate::effects::converb::create_pending_node(self.graph.sample_rate);
+            let name = CString::new(format!("builtin_fx_{}_converb", slot_id)).unwrap();
+            let state_bytes = pending.initial_state.len() * std::mem::size_of::<f32>();
+            let node_id = unsafe {
+                crate::audiograph::add_node(
+                    self.graph.lg.0,
+                    crate::effects::converb::converb_vtable(),
+                    state_bytes,
+                    name.as_ptr(),
+                    desc.input_channels as i32,
+                    desc.output_channels as i32,
+                    pending.initial_state.as_ptr() as *const std::os::raw::c_void,
+                    state_bytes,
+                )
+            };
+            if node_id < 0 {
+                return Err(format!("Failed to create built-in effect '{}'", desc.name));
+            }
+            crate::effects::converb::register_node(node_id, pending);
+            return Ok(node_id);
+        }
         let (vtable, state_size) = match desc.name.as_str() {
             "Filter" => (
                 crate::effects::filter::filter_vtable(),
@@ -2208,15 +2230,209 @@ impl App {
         reference: &str,
     ) -> Result<(), String> {
         if node_id == 0 {
-            return Err("Convolution Reverb node not live".to_string());
+            return Err("Convolution reverb node not live".to_string());
+        }
+        if crate::effects::converb::ir_ref_for(node_id).is_some() {
+            let (display, category) = Self::converb_ir_display_and_category(abs_path, reference);
+            crate::effects::converb::set_ir_from_path_sync(
+                node_id,
+                abs_path,
+                reference,
+                &display,
+                &category,
+            )?;
+            return Ok(());
         }
         let slots = crate::effects::conv_reverb::ir_slots_for(node_id)
-            .ok_or_else(|| "slot is not a Convolution Reverb".to_string())?;
+            .ok_or_else(|| "slot is not a Convolution Reverb or ConVerb".to_string())?;
         let ir = Arc::new(crate::effects::conv_reverb::prepare_ir(
             abs_path,
             self.graph.sample_rate,
         )?);
         self.apply_prepared_conv_reverb_ir_to_node(node_id, ir, reference, abs_path)
+    }
+
+    fn converb_ir_display_and_category(
+        abs_path: &std::path::Path,
+        reference: &str,
+    ) -> (String, String) {
+        if reference == crate::effects::converb::ir::DEFAULT_IR_REF {
+            return (
+                crate::effects::converb::ir::DEFAULT_IR_NAME.to_string(),
+                "Factory".to_string(),
+            );
+        }
+        let impulses_dir = crate::app_paths::app_paths().impulses_dir();
+        let catalog = crate::effects::converb::ir::scan_impulse_catalog(&impulses_dir);
+        if let Some(entry) = catalog
+            .iter()
+            .find(|e| e.reference == reference || e.path == abs_path)
+        {
+            return (entry.name.clone(), entry.category.clone());
+        }
+        let display = crate::sample_db::display_title_for_sample_path(abs_path)
+            .or_else(|| {
+                abs_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| reference.to_string());
+        (display, "User".to_string())
+    }
+
+    /// Synchronously apply a ConVerb slot's stored IR shape params (`ir attack`,
+    /// `ir decay`, `ir size`) to its live node (used after project restore / bounce).
+    pub(crate) fn sync_converb_shape_from_defaults(
+        &self,
+        node_id: i32,
+        desc: &EffectDescriptor,
+        defaults: &[f32],
+    ) {
+        if desc.name != crate::effects::converb::NAME || node_id == 0 {
+            return;
+        }
+        let read = |name: &str, fallback: f32| -> f32 {
+            desc.params
+                .iter()
+                .position(|p| p.name == name)
+                .and_then(|idx| defaults.get(idx).copied())
+                .unwrap_or(fallback)
+        };
+        let shape = crate::effects::converb::ir::IrShape {
+            attack_ms: read("ir attack", 0.0),
+            decay_s: read("ir decay", crate::effects::converb::ir::MAX_IR_DECAY_S),
+            size: read("ir size", 1.0),
+        };
+        crate::effects::converb::update_shape(node_id, shape, true);
+        let warp_enabled = read("warp", 0.0) >= 0.5;
+        let routing = read("routing", crate::effects::converb::ROUTE_PARALLEL).round() as i32;
+        crate::effects::converb::sync_latency_state(node_id, warp_enabled, routing);
+    }
+
+    /// Load a ConVerb IR by catalog reference (`"lexicon-300-rich-plate"`, `"impulse:<rel>"`),
+    /// sample stem, or filesystem path on a track, bus, or rack slot.
+    pub fn set_converb_ir_target(
+        &mut self,
+        track: Option<usize>,
+        bus: Option<usize>,
+        rack_slot: Option<usize>,
+        slot_idx: usize,
+        path_or_ref: &str,
+    ) -> Result<String, String> {
+        let (path, reference) = self.resolve_converb_ir_path_and_ref(path_or_ref)?;
+        if let Some(bus_idx) = bus {
+            self.set_conv_reverb_ir_bus(bus_idx, slot_idx, &path, &reference)?;
+        } else if let (Some(track_idx), Some(r_slot)) = (track, rack_slot) {
+            self.set_conv_reverb_ir_rack_slot(track_idx, r_slot, slot_idx, &path, &reference)?;
+        } else if let Some(track_idx) = track {
+            self.set_conv_reverb_ir(track_idx, slot_idx, &path, &reference)?;
+        } else {
+            return Err("ConVerb IR target requires a track or bus".to_string());
+        }
+        let (display, _) = Self::converb_ir_display_and_category(&path, &reference);
+        Ok(display)
+    }
+
+    /// Step to the previous (`delta < 0`) or next (`delta > 0`) IR in the factory catalog.
+    pub fn step_converb_ir_target(
+        &mut self,
+        track: Option<usize>,
+        bus: Option<usize>,
+        rack_slot: Option<usize>,
+        slot_idx: usize,
+        delta: i32,
+    ) -> Result<String, String> {
+        let impulses_dir = crate::app_paths::app_paths().impulses_dir();
+        let catalog = crate::effects::converb::ir::scan_impulse_catalog(&impulses_dir);
+        if catalog.is_empty() {
+            return Err("No impulse responses found in impulses library".to_string());
+        }
+        let node_id = if let Some(bus_idx) = bus {
+            self.buses
+                .get(bus_idx)
+                .and_then(|b| b.effect_slots.get(slot_idx))
+                .map(|s| s.node_id as i32)
+                .unwrap_or(0)
+        } else if let (Some(track_idx), Some(r_slot)) = (track, rack_slot) {
+            self.rack_slot_effect_snapshot(track_idx, r_slot)
+                .ok()
+                .and_then(|r| r.effect_slots.get(slot_idx).map(|s| s.node_id as i32))
+                .unwrap_or(0)
+        } else if let Some(track_idx) = track {
+            self.state
+                .pattern
+                .effect_chains
+                .get(track_idx)
+                .and_then(|c| c.get(slot_idx))
+                .map(|s| s.node_id.load(Ordering::Relaxed) as i32)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let cur_ref = crate::effects::converb::ir_ref_for(node_id).unwrap_or_default();
+        let cur_idx = catalog
+            .iter()
+            .position(|e| e.reference == cur_ref)
+            .unwrap_or(0);
+        let len = catalog.len() as isize;
+        let next_idx = (cur_idx as isize + delta as isize).rem_euclid(len) as usize;
+        let target = &catalog[next_idx];
+        self.set_converb_ir_target(track, bus, rack_slot, slot_idx, &target.reference)
+    }
+
+    pub fn resolve_converb_ir_path_and_ref(
+        &self,
+        path_or_ref: &str,
+    ) -> Result<(std::path::PathBuf, String), String> {
+        let trimmed = path_or_ref.trim();
+        if trimmed.is_empty() {
+            return Err("Empty IR reference".to_string());
+        }
+        if let Some(p) = crate::effects::converb::ir::resolve_catalog_ir_ref(trimmed) {
+            return Ok((p, trimmed.to_string()));
+        }
+        // Resolve portable browser/project sample refs (`samples/<hash>.wav`)
+        // against the configured sample library; absolute and other paths pass
+        // through unchanged.
+        let resolved = crate::app_paths::resolve_sample_ref(std::path::Path::new(trimmed));
+        if resolved.exists() && resolved.is_file() {
+            // 1. Inside the factory impulses dir -> store portable catalog ref.
+            let impulses_dir = crate::app_paths::app_paths().impulses_dir();
+            if let (Ok(canon_file), Ok(canon_dir)) =
+                (resolved.canonicalize(), impulses_dir.canonicalize())
+            {
+                if let Ok(rel) = canon_file.strip_prefix(&canon_dir) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let reference = if rel_str == "lexicon-300-rich-plate.wav" {
+                        crate::effects::converb::ir::DEFAULT_IR_REF.to_string()
+                    } else {
+                        format!("impulse:{rel_str}")
+                    };
+                    return Ok((canon_file, reference));
+                }
+            }
+            // 2. Inside the sample library dir -> store portable stem (e.g.
+            //    content hash) so saved projects resolve across machines/roots.
+            let samples_dir = crate::app_paths::app_paths().samples_dir();
+            if let (Ok(canon_file), Ok(canon_samples)) =
+                (resolved.canonicalize(), samples_dir.canonicalize())
+            {
+                if canon_file.starts_with(&canon_samples) {
+                    if let Some(stem) = canon_file.file_stem().and_then(|s| s.to_str()).map(str::to_string) {
+                        return Ok((canon_file, stem));
+                    }
+                }
+            }
+            // 3. External file (e.g. dropped from Finder) -> store absolute path.
+            let abs = resolved.canonicalize().unwrap_or(resolved);
+            let reference = abs.to_string_lossy().to_string();
+            return Ok((abs, reference));
+        }
+        if let Some(p) = self.resolve_sample_path_by_name(trimmed) {
+            return Ok((p, trimmed.to_string()));
+        }
+        Err(format!("Impulse response '{trimmed}' not found"))
     }
 
     pub(crate) fn apply_prepared_conv_reverb_ir_to_node(

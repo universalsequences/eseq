@@ -93,14 +93,18 @@ pub(super) fn device_modulator_meter(
 
 // ── effect tables ──────────────────────────────────────────────────────
 
-/// The effect table fields.
-const TABLE_KEYS: [FieldKey; 6] = [
+/// The effect table / IR fields.
+const TABLE_KEYS: [FieldKey; 10] = [
     f::DEVICE_TABLE_NAME,
     f::DEVICE_TABLE_OPTIONS,
     f::DEVICE_TABLE_MODE,
     f::DEVICE_TABLE_ENGINE,
     f::DEVICE_TABLE_DATA_KEY,
     f::DEVICE_IR_NAME,
+    f::DEVICE_IR_CATEGORY,
+    f::DEVICE_IR_DURATION,
+    f::DEVICE_IR_WAVEFORM_KEY,
+    f::DEVICE_IR_OPTIONS,
 ];
 
 pub(super) fn table_keys() -> impl Iterator<Item = FieldKey> {
@@ -152,9 +156,59 @@ fn table_options(sources: &KindsHandles, shared: &RefCell<KindsShared>, table: b
     (shared.table_options.as_ref()).map_or(Value::List(Vec::new()), |(_, options)| options.clone())
 }
 
+fn ir_options_key(sources: &KindsHandles, shared: &RefCell<KindsShared>) -> TableOptionsKey {
+    let key = (
+        sources.ui_epoch.load(Ordering::Relaxed),
+        sources.fx_epoch.load(Ordering::Relaxed),
+        crate::content_library_epoch(),
+    );
+    if shared
+        .borrow()
+        .ir_options
+        .as_ref()
+        .is_some_and(|(seen, _)| *seen == key)
+    {
+        return key;
+    }
+    let impulses_dir = sequencer::app_paths::app_paths().impulses_dir();
+    let catalog = sequencer::effects::converb::ir::scan_impulse_catalog(&impulses_dir);
+    let options = Value::List(
+        catalog
+            .into_iter()
+            .map(|entry| {
+                let mut map = std::collections::HashMap::new();
+                map.insert(
+                    "category".to_string(),
+                    std::rc::Rc::new(std::cell::RefCell::new(Value::String(entry.category))),
+                );
+                map.insert(
+                    "name".to_string(),
+                    std::rc::Rc::new(std::cell::RefCell::new(Value::String(entry.name))),
+                );
+                map.insert(
+                    "ref".to_string(),
+                    std::rc::Rc::new(std::cell::RefCell::new(Value::String(entry.reference))),
+                );
+                std::rc::Rc::new(std::cell::RefCell::new(Value::Map(map)))
+            })
+            .collect(),
+    );
+    shared.borrow_mut().ir_options = Some((key, options));
+    key
+}
+
+fn ir_options(sources: &KindsHandles, shared: &RefCell<KindsShared>, converb: bool) -> Value {
+    if !converb {
+        return Value::List(Vec::new());
+    }
+    ir_options_key(sources, shared);
+    let shared = shared.borrow();
+    (shared.ir_options.as_ref()).map_or(Value::List(Vec::new()), |(_, options)| options.clone())
+}
+
 /// `device`'s table fields (as the legacy effect panels: a Filter Table's
-/// table, a Convolution Reverb's IR, from its effect node's registries);
-/// none for an instrument, a rack slot or another effect.
+/// table, a Convolution Reverb's or ConVerb's IR, from its effect node's
+/// registries); none for an instrument, a rack slot or another effect.
 pub(super) fn device_table_fields(
     sources: &KindsHandles,
     device: &DeviceSource,
@@ -171,8 +225,8 @@ pub(super) fn device_table_fields(
     EffectTableFields::of(name, node)
 }
 
-/// Text table field `key` (not `table-options`) of `fields`: empty where
-/// the device has none.
+/// Text table field `key` (not `table-options` or `ir-options`) of `fields`:
+/// empty where the device has none.
 pub(super) fn table_text(fields: &EffectTableFields, key: FieldKey) -> &str {
     let field = match key {
         f::DEVICE_TABLE_NAME => &fields.name,
@@ -180,6 +234,9 @@ pub(super) fn table_text(fields: &EffectTableFields, key: FieldKey) -> &str {
         f::DEVICE_TABLE_ENGINE => &fields.engine,
         f::DEVICE_TABLE_DATA_KEY => &fields.data_key,
         f::DEVICE_IR_NAME => &fields.ir_name,
+        f::DEVICE_IR_CATEGORY => &fields.ir_category,
+        f::DEVICE_IR_DURATION => &fields.ir_duration,
+        f::DEVICE_IR_WAVEFORM_KEY => &fields.ir_waveform_key,
         _ => &None,
     };
     field.as_deref().unwrap_or("")
@@ -198,15 +255,15 @@ pub(super) fn table_field(
     let fields = device_table_fields(sources, device);
     Some(match key {
         f::DEVICE_TABLE_OPTIONS => table_options(sources, shared, fields.is_table()),
+        f::DEVICE_IR_OPTIONS => ir_options(sources, shared, fields.is_converb()),
         key => text(table_text(&fields, key)),
     })
 }
 
 impl HostKinds {
     /// An observed device's table fields in `mask` (`bits`: the table
-    /// fields' bits): the registries read once; `table-options` pushed only
-    /// when its cache key moved or it was just gained (an unobserved
-    /// device's entry is dropped by `sync_device_live`).
+    /// fields' bits): the registries read once; `table-options` and `ir-options`
+    /// pushed only when their cache key moved or they were just gained.
     pub(super) fn push_table_fields(
         &mut self,
         pusher: &mut Pusher<'_>,
@@ -220,18 +277,28 @@ impl HostKinds {
             if mask & (1 << bit) == 0 {
                 continue;
             }
-            if *key != f::DEVICE_TABLE_OPTIONS {
-                pusher.push_text(id, *key, table_text(&fields, *key));
+            if *key == f::DEVICE_TABLE_OPTIONS {
+                let now = fields
+                    .is_table()
+                    .then(|| table_options_key(sources, shared));
+                let seen = self.panel.table_options.insert(id, now);
+                pusher.push_computed_if(id, *key, seen != Some(now), || {
+                    shared.borrow_mut().table_option_pushes += 1;
+                    table_options(sources, shared, now.is_some())
+                });
                 continue;
             }
-            let now = fields
-                .is_table()
-                .then(|| table_options_key(sources, shared));
-            let seen = self.panel.table_options.insert(id, now);
-            pusher.push_computed_if(id, *key, seen != Some(now), || {
-                shared.borrow_mut().table_option_pushes += 1;
-                table_options(sources, shared, now.is_some())
-            });
+            if *key == f::DEVICE_IR_OPTIONS {
+                let now = fields
+                    .is_converb()
+                    .then(|| ir_options_key(sources, shared));
+                let seen = self.panel.ir_options.insert(id, now);
+                pusher.push_computed_if(id, *key, seen != Some(now), || {
+                    ir_options(sources, shared, now.is_some())
+                });
+                continue;
+            }
+            pusher.push_text(id, *key, table_text(&fields, *key));
         }
     }
 }

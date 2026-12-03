@@ -609,6 +609,8 @@ pub(crate) struct PanelState {
     /// last pushed (`None`: the empty list of a device that is no Filter
     /// Table).
     pub(super) table_options: HashMap<InstanceId, Option<TableOptionsKey>>,
+    /// Per device observing `ir-options`, the cache key of the IR catalog list last pushed.
+    pub(super) ir_options: HashMap<InstanceId, Option<TableOptionsKey>>,
     /// The devices observing `sound-binding`, and per one the `(model_syncs,
     /// sound_binding_epoch, scenes_revision)` key its value was computed at
     /// (`HostKinds::sync_sound_bindings`).

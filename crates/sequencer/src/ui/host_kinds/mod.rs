@@ -1160,6 +1160,10 @@ pub(crate) mod f {
     pub(crate) const DEVICE_TABLE_ENGINE: FieldKey = (DEVICE, "table-engine");
     pub(crate) const DEVICE_TABLE_DATA_KEY: FieldKey = (DEVICE, "table-data-key");
     pub(crate) const DEVICE_IR_NAME: FieldKey = (DEVICE, "ir-name");
+    pub(crate) const DEVICE_IR_CATEGORY: FieldKey = (DEVICE, "ir-category");
+    pub(crate) const DEVICE_IR_DURATION: FieldKey = (DEVICE, "ir-duration");
+    pub(crate) const DEVICE_IR_WAVEFORM_KEY: FieldKey = (DEVICE, "ir-waveform-key");
+    pub(crate) const DEVICE_IR_OPTIONS: FieldKey = (DEVICE, "ir-options");
     pub(crate) const DEVICE_SAMPLE_BUFFER: FieldKey = (DEVICE, "sample-buffer");
     pub(crate) const DEVICE_SAMPLE_DURATION: FieldKey = (DEVICE, "sample-duration");
     pub(crate) const DEVICE_START_TIME: FieldKey = (DEVICE, "start-time");
@@ -1743,6 +1747,10 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::DEVICE_TABLE_ENGINE, ":string", Live),
     (f::DEVICE_TABLE_DATA_KEY, ":string", Live),
     (f::DEVICE_IR_NAME, ":string", Live),
+    (f::DEVICE_IR_CATEGORY, ":string", Live),
+    (f::DEVICE_IR_DURATION, ":string", Live),
+    (f::DEVICE_IR_WAVEFORM_KEY, ":string", Live),
+    (f::DEVICE_IR_OPTIONS, "(list-of :any)", Live),
     // A sampler's media (`media`): computed from the `App` only while
     // observed, when their key moved (start and end every tick, compared).
     (f::DEVICE_SAMPLE_BUFFER, ":any", Model),
@@ -3091,6 +3099,7 @@ impl HostKinds {
             self.macros.invalidate();
             self.media.invalidate();
             self.panel.table_options.clear();
+            self.panel.ir_options.clear();
             self.lanes.invalidate(&self.shared);
             self.presented.invalidate();
             self.piano_roll.invalidate();

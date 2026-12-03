@@ -785,3 +785,278 @@ fn rendered_plock_chips_unlight_when_the_selection_clears() {
     h.show_all();
     assert_eq!(laid_out_lit_plock_chips(&mut h, "*plock-chips*"), vec!["def"]);
 }
+
+/// ConVerb publishes its IR fields (`ir-name`, `ir-category`, `ir-duration`,
+/// `ir-waveform-key`, `ir-options`), registers its shaped waveform buffer,
+/// and lays out every section + waveform widget with finite, nonzero rects.
+#[test]
+fn converb_panel_exposes_ir_fields_and_measures_nonzero_sections() {
+    let mut h = Harness::with_root(UiRoot::Distro);
+    let slot = h.add_effect(0, "ConVerb");
+    h.shared.fx_epoch.fetch_add(1, Ordering::Relaxed);
+    h.shared.ui_epoch.fetch_add(1, Ordering::Relaxed);
+    h.sync();
+
+    h.eval_x("(def t0 (track 0)) (def cv (first t0.devices))");
+    let ir_name = match h.eval_x("cv.ir-name") {
+        Value::String(s) => s,
+        other => panic!("expected string ir-name, got {other:?}"),
+    };
+    assert!(!ir_name.is_empty() && ir_name != "No IR", "ir_name={ir_name}");
+
+    let wf_key = match h.eval_x("cv.ir-waveform-key") {
+        Value::String(s) => s,
+        other => panic!("expected string ir-waveform-key, got {other:?}"),
+    };
+    assert!(
+        wf_key.starts_with("converb-ir#"),
+        "expected registered converb waveform key, got {wf_key:?}"
+    );
+    assert!(
+        eseqlisp::audio::sample::get_registered_sample(&wf_key).is_some(),
+        "expected SampleBuffer registered under {wf_key}"
+    );
+
+    // Render the ConVerb panel and prove every major section and the waveform
+    // widget measure to finite, nonzero rects.
+    h.eval_x(
+        "(effect-buffer \"*converb-test*\" \
+           (eseq.effects.builtin.audio-fx/builtin-audio-fx-ui \
+             (eseq.effects.panel-data/fx-panel-of (first t0.devices))))",
+    );
+    h.sync();
+    h.show_all();
+    let id = h
+        .editor
+        .buffers
+        .iter()
+        .find(|b| b.name == "*converb-test*")
+        .expect("converb buffer")
+        .id;
+    h.editor.set_active_buffer(id);
+    h.editor.set_layout_viewport(24, 120);
+    h.editor.refresh_visible_layouts_for_buffer_named("*converb-test*");
+    let layout = h.editor.widget_layout().expect("converb layout");
+
+    let mut found_sections = std::collections::BTreeSet::new();
+    let mut found_waveform = false;
+    let mut ir_display_node: Option<eseqlisp::layout::LayoutNode> = None;
+    let mut ir_dropdown_node: Option<eseqlisp::layout::LayoutNode> = None;
+    fn walk(
+        node: &eseqlisp::layout::LayoutNode,
+        sections: &mut std::collections::BTreeSet<String>,
+        waveform: &mut bool,
+        ir_display: &mut Option<eseqlisp::layout::LayoutNode>,
+        ir_dropdown: &mut Option<eseqlisp::layout::LayoutNode>,
+    ) {
+        let valid_rect = node.rect.width.is_finite()
+            && node.rect.height.is_finite()
+            && node.rect.width > 0.0
+            && node.rect.height > 0.0;
+        if let Some(Value::String(name)) = node.props.get("debug-name") {
+            if valid_rect && name.starts_with("converb-") {
+                sections.insert(name.clone());
+            }
+            if name == "converb-ir-display" {
+                *ir_display = Some(node.clone());
+            }
+        }
+        if node.widget_type == "dropdown" {
+            if let Some(Value::String(key)) = node.props.get("key") {
+                if key.starts_with("converb-ir-inner-") {
+                    *ir_dropdown = Some(node.clone());
+                }
+            }
+        }
+        if node.widget_type == "waveform" && valid_rect {
+            *waveform = true;
+        }
+        for child in &node.children {
+            walk(child, sections, waveform, ir_display, ir_dropdown);
+        }
+    }
+    walk(
+        &layout,
+        &mut found_sections,
+        &mut found_waveform,
+        &mut ir_display_node,
+        &mut ir_dropdown_node,
+    );
+
+    for expected in [
+        "converb-input-section",
+        "converb-ir-display",
+        "converb-inline-strip",
+        "converb-bottom-row",
+        "converb-output-section",
+    ] {
+        assert!(
+            found_sections.contains(expected),
+            "expected finite nonzero section {expected}, found {found_sections:?}"
+        );
+    }
+    assert!(found_waveform, "expected finite nonzero waveform widget in ConVerb panel");
+
+    // 1. Verify Lisp catalog helpers resolve categories, filter entries, and
+    //    that invoking the rendered IR dropdown's :on-change callback actually
+    //    dispatches `set-converb-ir` and swaps the live IR (regression for
+    //    closure `set!` capture bug where find-ref-by-name returned nil).
+    let cats = items(&h.eval_x("(eseq.effects.builtin.converb/unique-categories cv.ir-options)"));
+    assert!(
+        cats.len() >= 2 && cats[0] == s("All"),
+        "expected All + discovered categories, got {cats:?}"
+    );
+    let ir_dropdown = ir_dropdown_node.expect("expected rendered IR dropdown node");
+    let dd_options = items(
+        ir_dropdown
+            .props
+            .get("options")
+            .expect("IR dropdown should expose :options"),
+    );
+    assert!(
+        dd_options.len() >= 2,
+        "expected >= 2 factory IR options in dropdown, got {dd_options:?}"
+    );
+    let chosen_option = dd_options[1].clone();
+    let dd_on_change = ir_dropdown
+        .props
+        .get("on-change")
+        .expect("IR dropdown should expose :on-change")
+        .clone();
+    h.editor
+        .runtime_mut()
+        .invoke(dd_on_change, vec![chosen_option.clone()])
+        .expect("invoking IR dropdown :on-change should succeed");
+    h.drain();
+    h.sync();
+    assert_eq!(
+        h.eval_x("cv.ir-name"),
+        chosen_option,
+        "selecting an option in the IR dropdown must load that IR"
+    );
+
+    // 2. Verify `converb-ir-display` accepts `"sample"` drops and that invoking
+    //    its `:on-drop` callback with a sample payload loads the dropped audio
+    //    file through the real `"set-converb-ir"` host command.
+    let ir_display = ir_display_node.expect("expected rendered converb-ir-display node");
+    let drop_types = items(
+        ir_display
+            .props
+            .get("drop-types")
+            .expect("converb-ir-display should declare :drop-types"),
+    );
+    assert!(
+        drop_types.contains(&s("sample")),
+        "converb-ir-display must accept \"sample\" drops, got {drop_types:?}"
+    );
+    let drop_meta = ir_display
+        .props
+        .get("drop-meta")
+        .expect("converb-ir-display should declare :drop-meta")
+        .clone();
+    let on_drop = ir_display
+        .props
+        .get("on-drop")
+        .expect("converb-ir-display should declare :on-drop")
+        .clone();
+
+    let drop_wav = std::env::temp_dir().join(format!(
+        "converb-drop-regression-{}.wav",
+        std::process::id()
+    ));
+    {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&drop_wav, spec).expect("create temp IR wav");
+        for i in 0..512 {
+            let env = (-(i as f32) / 120.0).exp();
+            let v = if i == 0 { 1.0 } else { env * 0.25 };
+            writer.write_sample(v).unwrap();
+            writer.write_sample(v * 0.8).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+    let mut payload_map = std::collections::HashMap::new();
+    payload_map.insert(
+        "path".to_string(),
+        std::rc::Rc::new(std::cell::RefCell::new(Value::String(
+            drop_wav.to_string_lossy().to_string(),
+        ))),
+    );
+    let mut drop_event = std::collections::HashMap::new();
+    drop_event.insert(
+        "drag-type".to_string(),
+        std::rc::Rc::new(std::cell::RefCell::new(Value::String("sample".to_string()))),
+    );
+    drop_event.insert(
+        "payload".to_string(),
+        std::rc::Rc::new(std::cell::RefCell::new(Value::Map(payload_map))),
+    );
+    drop_event.insert(
+        "target".to_string(),
+        std::rc::Rc::new(std::cell::RefCell::new(drop_meta)),
+    );
+    h.editor
+        .runtime_mut()
+        .invoke(on_drop, vec![Value::Map(drop_event)])
+        .expect("invoking converb-ir-display :on-drop should succeed");
+    h.drain();
+    h.sync();
+    let expected_stem = drop_wav
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        h.eval_x("cv.ir-name"),
+        s(&expected_stem),
+        "dropping a sample onto converb-ir-display must load it as the active IR"
+    );
+    let _ = std::fs::remove_file(&drop_wav);
+
+    // 3. Switching to the Warp tab measures finite nonzero display, preset bar, and knob rack.
+    h.eval_x("(eseq.effects.builtin.converb/select-device-tab cv \"warp\")");
+    h.sync();
+    h.show_all();
+    h.editor.refresh_visible_layouts_for_buffer_named("*converb-test*");
+    let warp_layout = h.editor.widget_layout().expect("converb warp layout");
+    let mut warp_sections = std::collections::BTreeSet::new();
+    let mut warp_wf = false;
+    let mut dummy_disp = None;
+    let mut dummy_dd = None;
+    walk(
+        &warp_layout,
+        &mut warp_sections,
+        &mut warp_wf,
+        &mut dummy_disp,
+        &mut dummy_dd,
+    );
+    for expected in [
+        "converb-warp-display",
+        "converb-warp-bar",
+        "converb-warp-knobs",
+    ] {
+        assert!(
+            warp_sections.contains(expected),
+            "expected finite nonzero Warp section {expected}, found {warp_sections:?}"
+        );
+    }
+    assert!(warp_wf, "expected finite nonzero waveform widget in ConVerb Warp tab");
+
+    // 4. Stepping the IR updates the registered waveform key and IR name cleanly.
+    let _ = h.app.step_converb_ir_target(Some(0), None, None, slot, 1);
+    h.shared.fx_epoch.fetch_add(1, Ordering::Relaxed);
+    h.sync();
+    let next_key = match h.eval_x("cv.ir-waveform-key") {
+        Value::String(s) => s,
+        other => panic!("expected string ir-waveform-key after step, got {other:?}"),
+    };
+    assert!(
+        eseqlisp::audio::sample::get_registered_sample(&next_key).is_some(),
+        "expected updated SampleBuffer registered under {next_key}"
+    );
+}

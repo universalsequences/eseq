@@ -3634,7 +3634,8 @@ impl From<&EffectSlotSnapshot> for ProjectEffectSlot {
             // host-managed references from the live node registries here so
             // their latest IR/table selections reach every persistence path.
             // Keep the snapshot value as a fallback for decoded/offline data.
-            ir: crate::effects::conv_reverb::ir_ref_for(value.node_id as i32)
+            ir: crate::effects::converb::ir_ref_for(value.node_id as i32)
+                .or_else(|| crate::effects::conv_reverb::ir_ref_for(value.node_id as i32))
                 .or_else(|| value.ir.clone()),
             table: crate::effects::filter_table::persisted_table_ref_for(value.node_id as i32)
                 .or_else(|| value.table.clone()),

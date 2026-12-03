@@ -1910,6 +1910,9 @@ fn parse_number_list(value: &Value) -> Vec<f64> {
 }
 
 fn parse_waveform_buffer(value: &Value) -> Option<WaveformBuffer> {
+    if let Value::String(key) = value {
+        return get_registered_sample(key).map(|sample| WaveformBuffer { sample });
+    }
     let map = get_map(value)?;
     for key_name in ["registry-key", "path", "id"] {
         if let Some(Value::String(key)) = map.get(key_name)
@@ -2707,5 +2710,34 @@ mod tests {
         assert_eq!(mapped_playhead(&props(12.0, None)), None, "past its end");
         // A one-second loop from 1 s: beat 8 is 3 s of playback -> 1 s again.
         assert_eq!(mapped_playhead(&props(8.0, Some((1.0, 2.0)))), Some(1.0));
+    }
+
+    #[test]
+    fn buffer_prop_accepts_string_registry_key() {
+        let key = "test-converb-ir-buffer";
+        let sample = crate::audio::sample::SampleBuffer::from_pcm(
+            std::path::PathBuf::from(key),
+            48_000,
+            1,
+            vec![0.0, 0.5, -0.5, 0.25, -0.25, 0.1, -0.1, 0.0],
+        );
+        crate::audio::sample::register_sample(sample);
+        let parsed = parse_waveform_buffer(&Value::String(key.to_string()))
+            .expect("bare string registry key should resolve registered SampleBuffer");
+        assert_eq!(parsed.sample.sample_rate, 48_000);
+        let mut rt = crate::runtime::Runtime::new();
+        let res = rt.eval_str(
+            r#"(waveform :buffer "test-converb-ir-buffer" :header-height 0 :sidebar-width 0 :width 20 :height 3)"#,
+        );
+        match res {
+            Ok(Some(Value::Map(m))) => {
+                assert_eq!(
+                    *m.get("type").expect("widget type").borrow(),
+                    Value::Keyword("waveform".to_string())
+                );
+            }
+            other => panic!("expected waveform widget map with string :buffer, got {other:?}"),
+        }
+        crate::audio::sample::unregister_sample(key);
     }
 }

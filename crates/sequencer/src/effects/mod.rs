@@ -4,6 +4,7 @@
 pub mod compressor;
 pub mod instrument_voice;
 pub mod conv_reverb;
+pub mod converb;
 pub mod dgen_builtin;
 #[allow(dead_code)]
 pub(crate) mod delay;
@@ -94,7 +95,12 @@ pub const NO_TRANSPORT_PHASE_PARAM: u32 = u32::MAX;
 /// effect.
 pub fn builtin_effect_names() -> Vec<&'static str> {
     let mut names = EffectDescriptor::listable_builtin_insert_names();
-    names.extend_from_slice(dgen_builtin::NAMES);
+    names.extend(
+        dgen_builtin::NAMES
+            .iter()
+            .copied()
+            .filter(|name| !dgen_builtin::RETIRED_NAMES.contains(name)),
+    );
     names.sort_by_key(|name| name.to_ascii_lowercase());
     names
 }
@@ -2452,6 +2458,7 @@ mod tests {
                 "Band Analyzer",
                 "Chorus",
                 "Compressor",
+                "ConVerb",
                 "Delay",
                 "Dimension",
                 "DJ Mixer",
@@ -2480,6 +2487,7 @@ mod tests {
                 "Band Analyzer",
                 "Chorus",
                 "Compressor",
+                "ConVerb",
                 "Dimension",
                 "DJ Mixer",
                 "EQ8",
@@ -2503,7 +2511,7 @@ mod tests {
                 "Band Analyzer",
                 "Chorus",
                 "Compressor",
-                "Convolution Reverb",
+                "ConVerb",
                 "Dimension",
                 "DJ Mixer",
                 "EQ8",
@@ -3609,6 +3617,7 @@ impl EffectDescriptor {
             "Filter" => filter::FILTER_PARAM_BPM,
             "DJ Mixer" => dj_mixer::DJ_MIXER_PARAM_BPM,
             "Filterbank" => filterbank::FILTERBANK_PARAM_BPM,
+            "ConVerb" => converb::CONVERB_PARAM_BPM,
             _ => return None,
         })
     }
@@ -3665,6 +3674,9 @@ impl EffectDescriptor {
             crate::effects::filter_table::NAME => {
                 crate::effects::filter_table::engine_for(node_id).latency_samples() as u32
             }
+            crate::effects::converb::NAME => {
+                crate::effects::converb::latency_samples_for(node_id)
+            }
             _ => 0,
         }
     }
@@ -3704,6 +3716,7 @@ impl EffectDescriptor {
             "Band Analyzer",
             "Chorus",
             "Compressor",
+            "ConVerb",
             "Delay",
             "Dimension",
             "DJ Mixer",
@@ -3787,6 +3800,7 @@ impl EffectDescriptor {
             "Saturator" => Some(Self::builtin_saturator()),
             "DJ Mixer" => Some(Self::builtin_dj_mixer()),
             "Reverb" => Some(Self::builtin_reverb_insert()),
+            "ConVerb" => Some(Self::builtin_converb()),
             "Multiverb" => Some(Self::builtin_multiverb()),
             "444 Compressor" => Some(Self::builtin_444_compressor()),
             "Glue Compressor" => Some(Self::builtin_glue_compressor()),
@@ -7522,6 +7536,385 @@ impl EffectDescriptor {
                 rv::REVERB_PARAM_MOD_MIX_DEPTH_2,
                 rv::REVERB_PARAM_MOD_MIX_DEPTH_3,
                 rv::REVERB_PARAM_MOD_MIX_DEPTH_4,
+            ],
+        );
+
+        desc
+    }
+
+    /// Built-in hybrid convolution + algorithmic reverb ("ConVerb").
+    /// Param order is append-only (plocks persist by descriptor index).
+    pub fn builtin_converb() -> Self {
+        use crate::effects::converb as cv;
+
+        fn knob(
+            name: &str,
+            min: f32,
+            max: f32,
+            default: f32,
+            unit: Option<&str>,
+            scaling: ParamScaling,
+            node_param_idx: u64,
+        ) -> ParamDescriptor {
+            ParamDescriptor {
+                name: name.to_string(),
+                min,
+                max,
+                default,
+                kind: ParamKind::Continuous {
+                    unit: unit.map(str::to_string),
+                },
+                scaling,
+                node_param_idx: node_param_idx as u32,
+                node_param_span: 1,
+                percent_ratio: unit == Some("%"),
+                host_control: None,
+                ui_metadata: Some(modulatable_ui_metadata()),
+            }
+        }
+
+        fn enum_param(
+            name: &str,
+            labels: &[&str],
+            default: f32,
+            node_param_idx: u64,
+        ) -> ParamDescriptor {
+            ParamDescriptor {
+                name: name.to_string(),
+                min: 0.0,
+                max: (labels.len().saturating_sub(1)) as f32,
+                default,
+                kind: ParamKind::Enum {
+                    labels: labels.iter().map(|s| (*s).to_string()).collect(),
+                },
+                scaling: ParamScaling::Linear,
+                node_param_idx: node_param_idx as u32,
+                node_param_span: 1,
+                percent_ratio: false,
+                host_control: None,
+                ui_metadata: None,
+            }
+        }
+
+        fn toggle_param(name: &str, default: f32, node_param_idx: u64) -> ParamDescriptor {
+            ParamDescriptor {
+                name: name.to_string(),
+                min: 0.0,
+                max: 1.0,
+                default,
+                kind: ParamKind::Boolean,
+                scaling: ParamScaling::Linear,
+                node_param_idx: node_param_idx as u32,
+                node_param_span: 1,
+                percent_ratio: false,
+                host_control: None,
+                ui_metadata: None,
+            }
+        }
+
+        let lin = ParamScaling::Linear;
+        let exp = ParamScaling::Exponential;
+
+        let mut params = vec![
+            Self::enabled_param(cv::CONVERB_PARAM_ENABLED as u32, 1.0),
+            knob("send", -60.0, 0.0, 0.0, Some("dB"), lin, cv::CONVERB_PARAM_SEND_DB),
+            knob("predelay", 0.0, 500.0, 0.0, Some("ms"), lin, cv::CONVERB_PARAM_PREDELAY_MS),
+            toggle_param("predelay sync", 0.0, cv::CONVERB_PARAM_PREDELAY_SYNC),
+            enum_param(
+                "predelay div",
+                &[
+                    "1/64", "1/32T", "1/32", "1/16T", "1/16", "1/8T", "1/16.", "1/8", "1/4T",
+                    "1/8.", "1/4", "1/4.",
+                ],
+                4.0,
+                cv::CONVERB_PARAM_PREDELAY_DIV,
+            ),
+            knob("feedback", 0.0, 0.95, 0.0, Some("%"), lin, cv::CONVERB_PARAM_PREDELAY_FEEDBACK),
+            enum_param(
+                "routing",
+                &["Serial", "Parallel", "Algorithm", "Convolution"],
+                cv::ROUTE_PARALLEL,
+                cv::CONVERB_PARAM_ROUTING,
+            ),
+            knob("blend", 0.0, 1.0, 0.35, Some("%"), lin, cv::CONVERB_PARAM_BLEND),
+            knob("ir attack", 0.0, 500.0, 0.0, Some("ms"), lin, cv::CONVERB_PARAM_IR_ATTACK_MS),
+            knob(
+                "ir decay",
+                cv::ir::MIN_IR_DECAY_S,
+                cv::ir::MAX_IR_DECAY_S,
+                cv::ir::MAX_IR_DECAY_S,
+                Some("s"),
+                exp,
+                cv::CONVERB_PARAM_IR_DECAY_S,
+            ),
+            knob(
+                "ir size",
+                cv::ir::MIN_IR_SIZE,
+                cv::ir::MAX_IR_SIZE,
+                1.0,
+                Some("%"),
+                exp,
+                cv::CONVERB_PARAM_IR_SIZE,
+            ),
+            enum_param(
+                "algorithm",
+                &["Hall", "Plate", "Galaxy", "Shimmer"],
+                cv::algo::ALGO_HALL as f32,
+                cv::CONVERB_PARAM_ALGO_MODE,
+            ),
+            toggle_param("freeze", 0.0, cv::CONVERB_PARAM_FREEZE),
+            toggle_param("freeze in", 0.0, cv::CONVERB_PARAM_FREEZE_IN),
+            knob("algo delay", 0.0, 500.0, 0.0, Some("ms"), lin, cv::CONVERB_PARAM_ALGO_DELAY_MS),
+            knob("algo mod", 0.0, 1.0, 0.35, Some("%"), lin, cv::CONVERB_PARAM_ALGO_MOD),
+            knob(
+                "algo diffusion",
+                0.0,
+                1.0,
+                0.75,
+                Some("%"),
+                lin,
+                cv::CONVERB_PARAM_ALGO_DIFFUSION,
+            ),
+            knob("algo decay", 0.2, 60.0, 2.5, Some("s"), exp, cv::CONVERB_PARAM_ALGO_DECAY_S),
+            knob("algo size", 0.0, 1.0, 0.5, Some("%"), lin, cv::CONVERB_PARAM_ALGO_SIZE),
+            knob("algo damping", 0.0, 1.0, 0.35, Some("%"), lin, cv::CONVERB_PARAM_ALGO_DAMPING),
+            knob("pitch", -24.0, 24.0, 12.0, Some("st"), lin, cv::CONVERB_PARAM_SHIMMER_PITCH),
+            knob("shimmer", 0.0, 1.0, 0.5, Some("%"), lin, cv::CONVERB_PARAM_SHIMMER_AMT),
+            toggle_param("eq enabled", 1.0, cv::CONVERB_PARAM_EQ_ENABLED),
+        ];
+
+        for (band, def) in cv::eq::CONVERB_EQ_DEFAULTS.iter().enumerate() {
+            let label = band + 1;
+            params.push(toggle_param(
+                &format!("b{label} enabled"),
+                if def.enabled { 1.0 } else { 0.0 },
+                cv::eq_band_param_idx(band, cv::EQ_OFFSET_ENABLED),
+            ));
+            params.push(enum_param(
+                &format!("b{label} type"),
+                &["low-shelf", "bell", "high-shelf", "low-cut", "high-cut"],
+                def.filter_type,
+                cv::eq_band_param_idx(band, cv::EQ_OFFSET_TYPE),
+            ));
+            params.push(knob(
+                &format!("b{label} freq"),
+                20.0,
+                20_000.0,
+                def.freq,
+                Some("Hz"),
+                exp,
+                cv::eq_band_param_idx(band, cv::EQ_OFFSET_FREQ),
+            ));
+            params.push(knob(
+                &format!("b{label} gain"),
+                -24.0,
+                24.0,
+                def.gain,
+                Some("dB"),
+                lin,
+                cv::eq_band_param_idx(band, cv::EQ_OFFSET_GAIN),
+            ));
+            params.push(knob(
+                &format!("b{label} q"),
+                0.1,
+                18.0,
+                def.q,
+                None,
+                exp,
+                cv::eq_band_param_idx(band, cv::EQ_OFFSET_Q),
+            ));
+        }
+
+        params.extend([
+            knob("stereo", 0.0, 2.0, 1.0, Some("%"), lin, cv::CONVERB_PARAM_STEREO),
+            enum_param(
+                "vintage",
+                &["Off", "Subtle", "Medium", "Heavy"],
+                cv::VINTAGE_OFF,
+                cv::CONVERB_PARAM_VINTAGE,
+            ),
+            toggle_param("bass mono", 0.0, cv::CONVERB_PARAM_BASS_MONO),
+            knob("mix", 0.0, 1.0, 0.40, Some("%"), lin, cv::CONVERB_PARAM_MIX),
+            toggle_param("warp", 0.0, cv::CONVERB_PARAM_WARP_ENABLED),
+            knob("warp scan", 0.0, 1.0, 0.0, Some("%"), lin, cv::CONVERB_PARAM_WARP_SCAN),
+            knob("warp rate", -2.0, 2.0, 1.0, Some("x"), lin, cv::CONVERB_PARAM_WARP_RATE),
+            knob("warp window", 0.05, 1.0, 1.0, Some("%"), lin, cv::CONVERB_PARAM_WARP_WINDOW),
+            knob("warp tilt", -1.0, 1.0, 0.0, Some("%"), lin, cv::CONVERB_PARAM_WARP_TILT),
+            knob("warp shift", -12.0, 12.0, 0.0, Some("st"), lin, cv::CONVERB_PARAM_WARP_SHIFT),
+            knob("warp disperse", -1.0, 1.0, 0.0, Some("%"), lin, cv::CONVERB_PARAM_WARP_DISPERSE),
+        ]);
+
+        let mut desc = Self::new(EffectDescriptorData {
+            name: cv::NAME.to_string(),
+            input_channels: 2 + crate::instruments::voice_modulator::NUM_OUTPUTS,
+            output_channels: 2,
+            instrument_modulators: (1..=crate::instruments::voice_modulator::SLOT_COUNT)
+                .map(|slot| InstrumentModulatorDescriptor {
+                    slot,
+                    label: crate::instruments::voice_modulator::modulator_slot_label(slot, ""),
+                    ext: None,
+                })
+                .collect(),
+            // Dynamic per-node latency provider (`converb::latency_samples_for`):
+            // 0 in Classic / Algo mode, `WARP_LATENCY_SAMPLES` when Warp is active.
+            declared_latency_samples: None,
+            instrument_modulation_targets: Vec::new(),
+            tensor_params: Vec::new(),
+            params,
+        });
+
+        desc.params
+            .extend(crate::instruments::voice_modulator::effect_param_descriptors());
+
+        let param_idx = |name: &str| {
+            desc.params
+                .iter()
+                .position(|param| param.name == name)
+                .unwrap_or_else(|| panic!("built-in ConVerb {name} param should exist"))
+        };
+        let mix_idx = param_idx("mix");
+        let blend_idx = param_idx("blend");
+        let decay_idx = param_idx("algo decay");
+        let size_idx = param_idx("algo size");
+        let warp_scan_idx = param_idx("warp scan");
+        let warp_rate_idx = param_idx("warp rate");
+        let warp_window_idx = param_idx("warp window");
+        let warp_tilt_idx = param_idx("warp tilt");
+        let warp_shift_idx = param_idx("warp shift");
+        let warp_disperse_idx = param_idx("warp disperse");
+
+        let mut append_depth_targets =
+            |base_param_idx: usize,
+             destination_name: &str,
+             depth_params: [u64; crate::instruments::voice_modulator::SLOT_COUNT]| {
+                for (slot, node_param_idx) in depth_params.into_iter().enumerate() {
+                    let depth_param_idx = desc.params.len();
+                    desc.params.push(ParamDescriptor {
+                        name: format!("mod {destination_name} slot {} amt", slot + 1),
+                        min: -1.0,
+                        max: 1.0,
+                        default: 0.0,
+                        kind: ParamKind::Continuous { unit: None },
+                        scaling: ParamScaling::Linear,
+                        node_param_idx: node_param_idx as u32,
+                        node_param_span: 1,
+                        percent_ratio: false,
+                        host_control: None,
+                        ui_metadata: None,
+                    });
+                    desc.instrument_modulation_targets
+                        .push(InstrumentModulationTarget {
+                            base_param_idx,
+                            source_param_idx: None,
+                            modulator_slot: slot + 1,
+                            depth_param_idx,
+                            active_param_idx: None,
+                            depth_min: -1.0,
+                            depth_max: 1.0,
+                            depth_unit: None,
+                            mod_mode: ModulationMode::Additive,
+                        });
+                }
+            };
+
+        append_depth_targets(
+            mix_idx,
+            "mix",
+            [
+                cv::CONVERB_PARAM_MOD_MIX_DEPTH_1,
+                cv::CONVERB_PARAM_MOD_MIX_DEPTH_2,
+                cv::CONVERB_PARAM_MOD_MIX_DEPTH_3,
+                cv::CONVERB_PARAM_MOD_MIX_DEPTH_4,
+            ],
+        );
+        append_depth_targets(
+            blend_idx,
+            "blend",
+            [
+                cv::CONVERB_PARAM_MOD_BLEND_DEPTH_1,
+                cv::CONVERB_PARAM_MOD_BLEND_DEPTH_2,
+                cv::CONVERB_PARAM_MOD_BLEND_DEPTH_3,
+                cv::CONVERB_PARAM_MOD_BLEND_DEPTH_4,
+            ],
+        );
+        append_depth_targets(
+            decay_idx,
+            "algo decay",
+            [
+                cv::CONVERB_PARAM_MOD_ALGO_DECAY_DEPTH_1,
+                cv::CONVERB_PARAM_MOD_ALGO_DECAY_DEPTH_2,
+                cv::CONVERB_PARAM_MOD_ALGO_DECAY_DEPTH_3,
+                cv::CONVERB_PARAM_MOD_ALGO_DECAY_DEPTH_4,
+            ],
+        );
+        append_depth_targets(
+            size_idx,
+            "algo size",
+            [
+                cv::CONVERB_PARAM_MOD_ALGO_SIZE_DEPTH_1,
+                cv::CONVERB_PARAM_MOD_ALGO_SIZE_DEPTH_2,
+                cv::CONVERB_PARAM_MOD_ALGO_SIZE_DEPTH_3,
+                cv::CONVERB_PARAM_MOD_ALGO_SIZE_DEPTH_4,
+            ],
+        );
+        append_depth_targets(
+            warp_scan_idx,
+            "warp scan",
+            [
+                cv::CONVERB_PARAM_MOD_WARP_SCAN_DEPTH_1,
+                cv::CONVERB_PARAM_MOD_WARP_SCAN_DEPTH_2,
+                cv::CONVERB_PARAM_MOD_WARP_SCAN_DEPTH_3,
+                cv::CONVERB_PARAM_MOD_WARP_SCAN_DEPTH_4,
+            ],
+        );
+        append_depth_targets(
+            warp_rate_idx,
+            "warp rate",
+            [
+                cv::CONVERB_PARAM_MOD_WARP_RATE_DEPTH_1,
+                cv::CONVERB_PARAM_MOD_WARP_RATE_DEPTH_2,
+                cv::CONVERB_PARAM_MOD_WARP_RATE_DEPTH_3,
+                cv::CONVERB_PARAM_MOD_WARP_RATE_DEPTH_4,
+            ],
+        );
+        append_depth_targets(
+            warp_window_idx,
+            "warp window",
+            [
+                cv::CONVERB_PARAM_MOD_WARP_WINDOW_DEPTH_1,
+                cv::CONVERB_PARAM_MOD_WARP_WINDOW_DEPTH_2,
+                cv::CONVERB_PARAM_MOD_WARP_WINDOW_DEPTH_3,
+                cv::CONVERB_PARAM_MOD_WARP_WINDOW_DEPTH_4,
+            ],
+        );
+        append_depth_targets(
+            warp_tilt_idx,
+            "warp tilt",
+            [
+                cv::CONVERB_PARAM_MOD_WARP_TILT_DEPTH_1,
+                cv::CONVERB_PARAM_MOD_WARP_TILT_DEPTH_2,
+                cv::CONVERB_PARAM_MOD_WARP_TILT_DEPTH_3,
+                cv::CONVERB_PARAM_MOD_WARP_TILT_DEPTH_4,
+            ],
+        );
+        append_depth_targets(
+            warp_shift_idx,
+            "warp shift",
+            [
+                cv::CONVERB_PARAM_MOD_WARP_SHIFT_DEPTH_1,
+                cv::CONVERB_PARAM_MOD_WARP_SHIFT_DEPTH_2,
+                cv::CONVERB_PARAM_MOD_WARP_SHIFT_DEPTH_3,
+                cv::CONVERB_PARAM_MOD_WARP_SHIFT_DEPTH_4,
+            ],
+        );
+        append_depth_targets(
+            warp_disperse_idx,
+            "warp disperse",
+            [
+                cv::CONVERB_PARAM_MOD_WARP_DISPERSE_DEPTH_1,
+                cv::CONVERB_PARAM_MOD_WARP_DISPERSE_DEPTH_2,
+                cv::CONVERB_PARAM_MOD_WARP_DISPERSE_DEPTH_3,
+                cv::CONVERB_PARAM_MOD_WARP_DISPERSE_DEPTH_4,
             ],
         );
 

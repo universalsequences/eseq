@@ -4154,24 +4154,47 @@ impl App {
         find_sample_by_stem(sample_name)
     }
 
-    /// Resolve a saved Convolution Reverb IR reference to an absolute path: the
-    /// bundled default, otherwise a sample looked up by stem under `samples/`.
+    /// Resolve a saved Convolution Reverb / ConVerb IR reference to an absolute path:
+    /// bundled default, factory impulse catalog ref (`impulse:<rel>`), existing absolute
+    /// file path (e.g. dropped from Finder), or sample looked up by stem under `samples/`.
     fn resolve_conv_reverb_ir_path(&self, ir_ref: &str) -> Option<PathBuf> {
-        if ir_ref == crate::effects::conv_reverb::DEFAULT_IR_REF {
-            crate::effects::conv_reverb::default_ir_path()
-        } else {
-            self.resolve_sample_path_by_name(ir_ref)
+        if let Some(p) = crate::effects::converb::ir::resolve_catalog_ir_ref(ir_ref) {
+            return Some(p);
         }
+        let resolved = crate::app_paths::resolve_sample_ref(Path::new(ir_ref));
+        if resolved.is_file() {
+            return Some(resolved);
+        }
+        self.resolve_sample_path_by_name(ir_ref)
     }
 
-    /// Re-apply a saved IR to a freshly-created track Convolution Reverb. The
-    /// default IR is loaded on create, so only a non-default reference needs work.
+    /// Re-apply a saved IR (and synchronous ConVerb IR shape) to a freshly-created
+    /// track Convolution Reverb or ConVerb.
     fn restore_conv_reverb_ir_track(
         &mut self,
         track: usize,
         slot_idx: usize,
         ir_ref: Option<&str>,
     ) -> Result<(), String> {
+        // Sync ConVerb shape params (Attack / Decay / Size) synchronously on restore
+        // even when using the default IR.
+        if let (Some(desc), Some(slot)) = (
+            self.graph
+                .effect_descriptors
+                .get(track)
+                .and_then(|d| d.get(slot_idx)),
+            self.state
+                .pattern
+                .effect_chains
+                .get(track)
+                .and_then(|c| c.get(slot_idx)),
+        ) {
+            let node_id = slot.node_id.load(Ordering::Relaxed) as i32;
+            let defaults: Vec<f32> = (0..desc.params.len())
+                .map(|i| slot.defaults.get(i))
+                .collect();
+            self.sync_converb_shape_from_defaults(node_id, desc, &defaults);
+        }
         let Some(ir_ref) = ir_ref else { return Ok(()); };
         if ir_ref.is_empty() || ir_ref == crate::effects::conv_reverb::DEFAULT_IR_REF {
             return Ok(());
@@ -4273,6 +4296,14 @@ impl App {
         effect_slot: usize,
         ir_ref: Option<&str>,
     ) -> Result<(), String> {
+        if let Ok(rack) = self.rack_slot_effect_snapshot(track, rack_slot) {
+            if let (Some(desc), Some(slot)) = (
+                rack.effect_descriptors.get(effect_slot),
+                rack.effect_slots.get(effect_slot),
+            ) {
+                self.sync_converb_shape_from_defaults(slot.node_id as i32, desc, &slot.defaults);
+            }
+        }
         let Some(ir_ref) = ir_ref else { return Ok(()); };
         if ir_ref.is_empty() || ir_ref == crate::effects::conv_reverb::DEFAULT_IR_REF {
             return Ok(());
@@ -4290,6 +4321,14 @@ impl App {
         slot_idx: usize,
         ir_ref: Option<&str>,
     ) -> Result<(), String> {
+        if let Some(bus) = self.buses.get(bus_idx) {
+            if let (Some(desc), Some(slot)) = (
+                bus.effect_descriptors.get(slot_idx),
+                bus.effect_slots.get(slot_idx),
+            ) {
+                self.sync_converb_shape_from_defaults(slot.node_id as i32, desc, &slot.defaults);
+            }
+        }
         let Some(ir_ref) = ir_ref else { return Ok(()); };
         if ir_ref.is_empty() || ir_ref == crate::effects::conv_reverb::DEFAULT_IR_REF {
             return Ok(());

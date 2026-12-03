@@ -426,6 +426,7 @@ impl App {
                     // snapshot has not recorded it yet.
                     values.ir = values
                         .ir
+                        .or_else(|| crate::effects::converb::ir_ref_for(node))
                         .or_else(|| crate::effects::conv_reverb::ir_ref_for(node));
                     values.table = values
                         .table

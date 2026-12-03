@@ -731,7 +731,11 @@
          (table-mode :string :doc "A Filter Table's table analysis mode; empty when none or for any other device")
          (table-engine :string :doc "A Filter Table's engine; empty for any other device")
          (table-data-key :string :doc "A Filter Table's prepared table (a table viewer's data key); empty while none is prepared")
-         (ir-name :string :doc "A Convolution Reverb's impulse response (No IR when none); empty for any other device")
+         (ir-name :string :doc "A Convolution Reverb or ConVerb's impulse response (No IR when none); empty for any other device")
+         (ir-category :string :doc "A ConVerb's impulse response category (Factory, User, etc.); empty for any other device")
+         (ir-duration :string :doc "A ConVerb's formatted size/duration readout (e.g. 100% / 1.04 s); empty for any other device")
+         (ir-waveform-key :string :doc "A ConVerb's registered shaped IR waveform buffer key; empty for any other device")
+         (ir-options (list-of :any) :doc "A ConVerb's loadable impulse catalog entries ((dict :category :name :ref)); empty for any other device")
          ;; A sampler's media (a track's sampler instrument, a sampler rack
          ;; slot); any other device reads the defaults each doc names.
          ;; Computed only while observed: by value, an unobserved one reads

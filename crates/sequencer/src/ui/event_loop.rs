@@ -748,6 +748,8 @@ pub(crate) fn run_event_loop(
                 BackendEvent::FileDrop(paths, drop_position) => {
                     if let Some(message) = agent_pane::attach_dropped(&mut editor, &paths, drop_position) {
                         editor.show_transient_message(message);
+                    } else if editor.handle_widget_sample_file_drop(&paths, drop_position, 0) {
+                        // Consumed by a sample drop target (e.g. ConVerb IR waveform).
                     } else {
                         match editor.handle_patcher_file_drop(&paths, drop_position, 0) {
                             Ok(Some(imported)) => {

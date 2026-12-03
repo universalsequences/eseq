@@ -990,6 +990,9 @@ impl HostKinds {
         (self.panel.table_options).retain(|id, _| {
             (observed.iter()).any(|(entry, mask, _)| entry == id && mask & bits.table_options != 0)
         });
+        (self.panel.ir_options).retain(|id, _| {
+            (observed.iter()).any(|(entry, mask, _)| entry == id && mask & bits.ir_options != 0)
+        });
         // Rebuilt from the registered devices' params only when the observer
         // epoch moved: a tick between costs work in proportion to the
         // observed params.
@@ -1117,9 +1120,10 @@ struct DeviceBits {
     strips: ObservedMask,
     modulator_phase: ObservedMask,
     modulator_level: ObservedMask,
-    /// The effect table fields' ([`table_keys`]), `table-options`'s.
+    /// The effect table fields' ([`table_keys`]), `table-options`'s, and `ir-options`'s.
     tables: ObservedMask,
     table_options: ObservedMask,
+    ir_options: ObservedMask,
 }
 
 impl DeviceBits {
@@ -1140,6 +1144,7 @@ impl DeviceBits {
                 modulator_level: DEVICE_LIVE.bit(f::DEVICE_MODULATOR_LEVEL),
                 tables: DEVICE_LIVE.bits(&table_keys().collect::<Vec<_>>()),
                 table_options: DEVICE_LIVE.bit(f::DEVICE_TABLE_OPTIONS),
+                ir_options: DEVICE_LIVE.bit(f::DEVICE_IR_OPTIONS),
             }
         });
         &BITS

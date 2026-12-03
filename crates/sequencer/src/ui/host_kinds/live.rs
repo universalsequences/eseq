@@ -103,6 +103,7 @@ pub(crate) struct KindsShared {
     /// stems) and the key it was listed under; how many listings that took
     /// and how many times an observer was pushed it, for tests.
     pub(super) table_options: Option<(TableOptionsKey, Value)>,
+    pub(super) ir_options: Option<(TableOptionsKey, Value)>,
     pub(crate) table_listings: u64,
     pub(crate) table_option_pushes: u64,
     /// The scheduler's last send writes (`send.process-value`), copied
