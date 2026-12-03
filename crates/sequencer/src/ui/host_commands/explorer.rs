@@ -8,6 +8,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "explorer-prepare-pool",
     "explorer-prepare-target",
     "explorer-eval-batch",
+    "explorer-gpu-refine",
     "explorer-cancel",
     "explorer-preview-params",
     "explorer-audition-note",
@@ -188,6 +189,15 @@ pub(super) fn handle(
             let gate_frames = extract_usize_from_payload(&payload, "gate-frames").unwrap_or(8192);
             let total_frames =
                 extract_usize_from_payload(&payload, "total-frames").unwrap_or(32_768);
+            let mode = match extract_string_from_payload(&payload, "mode")
+                .unwrap_or_else(|| "full".to_string())
+                .as_str()
+            {
+                "band" | "band-only" => sequencer::explorer::ScoreMode::BandOnly,
+                _ => sequencer::explorer::ScoreMode::Full,
+            };
+            let backend = extract_string_from_payload(&payload, "backend")
+                .unwrap_or_else(|| "auto".to_string());
 
             if let Err(err) = crate::explorer::start_eval_batch(
                 ctx.sessions,
@@ -197,6 +207,61 @@ pub(super) fn handle(
                 pitch_hz,
                 gate_frames,
                 total_frames,
+                mode,
+                backend,
+                callback.clone(),
+            ) {
+                report_callback_error(editor, callback, err);
+            }
+        }
+
+        "explorer-gpu-refine" => {
+            let callback = extract_value(&payload, "callback");
+            let Some(pool_id) = extract_f64(&payload, "pool-id").map(|v| v as u64) else {
+                report_callback_error(editor, callback, "Missing pool-id".to_string());
+                return;
+            };
+            let target_ids = extract_u64_list(&extract_value(&payload, "targets"));
+            let candidates = match extract_value(&payload, "candidates") {
+                Value::List(items) => items
+                    .iter()
+                    .map(|cell| extract_param_map(&cell.borrow()))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            let learnable = match extract_value(&payload, "learnable") {
+                Value::List(items) => {
+                    let names: Vec<String> = items
+                        .iter()
+                        .filter_map(|cell| match &*cell.borrow() {
+                            Value::String(s) | Value::Keyword(s) if !s.is_empty() => {
+                                Some(s.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if names.is_empty() { None } else { Some(names) }
+                }
+                _ => None,
+            };
+            let pitch_hz = extract_f64(&payload, "pitch-hz").unwrap_or(110.0) as f32;
+            let gate_frames = extract_usize_from_payload(&payload, "gate-frames").unwrap_or(8192);
+            let total_frames =
+                extract_usize_from_payload(&payload, "total-frames").unwrap_or(16_384);
+            let steps = extract_usize_from_payload(&payload, "steps").unwrap_or(40);
+            let lr = extract_f64(&payload, "lr").unwrap_or(0.008) as f32;
+
+            if let Err(err) = crate::explorer::start_gpu_refine(
+                ctx.sessions,
+                pool_id,
+                &target_ids,
+                candidates,
+                learnable,
+                pitch_hz,
+                gate_frames,
+                total_frames,
+                steps,
+                lr,
                 callback.clone(),
             ) {
                 report_callback_error(editor, callback, err);

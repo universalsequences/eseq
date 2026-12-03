@@ -43,6 +43,8 @@ pub struct ExplorerDylibPool {
     _lib: DGenLibrary,
     process: SharedProcessFn,
     pub manifest: DGenManifest,
+    pub effective_source: String,
+    pub asset_base: Option<PathBuf>,
     pub voice_count: usize,
     pub sample_rate: f32,
     audio_out_channels: Vec<usize>,
@@ -52,6 +54,26 @@ pub struct ExplorerDylibPool {
     trigger_ch: Option<usize>,
     note_on_ch: Option<usize>,
     clock_inc_ch: Option<usize>,
+}
+
+/// Reusable per-worker DSP buffers so parallel batches allocate once per thread
+/// rather than once per candidate.
+struct WorkerRenderScratch {
+    state: Vec<f32>,
+    in_bufs: Vec<Vec<f32>>,
+    out_bufs: Vec<Vec<f32>>,
+    mono: Vec<f32>,
+}
+
+impl WorkerRenderScratch {
+    fn new(mem_slots: usize, n_in: usize, n_out: usize, block: usize, total_frames: usize) -> Self {
+        Self {
+            state: vec![0.0f32; mem_slots + DGEN_STATE_REDZONE_SLOTS],
+            in_bufs: vec![vec![0.0f32; block]; n_in],
+            out_bufs: vec![vec![0.0f32; block]; n_out],
+            mono: Vec::with_capacity(total_frames),
+        }
+    }
 }
 
 // `DGenLibrary` holds a process-lifetime `dlopen` handle that is never closed.
@@ -139,6 +161,8 @@ impl ExplorerDylibPool {
             _lib: lib,
             process,
             manifest,
+            effective_source: effective,
+            asset_base: asset_base.map(Path::to_path_buf),
             voice_count: voices,
             sample_rate: sample_rate as f32,
             audio_out_channels,
@@ -166,7 +190,7 @@ impl ExplorerDylibPool {
     }
 
     /// Render a batch of candidate parameter maps in parallel across up to
-    /// `self.voice_count` CPU threads.
+    /// `self.voice_count` CPU threads, returning the raw mono waveforms.
     pub fn render_batch(
         &self,
         candidates: &[BTreeMap<String, f32>],
@@ -174,15 +198,47 @@ impl ExplorerDylibPool {
         gate_frames: usize,
         total_frames: usize,
     ) -> Vec<Vec<f32>> {
+        self.render_and_map_batch(
+            candidates,
+            pitch_hz,
+            gate_frames,
+            total_frames,
+            || (),
+            |wav, _| wav.to_vec(),
+        )
+    }
+
+    /// Render each candidate in parallel across worker threads, reusing DSP
+    /// scratch buffers per thread and invoking `map_fn(mono_wav, &mut thread_state)`
+    /// immediately while the waveform is still hot in L1/L2 cache.
+    pub fn render_and_map_batch<S, T, Init, Map>(
+        &self,
+        candidates: &[BTreeMap<String, f32>],
+        pitch_hz: f32,
+        gate_frames: usize,
+        total_frames: usize,
+        init_thread_state: Init,
+        map_fn: Map,
+    ) -> Vec<T>
+    where
+        T: Send,
+        Init: Fn() -> S + Sync,
+        Map: Fn(&[f32], &mut S) -> T + Sync,
+    {
         if candidates.is_empty() {
             return Vec::new();
         }
         let n_workers = self.voice_count.min(candidates.len()).max(1);
         let chunk_size = (candidates.len() + n_workers - 1) / n_workers;
-        let mut results: Vec<Vec<f32>> = vec![Vec::new(); candidates.len()];
+        let mut slots: Vec<Option<T>> = (0..candidates.len()).map(|_| None).collect();
+
+        let mem_slots = self.manifest.total_memory_slots.max(1024);
+        let n_in = self.manifest.n_inputs.max(1);
+        let n_out = self.manifest.n_outputs.max(1);
+        const BLOCK: usize = 512;
 
         std::thread::scope(|scope| {
-            let mut slice_rest = results.as_mut_slice();
+            let mut slice_rest = slots.as_mut_slice();
             for worker_idx in 0..n_workers {
                 let start = worker_idx * chunk_size;
                 if start >= candidates.len() {
@@ -193,34 +249,51 @@ impl ExplorerDylibPool {
                 let (out_chunk, tail) = slice_rest.split_at_mut(count);
                 slice_rest = tail;
                 let in_chunk = &candidates[start..end];
+                let init_ref = &init_thread_state;
+                let map_ref = &map_fn;
 
                 scope.spawn(move || {
+                    let mut scratch =
+                        WorkerRenderScratch::new(mem_slots, n_in, n_out, BLOCK, total_frames);
+                    let mut thread_state = init_ref();
                     for (cand, dst) in in_chunk.iter().zip(out_chunk.iter_mut()) {
-                        *dst = self.render_one(worker_idx, cand, pitch_hz, gate_frames, total_frames);
+                        self.render_one_into(
+                            worker_idx,
+                            cand,
+                            pitch_hz,
+                            gate_frames,
+                            total_frames,
+                            &mut scratch,
+                        );
+                        *dst = Some(map_ref(&scratch.mono, &mut thread_state));
                     }
                 });
             }
         });
 
-        results
+        slots
+            .into_iter()
+            .map(|o| o.expect("every candidate slot filled"))
+            .collect()
     }
 
-    fn render_one(
+    fn render_one_into(
         &self,
         worker_idx: usize,
         overrides: &BTreeMap<String, f32>,
         pitch_hz: f32,
         gate_frames: usize,
         total_frames: usize,
-    ) -> Vec<f32> {
+        scratch: &mut WorkerRenderScratch,
+    ) {
         let mem_slots = self.manifest.total_memory_slots.max(1024);
-        let mut state = vec![0.0f32; mem_slots + DGEN_STATE_REDZONE_SLOTS];
+        scratch.state.fill(0.0);
 
         // Load static tensor init data (wavetables, modal tables, etc.).
         for init in &self.manifest.tensor_init_data {
-            let end = (init.offset + init.data.len()).min(state.len());
+            let end = (init.offset + init.data.len()).min(scratch.state.len());
             if init.offset < end {
-                state[init.offset..end].copy_from_slice(&init.data[..end - init.offset]);
+                scratch.state[init.offset..end].copy_from_slice(&init.data[..end - init.offset]);
             }
         }
 
@@ -232,44 +305,48 @@ impl ExplorerDylibPool {
                     .copied()
                     .unwrap_or(p.default)
                     .clamp(p.min, p.max);
-                state[p.cell_id] = val;
+                scratch.state[p.cell_id] = val;
             }
         }
 
         // Pin this render to this worker thread's disjoint scratch slice.
         if let Some(voice_cell) = self.manifest.voice_cell_id {
             if voice_cell < mem_slots {
-                state[voice_cell] = worker_idx as f32;
+                scratch.state[voice_cell] = worker_idx as f32;
             }
         }
 
         const BLOCK: usize = 512;
         let n_in = self.manifest.n_inputs.max(1);
-        let n_out = self.manifest.n_outputs.max(1);
-        let mut in_bufs = vec![vec![0.0f32; BLOCK]; n_in];
-        let mut out_bufs = vec![vec![0.0f32; BLOCK]; n_out];
-        let in_ptrs: Vec<*const f32> = in_bufs.iter().map(|b| b.as_ptr()).collect();
-        let mut out_ptrs: Vec<*mut f32> = out_bufs.iter_mut().map(|b| b.as_mut_ptr()).collect();
-
+        for buf in &mut scratch.in_bufs {
+            buf.fill(0.0);
+        }
         if let Some(ch) = self.pitch_ch {
             if ch < n_in {
-                in_bufs[ch].fill(pitch_hz);
+                scratch.in_bufs[ch].fill(pitch_hz);
             }
         }
         if let Some(ch) = self.velocity_ch {
             if ch < n_in {
-                in_bufs[ch].fill(1.0);
+                scratch.in_bufs[ch].fill(1.0);
             }
         }
         if let Some(ch) = self.clock_inc_ch {
             if ch < n_in {
-                in_bufs[ch].fill(0.5 / self.sample_rate);
+                scratch.in_bufs[ch].fill(0.5 / self.sample_rate);
             }
         }
 
+        let in_ptrs: Vec<*const f32> = scratch.in_bufs.iter().map(|b| b.as_ptr()).collect();
+        let mut out_ptrs: Vec<*mut f32> = scratch
+            .out_bufs
+            .iter_mut()
+            .map(|b| b.as_mut_ptr())
+            .collect();
+
         let ctx = DGenProcessContextV1::v1(self.sample_rate);
         let host = host_services_ptr();
-        let mut mono = Vec::with_capacity(total_frames);
+        scratch.mono.clear();
         let inv_audio_ch = 1.0 / self.audio_out_channels.len().max(1) as f32;
 
         let mut pos = 0usize;
@@ -278,21 +355,21 @@ impl ExplorerDylibPool {
             if let Some(ch) = self.gate_ch {
                 if ch < n_in {
                     for k in 0..n {
-                        in_bufs[ch][k] = if pos + k < gate_frames { 1.0 } else { 0.0 };
+                        scratch.in_bufs[ch][k] = if pos + k < gate_frames { 1.0 } else { 0.0 };
                     }
                 }
             }
             if let Some(ch) = self.trigger_ch {
                 if ch < n_in {
                     for k in 0..n {
-                        in_bufs[ch][k] = if pos + k == 0 { 1.0 } else { 0.0 };
+                        scratch.in_bufs[ch][k] = if pos + k == 0 { 1.0 } else { 0.0 };
                     }
                 }
             }
             if let Some(ch) = self.note_on_ch {
                 if ch < n_in {
                     for k in 0..n {
-                        in_bufs[ch][k] = if pos + k == 0 { 1.0 } else { 0.0 };
+                        scratch.in_bufs[ch][k] = if pos + k == 0 { 1.0 } else { 0.0 };
                     }
                 }
             }
@@ -302,7 +379,7 @@ impl ExplorerDylibPool {
                     in_ptrs.as_ptr(),
                     out_ptrs.as_mut_ptr(),
                     n as u32,
-                    state.as_mut_ptr() as *mut libc::c_void,
+                    scratch.state.as_mut_ptr() as *mut libc::c_void,
                     &ctx,
                     host,
                 );
@@ -311,16 +388,15 @@ impl ExplorerDylibPool {
             for k in 0..n {
                 let mut sum = 0.0f32;
                 for &ch in &self.audio_out_channels {
-                    let s = out_bufs[ch][k];
+                    let s = scratch.out_bufs[ch][k];
                     if s.is_finite() {
                         sum += s;
                     }
                 }
-                mono.push(sum * inv_audio_ch);
+                scratch.mono.push(sum * inv_audio_ch);
             }
             pos += n;
         }
-        mono
     }
 
     /// Fast parallel audio perturbation probe (~0.15s across 10 threads):

@@ -24,6 +24,33 @@ const MR_WINDOWS: [usize; 4] = [256, 512, 1024, 2048];
 const LOG_EPS: f32 = 1e-3;
 const LINEAR_WEIGHT: f32 = 0.1;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScoreMode {
+    /// Fast 32-band dB envelope loss only (1 FFT instead of 5): ~5x faster and
+    /// smoother for global Sobol prior screening and Stage-1 coarse CMA-ES.
+    BandOnly,
+    /// Full perceptual loss: 32-band dB envelope + 4-window MR-STFT + crest guard.
+    Full,
+}
+
+#[derive(Default)]
+struct BandScratch {
+    fft_buf: Vec<Complex<f32>>,
+    fft_scratch: Vec<Complex<f32>>,
+    raw_energy: Vec<f32>,
+    frame_energy: Vec<f32>,
+    smooth: Vec<f32>,
+    out_db: Vec<f32>,
+}
+
+/// Per-worker reusable scratch buffers so parallel scoring allocates zero
+/// temporary vectors per candidate.
+#[derive(Default)]
+pub struct ScoreScratch {
+    aligned: Vec<f32>,
+    band: BandScratch,
+}
+
 #[derive(Clone, Debug)]
 pub struct PerceptualScore {
     pub total: f32,
@@ -66,6 +93,7 @@ pub struct PerceptualTarget {
     pub sample_rate: f32,
     pub frame_count: usize,
     pub target_rms: f32,
+    pub target_crest_db: f32,
     pub target_brightness: f32,
     pub target_decay_ms: f32,
     band_hann: Vec<f32>,
@@ -84,19 +112,29 @@ impl PerceptualTarget {
         let aligned = normalize_peak(raw_target, 0.9);
         let frame_count = aligned.len();
         let target_rms = rms_of(&aligned);
+        let target_peak = aligned
+            .iter()
+            .copied()
+            .filter(|x| x.is_finite())
+            .map(f32::abs)
+            .fold(0.0f32, f32::max);
+        let target_crest_db = 20.0 * (target_peak.max(1e-9) / target_rms.max(1e-9)).log10();
 
         let band_hann = hann_window(BAND_WIN);
         let band_fft = planner.plan_fft_forward(BAND_WIN);
         let (band_bin_ranges, band_centers_log) = build_band_ranges(sample_rate);
 
-        let (target_band_db, target_brightness, target_decay_ms) = compute_band_envelope(
+        let mut init_scratch = BandScratch::default();
+        let (target_brightness, target_decay_ms) = compute_band_envelope_into(
             &aligned,
             sample_rate,
             &band_hann,
             &band_fft,
             &band_bin_ranges,
             &band_centers_log,
+            &mut init_scratch,
         );
+        let target_band_db = init_scratch.out_db;
         let n_band_frames = target_band_db.len() / NUM_BANDS;
         let attack_frames = ((0.050 * sample_rate) / BAND_HOP as f32).ceil() as usize;
         let band_frame_weights: Vec<f32> = (0..n_band_frames)
@@ -132,6 +170,7 @@ impl PerceptualTarget {
             sample_rate,
             frame_count,
             target_rms,
+            target_crest_db,
             target_brightness,
             target_decay_ms,
             band_hann,
@@ -145,6 +184,16 @@ impl PerceptualTarget {
     }
 
     pub fn score(&self, candidate: &[f32]) -> PerceptualScore {
+        let mut scratch = ScoreScratch::default();
+        self.score_with_mode(candidate, ScoreMode::Full, &mut scratch)
+    }
+
+    pub fn score_with_mode(
+        &self,
+        candidate: &[f32],
+        mode: ScoreMode,
+        scratch: &mut ScoreScratch,
+    ) -> PerceptualScore {
         let len = candidate.len().min(self.frame_count);
         if len == 0 {
             return PerceptualScore::silent();
@@ -168,8 +217,7 @@ impl PerceptualTarget {
         }
 
         // Analytical scale alignment: match candidate to target RMS (capped so
-        // tiny residual tails don't blow up peak above 1.2), matching peak when
-        // RMS ratio is extreme.
+        // tiny residual tails don't blow up peak above 1.15).
         let rms_scale = if self.target_rms > 1e-6 {
             self.target_rms / rms
         } else {
@@ -178,28 +226,33 @@ impl PerceptualTarget {
         let peak_cap = 1.15 / peak;
         let scale = rms_scale.min(peak_cap);
 
-        let mut aligned = vec![0.0f32; self.frame_count];
-        for (dst, &src) in aligned.iter_mut().zip(slice.iter()) {
+        scratch.aligned.resize(self.frame_count, 0.0);
+        for (dst, &src) in scratch.aligned[..len].iter_mut().zip(slice.iter()) {
             *dst = src * scale;
         }
+        if len < self.frame_count {
+            scratch.aligned[len..self.frame_count].fill(0.0);
+        }
 
-        let (cand_band_db, brightness, decay_ms) = compute_band_envelope(
-            &aligned,
+        let (brightness, decay_ms) = compute_band_envelope_into(
+            &scratch.aligned,
             self.sample_rate,
             &self.band_hann,
             &self.band_fft,
             &self.band_bin_ranges,
             &self.band_centers_log,
+            &mut scratch.band,
         );
 
-        let n_frames = (cand_band_db.len() / NUM_BANDS).min(self.band_frame_weights.len());
+        let n_frames = (scratch.band.out_db.len() / NUM_BANDS).min(self.band_frame_weights.len());
         let mut band_num = 0.0f64;
         let mut band_den = 0.0f64;
         for f in 0..n_frames {
             let w = self.band_frame_weights[f] as f64;
             let row = f * NUM_BANDS;
             for b in 0..NUM_BANDS {
-                let diff = (cand_band_db[row + b] - self.target_band_db[row + b]).abs() as f64;
+                let diff =
+                    (scratch.band.out_db[row + b] - self.target_band_db[row + b]).abs() as f64;
                 band_num += w * diff;
             }
             band_den += w * NUM_BANDS as f64;
@@ -210,32 +263,70 @@ impl PerceptualTarget {
             70.0
         };
 
+        if mode == ScoreMode::BandOnly {
+            return PerceptualScore {
+                total: 0.14 * band_db,
+                band_db,
+                mr_stft: 0.0,
+                brightness,
+                decay_ms,
+                peak,
+                rms,
+            };
+        }
+
         let mut mr_total = 0.0f64;
         for plan in &self.mr_plans {
-            let (cand_mag, cand_log) = compute_stft(
-                &aligned,
-                plan.size,
-                plan.hop,
-                plan.bins,
-                &plan.hann,
-                plan.inv_scale,
-                &plan.fft,
-            );
-            let n = cand_log.len().min(plan.target_log.len());
-            if n == 0 {
+            let n_stft_frames = if scratch.aligned.len() >= plan.size {
+                (scratch.aligned.len() - plan.size) / plan.hop + 1
+            } else {
+                0
+            };
+            if n_stft_frames == 0 {
                 continue;
+            }
+            scratch.band.fft_buf.resize(plan.size, Complex::new(0.0, 0.0));
+            let need_scratch = plan.fft.get_inplace_scratch_len();
+            if scratch.band.fft_scratch.len() < need_scratch {
+                scratch
+                    .band
+                    .fft_scratch
+                    .resize(need_scratch, Complex::new(0.0, 0.0));
             }
             let mut log_diff = 0.0f64;
             let mut lin_diff = 0.0f64;
             let mut tgt_lin = 0.0f64;
-            for i in 0..n {
-                log_diff += (cand_log[i] - plan.target_log[i]).abs() as f64;
-                lin_diff += (cand_mag[i] - plan.target_mag[i]).abs() as f64;
-                tgt_lin += plan.target_mag[i] as f64;
+            let mut count = 0usize;
+            for f in 0..n_stft_frames {
+                let row = f * plan.bins;
+                if row + plan.bins > plan.target_log.len() {
+                    break;
+                }
+                let start = f * plan.hop;
+                for i in 0..plan.size {
+                    scratch.band.fft_buf[i] =
+                        Complex::new(scratch.aligned[start + i] * plan.hann[i], 0.0);
+                }
+                plan.fft.process_with_scratch(
+                    &mut scratch.band.fft_buf[..plan.size],
+                    &mut scratch.band.fft_scratch[..need_scratch],
+                );
+                for k in 0..plan.bins {
+                    let mag = scratch.band.fft_buf[k].norm() * plan.inv_scale;
+                    let lmag = (mag + LOG_EPS).ln();
+                    let tmag = plan.target_mag[row + k];
+                    let tlog = plan.target_log[row + k];
+                    log_diff += (lmag - tlog).abs() as f64;
+                    lin_diff += (mag - tmag).abs() as f64;
+                    tgt_lin += tmag as f64;
+                    count += 1;
+                }
             }
-            let log_l1 = log_diff / n as f64;
-            let lin_sc = lin_diff / tgt_lin.max(1e-6);
-            mr_total += log_l1 + (LINEAR_WEIGHT as f64) * lin_sc;
+            if count > 0 {
+                let log_l1 = log_diff / count as f64;
+                let lin_sc = lin_diff / tgt_lin.max(1e-6);
+                mr_total += log_l1 + (LINEAR_WEIGHT as f64) * lin_sc;
+            }
         }
         let mr_stft = if !self.mr_plans.is_empty() {
             (mr_total / self.mr_plans.len() as f64) as f32
@@ -243,8 +334,13 @@ impl PerceptualTarget {
             10.0
         };
 
+        // Crest-factor guard: keeps transient punch realistic instead of letting
+        // overdrive squash peaks below the target's dynamic crest.
+        let cand_crest_db = 20.0 * (peak / rms).log10();
+        let crest_penalty = 0.03 * ((self.target_crest_db - 2.0) - cand_crest_db).max(0.0);
+
         // Combined perceptual objective matching our verified 808 & snare balance.
-        let total = mr_stft + 0.14 * band_db;
+        let total = mr_stft + 0.14 * band_db + crest_penalty;
         PerceptualScore {
             total,
             band_db,
@@ -366,6 +462,28 @@ fn compute_band_envelope(
     band_ranges: &[(usize, usize); NUM_BANDS],
     band_centers_log: &[f32; NUM_BANDS],
 ) -> (Vec<f32>, f32, f32) {
+    let mut scratch = BandScratch::default();
+    let (brightness, decay_ms) = compute_band_envelope_into(
+        signal,
+        sample_rate,
+        hann,
+        fft,
+        band_ranges,
+        band_centers_log,
+        &mut scratch,
+    );
+    (scratch.out_db, brightness, decay_ms)
+}
+
+fn compute_band_envelope_into(
+    signal: &[f32],
+    sample_rate: f32,
+    hann: &[f32],
+    fft: &Arc<dyn Fft<f32>>,
+    band_ranges: &[(usize, usize); NUM_BANDS],
+    band_centers_log: &[f32; NUM_BANDS],
+    scratch: &mut BandScratch,
+) -> (f32, f32) {
     let pad = BAND_WIN / 2;
     let padded_len = signal.len() + 2 * pad;
     let n_frames = if padded_len >= BAND_WIN {
@@ -374,10 +492,15 @@ fn compute_band_envelope(
         1
     };
 
-    let mut raw_energy = vec![0.0f32; n_frames * NUM_BANDS];
-    let mut frame_energy = vec![0.0f32; n_frames];
-    let mut buf = vec![Complex::new(0.0f32, 0.0f32); BAND_WIN];
-    let mut scratch = vec![Complex::new(0.0f32, 0.0f32); fft.get_inplace_scratch_len()];
+    scratch.raw_energy.resize(n_frames * NUM_BANDS, 0.0);
+    scratch.frame_energy.resize(n_frames, 0.0);
+    scratch.fft_buf.resize(BAND_WIN, Complex::new(0.0f32, 0.0f32));
+    let need_scratch = fft.get_inplace_scratch_len();
+    if scratch.fft_scratch.len() < need_scratch {
+        scratch
+            .fft_scratch
+            .resize(need_scratch, Complex::new(0.0f32, 0.0f32));
+    }
 
     let mut centroid_num = 0.0f64;
     let mut centroid_den = 0.0f64;
@@ -391,9 +514,12 @@ fn compute_band_envelope(
             } else {
                 0.0
             };
-            buf[i] = Complex::new(sample * hann[i], 0.0);
+            scratch.fft_buf[i] = Complex::new(sample * hann[i], 0.0);
         }
-        fft.process_with_scratch(&mut buf, &mut scratch);
+        fft.process_with_scratch(
+            &mut scratch.fft_buf[..BAND_WIN],
+            &mut scratch.fft_scratch[..need_scratch],
+        );
 
         let row = f * NUM_BANDS;
         let mut fe = 0.0f32;
@@ -401,19 +527,19 @@ fn compute_band_envelope(
             let (b0, b1) = band_ranges[b];
             let mut sum = 0.0f32;
             for k in b0..b1 {
-                sum += buf[k].norm_sqr();
+                sum += scratch.fft_buf[k].norm_sqr();
             }
             let avg = sum / (b1 - b0).max(1) as f32;
-            raw_energy[row + b] = avg;
+            scratch.raw_energy[row + b] = avg;
             fe += avg;
             centroid_num += (avg as f64) * (band_centers_log[b] as f64);
             centroid_den += avg as f64;
         }
-        frame_energy[f] = fe;
+        scratch.frame_energy[f] = fe;
     }
 
     // 4-frame boxcar smoothing (~23 ms) then convert to relative dB with -70 dB floor.
-    let mut smooth = vec![0.0f32; n_frames * NUM_BANDS];
+    scratch.smooth.resize(n_frames * NUM_BANDS, 0.0);
     let mut max_e = 1e-12f32;
     for f in 0..n_frames {
         let lo = f.saturating_sub(1);
@@ -423,10 +549,10 @@ fn compute_band_envelope(
         for b in 0..NUM_BANDS {
             let mut acc = 0.0f32;
             for k in lo..hi {
-                acc += raw_energy[k * NUM_BANDS + b];
+                acc += scratch.raw_energy[k * NUM_BANDS + b];
             }
             let val = acc * inv_cnt;
-            smooth[dst + b] = val;
+            scratch.smooth[dst + b] = val;
             if val > max_e {
                 max_e = val;
             }
@@ -434,10 +560,10 @@ fn compute_band_envelope(
     }
 
     let ref_db = 10.0 * max_e.log10();
-    let mut out_db = vec![BAND_FLOOR_DB; n_frames * NUM_BANDS];
-    for i in 0..out_db.len() {
-        let db = 10.0 * smooth[i].max(1e-15).log10() - ref_db;
-        out_db[i] = db.max(BAND_FLOOR_DB);
+    scratch.out_db.resize(n_frames * NUM_BANDS, BAND_FLOOR_DB);
+    for i in 0..scratch.out_db.len() {
+        let db = 10.0 * scratch.smooth[i].max(1e-15).log10() - ref_db;
+        scratch.out_db[i] = db.max(BAND_FLOOR_DB);
     }
 
     let brightness = if centroid_den > 1e-12 {
@@ -450,7 +576,7 @@ fn compute_band_envelope(
     let mut e_sum = 0.0f64;
     let mut t_sum = 0.0f64;
     let dt_ms = (BAND_HOP as f64 / sample_rate as f64) * 1000.0;
-    for (f, &fe) in frame_energy.iter().enumerate() {
+    for (f, &fe) in scratch.frame_energy[..n_frames].iter().enumerate() {
         let w = fe as f64;
         e_sum += w;
         t_sum += w * (f as f64 * dt_ms);
@@ -461,7 +587,7 @@ fn compute_band_envelope(
         50.0
     };
 
-    (out_db, brightness, decay_ms)
+    (brightness, decay_ms)
 }
 
 fn compute_stft(

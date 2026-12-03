@@ -19,6 +19,8 @@
 (import eseq.kinds :refer (explorer))
 
 (export start-match!
+        start-recreate!
+        recreate-current-target!
         start-sprout!
         start-blend-target!
         stop-exploration!
@@ -753,6 +755,651 @@
                                                           :blend-weight 0.60 :anchor-weight 0.0
                                                           :params (nth seed-maps 3) :score (nth scores 3)))))
                                             (launch-runners! self cur2 token seeds 14 8)))))))))))))))))))))
+
+;; ── Recipe 4: Multi-Avenue Recreation Mode (Sobol → Coarse → Fine → GPU Autograd → Polish) ──
+
+(def fmt-2dp (x)
+  (/ (round (* x 100.0)) 100.0))
+
+(def fmt-3dp (x)
+  (/ (round (* x 1000.0)) 1000.0))
+
+(def fmt-elapsed-s (started-ms)
+  (let ((s (max 0 (round (/ (- (explorer-now-ms) started-ms) 1000.0)))))
+    (str s "s")))
+
+(def continuous-param-names (schema)
+  (map (lambda (p) (get p :name))
+       (filter (lambda (p) (not (get p :discrete))) schema)))
+
+(def backend-tag (b)
+  (if (= b "metal") "Metal GPU" "CPU"))
+
+;; Stage 5: Parallel 1D coordinate polish around the best patch (two shrinking
+;; step passes: ±0.06 then ±0.02 in normalized z-space).
+(def run-coordinate-polish! (self run-token pass-idx deltas started-ms)
+  (let ((sess self.session))
+    (when (and sess (= (get sess :run-token) run-token))
+      (if (>= pass-idx (len deltas))
+        (let ((nodes (get sess :nodes))
+              (bi (best-node-index nodes))
+              (bn (if (>= bi 0) (nth nodes bi) nil))
+              (msg (str "Recreation complete (" (fmt-elapsed-s started-ms) ")"
+                        (if bn
+                          (str " · best " (fmt-2dp (get bn :band-db)) " dB / " (fmt-3dp (get bn :mr-stft)) " MR")
+                          ""))))
+          (publish-garden! self sess nodes "ready" msg true))
+        (let ((nodes (get sess :nodes))
+              (bi (best-node-index nodes))
+              (bn (if (>= bi 0) (nth nodes bi) nil))
+              (schema (get sess :schema))
+              (target (get sess :target))
+              (delta (nth deltas pass-idx)))
+          (if (or (= bn nil) (empty? schema))
+            (publish-garden! self sess nodes "ready" "Recreation complete" true)
+            (let ((base-pmap (get bn :params))
+                  (base-z (params->z base-pmap schema))
+                  (base-loss (get bn :total-loss))
+                  (dim (len schema))
+                  (cont-indices (filter (lambda (d) (not (get (nth schema d) :discrete))) (range dim)))
+                  ;; Build +/- delta probes for every continuous param in one parallel batch.
+                  (probes
+                    (reduce
+                      (lambda (acc d)
+                        (let ((z0 (nth base-z d))
+                              (zp (clamp-num (+ z0 delta) 0.0 1.0))
+                              (zm (clamp-num (- z0 delta) 0.0 1.0))
+                              (set-at (lambda (val)
+                                        (map (lambda (k) (if (= k d) val (nth base-z k))) (range dim)))))
+                          (append acc
+                                  (list (dict :dim d :val zp :params (z->params base-pmap (set-at zp) schema))
+                                        (dict :dim d :val zm :params (z->params base-pmap (set-at zm) schema))))))
+                      (list)
+                      cont-indices)))
+              (if (empty? probes)
+                (run-coordinate-polish! self run-token (+ pass-idx 1) deltas started-ms)
+                (do
+                  (set! self.status-message
+                    (str "[4/4 Polish " (+ pass-idx 1) "/" (len deltas) "] Sweeping " (len cont-indices)
+                         " knobs · " (fmt-elapsed-s started-ms)))
+                  (host-command "explorer-eval-batch"
+                    (dict :pool-id (get sess :pool-id)
+                          :targets (get sess :eval-target-ids)
+                          :candidates (map (lambda (pr) (get pr :params)) probes)
+                          :pitch-hz (get target :pitch-hz)
+                          :gate-frames (get target :gate-frames)
+                          :total-frames (get target :total-frames)
+                          :mode "full"
+                          :backend "cpu"
+                          :callback
+                          (lambda (res)
+                            (let ((cur self.session))
+                              (when (and cur (= (get cur :run-token) run-token))
+                                (if (not (get res :ok))
+                                  (run-coordinate-polish! self run-token (+ pass-idx 1) deltas started-ms)
+                                  (let ((scores (get res :results))
+                                        ;; Pick the best single-coordinate improvement per dimension, then
+                                        ;; test both the single-best move and the combined greedy move.
+                                        (best-single-i
+                                          (reduce (lambda (best i)
+                                                    (if (< (get (nth scores i) :total)
+                                                           (if (< best 0) base-loss (get (nth scores best) :total)))
+                                                      i
+                                                      best))
+                                                  -1
+                                                  (range (len scores))))
+                                        (comb-z
+                                          (reduce
+                                            (lambda (zvec j)
+                                              (let ((p-plus (nth probes (* j 2)))
+                                                    (p-minus (nth probes (+ (* j 2) 1)))
+                                                    (s-plus (get (nth scores (* j 2)) :total))
+                                                    (s-minus (get (nth scores (+ (* j 2) 1)) :total))
+                                                    (d (get p-plus :dim)))
+                                                (cond
+                                                  ((and (< s-plus base-loss) (<= s-plus s-minus))
+                                                   (map (lambda (k) (if (= k d) (get p-plus :val) (nth zvec k))) (range dim)))
+                                                  ((< s-minus base-loss)
+                                                   (map (lambda (k) (if (= k d) (get p-minus :val) (nth zvec k))) (range dim)))
+                                                  (else zvec))))
+                                            base-z
+                                            (range (len cont-indices))))
+                                        (comb-pmap (z->params base-pmap comb-z schema)))
+                                    (if (< best-single-i 0)
+                                      (run-coordinate-polish! self run-token (+ pass-idx 1) deltas started-ms)
+                                      ;; Verify combined greedy vector vs single-best move.
+                                      (host-command "explorer-eval-batch"
+                                        (dict :pool-id (get cur :pool-id)
+                                              :targets (get cur :eval-target-ids)
+                                              :candidates (list comb-pmap)
+                                              :pitch-hz (get target :pitch-hz)
+                                              :gate-frames (get target :gate-frames)
+                                              :total-frames (get target :total-frames)
+                                              :mode "full"
+                                              :backend "cpu"
+                                              :callback
+                                              (lambda (vres)
+                                                (let ((cur2 self.session))
+                                                  (when (and cur2 (= (get cur2 :run-token) run-token))
+                                                    (let ((comb-sc (if (and (get vres :ok) (> (len (get vres :results)) 0))
+                                                                     (nth (get vres :results) 0)
+                                                                     nil))
+                                                          (single-sc (nth scores best-single-i))
+                                                          (use-comb (and comb-sc (< (get comb-sc :total) (get single-sc :total))))
+                                                          (win-sc (if use-comb comb-sc single-sc))
+                                                          (win-pmap (if use-comb comb-pmap (get (nth probes best-single-i) :params))))
+                                                      (if (< (get win-sc :total) base-loss)
+                                                        (let ((nid (get cur2 :next-id))
+                                                              (new-node (dict :id nid
+                                                                              :parent-id (get bn :id)
+                                                                              :basin-idx (get bn :basin-idx)
+                                                                              :label (str "Polish " (+ pass-idx 1))
+                                                                              :x 0.0 :y 0.0 :fitness 0.5
+                                                                              :total-loss (get win-sc :total)
+                                                                              :band-db (get win-sc :band-db)
+                                                                              :mr-stft (get win-sc :mr-stft)
+                                                                              :brightness (get win-sc :brightness)
+                                                                              :decay-ms (get win-sc :decay-ms)
+                                                                              :params win-pmap))
+                                                              (next-nodes (prune-garden (append (get cur2 :nodes) (list new-node)) (get cur2 :runners)))
+                                                              (next-sess (merge cur2 :next-id (+ nid 1))))
+                                                          (do
+                                                            (publish-garden! self next-sess next-nodes "evolving"
+                                                              (str "[4/4 Polish " (+ pass-idx 1) "/" (len deltas) "] "
+                                                                   (fmt-2dp (get win-sc :band-db)) " dB / " (fmt-3dp (get win-sc :mr-stft)) " MR · "
+                                                                   (fmt-elapsed-s started-ms))
+                                                              false)
+                                                            (run-coordinate-polish! self run-token (+ pass-idx 1) deltas started-ms)))
+                                                        (run-coordinate-polish! self run-token (+ pass-idx 1) deltas started-ms)))))))))))))))))))))))))
+
+;; Stage 4: Batched Metal GPU Autograd polish on the top-K diverse avenues.
+(def run-gpu-autograd-stage! (self run-token started-ms)
+  (let ((sess self.session))
+    (when (and sess (= (get sess :run-token) run-token))
+      (let ((nodes (get sess :nodes))
+            (runners (get sess :runners))
+            (schema (get sess :schema))
+            (target (get sess :target))
+            (learnable (continuous-param-names schema))
+            ;; Pick the best node from each basin (up to 4 diverse avenues).
+            (ave-nodes
+              (reduce
+                (lambda (acc b)
+                  (let ((bnodes (filter (lambda (nd) (= (get nd :basin-idx) b)) nodes))
+                        (bi (best-node-index bnodes)))
+                    (if (>= bi 0)
+                      (append acc (list (nth bnodes bi)))
+                      acc)))
+                (list)
+                (range 4))))
+        (if (or (empty? ave-nodes) (empty? learnable))
+          (run-coordinate-polish! self run-token 0 (list 0.06 0.02) started-ms)
+          (do
+            (set! self.status-message
+              (str "[3/4 GPU Autograd] Refining " (len ave-nodes) " avenues × "
+                   (len learnable) " continuous knobs on Metal… · " (fmt-elapsed-s started-ms)))
+            (host-command "explorer-gpu-refine"
+              (dict :pool-id (get sess :pool-id)
+                    :targets (get sess :eval-target-ids)
+                    :candidates (map (lambda (nd) (get nd :params)) ave-nodes)
+                    :learnable learnable
+                    :pitch-hz (get target :pitch-hz)
+                    :gate-frames (get target :gate-frames)
+                    :total-frames (min 16384 (get target :total-frames))
+                    :steps 40
+                    :lr 0.008
+                    :callback
+                    (lambda (res)
+                      (let ((cur self.session))
+                        (when (and cur (= (get cur :run-token) run-token))
+                          (if (not (get res :ok))
+                            ;; Gracefully skip to coordinate polish if patch uses non-differentiable ops.
+                            (do
+                              (set! self.status-message
+                                (str "[3/4 Autograd skipped] Polishing on CPU… · " (fmt-elapsed-s started-ms)))
+                              (run-coordinate-polish! self run-token 0 (list 0.06 0.02) started-ms))
+                            (let ((rcands (get res :candidates))
+                                  (rscores (get res :results))
+                                  (merged
+                                    (reduce
+                                      (lambda (acc i)
+                                        (let ((nds (nth acc 0))
+                                              (nid (nth acc 1))
+                                              (wins (nth acc 2))
+                                              (orig (nth ave-nodes i))
+                                              (sc (nth rscores i))
+                                              (pm (nth rcands i)))
+                                          (if (< (get sc :total) (get orig :total-loss))
+                                            (let ((nn (dict :id nid
+                                                            :parent-id (get orig :id)
+                                                            :basin-idx (get orig :basin-idx)
+                                                            :label (str "GPU Auto · Ave " (+ i 1))
+                                                            :x 0.0 :y 0.0 :fitness 0.5
+                                                            :total-loss (get sc :total)
+                                                            :band-db (get sc :band-db)
+                                                            :mr-stft (get sc :mr-stft)
+                                                            :brightness (get sc :brightness)
+                                                            :decay-ms (get sc :decay-ms)
+                                                            :params pm)))
+                                              (list (append nds (list nn)) (+ nid 1) (+ wins 1)))
+                                            acc)))
+                                      (list (get cur :nodes) (get cur :next-id) 0)
+                                      (range (min (len ave-nodes) (len rscores)))))
+                                  (next-nodes (prune-garden (nth merged 0) (get cur :runners)))
+                                  (next-id (nth merged 1))
+                                  (wins (nth merged 2))
+                                  (bi (best-node-index next-nodes))
+                                  (bn (if (>= bi 0) (nth next-nodes bi) nil))
+                                  (msg (str "[3/4 GPU Autograd] " wins "/" (len ave-nodes) " avenues improved"
+                                            (if bn
+                                              (str " · best " (fmt-2dp (get bn :band-db)) " dB / " (fmt-3dp (get bn :mr-stft)) " MR")
+                                              "")
+                                            " · " (fmt-elapsed-s started-ms))))
+                              (do
+                                (publish-garden! self (merge cur :next-id next-id) next-nodes "evolving" msg false)
+                                (run-coordinate-polish! self run-token 0 (list 0.06 0.02) started-ms)))))))))))))))
+
+;; Lockstep multi-avenue CMA-ES loop for Recreation Mode (supports `:band` coarse
+;; stage followed by `:full` fine stage + adaptive restart + handoff to GPU Autograd).
+(def step-recreate-cma! (self run-token stage-idx gen total-gens score-mode reserves started-ms)
+  (let ((sess self.session))
+    (when (and sess (= (get sess :run-token) run-token))
+      (let ((runners (get sess :runners)))
+        (if (or (>= gen total-gens) (empty? runners))
+          (do
+            (free-runners! sess)
+            (if (= stage-idx 1)
+              ;; Transition Stage 1 (Coarse Band) -> Stage 2 (Fine Full band+MR-STFT + crest guard)
+              (let ((nodes (get sess :nodes))
+                    (target (get sess :target))
+                    (ave-nodes
+                      (reduce
+                        (lambda (acc b)
+                          (let ((bnodes (filter (lambda (nd) (= (get nd :basin-idx) b)) nodes))
+                                (bi (best-node-index bnodes)))
+                            (if (>= bi 0) (append acc (list (nth bnodes bi))) acc)))
+                        (list)
+                        (range 4))))
+                (do
+                  (set! self.status-message
+                    (str "[2/4 Fine] Re-scoring " (len ave-nodes) " avenues with full MR-STFT… · " (fmt-elapsed-s started-ms)))
+                  (host-command "explorer-eval-batch"
+                    (dict :pool-id (get sess :pool-id)
+                          :targets (get sess :eval-target-ids)
+                          :candidates (map (lambda (nd) (get nd :params)) ave-nodes)
+                          :pitch-hz (get target :pitch-hz)
+                          :gate-frames (get target :gate-frames)
+                          :total-frames (get target :total-frames)
+                          :mode "full"
+                          :backend "cpu"
+                          :callback
+                          (lambda (res)
+                            (let ((cur self.session))
+                              (when (and cur (= (get cur :run-token) run-token))
+                                (if (not (get res :ok))
+                                  (run-gpu-autograd-stage! self run-token started-ms)
+                                  (let ((scores (get res :results))
+                                        (schema (get cur :schema))
+                                        (salt (- (floor (explorer-now-ms)) (* (floor (/ (explorer-now-ms) 65536)) 65536)))
+                                        (built
+                                          (reduce
+                                            (lambda (acc i)
+                                              (let ((nds (nth acc 0))
+                                                    (rns (nth acc 1))
+                                                    (orig (nth ave-nodes i))
+                                                    (sc (nth scores i))
+                                                    (pm (get orig :params))
+                                                    (x0 (params->z pm schema))
+                                                    (cid (explorer-cma-new x0 0.14 20 (+ 4001 (* i 113) salt)))
+                                                    (root-nd (dict :id i
+                                                                   :parent-id nil
+                                                                   :basin-idx i
+                                                                   :label (str "Ave " (+ i 1) " · fine")
+                                                                   :x 0.0 :y 0.0 :fitness 0.5
+                                                                   :total-loss (get sc :total)
+                                                                   :band-db (get sc :band-db)
+                                                                   :mr-stft (get sc :mr-stft)
+                                                                   :brightness (get sc :brightness)
+                                                                   :decay-ms (get sc :decay-ms)
+                                                                   :params pm))
+                                                    (rn (dict :basin-idx i
+                                                              :tag (str "Ave " (+ i 1))
+                                                              :root-id i
+                                                              :last-best-id i
+                                                              :base-params pm
+                                                              :cma-id cid
+                                                              :best-loss (get sc :total)
+                                                              :bud-count 1
+                                                              :bud-z-history (list x0)
+                                                              :blend-weight 0.0
+                                                              :anchor-weight 0.0
+                                                              :anchor-z x0)))
+                                                (list (append nds (list root-nd)) (append rns (list rn)))))
+                                            (list (list) (list))
+                                            (range (len ave-nodes))))
+                                        (fine-nodes (nth built 0))
+                                        (fine-runners (nth built 1))
+                                        (next-sess (merge cur :runners fine-runners :next-id (len fine-nodes) :selected-id nil)))
+                                    (do
+                                      (publish-garden! self next-sess fine-nodes "evolving"
+                                        (str "[2/4 Fine] Full MR-STFT search across " (len fine-runners) " avenues… · " (fmt-elapsed-s started-ms))
+                                        false)
+                                      (step-recreate-cma! self run-token 2 0 30 "full" reserves started-ms))))))))))
+              ;; Stage 2 finished -> Stage 3 Batched Metal GPU Autograd!
+              (do
+                (set! self.session (merge sess :runners (list)))
+                (run-gpu-autograd-stage! self run-token started-ms))))
+          ;; Ask all avenues in lockstep and evaluate in ONE GPU/parallel batch.
+          (let ((schema (get sess :schema))
+                (target (get sess :target))
+                (target-ids (get sess :eval-target-ids))
+                (packed
+                  (reduce
+                    (lambda (acc r)
+                      (let ((flat-z (nth acc 0))
+                            (flat-maps (nth acc 1))
+                            (ranges (nth acc 2))
+                            (start (len flat-z))
+                            (zs (explorer-cma-ask (get r :cma-id)))
+                            (pmaps (map (lambda (z) (z->params (get r :base-params) z schema)) zs)))
+                        (list (append flat-z zs)
+                              (append flat-maps pmaps)
+                              (append ranges (list (list start (+ start (len zs))))))))
+                    (list (list) (list) (list))
+                    runners))
+                (flat-z (nth packed 0))
+                (flat-maps (nth packed 1))
+                (ranges (nth packed 2)))
+            (host-command "explorer-eval-batch"
+              (dict :pool-id (get sess :pool-id)
+                    :targets target-ids
+                    :candidates flat-maps
+                    :pitch-hz (get target :pitch-hz)
+                    :gate-frames (get target :gate-frames)
+                    :total-frames (if (= score-mode "band")
+                                    (min 16384 (get target :total-frames))
+                                    (get target :total-frames))
+                    :mode score-mode
+                    :backend "auto"
+                    :callback
+                    (lambda (res)
+                      (let ((cur self.session))
+                        (when (and cur (= (get cur :run-token) run-token))
+                          (if (not (get res :ok))
+                            (do
+                              (free-runners! cur)
+                              (set! self.status "error")
+                              (set! self.error (get res :error)))
+                            (let ((items (get res :results))
+                                  (btag (backend-tag (get res :backend)))
+                                  (updated
+                                    (reduce
+                                      (lambda (acc r-idx)
+                                        (let ((new-runners (nth acc 0))
+                                              (nodes (nth acc 1))
+                                              (next-id (nth acc 2))
+                                              (runner (nth runners r-idx))
+                                              (rng (nth ranges r-idx))
+                                              (start (nth rng 0))
+                                              (end (nth rng 1))
+                                              (r-zs (map (lambda (k) (nth flat-z k)) (range start end)))
+                                              (r-losses (map (lambda (k) (get (nth items k) :total)) (range start end))))
+                                          (do
+                                            (explorer-cma-tell (get runner :cma-id) r-zs r-losses)
+                                            (let ((order (argsort-asc r-losses))
+                                                  (best-rel (nth order 0))
+                                                  (best-tot (nth r-losses best-rel))
+                                                  (improved (< best-tot (get runner :best-loss))))
+                                              (if (not improved)
+                                                (list (append new-runners (list runner)) nodes next-id)
+                                                (let ((g-idx (+ start best-rel))
+                                                      (sc (nth items g-idx))
+                                                      (nid next-id)
+                                                      (par-id (get runner :last-best-id))
+                                                      (new-node (dict :id nid
+                                                                      :parent-id par-id
+                                                                      :basin-idx (get runner :basin-idx)
+                                                                      :label (str (get runner :tag)
+                                                                                  (if (= stage-idx 1) " · c" " · f")
+                                                                                  (+ gen 1))
+                                                                      :x 0.0 :y 0.0 :fitness 0.5
+                                                                      :total-loss best-tot
+                                                                      :band-db (get sc :band-db)
+                                                                      :mr-stft (get sc :mr-stft)
+                                                                      :brightness (get sc :brightness)
+                                                                      :decay-ms (get sc :decay-ms)
+                                                                      :params (nth flat-maps g-idx)))
+                                                      (next-runner (merge runner
+                                                                     :best-loss best-tot
+                                                                     :last-best-id nid
+                                                                     :bud-count (+ (get runner :bud-count) 1)
+                                                                     :bud-z-history (append (get runner :bud-z-history)
+                                                                                            (list (nth r-zs best-rel))))))
+                                                  (list (append new-runners (list next-runner))
+                                                        (append nodes (list new-node))
+                                                        (+ next-id 1))))))))
+                                      (list (list) (get cur :nodes) (get cur :next-id))
+                                      (range (len runners))))
+                                  (next-runners (nth updated 0))
+                                  (pruned-nodes (prune-garden (nth updated 1) next-runners))
+                                  (next-id (nth updated 2))
+                                  ;; Adaptive restart halfway through Stage 2 if the worst avenue stalled.
+                                  (restarted
+                                    (if (and (= stage-idx 2) (= gen 14) (not (empty? reserves)) (>= (len next-runners) 2))
+                                      (let ((losses (map (lambda (r) (get r :best-loss)) next-runners))
+                                            (ord (argsort-asc losses))
+                                            (best-l (nth losses (nth ord 0)))
+                                            (worst-i (nth ord (- (len ord) 1)))
+                                            (worst-l (nth losses worst-i)))
+                                        (if (> worst-l (* best-l 1.30))
+                                          (let ((resv (first reserves))
+                                                (old-r (nth next-runners worst-i))
+                                                (x0 (params->z (get resv :params) schema))
+                                                (new-cid (explorer-cma-new x0 0.22 20 (+ 7777 (* gen 31)))))
+                                            (do
+                                              (explorer-cma-free (get old-r :cma-id))
+                                              (list
+                                                (map (lambda (k)
+                                                       (if (= k worst-i)
+                                                         (merge old-r :cma-id new-cid :base-params (get resv :params)
+                                                                      :best-loss 999.0 :tag (str "Restart " (+ worst-i 1)))
+                                                         (nth next-runners k)))
+                                                     (range (len next-runners)))
+                                                (rest reserves))))
+                                          (list next-runners reserves)))
+                                      (list next-runners reserves)))
+                                  (final-runners (nth restarted 0))
+                                  (next-reserves (nth restarted 1))
+                                  (bi (best-node-index pruned-nodes))
+                                  (bn (if (>= bi 0) (nth pruned-nodes bi) nil))
+                                  (stage-label (if (= stage-idx 1) "[1/4 Coarse · " "[2/4 Fine · "))
+                                  (msg (str stage-label btag "] Gen " (+ gen 1) "/" total-gens
+                                            (if bn
+                                              (if (= stage-idx 1)
+                                                (str " · best " (fmt-2dp (get bn :band-db)) " dB")
+                                                (str " · best " (fmt-2dp (get bn :band-db)) " dB / " (fmt-3dp (get bn :mr-stft)) " MR"))
+                                              "")
+                                            " · " (fmt-elapsed-s started-ms))))
+                              (do
+                                (publish-garden!
+                                  self
+                                  (merge cur :runners final-runners :next-id next-id)
+                                  pruned-nodes
+                                  "evolving"
+                                  msg
+                                  false)
+                                (step-recreate-cma! self run-token stage-idx (+ gen 1) total-gens score-mode next-reserves started-ms))))))))))))))))
+
+(def launch-recreate-prior! (self pool-res tgt-res token started-ms)
+  (let ((all-params (get pool-res :params))
+        (schema (active-param-schema all-params))
+        (discrete (discrete-param-names all-params))
+        (pitch-roles explorer.pitch-params)
+        (decay-roles explorer.decay-params)
+        (cur-pmap (current-param-dict all-params))
+        (salt (- (floor (explorer-now-ms)) (* (floor (/ (explorer-now-ms) 65536)) 65536)))
+        (dim (len schema))
+        (sobol-zs (if (> dim 0) (explorer-sobol-samples dim 1024 (+ 2026 salt)) (list)))
+        (sobol-cands
+          (map (lambda (z)
+                 (let ((pm (z->params cur-pmap z schema)))
+                   (dict :name "Sobol" :z z :params pm)))
+               sobol-zs))
+        (presets (append (list (dict :name "Current" :params cur-pmap))
+                         (get pool-res :presets)))
+        (preset-cands
+          (reduce
+            (lambda (acc pr)
+              (let ((nm (get pr :name))
+                    (pm (explorer-params-merge cur-pmap (get pr :params)))
+                    (ms (apply-modal-seed pm tgt-res all-params pitch-roles decay-roles)))
+                (append acc
+                        (list (dict :name nm :z (params->z pm schema) :params pm)
+                              (dict :name (str nm " · modal") :z (params->z ms schema) :params ms)))))
+            (list)
+            presets))
+        (all-cands (append preset-cands sobol-cands))
+        (sess (dict :run-token token
+                    :pool-id (get pool-res :pool-id)
+                    :track (get pool-res :track)
+                    :instrument-name (get pool-res :instrument-name)
+                    :display-name (get pool-res :display-name)
+                    :all-params all-params
+                    :schema schema
+                    :discrete discrete
+                    :probed-roles (get pool-res :probed-roles)
+                    :presets (get pool-res :presets)
+                    :target tgt-res
+                    :target2 nil
+                    :eval-target-ids (list (get tgt-res :target-id))
+                    :nodes (list)
+                    :runners (list)
+                    :next-id 0
+                    :selected-id nil
+                    :active-params cur-pmap)))
+    (do
+      (set! self.session sess)
+      (set! self.target-name (get tgt-res :title))
+      (set! self.blend-target-name "")
+      (set! self.pitch-hz (get tgt-res :pitch-hz))
+      (set! self.start-hz (get tgt-res :start-hz))
+      (set! self.decay-ms (get tgt-res :decay-ms))
+      (set! self.status "screening")
+      (set! self.status-message
+        (str "[0/4 Prior] Screening " (len all-cands) " Sobol + preset patches across " dim " knobs…"))
+      (host-command "explorer-eval-batch"
+        (dict :pool-id (get sess :pool-id)
+              :targets (get sess :eval-target-ids)
+              :candidates (map (lambda (c) (get c :params)) all-cands)
+              :pitch-hz (get tgt-res :pitch-hz)
+              :gate-frames (get tgt-res :gate-frames)
+              :total-frames (min 16384 (get tgt-res :total-frames))
+              :mode "band"
+              :backend "auto"
+              :callback
+              (lambda (eval-res)
+                (let ((cur self.session))
+                  (when (and cur (= (get cur :run-token) token))
+                    (if (not (get eval-res :ok))
+                      (do (set! self.status "error") (set! self.error (get eval-res :error)))
+                      (let ((scores (get eval-res :results))
+                            (btag (backend-tag (get eval-res :backend)))
+                            (zs (map (lambda (c) (get c :z)) all-cands))
+                            (totals (map (lambda (s) (get s :total)) scores))
+                            (picked-idx (explorer-pick-diverse zs totals 8 0.20))
+                            (top-idx (take-n-list picked-idx 4))
+                            (reserve-idx (drop-n-list picked-idx 4))
+                            (reserves (map (lambda (idx) (nth all-cands idx)) reserve-idx))
+                            (built
+                              (reduce
+                                (lambda (acc i)
+                                  (let ((nds (nth acc 0))
+                                        (rns (nth acc 1))
+                                        (idx (nth top-idx i))
+                                        (cand (nth all-cands idx))
+                                        (sc (nth scores idx))
+                                        (pm (get cand :params))
+                                        (x0 (get cand :z))
+                                        (cid (explorer-cma-new x0 0.25 24 (+ 3001 (* i 107) salt)))
+                                        (root-nd (dict :id i
+                                                       :parent-id nil
+                                                       :basin-idx i
+                                                       :label (str "Ave " (+ i 1) " · " (get cand :name))
+                                                       :x 0.0 :y 0.0 :fitness 0.5
+                                                       :total-loss (get sc :total)
+                                                       :band-db (get sc :band-db)
+                                                       :mr-stft (get sc :mr-stft)
+                                                       :brightness (get sc :brightness)
+                                                       :decay-ms (get sc :decay-ms)
+                                                       :params pm))
+                                        (rn (dict :basin-idx i
+                                                  :tag (str "Ave " (+ i 1))
+                                                  :root-id i
+                                                  :last-best-id i
+                                                  :base-params pm
+                                                  :cma-id cid
+                                                  :best-loss (get sc :total)
+                                                  :bud-count 1
+                                                  :bud-z-history (list x0)
+                                                  :blend-weight 0.0
+                                                  :anchor-weight 0.0
+                                                  :anchor-z x0)))
+                                    (list (append nds (list root-nd)) (append rns (list rn)))))
+                                (list (list) (list))
+                                (range (len top-idx))))
+                            (init-nodes (nth built 0))
+                            (runners (nth built 1))
+                            (next-sess (merge cur :runners runners :next-id (len init-nodes) :selected-id nil)))
+                        (do
+                          (publish-garden! self next-sess init-nodes "evolving"
+                            (str "[1/4 Coarse · " btag "] 4 diverse avenues from " (len all-cands) " prior patches · "
+                                 (fmt-elapsed-s started-ms))
+                            true)
+                          (step-recreate-cma! self token 1 0 30 "band" reserves started-ms))))))))))))
+
+(def take-n-list (xs n)
+  (if (or (<= n 0) (empty? xs)) (list) (cons (first xs) (take-n-list (rest xs) (- n 1)))))
+
+(def drop-n-list (xs n)
+  (if (or (<= n 0) (empty? xs)) xs (drop-n-list (rest xs) (- n 1))))
+
+(def start-recreate! (self path name)
+  (let ((prev self.session)
+        (token (+ (if prev (get prev :run-token) 0) 1))
+        (started-ms (explorer-now-ms)))
+    (do
+      (free-runners! prev)
+      (host-command "explorer-cancel" (dict))
+      (set! self.status "analyzing")
+      (set! self.error "")
+      (set! self.blend-target-name "")
+      (set! self.status-message "Preparing synth & target for Recreation Mode…")
+      (set! self.session (dict :run-token token :runners (list) :nodes (list)))
+      (host-command "explorer-prepare-pool"
+        (dict :callback
+          (lambda (pool-res)
+            (let ((cur self.session))
+              (when (and cur (= (get cur :run-token) token))
+                (if (not (get pool-res :ok))
+                  (do (set! self.status "error") (set! self.error (get pool-res :error)))
+                  (do
+                    (set! self.instrument-name (get pool-res :display-name))
+                    (set! self.status-message (str "Analyzing target for " (get pool-res :display-name) "…"))
+                    (host-command "explorer-prepare-target"
+                      (dict :path path :name name :callback
+                        (lambda (tgt-res)
+                          (let ((cur2 self.session))
+                            (when (and cur2 (= (get cur2 :run-token) token))
+                              (if (not (get tgt-res :ok))
+                                (do (set! self.status "error") (set! self.error (get tgt-res :error)))
+                                (launch-recreate-prior! self pool-res tgt-res token started-ms)))))))))))))))))
+
+(def recreate-current-target! (self)
+  (let ((sess self.session)
+        (tgt (if sess (get sess :target) nil)))
+    (if (and tgt (not (= (get tgt :path) "")))
+      (start-recreate! self (get tgt :path) (get tgt :title))
+      (status "Drop a WAV sample first to run Recreation Mode"))))
 
 ;; ── Direct Interactive Actions ─────────────────────────────────────────────
 

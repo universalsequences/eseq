@@ -18,6 +18,8 @@
 
 (import alez.explorer.garden :refer (explorer-garden explorer-tab-icon))
 (import alez.explorer.engine :refer (start-match!
+                                     start-recreate!
+                                     recreate-current-target!
                                      start-sprout!
                                      start-blend-target!
                                      stop-exploration!
@@ -194,7 +196,9 @@
     (if (and path (not (= path "")))
       (if (and (= self.drop-mode "blend") (> self.node-count 0))
         (start-blend-target! self path (if name name ""))
-        (start-match! self path (if name name "")))
+        (if (= self.search-mode "recreate")
+          (start-recreate! self path (if name name ""))
+          (start-match! self path (if name name ""))))
       (status "Drop a WAV sample onto the Synth Explorer"))))
 
 ;; ── Role Brush Bar & Tagged-Param Chips (Macro-Map Style) ──────────────────
@@ -399,8 +403,9 @@
         (target-loaded (has-target-in? ex))
         (has-buds (> ex.node-count 0))
         (blend-mode (= ex.drop-mode "blend"))
+        (recreate-mode (= ex.search-mode "recreate"))
         (summary (analysis-summary ex)))
-    (h-stack :width :fill :height 1.35 :gap 0.4 :align :center
+    (h-stack :width :fill :height 1.35 :gap 0.35 :align :center
       (label (active-synth-label ex)
         :debug-name "explorer-synth-label"
         :font-size 9.5 :color :foreground :bg :transparent)
@@ -415,6 +420,15 @@
           :debug-name "explorer-analysis-label"
           :font-size 8.0 :color :dim :bg :transparent))
       (box :flex 1)
+      (button (if recreate-mode "mode: recreate" "mode: explore")
+        :debug-name "explorer-search-mode"
+        :height 1.05 :font-size 8.0 :corner-radius 4
+        :active (if recreate-mode 1 0)
+        :background-color :mixer-control-bg
+        :active-background-color (rgba 0.56 0.32 0.88 0.72)
+        :color :dim :active-color :white
+        :on-click (lambda (event)
+          (set! self.search-mode (if recreate-mode "explore" "recreate"))))
       (when has-buds
         (button (if blend-mode "drop: blend" "drop: match")
           :debug-name "explorer-drop-mode"
@@ -463,6 +477,11 @@
           :bg :transparent)
         (when has-buds
           (h-stack :gap 0.3 :align :center
+            (button "recreate"
+              :debug-name "explorer-recreate"
+              :width 5.8 :height 1.05 :font-size 8.2 :corner-radius 4
+              :background-color (rgba 0.56 0.32 0.88 0.38) :color :foreground
+              :on-click (lambda (event) (recreate-current-target! self)))
             (button "sprout"
               :debug-name "explorer-sprout"
               :width 5.0 :height 1.05 :font-size 8.2 :corner-radius 4
@@ -545,6 +564,7 @@
           (nodes-basin :any :default '())
           (nodes-parent :any :default '())
           (drop-mode "match")
+          (search-mode "explore")
           (error "")
           (session :any :default nil)
           (drag-origin -1)

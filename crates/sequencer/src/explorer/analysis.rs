@@ -169,36 +169,54 @@ fn run_dgen_analyze(tool: &Path, wav_path: &Path) -> Result<DGenAnalyzeSummary, 
 }
 
 pub fn load_wav_mono(path: &Path) -> Result<(Vec<f32>, f32), String> {
-    let mut reader = hound::WavReader::open(path)
-        .map_err(|e| format!("failed to open WAV {}: {e}", path.display()))?;
-    let spec = reader.spec();
-    let ch = spec.channels.max(1) as usize;
-    let sr = spec.sample_rate as f32;
-    let interleaved: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader
-            .samples::<f32>()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("failed reading float WAV: {e}"))?,
-        hound::SampleFormat::Int => {
-            let max_val = ((1i64 << (spec.bits_per_sample.saturating_sub(1))) as f32).max(1.0);
-            reader
-                .samples::<i32>()
-                .map(|s| s.map(|v| v as f32 / max_val))
+    if let Ok(mut reader) = hound::WavReader::open(path) {
+        let spec = reader.spec();
+        let ch = spec.channels.max(1) as usize;
+        let sr = spec.sample_rate as f32;
+        let interleaved: Result<Vec<f32>, String> = match spec.sample_format {
+            hound::SampleFormat::Float => reader
+                .samples::<f32>()
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("failed reading int WAV: {e}"))?
+                .map_err(|e| format!("failed reading float WAV: {e}")),
+            hound::SampleFormat::Int => {
+                let max_val = ((1i64 << (spec.bits_per_sample.saturating_sub(1))) as f32).max(1.0);
+                reader
+                    .samples::<i32>()
+                    .map(|s| s.map(|v| v as f32 / max_val))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("failed reading int WAV: {e}"))
+            }
+        };
+        if let Ok(samples) = interleaved {
+            let frames = samples.len() / ch;
+            let mut mono = Vec::with_capacity(frames);
+            let inv_ch = 1.0 / ch as f32;
+            for f in 0..frames {
+                let mut acc = 0.0f32;
+                for c in 0..ch {
+                    acc += samples[f * ch + c];
+                }
+                mono.push(acc * inv_ch);
+            }
+            return Ok((mono, sr));
         }
-    };
-    let frames = interleaved.len() / ch;
+    }
+    // Fall back to eseqlisp's permissive WAV decoder for files with extended or
+    // non-standard fmt chunks (e.g. vintage drum machine WAVs).
+    let decoded = eseqlisp::audio::sample::load_wav_file(path)
+        .map_err(|e| format!("failed to open WAV {}: {e}", path.display()))?;
+    let ch = (decoded.channels as usize).max(1);
+    let frames = decoded.samples.len() / ch;
     let mut mono = Vec::with_capacity(frames);
     let inv_ch = 1.0 / ch as f32;
     for f in 0..frames {
         let mut acc = 0.0f32;
         for c in 0..ch {
-            acc += interleaved[f * ch + c];
+            acc += decoded.samples[f * ch + c];
         }
         mono.push(acc * inv_ch);
     }
-    Ok((mono, sr))
+    Ok((mono, decoded.sample_rate as f32))
 }
 
 fn resample_linear(samples: &[f32], src_sr: f32, dst_sr: f32) -> Vec<f32> {

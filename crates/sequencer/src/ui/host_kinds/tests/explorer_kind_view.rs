@@ -92,10 +92,12 @@ fn synth_explorer_renders_sdf_garden_and_controls_with_finite_nonzero_rects() {
     let layout = h.editor.widget_layout().expect("populated layout");
     assert_laid_out(find_debug(&layout, "explorer-garden").expect("garden"), "garden");
     for name in [
+        "explorer-search-mode",
         "explorer-drop-mode",
         "explorer-audition-target",
         "explorer-audition-synth",
         "explorer-stop",
+        "explorer-recreate",
         "explorer-sprout",
         "explorer-apply",
         "explorer-save-sound",
@@ -131,6 +133,14 @@ fn explorer_lisp_builtins_roles_and_live_preview_work_end_to_end() {
     assert_eq!(
         h.eval("(explorer-display-instrument-name \"factory:Synths/Digi Syn@2\")"),
         Value::String("Digi Syn".to_string())
+    );
+    assert_eq!(
+        h.eval("(len (explorer-sobol-samples 12 32 99))"),
+        Value::Number(32.0)
+    );
+    assert_eq!(
+        h.eval("(len (explorer-pick-diverse (list (list 0.1 0.1) (list 0.11 0.1) (list 0.9 0.8)) (list 0.1 0.12 0.2) 2 0.2))"),
+        Value::Number(2.0)
     );
 
     // Role brushes toggle cleanly in host kind `eseq.kinds:explorer`.

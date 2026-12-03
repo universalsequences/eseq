@@ -18,6 +18,7 @@
                        :target-name "TR-808 Kick 1"
                        :blend-target-name "Metallic Snare"
                        :drop-mode "blend"
+                       :search-mode "recreate"
                        :pitch-hz 47.0
                        :start-hz 291.0
                        :decay-ms 640.0

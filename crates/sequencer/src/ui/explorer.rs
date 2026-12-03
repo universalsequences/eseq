@@ -16,13 +16,15 @@
 use crate::presented::present_explorer;
 use crate::*;
 use sequencer::explorer::{
-    eval_batch_against_targets, load_synth_presets, BatchEvalResult, CmaEs, ExplorerDylibPool,
-    ExplorerTarget, ParamRoleOverrides, ParamTransform, ProbedParamRoles,
+    eval_batch_with_mode, hash_source_str, load_synth_presets, run_gpu_autograd_refine,
+    score_batch_parallel, select_diverse_indices, sobol_samples, BatchEvalResult, CmaEs,
+    ExplorerDylibPool, ExplorerGpuRenderSession, ExplorerTarget, GpuRenderKey, ParamRoleOverrides,
+    ParamTransform, ProbedParamRoles, ScoreMode,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 
 // ── Thread-local CMA-ES handle table (UI thread only) ──────────────────────
 
@@ -405,6 +407,101 @@ pub(crate) fn register_natives(runtime: &mut Runtime) {
             Ok(Value::Number(ms))
         },
     );
+
+    runtime.register_native_with_docs(
+        "explorer-sobol-samples",
+        "(explorer-sobol-samples dim count [seed])",
+        "Generate `count` scrambled Joe-Kuo Sobol points in (0, 1)^dim for global prior screening.",
+        |args, _ctx| {
+            if args.len() < 2 {
+                return Err("explorer-sobol-samples expects (dim count [seed])".to_string());
+            }
+            let dim = match args[0] {
+                Value::Number(n) if n.is_finite() && n >= 1.0 => (n as usize).clamp(1, 128),
+                _ => return Err("explorer-sobol-samples dim must be >= 1".to_string()),
+            };
+            let count = match args[1] {
+                Value::Number(n) if n.is_finite() && n >= 1.0 => (n as usize).clamp(1, 16_384),
+                _ => return Err("explorer-sobol-samples count must be >= 1".to_string()),
+            };
+            let seed = args
+                .get(2)
+                .and_then(|v| match v {
+                    Value::Number(n) if n.is_finite() => Some(*n as u64),
+                    _ => None,
+                })
+                .unwrap_or(42);
+            let pts = sobol_samples(dim, count, seed);
+            Ok(Value::List(
+                pts.into_iter()
+                    .map(|p| {
+                        Rc::new(RefCell::new(Value::List(
+                            p.into_iter()
+                                .map(|x| Rc::new(RefCell::new(Value::Number(x as f64))))
+                                .collect(),
+                        )))
+                    })
+                    .collect(),
+            ))
+        },
+    );
+
+    runtime.register_native_with_docs(
+        "explorer-pick-diverse",
+        "(explorer-pick-diverse points scores k [min-rms-dist])",
+        "Select up to `k` indices with lowest scores separated by at least `min-rms-dist` in [0, 1]^D.",
+        |args, _ctx| {
+            if args.len() < 3 {
+                return Err(
+                    "explorer-pick-diverse expects (points scores k [min-rms-dist])".to_string(),
+                );
+            }
+            let points = match &args[0] {
+                Value::List(rows) => rows
+                    .iter()
+                    .map(|r| match &*r.borrow() {
+                        Value::List(cols) => cols
+                            .iter()
+                            .map(|c| match &*c.borrow() {
+                                Value::Number(n) if n.is_finite() => *n as f32,
+                                _ => 0.5,
+                            })
+                            .collect::<Vec<f32>>(),
+                        _ => Vec::new(),
+                    })
+                    .collect::<Vec<Vec<f32>>>(),
+                _ => return Err("explorer-pick-diverse points must be a list".to_string()),
+            };
+            let scores = match &args[1] {
+                Value::List(items) => items
+                    .iter()
+                    .map(|c| match &*c.borrow() {
+                        Value::Number(n) if n.is_finite() => *n as f32,
+                        _ => f32::INFINITY,
+                    })
+                    .collect::<Vec<f32>>(),
+                _ => return Err("explorer-pick-diverse scores must be a list".to_string()),
+            };
+            let k = match args[2] {
+                Value::Number(n) if n.is_finite() && n >= 1.0 => (n as usize).clamp(1, 64),
+                _ => 4,
+            };
+            let min_dist = args
+                .get(3)
+                .and_then(|v| match v {
+                    Value::Number(n) if n.is_finite() => Some(*n as f32),
+                    _ => None,
+                })
+                .unwrap_or(0.18);
+            let chosen = select_diverse_indices(&points, &scores, k, min_dist);
+            Ok(Value::List(
+                chosen
+                    .into_iter()
+                    .map(|idx| Rc::new(RefCell::new(Value::Number(idx as f64))))
+                    .collect(),
+            ))
+        },
+    );
 }
 
 // ── Async Worker Bridge & Session State ────────────────────────────────────
@@ -439,6 +536,17 @@ enum ExplorerWorkerOutcome {
     },
     BatchEvaluated {
         results: Vec<BatchEvalResult>,
+        backend: String,
+        eval_ms: f64,
+    },
+    GpuRefineReady {
+        candidates: Vec<BTreeMap<String, f32>>,
+        results: Vec<BatchEvalResult>,
+        steps: usize,
+        learnable_count: usize,
+        init_loss: f32,
+        final_loss: f32,
+        gpu_ms: f64,
     },
     Error(String),
 }
@@ -450,6 +558,13 @@ struct PendingExplorerTask {
     callback: Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoBackendChoice {
+    Metal,
+    CpuFaster,
+    GpuUnsupported,
+}
+
 pub(crate) struct ExplorerSessionState {
     next_handle_id: u64,
     pub(crate) generation: u64,
@@ -457,6 +572,9 @@ pub(crate) struct ExplorerSessionState {
     pool_by_key: HashMap<String, u64>,
     pub(crate) targets: HashMap<u64, Arc<ExplorerTarget>>,
     target_by_path: HashMap<PathBuf, u64>,
+    pub(crate) target_paths: HashMap<u64, PathBuf>,
+    gpu_renderer: Arc<Mutex<Option<ExplorerGpuRenderSession>>>,
+    backend_choice: Arc<Mutex<HashMap<u64, AutoBackendChoice>>>,
     pending_tasks: Vec<PendingExplorerTask>,
     pub(crate) detected_pitch_params: Vec<String>,
     pub(crate) detected_decay_params: Vec<String>,
@@ -477,6 +595,9 @@ impl Default for ExplorerSessionState {
             pool_by_key: HashMap::new(),
             targets: HashMap::new(),
             target_by_path: HashMap::new(),
+            target_paths: HashMap::new(),
+            gpu_renderer: Arc::new(Mutex::new(None)),
+            backend_choice: Arc::new(Mutex::new(HashMap::new())),
             pending_tasks: Vec::new(),
             detected_pitch_params: Vec::new(),
             detected_decay_params: Vec::new(),
@@ -751,7 +872,11 @@ pub(crate) fn start_prepare_target(
     Ok(())
 }
 
-/// Start async parallel 10-thread render + multi-target perceptual evaluation.
+/// Start async parallel render + multi-target perceptual evaluation.
+/// Uses the compile-once Metal GPU batch worker when `backend` allows GPU and
+/// the batch is large enough (`>= 64` in `"auto"`, or any size in `"gpu"`),
+/// transparently falling back to the 10-core parallel `.dylib` pool if the
+/// synth cannot lower to Metal lane-batching.
 pub(crate) fn start_eval_batch(
     sessions: &mut EditSessionState,
     pool_id: u64,
@@ -760,6 +885,8 @@ pub(crate) fn start_eval_batch(
     pitch_hz: f32,
     gate_frames: usize,
     total_frames: usize,
+    mode: ScoreMode,
+    backend: String,
     callback: Value,
 ) -> Result<(), String> {
     let pool = sessions
@@ -779,6 +906,15 @@ pub(crate) fn start_eval_batch(
         targets.push(t);
     }
 
+    let dgen_tool = sequencer::app_paths::app_paths().dgenlisp_tool();
+    let dgen_tool = if dgen_tool.exists() {
+        Some(dgen_tool)
+    } else {
+        None
+    };
+    let gpu_renderer = Arc::clone(&sessions.explorer.gpu_renderer);
+    let backend_choice = Arc::clone(&sessions.explorer.backend_choice);
+
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = Arc::clone(&cancel);
@@ -790,20 +926,304 @@ pub(crate) fn start_eval_batch(
             if cancel_worker.load(Ordering::Relaxed) {
                 return;
             }
-            let results = eval_batch_against_targets(
-                &pool,
-                &targets,
-                &candidates,
-                pitch_hz,
-                gate_frames,
-                total_frames,
-            );
+            let t0 = Instant::now();
+            let clamped_frames = total_frames.clamp(1024, sequencer::explorer::analysis::MAX_EXPLORER_FRAMES);
+            let clamped_gate = gate_frames.clamp(64, clamped_frames);
+            let explicit_gpu = backend == "gpu";
+            let try_gpu = match backend.as_str() {
+                "cpu" => false,
+                "gpu" => !candidates.is_empty(),
+                _ => candidates.len() >= 64,
+            };
+
+            let mut used_backend = "cpu";
+            let mut results_opt: Option<Vec<BatchEvalResult>> = None;
+
+            if try_gpu {
+                if let Some(tool) = dgen_tool.as_deref() {
+                    let cached_choice = backend_choice
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&pool_id).copied());
+                    let allow_gpu = match cached_choice {
+                        Some(AutoBackendChoice::GpuUnsupported) => false,
+                        Some(AutoBackendChoice::CpuFaster) => explicit_gpu,
+                        Some(AutoBackendChoice::Metal) | None => true,
+                    };
+                    if allow_gpu {
+                        // On the first auto batch for a synth, time one 10-core CPU wave
+                        // (~15–25ms) so we compare empirical Metal GPU vs CPU throughput
+                        // rather than blindly running heavy recursive synths on GPU.
+                        let cpu_hits_per_sec = if !explicit_gpu && cached_choice.is_none() {
+                            let probe_n = candidates.len().min(pool.voice_count.max(1));
+                            let t_cpu = Instant::now();
+                            let _ = eval_batch_with_mode(
+                                &pool,
+                                &targets,
+                                &candidates[..probe_n],
+                                pitch_hz,
+                                clamped_gate,
+                                clamped_frames,
+                                mode,
+                            );
+                            let dt = t_cpu.elapsed().as_secs_f64().max(1e-4);
+                            Some(probe_n as f64 / dt)
+                        } else {
+                            None
+                        };
+
+                        // Use a consistent lane width (256) so Metal compiles ONCE per
+                        // synth+target session and serves Prior, Stage 1, and Stage 2
+                        // without recompiling mid-run.
+                        let lanes = 256usize;
+                        let key = GpuRenderKey {
+                            patch_hash: hash_source_str(&pool.effective_source),
+                            lanes,
+                            frames: clamped_frames,
+                            gate_frames: clamped_gate,
+                            pitch_centi_hz: (pitch_hz * 100.0).round() as i64,
+                            sample_rate: pool.sample_rate.round() as u32,
+                        };
+                        if let Ok(mut guard) = gpu_renderer.lock() {
+                            let need_spawn = match guard.as_ref() {
+                                Some(sess) => sess.key != key,
+                                None => true,
+                            };
+                            if need_spawn {
+                                *guard = None;
+                                match ExplorerGpuRenderSession::spawn(
+                                    tool,
+                                    &pool.effective_source,
+                                    pool.asset_base.as_deref(),
+                                    pool.sample_rate.round() as u32,
+                                    lanes,
+                                    clamped_frames,
+                                    clamped_gate,
+                                    pitch_hz,
+                                    key,
+                                ) {
+                                    Ok(sess) => {
+                                        // Heavy multi-voice recursive synths (e.g. Digi Syn)
+                                        // take >4s to compile for Metal and spill GPU registers,
+                                        // while 10-core CPU `.dylib` already exceeds 250 hits/s.
+                                        if !explicit_gpu
+                                            && sess.compile_ms > 3500.0
+                                            && cpu_hits_per_sec.unwrap_or(0.0) >= 250.0
+                                        {
+                                            eprintln!(
+                                                "explorer-auto: keeping 10-core CPU ({:.0} hits/s) over heavy Metal compile ({:.0}ms)",
+                                                cpu_hits_per_sec.unwrap_or(0.0),
+                                                sess.compile_ms
+                                            );
+                                            if let Ok(mut m) = backend_choice.lock() {
+                                                m.insert(pool_id, AutoBackendChoice::CpuFaster);
+                                            }
+                                        } else {
+                                            *guard = Some(sess);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        eprintln!("explorer-gpu fallback to CPU: {err}");
+                                        if let Ok(mut m) = backend_choice.lock() {
+                                            m.insert(pool_id, AutoBackendChoice::GpuUnsupported);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(sess) = guard.as_mut() {
+                                match sess.render_batch(&candidates) {
+                                    Ok((flat_wavs, gpu_ms)) => {
+                                        let scored = score_batch_parallel(
+                                            &flat_wavs,
+                                            candidates.len(),
+                                            clamped_frames,
+                                            pool.sample_rate,
+                                            &targets,
+                                            mode,
+                                            pool.voice_count,
+                                        );
+                                        used_backend = "metal";
+                                        results_opt = Some(scored);
+                                        if let Some(cpu_hps) = cpu_hits_per_sec {
+                                            let gpu_hps = candidates.len() as f64
+                                                / (gpu_ms / 1000.0).max(1e-4);
+                                            let choice = if gpu_hps >= cpu_hps * 1.15 {
+                                                AutoBackendChoice::Metal
+                                            } else {
+                                                AutoBackendChoice::CpuFaster
+                                            };
+                                            if choice == AutoBackendChoice::CpuFaster {
+                                                *guard = None;
+                                            }
+                                            if let Ok(mut m) = backend_choice.lock() {
+                                                m.insert(pool_id, choice);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        eprintln!("explorer-gpu batch error, falling back to CPU: {err}");
+                                        *guard = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let results = results_opt.unwrap_or_else(|| {
+                eval_batch_with_mode(
+                    &pool,
+                    &targets,
+                    &candidates,
+                    pitch_hz,
+                    clamped_gate,
+                    clamped_frames,
+                    mode,
+                )
+            });
+
             if cancel_worker.load(Ordering::Relaxed) {
                 return;
             }
-            let _ = tx.send(ExplorerWorkerOutcome::BatchEvaluated { results });
+            let eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let _ = tx.send(ExplorerWorkerOutcome::BatchEvaluated {
+                results,
+                backend: used_backend.to_string(),
+                eval_ms,
+            });
         })
         .map_err(|e| format!("failed to spawn explorer-batch thread: {e}"))?;
+
+    sessions.explorer.pending_tasks.push(PendingExplorerTask {
+        generation: gen,
+        cancel,
+        receiver: rx,
+        callback,
+    });
+    Ok(())
+}
+
+/// Start async batched Metal GPU autograd refinement (`explorer-gpu-refine`) on
+/// the top-K diverse avenues, followed by exact `.dylib` verification so Lisp
+/// only accepts refinements that genuinely improve the real audio score.
+pub(crate) fn start_gpu_refine(
+    sessions: &mut EditSessionState,
+    pool_id: u64,
+    target_ids: &[u64],
+    candidates: Vec<BTreeMap<String, f32>>,
+    learnable: Option<Vec<String>>,
+    pitch_hz: f32,
+    gate_frames: usize,
+    total_frames: usize,
+    steps: usize,
+    lr: f32,
+    callback: Value,
+) -> Result<(), String> {
+    let pool = sessions
+        .explorer
+        .pools
+        .get(&pool_id)
+        .cloned()
+        .ok_or_else(|| format!("Unknown explorer pool-id {pool_id}"))?;
+    let mut targets = Vec::with_capacity(target_ids.len());
+    for &tid in target_ids {
+        let t = sessions
+            .explorer
+            .targets
+            .get(&tid)
+            .cloned()
+            .ok_or_else(|| format!("Unknown explorer target-id {tid}"))?;
+        targets.push(t);
+    }
+    let Some(&primary_tid) = target_ids.first() else {
+        return Err("explorer-gpu-refine requires at least one target-id".to_string());
+    };
+    let target_wav = sessions
+        .explorer
+        .target_paths
+        .get(&primary_tid)
+        .cloned()
+        .ok_or_else(|| format!("Unknown target WAV path for target-id {primary_tid}"))?;
+
+    let dgen_tool = sequencer::app_paths::app_paths().dgenlisp_tool();
+    if !dgen_tool.exists() {
+        return Err("DGenLisp binary not found for GPU autograd refine".to_string());
+    }
+    if sessions
+        .explorer
+        .backend_choice
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&pool_id).copied())
+        == Some(AutoBackendChoice::GpuUnsupported)
+    {
+        return Err("Metal GPU autograd not supported for this synth".to_string());
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
+    let gen = sessions.explorer.generation;
+
+    std::thread::Builder::new()
+        .name("explorer-gpu-refine".to_string())
+        .spawn(move || {
+            if cancel_worker.load(Ordering::Relaxed) {
+                return;
+            }
+            let clamped_frames = total_frames.clamp(2048, 32_768);
+            let clamped_gate = gate_frames.clamp(64, clamped_frames);
+            match run_gpu_autograd_refine(
+                &dgen_tool,
+                &pool.effective_source,
+                pool.asset_base.as_deref(),
+                &target_wav,
+                &candidates,
+                learnable.as_deref(),
+                pool.sample_rate.round() as u32,
+                clamped_frames,
+                clamped_gate,
+                pitch_hz,
+                steps,
+                lr,
+                &cancel_worker,
+            ) {
+                Ok(outcome) => {
+                    if cancel_worker.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    // Verify every refined avenue through the exact `.dylib` pool!
+                    let verified = eval_batch_with_mode(
+                        &pool,
+                        &targets,
+                        &outcome.candidates,
+                        pitch_hz,
+                        clamped_gate,
+                        total_frames.clamp(1024, sequencer::explorer::analysis::MAX_EXPLORER_FRAMES),
+                        ScoreMode::Full,
+                    );
+                    if cancel_worker.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let _ = tx.send(ExplorerWorkerOutcome::GpuRefineReady {
+                        candidates: outcome.candidates,
+                        results: verified,
+                        steps: outcome.steps,
+                        learnable_count: outcome.learnable_count,
+                        init_loss: outcome.init_loss,
+                        final_loss: outcome.final_loss,
+                        gpu_ms: outcome.gpu_ms,
+                    });
+                }
+                Err(err) => {
+                    if !cancel_worker.load(Ordering::Relaxed) {
+                        let _ = tx.send(ExplorerWorkerOutcome::Error(err));
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn explorer-gpu-refine thread: {e}"))?;
 
     sessions.explorer.pending_tasks.push(PendingExplorerTask {
         generation: gen,
@@ -902,11 +1322,13 @@ fn outcome_to_value(
         } => {
             let target_id = if let Some(&existing) = state.target_by_path.get(&path) {
                 state.targets.insert(existing, Arc::clone(&target));
+                state.target_paths.insert(existing, path.clone());
                 existing
             } else {
                 let id = state.alloc_id();
                 state.targets.insert(id, Arc::clone(&target));
                 state.target_by_path.insert(path.clone(), id);
+                state.target_paths.insert(id, path.clone());
                 id
             };
             let a = &target.analysis;
@@ -928,39 +1350,78 @@ fn outcome_to_value(
                 ("total-frames", Value::Number(a.mono_samples.len() as f64)),
             ])
         }
-        ExplorerWorkerOutcome::BatchEvaluated { results } => {
-            let list: Vec<Rc<RefCell<Value>>> = results
+        ExplorerWorkerOutcome::BatchEvaluated {
+            results,
+            backend,
+            eval_ms,
+        } => map_val([
+            ("ok", Value::Bool(true)),
+            ("backend", Value::String(backend)),
+            ("eval-ms", Value::Number(eval_ms)),
+            ("results", batch_results_to_value(results)),
+        ]),
+        ExplorerWorkerOutcome::GpuRefineReady {
+            candidates,
+            results,
+            steps,
+            learnable_count,
+            init_loss,
+            final_loss,
+            gpu_ms,
+        } => {
+            let cand_vals: Vec<Rc<RefCell<Value>>> = candidates
                 .into_iter()
-                .map(|r| {
-                    let per_target: Vec<Rc<RefCell<Value>>> = r
-                        .targets
-                        .into_iter()
-                        .map(|ts| {
-                            Rc::new(RefCell::new(map_val([
-                                ("band-db", Value::Number(ts.band_db as f64)),
-                                ("mr-stft", Value::Number(ts.mr_stft as f64)),
-                                ("total", Value::Number(ts.total as f64)),
-                            ])))
-                        })
-                        .collect();
-                    Rc::new(RefCell::new(map_val([
-                        ("band-db", Value::Number(r.band_db as f64)),
-                        ("mr-stft", Value::Number(r.mr_stft as f64)),
-                        ("total", Value::Number(r.total as f64)),
-                        ("brightness", Value::Number(r.brightness as f64)),
-                        ("decay-ms", Value::Number(r.decay_ms as f64)),
-                        ("peak", Value::Number(r.peak as f64)),
-                        ("rms", Value::Number(r.rms as f64)),
-                        ("targets", Value::List(per_target)),
-                    ])))
+                .map(|m| {
+                    Rc::new(RefCell::new(map_val(
+                        m.into_iter().map(|(k, v)| (k, Value::Number(v as f64))),
+                    )))
                 })
                 .collect();
-            map_val([("ok", Value::Bool(true)), ("results", Value::List(list))])
+            map_val([
+                ("ok", Value::Bool(true)),
+                ("candidates", Value::List(cand_vals)),
+                ("results", batch_results_to_value(results)),
+                ("steps", Value::Number(steps as f64)),
+                ("learnable-count", Value::Number(learnable_count as f64)),
+                ("init-loss", Value::Number(init_loss as f64)),
+                ("final-loss", Value::Number(final_loss as f64)),
+                ("gpu-ms", Value::Number(gpu_ms)),
+            ])
         }
         ExplorerWorkerOutcome::Error(err) => {
             map_val([("ok", Value::Bool(false)), ("error", Value::String(err))])
         }
     }
+}
+
+fn batch_results_to_value(results: Vec<BatchEvalResult>) -> Value {
+    let list: Vec<Rc<RefCell<Value>>> = results
+        .into_iter()
+        .map(|r| {
+            let per_target: Vec<Rc<RefCell<Value>>> = r
+                .targets
+                .into_iter()
+                .map(|ts| {
+                    Rc::new(RefCell::new(map_val([
+                        ("band-db", Value::Number(ts.band_db as f64)),
+                        ("mr-stft", Value::Number(ts.mr_stft as f64)),
+                        ("total", Value::Number(ts.total as f64)),
+                    ])))
+                })
+                .collect();
+            Rc::new(RefCell::new(map_val([
+                ("band-db", Value::Number(r.band_db as f64)),
+                ("mr-stft", Value::Number(r.mr_stft as f64)),
+                ("total", Value::Number(r.total as f64)),
+                ("brightness", Value::Number(r.brightness as f64)),
+                ("decay-ms", Value::Number(r.decay_ms as f64)),
+                ("peak", Value::Number(r.peak as f64)),
+                ("rms", Value::Number(r.rms as f64)),
+                ("targets", Value::List(per_target)),
+            ])))
+        })
+        .collect();
+    Value::List(list)
 }
 
 /// Called every UI tick in `event_loop.rs` to auto-release due preview notes
