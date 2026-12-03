@@ -7,6 +7,8 @@
 ;; focuses it; with a VARIANT focused, the panel's knobs write that variant's
 ;; values instead of the patch (param-controls, `fx-set-instrument-value`).
 ;; Clicking an empty cell adds a variant of this member on that note.
+;; Double-clicking another member's pad switches to that track in pads mode
+;; focused on that pad.
 
 (module eseq.effects.pad-variants)
 
@@ -132,12 +134,24 @@
       (set! pad-variant-view.editing false)))
 
 ;; Open the pads tab on the pad at `note` (the rack panel's double-click on
-;; a variant pad, spec §6.2): focused, with the grid on its page. The caller
-;; selects the pad's member track.
+;; a variant pad, spec §6.2, and double-clicking another member's pad in the
+;; pads tab): focused, with the grid on its page. The caller selects the pad's
+;; member track.
 (def open-pad-in-tab (note)
   (do (focus! note)
       (set! pad-variant-view.page (pad-page-of-note note))
-      (set! instrument-view.tab pads-tab-index)))
+      (set! instrument-view.tab pads-tab-index)
+      (set! instrument-view.mods-open false)))
+
+;; Double-clicking another member's pad in the pads tab navigates to that
+;; member track and opens its pads tab on that pad (mirroring the rack
+;; panel's `open-pad!`, keeping pads mode open for plain and variant pads
+;; alike). `eseq.sequencer/select-track-for-edit` is spelled qualified rather
+;; than imported so this module stays loadable without the sequencer view.
+(def open-other-member-pad! (p)
+  (when p
+    (eseq.sequencer/select-track-for-edit p.track)
+    (open-pad-in-tab p.note)))
 
 ;; A pad was played from the keyboard or a MIDI controller (the host calls
 ;; this per hit on the armed rack): with the pads tab open on that pad's
@@ -194,7 +208,8 @@
           :on-click |x y r| (focus! note)
           (label (pad-cell-label p) :font-size 8 :color :black :bg :transparent
             :h-align :center :v-align :center :width :fill))
-        ;; another member's pad: shown for orientation, not editable here
+        ;; another member's pad: shown for orientation, not editable here;
+        ;; double-click switches to that member in pads mode on this pad
         (box :key (str "pad-variant-cell-" note)
           :width pad-cell-width :height pad-cell-height :corner-radius 10 :padding 0
           :background-color :fx-panel-header-bg :border-color :transparent
@@ -202,6 +217,7 @@
           :selected #'p.triggered
           :selected-background-color :dim
           :selected-border-color :transparent
+          :on-double-click (lambda (event) (open-other-member-pad! p))
           ;; by its member's name: the note alone does not say whose it is
           (label (substring p.track.name 0 8) :font-size 7 :color :dimmer
             :active #'p.triggered :active-color :black

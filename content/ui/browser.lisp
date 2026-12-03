@@ -680,12 +680,27 @@
 
 ;; ── Actions ──
 
+;; The selected rack slot index when the current track is an Instrument Rack
+;; whose selected slot is a sampler, else nil.
+(def selected-rack-sampler-slot ()
+  (let ((t selection.track)
+        (slot selection.rack-slot))
+    (if (and t t.rack (>= slot 0))
+      (let ((rack (first (filter (lambda (d) (= d.slot -1)) t.devices))))
+        (let ((sd (if rack (first (filter (lambda (d) (= d.slot slot)) rack.devices)) nil)))
+          (if (and sd (= sd.type "sampler")) slot nil)))
+      nil)))
+
 (def audition (item)
   (let ((path (get item :path)))
     (if path
-      (do
+      (let ((rack-slot (selected-rack-sampler-slot)))
         (set! sample-pick.auditioned path)
-        (host-command "audition-sample" (dict :path path))
+        (if (= rack-slot nil)
+          (host-command "audition-sample" (dict :path path))
+          (host-command "replace-rack-slot-sample"
+            (dict :track (current-index) :slot rack-slot :path path
+                  :preserve-browser-context true)))
         (status (str "Audition: " (get item :label))))
       (status (str (get item :label))))))
 
@@ -814,7 +829,8 @@
         (if (instrument-type? selection.track "empty")
           (host-command "load-sample-into-track"
             (dict :track (current-index) :path path :preserve-browser-context true))
-          (if (= browser.instrument-kind "sampler")
+          (if (or (= browser.instrument-kind "sampler")
+                  (not (= (selected-rack-sampler-slot) nil)))
             (audition item)
             (status "Drop samples onto a sampler track or the new-track drop zone"))))
       (status "Choose a sample file, not a folder"))))
@@ -866,7 +882,9 @@
     (add-track item)))
 
 (def select-item (item)
-  (if (or (create-sampler-mode?) (no-tracks?) (= browser.instrument-kind "instrument"))
+  (if (or (create-sampler-mode?) (no-tracks?)
+          (and (= browser.instrument-kind "instrument")
+               (= (selected-rack-sampler-slot) nil)))
     (add-track item)
     (audition item)))
 
@@ -3575,7 +3593,10 @@ then creates the instance and opens its tab."
   (set! source-buffer (current-buffer-name))
   (set! browser-view.search "")
   (set! browser-view.mode "audition")
-  (set! browser-view.tab (if (= browser.instrument-kind "instrument") "presets" "samples"))
+  (set! browser-view.tab
+    (if (and (= browser.instrument-kind "instrument")
+             (= (selected-rack-sampler-slot) nil))
+      "presets" "samples"))
   (switch-to-buffer "*samples*"))
 
 (bind-key "C-x s" "sample-browser-here")

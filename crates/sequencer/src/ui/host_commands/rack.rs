@@ -471,6 +471,8 @@ pub(super) fn handle(
                     let scope = swap_scope(&payload);
                     match app.swap_rack_slot_to_sample(track, slot, Path::new(&path_str), scope) {
                         Ok(outcome) => {
+                            register_waveform_sample(Path::new(&path_str));
+                            reset_sampler_waveform_view(&mut editor);
                             sync_after_instrument_track_apply(
                                 &mut app,
                                 &mut editor,

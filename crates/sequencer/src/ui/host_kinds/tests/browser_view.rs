@@ -396,3 +396,131 @@ fn packages_tab_filters_modules_panels_packages_and_tags_with_nonzero_layout() {
         "samples pack is not tagged skins: {skin_pkgs:?}"
     );
 }
+
+#[test]
+fn activating_sample_in_browser_replaces_selected_instrument_rack_sampler_slot() {
+    use super::panel_extras::wav_fixture;
+
+    let mut h = distro();
+    let sample_a = wav_fixture("rack-browser-sample-a", 44_100);
+    let sample_b = wav_fixture("rack-browser-sample-b", 44_100);
+    let rack = h
+        .app
+        .graph_controller()
+        .add_empty_layer_rack_track()
+        .expect("instrument rack track");
+    let synth_slot = h
+        .app
+        .add_saved_instrument_slot_to_rack_sync(rack, "factory:Synths/Digi Drift")
+        .expect("synth slot in rack");
+    let sampler_slot = h
+        .app
+        .graph_controller()
+        .add_sampler_slot_to_rack(rack, &sample_a)
+        .expect("sampler slot in rack");
+    assert_eq!((synth_slot, sampler_slot), (0, 1));
+
+    let settle = |h: &mut Harness| {
+        for _ in 0..3 {
+            h.editor.runtime_mut().run_reactive_cycle();
+            h.editor.refresh_runtime_side_effects();
+            h.share_buses_and_groups();
+            h.sync();
+            h.show_all();
+        }
+    };
+    let slot_sample_name = |h: &Harness, slot: usize| -> Option<String> {
+        h.app
+            .state
+            .live_rack_track_snapshot(rack)
+            .and_then(|r| {
+                r.slots
+                    .get(slot)
+                    .and_then(|s| s.sample_id.as_ref().map(|(_, name, _)| name.clone()))
+            })
+    };
+    let slot_types = |h: &Harness| -> Vec<sequencer::sequencer::InstrumentType> {
+        h.app
+            .state
+            .live_rack_track_snapshot(rack)
+            .expect("rack snapshot")
+            .slots
+            .iter()
+            .map(|s| s.instrument_type)
+            .collect()
+    };
+
+    h.shared.current_track.store(rack, Ordering::Relaxed);
+    h.shared.ui_epoch.fetch_add(1, Ordering::Relaxed);
+    crate::state_values::sync_sidebar_browser(&h.app, rack);
+
+    // 1. With the SYNTH slot selected, activating a sample in the browser
+    // does not overwrite the synth slot or collapse the rack.
+    let select_slot = |h: &mut Harness, slot: usize| {
+        let payload = h.eval(&format!("(dict :track {rack} :slot {slot})"));
+        h.command("select-rack-slot", payload);
+        settle(h);
+    };
+    select_slot(&mut h, synth_slot);
+    let _ = h.custom_commands();
+    h.eval(&format!(
+        "(eseq.browser/activate-sample (dict :label \"b.wav\" :path {:?}))",
+        sample_b.to_string_lossy()
+    ));
+    assert!(
+        h.custom_commands().is_empty(),
+        "activating a sample while a rack synth slot is selected must not replace it"
+    );
+
+    // 2. With the SAMPLER slot selected, double-clicking / activating a sample
+    // replaces that sampler slot in place while keeping the synth slot intact.
+    select_slot(&mut h, sampler_slot);
+    let before_name = slot_sample_name(&h, sampler_slot).expect("initial sampler slot sample");
+    let undo_before = h.app.history.undo_len();
+    let _ = h.custom_commands();
+    h.eval(&format!(
+        "(eseq.browser/activate-sample (dict :label \"b.wav\" :path {:?}))",
+        sample_b.to_string_lossy()
+    ));
+    let commands = h.custom_commands();
+    assert_eq!(commands.len(), 1, "expected one replace command: {commands:?}");
+    assert_eq!(commands[0].0, "replace-rack-slot-sample");
+    for (name, payload) in commands {
+        h.command(&name, payload);
+    }
+    settle(&mut h);
+
+    assert_eq!(
+        slot_types(&h),
+        vec![
+            sequencer::sequencer::InstrumentType::Custom,
+            sequencer::sequencer::InstrumentType::Sampler,
+        ],
+        "rack must keep both slots intact"
+    );
+    let after_name = slot_sample_name(&h, sampler_slot).expect("replaced sampler slot sample");
+    assert_ne!(after_name, before_name, "sampler slot should now hold sample B");
+    assert_eq!(h.app.history.undo_len(), undo_before + 1);
+
+    // 3. Direct `audition-sample` on the selected rack sampler slot also
+    // replaces that slot instead of collapsing the multi-slot rack.
+    let payload = h.eval(&format!("(dict :path {:?})", sample_a.to_string_lossy()));
+    h.command("audition-sample", payload);
+    settle(&mut h);
+    assert_eq!(
+        slot_types(&h),
+        vec![
+            sequencer::sequencer::InstrumentType::Custom,
+            sequencer::sequencer::InstrumentType::Sampler,
+        ],
+        "audition-sample must not collapse a multi-slot instrument rack"
+    );
+    assert_eq!(
+        slot_sample_name(&h, sampler_slot).as_deref(),
+        Some(before_name.as_str()),
+        "audition-sample should replace the selected sampler slot with sample A"
+    );
+
+    let _ = std::fs::remove_file(sample_a);
+    let _ = std::fs::remove_file(sample_b);
+}

@@ -55,12 +55,15 @@
 (def has-lanes? (prm) (> (len prm.mod-targets) 0))
 
 ;; An instrument param (a track's or a drum rack slot's): `name` as its
-;; list shows it; a boolean is one named enabled or sync with no options.
+;; list shows it; a boolean is one declared boolean or named enabled/sync
+;; with no options.
 (def inst-param (prm name)
   (let ((options (enum-options prm)))
     (dict :name name :control "param" :idx prm.index :min prm.min :max prm.max
           :options options
-          :boolean (if (and (= options nil) (or (= name "enabled") (= name "sync"))) true nil)
+          :boolean (if (or (= prm.type "boolean")
+                           (and (= options nil) (or (= name "enabled") (= name "sync"))))
+                     true nil)
           :prm prm)))
 
 ;; A sampler's param: a boolean is its descriptor's.
@@ -189,25 +192,27 @@
 
 ;; A drum rack slot instrument's param (its slot's address rides along).
 (def rack-slot-param (t sd prm name)
-  (merge (inst-param prm name) :rack-track t.index :rack-slot sd.slot))
+  (merge (if (= sd.type "sampler") (sampler-param prm name) (inst-param prm name))
+         :rack-track t.index :rack-slot sd.slot))
 
 ;; The panel of the instrument in drum rack slot `sd` of t (the rack's
 ;; selected slot's).
 (def rack-slot-instrument-panel (t sd)
-  (let ((synth (cons (merge (base-note-row "base_note") :rack-track t.index :rack-slot sd.slot)
-                 (map (lambda (prm)
-                        (with-meta
-                          (merge (rack-slot-param t sd prm prm.name)
-                            :modulatable (if (has-lanes? prm) true nil))
-                          prm))
-                      (params-in sd "main")))))
-    (dict :type sd.type :track t.index :rack-track t.index :rack-slot sd.slot
-          :meter sd.meter :name sd.name :display-name sd.display-name
-          :synth synth :params synth
-          :mod (map (lambda (prm) (rack-slot-param t sd prm prm.label)) (params-in sd "mod"))
-          :modulators (modulators-of sd)
-          :source-names source-names
-          :sources (source-sections sd (lambda (prm) (rack-slot-param t sd prm prm.label))))))
+  (let ((is-sampler (= sd.type "sampler")))
+    (let ((synth (cons (merge (base-note-row (if is-sampler "base" "base_note"))
+                              :rack-track t.index :rack-slot sd.slot)
+                   (map (lambda (prm)
+                          (let ((p (merge (rack-slot-param t sd prm prm.name)
+                                     :modulatable (if (has-lanes? prm) true nil))))
+                            (if is-sampler p (with-meta p prm))))
+                        (params-in sd "main")))))
+      (dict :type sd.type :track t.index :rack-track t.index :rack-slot sd.slot
+            :meter sd.meter :name sd.name :display-name sd.display-name
+            :synth synth :params synth
+            :mod (map (lambda (prm) (rack-slot-param t sd prm prm.label)) (params-in sd "mod"))
+            :modulators (modulators-of sd)
+            :source-names source-names
+            :sources (source-sections sd (lambda (prm) (rack-slot-param t sd prm prm.label)))))))
 
 ;; Whether drum rack slot `sd` holds an instrument (its panel shows, a
 ;; param-less custom instrument's too; an empty slot shows the drop panel).
