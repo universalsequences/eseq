@@ -277,7 +277,10 @@ fn list_saved_effects_in_roots(roots: &[ContentRoot]) -> Vec<String> {
                 if matches!(file_stem, "dsp" | "ui") {
                     continue;
                 }
-                out.push(file_stem.to_string());
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let without_ext = rel.with_extension("");
+                    out.push(without_ext.to_string_lossy().replace('\\', "/"));
+                }
             }
         }
     }
@@ -318,6 +321,235 @@ pub fn effect_source_path(name: &str) -> PathBuf {
     effect_source_path_in_roots(&crate::app_paths::app_paths().effect_roots(), name)
 }
 
+fn exact_effect_source_in_root(root: &Path, logical: &str, trailing_slash: bool) -> Option<PathBuf> {
+    let trimmed = logical.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if trailing_slash {
+        root.join(trimmed).join("dsp.lisp")
+    } else {
+        let folder_dsp = root.join(trimmed).join("dsp.lisp");
+        if folder_dsp.exists() {
+            folder_dsp
+        } else {
+            root.join(format!("{trimmed}.lisp"))
+        }
+    };
+    path.exists().then_some(path)
+}
+
+/// Unique leaf-name lookup under `root` for effects moved into folders.
+/// Never descends into a folder effect (`dsp.lisp`), so helper Lisp inside
+/// another effect can never match. Returns `None` if zero or multiple effects
+/// share the leaf name.
+fn unique_leaf_effect_source_in_root(root: &Path, logical: &str) -> Option<PathBuf> {
+    let trimmed = logical.trim_end_matches('/');
+    let basename = Path::new(trimmed)
+        .file_name()
+        .and_then(|part| part.to_str())
+        .filter(|part| !part.is_empty())?;
+
+    fn walk(dir: &Path, basename: &str, matches: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                let dsp = path.join("dsp.lisp");
+                if dsp.exists() {
+                    if name == basename {
+                        matches.push(dsp);
+                    }
+                    continue;
+                }
+                walk(&path, basename, matches);
+            } else if path.extension().is_some_and(|ext| ext == "lisp") {
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                if !matches!(stem, "dsp" | "ui") && stem == basename {
+                    matches.push(path);
+                }
+            }
+        }
+    }
+
+    let mut matches = Vec::new();
+    walk(root, basename, &mut matches);
+    matches.sort_by_key(|path| path.to_string_lossy().to_lowercase());
+    matches.dedup();
+    (matches.len() == 1).then(|| matches.pop().unwrap())
+}
+
+fn validate_effect_relative_dir(path: &str) -> io::Result<PathBuf> {
+    let trimmed = path.trim().trim_matches('/');
+    let mut relative = PathBuf::new();
+    if trimmed.is_empty() {
+        return Ok(relative);
+    }
+    for component in Path::new(trimmed).components() {
+        match component {
+            std::path::Component::Normal(part) => relative.push(part),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid effect folder '{path}'"),
+                ));
+            }
+        }
+    }
+    Ok(relative)
+}
+
+pub fn move_saved_effect(name: &str, target_folder: &str) -> io::Result<String> {
+    move_saved_effect_with_paths(crate::app_paths::app_paths(), name, target_folder)
+}
+
+fn move_saved_effect_with_paths(
+    paths: &crate::app_paths::AppPaths,
+    name: &str,
+    target_folder: &str,
+) -> io::Result<String> {
+    let (package, logical) = parse_effect_id(name)?;
+    if package.is_some() {
+        return Err(read_only_effect_error(name));
+    }
+    if logical.is_empty()
+        || Path::new(logical)
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid effect id '{name}'"),
+        ));
+    }
+
+    let user_root = paths.user_effects_dir();
+    let trailing_slash = name.ends_with('/');
+    let source = exact_effect_source_in_root(&user_root, logical, trailing_slash)
+        .or_else(|| unique_leaf_effect_source_in_root(&user_root, logical));
+    let Some(source) = source else {
+        let factory_root = paths.effects_dir();
+        if exact_effect_source_in_root(&factory_root, logical, trailing_slash).is_some()
+            || unique_leaf_effect_source_in_root(&factory_root, logical).is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("factory effect '{name}' is read-only; fork it before moving"),
+            ));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("effect '{name}' does not exist"),
+        ));
+    };
+
+    let target_dir = user_root.join(validate_effect_relative_dir(target_folder)?);
+    if !target_dir.exists() || !target_dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "target effect folder '{}' does not exist",
+                target_dir.display()
+            ),
+        ));
+    }
+    if target_dir.join("dsp.lisp").exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot move an effect into another effect folder",
+        ));
+    }
+
+    if source.file_name().and_then(|file| file.to_str()) == Some("dsp.lisp") {
+        let source_dir = source.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("effect source '{}' has no parent directory", source.display()),
+            )
+        })?;
+        if source_dir.parent() == Some(target_dir.as_path()) {
+            return source_dir
+                .strip_prefix(&user_root)
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()));
+        }
+        if source_dir == target_dir || target_dir.starts_with(source_dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot move an effect folder into itself",
+            ));
+        }
+        let folder_name = source_dir.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("effect folder '{}' has no name", source_dir.display()),
+            )
+        })?;
+        let dest = target_dir.join(folder_name);
+        if dest.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("target effect '{}' already exists", dest.display()),
+            ));
+        }
+        std::fs::rename(source_dir, &dest)?;
+        return dest
+            .strip_prefix(&user_root)
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()));
+    }
+
+    if source.parent() == Some(target_dir.as_path()) {
+        return source
+            .strip_prefix(&user_root)
+            .map(|rel| rel.with_extension("").to_string_lossy().replace('\\', "/"))
+            .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()));
+    }
+    let stem = source
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("effect source '{}' has no file stem", source.display()),
+            )
+        })?;
+    let dest_source = target_dir.join(format!("{stem}.lisp"));
+    if dest_source.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("target effect '{}' already exists", dest_source.display()),
+        ));
+    }
+    let sidecar = source.with_file_name(format!("{stem}.layout.json"));
+    let sidecar_move = if sidecar.exists() {
+        let dest = target_dir.join(format!("{stem}.layout.json"));
+        if dest.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("target sidecar '{}' already exists", dest.display()),
+            ));
+        }
+        Some((sidecar, dest))
+    } else {
+        None
+    };
+    std::fs::rename(&source, &dest_source)?;
+    if let Some((from, to)) = sidecar_move {
+        std::fs::rename(from, to)?;
+    }
+    dest_source
+        .strip_prefix(&user_root)
+        .map(|rel| rel.with_extension("").to_string_lossy().replace('\\', "/"))
+        .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))
+}
+
 fn effect_source_path_in_roots(roots: &[ContentRoot], name: &str) -> PathBuf {
     if let Ok((Some(prefix), logical)) = parse_effect_id(name) {
         // Package effects never fall through to another tier.
@@ -334,23 +566,24 @@ fn effect_source_path_in_roots(roots: &[ContentRoot], name: &str) -> PathBuf {
         }
         return root.path.join(format!("{logical}.lisp"));
     }
-    let roots = roots.iter().map(|root| root.path.clone()).collect::<Vec<_>>();
-    for root in &roots {
-        let path = if name.ends_with('/') {
-            root.join(name.trim_end_matches('/')).join("dsp.lisp")
-        } else {
-            let folder_dsp = root.join(name).join("dsp.lisp");
-            if folder_dsp.exists() {
-                folder_dsp
-            } else {
-                root.join(format!("{name}.lisp"))
-            }
-        };
-        if path.exists() {
+    let trailing_slash = name.ends_with('/');
+    let logical = parse_effect_id(name)
+        .ok()
+        .map(|(_, logical)| logical)
+        .unwrap_or_else(|| name.trim_end_matches('/'));
+    for root in roots {
+        if let Some(path) = exact_effect_source_in_root(&root.path, logical, trailing_slash) {
             return path;
         }
     }
-    roots[0].join(format!("{name}.lisp"))
+    // Leaf-name fallback for bare effects moved into a subfolder (keeps older
+    // projects working without crossing into package tiers).
+    for root in roots.iter().filter(|root| !root.tier.is_package()) {
+        if let Some(path) = unique_leaf_effect_source_in_root(&root.path, logical) {
+            return path;
+        }
+    }
+    roots[0].path.join(format!("{name}.lisp"))
 }
 
 pub fn effect_ui_path(name: &str) -> PathBuf {
@@ -365,20 +598,29 @@ fn effect_ui_path_in_roots(roots: &[ContentRoot], name: &str) -> PathBuf {
             None => missing_package_effect_path(roots, &prefix, &relative),
         };
     }
-    let relative = Path::new(name.trim_end_matches('/')).join("ui.lisp");
-    roots
+    let trimmed = name.trim_end_matches('/');
+    let relative = Path::new(trimmed).join("ui.lisp");
+    if let Some(found) = roots
         .iter()
         .map(|root| root.path.join(&relative))
         .find(|path| path.exists())
-        .unwrap_or_else(|| {
-            roots
-                .iter()
-                .find(|root| root.tier == ContentTier::Factory)
-                .or_else(|| roots.first())
-                .map(|root| root.path.clone())
-                .unwrap_or_default()
-                .join(relative)
-        })
+    {
+        return found;
+    }
+    let resolved_source = effect_source_path_in_roots(roots, name);
+    if resolved_source.file_name().and_then(|file| file.to_str()) == Some("dsp.lisp") {
+        let sibling_ui = resolved_source.with_file_name("ui.lisp");
+        if sibling_ui.exists() {
+            return sibling_ui;
+        }
+    }
+    roots
+        .iter()
+        .find(|root| root.tier == ContentTier::Factory)
+        .or_else(|| roots.first())
+        .map(|root| root.path.clone())
+        .unwrap_or_default()
+        .join(relative)
 }
 
 #[cfg(test)]
@@ -503,6 +745,111 @@ mod package_effect_tests {
             save_effect("pkg:no-slash", "(out 0)").unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn flat_effects_in_subfolders_keep_relative_path() {
+        let root = temp_root("flat-subfolder");
+        let roots = roots(&root);
+        let analog = roots[1].path.join("Analog");
+        std::fs::create_dir_all(&analog).unwrap();
+        std::fs::write(analog.join("tape.lisp"), "(out (in 1) 1)").unwrap();
+        write_folder_effect(&roots[1].path, "Analog/Neve1073");
+
+        assert_eq!(
+            list_saved_effects_in_roots(&roots),
+            vec!["Analog/Neve1073".to_string(), "Analog/tape".into()]
+        );
+        assert_eq!(
+            effect_source_path_in_roots(&roots, "Analog/tape"),
+            analog.join("tape.lisp")
+        );
+        assert_eq!(
+            effect_source_path_in_roots(&roots, "Analog/Neve1073"),
+            roots[1].path.join("Analog/Neve1073/dsp.lisp")
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn moved_effects_resolve_dsp_and_ui_via_unique_leaf_fallback() {
+        let root = temp_root("leaf-fallback");
+        let roots = roots(&root);
+        write_folder_effect(&roots[1].path, "Analog/Neve1073");
+        write_folder_effect(&roots[1].path, "Analog/Dup");
+        write_folder_effect(&roots[1].path, "Vintage/Dup");
+        // Helper lisp inside another effect must never match leaf fallback.
+        std::fs::write(
+            roots[1].path.join("Analog/Neve1073/helper.lisp"),
+            "(def helper 1)",
+        )
+        .unwrap();
+
+        assert_eq!(
+            effect_source_path_in_roots(&roots, "Neve1073"),
+            roots[1].path.join("Analog/Neve1073/dsp.lisp")
+        );
+        assert_eq!(
+            effect_ui_path_in_roots(&roots, "Neve1073"),
+            roots[1].path.join("Analog/Neve1073/ui.lisp")
+        );
+        // Ambiguous leaf across two folders does not guess.
+        assert!(!effect_source_path_in_roots(&roots, "Dup").exists());
+        // Helper file inside an effect folder is ignored.
+        assert!(!effect_source_path_in_roots(&roots, "helper").exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn move_saved_effect_moves_user_effects_and_refuses_readonly_tiers() {
+        let root = temp_root("move-effect");
+        let paths = crate::app_paths::AppPaths::dev(
+            root.join("crates/sequencer"),
+            root.clone(),
+            root.join("user"),
+        );
+        std::fs::create_dir_all(paths.effects_dir()).unwrap();
+        std::fs::create_dir_all(paths.user_effects_dir().join("Analog")).unwrap();
+        write_folder_effect(&paths.effects_dir(), "factory-only");
+        write_folder_effect(&paths.user_effects_dir(), "Neve1073");
+        std::fs::write(paths.user_effects_dir().join("flat.lisp"), "(out (in 1) 1)").unwrap();
+
+        let moved = move_saved_effect_with_paths(&paths, "Neve1073", "Analog").unwrap();
+        assert_eq!(moved, "Analog/Neve1073");
+        assert!(paths.user_effects_dir().join("Analog/Neve1073/dsp.lisp").exists());
+        assert!(!paths.user_effects_dir().join("Neve1073").exists());
+
+        // Moving into the folder it already lives in is a no-op.
+        let same = move_saved_effect_with_paths(&paths, "Analog/Neve1073", "Analog").unwrap();
+        assert_eq!(same, "Analog/Neve1073");
+
+        // Flat .lisp effect moves cleanly too.
+        let moved_flat = move_saved_effect_with_paths(&paths, "flat", "Analog").unwrap();
+        assert_eq!(moved_flat, "Analog/flat");
+        assert!(paths.user_effects_dir().join("Analog/flat.lisp").exists());
+
+        // Cannot move into another effect folder (one containing dsp.lisp).
+        let into_effect =
+            move_saved_effect_with_paths(&paths, "Analog/flat", "Analog/Neve1073").unwrap_err();
+        assert_eq!(into_effect.kind(), io::ErrorKind::InvalidInput);
+
+        // Factory and package effects are read-only.
+        assert_eq!(
+            move_saved_effect_with_paths(&paths, "factory-only", "Analog")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            move_saved_effect_with_paths(&paths, "pkg:alec.fx/comp", "Analog")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

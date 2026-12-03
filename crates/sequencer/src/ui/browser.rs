@@ -37,6 +37,14 @@ pub(crate) struct InstrumentTreeNode {
 }
 
 #[derive(Clone)]
+pub(crate) struct EffectTreeNode {
+    label: String,
+    name: Option<String>,
+    folder: Option<String>,
+    children: Vec<EffectTreeNode>,
+}
+
+#[derive(Clone)]
 pub(crate) struct ScriptTreeNode {
     label: String,
     path: Option<String>,
@@ -1930,6 +1938,7 @@ fn effect_leaf_named(label: String, name: String, kind: &'static str) -> Value {
         ("name", Value::String(name)),
         ("kind", Value::String(kind.to_string())),
         ("icon", Value::Keyword(icon.to_string())),
+        ("drop-target", Value::Bool(false)),
     ])
 }
 
@@ -1944,10 +1953,196 @@ fn filter_effect_names(names: Vec<String>, query_lower: &str) -> Vec<String> {
     }
 }
 
-fn build_audio_effect_tree_from_names(
+fn build_effect_tree_nodes(dir: &std::path::Path, root: &std::path::Path) -> Vec<EffectTreeNode> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    let mut folders: Vec<EffectTreeNode> = Vec::new();
+    let mut leaves: Vec<(String, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            if path.join("dsp.lisp").exists() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let effect_name = rel.to_string_lossy().replace('\\', "/");
+                    leaves.push((name, effect_name));
+                }
+                // A folder effect owns everything beneath it (captures,
+                // research snapshots, helper Lisp); none of it is an effect.
+                continue;
+            }
+            let children = build_effect_tree_nodes(&path, root);
+            if !children.is_empty() {
+                let folder = path
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .filter(|folder| !folder.is_empty());
+                folders.push(EffectTreeNode {
+                    label: name,
+                    name: None,
+                    folder,
+                    children,
+                });
+            }
+        } else if path.extension().map(|ext| ext == "lisp").unwrap_or(false) {
+            let label = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            if matches!(label.as_str(), "dsp" | "ui" | "presets") {
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(root) {
+                let effect_name = rel.with_extension("").to_string_lossy().replace('\\', "/");
+                leaves.push((label, effect_name));
+            }
+        }
+    }
+    folders.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    leaves.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+    let mut items = folders;
+    for (label, name) in leaves {
+        items.push(EffectTreeNode {
+            label,
+            name: Some(name),
+            folder: None,
+            children: Vec::new(),
+        });
+    }
+    items
+}
+
+fn qualify_effect_tree_names(
+    items: &mut [EffectTreeNode],
+    tier: &sequencer::app_paths::ContentTier,
+) {
+    for item in items {
+        if let Some(name) = &item.name {
+            item.name = Some(tier.qualify(name));
+        }
+        qualify_effect_tree_names(&mut item.children, tier);
+    }
+}
+
+/// Factory and package folders cannot receive a move: `move-saved-effect` only
+/// writes the user tier, so clearing the folder id marks the row
+/// `drop-target: false`.
+fn clear_effect_folder_ids(items: &mut [EffectTreeNode]) {
+    for item in items {
+        item.folder = None;
+        clear_effect_folder_ids(&mut item.children);
+    }
+}
+
+fn filter_effect_tree_nodes(items: &[EffectTreeNode], query_lower: &str) -> Vec<EffectTreeNode> {
+    if query_lower.is_empty() {
+        return items.to_vec();
+    }
+
+    items
+        .iter()
+        .filter_map(|item| {
+            let label_matches = item.label.to_lowercase().contains(query_lower);
+            // Matching a folder keeps its contents as well, matching instruments.
+            if label_matches {
+                return Some(item.clone());
+            }
+            let children = filter_effect_tree_nodes(&item.children, query_lower);
+            let name_matches = item
+                .name
+                .as_ref()
+                .map(|name| name.to_lowercase().contains(query_lower))
+                .unwrap_or(false);
+            if name_matches || !children.is_empty() {
+                let mut filtered = item.clone();
+                filtered.children = children;
+                Some(filtered)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn effect_tree_nodes_to_value(items: &[EffectTreeNode]) -> Value {
+    Value::List(
+        items
+            .iter()
+            .map(|item| {
+                let mut map = std::collections::HashMap::new();
+                map.insert(
+                    "label".to_string(),
+                    Rc::new(RefCell::new(Value::String(item.label.clone()))),
+                );
+                if let Some(name) = &item.name {
+                    map.insert(
+                        "name".to_string(),
+                        Rc::new(RefCell::new(Value::String(name.clone()))),
+                    );
+                    map.insert(
+                        "kind".to_string(),
+                        Rc::new(RefCell::new(Value::String("custom-audio-effect".to_string()))),
+                    );
+                    map.insert(
+                        "icon".to_string(),
+                        Rc::new(RefCell::new(Value::Keyword("drop".to_string()))),
+                    );
+                    map.insert(
+                        "drop-target".to_string(),
+                        Rc::new(RefCell::new(Value::Bool(false))),
+                    );
+                } else if item.folder.is_some() || !item.children.is_empty() {
+                    match &item.folder {
+                        Some(folder) => {
+                            map.insert(
+                                "folder".to_string(),
+                                Rc::new(RefCell::new(Value::String(folder.clone()))),
+                            );
+                        }
+                        None => {
+                            map.insert(
+                                "drop-target".to_string(),
+                                Rc::new(RefCell::new(Value::Bool(false))),
+                            );
+                        }
+                    }
+                    map.insert(
+                        "kind".to_string(),
+                        Rc::new(RefCell::new(Value::String("folder".to_string()))),
+                    );
+                    map.insert(
+                        "icon".to_string(),
+                        Rc::new(RefCell::new(Value::Keyword("folder".to_string()))),
+                    );
+                }
+                if !item.children.is_empty() {
+                    map.insert(
+                        "children".to_string(),
+                        Rc::new(RefCell::new(effect_tree_nodes_to_value(&item.children))),
+                    );
+                }
+                Rc::new(RefCell::new(Value::Map(map)))
+            })
+            .collect(),
+    )
+}
+
+fn build_audio_effect_tree_in_roots(
     query: &str,
     mut builtin_names: Vec<String>,
-    custom_names: Vec<String>,
+    roots: &[sequencer::app_paths::ContentRoot],
 ) -> Value {
     builtin_names.sort_by_key(|name| name.to_ascii_lowercase());
     let query_lower = query.trim().to_lowercase();
@@ -1956,35 +2151,49 @@ fn build_audio_effect_tree_from_names(
         .map(|name| effect_leaf(name, "builtin-audio-effect"))
         .collect();
 
-    // Package effects list under their qualified id; the row shows the path
-    // inside the package and sits in a section headed by the package
-    // identity (the provenance badge), after the user's own Custom section.
-    let mut custom = Vec::new();
+    let mut factory = Vec::new();
+    let mut library = Vec::new();
     let mut packages: Vec<(String, Vec<Value>)> = Vec::new();
-    for name in filter_effect_names(custom_names, &query_lower) {
-        match sequencer::app_paths::ContentTier::parse_id(&name) {
-            Ok(Some((tier @ sequencer::app_paths::ContentTier::Package(_), logical))) => {
-                let leaf = effect_leaf_named(logical.to_string(), name.clone(), "custom-audio-effect");
-                let label = tier.label();
-                match packages.iter_mut().find(|(existing, _)| *existing == label) {
-                    Some((_, items)) => items.push(leaf),
-                    None => packages.push((label, vec![leaf])),
+    for root in roots {
+        let mut nodes = build_effect_tree_nodes(&root.path, &root.path);
+        match &root.tier {
+            sequencer::app_paths::ContentTier::Factory => {
+                clear_effect_folder_ids(&mut nodes);
+                let filtered = filter_effect_tree_nodes(&nodes, &query_lower);
+                factory.extend(list_items(effect_tree_nodes_to_value(&filtered)));
+            }
+            sequencer::app_paths::ContentTier::User => {
+                let filtered = filter_effect_tree_nodes(&nodes, &query_lower);
+                library.extend(list_items(effect_tree_nodes_to_value(&filtered)));
+            }
+            tier @ sequencer::app_paths::ContentTier::Package(_) => {
+                clear_effect_folder_ids(&mut nodes);
+                qualify_effect_tree_names(&mut nodes, tier);
+                let filtered = filter_effect_tree_nodes(&nodes, &query_lower);
+                let values = list_items(effect_tree_nodes_to_value(&filtered));
+                if !values.is_empty() {
+                    let label = tier.label();
+                    match packages.iter_mut().find(|(existing, _)| *existing == label) {
+                        Some((_, items)) => items.extend(values),
+                        None => packages.push((label, values)),
+                    }
                 }
             }
-            _ => custom.push(effect_leaf(name, "custom-audio-effect")),
         }
     }
 
     let mut items = Vec::new();
     if query_lower.is_empty() {
         append_tree_section(&mut items, "Built-in", builtin);
-        append_tree_section(&mut items, "Custom", custom);
+        append_tree_section(&mut items, "Factory", factory);
+        append_tree_section(&mut items, "Library", library);
         for (label, children) in packages {
             append_tree_section_owned(&mut items, label, children);
         }
     } else {
         items.extend(builtin);
-        items.extend(custom);
+        items.extend(factory);
+        items.extend(library);
         for (_, children) in packages {
             items.extend(children);
         }
@@ -1997,10 +2206,10 @@ pub(crate) fn build_audio_effect_tree(query: &str) -> Value {
         .into_iter()
         .map(str::to_string)
         .collect();
-    build_audio_effect_tree_from_names(
+    build_audio_effect_tree_in_roots(
         query,
         builtin_names,
-        sequencer::lisp_host::list_saved_effects(),
+        &sequencer::app_paths::app_paths().effect_roots(),
     )
 }
 
@@ -2687,43 +2896,123 @@ mod tests {
     }
 
     #[test]
-    fn audio_effect_tree_omits_empty_custom_header() {
-        let tree = build_audio_effect_tree_from_names("", vec!["EQ8".to_string()], Vec::new());
+    fn audio_effect_tree_omits_empty_tier_headers() {
+        let tree = build_audio_effect_tree_in_roots("", vec!["EQ8".to_string()], &[]);
         assert_eq!(top_level_tree_labels(&tree), vec!["Built-in", "EQ8"]);
     }
 
     #[test]
-    fn audio_effect_tree_groups_package_effects_under_their_package() {
-        let tree = build_audio_effect_tree_from_names(
-            "",
-            Vec::new(),
-            vec![
-                "pkg:alec.fx/verb".to_string(),
-                "mine".to_string(),
-                "pkg:alec.fx/chains/comp".to_string(),
-                "pkg:zed.pack/gate".to_string(),
-            ],
-        );
+    fn audio_effect_tree_groups_folders_across_factory_library_and_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = dir.path().join("factory");
+        let user = dir.path().join("user");
+        let pkg_a = dir.path().join("packages/alec.fx/effects");
+        let pkg_z = dir.path().join("packages/zed.pack/effects");
+        let write_fx = |root: &Path, rel: &str| {
+            let folder = root.join(rel);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("dsp.lisp"), "(out (in 1) 1)").unwrap();
+        };
+        write_fx(&factory, "lexilush");
+        write_fx(&factory, "Spectral/bloom");
+        write_fx(&user, "mine");
+        write_fx(&user, "Analog/Neve1073");
+        write_fx(&user, "Analog/Tape");
+        // Helper file inside an effect folder must not show up as an effect.
+        std::fs::write(user.join("Analog/Tape/helper.lisp"), "(def x 1)").unwrap();
+        // Empty folder is omitted.
+        std::fs::create_dir_all(user.join("EmptyFolder")).unwrap();
+        write_fx(&pkg_a, "verb");
+        write_fx(&pkg_a, "chains/comp");
+        write_fx(&pkg_z, "gate");
+
+        let roots = vec![
+            sequencer::app_paths::ContentRoot {
+                tier: sequencer::app_paths::ContentTier::Factory,
+                path: factory,
+            },
+            sequencer::app_paths::ContentRoot {
+                tier: sequencer::app_paths::ContentTier::User,
+                path: user,
+            },
+            sequencer::app_paths::ContentRoot {
+                tier: sequencer::app_paths::ContentTier::Package("alec.fx".into()),
+                path: pkg_a,
+            },
+            sequencer::app_paths::ContentRoot {
+                tier: sequencer::app_paths::ContentTier::Package("zed.pack".into()),
+                path: pkg_z,
+            },
+        ];
+
+        let tree = build_audio_effect_tree_in_roots("", Vec::new(), &roots);
         assert_eq!(
             top_level_tree_labels(&tree),
-            vec!["Custom", "mine", "alec/fx", "verb", "chains/comp", "zed/pack", "gate"]
+            vec![
+                "Factory",
+                "Spectral",
+                "lexilush",
+                "Library",
+                "Analog",
+                "mine",
+                "alec/fx",
+                "chains",
+                "verb",
+                "zed/pack",
+                "gate",
+            ]
         );
-        // The row's name is the qualified id the graph binds; the label is
-        // the path inside the package.
-        let Value::List(items) = tree else { panic!("tree is a list") };
-        let name_of = |index: usize| match &*items[index].borrow() {
-            Value::Map(map) => map.get("name").map(|value| value.borrow().clone()),
+
+        let Value::List(items) = &tree else { panic!("tree is a list") };
+        let field = |val: &Value, key: &str| match val {
+            Value::Map(map) => map.get(key).map(|v| v.borrow().clone()),
             _ => None,
         };
-        assert_eq!(name_of(3), Some(Value::String("pkg:alec.fx/verb".to_string())));
 
-        // A query flattens sections but keeps the qualified names.
-        let filtered = build_audio_effect_tree_from_names(
-            "comp",
-            Vec::new(),
-            vec!["mine".to_string(), "pkg:alec.fx/chains/comp".to_string()],
-        );
-        assert_eq!(top_level_tree_labels(&filtered), vec!["chains/comp"]);
+        // Factory folders are read-only (no :folder, :drop-target false).
+        let spectral = items[1].borrow().clone();
+        assert_eq!(field(&spectral, "kind"), Some(Value::String("folder".into())));
+        assert_eq!(field(&spectral, "icon"), Some(Value::Keyword("folder".into())));
+        assert_eq!(field(&spectral, "folder"), None);
+        assert_eq!(field(&spectral, "drop-target"), Some(Value::Bool(false)));
+
+        // Library folders carry their movable :folder id and contain leaf rows
+        // whose :label is the leaf and :name is the relative path.
+        let analog = items[4].borrow().clone();
+        assert_eq!(field(&analog, "kind"), Some(Value::String("folder".into())));
+        assert_eq!(field(&analog, "folder"), Some(Value::String("Analog".into())));
+        let Some(Value::List(analog_children)) = field(&analog, "children") else {
+            panic!("Analog folder should have children");
+        };
+        assert_eq!(analog_children.len(), 2);
+        let neve = analog_children[0].borrow().clone();
+        assert_eq!(field(&neve, "label"), Some(Value::String("Neve1073".into())));
+        assert_eq!(field(&neve, "name"), Some(Value::String("Analog/Neve1073".into())));
+        assert_eq!(field(&neve, "kind"), Some(Value::String("custom-audio-effect".into())));
+
+        // Package folders are read-only and qualify their children's :name.
+        let chains = items[7].borrow().clone();
+        assert_eq!(field(&chains, "folder"), None);
+        assert_eq!(field(&chains, "drop-target"), Some(Value::Bool(false)));
+        let Some(Value::List(chain_children)) = field(&chains, "children") else {
+            panic!("chains folder should have children");
+        };
+        let comp = chain_children[0].borrow().clone();
+        assert_eq!(field(&comp, "label"), Some(Value::String("comp".into())));
+        assert_eq!(field(&comp, "name"), Some(Value::String("pkg:alec.fx/chains/comp".into())));
+
+        // Searching by folder name keeps the folder and all its children, without headers.
+        let by_folder = build_audio_effect_tree_in_roots("analog", Vec::new(), &roots);
+        assert_eq!(top_level_tree_labels(&by_folder), vec!["Analog"]);
+        let Value::List(by_folder_items) = &by_folder else { panic!("list") };
+        let Some(Value::List(matched_children)) = field(&by_folder_items[0].borrow(), "children") else {
+            panic!("matched Analog folder should retain children");
+        };
+        assert_eq!(matched_children.len(), 2);
+
+        // Searching by effect name keeps its parent folder wrapper with only the match.
+        let by_effect = build_audio_effect_tree_in_roots("comp", Vec::new(), &roots);
+        assert_eq!(top_level_tree_labels(&by_effect), vec!["chains"]);
     }
 
     #[test]
@@ -2740,7 +3029,7 @@ mod tests {
 
     #[test]
     fn audio_effect_tree_sorts_builtins_case_insensitively() {
-        let tree = build_audio_effect_tree_from_names(
+        let tree = build_audio_effect_tree_in_roots(
             "",
             vec![
                 "Tape".to_string(),
@@ -2748,7 +3037,7 @@ mod tests {
                 "Filter Table".to_string(),
                 "Filter".to_string(),
             ],
-            Vec::new(),
+            &[],
         );
         assert_eq!(
             top_level_tree_labels(&tree),

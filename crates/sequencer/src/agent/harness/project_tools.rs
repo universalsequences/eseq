@@ -610,28 +610,25 @@ fn read_source(path: PathBuf) -> Option<String> {
 const SOURCE_LIMIT: usize = 40_000;
 
 /// A custom effect's own description of itself: its DSP source and README
-/// from the folder named `name` in one of `roots`. Not addable by add_effect.
+/// from its folder in one of `roots` (supporting subfolder paths like
+/// `Analog/Tape` and unique leaf lookup). Not addable by add_effect.
 fn custom_effect_source(name: &str, roots: &[PathBuf]) -> Option<Value> {
-    // A name is one folder, never a path.
-    if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+    if name.contains('\\') {
         return None;
     }
-    let read = read_source;
-    roots.iter().rev().find_map(|root| {
-        let folder = root.join(name);
-        let dsp = read(folder.join("dsp.lisp"))?;
-        let mut out = json!({
-            "name": name,
-            "custom": true,
-            "note": "A custom effect, written in DGenLisp. Each (param ...) is a setting effect_params shows; \
-                read how the code uses it to learn what its values mean. add_effect cannot add it.",
-            "dsp": dsp,
-        });
-        if let Some(readme) = read(folder.join("README.md")) {
-            out["readme"] = json!(readme);
-        }
-        Some(out)
-    })
+    let folder = instrument_folder(name.trim_end_matches('/'), roots)?;
+    let dsp = read_source(folder.join("dsp.lisp"))?;
+    let mut out = json!({
+        "name": name,
+        "custom": true,
+        "note": "A custom effect, written in DGenLisp. Each (param ...) is a setting effect_params shows; \
+            read how the code uses it to learn what its values mean. add_effect cannot add it.",
+        "dsp": dsp,
+    });
+    if let Some(readme) = read_source(folder.join("README.md")) {
+        out["readme"] = json!(readme);
+    }
+    Some(out)
 }
 
 fn section_arg(input: &Value) -> Result<RenderSection, String> {
@@ -1050,7 +1047,12 @@ mod tests {
         assert!(described.get("readme").is_none());
         std::fs::write(folder.join("README.md"), "A bus compressor.").unwrap();
         assert_eq!(custom_effect_source("my-comp", &roots).unwrap()["readme"], "A bus compressor.");
-        // A name is a folder in the effects roots and nothing else.
+        let nested = root.path().join("Analog").join("tape-sat");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("dsp.lisp"), "(param drive @min 0 @max 1 @default 0.5)\n").unwrap();
+        assert!(custom_effect_source("Analog/tape-sat", &roots).is_some());
+        assert!(custom_effect_source("tape-sat", &roots).is_some());
+        // A name is a folder path in the effects roots and nothing else.
         assert_eq!(custom_effect_source("nope", &roots), None);
         assert_eq!(custom_effect_source("../my-comp", &roots), None);
         assert_eq!(custom_effect_source("", &roots), None);

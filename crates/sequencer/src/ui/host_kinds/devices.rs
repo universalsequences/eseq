@@ -338,6 +338,9 @@ fn push_device(
         // The instrument panel header's (shared with it).
         DeviceSlot::Instrument => instrument_panel_display_name(app, owner),
         DeviceSlot::RackSlot(_) => instrument_display_name(&model.name),
+        DeviceSlot::Effect(_) | DeviceSlot::RackEffect { .. } | DeviceSlot::BusEffect(_) => {
+            crate::state_values::device_leaf_name(&model.name)
+        }
         _ => model.name.clone(),
     };
     // What a custom UI dispatches on: a track instrument's full name (the

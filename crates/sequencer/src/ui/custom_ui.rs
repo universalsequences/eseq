@@ -566,6 +566,17 @@ pub(crate) fn build_custom_audio_fx_ui_source_with_overlay(
         }
     }
 
+    let mut leaf_name_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (fx_name, _, _) in &ui_sources {
+        let normalized = fx_name.trim_end_matches('/');
+        if !normalized.contains(':') {
+            if let Some(leaf) = normalized.rsplit('/').next().filter(|s| !s.is_empty()) {
+                *leaf_name_counts.entry(leaf.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
     let mut functions = String::new();
     let mut dispatch = "false".to_string();
     for (fx_name, ui_path, src) in ui_sources {
@@ -618,11 +629,26 @@ pub(crate) fn build_custom_audio_fx_ui_source_with_overlay(
             &lisp_string_literal(&fx_name),
             &body.to_string(),
         ));
-        dispatch = format!(
-            "(if (or (= (get fx :name) {}) (= (get fx :name) {})) ({fn_name} fx) {dispatch})",
-            lisp_string_literal(&fx_name),
-            lisp_string_literal(&format!("{}/", fx_name.trim_end_matches('/')))
-        );
+        let normalized_fx_name = fx_name.trim_end_matches('/');
+        let mut clauses = vec![
+            format!("(= (get fx :name) {})", lisp_string_literal(normalized_fx_name)),
+            format!(
+                "(= (get fx :name) {})",
+                lisp_string_literal(&format!("{normalized_fx_name}/"))
+            ),
+        ];
+        if !normalized_fx_name.contains(':') {
+            if let Some(leaf) = normalized_fx_name.rsplit('/').next().filter(|s| !s.is_empty()) {
+                if leaf != normalized_fx_name && leaf_name_counts.get(leaf).copied() == Some(1) {
+                    clauses.push(format!("(= (get fx :name) {})", lisp_string_literal(leaf)));
+                    clauses.push(format!(
+                        "(= (get fx :name) {})",
+                        lisp_string_literal(&format!("{leaf}/"))
+                    ));
+                }
+            }
+        }
+        dispatch = format!("(if (or {}) ({fn_name} fx) {dispatch})", clauses.join(" "));
     }
 
     format!("{functions}\n(def custom-audio-fx-ui (fx) {dispatch})\n")
@@ -1061,6 +1087,25 @@ mod tests {
             "custom UI reload should rerender existing effect buffer"
         );
         assert!(!value_contains_string(tree, "old custom ui"));
+    }
+
+    #[test]
+    fn audio_fx_ui_in_subfolder_dispatches_full_path_and_unique_leaf() {
+        let source = build_custom_audio_fx_ui_source_with_overlay(Some((
+            "Analog/zz-unique-tape".to_string(),
+            "/tmp/Analog/zz-unique-tape/ui.lisp".to_string(),
+            r#"(defeffect-ui (label "analog tape ui"))"#.to_string(),
+        )));
+
+        assert!(source.contains("analog tape ui"), "{source}");
+        assert!(
+            source.contains(r#"(= (get fx :name) "Analog/zz-unique-tape")"#),
+            "{source}"
+        );
+        assert!(
+            source.contains(r#"(= (get fx :name) "zz-unique-tape")"#),
+            "moved effect should keep matching its unique leaf name: {source}"
+        );
     }
 }
 

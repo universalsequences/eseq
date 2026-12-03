@@ -84,6 +84,7 @@
         focus-create-item
         fork-selected-instrument
         drop-instrument-on-folder
+        drop-audio-effect-on-folder
         enter-kit-save
         drop-preset-on-sounds
         tab-rail
@@ -1015,7 +1016,22 @@
         false
         (if (or (= kind "builtin-audio-effect") (= kind "custom-audio-effect"))
           (status (str label))
-          (status "Choose an effect"))))))
+          (if (= kind "folder")
+            (status (str "Folder: " label))
+            (status "Choose an effect")))))))
+
+(def drop-audio-effect-on-folder (event)
+  (let ((payload (get event :payload))
+        (target (get event :target)))
+    (let ((name (get payload :name))
+          (folder (get target :folder)))
+      (if (and (= (get payload :kind) "custom-audio-effect") name folder)
+        (do
+          (host-command "move-saved-effect" (dict :name name :folder folder))
+          (status (str "Move effect to " (get target :label))))
+        (if (= (get payload :kind) "builtin-audio-effect")
+          (status "Builtin effects cannot be moved into a folder")
+          (status "Drop effects onto a folder"))))))
 
 (def fork-selected-audio-effect ()
   (if (= instrument-pick.audio-effect "")
@@ -2381,6 +2397,8 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
               :font-size browser-row-font
               :focusable true
               :drag-type "audio-effect"
+              :drop-types (list "audio-effect")
+              :on-drop (lambda (event) (drop-audio-effect-on-folder event))
               :on-select (lambda (item) (select-audio-effect item))
               :on-cursor-change (lambda (item) (select-audio-effect item))
               :on-activate (lambda (item) (activate-audio-effect item))

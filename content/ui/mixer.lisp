@@ -748,7 +748,7 @@
     :on-double-click (lambda (event) (when on-pop (on-pop d)))
     (box :width :fill :height (- device-row-height 0.14)
       :background "device-pill-bg" :kind (device-pill-kind d)
-      (apply label (substring d.name 0 (name-chars device-row-chars))
+      (apply label (substring (if (= d.role "instrument") d.name d.display-name) 0 (name-chars device-row-chars))
         :key (str key "-dev-label-" d.did)
         :width :fill :font-size 9 :h-align :center :v-align :center
         :color (if d.enabled :button-primary-fg :dim)

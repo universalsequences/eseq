@@ -1235,8 +1235,27 @@ pub(in crate::lisp_host) fn source_name_from_path(kind: &CompileKind, path: &Pat
                 )
                 .map(|rel| rel.to_string_lossy().replace('\\', "/"))
             } else {
-                path.file_stem()
-                    .map(|stem| stem.to_string_lossy().to_string())
+                for root in crate::app_paths::app_paths().effect_roots() {
+                    if !root.tier.is_package() {
+                        continue;
+                    }
+                    if let Ok(rel) = path.strip_prefix(&root.path) {
+                        let rel = rel.with_extension("").to_string_lossy().replace('\\', "/");
+                        if !rel.is_empty() {
+                            return Some(root.tier.qualify(&rel));
+                        }
+                    }
+                }
+                strip_source_root(
+                    path,
+                    &crate::app_paths::app_paths().effect_dirs(),
+                    "effects",
+                )
+                .map(|rel| rel.with_extension("").to_string_lossy().replace('\\', "/"))
+                .or_else(|| {
+                    path.file_stem()
+                        .map(|stem| stem.to_string_lossy().to_string())
+                })
             }
         }
     }

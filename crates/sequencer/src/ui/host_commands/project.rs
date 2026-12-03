@@ -6,6 +6,7 @@ mod tests;
 
 pub(super) const COMMANDS: &[&str] = &[
     "move-saved-instrument",
+    "move-saved-effect",
     "load-instrument-preset",
     "step-instrument-preset",
     "preview-instrument-preset",
@@ -77,6 +78,40 @@ pub(super) fn handle(
                 }
                 _ => editor.handle_host_event(HostEvent::Status(
                     "Instrument move is missing a name or folder".to_string(),
+                )),
+            }
+        }
+        "move-saved-effect" => {
+            let name = extract_string_from_payload(&payload, "name");
+            let folder = extract_string_from_payload(&payload, "folder");
+            match (name, folder) {
+                (Some(name), Some(folder)) => {
+                    match sequencer::lisp_host::move_saved_effect(&name, &folder) {
+                        Ok(new_name) => {
+                            reload_custom_instrument_ui(editor);
+                            if let Err(error) = editor
+                                .runtime_mut()
+                                .eval_str("(eseq.browser/refresh-buffer)")
+                            {
+                                eprintln!(
+                                    "audio effect browser: failed to refresh after move: {error:?}"
+                                );
+                            }
+                            editor.refresh_runtime_side_effects();
+                            editor.handle_host_event(HostEvent::Status(format!(
+                                "Moved effect: {new_name}"
+                            )));
+                            editor.mark_needs_redraw();
+                        }
+                        Err(error) => {
+                            editor.handle_host_event(HostEvent::Status(format!(
+                                "Error moving effect: {error}"
+                            )));
+                        }
+                    }
+                }
+                _ => editor.handle_host_event(HostEvent::Status(
+                    "Effect move is missing a name or folder".to_string(),
                 )),
             }
         }

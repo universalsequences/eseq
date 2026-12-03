@@ -6397,6 +6397,152 @@ use panel_kinds_seed::*;
     }
 
     #[test]
+    fn metal_seq_browser_audio_effect_drop_on_folder_queues_move() {
+        let mut editor = browser_editor_on_instrument_tab();
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(eseq.browser/drop-audio-effect-on-folder
+                    (dict :payload (dict :kind "custom-audio-effect"
+                                         :name "tape-hys"
+                                         :label "tape-hys")
+                          :target (dict :kind "folder"
+                                        :folder "Analog"
+                                        :label "Analog")))"#,
+            )
+            .expect("drop custom audio effect on folder");
+
+        let commands = editor.drain_host_commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            eseqlisp::host::HostCommand::Custom { name, payload } => {
+                assert_eq!(name, "move-saved-effect");
+                let Value::Map(payload) = payload else {
+                    panic!("effect move payload should be a dict: {payload:?}");
+                };
+                assert_eq!(
+                    payload.get("name").map(|value| value.borrow().clone()),
+                    Some(Value::String("tape-hys".to_string()))
+                );
+                assert_eq!(
+                    payload.get("folder").map(|value| value.borrow().clone()),
+                    Some(Value::String("Analog".to_string()))
+                );
+            }
+            other => panic!("expected move-saved-effect host command, got {other:?}"),
+        }
+
+        // Built-in audio effects cannot be moved into folders.
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(eseq.browser/drop-audio-effect-on-folder
+                    (dict :payload (dict :kind "builtin-audio-effect"
+                                         :name "Filter"
+                                         :label "Filter")
+                          :target (dict :kind "folder"
+                                        :folder "Analog"
+                                        :label "Analog")))"#,
+            )
+            .expect("drop builtin audio effect on folder");
+        assert!(editor.drain_host_commands().is_empty());
+
+        // Selecting a folder reports its folder status and clears fork selection.
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(eseq.browser/select-audio-effect
+                    (dict :kind "folder" :folder "Analog" :label "Analog"))"#,
+            )
+            .expect("select audio effect folder");
+        assert_eq!(
+            editor.runtime_mut().take_status_message(),
+            Some("Folder: Analog".to_string())
+        );
+    }
+
+    #[test]
+    fn metal_seq_browser_audio_fx_tab_lays_out_folders_and_flattens_palette_choices() {
+        let mut editor = browser_editor_on_instrument_tab();
+        editor.runtime_mut().register_native("seq-audio-effect-tree", |_args, _ctx| {
+            Ok(list_value([
+                map_value([
+                    ("label", Value::String("Library".into())),
+                    ("kind", Value::String("header".into())),
+                    ("draggable", Value::Bool(false)),
+                    ("drop-target", Value::Bool(false)),
+                ]),
+                map_value([
+                    ("label", Value::String("Analog".into())),
+                    ("kind", Value::String("folder".into())),
+                    ("folder", Value::String("Analog".into())),
+                    ("icon", Value::Keyword("folder".into())),
+                    (
+                        "children",
+                        list_value([map_value([
+                            ("label", Value::String("Neve1073".into())),
+                            ("name", Value::String("Analog/Neve1073".into())),
+                            ("kind", Value::String("custom-audio-effect".into())),
+                            ("icon", Value::Keyword("drop".into())),
+                            ("drop-target", Value::Bool(false)),
+                        ])]),
+                    ),
+                ]),
+            ]))
+        });
+        editor
+            .runtime_mut()
+            .eval_str(r#"(eseq.browser/select-tab "audio-fx")"#)
+            .expect("select audio-fx tab");
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        editor.set_active_buffer(browser_id(&editor));
+        editor.set_layout_viewport(48, 24);
+        let layout = editor.widget_layout().expect("audio-fx browser layout");
+        let tree = find_layout_node_by_stable_key_suffix(&layout, "/audio-fx-tab-tree")
+            .expect("audio-fx tab tree");
+        assert!(tree.rect.width.is_finite() && tree.rect.width > 0.0);
+        assert!(tree.rect.height.is_finite() && tree.rect.height > 0.0);
+        assert_eq!(
+            tree.props.get("drag-type"),
+            Some(&Value::String("audio-effect".to_string()))
+        );
+        assert_eq!(
+            tree.props.get("drop-types"),
+            Some(&test_list(vec![Value::String("audio-effect".to_string())]))
+        );
+
+        let choices = editor
+            .runtime_mut()
+            .eval_str("(eseq.browser/palette-audio-effect-choices)")
+            .expect("palette audio effect choices");
+        let Some(Value::List(choices)) = choices else {
+            panic!("palette choices should be a list: {choices:?}");
+        };
+        assert_eq!(choices.len(), 1);
+        let entry = choices[0].borrow();
+        let Value::Map(entry) = &*entry else {
+            panic!("palette choice should be a map");
+        };
+        assert_eq!(
+            entry.get("label").map(|v| v.borrow().clone()),
+            Some(Value::String("Neve1073".into()))
+        );
+        assert_eq!(
+            entry.get("detail").map(|v| v.borrow().clone()),
+            Some(Value::String("Analog".into()))
+        );
+        let value = entry.get("value").expect("choice value").borrow();
+        let Value::Map(item) = &*value else {
+            panic!("choice value should be item map");
+        };
+        assert_eq!(
+            item.get("name").map(|v| v.borrow().clone()),
+            Some(Value::String("Analog/Neve1073".into()))
+        );
+    }
+
+    #[test]
     fn metal_seq_browser_audio_effect_click_only_updates_browser_selection() {
         let mut editor = browser_editor_on_instrument_tab();
         editor
