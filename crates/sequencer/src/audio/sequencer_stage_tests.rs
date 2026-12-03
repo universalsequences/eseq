@@ -495,6 +495,7 @@ fn unclamped_note_roles_support_add_replace_and_track_scale_quantization() {
             velocity: Some(0.6),
             duration_steps: Some(2.5),
             note_semitones: Some((5.0, NoteCombineMode::Add)),
+            quantize: SequencerPitchQuantize::Semitone,
             gate_controlled: false,
         },
         base,
@@ -512,6 +513,7 @@ fn unclamped_note_roles_support_add_replace_and_track_scale_quantization() {
             velocity: None,
             duration_steps: None,
             note_semitones: Some((6.0, NoteCombineMode::Replace)),
+            quantize: SequencerPitchQuantize::Semitone,
             gate_controlled: false,
         },
         base,
@@ -646,4 +648,375 @@ fn seq_mod_lanes_feeds_mod_in_clip_in_same_block_with_zero_latency() {
     }
     let level = state_cells[crate::instruments::track_modulator::MOD_TAP_STATE_LEVEL];
     assert!((level - 0.65).abs() < 1e-5, "expected mod_in_clip level 0.65, got {level}");
+}
+
+/// Process function whose visible params live at non-contiguous cell IDs
+/// `0` (rate) and `6` (pitch_step), separated by hidden `__mod__*` cells `1..=5`
+/// (matching every `@mod true` DGenLisp sequencer device).
+unsafe extern "C" fn hidden_gap_param_process(
+    inputs: *const *const f32,
+    outputs: *const *mut f32,
+    frame_count: u32,
+    state: *mut std::ffi::c_void,
+    _ctx: *const eseq_dgen_abi::DGenProcessContextV1,
+    _host: *const eseq_dgen_abi::DGenHostServicesV1,
+) {
+    let mem = state as *const f32;
+    let p0_rate = *mem.add(0);
+    let p1_pitch_step = *mem.add(6);
+    let in_trig = *inputs.add(3);
+    let out_trig = *outputs.add(0);
+    let out_note = *outputs.add(1);
+    let out_vel = *outputs.add(2);
+    let out_mod = *outputs.add(3);
+    for i in 0..frame_count as usize {
+        *out_trig.add(i) = *in_trig.add(i);
+        *out_note.add(i) = p1_pitch_step;
+        *out_vel.add(i) = 0.8;
+        *out_mod.add(i) = p0_rate;
+    }
+}
+
+#[test]
+fn hidden_mod_params_do_not_shift_visible_param_cell_ids() {
+    let mut rig = StageRig::new();
+    let mut manifest = echo_manifest();
+    manifest.total_memory_slots = 12;
+    let make_param = |name: &str, cell_id: usize, default: f32, min: f32, max: f32, hidden: bool| {
+        DGenParam {
+            name: name.into(),
+            display_name: name.into(),
+            cell_id,
+            cell_span: 1,
+            default,
+            min,
+            max,
+            unit: None,
+            hidden,
+            group: None,
+            env: None,
+            role: None,
+            options: None,
+        }
+    };
+    manifest.params = vec![
+        make_param("rate", 0, 0.25, 0.0, 1.0, false),
+        make_param("__mod__rate__active", 1, 0.0, 0.0, 1.0, true),
+        make_param("__mod__rate__depth__slot1", 2, 0.0, -1.0, 1.0, true),
+        make_param("__mod__rate__depth__slot2", 3, 0.0, -1.0, 1.0, true),
+        make_param("__mod__rate__depth__slot3", 4, 0.0, -1.0, 1.0, true),
+        make_param("__mod__rate__depth__slot4", 5, 0.0, -1.0, 1.0, true),
+        make_param("pitch_step", 6, 2.0, -12.0, 12.0, false),
+        make_param("__mod__pitch_step__active", 7, 0.0, 0.0, 1.0, true),
+    ];
+
+    let desc = EffectDescriptor::from_lisp_manifest("gap", &manifest.params, 5, 4, None);
+    let mut slot = SequencerSlotSnapshot::new_dgen("gap".into(), &manifest, desc);
+    // Descriptor param index 1 is `pitch_step` (cell_id 6, NOT cell_id 1!).
+    slot.params.defaults[1] = 7.0;
+    slot.params.plocks.set(4, 1, Some(-5.0));
+    rig.install_slots(vec![(slot, manifest, hidden_gap_param_process)]);
+
+    // Step 0 uses live default 7.0; step 4 overrides with p-lock -5.0.
+    rig.push_step_event(16, 0, 0.0);
+    rig.push_step_event(96, 4, 0.0);
+
+    run_sequencer_stage(
+        &mut rig.data,
+        1,
+        256,
+        true,
+        HostTransportClock {
+            bar_phase: 0.0,
+            bar_phase_increment: 120.0 / (48_000.0 * 240.0),
+        },
+    );
+
+    let seq_events: Vec<(u32, Option<f32>)> = rig
+        .data
+        .block_events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            BlockEventKind::SeqTrigger(t) => Some((e.frame_offset, t.note_semitones.map(|(st, _)| st))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seq_events.len(), 2, "expected 2 triggers, got {seq_events:?}");
+    assert_eq!(seq_events[0], (16, Some(7.0)), "live default on param 1 must write cell_id 6");
+    assert_eq!(seq_events[1], (96, Some(-5.0)), "step p-lock on param 1 must write cell_id 6");
+}
+
+#[test]
+fn emitted_triggers_publish_visual_note_telemetry_for_slot() {
+    let mut rig = StageRig::new();
+    let mut drained = Vec::new();
+    drain_sequencer_visual_events(&mut drained);
+    drained.clear();
+
+    let manifest = echo_manifest();
+    let desc = EffectDescriptor::from_lisp_manifest("telemetry-test", &manifest.params, 5, 4, None);
+    let slot = SequencerSlotSnapshot::new_dgen("telemetry-test".into(), &manifest, desc);
+    let slot_id = slot.id;
+    rig.install_slots(vec![(slot, manifest, echo_and_param_process)]);
+
+    // Incoming step at C4 (transpose 0) + echo_seq_process adds +7 semitones => G4 (MIDI 67).
+    rig.push_step_event(32, 0, 0.0);
+    run_sequencer_stage(
+        &mut rig.data,
+        1,
+        256,
+        true,
+        HostTransportClock {
+            bar_phase: 0.0,
+            bar_phase_increment: 120.0 / (48_000.0 * 240.0),
+        },
+    );
+
+    drain_sequencer_visual_events(&mut drained);
+    let slot_events: Vec<_> = drained.into_iter().filter(|e| e.slot_id == slot_id).collect();
+    assert_eq!(slot_events.len(), 1, "expected 1 visual event for slot {slot_id}");
+    assert!(
+        (slot_events[0].midi_note - 67.0).abs() < 0.05,
+        "expected G4 (MIDI 67), got {}",
+        slot_events[0].midi_note
+    );
+    assert!(slot_events[0].duration_secs > 0.05);
+}
+
+#[test]
+fn semitone_quantize_rounds_floats_by_default_and_raw_preserves_microtones() {
+    let rig = StageRig::new();
+    let mut defaults = crate::scheduler::default_mod_trigger(&rig.data.scheduler_snapshot, 0)
+        .expect("default mod trigger");
+    defaults.resolved.transpose = 0.0;
+    defaults.chord.count = 0;
+
+    let (rounded, _) = apply_seq_overrides(
+        &rig.data.scheduler_snapshot,
+        SeqTriggerEvent {
+            track_idx: 0,
+            velocity: None,
+            duration_steps: None,
+            note_semitones: Some((7.38, NoteCombineMode::Add)),
+            quantize: SequencerPitchQuantize::Semitone,
+            gate_controlled: false,
+        },
+        defaults.resolved,
+        defaults.chord,
+    );
+    assert_eq!(rounded.transpose, 7.0);
+
+    let (raw, _) = apply_seq_overrides(
+        &rig.data.scheduler_snapshot,
+        SeqTriggerEvent {
+            track_idx: 0,
+            velocity: None,
+            duration_steps: None,
+            note_semitones: Some((7.38, NoteCombineMode::Add)),
+            quantize: SequencerPitchQuantize::Raw,
+            gate_controlled: false,
+        },
+        defaults.resolved,
+        defaults.chord,
+    );
+    assert!((raw.transpose - 7.38).abs() < 1e-5);
+}
+
+#[test]
+fn chord_tone_mode_indexes_held_chord_across_octaves_as_single_notes() {
+    let rig = StageRig::new();
+    let mut defaults = crate::scheduler::default_mod_trigger(&rig.data.scheduler_snapshot, 0)
+        .expect("default mod trigger");
+    // Cmaj7: C4 (0), E4 (4), G4 (7), B4 (11)
+    defaults.resolved.transpose = 0.0;
+    defaults.chord.count = 4;
+    defaults.chord.step_transpose = 0.0;
+    defaults.chord.notes[0] = 0.0;
+    defaults.chord.notes[1] = 4.0;
+    defaults.chord.notes[2] = 7.0;
+    defaults.chord.notes[3] = 11.0;
+
+    for (k, expected_transpose) in [
+        (0.0, 0.0),   // C4
+        (1.0, 4.0),   // E4
+        (2.0, 7.0),   // G4
+        (3.0, 11.0),  // B4
+        (4.0, 12.0),  // C5 (+1 octave)
+        (5.0, 16.0),  // E5
+        (-1.0, -1.0), // B3 (-1 octave)
+        (-2.0, -5.0), // G3
+    ] {
+        let (res, ch) = apply_seq_overrides(
+            &rig.data.scheduler_snapshot,
+            SeqTriggerEvent {
+                track_idx: 0,
+                velocity: None,
+                duration_steps: None,
+                note_semitones: Some((k, NoteCombineMode::ChordTone)),
+                quantize: SequencerPitchQuantize::Semitone,
+                gate_controlled: false,
+            },
+            defaults.resolved,
+            defaults.chord,
+        );
+        assert_eq!(ch.count, 0, "ChordTone must emit a single picked note for k={k}");
+        assert!(
+            (res.transpose - expected_transpose).abs() < 1e-5,
+            "k={k}: expected {expected_transpose}, got {}",
+            res.transpose
+        );
+    }
+}
+
+#[test]
+fn live_held_polyphonic_chord_takes_priority_over_pattern_latch() {
+    let mut rig = StageRig::new();
+    let manifest = echo_manifest();
+    let desc = EffectDescriptor::from_lisp_manifest("echo", &manifest.params, 5, 4, None);
+    let mut slot = SequencerSlotSnapshot::new_dgen("echo".into(), &manifest, desc);
+    slot.set_output_route(
+        2,
+        SequencerOutputTarget::Note {
+            mode: NoteCombineMode::ChordTone,
+        },
+    );
+    rig.install_slots(vec![(slot, manifest, echo_and_param_process)]);
+
+    // Simulate a pattern step latching low note (-12 = C3) first.
+    rig.push_step_event(0, 0, -12.0);
+    run_sequencer_stage(
+        &mut rig.data,
+        1,
+        64,
+        true,
+        HostTransportClock {
+            bar_phase: 0.0,
+            bar_phase_increment: 120.0 / (48_000.0 * 240.0),
+        },
+    );
+    assert!(rig.data.sequencer_stage.tracks[0].scheduled_latch.is_some());
+
+    // Now hold a live 3-note chord [D4 (+2), F#4 (+6), A4 (+9)].
+    for (ch, tr) in [('a', 2.0), ('s', 6.0), ('d', 9.0)] {
+        rig.data.sequencer_stage.record_live_keyboard_note(&KeyboardTrigger {
+            track: 0,
+            transpose: tr,
+            velocity: 0.9,
+            note_off: false,
+            source: Some(LiveNoteSource::Key(ch)),
+            variant: 0,
+            generation: 1,
+        });
+    }
+    assert_eq!(rig.data.sequencer_stage.tracks[0].live_held_notes.len(), 3);
+
+    // Build defaults from live held chord and verify ChordTone index 1 picks F#4 (+6),
+    // ignoring the pattern's -12 latch!
+    let mut defaults = crate::scheduler::default_mod_trigger(&rig.data.scheduler_snapshot, 0)
+        .expect("default");
+    apply_live_held_notes_to_defaults(
+        &rig.data.sequencer_stage.tracks[0].live_held_notes,
+        &mut defaults.resolved,
+        &mut defaults.chord,
+    );
+    assert_eq!(defaults.chord.count, 3);
+    let (picked, ch) = apply_seq_overrides(
+        &rig.data.scheduler_snapshot,
+        SeqTriggerEvent {
+            track_idx: 0,
+            velocity: None,
+            duration_steps: None,
+            note_semitones: Some((1.0, NoteCombineMode::ChordTone)),
+            quantize: SequencerPitchQuantize::Semitone,
+            gate_controlled: false,
+        },
+        defaults.resolved,
+        defaults.chord,
+    );
+    assert_eq!(ch.count, 0);
+    assert_eq!(picked.transpose, 6.0);
+
+    // Releasing individual notes removes only those notes from live_held_notes.
+    rig.data.sequencer_stage.record_live_keyboard_note(&KeyboardTrigger {
+        track: 0,
+        transpose: 6.0,
+        velocity: 0.0,
+        note_off: true,
+        source: Some(LiveNoteSource::Key('s')),
+        variant: 0,
+        generation: 1,
+    });
+    assert_eq!(rig.data.sequencer_stage.tracks[0].live_held_notes.len(), 2);
+}
+
+#[test]
+fn reset_mode_honors_play_bar_and_free_for_sequencer_dsp_state() {
+    unsafe extern "C" fn counter_process(
+        _inputs: *const *const f32,
+        outputs: *const *mut f32,
+        frame_count: u32,
+        state: *mut std::ffi::c_void,
+        _ctx: *const eseq_dgen_abi::DGenProcessContextV1,
+        _host: *const eseq_dgen_abi::DGenHostServicesV1,
+    ) {
+        let mem = state as *mut f32;
+        let out_mod = *outputs.add(3);
+        let mut counter = *mem.add(1);
+        for i in 0..frame_count as usize {
+            counter += 1.0;
+            *out_mod.add(i) = counter;
+        }
+        *mem.add(1) = counter;
+    }
+
+    let mut rig = StageRig::new();
+    let manifest = echo_manifest();
+    let d_bar = EffectDescriptor::from_lisp_manifest("bar", &manifest.params, 5, 4, None);
+    let mut s_bar = SequencerSlotSnapshot::new_dgen("bar".into(), &manifest, d_bar);
+    s_bar.reset_mode = SequencerResetMode::Bar;
+
+    let d_free = EffectDescriptor::from_lisp_manifest("free", &manifest.params, 5, 4, None);
+    let mut s_free = SequencerSlotSnapshot::new_dgen("free".into(), &manifest, d_free);
+    s_free.reset_mode = SequencerResetMode::Free;
+    s_free.mode = SequencerChainMode::ModOnly;
+
+    rig.install_slots(vec![
+        (s_bar, manifest.clone(), counter_process),
+        (s_free, manifest, counter_process),
+    ]);
+
+    // Advance one block near end of bar 0.
+    run_sequencer_stage(
+        &mut rig.data,
+        1,
+        64,
+        true,
+        HostTransportClock {
+            bar_phase: 0.95,
+            bar_phase_increment: 0.0001,
+        },
+    );
+    assert_eq!(rig.data.sequencer_stage.tracks[0].runtimes[0].memory[1], 64.0);
+    assert_eq!(rig.data.sequencer_stage.tracks[0].runtimes[1].memory[1], 64.0);
+
+    // Wrap across bar boundary (0.95 -> 0.02): Bar slot resets to 0 then counts 64; Free continues to 128!
+    run_sequencer_stage(
+        &mut rig.data,
+        1,
+        64,
+        true,
+        HostTransportClock {
+            bar_phase: 0.02,
+            bar_phase_increment: 0.0001,
+        },
+    );
+    assert_eq!(rig.data.sequencer_stage.tracks[0].runtimes[0].memory[1], 64.0);
+    assert_eq!(rig.data.sequencer_stage.tracks[0].runtimes[1].memory[1], 128.0);
+
+    // Transport reset resets Bar slot (non-Free), leaves Free slot untouched!
+    rig.data
+        .sequencer_stage
+        .reset_for_transport(&rig.data.scheduler_snapshot);
+    assert_eq!(rig.data.sequencer_stage.tracks[0].runtimes[0].memory[1], 0.0);
+    assert_eq!(rig.data.sequencer_stage.tracks[0].runtimes[1].memory[1], 128.0);
 }

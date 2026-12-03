@@ -5456,6 +5456,7 @@ impl App {
             current_sample_ids.len(),
             self.graph.track_node_ids.len()
         );
+        self.sync_all_sequencer_audio_runtimes();
         self.state.publish_scheduler_snapshot();
         {
             let mut graph = self.graph_controller();
@@ -6019,7 +6020,19 @@ impl App {
                         .cloned()
                         .unwrap_or_default()
                         .into_iter()
-                        .map(crate::project::ProjectSequencerSlot::into_snapshot_placeholder)
+                        .map(|saved_slot| {
+                            let fallback_name = saved_slot.kind.display_name().to_string();
+                            match self.hydrate_project_sequencer_slot(saved_slot.clone()) {
+                                Ok(hydrated) => hydrated,
+                                Err(error) => {
+                                    eprintln!(
+                                        "Project load: failed to hydrate sequencer '{fallback_name}' on track {}: {error}",
+                                        track_idx + 1
+                                    );
+                                    saved_slot.into_snapshot_placeholder()
+                                }
+                            }
+                        })
                         .collect()
                 })
                 .collect(),
@@ -6353,6 +6366,7 @@ impl App {
         }
         self.push_solo_mutes();
         self.push_all_restored_instrument_defaults_except(hold_mask);
+        self.sync_all_sequencer_audio_runtimes();
         self.state.publish_scheduler_snapshot();
     }
 }

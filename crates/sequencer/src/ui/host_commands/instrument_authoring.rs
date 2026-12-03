@@ -3,6 +3,8 @@ use crate::*;
 pub(super) const COMMANDS: &[&str] = &[
     "open-current-instrument-ui-source",
     "enter-new-instrument-editor",
+    "enter-new-sequencer-editor",
+    "enter-edit-sequencer",
     "enter-fork-instrument-editor",
     "enter-fork-effect-editor",
     "fork-editor-session",
@@ -211,6 +213,223 @@ pub(super) fn handle(
                 "Created draft instrument track {}",
                 draft_track + 1
             )));
+        }
+
+        "enter-new-sequencer-editor" => {
+            if ctx.sessions.editor_mode.is_some() || ctx.sessions.instrument_edit_session.is_some() {
+                editor.handle_host_event(HostEvent::Error(
+                    "Close the current editor before creating a new sequencer".to_string(),
+                ));
+                return;
+            }
+            let target_track = extract_usize_from_payload(&payload, "track")
+                .unwrap_or_else(|| current_track.load(Ordering::Relaxed));
+            let temp_dir = match create_new_instrument_draft_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    editor.handle_host_event(HostEvent::Error(error));
+                    return;
+                }
+            };
+            let file_path = temp_dir.join("dsp.lisp");
+            if let Err(error) = std::fs::write(&file_path, NEW_SEQUENCER_STARTER_DSP) {
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                editor.handle_host_event(HostEvent::Error(format!(
+                    "Failed to write starter sequencer: {error}"
+                )));
+                return;
+            }
+            let seq_slot = match app.add_transient_sequencer_device_sync(
+                target_track,
+                NEW_SEQUENCER_DRAFT_NAME,
+                NEW_SEQUENCER_STARTER_DSP,
+                Some(&temp_dir),
+            ) {
+                Ok(slot) => slot,
+                Err(error) => {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    editor.handle_host_event(HostEvent::Error(format!(
+                        "Failed to attach draft sequencer: {error}"
+                    )));
+                    return;
+                }
+            };
+            let buf_name = "*instrument-patcher:new-sequencer*".to_string();
+            editor.remove_buffer_by_name(&buf_name);
+            editor.create_scratch_buffer(&buf_name, "", BufferMode::ESeqLisp);
+            let patcher_source = instrument_patcher_buffer_source(&buf_name, &file_path);
+            if let Err(error) = editor.runtime_mut().eval_str(&patcher_source) {
+                let _ = app.remove_sequencer_device(target_track, seq_slot);
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                editor.handle_host_event(HostEvent::Error(format!(
+                    "Failed to build patch editor: {error:?}"
+                )));
+                editor.remove_buffer_by_name(&buf_name);
+                return;
+            }
+            reset_instrument_patcher_state(&file_path);
+            let layout_source = show_instrument_patcher_layout_source(&buf_name);
+            if let Err(error) = editor.runtime_mut().eval_str(&layout_source) {
+                let _ = app.remove_sequencer_device(target_track, seq_slot);
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                editor.handle_host_event(HostEvent::Error(format!(
+                    "Failed to show patch editor: {error:?}"
+                )));
+                editor.remove_buffer_by_name(&buf_name);
+                return;
+            }
+            let mut session = InstrumentEditSession::begin_create_draft(
+                NEW_SEQUENCER_DRAFT_NAME.to_string(),
+                file_path,
+                buf_name.clone(),
+                0,
+                NEW_SEQUENCER_STARTER_DSP.to_string(),
+                temp_dir,
+                target_track,
+                target_track,
+                EditorSurface::Patch,
+            );
+            session.sequencer_target = Some((target_track, seq_slot));
+            ctx.sessions.editor_buffer_name = Some(buf_name.clone());
+            ctx.sessions.editor_mode = Some("new-instrument".to_string());
+            ctx.sessions.instrument_edit_session = Some(session);
+            let rt = editor.runtime_mut();
+            let _ = rt.eval_str("(eseq.browser/clear-editor-name!)");
+            present_editor_open(
+                rt,
+                "new-instrument",
+                &buf_name,
+                Some(CustomInstrumentRunMode::Instrument),
+                EditorSurface::Patch,
+            );
+            rt.run_reactive_cycle();
+            editor.refresh_runtime_side_effects();
+            fx_epoch.fetch_add(1, Ordering::Relaxed);
+            ui_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+
+        "enter-edit-sequencer" => {
+            if ctx.sessions.editor_mode.is_some() || ctx.sessions.instrument_edit_session.is_some() {
+                editor.handle_host_event(HostEvent::Error(
+                    "Close the current editor before editing a sequencer".to_string(),
+                ));
+                return;
+            }
+            let target_track = extract_usize_from_payload(&payload, "track")
+                .unwrap_or_else(|| current_track.load(Ordering::Relaxed));
+            let Some(seq_slot) = extract_usize_from_payload(&payload, "slot") else {
+                editor.handle_host_event(HostEvent::Error(
+                    "enter-edit-sequencer requires :slot".to_string(),
+                ));
+                return;
+            };
+            let seq_name = match &payload {
+                Value::Map(map) => map.get("name").and_then(|c| match &*c.borrow() {
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            let Some(seq_name) = seq_name else {
+                editor.handle_host_event(HostEvent::Error(
+                    "enter-edit-sequencer requires :name".to_string(),
+                ));
+                return;
+            };
+            let file_path = match sequencer::lisp_host::instrument_source_path(&seq_name) {
+                Ok(path) => path,
+                Err(e) => {
+                    editor.handle_host_event(HostEvent::Error(format!(
+                        "Sequencer file not found: {e}"
+                    )));
+                    return;
+                }
+            };
+            if !file_path.exists() {
+                editor.handle_host_event(HostEvent::Error(format!(
+                    "Sequencer file not found: {}",
+                    file_path.display()
+                )));
+                return;
+            }
+            let persisted_source = match std::fs::read_to_string(&file_path) {
+                Ok(source) => source,
+                Err(error) => {
+                    editor.handle_host_event(HostEvent::Error(format!(
+                        "Failed to read '{}': {error}",
+                        file_path.display()
+                    )));
+                    return;
+                }
+            };
+            let surface = editor_surface_for_existing(
+                &file_path,
+                &persisted_source,
+                eseqlisp::widget_render::patcher::PatcherIntent::Instrument,
+            );
+            let buf_name = match surface {
+                EditorSurface::Patch => {
+                    let buf_name = format!("*instrument-patcher:{seq_name}*");
+                    editor.remove_buffer_by_name(&buf_name);
+                    editor.create_scratch_buffer(&buf_name, "", BufferMode::ESeqLisp);
+                    let patcher_source = instrument_patcher_buffer_source(&buf_name, &file_path);
+                    if let Err(error) = editor.runtime_mut().eval_str(&patcher_source) {
+                        editor.handle_host_event(HostEvent::Error(format!(
+                            "Failed to build patch editor: {error:?}"
+                        )));
+                        editor.remove_buffer_by_name(&buf_name);
+                        return;
+                    }
+                    reset_instrument_patcher_state(&file_path);
+                    buf_name
+                }
+                EditorSurface::Code => {
+                    let buf_name = instrument_code_buffer_name(&seq_name);
+                    editor.remove_buffer_by_name(&buf_name);
+                    editor.create_scratch_buffer(&buf_name, &persisted_source, BufferMode::DGenLisp);
+                    buf_name
+                }
+            };
+            let layout_source = show_instrument_patcher_layout_source(&buf_name);
+            if let Err(error) = editor.runtime_mut().eval_str(&layout_source) {
+                editor.handle_host_event(HostEvent::Error(format!(
+                    "Failed to show patch editor: {error:?}"
+                )));
+                editor.remove_buffer_by_name(&buf_name);
+                return;
+            }
+            editor.refresh_runtime_side_effects();
+            let mut session = InstrumentEditSession::begin_edit_existing(
+                seq_name.clone(),
+                file_path,
+                buf_name.clone(),
+                0,
+                target_track,
+                persisted_source,
+                CustomInstrumentRunMode::Instrument,
+                surface,
+            );
+            session.sequencer_target = Some((target_track, seq_slot));
+            ctx.sessions.editor_buffer_name = Some(buf_name.clone());
+            ctx.sessions.editor_mode = Some("edit-instrument".to_string());
+            ctx.sessions.instrument_edit_session = Some(session);
+            let rt = editor.runtime_mut();
+            present_editor_open(
+                rt,
+                "edit-instrument",
+                &buf_name,
+                Some(CustomInstrumentRunMode::Instrument),
+                surface,
+            );
+            present_editor_saved(
+                rt,
+                &display_instrument_name(&seq_name),
+                editor_release_of(&seq_name),
+                false,
+            );
+            present_editor_releases(rt, instrument_release_listing(app, &seq_name));
+            rt.run_reactive_cycle();
+            editor.refresh_runtime_side_effects();
         }
 
         // Fork = the draft flow with a different seed. Everything downstream
@@ -543,11 +762,23 @@ pub(super) fn handle(
                             }
                         };
 
-                        let final_slug =
+                        let is_sequencer_draft = session.sequencer_target.is_some();
+                        let final_slug_raw =
                             sequencer::agent::actions::normalize_patch_name(
                                 &inst_name,
-                                "new-instrument",
+                                if is_sequencer_draft {
+                                    "new-sequencer"
+                                } else {
+                                    "new-instrument"
+                                },
                             );
+                        let final_slug = if is_sequencer_draft
+                            && !final_slug_raw.starts_with("Sequencers/")
+                        {
+                            format!("Sequencers/{final_slug_raw}")
+                        } else {
+                            final_slug_raw
+                        };
                         let final_name = format!("{final_slug}/");
                         let (final_dir, legacy_file) =
                             finalized_instrument_storage_paths(&final_slug);
@@ -654,32 +885,50 @@ pub(super) fn handle(
                             );
                             return;
                         }
-                        if let Err(error) = app.replace_custom_instrument_track_sync(
-                            draft_track,
-                            &final_name,
-                            &source,
-                        ) {
-                            // The forked preset bank lives *inside* final_dir
-                            // (that is where the loader resolves "<slug>/"), so
-                            // removing the directory takes it with it.
-                            let _ = std::fs::remove_dir_all(&final_dir);
-                            editor_error(
-                                editor,
-                                format!("Failed to load finalized instrument: {error}"),
-                            );
-                            return;
-                        }
-                        if let Err(error) =
-                            app.graph_controller().set_track_instrument_run_mode(
+                        if let Some((seq_track, seq_slot)) = session.sequencer_target {
+                            let trimmed_name = final_name.trim_end_matches('/');
+                            if let Err(error) = app.finalize_sequencer_slot_to_saved(
+                                seq_track,
+                                seq_slot,
+                                trimmed_name,
+                            ) {
+                                let _ = std::fs::remove_dir_all(&final_dir);
+                                editor_error(
+                                    editor,
+                                    format!("Failed to load finalized sequencer: {error}"),
+                                );
+                                return;
+                            }
+                            crate::host_kinds::invalidate_sequencer_options();
+                            fx_epoch.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            if let Err(error) = app.replace_custom_instrument_track_sync(
                                 draft_track,
-                                session.run_mode,
-                            )
-                        {
-                            editor_error(
-                                editor,
-                                format!("Failed to apply finalized instrument mode: {error}"),
-                            );
-                            return;
+                                &final_name,
+                                &source,
+                            ) {
+                                // The forked preset bank lives *inside* final_dir
+                                // (that is where the loader resolves "<slug>/"), so
+                                // removing the directory takes it with it.
+                                let _ = std::fs::remove_dir_all(&final_dir);
+                                editor_error(
+                                    editor,
+                                    format!("Failed to load finalized instrument: {error}"),
+                                );
+                                return;
+                            }
+                            if let Err(error) =
+                                app.graph_controller().set_track_instrument_run_mode(
+                                    draft_track,
+                                    session.run_mode,
+                                )
+                            {
+                                editor_error(
+                                    editor,
+                                    format!("Failed to apply finalized instrument mode: {error}"),
+                                );
+                                return;
+                            }
                         }
 
                         if stay {
@@ -1079,13 +1328,22 @@ pub(super) fn handle(
                                     let old_name =
                                         std::mem::replace(&mut session.name, pinned.clone());
                                     session.save_path = Some(target.source_path.clone());
-                                    bind_engine_to_release(
-                                        &mut app,
-                                        &mut *ctx.track_names,
-                                        session.engine_id,
-                                        &old_name,
-                                        pinned,
-                                    );
+                                    if let Some((seq_track, seq_slot)) = session.sequencer_target {
+                                        let _ = app.finalize_sequencer_slot_to_saved(
+                                            seq_track,
+                                            seq_slot,
+                                            pinned.trim_end_matches('/'),
+                                        );
+                                        fx_epoch.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        bind_engine_to_release(
+                                            &mut app,
+                                            &mut *ctx.track_names,
+                                            session.engine_id,
+                                            &old_name,
+                                            pinned,
+                                        );
+                                    }
                                 }
                                 let dirty = session.is_dirty();
                                 let title = display_instrument_name(&session.name);
@@ -3174,6 +3432,25 @@ pub(super) fn handle(
                             rt.run_reactive_cycle();
                             editor.refresh_runtime_side_effects();
                             editor.mark_needs_redraw();
+                            return;
+                        }
+                        if let Some((seq_track, seq_slot)) = session.sequencer_target {
+                            let _ = app.remove_sequencer_device(seq_track, seq_slot);
+                            let _ = std::fs::remove_dir_all(&temp_dir);
+                            let buf_name = session.buffer_name;
+                            let _ = editor
+                                .runtime_mut()
+                                .eval_str(restore_instrument_patcher_layout_source());
+                            editor.refresh_runtime_side_effects();
+                            editor.remove_buffer_by_name(&buf_name);
+                            ctx.sessions.editor_buffer_name = None;
+                            ctx.sessions.editor_mode = None;
+                            let rt = editor.runtime_mut();
+                            present_editor_closed(rt);
+                            rt.run_reactive_cycle();
+                            editor.refresh_runtime_side_effects();
+                            fx_epoch.fetch_add(1, Ordering::Relaxed);
+                            ui_epoch.fetch_add(1, Ordering::Relaxed);
                             return;
                         }
                         let delete_result = if app.tracks.len() > 1 {

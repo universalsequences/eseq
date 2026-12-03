@@ -19,7 +19,7 @@
 (param init_hz    @default 4.5  @min 0.5  @max 24.0 @unit hz @mod true @mod-mode additive)
 (param bounce     @default 0.74 @min 0.35 @max 1.30          @mod true @mod-mode additive)
 (param bounces    @default 8.0  @min 1.0  @max 16.0          @mod true @mod-mode additive)
-(param pitch_step @default 2.0  @min -12  @max 12   @unit st @mod true @mod-mode additive)
+(param pitch_step @default 1.0  @min -12  @max 12   @unit st @mod true @mod-mode additive)
 (param vel_curve  @default 0.80 @min 0.10 @max 1.50          @mod true @mod-mode additive)
 (param dur_scale  @default 0.75 @min 0.10 @max 2.00          @mod true @mod-mode additive)
 

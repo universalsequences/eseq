@@ -2101,6 +2101,13 @@ fn parse_delete_target(kind: &Value, payload: &Value) -> Result<ActiveDeleteTarg
                 .ok_or_else(|| "rack-slot delete target expects :slot".to_string())?;
             Ok(ActiveDeleteTarget::RackSlot { track, slot })
         }
+        Some("sequencer-device") => {
+            let track = value_number_field(payload, "track")
+                .ok_or_else(|| "sequencer-device delete target expects :track".to_string())?;
+            let slot = value_number_field(payload, "slot")
+                .ok_or_else(|| "sequencer-device delete target expects :slot".to_string())?;
+            Ok(ActiveDeleteTarget::SequencerDevice { track, slot })
+        }
         Some(other) => Err(format!("unknown delete target kind :{other}")),
         None => Err("delete target kind must be a keyword or string".to_string()),
     }
@@ -2137,6 +2144,9 @@ fn active_delete_target_kind(target: Option<&ActiveDeleteTarget>) -> Value {
         Some(ActiveDeleteTarget::FxEffect { .. }) => Value::String("fx-effect".to_string()),
         Some(ActiveDeleteTarget::RackEffect { .. }) => Value::String("fx-effect".to_string()),
         Some(ActiveDeleteTarget::RackSlot { .. }) => Value::String("rack-slot".to_string()),
+        Some(ActiveDeleteTarget::SequencerDevice { .. }) => {
+            Value::String("sequencer-device".to_string())
+        }
         None => Value::Bool(false),
     }
 }
@@ -3578,6 +3588,40 @@ pub(crate) fn init_runtime(
                 );
                 ctx.enqueue_command(HostCommand::Custom {
                     name: "delete-rack-slot".to_string(),
+                    payload: Value::Map(map),
+                });
+            }
+            ActiveDeleteTarget::SequencerDevice { track, slot } => {
+                if current_buffer != "*fx*" {
+                    return Ok(Value::Bool(false));
+                }
+                let valid = track < st.active_track_count()
+                    && st
+                        .pattern
+                        .sequencer_slots
+                        .lock()
+                        .unwrap()
+                        .get(track)
+                        .is_some_and(|slots| slot < slots.len());
+                if !valid {
+                    ctx.set_status("Cannot delete missing sequencer device");
+                    let mut guard = delete_target.lock().unwrap();
+                    if guard.take().is_some() {
+                        bump_delete_target_version(&delete_target_version);
+                    }
+                    return Ok(Value::Bool(false));
+                }
+                let mut map = std::collections::HashMap::new();
+                map.insert(
+                    "track".to_string(),
+                    Rc::new(RefCell::new(Value::Number(track as f64))),
+                );
+                map.insert(
+                    "slot".to_string(),
+                    Rc::new(RefCell::new(Value::Number(slot as f64))),
+                );
+                ctx.enqueue_command(HostCommand::Custom {
+                    name: "remove-sequencer-device".to_string(),
                     payload: Value::Map(map),
                 });
             }

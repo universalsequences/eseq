@@ -1090,7 +1090,7 @@ impl App {
         Ok(self.editor.engine_registry.upsert(entry))
     }
 
-    fn push_instrument_lib(
+    pub(super) fn push_instrument_lib(
         &mut self,
         lib: lisp_host::LoadedDGenLib,
         lease: Option<lisp_host::DylibLease>,

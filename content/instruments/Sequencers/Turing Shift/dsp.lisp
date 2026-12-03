@@ -15,11 +15,11 @@
 (def mod3 (in 8 @name mod3 @modulator 3))
 (def mod4 (in 9 @name mod4 @modulator 4))
 
-(param lock     @default 0.82 @min 0.0   @max 1.00           @mod true @mod-mode additive)
+(param lock     @default 1.00 @min 0.0   @max 1.00           @mod true @mod-mode additive)
 (param length   @default 5.0  @min 2.0   @max 8.0            @mod true @mod-mode additive)
 (param div      @default 16.0 @min 1.0   @max 32.0           @mod true @mod-mode additive)
 (param density  @default 0.72 @min 0.10  @max 1.00           @mod true @mod-mode additive)
-(param range_st @default 12.0 @min 0.0   @max 36.0  @unit st @mod true @mod-mode additive)
+(param range_st @default 7.0  @min 0.0   @max 36.0  @unit st @mod true @mod-mode additive)
 (param slew     @default 0.04 @min 0.004 @max 0.30  @unit s  @mod true @mod-mode additive)
 
 (make-history seeded)

@@ -24,6 +24,7 @@
         rack-panel-seq-open
         rack-panel-set-view
         rack-panel-set-seq-open
+        rack-panel-open-seq-for-track-id
         reset-rack-panel-views!
         saved-rack-panel-views
         restore-rack-panel-views!
@@ -127,8 +128,12 @@
                     :seq (if prev (if (get prev :seq) true false) false)))))))
 
 (def rack-panel-set-seq-open (inst open)
-  (let ((v (rack-view-of inst))
-        (track-id (get inst :track-id)))
+  (rack-panel-open-seq-for-track-id (get inst :track-id) open))
+
+(def rack-panel-open-seq-for-track-id (track-id &optional (open true))
+  (let ((prev (first (filter (lambda (view) (= (get view :track-id) track-id))
+                       rack-panel-view.views)))
+        (v (or prev (dict :slots true :macros false :device true :seq false))))
     (set! rack-panel-view.views
       (append
         (filter (lambda (view) (not (= (get view :track-id) track-id))) rack-panel-view.views)
@@ -146,7 +151,7 @@
   (let ((flag (lambda (on) (if on 1 0))))
     (map (lambda (view)
            (list (get view :track-id) (flag (get view :slots)) (flag (get view :macros))
-                 (flag (get view :device))))
+                 (flag (get view :device)) (flag (get view :seq))))
          rack-panel-view.views)))
 
 ;; The layouts a project being opened carries, held until the host's reset
@@ -157,8 +162,10 @@
   (set! opening-rack-panel-views
     (map (lambda (row)
            (dict :track-id (nth row 0) :slots (= (nth row 1) 1) :macros (= (nth row 2) 1)
-                 :device (= (nth row 3) 1)))
-         (filter (lambda (row) (and (list? row) (= (len row) 4))) (if (list? rows) rows (list))))))
+                 :device (= (nth row 3) 1)
+                 :seq (if (>= (len row) 5) (= (nth row 4) 1) false)))
+         (filter (lambda (row) (and (list? row) (or (= (len row) 4) (= (len row) 5))))
+                 (if (list? rows) rows (list))))))
 
 ;; Called by the host when a project replaces the previous one: the rack
 ;; panels take the layouts the new project saved (none: the defaults). The
@@ -208,6 +215,10 @@
 (def eseq.vanilla/midi-fx-ui-current-name "")
 (def eseq.vanilla/audio-fx-ui-current-fx false)
 (def eseq.vanilla/audio-fx-ui-current-name "")
+(def eseq.vanilla/sequencer-ui-current-seq false)
+(def eseq.vanilla/sequencer-ui-current-track 0)
+(def eseq.vanilla/sequencer-ui-current-name "")
+(def eseq.vanilla/custom-sequencer-ui (track-idx seq) false)
 (def eseq.vanilla/custom-ui-current-kind "instrument")
 
 (def seq-timebase-options

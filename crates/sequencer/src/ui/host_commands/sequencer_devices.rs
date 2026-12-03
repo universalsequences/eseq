@@ -2,13 +2,18 @@
 //! (`docs/sequencer-devices-spec.md`).
 
 use crate::*;
-use sequencer::sequencer::{NoteCombineMode, SequencerChainMode, SequencerOutputTarget};
+use sequencer::sequencer::{
+    NoteCombineMode, SequencerChainMode, SequencerOutputTarget, SequencerPitchQuantize,
+    SequencerResetMode,
+};
 
 pub(super) const COMMANDS: &[&str] = &[
     "add-sequencer-device",
     "remove-sequencer-device",
     "move-sequencer-device",
     "set-sequencer-device-mode",
+    "set-sequencer-device-quantize",
+    "set-sequencer-device-reset",
     "set-sequencer-device-enabled",
     "set-sequencer-device-route",
     "set-sequencer-device-param",
@@ -89,6 +94,11 @@ pub(crate) fn parse_sequencer_output_target(raw: &str) -> Option<SequencerOutput
         "note:replace" | "note (abs)" | "note replace" => Some(SequencerOutputTarget::Note {
             mode: NoteCombineMode::Replace,
         }),
+        "chord tone" | "chord-tone" | "chord_tone" | "note:chord-tone" | "chord" => {
+            Some(SequencerOutputTarget::Note {
+                mode: NoteCombineMode::ChordTone,
+            })
+        }
         other => {
             if let Some(rest) = other
                 .strip_prefix("mod ")
@@ -134,14 +144,36 @@ pub(super) fn handle(
                 ));
                 return;
             };
-            app.add_dgen_sequencer_device_sync(track, &dev_name)
-                .map(|_| ())
+            let res = app.add_dgen_sequencer_device_sync(track, &dev_name).map(|_| ());
+            if res.is_ok() {
+                if let Some(track_id) = app.track_registry.id_at(track) {
+                    let _ = editor.runtime_mut().eval_str(&format!(
+                        "(eseq.effects.state/rack-panel-open-seq-for-track-id \"{}\" true)",
+                        track_id.0
+                    ));
+                }
+            }
+            res
         }
         "remove-sequencer-device" => {
             let Some(slot) = payload_usize(&payload, "slot") else {
                 return;
             };
-            app.remove_sequencer_device(track, slot)
+            let res = app.remove_sequencer_device(track, slot);
+            if res.is_ok() {
+                let mut held = ctx.shared.active_delete_target.lock().unwrap();
+                if matches!(
+                    *held,
+                    Some(ActiveDeleteTarget::SequencerDevice {
+                        track: target_track,
+                        ..
+                    }) if target_track == track
+                ) {
+                    *held = None;
+                    bump_delete_target_version(&ctx.shared.active_delete_target_version);
+                }
+            }
+            res
         }
         "move-sequencer-device" => {
             let (Some(from), Some(to)) = (
@@ -162,6 +194,30 @@ pub(super) fn handle(
             match SequencerChainMode::from_label(&raw_mode) {
                 Some(mode) => app.set_sequencer_device_mode(track, slot, mode),
                 None => Err(format!("Unknown sequencer mode '{raw_mode}'")),
+            }
+        }
+        "set-sequencer-device-quantize" => {
+            let (Some(slot), Some(raw_quant)) = (
+                payload_usize(&payload, "slot"),
+                payload_string(&payload, "quantize"),
+            ) else {
+                return;
+            };
+            match SequencerPitchQuantize::from_label(&raw_quant) {
+                Some(q) => app.set_sequencer_device_quantize(track, slot, q),
+                None => Err(format!("Unknown sequencer quantize mode '{raw_quant}'")),
+            }
+        }
+        "set-sequencer-device-reset" => {
+            let (Some(slot), Some(raw_reset)) = (
+                payload_usize(&payload, "slot"),
+                payload_string(&payload, "reset"),
+            ) else {
+                return;
+            };
+            match SequencerResetMode::from_label(&raw_reset) {
+                Some(r) => app.set_sequencer_device_reset_mode(track, slot, r),
+                None => Err(format!("Unknown sequencer reset mode '{raw_reset}'")),
             }
         }
         "set-sequencer-device-enabled" => {

@@ -655,6 +655,8 @@ pub struct EditorState {
     effect_chain_leases: fx_chain::FxChainLeaseStore,
     pub instrument_libs: Vec<LoadedDGenLib>,
     instrument_lib_leases: Vec<Option<DylibLease>>,
+    /// Live patch-editor preview overrides for sequencer slots: `slot_id -> (manifest, lib_index)`.
+    pub compiled_sequencer_overrides: HashMap<u64, (crate::lisp_host::DGenManifest, usize)>,
     pub picker_cursor: usize,
     pub picker_filter: String,
     pub picker_items: Vec<String>,
@@ -3258,6 +3260,7 @@ impl App {
                 effect_chain_leases: fx_chain::FxChainLeaseStore::default(),
                 instrument_libs: Vec::new(),
                 instrument_lib_leases: Vec::new(),
+                compiled_sequencer_overrides: HashMap::new(),
                 picker_cursor: 0,
                 picker_filter: String::new(),
                 picker_items: Vec::new(),

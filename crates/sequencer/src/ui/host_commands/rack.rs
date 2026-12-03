@@ -77,6 +77,20 @@ pub(crate) fn initialize_loaded_rack_view(app: &app::App, editor: &mut Editor, t
             "Could not initialize the loaded rack view: {error:?}"
         )));
     }
+    let has_sequencers = app
+        .state
+        .pattern
+        .sequencer_slots
+        .lock()
+        .unwrap()
+        .get(track)
+        .is_some_and(|slots| !slots.is_empty());
+    if has_sequencers {
+        let _ = editor.runtime_mut().invoke_global(
+            "eseq.effects.state/rack-panel-open-seq-for-track-id",
+            vec![Value::String(track_id.0.to_string()), Value::Bool(true)],
+        );
+    }
 }
 
 /// After a rack slot param edit landed (the rack knob commands, the host

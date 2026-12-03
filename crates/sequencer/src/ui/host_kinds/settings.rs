@@ -13,8 +13,8 @@
 use super::*;
 use sequencer::scale::TrackTuning;
 use sequencer::sequencer::{
-    ModInputRoles, MonoTrigger, SequencerChainMode, SequencerSlotSnapshot, SwingResolution,
-    TrackOutput, VoicePriority, MAX_STEPS,
+    ModInputRoles, MonoTrigger, SequencerChainMode, SequencerPitchQuantize, SequencerResetMode,
+    SequencerSlotSnapshot, SwingResolution, TrackOutput, VoicePriority, MAX_STEPS,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -56,7 +56,10 @@ struct SequencerSlotView {
     name: String,
     display_name: String,
     mode: SequencerChainMode,
+    quantize: SequencerPitchQuantize,
+    reset_mode: SequencerResetMode,
     enabled: bool,
+    selected: bool,
     routes: Vec<SequencerRouteView>,
     params: Vec<SequencerParamView>,
 }
@@ -66,6 +69,7 @@ impl SequencerSlotView {
         slot_idx: usize,
         slot: &SequencerSlotSnapshot,
         selected_step: Option<usize>,
+        selected: bool,
     ) -> Self {
         let routes = slot
             .output_routes
@@ -122,7 +126,10 @@ impl SequencerSlotView {
             name: full_name,
             display_name: slot.kind.display_name().to_string(),
             mode: slot.mode,
+            quantize: slot.quantize,
+            reset_mode: slot.reset_mode,
             enabled: slot.enabled,
+            selected,
             routes,
             params,
         }
@@ -157,13 +164,17 @@ impl SequencerSlotView {
             ("name", text(&self.name)),
             ("display-name", text(&self.display_name)),
             ("mode", text(self.mode.label())),
+            ("quantize", text(self.quantize.label())),
+            ("reset", text(self.reset_mode.label())),
             ("enabled", Value::Bool(self.enabled)),
+            ("selected", Value::Bool(self.selected)),
             ("routes", routes),
             ("params", params),
         ])
     }
 }
 
+#[cfg(test)]
 pub(crate) fn track_sequencers_value(
     state: &sequencer::sequencer::SequencerState,
     track: usize,
@@ -176,11 +187,28 @@ pub(crate) fn track_sequencers_value(
             track_slots
                 .iter()
                 .enumerate()
-                .map(|(idx, slot)| SequencerSlotView::from_snapshot(idx, slot, selected_step))
+                .map(|(idx, slot)| SequencerSlotView::from_snapshot(idx, slot, selected_step, false))
                 .collect()
         })
         .unwrap_or_default();
     list_value(views.iter().map(SequencerSlotView::to_value))
+}
+
+fn selected_sequencer_slot(sources: &KindsHandles, track: usize) -> Option<usize> {
+    match *sources.active_delete_target.lock().unwrap() {
+        Some(ActiveDeleteTarget::SequencerDevice {
+            track: target_track,
+            slot,
+        }) if target_track == track => Some(slot),
+        _ => None,
+    }
+}
+
+static SEQUENCER_OPTIONS_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn invalidate_sequencer_options() {
+    SEQUENCER_OPTIONS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn sequencer_device_options() -> Vec<String> {
@@ -192,6 +220,7 @@ fn sequencer_device_options() -> Vec<String> {
                     .map(|src| src.contains("@role "))
                     .unwrap_or(false)
         })
+        .map(|name| name.trim_end_matches('/').to_string())
         .collect();
     names.sort();
     names.dedup();
@@ -225,7 +254,12 @@ pub(super) struct TrackSettings {
 
 impl TrackSettings {
     /// `track`'s own settings (a drum rack's voices are per slot, not here).
-    fn of(app: &app::App, track: usize, selected_step: Option<usize>) -> Self {
+    fn of(
+        app: &app::App,
+        track: usize,
+        selected_step: Option<usize>,
+        selected_seq_slot: Option<usize>,
+    ) -> Self {
         let tp = &app.state.pattern.track_params[track];
         Self {
             poly: tp.is_polyphonic(),
@@ -258,7 +292,12 @@ impl TrackSettings {
                         .iter()
                         .enumerate()
                         .map(|(idx, slot)| {
-                            SequencerSlotView::from_snapshot(idx, slot, selected_step)
+                            SequencerSlotView::from_snapshot(
+                                idx,
+                                slot,
+                                selected_step,
+                                selected_seq_slot == Some(idx),
+                            )
                         })
                         .collect()
                 })
@@ -352,6 +391,7 @@ fn push_tuning(pusher: &mut Pusher<'_>, id: InstanceId, scale: usize, tuning: &T
 pub(super) struct ProjectOptions {
     /// Whether the lists were pushed since the last schema change.
     pushed: bool,
+    sequencer_options_epoch: u64,
     accumulators: Option<Vec<String>>,
     outputs: Option<Vec<InstanceId>>,
 }
@@ -383,7 +423,8 @@ impl HostKinds {
         } else {
             None
         };
-        let settings = TrackSettings::of(app, track, selected_step);
+        let selected_seq_slot = selected_sequencer_slot(pusher.sources, track);
+        let settings = TrackSettings::of(app, track, selected_step, selected_seq_slot);
         let previous = self.settings.get(&id);
         if previous != Some(&settings) || accumulators_changed {
             settings.push(pusher, id, accumulators);
@@ -460,7 +501,9 @@ impl HostKinds {
         };
         let options = &mut self.project_options;
         let changed = options.accumulators.as_deref() != Some(accumulators);
-        if options.pushed && !changed {
+        let seq_epoch = SEQUENCER_OPTIONS_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+        let seq_changed = options.sequencer_options_epoch != seq_epoch;
+        if options.pushed && !changed && !seq_changed {
             return false;
         }
         if !options.pushed {
@@ -476,9 +519,12 @@ impl HostKinds {
                 f::PROJECT_FOCUS_STEP_PARAMS,
                 focus_step_params_value(),
             );
+            options.pushed = true;
+        }
+        if seq_changed {
             let seq_opts = list_value(sequencer_device_options().into_iter().map(Value::String));
             pusher.push(project, f::PROJECT_SEQUENCER_OPTIONS, seq_opts);
-            options.pushed = true;
+            options.sequencer_options_epoch = seq_epoch;
         }
         let list = list_value(accumulators.iter().cloned().map(Value::String));
         pusher.push(project, f::PROJECT_ACCUMULATOR_OPTIONS, list);
@@ -518,6 +564,7 @@ impl HostKinds {
     /// may have reset the fields); the tracks' accumulator names stand.
     pub(super) fn reset_project_options(&mut self) {
         self.project_options.pushed = false;
+        self.project_options.sequencer_options_epoch = 0;
         self.project_options.outputs = None;
     }
 
@@ -541,6 +588,7 @@ impl HostKinds {
         } else {
             None
         };
+        let selected_seq_slot = selected_sequencer_slot(pusher.sources, track);
         let next: Vec<SequencerSlotView> = pusher
             .sources
             .state
@@ -553,7 +601,14 @@ impl HostKinds {
                 slots
                     .iter()
                     .enumerate()
-                    .map(|(idx, slot)| SequencerSlotView::from_snapshot(idx, slot, selected_step))
+                    .map(|(idx, slot)| {
+                        SequencerSlotView::from_snapshot(
+                            idx,
+                            slot,
+                            selected_step,
+                            selected_seq_slot == Some(idx),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();

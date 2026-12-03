@@ -849,7 +849,7 @@
            :gap 0.2
            :height st/fx-fixed-panel-height
            :align :stretch
-    (seqp/sequencer-devices-strip (get inst :track) (st/rack-panel-seq-open inst))
+    (seqp/sequencer-devices-strip (get inst :track) (st/rack-panel-seq-open inst) true)
     (rack-panel inst)
     (if (st/rack-panel-selected-chain-open inst)
       (rack-selected-instrument-panel inst)

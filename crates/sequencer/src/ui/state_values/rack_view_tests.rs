@@ -182,8 +182,12 @@ fn rack_sequencer_strip_renders_to_left_of_rack_with_params_and_routes() {
     assert_finite_layout_tree(&empty_layout);
     let empty_card = find_layout_node_by_debug_name(&empty_layout, "sequencer-device-empty-card")
         .expect("empty sequencer card");
+    let create_btn = find_layout_node_by_debug_name(empty_card, "sequencer-empty-create-button")
+        .expect("create sequencer button");
     let rack = find_layout_node_by_debug_name(&empty_layout, "rack-panel").expect("rack panel");
     assert_finite_nonzero_rect(empty_card, "sequencer empty card");
+    assert_finite_nonzero_rect(create_btn, "create sequencer button");
+    assert_layout_inside(create_btn, empty_card, "create sequencer button");
     assert!(
         empty_card.rect.col + empty_card.rect.width <= rack.rect.col + 1.0,
         "empty sequencer card ({:?}) should sit to the left of rack-panel ({:?})",
@@ -241,33 +245,55 @@ fn rack_sequencer_strip_renders_to_left_of_rack_with_params_and_routes() {
         card.rect,
         rack.rect
     );
-    let mode = find_layout_node_by_debug_name(&populated, "sequencer-device-mode-0")
-        .expect("mode dropdown");
-    assert_finite_nonzero_rect(mode, "mode dropdown");
-    assert_layout_inside(mode, card, "mode dropdown");
+    let title = find_layout_node_by_debug_name(card, "sequencer-device-title-0")
+        .expect("sequencer title label");
+    assert_finite_nonzero_rect(title, "sequencer title label");
+    assert_layout_inside(title, card, "sequencer title label");
+    let settings_toggle = find_layout_node_by_debug_name(card, "sequencer-device-settings-toggle-0")
+        .expect("settings toggle");
+    assert_finite_nonzero_rect(settings_toggle, "settings toggle");
+    assert_layout_inside(settings_toggle, card, "settings toggle");
     for idx in 0..4 {
         let name = format!("seq-param-knob-0-{idx}");
         let knob = find_layout_node_by_debug_name(card, &name).unwrap_or_else(|| panic!("missing {name}"));
         assert_finite_nonzero_rect(knob, &name);
         assert_layout_inside(knob, card, &name);
     }
-    let summary = find_layout_node_by_debug_name(card, "seq-routes-summary-0")
-        .expect("route summary bar");
-    assert_finite_nonzero_rect(summary, "route summary bar");
-    assert_layout_inside(summary, card, "route summary bar");
 
-    // Toggle IO view -> routes table renders dropdowns inside card with finite nonzero rects.
-    click_toggle(&mut editor, "sequencer-device-io-toggle-0");
+    // Toggle Settings view -> Mode buttons + IO route target dropdowns render inside card.
+    click_toggle(&mut editor, "sequencer-device-settings-toggle-0");
     editor.refresh_runtime_side_effects();
-    let routes_layout = editor.widget_layout().expect("routes layout");
-    assert_finite_layout_tree(&routes_layout);
-    let card = find_layout_node_by_debug_name(&routes_layout, "sequencer-device-card-0")
-        .expect("sequencer card 0 in routes view");
+    let settings_layout = editor.widget_layout().expect("settings layout");
+    assert_finite_layout_tree(&settings_layout);
+    let card = find_layout_node_by_debug_name(&settings_layout, "sequencer-device-card-0")
+        .expect("sequencer card 0 in settings view");
+    let mode_bar = find_layout_node_by_debug_name(card, "sequencer-device-mode-0")
+        .expect("mode bar inside settings");
+    assert_finite_nonzero_rect(mode_bar, "mode bar");
+    assert_layout_inside(mode_bar, card, "mode bar");
+    for bar_name in ["sequencer-device-quantize-0", "sequencer-device-reset-0", "seq-routes-scroll-0"] {
+        let node = find_layout_node_by_debug_name(card, bar_name)
+            .unwrap_or_else(|| panic!("missing {bar_name} inside settings"));
+        assert_finite_nonzero_rect(node, bar_name);
+        assert_layout_inside(node, card, bar_name);
+    }
     for mod_slot in 1..=4 {
         let name = format!("seq-route-target-0-{mod_slot}");
         let dropdown = find_layout_node_by_debug_name(card, &name)
             .unwrap_or_else(|| panic!("missing {name}"));
         assert_finite_nonzero_rect(dropdown, &name);
-        assert_layout_inside(dropdown, card, &name);
+        if mod_slot <= 2 {
+            assert_layout_inside(dropdown, card, &name);
+        }
     }
+
+    // Toggling the Rack rail's Seq button OFF actually hides the populated sequencer strip.
+    click_toggle(&mut editor, "rack-seq-view-toggle");
+    editor.refresh_runtime_side_effects();
+    let hidden = editor.widget_layout().expect("hidden seq layout");
+    assert_finite_layout_tree(&hidden);
+    assert!(
+        find_layout_node_by_debug_name(&hidden, "sequencer-devices-strip").is_none(),
+        "rack-seq-view-toggle off must hide the populated sequencer strip"
+    );
 }

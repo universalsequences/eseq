@@ -44,15 +44,20 @@
 (def _wp (write-history prev_phase phase))
 (def tick (lt (- phase prev_p) -0.5))
 
-;; Perturb orbit slightly when an incoming step trigger arrives.
-(def kick_raw (+ x0 (* (mod seed_kick) 0.271828)))
+;; Perturb orbit when an incoming step trigger arrives and `seed_kick > 0`.
+(def kick_amt (mod seed_kick))
+(def kick_on (* trig_on (gt kick_amt 0.001)))
+(def kick_raw (+ x0 (* kick_amt 0.271828)))
 (def kick_wrap (- kick_raw (floor kick_raw)))
-(def x_kicked (gswitch trig_on (clip (+ 0.05 (* 0.90 kick_wrap)) 0.02 0.98) x0))
+(def x_kicked (gswitch kick_on (clip (+ 0.05 (* 0.90 kick_wrap)) 0.02 0.98) x0))
 
 ;; Iterate logistic map on every clock tick (or incoming step trigger).
+;; Guard rails at [0.0001, 0.9999] stay strictly outside the true invariant
+;; range for r <= 3.995 (max = 3.995 * 0.25 = 0.99875), so the top of the
+;; parabola never flattens into a spurious limit cycle.
 (def step_now (min (+ tick trig_on) 1.0))
 (def r_val (clip (mod r) 2.5 3.995))
-(def x_iter (clip (* r_val (* x_kicked (- 1.0 x_kicked))) 0.01 0.99))
+(def x_iter (clip (* r_val (* x_kicked (- 1.0 x_kicked))) 0.0001 0.9999))
 (def x_next (gswitch step_now x_iter x_kicked))
 (def dx_next (gswitch step_now (abs (- x_iter x_kicked)) dx0))
 

@@ -19,7 +19,7 @@ compiled DGenLisp sequencer chains execute directly on block `N`:
 */
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrayvec::ArrayVec;
 use crossbeam_queue::ArrayQueue;
@@ -30,11 +30,13 @@ use crate::instruments::seq_mod_lanes;
 use crate::lisp_host::{invoke_dgen_process, DGenManifest};
 use eseq_dgen_abi::DGenProcessFn;
 use crate::scheduled_event::{
-    ScheduledChordData, ScheduledInstrumentTensorParams, ScheduledRackSlotParams,
+    resolved_chord_transpose, ScheduledChordData, ScheduledInstrumentTensorParams,
+    ScheduledRackSlotParams,
 };
 use crate::sequencer::{
     KeyboardTrigger, NoteCombineMode, RackMacroTarget, SequencerChainMode, SequencerOutputTarget,
-    SequencerSlotSnapshot, SequencerSnapshot, EXT_MOD_INPUT_COUNT, MAX_TRACKS, RACK_MACRO_COUNT,
+    SequencerPitchQuantize, SequencerResetMode, SequencerSlotSnapshot, SequencerSnapshot,
+    EXT_MOD_INPUT_COUNT, MAX_TRACKS, RACK_MACRO_COUNT,
 };
 
 use super::*;
@@ -55,6 +57,59 @@ const DEFAULT_PITCH_HZ: f32 = 261.62558; // C4
 
 const HANDOFF_CAPACITY: usize = 128;
 const RETIRE_CAPACITY: usize = 128;
+const VISUAL_EVENT_QUEUE_CAPACITY: usize = 512;
+
+/// Lock-free audio-to-UI telemetry record for one note/trigger emitted by a
+/// Sequencer Device slot. Consumed by `LiveAudioAnalyzer` to drive live
+/// scrolling `seq-note-roll` displays with zero reactive overhead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SequencerVisualEvent {
+    pub slot_id: u64,
+    /// Effective MIDI note (fractional allowed for microtonal tunings; C4 = 60.0).
+    pub midi_note: f32,
+    /// Normalized velocity in `[0.0, 1.0]`.
+    pub velocity: f32,
+    /// Note duration in seconds for rendering note bar lengths.
+    pub duration_secs: f32,
+    /// Monotonic audio-thread sample position when this trigger fired.
+    pub sample_pos: u64,
+    /// Audio sample rate (Hz) at the time of emission.
+    pub sample_rate: u32,
+}
+
+static VISUAL_EVENT_QUEUE: OnceLock<ArrayQueue<SequencerVisualEvent>> = OnceLock::new();
+static VISUAL_SAMPLE_CLOCK: AtomicU64 = AtomicU64::new(0);
+static VISUAL_SAMPLE_RATE: AtomicU64 = AtomicU64::new(48_000);
+
+fn visual_event_queue() -> &'static ArrayQueue<SequencerVisualEvent> {
+    VISUAL_EVENT_QUEUE.get_or_init(|| ArrayQueue::new(VISUAL_EVENT_QUEUE_CAPACITY))
+}
+
+/// RT-safe non-blocking push from the audio callback.
+#[inline]
+fn push_sequencer_visual_event(event: SequencerVisualEvent) {
+    let q = visual_event_queue();
+    if q.push(event).is_err() {
+        let _ = q.pop();
+        let _ = q.push(event);
+    }
+}
+
+/// Drain all queued sequencer note events on the UI thread.
+pub fn drain_sequencer_visual_events(out: &mut Vec<SequencerVisualEvent>) {
+    let q = visual_event_queue();
+    while let Some(ev) = q.pop() {
+        out.push(ev);
+    }
+}
+
+/// Current audio-thread sample clock and sample rate for aligning note ages.
+pub fn sequencer_visual_clock() -> (u64, u32) {
+    (
+        VISUAL_SAMPLE_CLOCK.load(Ordering::Relaxed),
+        VISUAL_SAMPLE_RATE.load(Ordering::Relaxed).max(1) as u32,
+    )
+}
 
 /// Which host signal feeds a compiled sequencer input channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,9 +134,13 @@ pub struct CompiledSequencerSlotRuntime {
     pub n_inputs: usize,
     pub n_outputs: usize,
     pub input_bindings: Vec<(usize, SeqInputBinding)>,
-    /// Param index -> DGen memory `cell_id`.
-    pub param_cell_ids: Vec<usize>,
-    pub param_defaults: Vec<f32>,
+    /// Visible descriptor `param_idx` -> `(cell_id, cell_span)` in DGen memory.
+    /// Matches `EffectDescriptor::from_lisp_manifest_with_asset_base`, which
+    /// skips `hidden` manifest entries (such as `@mod true` depth/active cells).
+    pub param_cells: Vec<(usize, usize)>,
+    /// All manifest param defaults `(cell_id, cell_span, default)` including
+    /// hidden cells, used by [`Self::reset_dsp_state`].
+    pub all_param_defaults: Vec<(usize, usize, f32)>,
     pub tensor_init_data: Vec<(usize, Vec<f32>)>,
     pub memory: Vec<f32>,
     /// Persistent Schmitt state per output route (`true` while above rise threshold).
@@ -127,8 +186,17 @@ impl CompiledSequencerSlotRuntime {
             }
         }
 
-        let param_cell_ids: Vec<usize> = manifest.params.iter().map(|p| p.cell_id).collect();
-        let param_defaults: Vec<f32> = manifest.params.iter().map(|p| p.default).collect();
+        let param_cells: Vec<(usize, usize)> = manifest
+            .params
+            .iter()
+            .filter(|p| !p.hidden)
+            .map(|p| (p.cell_id, p.cell_span.max(1)))
+            .collect();
+        let all_param_defaults: Vec<(usize, usize, f32)> = manifest
+            .params
+            .iter()
+            .map(|p| (p.cell_id, p.cell_span.max(1), p.default))
+            .collect();
         let tensor_init_data: Vec<(usize, Vec<f32>)> = manifest
             .tensor_init_data
             .iter()
@@ -138,11 +206,11 @@ impl CompiledSequencerSlotRuntime {
         let mem_len = manifest
             .total_memory_slots
             .max(
-                param_cell_ids
+                all_param_defaults
                     .iter()
-                    .copied()
+                    .map(|&(cell_id, span, _)| cell_id.saturating_add(span))
                     .max()
-                    .map_or(1, |max_id| max_id + 1),
+                    .unwrap_or(1),
             )
             .max(1);
 
@@ -152,8 +220,8 @@ impl CompiledSequencerSlotRuntime {
             n_inputs: manifest.n_inputs.min(MAX_SEQ_INPUTS),
             n_outputs: manifest.n_outputs.min(MAX_SEQ_OUTPUTS),
             input_bindings,
-            param_cell_ids,
-            param_defaults,
+            param_cells,
+            all_param_defaults,
             tensor_init_data,
             memory: vec![0.0; mem_len],
             high: [false; MAX_SEQ_ROUTES],
@@ -174,9 +242,10 @@ impl CompiledSequencerSlotRuntime {
                 self.memory[*offset..end].copy_from_slice(&data[..(end - *offset)]);
             }
         }
-        for (&cell_id, &default) in self.param_cell_ids.iter().zip(&self.param_defaults) {
-            if cell_id < self.memory.len() {
-                self.memory[cell_id] = default;
+        for &(cell_id, span, default) in &self.all_param_defaults {
+            let end = cell_id.saturating_add(span).min(self.memory.len());
+            for slot in cell_id..end {
+                self.memory[slot] = default;
             }
         }
         self.high = [false; MAX_SEQ_ROUTES];
@@ -189,9 +258,10 @@ impl CompiledSequencerSlotRuntime {
         if !value.is_finite() {
             return;
         }
-        if let Some(&cell_id) = self.param_cell_ids.get(param_idx) {
-            if cell_id < self.memory.len() {
-                self.memory[cell_id] = value;
+        if let Some(&(cell_id, span)) = self.param_cells.get(param_idx) {
+            let end = cell_id.saturating_add(span).min(self.memory.len());
+            for slot in cell_id..end {
+                self.memory[slot] = value;
             }
         }
     }
@@ -269,8 +339,10 @@ pub(super) struct SeqTriggerEvent {
     pub(super) velocity: Option<f32>,
     /// Unclamped duration in raw steps (clamped `0.0625..=64.0`).
     pub(super) duration_steps: Option<f32>,
-    /// Unclamped pitch in raw semitones + combine mode (`Add` or `Replace`).
+    /// Unclamped pitch in raw semitones + combine mode (`Add`, `Replace`, `ChordTone`).
     pub(super) note_semitones: Option<(f32, NoteCombineMode)>,
+    /// Pitch quantization mode of the slot that emitted this trigger (`Semitone` or `Raw`).
+    pub(super) quantize: SequencerPitchQuantize,
     /// True when opened by a `@role gate` rising edge (falling edge emits `SeqGateOff`).
     pub(super) gate_controlled: bool,
 }
@@ -284,7 +356,7 @@ struct LiveSequencerLatch {
 #[derive(Clone, Copy, Debug)]
 enum LiveKeyEvent {
     NoteOn { transpose: f32, velocity: f32 },
-    NoteOff,
+    NoteOff { transpose: f32 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -317,12 +389,18 @@ struct TrackSequencerState {
     runtimes: Vec<CompiledSequencerSlotRuntime>,
     /// Most recent scheduled event latched on this track.
     scheduled_latch: Option<Arc<ScheduledEvent>>,
-    /// Most recent live keyboard note latched on this track.
+    /// Most recent live keyboard note latched on this track (fallback when released).
     live_latch: Option<LiveSequencerLatch>,
-    /// Current held live-keyboard note count on this track.
-    live_held_count: u32,
+    /// Currently held live keyboard notes (polyphonic, up to `MAX_VOICES`).
+    /// While non-empty, live keys take priority over `scheduled_latch`!
+    live_held_notes: ArrayVec<LiveSequencerLatch, MAX_VOICES>,
     /// Local bar phase `0..1` advanced at current BPM during stopped live audition.
     live_audition_bar_phase: f64,
+    /// Last transport bar phase seen on this track (for `ResetMode::Bar`).
+    last_bar_phase: f64,
+    has_bar_phase: bool,
+    /// Accumulated bars elapsed inside the current pattern loop (for `ResetMode::Loop`).
+    pattern_phase_bars: f64,
     /// Held incoming input state across block boundaries (for `in 1..3`).
     held_gate: f32,
     held_pitch_hz: f32,
@@ -341,8 +419,11 @@ impl Default for TrackSequencerState {
             runtimes: Vec::new(),
             scheduled_latch: None,
             live_latch: None,
-            live_held_count: 0,
+            live_held_notes: ArrayVec::new(),
             live_audition_bar_phase: 0.0,
+            last_bar_phase: 0.0,
+            has_bar_phase: false,
+            pattern_phase_bars: 0.0,
             held_gate: 0.0,
             held_pitch_hz: DEFAULT_PITCH_HZ,
             held_velocity: 1.0,
@@ -354,20 +435,38 @@ impl Default for TrackSequencerState {
 }
 
 impl TrackSequencerState {
-    fn reset_for_transport(&mut self) {
+    fn reset_for_transport(&mut self, slots: &[SequencerSlotSnapshot]) {
         self.scheduled_latch = None;
         self.held_gate = 0.0;
         self.incoming_gate_remaining = 0.0;
         self.any_gate_open = false;
+        self.last_bar_phase = 0.0;
+        self.has_bar_phase = false;
+        self.pattern_phase_bars = 0.0;
         for runtime in &mut self.runtimes {
-            runtime.reset_dsp_state();
+            let reset_mode = slots
+                .iter()
+                .find(|s| s.id == runtime.slot_id)
+                .map_or(SequencerResetMode::Play, |s| s.reset_mode);
+            if reset_mode != SequencerResetMode::Free {
+                runtime.reset_dsp_state();
+            }
         }
     }
 
     fn reset_all(&mut self) {
-        self.reset_for_transport();
+        self.scheduled_latch = None;
+        self.held_gate = 0.0;
+        self.incoming_gate_remaining = 0.0;
+        self.any_gate_open = false;
+        self.last_bar_phase = 0.0;
+        self.has_bar_phase = false;
+        self.pattern_phase_bars = 0.0;
+        for runtime in &mut self.runtimes {
+            runtime.reset_dsp_state();
+        }
         self.live_latch = None;
-        self.live_held_count = 0;
+        self.live_held_notes.clear();
         self.live_audition_bar_phase = 0.0;
         self.held_pitch_hz = DEFAULT_PITCH_HZ;
         self.held_velocity = 1.0;
@@ -407,10 +506,15 @@ impl Default for SequencerStageRuntime {
 }
 
 impl SequencerStageRuntime {
-    /// Reset latches & DSP state on transport start/stop or pattern change.
-    pub(super) fn reset_for_transport(&mut self) {
-        for track in &mut self.tracks {
-            track.reset_for_transport();
+    /// Reset latches & DSP state on transport start/stop or pattern change,
+    /// honoring each sequencer slot's `reset_mode` (`Free` preserves DSP state).
+    pub(super) fn reset_for_transport(&mut self, snapshot: &SequencerSnapshot) {
+        for (idx, track) in self.tracks.iter_mut().enumerate() {
+            let slots = snapshot
+                .tracks
+                .get(idx)
+                .map_or(&[][..], |t| t.sequencer_slots.as_slice());
+            track.reset_for_transport(slots);
         }
     }
 
@@ -491,23 +595,46 @@ impl SequencerStageRuntime {
 
     /// Record a live keyboard note-on or note-off for `track` so it excites
     /// the sequencer chain in block `N` (even while transport is stopped).
+    /// Supports polyphonic held chords that take priority over pattern latches.
     pub(super) fn record_live_keyboard_note(&mut self, kt: &KeyboardTrigger) {
         if kt.track >= MAX_TRACKS {
             return;
         }
         let state = &mut self.tracks[kt.track];
         if kt.note_off {
-            state.live_held_count = state.live_held_count.saturating_sub(1);
-            let _ = state.pending_live.try_push(LiveKeyEvent::NoteOff);
+            if let Some(pos) = state
+                .live_held_notes
+                .iter()
+                .position(|n| (n.transpose - kt.transpose).abs() < 0.01)
+            {
+                state.live_held_notes.remove(pos);
+            } else {
+                state.live_held_notes.pop();
+            }
+            let _ = state.pending_live.try_push(LiveKeyEvent::NoteOff {
+                transpose: kt.transpose,
+            });
         } else {
-            if state.live_held_count == 0 {
+            if state.live_held_notes.is_empty() {
                 state.live_audition_bar_phase = 0.0;
             }
-            state.live_held_count = state.live_held_count.saturating_add(1);
-            state.live_latch = Some(LiveSequencerLatch {
+            let entry = LiveSequencerLatch {
                 transpose: kt.transpose,
-                velocity: kt.velocity,
-            });
+                velocity: kt.velocity.clamp(0.0, 1.0),
+            };
+            if let Some(existing) = state
+                .live_held_notes
+                .iter_mut()
+                .find(|n| (n.transpose - kt.transpose).abs() < 0.01)
+            {
+                *existing = entry;
+            } else {
+                if state.live_held_notes.is_full() {
+                    state.live_held_notes.remove(0);
+                }
+                let _ = state.live_held_notes.try_push(entry);
+            }
+            state.live_latch = Some(entry);
             let _ = state.pending_live.try_push(LiveKeyEvent::NoteOn {
                 transpose: kt.transpose,
                 velocity: kt.velocity,
@@ -665,6 +792,8 @@ pub(super) fn run_sequencer_stage(
 
     let snapshot = Arc::clone(&data.scheduler_snapshot);
     let sample_rate = data.sample_rate;
+    let block_sample_start = VISUAL_SAMPLE_CLOCK.fetch_add(nframes as u64, Ordering::Relaxed);
+    VISUAL_SAMPLE_RATE.store(sample_rate.round().max(1.0) as u64, Ordering::Relaxed);
     let bpm = snapshot.transport.bpm.max(1) as f64;
     let live_bar_inc = (bpm / (sample_rate * 240.0)).max(0.0);
 
@@ -688,7 +817,7 @@ pub(super) fn run_sequencer_stage(
         crate::instruments::mod_trigger_lanes::begin_block(track, true);
 
         let live_events_present = !data.sequencer_stage.tracks[track].pending_live.is_empty();
-        let live_held = data.sequencer_stage.tracks[track].live_held_count > 0;
+        let live_held = !data.sequencer_stage.tracks[track].live_held_notes.is_empty();
         let active = transport_playing || live_held || live_events_present;
 
         if !active {
@@ -702,17 +831,33 @@ pub(super) fn run_sequencer_stage(
             continue;
         }
 
-        // Compute block-N clock anchor & per-sample increment.
-        let (bar_phase_start, bar_phase_inc) = if transport_playing {
-            (
-                host_transport_clock.bar_phase as f64,
-                host_transport_clock.bar_phase_increment as f64,
-            )
+        // Compute block-N clock anchor & per-sample increment, plus bar/loop
+        // wrap flags for deterministic per-slot `SequencerResetMode`.
+        let (bar_phase_start, bar_phase_inc, bar_wrapped, loop_wrapped) = if transport_playing {
+            let phase = host_transport_clock.bar_phase as f64;
+            let inc = host_transport_clock.bar_phase_increment as f64;
+            let ts = &mut data.sequencer_stage.tracks[track];
+            let bar_wrapped = ts.has_bar_phase && phase < ts.last_bar_phase - 0.5;
+            ts.last_bar_phase = phase;
+            ts.has_bar_phase = true;
+
+            let num_steps = track_snap.params.num_steps.max(1);
+            let pattern_bars =
+                (track_snap.params.timebase.step_beats(num_steps) * num_steps as f64) / 4.0;
+            let mut loop_wrapped = false;
+            if pattern_bars > 1e-6 {
+                ts.pattern_phase_bars += inc * nframes as f64;
+                if ts.pattern_phase_bars + 1e-6 >= pattern_bars {
+                    ts.pattern_phase_bars %= pattern_bars;
+                    loop_wrapped = true;
+                }
+            }
+            (phase, inc, bar_wrapped, loop_wrapped)
         } else {
-            let phase = data.sequencer_stage.tracks[track].live_audition_bar_phase;
-            data.sequencer_stage.tracks[track].live_audition_bar_phase =
-                (phase + live_bar_inc * nframes as f64).rem_euclid(1.0);
-            (phase, live_bar_inc)
+            let ts = &mut data.sequencer_stage.tracks[track];
+            let phase = ts.live_audition_bar_phase;
+            ts.live_audition_bar_phase = (phase + live_bar_inc * nframes as f64).rem_euclid(1.0);
+            (phase, live_bar_inc, false, false)
         };
 
         // 1. Extract incoming block events for `track` into `stream_a`.
@@ -737,7 +882,7 @@ pub(super) fn run_sequencer_stage(
                         },
                     });
                 }
-                LiveKeyEvent::NoteOff => {
+                LiveKeyEvent::NoteOff { .. } => {
                     let _ = data.sequencer_stage.stream_a.try_push(StreamEvent {
                         frame_offset: 0,
                         kind: StreamEventKind::IncomingLiveOff,
@@ -824,6 +969,14 @@ pub(super) fn run_sequencer_stage(
             let track_state = &mut stage.tracks[track];
             let runtime = &mut track_state.runtimes[runtime_pos];
 
+            let mut force_params_after_reset = false;
+            if (bar_wrapped && slot_snap.reset_mode == SequencerResetMode::Bar)
+                || (loop_wrapped && slot_snap.reset_mode == SequencerResetMode::Loop)
+            {
+                runtime.reset_dsp_state();
+                force_params_after_reset = true;
+            }
+
             let n_inputs = runtime.n_inputs.min(MAX_SEQ_INPUTS);
             let n_outputs = runtime.n_outputs.min(MAX_SEQ_OUTPUTS);
             for ch in 0..n_inputs {
@@ -866,11 +1019,15 @@ pub(super) fn run_sequencer_stage(
                             {
                                 track_state.scheduled_latch = Some(Arc::clone(&scheduled.event));
                             }
-                            cur_pitch = pitch_hz;
-                            cur_vel = velocity;
-                            cur_gate = 1.0;
-                            gate_rem = gate_samples;
-                            trig_pulse = 1.0;
+                            // While live keyboard keys are actively held, keep DSP pitch/gate
+                            // locked to the player's live notes instead of the background pattern.
+                            if track_state.live_held_notes.is_empty() {
+                                cur_pitch = pitch_hz;
+                                cur_vel = velocity;
+                                cur_gate = 1.0;
+                                gate_rem = gate_samples;
+                                trig_pulse = 1.0;
+                            }
                         }
                         StreamEventKind::IncomingLiveOn {
                             transpose,
@@ -888,9 +1045,12 @@ pub(super) fn run_sequencer_stage(
                             trig_pulse = 1.0;
                         }
                         StreamEventKind::IncomingLiveOff => {
-                            if track_state.live_held_count == 0 {
+                            if track_state.live_held_notes.is_empty() {
                                 cur_gate = 0.0;
                                 gate_rem = 0.0;
+                            } else if let Some(top) = track_state.live_held_notes.last() {
+                                cur_pitch = custom_pitch_hz(top.transpose, base_note_offset);
+                                cur_vel = top.velocity;
                             }
                         }
                         StreamEventKind::EmittedTrigger(emitted) => {
@@ -1017,7 +1177,7 @@ pub(super) fn run_sequencer_stage(
                     track,
                     slot_idx,
                     step_at_start,
-                    false,
+                    force_params_after_reset && slice_idx == 0,
                 );
 
                 let slice_len = (end - start) as u32;
@@ -1082,7 +1242,7 @@ pub(super) fn run_sequencer_stage(
             let emit_triggers = matches!(
                 slot_snap.mode,
                 SequencerChainMode::Transform | SequencerChainMode::Layer
-            ) && (transport_playing || track_state.live_held_count > 0);
+            ) && (transport_playing || !track_state.live_held_notes.is_empty());
 
             for (route_idx, route) in slot_snap
                 .output_routes
@@ -1151,6 +1311,33 @@ pub(super) fn run_sequencer_stage(
                         gate_open = true;
                         track_state.any_gate_open = true;
                     }
+                    let base_midi =
+                        69.0 + 12.0 * (pitch_lane[frame].max(1.0) / 440.0).log2();
+                    let midi_note = resolve_visual_midi_note(
+                        base_midi,
+                        note_semitones,
+                        slot_snap.quantize,
+                        &track_state.live_held_notes,
+                        track_state.scheduled_latch.as_deref(),
+                        track_snap.params.fts_scale,
+                        &track_snap.params.tuning,
+                    );
+                    let sps = track_snap.params.timebase.samples_per_step(
+                        sample_rate,
+                        bpm,
+                        track_snap.params.num_steps,
+                    ) as f32;
+                    let duration_secs = duration_steps
+                        .map(|steps| (steps * sps / sample_rate.max(1.0) as f32).clamp(0.03, 4.0))
+                        .unwrap_or(0.18);
+                    push_sequencer_visual_event(SequencerVisualEvent {
+                        slot_id: slot_snap.id,
+                        midi_note: midi_note.clamp(0.0, 127.0),
+                        velocity: velocity.unwrap_or(0.85),
+                        duration_secs,
+                        sample_pos: block_sample_start.saturating_add(frame as u64),
+                        sample_rate: sample_rate.round().max(1.0) as u32,
+                    });
                     let _ = stage.stream_b.try_push(StreamEvent {
                         frame_offset: frame as u32,
                         kind: StreamEventKind::EmittedTrigger(SeqTriggerEvent {
@@ -1158,6 +1345,7 @@ pub(super) fn run_sequencer_stage(
                             velocity,
                             duration_steps,
                             note_semitones,
+                            quantize: slot_snap.quantize,
                             gate_controlled: is_gate,
                         }),
                     });
@@ -1243,6 +1431,106 @@ pub(super) fn run_sequencer_stage(
     }
 }
 
+/// Collect sorted, deduplicated chord transposes (semitones from C4) from a
+/// `ScheduledChordData` + `resolved_transpose`.
+fn collect_sorted_chord_tones(
+    chord: &ScheduledChordData,
+    resolved_transpose: f32,
+) -> ArrayVec<f32, MAX_VOICES> {
+    let mut tones: ArrayVec<f32, MAX_VOICES> = ArrayVec::new();
+    let count = chord.count.min(MAX_VOICES);
+    if count < 2 {
+        return tones;
+    }
+    for i in 0..count {
+        let t = resolved_chord_transpose(chord.notes[i], chord.step_transpose, resolved_transpose);
+        let _ = tones.try_push(t);
+    }
+    tones.sort_unstable_by(|a, b| a.total_cmp(b));
+    let mut unique: ArrayVec<f32, MAX_VOICES> = ArrayVec::new();
+    for t in tones {
+        if unique.last().is_none_or(|prev| (t - *prev).abs() > 0.01) {
+            let _ = unique.try_push(t);
+        }
+    }
+    unique
+}
+
+/// Index into sorted chord tones (wrapping across octaves), clamped to C1..C7 (`-36..+36` st).
+fn pick_chord_tone_transpose(tones: &[f32], index: i32) -> f32 {
+    let n = tones.len() as i32;
+    let idx = index.rem_euclid(n) as usize;
+    let oct = index.div_euclid(n);
+    (tones[idx] + (oct * 12) as f32).clamp(-36.0, 36.0)
+}
+
+/// Resolve the MIDI pitch published to the live `:sequencer-notes` telemetry feed,
+/// matching [`apply_seq_overrides`] for `Semitone`/`Raw`, `ChordTone`, and FTS.
+fn resolve_visual_midi_note(
+    base_midi: f32,
+    note_semitones: Option<(f32, NoteCombineMode)>,
+    quantize: SequencerPitchQuantize,
+    live_held_notes: &[LiveSequencerLatch],
+    scheduled_latch: Option<&ScheduledEvent>,
+    fts_scale: usize,
+    tuning: &crate::scale::TrackTuning,
+) -> f32 {
+    let Some((semitones, mode)) = note_semitones else {
+        return base_midi;
+    };
+    let effective = match quantize {
+        SequencerPitchQuantize::Semitone => semitones.round(),
+        SequencerPitchQuantize::Raw => semitones,
+    };
+    match mode {
+        NoteCombineMode::ChordTone => {
+            let mut tones: ArrayVec<f32, MAX_VOICES> = ArrayVec::new();
+            if live_held_notes.len() >= 2 {
+                for n in live_held_notes {
+                    let _ = tones.try_push(n.transpose);
+                }
+                tones.sort_unstable_by(|a, b| a.total_cmp(b));
+            } else if live_held_notes.is_empty() {
+                if let Some(
+                    ScheduledEventKind::ResolvedTrigger {
+                        resolved, chord, ..
+                    }
+                    | ScheduledEventKind::NetworkTrigger {
+                        resolved, chord, ..
+                    },
+                ) = scheduled_latch.map(|e| &e.kind)
+                {
+                    tones = collect_sorted_chord_tones(chord, resolved.transpose);
+                }
+            }
+            if tones.len() >= 2 {
+                return 60.0 + pick_chord_tone_transpose(&tones, semitones.round() as i32);
+            }
+            let raw_t = ((base_midi - 60.0) + effective).clamp(-36.0, 36.0);
+            if fts_scale != crate::scale::SCALE_OFF {
+                60.0 + crate::scale::quantize(raw_t, fts_scale, tuning)
+            } else {
+                60.0 + raw_t
+            }
+        }
+        NoteCombineMode::Add => {
+            let raw_t = (base_midi - 60.0) + effective;
+            if fts_scale != crate::scale::SCALE_OFF {
+                60.0 + crate::scale::quantize(raw_t, fts_scale, tuning)
+            } else {
+                60.0 + raw_t
+            }
+        }
+        NoteCombineMode::Replace => {
+            if fts_scale != crate::scale::SCALE_OFF {
+                60.0 + crate::scale::quantize(effective, fts_scale, tuning)
+            } else {
+                60.0 + effective
+            }
+        }
+    }
+}
+
 fn apply_seq_overrides(
     snapshot: &SequencerSnapshot,
     event: SeqTriggerEvent,
@@ -1262,18 +1550,82 @@ fn apply_seq_overrides(
         }
     }
     if let Some((semitones, mode)) = event.note_semitones {
-        resolved.transpose = match mode {
-            NoteCombineMode::Add => resolved.transpose + semitones,
-            NoteCombineMode::Replace => semitones,
+        let effective = match event.quantize {
+            SequencerPitchQuantize::Semitone => semitones.round(),
+            SequencerPitchQuantize::Raw => semitones,
         };
-        return crate::scheduler::fit_mod_trigger_to_scale(
-            snapshot,
-            event.track_idx,
-            resolved,
-            chord,
-        );
+        match mode {
+            NoteCombineMode::ChordTone => {
+                let tones = collect_sorted_chord_tones(&chord, resolved.transpose);
+                if tones.len() >= 2 {
+                    resolved.transpose =
+                        pick_chord_tone_transpose(&tones, semitones.round() as i32);
+                    chord.count = 0;
+                    // Exact chord tone already chosen — preserve it even for borrowed chords.
+                    return (resolved, chord);
+                }
+                resolved.transpose = (resolved.transpose + effective).clamp(-36.0, 36.0);
+                chord.count = 0;
+                return crate::scheduler::fit_mod_trigger_to_scale(
+                    snapshot,
+                    event.track_idx,
+                    resolved,
+                    chord,
+                );
+            }
+            NoteCombineMode::Add => {
+                resolved.transpose += effective;
+                return crate::scheduler::fit_mod_trigger_to_scale(
+                    snapshot,
+                    event.track_idx,
+                    resolved,
+                    chord,
+                );
+            }
+            NoteCombineMode::Replace => {
+                resolved.transpose = effective;
+                chord.count = 0;
+                return crate::scheduler::fit_mod_trigger_to_scale(
+                    snapshot,
+                    event.track_idx,
+                    resolved,
+                    chord,
+                );
+            }
+        }
     }
     (resolved, chord)
+}
+
+/// Build a polyphonic `(ResolvedStep, ScheduledChordData)` from currently held
+/// live keyboard notes, matching piano-roll chord representation.
+fn apply_live_held_notes_to_defaults(
+    held: &[LiveSequencerLatch],
+    resolved: &mut crate::accumulator::ResolvedStep,
+    chord: &mut ScheduledChordData,
+) {
+    if held.is_empty() {
+        return;
+    }
+    let mut sorted: ArrayVec<LiveSequencerLatch, MAX_VOICES> = ArrayVec::new();
+    for &entry in held.iter().take(MAX_VOICES) {
+        let _ = sorted.try_push(entry);
+    }
+    sorted.sort_unstable_by(|a, b| a.transpose.total_cmp(&b.transpose));
+    let latest_vel = held.last().map_or(1.0, |n| n.velocity.clamp(0.0, 1.0));
+    resolved.transpose = sorted[0].transpose;
+    resolved.velocity = latest_vel;
+    if sorted.len() > 1 {
+        chord.count = sorted.len();
+        chord.step_transpose = sorted[0].transpose;
+        for (i, entry) in sorted.iter().enumerate() {
+            chord.notes[i] = entry.transpose;
+            chord.durations[i] = resolved.duration;
+            chord.delays[i] = 0.0;
+        }
+    } else {
+        chord.count = 0;
+    }
 }
 
 /// Dispatch one sequencer-emitted trigger at `frame_offset` in block `N`.
@@ -1287,8 +1639,44 @@ pub(super) fn dispatch_seq_trigger(
         return;
     }
     let snapshot = Arc::clone(&data.scheduler_snapshot);
+    let live_held = data.sequencer_stage.tracks[track].live_held_notes.clone();
     let latch = data.sequencer_stage.tracks[track].scheduled_latch.clone();
     let live_latch = data.sequencer_stage.tracks[track].live_latch;
+
+    // Live keyboard notes/chords currently held ALWAYS take priority over
+    // a background pattern latch so live playing & recording hear what you press.
+    if !live_held.is_empty() {
+        let Some(mut defaults) = crate::scheduler::default_mod_trigger(&snapshot, track) else {
+            return;
+        };
+        apply_live_held_notes_to_defaults(&live_held, &mut defaults.resolved, &mut defaults.chord);
+        let params = &snapshot.tracks[track].params;
+        let samples_per_step = params.timebase.samples_per_step(
+            data.sample_rate,
+            snapshot.transport.bpm.max(1) as f64,
+            params.num_steps,
+        ) as f32;
+        let (resolved, chord) =
+            apply_seq_overrides(&snapshot, event, defaults.resolved, defaults.chord);
+        dispatch_scheduled_network_step(
+            data,
+            frame_offset,
+            track,
+            None,
+            samples_per_step,
+            resolved,
+            chord,
+            &[],
+            &defaults.instrument_params,
+            &ScheduledInstrumentTensorParams::new(),
+            defaults.sampler_params,
+            defaults.voice_policy,
+            defaults.instrument_fingerprint,
+            [None; RACK_MACRO_COUNT],
+            &ScheduledRackSlotParams::new(),
+        );
+        return;
+    }
 
     match latch.as_deref().map(|latched| &latched.kind) {
         Some(ScheduledEventKind::ResolvedTrigger {

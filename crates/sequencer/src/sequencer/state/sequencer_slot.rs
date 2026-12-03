@@ -37,7 +37,20 @@ pub enum SequencerDeviceKind {
 impl SequencerDeviceKind {
     pub fn display_name(&self) -> &str {
         match self {
-            Self::DGen { name } => name.rsplit('/').next().unwrap_or(name),
+            Self::DGen { name } => {
+                let unqualified = name.split_once(':').map_or(name.as_str(), |(_, rest)| rest);
+                let trimmed = unqualified.trim_end_matches('/');
+                let unpinned = match trimmed.rsplit_once('@') {
+                    Some((base, release))
+                        if !release.is_empty()
+                            && release.chars().all(|c| c.is_ascii_digit()) =>
+                    {
+                        base
+                    }
+                    _ => trimmed,
+                };
+                unpinned.rsplit('/').next().unwrap_or(unpinned)
+            }
         }
     }
 
@@ -94,12 +107,15 @@ impl SequencerChainMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoteCombineMode {
-    /// Add the output's semitones to the latched step's transpose (equals the
-    /// raw semitone value when unlatched).
+    /// Add the output's semitones to the latched step's transpose (shifts a
+    /// latched chord in parallel).
     #[default]
     Add,
-    /// Replace the latched step's transpose with the output's semitones.
+    /// Replace the latched step's transpose with the output's semitones (from C4).
     Replace,
+    /// Index into the latched/held chord's notes (wrapping across octaves) to
+    /// pick one chord tone at a time. Falls back to `Add` when only one note is held.
+    ChordTone,
 }
 
 impl NoteCombineMode {
@@ -107,6 +123,7 @@ impl NoteCombineMode {
         match self {
             Self::Add => "Add",
             Self::Replace => "Replace",
+            Self::ChordTone => "Chord Tone",
         }
     }
 
@@ -114,6 +131,77 @@ impl NoteCombineMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "add" | "+" | "relative" => Some(Self::Add),
             "replace" | "=" | "absolute" => Some(Self::Replace),
+            "chord_tone" | "chord-tone" | "chord tone" | "chord" => Some(Self::ChordTone),
+            _ => None,
+        }
+    }
+}
+
+/// How continuous DSP `@role note` floats are quantized before dispatch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SequencerPitchQuantize {
+    /// Round DSP note output to the nearest integer semitone (default —
+    /// prevents accidental microtonal detuning; still flows through Track FTS).
+    #[default]
+    Semitone,
+    /// Pass continuous unrounded floats directly (microtonal / raw).
+    Raw,
+}
+
+impl SequencerPitchQuantize {
+    pub const ALL: [Self; 2] = [Self::Semitone, Self::Raw];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Semitone => "Semitone",
+            Self::Raw => "Raw",
+        }
+    }
+
+    pub fn from_label(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "semitone" | "semi" | "round" | "chromatic" => Some(Self::Semitone),
+            "raw" | "microtonal" | "off" | "free" => Some(Self::Raw),
+            _ => None,
+        }
+    }
+}
+
+/// When a sequencer device's DSP memory (`history` / shift registers /
+/// oscillators) resets deterministically. Applies ONLY to Sequencer Devices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SequencerResetMode {
+    /// Reset DSP memory on transport Play/Stop (default — deterministic playback).
+    #[default]
+    Play,
+    /// Reset on transport Play/Stop AND every track pattern loop wrap.
+    Loop,
+    /// Reset on transport Play/Stop AND every bar boundary.
+    Bar,
+    /// Never auto-reset DSP memory (free-running evolution across Play/Stop).
+    Free,
+}
+
+impl SequencerResetMode {
+    pub const ALL: [Self; 4] = [Self::Play, Self::Loop, Self::Bar, Self::Free];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Play => "Play",
+            Self::Loop => "Loop",
+            Self::Bar => "Bar",
+            Self::Free => "Free",
+        }
+    }
+
+    pub fn from_label(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "play" | "transport" => Some(Self::Play),
+            "loop" | "pattern" => Some(Self::Loop),
+            "bar" => Some(Self::Bar),
+            "free" | "off" | "never" => Some(Self::Free),
             _ => None,
         }
     }
@@ -166,6 +254,7 @@ impl SequencerOutputTarget {
             Self::Duration => "Duration".to_string(),
             Self::Note { mode: NoteCombineMode::Add } => "Note (+step)".to_string(),
             Self::Note { mode: NoteCombineMode::Replace } => "Note (abs)".to_string(),
+            Self::Note { mode: NoteCombineMode::ChordTone } => "Chord Tone".to_string(),
             Self::ModLane { lane } => format!("Mod {}", lane + 1),
             Self::RackMacro { macro_id } => format!("Macro {}", macro_id + 1),
         }
@@ -239,6 +328,8 @@ pub struct SequencerSlotSnapshot {
     pub id: u64,
     pub kind: SequencerDeviceKind,
     pub mode: SequencerChainMode,
+    pub quantize: SequencerPitchQuantize,
+    pub reset_mode: SequencerResetMode,
     pub enabled: bool,
     pub output_routes: Vec<SequencerOutputRoute>,
     pub params: EffectSlotSnapshot,
@@ -259,6 +350,8 @@ impl SequencerSlotSnapshot {
             id: next_sequencer_slot_id(),
             kind: SequencerDeviceKind::DGen { name },
             mode,
+            quantize: SequencerPitchQuantize::Semitone,
+            reset_mode: SequencerResetMode::Play,
             enabled: true,
             output_routes,
             params,
@@ -432,5 +525,22 @@ mod tests {
         assert_eq!(mode, SequencerChainMode::ModOnly);
         assert_eq!(routes[0].target, SequencerOutputTarget::ModLane { lane: 0 });
         assert_eq!(routes[1].target, SequencerOutputTarget::ModLane { lane: 1 });
+    }
+
+    #[test]
+    fn display_name_handles_trailing_slashes_tiers_and_release_pins() {
+        for (raw, expected) in [
+            ("Sequencers/Logistic Map", "Logistic Map"),
+            ("Sequencers/Logistic Map/", "Logistic Map"),
+            ("factory:Sequencers/Logistic Map/", "Logistic Map"),
+            ("user:Sequencers/My Seq@2/", "My Seq"),
+            ("user:Sequencers/My Seq@2", "My Seq"),
+            ("Bounce", "Bounce"),
+        ] {
+            let kind = SequencerDeviceKind::DGen {
+                name: raw.to_string(),
+            };
+            assert_eq!(kind.display_name(), expected, "raw={raw:?}");
+        }
     }
 }

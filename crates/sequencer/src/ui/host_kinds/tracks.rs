@@ -139,6 +139,14 @@ impl HostKinds {
             | TRACK_LIVE.bit(f::TRACK_MOD_OUT_LEVEL);
         let mut peaks_observed = false;
         let mut mod_levels_observed = false;
+        let delete_ver = pusher
+            .sources
+            .active_delete_target_version
+            .load(Ordering::Relaxed);
+        let seq_delete_changed = delete_ver != self.seq_delete_target_version;
+        if seq_delete_changed {
+            self.seq_delete_target_version = delete_ver;
+        }
         for index in 0..self.track_ids.len() {
             let (track, Some(id)) = (index, self.track_ids[index]) else {
                 continue;
@@ -184,7 +192,7 @@ impl HostKinds {
                 observed & steps_bit != 0,
                 selection_changed,
             );
-            if selection_changed {
+            if selection_changed || seq_delete_changed {
                 self.sync_track_sequencers_selection(pusher, track, id);
             }
         }

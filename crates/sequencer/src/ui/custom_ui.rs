@@ -11,6 +11,7 @@ pub(crate) use sequencer::custom_ui_codegen::lisp_string_literal;
 const GENERATED_INSTRUMENT_UI_PATH: &str = ".metal-seq-generated/custom-instrument-ui.lisp";
 const GENERATED_MIDI_FX_UI_PATH: &str = ".metal-seq-generated/custom-midi-fx-ui.lisp";
 const GENERATED_AUDIO_FX_UI_PATH: &str = ".metal-seq-generated/custom-audio-fx-ui.lisp";
+const GENERATED_SEQUENCER_UI_PATH: &str = ".metal-seq-generated/custom-sequencer-ui.lisp";
 
 /// The panels of draft instruments outside the instrument roots (modal
 /// script drafts): engine name -> (ui.lisp path, for messages; its source).
@@ -350,9 +351,18 @@ pub(crate) fn build_custom_instrument_ui_source_with_overlay(
             continue;
         }
         let Some(definitions) = instrument_ui_definitions(&instrument_name, &exprs) else {
-            eprintln!(
-                "[custom-ui] instrument ui skipped name={instrument_name:?} path={ui_path}: missing defsynth-ui"
-            );
+            let is_sequencer_ui = exprs.iter().any(|expr| {
+                matches!(
+                    expr,
+                    eseqlisp::parser::Expression::List(items)
+                        if matches!(items.first(), Some(eseqlisp::parser::Expression::Symbol(h)) if h == "defsequencer-ui")
+                )
+            });
+            if !is_sequencer_ui {
+                eprintln!(
+                    "[custom-ui] instrument ui skipped name={instrument_name:?} path={ui_path}: missing defsynth-ui"
+                );
+            }
             continue;
         };
         let normalized_instrument_name = instrument_name.trim_end_matches('/');
@@ -679,7 +689,169 @@ pub(crate) fn build_custom_audio_fx_ui_source_with_overlay(
     format!("{functions}\n(def custom-audio-fx-ui (fx) {dispatch})\n")
 }
 
-/// The generated custom instrument, MIDI FX and audio effect UI sources,
+fn transform_sequencer_ui_expr(expr: &eseqlisp::parser::Expression) -> String {
+    use eseqlisp::parser::Expression;
+    match expr {
+        Expression::List(items) if !items.is_empty() => {
+            if let Expression::Symbol(head) = &items[0] {
+                if head == "defwidget" {
+                    return expr_to_lisp(expr);
+                }
+                if head == "seq-param" || head == "param" {
+                    if let Some(name) = items.get(1).and_then(custom_ui_param_name) {
+                        return format!(
+                            "(eseq.effects.sequencer-panel/seq-ui-param-control {})",
+                            lisp_string_literal(&name)
+                        );
+                    }
+                }
+                if head == "params" {
+                    let mut controls = Vec::new();
+                    for item in items.iter().skip(1) {
+                        if matches!(item, Expression::Keyword(_)) {
+                            continue;
+                        }
+                        if let Some(name) = custom_ui_param_name(item) {
+                            controls.push(format!(
+                                "(eseq.effects.sequencer-panel/seq-ui-param-control {})",
+                                lisp_string_literal(&name)
+                            ));
+                        }
+                    }
+                    return format!("(h-stack :gap 0.35 :align :center {})", controls.join(" "));
+                }
+            }
+            format!(
+                "({})",
+                transform_layout_items_without_unbounded_width(items, transform_sequencer_ui_expr)
+                    .join(" ")
+            )
+        }
+        _ => expr_to_lisp(expr),
+    }
+}
+
+pub(crate) fn build_custom_sequencer_ui_source_with_overlay(
+    overlay: Option<(String, String, String)>,
+) -> String {
+    use eseqlisp::parser::{ASTParser, Expression, Parser};
+
+    fn collect(dir: &Path, root: &Path, prefix: &str, out: &mut Vec<(String, String, String)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                if path.join("dsp.lisp").exists() {
+                    let ui_path = path.join("ui.lisp");
+                    if ui_path.exists() {
+                        if let (Ok(rel), Ok(src)) =
+                            (path.strip_prefix(root), std::fs::read_to_string(&ui_path))
+                        {
+                            let seq_name =
+                                format!("{prefix}{}", rel.to_string_lossy().replace('\\', "/"));
+                            out.push((seq_name, ui_path.display().to_string(), src));
+                        }
+                    }
+                    continue;
+                }
+                collect(&path, root, prefix, out);
+            }
+        }
+    }
+
+    let mut ui_sources = Vec::new();
+    for root in sequencer::app_paths::app_paths().instrument_roots() {
+        let prefix = if root.tier.is_package() {
+            root.tier.id_prefix()
+        } else {
+            String::new()
+        };
+        collect(&root.path, &root.path, &prefix, &mut ui_sources);
+    }
+    if let Some((ov_name, ov_path, ov_src)) = overlay {
+        let ov_norm = ov_name.trim_end_matches('/');
+        if let Some(existing) = ui_sources
+            .iter_mut()
+            .find(|(name, _, _)| name.trim_end_matches('/') == ov_norm)
+        {
+            existing.1 = ov_path;
+            existing.2 = ov_src;
+        } else {
+            ui_sources.push((ov_norm.to_string(), ov_path, ov_src));
+        }
+    }
+
+    let mut functions = String::new();
+    let mut dispatch = "false".to_string();
+    for (seq_name, ui_path, src) in ui_sources {
+        let tokens = match Parser::new(src.clone()).parse() {
+            Ok(tokens) => tokens,
+            Err(_) => continue,
+        };
+        let exprs = match ASTParser::new(tokens).parse() {
+            Ok(exprs) => exprs,
+            Err(_) => continue,
+        };
+        let has_def = exprs.iter().any(|expr| {
+            matches!(
+                expr,
+                Expression::List(items)
+                    if matches!(items.first(), Some(Expression::Symbol(h)) if h == "defsequencer-ui")
+            )
+        });
+        if !has_def {
+            continue;
+        }
+        warn_custom_ui_source(&ui_path, &src);
+        if uses_removed_forms("custom sequencer UI", &ui_path, &exprs) {
+            continue;
+        }
+        let helper_prefix = format!("custom_ui_seq_{}__", safe_lisp_ident(&seq_name));
+        let helper_names = local_helper_names(&exprs);
+        let mut body = None;
+        let mut helpers = Vec::new();
+        for expr in &exprs {
+            let expr = namespace_local_helpers(expr, &helper_names, &helper_prefix);
+            if let Expression::List(items) = &expr {
+                if matches!(items.first(), Some(Expression::Symbol(head)) if head == "defsequencer-ui")
+                {
+                    body = items.get(1).map(transform_sequencer_ui_expr);
+                    continue;
+                }
+            }
+            helpers.push(transform_sequencer_ui_expr(&expr));
+        }
+        let Some(body) = body else {
+            continue;
+        };
+        let fn_name = format!("custom-sequencer-ui-{}", safe_lisp_ident(&seq_name));
+        for helper in helpers {
+            functions.push_str(&format!("\n{helper}\n"));
+        }
+        let name_lit = lisp_string_literal(&seq_name);
+        functions.push_str(&format!(
+            "\n(def {fn_name} (track-idx seq) (do (set! sequencer-ui-current-seq seq) (set! sequencer-ui-current-track track-idx) (set! sequencer-ui-current-name {name_lit}) {body}))\n"
+        ));
+        let normalized = seq_name.trim_end_matches('/');
+        let leaf = normalized.rsplit('/').next().unwrap_or(normalized);
+        dispatch = format!(
+            "(if (or (= (get seq :name) {}) (= (get seq :name) {}) (= (get seq :display-name) {})) ({fn_name} track-idx seq) {dispatch})",
+            lisp_string_literal(normalized),
+            lisp_string_literal(&format!("{normalized}/")),
+            lisp_string_literal(leaf),
+        );
+    }
+
+    format!("{functions}\n(def custom-sequencer-ui (track-idx seq) {dispatch})\n")
+}
+
+/// The generated custom instrument, MIDI FX, audio effect and sequencer UI sources,
 /// built from disk. Building reads no editor or runtime state beyond the
 /// overlays, so boot builds them on a worker while the UI entrypoint
 /// evaluates ([`CustomUiSources::spawn_build`]).
@@ -687,6 +859,7 @@ pub(crate) struct CustomUiSources {
     instrument: String,
     midi_fx: String,
     audio_fx: String,
+    sequencer: String,
 }
 
 type CustomUiOverlays = [Option<(String, String, String)>; 3];
@@ -701,10 +874,12 @@ impl CustomUiSources {
     }
 
     fn build([instrument, midi_fx, audio_fx]: CustomUiOverlays) -> Self {
+        let sequencer = build_custom_sequencer_ui_source_with_overlay(instrument.clone());
         Self {
             instrument: build_custom_instrument_ui_source_with_overlay(instrument),
             midi_fx: build_custom_midi_fx_ui_source_with_overlay(midi_fx),
             audio_fx: build_custom_audio_fx_ui_source_with_overlay(audio_fx),
+            sequencer,
         }
     }
 
@@ -722,6 +897,7 @@ impl CustomUiSources {
             (self.instrument, GENERATED_INSTRUMENT_UI_PATH, "custom instrument UI"),
             (self.midi_fx, GENERATED_MIDI_FX_UI_PATH, "custom MIDI FX UI"),
             (self.audio_fx, GENERATED_AUDIO_FX_UI_PATH, "custom audio effect UI"),
+            (self.sequencer, GENERATED_SEQUENCER_UI_PATH, "custom sequencer UI"),
         ] {
             if !source.is_empty() {
                 ok &= reload_custom_ui_source(editor, path, &source, label);
@@ -738,9 +914,20 @@ pub(crate) fn reload_custom_instrument_ui(editor: &mut Editor) -> bool {
 /// Rebuild only the instrument panels (the MIDI FX and audio effect ones are
 /// untouched), for a change that can only affect an instrument's.
 pub(crate) fn reload_instrument_panels(editor: &mut Editor) -> bool {
-    let source = build_custom_instrument_ui_source_with_overlay(active_custom_ui_buffer_overlay(editor));
-    source.is_empty()
-        || reload_custom_ui_source(editor, GENERATED_INSTRUMENT_UI_PATH, &source, "custom instrument UI")
+    let overlay = active_custom_ui_buffer_overlay(editor);
+    let source = build_custom_instrument_ui_source_with_overlay(overlay.clone());
+    let mut ok = source.is_empty()
+        || reload_custom_ui_source(editor, GENERATED_INSTRUMENT_UI_PATH, &source, "custom instrument UI");
+    let seq_source = build_custom_sequencer_ui_source_with_overlay(overlay);
+    if !seq_source.is_empty() {
+        ok &= reload_custom_ui_source(
+            editor,
+            GENERATED_SEQUENCER_UI_PATH,
+            &seq_source,
+            "custom sequencer UI",
+        );
+    }
+    ok
 }
 
 fn reload_custom_ui_source(editor: &mut Editor, path: &str, source: &str, label: &str) -> bool {

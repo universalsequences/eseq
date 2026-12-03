@@ -126,6 +126,7 @@ mod racks;
 mod registry;
 mod scenes;
 mod settings;
+pub(crate) use settings::invalidate_sequencer_options;
 #[cfg(test)]
 pub(crate) use settings::track_sequencers_value;
 mod steps;
@@ -2910,6 +2911,8 @@ pub(crate) struct HostKinds {
     selection_tracks: Option<Vec<usize>>,
     steps: HashMap<InstanceId, StepDiff>,
     selection: StepSelection,
+    /// Last `active_delete_target_version` pushed into `t.sequencers` `:selected`.
+    seq_delete_target_version: usize,
     /// Per-step changed-field masks, reused across tracks and ticks.
     step_changes: Vec<ObservedMask>,
     /// The transport's queued scene and launch quantization last pushed.

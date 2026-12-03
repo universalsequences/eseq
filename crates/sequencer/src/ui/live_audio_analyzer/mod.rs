@@ -1,16 +1,19 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_void, CString};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
-use eseqlisp::live_audio::{BandMeterFrame, CompressorMeterFrame};
+use eseqlisp::live_audio::{
+    BandMeterFrame, CompressorMeterFrame, SequencerNoteEvent, SequencerNoteRollFrame,
+};
 use eseqlisp::widget_render::compressor_display::{
     collect_compressor_meter_requests, CompressorMeterRequest,
 };
 use eseqlisp::widget_render::live_audio::{LiveAudioSourceSelector, TapPoint};
 use eseqlisp::widget_render::multiband_meter::{collect_band_meter_requests, BandMeterRequest};
 use eseqlisp::widget_render::device_meter::collect_device_meter_sources;
+use eseqlisp::widget_render::sdf_arrays::collect_sequencer_note_requests;
 use eseqlisp::widget_render::gate_led::collect_gate_led_requests;
 use eseqlisp::widget_render::mix_meter::collect_mix_meter_requests;
 use eseqlisp::widget_render::roar_shaper::collect_roar_meter_requests;
@@ -145,6 +148,11 @@ pub(crate) struct LiveAudioAnalyzerManager {
     compressor_nodes: HashMap<String, CompressorMeterNode>,
     /// Probe values of the visible patchers' live instances.
     probes: ProbePublisher,
+    /// Recent emitted note events per visible `seq-note-roll` slot id.
+    seq_note_histories: HashMap<u64, VecDeque<sequencer::audio::sequencer_stage::SequencerVisualEvent>>,
+    seq_note_latest_midi: HashMap<u64, f32>,
+    seq_note_published_empty: HashSet<u64>,
+    seq_note_drain_scratch: Vec<sequencer::audio::sequencer_stage::SequencerVisualEvent>,
     last_poll_at: Instant,
 }
 
@@ -159,6 +167,10 @@ impl LiveAudioAnalyzerManager {
             meter_nodes: HashMap::new(),
             compressor_nodes: HashMap::new(),
             probes: ProbePublisher::new(),
+            seq_note_histories: HashMap::new(),
+            seq_note_latest_midi: HashMap::new(),
+            seq_note_published_empty: HashSet::new(),
+            seq_note_drain_scratch: Vec::with_capacity(64),
             last_poll_at: Instant::now() - LIVE_AUDIO_ANALYZER_POLL_INTERVAL,
         }
     }
@@ -183,10 +195,12 @@ impl LiveAudioAnalyzerManager {
         let mut meter_requests: HashMap<String, BandMeterRequest> = HashMap::new();
         let mut compressor_requests: HashMap<String, CompressorMeterRequest> = HashMap::new();
         let mut device_meter_sources = Vec::new();
+        let mut seq_note_roll_requests: HashMap<u64, f32> = HashMap::new();
         let mut patcher_paths = HashSet::new();
         let poll_due = self.last_poll_at.elapsed() >= LIVE_AUDIO_ANALYZER_POLL_INTERVAL;
         for layout in editor.visible_widget_layouts() {
             collect_device_meter_sources(layout.as_ref(), &mut device_meter_sources);
+            collect_sequencer_note_requests(layout.as_ref(), &mut seq_note_roll_requests);
             if poll_due {
                 collect_visible_patcher_paths(layout.as_ref(), &mut patcher_paths);
             }
@@ -266,6 +280,7 @@ impl LiveAudioAnalyzerManager {
         let meters_changed = self.sync_band_meters(app, meter_requests, poll_due)
             | self.sync_compressor_meters(app, compressor_requests, poll_due)
             | self.sync_device_meters(app, device_meter_sources.into_iter().collect(), poll_due)
+            | self.sync_sequencer_note_rolls(seq_note_roll_requests, poll_due)
             | probes_changed;
 
         let mut active_keys = HashSet::new();
@@ -695,6 +710,101 @@ impl LiveAudioAnalyzerManager {
         eseqlisp::live_audio::retain_device_meter_levels(&HashSet::new());
     }
 
+    /// Drains the audio-thread sequencer event telemetry queue and publishes
+    /// scrolling note-roll frames for visible `seq-note-roll` widgets.
+    fn sync_sequencer_note_rolls(
+        &mut self,
+        requests: HashMap<u64, f32>,
+        poll_due: bool,
+    ) -> bool {
+        self.seq_note_drain_scratch.clear();
+        sequencer::audio::sequencer_stage::drain_sequencer_visual_events(
+            &mut self.seq_note_drain_scratch,
+        );
+
+        let active_slots: HashSet<u64> = requests.keys().copied().collect();
+        self.seq_note_histories.retain(|id, _| active_slots.contains(id));
+        self.seq_note_latest_midi.retain(|id, _| active_slots.contains(id));
+        self.seq_note_published_empty.retain(|id| active_slots.contains(id));
+        eseqlisp::live_audio::retain_sequencer_note_rolls(&active_slots);
+
+        let mut received_for_visible = false;
+        for ev in self.seq_note_drain_scratch.drain(..) {
+            if requests.contains_key(&ev.slot_id) {
+                let history = self.seq_note_histories.entry(ev.slot_id).or_default();
+                if history.len() >= 192 {
+                    history.pop_front();
+                }
+                history.push_back(ev);
+                self.seq_note_latest_midi.insert(ev.slot_id, ev.midi_note);
+                received_for_visible = true;
+            }
+        }
+
+        if requests.is_empty() || (!poll_due && !received_for_visible) {
+            return false;
+        }
+
+        let (now_samples, fallback_sr) =
+            sequencer::audio::sequencer_stage::sequencer_visual_clock();
+        let mut changed = false;
+        for (slot_id, window_secs) in requests {
+            let max_keep_secs = window_secs + 4.5;
+            let history = self.seq_note_histories.entry(slot_id).or_default();
+            while let Some(front) = history.front() {
+                let sr = front.sample_rate.max(fallback_sr).max(1) as f32;
+                let age = now_samples.saturating_sub(front.sample_pos) as f32 / sr;
+                if age > max_keep_secs {
+                    history.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let notes: Vec<SequencerNoteEvent> = history
+                .iter()
+                .filter_map(|ev| {
+                    let sr = ev.sample_rate.max(fallback_sr).max(1) as f32;
+                    let age_secs = now_samples.saturating_sub(ev.sample_pos) as f32 / sr;
+                    if age_secs > window_secs + ev.duration_secs {
+                        return None;
+                    }
+                    Some(SequencerNoteEvent {
+                        age_secs,
+                        duration_secs: ev.duration_secs,
+                        midi_note: ev.midi_note,
+                        velocity: ev.velocity,
+                    })
+                })
+                .collect();
+
+            if notes.is_empty() {
+                if self.seq_note_published_empty.insert(slot_id) {
+                    eseqlisp::live_audio::publish_sequencer_note_roll(
+                        slot_id,
+                        SequencerNoteRollFrame {
+                            window_secs,
+                            notes,
+                            latest_midi: self.seq_note_latest_midi.get(&slot_id).copied(),
+                        },
+                    );
+                    changed = true;
+                }
+            } else {
+                self.seq_note_published_empty.remove(&slot_id);
+                eseqlisp::live_audio::publish_sequencer_note_roll(
+                    slot_id,
+                    SequencerNoteRollFrame {
+                        window_secs,
+                        notes,
+                        latest_midi: self.seq_note_latest_midi.get(&slot_id).copied(),
+                    },
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Watches the Compressor effect nodes behind visible
     /// `compressor-display` widgets and republishes their meter rings.
     fn sync_compressor_meters(
@@ -807,16 +917,21 @@ impl LiveAudioAnalyzerManager {
             || !self.processors.is_empty()
             || !self.meter_nodes.is_empty()
             || !self.compressor_nodes.is_empty()
-            || !self.device_meters.is_empty();
+            || !self.device_meters.is_empty()
+            || !self.seq_note_histories.is_empty();
         let had_probes = self.probes.clear();
         self.clear_device_meters();
         self.clear_taps();
         self.processors.clear();
         self.clear_meter_nodes();
+        self.seq_note_histories.clear();
+        self.seq_note_latest_midi.clear();
+        self.seq_note_published_empty.clear();
         eseqlisp::live_audio::retain_spectrogram_frames(&HashSet::<String>::new());
         eseqlisp::live_audio::retain_scope_frames(&HashSet::<String>::new());
         eseqlisp::live_audio::retain_band_meter_frames(&HashSet::<String>::new());
         eseqlisp::live_audio::retain_compressor_meter_frames(&HashSet::<String>::new());
+        eseqlisp::live_audio::retain_sequencer_note_rolls(&HashSet::<u64>::new());
         had_live_data || had_probes
     }
 

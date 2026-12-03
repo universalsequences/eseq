@@ -11,7 +11,7 @@ use crate::lisp_host::DGenManifest;
 use crate::project::ProjectSequencerSlot;
 use crate::sequencer::{
     RackMacroTarget, SequencerChainMode, SequencerDeviceKind, SequencerOutputTarget,
-    SequencerSlotSnapshot, MAX_STEPS,
+    SequencerPitchQuantize, SequencerResetMode, SequencerSlotSnapshot, MAX_STEPS,
 };
 
 use super::App;
@@ -106,6 +106,106 @@ impl App {
         Ok(slot_idx)
     }
 
+    /// Compile a transient draft DGenLisp sequencer source and attach it to
+    /// `track` so the Patch Editor can live-audition it driving `track`'s
+    /// instrument/rack before saving.
+    pub fn add_transient_sequencer_device_sync(
+        &mut self,
+        track: usize,
+        name: &str,
+        source: &str,
+        asset_base: Option<&std::path::Path>,
+    ) -> Result<usize, String> {
+        self.check_sequencer_track(track)?;
+        let result = crate::lisp_host::compile_and_load_instrument_with_origin(
+            source,
+            self.graph.sample_rate,
+            asset_base,
+            crate::lisp_host::DGenSourceOrigin::Draft,
+        )?;
+        let manifest = result.manifest.clone();
+        let lib_index = self.push_instrument_lib(result.lib, result.lease);
+        let descriptor = descriptor_for_dgen_sequencer(name, &manifest);
+        let slot = SequencerSlotSnapshot::new_dgen(name.to_string(), &manifest, descriptor);
+        let slot_id = slot.id;
+        self.editor
+            .compiled_sequencer_overrides
+            .insert(slot_id, (manifest, lib_index));
+        let slot_idx = self.push_sequencer_slot(track, slot)?;
+        self.sync_track_sequencer_audio_runtimes(track);
+        Ok(slot_idx)
+    }
+
+    /// Hot-swap a live sequencer slot on `track` with a freshly compiled
+    /// `CompileResult` (used by the Patch Editor's live preview and cancel
+    /// restore), preserving user parameter values, p-locks, and output routes
+    /// across matching names/slots.
+    pub fn apply_compiled_sequencer_slot(
+        &mut self,
+        track: usize,
+        slot_idx: usize,
+        name: &str,
+        result: crate::lisp_host::CompileResult,
+    ) -> Result<(), String> {
+        self.check_sequencer_track(track)?;
+        let manifest = result.manifest.clone();
+        let lib_index = self.push_instrument_lib(result.lib, result.lease);
+        let descriptor = descriptor_for_dgen_sequencer(name, &manifest);
+        let (slot_id, chain) = {
+            let mut all = self.state.pattern.sequencer_slots.lock().unwrap();
+            let slots = all
+                .get_mut(track)
+                .ok_or_else(|| format!("Track {} has no sequencer slots", track + 1))?;
+            let slot = slots
+                .get_mut(slot_idx)
+                .ok_or_else(|| format!("Sequencer slot {slot_idx} out of range"))?;
+            slot.kind = SequencerDeviceKind::DGen {
+                name: name.to_string(),
+            };
+            slot.reconcile_manifest(&manifest, descriptor);
+            (slot.id, slots.clone())
+        };
+        self.editor
+            .compiled_sequencer_overrides
+            .insert(slot_id, (manifest, lib_index));
+        self.state.save_live_sequencer_chain_to_active_pattern(track, chain);
+        self.state.publish_scheduler_snapshot();
+        self.sync_track_sequencer_audio_runtimes(track);
+        Ok(())
+    }
+
+    /// Finalize a draft or edited sequencer slot to a saved instrument name on
+    /// disk, clearing any transient override and recompiling cleanly from disk.
+    pub fn finalize_sequencer_slot_to_saved(
+        &mut self,
+        track: usize,
+        slot_idx: usize,
+        saved_name: &str,
+    ) -> Result<(), String> {
+        self.check_sequencer_track(track)?;
+        let prepared = self.prepare_saved_instrument_for_rack_slot_sync(saved_name)?;
+        let descriptor = descriptor_for_dgen_sequencer(saved_name, &prepared.manifest);
+        let (slot_id, chain) = {
+            let mut all = self.state.pattern.sequencer_slots.lock().unwrap();
+            let slots = all
+                .get_mut(track)
+                .ok_or_else(|| format!("Track {} has no sequencer slots", track + 1))?;
+            let slot = slots
+                .get_mut(slot_idx)
+                .ok_or_else(|| format!("Sequencer slot {slot_idx} out of range"))?;
+            slot.kind = SequencerDeviceKind::DGen {
+                name: saved_name.to_string(),
+            };
+            slot.reconcile_manifest(&prepared.manifest, descriptor);
+            (slot.id, slots.clone())
+        };
+        self.editor.compiled_sequencer_overrides.remove(&slot_id);
+        self.state.save_live_sequencer_chain_to_active_pattern(track, chain);
+        self.state.publish_scheduler_snapshot();
+        self.sync_track_sequencer_audio_runtimes(track);
+        Ok(())
+    }
+
     /// Low-level helper (also used by tests and restores): append a built
     /// [`SequencerSlotSnapshot`] to `track` and publish.
     pub fn push_sequencer_slot(
@@ -188,6 +288,24 @@ impl App {
         mode: SequencerChainMode,
     ) -> Result<(), String> {
         self.update_sequencer_slot(track, slot_idx, |slot| slot.mode = mode)
+    }
+
+    pub fn set_sequencer_device_quantize(
+        &mut self,
+        track: usize,
+        slot_idx: usize,
+        quantize: SequencerPitchQuantize,
+    ) -> Result<(), String> {
+        self.update_sequencer_slot(track, slot_idx, |slot| slot.quantize = quantize)
+    }
+
+    pub fn set_sequencer_device_reset_mode(
+        &mut self,
+        track: usize,
+        slot_idx: usize,
+        reset_mode: SequencerResetMode,
+    ) -> Result<(), String> {
+        self.update_sequencer_slot(track, slot_idx, |slot| slot.reset_mode = reset_mode)
     }
 
     pub fn set_sequencer_device_enabled(
@@ -290,9 +408,48 @@ impl App {
         Ok(())
     }
 
+    /// Hydrate one persisted [`ProjectSequencerSlot`] into a live
+    /// [`SequencerSlotSnapshot`], compiling/loading its DGenLisp device (cached
+    /// per name in `self.editor.instrument_libs`) and restoring mode, quantize,
+    /// reset mode, enabled flag, output route overrides, and synced params/p-locks.
+    pub(crate) fn hydrate_project_sequencer_slot(
+        &mut self,
+        entry: ProjectSequencerSlot,
+    ) -> Result<SequencerSlotSnapshot, String> {
+        let mode = entry.mode;
+        let quantize = entry.quantize;
+        let reset_mode = entry.reset_mode;
+        let enabled = entry.enabled;
+        let saved_routes = entry.output_routes;
+        let saved_params = entry.params;
+        match entry.kind {
+            SequencerDeviceKind::DGen { name } => {
+                let prepared = self.prepare_saved_instrument_for_rack_slot_sync(&name)?;
+                let descriptor = descriptor_for_dgen_sequencer(&name, &prepared.manifest);
+                let mut slot = SequencerSlotSnapshot::new_dgen(
+                    name,
+                    &prepared.manifest,
+                    descriptor.clone(),
+                );
+                slot.mode = mode;
+                slot.quantize = quantize;
+                slot.reset_mode = reset_mode;
+                slot.enabled = enabled;
+                for saved_route in &saved_routes {
+                    slot.set_output_route(saved_route.mod_slot, saved_route.target);
+                }
+                let mut restored_params = saved_params.into_snapshot_with_node_id(0);
+                restored_params.sync_to_descriptor(&descriptor, 0);
+                slot.params = restored_params;
+                Ok(slot)
+            }
+        }
+    }
+
     /// Rehydrate persisted [`ProjectSequencerSlot`]s onto `track` (used when
     /// loading a Sound/Rack preset or a project file). Compiles each DGenLisp
-    /// device and reconciles saved routes, mode, enabled flag, and params.
+    /// device and reconciles saved routes, mode, quantize, reset mode, enabled
+    /// flag, and params.
     pub(crate) fn restore_sequencer_slots_from_project(
         &mut self,
         track: usize,
@@ -301,29 +458,7 @@ impl App {
         self.check_sequencer_track(track)?;
         let mut hydrated = Vec::with_capacity(saved.len());
         for entry in saved {
-            let mode = entry.mode;
-            let enabled = entry.enabled;
-            let saved_routes = entry.output_routes.clone();
-            let saved_params = entry.params.clone();
-            match &entry.kind {
-                SequencerDeviceKind::DGen { name } => {
-                    let prepared = self.prepare_saved_instrument_for_rack_slot_sync(name)?;
-                    let descriptor = descriptor_for_dgen_sequencer(name, &prepared.manifest);
-                    let mut slot =
-                        SequencerSlotSnapshot::new_dgen(name.clone(), &prepared.manifest, descriptor.clone());
-                    slot.mode = mode;
-                    slot.enabled = enabled;
-                    // Apply persisted route overrides matched by mod_slot.
-                    for saved_route in &saved_routes {
-                        slot.set_output_route(saved_route.mod_slot, saved_route.target);
-                    }
-                    // Restore persisted parameter defaults & p-locks synced to descriptor.
-                    let mut restored_params = saved_params.into_snapshot_with_node_id(0);
-                    restored_params.sync_to_descriptor(&descriptor, 0);
-                    slot.params = restored_params;
-                    hydrated.push(slot);
-                }
-            }
+            hydrated.push(self.hydrate_project_sequencer_slot(entry)?);
         }
         {
             let mut chains = self.state.pattern.sequencer_slots.lock().unwrap();
@@ -335,6 +470,15 @@ impl App {
         self.sync_track_sequencer_audio_runtimes(track);
         self.state.publish_scheduler_snapshot();
         Ok(())
+    }
+
+    /// Publish compiled sequencer audio runtimes for every track in the project
+    /// (called after project load and pattern/scene launches).
+    pub(crate) fn sync_all_sequencer_audio_runtimes(&mut self) {
+        let track_count = self.tracks.len();
+        for track in 0..track_count {
+            self.sync_track_sequencer_audio_runtimes(track);
+        }
     }
 
     /// Keep the active pattern's live snapshot in sync with the edited
@@ -366,6 +510,20 @@ impl App {
             .unwrap_or_default();
         let mut runtimes = Vec::with_capacity(slots.len());
         for slot in &slots {
+            if let Some((manifest, lib_index)) =
+                self.editor.compiled_sequencer_overrides.get(&slot.id)
+            {
+                if let Some(lib) = self.editor.instrument_libs.get(*lib_index) {
+                    runtimes.push(
+                        crate::audio::sequencer_stage::CompiledSequencerSlotRuntime::from_manifest(
+                            slot.id,
+                            manifest,
+                            lib.process_fn,
+                        ),
+                    );
+                    continue;
+                }
+            }
             match &slot.kind {
                 SequencerDeviceKind::DGen { name } => {
                     if let Ok(prepared) = self.prepare_saved_instrument_for_rack_slot_sync(name) {
@@ -478,10 +636,12 @@ mod tests {
             test_descriptor(),
         );
         slot.mode = SequencerChainMode::Layer;
+        slot.quantize = SequencerPitchQuantize::Raw;
+        slot.reset_mode = SequencerResetMode::Bar;
         slot.set_output_route(
             2,
             SequencerOutputTarget::Note {
-                mode: NoteCombineMode::Replace,
+                mode: NoteCombineMode::ChordTone,
             },
         );
         slot.params.defaults[0] = 8.0;
@@ -501,10 +661,12 @@ mod tests {
         assert_eq!(parsed.sequencer_slots[0].len(), 1);
         assert!(parsed.sequencer_slots[1].is_empty());
         assert_eq!(parsed.sequencer_slots[0][0].mode, SequencerChainMode::Layer);
+        assert_eq!(parsed.sequencer_slots[0][0].quantize, SequencerPitchQuantize::Raw);
+        assert_eq!(parsed.sequencer_slots[0][0].reset_mode, SequencerResetMode::Bar);
         assert_eq!(
             parsed.sequencer_slots[0][0].output_routes[1].target,
             SequencerOutputTarget::Note {
-                mode: NoteCombineMode::Replace
+                mode: NoteCombineMode::ChordTone
             }
         );
 

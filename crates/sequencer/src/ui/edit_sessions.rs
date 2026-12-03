@@ -49,6 +49,10 @@ pub(crate) enum ActiveDeleteTarget {
         track: usize,
         slot: usize,
     },
+    SequencerDevice {
+        track: usize,
+        slot: usize,
+    },
 }
 
 /// Which editing surface a dsp edit session uses
@@ -210,6 +214,10 @@ pub(super) struct InstrumentEditSession {
     /// The project was saved since `working_release` was cut, so a project
     /// file may pin it: the next Save cuts another.
     pub(super) project_saved_since_release: bool,
+    /// When `Some((track, seq_slot))`, this edit session targets a track's
+    /// pre-instrument Sequencer Device slot rather than the track's main
+    /// instrument engine (keeping the track's instrument/rack live underneath).
+    pub(super) sequencer_target: Option<(usize, usize)>,
 }
 
 impl InstrumentEditSession {
@@ -245,6 +253,7 @@ impl InstrumentEditSession {
             saved_draft_dir: None,
             working_release: None,
             project_saved_since_release: false,
+            sequencer_target: None,
         }
     }
 
@@ -286,6 +295,7 @@ impl InstrumentEditSession {
             saved_draft_dir: None,
             working_release: None,
             project_saved_since_release: false,
+            sequencer_target: None,
         }
     }
 }
@@ -1340,7 +1350,47 @@ pub(super) fn effect_patcher_buffer_source(buffer_name: &str, path: &Path) -> St
 }
 
 pub(super) const NEW_INSTRUMENT_DRAFT_NAME: &str = "new-instrument-draft/";
+pub(super) const NEW_SEQUENCER_DRAFT_NAME: &str = "Sequencers/new-sequencer-draft/";
 pub(super) const NEW_EFFECT_DRAFT_NAME: &str = "new-effect-draft/";
+
+pub(super) const NEW_SEQUENCER_STARTER_DSP: &str = r#";; Pre-instrument Sequencer Device starter (docs/sequencer-devices-spec.md)
+(def gate (in 1 @name gate))
+(def pitch (in 2 @name pitch))
+(def velocity (in 3 @name velocity))
+(def trigger (in 4 @name trigger))
+(def clock (in 5 @name clock))
+
+(param rate       @default 8.0 @min 0.5  @max 64.0 @unit hz @mod true @mod-mode additive)
+(param pitch_step @default 2.0 @min -12  @max 12   @unit st @mod true @mod-mode additive)
+(param decay      @default 0.35 @min 0.02 @max 2.0 @unit s  @mod true @mod-mode additive)
+
+(make-history prev_ramp)
+(make-history burst_env)
+(make-history hit_count)
+
+(def trig_on (gt trigger 0.5))
+(def ramp (phasor (mod rate) trigger))
+(def prev_r (read-history prev_ramp))
+(def _wr (write-history prev_ramp ramp))
+
+(def env_coef (exp (/ -6.907755 (* (max (mod decay) 0.005) (max samplerate 1.0)))))
+(def env_next (gswitch trig_on 1.0 (* (read-history burst_env) env_coef)))
+(def _we (write-history burst_env env_next))
+
+(def wrapped (* (lt (- ramp prev_r) -0.5) (gt env_next 0.05)))
+(def pulse (min (+ trig_on wrapped) 1.0))
+
+(def hits_next (gswitch trig_on 0.0 (+ (read-history hit_count) wrapped)))
+(def _wh (write-history hit_count hits_next))
+
+(def note_st (* hits_next (mod pitch_step)))
+(def vel_out (clip (* velocity (+ 0.25 (* 0.75 env_next))) 0.1 1.0))
+
+(out pulse    1 @modulator 1 @name trig @role trigger)
+(out note_st  2 @modulator 2 @name note @role note)
+(out vel_out  3 @modulator 3 @name vel  @role velocity)
+(out env_next 4 @modulator 4 @name env  @role mod)
+"#;
 
 pub(super) const NEW_INSTRUMENT_STARTER_DSP: &str = r#"(def gate (in 1 @name gate))
 (def pitch (in 2 @name pitch))
@@ -1569,7 +1619,8 @@ impl ActiveDeleteTarget {
             ActiveDeleteTarget::TrackSteps { .. } => "*sequencer*",
             ActiveDeleteTarget::FxEffect { .. }
             | ActiveDeleteTarget::RackEffect { .. }
-            | ActiveDeleteTarget::RackSlot { .. } => "*fx*",
+            | ActiveDeleteTarget::RackSlot { .. }
+            | ActiveDeleteTarget::SequencerDevice { .. } => "*fx*",
         }
     }
 }

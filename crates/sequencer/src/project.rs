@@ -2860,6 +2860,10 @@ pub struct ProjectSequencerSlot {
     pub kind: crate::sequencer::SequencerDeviceKind,
     #[serde(default)]
     pub mode: crate::sequencer::SequencerChainMode,
+    #[serde(default)]
+    pub quantize: crate::sequencer::SequencerPitchQuantize,
+    #[serde(default)]
+    pub reset_mode: crate::sequencer::SequencerResetMode,
     #[serde(default = "default_sequencer_slot_enabled")]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2872,6 +2876,8 @@ impl From<&crate::sequencer::SequencerSlotSnapshot> for ProjectSequencerSlot {
         Self {
             kind: slot.kind.clone(),
             mode: slot.mode,
+            quantize: slot.quantize,
+            reset_mode: slot.reset_mode,
             enabled: slot.enabled,
             output_routes: slot.output_routes.clone(),
             params: ProjectEffectSlot::from(&slot.params),
@@ -2895,6 +2901,8 @@ impl ProjectSequencerSlot {
             id: crate::sequencer::next_sequencer_slot_id(),
             kind: self.kind,
             mode: self.mode,
+            quantize: self.quantize,
+            reset_mode: self.reset_mode,
             enabled: self.enabled,
             output_routes: self.output_routes,
             params,

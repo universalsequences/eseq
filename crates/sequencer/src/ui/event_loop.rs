@@ -1787,12 +1787,16 @@ pub(crate) fn run_event_loop(
                 .expect("completed cancel restore must have pending state");
             let session = pending.session;
             match completed_cancel_restore {
-                Ok(result) => match app.apply_compiled_instrument_engine(
-                    session.engine_id,
-                    &session.name,
-                    &pending.persisted_source,
-                    result,
-                ) {
+                Ok(result) => match if let Some((seq_track, seq_slot)) = session.sequencer_target {
+                    app.apply_compiled_sequencer_slot(seq_track, seq_slot, &session.name, result)
+                } else {
+                    app.apply_compiled_instrument_engine(
+                        session.engine_id,
+                        &session.name,
+                        &pending.persisted_source,
+                        result,
+                    )
+                } {
                     Ok(()) => {
                         // A fork-cancel discards its draft only now that the
                         // original is audible again; a failed restore below
@@ -1982,13 +1986,29 @@ pub(crate) fn run_event_loop(
                             // presented value changes (a repeat failure).
                             editor.mark_needs_redraw();
                             match outcome.result {
-                                Ok(CompiledPreview { source, layout, result }) => match app.apply_compiled_instrument_engine(
-                                    session.engine_id,
-                                    &session.name,
-                                    &source,
-                                    result,
-                                ) {
+                                Ok(CompiledPreview { source, layout, result }) => {
+                                    let apply_result = if let Some((seq_track, seq_slot)) =
+                                        session.sequencer_target
+                                    {
+                                        app.apply_compiled_sequencer_slot(
+                                            seq_track,
+                                            seq_slot,
+                                            &session.name,
+                                            result,
+                                        )
+                                    } else {
+                                        app.apply_compiled_instrument_engine(
+                                            session.engine_id,
+                                            &session.name,
+                                            &source,
+                                            result,
+                                        )
+                                    };
+                                    match apply_result {
                                     Ok(()) => {
+                                        if session.sequencer_target.is_some() {
+                                            shared.fx_epoch.fetch_add(1, Ordering::Relaxed);
+                                        }
                                         session.last_valid_source = source;
                                         session.last_valid_layout = layout_override.or(layout);
                                         session.visible_revision_valid = true;
@@ -2010,6 +2030,7 @@ pub(crate) fn run_event_loop(
                                     Err(error) => {
                                         session.visible_revision_valid = false;
                                         editor_error(&mut editor, error);
+                                    }
                                     }
                                 },
                                 Err(error) => {

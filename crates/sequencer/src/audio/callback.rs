@@ -726,14 +726,14 @@ pub(super) fn render_audio_block(
             unsafe { live_expect_load_change(data.lg.0) };
             data.pending_accum_reset = [true; MAX_TRACKS];
             data.mod_triggers.clear_latches();
-            data.sequencer_stage.reset_for_transport();
+            data.sequencer_stage.reset_for_transport(&data.scheduler_snapshot);
         }
         if !playing && data.last_playing {
             data.scheduled_events.clear();
             clear_transport_countdown_events(data);
             data.mod_triggers.clear_latches();
             data.mod_triggers.clear_pending();
-            data.sequencer_stage.reset_for_transport();
+            data.sequencer_stage.reset_for_transport(&data.scheduler_snapshot);
         }
         data.last_playing = playing;
         data.last_pattern = pattern;
