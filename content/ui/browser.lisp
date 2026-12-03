@@ -113,6 +113,9 @@
         ;; Packages tab rows (instance-kinds spec §8.3); exported for the
         ;; host-command tests in src/ui/state_values/tests.rs.
         activate-package-item
+        set-package-filter
+        toggle-package-tag
+        clear-package-tags
         open-package-menu
         package-menu-actions
         select-package-menu-action)
@@ -151,10 +154,18 @@
           ;; Moves when a row's collection changes (the colors live in the
           ;; host's collections.json): read it to re-list.
           (collections-epoch 0)
-          ;; What heads the Packages tab's list, as a function of the search
-          ;; text (nil: nothing). ui/views.lisp puts the available panels
-          ;; there: what a package adds is what you place in a view.
-          (packages-top :any :default nil)
+          ;; What the Packages tab lists: "all", "modules", "panels" or "packages".
+          (package-filter "all")
+          ;; Selected tag filters in the Packages tab.
+          (package-tags (list))
+          ;; Sections of the Packages tab's "all" list folded shut ("modules",
+          ;; "panels", "packages").
+          (package-folds (list))
+          ;; Bumped when the user adds or removes a package/module tag so the
+          ;; listing reads `package_tags.json` again.
+          (package-tags-epoch 0)
+          ;; Panels provider set by ui/views.lisp: (dict :count fn :render fn).
+          (packages-panels :any :default nil)
           (revision 0)))
 
 ;; The Samples tab: the tag and origin filters, the filter drawers that are
@@ -245,7 +256,8 @@
   :key ()
   :state ((open false)
           (at :point :default nil)
-          (item :any :default nil)))
+          (item :any :default nil)
+          (all-tags :any :default '())))
 
 ;; The samples list header's ⋯ menu: what the list is ordered by.
 (def-kind sample-sort-menu
@@ -895,7 +907,10 @@
       (if (= browser-view.tab "audio-fx") (tree-key "audio-fx-tab-tree")
         (if (= browser-view.tab "midi-fx") (tree-key "midi-fx-tab-tree")
           (if (= browser-view.tab "presets") (tree-key "presets-tab-tree")
-            (if (= browser-view.tab "packages") (tree-key "packages-tab-tree")
+            (if (= browser-view.tab "packages")
+              (tree-key (if (= browser-view.package-filter "modules")
+                          "packages-modules-tree"
+                          "packages-tab-tree"))
               (tree-key "projects-tab-tree"))))))))))
 
 ;; COMPAT(eseq-0l17): eseq.view-kit/listed? with its arguments swapped,
@@ -1083,7 +1098,11 @@
       (if (= browser-view.tab "audio-fx") "Search audio effects..."
         (if (= browser-view.tab "midi-fx") "Search MIDI effects..."
           (if (= browser-view.tab "presets") "Search presets..."
-            (if (= browser-view.tab "packages") "Search packages..."
+            (if (= browser-view.tab "packages")
+              (if (= browser-view.package-filter "modules") "Search modules..."
+                (if (= browser-view.package-filter "panels") "Search panels..."
+                  (if (= browser-view.package-filter "packages") "Search packages..."
+                    "Search modules, panels, packages...")))
               "Search projects...")))))))))
 
 (def empty-message (message)
@@ -2601,9 +2620,21 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 (def instance-item? (item)
   (= (get item :kind) "instance"))
 
+(def join-tags (tags)
+  (if (or (= tags nil) (= (len tags) 0))
+    ""
+    (reduce (lambda (acc tag) (if (= acc "") tag (str acc ", " tag))) "" tags)))
+
+(def package-tags-suffix (item)
+  (let ((tags (get item :tags)))
+    (if (and tags (> (len tags) 0))
+      (str "  [" (join-tags tags) "]")
+      "")))
+
 (def describe-package-item (item)
   (let ((kind (get item :kind))
-        (label (get item :label)))
+        (label (get item :label))
+        (tags-text (package-tags-suffix item)))
     (if (= kind "module")
       (status (str (get item :module)
         (if (get item :attached?) "  (attached to project)" "")
@@ -2611,15 +2642,16 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
         (if (> (package-item-instance-count item) 0)
           (str "  " (package-item-instance-count item) " instance"
             (if (= (package-item-instance-count item) 1) "" "s"))
-          "")))
+          "")
+        tags-text))
       (if (= kind "instance")
         (status (str label ": " (get item :kind-id) " instance, owned by " (get item :owner)
           (if (get item :registered?) "" " (its package is not loaded)")))
         (if (= kind "package")
-          (status (str label " " (get item :detail)))
+          (status (str label " " (get item :detail) tags-text))
           (if (= kind "file")
-            (status (str label ": no (module ...) header, so it cannot be attached"))
-            (status (str label))))))))
+            (status (str label ": no (module ...) header, so it cannot be attached" tags-text))
+            (status (str label tags-text))))))))
 
 ;; `kind` is one of the row's :kinds. One read off an unattached module's
 ;; source has no :id yet; the host resolves it by :kind-name after attaching.
@@ -2688,13 +2720,15 @@ then creates the instance and opens its tab."
             (status "This file has no (module ...) header, so it cannot be attached")
             nil))))))
 
-(def open-package-menu (event)
+(def open-package-menu (event &optional (all-tags '()))
   (let ((item (get event :item)))
     (if (and (not (= item nil))
              (not (= (get item :kind) "header"))
-             (not (= (get item :kind) "folder")))
+             (or (not (= (get item :kind) "folder"))
+                 (not (= (get item :tag-key) nil))))
       (do
         (set! package-menu.item item)
+        (set! package-menu.all-tags (if all-tags all-tags (list)))
         (open-menu! package-menu event))
       nil)))
 
@@ -2785,30 +2819,52 @@ then creates the instance and opens its tab."
         (instance-bank-actions item)
         (list (package-action :delete-instance "delete" "Delete" nil :delete))))))
 
-;; Module row: `New <kind>` per kind first (attaching first if needed) --
+(def item-tag-actions (item)
+  (let ((tag-key (get item :tag-key))
+        (tags (let ((t (get item :tags))) (if t t (list)))))
+    (if (or (= tag-key nil) (= tag-key ""))
+      (list)
+      (append
+        (map (lambda (tag)
+               (dict :id :remove-tag
+                     :key (str "tag-" tag)
+                     :tag tag
+                     :label tag
+                     :checked true
+                     :icon nil
+                     :group :tags))
+          tags)
+        (list (package-action :add-tag "add-tag" "Add Tag…" :plus :tags))))))
+
+;; Module / package row: `New <kind>` per kind first (attaching first if needed) --
 ;; the reason a kind module is in the tree -- then Attach/Remove + Always
-;; Load, then the source actions, each section divided from the next.
+;; Load, then Tags (current tags checked to remove + Add Tag…), then the
+;; source actions, each section divided from the next.
 (def module-menu-actions (item)
   (append
     (append
-      (map (lambda (kind)
-             (dict :id :new-instance
-                   :key (str "new-" (get kind :name))
-                   :kind kind
-                   :label (str "New " (get kind :name))
-                   :icon :plus
-                   :group :create))
-        (package-item-kinds item))
-      (if (package-item-attachable? item)
-        (list
-          (if (get item :attached?)
-            (package-action :detach "detach" "Remove from Project" :unlink :load)
-            (package-action :attach "attach" "Attach to Project" :link :load))
-          (if (get item :always?)
-            (package-action :stop-always "stop-always" "Stop Always Loading" :bookmark :load)
-            (package-action :always "always" "Always Load" :bookmark :load)))
-        (list)))
-    (if (and (not (= (get item :path) nil)) (not (= (get item :kind) "package")))
+      (append
+        (map (lambda (kind)
+               (dict :id :new-instance
+                     :key (str "new-" (get kind :name))
+                     :kind kind
+                     :label (str "New " (get kind :name))
+                     :icon :plus
+                     :group :create))
+          (package-item-kinds item))
+        (if (package-item-attachable? item)
+          (list
+            (if (get item :attached?)
+              (package-action :detach "detach" "Remove from Project" :unlink :load)
+              (package-action :attach "attach" "Attach to Project" :link :load))
+            (if (get item :always?)
+              (package-action :stop-always "stop-always" "Stop Always Loading" :bookmark :load)
+              (package-action :always "always" "Always Load" :bookmark :load)))
+          (list)))
+      (item-tag-actions item))
+    (if (and (not (= (get item :path) nil))
+             (not (= (get item :kind) "package"))
+             (not (= (get item :kind) "folder")))
       (append
         (list (if (get item :read-only?)
                 (package-action :view "view" "View Source" :document :source)
@@ -2897,6 +2953,38 @@ then creates the instance and opens its tab."
                       (purge-unused-instances!)
                       nil)))))))))))
 
+(def apply-package-tag! (item tags-text)
+  (let ((tag-key (get item :tag-key))
+        (manifest-tags (let ((t (get item :manifest-tags))) (if t t (list)))))
+    (when (and tag-key (not (= tags-text "")))
+      (let ((added (seq-package-add-tag tag-key tags-text manifest-tags)))
+        (when (and added (> (len added) 0))
+          (set! browser-view.package-tags-epoch (+ browser-view.package-tags-epoch 1))
+          (status (str "Tagged " (get item :label) ": " (join-tags added))))))))
+
+(def remove-package-tag! (item tag)
+  (let ((tag-key (get item :tag-key))
+        (manifest-tags (let ((t (get item :manifest-tags))) (if t t (list)))))
+    (when tag-key
+      (when (seq-package-remove-tag tag-key tag manifest-tags)
+        (set! browser-view.package-tags-epoch (+ browser-view.package-tags-epoch 1))
+        (status (str "Removed tag '" tag "' from " (get item :label)))))))
+
+;; Prompt for a new tag (or comma-separated tags) on `item`, with existing tags
+;; not yet on `item` offered below as one-click actions.
+(def prompt-add-package-tag (item)
+  (let ((current (let ((t (get item :tags))) (if t t (list))))
+        (suggestions (filter (lambda (tag) (not (listed? tag current)))
+                       package-menu.all-tags)))
+    (palette-prompt "Add Tag"
+      :placeholder "tag name (or comma-separated)..."
+      :submit-label "Add Tag"
+      :on-submit (lambda (text) (apply-package-tag! item text))
+      :actions (map (lambda (tag)
+                      (dict :label tag
+                            :on-select (lambda () (apply-package-tag! item tag))))
+                 suggestions))))
+
 (def select-module-menu-action (item action)
   (let ((id (get action :id)))
     (if (= id :new-instance)
@@ -2910,12 +2998,16 @@ then creates the instance and opens its tab."
             (host-command "packages-always-load" (dict :module (get item :module)))
             (if (= id :stop-always)
               (host-command "packages-stop-always-load" (dict :module (get item :module)))
-              (if (= id :view)
-                (host-command "packages-open-source"
-                  (dict :path (get item :path) :read-only (get item :read-only?)))
-                (if (= id :copy)
-                  (host-command "packages-copy-to-local" (dict :path (get item :path)))
-                  nil)))))))))
+              (if (= id :add-tag)
+                (prompt-add-package-tag item)
+                (if (= id :remove-tag)
+                  (remove-package-tag! item (get action :tag))
+                  (if (= id :view)
+                    (host-command "packages-open-source"
+                      (dict :path (get item :path) :read-only (get item :read-only?)))
+                    (if (= id :copy)
+                      (host-command "packages-copy-to-local" (dict :path (get item :path)))
+                      nil)))))))))))
 
 (def select-package-menu-action (action)
   (let ((item package-menu.item))
@@ -2945,6 +3037,7 @@ then creates the instance and opens its tab."
         (menu-item (get action :label)
           :key (str "package-menu-" (get action :key))
           :icon (get action :icon)
+          :checked (if (get action :checked) true false)
           :on-select (lambda (event) (select-package-menu-action action)))))))
 
 (def begin-new-package ()
@@ -2991,47 +3084,176 @@ then creates the instance and opens its tab."
           :on-click |x y r| (cancel-new-package)
           :color :gray)))))
 
-;; Packages tab: everything importable, sectioned Local / Installed /
-;; Factory by `seq-package-tree` (src/ui/host_commands/packages.rs). It is
-;; sugar over the textual import record: attach writes the (import …) line
-;; into the project scratch, "Always Load" into ~/.eseq.d/init.lisp, and the
-;; check / bookmark glyphs read those files back. The C-x p text view
-;; drives the same host commands.
+;; Packages tab: high-order filters (All / Modules / Panels / Packages, mirroring
+;; the Sounds tab) plus tag filter chips. Modules are flat instantiable kinds
+;; (with active instances nested only when present); Panels are draggable view
+;; panels from `eseq.views`; Packages are loose/non-module packages (skins,
+;; sample packs, scripts, libraries) and local files.
+
+(def package-filters ()
+  (list (dict :name "all" :label "All" :flex 0.7)
+        (dict :name "modules" :label "Modules" :flex 1.1)
+        (dict :name "panels" :label "Panels" :flex 0.95)
+        (dict :name "packages" :label "Packages" :flex 1.25)))
+
+(def set-package-filter (name)
+  (when (not (= browser-view.package-filter name))
+    (set! browser-view.package-filter name)
+    (set! browser-view.package-tags (list))))
+
+(def package-filter-row ()
+  (box :key "package-filter-row" :width :fill :corner-radius 8 :padding 0.15
+    :background-color :transport-led-bg
+    (h-stack :width :fill :gap 0.12 :align :center
+      (each (package-filters) |f|
+        (let ((on (= browser-view.package-filter f.name)))
+          (box :key (str "package-filter-" f.name) :debug-name (str "package-filter-" f.name)
+            :flex f.flex :height 1.05 :corner-radius 6
+            :background-color (if on :buffer-tab-selected-bg '(rgba 0 0 0 0))
+            :on-click |x y r| (set-package-filter f.name)
+            (label f.label :font-size 9.5 :width :fill :height :fill :h-align :center :v-align :center
+              :color (if on :fg :fg-muted) :bg :transparent)))))))
+
+(def toggle-package-tag (tag)
+  (if (listed? tag browser-view.package-tags)
+    (set! browser-view.package-tags (list-remove browser-view.package-tags tag))
+    (set! browser-view.package-tags (append browser-view.package-tags (list tag)))))
+
+(def clear-package-tags ()
+  (set! browser-view.package-tags (list)))
+
+(def package-tag-chip (tag)
+  (let ((name (get tag :name))
+        (selected (get tag :selected)))
+    (button name
+      :key (str "package-tag-" name)
+      :debug-name (str "package-tag-" name)
+      :variant :ghost
+      :background-color (if selected :mixer-strip-selected-bg :mixer-control-bg)
+      :color (if selected :fg :dim)
+      :border-color (if selected :dim :none)
+      :height 0.9
+      :padding 0.65
+      :font-size 10.5
+      :corner-radius 6
+      :on-click |x y r| (toggle-package-tag name))))
+
+(def package-tag-filter-row (tags)
+  (if (= (len tags) 0)
+    (nothing)
+    (box :key "package-tag-filter" :width :fill :padding 0.18
+      (wrap :width :fill :gap 0.18 :row-gap 0.14 :align :center
+        (each (range 0 (len tags)) |i|
+          (package-tag-chip (nth tags i)))
+        (if (> (len browser-view.package-tags) 0)
+          (button "Clear"
+            :key "package-tags-clear"
+            :debug-name "package-tags-clear"
+            :variant :ghost
+            :background-color :transparent
+            :color :fg-muted
+            :border-color :none
+            :height 0.9
+            :padding 0.45
+            :font-size 10.0
+            :corner-radius 6
+            :on-click |x y r| (clear-package-tags))
+          (nothing))))))
+
+(def package-section-folded? (name) (listed? name browser-view.package-folds))
+
+(def package-section-title (name text count)
+  (box :key (str "package-section-" name) :debug-name (str "package-section-" name)
+    :width :fill :height 1.5
+    :on-click |x y r| (set! browser-view.package-folds
+                        (if (package-section-folded? name)
+                          (list-remove browser-view.package-folds name)
+                          (append browser-view.package-folds (list name))))
+    (h-stack :width :fill :height :fill :gap 0 :align :center
+      (box :width 0.8 :height 0)
+      (label (str text "  " count)
+        :font-size 9 :color :fg-muted :bg :transparent))))
+
+(def package-items-tree (key items all-tags)
+  (tree
+    :key key
+    :width :fill
+    :background-color :buffer-bg
+    :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
+    :items items
+    :font-size browser-row-font
+    :expand-all (or (not (= browser-view.search "")) (> (len browser-view.package-tags) 0))
+    :focusable true
+    ;; A module row with instances is a parent; its double-click
+    ;; still reaches `activate-package-item` (spec §8.3).
+    :activate-parents true
+    :on-select (lambda (item) (describe-package-item item))
+    :on-cursor-change (lambda (item) (describe-package-item item))
+    :on-activate (lambda (item) (activate-package-item item))
+    :on-right-click (lambda (event) (open-package-menu event all-tags))))
+
+(def packages-panel-count (search)
+  (let ((panels browser-view.packages-panels))
+    (if panels ((get panels :count) search) 0)))
+
+(def packages-panel-rows (search)
+  (let ((panels browser-view.packages-panels))
+    (if panels ((get panels :render) search) (nothing))))
 
 (def packages-tab-panel ()
-  (let ((items (bank-annotated-items (seq-package-tree browser-view.search project.instances))))
-    (v-stack :key "packages-tab-panel" :width :fill :gap 0.1 :flex 1
-      (if package-draft.open
-        (package-new-panel)
-        (box :width :fill :height 0))
-      (if (>= instance-rename.target 0)
-        (instance-rename-panel)
-        (box :width :fill :height 0))
-      (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
-        ;; One list: the panels (a section like Loaded, Local and the rest,
-        ;; narrowed by the same search), then the packages.
-        (scroll :key "packages-tab-scroll" :width :fill :flex 1
-          (v-stack :key "packages-tab-list" :width :fill :gap 0
-            (let ((top browser-view.packages-top))
-              (if top (top browser-view.search) (box :width :fill :height 0)))
-            (if (= (len items) 0)
-              (empty-message "No packages found.")
-            (tree
-              :key "packages-tab-tree"
-              :width :fill
-              :background-color :buffer-bg
-              :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
-              :items items
-              :font-size browser-row-font
-              :expand-all (not (= browser-view.search ""))
-              :focusable true
-              ;; A module row with instances is a parent; its double-click
-              ;; still reaches `activate-package-item` (spec §8.3).
-              :activate-parents true
-              :on-select (lambda (item) (describe-package-item item))
-              :on-cursor-change (lambda (item) (describe-package-item item))
-              :on-activate (lambda (item) (activate-package-item item))
-              :on-right-click (lambda (event) (open-package-menu event))))))))))
+  (do
+    browser-view.revision
+    browser-view.package-tags-epoch
+    (let ((which browser-view.package-filter)
+          (has-tags (> (len browser-view.package-tags) 0))
+          (listing (seq-package-browser browser-view.search project.instances which browser-view.package-tags)))
+      (let ((modules (bank-annotated-items (or (get listing :modules) (list))))
+            (module-count (or (get listing :module-count) 0))
+            (packages (bank-annotated-items (or (get listing :packages) (list))))
+            (package-count (or (get listing :package-count) 0))
+            (tags (or (get listing :tags) (list)))
+            (all-tags (or (get listing :all-tags) (list)))
+            ;; Panels carry no tags, so hide them while tag chips are active in All.
+            (panel-count (if (and (= which "all") has-tags) 0 (packages-panel-count browser-view.search))))
+        (v-stack :key "packages-tab-panel" :width :fill :gap 0.25 :flex 1
+          (if package-draft.open
+            (package-new-panel)
+            (box :width :fill :height 0))
+          (if (>= instance-rename.target 0)
+            (instance-rename-panel)
+            (box :width :fill :height 0))
+          (package-filter-row)
+          (package-tag-filter-row tags)
+          (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
+            (scroll :key "packages-tab-scroll" :width :fill :flex 1
+              (if (= which "modules")
+                (if (= (len modules) 0)
+                  (empty-message (if has-tags "No modules match these tags." "No modules found."))
+                  (package-items-tree "packages-modules-tree" modules all-tags))
+                (if (= which "panels")
+                  (if (= panel-count 0)
+                    (empty-message "No panels found.")
+                    (packages-panel-rows browser-view.search))
+                  (if (= which "packages")
+                    (if (= (len packages) 0)
+                      (empty-message (if has-tags "No packages match these tags." "No packages found."))
+                      (package-items-tree "packages-tab-tree" packages all-tags))
+                    ;; "all": collapsible sections matching the filter bar order.
+                    (if (and (= (len modules) 0) (= panel-count 0) (= (len packages) 0))
+                      (empty-message (if has-tags "Nothing matches these tags." "Nothing found."))
+                      (v-stack :key "packages-tab-list" :width :fill :gap 0
+                        (if (> (len modules) 0) (package-section-title "modules" "Modules" module-count) (nothing))
+                        (if (and (> (len modules) 0) (not (package-section-folded? "modules")))
+                          (package-items-tree "packages-modules-tree" modules all-tags)
+                          (nothing))
+                        (if (> panel-count 0) (package-section-title "panels" "Panels" panel-count) (nothing))
+                        (if (and (> panel-count 0) (not (package-section-folded? "panels")))
+                          (packages-panel-rows browser-view.search)
+                          (nothing))
+                        (if (> (len packages) 0) (package-section-title "packages" "Packages" package-count) (nothing))
+                        (if (and (> (len packages) 0) (not (package-section-folded? "packages")))
+                          (package-items-tree "packages-tab-tree" packages all-tags)
+                          (nothing))))))))))))))
 
 ;; A project row opens the project, or, with Peek on, shows it read-only
 ;; for controlled import (docs/rig-spec.md §8, `eseq.project-browser`).

@@ -262,3 +262,137 @@ fn views_rail_sidebar_is_flush_with_full_bleed_search_separator() {
         seq_only_rect.col
     );
 }
+
+/// The Packages tab provides high-order filters (`All | Modules | Panels |
+/// Packages`) plus tag filter chips, separates flat instantiable modules from
+/// loose packages (like skins/sample packs), and lays out with finite,
+/// nonzero geometry across every mode.
+#[test]
+fn packages_tab_filters_modules_panels_packages_and_tags_with_nonzero_layout() {
+    fn find_key<'a>(
+        node: &'a eseqlisp::layout::LayoutNode,
+        key: &str,
+    ) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        if node
+            .stable_key
+            .as_deref()
+            .is_some_and(|k| k == key || k.ends_with(&format!("/{key}")))
+        {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find_key(child, key))
+    }
+    fn tree_labels(node: &eseqlisp::layout::LayoutNode) -> Vec<String> {
+        let Some(Value::List(items)) = node.props.get("items") else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                let Value::Map(map) = &*item.borrow() else {
+                    return None;
+                };
+                match map.get("label").map(|v| v.borrow().clone()) {
+                    Some(Value::String(label)) => Some(label),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    let mut h = distro();
+    h.eval(
+        "(setopt eseq.seq-layout/views-rail true)
+         (eseq.browser/select-tab \"packages\")",
+    );
+    h.sync();
+    h.show_all();
+
+    let layout_of = |h: &mut Harness| {
+        let (tree, _) = h.buffer_tree("*samples*");
+        h.editor
+            .runtime_mut()
+            .layout_snapshot_for_tree_with_viewport(&tree, Some((28.0, 48.0)))
+            .expect("packages tab lays out")
+    };
+
+    // 1. Default "all" view: all 4 filter pills lay out with finite nonzero rects,
+    //    and Modules, Panels, and Packages sections are all present.
+    let layout = layout_of(&mut h);
+    for pill in [
+        "package-filter-all",
+        "package-filter-modules",
+        "package-filter-panels",
+        "package-filter-packages",
+    ] {
+        let node = find_key(&layout, pill).unwrap_or_else(|| panic!("missing {pill}"));
+        assert!(
+            node.rect.width.is_finite() && node.rect.width > 1.0 && node.rect.height > 0.5,
+            "{pill} must have finite nonzero rect, got {:?}",
+            node.rect
+        );
+    }
+    let mod_tree = find_key(&layout, "packages-modules-tree").expect("modules tree in All");
+    let pkg_tree = find_key(&layout, "packages-tab-tree").expect("packages tree in All");
+    let mod_labels = tree_labels(mod_tree);
+    let pkg_labels = tree_labels(pkg_tree);
+    assert!(
+        mod_labels.contains(&"neural".to_string())
+            && mod_labels.contains(&"cascade".to_string())
+            && mod_labels.contains(&"analyzer".to_string()),
+        "flat modules should list kind names directly: {mod_labels:?}"
+    );
+    assert!(
+        pkg_labels.contains(&"alez/lanes".to_string())
+            && !pkg_labels.contains(&"alez/neural".to_string()),
+        "packages should keep non-module packages separate from module packages: {pkg_labels:?}"
+    );
+
+    // 2. Modules filter + "sequencer" tag narrows to sequencer modules only.
+    h.eval("(eseq.browser/set-package-filter \"modules\")");
+    h.sync();
+    h.show_all();
+    let layout = layout_of(&mut h);
+    assert!(find_key(&layout, "packages-tab-tree").is_none());
+    let seq_chip = find_key(&layout, "package-tag-sequencer").expect("sequencer tag chip");
+    assert!(seq_chip.rect.width > 1.0 && seq_chip.rect.height > 0.4);
+
+    h.eval("(eseq.browser/toggle-package-tag \"sequencer\")");
+    h.sync();
+    h.show_all();
+    let layout = layout_of(&mut h);
+    let filtered_mods = tree_labels(find_key(&layout, "packages-modules-tree").unwrap());
+    assert!(filtered_mods.contains(&"neural".to_string()));
+    assert!(filtered_mods.contains(&"jaki".to_string()));
+    assert!(
+        !filtered_mods.contains(&"analyzer".to_string()),
+        "analyzer is not tagged sequencer: {filtered_mods:?}"
+    );
+
+    // 3. Switching to Panels clears tags, hides tag strip, and shows panels.
+    h.eval("(eseq.browser/set-package-filter \"panels\")");
+    h.sync();
+    h.show_all();
+    let layout = layout_of(&mut h);
+    assert!(find_key(&layout, "package-tag-filter").is_none());
+    assert!(find_key(&layout, "panel-tray").is_some());
+
+    // 4. Switching to Packages + "skins" tag narrows to skins (alez/lanes).
+    h.eval("(eseq.browser/set-package-filter \"packages\")");
+    h.sync();
+    h.show_all();
+    let layout = layout_of(&mut h);
+    let skins_chip = find_key(&layout, "package-tag-skins").expect("skins tag chip");
+    assert!(skins_chip.rect.width > 1.0 && skins_chip.rect.height > 0.4);
+
+    h.eval("(eseq.browser/toggle-package-tag \"skins\")");
+    h.sync();
+    h.show_all();
+    let layout = layout_of(&mut h);
+    let skin_pkgs = tree_labels(find_key(&layout, "packages-tab-tree").unwrap());
+    assert!(skin_pkgs.contains(&"alez/lanes".to_string()));
+    assert!(
+        !skin_pkgs.contains(&"universalsequences/factory-samples".to_string()),
+        "samples pack is not tagged skins: {skin_pkgs:?}"
+    );
+}

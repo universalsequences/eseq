@@ -1,5 +1,6 @@
 {
   "name": "alez/sig",
   "version": "1.0.0",
-  "entry": "alez.sig.surface"
+  "entry": "alez.sig.surface",
+  "tags": ["modulation", "library"]
 }

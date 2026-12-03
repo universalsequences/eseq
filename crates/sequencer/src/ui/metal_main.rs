@@ -19,6 +19,7 @@ mod natives;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod noui;
+mod package_tags;
 mod param_words;
 mod piano_roll;
 mod presented;

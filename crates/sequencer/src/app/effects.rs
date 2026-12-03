@@ -7281,6 +7281,7 @@ mod tests {
     fn register_routed_kind() {
         crate::lisp_host::register_kind(crate::lisp_host::KindDefinition {
             routes: vec![vec!["rows".to_string(), "*".to_string(), "route".to_string()]],
+            tags: Vec::new(),
             id: ROUTED_KIND.to_string(),
             name: "routed".to_string(),
             package: Some("test/routed".to_string()),

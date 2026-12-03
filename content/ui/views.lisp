@@ -1591,40 +1591,40 @@
               (if v (tab-menu-entries v) (list)))
             |entry| entry)))))
 
-;; The available panels, as the first section of the browser's Packages
-;; list (above Loaded, Local and the rest, and narrowed by the same search):
-;; the app's own, every module in the project, and the listed registered
-;; ones. Drag a row onto a view's tab, or onto a view's tiles, to
-;; add that panel there. With a search that matches none, the section goes.
-(def panel-tray (search)
+;; The available panels for the browser's Packages tab (the app's own, every
+;; module in the project, and the listed registered ones), narrowed by the same
+;; search. Drag a row onto a view's tab, or onto a view's tiles, to add that
+;; panel there. Exposed as a count + row-renderer pair so the Packages tab can
+;; give it a collapsible section header in "All" mode and show it directly in
+;; "Panels" mode.
+(def panel-tray-items (search)
   (do
    rail-revision
-   (let ((wanted (string-downcase search))
-         (rows (filter (lambda (v)
-                         (or (= search "")
-                             (string-contains? (string-downcase (view-label v)) wanted)))
-                 (append (panel-views) (instance-views)))))
-     (if (and (= (len rows) 0) (not (= search "")))
-       (box :width :fill :height 0)
-       (v-stack :key "panel-tray" :width :fill :gap 0.1
-        ;; The heading, set like the list's own section rows.
-        (h-stack :key "panel-tray-title" :width :fill :height 1.4 :align :center
-          (box :width 0.3 :height 1)
-          (label "Panels" :font-size 9 :color :fg-muted :bg :transparent)
-          (box :width 0 :flex 1 :height 1))
-        (v-stack :key "views-rail-panels" :width :fill :gap 0.1
-          (each rows |v| (view-tab v)))
-        (box :width :fill :height 0.3)
-        (context-menu :key "panel-tray-menu"
-          :is-open (if (and tab-menu-view tab-menu-in-tray) true false)
-          :anchor-col tab-menu-col
-          :anchor-row tab-menu-row
-          :on-close (lambda () (close-tab-menu))
-          (each (let ((v (if tab-menu-view (find-view tab-menu-view) nil)))
-                  (if v (tab-menu-entries v) (list)))
-                |entry| entry)))))))
+   (let ((wanted (string-downcase search)))
+     (filter (lambda (v)
+               (or (= search "")
+                   (string-contains? (string-downcase (view-label v)) wanted)))
+       (append (panel-views) (instance-views))))))
 
-(let ((b eseq.browser/browser-view)) (set! b.packages-top panel-tray))
+(def panel-tray-count (search)
+  (len (panel-tray-items search)))
+
+(def panel-tray-rows (search)
+  (let ((rows (panel-tray-items search)))
+    (v-stack :key "panel-tray" :width :fill :gap 0.1
+      (v-stack :key "views-rail-panels" :width :fill :gap 0.1
+        (each rows |v| (view-tab v)))
+      (context-menu :key "panel-tray-menu"
+        :is-open (if (and tab-menu-view tab-menu-in-tray) true false)
+        :anchor-col tab-menu-col
+        :anchor-row tab-menu-row
+        :on-close (lambda () (close-tab-menu))
+        (each (let ((v (if tab-menu-view (find-view tab-menu-view) nil)))
+                (if v (tab-menu-entries v) (list)))
+              |entry| entry)))))
+
+(let ((b eseq.browser/browser-view))
+  (set! b.packages-panels (dict :count panel-tray-count :render panel-tray-rows)))
 
 (effect-buffer "*views*"
   (views-rail-body))

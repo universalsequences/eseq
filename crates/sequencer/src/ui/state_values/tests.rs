@@ -2165,6 +2165,32 @@ use panel_kinds_seed::*;
             });
         editor
             .runtime_mut()
+            .register_native("seq-package-browser", |_args, _ctx| {
+                let empty = std::env::temp_dir().join("eseq-tests-no-such-packages-dir");
+                let tree = crate::host_commands::packages::build_package_tree(
+                    &empty,
+                    &eseqlisp::package::PackageCatalog::default(),
+                    &empty,
+                    "",
+                    "",
+                );
+                Ok(crate::values::map_value([
+                    ("modules", test_list(vec![])),
+                    ("module-count", Value::Number(0.0)),
+                    ("packages", crate::host_commands::packages::package_tree_to_value(&tree)),
+                    ("package-count", Value::Number(0.0)),
+                    ("tags", test_list(vec![])),
+                    ("all-tags", test_list(vec![])),
+                ]))
+            });
+        editor
+            .runtime_mut()
+            .register_native("seq-package-add-tag", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-package-remove-tag", |_args, _ctx| Ok(Value::Bool(false)));
+        editor
+            .runtime_mut()
             .register_native("seq-preset-tree", |_args, _ctx| Ok(test_list(vec![])));
         // The collection natives the Sounds tab reads: nothing is collected.
         editor
@@ -3200,7 +3226,7 @@ use panel_kinds_seed::*;
         let mut editor = browser_editor_on_instrument_tab();
         let listings = std::rc::Rc::new(std::cell::Cell::new(0));
         let counter = listings.clone();
-        editor.runtime_mut().register_native("seq-package-tree", move |_args, _ctx| {
+        editor.runtime_mut().register_native("seq-package-browser", move |_args, _ctx| {
             counter.set(counter.get() + 1);
             let empty = std::env::temp_dir().join("eseq-tests-no-such-packages-dir");
             let tree = crate::host_commands::packages::build_package_tree(
@@ -3210,7 +3236,14 @@ use panel_kinds_seed::*;
                 "",
                 "",
             );
-            Ok(crate::host_commands::packages::package_tree_to_value(&tree))
+            Ok(crate::values::map_value([
+                ("modules", test_list(vec![])),
+                ("module-count", Value::Number(0.0)),
+                ("packages", crate::host_commands::packages::package_tree_to_value(&tree)),
+                ("package-count", Value::Number(1.0)),
+                ("tags", test_list(vec![])),
+                ("all-tags", test_list(vec![])),
+            ]))
         });
         set_browser_view_field(&mut editor, "browser-view", "tab", r#""packages""#);
         editor.refresh_runtime_side_effects();
@@ -3265,7 +3298,16 @@ use panel_kinds_seed::*;
         let tree_items = items.clone();
         editor
             .runtime_mut()
-            .register_native("seq-package-tree", move |_args, _ctx| Ok(tree_items.clone()));
+            .register_native("seq-package-browser", move |_args, _ctx| {
+                Ok(crate::values::map_value([
+                    ("modules", test_list(vec![])),
+                    ("module-count", Value::Number(0.0)),
+                    ("packages", tree_items.clone()),
+                    ("package-count", Value::Number(1.0)),
+                    ("tags", test_list(vec![])),
+                    ("all-tags", test_list(vec![])),
+                ]))
+            });
         // Two drum racks (`(groups)`), the instances' move targets.
         {
             let rt = editor.runtime_mut();
@@ -13597,6 +13639,32 @@ use panel_kinds_seed::*;
                 );
                 Ok(crate::host_commands::packages::package_tree_to_value(&tree))
             });
+        editor
+            .runtime_mut()
+            .register_native("seq-package-browser", |_args, _ctx| {
+                let empty = std::env::temp_dir().join("eseq-tests-no-such-packages-dir");
+                let tree = crate::host_commands::packages::build_package_tree(
+                    &empty,
+                    &eseqlisp::package::PackageCatalog::default(),
+                    &empty,
+                    "",
+                    "",
+                );
+                Ok(crate::values::map_value([
+                    ("modules", test_list(vec![])),
+                    ("module-count", Value::Number(0.0)),
+                    ("packages", crate::host_commands::packages::package_tree_to_value(&tree)),
+                    ("package-count", Value::Number(0.0)),
+                    ("tags", test_list(vec![])),
+                    ("all-tags", test_list(vec![])),
+                ]))
+            });
+        editor
+            .runtime_mut()
+            .register_native("seq-package-add-tag", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-package-remove-tag", |_args, _ctx| Ok(Value::Bool(false)));
         editor
             .runtime_mut()
             .register_native("seq-preset-tree", |_args, _ctx| Ok(test_list(vec![])));

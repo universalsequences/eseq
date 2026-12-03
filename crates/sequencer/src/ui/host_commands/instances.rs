@@ -643,6 +643,7 @@ mod tests {
         sequencer::lisp_host::clear_kind_registry();
         sequencer::lisp_host::register_kind(sequencer::lisp_host::KindDefinition {
             routes: Vec::new(),
+            tags: Vec::new(),
             id: "scratch:tst".to_string(),
             name: "tst".to_string(),
             package: None,

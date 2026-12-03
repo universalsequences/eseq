@@ -2,6 +2,7 @@
   "name": "alez/wake",
   "version": "0.1.0",
   "entry": "alez.wake.kind",
+  "tags": ["sequencer", "p-lock"],
   "kinds": [
     { "name": "wake", "module": "alez.wake.kind" }
   ]
