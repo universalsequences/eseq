@@ -318,7 +318,12 @@ pub fn load_effect_ui_source(name: &str) -> io::Result<String> {
 }
 
 pub fn effect_source_path(name: &str) -> PathBuf {
-    effect_source_path_in_roots(&crate::app_paths::app_paths().effect_roots(), name)
+    let paths = crate::app_paths::app_paths();
+    effect_source_path_in_roots_with_fallback(
+        &paths.effect_roots(),
+        paths.dev_effect_fixtures_dir().as_deref(),
+        name,
+    )
 }
 
 fn exact_effect_source_in_root(root: &Path, logical: &str, trailing_slash: bool) -> Option<PathBuf> {
@@ -551,6 +556,14 @@ fn move_saved_effect_with_paths(
 }
 
 fn effect_source_path_in_roots(roots: &[ContentRoot], name: &str) -> PathBuf {
+    effect_source_path_in_roots_with_fallback(roots, None, name)
+}
+
+fn effect_source_path_in_roots_with_fallback(
+    roots: &[ContentRoot],
+    fallback_root: Option<&Path>,
+    name: &str,
+) -> PathBuf {
     if let Ok((Some(prefix), logical)) = parse_effect_id(name) {
         // Package effects never fall through to another tier.
         let Some(root) = package_effect_root(roots, &prefix) else {
@@ -583,14 +596,35 @@ fn effect_source_path_in_roots(roots: &[ContentRoot], name: &str) -> PathBuf {
             return path;
         }
     }
+    // Dev-only test fixture root resolves strictly behind factory and user tiers.
+    if let Some(fallback) = fallback_root {
+        if let Some(path) = exact_effect_source_in_root(fallback, logical, trailing_slash)
+            .or_else(|| unique_leaf_effect_source_in_root(fallback, logical))
+        {
+            return path;
+        }
+    }
     roots[0].path.join(format!("{name}.lisp"))
 }
 
 pub fn effect_ui_path(name: &str) -> PathBuf {
-    effect_ui_path_in_roots(&crate::app_paths::app_paths().effect_roots(), name)
+    let paths = crate::app_paths::app_paths();
+    effect_ui_path_in_roots_with_fallback(
+        &paths.effect_roots(),
+        paths.dev_effect_fixtures_dir().as_deref(),
+        name,
+    )
 }
 
 fn effect_ui_path_in_roots(roots: &[ContentRoot], name: &str) -> PathBuf {
+    effect_ui_path_in_roots_with_fallback(roots, None, name)
+}
+
+fn effect_ui_path_in_roots_with_fallback(
+    roots: &[ContentRoot],
+    fallback_root: Option<&Path>,
+    name: &str,
+) -> PathBuf {
     if let Ok((Some(prefix), logical)) = parse_effect_id(name) {
         let relative = Path::new(logical).join("ui.lisp");
         return match package_effect_root(roots, &prefix) {
@@ -607,7 +641,7 @@ fn effect_ui_path_in_roots(roots: &[ContentRoot], name: &str) -> PathBuf {
     {
         return found;
     }
-    let resolved_source = effect_source_path_in_roots(roots, name);
+    let resolved_source = effect_source_path_in_roots_with_fallback(roots, fallback_root, name);
     if resolved_source.file_name().and_then(|file| file.to_str()) == Some("dsp.lisp") {
         let sibling_ui = resolved_source.with_file_name("ui.lisp");
         if sibling_ui.exists() {

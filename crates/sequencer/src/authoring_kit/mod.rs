@@ -215,7 +215,7 @@ mod tests {
         ] {
             assert!(paths.instruments_dir().join(example).join("dsp.lisp").is_file(), "{example}");
         }
-        for example in ["stereo-tremolo", "dimension-d-chorus", "lexilush"] {
+        for example in ["Beads"] {
             assert!(paths.effects_dir().join(example).join("ui.lisp").is_file(), "{example}");
         }
         for example in ["alez.jaki/src/kind.lisp", "alez.jaki/src/doc.lisp"] {

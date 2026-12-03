@@ -8,7 +8,9 @@ fn instruments_root() -> PathBuf {
 }
 
 fn effects_root() -> PathBuf {
-    crate::app_paths::app_paths().effects_dir()
+    crate::app_paths::app_paths()
+        .dev_effect_fixtures_dir()
+        .expect("dev layout has the effect fixture tree")
 }
 
 /// Scratch dir under the system temp root. Tests must never write into the

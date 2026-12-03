@@ -16460,7 +16460,10 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
 
     #[test]
     fn spectral_cumsum_soothe_amount_zero_full_wet_preserves_stereo_energy() {
-        let path = crate::app_paths::app_paths().effects_dir().join("spectral-cumsum-soothe/dsp.lisp");
+        let path = crate::app_paths::app_paths()
+            .dev_effect_fixtures_dir()
+            .expect("dev effect fixtures")
+            .join("spectral-cumsum-soothe/dsp.lisp");
         let source = std::fs::read_to_string(&path).expect("read spectral cumsum soothe effect");
         let asset_base = path.parent();
         let compiled = super::compile_and_load_with_asset_base(&source, 44_100, asset_base)
@@ -16506,21 +16509,23 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
     #[test]
     fn spectral_cumsum_soothe_is_listed_and_ui_validates() {
         let effect_name = "spectral-cumsum-soothe";
-        let listed = super::list_saved_effects();
+        let resolved = super::effect_source_path(effect_name);
         assert!(
-            listed.iter().any(|name| name == effect_name),
-            "effect picker list should include {effect_name:?}; listed={listed:?}"
+            resolved.is_file(),
+            "effect resolver should find {effect_name:?}; resolved={}",
+            resolved.display()
         );
 
-        let path = crate::app_paths::app_paths().effects_dir().join("spectral-cumsum-soothe/dsp.lisp");
+        let fixtures = crate::app_paths::app_paths()
+            .dev_effect_fixtures_dir()
+            .expect("dev effect fixtures");
+        let path = fixtures.join("spectral-cumsum-soothe/dsp.lisp");
         let source = std::fs::read_to_string(&path).expect("read spectral cumsum soothe effect");
         let asset_base = path.parent();
         let compiled = super::compile_and_load_with_asset_base(&source, 44_100, asset_base)
             .expect("effect should compile");
-        let ui_source = std::fs::read_to_string(
-            crate::app_paths::app_paths().effects_dir().join("spectral-cumsum-soothe/ui.lisp"),
-        )
-        .expect("read spectral cumsum soothe ui");
+        let ui_source = std::fs::read_to_string(fixtures.join("spectral-cumsum-soothe/ui.lisp"))
+            .expect("read spectral cumsum soothe ui");
         crate::agent::ui_validate::validate_effect_ui_source(&ui_source, &compiled.manifest)
             .expect("effect ui should validate");
     }
@@ -16528,28 +16533,33 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
     #[test]
     fn spectral_notch_phaser_is_listed_and_ui_validates() {
         let effect_name = "spectral-notch-phaser";
-        let listed = super::list_saved_effects();
+        let resolved = super::effect_source_path(effect_name);
         assert!(
-            listed.iter().any(|name| name == effect_name),
-            "effect picker list should include {effect_name:?}; listed={listed:?}"
+            resolved.is_file(),
+            "effect resolver should find {effect_name:?}; resolved={}",
+            resolved.display()
         );
 
-        let path = crate::app_paths::app_paths().effects_dir().join("spectral-notch-phaser/dsp.lisp");
+        let fixtures = crate::app_paths::app_paths()
+            .dev_effect_fixtures_dir()
+            .expect("dev effect fixtures");
+        let path = fixtures.join("spectral-notch-phaser/dsp.lisp");
         let source = std::fs::read_to_string(&path).expect("read spectral notch phaser effect");
         let asset_base = path.parent();
         let compiled = super::compile_and_load_with_asset_base(&source, 44_100, asset_base)
             .expect("effect should compile");
-        let ui_source = std::fs::read_to_string(
-            crate::app_paths::app_paths().effects_dir().join("spectral-notch-phaser/ui.lisp"),
-        )
-        .expect("read spectral notch phaser ui");
+        let ui_source = std::fs::read_to_string(fixtures.join("spectral-notch-phaser/ui.lisp"))
+            .expect("read spectral notch phaser ui");
         crate::agent::ui_validate::validate_effect_ui_source(&ui_source, &compiled.manifest)
             .expect("effect ui should validate");
     }
 
     #[test]
     fn spectral_notch_phaser_depth_changes_signal() {
-        let path = crate::app_paths::app_paths().effects_dir().join("spectral-notch-phaser/dsp.lisp");
+        let path = crate::app_paths::app_paths()
+            .dev_effect_fixtures_dir()
+            .expect("dev effect fixtures")
+            .join("spectral-notch-phaser/dsp.lisp");
         let source = std::fs::read_to_string(&path).expect("read spectral notch phaser effect");
         let asset_base = path.parent();
         let compiled = super::compile_and_load_with_asset_base(&source, 44_100, asset_base)

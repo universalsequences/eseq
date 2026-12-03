@@ -263,13 +263,17 @@ impl AgentToolRegistry {
         }
     }
 
-    pub fn read_example(&self, name: &str) -> Result<ToolResult, String> {
+    pub fn read_example(&self, name: &str, kind: ExampleKind) -> Result<ToolResult, String> {
         let name = name.trim();
         let live_examples = self.live_examples()?;
         let example = live_examples
             .iter()
-            .find(|example| example.name == name)
-            .ok_or_else(|| format!("No example named '{name}'."))?;
+            .find(|example| kind.matches(&example.kind) && example.name == name)
+            .ok_or_else(|| match kind {
+                ExampleKind::Any => format!("No example named '{name}'."),
+                ExampleKind::Instrument => format!("No instrument example named '{name}'."),
+                ExampleKind::Effect => format!("No effect example named '{name}'."),
+            })?;
 
         let path = Path::new(&example.path);
         let source = std::fs::read_to_string(path)
@@ -580,7 +584,9 @@ mod tests {
     #[test]
     fn read_example_loads_source() {
         let tools = AgentToolRegistry::load_default().expect("load tools");
-        let result = tools.read_example("prophet-5").expect("read example");
+        let result = tools
+            .read_example("prophet-5", ExampleKind::Any)
+            .expect("read example");
         assert!(result.content.contains("(param"));
     }
 
@@ -588,12 +594,12 @@ mod tests {
     fn effect_examples_are_named_by_folder_and_include_ui() {
         let tools = AgentToolRegistry::load_default().expect("load tools");
         let listed = tools.list_examples(ExampleKind::Effect, 200);
-        assert!(listed.content.contains("stereo-tremolo (effect)"));
+        assert!(listed.content.contains("Beads (effect)"));
         assert!(!listed.content.contains("ui (effect)"));
         assert!(!listed.content.contains("dsp (effect)"));
 
         let result = tools
-            .read_example("stereo-tremolo")
+            .read_example("Beads", ExampleKind::Effect)
             .expect("read effect example");
         assert!(result.content.contains("[dsp.lisp]"));
         assert!(result.content.contains("[ui.lisp]"));
@@ -604,10 +610,10 @@ mod tests {
     fn read_patch_source_supports_folder_style_effects() {
         let tools = AgentToolRegistry::load_default().expect("load tools");
         let result = tools
-            .read_patch_source(ExampleKind::Effect, "dualdelaymod")
+            .read_patch_source(ExampleKind::Effect, "Beads")
             .expect("read folder effect");
         assert!(result.content.contains("[dsp.lisp]"));
         assert!(result.content.contains("[ui.lisp]"));
-        assert!(result.content.contains("ui-lego-column-2"));
+        assert!(result.content.contains("ui-lego-"));
     }
 }

@@ -773,6 +773,20 @@ impl AppPaths {
         }
     }
 
+    /// Pre-curation factory effects kept as checked-in test fixtures when the
+    /// shipped factory set was narrowed to curated effects. Dev-only: tests
+    /// and dev projects still resolve these behind both the factory and user
+    /// tiers, and the browser never lists them. Release layouts have no such
+    /// root.
+    pub fn dev_effect_fixtures_dir(&self) -> Option<PathBuf> {
+        match self {
+            AppPaths::Dev { sequencer_dir, .. } => {
+                Some(sequencer_dir.join("tests/fixtures/effects"))
+            }
+            AppPaths::Release { .. } => None,
+        }
+    }
+
     /// Content roots that host-UI asset reads (`asset-metadata`, viewer
     /// `:file` props) try, in order, for content-root-relative spellings such
     /// as `instruments/<name>/waves/bank.json`: the factory content root, then

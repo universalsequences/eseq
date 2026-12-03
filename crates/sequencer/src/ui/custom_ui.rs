@@ -121,7 +121,7 @@ fn transform_audio_fx_ui_expr(expr: &eseqlisp::parser::Expression) -> String {
 /// alone.
 fn effect_ui_function_source(fn_name: &str, kind: &str, name_literal: &str, body: &str) -> String {
     let globals = format!(
-        "(set! {kind}-ui-current-fx fx) (set! {kind}-ui-current-name {name_literal}) (set! custom-ui-current-kind \"{kind}\")"
+        "(set! {kind}-ui-current-fx fx) (set! {kind}-ui-current-name (if (get fx :name) (get fx :name) {name_literal})) (set! custom-ui-current-kind \"{kind}\")"
     );
     format!(
         "\n(def {fn_name} (fx) (do {globals} (subtree :key (str \"custom-ui-body-\" (eseq.effects.custom-ui-runtime/custom-ui-scope-name) \"-\" (get fx :track-idx) \"-\" (get fx :rack-slot)) (do {globals} (set! custom-ui-selected-section (eseq.effects.custom-ui-sections/custom-ui-selected-section-for-current-scope)) {body}))))\n"
@@ -550,32 +550,57 @@ pub(crate) fn build_custom_audio_fx_ui_source_with_overlay(
         }
     }
 
-    let mut ui_sources = Vec::new();
-    for root in sequencer::app_paths::app_paths().effect_roots() {
+    let mut primary_sources = Vec::new();
+    let paths = sequencer::app_paths::app_paths();
+    for root in paths.effect_roots() {
         // Library effects keep their bare names; package effects carry their
         // `pkg:author.name/` qualifier, which is the name the graph binds.
         let prefix = if root.tier.is_package() { root.tier.id_prefix() } else { String::new() };
-        collect(&root.path, &root.path, &prefix, &mut ui_sources);
+        collect(&root.path, &root.path, &prefix, &mut primary_sources);
     }
 
     if let Some((fx_name, ui_path, src)) = overlay {
-        if let Some(existing) = ui_sources.iter_mut().find(|(name, _, _)| name == &fx_name) {
+        if let Some(existing) = primary_sources
+            .iter_mut()
+            .find(|(name, _, _)| name.trim_end_matches('/') == fx_name.trim_end_matches('/'))
+        {
             *existing = (fx_name, ui_path, src);
         } else {
-            ui_sources.push((fx_name, ui_path, src));
+            primary_sources.push((fx_name, ui_path, src));
         }
     }
 
+    let mut exact_primary_names: BTreeSet<String> = BTreeSet::new();
     let mut leaf_name_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
-    for (fx_name, _, _) in &ui_sources {
+    for (fx_name, _, _) in &primary_sources {
         let normalized = fx_name.trim_end_matches('/');
+        exact_primary_names.insert(normalized.to_string());
         if !normalized.contains(':') {
             if let Some(leaf) = normalized.rsplit('/').next().filter(|s| !s.is_empty()) {
                 *leaf_name_counts.entry(leaf.to_string()).or_insert(0) += 1;
             }
         }
     }
+
+    // Dev-only test fixtures act strictly as a fallback when no factory/user/package
+    // effect already claims the same exact name or unique leaf alias. Keeping them
+    // out of `leaf_name_counts` prevents a fixture copy from suppressing a moved
+    // user effect's leaf alias or emitting duplicate `defwidget` definitions.
+    let mut ui_sources = Vec::new();
+    if let Some(fixtures) = paths.dev_effect_fixtures_dir() {
+        let mut fixture_sources = Vec::new();
+        collect(&fixtures, &fixtures, "", &mut fixture_sources);
+        for entry in fixture_sources {
+            let normalized = entry.0.trim_end_matches('/');
+            let claimed_by_primary = exact_primary_names.contains(normalized)
+                || leaf_name_counts.get(normalized).copied() == Some(1);
+            if !claimed_by_primary {
+                ui_sources.push(entry);
+            }
+        }
+    }
+    ui_sources.extend(primary_sources);
 
     let mut functions = String::new();
     let mut dispatch = "false".to_string();

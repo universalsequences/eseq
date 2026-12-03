@@ -60,8 +60,7 @@ check the name isn't already taken.
      simple drum, the one-shot recipe in the instrument rules is a better
      start)
    - physical models: `{{FACTORY_INSTRUMENTS}}/Physical Models/PM Flute/dsp.lisp`
-   - effects with standard panels: `{{FACTORY_EFFECTS}}/stereo-tremolo/`,
-     `{{FACTORY_EFFECTS}}/lexilush/`
+   - effects: `{{FACTORY_EFFECTS}}/Beads/`
 
    Factory instrument panels use bespoke surface modules. For your own panels,
    use the lego helpers shown in the rules files instead. Some older factory

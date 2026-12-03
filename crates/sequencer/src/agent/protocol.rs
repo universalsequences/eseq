@@ -117,7 +117,13 @@ impl AgentToolRuntime {
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "name": { "type": "string", "description": "Indexed example name, e.g. prophet-5." }
+                        "name": { "type": "string", "description": "Indexed example name, e.g. prophet-5." },
+                        "kind": {
+                            "type": "string",
+                            "enum": ["any", "instrument", "effect"],
+                            "default": "any",
+                            "description": "Optional example kind to disambiguate when an instrument and effect share a name."
+                        }
                     },
                     "required": ["name"]
                 }),
@@ -496,7 +502,8 @@ impl AgentToolRuntime {
 
     fn execute_read_example(&self, arguments: &Value) -> Result<ToolResult, String> {
         let name = required_string(arguments, "name")?;
-        self.registry.read_example(name)
+        let kind = optional_kind(arguments, "kind")?.unwrap_or(ExampleKind::Any);
+        self.registry.read_example(name, kind)
     }
 
     fn execute_read_patch_source(&self, arguments: &Value) -> Result<ToolResult, String> {
