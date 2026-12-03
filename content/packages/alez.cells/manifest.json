@@ -1,0 +1,9 @@
+{
+  "name": "alez/cells",
+  "version": "0.1.0",
+  "entry": "alez.cells.kind",
+  "tags": ["sequencer", "p-lock"],
+  "kinds": [
+    { "name": "cells", "module": "alez.cells.kind" }
+  ]
+}

@@ -55,12 +55,24 @@ fn get_tree_state(widget_id: u64) -> TreeState {
 fn set_tree_state(widget_id: u64, state: TreeState) {
     // Always sync LAST_EXPANDED so measure() picks up the latest state
     update_last_known_expanded(widget_id, &state.expanded);
-    let changed = TREE_STATES.with(|s| {
+    let (changed, expanded_changed) = TREE_STATES.with(|s| {
         let mut states = s.borrow_mut();
-        if states.get(&widget_id) == Some(&state) { return false; }
-        states.insert(widget_id, state);
-        true
+        if let Some(old) = states.get(&widget_id) {
+            if old == &state {
+                return (false, false);
+            }
+            let expanded_changed = old.expanded != state.expanded;
+            states.insert(widget_id, state);
+            (true, expanded_changed)
+        } else {
+            let expanded_changed = !state.expanded.is_empty();
+            states.insert(widget_id, state);
+            (true, expanded_changed)
+        }
     });
+    if expanded_changed {
+        super::bump_widget_layout_state_generation();
+    }
     if changed { super::bump_widget_state_revision(widget_id); }
 }
 
@@ -207,6 +219,7 @@ fn list_icon_fill(icon: f32) -> [f32; 4] {
         12 => theme::ACCENT(),
         13 => theme::LIST_ICON_PRESET(),
         14 => theme::RED(),
+        27 => theme::LIST_ICON_MIDI_FX(),
         _ => theme::LIST_ICON_MISC(),
     };
     color.to_rgba()
@@ -242,6 +255,82 @@ fn item_identity(item: &Value, label: &str) -> String {
         }
     }
     format!("label:{label}")
+}
+
+fn item_has_visible_label(item: &Value) -> bool {
+    match item {
+        Value::String(_) => true,
+        Value::Map(map) => map.contains_key("label"),
+        Value::List(list) => {
+            let mut i = 0;
+            while i + 1 < list.len() {
+                if matches!(&*list[i].borrow(), Value::Keyword(k) if k == "label") {
+                    return true;
+                }
+                i += 2;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn item_non_empty_children_cell(item: &Value) -> Option<Rc<RefCell<Value>>> {
+    let cell = match item {
+        Value::Map(map) => map.get("children").cloned(),
+        Value::List(list) => {
+            let mut i = 0;
+            let mut found = None;
+            while i + 1 < list.len() {
+                if matches!(&*list[i].borrow(), Value::Keyword(k) if k == "children") {
+                    found = Some(Rc::clone(&list[i + 1]));
+                    break;
+                }
+                i += 2;
+            }
+            found
+        }
+        _ => None,
+    }?;
+    let has_children = matches!(&*cell.borrow(), Value::List(l) if !l.is_empty());
+    has_children.then_some(cell)
+}
+
+/// Count visible rows without allocating `TreeRow`s. Flat leaves touch only
+/// map lookups, so measuring a 2,000-row browser list does zero heap work.
+fn count_flattened_items(
+    items: &Value,
+    parent_id_path: &[String],
+    expanded: &HashSet<NodeIdPath>,
+    expand_all: bool,
+) -> usize {
+    let Value::List(list) = items else { return 0 };
+    let mut count = 0usize;
+    for item_rc in list {
+        let item = item_rc.borrow();
+        if !item_has_visible_label(&item) {
+            continue;
+        }
+        count += 1;
+        let Some(children_cell) = item_non_empty_children_cell(&item) else {
+            continue;
+        };
+        let auto_expand = expand_all && item_bool_field(&item, "auto-expand", true);
+        let label = match get_item_field(&item, "label") {
+            Some(Value::String(s)) => s,
+            Some(other) => crate::vm::format_lisp_value(&other),
+            None => match &*item {
+                Value::String(s) => s.clone(),
+                _ => continue,
+            },
+        };
+        let mut id_path = parent_id_path.to_vec();
+        id_path.push(item_identity(&item, &label));
+        if auto_expand || expanded.contains(&id_path) {
+            count += count_flattened_items(&children_cell.borrow(), &id_path, expanded, expand_all);
+        }
+    }
+    count
 }
 
 /// Walk nested items, producing a flat list of visible rows.
@@ -296,7 +385,10 @@ fn flatten_items_inner(
         let mut id_path = parent_id_path.to_vec();
         id_path.push(item_identity(&item, &label));
 
-        let is_expanded = has_children && (expand_all || expanded.contains(&id_path));
+        // `:auto-expand false` keeps a row closed under `:expand-all` (a
+        // search) until the user opens it.
+        let auto_expand = expand_all && item_bool_field(&item, "auto-expand", true);
+        let is_expanded = has_children && (auto_expand || expanded.contains(&id_path));
         rows.push(TreeRow {
             depth,
             label,
@@ -666,6 +758,18 @@ fn row_is_interactive(row: &TreeRow) -> bool {
     !row.is_header
 }
 
+/// `:activate-parent true`: a row with children that is still an item of
+/// its own (an instrument above its presets). It drags, Enter and
+/// double-click activate it, and only a click on its chevron expands it.
+fn row_is_item_parent(row: &TreeRow) -> bool {
+    row.has_children && item_bool_field(&row.item_value, "activate-parent", false)
+}
+
+/// Rows with children that act only as folders.
+fn row_is_folder(row: &TreeRow) -> bool {
+    row.has_children && !row_is_item_parent(row)
+}
+
 fn first_interactive_row(rows: &[TreeRow]) -> Option<usize> {
     rows.iter().position(row_is_interactive)
 }
@@ -862,6 +966,8 @@ pub static TREE_WIDGET: TreeWidget = TreeWidget;
 pub static TREE_ROW_BG_WIDGET: TreeRowBgWidget = TreeRowBgWidget;
 
 const INDENT_CELLS: f32 = 1.5;
+/// Width of a row's disclosure chevron hit zone, from its indent.
+const CHEVRON_HIT_CELLS: f32 = 2.0;
 const LABEL_APPROX_CHAR_WIDTH: f32 = 0.62;
 const DETAIL_APPROX_CHAR_WIDTH: f32 = 0.52;
 const LABEL_DETAIL_GAP: f32 = 1.2;
@@ -928,7 +1034,10 @@ file list, a preset library. :items is a list of items, each a map or plist with
 colour chip) or :kind \"header\" (a section label that cannot be clicked); a bare \
 string is a label. Rows are :row-height tall (default 1.25, at least 1). The tree \
 keeps folder open state itself, keyed by each item's :path, :folder, :name or label; \
-:expand-all true opens everything (for a search filter). Every row callback receives \
+:expand-all true opens everything (for a search filter) except items with :auto-expand \
+false. An item with children and :activate-parent true is an item as well as a \
+folder (an instrument above its presets): it drags, double-click and Enter activate \
+it, and only a click on its chevron opens it. Every row callback receives \
 the item as a map: :on-select on clicking a leaf, :on-toggle on clicking a folder \
 (which also toggles it), :on-activate on double-click or Enter on a leaf (folders \
 too with :activate-parents true), :on-modified-activate on Cmd, Shift or Ctrl+Enter, \
@@ -1024,7 +1133,6 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
         // widget_id isn't available during measure, but stable widget IDs are.
         // Use the tree-local cached expansion set so sibling trees do not
         // contaminate each other's measured content height.
-        let mut rows = Vec::new();
         let mut expanded = get_last_known_expanded(tree_state_key_from_value(node));
         if !expand_all
             && let Some((_, field, needle)) = external_selection_key_from_value(node)
@@ -1032,7 +1140,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
         {
             expanded.extend(ancestor_paths(&id_path));
         }
-        flatten_items(&items, 0, &[], &expanded, expand_all, &mut rows);
+        let row_count = count_flattened_items(&items, &[], &expanded, expand_all);
 
         let rh = row_height_from_value(node);
 
@@ -1047,7 +1155,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
             });
         let height = get_prop_num(node, "height")
             .map(f64_to_f32)
-            .unwrap_or(rows.len() as f32 * rh);
+            .unwrap_or(row_count as f32 * rh);
 
         Some(Size { width, height })
     }
@@ -1194,7 +1302,11 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
             return MouseEventOutcome::Consume;
         }
 
-        if row.has_children {
+        let on_chevron = {
+            let x = _local_col - node.rect.col - row.depth as f32 * INDENT_CELLS;
+            (0.0..CHEVRON_HIT_CELLS).contains(&x)
+        };
+        if row_is_folder(row) || (row.has_children && on_chevron) {
             toggle_expand(&mut state, &row.id_path);
             set_cursor_row(&mut state, &rows, row_idx);
             state.cursor_view_active = true;
@@ -1233,7 +1345,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
         let row_relative = super::scroll::event_content_row(local_row) - node.rect.row;
         let row_idx = (row_relative / rh).floor() as usize;
         let row = rows.get(row_idx)?;
-        if row.has_children || !row.draggable {
+        if row_is_folder(row) || !row.draggable {
             return None;
         }
         let drag_type = item_string_field(&row.item_value, "drag-type").unwrap_or(drag_type);
@@ -1339,7 +1451,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
             }
             KeyCode::Enter => {
                 let row = &rows[state.cursor_row.min(rows.len() - 1)];
-                if row.has_children {
+                if row_is_folder(row) {
                     toggle_expand(&mut state, &row.id_path);
                     state.cursor_view_active = true;
                     set_tree_state(widget_key, state);
@@ -1390,7 +1502,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
         if !row_is_interactive(row) {
             return None;
         }
-        if row.has_children && !activate_parents(&node.props) {
+        if row_is_folder(row) && !activate_parents(&node.props) {
             return None;
         }
         set_cursor_row(&mut state, &rows, row_idx);
@@ -1623,7 +1735,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
             };
             let fg = if row.is_header {
                 theme::FG_MUTED()
-            } else if row.has_children {
+            } else if row_is_folder(row) {
                 folder_fg
             } else {
                 file_fg
@@ -2343,5 +2455,29 @@ mod expansion_identity_tests {
         let mut rows = Vec::new();
         flatten_items(&items, 0, &[], &expanded, false, &mut rows);
         assert_eq!(open_folders(&rows), vec!["factory".to_string()]);
+    }
+
+    #[test]
+    fn count_flattened_items_matches_flatten_items_for_nested_and_flat_trees() {
+        let nested = list(library());
+        for expand_all in [false, true] {
+            let mut empty = HashSet::new();
+            let mut rows = Vec::new();
+            flatten_items(&nested, 0, &[], &empty, expand_all, &mut rows);
+            assert_eq!(count_flattened_items(&nested, &[], &empty, expand_all), rows.len());
+
+            if let Some((_, id_path)) = find_item_path_by_field(&nested, "label", "digiwave", &[], &[]) {
+                empty.extend(ancestor_paths(&id_path));
+                rows.clear();
+                flatten_items(&nested, 0, &[], &empty, expand_all, &mut rows);
+                assert_eq!(count_flattened_items(&nested, &[], &empty, expand_all), rows.len());
+            }
+        }
+
+        // Large flat list (like the 2,000-row sample browser).
+        let flat = list((0..2000).map(|i| item(&format!("Sample {i}"), "sample", vec![])).collect());
+        let empty = HashSet::new();
+        assert_eq!(count_flattened_items(&flat, &[], &empty, true), 2000);
+        assert_eq!(count_flattened_items(&flat, &[], &empty, false), 2000);
     }
 }

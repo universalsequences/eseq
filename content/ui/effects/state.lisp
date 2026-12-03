@@ -21,7 +21,10 @@
         rack-panel-slot-list-open
         rack-panel-selected-chain-open
         rack-panel-macros-open
+        rack-panel-seq-open
         rack-panel-set-view
+        rack-panel-set-seq-open
+        rack-panel-open-seq-for-track-id
         reset-rack-panel-views!
         saved-rack-panel-views
         restore-rack-panel-views!
@@ -107,18 +110,38 @@
 (def rack-view-of (inst)
   (let ((view (first (filter (lambda (view) (= (get view :track-id) (get inst :track-id)))
                        rack-panel-view.views))))
-    (or view (dict :slots true :macros false :device true))))
+    (or view (dict :slots true :macros false :device true :seq false))))
 
 (def rack-panel-slot-list-open (inst) (get (rack-view-of inst) :slots))
 (def rack-panel-selected-chain-open (inst) (get (rack-view-of inst) :device))
 (def rack-panel-macros-open (inst) (get (rack-view-of inst) :macros))
+(def rack-panel-seq-open (inst) (if (get (rack-view-of inst) :seq) true false))
 
 ;; Also called by the host after successfully loading a rack preset or Sound.
 (def rack-panel-set-view (track-id slots macros device)
-  (set! rack-panel-view.views
-    (append
-      (filter (lambda (view) (not (= (get view :track-id) track-id))) rack-panel-view.views)
-      (list (dict :track-id track-id :slots slots :macros macros :device device)))))
+  (let ((prev (first (filter (lambda (view) (= (get view :track-id) track-id))
+                       rack-panel-view.views))))
+    (set! rack-panel-view.views
+      (append
+        (filter (lambda (view) (not (= (get view :track-id) track-id))) rack-panel-view.views)
+        (list (dict :track-id track-id :slots slots :macros macros :device device
+                    :seq (if prev (if (get prev :seq) true false) false)))))))
+
+(def rack-panel-set-seq-open (inst open)
+  (rack-panel-open-seq-for-track-id (get inst :track-id) open))
+
+(def rack-panel-open-seq-for-track-id (track-id &optional (open true))
+  (let ((prev (first (filter (lambda (view) (= (get view :track-id) track-id))
+                       rack-panel-view.views)))
+        (v (or prev (dict :slots true :macros false :device true :seq false))))
+    (set! rack-panel-view.views
+      (append
+        (filter (lambda (view) (not (= (get view :track-id) track-id))) rack-panel-view.views)
+        (list (dict :track-id track-id
+                    :slots (get v :slots)
+                    :macros (get v :macros)
+                    :device (get v :device)
+                    :seq (if open true false)))))))
 
 ;; The rack panel layouts as the project file keeps them (through
 ;; eseq.views/saved-state): plain `(track-id slots macros device)` rows
@@ -128,7 +151,7 @@
   (let ((flag (lambda (on) (if on 1 0))))
     (map (lambda (view)
            (list (get view :track-id) (flag (get view :slots)) (flag (get view :macros))
-                 (flag (get view :device))))
+                 (flag (get view :device)) (flag (get view :seq))))
          rack-panel-view.views)))
 
 ;; The layouts a project being opened carries, held until the host's reset
@@ -139,8 +162,10 @@
   (set! opening-rack-panel-views
     (map (lambda (row)
            (dict :track-id (nth row 0) :slots (= (nth row 1) 1) :macros (= (nth row 2) 1)
-                 :device (= (nth row 3) 1)))
-         (filter (lambda (row) (and (list? row) (= (len row) 4))) (if (list? rows) rows (list))))))
+                 :device (= (nth row 3) 1)
+                 :seq (if (>= (len row) 5) (= (nth row 4) 1) false)))
+         (filter (lambda (row) (and (list? row) (or (= (len row) 4) (= (len row) 5))))
+                 (if (list? rows) rows (list))))))
 
 ;; Called by the host when a project replaces the previous one: the rack
 ;; panels take the layouts the new project saved (none: the defaults). The
@@ -190,6 +215,10 @@
 (def eseq.vanilla/midi-fx-ui-current-name "")
 (def eseq.vanilla/audio-fx-ui-current-fx false)
 (def eseq.vanilla/audio-fx-ui-current-name "")
+(def eseq.vanilla/sequencer-ui-current-seq false)
+(def eseq.vanilla/sequencer-ui-current-track 0)
+(def eseq.vanilla/sequencer-ui-current-name "")
+(def eseq.vanilla/custom-sequencer-ui (track-idx seq) false)
 (def eseq.vanilla/custom-ui-current-kind "instrument")
 
 (def seq-timebase-options

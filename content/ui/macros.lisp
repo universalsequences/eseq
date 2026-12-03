@@ -18,7 +18,7 @@
 ;; keyspace.
 (module eseq.macros)
 (import eseq.kinds :refer (macros scenes tracks selection))
-(import eseq.macro-state :refer (macro-arm rack-armed? arm-macro! clear-mapping-arm rack-clear-mapping-arm))
+(import eseq.macro-state :refer (macro-arm rack-armed? arm-macro! arm-macro-inline! clear-mapping-arm rack-clear-mapping-arm))
 (import eseq.effects.devices :refer (instrument-of))
 (import eseq.view-kit :refer (listed?))
 
@@ -27,11 +27,15 @@
         macro-by-id
         macro-id-for-key
         macro-ensure
+        macro-ensure-owned
         macro-set-key-value
         macro-release-key
         macro-mapping-active-for-key?
+        macro-armed?
         macro-toggle-mapping-arm
+        macro-toggle-inline-arm
         macro-mapping-editor
+        macro-inline-mapping-list
         macro-mapping-table
         macro-knob
         macro-momentary
@@ -62,6 +66,17 @@
   (host-command "macro-ensure"
     (dict :key (macro-key-string key) :name name)))
 
+;; Ensure an instance-owned, scene-slot-backed macro. Any def-kind module
+;; (standard knob racks, SDF shader controllers, etc.) can call this to bind
+;; a macro channel to a :document / defscene slot with automatic lifecycle
+;; cleanup on instance delete/undo.
+(def macro-ensure-owned (key name owner-id scene-slot)
+  (host-command "macro-ensure"
+    (dict :key (macro-key-string key)
+          :name name
+          :owner owner-id
+          :scene-slot scene-slot)))
+
 (def macro-set-key-value (key value)
   (let ((m (macro-by-key key)))
     (when m (set! m.value value))))
@@ -77,9 +92,19 @@
 (def armed? (m)
   (and macro-arm.open (= macro-arm.mid m.mid)))
 
+(def macro-armed? (m)
+  (and m (armed? m)))
+
 (def macro-mapping-active-for-key? (key)
   (let ((m (macro-by-key key)))
     (and m (armed? m))))
+
+(def macro-toggle-inline-arm (m)
+  (if (= m nil)
+    false
+    (if (armed? m)
+      (do (clear-mapping-arm) false)
+      (do (arm-macro-inline! m.mid) true))))
 
 (def macro-toggle-mapping-arm (key)
   (let ((m (macro-by-key key)))
@@ -128,7 +153,7 @@
         (host-command "macro-unmap" (dict :id m.mid :mapping-idx mm.index))))))
 
 (def dim-label (text width size)
-  (label text :width width :font-size size :color :dim :bg :transparent))
+  (label text :width width :height :fill :v-align :center :font-size size :color :dim :bg :transparent))
 
 (def mapping-header ()
   (box :height 1.2 :padding 0.12 :background-color :mixer-strip-bg
@@ -204,6 +229,77 @@
   (box :debug-name "macro-mapping-editor-empty"
        :width :fill :height 3.2 :padding 0.6 :h-align :center :v-align :center
     (label message :width 32 :font-size 9 :h-align :center :color :dim :bg :transparent)))
+
+;; Compact inline range picker for module-embedded mapping drawers.
+(def inline-range-picker (mm id end domain)
+  (number-picker
+    :key (str "macro-inline-" end "-" id)
+    :debug-name (str "macro-mapping-" end)
+    :value (if (= end "min") #'mm.min #'mm.max)
+    :min (get domain :lo) :max (get domain :hi)
+    :decimals (get domain :decimals) :unit (get domain :unit)
+    :noui true :width 5.6 :height 1.0 :font-size 8.2
+    :text-align :right :text-color (if (= end "min") :dim :cyan) :edit-color :green
+    :on-change (lambda (v)
+      (if (= end "min") (set! mm.min v) (set! mm.max v)))))
+
+(def inline-mapping-header (show-macro?)
+  (box :height 1.15 :padding 0.12 :background-color :mixer-strip-bg :corner-radius 4
+    (h-stack :gap 0.3 :align :center
+      (if show-macro? (dim-label "Macro" 5.5 8.0) (box :width 0 :height 0))
+      (dim-label "Path" 9.5 8.0)
+      (dim-label "Param" 6.5 8.0)
+      (label "Min" :width 5.6 :font-size 8.0 :h-align :right :color :dim :bg :transparent)
+      (label "Max" :width 5.6 :font-size 8.0 :h-align :right :color :dim :bg :transparent)
+      (dim-label "Curve" 6.2 8.0)
+      (dim-label "" 1.4 8.0))))
+
+(def inline-mapping-row (mm show-macro?)
+  (let ((owner (mapping-owner mm))
+        (id (str (if mm.macro owner.mid owner.index) "-" mm.index))
+        (domain (mapping-domain mm)))
+    (subtree :key (str "macro-inline-row-" id)
+      (box :debug-name (if mm.suspended
+          "macro-mapping-table-row-suspended"
+          "macro-mapping-table-row")
+        :height 1.35 :padding 0.12 :corner-radius 4
+        :background-color (if mm.suspended
+          (rgba 0.92 0.55 0.18 0.12)
+          (if (and mm.macro (armed? mm.macro))
+            (rgba 0.18 0.85 0.42 0.10)
+            :mixer-control-bg))
+        (h-stack :gap 0.3 :align :center
+          (if show-macro?
+            (label (substring owner.name 0 11) :width 5.5 :font-size 8.2 :color :foreground :bg :transparent :v-align :center)
+            (box :width 0 :height 0))
+          (label (substring mm.path 0 19) :width 9.5 :font-size 8.2 :color :dim :bg :transparent :v-align :center)
+          (label (substring mm.param-label 0 13) :width 6.5 :font-size 8.2
+            :color (if mm.suspended :orange :foreground) :v-align :center :bg :transparent)
+          (inline-range-picker mm id "min" domain)
+          (inline-range-picker mm id "max" domain)
+          (dropdown
+            :key (str "macro-inline-curve-" id)
+            :debug-name "macro-mapping-curve"
+            :value mm.curve
+            :options '("linear" "exp" "log")
+            :width 6.2 :height 1.05 :font-size 8.0
+            :on-change (lambda (curve) (set! mm.curve curve)))
+          (button "×" :debug-name "macro-mapping-unmap" :width 1.4 :height 1.0 :font-size 8.5
+            :background-color :transparent :border-color :transparent :color :dim
+            :on-click (lambda (event) (unmap mm))))))))
+
+;; Compact mapping list for embedded macro modules: pass a list of `macro`
+;; instances and whether to display the Macro name column.
+(def macro-inline-mapping-list (owners show-macro? empty-message)
+  (let ((mappings (mappings-of owners)))
+    (v-stack :width :fill :gap 0.18
+      (inline-mapping-header show-macro?)
+      (if (empty? mappings)
+        (box :debug-name "macro-mapping-editor-empty"
+             :width :fill :height 2.2 :padding 0.3 :h-align :center :v-align :center
+          (label empty-message :width 36 :font-size 8.5 :h-align :center :color :dim :bg :transparent))
+        (v-stack :width :fill :gap 0.12
+          (each mappings |mm| (inline-mapping-row mm show-macro?)))))))
 
 ;; Reusable, key-scoped editor for script-authored player surfaces.
 ;; Usage: (macro-mapping-editor :macro :delay-push)

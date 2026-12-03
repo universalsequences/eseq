@@ -29,6 +29,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "set-rack-slot-mute",
     "set-rack-slot-solo",
     "set-rack-slot-enabled",
+    "set-rack-enabled",
     "set-rack-slot-max-polyphony",
     "set-rack-slot-choke-group",
     "set-rack-slot-base-note",
@@ -75,6 +76,20 @@ pub(crate) fn initialize_loaded_rack_view(app: &app::App, editor: &mut Editor, t
         editor.handle_host_event(HostEvent::Error(format!(
             "Could not initialize the loaded rack view: {error:?}"
         )));
+    }
+    let has_sequencers = app
+        .state
+        .pattern
+        .sequencer_slots
+        .lock()
+        .unwrap()
+        .get(track)
+        .is_some_and(|slots| !slots.is_empty());
+    if has_sequencers {
+        let _ = editor.runtime_mut().invoke_global(
+            "eseq.effects.state/rack-panel-open-seq-for-track-id",
+            vec![Value::String(track_id.0.to_string()), Value::Bool(true)],
+        );
     }
 }
 
@@ -388,14 +403,10 @@ pub(super) fn handle(
     ctx: &mut LoopCtx<'_>,
 ) {
     let state = ctx.shared.state.clone();
-    let lg_raw = ctx.shared.lg_raw;
     let current_track = ctx.shared.current_track.clone();
     let selected_steps = ctx.shared.selected_steps.clone();
     let ui_epoch = ctx.shared.ui_epoch.clone();
     let fx_epoch = ctx.shared.fx_epoch.clone();
-    let track_pan_ids = ctx.shared.track_pan_ids.clone();
-    let record_armed = ctx.shared.record_armed.clone();
-    let accumulator_names = ctx.shared.accumulator_names.clone();
     match name {
         "add-rack-sample-slot" => {
             let path_str = extract_path_from_payload(&payload);
@@ -424,15 +435,9 @@ pub(super) fn handle(
                             sync_after_instrument_track_apply(
                                 &mut app,
                                 &mut editor,
-                                &state,
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &track_pan_ids,
-                                &record_armed,
-                                &accumulator_names,
-                                &ui_epoch,
-                                lg_raw,
                             );
                             editor.handle_host_event(HostEvent::Status(format!(
                                 "Added rack layer {}",
@@ -480,18 +485,14 @@ pub(super) fn handle(
                     let scope = swap_scope(&payload);
                     match app.swap_rack_slot_to_sample(track, slot, Path::new(&path_str), scope) {
                         Ok(outcome) => {
+                            register_waveform_sample(Path::new(&path_str));
+                            reset_sampler_waveform_view(&mut editor);
                             sync_after_instrument_track_apply(
                                 &mut app,
                                 &mut editor,
-                                &state,
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &track_pan_ids,
-                                &record_armed,
-                                &accumulator_names,
-                                &ui_epoch,
-                                lg_raw,
                             );
                             fx_epoch.fetch_add(1, Ordering::Relaxed);
                             report_swap(&app, &mut editor, &outcome, "sample");
@@ -1181,15 +1182,9 @@ pub(super) fn handle(
                             sync_after_instrument_track_apply(
                                 &mut app,
                                 &mut editor,
-                                &state,
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &track_pan_ids,
-                                &record_armed,
-                                &accumulator_names,
-                                &ui_epoch,
-                                lg_raw,
                             );
                             fx_epoch.fetch_add(1, Ordering::Relaxed);
                             editor.handle_host_event(HostEvent::Status(
@@ -1230,15 +1225,9 @@ pub(super) fn handle(
                             sync_after_instrument_track_apply(
                                 &mut app,
                                 &mut editor,
-                                &state,
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &track_pan_ids,
-                                &record_armed,
-                                &accumulator_names,
-                                &ui_epoch,
-                                lg_raw,
                             );
                             editor.handle_host_event(HostEvent::Status(match preset_error {
                                 Some(error) => format!("Error loading preset: {error}"),
@@ -1280,6 +1269,41 @@ pub(super) fn handle(
                     // Replaced for the viewed bank (docs/rig-spec.md §4): the
                     // new device may land in a slot inserted after this one.
                     let scope = swap_scope(&payload);
+                    if let (Some(preset_name), Some((group_id, pad_note))) = (
+                        preset.as_deref(),
+                        extract_pad_variant_target_from_payload(&payload),
+                    ) {
+                        if rack_slot_runs_instrument(&app, track, slot, &name) {
+                            let _ = sequencer::app::edit::end_preset_preview(app);
+                            match load_rack_slot_preset_into_pad_variant(
+                                &mut app,
+                                track,
+                                slot,
+                                &name,
+                                group_id,
+                                pad_note,
+                                preset_name,
+                            ) {
+                                Ok(()) => {
+                                    super::drum_rack_v2::sync_rack_pad_map(
+                                        app,
+                                        editor,
+                                        &ctx.shared.track_groups,
+                                        &ui_epoch,
+                                    );
+                                    editor.handle_host_event(HostEvent::Status(format!(
+                                        "Pad-locked preset '{preset_name}'"
+                                    )));
+                                }
+                                Err(error) => {
+                                    editor.handle_host_event(HostEvent::Status(format!(
+                                        "Error loading preset: {error}"
+                                    )));
+                                }
+                            }
+                            return;
+                        }
+                    }
                     let replaced = if preset.is_some()
                         && rack_slot_runs_instrument(&app, track, slot, &name)
                     {
@@ -1301,15 +1325,9 @@ pub(super) fn handle(
                             sync_after_instrument_track_apply(
                                 &mut app,
                                 &mut editor,
-                                &state,
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &track_pan_ids,
-                                &record_armed,
-                                &accumulator_names,
-                                &ui_epoch,
-                                lg_raw,
                             );
                             editor.handle_host_event(HostEvent::Status(
                                 match (preset_error, preset.as_deref(), replaced) {
@@ -1462,6 +1480,22 @@ pub(super) fn handle(
                         Ok(_) => rack_slot_strip_applied(ctx, StripControl::Enabled),
                         Err(error) => editor.handle_host_event(HostEvent::Status(format!(
                             "Could not switch the rack slot: {error}"
+                        ))),
+                    }
+                }
+            }
+        }
+        "set-rack-enabled" => {
+            // The rack header's dot: every slot of the rack, for every scene
+            // of the viewed bank, one undo step.
+            if let Value::Map(ref map) = payload {
+                if let Some(track) = map_usize(map, "track") {
+                    let value = map_bool(map, "value");
+                    let bank = super::scene_banks::scene_bank_id(&payload);
+                    match app.set_rack_enabled_in_bank_recorded(track, value, bank) {
+                        Ok(_) => rack_slot_strip_applied(ctx, StripControl::Enabled),
+                        Err(error) => editor.handle_host_event(HostEvent::Status(format!(
+                            "Could not switch the rack: {error}"
                         ))),
                     }
                 }
@@ -3078,6 +3112,36 @@ mod tests {
         h.dispatch("set-rack-slot-enabled", payload(true));
         assert!(slot_enabled(&h));
         assert!(published_enabled(&h));
+    }
+
+    /// The rack header's dot switches every slot at once, as one undo step.
+    #[test]
+    fn set_rack_enabled_switches_every_slot_in_one_undo_step() {
+        let mut h = RackHarness::new(HashSet::new());
+        let enabled = |h: &RackHarness| -> Vec<bool> {
+            h.state.latest_scheduler_snapshot().tracks[TRACK]
+                .rack_track.as_ref().unwrap().slots.iter().map(|slot| slot.enabled).collect()
+        };
+        let payload = |value: bool| {
+            let mut map: std::collections::HashMap<String, Rc<RefCell<Value>>> =
+                std::collections::HashMap::new();
+            map.insert("track".into(), Rc::new(RefCell::new(Value::Number(TRACK as f64))));
+            map.insert("value".into(), Rc::new(RefCell::new(Value::Bool(value))));
+            Value::Map(map.into_iter().collect())
+        };
+        h.state.publish_scheduler_snapshot();
+        let slots = enabled(&h).len();
+        assert!(slots > 0 && enabled(&h).iter().all(|on| *on));
+        let before = h.epochs();
+        h.dispatch("set-rack-enabled", payload(false));
+        assert_eq!(enabled(&h), vec![false; slots], "every slot is parked");
+        assert!(h.epochs().1 > before.1, "the rack header is structural: fx_epoch must bump");
+
+        assert!(matches!(app::edit::undo(&mut h.app), app::history::HistoryReplay::Applied(_)));
+        assert_eq!(enabled(&h), vec![true; slots], "one undo restores every slot");
+        assert!(matches!(app::edit::redo(&mut h.app), app::history::HistoryReplay::Applied(_)));
+        h.dispatch("set-rack-enabled", payload(true));
+        assert_eq!(enabled(&h), vec![true; slots]);
     }
 
     #[test]

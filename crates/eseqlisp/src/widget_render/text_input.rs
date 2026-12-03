@@ -37,10 +37,46 @@ pub(crate) struct TextInputState {
     pub(crate) selecting: bool,
 }
 
+/// Bounded per-character cell-width table for one `(font_size, cell_w)`.
+/// Storing advances per character rather than per full string keeps cache size
+/// O(alphabet) instead of leaking O(N²) string snapshots across keystrokes.
+#[derive(Clone, Debug)]
+struct CharWidthTable {
+    cell_w: f32,
+    ascii: [f32; 128],
+    other: HashMap<char, f32>,
+}
+
+impl CharWidthTable {
+    fn new(cell_w: f32) -> Self {
+        Self {
+            cell_w,
+            ascii: [f32::NAN; 128],
+            other: HashMap::new(),
+        }
+    }
+
+    fn get(&self, ch: char) -> Option<f32> {
+        if let Some(&w) = self.ascii.get(ch as usize) {
+            (!w.is_nan()).then_some(w)
+        } else {
+            self.other.get(&ch).copied()
+        }
+    }
+
+    fn insert(&mut self, ch: char, width: f32) {
+        if let Some(slot) = self.ascii.get_mut(ch as usize) {
+            *slot = width;
+        } else {
+            self.other.insert(ch, width);
+        }
+    }
+}
+
 thread_local! {
     static STATES: RefCell<HashMap<u64, TextInputState>> = RefCell::new(HashMap::new());
-    /// Per-character cell widths cached during measure().
-    static CHAR_WIDTH_CACHE: RefCell<HashMap<(u32, String), Vec<f32>>> = RefCell::new(HashMap::new());
+    /// Per-character cell widths keyed by `font_size.to_bits()`.
+    static CHAR_WIDTH_CACHE: RefCell<HashMap<u32, CharWidthTable>> = RefCell::new(HashMap::new());
 }
 
 fn get_state(widget_id: u64) -> TextInputState {
@@ -51,14 +87,22 @@ pub(crate) fn cache_char_widths(text: String, font_size: f32, ctx: &MeasureCtx<'
     let Some(measurer) = ctx.text_measurer else {
         return;
     };
-    let key = (font_size.to_bits(), text.clone());
+    let cell_w = ctx.cell_w.max(1.0);
+    let font_bits = font_size.to_bits();
     CHAR_WIDTH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        cache.entry(key).or_insert_with(|| {
-            text.chars()
-                .map(|ch| measurer.measure_text_px(&ch.to_string(), font_size) / ctx.cell_w)
-                .collect()
-        });
+        let table = cache
+            .entry(font_bits)
+            .or_insert_with(|| CharWidthTable::new(cell_w));
+        if table.cell_w.to_bits() != cell_w.to_bits() {
+            *table = CharWidthTable::new(cell_w);
+        }
+        for ch in text.chars() {
+            if table.get(ch).is_none() {
+                let width = measurer.char_advance_px(ch, font_size) / cell_w;
+                table.insert(ch, width);
+            }
+        }
     });
 }
 
@@ -68,11 +112,13 @@ pub(crate) fn text_width_from_char_cache(
     fallback_char_width_cells: f32,
 ) -> f32 {
     CHAR_WIDTH_CACHE.with(|c| {
-        let key = (font_size.to_bits(), text.to_string());
-        if let Some(widths) = c.borrow().get(&key) {
-            return widths.iter().sum();
-        }
-        text.chars().count() as f32 * fallback_char_width_cells
+        let cache = c.borrow();
+        let Some(table) = cache.get(&font_size.to_bits()) else {
+            return text.chars().count() as f32 * fallback_char_width_cells;
+        };
+        text.chars()
+            .map(|ch| table.get(ch).unwrap_or(fallback_char_width_cells))
+            .sum()
     })
 }
 
@@ -87,7 +133,7 @@ fn set_state(widget_id: u64, state: TextInputState) {
         }
     });
     if changed {
-        super::bump_widget_state_generation();
+        super::bump_widget_state_revision(widget_id);
     }
 }
 
@@ -362,21 +408,25 @@ fn wrap_text_to_lines(text: &str, max_chars: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
         let mut line = String::new();
+        let mut line_len = 0usize;
         for word in paragraph.split_inclusive(' ') {
             let word_len = word.chars().count();
-            let line_len = line.chars().count();
             if line_len > 0 && line_len + word_len > max_chars {
                 lines.push(std::mem::take(&mut line));
+                line_len = 0;
             }
             if word_len > max_chars {
                 for ch in word.chars() {
-                    if line.chars().count() >= max_chars {
+                    if line_len >= max_chars {
                         lines.push(std::mem::take(&mut line));
+                        line_len = 0;
                     }
                     line.push(ch);
+                    line_len += 1;
                 }
             } else {
                 line.push_str(word);
+                line_len += word_len;
             }
         }
         lines.push(line);
@@ -395,11 +445,15 @@ pub(crate) struct WrappedLine {
 }
 
 fn char_widths_for_text(text: &str, font_size: f32, cell_w: f32) -> Vec<f32> {
+    let fallback = font_size * TEXTBOX_APPROX_CHAR_WIDTH / cell_w.max(1.0);
     CHAR_WIDTH_CACHE.with(|cache| {
-        let key = (font_size.to_bits(), text.to_string());
-        cache.borrow().get(&key).cloned().unwrap_or_else(|| {
-            vec![font_size * TEXTBOX_APPROX_CHAR_WIDTH / cell_w.max(1.0); text.chars().count()]
-        })
+        let cache = cache.borrow();
+        let table = cache
+            .get(&font_size.to_bits())
+            .filter(|table| cell_w <= 0.0 || table.cell_w.to_bits() == cell_w.max(1.0).to_bits());
+        text.chars()
+            .map(|ch| table.and_then(|t| t.get(ch)).unwrap_or(fallback))
+            .collect()
     })
 }
 
@@ -538,17 +592,36 @@ fn ensure_char_widths_cached_at_render(text: &str, font_size: f32, cell_w: f32) 
     if text.is_empty() || cell_w <= 0.0 {
         return;
     }
-    let key = (font_size.to_bits(), text.to_string());
-    if CHAR_WIDTH_CACHE.with(|c| c.borrow().contains_key(&key)) {
+    let cell_w = cell_w.max(1.0);
+    let font_bits = font_size.to_bits();
+    let needs_measure = CHAR_WIDTH_CACHE.with(|c| {
+        let cache = c.borrow();
+        let Some(table) = cache.get(&font_bits) else {
+            return true;
+        };
+        if table.cell_w.to_bits() != cell_w.to_bits() {
+            return true;
+        }
+        text.chars().any(|ch| table.get(ch).is_none())
+    });
+    if !needs_measure {
         return;
     }
     super::with_render_text_measurer(|measurer| {
-        let widths: Vec<f32> = text
-            .chars()
-            .map(|ch| measurer.measure_text_px(&ch.to_string(), font_size) / cell_w)
-            .collect();
         CHAR_WIDTH_CACHE.with(|c| {
-            c.borrow_mut().insert(key, widths);
+            let mut cache = c.borrow_mut();
+            let table = cache
+                .entry(font_bits)
+                .or_insert_with(|| CharWidthTable::new(cell_w));
+            if table.cell_w.to_bits() != cell_w.to_bits() {
+                *table = CharWidthTable::new(cell_w);
+            }
+            for ch in text.chars() {
+                if table.get(ch).is_none() {
+                    let width = measurer.char_advance_px(ch, font_size) / cell_w;
+                    table.insert(ch, width);
+                }
+            }
         });
     });
 }
@@ -561,13 +634,19 @@ pub(crate) fn cursor_x_from_char_cache(
     cell_w: f32,
 ) -> f32 {
     ensure_char_widths_cached_at_render(text, font_size, cell_w);
+    let fallback = font_size * 0.55 / cell_w.max(1.0);
     CHAR_WIDTH_CACHE.with(|c| {
-        let key = (font_size.to_bits(), text.to_string());
-        if let Some(widths) = c.borrow().get(&key) {
-            return widths.iter().take(cursor_pos).sum();
-        }
-        // Fallback: approximate
-        cursor_pos as f32 * font_size * 0.55 / cell_w
+        let cache = c.borrow();
+        let Some(table) = cache
+            .get(&font_size.to_bits())
+            .filter(|table| cell_w <= 0.0 || table.cell_w.to_bits() == cell_w.max(1.0).to_bits())
+        else {
+            return cursor_pos as f32 * fallback;
+        };
+        text.chars()
+            .take(cursor_pos)
+            .map(|ch| table.get(ch).unwrap_or(fallback))
+            .sum()
     })
 }
 
@@ -579,16 +658,20 @@ fn text_range_width_from_char_cache(
     cell_w: f32,
 ) -> f32 {
     ensure_char_widths_cached_at_render(text, font_size, cell_w);
+    let fallback = font_size * TEXTBOX_APPROX_CHAR_WIDTH / cell_w.max(1.0);
     CHAR_WIDTH_CACHE.with(|c| {
-        let key = (font_size.to_bits(), text.to_string());
-        if let Some(widths) = c.borrow().get(&key) {
-            return widths
-                .iter()
-                .skip(start)
-                .take(end.saturating_sub(start))
-                .sum();
-        }
-        end.saturating_sub(start) as f32 * font_size * TEXTBOX_APPROX_CHAR_WIDTH / cell_w
+        let cache = c.borrow();
+        let Some(table) = cache
+            .get(&font_size.to_bits())
+            .filter(|table| cell_w <= 0.0 || table.cell_w.to_bits() == cell_w.max(1.0).to_bits())
+        else {
+            return end.saturating_sub(start) as f32 * fallback;
+        };
+        text.chars()
+            .skip(start)
+            .take(end.saturating_sub(start))
+            .map(|ch| table.get(ch).unwrap_or(fallback))
+            .sum()
     })
 }
 
@@ -598,21 +681,23 @@ pub(crate) fn closest_char_index_for_x(
     target_x: f32,
     cell_w: f32,
 ) -> usize {
+    let fallback = (font_size * 0.55 / cell_w.max(1.0)).max(0.25);
     CHAR_WIDTH_CACHE.with(|cache| {
-        let key = (font_size.to_bits(), text.to_string());
-        let Some(widths) = cache.borrow().get(&key).cloned() else {
-            return (target_x / (font_size * 0.55 / cell_w).max(0.25))
-                .round()
-                .max(0.0) as usize;
+        let cache = cache.borrow();
+        let Some(table) = cache.get(&font_size.to_bits()) else {
+            return (target_x / fallback).round().max(0.0) as usize;
         };
-        let mut x = 0.0;
-        for (idx, width) in widths.iter().enumerate() {
+        let mut x = 0.0f32;
+        let mut count = 0usize;
+        for (idx, ch) in text.chars().enumerate() {
+            let width = table.get(ch).unwrap_or(fallback);
             if target_x < x + width * 0.5 {
                 return idx;
             }
             x += width;
+            count = idx + 1;
         }
-        widths.len()
+        count
     })
 }
 
@@ -625,19 +710,22 @@ fn closest_char_index_in_range_for_x(
     target_x: f32,
     cell_w: f32,
 ) -> usize {
+    let fallback = (font_size * TEXTBOX_APPROX_CHAR_WIDTH / cell_w.max(1.0)).max(0.25);
     CHAR_WIDTH_CACHE.with(|cache| {
-        let key = (font_size.to_bits(), text.to_string());
-        let Some(widths) = cache.borrow().get(&key).cloned() else {
-            return start
-                + (target_x / (font_size * TEXTBOX_APPROX_CHAR_WIDTH / cell_w).max(0.25))
-                    .round()
-                    .max(0.0) as usize;
+        let cache = cache.borrow();
+        let Some(table) = cache.get(&font_size.to_bits()) else {
+            return start + (target_x / fallback).round().max(0.0) as usize;
         };
-        let mut x = 0.0;
-        for idx in start..end {
-            let width = widths.get(idx).copied().unwrap_or(0.0);
+        let mut x = 0.0f32;
+        for (offset, ch) in text
+            .chars()
+            .skip(start)
+            .take(end.saturating_sub(start))
+            .enumerate()
+        {
+            let width = table.get(ch).unwrap_or(fallback);
             if target_x < x + width * 0.5 {
-                return idx;
+                return start + offset;
             }
             x += width;
         }
@@ -729,7 +817,7 @@ impl WidgetDefinition for TextInputWidget {
     }
 
     fn size_affecting_props(&self) -> &'static [&'static str] {
-        &["value", "placeholder", "width", "height", "font-size"]
+        &["width", "height", "font-size"]
     }
 
     fn doc(&self) -> &'static str {
@@ -1463,12 +1551,22 @@ when unconstrained). Example: \
         let max_lines = ((node.rect.height - TEXT_PADDING_V * 2.0) / line_height)
             .floor()
             .max(1.0) as usize;
+        ensure_char_widths_cached_at_render(&display_text, font_size, viewport.cell_w);
         let wrapped_lines =
             wrap_text_to_measured_lines(&display_text, content_width, font_size, viewport.cell_w);
         let cursor_pos = state.cursor_pos.min(text.chars().count());
-        let cursor_lines =
-            wrap_text_to_measured_lines(&text, content_width, font_size, viewport.cell_w);
-        let cursor_row = measured_cursor_line(&cursor_lines, cursor_pos);
+        let empty_cursor_lines;
+        let cursor_lines: &[WrappedLine] = if text.is_empty() {
+            empty_cursor_lines = [WrappedLine {
+                start: 0,
+                end: 0,
+                text: String::new(),
+            }];
+            &empty_cursor_lines
+        } else {
+            &wrapped_lines
+        };
+        let cursor_row = measured_cursor_line(cursor_lines, cursor_pos);
         let first_visible_line = if is_focused && cursor_row >= max_lines {
             cursor_row + 1 - max_lines
         } else {
@@ -1685,12 +1783,17 @@ mod tests {
 
     #[test]
     fn measured_textbox_wraps_at_cached_widths() {
-        let text = "wide narrow";
+        let text = "abcd efghij";
         CHAR_WIDTH_CACHE.with(|cache| {
-            cache.borrow_mut().insert(
-                (12.0f32.to_bits(), text.to_string()),
-                vec![2.0, 2.0, 2.0, 2.0, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-            );
+            let mut table = CharWidthTable::new(10.0);
+            for ch in ['a', 'b', 'c', 'd'] {
+                table.insert(ch, 2.0);
+            }
+            table.insert(' ', 0.5);
+            for ch in ['e', 'f', 'g', 'h', 'i', 'j'] {
+                table.insert(ch, 1.0);
+            }
+            cache.borrow_mut().insert(12.0f32.to_bits(), table);
         });
         let lines = wrap_text_to_measured_lines(text, 5.0, 12.0, 10.0);
         assert_eq!(
@@ -1699,22 +1802,22 @@ mod tests {
                 WrappedLine {
                     start: 0,
                     end: 2,
-                    text: "wi".to_string()
+                    text: "ab".to_string()
                 },
                 WrappedLine {
                     start: 2,
                     end: 5,
-                    text: "de ".to_string()
+                    text: "cd ".to_string()
                 },
                 WrappedLine {
                     start: 5,
                     end: 10,
-                    text: "narro".to_string()
+                    text: "efghi".to_string()
                 },
                 WrappedLine {
                     start: 10,
                     end: 11,
-                    text: "w".to_string()
+                    text: "j".to_string()
                 },
             ]
         );
@@ -1744,5 +1847,38 @@ mod tests {
         assert_eq!(new, "abf");
         assert_eq!(state.cursor_pos, 2);
         assert_eq!(selection_range(&state), None);
+    }
+
+    #[test]
+    fn text_input_state_change_does_not_bump_layout_generation() {
+        let widget_id = 0x5445_5854_0001u64;
+        set_state(
+            widget_id,
+            TextInputState {
+                cursor_pos: 0,
+                selection_anchor: None,
+                selecting: false,
+            },
+        );
+        let gen_before = crate::widget_render::widget_state_generation();
+        let layout_gen_before = crate::widget_render::widget_layout_state_generation();
+        set_state(
+            widget_id,
+            TextInputState {
+                cursor_pos: 3,
+                selection_anchor: None,
+                selecting: false,
+            },
+        );
+        assert_ne!(
+            crate::widget_render::widget_state_generation(),
+            gen_before,
+            "caret move must bump the widget's own revision"
+        );
+        assert_eq!(
+            crate::widget_render::widget_layout_state_generation(),
+            layout_gen_before,
+            "caret move must not invalidate layout or cross-tile scenes"
+        );
     }
 }

@@ -91,6 +91,10 @@ impl HostKinds {
                 Value::String(track_instrument_id(app, track)),
             );
             pusher.push(id, f::TRACK_RACK, Value::Bool(racks[track]));
+            // Each rack keeps its own selected slot, whichever track is
+            // current: a rack's panel in a tile of its own shows it.
+            let rack_slot = rack_slot_selection(app, track).map_or(-1.0, |(slot, _)| slot as f64);
+            pusher.push(id, f::TRACK_RACK_SLOT, number(rack_slot));
             let sends = sync_sends(pusher, app, id, &self.buses);
             self.send_ids.extend_from_slice(&sends);
             pusher.push(id, f::TRACK_SENDS, instance_list(sends));
@@ -135,6 +139,14 @@ impl HostKinds {
             | TRACK_LIVE.bit(f::TRACK_MOD_OUT_LEVEL);
         let mut peaks_observed = false;
         let mut mod_levels_observed = false;
+        let delete_ver = pusher
+            .sources
+            .active_delete_target_version
+            .load(Ordering::Relaxed);
+        let seq_delete_changed = delete_ver != self.seq_delete_target_version;
+        if seq_delete_changed {
+            self.seq_delete_target_version = delete_ver;
+        }
         for index in 0..self.track_ids.len() {
             let (track, Some(id)) = (index, self.track_ids[index]) else {
                 continue;
@@ -180,6 +192,9 @@ impl HostKinds {
                 observed & steps_bit != 0,
                 selection_changed,
             );
+            if selection_changed || seq_delete_changed {
+                self.sync_track_sequencers_selection(pusher, track, id);
+            }
         }
         self.peaks_observed = peaks_observed;
         self.track_mod_levels_observed = mod_levels_observed;

@@ -51,6 +51,25 @@ fn ctrl_c_ctrl_c_binding_enqueues_host_command() {
     ));
 }
 
+/// A buffer with no file reports that it saves itself once a pathless save
+/// handler is set, so File > Save routes where save-buffer does.
+#[test]
+fn a_pathless_buffer_saves_itself_once_a_pathless_save_handler_is_set() {
+    let mut editor = Editor::new(Runtime::with_init_source(""), EditorConfig::default());
+    editor.open_scratch_buffer("*untitled*", "");
+    editor.refresh_runtime_side_effects();
+    assert_eq!(editor.runtime_mut().eval_str("(current-buffer-saves-itself?)"), Ok(Some(Value::Bool(false))));
+
+    editor.set_pathless_save_handler(Some("save-untitled".to_string()));
+    editor.refresh_runtime_side_effects();
+    assert_eq!(editor.runtime_mut().eval_str("(current-buffer-saves-itself?)"), Ok(Some(Value::Bool(true))));
+
+    // A UI-only view has no file either, but saving from it means the project.
+    editor.active_buffer_mut().view_mode = super::ViewMode::UiOnly;
+    editor.refresh_runtime_side_effects();
+    assert_eq!(editor.runtime_mut().eval_str("(current-buffer-saves-itself?)"), Ok(Some(Value::Bool(false))));
+}
+
 /// `define-mode … :on-save`: save-buffer (the builtin, the native and a
 /// mode-bound chord) commits through the handler instead of a file write; a
 /// truthy result marks the buffer saved, false leaves it modified. The mode's
@@ -1992,6 +2011,94 @@ fn filterable_dropdown_types_into_its_filter_and_enter_picks_the_first_match() {
         "the typed filter (with its space) narrowed the list to one match"
     );
     assert!(!crate::widget_render::dropdown::is_dropdown_open(dropdown.widget_id));
+}
+
+/// `:on-highlight` previews each row Up/Down lands on; Esc after a preview
+/// calls `:on-cancel`, a pick does not, and a menu nothing previewed in
+/// cancels nothing.
+#[test]
+fn dropdown_highlight_previews_and_cancel_fires_only_after_an_abandoned_preview() {
+    fn find_dropdown(node: &crate::layout::LayoutNode) -> Option<&crate::layout::LayoutNode> {
+        if node.widget_type == "dropdown" {
+            return Some(node);
+        }
+        node.children.iter().find_map(find_dropdown)
+    }
+    let runtime = Runtime::new();
+    let mut editor = Editor::new(runtime, EditorConfig::default());
+    editor
+        .runtime_mut()
+        .eval_str(
+            r#"
+            (def picked (state ""))
+            (def shown (state ""))
+            (def cancels (state 0))
+            (effect
+              (v-stack
+                (dropdown :value "Acid"
+                  :options '("Acid" "Bell" "Pad")
+                  :footer "Save Preset…"
+                  :width 20
+                  :on-highlight (lambda (v) (set! shown v))
+                  :on-cancel (lambda () (set! cancels (+ cancels 1)))
+                  :on-change (lambda (v) (set! picked v)))))
+            "#,
+        )
+        .unwrap();
+    editor.set_layout_viewport(30, 20);
+    let dropdown = editor
+        .runtime
+        .current_layout
+        .as_ref()
+        .and_then(|layout| find_dropdown(layout))
+        .expect("dropdown")
+        .clone();
+    let col = dropdown.rect.col + dropdown.rect.width * 0.5;
+    let row = dropdown.rect.row + dropdown.rect.height * 0.5;
+    let open = |editor: &mut Editor| {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            editor.handle_mouse_precise(
+                mouse_event(kind, col.floor() as u16, row.floor() as u16),
+                0,
+                0,
+                30,
+                20,
+                col,
+                row,
+            );
+        }
+        assert!(crate::widget_render::dropdown::is_dropdown_open(dropdown.widget_id));
+    };
+    let key = |editor: &mut Editor, code| editor.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    let get = |editor: &mut Editor, name: &str| editor.runtime.eval_str(name).unwrap();
+
+    open(&mut editor);
+    key(&mut editor, KeyCode::Esc);
+    assert_eq!(get(&mut editor, "cancels"), Some(Value::Number(0.0)), "nothing previewed");
+
+    open(&mut editor);
+    key(&mut editor, KeyCode::Down);
+    assert_eq!(get(&mut editor, "shown"), Some(Value::String("Bell".into())));
+    key(&mut editor, KeyCode::Down);
+    assert_eq!(get(&mut editor, "shown"), Some(Value::String("Pad".into())));
+    key(&mut editor, KeyCode::Down);
+    assert_eq!(
+        get(&mut editor, "shown"),
+        Some(Value::String("Pad".into())),
+        "the footer action is not previewed"
+    );
+    key(&mut editor, KeyCode::Esc);
+    assert_eq!(get(&mut editor, "cancels"), Some(Value::Number(1.0)));
+    assert_eq!(get(&mut editor, "picked"), Some(Value::String(String::new())));
+
+    open(&mut editor);
+    key(&mut editor, KeyCode::Down);
+    key(&mut editor, KeyCode::Enter);
+    assert_eq!(get(&mut editor, "picked"), Some(Value::String("Bell".into())));
+    assert_eq!(get(&mut editor, "cancels"), Some(Value::Number(1.0)), "a pick keeps the preview");
 }
 
 /// A `:filterable` menu-button (an add-something trigger with no selected
@@ -5656,6 +5763,65 @@ fn tree_double_click_activates_leaf() {
     );
 }
 
+/// An `:activate-parent` row (an instrument above its presets) is an item:
+/// a click on its label selects it and a double-click activates it; only
+/// its chevron opens it. Under `:expand-all`, `:auto-expand false` keeps it
+/// closed.
+#[test]
+fn tree_item_parent_activates_and_opens_only_on_its_chevron() {
+    let runtime = Runtime::new();
+    let mut editor = Editor::new(runtime, EditorConfig::default());
+    editor.set_layout_viewport(40, 10);
+    editor
+        .runtime
+        .eval_str(
+            r#"
+                (def activated (state ""))
+                (def selected (state ""))
+                (def toggles (state 0))
+                (def searching (state false))
+                (effect
+                  (tree :width 30
+                    :items (list (dict :label "Mono" :name "mono" :activate-parent true :auto-expand false
+                              :children (list (dict :label "Acid" :path "preset:mono/Acid"))))
+                    :expand-all searching
+                    :on-select (lambda (item) (set! selected (get item :label)))
+                    :on-toggle (lambda (item) (set! toggles (+ toggles 1)))
+                    :on-activate (lambda (item) (set! activated (get item :label)))))
+                "#,
+        )
+        .unwrap();
+    editor.set_layout_viewport(40, 10);
+    let click = |editor: &mut Editor, col: f32, row: f32| {
+        let event = mouse_event(MouseEventKind::Down(MouseButton::Left), col as u16, row as u16);
+        editor.handle_mouse_precise(event, 0, 0, 40, 10, col, row);
+    };
+    let get = |editor: &mut Editor, name: &str| editor.runtime.eval_str(name).unwrap().unwrap();
+
+    click(&mut editor, 10.0, 0.2);
+    assert_eq!(get(&mut editor, "selected"), Value::String("Mono".into()), "a label click selects");
+    assert_eq!(get(&mut editor, "toggles"), Value::Number(0.0));
+    click(&mut editor, 10.0, 0.2);
+    assert_eq!(get(&mut editor, "activated"), Value::String("Mono".into()), "double-click activates");
+    assert_eq!(get(&mut editor, "toggles"), Value::Number(0.0), "and does not open it");
+
+    click(&mut editor, 0.8, 0.2);
+    assert_eq!(get(&mut editor, "toggles"), Value::Number(1.0), "the chevron opens it");
+    editor.set_layout_viewport(40, 10);
+    click(&mut editor, 10.0, 1.5);
+    click(&mut editor, 10.0, 1.5);
+    assert_eq!(get(&mut editor, "activated"), Value::String("Acid".into()), "its child row activates");
+
+    click(&mut editor, 0.8, 0.2);
+    editor.set_layout_viewport(40, 10);
+    editor.runtime.eval_str("(set! searching true)").unwrap();
+    editor.set_layout_viewport(40, 10);
+    editor.runtime.eval_str(r#"(set! activated "")"#).unwrap();
+    click(&mut editor, 10.0, 1.5);
+    click(&mut editor, 10.0, 1.5);
+    assert_eq!(get(&mut editor, "activated"), Value::String(String::new()), "stays closed under expand-all");
+}
+
 #[test]
 fn stale_overlay_node_does_not_swallow_underlying_clicks() {
     let runtime = Runtime::new();
@@ -6162,8 +6328,54 @@ fn real_patcher_lisp_menu_offers_probe_entries() {
         entry_count(r#"(dict :col 1 :row 1 :node nil :cable nil :ghosts false)"#),
         3
     );
+    // Several selected nodes encapsulate from the empty canvas too.
+    assert_eq!(
+        entry_count(r#"(dict :col 1 :row 1 :node nil :cable nil :ghosts false :selected 5)"#),
+        4
+    );
+    assert_eq!(
+        entry_count(
+            r#"(dict :col 1 :row 1 :node (dict :id "ph" :macro? false :probe-view nil) :cable nil :ghosts false :selected 5)"#
+        ),
+        plain,
+        "on a node it replaces the single-node entry"
+    );
+    assert!(source.contains("\"Encapsulate \" (selected-count event) \" Nodes\""));
     assert!(source.contains("\"create-comment\""));
     assert!(crate::widget_render::patcher::PATCHER_COMMANDS.contains(&"create-comment"));
+}
+
+/// Cmd+E on a selection the patcher cannot encapsulate says why instead of
+/// doing nothing, and it reaches the patcher from a buffer whose mode is the
+/// sequencer's read-only key mode (the patch tab's canvas).
+#[test]
+fn a_refused_encapsulate_says_why() {
+    let path = temp_file_path("patcher-encapsulate-refusal");
+    std::fs::write(&path, "(def sig (in 1))\n(out sig 1)\n").unwrap();
+    let mut editor = real_patcher_lisp_editor(&[&path]);
+    editor
+        .runtime_mut()
+        .eval_str(
+            r#"(define-mode "test/view-keys" :read-only true :live-keys true)
+               (mode-bind-key "test/view-keys" "/" "noop")
+               (set-buffer-mode "test/view-keys")"#,
+        )
+        .unwrap();
+    editor.refresh_runtime_side_effects();
+    assert!(matches!(editor.active_buffer().mode, BufferMode::Named(_)));
+    let patcher = patcher_layout_nodes(&editor).remove(0);
+    editor.set_focused_widget(patcher.clone());
+    crate::widget_render::patcher::select_first_patcher_node_for_test(&patcher)
+        .expect("a node to select");
+
+    editor.handle_key(KeyEvent::new(
+        KeyCode::Char('e'),
+        crate::ui::platform::primary_shortcut_modifier(),
+    ));
+
+    let toast = editor.toast().expect("the refusal is shown");
+    assert!(toast.message.starts_with("Can't encapsulate"), "{}", toast.message);
+    assert_eq!(toast.kind, crate::host::ToastKind::Error);
 }
 
 #[test]
@@ -9988,6 +10200,77 @@ fn side_pane_takes_the_layouts_tile_chrome() {
 }
 
 #[test]
+fn flush_tile_extends_to_outer_window_edges_while_siblings_keep_outer_gap() {
+    let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+    editor.open_scratch_buffer("*sidebar*", "");
+    editor.open_scratch_buffer("*main*", "");
+    let eval = |editor: &mut Editor, source: &str| {
+        editor.runtime_mut().eval_str(source).unwrap();
+        editor.refresh_runtime_side_effects();
+    };
+
+    // With the flush sidebar showing, it runs to col=0 and full bottom while
+    // *main* keeps the root :outer-gap on its right and bottom edges and the
+    // split divider between them stays hit-testable at *main*'s left edge.
+    eval(
+        &mut editor,
+        r#"(set-layout (list :cols :gap 1 :outer-gap 1
+             0.25 (list :buf "*sidebar*" :hide-status true :borderless true :flush true)
+             0.75 (list :buf "*main*" :hide-status true)))"#,
+    );
+    editor.update_tile_rects(120, 40);
+
+    let sidebar_id = editor
+        .tile_root
+        .leaf_ids()
+        .into_iter()
+        .find(|id| {
+            editor
+                .tile_root
+                .find_leaf(*id)
+                .and_then(|l| editor.buffers.get(l.buffer_idx))
+                .is_some_and(|b| b.name == "*sidebar*")
+        })
+        .expect("sidebar tile");
+    let main_id = editor
+        .tile_root
+        .leaf_ids()
+        .into_iter()
+        .find(|id| {
+            editor
+                .tile_root
+                .find_leaf(*id)
+                .and_then(|l| editor.buffers.get(l.buffer_idx))
+                .is_some_and(|b| b.name == "*main*")
+        })
+        .expect("main tile");
+
+    let sidebar = editor.tile_rect(sidebar_id).expect("sidebar rect");
+    let main = editor.tile_rect(main_id).expect("main rect");
+    assert!((sidebar.col - 0.0).abs() < 1e-4, "flush sidebar must start at window left edge, got {}", sidebar.col);
+    assert!(main.col > sidebar.col + sidebar.width, "split :gap between sidebar and main must remain");
+    assert!(main.col + main.width < 120.0 - 0.5, "sibling *main* must keep right outer gap, got {}", main.col + main.width);
+
+    // Split divider hit-testing still matches *main*'s left edge (not shifted by the flush bleed).
+    let divider_hit = editor
+        .tile_resize_hit_at_screen(main.col, main.row + main.height * 0.5, 0)
+        .expect("divider hit at main's left edge");
+    assert_eq!(divider_hit.dir, crate::tile::SplitDir::Vertical);
+
+    // When the sidebar is hidden, the remaining layout keeps its left outer gap.
+    eval(
+        &mut editor,
+        r#"(set-layout (list :rows :gap 1 :outer-gap 1
+             1.0 (list :buf "*main*" :hide-status true)))"#,
+    );
+    editor.update_tile_rects(120, 40);
+    let only_id = editor.tile_root.leaf_ids()[0];
+    let only = editor.tile_rect(only_id).expect("main-only rect");
+    assert!(only.col > 0.5, "without the flush sidebar, *main* must keep its left outer gap, got {}", only.col);
+    assert!(only.col + only.width < 120.0 - 0.5, "without the flush sidebar, *main* must keep its right outer gap");
+}
+
+#[test]
 fn buffers_shown_beside_the_side_pane_stack_to_its_right() {
     use crate::tile::{SplitDir, TileNode};
     let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
@@ -10226,6 +10509,75 @@ fn resize_window_remembers_the_constraint_clamped_ratio() {
         (restored_ratio - resized_ratio).abs() < f32::EPSILON,
         "restored layout should use the clamped ratio that was actually displayed: resized={resized_ratio}, restored={restored_ratio}"
     );
+}
+
+#[test]
+fn fixed_height_fx_panel_keeps_exact_height_and_no_vertical_scroll_across_resizes() {
+    use crate::ui::window_chrome::{self, WindowChrome};
+
+    let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+    editor.set_layout_cell_dimensions(18.0, 38.0);
+    editor
+        .runtime_mut()
+        .eval_str(
+            r#"
+            (effect-buffer "*transport*" (box :width :fill :height :fill))
+            (effect-buffer "*sequencer*" (box :width :fill :height :fill))
+            (effect-buffer "*fx*"
+              (v-stack :padding 0.05 :gap 1
+                (h-stack :gap 0.5 :height 11.2
+                  (box :width 30 :height 11.2))))
+            (set-layout
+              (list :rows :gap 1 :outer-gap 1
+                0.05 (list :buf "*transport*" :hide-status true :borderless true :min-height 3.4 :max-height 3.4)
+                0.95 (list :rows :gap 1
+                       0.95 (list :buf "*sequencer*" :hide-status true :border-width 2)
+                       0.33 (list :buf "*fx*" :hide-status true :border-width 2 :min-height 11.5 :max-height 11.5))))
+            "#,
+        )
+        .unwrap();
+    editor.refresh_runtime_side_effects();
+    assert!(editor.switch_active_tile_to_buffer_named("*fx*"));
+
+    let transport_id = editor
+        .tile_showing_buffer_named("*transport*")
+        .expect("transport tile");
+    let fx_id = editor.tile_showing_buffer_named("*fx*").expect("fx tile");
+
+    let heights = [42.02_f32, 42.37, 42.51, 42.84, 46.05, 46.84, 52.18, 52.55, 61.93];
+    for content_rows in heights {
+        window_chrome::set(WindowChrome {
+            titlebar_rows: 1.75,
+            leading_cols: 5.0,
+            content_rows,
+        });
+        let cols = 160;
+        let rows = content_rows.floor() as usize;
+        editor.update_tile_rects(cols as u16, rows as u16);
+        let _ = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, cols, rows);
+
+        let transport_rect = editor.tile_rect(transport_id).expect("transport rect");
+        let fx_rect = editor.tile_rect(fx_id).expect("fx rect");
+        assert!(
+            (transport_rect.height - 3.4).abs() < 1e-3,
+            "transport height drifted at content_rows={content_rows}: {}",
+            transport_rect.height
+        );
+        assert!(
+            (fx_rect.height - 11.5).abs() < 1e-3,
+            "fx height drifted at content_rows={content_rows}: {}",
+            fx_rect.height
+        );
+        assert_eq!(
+            editor.max_widget_vertical_scroll(),
+            0.0,
+            "fx panel must not become vertically scrollable at content_rows={content_rows} (rect={:?}, vp_h={})",
+            fx_rect,
+            editor.active_leaf().widget_viewport_height
+        );
+    }
+
+    window_chrome::set(WindowChrome::default());
 }
 
 #[test]

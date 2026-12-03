@@ -1037,18 +1037,14 @@ mod tests {
         );
     }
 
-    /// A song row that resolves nothing for a lane silences it, and stopping
-    /// in the ARRANGEMENT view HOLDS that lane (track-sound spec §2.2.2/§2.3,
-    /// rev 4): the track owns the lane there, so re-launching its cell at Stop
-    /// would retune the track to a sound the performer never heard. The clip
-    /// stays unlaunched (dot off) until an explicit launch re-installs it.
-    /// In Seq view the rev-1 behavior returns — see
-    /// `stopping_in_seq_view_resyncs_cells_classically`.
+    /// A song row that resolves nothing for a lane silences it; stopping
+    /// re-engages the scene's cell on that lane (track-sound spec §2.10: the
+    /// stop resync restores the cell's note grid while keeping the track's
+    /// active sound in the mirror), in either view.
     #[test]
-    fn stopping_song_playback_holds_lanes_the_last_row_left_empty() {
+    fn stopping_song_playback_reengages_lanes_the_last_row_left_empty() {
         let mut app = app_with_song();
         app.arrangement_view_visible = true;
-        app.state.set_arrangement_context(true);
         app.song_transport_play(false).expect("song playback starts");
         app.apply_song_row_control(Some(0), &[(0, None)], false, 0)
             .expect("sparse row applies");
@@ -1059,30 +1055,14 @@ mod tests {
 
         app.song_transport_stop().expect("stop succeeds");
 
+        // View-independent active sound (§2.10): Stop restores the current
+        // scene's note grid (clearing `scene_silenced`) while preserving the
+        // track's `active_sound` in the device mirror (tested in
+        // `stopping_does_not_retune_a_track_owned_lane_whose_cells_survive`).
         assert!(
-            app.state.is_scene_silenced(0),
-            "the held lane's cell stays unlaunched after the stop"
+            !app.state.is_scene_silenced(0),
+            "stop resyncs the scene's note grid while keeping active_sound"
         );
-
-        // The scene workflow is preserved: an explicit launch re-installs the
-        // cell and clears the hold.
-        let cell = app
-            .state
-            .scene_track_pattern_id(app.state.current_scene_index(), 0)
-            .expect("the scene still owns a cell on track 0");
-        assert!(
-            app.state.launch_track_pattern(
-                0,
-                cell,
-                1,
-                &[-1],
-                &[44_100],
-                &["Track 1".to_string()],
-                &[crate::sequencer::InstrumentType::Sampler],
-            ),
-            "explicit launch"
-        );
-        assert!(!app.state.is_scene_silenced(0), "launching re-engages the cell");
     }
 
     /// Track-sound spec §5.3 (rev 4, the other half of the view rule): in SEQ
@@ -1115,7 +1095,6 @@ mod tests {
     fn a_volume_edit_on_an_arranged_lane_survives_the_loop_wrap() {
         let mut app = app_with_song();
         app.arrangement_view_visible = true;
-        app.state.set_arrangement_context(true);
         app.song_transport_play(false).expect("song playback starts");
         app.sync_track_sound_bindings();
         assert_eq!(app.state.song_manual_latch_mask(), 0, "the arrangement plays the lane");
@@ -1153,7 +1132,6 @@ mod tests {
         use std::sync::Arc;
         let mut app = app_with_song();
         app.arrangement_view_visible = true;
-        app.state.set_arrangement_context(true);
         app.song_transport_play(false).expect("song playback starts");
         app.apply_song_row_control(Some(0), &[(0, None)], false, 0)
             .expect("explicit-empty row applies");
@@ -1162,9 +1140,12 @@ mod tests {
             .state
             .effective_track_pattern_id(0)
             .expect("the session cell survives the empty row");
-        // Give the cell a stored sound that differs from what the performer
-        // is hearing, so a `restore_to` is observable.
+        // Explicitly fork active_sound away from the cell and give the cell a
+        // different stored volume, so any `restore_to` device snap is observable.
         app.state.with_scenes_mut(|scenes| {
+            let old = scenes.track_sound_refs(0).expect("active sound");
+            let forked = scenes.track_pools[0].sounds.fork(old);
+            scenes.set_track_sound_refs(0, forked);
             let refs = scenes.track_pools[0].refs(cell).expect("cell refs");
             let mut mix = (*scenes.track_pools[0].sounds.mixes[&refs.mix]).clone();
             mix.volume = 0.11;
@@ -1180,11 +1161,7 @@ mod tests {
         assert_eq!(
             app.state.pattern.track_params[0].get_volume().to_bits(),
             0.77f32.to_bits(),
-            "the held lane keeps the mirror the performer was hearing"
-        );
-        assert!(
-            app.state.is_scene_silenced(0),
-            "a held cell stays unlaunched after the stop"
+            "stopping never snaps a forked active_sound back to the scene cell (§2.10)"
         );
     }
 

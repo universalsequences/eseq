@@ -2,6 +2,7 @@
   "name": "alez/mixer",
   "version": "1.0.0",
   "entry": "alez.mixer.kind",
+  "tags": ["mixer", "utility"],
   "kinds": [
     {
       "name": "mixer",

@@ -275,19 +275,20 @@
         :on-change (lambda (v) (eseq.effects.param-controls/param-set-control-value fx p v))))))
 
 (def builtin-fx-filter-resonance-knob (fx p)
-  (subtree :key (builtin-fx-param-subtree-key fx p "res-knob")
-    (knob-number :label "res"
-      :value (filter-resonance-value fx p)
-      :min (eseq.effects.param-controls/param-control-min fx p) :max (eseq.effects.param-controls/param-control-max fx p) :decimals 2
-      :font-size 9.5 :label-font-size 9.5
-      :text-color :dim :label-color :dim
-      :plock-active (eseq.effects.param-controls/param-plock-active-prop fx p)
-      :plock-default (eseq.effects.param-controls/param-plock-default fx p)
-      :plock-color-r (eseq.effects.param-controls/param-plock-color-r)
-      :plock-color-g (eseq.effects.param-controls/param-plock-color-g)
-      :plock-color-b (eseq.effects.param-controls/param-plock-color-b)
-      :width 4.65 :height 2.55 :knob-size 1.65
-      :on-change (lambda (v) (eseq.effects.param-controls/param-set-control-value fx p v)))))
+  (eseq.effects.param-controls/param-mod-wrapper fx p (str "fx-slot-" (get fx :slot-idx) "-param-" (get p :idx) "-mod-wrapper")
+    (subtree :key (builtin-fx-param-subtree-key fx p "res-knob")
+      (knob-number :label "res"
+        :value (filter-resonance-value fx p)
+        :min (eseq.effects.param-controls/param-control-min fx p) :max (eseq.effects.param-controls/param-control-max fx p) :decimals 2
+        :font-size 9.5 :label-font-size 9.5
+        :text-color :dim :label-color :dim
+        :plock-active (eseq.effects.param-controls/param-plock-active-prop fx p)
+        :plock-default (eseq.effects.param-controls/param-plock-default fx p)
+        :plock-color-r (eseq.effects.param-controls/param-plock-color-r)
+        :plock-color-g (eseq.effects.param-controls/param-plock-color-g)
+        :plock-color-b (eseq.effects.param-controls/param-plock-color-b)
+        :width 4.65 :height 2.55 :knob-size 1.65
+        :on-change (lambda (v) (eseq.effects.param-controls/param-set-control-value fx p v))))))
 
 (def builtin-fx-filter-mini-percent (fx label-text p)
   (eseq.effects.param-controls/param-mod-wrapper fx p (str "builtin-fx-mini-param-" (get p :idx) "-mod-wrapper")

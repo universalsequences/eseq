@@ -1,4 +1,4 @@
-;; File-menu dialogs: the project Save / Save As name modal, the About
+;; File-menu dialogs: the project Save / Save As name prompt, the About
 ;; modal and the Import Package confirmation. All are opened by Rust host
 ;; commands ("project-save-open", "about-open", "menu-import-package") that
 ;; first activate the tile mounting `panel`, because a modal only receives
@@ -8,7 +8,8 @@
 (import eseq.settings)
 (import eseq.customize)
 (import eseq.draft-save)
-(export open-confirm confirm-open? confirm-message accept-confirm panel open-save close-save save-open? save-draft commit-save
+(import eseq.new-file)
+(export open-confirm confirm-open? confirm-message accept-confirm panel open-save
         open-unsaved-prompt open-unsaved-quit-prompt close-unsaved-prompt unsaved-prompt-open?
         unsaved-prompt-save unsaved-prompt-discard
         open-about close-about about-open?
@@ -18,11 +19,6 @@
         package-export-identity package-export-version package-export-toggle
         package-export-commit)
 
-(defstate save-open? false)
-(defstate save-draft "")
-(defstate save-title "Save project")
-;; "" or a host command to run after a successful save ("new-project").
-(defstate save-then "")
 (defstate unsaved-prompt-open? false)
 ;; What the prompt guards: "new-project" (File > New) or "quit" (window
 ;; close / Quit eseq).
@@ -30,23 +26,20 @@
 (defstate about-open? false)
 (defstate about-version "")
 
-;; `initial` seeds the name field: "" for a never-saved project, the current
-;; name for Save As. Cancelling leaves the project untouched: no host command
-;; runs until `commit-save`.
+;; Save / Save As: the command palette as the name prompt. `initial` (the
+;; current name, for Save As) shows in the empty field; `then` is "" or a
+;; host command to run after a successful save ("new-project", "quit").
+;; Esc leaves the project untouched: nothing runs until the Save row.
 (def open-save (title initial then)
-  (set! save-title title)
-  (set! save-draft initial)
-  (set! save-then then)
-  (set! save-open? true))
-
-(def close-save () (set! save-open? false))
-
-(def commit-save ()
-  (if (= (len (string-trim save-draft)) 0)
-    (status "Enter a project name")
-    (do
-      (host-command "save-project" (dict :name save-draft :then save-then))
-      (close-save))))
+  (palette-prompt title
+    :placeholder (if (= initial "") "Project name" initial)
+    :submit-label "Save"
+    ;; An empty field saves under the name it shows (Save As's current one).
+    :on-submit (lambda (text)
+      (let ((name (if (= text "") initial text)))
+        (if (= name "")
+          (status "Enter a project name")
+          (host-command "save-project" (dict :name name :then then)))))))
 
 ;; File > New Project, or quitting, on a project with unsaved changes. Save
 ;; routes through the normal save path (naming first when needed) and only
@@ -75,27 +68,6 @@
   (set! about-open? true))
 
 (def close-about () (set! about-open? false))
-
-(def save-body ()
-  (v-stack :width :fill :height :fill :gap 0.5
-    (label save-title :key "project-save-title" :font-size 16 :color :white :bg :transparent)
-    (label "Project name" :font-size 11 :color :dim :bg :transparent)
-    (text-input :key "project-save-name" :width :fill :height 1.3 :font-size 13
-      :value save-draft
-      :placeholder "Untitled"
-      :auto-focus true
-      :select-all-on-focus true
-      :on-change (lambda (v) (set! save-draft v))
-      :on-submit (lambda () (commit-save))
-      :on-cancel (lambda () (close-save)))
-    (label "Saved into the projects folder as <name>.json" :font-size 10 :color :dim :bg :transparent)
-    (box :flex 1 :bg :transparent)
-    (h-stack :width :fill :gap 0.5
-      (box :flex 1 :bg :transparent)
-      (button "Cancel" :key "project-save-cancel" :on-click |x y r| (close-save))
-      (button "Save" :key "project-save-submit" :variant :primary
-        :disabled (= (len (string-trim save-draft)) 0)
-        :on-click |x y r| (commit-save)))))
 
 (def unsaved-prompt-body ()
   (v-stack :width :fill :height :fill :gap 0.5
@@ -302,6 +274,7 @@
     (eseq.settings/panel)
     (eseq.customize/panel)
     (eseq.draft-save/panel)
+    (eseq.new-file/panel)
     (modal :is-open package-export-open? :on-close (lambda () (close-package-export))
         :width-px 1200 :height-px 820
       (box :debug-name "package-export-panel" :width :fill :height :fill :padding 0.6 :bg :transparent
@@ -316,9 +289,6 @@
         (h-stack :gap 1
           (button "Cancel" :key "menu-confirm-cancel" :on-click (lambda (event) (close-confirm)))
           (button "Continue" :key "menu-confirm-accept" :on-click (lambda (event) (accept-confirm))))))
-    (modal :is-open save-open? :on-close (lambda () (close-save)) :width-px 520 :height-px 380
-      (box :debug-name "project-save-panel" :width :fill :height :fill :padding 0.6 :bg :transparent
-        (if save-open? (save-body) (box :width 0 :height 0 :bg :transparent))))
     (modal :is-open unsaved-prompt-open? :on-close (lambda () (close-unsaved-prompt))
         :width-px 560 :height-px 300
       (box :debug-name "unsaved-prompt-panel" :width :fill :height :fill :padding 0.6 :bg :transparent

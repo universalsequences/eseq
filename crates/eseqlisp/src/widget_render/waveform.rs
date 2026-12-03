@@ -145,6 +145,7 @@ struct WaveformView {
     /// marker chosen by wherever the transport happened to be.
     selected_slice: Option<usize>,
     slice_select: bool,
+    gain: f32,
     buffer: Option<WaveformBuffer>,
 }
 
@@ -205,7 +206,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
             "ruler-font-size", "ruler-color", "ruler-bg", "grid-major-color",
             "grid-minor-color", "bg", "background-color", "waveform-color",
             "inactive-waveform-color", "marker-color", "active-marker-color",
-            "selection-color", "cursor-color", "playhead-color", "focusable", "width",
+            "selection-color", "cursor-color", "playhead-color", "gain", "focusable", "width",
             "height",
         ]
     }
@@ -871,6 +872,7 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
             active_selection_start: view.active_marker_is("start"),
             active_selection_end: view.active_marker_is("end"),
             selection_color: selection_color(&node.props),
+            gain: view.gain,
         }));
     }
 
@@ -983,12 +985,31 @@ fn mapped_playhead(props: &HashMap<String, Value>) -> Option<f64> {
     if !(beat >= start && beat < end) || end <= start {
         return None;
     }
-    let mut second = offset + (beat - start) / (end - start) * span;
-    if let (Some(loop_start), Some(loop_end)) = (number("loop-start"), number("loop-end")) {
-        if loop_end > loop_start && second >= loop_end {
-            second = loop_start + (second - loop_end).rem_euclid(loop_end - loop_start);
+    let reversed = matches!(map.get("reversed"), Some(Value::Bool(true)));
+    let elapsed = (beat - start) / (end - start) * span;
+    let loop_window = match (number("loop-start"), number("loop-end")) {
+        (Some(loop_start), Some(loop_end)) if loop_end > loop_start => Some((loop_start, loop_end)),
+        _ => None,
+    };
+    let second = if reversed {
+        match loop_window {
+            Some((loop_start, loop_end)) => {
+                let len = loop_end - loop_start;
+                let into = (offset - loop_start).rem_euclid(len);
+                let pos = loop_end - into - elapsed;
+                loop_start + (pos - loop_start).rem_euclid(len)
+            }
+            None => (offset + span - elapsed).max(0.0),
         }
-    }
+    } else {
+        let mut s = offset + elapsed;
+        if let Some((loop_start, loop_end)) = loop_window {
+            if s >= loop_end {
+                s = loop_start + (s - loop_end).rem_euclid(loop_end - loop_start);
+            }
+        }
+        s
+    };
     Some(second)
 }
 
@@ -1048,6 +1069,7 @@ impl WaveformView {
             active_slice,
             selected_slice,
             slice_select: get_bool(props, "slice-select", false),
+            gain: (get_num(props, "gain", 1.0) as f32).max(0.0),
             buffer: props.get("buffer").and_then(parse_waveform_buffer),
         }
     }
@@ -1888,6 +1910,9 @@ fn parse_number_list(value: &Value) -> Vec<f64> {
 }
 
 fn parse_waveform_buffer(value: &Value) -> Option<WaveformBuffer> {
+    if let Value::String(key) = value {
+        return get_registered_sample(key).map(|sample| WaveformBuffer { sample });
+    }
     let map = get_map(value)?;
     for key_name in ["registry-key", "path", "id"] {
         if let Some(Value::String(key)) = map.get(key_name)
@@ -2685,5 +2710,34 @@ mod tests {
         assert_eq!(mapped_playhead(&props(12.0, None)), None, "past its end");
         // A one-second loop from 1 s: beat 8 is 3 s of playback -> 1 s again.
         assert_eq!(mapped_playhead(&props(8.0, Some((1.0, 2.0)))), Some(1.0));
+    }
+
+    #[test]
+    fn buffer_prop_accepts_string_registry_key() {
+        let key = "test-converb-ir-buffer";
+        let sample = crate::audio::sample::SampleBuffer::from_pcm(
+            std::path::PathBuf::from(key),
+            48_000,
+            1,
+            vec![0.0, 0.5, -0.5, 0.25, -0.25, 0.1, -0.1, 0.0],
+        );
+        crate::audio::sample::register_sample(sample);
+        let parsed = parse_waveform_buffer(&Value::String(key.to_string()))
+            .expect("bare string registry key should resolve registered SampleBuffer");
+        assert_eq!(parsed.sample.sample_rate, 48_000);
+        let mut rt = crate::runtime::Runtime::new();
+        let res = rt.eval_str(
+            r#"(waveform :buffer "test-converb-ir-buffer" :header-height 0 :sidebar-width 0 :width 20 :height 3)"#,
+        );
+        match res {
+            Ok(Some(Value::Map(m))) => {
+                assert_eq!(
+                    *m.get("type").expect("widget type").borrow(),
+                    Value::Keyword("waveform".to_string())
+                );
+            }
+            other => panic!("expected waveform widget map with string :buffer, got {other:?}"),
+        }
+        crate::audio::sample::unregister_sample(key);
     }
 }

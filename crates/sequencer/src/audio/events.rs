@@ -98,7 +98,8 @@ impl From<Arc<ScheduledEvent>> for CallbackScheduledEvent {
             ScheduledEventKind::ResolvedTrigger { track, .. }
             | ScheduledEventKind::InstrumentParams { track, .. }
             | ScheduledEventKind::EffectParams { track, .. }
-            | ScheduledEventKind::RackParams { track, .. } => (*track, None),
+            | ScheduledEventKind::RackParams { track, .. }
+            | ScheduledEventKind::RackParamValues { track, .. } => (*track, None),
         };
         Self { event, track, seed }
     }
@@ -128,6 +129,11 @@ pub(super) enum BlockEventKind {
     Retrig(RetrigEvent),
     /// A cable trigger from a `trigger` mod input (docs/mod-input-roles-spec.md).
     ModTrigger(ModTriggerEvent),
+    /// A zero-block-latency trigger emitted by a track's pre-instrument
+    /// sequencer stage in block N (docs/sequencer-devices-spec.md).
+    SeqTrigger(SeqTriggerEvent),
+    /// A `@role gate` falling edge emitted by a track's sequencer stage.
+    SeqGateOff { track_idx: usize },
 }
 
 #[derive(Debug)]
@@ -514,6 +520,13 @@ pub(super) fn dispatch_scheduled_event(
         ScheduledEventKind::RackParams { track, step } => {
             apply_rack_params_off_step(data, event.track, *step);
         }
+        ScheduledEventKind::RackParamValues {
+            rack_macro_values,
+            rack_slot_params,
+            ..
+        } => {
+            apply_rack_param_values(data, event.track, *rack_macro_values, rack_slot_params);
+        }
         ScheduledEventKind::NetworkTrigger {
             track,
             samples_per_step,
@@ -558,7 +571,8 @@ pub(super) fn scheduled_trigger_track(event: &CallbackScheduledEvent) -> Option<
         | ScheduledEventKind::NetworkTrigger { track, .. } => Some(event.track),
         ScheduledEventKind::InstrumentParams { .. }
         | ScheduledEventKind::EffectParams { .. }
-        | ScheduledEventKind::RackParams { .. } => None,
+        | ScheduledEventKind::RackParams { .. }
+        | ScheduledEventKind::RackParamValues { .. } => None,
     }
 }
 
@@ -575,10 +589,12 @@ pub(super) fn block_event_priority(kind: &BlockEventKind) -> u8 {
         BlockEventKind::Scheduled(event) if matches!(&event.event.kind,
             ScheduledEventKind::InstrumentParams { .. }
             | ScheduledEventKind::EffectParams { .. }
-            | ScheduledEventKind::RackParams { .. }) => 1,
+            | ScheduledEventKind::RackParams { .. }
+            | ScheduledEventKind::RackParamValues { .. }) => 1,
         BlockEventKind::Scheduled(_) | BlockEventKind::Retrig(_) => 2,
         // After a step on the same frame, so a coinciding step latches first.
-        BlockEventKind::ModTrigger(_) => 3,
+        BlockEventKind::ModTrigger(_) | BlockEventKind::SeqTrigger(_) => 3,
+        BlockEventKind::SeqGateOff { .. } => 0,
     }
 }
 
@@ -902,7 +918,8 @@ pub(super) fn mute_group_winner_for_block_events(
         .filter_map(|event| match &event.kind {
             BlockEventKind::Scheduled(scheduled) => scheduled_trigger_track(scheduled),
             BlockEventKind::ModTrigger(trigger) => Some(trigger.track_idx),
-            BlockEventKind::GateOff(_) | BlockEventKind::Retrig(_) => None,
+            BlockEventKind::SeqTrigger(trigger) => Some(trigger.track_idx),
+            BlockEventKind::GateOff(_) | BlockEventKind::Retrig(_) | BlockEventKind::SeqGateOff { .. } => None,
         })
         .filter(|&candidate| track_mute_groups(candidate) == group)
         .max()
@@ -924,7 +941,9 @@ pub(super) fn dispatch_block_events_until(
             BlockEventKind::Scheduled(note) => note.event.audition_generation,
             BlockEventKind::GateOff(gate) => gate.audition_generation,
             BlockEventKind::Retrig(retrig) => retrig.audition_generation,
-            BlockEventKind::ModTrigger(_) => 0,
+            BlockEventKind::ModTrigger(_)
+            | BlockEventKind::SeqTrigger(_)
+            | BlockEventKind::SeqGateOff { .. } => 0,
         };
         if data.state.note_audition.is_current(scope) { return true; }
         if matches!(event.kind, BlockEventKind::GateOff(_)) {
@@ -973,7 +992,10 @@ pub(super) fn dispatch_block_events_until(
                 let Some(track) = (match &event.kind {
                     BlockEventKind::Scheduled(scheduled) => scheduled_trigger_track(scheduled),
                     BlockEventKind::ModTrigger(trigger) => Some(trigger.track_idx),
-                    BlockEventKind::GateOff(_) | BlockEventKind::Retrig(_) => None,
+                    BlockEventKind::SeqTrigger(trigger) => Some(trigger.track_idx),
+                    BlockEventKind::GateOff(_)
+                    | BlockEventKind::Retrig(_)
+                    | BlockEventKind::SeqGateOff { .. } => None,
                 }) else {
                     continue;
                 };
@@ -1045,6 +1067,19 @@ pub(super) fn dispatch_block_events_until(
                     if dispatch {
                         dispatch_mod_trigger(data, frame_offset, trigger);
                     }
+                }
+                BlockEventKind::SeqTrigger(trigger) => {
+                    let track = trigger.track_idx;
+                    let dispatch = track < data.state.active_track_count() && {
+                        let group = data.state.pattern.track_params[track].get_mute_group();
+                        group == 0 || winning_group_tracks[track]
+                    };
+                    if dispatch {
+                        dispatch_seq_trigger(data, frame_offset, trigger);
+                    }
+                }
+                BlockEventKind::SeqGateOff { track_idx } => {
+                    dispatch_seq_gate_off(data, block_start_sample, frame_offset, track_idx);
                 }
                 BlockEventKind::GateOff(gate_off) => {
                     dispatch_gate_off_event(data, gate_off, frame_offset, block_start_sample);

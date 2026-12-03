@@ -545,3 +545,18 @@ Dense-panel checklist:
   will overlap or spill into neighboring panels.
 - Use the central black detail panel for ADSR/LFO visual editing rather than
   making envelopes consume an entire column.
+
+Live UI authoring & `probe-view` visualizations (Agent Pane):
+- When editing an instrument live, call `read_ui` to inspect its current
+  `ui.lisp`, live params, and `(probe …)` taps, then `edit_ui` to hot-reload
+  `(defsynth-ui …)` into `*fx*` (unsaved until Save) and `look` on `"*fx*"` to
+  inspect it visually.
+- Custom panels authored with `edit_ui` may define local helper `def`s (`box`,
+  `h-stack`, `v-stack`, `label`, `eseq.effects.custom-ui-lego/…`) and embed
+  live `probe-view` widgets bound to
+  `(let ((src (eseq.effects.custom-ui-runtime/custom-ui-current-source))) …)`:
+  - `:view :scope` (audio-rate oscilloscope; requires `(probe sig @id "…" @view scope)` in DSP)
+  - `:view :scope :timebase :scroll :window-seconds 4.0` (rolling trace for envelopes/modulation; works on any `@view`; supports `:overlay-probe` + `:overlay-color`)
+  - `:view :meter` (`:orientation :vertical|:horizontal`, `:min`, `:max`, `:origin`, `:peak-hold`)
+  - `:view :number` (`:decimals`, `:unit`, `:font-size`, `:align`, `:color`)
+  - `:view :spectrogram` (FFT waterfall; requires `(probe sig @id "…" @view spectrogram)` in DSP)

@@ -5,6 +5,7 @@
 (export macro-arm
         rack-armed?
         arm-macro!
+        arm-macro-inline!
         macro-mapping-sidebar-open-hook
         macro-mapping-sidebar-close-hook
         macro-mapping-sidebar-refresh-hook
@@ -15,19 +16,31 @@
 ;; The macro a click on a green parameter maps: a project macro while `open`
 ;; (by its id, `mid`: the map command's address) or a drum rack macro of the
 ;; current track's rack (by its index, `rack-index`); -1 for none.
+;; `sidebar` is true when arming opened the global *macro-mappings* sidebar
+;; (false for inline macro modules, so disarming never closes the browser).
 (def-kind macro-arm
   :key ()
   :state ((open false)
           (mid -1)
-          (rack-index -1)))
+          (rack-index -1)
+          (sidebar false)))
 
 ;; Whether a drum rack macro is armed (the map commands address it).
 (def rack-armed? () (>= macro-arm.rack-index 0))
 
-;; Arm project macro `mid` for mapping (no hooks: the controls run those).
+;; Arm project macro `mid` for mapping with the global sidebar (no hooks: the
+;; controls run those).
 (def arm-macro! (mid)
   (set! macro-arm.open true)
-  (set! macro-arm.mid mid))
+  (set! macro-arm.mid mid)
+  (set! macro-arm.sidebar true))
+
+;; Arm project macro `mid` inline (no global sidebar hijack).
+(def arm-macro-inline! (mid)
+  (run-hook "macro-mapping-arm-enter-hook")
+  (set! macro-arm.open true)
+  (set! macro-arm.mid mid)
+  (set! macro-arm.sidebar false))
 
 
 ;; Extension hooks: the full sequencer adds listeners that temporarily mount
@@ -45,10 +58,13 @@
 ;; call would intern a dead `eseq.macro-state/…` slot. Inside a module, reach
 ;; hooks through `run-hook` (the flat keyspace, addressed as data).
 (def clear-mapping-arm ()
-  (set! macro-arm.open false)
-  (set! macro-arm.mid -1)
-  (run-hook "macro-mapping-sidebar-close-hook")
-  true)
+  (let ((had-sidebar macro-arm.sidebar))
+    (set! macro-arm.open false)
+    (set! macro-arm.mid -1)
+    (set! macro-arm.sidebar false)
+    (when had-sidebar
+      (run-hook "macro-mapping-sidebar-close-hook"))
+    true))
 
 (def rack-clear-mapping-arm ()
   (if (rack-armed?)

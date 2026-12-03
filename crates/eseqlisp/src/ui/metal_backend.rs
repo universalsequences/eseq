@@ -120,6 +120,10 @@ mod inner {
             let size_tenths = (font_size * 10.0).round() as u16;
             self.fonts.borrow_mut().get_mut(face).measure_text(text, size_tenths)
         }
+        fn char_advance_face_px(&self, ch: char, font_size: f32, face: TextFace) -> f32 {
+            let size_tenths = (font_size * 10.0).round() as u16;
+            self.fonts.borrow_mut().get_mut(face).char_advance(ch, size_tenths)
+        }
         fn cap_height_face_px(&self, font_size: f32, face: TextFace) -> f32 {
             let size_tenths = (font_size * 10.0).round() as u16;
             self.fonts.borrow_mut().get_mut(face).cap_height(size_tenths)
@@ -1421,6 +1425,7 @@ struct WaveformInstance {
     packed_float4 selection_color;
     packed_float4 bg_color;
     packed_float4 border_color;
+    float gain;
 };
 
 struct WaveformVaryings {
@@ -1445,6 +1450,7 @@ struct WaveformVaryings {
     float4 selection_color [[flat]];
     float4 bg_color [[flat]];
     float4 border_color [[flat]];
+    float gain [[flat]];
 };
 
 vertex WaveformVaryings waveform_vert(
@@ -1481,6 +1487,7 @@ vertex WaveformVaryings waveform_vert(
     out.selection_color = inst.selection_color;
     out.bg_color = inst.bg_color;
     out.border_color = inst.border_color;
+    out.gain = inst.gain;
     return out;
 }
 
@@ -1576,7 +1583,7 @@ fragment float4 waveform_frag(
 
     float min_val = min(min_center, min(min_left, min_right));
     float max_val = max(max_center, max(max_left, max_right));
-    float amplitude = max(abs(min_val), abs(max_val));
+    float amplitude = max(abs(min_val), abs(max_val)) * max(in.gain, 0.0);
     amplitude = clamp(amplitude, 0.0, 1.0);
     float y_min = 0.5 - amplitude * 0.5;
     float y_max = 0.5 + amplitude * 0.5;
@@ -1661,7 +1668,7 @@ struct LiveSpectrogramInstance {
     uint freq_scale;
     float sample_rate;
     float2 display_hz;
-    float2 display_hz_padding;
+    float2 scroll;
     float4 min_color;
     float4 mid_color;
     float4 max_color;
@@ -1683,6 +1690,7 @@ struct LiveSpectrogramVaryings {
     float sample_rate [[flat]];
     float min_hz [[flat]];
     float max_hz [[flat]];
+    float scroll [[flat]];
     float4 min_color [[flat]];
     float4 mid_color [[flat]];
     float4 max_color [[flat]];
@@ -1716,6 +1724,7 @@ vertex LiveSpectrogramVaryings live_spectrogram_vert(
     out.sample_rate = inst.sample_rate;
     out.min_hz = inst.display_hz.x;
     out.max_hz = inst.display_hz.y;
+    out.scroll = inst.scroll.x;
     out.min_color = inst.min_color;
     out.mid_color = inst.mid_color;
     out.max_color = inst.max_color;
@@ -1901,9 +1910,18 @@ fragment float4 live_spectrogram_frag(
     }
 
     float x = clamp(uv.x, 0.0, 0.999999);
-    uint time_offset = uint(floor(x * float(in.time_slices)));
-    uint row = (in.write_head + time_offset) % in.time_slices;
-    float value = spectrogram_display_value(sample_bin_range(waterfall, in.bins, row, bin, max(fwidth(bin), 1.0)));
+    // Slices are blended along time and shifted by the audio's progress into
+    // the next one, so the picture slides evenly instead of stepping a slice
+    // at a time.
+    float newest = float(in.time_slices - 1u);
+    float slice = min(x * float(in.time_slices) + in.scroll, newest);
+    uint older = uint(floor(slice));
+    uint newer = min(older + 1u, in.time_slices - 1u);
+    float bin_width = max(fwidth(bin), 1.0);
+    float value = spectrogram_display_value(mix(
+        sample_bin_range(waterfall, in.bins, (in.write_head + older) % in.time_slices, bin, bin_width),
+        sample_bin_range(waterfall, in.bins, (in.write_head + newer) % in.time_slices, bin, bin_width),
+        slice - floor(slice)));
     float3 heat = heat_color(value, in.min_color.rgb, in.mid_color.rgb, in.max_color.rgb);
     float3 rgb = mix(in.background_color.rgb, heat, smoothstep(0.02, 0.95, value));
     rgb = mix(rgb, in.max_color.rgb, border_mask * 0.28);
@@ -2669,6 +2687,9 @@ fragment float4 live_spectrogram_frag(
         image_decode_tx: mpsc::Sender<ImageDecodeJob>,
         image_decode_rx: mpsc::Receiver<ImageDecodeResult>,
         image_decode_in_flight: HashSet<PathBuf>,
+        /// Files that did not decode, by the modification time that failed, so
+        /// a broken image is not asked for again every frame.
+        image_decode_failed: HashMap<PathBuf, Option<std::time::SystemTime>>,
         pending_image_loads: bool,
         image_load_suspended_until: Option<Instant>,
         image_last_decode_at: Option<Instant>,
@@ -2740,6 +2761,7 @@ fragment float4 live_spectrogram_frag(
         /// Time and cell of the last titlebar press, for double-click zoom.
         last_titlebar_press: Option<(Instant, (f32, f32))>,
         last_window_bg: Option<Color>,
+        last_chrome_stamp: std::cell::Cell<Option<(u32, u32, u64, usize, usize, bool)>>,
         start_time: Instant,
         initial_window_size: LogicalSize<f64>,
         initial_window_visible: bool,
@@ -2885,6 +2907,7 @@ fragment float4 live_spectrogram_frag(
                 image_decode_tx,
                 image_decode_rx,
                 image_decode_in_flight: HashSet::new(),
+                image_decode_failed: HashMap::new(),
                 pending_image_loads: false,
                 image_load_suspended_until: None,
                 image_last_decode_at: None,
@@ -2943,6 +2966,7 @@ fragment float4 live_spectrogram_frag(
                 swallow_release: None,
                 last_titlebar_press: None,
                 last_window_bg: None,
+                last_chrome_stamp: std::cell::Cell::new(None),
                 start_time: Instant::now(),
                 initial_window_size: LogicalSize::new(width as f64, height as f64),
                 initial_window_visible: visible,
@@ -4271,25 +4295,49 @@ fragment float4 live_spectrogram_frag(
                 WidgetRunCommandPhase::ProportionalTextVertices,
             ];
 
-            let mut layers: Vec<_> = groups.iter().map(|(z, ..)| *z).collect();
-            layers.sort_unstable();
-            layers.dedup();
-            let single_layer = layers.len() == 1;
-            for z in layers {
+            // Bucket groups by z-layer in one O(G) pass instead of scanning all
+            // groups across 6 phases per layer (O(6 × L × G)).
+            let mut groups_by_z: std::collections::BTreeMap<i32, Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for (idx, (z, ..)) in groups.iter().enumerate() {
+                groups_by_z.entry(*z).or_default().push(idx);
+            }
+            let single_layer = groups_by_z.len() == 1;
+            // Bucket only special non-compiled primitives (images, cables,
+            // waveforms, wavetables, spectrograms) by z-layer in one O(P) pass.
+            // Most patcher node z-layers have none, eliminating O(L × P) clones.
+            let mut special_by_z: HashMap<i32, Vec<widget_render::GpuPrimitive>> = HashMap::new();
+            if !single_layer {
+                for primitive in &offset_prims[segment_range.clone()] {
+                    let mut inner = primitive;
+                    while let widget_render::GpuPrimitive::ZLayer { primitive, .. } = inner {
+                        inner = primitive;
+                    }
+                    if matches!(
+                        inner,
+                        widget_render::GpuPrimitive::Image(_)
+                            | widget_render::GpuPrimitive::PatchCable(_)
+                            | widget_render::GpuPrimitive::Waveform(_)
+                            | widget_render::GpuPrimitive::Wavetable(_)
+                            | widget_render::GpuPrimitive::LiveSpectrogram(_)
+                    ) {
+                        let z = widget_render::effective_z_index(primitive);
+                        special_by_z.entry(z).or_default().push(primitive.clone());
+                    }
+                }
+            }
+            for (z, group_indices) in groups_by_z {
                 // Preserve the existing painter contract: all phases of a lower
                 // z layer complete before any phase of the next layer.
-                let layer_primitives: std::borrow::Cow<'_, [widget_render::GpuPrimitive]> =
-                    if single_layer {
-                        std::borrow::Cow::Borrowed(&offset_prims[segment_range.clone()])
-                    } else {
-                        std::borrow::Cow::Owned(offset_prims[segment_range.clone()].iter()
-                            .filter(|primitive| widget_render::effective_z_index(primitive) == z)
-                            .cloned().collect())
-                    };
+                let layer_special: &[widget_render::GpuPrimitive] = if single_layer {
+                    &offset_prims[segment_range.clone()]
+                } else {
+                    special_by_z.get(&z).map(Vec::as_slice).unwrap_or(&[])
+                };
                 for (phase_idx, phase) in PHASES.iter().copied().enumerate() {
-                    if phase_idx == 1 {
+                    if phase_idx == 1 && !layer_special.is_empty() {
                         if let Some(image_pipeline) = self.image_pipeline.clone() {
-                            let images = collect_image_primitives(&layer_primitives);
+                            let images = collect_image_primitives(layer_special);
                             self.draw_image_primitives(
                                 enc,
                                 &image_pipeline,
@@ -4304,10 +4352,10 @@ fragment float4 live_spectrogram_frag(
                             );
                         }
                     }
-                    if phase_idx == 2 {
+                    if phase_idx == 2 && !layer_special.is_empty() {
                         if let Some(cable_pipeline) = self.patch_cable_pipeline.clone() {
                             let cables = collect_patch_cable_primitives(
-                                &layer_primitives,
+                                layer_special,
                                 seg_scissor,
                                 cell_w,
                                 cell_h,
@@ -4327,7 +4375,7 @@ fragment float4 live_spectrogram_frag(
 
                         if let Some(waveform_pipeline) = self.waveform_pipeline.clone() {
                             let waveforms =
-                                collect_waveform_primitives(&layer_primitives);
+                                collect_waveform_primitives(layer_special);
                             self.draw_waveform_primitives(
                                 enc,
                                 &waveform_pipeline,
@@ -4341,7 +4389,7 @@ fragment float4 live_spectrogram_frag(
 
                         if let Some(wavetable_pipeline) = self.wavetable_pipeline.clone() {
                             let wavetables =
-                                collect_wavetable_primitives(&layer_primitives);
+                                collect_wavetable_primitives(layer_special);
                             self.draw_wavetable_primitives(
                                 enc,
                                 &wavetable_pipeline,
@@ -4356,7 +4404,7 @@ fragment float4 live_spectrogram_frag(
                         if let Some(live_spectrogram_pipeline) = self.live_spectrogram_pipeline.clone()
                         {
                             let spectrograms = collect_live_spectrogram_primitives(
-                                &layer_primitives,
+                                layer_special,
                             );
                             self.draw_live_spectrogram_primitives(
                                 enc,
@@ -4371,7 +4419,8 @@ fragment float4 live_spectrogram_frag(
                     }
 
                     let mut encoded_state = EncodedWidgetState::default();
-                    for (_, compiled, range, translation) in groups.iter().filter(|(layer, ..)| *layer == z) {
+                    for &group_idx in &group_indices {
+                        let (_, compiled, range, translation) = &groups[group_idx];
                         if let Some(compiled) = compiled {
                             self.draw_compiled_widget_run_phase(
                                 enc, compiled, phase, atlas_texture,
@@ -4849,17 +4898,32 @@ fragment float4 live_spectrogram_frag(
         }
 
         /// Publish the native titlebar band (in cells) for the editor's tile
-        /// layout. Cheap AppKit reads; runs whenever the host asks the size.
+        /// layout. Memoized on window/cell geometry so idle ticks do not force
+        /// AppKit `layoutSubtreeIfNeeded()` 40×/sec.
         fn sync_window_chrome(&self) {
             let (Some(window), Some(atlas)) = (self.window.as_ref(), self.atlas.as_ref()) else {
                 return;
             };
-            let (band_pt, leading_pt) = crate::ui::platform::native_titlebar_metrics(window);
+            let size = window.inner_size();
             let scale = window.scale_factor();
+            let stamp = (
+                size.width,
+                size.height,
+                scale.to_bits(),
+                atlas.cell_w,
+                atlas.cell_h,
+                window.fullscreen().is_some(),
+            );
+            if self.last_chrome_stamp.get() == Some(stamp) {
+                return;
+            }
+            self.last_chrome_stamp.set(Some(stamp));
+            crate::ui::platform::inset_traffic_lights(window);
+            let (band_pt, leading_pt) = crate::ui::platform::native_titlebar_metrics(window);
             crate::ui::window_chrome::set(crate::ui::window_chrome::WindowChrome {
                 titlebar_rows: (band_pt * scale / atlas.cell_h.max(1) as f64) as f32,
                 leading_cols: (leading_pt * scale / atlas.cell_w.max(1) as f64) as f32,
-                content_rows: window.inner_size().height as f32 / atlas.cell_h.max(1) as f32,
+                content_rows: size.height as f32 / atlas.cell_h.max(1) as f32,
             });
         }
 
@@ -4927,6 +4991,9 @@ fragment float4 live_spectrogram_frag(
                 .map(|cached| cached.modified != modified)
                 .unwrap_or(true);
             if should_reload {
+                if self.image_decode_failed.get(&path) == Some(&modified) {
+                    return None;
+                }
                 if self
                     .image_load_suspended_until
                     .is_some_and(|until| Instant::now() < until)
@@ -4968,20 +5035,24 @@ fragment float4 live_spectrogram_frag(
             self.image_textures.get(&path)
         }
 
-        fn drain_decoded_images(&mut self, mut upload_budget: usize) {
-            while upload_budget > 0 {
+        /// Upload decoded images until `pixel_budget` is spent; the image that
+        /// spends it is still uploaded, so one always gets through.
+        fn drain_decoded_images(&mut self, mut pixel_budget: usize) {
+            while pixel_budget > 0 {
                 let Ok(result) = self.image_decode_rx.try_recv() else {
                     break;
                 };
                 self.image_decode_in_flight.remove(&result.path);
                 let Some(decoded) = result.image else {
-                    self.pending_image_loads = true;
+                    self.image_decode_failed.insert(result.path, result.modified);
                     continue;
                 };
 
+                let pixels = decoded.width as usize * decoded.height as usize;
+                self.image_decode_failed.remove(&result.path);
                 let _ = self.upload_decoded_image(result.path, result.modified, decoded);
                 self.pending_image_loads = true;
-                upload_budget -= 1;
+                pixel_budget = pixel_budget.saturating_sub(pixels.max(1));
             }
         }
 
@@ -5455,7 +5526,7 @@ fragment float4 live_spectrogram_frag(
                     freq_scale: primitive.freq_scale,
                     sample_rate,
                     display_hz: [primitive.min_hz, primitive.max_hz],
-                    display_hz_padding: [0.0, 0.0],
+                    scroll: [live_audio::spectrogram_scroll_phase(&primitive.data_key), 0.0],
                     min_color: primitive.min_color.to_rgba(),
                     mid_color: primitive.mid_color.to_rgba(),
                     max_color: primitive.max_color.to_rgba(),
@@ -5609,8 +5680,8 @@ fragment float4 live_spectrogram_frag(
             self.sync_window_theme();
             let mut widget_scene_build_time = Duration::ZERO;
             let mut metal_prep_time = Duration::ZERO;
-            let mut image_load_budget = 1usize;
-            self.drain_decoded_images(2);
+            let mut image_load_budget = crate::widget_render::image::IMAGE_DECODE_REQUESTS_PER_FRAME;
+            self.drain_decoded_images(crate::widget_render::image::IMAGE_UPLOAD_PIXELS_PER_FRAME);
 
             let Some(pipeline) = self.pipeline.clone() else {
                 return Ok((TiledRenderStatus::NotPresented, TiledCaptureTiming::default(), None));
@@ -7459,7 +7530,9 @@ tab_icon_glyphs.push((widget, glyph));
                     dropped_paths.push(path);
                 }
                 WindowEvent::ModifiersChanged(mods) => {
-                    self.modifiers = winit_mods_to_crossterm(mods.state());
+                    let new = winit_mods_to_crossterm(mods.state());
+                    self.pending.extend(crate::ui::backend::modifier_change_events(self.modifiers, new));
+                    self.modifiers = new;
                 }
                 WindowEvent::KeyboardInput { event: kev, .. } => {
                     match kev.state {
@@ -7556,12 +7629,13 @@ tab_icon_glyphs.push((widget, glyph));
                         ElementState::Pressed => {
                             self.pressed_mouse_button = Some(button);
                             self.press_physical = Some(self.cursor_physical);
-                            self.pending.push_back(Event::Mouse(MouseEvent {
+                            let press = Event::Mouse(MouseEvent {
                                 kind: MouseEventKind::Down(button),
                                 column: self.cursor_cell.0,
                                 row: self.cursor_cell.1,
                                 modifiers: self.modifiers,
-                            }));
+                            });
+                            enqueue_mouse_press(&mut self.pending, &mut self.pending_move, press);
                         }
                         ElementState::Released => {
                             let release = Event::Mouse(MouseEvent {
@@ -7693,6 +7767,7 @@ tab_icon_glyphs.push((widget, glyph));
                 width: phys.width as f64,
                 height: phys.height as f64,
             });
+            crate::ui::platform::install_traffic_light_inset(&window);
             crate::ui::platform::disable_native_window_drag(&window);
             self.event_loop = Some(event_loop);
             self.window = Some(window);
@@ -7744,8 +7819,8 @@ tab_icon_glyphs.push((widget, glyph));
             let time_seconds = self.elapsed_time_seconds();
             let mut widget_scene_build_time = Duration::ZERO;
             let mut metal_prep_time = Duration::ZERO;
-            let mut image_load_budget = 1usize;
-            self.drain_decoded_images(2);
+            let mut image_load_budget = crate::widget_render::image::IMAGE_DECODE_REQUESTS_PER_FRAME;
+            self.drain_decoded_images(crate::widget_render::image::IMAGE_UPLOAD_PIXELS_PER_FRAME);
 
             self.compile_pending_sdf_pipelines();
             self.compile_pending_button_surface_override();
@@ -11084,6 +11159,21 @@ tab_icon_glyphs.push((widget, glyph));
         }
     }
 
+    fn enqueue_mouse_press(
+        pending: &mut VecDeque<Event>,
+        pending_move: &mut Option<Event>,
+        press: Event,
+    ) {
+        // A coalesced move is otherwise delivered after everything queued,
+        // and macOS reports one just ahead of every press. Left behind the
+        // press it reaches the pressed widget as "pointer moved, no button
+        // held" in the middle of the gesture the press began.
+        if let Some(moved) = pending_move.take() {
+            pending.push_back(moved);
+        }
+        pending.push_back(press);
+    }
+
     fn enqueue_mouse_release(
         pending: &mut VecDeque<Event>,
         pending_drag: &mut Option<Event>,
@@ -11138,6 +11228,19 @@ tab_icon_glyphs.push((widget, glyph));
             }
             assert!(!backend.has_queued_host_input());
             assert_eq!(backend.next_queued_backend_event(), None);
+        }
+
+        #[test]
+        fn press_queues_the_coalesced_move_before_mouse_down() {
+            let mut pending = VecDeque::new();
+            let moved = mouse_event(MouseEventKind::Moved, 17, 4);
+            let press = mouse_event(MouseEventKind::Down(MouseButton::Left), 17, 4);
+            let mut pending_move = Some(moved.clone());
+
+            enqueue_mouse_press(&mut pending, &mut pending_move, press.clone());
+
+            assert!(pending_move.is_none());
+            assert_eq!(pending, VecDeque::from([moved, press]));
         }
 
         #[test]

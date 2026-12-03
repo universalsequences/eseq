@@ -241,15 +241,18 @@ pub struct MixerControlEmission {
     pub control: crate::mixer_control::EmittedMixerControl,
 }
 
-/// `seq-emit :lock true`: instead of playing a note, attach `params` to
-/// every hit another source plays on `track` from `offset_beats` (relative
-/// to the tick's boundary) for `duration_beats`.
+/// `seq-emit :lock true` / `:lock :sustain`: instead of playing a note, stamp
+/// `params` onto sustaining voices/FX on `track` at `offset_beats` and (when
+/// `duration_beats > 0`) hold them for every hit another source plays in the
+/// window. `sustain_only` (`:lock :sustain`) is allowed on after-steps
+/// generators as well as `:before-steps` ones.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EmittedLockHold {
     pub track: Option<usize>,
     pub offset_beats: f32,
     pub duration_beats: f32,
     pub params: Vec<(crate::process::ParamRef, f32)>,
+    pub sustain_only: bool,
 }
 
 /// A lock hold resolved to absolute samples, before its track is resolved

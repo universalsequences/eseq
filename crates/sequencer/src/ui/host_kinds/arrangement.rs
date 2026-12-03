@@ -119,7 +119,7 @@ pub(super) struct SongState {
     pub(super) pending: PendingState,
     /// What the tracks' `audio-regions` were last pushed under:
     /// `App::audio_view_key` and the track instances.
-    audio_key: Option<((u64, u32, usize), Vec<Option<InstanceId>>)>,
+    audio_key: Option<((u64, u32, usize, u64), Vec<Option<InstanceId>>)>,
     /// What the tracks' `audio-input` was last pushed under: the input
     /// view key, the arm flags and the track instances.
     audio_input_key: Option<((u64, usize, usize), Vec<bool>, Vec<Option<InstanceId>>)>,
@@ -707,6 +707,16 @@ impl HostKinds {
                     ("loop", Value::Bool(region.loop_seconds.is_some())),
                     ("loop-start", number(region.loop_seconds.map_or(0.0, |(start, _)| start))),
                     ("loop-end", number(region.loop_seconds.map_or(0.0, |(_, end)| end))),
+                    ("reversed", Value::Bool(region.reversed)),
+                    ("polarity-invert", Value::Bool(region.polarity_invert)),
+                    ("channel-mode", text(region.channel_mode.name())),
+                    ("warp", Value::Bool(region.warp_enabled)),
+                    ("warp-mode", text(region.warp_mode.name())),
+                    ("sample-bpm", number(region.sample_bpm)),
+                    ("warp-anchor", number(region.warp_anchor_seconds)),
+                    ("warp-preserve", number(region.warp_preserve as f64)),
+                    ("warp-fill", number(region.warp_fill as f64)),
+                    ("warp-decay", number(region.warp_decay)),
                 ])
             }));
             pusher.push(track_id, f::TRACK_AUDIO_REGIONS, list);

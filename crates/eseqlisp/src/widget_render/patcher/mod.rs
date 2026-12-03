@@ -1,3 +1,4 @@
+mod agent_edit;
 mod alignment;
 mod comment;
 mod assets;
@@ -46,6 +47,10 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use crate::defmacro_library::{DefmacroLibrary, DefmacroPackage};
 use crate::ui::platform::has_primary_shortcut_modifier;
 
+pub(crate) use state::patcher_state_key;
+pub use agent_edit::{
+    AgentPatchEditReport, edit_live_patch_for_agent, read_live_patch_for_agent,
+};
 pub use assets::{
     PatcherAssetSidebarEntry, asset_sidebar_entries, register_asset_source_root, set_asset_roots,
 };
@@ -173,11 +178,26 @@ thread_local! {
     /// Patch models the editor's Code → Patch switch staged for a path. The
     /// switch is a view change, not a save: the patcher loads its base model
     /// from here instead of from disk until the next reset or save rebase.
-    static STAGED_PATCHES: RefCell<HashMap<PathBuf, Patch>> = RefCell::new(HashMap::new());
+    static STAGED_PATCHES: RefCell<HashMap<PathBuf, (u64, std::sync::Arc<Patch>)>> =
+        RefCell::new(HashMap::new());
+    static NEXT_PATCH_LOAD_VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
-fn staged_patch_for_path(path: &Path) -> Option<Patch> {
-    STAGED_PATCHES.with(|staged| staged.borrow().get(path).cloned())
+fn next_patch_load_version() -> u64 {
+    NEXT_PATCH_LOAD_VERSION.with(|cell| {
+        let v = cell.get();
+        cell.set(v.wrapping_add(1).max(1));
+        v
+    })
+}
+
+fn staged_patch_for_path_versioned(path: &Path) -> Option<(u64, std::sync::Arc<Patch>)> {
+    STAGED_PATCHES.with(|staged| {
+        staged
+            .borrow()
+            .get(path)
+            .map(|(ver, patch)| (*ver, std::sync::Arc::clone(patch)))
+    })
 }
 
 fn clear_staged_patch_for_path(path: &Path) {
@@ -221,13 +241,19 @@ pub fn stage_promoted_patch(
     };
     let layout =
         sidecar::current_layout_json(&patch, &state::PatcherInteractionState::default())?;
+    let version = next_patch_load_version();
     STAGED_PATCHES.with(|staged| {
-        staged.borrow_mut().insert(source_path.to_path_buf(), patch);
+        staged
+            .borrow_mut()
+            .insert(source_path.to_path_buf(), (version, std::sync::Arc::new(patch)));
     });
     Ok(layout)
 }
 
-fn parse_source_with_default_library(source: &str, intent: PatcherIntent) -> Result<Patch, String> {
+pub(super) fn parse_source_with_default_library(
+    source: &str,
+    intent: PatcherIntent,
+) -> Result<Patch, String> {
     match crate::defmacro_library::default_library_root() {
         Some(root) => {
             let (_, library) = cached_defmacro_library(&root);
@@ -242,7 +268,7 @@ fn parse_source_with_default_library(source: &str, intent: PatcherIntent) -> Res
 /// inlet, and projecting it literally puts a `+` box nobody drew on the
 /// canvas. An authored inline `+` collapses the same way (deliberately — the
 /// cables read cleaner); a named `(def sum (+ …))` keeps its node.
-fn collapse_inline_sums(patch: &mut Patch) {
+pub(super) fn collapse_inline_sums(patch: &mut Patch) {
     loop {
         let candidate = patch.nodes.iter().find_map(|node| {
             let anonymous = matches!(
@@ -315,7 +341,7 @@ fn project_for_promotion(source: &str, intent: PatcherIntent) -> Result<Patch, S
     Ok(patch)
 }
 
-fn patch_is_fully_projectable(patch: &Patch) -> bool {
+pub(super) fn patch_is_fully_projectable(patch: &Patch) -> bool {
     patch.diagnostics.is_empty()
         && !patch
             .nodes
@@ -1504,15 +1530,14 @@ pub fn emit_patch_writeback_with_created_phasor_multiply_before_first_output(
 
 use display::{node_display_label, preview};
 use emit::debug_log_patch_lisp;
-use encapsulate::encapsulate_patcher_selection;
 use interaction::{
     PatcherChangeKind, connect_last_touched_nodes, copy_selected_patcher_nodes,
     NodeTextCaret, begin_patcher_node_text_edit, create_patcher_comment_at_pointer,
     create_patcher_node_below_anchor,
-    handle_patcher_double_click, inbound_slots_for_node, handle_patcher_pointer_down,
+    handle_patcher_double_click, handle_patcher_pointer_down,
     handle_patcher_pointer_drag, handle_patcher_pointer_moved, handle_patcher_pointer_up,
     open_selected_macro_node, pan_patcher_by_delta, pan_patcher_by_wheel, paste_patcher_clipboard,
-    promote_created_macro_definition, reset_patcher_pan, zoom_patcher_by_magnify,
+    promote_created_macro_definition, zoom_patcher_by_magnify,
 };
 use metrics::{DEFAULT_HEIGHT, DEFAULT_WIDTH, TOUCHPAD_PAN_SPEED_CELLS_PER_PIXEL};
 use state::{
@@ -1520,7 +1545,7 @@ use state::{
     active_patcher_view_key, allocate_agentic_bubble, allocate_agentic_bubble_with_target,
     apply_patcher_history_step, debug_log_edit_event, debug_log_writeback_event,
     delete_connection_edit_or_mark_deleted, delete_selected_nodes, editing_agentic_bubble_id,
-    get_patcher_interaction_state, patch_with_interaction_state, patcher_state_key,
+    get_patcher_interaction_state, patch_with_interaction_state,
     patcher_state_key_from_parts, prune_unreferenced_created_macros, set_connection_segment_edit,
     set_patcher_interaction_state, set_patcher_interaction_state_without_history,
 };
@@ -2579,6 +2604,8 @@ pub const PATCHER_COMMANDS: &[&str] = &[
     "open-bubble",
     "connect-bubble",
     "open-macro",
+    "view-back",
+    "view-forward",
     "fork-macro",
     "edit-node",
     "delete-selection",
@@ -2608,6 +2635,8 @@ pub const DEFAULT_PATCHER_BINDINGS: &[(&str, &str)] = &[
     ("P-k", "open-bubble"),
     ("P-S-k", "connect-bubble"),
     ("RET", "open-macro"),
+    ("P-LEFT", "view-back"),
+    ("P-RIGHT", "view-forward"),
     ("ESC", "dismiss-bubble"),
     ("BS", "delete-selection"),
     ("Delete", "delete-selection"),
@@ -2755,6 +2784,16 @@ pub fn take_pending_patcher_command_outputs() -> Vec<super::EventOutput> {
     PENDING_COMMAND_OUTPUTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
 }
 
+thread_local! {
+    /// Why the last command did nothing, for the user: a refusal that would
+    /// otherwise look like a dead key.
+    static PENDING_COMMAND_NOTICE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub fn take_pending_patcher_command_notice() -> Option<String> {
+    PENDING_COMMAND_NOTICE.with(|cell| cell.borrow_mut().take())
+}
+
 /// Run the command bound to `key` against the patcher that last refused a
 /// key. `false` when nothing is bound, no patcher is waiting, or the command
 /// does not apply, so the Lisp handler can let the key fall through.
@@ -2844,7 +2883,11 @@ pub fn run_patcher_command(node: &LayoutNode, name: &str) -> Option<WidgetEvent>
         }
         // Encapsulate the selection into a new local defmacro.
         "encapsulate" if !state.selected_nodes.is_empty() && state.drag.is_none() => {
-            let changed = encapsulate_patcher_selection(node, &mut state, &view_key);
+            let result = encapsulate::encapsulate_patcher_selection_result(node, &mut state, &view_key);
+            if let Err(refusal) = &result {
+                PENDING_COMMAND_NOTICE.with(|cell| *cell.borrow_mut() = Some(refusal.message().to_string()));
+            }
+            let changed = result.is_ok();
             if changed && let Some(patch) = debug_patch_for_state(node, &state, &view_key) {
                 debug_log_patch_lisp(&view_key, &patch);
             }
@@ -2928,7 +2971,13 @@ pub fn run_patcher_command(node: &LayoutNode, name: &str) -> Option<WidgetEvent>
                 return None;
             }
             set_patcher_interaction_state(key, state);
-            reset_patcher_pan(key);
+            Some(WidgetEvent::Custom(Value::Nil))
+        }
+        "view-back" | "view-forward" if state.text_edit.is_none() && state.drag.is_none() => {
+            let step = if name == "view-back" { -1 } else { 1 };
+            if !interaction::step_patcher_view(node, key, &mut state, step) {
+                return None;
+            }
             Some(WidgetEvent::Custom(Value::Nil))
         }
         // Give the patch its own copy of a library macro: the selected
@@ -3275,13 +3324,37 @@ fn defmacro_library_root_for_props(props: &HashMap<String, Value>) -> Option<Pat
 
 struct LibraryCacheEntry {
     fingerprint: u64,
+    root_mtime: Option<std::time::SystemTime>,
+    checked_at: std::time::Instant,
     library: std::sync::Arc<DefmacroLibrary>,
 }
+
+const DEFMACRO_LIBRARY_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+pub fn invalidate_defmacro_library_cache() {
+    DEFMACRO_LIBRARY_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct MaterializedPatchKey {
+    state_key: u64,
+    root_version: u64,
+    patch_revision: u64,
+}
+
+struct MaterializedPatchEntry {
+    view_key: String,
+    patch: std::sync::Arc<Patch>,
+}
+
+const MATERIALIZED_PATCH_CACHE_LIMIT: usize = 32;
 
 thread_local! {
     static DEFMACRO_LIBRARY_CACHE: RefCell<HashMap<PathBuf, LibraryCacheEntry>> =
         RefCell::new(HashMap::new());
     static PATCH_LOAD_CACHE: RefCell<HashMap<PatchCacheKey, PatchCacheEntry>> =
+        RefCell::new(HashMap::new());
+    static MATERIALIZED_PATCH_CACHE: RefCell<HashMap<MaterializedPatchKey, MaterializedPatchEntry>> =
         RefCell::new(HashMap::new());
 }
 
@@ -3350,13 +3423,23 @@ pub fn macro_library_sidebar_entries() -> Vec<MacroLibrarySidebarEntry> {
         .collect()
 }
 
-fn cached_defmacro_library(root: &Path) -> (u64, std::sync::Arc<DefmacroLibrary>) {
+pub(super) fn cached_defmacro_library(root: &Path) -> (u64, std::sync::Arc<DefmacroLibrary>) {
     DEFMACRO_LIBRARY_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let fingerprint = defmacro_library_fingerprint(root);
+        let now = std::time::Instant::now();
+        let root_mtime = file_mtime(root);
         if let Some(entry) = cache.get(root)
+            && entry.root_mtime == root_mtime
+            && now.duration_since(entry.checked_at) < DEFMACRO_LIBRARY_RECHECK_INTERVAL
+        {
+            return (entry.fingerprint, std::sync::Arc::clone(&entry.library));
+        }
+        let fingerprint = defmacro_library_fingerprint(root);
+        if let Some(entry) = cache.get_mut(root)
             && entry.fingerprint == fingerprint
         {
+            entry.root_mtime = root_mtime;
+            entry.checked_at = now;
             return (fingerprint, std::sync::Arc::clone(&entry.library));
         }
         let library = match crate::defmacro_library::DefmacroLibrary::load_available(root) {
@@ -3382,6 +3465,8 @@ fn cached_defmacro_library(root: &Path) -> (u64, std::sync::Arc<DefmacroLibrary>
             root.to_path_buf(),
             LibraryCacheEntry {
                 fingerprint,
+                root_mtime,
+                checked_at: now,
                 library: std::sync::Arc::clone(&library),
             },
         );
@@ -4102,6 +4187,9 @@ fn persist_library_macro_edits(
         write_atomic_text(&package.manifest_path, &manifest_json)?;
         persisted.push(macro_patch.name.clone());
     }
+    if !persisted.is_empty() {
+        invalidate_defmacro_library_cache();
+    }
     Ok(persisted)
 }
 
@@ -4303,6 +4391,7 @@ fn save_local_macro_to_library(
         package.layout_path.display()
     );
     write_atomic_text(&package.manifest_path, &manifest_json)?;
+    invalidate_defmacro_library_cache();
     eprintln!(
         "[patcher macro-library-action save wrote-manifest] macro={macro_name} path={}",
         package.manifest_path.display()
@@ -4496,7 +4585,7 @@ fn patcher_writeback_payload(node: &LayoutNode) -> Value {
     }
 }
 
-fn patcher_intent_from_props(props: &HashMap<String, Value>) -> PatcherIntent {
+pub(super) fn patcher_intent_from_props(props: &HashMap<String, Value>) -> PatcherIntent {
     match props.get("intent") {
         Some(Value::Keyword(value)) | Some(Value::String(value)) if value == "effect" => {
             PatcherIntent::Effect
@@ -4711,7 +4800,8 @@ struct PatchCacheEntry {
     source_mtime: Option<std::time::SystemTime>,
     sidecar_mtime: Option<std::time::SystemTime>,
     library_fingerprint: u64,
-    patch: Patch,
+    version: u64,
+    patch: std::sync::Arc<Patch>,
 }
 
 fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
@@ -4723,13 +4813,20 @@ fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
 pub(super) fn load_patch_from_props(
     props: &HashMap<String, Value>,
 ) -> Result<(PathBuf, Patch), String> {
+    let (path, _, patch) = load_patch_arc_from_props(props)?;
+    Ok((path, (*patch).clone()))
+}
+
+pub(in crate::widget_render::patcher) fn load_patch_arc_from_props(
+    props: &HashMap<String, Value>,
+) -> Result<(PathBuf, u64, std::sync::Arc<Patch>), String> {
     let path = prop_str(props, "path")
         .or_else(|| prop_str(props, "file"))
         .ok_or_else(|| "patcher requires :path".to_string())?;
     let path = PathBuf::from(path);
     // An unsaved Code → Patch switch outranks the files on disk.
-    if let Some(patch) = staged_patch_for_path(&path) {
-        return Ok((path, patch));
+    if let Some((version, patch)) = staged_patch_for_path_versioned(&path) {
+        return Ok((path, version, patch));
     }
     let intent = patcher_intent_from_props(props);
     let library_root = defmacro_library_root_for_props(props);
@@ -4750,11 +4847,11 @@ pub(super) fn load_patch_from_props(
                 && entry.source_mtime == source_mtime
                 && entry.sidecar_mtime == sidecar_mtime
                 && entry.library_fingerprint == library_fingerprint)
-                .then(|| entry.patch.clone())
+                .then(|| (entry.version, std::sync::Arc::clone(&entry.patch)))
         })
     });
-    if let Some(patch) = cached {
-        return Ok((path, patch));
+    if let Some((version, patch)) = cached {
+        return Ok((path, version, patch));
     }
     // The graph payload is authoritative for patch-authored items (spec
     // §4.1b): distinct models print to identical lisp, so reconstructing the
@@ -4778,6 +4875,8 @@ pub(super) fn load_patch_from_props(
     };
     // apply_or_materialize may have just written the sidecar; stamp after it ran.
     let sidecar_mtime = file_mtime(&sidecar::sidecar_path_for_source(&path));
+    let version = next_patch_load_version();
+    let patch = std::sync::Arc::new(patch);
     PATCH_LOAD_CACHE.with(|cache| {
         cache.borrow_mut().insert(
             key,
@@ -4785,11 +4884,58 @@ pub(super) fn load_patch_from_props(
                 source_mtime,
                 sidecar_mtime,
                 library_fingerprint,
-                patch: patch.clone(),
+                version,
+                patch: std::sync::Arc::clone(&patch),
             },
         );
     });
-    Ok((path, patch))
+    Ok((path, version, patch))
+}
+
+/// Return the materialized interactive patch for `(key, props, interaction_state)`
+/// from cache when neither the underlying loaded patch nor the patcher's
+/// edit/view/text-edit revision has changed.
+pub(in crate::widget_render::patcher) fn load_materialized_patch_for_props(
+    key: u64,
+    props: &HashMap<String, Value>,
+    interaction_state: &state::PatcherInteractionState,
+) -> Result<(PathBuf, std::sync::Arc<Patch>, std::sync::Arc<Patch>, String), String> {
+    let (path, root_version, root_patch) = load_patch_arc_from_props(props)?;
+    let patch_revision = state::patcher_patch_revision(key);
+    let cache_key = MaterializedPatchKey {
+        state_key: key,
+        root_version,
+        patch_revision,
+    };
+    if let Some((view_key, patch)) = MATERIALIZED_PATCH_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&cache_key)
+            .map(|entry| (entry.view_key.clone(), std::sync::Arc::clone(&entry.patch)))
+    }) {
+        return Ok((path, root_patch, patch, view_key));
+    }
+    let view_key = active_patcher_view_key(interaction_state);
+    let active = active_patcher_patch(&root_patch, interaction_state);
+    let materialized = std::sync::Arc::new(patch_with_interaction_state(
+        active,
+        interaction_state,
+        &view_key,
+    ));
+    MATERIALIZED_PATCH_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MATERIALIZED_PATCH_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(
+            cache_key,
+            MaterializedPatchEntry {
+                view_key: view_key.clone(),
+                patch: std::sync::Arc::clone(&materialized),
+            },
+        );
+    });
+    Ok((path, root_patch, materialized, view_key))
 }
 
 pub(in crate::widget_render::patcher) fn persist_patcher_layout(
@@ -4827,12 +4973,19 @@ fn cache_patcher_text_widths(node: &Value, ctx: &MeasureCtx<'_>) {
     };
     let key = patcher_state_key_from_parts(get_stable_widget_id(node), &props);
     let interaction_state = get_patcher_interaction_state(key);
-    let Ok((_, root_patch)) = load_patch_from_props(&props) else {
+    let Ok((_, _, patch, _)) =
+        load_materialized_patch_for_props(key, &props, &interaction_state)
+    else {
         return;
     };
-    let view_key = active_patcher_view_key(&interaction_state);
-    let patch = active_patcher_patch(&root_patch, &interaction_state);
-    let patch = patch_with_interaction_state(patch, &interaction_state, &view_key);
+    let mut inbound_by_node: HashMap<&str, std::collections::HashSet<usize>> = HashMap::new();
+    for connection in &patch.connections {
+        inbound_by_node
+            .entry(connection.to_node.as_str())
+            .or_default()
+            .insert(connection.to_input);
+    }
+    let empty_slots = std::collections::HashSet::new();
     for patch_node in &patch.nodes {
         let font_size = display::node_font_size(patch_node);
         cache_text_widths(node_display_label(patch_node), font_size, ctx);
@@ -4862,10 +5015,10 @@ fn cache_patcher_text_widths(node: &Value, ctx: &MeasureCtx<'_>) {
         // Double-click places its caret in the editable text, which spells
         // out cabled slots the label leaves off (`biquad ?`), so it needs
         // its own advances.
-        let editable = display::editable_node_text(
-            patch_node,
-            &inbound_slots_for_node(&patch, &patch_node.id),
-        );
+        let inbound = inbound_by_node
+            .get(patch_node.id.as_str())
+            .unwrap_or(&empty_slots);
+        let editable = display::editable_node_text(patch_node, inbound);
         cache_text_widths(editable, font_size, ctx);
     }
     if let Some(tooltip) = interaction_state

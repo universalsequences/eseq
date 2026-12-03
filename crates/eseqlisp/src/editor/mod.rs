@@ -761,6 +761,8 @@ pub struct Editor {
     kill_ring: Vec<String>,
     minibuffer_input: Option<MinibufferMode>,
     mode_registry: HashMap<String, MajorMode>,
+    /// Saves a buffer that has no file (see `set_pathless_save_handler`).
+    pathless_save_handler: Option<String>,
     vim_enabled: bool,
     vim_input_mode: VimInputMode,
     pending_vim: Option<VimPending>,
@@ -779,9 +781,11 @@ pub struct Editor {
     /// `set-titlebar … :corner true`: the titlebar band only spans the tiles
     /// under the native window buttons; every other tile runs to the top.
     titlebar_corner: bool,
-    /// The area the split tree was laid out in, when a corner band moved
-    /// tile tops off it (so the tiles' bounding box no longer matches).
-    corner_layout_area: Option<Rect>,
+    /// The area the split tree was laid out in (before any corner-band top
+    /// cut or `:flush` edge bleed moved individual tiles off it), so divider
+    /// hit-testing and min-size clamping always work against the split tree's
+    /// true root rect.
+    tile_layout_area: Option<Rect>,
     /// The view showing (`select-view`); `views::MAIN_VIEW` at startup.
     current_view: String,
     /// The trees of the views not showing, by name.
@@ -994,6 +998,7 @@ impl Editor {
             kill_ring: vec![],
             minibuffer_input: None,
             mode_registry: HashMap::new(),
+            pathless_save_handler: None,
             vim_enabled: config.vim_mode,
             vim_input_mode: if config.vim_mode {
                 VimInputMode::Normal
@@ -1010,7 +1015,7 @@ impl Editor {
             tile_outer_gap: 0.0,
             titlebar_height: 0.0,
             titlebar_corner: false,
-            corner_layout_area: None,
+            tile_layout_area: None,
             current_view: views::MAIN_VIEW.to_string(),
             stored_views: HashMap::new(),
             main_view_pending_layout: None,
@@ -1100,7 +1105,7 @@ impl Editor {
     /// *scratch*, help, lists, the agent pane) stays bare unless toggled on.
     pub fn line_numbers_enabled(&self, buffer: &Buffer) -> bool {
         self.line_number_overrides.get(&buffer.id).copied().unwrap_or_else(|| {
-            self.line_numbers_global && buffer.mode == BufferMode::DGenLisp
+            self.line_numbers_global && matches!(buffer.mode, BufferMode::DGenLisp | BufferMode::C)
         })
     }
 
@@ -1396,11 +1401,16 @@ impl Editor {
         // gap the sides keep; otherwise 1 row stays reserved for the global
         // status bar.
         let chrome = crate::ui::window_chrome::current();
+        let full_bottom = if chrome.content_rows > 0.0 {
+            chrome.content_rows
+        } else {
+            (total_height as f32 - 1.0).max(0.0)
+        };
         let bottom = if chrome.content_rows > 0.0 {
             let bottom_margin = horizontal_margin * cell_w.max(1.0) / cell_h.max(1.0);
             (chrome.content_rows - bottom_margin).max(0.0)
         } else {
-            (total_height as f32 - 1.0).max(0.0)
+            full_bottom
         };
         let titlebar_rows = if self.tile_root.titlebar.is_some() {
             chrome.titlebar_rows.max(self.titlebar_height)
@@ -1436,7 +1446,7 @@ impl Editor {
         );
         let leading = chrome.leading_cols.max(horizontal_margin);
         let mut titlebar_right = total_width as f32 - horizontal_margin;
-        self.corner_layout_area = None;
+        self.tile_layout_area = Some(area);
         if corner {
             titlebar_right = leading;
             for (_, rect) in &mut self.cached_tile_rects {
@@ -1451,7 +1461,36 @@ impl Editor {
                     titlebar_right = titlebar_right.max(rect.col + rect.width);
                 }
             }
-            self.corner_layout_area = Some(area);
+        }
+        // `:flush true` tiles extend through the root outer gap on any outer
+        // window edge they touch, while sibling tiles and split dividers keep
+        // their normal outer margins.
+        const FLUSH_EDGE_EPS: f32 = 1e-3;
+        let area_right = area.col + area.width;
+        let area_bottom = area.row + area.height;
+        let full_right = total_width as f32;
+        for (tile_id, rect) in &mut self.cached_tile_rects {
+            if !self
+                .tile_root
+                .find_leaf(*tile_id)
+                .is_some_and(|leaf| leaf.flush)
+            {
+                continue;
+            }
+            if (rect.col - area.col).abs() <= FLUSH_EDGE_EPS {
+                rect.width += rect.col;
+                rect.col = 0.0;
+            }
+            if ((rect.col + rect.width) - area_right).abs() <= FLUSH_EDGE_EPS {
+                rect.width = (full_right - rect.col).max(0.0);
+            }
+            if ((rect.row + rect.height) - area_bottom).abs() <= FLUSH_EDGE_EPS {
+                rect.height = (full_bottom - rect.row).max(0.0);
+            }
+            if corner && (rect.row - area.row).abs() <= FLUSH_EDGE_EPS {
+                rect.height += rect.row;
+                rect.row = 0.0;
+            }
         }
         // Footers go after the content tiles so each draws over its host.
         let footer_rects: Vec<(TileId, Rect)> = self
@@ -1672,7 +1711,7 @@ impl Editor {
     }
 
     fn tile_root_rect(&self) -> Option<Rect> {
-        if let Some(area) = self.corner_layout_area {
+        if let Some(area) = self.tile_layout_area {
             return Some(area);
         }
         let mut rects = self.cached_tile_rects.iter()
@@ -2129,6 +2168,7 @@ impl Editor {
                     tabs,
                     hide_status,
                     borderless,
+                    flush,
                     border_width_px,
                     border_radius_px,
                     background_color,
@@ -2194,6 +2234,7 @@ impl Editor {
                     }
                     leaf.show_status = !hide_status;
                     leaf.show_border = !borderless;
+                    leaf.flush = flush;
                     leaf.border_width_px = border_width_px;
                     leaf.border_radius_px = border_radius_px;
                     leaf.background_color = background_color;
@@ -2441,33 +2482,8 @@ impl Editor {
 
     /// Walk the tile tree and clamp split ratios to respect min-width/min-height.
     fn enforce_min_sizes_recursive(&mut self) {
-        let rects: Vec<_> = self
-            .cached_tile_rects
-            .iter()
-            .filter(|(id, _)| !self.tile_root.is_docked(*id))
-            .copied()
-            .collect();
-        if rects.is_empty() {
+        let Some(total_area) = self.tile_root_rect() else {
             return;
-        }
-        // Get the total area from the union of all tile rects
-        let total_area = {
-            let mut min_col = f32::MAX;
-            let mut min_row = f32::MAX;
-            let mut max_col = 0.0f32;
-            let mut max_row = 0.0f32;
-            for (_, r) in &rects {
-                min_col = min_col.min(r.col);
-                min_row = min_row.min(r.row);
-                max_col = max_col.max(r.col + r.width);
-                max_row = max_row.max(r.row + r.height);
-            }
-            Rect {
-                col: min_col,
-                row: min_row,
-                width: max_col - min_col,
-                height: max_row - min_row,
-            }
         };
         let (cell_w, cell_h) = self.runtime.layout_cell_dims();
         Self::enforce_min_sizes_node(&mut self.tile_root, total_area, cell_w, cell_h);
@@ -2475,50 +2491,9 @@ impl Editor {
 
     fn enforce_min_sizes_node(node: &mut TileNode, area: Rect, cell_w: f32, cell_h: f32) {
         let TileNode::Split(split) = node else { return };
-        let total = match split.dir {
-            SplitDir::Vertical => area.width,
-            SplitDir::Horizontal => area.height,
-        };
-        if total > 0.0 {
-            let a_min = match split.dir {
-                SplitDir::Vertical => split.a.min_width(),
-                SplitDir::Horizontal => split.a.min_height(),
-            };
-            let b_min = match split.dir {
-                SplitDir::Vertical => split.b.min_width(),
-                SplitDir::Horizontal => split.b.min_height(),
-            };
-            let a_max = match split.dir {
-                SplitDir::Vertical => split.a.max_width(),
-                SplitDir::Horizontal => split.a.max_height(),
-            };
-            let b_max = match split.dir {
-                SplitDir::Vertical => split.b.max_width(),
-                SplitDir::Horizontal => split.b.max_height(),
-            };
-            // Enforce minimums
-            if a_min > 0.0 {
-                split.ratio = split.ratio.max(a_min / total);
-            }
-            if b_min > 0.0 {
-                split.ratio = split.ratio.min(1.0 - b_min / total);
-            }
-            // Enforce maximums
-            if a_max < f32::MAX {
-                split.ratio = split.ratio.min(a_max / total);
-            }
-            if b_max < f32::MAX {
-                split.ratio = split.ratio.max(1.0 - b_max / total);
-            }
-        }
-        let gap =
-            crate::tile::gap_to_cells(
-                split.dir,
-                split.gap,
-                crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT),
-                cell_w,
-                cell_h,
-            );
+        let gap_px = crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT);
+        split.ratio = split.clamp_ratio(split.ratio, area, gap_px, cell_w, cell_h);
+        let gap = crate::tile::gap_to_cells(split.dir, split.gap, gap_px, cell_w, cell_h);
         let (a_rect, b_rect) = crate::tile::split_rect(area, split.dir, split.ratio, gap);
         Self::enforce_min_sizes_node(&mut split.a, a_rect, cell_w, cell_h);
         Self::enforce_min_sizes_node(&mut split.b, b_rect, cell_w, cell_h);
@@ -2563,6 +2538,12 @@ impl Editor {
             self.mark_needs_redraw();
         }
         closed
+    }
+
+    /// Whether the tile at screen cell (`col`, `row`) shows `buffer_name`.
+    pub fn buffer_named_is_at_screen(&self, buffer_name: &str, col: f32, row: f32) -> bool {
+        let at = self.tile_at_screen(col, row);
+        at.is_some() && at == self.tile_showing_buffer_named(buffer_name)
     }
 
     /// Whether a tile shows `buffer_name`.
@@ -2797,18 +2778,19 @@ impl Editor {
             return;
         }
 
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && self.begin_tile_resize_drag(precise_col, precise_row, border_inset)
+        {
+            self.release_docked_focus(None);
+            return;
+        }
+
         if self.handle_docked_mouse(mouse, precise_col, precise_row, border_inset) {
             return;
         }
 
         let screen_col = precise_col;
         let screen_row = precise_row;
-
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-            && self.begin_tile_resize_drag(precise_col, precise_row, border_inset)
-        {
-            return;
-        }
 
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && let Some(tile_id) =
@@ -4088,6 +4070,64 @@ impl Editor {
         })
     }
 
+    /// Routes an OS file drop (e.g. a `.wav`/`.aif`/`.flac`/`.mp3` dragged from
+    /// Finder) onto any widget under `drop_position` accepting `:drop-types`
+    /// `"sample"` (such as ConVerb's IR waveform or Filter Table). Returns
+    /// `true` if a widget consumed the drop.
+    pub fn handle_widget_sample_file_drop(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        drop_position: Option<(f32, f32)>,
+        border_inset: u16,
+    ) -> bool {
+        let audio_paths: Vec<std::path::PathBuf> = paths
+            .iter()
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .is_some_and(|e| matches!(e.as_str(), "wav" | "aif" | "aiff" | "flac" | "mp3"))
+            })
+            .cloned()
+            .collect();
+        if audio_paths.is_empty() {
+            return false;
+        }
+        let Some((screen_col, screen_row)) = drop_position.or(self.last_pointer_screen) else {
+            return false;
+        };
+        let Some(tile_id) = self.tile_at_screen(screen_col, screen_row) else {
+            return false;
+        };
+        let Some((content_col, content_row, _, _)) =
+            self.tile_content_area(tile_id, border_inset)
+        else {
+            return false;
+        };
+        let (event_col, event_row) = self
+            .tile_content_precise_event_position(
+                tile_id,
+                border_inset,
+                content_col,
+                content_row,
+                screen_col,
+                screen_row,
+            )
+            .unwrap_or((screen_col, screen_row));
+        self.route_event_to_tile(tile_id, border_inset, false, |editor| {
+            let output = editor.dispatch_external_file_drop_at(
+                "sample",
+                &audio_paths,
+                content_col,
+                content_row,
+                event_col,
+                event_row,
+            );
+            editor.apply_widget_output(output)
+        })
+    }
+
     fn route_event_to_tile<R>(
         &mut self,
         tile_id: TileId,
@@ -4153,20 +4193,8 @@ impl Editor {
         precise_row: f32,
         border_inset: u16,
     ) -> bool {
-        let Some(root_area) = self.tile_root_rect() else {
-            return false;
-        };
-        let tolerance = if border_inset == 0 { 0.5 } else { 1.0 };
-        let (cell_w, cell_h) = self.runtime.layout_cell_dims();
-        let Some(hit) = self.tile_root.hit_test_split_divider(
-            root_area,
-            precise_col,
-            precise_row,
-            tolerance,
-            crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT),
-            cell_w,
-            cell_h,
-        ) else {
+        let Some(hit) = self.tile_resize_hit_at_screen(precise_col, precise_row, border_inset)
+        else {
             return false;
         };
         self.active_tile_resize_drag = Some(TileResizeDrag {
@@ -4286,6 +4314,8 @@ impl Editor {
         precise_row: f32,
     ) -> Option<TileCollapse> {
         let side_pane = self.inspect_source_tile_id;
+        let (cell_w, cell_h) = self.runtime.layout_cell_dims();
+        let gap_px = crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT);
         if let Some(split) = self.tile_root.find_split_mut(split_id) {
             let mut ratio = split_ratio_for_point(area, dir, precise_col, precise_row);
             // Enforce minimum sizes from layout spec
@@ -4293,7 +4323,9 @@ impl Editor {
                 SplitDir::Vertical => area.width,
                 SplitDir::Horizontal => area.height,
             };
-            let collapse_callback = if total > 0.0 {
+            let gap = crate::tile::gap_to_cells(dir, split.gap, gap_px, cell_w, cell_h);
+            let content = (total - gap.min(total.max(0.0))).max(0.0);
+            let collapse_callback = if content > 0.0 {
                 let collapse_for = |node: &TileNode, attempted_size: f32| {
                     let TileNode::Leaf(leaf) = node else {
                         return None;
@@ -4311,41 +4343,12 @@ impl Editor {
                         None => (side_pane == Some(leaf.id)).then_some(TileCollapse::CloseSidePane(leaf.id)),
                     }
                 };
-                collapse_for(&split.a, total * ratio)
-                    .or_else(|| collapse_for(&split.b, total * (1.0 - ratio)))
+                collapse_for(&split.a, content * ratio)
+                    .or_else(|| collapse_for(&split.b, content * (1.0 - ratio)))
             } else {
                 None
             };
-            if total > 0.0 {
-                let a_min = match dir {
-                    SplitDir::Vertical => split.a.min_width(),
-                    SplitDir::Horizontal => split.a.min_height(),
-                };
-                let b_min = match dir {
-                    SplitDir::Vertical => split.b.min_width(),
-                    SplitDir::Horizontal => split.b.min_height(),
-                };
-                let a_max = match dir {
-                    SplitDir::Vertical => split.a.max_width(),
-                    SplitDir::Horizontal => split.a.max_height(),
-                };
-                let b_max = match dir {
-                    SplitDir::Vertical => split.b.max_width(),
-                    SplitDir::Horizontal => split.b.max_height(),
-                };
-                if a_min > 0.0 {
-                    ratio = ratio.max(a_min / total);
-                }
-                if b_min > 0.0 {
-                    ratio = ratio.min(1.0 - b_min / total);
-                }
-                if a_max < f32::MAX {
-                    ratio = ratio.min(a_max / total);
-                }
-                if b_max < f32::MAX {
-                    ratio = ratio.max(1.0 - b_max / total);
-                }
-            }
+            ratio = split.clamp_ratio(ratio, area, gap_px, cell_w, cell_h);
             split.ratio = ratio;
             let remembered = split
                 .remember_key
@@ -6150,6 +6153,14 @@ impl Editor {
         id
     }
 
+    /// A read-only buffer of C source, highlighted as C.
+    pub fn upsert_read_only_c_buffer(&mut self, name: &str, text: &str) -> BufferId {
+        let id = self.upsert_read_only_scratch_buffer_with_mode(name, text, BufferMode::C);
+        self.set_buffer_view_mode_by_name(name, ViewMode::TextOnly);
+        self.mark_needs_redraw();
+        id
+    }
+
     pub fn create_scratch_buffer(&mut self, name: &str, text: &str, mode: BufferMode) -> BufferId {
         let id = self.alloc_buffer_id();
         let mut buffer = Buffer::new(id, name);
@@ -7373,6 +7384,21 @@ impl Editor {
             .find_map(|mode| mode.on_save.clone())
     }
 
+    /// Name the function that saves a buffer with no file: save-buffer calls
+    /// it (no arguments, the buffer active) instead of asking for a filename
+    /// in the working folder. A truthy result marks the buffer saved.
+    pub fn set_pathless_save_handler(&mut self, handler: Option<String>) {
+        self.pathless_save_handler = handler;
+    }
+
+    /// What saves the active buffer in place of a file write: its mode's
+    /// `:on-save`, or for a buffer with no file the pathless save handler.
+    fn active_save_handler(&self) -> Option<String> {
+        self.active_mode_on_save().or_else(|| {
+            self.active_buffer().path.is_none().then(|| self.pathless_save_handler.clone()).flatten()
+        })
+    }
+
     /// Save a buffer whose mode declares `:on-save` (an expr card's edit
     /// buffer commits its body): call the handler with the buffer active. A
     /// truthy result marks that buffer saved; false/nil or an error leaves
@@ -7432,6 +7458,26 @@ impl Editor {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        // A bare modifier press/release (`backend::modifier_change_events`)
+        // is for the pointer gesture in progress, never a keymap.
+        if matches!(key.code, KeyCode::Modifier(_)) {
+            self.dispatch_gesture_modifiers(key.modifiers);
+            return;
+        }
+        self.handle_key_event(key);
+        self.run_dropdown_cancels();
+    }
+
+    /// A dropdown that live-previewed its keyboard highlight and then closed
+    /// without a pick (Esc, an outside click, another menu opening) undoes
+    /// the preview through its `:on-cancel`.
+    fn run_dropdown_cancels(&mut self) {
+        for callback in crate::widget_render::dropdown::take_pending_cancels() {
+            self.apply_widget_output(Some(crate::widget_render::EventOutput { callback, args: vec![] }));
+        }
+    }
+
+    fn handle_key_event(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
         }
@@ -7707,7 +7753,7 @@ impl Editor {
             && self.active_buffer().view_mode != ViewMode::UiOnly
             && matches!(
                 self.active_buffer().mode,
-                BufferMode::ESeqLisp | BufferMode::DGenLisp
+                BufferMode::ESeqLisp | BufferMode::DGenLisp | BufferMode::C
             )
     }
 
@@ -8361,6 +8407,29 @@ impl Editor {
         precise_col: f32,
         precise_row: f32,
     ) {
+        self.handle_mouse_event(
+            mouse,
+            content_col,
+            content_row,
+            content_width,
+            content_height,
+            precise_col,
+            precise_row,
+        );
+        self.run_dropdown_cancels();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_mouse_event(
+        &mut self,
+        mouse: MouseEvent,
+        content_col: u16,
+        content_row: u16,
+        content_width: u16,
+        content_height: u16,
+        precise_col: f32,
+        precise_row: f32,
+    ) {
         let view_mode = self.active_buffer().view_mode;
         let widgets_visible = view_mode != ViewMode::TextOnly;
         let text_visible = view_mode != ViewMode::UiOnly;
@@ -8694,6 +8763,7 @@ impl Editor {
                             precise_row,
                         );
                     }
+                    self.update_widget_cursor(content_col, content_row, precise_col, precise_row);
                 }
                 self.last_mouse_precise = None;
                 crate::widget_render::set_drop_hover_target(None);
@@ -9211,6 +9281,16 @@ impl Editor {
         self.completion = None;
     }
 
+    /// Evaluate buffer `name` as C-x C-b would. False when no buffer has
+    /// that name.
+    pub fn evaluate_buffer_named(&mut self, name: &str) -> bool {
+        let Some(id) = self.buffers.iter().find(|buffer| buffer.name == name).map(|buffer| buffer.id) else {
+            return false;
+        };
+        self.evaluate_buffer_transactional(id);
+        true
+    }
+
     fn evaluate_buffer_transactional(&mut self, buffer_id: BufferId) {
         let Some(buffer_idx) = self
             .buffers
@@ -9502,8 +9582,13 @@ impl Editor {
                 None;
             if let Some((layout, current_tree, current_viewport)) = existing_layout {
                 if current_viewport && current_tree {
-                    mode = "cached";
-                    reconciled = Some((layout, Vec::new()));
+                    self.record_layout_refresh_timing(
+                        &buffer_name,
+                        Some(tile_id),
+                        "cached",
+                        layout_started.elapsed(),
+                    );
+                    continue;
                 } else if current_viewport && let Some(tree) = tree.as_ref() {
                     // Reconcile against the cached layout before falling back
                     // to a full relayout: unchanged descendants are reused,
@@ -10884,7 +10969,7 @@ impl Editor {
                 }
             }
         } else if self.runtime.take_pending_save() {
-            if let Some(handler) = self.active_mode_on_save() {
+            if let Some(handler) = self.active_save_handler() {
                 self.run_mode_save_handler(&handler);
                 // The handler's own side effects (styles, cursor, status)
                 // may sit before this point in the pass; run a full pass

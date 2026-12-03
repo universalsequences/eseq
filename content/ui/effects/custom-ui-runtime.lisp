@@ -15,6 +15,8 @@
         ui-param-control
         custom-ui-scope-name
         custom-ui-current-scope
+        custom-ui-source-in-scope
+        custom-ui-current-source
         custom-ui-param-in-scope
         custom-ui-set-param-in-scope
         custom-ui-set-param-by-name-in-scope
@@ -114,6 +116,35 @@
     :audio-fx eseq.vanilla/audio-fx-ui-current-fx
     :midi-fx eseq.vanilla/midi-fx-ui-current-fx
     :inst eseq.vanilla/synth-ui-current-inst))
+
+;; LiveAudioSourceSelector dict for the custom instrument or audio effect
+;; described by `scope` (used by `probe-view`, `scope`, etc.). Prefers the
+;; host-published `:meter` selector when present so rack, bus, and track slots
+;; all resolve identically.
+(def custom-ui-source-in-scope (scope)
+  (if (= (get scope :kind) "audio-fx")
+    (let ((fx (get scope :audio-fx)))
+      (if (and fx (get fx :meter))
+        (get fx :meter)
+        (if (and fx (get fx :bus-fx))
+          (dict :kind :bus-effect :index (get fx :bus-idx) :slot (get fx :slot-idx))
+          (if (and fx (get fx :rack-fx))
+            (dict :kind :rack-effect :index (get fx :track-idx)
+                  :rack-slot (get fx :rack-slot) :slot (get fx :slot-idx))
+            (if fx
+              (dict :kind :track-effect :index (get fx :track-idx) :slot (get fx :slot-idx))
+              nil)))))
+    (let ((inst (get scope :inst)))
+      (if (and inst (get inst :meter))
+        (get inst :meter)
+        (if (and inst (not (= (get inst :rack-slot) nil)))
+          (dict :kind :rack-slot :index (get inst :track) :rack-slot (get inst :rack-slot))
+          (if inst
+            (dict :kind :track :index (get inst :track))
+            nil))))))
+
+(def custom-ui-current-source ()
+  (custom-ui-source-in-scope (custom-ui-current-scope)))
 
 ;; MIDI effect UIs (content/midi-fx/**/ui.lisp) share the lego vocabulary
 ;; with audio effects: the codegen sets custom-ui-current-kind to "midi-fx"

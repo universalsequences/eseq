@@ -3,28 +3,16 @@ use super::*;
 pub(super) fn sync_after_instrument_track_apply(
     app: &mut app::App,
     editor: &mut Editor,
-    state: &Arc<SequencerState>,
+    shared: &SharedHandles,
     track_index: usize,
-    current_track: &Arc<AtomicUsize>,
     track_names: &mut Vec<String>,
-    track_pan_ids: &Arc<Mutex<Vec<i32>>>,
-    record_armed: &Arc<Mutex<Vec<bool>>>,
-    accumulator_names: &Arc<Mutex<Vec<String>>>,
-    ui_epoch: &Arc<AtomicUsize>,
-    lg_raw: *mut sequencer::audiograph::LiveGraph,
 ) {
     sync_after_instrument_track_apply_with_selection(
         app,
         editor,
-        state,
+        shared,
         track_index,
-        current_track,
         track_names,
-        track_pan_ids,
-        record_armed,
-        accumulator_names,
-        ui_epoch,
-        lg_raw,
         false,
     );
 }
@@ -32,24 +20,16 @@ pub(super) fn sync_after_instrument_track_apply(
 pub(super) fn sync_after_instrument_track_apply_with_selection(
     app: &mut app::App,
     editor: &mut Editor,
-    state: &Arc<SequencerState>,
+    shared: &SharedHandles,
     track_index: usize,
-    current_track: &Arc<AtomicUsize>,
     track_names: &mut Vec<String>,
-    track_pan_ids: &Arc<Mutex<Vec<i32>>>,
-    record_armed: &Arc<Mutex<Vec<bool>>>,
-    accumulator_names: &Arc<Mutex<Vec<String>>>,
-    ui_epoch: &Arc<AtomicUsize>,
-    lg_raw: *mut sequencer::audiograph::LiveGraph,
     preserve_track_selection: bool,
 ) {
-    let selected_track = host_commands::selection_after_track_apply(
+    let selected_track = shared.apply_track_selection(
         track_index,
         preserve_track_selection,
-        current_track,
         app.tracks.len(),
     );
-    current_track.store(selected_track, Ordering::Relaxed);
     app.ui.cursor_track = selected_track;
     let track_name = app.tracks[track_index].clone();
     if track_names.len() < app.tracks.len() {
@@ -58,24 +38,24 @@ pub(super) fn sync_after_instrument_track_apply_with_selection(
         *name = track_name;
     }
     {
-        let mut pan_ids = track_pan_ids.lock().unwrap();
+        let mut pan_ids = shared.track_pan_ids.lock().unwrap();
         if pan_ids.len() < app.graph.track_node_ids.len() {
             pan_ids.push(app.graph.track_node_ids[track_index].pan_id);
         }
-        push_solo_mutes(lg_raw, app, state);
+        push_solo_mutes(shared.lg_raw, app, &shared.state);
     }
-    if record_armed.lock().unwrap().len() < app.tracks.len() {
-        record_armed.lock().unwrap().push(false);
+    if shared.record_armed.lock().unwrap().len() < app.tracks.len() {
+        shared.record_armed.lock().unwrap().push(false);
     }
     crate::param_words::set_track_word_names(track_names);
 
     let rt = editor.runtime_mut();
-    *accumulator_names.lock().unwrap() = build_accumulator_names(app);
+    *shared.accumulator_names.lock().unwrap() = build_accumulator_names(app);
     sync_sidebar_browser(app, selected_track);
     rt.run_reactive_cycle();
     editor.refresh_runtime_side_effects();
     refresh_visible_track_topology_layouts(editor);
-    ui_epoch.fetch_add(1, Ordering::Relaxed);
+    shared.ui_epoch.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(super) fn refresh_visible_track_topology_layouts(editor: &mut Editor) {
@@ -643,13 +623,13 @@ pub(super) struct SamplerTrackLoadResult {
 pub(super) fn load_or_convert_sampler_track(
     app: &mut app::App,
     editor: &mut Editor,
-    current_track: &Arc<AtomicUsize>,
+    shared: &SharedHandles,
     track_names: &mut Vec<String>,
-    lg_raw: *mut sequencer::audiograph::LiveGraph,
     track: usize,
     path: Option<&Path>,
     preserve_track_selection: bool,
 ) -> Result<SamplerTrackLoadResult, String> {
+    let lg_raw = shared.lg_raw;
     if track >= app.tracks.len() {
         return Err(format!("Track {} does not exist", track + 1));
     }
@@ -690,13 +670,11 @@ pub(super) fn load_or_convert_sampler_track(
         )?;
         register_waveform_sample(path);
         reset_sampler_waveform_view(editor);
-        let selected_track = host_commands::selection_after_track_apply(
+        let selected_track = shared.apply_track_selection(
             track,
             preserve_track_selection,
-            current_track,
             app.tracks.len(),
         );
-        current_track.store(selected_track, Ordering::Relaxed);
         app.ui.cursor_track = selected_track;
         let rt = editor.runtime_mut();
         sync_sidebar_browser(app, selected_track);
@@ -779,13 +757,11 @@ pub(super) fn load_or_convert_sampler_track(
     if let Some(track_name) = track_names.get_mut(track) {
         *track_name = new_name.clone();
     }
-    let selected_track = host_commands::selection_after_track_apply(
+    let selected_track = shared.apply_track_selection(
         track,
         preserve_track_selection,
-        current_track,
         app.tracks.len(),
     );
-    current_track.store(selected_track, Ordering::Relaxed);
     app.ui.cursor_track = selected_track;
     crate::param_words::set_track_word_names(track_names);
 

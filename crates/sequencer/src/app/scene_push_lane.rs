@@ -32,16 +32,20 @@ impl ScenePushOwner {
 impl App {
     /// Drive the scene push from the committed push lane at song beat
     /// `beat` (`None`: no arrangement playback, so any replayed push ends).
+    /// Suspended while a manual scene launch holds the session
+    /// (`song_scene_latch`), matching the arrangement's scene lane.
     pub fn drive_arrangement_scene_push(&mut self, beat: Option<f64>) {
         if self.scene_push_owner.is_live() {
             return;
         }
-        let wanted = beat.and_then(|beat| {
-            self.state.with_committed_arrangement(|arrangement| {
-                let region = arrangement?.scene_push_at(beat)?;
-                Some((region.id, region.target_scene, region.value_at(beat)))
-            })
-        });
+        let wanted = beat
+            .filter(|_| !self.state.song_scene_latch())
+            .and_then(|beat| {
+                self.state.with_committed_arrangement(|arrangement| {
+                    let region = arrangement?.scene_push_at(beat)?;
+                    Some((region.id, region.target_scene, region.value_at(beat)))
+                })
+            });
         match (self.scene_push_owner, wanted) {
             (ScenePushOwner::Replay { region, value }, Some((id, _, wanted_value))) if region == id => {
                 if wanted_value != value {
@@ -93,7 +97,9 @@ impl App {
             .position_beats(rendered_sample)
             .zip(shared.position_beats(frontier_sample));
         let regions: Vec<crate::sequencer::ScenePushRegion> = match window {
-            Some((now, frontier)) if !self.scene_push_owner.is_live() => {
+            Some((now, frontier))
+                if !self.scene_push_owner.is_live() && !self.state.song_scene_latch() =>
+            {
                 self.state.with_committed_arrangement(|arrangement| {
                     let Some(arrangement) = arrangement else {
                         return Vec::new();

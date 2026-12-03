@@ -7,11 +7,13 @@ pub mod compressor_display;
 pub mod command_palette;
 pub mod context_menu;
 pub mod device_meter;
+pub mod probe_view;
 pub mod dropdown;
 pub mod eq8_editor;
 pub mod event_view;
 pub mod focus_decoration;
 pub mod gate_led;
+pub mod mix_meter;
 pub mod grid;
 pub mod hslider;
 pub mod hstack;
@@ -171,6 +173,7 @@ pub(crate) fn pointer_modifier_info(
 // expand/collapse, etc.) so that primitive caches can be invalidated.
 
 static WIDGET_STATE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static WIDGET_LAYOUT_STATE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static POINTER_HOVER_WIDGET_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
@@ -188,6 +191,32 @@ thread_local! {
 
 pub fn bump_widget_state_generation() {
     WIDGET_STATE_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Signal that an internal widget state change affects measured layout
+/// (e.g. expanding a tree branch) and requires a deferred relayout. Paint-only
+/// per-widget state changes (carets, hover, pan/zoom, drags) should call
+/// `bump_widget_state_revision(widget_id)` without bumping this.
+pub fn bump_widget_layout_state_generation() {
+    WIDGET_LAYOUT_STATE_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Generation stamp that advances only when widget state changes may affect
+/// layout (shared/overlay state or explicit layout-affecting per-widget state).
+pub fn widget_layout_state_generation() -> u64 {
+    WIDGET_STATE_GENERATION
+        .load(Ordering::Relaxed)
+        .wrapping_add(WIDGET_LAYOUT_STATE_GENERATION.load(Ordering::Relaxed))
+}
+
+/// Optional secondary state-owner key for widgets whose per-widget revision
+/// bumps use a derived key rather than `layout.widget_id` / `stable_widget_id`.
+pub(crate) fn widget_state_owner_key(layout: &LayoutNode) -> Option<u64> {
+    if layout.widget_type == "patcher" {
+        Some(patcher::patcher_state_key(layout))
+    } else {
+        None
+    }
 }
 
 /// Global widget-state change stamp: advances on every shared-state bump AND
@@ -898,6 +927,8 @@ pub struct GpuWaveformPrimitive {
     pub active_selection_start: bool,
     pub active_selection_end: bool,
     pub selection_color: Color,
+    /// Visual amplitude multiplier (`1.0` = unity).
+    pub gain: f32,
 }
 
 #[derive(Clone)]
@@ -1423,7 +1454,9 @@ static WIDGET_DEFINITIONS: &[&dyn WidgetDefinition] = &[
     &roar_shaper::ROAR_SHAPER_WIDGET,
     &roar_filter::ROAR_FILTER_WIDGET,
     &gate_led::GATE_LED_WIDGET,
+    &mix_meter::MIX_METER_WIDGET,
     &device_meter::DEVICE_METER_WIDGET,
+    &probe_view::PROBE_VIEW_WIDGET,
     &vstack::VSTACK_WIDGET,
     &wrap::WRAP_WIDGET,
     &hstack::HSTACK_WIDGET,
@@ -1543,6 +1576,7 @@ pub fn node_handles_pointer_events(node: &LayoutNode) -> bool {
         || node.props.contains_key("on-change")
         || node.props.contains_key("on-mouse-down")
         || node.props.contains_key("on-mouse-up")
+        || node.props.contains_key("on-pointer")
         || node.props.contains_key("on-double-click")
         || node.props.contains_key("bind");
     if has_pointer_callback {
@@ -2123,8 +2157,6 @@ pub fn theme_slots_used_by_node(node: &LayoutNode, viewport: WidgetViewport) -> 
 /// Avoid a second cache/hash/clone, and let the retained scene compare actual
 /// output even for values the legacy primitive cache cannot observe exactly.
 fn build_widget_primitives_for_node(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimitive> {
-    let viewport = narrow_viewport_focus_to(node, viewport);
-    if let Some(definition) = widget_definition(&node.widget_type) {
     let primitives = build_unlayered_widget_primitives_for_node(node, viewport);
     // `:z-index N` (any widget): its own primitives paint in layer N, above
     // everything in a lower layer of the same clip whatever pass draws it
@@ -2145,6 +2177,8 @@ fn build_widget_primitives_for_node(node: &LayoutNode, viewport: WidgetViewport)
 }
 
 fn build_unlayered_widget_primitives_for_node(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimitive> {
+    let viewport = narrow_viewport_focus_to(node, viewport);
+    if let Some(definition) = widget_definition(&node.widget_type) {
         let mut primitives = definition.build_primitives(&node.widget_type, node, viewport);
         if node.focusable && viewport.focused_widget_id == Some(node.widget_id) {
             primitives.extend(
@@ -3535,7 +3569,7 @@ pub fn map_mouse_event(
     }
     // SDF widgets handle their own mouse events
     if sdf_widget::sdf_widget_def(&node.widget_type).is_some() {
-        return sdf_widget::sdf_map_mouse_event(node, mouse_kind, local_col, local_row, gesture, cell_w, cell_h);
+        return sdf_widget::sdf_map_mouse_event(node, mouse_kind, local_col, local_row, gesture, modifiers, cell_w, cell_h);
     }
     widget_definition(&node.widget_type)
         .map(|definition| {

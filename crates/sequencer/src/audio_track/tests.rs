@@ -28,6 +28,7 @@ fn player() -> RegionPlayerState {
         monitor_seen: std::ptr::null(),
         monitor_cursor: 0,
         monitor_ramp: 0.0,
+        beats_voices: [BeatsVoiceSlot::default(); 2],
     }
 }
 
@@ -40,11 +41,18 @@ fn ramp_pcm(frames: usize, sample_rate: u32) -> Arc<SourcePcm> {
 
 fn region(start: f64, end: f64, offset: f64, pcm: Arc<SourcePcm>) -> PlaybackRegion {
     PlaybackRegion {
+        id: 1,
         start_beat: start,
         end_beat: end,
         source_offset: offset,
         step: sample_core::playback_ratio(pcm.sample_rate, HOST_RATE),
+        repitch_frames_per_beat: None,
+        beats_warp: None,
         loop_window: None,
+        reversed: false,
+        reverse_anchor: 0.0,
+        polarity_invert: false,
+        channel_mode: ChannelMode::Stereo,
         gain: 1.0,
         fade_in: 0.0,
         fade_out: 0.0,
@@ -308,7 +316,8 @@ fn ones() -> Arc<SourcePcm> {
 
 fn level_at(playback: &AudioTrackPlayback, beat: f64) -> f32 {
     let mut hint = 0;
-    playback.frame_at(beat, 1.0 / SAMPLES_PER_BEAT, &mut hint).0
+    let mut voices = [BeatsVoiceSlot::default(); 2];
+    playback.frame_at(beat, 1.0 / SAMPLES_PER_BEAT, HOST_RATE, &mut hint, &mut voices).0
 }
 
 #[test]
@@ -439,4 +448,153 @@ fn a_slot_monitors_what_it_is_pointed_at_and_stops_when_cleared() {
     players.set_monitor(0, Some((&ring, 0, 0)));
     players.clear(0);
     assert!(players.slots[0].monitor_ring.load(Ordering::Acquire).is_null());
+}
+
+#[test]
+fn reversed_region_reads_backwards_and_folds_loops_cleanly() {
+    let pcm = ramp_pcm(1000, 48_000);
+    // One-shot reversed over frames [0, 1000): anchor is 999.0.
+    let mut rev = region(0.0, 1.0, 0.0, Arc::clone(&pcm));
+    rev.reversed = true;
+    rev.reverse_anchor = 999.0;
+    let playback = AudioTrackPlayback { regions: vec![rev], ..Default::default() };
+    let mut player = player();
+    // 100 host frames past start (past 64-frame declick): reads frame 899, 898, 897, 896.
+    let beat = 100.0 / SAMPLES_PER_BEAT;
+    let (left, right) = render(&mut player, &playback, Some(mapping(beat)), 0, 4);
+    for (n, (l, r)) in left.iter().zip(&right).enumerate() {
+        let expected = 899.0 - n as f32;
+        assert!((l - expected).abs() < 1e-3 && (r + expected).abs() < 1e-3, "frame {n}: {l} {r}");
+    }
+
+    // Reversed looping over [100, 110): length 10, anchor 109.
+    let mut rev_loop = region(0.0, 1.0, 100.0, pcm);
+    rev_loop.reversed = true;
+    rev_loop.loop_window = Some((100.0, 110.0));
+    rev_loop.reverse_anchor = 109.0;
+    let playback = AudioTrackPlayback { regions: vec![rev_loop], ..Default::default() };
+    let mut player = self::player();
+    // 100 host frames in: 100 = 10 full loops -> back at 109, 108, 107, ..., 100, 109!
+    let (left, _) = render(&mut player, &playback, Some(mapping(100.0 / SAMPLES_PER_BEAT)), 0, 12);
+    let expected = [109.0, 108.0, 107.0, 106.0, 105.0, 104.0, 103.0, 102.0, 101.0, 100.0, 109.0, 108.0];
+    for (n, (&got, &want)) in left.iter().zip(&expected).enumerate() {
+        assert!((got - want).abs() < 1e-3, "loop frame {n}: got {got}, want {want}");
+    }
+}
+
+#[test]
+fn polarity_invert_and_channel_modes_transform_stereo_output() {
+    // Stereo source where L = +0.8, R = -0.2.
+    let samples: Box<[f32]> = (0..1024).flat_map(|_| [0.8_f32, -0.2_f32]).collect();
+    let pcm = Arc::new(SourcePcm { samples, sample_rate: 48_000 });
+    let eval = |mode: ChannelMode, invert: bool| {
+        let mut r = region(0.0, 1.0, 0.0, Arc::clone(&pcm));
+        r.channel_mode = mode;
+        r.polarity_invert = invert;
+        let playback = AudioTrackPlayback { regions: vec![r], ..Default::default() };
+        let mut player = player();
+        let (l, r) = render(&mut player, &playback, Some(mapping(100.0 / SAMPLES_PER_BEAT)), 0, 1);
+        (l[0], r[0])
+    };
+    assert_eq!(eval(ChannelMode::Stereo, false), (0.8, -0.2));
+    assert_eq!(eval(ChannelMode::Stereo, true), (-0.8, 0.2));
+    let (ml, mr) = eval(ChannelMode::Mono, false);
+    assert!((ml - 0.3).abs() < 1e-6 && (mr - 0.3).abs() < 1e-6);
+    assert_eq!(eval(ChannelMode::Left, false), (0.8, 0.8));
+    assert_eq!(eval(ChannelMode::Right, false), (-0.2, -0.2));
+    assert_eq!(eval(ChannelMode::Swap, false), (-0.2, 0.8));
+}
+
+#[test]
+fn repitch_warp_locks_source_beats_to_project_tempo() {
+    // 48 kHz sample at 60 BPM = 48,000 source frames per sample beat.
+    // Playing in a 120 BPM project (24,000 host frames/beat) must consume 2 source
+    // frames per host frame so beat 1.0 lands on frame 48,000 regardless of project BPM.
+    let pcm = ramp_pcm(120_000, 48_000);
+    let mut r = region(0.0, 2.0, 0.0, pcm);
+    r.repitch_frames_per_beat = Some(48_000.0);
+    let playback = AudioTrackPlayback { regions: vec![r], ..Default::default() };
+    let mut player = player();
+    let (left, _) = render(&mut player, &playback, Some(mapping(1.0)), 0, 4);
+    for (n, &got) in left.iter().enumerate() {
+        let want = 48_000.0 + (n as f32) * 2.0;
+        assert!((got - want).abs() < 1e-2, "frame {n}: got {got}, want {want}");
+    }
+}
+
+#[test]
+fn beats_warp_preserves_pitch_across_tempo_stretch_and_reverses_cleanly() {
+    // 48 kHz sample at 120 BPM (24,000 frames per beat), stretched to 240 BPM
+    // (2x faster timeline: 12,000 host frames per project beat).
+    // Preserve 1/4 beat = 24,000 source frames per segment.
+    // Within a segment, voice must advance by 1.0 source frame per host frame (pitch unchanged),
+    // NOT 2.0! And at beat 1.0 (host frame 12,000), it must jump to segment 2 (frame 24,000).
+    let pcm = ramp_pcm(96_000, 48_000);
+    let mut r = region(0.0, 4.0, 0.0, Arc::clone(&pcm));
+    r.id = 42;
+    r.beats_warp = Some(BeatsWarpConfig {
+        sample_bpm: 120.0,
+        anchor_frame: 0.0,
+        preserve: warp_grid::PRESERVE_1_4,
+        fill: crate::instruments::beats_warp::FILL_LOOP,
+        decay: 0.0,
+        voice_step: 1.0,
+        start_pos: 0.0,
+        bounds: (0.0, 96_000.0),
+        mirror_sum: 95_999.0,
+        onsets: Arc::from([]),
+        config_tag: 1,
+    });
+    let playback = AudioTrackPlayback { regions: vec![r], ..Default::default() };
+    let mut player = player();
+    // 240 BPM at 48 kHz: 12,000 host frames per beat.
+    let mut fast_map = mapping(0.0);
+    fast_map.beats_per_sample = 1.0 / 12_000.0;
+    // Render 12,500 frames (past the first beat boundary at 12,000).
+    let (left, _) = render(&mut player, &playback, Some(fast_map), 0, 12_500);
+    // Mid-segment 0 (past 64-frame declick): frames 100..104 read 100, 101, 102, 103 (pitch 1.0!).
+    for n in 100..104 {
+        assert!(
+            (left[n] - n as f32).abs() < 1e-2,
+            "seg 0 frame {n}: got {}, want {n}",
+            left[n]
+        );
+    }
+    // Past the beat-1 boundary (host frame 12,000 + 200 frames, after 2.5ms = 120-frame xfade):
+    // voice jumped to segment 1 (source frame 24,000) and advances at +1.0/frame -> ~24,200!
+    let at_12200 = left[12_200];
+    assert!(
+        (at_12200 - 24_200.0).abs() < 5.0,
+        "seg 1 frame 12200: got {at_12200}, want ~24200"
+    );
+
+    // Reversed + Beats warp at unity tempo: reads backwards from 95_999 down by 1 per frame.
+    let mut rev = region(0.0, 4.0, 0.0, pcm);
+    rev.id = 43;
+    rev.reversed = true;
+    rev.reverse_anchor = 95_999.0;
+    rev.beats_warp = Some(BeatsWarpConfig {
+        sample_bpm: 120.0,
+        anchor_frame: 95_999.0,
+        preserve: warp_grid::PRESERVE_1_4,
+        fill: crate::instruments::beats_warp::FILL_LOOP,
+        decay: 0.0,
+        voice_step: 1.0,
+        start_pos: 0.0,
+        bounds: (0.0, 96_000.0),
+        mirror_sum: 95_999.0,
+        onsets: Arc::from([]),
+        config_tag: 2,
+    });
+    let playback = AudioTrackPlayback { regions: vec![rev], ..Default::default() };
+    let mut player = self::player();
+    let (left, _) = render(&mut player, &playback, Some(mapping(0.0)), 0, 200);
+    for n in 100..104 {
+        let want = 95_999.0 - n as f32;
+        assert!(
+            (left[n] - want).abs() < 1e-2,
+            "reversed beats frame {n}: got {}, want {want}",
+            left[n]
+        );
+    }
 }

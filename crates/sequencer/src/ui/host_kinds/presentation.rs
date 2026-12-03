@@ -48,6 +48,7 @@ struct Seen {
     editor: Option<u64>,
     editor_sidebar: Option<u64>,
     learn: Option<u64>,
+    explorer: Option<u64>,
     retro: Option<u64>,
     export: Option<u64>,
     settings: Option<u64>,
@@ -96,11 +97,12 @@ pub(crate) struct PresentedState {
 }
 
 /// The singletons whose instances key the pushes.
-const SINGLETONS: [&str; 10] = [
+const SINGLETONS: [&str; 11] = [
     BROWSER,
     SOUND_PALETTE,
     EDITOR,
     LEARN,
+    EXPLORER,
     RETRO,
     SONG_EXPORT,
     SETTINGS,
@@ -172,7 +174,7 @@ impl HostKinds {
             state.invalidate();
             state.singletons = singletons;
         }
-        let [browser, palette, editor, learn, retro, export, settings, agent, promote, project] =
+        let [browser, palette, editor, learn, explorer, retro, export, settings, agent, promote, project] =
             singletons;
         if let Some(browser) = browser {
             self.sync_browser(pusher, app, browser);
@@ -186,6 +188,9 @@ impl HostKinds {
         }
         if let Some(learn) = learn {
             state.sync_learn(pusher, learn);
+        }
+        if let Some(explorer) = explorer {
+            state.sync_explorer(pusher, explorer);
         }
         if let Some(retro) = retro {
             state.sync_retro(pusher, retro);
@@ -493,6 +498,9 @@ pub(crate) fn push_presented_views(rt: &mut Runtime) {
     if let Some(learn) = pusher.singleton(LEARN) {
         state.sync_learn(&mut pusher, learn);
     }
+    if let Some(explorer) = pusher.singleton(EXPLORER) {
+        state.sync_explorer(&mut pusher, explorer);
+    }
     if let (Some(settings), Some(project)) = (pusher.singleton(SETTINGS), pusher.singleton(PROJECT))
     {
         state.sync_settings(&mut pusher, settings, project);
@@ -698,6 +706,55 @@ impl PresentedState {
             pusher.push(id, f::DELTA_CHANGE, number(row.change));
         }
         pusher.push(learn, f::LEARN_RESULT_DELTAS, listed_instances(&rows));
+    }
+
+    /// Synth Explorer when its area moved.
+    fn sync_explorer(&mut self, pusher: &mut Pusher<'_>, explorer: InstanceId) {
+        let generation = presented(|p| p.explorer.generation());
+        if !moved(&mut self.seen.explorer, generation, &mut self.pushes) {
+            return;
+        }
+        let view = presented(|p| p.explorer.get().clone());
+        let texts = [
+            (f::EXPLORER_STATUS, &view.status),
+            (f::EXPLORER_STATUS_MESSAGE, &view.status_message),
+            (f::EXPLORER_INSTRUMENT_NAME, &view.instrument_name),
+            (f::EXPLORER_TARGET_PATH, &view.target_path),
+            (f::EXPLORER_TARGET_NAME, &view.target_name),
+            (f::EXPLORER_SELECTED_LABEL, &view.selected_label),
+            (f::EXPLORER_MAP_MODE, &view.map_mode),
+            (f::EXPLORER_ERROR, &view.error),
+        ];
+        for (key, value) in texts {
+            pusher.push(explorer, key, text(value));
+        }
+        let nums = [
+            (f::EXPLORER_TRACK_INDEX, view.track_index as f64),
+            (f::EXPLORER_PITCH_HZ, view.pitch_hz),
+            (f::EXPLORER_START_HZ, view.start_hz),
+            (f::EXPLORER_DECAY_MS, view.decay_ms),
+            (f::EXPLORER_MODE_COUNT, view.mode_count as f64),
+            (f::EXPLORER_GENERATION, view.generation as f64),
+            (f::EXPLORER_TOTAL_GENERATIONS, view.total_generations as f64),
+            (f::EXPLORER_BEST_BAND_DB, view.best_band_db),
+            (f::EXPLORER_BEST_MR, view.best_mr),
+            (f::EXPLORER_SELECTED_ID, view.selected_id as f64),
+            (f::EXPLORER_SELECTED_BAND_DB, view.selected_band_db),
+            (f::EXPLORER_SELECTED_MR, view.selected_mr),
+            (f::EXPLORER_NODE_COUNT, view.node_count as f64),
+        ];
+        for (key, value) in nums {
+            pusher.push(explorer, key, number(value));
+        }
+        pusher.push(explorer, f::EXPLORER_NODES_X, numbers(&view.nodes_x));
+        pusher.push(explorer, f::EXPLORER_NODES_Y, numbers(&view.nodes_y));
+        pusher.push(explorer, f::EXPLORER_NODES_FIT, numbers(&view.nodes_fit));
+        pusher.push(explorer, f::EXPLORER_NODES_BASIN, numbers(&view.nodes_basin));
+        pusher.push(explorer, f::EXPLORER_NODES_PARENT, numbers(&view.nodes_parent));
+        pusher.push(explorer, f::EXPLORER_PITCH_PARAMS, strings(&view.pitch_params));
+        pusher.push(explorer, f::EXPLORER_DECAY_PARAMS, strings(&view.decay_params));
+        pusher.push(explorer, f::EXPLORER_LOCKED_PARAMS, strings(&view.locked_params));
+        pusher.push(explorer, f::EXPLORER_FOCUS_PARAMS, strings(&view.focus_params));
     }
 
     /// The MIDI capture when its area moved.

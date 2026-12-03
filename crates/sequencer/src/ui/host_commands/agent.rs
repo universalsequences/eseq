@@ -15,14 +15,8 @@ pub(super) fn handle(
     mut editor: &mut Editor,
     ctx: &mut LoopCtx<'_>,
 ) {
-    let state = ctx.shared.state.clone();
-    let lg_raw = ctx.shared.lg_raw;
     let current_track = ctx.shared.current_track.clone();
-    let ui_epoch = ctx.shared.ui_epoch.clone();
     let active_delete_target = ctx.shared.active_delete_target.clone();
-    let track_pan_ids = ctx.shared.track_pan_ids.clone();
-    let record_armed = ctx.shared.record_armed.clone();
-    let accumulator_names = ctx.shared.accumulator_names.clone();
     match name {
         "agent-accept" => {
             let conv_id = match payload {
@@ -51,14 +45,8 @@ pub(super) fn handle(
                 match apply_agent_draft_to_owned_instrument(
                     &mut app,
                     &mut editor,
-                    &state,
-                    &current_track,
+                    ctx.shared,
                     &mut *ctx.track_names,
-                    &track_pan_ids,
-                    &record_armed,
-                    &accumulator_names,
-                    &ui_epoch,
-                    lg_raw,
                     conv_id,
                 ) {
                     Ok(result) => {
@@ -80,14 +68,8 @@ pub(super) fn handle(
                 match apply_agent_draft_to_effect_slot(
                     &mut app,
                     &mut editor,
-                    &state,
-                    &current_track,
+                    ctx.shared,
                     &mut *ctx.track_names,
-                    &track_pan_ids,
-                    &record_armed,
-                    &accumulator_names,
-                    &ui_epoch,
-                    lg_raw,
                     conv_id,
                 ) {
                     Ok(result) => {
@@ -147,14 +129,8 @@ pub(super) fn handle(
                 match ensure_agent_instrument_stub_track(
                     &mut app,
                     &mut editor,
-                    &state,
-                    &current_track,
+                    ctx.shared,
                     &mut *ctx.track_names,
-                    &track_pan_ids,
-                    &record_armed,
-                    &accumulator_names,
-                    &ui_epoch,
-                    lg_raw,
                     conv_id,
                 ) {
                     Ok(track_index) => {
@@ -196,14 +172,8 @@ pub(super) fn handle(
             match ensure_agent_instrument_stub_track(
                 &mut app,
                 &mut editor,
-                &state,
-                &current_track,
+                ctx.shared,
                 &mut *ctx.track_names,
-                &track_pan_ids,
-                &record_armed,
-                &accumulator_names,
-                &ui_epoch,
-                lg_raw,
                 conv_id,
             ) {
                 Ok(track_index) => {
@@ -262,14 +232,8 @@ pub(super) fn handle(
                 match finalize_agent_instrument(
                     &mut app,
                     &mut editor,
-                    &state,
-                    &current_track,
+                    ctx.shared,
                     &mut *ctx.track_names,
-                    &track_pan_ids,
-                    &record_armed,
-                    &accumulator_names,
-                    &ui_epoch,
-                    lg_raw,
                     conv_id,
                     &requested_name,
                 ) {
@@ -288,14 +252,8 @@ pub(super) fn handle(
                 match finalize_agent_effect(
                     &mut app,
                     &mut editor,
-                    &state,
-                    &current_track,
+                    ctx.shared,
                     &mut *ctx.track_names,
-                    &track_pan_ids,
-                    &record_armed,
-                    &accumulator_names,
-                    &ui_epoch,
-                    lg_raw,
                     conv_id,
                     &requested_name,
                 ) {

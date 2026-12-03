@@ -5,6 +5,7 @@ mod browser;
 mod capture;
 mod constants;
 mod custom_ui;
+mod collections;
 mod drag_preview;
 mod editor_setup;
 mod host_commands;
@@ -18,9 +19,11 @@ mod natives;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod noui;
+mod package_tags;
 mod param_words;
 mod piano_roll;
 mod presented;
+mod explorer;
 mod patch_learn;
 mod profile;
 mod project_import_ui;
@@ -181,6 +184,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return agent_pane::bench::run(messages);
     }
 
+    // Promote the main UI thread to user-interactive QoS on macOS so terminal
+    // launches stay responsive alongside heavy background builds (e.g. rustc),
+    // matching the scheduler thread's QoS. `ESEQ_UI_QOS=0` opts out for A/B.
+    #[cfg(target_os = "macos")]
+    if std::env::var("ESEQ_UI_QOS").as_deref() != Ok("0") {
+        unsafe {
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    }
+
     // 1. Init audio engine
     let eng = engine::init_engine()?;
     let lg_ptr = eng.lg_ptr;
@@ -214,7 +227,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Shared current track index
     let current_track = Arc::new(AtomicUsize::new(0));
     // Multi-select set for mixer group operations (includes current_track when non-empty)
-    let selected_tracks: Arc<Mutex<HashSet<usize>>> = Arc::new(Mutex::new(HashSet::new()));
+    let selected_tracks: Arc<Mutex<HashSet<usize>>> = Arc::new(Mutex::new(
+        if app.tracks.is_empty() {
+            HashSet::new()
+        } else {
+            HashSet::from([0])
+        },
+    ));
     // Shared in-memory track groups (mirror of app.groups, mutated by natives)
     let track_groups: Arc<Mutex<Vec<sequencer::project::ProjectTrackGroup>>> =
         Arc::new(Mutex::new(app.groups.clone()));

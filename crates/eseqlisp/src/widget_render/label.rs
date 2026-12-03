@@ -187,10 +187,13 @@ fn wrap_text_by_columns(text: &str, width: usize) -> Vec<String> {
 
 fn push_hard_wrapped_word(lines: &mut Vec<String>, word: &str, width: usize, current: &mut String) {
     let mut chunk = String::new();
+    let mut chunk_chars = 0usize;
     for ch in word.chars() {
         chunk.push(ch);
-        if chunk.chars().count() == width {
+        chunk_chars += 1;
+        if chunk_chars == width {
             lines.push(std::mem::take(&mut chunk));
+            chunk_chars = 0;
         }
     }
     *current = chunk;
@@ -208,41 +211,44 @@ fn measure_wrapped_text_lines(
         return wrap_text_by_columns(text, width_cells.floor() as usize);
     };
     let max_px = width_cells * ctx.cell_w;
+    let space_px = measurer.char_advance_face_px(' ', font_size, face);
     let mut lines = Vec::new();
 
     for paragraph in text.split('\n') {
         let mut current = String::new();
+        let mut current_px = 0.0f32;
         for word in paragraph.split_whitespace() {
-            let candidate = if current.is_empty() {
-                word.to_string()
-            } else {
-                format!("{current} {word}")
-            };
-            if measurer.measure_text_face_px(&candidate, font_size, face) <= max_px || current.is_empty() {
-                current = candidate;
+            let word_px = measurer.measure_text_face_px(word, font_size, face);
+            if current.is_empty() {
+                current.push_str(word);
+                current_px = word_px;
+            } else if current_px + space_px + word_px <= max_px {
+                current.push(' ');
+                current.push_str(word);
+                current_px += space_px + word_px;
             } else {
                 lines.push(std::mem::take(&mut current));
                 current.push_str(word);
+                current_px = word_px;
             }
 
-            while measurer.measure_text_face_px(&current, font_size, face) > max_px
-                && current.chars().count() > 1
-            {
+            if current_px > max_px {
+                let overflow = std::mem::take(&mut current);
                 let mut fit = String::new();
-                let mut rest = String::new();
-                for ch in current.chars() {
-                    let next = format!("{fit}{ch}");
-                    if !fit.is_empty() && measurer.measure_text_face_px(&next, font_size, face) > max_px {
-                        rest.push(ch);
+                let mut fit_px = 0.0f32;
+                for ch in overflow.chars() {
+                    let ch_px = measurer.char_advance_face_px(ch, font_size, face);
+                    if !fit.is_empty() && fit_px + ch_px > max_px {
+                        lines.push(std::mem::take(&mut fit));
+                        fit.push(ch);
+                        fit_px = ch_px;
                     } else {
                         fit.push(ch);
+                        fit_px += ch_px;
                     }
                 }
-                if fit.is_empty() || rest.is_empty() {
-                    break;
-                }
-                lines.push(fit);
-                current = rest;
+                current = fit;
+                current_px = fit_px;
             }
         }
         if !current.is_empty() {
@@ -297,6 +303,42 @@ mod tests {
         let props = HashMap::from([("v-align".to_string(), Value::Keyword("center".to_string()))]);
 
         assert!((label_text_row(&props, rect) - 1.91).abs() < 0.0001);
+    }
+
+    #[test]
+    fn measure_wrapped_text_lines_breaks_words_and_long_tokens() {
+        struct FixedMeasurer;
+        impl crate::layout::TextMeasurer for FixedMeasurer {
+            fn measure_text_px(&self, text: &str, _font_size: f32) -> f32 {
+                text.chars().count() as f32 * 10.0
+            }
+            fn line_height_px(&self, _font_size: f32) -> f32 {
+                20.0
+            }
+        }
+        let measurer = FixedMeasurer;
+        let ctx = MeasureCtx {
+            text_measurer: Some(&measurer),
+            cell_w: 10.0,
+            cell_h: 20.0,
+            inherited_font_size: 13.0,
+        };
+        let lines = measure_wrapped_text_lines(
+            "hello world supercalifragilistic",
+            10.0,
+            13.0,
+            &ctx,
+            TextFace::Regular,
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "hello".to_string(),
+                "world".to_string(),
+                "supercalif".to_string(),
+                "ragilistic".to_string(),
+            ]
+        );
     }
 
     #[test]

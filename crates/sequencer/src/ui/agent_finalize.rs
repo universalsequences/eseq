@@ -19,14 +19,8 @@ pub(super) const AGENT_INSTRUMENT_STUB_UI: &str = r#"(defsynth-ui
 pub(super) fn ensure_agent_instrument_stub_track(
     app: &mut app::App,
     editor: &mut Editor,
-    state: &Arc<SequencerState>,
-    current_track: &Arc<AtomicUsize>,
+    shared: &SharedHandles,
     track_names: &mut Vec<String>,
-    track_pan_ids: &Arc<Mutex<Vec<i32>>>,
-    record_armed: &Arc<Mutex<Vec<bool>>>,
-    accumulator_names: &Arc<Mutex<Vec<String>>>,
-    ui_epoch: &Arc<AtomicUsize>,
-    lg_raw: *mut sequencer::audiograph::LiveGraph,
     conv_id: sequencer::agent::store::ConvId,
 ) -> Result<usize, String> {
     let snapshot = app
@@ -55,15 +49,9 @@ pub(super) fn ensure_agent_instrument_stub_track(
             sync_after_instrument_track_apply(
                 app,
                 editor,
-                state,
+                shared,
                 target.track_index,
-                current_track,
                 track_names,
-                track_pan_ids,
-                record_armed,
-                accumulator_names,
-                ui_epoch,
-                lg_raw,
             );
             return Ok(target.track_index);
         }
@@ -100,15 +88,9 @@ pub(super) fn ensure_agent_instrument_stub_track(
     sync_after_instrument_track_apply(
         app,
         editor,
-        state,
+        shared,
         idx,
-        current_track,
         track_names,
-        track_pan_ids,
-        record_armed,
-        accumulator_names,
-        ui_epoch,
-        lg_raw,
     );
     Ok(idx)
 }
@@ -116,14 +98,8 @@ pub(super) fn ensure_agent_instrument_stub_track(
 pub(super) fn apply_agent_draft_to_owned_instrument(
     app: &mut app::App,
     editor: &mut Editor,
-    state: &Arc<SequencerState>,
-    current_track: &Arc<AtomicUsize>,
+    shared: &SharedHandles,
     track_names: &mut Vec<String>,
-    track_pan_ids: &Arc<Mutex<Vec<i32>>>,
-    record_armed: &Arc<Mutex<Vec<bool>>>,
-    accumulator_names: &Arc<Mutex<Vec<String>>>,
-    ui_epoch: &Arc<AtomicUsize>,
-    lg_raw: *mut sequencer::audiograph::LiveGraph,
     conv_id: sequencer::agent::store::ConvId,
 ) -> Result<AgentDraftApplyResult, String> {
     let snapshot = app
@@ -209,15 +185,9 @@ pub(super) fn apply_agent_draft_to_owned_instrument(
     sync_after_instrument_track_apply(
         app,
         editor,
-        state,
+        shared,
         idx,
-        current_track,
         track_names,
-        track_pan_ids,
-        record_armed,
-        accumulator_names,
-        ui_epoch,
-        lg_raw,
     );
 
     Ok(AgentDraftApplyResult {
@@ -415,14 +385,8 @@ pub(super) fn restore_effect_files(name: &str, source: Option<&str>, ui_source: 
 pub(super) fn apply_agent_draft_to_effect_slot(
     app: &mut app::App,
     editor: &mut Editor,
-    state: &Arc<SequencerState>,
-    current_track: &Arc<AtomicUsize>,
+    shared: &SharedHandles,
     track_names: &mut Vec<String>,
-    track_pan_ids: &Arc<Mutex<Vec<i32>>>,
-    record_armed: &Arc<Mutex<Vec<bool>>>,
-    accumulator_names: &Arc<Mutex<Vec<String>>>,
-    ui_epoch: &Arc<AtomicUsize>,
-    lg_raw: *mut sequencer::audiograph::LiveGraph,
     conv_id: sequencer::agent::store::ConvId,
 ) -> Result<AgentEffectApplyResult, String> {
     if app.tracks.is_empty() {
@@ -498,15 +462,9 @@ pub(super) fn apply_agent_draft_to_effect_slot(
     sync_after_instrument_track_apply(
         app,
         editor,
-        state,
+        shared,
         track_index,
-        current_track,
         track_names,
-        track_pan_ids,
-        record_armed,
-        accumulator_names,
-        ui_epoch,
-        lg_raw,
     );
 
     Ok(AgentEffectApplyResult {
@@ -518,14 +476,8 @@ pub(super) fn apply_agent_draft_to_effect_slot(
 pub(super) fn finalize_agent_instrument(
     app: &mut app::App,
     editor: &mut Editor,
-    state: &Arc<SequencerState>,
-    current_track: &Arc<AtomicUsize>,
+    shared: &SharedHandles,
     track_names: &mut Vec<String>,
-    track_pan_ids: &Arc<Mutex<Vec<i32>>>,
-    record_armed: &Arc<Mutex<Vec<bool>>>,
-    accumulator_names: &Arc<Mutex<Vec<String>>>,
-    ui_epoch: &Arc<AtomicUsize>,
-    lg_raw: *mut sequencer::audiograph::LiveGraph,
     conv_id: sequencer::agent::store::ConvId,
     requested_name: &str,
 ) -> Result<AgentFinalizeResult, String> {
@@ -606,15 +558,9 @@ pub(super) fn finalize_agent_instrument(
     sync_after_instrument_track_apply(
         app,
         editor,
-        state,
+        shared,
         target.track_index,
-        current_track,
         track_names,
-        track_pan_ids,
-        record_armed,
-        accumulator_names,
-        ui_epoch,
-        lg_raw,
     );
     cleanup_agent_draft_storage(&target.instrument_name);
 
@@ -627,14 +573,8 @@ pub(super) fn finalize_agent_instrument(
 pub(super) fn finalize_agent_effect(
     app: &mut app::App,
     editor: &mut Editor,
-    state: &Arc<SequencerState>,
-    current_track: &Arc<AtomicUsize>,
+    shared: &SharedHandles,
     track_names: &mut Vec<String>,
-    track_pan_ids: &Arc<Mutex<Vec<i32>>>,
-    record_armed: &Arc<Mutex<Vec<bool>>>,
-    accumulator_names: &Arc<Mutex<Vec<String>>>,
-    ui_epoch: &Arc<AtomicUsize>,
-    lg_raw: *mut sequencer::audiograph::LiveGraph,
     conv_id: sequencer::agent::store::ConvId,
     requested_name: &str,
 ) -> Result<AgentEffectFinalizeResult, String> {
@@ -700,15 +640,9 @@ pub(super) fn finalize_agent_effect(
         sync_after_instrument_track_apply(
             app,
             editor,
-            state,
+            shared,
             target.track_index,
-            current_track,
             track_names,
-            track_pan_ids,
-            record_armed,
-            accumulator_names,
-            ui_epoch,
-            lg_raw,
         );
         cleanup_agent_effect_draft_storage(&target.effect_name);
     }

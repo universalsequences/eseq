@@ -183,13 +183,29 @@ pub(crate) fn rack_macro_mapping_display_metadata(
                 String::new(),
             );
         }
+        sequencer::sequencer::RackMacroTarget::SequencerParam {
+            seq_slot, param, ..
+        } => {
+            return (
+                format!("Seq {}", seq_slot + 1),
+                param.clone(),
+                mapping.range_min,
+                mapping.range_max,
+                mapping.range_min,
+                mapping.range_max,
+                1.0,
+                2,
+                String::new(),
+            );
+        }
     };
     let Some(descriptor) = descriptor else {
         return (
             format!("Layer {}", slot_idx + 1),
             match &mapping.target {
                 sequencer::sequencer::RackMacroTarget::SlotInstrumentParam { param, .. }
-                | sequencer::sequencer::RackMacroTarget::SlotEffectParam { param, .. } => {
+                | sequencer::sequencer::RackMacroTarget::SlotEffectParam { param, .. }
+                | sequencer::sequencer::RackMacroTarget::SequencerParam { param, .. } => {
                     param.clone()
                 }
                 sequencer::sequencer::RackMacroTarget::SlotParam { param, .. } => param.clone(),

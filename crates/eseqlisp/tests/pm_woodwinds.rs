@@ -119,7 +119,7 @@ fn check_factory_sidecars(names: &[&str]) {
 
 #[test]
 fn factory_woodwind_sidecars_preserve_executable_controls() {
-    check_factory_sidecars(&["PM Flute", "PM Saxophone", "PM Clarinet"]);
+    check_factory_sidecars(&["PM Flute", "PM Flute/versions/1", "PM Saxophone", "PM Clarinet"]);
 }
 
 #[test]

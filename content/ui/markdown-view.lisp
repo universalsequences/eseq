@@ -58,14 +58,25 @@
       (else (label text :font-size size :color :fg :bg :transparent)))))
 
 (def render-group (group opts)
-  (h-stack :gap 0
-    (each (range 0 (len group)) |i| (render-fragment (nth group i) opts))))
+  (if (= (len group) 1)
+    (render-fragment (nth group 0) opts)
+    (h-stack :gap 0
+      (each (range 0 (len group)) |i| (render-fragment (nth group i) opts)))))
 
-;; Prose: one widget per glued word group, flowing in a wrap container.
+(def plain-span? (inlines)
+  (and (= (len inlines) 1)
+       (list? (nth inlines 0))
+       (= (nth (nth inlines 0) 0) 'span)))
+
+;; Prose: pure plain paragraphs render as a single wrapped label; paragraphs
+;; with inline code, emphasis, or links flow as glued word groups in a wrap.
 (def render-inlines (inlines opts)
-  (let ((groups (manual-wrap-runs inlines)))
-    (wrap :width :fill :gap 0.35 :row-gap 0.12
-      (each (range 0 (len groups)) |i| (render-group (nth groups i) opts)))))
+  (if (plain-span? inlines)
+    (label (nth (nth inlines 0) 1) :font-size (body-size opts) :color :fg :bg :transparent
+      :width :fill :wrap true)
+    (let ((groups (manual-wrap-runs inlines)))
+      (wrap :width :fill :gap 0.35 :row-gap 0.12
+        (each (range 0 (len groups)) |i| (render-group (nth groups i) opts))))))
 
 ;; Headings scale with the body size: 13 gives the manual's 24 / 17 / 15.
 (def heading-size (head opts)
@@ -79,13 +90,29 @@
   (label (nth block 1) :font-size (heading-size (nth block 0) opts) :bg :transparent
     :width :fill :wrap true :color :fg :bold true))
 
+;; Put a code block's text on the system clipboard.
+(def copy-code (text)
+  (if (clipboard-write text)
+    (toast "Copied to clipboard")
+    (toast "Could not reach the clipboard" :kind :error)))
+
+;; A code block: a header row naming the language, with a copy button at its
+;; right, over the code. The header is its own row so a long first line of
+;; code never runs under the button.
 (def render-code-block (block opts)
-  (let ((lines (string-split (nth block 2) "
+  (let ((code (nth block 2))
+        (small (- (body-size opts) 2)))
+    (let ((lines (string-split code "
 ")))
-    (box :width :fill :background-color :button-ghost-bg :corner-radius 4 :padding 0.4
-      (v-stack :width :fill :gap 0.05
-        (each (range 0 (len lines)) |i|
-          (code-text (nth lines i) opts))))))
+      (box :width :fill :background-color :button-ghost-bg :corner-radius 4 :padding 0.4
+        (v-stack :width :fill :gap 0.05
+          (h-stack :width :fill :gap 0.5
+            (label (nth block 1) :font-size small :color :dim :bg :transparent)
+            (box :flex 1)
+            (label "copy" :font-size small :color :dim :hover-color :fg :bg :transparent
+              :on-click (lambda (event) (copy-code code))))
+          (each (range 0 (len lines)) |i|
+            (code-text (nth lines i) opts)))))))
 
 ;; The marker is the first group of the item's own wrap container: a flexed
 ;; sibling would be measured at unbounded width and report a one-line height,

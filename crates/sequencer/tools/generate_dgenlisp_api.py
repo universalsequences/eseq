@@ -375,6 +375,10 @@ HIDDEN_OPERATORS = {"wavetable", "wavetable-param"}
 
 
 CURATED_OPERATOR_INPUTS = {
+    "-": [
+        {"name": "a", "kind": "value", "required": True, "summary": "Left operand, or sole value to negate."},
+        {"name": "b", "kind": "value", "required": False, "summary": "Optional right operand to subtract from a; omit to negate a."},
+    ],
     "block-gate": [
         {"name": "condition", "kind": "signal|float", "required": True, "summary": "Positive enables output; exclusive DSP freezes when every frame is non-positive."},
         {"name": "body", "kind": "signal|tuple", "required": True, "summary": "Scalar or tuple of scalar DSP values to gate."},

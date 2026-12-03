@@ -83,25 +83,33 @@ fn eval_sdf_expr(expr: &Expression, vars: &HashMap<String, f64>) -> f64 {
                     }
                     result
                 }
-                "pow" => eval_sdf_expr(&args[0], vars).powf(eval_sdf_expr(&args[1], vars)),
-                "atan2" => eval_sdf_expr(&args[0], vars).atan2(eval_sdf_expr(&args[1], vars)),
+                "pow" if args.len() >= 2 => {
+                    eval_sdf_expr(&args[0], vars).powf(eval_sdf_expr(&args[1], vars))
+                }
+                "atan2" if args.len() >= 2 => {
+                    eval_sdf_expr(&args[0], vars).atan2(eval_sdf_expr(&args[1], vars))
+                }
                 "sdf/ellipse" if args.len() == 2 => super::sdf_geometry::ellipse_distance(
                     vars.get("x").copied().unwrap_or(f64::NAN),
                     vars.get("y").copied().unwrap_or(f64::NAN),
                     eval_sdf_expr(&args[0], vars), eval_sdf_expr(&args[1], vars)),
-                "clamp" => {
+                "clamp" if args.len() >= 3 => {
                     let v = eval_sdf_expr(&args[0], vars);
                     let lo = eval_sdf_expr(&args[1], vars);
                     let hi = eval_sdf_expr(&args[2], vars);
-                    v.clamp(lo, hi)
+                    if lo.is_nan() || hi.is_nan() || lo > hi {
+                        f64::NAN
+                    } else {
+                        v.clamp(lo, hi)
+                    }
                 }
-                "mix" => {
+                "mix" if args.len() >= 3 => {
                     let a = eval_sdf_expr(&args[0], vars);
                     let b = eval_sdf_expr(&args[1], vars);
                     let t = eval_sdf_expr(&args[2], vars);
                     a + (b - a) * t
                 }
-                "smoothstep" => {
+                "smoothstep" if args.len() >= 3 => {
                     let e0 = eval_sdf_expr(&args[0], vars);
                     let e1 = eval_sdf_expr(&args[1], vars);
                     let x = eval_sdf_expr(&args[2], vars);
@@ -528,5 +536,15 @@ mod tests {
         let (x, y) = layout_to_sdf_coords(5.0, 5.0, 10.0, 10.0, 1.0);
         assert!(x.abs() < 1e-10);
         assert!(y.abs() < 1e-10);
+    }
+
+    #[test]
+    fn hit_test_clamp_with_vector_or_nan_bounds_does_not_panic() {
+        let expr = expand_expr(
+            "(let ((rgb (clamp (vec3 x y 0.5) (vec3 0.0 0.0 0.0) (vec3 1.0 1.0 1.0)))
+                   (inv (clamp x 1.0 0.0)))
+               (rgba rgb.x rgb.y inv 1.0))",
+        );
+        assert_eq!(sdf_hit_test(&expr, 0.25, -0.25), -1);
     }
 }

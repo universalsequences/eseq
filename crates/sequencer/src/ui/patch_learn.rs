@@ -256,7 +256,7 @@ pub(crate) fn clear_learn_param_preview(
     true
 }
 
-fn set_learn_param_preview(
+pub(crate) fn set_learn_param_preview(
     app: &app::App,
     preview: &mut Option<LearnParamPreview>,
     track: usize,

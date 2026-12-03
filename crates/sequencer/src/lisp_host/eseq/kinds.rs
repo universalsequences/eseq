@@ -25,8 +25,8 @@ use crate::graph::GraphManifest;
 use eseqlisp::vm::KindField;
 pub use eseqlisp::vm::{SCRATCH_KIND_PACKAGE, kind_id, kind_name_of};
 
-pub const DEF_KIND_SIGNATURE: &str = "(def-kind name :sequencer (graph-body ...) | :generator (:resolution r :requires (m ...) :tick body :trigger track-expr) :document ((field default) | (field type :default d) ...) :state ((field default) | (field type :default d) ...) :view f :keymap mode :icon widget :icon-fill color :on-create f) | (def-kind name :key () | (index) | (parent index) :host ((field type :set f :range (lo hi) :doc \"...\") ...) :state (...))";
-pub const DEF_KIND_DOCS: &str = "Define an instance kind. The host owns instances of it: each one publishes the :sequencer graph body (or the :generator tick body, in which `self` reads the instance's document) under its own id, carries its own :document (per pattern, saved, undoable) and :state cells, and renders (view instance) in its own buffer and step tab (whose keymap is the optional :keymap mode; the optional :icon names a defwidget the tab draws in a chip beside the label, and the optional :icon-fill is that chip's color, e.g. '(0.56 0.36 0.96)). A :generator's optional :trigger (e.g. self.trig-source) names a track whose played steps open the instance's gate on their own boundaries, with their length, note offset and velocity; the tick reads it with (gen-gate) (a rack-owned instance names a member of its rack; negative is none). The optional :routes lists where the document stores track routes, as paths from a :document field through map keys and * (every list item), e.g. ((rows * route)): the host shifts those numbers when a track (or, rack-owned, a member) is removed, turning the removed one's to -1. The optional :on-create function runs once with a freshly created instance (not a duplicate, kit load or reopened project) to write document defaults the :sequencer body cannot express. Returns the kind id \"<package>:<name>\". A field's type is inferred from its default or declared as (field type :default d): :number :int :bool :rgb :point :string :any, a kind name, or (list-of type); writes of another type are errors. With :key () the kind is a singleton: def-kind creates its one instance and binds the kind's name to it. With :key (index) the host registers the instances by key and the kind's name is bound to the constructor (name i), which answers the instance under key i or nil; with :key (parent index) they are reached through the parent. Kinds with a :key take only :host fields (typed, pushed by the host; (set! x.field v) calls the field's :set function, and without one the field is read-only) and :state fields, and are never project instances.";
+pub const DEF_KIND_SIGNATURE: &str = "(def-kind name :sequencer (graph-body ...) | :generator (:resolution r :requires (m ...) :tick body :trigger track-expr) :document ((field default) | (field type :default d) ...) :state ((field default) | (field type :default d) ...) :view f :keymap mode :icon widget :icon-fill color :on-create f :tags (\"tag\" ...)) | (def-kind name :key () | (index) | (parent index) :host ((field type :set f :range (lo hi) :doc \"...\") ...) :state (...))";
+pub const DEF_KIND_DOCS: &str = "Define an instance kind. The host owns instances of it: each one publishes the :sequencer graph body (or the :generator tick body, in which `self` reads the instance's document) under its own id, carries its own :document (per pattern, saved, undoable) and :state cells, and renders (view instance) in its own buffer and step tab (whose keymap is the optional :keymap mode; the optional :icon names a defwidget the tab draws in a chip beside the label, and the optional :icon-fill is that chip's color, e.g. '(0.56 0.36 0.96)). A :generator's optional :trigger (e.g. self.trig-source) names a track whose played steps open the instance's gate on their own boundaries, with their length, note offset and velocity; the tick reads it with (gen-gate) (a rack-owned instance names a member of its rack; negative is none). The optional :routes lists where the document stores track routes, as paths from a :document field through map keys and * (every list item), e.g. ((rows * route)): the host shifts those numbers when a track (or, rack-owned, a member) is removed, turning the removed one's to -1. The optional :on-create function runs once with a freshly created instance (not a duplicate, kit load or reopened project) to write document defaults the :sequencer body cannot express. The optional :tags lists string tags for filtering in the Packages browser (e.g. '(\"sequencer\" \"p-lock\")). Returns the kind id \"<package>:<name>\". A field's type is inferred from its default or declared as (field type :default d): :number :int :bool :rgb :point :string :any, a kind name, or (list-of type); writes of another type are errors. With :key () the kind is a singleton: def-kind creates its one instance and binds the kind's name to it. With :key (index) the host registers the instances by key and the kind's name is bound to the constructor (name i), which answers the instance under key i or nil; with :key (parent index) they are reached through the parent. Kinds with a :key take only :host fields (typed, pushed by the host; (set! x.field v) calls the field's :set function, and without one the field is read-only) and :state fields, and are never project instances.";
 pub const DEF_KIND_KEYWORDS: &[&str] = &[
     "key",
     "host",
@@ -40,6 +40,7 @@ pub const DEF_KIND_KEYWORDS: &[&str] = &[
     "icon-fill",
     "on-create",
     "routes",
+    "tags",
 ];
 
 /// One registered kind, as the host sees it. Everything here is `Send`; the
@@ -77,6 +78,8 @@ pub struct KindDefinition {
     /// track or member is removed, as it does a graph's routes (eseq-ssd6
     /// follow-up), and turns those that named it off (-1).
     pub routes: Vec<Vec<String>>,
+    /// `:tags`: normalized tags declared on the kind for browser filtering.
+    pub tags: Vec<String>,
 }
 
 struct KindRegistry {
@@ -221,6 +224,120 @@ pub fn declared_module_for_kind(kind_id: &str) -> Option<String> {
         })
 }
 
+/// Heads whose top-level forms give the scheduler something to play or run.
+const PLAYING_HEADS: &[&str] =
+    &["def-sequencer", "def-process", "def-node", "def-accumulator", "def-midi-fx", "def-song"];
+
+/// The source of `module` in its installed package, read off disk without
+/// evaluating it.
+fn package_module_source(module: &str) -> Option<String> {
+    let catalog = crate::app_paths::app_paths().package_catalog();
+    let package = catalog.package_for_module(module)?;
+    let relative = module.strip_prefix(package.module_prefix.as_str())?.trim_start_matches('.');
+    let root = package.source_root.as_ref()?;
+    eseqlisp::modules::module_relative_file_candidates(relative)
+        .into_iter()
+        .find_map(|candidate| std::fs::read_to_string(root.join(candidate)).ok())
+}
+
+fn top_level_lists(source: &str) -> Option<Vec<eseqlisp::parser::Expr>> {
+    use eseqlisp::parser::{Parser, SpannedASTParser};
+    let tokens = Parser::new(source.to_string()).parse_spanned().ok()?;
+    SpannedASTParser::new(tokens).parse().ok()
+}
+
+fn list_head(expr: &eseqlisp::parser::Expr) -> Option<(&str, &[eseqlisp::parser::Expr])> {
+    use eseqlisp::parser::ExprKind;
+    let ExprKind::List(items) = &expr.kind else { return None };
+    match &items.first()?.kind {
+        ExprKind::Symbol(head) => Some((head.as_str(), items.as_slice())),
+        _ => None,
+    }
+}
+
+/// Whether a `(def-kind name …)` form's slots include `:sequencer` or
+/// `:generator`, the two that publish something to play.
+fn def_kind_form_plays(items: &[eseqlisp::parser::Expr]) -> bool {
+    use eseqlisp::parser::ExprKind;
+    items.iter().skip(2).any(|item| {
+        matches!(&item.kind, ExprKind::Keyword(key)
+            if matches!(key.trim_start_matches(':'), "sequencer" | "generator"))
+    })
+}
+
+/// Whether `(def-kind kind_name …)` in `source` declares a `:sequencer` or
+/// `:generator`. None when the source does not parse or holds no such form.
+pub(crate) fn def_kind_plays(source: &str, kind_name: &str) -> Option<bool> {
+    use eseqlisp::parser::ExprKind;
+    top_level_lists(source)?.iter().find_map(|form| {
+        let (head, items) = list_head(form)?;
+        let named = matches!(items.get(1).map(|name| &name.kind), Some(ExprKind::Symbol(name)) if name == kind_name);
+        (head == "def-kind" && named).then(|| def_kind_form_plays(items))
+    })
+}
+
+/// Whether an instance of `kind_id` may publish something to play. False
+/// only when its package's module is on disk and its `def-kind` declares
+/// neither a `:sequencer` nor a `:generator` (a view-only kind such as
+/// alez/mixer); unknown is true, so callers stay strict.
+pub fn kind_may_play(kind_id: &str) -> bool {
+    let Some(module) = declared_module_for_kind(kind_id) else { return true };
+    let name = kind_name_of(kind_id);
+    package_module_source(&module).and_then(|source| def_kind_plays(&source, name)) != Some(false)
+}
+
+/// Whether `source` (one module) declares at least one kind and gives the
+/// scheduler nothing: every `def-kind` is view-only and no form defines a
+/// sequencer, process, node, accumulator, MIDI FX or song.
+pub(crate) fn source_is_view_only_kind_module(source: &str) -> bool {
+    let Some(forms) = top_level_lists(source) else { return false };
+    let mut kinds = 0;
+    for form in &forms {
+        let Some((head, items)) = list_head(form) else { continue };
+        if PLAYING_HEADS.contains(&head) {
+            return false;
+        }
+        if head == "def-kind" {
+            if def_kind_form_plays(items) {
+                return false;
+            }
+            kinds += 1;
+        }
+    }
+    kinds > 0
+}
+
+/// Whether the scheduler's headless runtime may skip `(import module)`: an
+/// installed package declares kinds in it and its source is a view-only
+/// kind module ([`source_is_view_only_kind_module`]). Such a module usually
+/// imports the factory UI (alez/mixer imports eseq.views), which needs
+/// editor natives the scheduler runtime does not have.
+pub fn scheduler_may_skip_import(module: &str) -> bool {
+    !declared_kinds_for_module(module).is_empty()
+        && package_module_source(module).is_some_and(|source| source_is_view_only_kind_module(&source))
+}
+
+/// `source` with its top-level `(import M …)` forms blanked (spaces, so
+/// spans and line numbers hold) wherever `skip(M)`; the source unchanged
+/// when it does not parse or nothing is skipped.
+pub fn without_imports(source: &str, skip: impl Fn(&str) -> bool) -> String {
+    use eseqlisp::parser::ExprKind;
+    let Some(forms) = top_level_lists(source) else { return source.to_string() };
+    let mut out = source.to_string();
+    for form in forms.iter().rev() {
+        let Some(("import", items)) = list_head(form) else { continue };
+        let Some(ExprKind::Symbol(module)) = items.get(1).map(|module| &module.kind) else { continue };
+        if !skip(module) {
+            continue;
+        }
+        let span = &form.origin.primary_span;
+        let Some(text) = out.get(span.start_byte..span.end_byte) else { continue };
+        let blank: String = text.chars().map(|c| if c == '\n' { '\n' } else { ' ' }).collect();
+        out.replace_range(span.start_byte..span.end_byte, &blank);
+    }
+    out
+}
+
 /// The package/module part of a kind id (`alez/neural:neural` -> `alez/neural`).
 pub fn kind_package_of(kind_id: &str) -> &str {
     kind_id.rsplit_once(':').map(|(package, _)| package).unwrap_or("")
@@ -263,16 +380,26 @@ pub fn instance_published_sequencer(
     manifest.id = id;
     manifest.name = instance_sequencer_name(&kind.name, id);
     manifest.owner_rack = owner_rack;
+    if !kind.document.is_empty() {
+        if let Some(body) = manifest.node.update_source.take() {
+            manifest.node.update_source = Some(format!(
+                "(let ((doc ({INSTANCE_DOCUMENT_NATIVE} {id} {}))) {body})",
+                eseqlisp::vm::format_lisp_source(&EValue::String(kind.id.clone()))
+            ));
+        }
+    }
+    let requires = manifest.requires.clone();
+    let before_steps = manifest.before_steps;
     Some(PublishedSequencer {
         id,
         name: manifest.name.clone(),
         resolution: Timebase::Sixteenth as u8,
         tick_source: String::new(),
-        requires: Vec::new(),
+        requires,
         graph: Some(manifest),
         owner_rack: None,
         trigger_source: None,
-        before_steps: false,
+        before_steps,
     })
 }
 
@@ -396,6 +523,7 @@ pub fn parse_def_kind(
     let mut icon_fill = None;
     let mut on_create = None;
     let mut routes: Vec<Vec<String>> = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
     let mut idx = 1;
     while idx < args.len() {
         let key = match &args[idx] {
@@ -532,6 +660,25 @@ pub fn parse_def_kind(
                     }
                 };
             }
+            "tags" => {
+                if matches!(value, EValue::Nil) {
+                    tags.clear();
+                } else {
+                    let entries = def_kind_list(value).ok_or_else(|| {
+                        format!("def-kind {name}: :tags expects a list of tag strings")
+                    })?;
+                    let mut raw = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        let Some(tag) = def_kind_symbol(&entry) else {
+                            return Err(format!(
+                                "def-kind {name}: :tags entries must be strings or symbols"
+                            ));
+                        };
+                        raw.push(tag);
+                    }
+                    tags = eseqlisp::package::normalize_tags(raw.iter().map(String::as_str));
+                }
+            }
             other => return Err(format!("def-kind {name}: unknown slot :{other}")),
         }
         idx += 2;
@@ -547,6 +694,7 @@ pub fn parse_def_kind(
     }
     let definition = KindDefinition {
         routes,
+        tags,
         id,
         name,
         package: package.map(str::to_string),
@@ -828,6 +976,45 @@ pub fn sync_instance_view_buffers(
 
 #[cfg(test)]
 mod tests {
+
+    /// A view-only kind (no `:sequencer`, no `:generator`) cannot play; one
+    /// with a tick or graph may; a kind the source does not define (here
+    /// only commented out), or a source that does not parse, is unknown.
+    #[test]
+    fn only_a_def_kind_without_sequencer_or_generator_is_known_not_to_play() {
+        let source = "(module m)\n;; (def-kind ghost :generator (tick))\n\
+                      (def-kind mixer :document () :view panel)\n\
+                      (def-kind walker :document ((n 4)) :generator (:tick (fn (s) s)))\n\
+                      (def-kind net :sequencer (graph))\n";
+        assert_eq!(def_kind_plays(source, "mixer"), Some(false));
+        assert_eq!(def_kind_plays(source, "walker"), Some(true));
+        assert_eq!(def_kind_plays(source, "net"), Some(true));
+        assert_eq!(def_kind_plays(source, "ghost"), None);
+        assert_eq!(def_kind_plays("(def-kind mixer", "mixer"), None);
+    }
+
+    /// A module is view-only when it has kinds and every one is a view, and
+    /// nothing else in it gives the scheduler work.
+    #[test]
+    fn view_only_kind_modules_have_kinds_and_nothing_to_play() {
+        let view = "(module v)\n(import eseq.views :as views)\n(defwidget panel (self) nil)\n(def-kind v :view panel)\n";
+        assert!(source_is_view_only_kind_module(view));
+        assert!(!source_is_view_only_kind_module("(module lib)\n(def f () 1)\n"));
+        assert!(!source_is_view_only_kind_module(&format!("{view}(def-kind t :generator (:tick f))\n")));
+        assert!(!source_is_view_only_kind_module(&format!("{view}(def-process \"p\" :run 1)\n")));
+    }
+
+    /// Skipped imports are blanked in place: the other forms keep their
+    /// byte offsets and lines, and an import of the same module inside a
+    /// form is not touched.
+    #[test]
+    fn without_imports_blanks_only_skipped_top_level_imports() {
+        let source = "(import a.seq)\n\n(import b.view :as v)\n(do (import b.view))\n";
+        let out = without_imports(source, |module| module == "b.view");
+        let blank = " ".repeat("(import b.view :as v)".len());
+        assert_eq!(out, format!("(import a.seq)\n\n{blank}\n(do (import b.view))\n"));
+        assert_eq!(without_imports("(import b.view", |_| true), "(import b.view");
+    }
     use super::*;
 
     fn manifest(kinds: &[(&str, &str)]) -> eseqlisp::package::PackageManifest {
@@ -845,6 +1032,7 @@ mod tests {
     fn defined(name: &str, module: &str) -> KindDefinition {
         KindDefinition {
             routes: Vec::new(),
+            tags: Vec::new(),
             id: kind_id(Some("alec/neural"), Some(module), name),
             name: name.to_string(),
             package: Some("alec/neural".to_string()),

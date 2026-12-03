@@ -9,6 +9,8 @@ use crate::runtime::SymbolMetadata;
 pub enum BufferMode {
     ESeqLisp,
     DGenLisp,
+    /// Read-only C, as the DGenLisp compiler generates it: highlighting only.
+    C,
     Named(String),
 }
 
@@ -17,6 +19,7 @@ impl BufferMode {
         match self {
             BufferMode::ESeqLisp => "eseqlisp-mode",
             BufferMode::DGenLisp => "dgenlisp-mode",
+            BufferMode::C => "c-mode",
             BufferMode::Named(name) => name,
         }
     }
@@ -369,6 +372,9 @@ fn highlight_line_with_known(
     line: &str,
     known: &HashSet<Cow<'_, str>>,
 ) -> Vec<TokenSpan> {
+    if *mode == BufferMode::C {
+        return highlight_c_line(line);
+    }
     // TokenSpan coordinates are character columns, not UTF-8 byte offsets.
     // Keep byte boundaries only for extracting token text.
     let chars = line.char_indices().collect::<Vec<_>>();
@@ -435,6 +441,117 @@ fn highlight_line_with_known(
                     });
                 }
             }
+        }
+    }
+
+    spans
+}
+
+const C_KEYWORDS: &[&str] = &[
+    "break", "case", "continue", "default", "do", "else", "for", "goto", "if", "return", "sizeof",
+    "switch", "typedef", "while",
+];
+
+const C_TYPES: &[&str] = &[
+    "auto", "bool", "char", "const", "double", "enum", "extern", "float", "inline", "int", "long",
+    "register", "restrict", "short", "signed", "static", "struct", "union", "unsigned", "void",
+    "volatile",
+];
+
+/// C is tokenized a line at a time like the Lisps, so a block comment is
+/// coloured only on the line that opens it. Generated C keeps them on one line.
+fn highlight_c_line(line: &str) -> Vec<TokenSpan> {
+    let chars = line.chars().collect::<Vec<_>>();
+    let mut spans = Vec::new();
+    let mut push = |start: usize, end: usize, class: TokenClass| spans.push(TokenSpan { start, end, class });
+    let mut idx = 0usize;
+    let first = chars.iter().position(|ch| !ch.is_whitespace());
+    // A preprocessor line: the directive is the keyword, an `<header>` a string.
+    let directive = first.is_some_and(|at| chars[at] == '#');
+    if let (true, Some(at)) = (directive, first) {
+        idx = at + 1;
+        while idx < chars.len() && (chars[idx].is_alphanumeric() || chars[idx] == '_') {
+            idx += 1;
+        }
+        push(at, idx, TokenClass::Special);
+    }
+
+    while idx < chars.len() {
+        let ch = chars[idx];
+        let next = chars.get(idx + 1).copied();
+        match ch {
+            '/' if next == Some('/') => {
+                push(idx, chars.len(), TokenClass::Comment);
+                break;
+            }
+            '/' if next == Some('*') => {
+                let start = idx;
+                idx += 2;
+                while idx < chars.len() && !(chars[idx] == '/' && chars[idx - 1] == '*' && idx > start + 2) {
+                    idx += 1;
+                }
+                idx = (idx + 1).min(chars.len());
+                push(start, idx, TokenClass::Comment);
+            }
+            '"' | '\'' => {
+                let start = idx;
+                idx += 1;
+                while idx < chars.len() {
+                    let inner = chars[idx];
+                    idx += 1;
+                    if inner == '\\' {
+                        idx = (idx + 1).min(chars.len());
+                    } else if inner == ch {
+                        break;
+                    }
+                }
+                push(start, idx, TokenClass::String);
+            }
+            '<' if directive => {
+                let start = idx;
+                while idx < chars.len() && chars[idx] != '>' {
+                    idx += 1;
+                }
+                idx = (idx + 1).min(chars.len());
+                push(start, idx, TokenClass::String);
+            }
+            '(' | ')' | '[' | ']' | '{' | '}' => {
+                push(idx, idx + 1, TokenClass::Delimiter);
+                idx += 1;
+            }
+            _ if ch.is_ascii_digit() || (ch == '.' && next.is_some_and(|c| c.is_ascii_digit())) => {
+                let start = idx;
+                idx += 1;
+                while idx < chars.len() {
+                    let digit = chars[idx];
+                    // An exponent's sign belongs to the number: 1.0e-5f.
+                    let hex = chars[start..idx].iter().any(|c| matches!(c, 'x' | 'X'));
+                    let exponent_sign = matches!(digit, '+' | '-')
+                        && matches!((hex, chars[idx - 1]), (false, 'e' | 'E') | (true, 'p' | 'P'));
+                    if digit.is_ascii_alphanumeric() || digit == '.' || exponent_sign {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                push(start, idx, TokenClass::Number);
+            }
+            _ if ch.is_alphabetic() || ch == '_' => {
+                let start = idx;
+                while idx < chars.len() && (chars[idx].is_alphanumeric() || chars[idx] == '_') {
+                    idx += 1;
+                }
+                let word = chars[start..idx].iter().collect::<String>();
+                let called = chars[idx..].iter().find(|c| !c.is_whitespace()) == Some(&'(');
+                if C_KEYWORDS.contains(&word.as_str()) {
+                    push(start, idx, TokenClass::Special);
+                } else if C_TYPES.contains(&word.as_str()) || word.ends_with("_t") {
+                    push(start, idx, TokenClass::Keyword);
+                } else if called {
+                    push(start, idx, TokenClass::Builtin);
+                }
+            }
+            _ => idx += 1,
         }
     }
 
@@ -643,6 +760,8 @@ fn completion_candidates(
             static_items(ESEQLISP_SPECIALS, Some("special form"))
         }
         BufferMode::DGenLisp => Vec::new(),
+        // C is read-only: nothing to complete, and no Lisp definitions to scan.
+        BufferMode::C => return Vec::new(),
     };
     items.extend(buffer_defined_symbols(buffer));
     match mode {
@@ -656,6 +775,7 @@ fn completion_candidates(
             }));
         }
         BufferMode::DGenLisp => items.extend(dgenlisp_manifest_items().iter().cloned()),
+        BufferMode::C => {}
     }
     items
 }
@@ -673,6 +793,9 @@ fn completion_labels<'a>(
     buffer: &Buffer,
 ) -> HashSet<Cow<'a, str>> {
     let mut labels = HashSet::new();
+    if *mode == BufferMode::C {
+        return labels;
+    }
     labels.extend(
         buffer_defined_symbols(buffer)
             .into_iter()
@@ -693,6 +816,7 @@ fn completion_labels<'a>(
                 .iter()
                 .map(|label| Cow::Borrowed(&**label)),
         ),
+        BufferMode::C => {}
     }
     labels
 }
@@ -833,6 +957,7 @@ fn is_special_form(mode: &BufferMode, token: &str) -> bool {
             .iter()
             .any(|(label, _, _)| *label == token),
         BufferMode::DGenLisp => DGENLISP_HIGHLIGHT_SPECIALS.contains(&token),
+        BufferMode::C => C_KEYWORDS.contains(&token),
     }
 }
 
@@ -1123,6 +1248,41 @@ mod tests {
 
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].label, ":background");
+    }
+
+    #[test]
+    fn c_highlights_comments_types_calls_and_numbers() {
+        let buffer = Buffer::from_text(0, "*c*", "");
+        let classes = |line: &str| {
+            let chars = line.chars().collect::<Vec<_>>();
+            highlight_line(&BufferMode::C, line, &[], &buffer)
+                .into_iter()
+                .map(|span| (chars[span.start..span.end].iter().collect::<String>(), span.class))
+                .collect::<Vec<_>>()
+        };
+        let has = |line: &str, text: &str, class: TokenClass| {
+            assert!(
+                classes(line).contains(&(text.to_string(), class)),
+                "{text:?} as {class:?} in {line:?}: {:?}",
+                classes(line)
+            );
+        };
+        let line = "    float32x4_t simd188 = vld1q_f32(t188 + i); /* extra */ x = 1.0e-5f;";
+        has(line, "float32x4_t", TokenClass::Keyword);
+        has(line, "vld1q_f32", TokenClass::Builtin);
+        has(line, "/* extra */", TokenClass::Comment);
+        has(line, "1.0e-5f", TokenClass::Number);
+        assert!(!classes(line).iter().any(|(text, _)| text == "simd188" || text == "x"));
+        has("  for (int i = 0; i < n; i += 1) { // loop", "for", TokenClass::Special);
+        has("  for (int i = 0; i < n; i += 1) { // loop", "int", TokenClass::Keyword);
+        has("  for (int i = 0; i < n; i += 1) { // loop", "// loop", TokenClass::Comment);
+        has("#include <math.h>", "#include", TokenClass::Special);
+        has("#include <math.h>", "<math.h>", TokenClass::String);
+        has("printf(\"a // b\\n\", 'c', 0x1F - 2);", "\"a // b\\n\"", TokenClass::String);
+        has("printf(\"a // b\\n\", 'c', 0x1F - 2);", "0x1F", TokenClass::Number);
+        has("printf(\"a // b\\n\", 'c', 0x1F - 2);", "2", TokenClass::Number);
+        has("a /* open", "/* open", TokenClass::Comment);
+        has("a /**/ b(", "/**/", TokenClass::Comment);
     }
 
     #[test]

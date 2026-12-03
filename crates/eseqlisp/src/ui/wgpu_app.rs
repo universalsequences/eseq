@@ -146,6 +146,11 @@ impl TextMeasurer for PropTextMeasurer {
         let size_tenths = (font_size * 10.0).round() as u16;
         self.fonts.borrow_mut().get_mut(face).measure_text(text, size_tenths)
     }
+    fn char_advance_face_px(&self, ch: char, font_size: f32, face: TextFace) -> f32 {
+        self.sync_scale();
+        let size_tenths = (font_size * 10.0).round() as u16;
+        self.fonts.borrow_mut().get_mut(face).char_advance(ch, size_tenths)
+    }
     fn cap_height_face_px(&self, font_size: f32, face: TextFace) -> f32 {
         self.sync_scale();
         let size_tenths = (font_size * 10.0).round() as u16;
@@ -599,6 +604,12 @@ pub struct WgpuAppBackend {
     image_decode_tx: mpsc::Sender<ImageDecodeJob>,
     image_decode_rx: mpsc::Receiver<ImageDecodeResult>,
     image_decode_in_flight: HashSet<PathBuf>,
+    /// Files that did not decode, by the modification time that failed, so a
+    /// broken image is not asked for again every frame.
+    image_decode_failed: HashMap<PathBuf, Option<std::time::SystemTime>>,
+    /// An image on screen is still loading, or one just arrived: the host
+    /// should draw another frame.
+    pending_image_loads: bool,
     image_rotation_states: HashMap<u64, ImageRotationState>,
     // SDF widget pipelines from user content
     sdf_widget_pipeline_sources: HashMap<String, String>,
@@ -687,6 +698,8 @@ impl WgpuAppBackend {
             image_decode_tx,
             image_decode_rx,
             image_decode_in_flight: HashSet::new(),
+            image_decode_failed: HashMap::new(),
+            pending_image_loads: false,
             image_rotation_states: HashMap::new(),
             sdf_widget_pipeline_sources: HashMap::new(),
             sdf_widget_pipeline_registry_generation: 0,
@@ -954,18 +967,27 @@ impl WgpuAppBackend {
         }
     }
 
-    fn drain_decoded_images(&mut self, mut upload_budget: usize) {
-        while upload_budget > 0 {
+    pub fn take_pending_image_loads(&mut self) -> bool {
+        std::mem::take(&mut self.pending_image_loads)
+    }
+
+    /// Upload decoded images until `pixel_budget` is spent; the image that
+    /// spends it is still uploaded, so one always gets through.
+    fn drain_decoded_images(&mut self, mut pixel_budget: usize) {
+        while pixel_budget > 0 {
             let Ok(result) = self.image_decode_rx.try_recv() else {
                 break;
             };
             self.image_decode_in_flight.remove(&result.path);
             let Some(decoded) = result.image else {
+                self.image_decode_failed.insert(result.path, result.modified);
                 continue;
             };
             let Some(gpu) = self.gpu.as_ref() else {
                 continue;
             };
+            self.image_decode_failed.remove(&result.path);
+            self.pending_image_loads = true;
             let texture = gpu.device.create_texture_with_data(
                 &gpu.queue,
                 &wgpu::TextureDescriptor {
@@ -1009,7 +1031,8 @@ impl WgpuAppBackend {
                     modified: result.modified,
                 },
             );
-            upload_budget -= 1;
+            pixel_budget = pixel_budget
+                .saturating_sub((decoded.width as usize * decoded.height as usize).max(1));
         }
     }
 
@@ -1035,6 +1058,10 @@ impl WgpuAppBackend {
             .map(|cached| cached.modified != modified)
             .unwrap_or(true);
         if should_reload {
+            if self.image_decode_failed.get(&path) == Some(&modified) {
+                return None;
+            }
+            self.pending_image_loads = true;
             if self.image_decode_in_flight.contains(&path) || *load_budget == 0 {
                 return None;
             }
@@ -1517,7 +1544,7 @@ impl WgpuAppBackend {
                     freq_scale: primitive.freq_scale,
                     sample_rate: resource.sample_rate,
                     display_hz: [primitive.min_hz, primitive.max_hz],
-                    display_hz_padding: [0.0, 0.0],
+                    scroll: [crate::live_audio::spectrogram_scroll_phase(&primitive.data_key), 0.0],
                     min_color: primitive.min_color.to_rgba(),
                     mid_color: primitive.mid_color.to_rgba(),
                     max_color: primitive.max_color.to_rgba(),
@@ -1597,8 +1624,8 @@ impl WgpuAppBackend {
         self.compile_pending_sdf_pipelines();
         let render_time_seconds = self.elapsed_time_seconds();
         self.sync_window_theme();
-        let mut image_load_budget = 1usize;
-        self.drain_decoded_images(2);
+        let mut image_load_budget = crate::widget_render::image::IMAGE_DECODE_REQUESTS_PER_FRAME;
+        self.drain_decoded_images(crate::widget_render::image::IMAGE_UPLOAD_PIXELS_PER_FRAME);
 
         let Some(window) = self.window.clone() else {
             return Ok(TiledRenderStatus::NotPresented);
@@ -3566,7 +3593,9 @@ impl Backend for WgpuAppBackend {
                     dropped_paths.push(path);
                 }
                 WindowEvent::ModifiersChanged(mods) => {
-                    *modifiers = winit_mods_to_crossterm(mods.state());
+                    let new = winit_mods_to_crossterm(mods.state());
+                    pending.extend(crate::ui::backend::modifier_change_events(*modifiers, new));
+                    *modifiers = new;
                 }
                 WindowEvent::KeyboardInput { event: kev, .. } => {
                     if let Some(ev) = translate_key_with_state(
@@ -3619,6 +3648,12 @@ impl Backend for WgpuAppBackend {
                         ElementState::Pressed => {
                             *pressed_mouse_button = Some(button);
                             *press_physical = Some(*cursor_physical);
+                            // A coalesced move goes out ahead of the press it
+                            // preceded; see `enqueue_mouse_press` in the Metal
+                            // backend.
+                            if let Some(moved) = pending_move.take() {
+                                pending.push_back(moved);
+                            }
                             pending.push_back(Event::Mouse(MouseEvent {
                                 kind: MouseEventKind::Down(button),
                                 column: cursor_cell.0,

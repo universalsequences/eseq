@@ -268,6 +268,8 @@ impl SchedulerDriver {
                             self.lookahead_state.generator_runtime.reset(0.0);
                             self.lookahead_state.process_runtime.reset_transport(0.0);
                             self.lookahead_state.process_runtime.lock_holds.clear();
+                            state.clear_live_lock_holds();
+                            self.lookahead_state.recent_track_events.clear();
                             for graph in &mut self.lookahead_state.graph_runtimes {
                                 graph.reset_transport(0.0);
                             }
@@ -386,6 +388,18 @@ impl SchedulerDriver {
                     .collect();
                 for seq in &published {
                     if seq.graph.is_some() {
+                        if !seq.requires.is_empty() {
+                            if let Err(error) =
+                                runtime.import_required_modules(&seq.name, seq.id, &seq.requires)
+                            {
+                                self.runtime_errors
+                                    .push(format!("sequencer {:?} ({}): {error}", seq.name, seq.id));
+                                eprintln!(
+                                    "failed to import modules for graph sequencer {:?} ({}): {error}",
+                                    seq.name, seq.id
+                                );
+                            }
+                        }
                         continue; // graph-mode entries reconcile below, not as ticks
                     }
                     if let Err(error) = runtime.register_published_sequencer(
@@ -415,19 +429,24 @@ impl SchedulerDriver {
                 .as_ref()
                 .map(|runtime| runtime.sequencer_defs())
                 .unwrap_or_default();
+            let new_manifests: Vec<crate::graph::GraphManifest> =
+                published.iter().filter_map(|s| s.graph.clone()).collect();
             self.lookahead_state.generator_runtime.sync_definitions(&generator_defs, self.lookahead_state.clock.total_beats);
+            let retain_live_lock_owner = |id: u64| {
+                generator_defs.iter().any(|def| def.id == id)
+                    || new_manifests.iter().any(|m| (u64::MAX ^ m.id) == id)
+            };
             self.lookahead_state
                 .process_runtime
                 .lock_holds
-                .retain_generators(|id| generator_defs.iter().any(|def| def.id == id));
+                .retain_generators(retain_live_lock_owner);
+            state.retain_live_lock_holds_by_owner(retain_live_lock_owner);
             // Edited/republished definitions get a fresh tick attempt
             // (eseq-85a.5): the parked-on-error set is scoped to one
             // runtime build.
             self.lookahead_state.parked_generators.clear();
             self.lookahead_state.gate_conflicts_reported.clear();
 
-            let new_manifests: Vec<crate::graph::GraphManifest> =
-                published.iter().filter_map(|s| s.graph.clone()).collect();
             reconcile_graph_runtimes(
                 new_manifests,
                 &snapshot.graph_overrides,
@@ -673,6 +692,7 @@ impl SchedulerDriver {
             self.lookahead_state.generator_runtime.reset(0.0);
             self.lookahead_state.process_runtime.reset_transport(0.0);
             self.lookahead_state.process_runtime.lock_holds.clear();
+            state.clear_live_lock_holds();
             for graph in &mut self.lookahead_state.graph_runtimes {
                 if clear_graph_deltas {
                     graph.reset_transport(0.0);

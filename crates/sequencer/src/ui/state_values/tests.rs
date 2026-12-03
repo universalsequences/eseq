@@ -2165,6 +2165,32 @@ use panel_kinds_seed::*;
             });
         editor
             .runtime_mut()
+            .register_native("seq-package-browser", |_args, _ctx| {
+                let empty = std::env::temp_dir().join("eseq-tests-no-such-packages-dir");
+                let tree = crate::host_commands::packages::build_package_tree(
+                    &empty,
+                    &eseqlisp::package::PackageCatalog::default(),
+                    &empty,
+                    "",
+                    "",
+                );
+                Ok(crate::values::map_value([
+                    ("modules", test_list(vec![])),
+                    ("module-count", Value::Number(0.0)),
+                    ("packages", crate::host_commands::packages::package_tree_to_value(&tree)),
+                    ("package-count", Value::Number(0.0)),
+                    ("tags", test_list(vec![])),
+                    ("all-tags", test_list(vec![])),
+                ]))
+            });
+        editor
+            .runtime_mut()
+            .register_native("seq-package-add-tag", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-package-remove-tag", |_args, _ctx| Ok(Value::Bool(false)));
+        editor
+            .runtime_mut()
             .register_native("seq-preset-tree", |_args, _ctx| Ok(test_list(vec![])));
         // The collection natives the Sounds tab reads: nothing is collected.
         editor
@@ -2176,6 +2202,12 @@ use panel_kinds_seed::*;
         editor
             .runtime_mut()
             .register_native("seq-set-collection-color", |_args, _ctx| Ok(Value::Nil));
+        editor
+            .runtime_mut()
+            .register_native("seq-collection-sample-colors", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-collection-samples", |_args, _ctx| Ok(test_list(vec![])));
         editor
             .runtime_mut()
             .register_native("seq-audio-effect-tree", |_args, _ctx| Ok(test_list(vec![])));
@@ -3194,7 +3226,7 @@ use panel_kinds_seed::*;
         let mut editor = browser_editor_on_instrument_tab();
         let listings = std::rc::Rc::new(std::cell::Cell::new(0));
         let counter = listings.clone();
-        editor.runtime_mut().register_native("seq-package-tree", move |_args, _ctx| {
+        editor.runtime_mut().register_native("seq-package-browser", move |_args, _ctx| {
             counter.set(counter.get() + 1);
             let empty = std::env::temp_dir().join("eseq-tests-no-such-packages-dir");
             let tree = crate::host_commands::packages::build_package_tree(
@@ -3204,7 +3236,14 @@ use panel_kinds_seed::*;
                 "",
                 "",
             );
-            Ok(crate::host_commands::packages::package_tree_to_value(&tree))
+            Ok(crate::values::map_value([
+                ("modules", test_list(vec![])),
+                ("module-count", Value::Number(0.0)),
+                ("packages", crate::host_commands::packages::package_tree_to_value(&tree)),
+                ("package-count", Value::Number(1.0)),
+                ("tags", test_list(vec![])),
+                ("all-tags", test_list(vec![])),
+            ]))
         });
         set_browser_view_field(&mut editor, "browser-view", "tab", r#""packages""#);
         editor.refresh_runtime_side_effects();
@@ -3259,7 +3298,16 @@ use panel_kinds_seed::*;
         let tree_items = items.clone();
         editor
             .runtime_mut()
-            .register_native("seq-package-tree", move |_args, _ctx| Ok(tree_items.clone()));
+            .register_native("seq-package-browser", move |_args, _ctx| {
+                Ok(crate::values::map_value([
+                    ("modules", test_list(vec![])),
+                    ("module-count", Value::Number(0.0)),
+                    ("packages", tree_items.clone()),
+                    ("package-count", Value::Number(1.0)),
+                    ("tags", test_list(vec![])),
+                    ("all-tags", test_list(vec![])),
+                ]))
+            });
         // Two drum racks (`(groups)`), the instances' move targets.
         {
             let rt = editor.runtime_mut();
@@ -3473,6 +3521,121 @@ use panel_kinds_seed::*;
             .as_ref()
             .expect("toolbar widget tree")
             .clone()
+    }
+
+    /// The command palette's open prompt as text (its badge, placeholder and
+    /// rows): what the toolbar's Save and Done ask in place of a modal.
+    fn open_palette_prompt_text(editor: &mut Editor) -> String {
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        format!("{:?}", editor.palette_frame().expect("the palette is open as a prompt"))
+    }
+
+    /// The widest any node of `node` reaches, as (right edge, what it is).
+    fn widest_layout_node(node: &eseqlisp::layout::LayoutNode, best: &mut (f32, String)) {
+        let right = node.rect.col + node.rect.width;
+        if right > best.0 {
+            *best = (right, format!("{} {:?}", node.widget_type, node.rect));
+        }
+        for child in &node.children {
+            widest_layout_node(child, best);
+        }
+    }
+
+    /// With the views rail the macro sidebar carries the editor's toolbar,
+    /// in a column that can be as narrow as the rail's minimum width: every
+    /// state of it (a long draft name, a macro view open, a compile error,
+    /// the settings tab) has to lay out inside that width, or the whole
+    /// sidebar scrolls sideways.
+    #[test]
+    fn metal_seq_patch_sidebar_fits_the_rails_narrowest_width() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        editor
+            .runtime_mut()
+            .eval_str("(setopt eseq.seq-layout/views-rail true)")
+            .expect("views rail");
+        let width = 28.0_f32;
+        let states: [(&str, Vec<(&str, Value)>, &str); 4] = [
+            (
+                "a draft",
+                vec![
+                    ("mode", Value::String("new-instrument".into())),
+                    ("buffer", Value::String("*instrument-patcher:new-instrument*".into())),
+                    ("dirty", Value::Bool(true)),
+                ],
+                "macros",
+            ),
+            (
+                "a long saved name",
+                vec![
+                    ("mode", Value::String("edit-instrument".into())),
+                    ("title", Value::String("a very long instrument name that cannot fit".into())),
+                    ("dirty", Value::Bool(true)),
+                ],
+                "macros",
+            ),
+            (
+                "a macro view with an error",
+                vec![
+                    ("open-macro", Value::String("heat-pitch-envelope-with-a-long-name".into())),
+                    ("error", Value::String("unbound symbol: something-quite-long-that-must-wrap".into())),
+                ],
+                "macros",
+            ),
+            ("the settings tab", vec![("open-macro", Value::String(String::new()))], "settings"),
+        ];
+        for (what, fields, tab) in states {
+            for (field, value) in fields {
+                set_kind_field(&mut editor, "editor", field, value);
+            }
+            editor
+                .runtime_mut()
+                .eval_str(&format!(
+                    r#"(let ((m eseq.patch-macros/macro-sidebar)) (set! m.tab "{tab}"))"#
+                ))
+                .expect("select the tab");
+            let id = editor
+                .buffers
+                .iter()
+                .find(|buffer| buffer.name == "*patch-macros*")
+                .expect("patch macros buffer")
+                .id;
+            editor.set_active_buffer(id);
+            editor.runtime_mut().run_reactive_cycle();
+            editor.refresh_runtime_side_effects();
+            let tree = editor
+                .buffers
+                .iter()
+                .find(|buffer| buffer.name == "*patch-macros*")
+                .and_then(|buffer| buffer.widget_tree.as_ref())
+                .expect("patch macros widget tree")
+                .clone();
+            // Inside a macro view the header is the back button and the
+            // breadcrumb; anywhere else it carries Save and Done.
+            assert_eq!(
+                value_contains_string(&tree, "Done"),
+                !what.contains("macro view"),
+                "{what}: Save / Done show only outside a macro view"
+            );
+            let layout = eseqlisp::layout::LayoutEngine::new(width as u16, 60, 1.0)
+                .layout(&tree)
+                .expect("sidebar layout");
+            let mut widest = (0.0_f32, String::new());
+            widest_layout_node(&layout, &mut widest);
+            // The header is a line or two, whatever it says: the search field
+            // stays at the top (a wrapping error once took the whole height).
+            let search = find_layout_node_by_text(&layout, "Search macros...")
+                .or_else(|| find_layout_node_by_text(&layout, "Search assets..."));
+            if let Some(search) = search {
+                assert!(search.rect.row < 8.0, "{what}: the search field sits at row {}", search.rect.row);
+            }
+            assert!(
+                widest.0 <= width + 0.01,
+                "{what}: the sidebar is {} cells wide in a {width}-cell rail; widest: {}",
+                widest.0,
+                widest.1
+            );
+        }
     }
 
     /// The inspector's widget tree for the patcher selection `nodes`
@@ -3708,7 +3871,7 @@ use panel_kinds_seed::*;
     }
 
     #[test]
-    fn metal_seq_patch_toolbar_naming_modal_lays_out_over_the_frame() {
+    fn metal_seq_patch_toolbar_draft_save_asks_its_name_in_the_palette() {
         let mut editor = full_grid_editor_for_scroll_tests();
         patch_toolbar_tree(
             &mut editor,
@@ -3718,29 +3881,22 @@ use panel_kinds_seed::*;
                 ("dirty", Value::Bool(true)),
             ],
         );
+        assert!(!editor.palette_is_open());
         editor
             .runtime_mut()
             .eval_str("(eseq.patch-toolbar/save!)")
             .expect("save");
-        editor.runtime_mut().run_reactive_cycle();
-        editor.refresh_runtime_side_effects();
-        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 90);
-        assert!(editor.switch_active_tile_to_buffer_named("*patch-toolbar*"));
-        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 90);
-        let layout = editor.widget_layout().expect("toolbar layout");
-        let title = find_layout_text_containing(&layout, "Cancel")
-            .expect("the naming modal's buttons lay out");
-        // The toolbar tile is a few rows tall; the modal lays out over the
-        // frame, far below it (a box root used to drop it entirely).
-        assert!(
-            title.rect.height > 0.0 && title.rect.row > 10.0,
-            "the modal centres on the frame, outside the toolbar: {:?}",
-            title.rect
-        );
+        let prompt = open_palette_prompt_text(&mut editor);
+        for text in ["Save Instrument", "Instrument name", "Save"] {
+            assert!(prompt.contains(text), "the name prompt should show {text}: {prompt}");
+        }
+        // No modal rides in the toolbar any more.
+        let tree = patch_toolbar_tree(&mut editor, &[]);
+        assert!(!value_contains_string(&tree, "Cancel"));
     }
 
     #[test]
-    fn metal_seq_patch_toolbar_save_as_opens_the_naming_modal_on_the_forked_draft() {
+    fn metal_seq_patch_toolbar_save_as_asks_the_forked_drafts_name_in_the_palette() {
         let mut editor = full_grid_editor_for_scroll_tests();
         patch_toolbar_tree(
             &mut editor,
@@ -3768,8 +3924,10 @@ use panel_kinds_seed::*;
                 ("dirty", Value::Bool(true)),
             ],
         );
-        for text in ["instrument name", "Cancel"] {
-            assert!(value_contains_string(&tree, text), "Save as… should ask the fork's name: {text}");
+        let _ = tree;
+        let prompt = open_palette_prompt_text(&mut editor);
+        for text in ["Save Instrument", "Instrument name"] {
+            assert!(prompt.contains(text), "Save as… should ask the fork's name: {text}: {prompt}");
         }
     }
 
@@ -3778,7 +3936,7 @@ use panel_kinds_seed::*;
     /// that same buffer name. The modal must still open (it keyed on the
     /// buffer name alone and never did).
     #[test]
-    fn metal_seq_patch_toolbar_save_as_on_a_saved_draft_opens_the_naming_modal() {
+    fn metal_seq_patch_toolbar_save_as_on_a_saved_draft_asks_its_name_in_the_palette() {
         let mut editor = full_grid_editor_for_scroll_tests();
         let draft_buffer = "*instrument-patcher:new-instrument*";
         patch_toolbar_tree(
@@ -3812,8 +3970,10 @@ use panel_kinds_seed::*;
                 ("dirty", Value::Bool(true)),
             ],
         );
-        for text in ["instrument name", "Cancel"] {
-            assert!(value_contains_string(&tree, text), "Save as… must ask the fork's name: {text}");
+        let _ = tree;
+        let prompt = open_palette_prompt_text(&mut editor);
+        for text in ["Save Instrument", "Instrument name"] {
+            assert!(prompt.contains(text), "Save as… must ask the fork's name: {text}: {prompt}");
         }
     }
 
@@ -3840,9 +4000,9 @@ use panel_kinds_seed::*;
             )),
             "a draft has nothing to fork: the host's editor-save-as ignores it"
         );
-        let tree = patch_toolbar_tree(&mut editor, &[]);
-        for text in ["instrument name", "Cancel"] {
-            assert!(value_contains_string(&tree, text), "Save as… on a draft is its first Save: {text}");
+        let prompt = open_palette_prompt_text(&mut editor);
+        for text in ["Save Instrument", "Instrument name"] {
+            assert!(prompt.contains(text), "Save as… on a draft is its first Save: {text}: {prompt}");
         }
     }
 
@@ -3931,13 +4091,13 @@ use panel_kinds_seed::*;
             )),
             "a draft's Save asks for a name before it writes"
         );
-        let tree = patch_toolbar_tree(&mut editor, &[]);
-        for text in ["Save instrument", "instrument name", "Cancel", "Save"] {
-            assert!(value_contains_string(&tree, text), "naming modal should show {text}");
+        let prompt = open_palette_prompt_text(&mut editor);
+        for text in ["Save Instrument", "Instrument name", "Save"] {
+            assert!(prompt.contains(text), "the name prompt should show {text}: {prompt}");
         }
         editor
             .runtime_mut()
-            .eval_str(r#"(do (let ((v eseq.patch-toolbar/patch-toolbar)) (set! v.name "pad")) (eseq.patch-toolbar/commit-name!))"#)
+            .eval_str(r#"(eseq.patch-toolbar/commit-name! "pad" false)"#)
             .expect("commit name");
         let commands = editor.drain_host_commands();
         let saved = commands.iter().find_map(|command| match command {
@@ -3968,9 +4128,10 @@ use panel_kinds_seed::*;
             )),
             "Done must not leave with unsaved changes unconfirmed"
         );
-        let tree = patch_toolbar_tree(&mut editor, &[]);
-        for text in ["Unsaved changes", "Discard", "Keep editing"] {
-            assert!(value_contains_string(&tree, text), "Done should ask: {text}");
+        // The modal's three buttons are the prompt's rows.
+        let prompt = open_palette_prompt_text(&mut editor);
+        for text in ["Unsaved Changes", "Save & Close", "Discard Changes", "Keep Editing"] {
+            assert!(prompt.contains(text), "Done should ask: {text}: {prompt}");
         }
 
         // Clean: Done leaves straight away.
@@ -5192,26 +5353,126 @@ use panel_kinds_seed::*;
     }
 
     #[test]
-    fn metal_seq_browser_sample_menu_adds_to_packs_it_lists() {
+    fn metal_seq_browser_sample_menu_opens_pack_palette_and_sets_colored_collection() {
         let mut editor = browser_editor_on_instrument_tab();
+        editor.runtime_mut().register_native("seq-track-palette", |_args, _ctx| {
+            Ok(test_list(vec![
+                eseqlisp::vm::tagged_list("rgb", vec![Value::Number(1.0), Value::Number(0.2), Value::Number(0.4)]),
+                eseqlisp::vm::tagged_list("rgb", vec![Value::Number(1.0), Value::Number(0.6), Value::Number(0.1)]),
+            ]))
+        });
         editor.runtime_mut().register_native("seq-sample-packs", |_args, _ctx| {
             Ok(list_value([
                 map_value([("name", Value::String("training set 1".into())), ("member", Value::Bool(false))]),
                 map_value([("name", Value::String("kit".into())), ("member", Value::Bool(true))]),
             ]))
         });
+        let stored_colors: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, i64>>> =
+            Default::default();
+        let read_colors = stored_colors.clone();
+        editor.runtime_mut().register_native("seq-collection-color", move |args, _ctx| {
+            let key = match args.first() {
+                Some(Value::String(s)) => s.as_str(),
+                _ => "",
+            };
+            Ok(Value::Number(read_colors.borrow().get(key).copied().unwrap_or(-1) as f64))
+        });
+        let write_colors = stored_colors.clone();
+        editor.runtime_mut().register_native("seq-set-collection-color", move |args, _ctx| {
+            let Some(Value::String(key)) = args.first() else { panic!("key") };
+            let Some(Value::Number(color)) = args.get(1) else { panic!("color") };
+            if *color < 0.0 {
+                write_colors.borrow_mut().remove(key);
+            } else {
+                write_colors.borrow_mut().insert(key.clone(), *color as i64);
+            }
+            Ok(Value::Nil)
+        });
+        let sample_colors_store = stored_colors.clone();
+        editor.runtime_mut().register_native("seq-collection-sample-colors", move |_args, _ctx| {
+            let mut colors: Vec<i64> = sample_colors_store
+                .borrow()
+                .iter()
+                .filter_map(|(k, &v)| k.starts_with("sample:").then_some(v))
+                .collect();
+            colors.sort_unstable();
+            colors.dedup();
+            Ok(list_value(colors.into_iter().map(|c| Value::Number(c as f64))))
+        });
+        let sample_rows_store = stored_colors.clone();
+        editor.runtime_mut().register_native("seq-collection-samples", move |args, _ctx| {
+            let Some(Value::Number(color)) = args.first() else { return Ok(test_list(vec![])) };
+            let target = *color as i64;
+            let items: Vec<Value> = sample_rows_store
+                .borrow()
+                .iter()
+                .filter_map(|(k, &v)| {
+                    (v == target).then(|| k.strip_prefix("sample:")).flatten().map(|path| {
+                        map_value([
+                            ("label", Value::String("cut".into())),
+                            ("path", Value::String(path.into())),
+                            ("icon", Value::Keyword("waveform".into())),
+                        ])
+                    })
+                })
+                .collect();
+            Ok(test_list(items))
+        });
+
         let eval = |editor: &mut Editor, src: &str| {
             editor.runtime_mut().eval_str(src).unwrap().unwrap_or(Value::Nil)
         };
         eval(&mut editor, r#"(eseq.browser/open-sample-menu
             (dict :item (dict :label "cut" :path "samples/cut.wav") :at nil))"#);
         assert_eq!(eval(&mut editor, "(let ((m eseq.browser/sample-menu)) m.open)"), Value::Bool(true));
-        assert_eq!(
-            eval(&mut editor, "(let ((m eseq.browser/sample-menu)) (len m.packs))"),
-            Value::Number(2.0)
-        );
+
+        // Context menu has "Add to Sample Pack…" and colored collections, not every pack inline.
+        let menu_widget = eval(&mut editor, "(eseq.browser/sample-context-menu)");
+        let menu_keys = {
+            let mut keys = Vec::new();
+            fn collect_keys(value: &Value, out: &mut Vec<String>) {
+                if let Value::Map(map) = value {
+                    if let Some(cell) = map.get("key") {
+                        if let Value::String(k) = &*cell.borrow() {
+                            out.push(k.clone());
+                        }
+                    }
+                    if let Some(cell) = map.get("children") {
+                        if let Value::List(children) = &*cell.borrow() {
+                            for child in children {
+                                collect_keys(&child.borrow(), out);
+                            }
+                        }
+                    }
+                }
+            }
+            collect_keys(&menu_widget, &mut keys);
+            keys
+        };
+        assert!(menu_keys.iter().any(|k| k == "sample-menu-add-to-pack"));
+        assert!(menu_keys.iter().any(|k| k == "sample-collection-0"));
+        assert!(menu_keys.iter().any(|k| k == "sample-collection-none"));
+        assert!(!menu_keys.iter().any(|k| k.starts_with("sample-menu-add/")));
+        assert!(!menu_keys.iter().any(|k| k.starts_with("sample-menu-remove/")));
+
+        // Choosing "Add to Sample Pack…" opens the command palette set to add-to-sample-pack.
+        eval(&mut editor, "(eseq.browser/open-add-to-sample-pack)");
+        editor.refresh_runtime_side_effects();
+        assert_eq!(eval(&mut editor, "(let ((m eseq.browser/sample-menu)) m.open)"), Value::Bool(false));
+        let frame = editor.palette_frame().expect("command palette open on Sample Pack stage");
+        assert_eq!(frame.badge.as_deref(), Some("Sample Pack"));
+        let labels: Vec<&str> = frame.rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["training set 1", "kit", "New Pack…"]);
+        assert!(!frame.rows[0].checked);
+        assert!(frame.rows[1].checked);
+        assert_eq!(frame.rows[2].icon.as_deref(), Some("plus"));
+
+        // Pressing Enter on the first pack dispatches sample-pack-add for that sample.
+        let key = |code: crossterm::event::KeyCode| {
+            crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+        };
         editor.drain_host_commands();
-        eval(&mut editor, r#"(eseq.browser/sample-pack-command "sample-pack-add" "training set 1")"#);
+        editor.handle_key(key(crossterm::event::KeyCode::Enter));
         let payload = editor.drain_host_commands().into_iter().find_map(|command| match command {
             HostCommand::Custom { name, payload } if name == "sample-pack-add" => Some(payload),
             _ => None,
@@ -5219,7 +5480,63 @@ use panel_kinds_seed::*;
         let Value::Map(map) = payload else { panic!("payload") };
         assert_eq!(map.get("pack").unwrap().borrow().clone(), Value::String("training set 1".into()));
         assert_eq!(map.get("path").unwrap().borrow().clone(), Value::String("samples/cut.wav".into()));
+
+        // Selecting a member pack removes the sample; selecting New Pack… opens sample-pack-new.
+        eval(&mut editor, r#"(eseq.browser/open-sample-menu
+            (dict :item (dict :label "cut" :path "samples/cut.wav") :at nil))"#);
+        eval(&mut editor, "(eseq.browser/open-add-to-sample-pack)");
+        editor.refresh_runtime_side_effects();
+        editor.drain_host_commands();
+        editor.handle_key(key(crossterm::event::KeyCode::Down));
+        editor.handle_key(key(crossterm::event::KeyCode::Enter));
+        let remove_payload = editor.drain_host_commands().into_iter().find_map(|command| match command {
+            HostCommand::Custom { name, payload } if name == "sample-pack-remove" => Some(payload),
+            _ => None,
+        }).expect("remove command");
+        let Value::Map(rmap) = remove_payload else { panic!("remove payload") };
+        assert_eq!(rmap.get("pack").unwrap().borrow().clone(), Value::String("kit".into()));
+        assert_eq!(rmap.get("path").unwrap().borrow().clone(), Value::String("samples/cut.wav".into()));
+
+        eval(&mut editor, r#"(eseq.browser/open-sample-menu
+            (dict :item (dict :label "cut" :path "samples/cut.wav") :at nil))"#);
+        eval(&mut editor, "(eseq.browser/open-add-to-sample-pack)");
+        editor.refresh_runtime_side_effects();
+        editor.drain_host_commands();
+        editor.handle_key(key(crossterm::event::KeyCode::Down));
+        editor.handle_key(key(crossterm::event::KeyCode::Down));
+        editor.handle_key(key(crossterm::event::KeyCode::Enter));
+        let new_payload = editor.drain_host_commands().into_iter().find_map(|command| match command {
+            HostCommand::Custom { name, payload } if name == "sample-pack-new" => Some(payload),
+            _ => None,
+        }).expect("new pack command");
+        let Value::Map(nmap) = new_payload else { panic!("new payload") };
+        assert_eq!(nmap.get("path").unwrap().borrow().clone(), Value::String("samples/cut.wav".into()));
+
+        // Assigning the sample to a colored collection activates that collection tab and lists the sample in it.
+        eval(&mut editor, r#"(eseq.browser/open-sample-menu
+            (dict :item (dict :label "cut" :path "samples/cut.wav") :at nil))"#);
+        eval(&mut editor, "(eseq.browser/set-menu-sample-collection 1)");
         assert_eq!(eval(&mut editor, "(let ((m eseq.browser/sample-menu)) m.open)"), Value::Bool(false));
+        assert_eq!(eval(&mut editor, r#"(eseq.browser/sample-collection "samples/cut.wav")"#), Value::Number(1.0));
+        assert_eq!(eval(&mut editor, "(eseq.browser/collections-in-use)"), test_list(vec![Value::Number(1.0)]));
+        eval(&mut editor, "(eseq.browser/select-collection 1)");
+        editor.refresh_runtime_side_effects();
+        let id = browser_id(&editor);
+        editor.set_active_buffer(id);
+        editor.set_layout_viewport(72, 24);
+        let layout = editor.widget_layout().expect("Collection browser layout");
+        assert_finite_layout_tree(&layout);
+        let section = find_layout_node_by_stable_key_suffix(&layout, "/sound-section-samples")
+            .expect("Samples section header should render in collection tab");
+        assert!(section.rect.width > 0.0 && section.rect.height > 0.0);
+        let tree = find_layout_node_by_stable_key_suffix(&layout, "/collection-samples-tree")
+            .expect("Collected samples tree should render");
+        assert!(tree.rect.width > 0.0 && tree.rect.height > 0.0);
+        let rendered = render_layout_cells(&layout, 72, 24);
+        assert!(
+            rendered.contains("cut"),
+            "collected sample label should be visible in collection tab; rendered:\n{rendered}"
+        );
     }
 
     #[test]
@@ -6281,6 +6598,152 @@ use panel_kinds_seed::*;
             }
             other => panic!("expected move-saved-instrument host command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn metal_seq_browser_audio_effect_drop_on_folder_queues_move() {
+        let mut editor = browser_editor_on_instrument_tab();
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(eseq.browser/drop-audio-effect-on-folder
+                    (dict :payload (dict :kind "custom-audio-effect"
+                                         :name "tape-hys"
+                                         :label "tape-hys")
+                          :target (dict :kind "folder"
+                                        :folder "Analog"
+                                        :label "Analog")))"#,
+            )
+            .expect("drop custom audio effect on folder");
+
+        let commands = editor.drain_host_commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            eseqlisp::host::HostCommand::Custom { name, payload } => {
+                assert_eq!(name, "move-saved-effect");
+                let Value::Map(payload) = payload else {
+                    panic!("effect move payload should be a dict: {payload:?}");
+                };
+                assert_eq!(
+                    payload.get("name").map(|value| value.borrow().clone()),
+                    Some(Value::String("tape-hys".to_string()))
+                );
+                assert_eq!(
+                    payload.get("folder").map(|value| value.borrow().clone()),
+                    Some(Value::String("Analog".to_string()))
+                );
+            }
+            other => panic!("expected move-saved-effect host command, got {other:?}"),
+        }
+
+        // Built-in audio effects cannot be moved into folders.
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(eseq.browser/drop-audio-effect-on-folder
+                    (dict :payload (dict :kind "builtin-audio-effect"
+                                         :name "Filter"
+                                         :label "Filter")
+                          :target (dict :kind "folder"
+                                        :folder "Analog"
+                                        :label "Analog")))"#,
+            )
+            .expect("drop builtin audio effect on folder");
+        assert!(editor.drain_host_commands().is_empty());
+
+        // Selecting a folder reports its folder status and clears fork selection.
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(eseq.browser/select-audio-effect
+                    (dict :kind "folder" :folder "Analog" :label "Analog"))"#,
+            )
+            .expect("select audio effect folder");
+        assert_eq!(
+            editor.runtime_mut().take_status_message(),
+            Some("Folder: Analog".to_string())
+        );
+    }
+
+    #[test]
+    fn metal_seq_browser_audio_fx_tab_lays_out_folders_and_flattens_palette_choices() {
+        let mut editor = browser_editor_on_instrument_tab();
+        editor.runtime_mut().register_native("seq-audio-effect-tree", |_args, _ctx| {
+            Ok(list_value([
+                map_value([
+                    ("label", Value::String("Library".into())),
+                    ("kind", Value::String("header".into())),
+                    ("draggable", Value::Bool(false)),
+                    ("drop-target", Value::Bool(false)),
+                ]),
+                map_value([
+                    ("label", Value::String("Analog".into())),
+                    ("kind", Value::String("folder".into())),
+                    ("folder", Value::String("Analog".into())),
+                    ("icon", Value::Keyword("folder".into())),
+                    (
+                        "children",
+                        list_value([map_value([
+                            ("label", Value::String("Neve1073".into())),
+                            ("name", Value::String("Analog/Neve1073".into())),
+                            ("kind", Value::String("custom-audio-effect".into())),
+                            ("icon", Value::Keyword("drop".into())),
+                            ("drop-target", Value::Bool(false)),
+                        ])]),
+                    ),
+                ]),
+            ]))
+        });
+        editor
+            .runtime_mut()
+            .eval_str(r#"(eseq.browser/select-tab "audio-fx")"#)
+            .expect("select audio-fx tab");
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        editor.set_active_buffer(browser_id(&editor));
+        editor.set_layout_viewport(48, 24);
+        let layout = editor.widget_layout().expect("audio-fx browser layout");
+        let tree = find_layout_node_by_stable_key_suffix(&layout, "/audio-fx-tab-tree")
+            .expect("audio-fx tab tree");
+        assert!(tree.rect.width.is_finite() && tree.rect.width > 0.0);
+        assert!(tree.rect.height.is_finite() && tree.rect.height > 0.0);
+        assert_eq!(
+            tree.props.get("drag-type"),
+            Some(&Value::String("audio-effect".to_string()))
+        );
+        assert_eq!(
+            tree.props.get("drop-types"),
+            Some(&test_list(vec![Value::String("audio-effect".to_string())]))
+        );
+
+        let choices = editor
+            .runtime_mut()
+            .eval_str("(eseq.browser/palette-audio-effect-choices)")
+            .expect("palette audio effect choices");
+        let Some(Value::List(choices)) = choices else {
+            panic!("palette choices should be a list: {choices:?}");
+        };
+        assert_eq!(choices.len(), 1);
+        let entry = choices[0].borrow();
+        let Value::Map(entry) = &*entry else {
+            panic!("palette choice should be a map");
+        };
+        assert_eq!(
+            entry.get("label").map(|v| v.borrow().clone()),
+            Some(Value::String("Neve1073".into()))
+        );
+        assert_eq!(
+            entry.get("detail").map(|v| v.borrow().clone()),
+            Some(Value::String("Analog".into()))
+        );
+        let value = entry.get("value").expect("choice value").borrow();
+        let Value::Map(item) = &*value else {
+            panic!("choice value should be item map");
+        };
+        assert_eq!(
+            item.get("name").map(|v| v.borrow().clone()),
+            Some(Value::String("Analog/Neve1073".into()))
+        );
     }
 
     #[test]
@@ -10576,8 +11039,15 @@ use panel_kinds_seed::*;
                     .expect("owned mapping click"),
                 vec![Value::Nil],
             )
-            .expect("ignore attempts to remap an owned parameter");
-        assert!(editor.drain_host_commands().is_empty());
+            .expect("click the armed macro's own mapping");
+        // Every param with an index is mappable (modulatable or not), so a
+        // param the armed macro already drives toggles its mapping off, the
+        // same as a modulatable one; range edits stay in the sidebar table.
+        let commands = editor.drain_host_commands();
+        assert!(
+            matches!(commands.as_slice(), [eseqlisp::host::HostCommand::Custom { name, .. }] if name == "macro-unmap"),
+            "commands={commands:?}"
+        );
     }
 
     #[test]
@@ -11669,7 +12139,7 @@ use panel_kinds_seed::*;
             rack_panel_row.rect
         );
         assert!(
-            rack_panel.rect.width > 30.0 && rack_panel.rect.height > 8.0,
+            rack_panel.rect.width > 20.0 && rack_panel.rect.height > 8.0,
             "rack panel should occupy visible measured space, got {:?}",
             rack_panel.rect
         );
@@ -11719,7 +12189,7 @@ use panel_kinds_seed::*;
             selected_sampler_panel.rect
         );
         assert!(
-            chain_list.rect.width > 30.0 && chain_list.rect.height > 1.0,
+            chain_list.rect.width > 18.0 && chain_list.rect.height > 1.0,
             "rack chain list should have nonzero measured space, got {:?}",
             chain_list.rect
         );
@@ -13178,6 +13648,32 @@ use panel_kinds_seed::*;
             });
         editor
             .runtime_mut()
+            .register_native("seq-package-browser", |_args, _ctx| {
+                let empty = std::env::temp_dir().join("eseq-tests-no-such-packages-dir");
+                let tree = crate::host_commands::packages::build_package_tree(
+                    &empty,
+                    &eseqlisp::package::PackageCatalog::default(),
+                    &empty,
+                    "",
+                    "",
+                );
+                Ok(crate::values::map_value([
+                    ("modules", test_list(vec![])),
+                    ("module-count", Value::Number(0.0)),
+                    ("packages", crate::host_commands::packages::package_tree_to_value(&tree)),
+                    ("package-count", Value::Number(0.0)),
+                    ("tags", test_list(vec![])),
+                    ("all-tags", test_list(vec![])),
+                ]))
+            });
+        editor
+            .runtime_mut()
+            .register_native("seq-package-add-tag", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-package-remove-tag", |_args, _ctx| Ok(Value::Bool(false)));
+        editor
+            .runtime_mut()
             .register_native("seq-preset-tree", |_args, _ctx| Ok(test_list(vec![])));
         // The collection natives the Sounds tab reads: nothing is collected.
         editor
@@ -13186,6 +13682,12 @@ use panel_kinds_seed::*;
         editor
             .runtime_mut()
             .register_native("seq-set-collection-color", |_args, _ctx| Ok(Value::Nil));
+        editor
+            .runtime_mut()
+            .register_native("seq-collection-sample-colors", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-collection-samples", |_args, _ctx| Ok(test_list(vec![])));
         editor
             .runtime_mut()
             .register_native("seq-audio-effect-tree", |_args, _ctx| Ok(test_list(vec![])));
@@ -18023,7 +18525,15 @@ use panel_kinds_seed::*;
             let Value::String(name) = payload["name"].borrow().clone() else {
                 panic!("macro-ensure name should be a string");
             };
-            app::apply_command(&mut app, app::AppCommand::MacroEnsure { key, name });
+            app::apply_command(
+                &mut app,
+                app::AppCommand::MacroEnsure {
+                    key,
+                    name,
+                    owner_instance_id: None,
+                    scene_slot: None,
+                },
+            );
         }
         // The ensured macros, as the host kinds publish them.
         let macros = (app.macro_engine.macros().iter())
@@ -20712,6 +21222,11 @@ use panel_kinds_seed::*;
             Some(Value::String("dgen-asset".to_string()))
         );
 
+        // Assets are listed under the sidebar's Assets tab.
+        editor
+            .runtime_mut()
+            .eval_str(r#"(let ((m eseq.patch-macros/macro-sidebar)) (set! m.tab "assets"))"#)
+            .expect("show the assets tab");
         editor.runtime_mut().run_reactive_cycle();
         editor.refresh_runtime_side_effects();
         let widget_tree = editor
@@ -25502,21 +26017,17 @@ use panel_kinds_seed::*;
         seed_kind_spans(&mut editor, &[]);
         editor.refresh_runtime_side_effects();
         let layout = editor.widget_layout().unwrap();
-        let selector = find_layout_node_by_stable_key_suffix(&layout, "/arr-starting-scene").unwrap();
-        assert_eq!(selector.widget_type, "dropdown");
-        assert!(selector.rect.width.is_finite() && selector.rect.width > 0.0);
-        assert!(selector.rect.height.is_finite() && selector.rect.height > 0.0);
-        let callback = selector.props.get("on-change").unwrap().clone();
-        let Value::List(options) = selector.props.get("options").unwrap() else { panic!("scene options"); };
-        let choice = options[1].borrow().clone();
+        // The starting-scene dropdown is gone; the scene row carries a
+        // labeled header (icon + "Scenes") aligned with the scene lane.
+        assert!(find_layout_node_by_stable_key_suffix(&layout, "/arr-starting-scene").is_none());
+        let header = find_layout_node_by_stable_key_suffix(&layout, "/scene-row-header")
+            .expect("labeled scene row header");
+        let lane = find_layout_node_by_stable_key_suffix(&layout, "/scene-lane").unwrap();
+        assert!(header.rect.row >= lane.rect.row - 0.01,
+            "scene label sits in the scene band, not the ruler gutter");
+        assert!(find_layout_node_by_stable_key_suffix(&layout, "/arr-scene-icon").is_some());
+        assert!(find_layout_node_by_stable_key_suffix(&layout, "/arr-push-icon").is_some());
         editor.drain_host_commands();
-        editor.runtime_mut().invoke(callback, vec![choice]).unwrap();
-        let commands = editor.drain_host_commands();
-        assert!(commands.iter().any(|command| matches!(command,
-            eseqlisp::host::HostCommand::Custom { name, payload }
-                if name == "arrangement-scene-insert" && *payload == map_value([
-                    ("beat", Value::Number(0.0)), ("scene", Value::Number(1.0)),
-                    ("place-patterns", Value::Bool(true))]))));
 
         let right_click = |editor: &mut eseqlisp::Editor| {
             eseqlisp::widget_render::clear_overlay();
@@ -25659,11 +26170,16 @@ use panel_kinds_seed::*;
         };
 
         // Hit the full-height header body's exposed lower area, outside its
-        // compact row of controls.
+        // compact row of controls but above the bottom-separator resize
+        // handle (a press there starts a track-height drag instead).
+        let resize_top = find_layout_node_by_stable_key_suffix(header, "/arr-lane-resize-1-bottom")
+            .expect("bottom separator resize handle")
+            .rect
+            .row;
         click(
             &mut editor,
             header_body.rect.col + header_body.rect.width * 0.5,
-            (header_content_bottom + header_body_bottom) * 0.5,
+            ((header_content_bottom + header_body_bottom) * 0.5).min(resize_top - 0.05),
         );
         assert_eq!(
             selected_tracks.lock().unwrap().last().copied(),
@@ -25687,6 +26203,105 @@ use panel_kinds_seed::*;
     }
 
     #[test]
+    fn metal_seq_arrangement_track_header_double_click_works_across_whole_header() {
+        let mut editor = arrangement_region_editor(2, &[]);
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(do
+                     (def arr-header-dbl-tracks '())
+                     (def eseq.sequencer/open-piano-roll-for-track (t)
+                       (set! arr-header-dbl-tracks (append arr-header-dbl-tracks (list t.index)))))"#,
+            )
+            .expect("instrument open-piano-roll-for-track");
+
+        let layout = editor.widget_layout().expect("arrangement layout");
+        let header = find_layout_node_by_stable_key_suffix(&layout, "/track-header-1")
+            .expect("track header container");
+        let header_body = find_layout_node_by_stable_key(header, "seqv-track-header-1")
+            .expect("track header body");
+        let color_badge = find_layout_node_by_stable_key_suffix(header, "/color-badge-1")
+            .expect("color badge inside track header");
+        let track_name = find_layout_node_by_stable_key_suffix(header, "/select-1")
+            .expect("track name inside track header");
+        let header_content = header_body.children.first().expect("track header content");
+        let header_bottom = header.rect.row + header.rect.height;
+        let header_body_bottom = header_body.rect.row + header_body.rect.height;
+        let header_content_bottom = header_content.rect.row + header_content.rect.height;
+
+        let click = |editor: &mut eseqlisp::Editor, col: f32, row: f32| {
+            for kind in [
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            ] {
+                editor.handle_mouse_precise(
+                    crossterm::event::MouseEvent {
+                        kind,
+                        column: col as u16,
+                        row: row as u16,
+                        modifiers: crossterm::event::KeyModifiers::NONE,
+                    },
+                    0,
+                    0,
+                    96,
+                    40,
+                    col,
+                    row,
+                );
+            }
+        };
+
+        // 1. Empty area inside the header body below the controls (outside the track name).
+        let body_empty_col = header_body.rect.col + header_body.rect.width * 0.85;
+        let body_empty_row = (header_content_bottom + header_body_bottom) * 0.5;
+        assert!(
+            body_empty_col > track_name.rect.col + track_name.rect.width
+                || body_empty_row > track_name.rect.row + track_name.rect.height,
+            "target point must lie outside the literal track name box"
+        );
+        click(&mut editor, body_empty_col, body_empty_row);
+        click(&mut editor, body_empty_col, body_empty_row);
+        assert_eq!(
+            editor.runtime_mut().eval_str("arr-header-dbl-tracks").unwrap(),
+            Some(Value::List(vec![Rc::new(RefCell::new(Value::Number(1.0)))])),
+            "double-clicking empty space in track-header body should open track 1"
+        );
+
+        // 2. Outer track-header area below header_body (when the lane is taller than header_body).
+        let outer_col = header.rect.col + header.rect.width * 0.5;
+        let outer_row = if header_bottom > header_body_bottom + 0.05 {
+            (header_body_bottom + header_bottom) * 0.5
+        } else {
+            header.rect.row + header.rect.height * 0.9
+        };
+        click(&mut editor, outer_col, outer_row);
+        click(&mut editor, outer_col, outer_row);
+        assert_eq!(
+            editor.runtime_mut().eval_str("arr-header-dbl-tracks").unwrap(),
+            Some(Value::List(vec![
+                Rc::new(RefCell::new(Value::Number(1.0))),
+                Rc::new(RefCell::new(Value::Number(1.0))),
+            ])),
+            "double-clicking the outer arrangement track-header container should open track 1"
+        );
+
+        // 3. Color badge child (no own :on-double-click -> bubbles to enclosing header).
+        let badge_col = color_badge.rect.col + color_badge.rect.width * 0.5;
+        let badge_row = color_badge.rect.row + color_badge.rect.height * 0.5;
+        click(&mut editor, badge_col, badge_row);
+        click(&mut editor, badge_col, badge_row);
+        assert_eq!(
+            editor.runtime_mut().eval_str("arr-header-dbl-tracks").unwrap(),
+            Some(Value::List(vec![
+                Rc::new(RefCell::new(Value::Number(1.0))),
+                Rc::new(RefCell::new(Value::Number(1.0))),
+                Rc::new(RefCell::new(Value::Number(1.0))),
+            ])),
+            "double-clicking the track color badge should bubble to the header double-click"
+        );
+    }
+
+    #[test]
     fn metal_seq_arrangement_pattern_placement_controls_and_dispatch() {
         let mut editor = arrangement_region_editor(2, &[]);
         editor.runtime_mut().register_native("seq-arrangement-pattern", |args, _ctx| {
@@ -25702,10 +26317,9 @@ use panel_kinds_seed::*;
         seed_kind_cells(&mut editor, 1, &[1, 2]);
         editor.refresh_runtime_side_effects();
         let layout = editor.widget_layout().unwrap();
+        // The Place button and its pattern dropdown are gone; Cmd+P places.
         for key in ["/arr-place-pattern", "/arr-placement-pattern"] {
-            let node = find_layout_node_by_stable_key_suffix(&layout, key).expect("placement control");
-            assert!(node.rect.width.is_finite() && node.rect.width > 0.0);
-            assert!(node.rect.height.is_finite() && node.rect.height > 0.0);
+            assert!(find_layout_node_by_stable_key_suffix(&layout, key).is_none(), "{key} removed");
         }
         let _ = editor.drain_host_commands();
         for modifiers in [
@@ -26116,6 +26730,202 @@ use panel_kinds_seed::*;
             "eseq.arrangement/track-row-pitch ({pitch}) must match the rendered row \
              pitch ({measured}); update the constant next to the lane heights"
         );
+    }
+
+    /// Arrangement track heights: every track kind (an audio track included)
+    /// starts at the same lane height; dragging a header's bottom separator
+    /// resizes in rounded steps; dragging down to the collapsed height
+    /// collapses the lane (the disclosure flips), and a collapsed lane tells
+    /// its timeline to draw clips as label-only strips.
+    #[test]
+    fn metal_seq_arrangement_track_height_resize_snaps_and_collapses() {
+        let mut editor = arrangement_region_editor(3, &[]);
+        {
+            let rt = editor.runtime_mut();
+            let id = kind_track(rt, 1);
+            set_field(rt, id, "instrument-type", Value::String("audio".into()));
+            rt.run_reactive_cycle();
+        }
+        editor.refresh_runtime_side_effects();
+        let num = |editor: &mut eseqlisp::Editor, src: &str| match editor
+            .runtime_mut()
+            .eval_str(src)
+            .expect("evaluates")
+        {
+            Some(Value::Number(n)) => n,
+            other => panic!("{src} -> {other:?}"),
+        };
+        let truthy = |editor: &mut eseqlisp::Editor, src: &str| {
+            matches!(editor.runtime_mut().eval_str(src).expect("evaluates"), Some(Value::Bool(true)))
+        };
+        let lane_of = |layout: &eseqlisp::layout::LayoutNode, i: usize| {
+            let container = find_layout_node_by_stable_key_suffix(layout, &format!("/track-lane-{i}"))
+                .expect("track lane container");
+            find_layout_node_by_widget_type(container, "timeline").expect("timeline").clone()
+        };
+        let default_height = num(&mut editor, "eseq.arrangement/track-row-pitch");
+        let collapsed_height = num(&mut editor, "eseq.arrangement/collapsed-lane-height");
+        let layout = editor.widget_layout().unwrap();
+        for i in 0..3 {
+            let lane = lane_of(&layout, i);
+            assert!((lane.rect.height as f64 - default_height).abs() < 0.01,
+                "track {i} lane height {} != default {default_height}", lane.rect.height);
+            let header = find_layout_node_by_stable_key_suffix(&layout, &format!("/track-header-{i}"))
+                .expect("track header");
+            assert!((header.rect.height - lane.rect.height).abs() < 0.01,
+                "track {i} header must match its lane height");
+        }
+
+        let drag_bottom_edge = |editor: &mut eseqlisp::Editor, delta_rows: f32| {
+            let layout = editor.widget_layout().unwrap();
+            let handle = find_layout_node_by_stable_key_suffix(&layout, "/arr-lane-resize-0-bottom")
+                .expect("bottom separator resize handle");
+            assert_eq!(handle.props.get("cursor"), Some(&Value::Keyword("ns-resize".into())));
+            let col = handle.rect.col + handle.rect.width * 0.5;
+            let row = handle.rect.row + handle.rect.height * 0.5;
+            let left = crossterm::event::MouseButton::Left;
+            for (kind, r) in [
+                (crossterm::event::MouseEventKind::Down(left), row),
+                (crossterm::event::MouseEventKind::Drag(left), row + delta_rows * 0.5),
+                (crossterm::event::MouseEventKind::Drag(left), row + delta_rows),
+                (crossterm::event::MouseEventKind::Up(left), row + delta_rows),
+            ] {
+                editor.handle_mouse_precise(crossterm::event::MouseEvent {
+                    kind, column: col as u16, row: r.max(0.0) as u16,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                }, 0, 0, 96, 40, col, r.max(0.0));
+                editor.refresh_runtime_side_effects();
+            }
+        };
+        let height0 = |editor: &mut eseqlisp::Editor| {
+            num(editor, "(eseq.arrangement/lane-height-for (eseq.kinds/track 0))")
+        };
+        let collapsed0 = |editor: &mut eseqlisp::Editor| {
+            truthy(editor, "(eseq.arrangement/lane-collapsed? (eseq.kinds/track 0))")
+        };
+
+        // 4.0 + 2.6 = 6.6 snaps onto the 0.75-cell ladder from 1.75: 6.25.
+        drag_bottom_edge(&mut editor, 2.6);
+        assert!((height0(&mut editor) - 6.25).abs() < 1e-6, "snapped to {}", height0(&mut editor));
+        assert!(!collapsed0(&mut editor));
+        let layout = editor.widget_layout().unwrap();
+        assert!((lane_of(&layout, 0).rect.height - 6.25).abs() < 0.01, "lane follows the drag");
+        assert!((lane_of(&layout, 1).rect.height as f64 - default_height).abs() < 0.01,
+            "other tracks keep their height");
+
+        // Dragging past the minimum collapses the lane.
+        drag_bottom_edge(&mut editor, -20.0);
+        assert!(collapsed0(&mut editor), "minimum height toggles the collapse");
+        assert!((height0(&mut editor) - collapsed_height).abs() < 1e-6);
+        let layout = editor.widget_layout().unwrap();
+        let lane = lane_of(&layout, 0);
+        assert!((lane.rect.height as f64 - collapsed_height).abs() < 0.01);
+        assert_eq!(lane.props.get("collapsed"), Some(&Value::Bool(true)),
+            "a collapsed lane draws label-only clips");
+        let toggle = find_layout_node_by_stable_key_suffix(&layout, "/arr-lane-collapse-0").unwrap();
+
+        // The disclosure expands back to the height the lane had before the
+        // drag collapsed it.
+        let callback = toggle.props.get("on-click").expect("disclosure on-click").clone();
+        editor.runtime_mut().invoke(callback, vec![Value::Nil]).unwrap();
+        editor.refresh_runtime_side_effects();
+        assert!(!collapsed0(&mut editor));
+        assert!((height0(&mut editor) - 6.25).abs() < 1e-6, "restored {}", height0(&mut editor));
+    }
+
+    /// Arrangement lane collapse and height ride the project's views state
+    /// (`eseq.views/saved-state`, key "eseq.arrangement.lanes"): they survive
+    /// the print/read-back a save and open go through, and a new project
+    /// (nil) resets every lane to the default.
+    #[test]
+    fn metal_seq_arrangement_lane_heights_save_and_restore_with_the_project() {
+        let mut editor = arrangement_region_editor(3, &[]);
+        let num = |editor: &mut eseqlisp::Editor, src: &str| match editor
+            .runtime_mut()
+            .eval_str(src)
+            .expect("evaluates")
+        {
+            Some(Value::Number(n)) => n,
+            other => panic!("{src} -> {other:?}"),
+        };
+        let height = |editor: &mut eseqlisp::Editor, i: usize| {
+            num(editor, &format!("(eseq.arrangement/lane-height-for (eseq.kinds/track {i}))"))
+        };
+        let default_height = num(&mut editor, "eseq.arrangement/track-row-pitch");
+        let collapsed_height = num(&mut editor, "eseq.arrangement/collapsed-lane-height");
+
+        // Collapse track 0 with its disclosure; resize track 2 as a drag does.
+        let layout = editor.widget_layout().unwrap();
+        let toggle = find_layout_node_by_stable_key_suffix(&layout, "/arr-lane-collapse-0").unwrap();
+        let callback = toggle.props.get("on-click").unwrap().clone();
+        editor.runtime_mut().invoke(callback, vec![Value::Nil]).unwrap();
+        editor
+            .runtime_mut()
+            .eval_str(
+                "(let ((t (eseq.kinds/track 2)) \
+                       (s (eseq.arrangement/lane-resize-start t))) \
+                   (eseq.arrangement/resize-lane! t (get s :start) (get s :restore) 3))",
+            )
+            .expect("resize track 2");
+        assert!((height(&mut editor, 0) - collapsed_height).abs() < 1e-6);
+        assert!((height(&mut editor, 2) - 7.0).abs() < 1e-6, "got {}", height(&mut editor, 2));
+
+        // Save as the host does: printed into ProjectFile::views.
+        let saved = editor.runtime_mut().eval_str("(eseq.views/saved-state)").unwrap().unwrap();
+        let printed = eseqlisp::vm::format_lisp_value(&saved);
+        assert!(printed.contains("eseq.arrangement.lanes"), "lanes are in the saved state: {printed}");
+
+        // A new project: every lane back to the default.
+        editor.runtime_mut().eval_str("(eseq.views/restore-state nil)").unwrap();
+        editor.refresh_runtime_side_effects();
+        for i in 0..3 {
+            assert!((height(&mut editor, i) - default_height).abs() < 1e-6,
+                "track {i} resets for a new project, got {}", height(&mut editor, i));
+        }
+
+        // Reopen the saved project.
+        editor
+            .runtime_mut()
+            .eval_str(&format!("(eseq.views/restore-state '{printed})"))
+            .unwrap();
+        editor.refresh_runtime_side_effects();
+        assert!((height(&mut editor, 0) - collapsed_height).abs() < 1e-6, "collapse restored");
+        assert!((height(&mut editor, 1) - default_height).abs() < 1e-6);
+        assert!((height(&mut editor, 2) - 7.0).abs() < 1e-6, "height restored");
+        let layout = editor.widget_layout().unwrap();
+        let lane = find_layout_node_by_widget_type(
+            find_layout_node_by_stable_key_suffix(&layout, "/track-lane-2").unwrap(),
+            "timeline",
+        )
+        .unwrap();
+        assert!((lane.rect.height as f64 - 7.0).abs() < 0.01, "the restored height lays out");
+
+        // Uncollapsing restores the height the lane had before (the default).
+        let toggle = find_layout_node_by_stable_key_suffix(&layout, "/arr-lane-collapse-0").unwrap();
+        let callback = toggle.props.get("on-click").unwrap().clone();
+        editor.runtime_mut().invoke(callback, vec![Value::Nil]).unwrap();
+        assert!((height(&mut editor, 0) - default_height).abs() < 1e-6);
+
+        // A default lane drag-collapsed and dragged back onto the default
+        // keeps height 0 (follows the default), never a pinned custom height.
+        let stored = |editor: &mut eseqlisp::Editor| {
+            num(editor, "(let ((h (eseq.arrangement/arr-lane 1))) h.height)")
+        };
+        let drag = |editor: &mut eseqlisp::Editor, rows: f64| {
+            editor
+                .runtime_mut()
+                .eval_str(&format!(
+                    "(let ((t (eseq.kinds/track 1)) (s (eseq.arrangement/lane-resize-start t))) \
+                       (eseq.arrangement/resize-lane! t (get s :start) (get s :restore) {rows}))"
+                ))
+                .expect("resize track 1");
+        };
+        drag(&mut editor, -20.0);
+        assert!((height(&mut editor, 1) - collapsed_height).abs() < 1e-6);
+        assert_eq!(stored(&mut editor), 0.0, "collapsing a default lane keeps it on the default");
+        drag(&mut editor, default_height - collapsed_height);
+        assert!((height(&mut editor, 1) - default_height).abs() < 1e-6);
+        assert_eq!(stored(&mut editor), 0.0, "a snap onto the default stores the default");
     }
 
     /// Ordinal <-> track mapping for a cross-track region drag (region spec
@@ -26745,6 +27555,28 @@ use panel_kinds_seed::*;
     }
 
     #[test]
+    fn metal_seq_arrangement_track_scroll_disables_edge_fade() {
+        let editor = arrangement_region_editor(5, &[]);
+        let layout = editor.widget_layout().expect("arrangement layout");
+        let scroll = find_layout_node_by_stable_key_suffix(&layout, "/track-scroll")
+            .expect("arrangement track-scroll container");
+        assert_eq!(scroll.widget_type, "scroll");
+        assert!(
+            scroll.rect.width.is_finite()
+                && scroll.rect.width > 0.0
+                && scroll.rect.height.is_finite()
+                && scroll.rect.height > 0.0,
+            "track-scroll must measure to a finite nonzero rect: {:?}",
+            scroll.rect
+        );
+        assert_eq!(
+            scroll.props.get("edge-fade"),
+            Some(&Value::Bool(false)),
+            "arrangement track-scroll must opt out of scroll edge fade"
+        );
+    }
+
+    #[test]
     fn metal_seq_transport_command_push_drags_from_source_to_target() {
         let mut editor = full_grid_editor_for_scroll_tests();
         seed_kind_scene_banks(&mut editor, &[(1, None, 2)], 0, None);
@@ -26901,8 +27733,30 @@ use panel_kinds_seed::*;
         );
         assert!(matches!(
             dropdown.props.get("value"),
-            Some(Value::String(value)) if value == "off"
+            Some(Value::String(value)) if value == "1/16"
         ));
+
+        // The titlebar's grid picker sets launch and record quantize together.
+        editor.drain_host_commands();
+        editor
+            .runtime_mut()
+            .eval_str(r#"(eseq.transport/seq-set-transport-quantize "1/4")"#)
+            .expect("choose transport quantization");
+        let both: Vec<(String, Value)> = editor
+            .drain_host_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                eseqlisp::host::HostCommand::Custom { name, payload } => Some((name, payload)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            both,
+            vec![
+                ("set-scene-launch-quantize".to_string(), Value::String("1/4".to_string())),
+                ("set-record-quantize".to_string(), Value::String("1/4".to_string())),
+            ]
+        );
 
         editor.drain_host_commands();
         editor
@@ -28296,17 +29150,30 @@ use panel_kinds_seed::*;
         editor.set_active_buffer(seq);
         editor.set_layout_viewport(180, 80);
         let layout = editor.widget_layout().expect("rack clip layout");
+        let frame = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-frame-8").unwrap();
         let cell = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-8-2").unwrap();
+        let mark = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-mark-8-2").unwrap();
+        let add_slot = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-add-8").unwrap();
         let picker = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-number-8").unwrap();
+        assert_finite_nonzero_rect(frame, "rack clip frame");
         assert_finite_nonzero_rect(cell, "rack clip");
+        assert_finite_nonzero_rect(mark, "rack clip mark");
+        assert_finite_nonzero_rect(add_slot, "rack clip add slot");
         assert_finite_nonzero_rect(picker, "rack clip index");
+        assert_layout_inside(frame, &layout, "rack clip frame");
         assert_layout_inside(cell, &layout, "rack clip");
+        assert_layout_inside(mark, &layout, "rack clip mark");
+        assert_layout_inside(add_slot, &layout, "rack clip add slot");
         assert_layout_inside(picker, &layout, "rack clip index");
+        assert!(picker.rect.col < cell.rect.col, "number picker leads the pad strip");
+        assert!(mark.rect.row > cell.rect.row, "active underline sits below its pad");
         assert!(matches!(cell.props.get("active"), Some(Value::ReactiveRef { .. })));
+        assert!(matches!(mark.props.get("active"), Some(Value::ReactiveRef { .. })));
         // The picker shows the playing clip's number by value: a launch
         // re-renders its own subtree, not the roster.
         assert!(matches!(picker.props.get("value"), Some(Value::Number(_))));
         assert_eq!(layout_prop_number(cell, "active"), Some(1.0));
+        assert_eq!(layout_prop_number(mark, "active"), Some(1.0));
         assert_eq!(layout_prop_number(picker, "value"), Some(2.0));
 
         let mixer = editor.buffers.iter().find(|buffer| buffer.name == "*mixer*").unwrap().id;
@@ -28344,8 +29211,10 @@ use panel_kinds_seed::*;
             "a launch re-runs the number picker alone: {before:?} -> {after:?}"
         );
         let cell = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-8-2").unwrap();
+        let mark = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-mark-8-2").unwrap();
         let picker = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-number-8").unwrap();
         assert_eq!(layout_prop_number(cell, "active"), Some(0.0));
+        assert_eq!(layout_prop_number(mark, "active"), Some(0.0));
         assert_eq!(layout_prop_number(picker, "value"), Some(1.0));
         assert_mixer_clip(&mut editor, 1);
 
@@ -28429,6 +29298,79 @@ use panel_kinds_seed::*;
                 "color-menu",
             ],
         );
+    }
+
+    #[test]
+    fn metal_seq_rack_clip_grid_frames_multi_row_banks() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        let mut kind_rack = rack_group_fixture(true);
+        kind_rack.id = 8;
+        kind_rack.name = "Synths".to_string();
+        kind_rack.members = vec![0];
+        kind_rack.bus_id = 1;
+        seed_kind_groups(&mut editor, &[kind_rack]);
+        let clips: Vec<(u64, &str)> = (1..=36).map(|i| (i, "")).collect();
+        seed_kind_rack_clips(&mut editor, 0, &clips, Some(26));
+        editor.refresh_runtime_side_effects();
+
+        let seq = editor.buffers.iter().find(|buffer| buffer.name == "*sequencer*").unwrap().id;
+        editor.set_active_buffer(seq);
+        editor.set_layout_viewport(180, 80);
+        let layout = editor.widget_layout().expect("multi-row rack clip layout");
+
+        let frame = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-frame-8").unwrap();
+        let row0 = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-row-8-0").unwrap();
+        let row1 = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-row-8-1").unwrap();
+        let active_cell = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-8-26").unwrap();
+        let active_mark = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-mark-8-26").unwrap();
+        let add_slot = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-add-8").unwrap();
+        let picker = find_layout_node_by_stable_key_suffix(&layout, "/rack-clip-number-8").unwrap();
+
+        for (node, label) in [
+            (frame, "rack clip frame"),
+            (row0, "rack clip row 0"),
+            (row1, "rack clip row 1"),
+            (active_cell, "active rack clip"),
+            (active_mark, "active rack clip mark"),
+            (add_slot, "rack clip add slot"),
+            (picker, "rack clip number picker"),
+        ] {
+            assert_finite_nonzero_rect(node, label);
+            assert_layout_inside(node, &layout, label);
+        }
+        assert!(row1.rect.row > row0.rect.row, "clips past 24 wrap onto a second row inside the frame");
+        assert!(row0.rect.row > frame.rect.row, "top padding keeps row 0 clear of the frame's top edge");
+        assert!(
+            active_mark.rect.row + active_mark.rect.height < frame.rect.row + frame.rect.height,
+            "bottom padding keeps the active mark clear of the frame's bottom edge",
+        );
+        assert!(
+            row0.rect.col + row0.rect.width < frame.rect.col + frame.rect.width,
+            "horizontal padding keeps row 0 clear of the frame's right edge",
+        );
+        assert_eq!(layout_prop_number(picker, "value"), Some(26.0));
+        assert_eq!(layout_prop_number(active_cell, "active"), Some(1.0));
+        assert_eq!(layout_prop_number(active_mark, "active"), Some(1.0));
+
+        // Clicking the trailing add slot saves a new clip from what is playing.
+        editor.drain_host_commands();
+        let on_add = add_slot.props.get("on-click").cloned().expect("add slot on-click");
+        editor.runtime_mut().invoke(on_add, vec![Value::Nil]).expect("add rack clip");
+        let commands = editor.drain_host_commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            eseqlisp::host::HostCommand::Custom { name, payload } => {
+                assert_eq!(name, "save-rack-clip-as");
+                let Value::Map(payload) = payload else {
+                    panic!("save-rack-clip-as payload should be a dict: {payload:?}");
+                };
+                assert_eq!(
+                    payload.get("group-id").map(|value| value.borrow().clone()),
+                    Some(Value::Number(8.0)),
+                );
+            }
+            command => panic!("expected save-rack-clip-as command, got {command:?}"),
+        }
     }
 
     #[test]

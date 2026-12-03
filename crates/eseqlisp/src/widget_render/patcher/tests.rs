@@ -5472,7 +5472,7 @@ fn dgenlisp_logic_operators_project_with_documented_ports() {
 fn spectral_bloom_mod_gather_nodes_are_known_to_patcher() {
     let source = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../content/effects/spectral-bloom-mod/dsp.lisp"
+        "/../../crates/sequencer/tests/fixtures/effects/spectral-bloom-mod/dsp.lisp"
     ))
     .expect("read spectral-bloom-mod dsp");
     let patch = parse_patch_source(&source, PatcherIntent::Effect).unwrap();
@@ -13557,7 +13557,7 @@ fn patcher_output_port_hit_testing_matches_rendered_circle() {
     let node_rect = *patch_node_rects(&patch, rect, &pan).get("pitch").unwrap();
     let output_counts = patch_output_counts(&patch);
     let center = port_center(node_rect, 0, output_counts["pitch"], false);
-    let radius_rows = (PORT_OUTER_DIAMETER_PX * 0.5) / 20.0;
+    let radius_rows = port_outer_radius_px(patcher_zoom(&pan)) / 20.0;
     let state = PatcherInteractionState::default();
     let ordered_nodes = ordered_patch_nodes(&patch, &state, "root");
 
@@ -13592,6 +13592,219 @@ fn patcher_output_port_hit_testing_matches_rendered_circle() {
         20.0,
     );
     assert_eq!(inside_node_body_but_outside_port_circle, None);
+}
+
+#[test]
+fn patcher_port_hit_radius_scales_with_zoom_and_leaves_node_body_grabbable() {
+    let patch = parse("(def pitch (in 1 @name pitch))");
+    let pan = PatcherPanState {
+        zoom: 0.5,
+        ..PatcherPanState::default()
+    };
+    let rect = Rect {
+        row: 0.0,
+        col: 0.0,
+        width: 80.0,
+        height: 30.0,
+    };
+    let node_rect = *patch_node_rects(&patch, rect, &pan).get("pitch").unwrap();
+    let output_counts = patch_output_counts(&patch);
+    let center = port_center_at(node_rect, 0, output_counts["pitch"], false, pan.zoom);
+    let state = PatcherInteractionState::default();
+    let ordered_nodes = ordered_patch_nodes(&patch, &state, "root");
+
+    // Vertical midpoint of the node directly above the output port must NOT be
+    // stolen by the output port hitbox when zoomed out.
+    let mid_row = node_rect.row + node_rect.height * 0.5;
+    assert_eq!(
+        hit_patcher_output_port(
+            &patch,
+            &ordered_nodes,
+            rect,
+            &pan,
+            &output_counts,
+            center.0,
+            mid_row,
+            10.0,
+            20.0,
+        ),
+        None
+    );
+
+    // Clicking inside the scaled rendered port circle still hits the port.
+    let scaled_radius_rows = port_outer_radius_px(pan.zoom) / 20.0;
+    assert_eq!(
+        hit_patcher_output_port(
+            &patch,
+            &ordered_nodes,
+            rect,
+            &pan,
+            &output_counts,
+            center.0,
+            center.1 - scaled_radius_rows * 0.5,
+            10.0,
+            20.0,
+        ),
+        Some(OutputPortRef {
+            node_id: "pitch".to_string(),
+            output_index: 0,
+        })
+    );
+}
+
+#[test]
+fn patcher_resize_handle_hit_leaves_selected_node_vertical_interior_grabbable() {
+    let patch = parse("(def pitch (in 1 @name pitch))");
+    let pan = PatcherPanState::default();
+    let rect = Rect {
+        row: 0.0,
+        col: 0.0,
+        width: 80.0,
+        height: 30.0,
+    };
+    let node_rect = *patch_node_rects(&patch, rect, &pan).get("pitch").unwrap();
+    let mut state = PatcherInteractionState::default();
+    state.selected_nodes.insert("pitch".to_string());
+    let ordered_nodes = ordered_patch_nodes(&patch, &state, "root");
+
+    // Corner itself hits TopLeft handle.
+    assert_eq!(
+        hit_patcher_node_resize_handle(
+            &patch,
+            &ordered_nodes,
+            &state.selected_nodes,
+            rect,
+            &pan,
+            node_rect.col,
+            node_rect.row,
+            10.0,
+            20.0,
+        ),
+        Some(("pitch".to_string(), NodeResizeCorner::TopLeft))
+    );
+
+    // Mid-height on the left edge must NOT hit a corner resize handle so the
+    // user can still drag the selected node cleanly.
+    assert_eq!(
+        hit_patcher_node_resize_handle(
+            &patch,
+            &ordered_nodes,
+            &state.selected_nodes,
+            rect,
+            &pan,
+            node_rect.col + 0.1,
+            node_rect.row + node_rect.height * 0.5,
+            10.0,
+            20.0,
+        ),
+        None
+    );
+}
+
+#[test]
+fn patcher_hover_and_pointer_updates_do_not_bump_layout_or_shared_generation() {
+    let key = 0x5041_5443_4845_5201u64;
+    reset_patcher_widget_state(key);
+
+    // Seed initial hover state.
+    update_patcher_hover_state(key, (1.0, 1.0), false, None, None, None, None);
+
+    let gen_before = crate::widget_render::widget_state_generation();
+    let layout_gen_before = crate::widget_render::widget_layout_state_generation();
+
+    // Moving the pointer across empty canvas updates only last_pointer_model_position:
+    // neither widget_state_generation nor widget_layout_state_generation should move.
+    update_patcher_hover_state(key, (5.5, 9.25), false, None, None, None, None);
+    assert_eq!(
+        crate::widget_render::widget_state_generation(),
+        gen_before,
+        "pointer move without hover change must not bump widget_state_generation"
+    );
+    assert_eq!(
+        crate::widget_render::widget_layout_state_generation(),
+        layout_gen_before,
+        "pointer move without hover change must not bump widget_layout_state_generation"
+    );
+    assert_eq!(
+        get_patcher_interaction_state(key).last_pointer_model_position,
+        Some((5.5, 9.25))
+    );
+
+    // Entering a node bumps only the per-widget revision — NOT layout/shared generation.
+    update_patcher_hover_state(
+        key,
+        (6.0, 10.0),
+        false,
+        Some("pitch".to_string()),
+        None,
+        None,
+        None,
+    );
+    assert_ne!(
+        crate::widget_render::widget_state_generation(),
+        gen_before,
+        "hover transition must bump per-widget revision so the patcher repaints"
+    );
+    assert_eq!(
+        crate::widget_render::widget_layout_state_generation(),
+        layout_gen_before,
+        "hover transition must not trigger layout invalidation or cross-tile epoch bumps"
+    );
+    reset_patcher_widget_state(key);
+}
+
+#[test]
+fn hovered_port_tooltip_renders_via_render_measurer_without_prior_measure_pass() {
+    let patch = parse(inline_arg_tooltip_patch_source());
+    crate::widget_render::set_render_text_measurer(std::rc::Rc::new(VariableWidthTextMeasurer));
+
+    let state = PatcherInteractionState {
+        hovered_input_port: Some(InputPortRef {
+            node_id: "fm1".to_string(),
+            input_index: 1,
+        }),
+        ..PatcherInteractionState::default()
+    };
+    let expected = input_port_tooltip(&patch, state.hovered_input_port.as_ref().unwrap())
+        .expect("port tooltip");
+    let draw_rect = Rect {
+        row: 0.0,
+        col: 0.0,
+        width: 100.0,
+        height: 100.0,
+    };
+    let pan = PatcherPanState::default();
+    let mut prims = Vec::new();
+    draw_patch(
+        &mut prims,
+        &patch,
+        draw_rect,
+        WidgetViewport {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            vp_w: 1000.0,
+            vp_h: 2000.0,
+            time_seconds: 0.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            overlay_viewport_bottom: 100.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            inherited_hover: false,
+        },
+        &pan,
+        &state,
+    );
+
+    assert!(
+        prims.iter().any(|prim| {
+            matches!(
+                inner_prim(prim),
+                GpuPrimitive::ProportionalText(text) if text.text == preview(&expected, 48)
+            )
+        }),
+        "port tooltip '{expected}' must render on hover without a measure pass"
+    );
 }
 
 #[test]
@@ -18698,7 +18911,7 @@ fn layout_keeps_collapsed_history_near_feedback_loop_body() {
 #[test]
 fn layout_keeps_lexilush_history_nodes_near_feedback_writers() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../content/effects/lexilush/dsp.lisp");
+        .join("../../crates/sequencer/tests/fixtures/effects/lexilush/dsp.lisp");
     let source = std::fs::read_to_string(path).unwrap();
     let patch = parse_patch_source(&source, PatcherIntent::Effect).unwrap();
     let id_to_node = patch
@@ -18779,7 +18992,7 @@ fn fixture_autogen_filters_param_ids_still_match_its_layout_sidecar() {
 #[test]
 fn fixture_lexilush_projects_without_parse_failure() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../content/effects/lexilush/dsp.lisp");
+        .join("../../crates/sequencer/tests/fixtures/effects/lexilush/dsp.lisp");
     let source = std::fs::read_to_string(path).unwrap();
     let patch = parse_patch_source(&source, PatcherIntent::Effect).unwrap();
     assert!(!patch.nodes.is_empty());
@@ -20519,7 +20732,7 @@ fn generation_roundtrip_starter_instrument() {
 #[test]
 fn generation_roundtrip_lexilush_effect() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../content/effects/lexilush/dsp.lisp");
+        .join("../../crates/sequencer/tests/fixtures/effects/lexilush/dsp.lisp");
     let source = fs::read_to_string(&path).unwrap();
     assert_generation_roundtrip("lexilush", &source, PatcherIntent::Effect, None);
 }
@@ -25796,14 +26009,122 @@ fn editable_node_text_spells_out_trailing_cabled_slots() {
         .collect::<HashSet<_>>();
     assert_eq!(inbound, HashSet::from([0, 1]));
 
-    // The drawn label stops at the last written argument. Editable text cannot:
-    // `-` documents a single input, so a bare `-` rebuilds as a one-slot node
-    // and the second cable is dropped with no diagnostic.
+    // The drawn label stops at the last written argument, while editable text
+    // spells out trailing cabled slots so multi-cable nodes keep their indices.
     assert_eq!(node_display_label(subtract), "-");
     let text = editable_node_text(subtract, &inbound);
     assert_eq!(text, "- ?");
     let rebuilt = node_from_editor_text("d", &text, (0.0, 0.0), &HashMap::new(), false);
     assert_eq!(rebuilt.args.len(), 2, "{rebuilt:?}");
+}
+
+#[test]
+fn bare_minus_operator_exposes_two_inlets_and_emits_unary_or_binary() {
+    let shape = super::project::dgenlisp_operator_port_shapes()
+        .get("-")
+        .expect("- port shape");
+    assert_eq!(shape.input_count, 2);
+    assert_eq!(
+        super::project::dgenlisp_operator_required_input_counts()
+            .get("-")
+            .copied(),
+        Some(1)
+    );
+
+    let created = node_from_editor_text("sub", "-", (0.0, 0.0), &HashMap::new(), false);
+    assert_eq!(created.args.len(), 2, "bare `-` should offer two inlets");
+
+    let mut patch = parse("(def a (in 1 @name a))\n(def b (in 2 @name b))\n(out a 1)");
+    patch.nodes.push(created.clone());
+    patch.connections.push(PatchConnection {
+        from_node: "a".to_string(),
+        from_output: 0,
+        to_node: "sub".to_string(),
+        to_input: 0,
+        kind: ConnectionKind::Forward,
+        segment: None,
+        presentation: InputPresentation::Cable,
+        presentation_override: None,
+        source: None,
+        authored_reference: None,
+    });
+    // Point `out` at `sub` so the node is live.
+    let out_id = patch
+        .nodes
+        .iter()
+        .find(|node| node.kind == NodeKind::Out)
+        .expect("out node")
+        .id
+        .clone();
+    for conn in &mut patch.connections {
+        if conn.to_node == out_id {
+            conn.from_node = "sub".to_string();
+        }
+    }
+
+    // With only inlet 0 wired, trailing slot 1 trims cleanly to unary negate.
+    let unary = generate::generate_patch_source(&patch, PatcherIntent::Effect).unwrap();
+    assert!(
+        unary.source.contains("(def sub (- a))"),
+        "expected unary negate when only slot 0 is wired:\n{}",
+        unary.source
+    );
+
+    // Wiring inlet 1 emits binary subtraction without needing `- ?`.
+    patch.connections.push(PatchConnection {
+        from_node: "b".to_string(),
+        from_output: 0,
+        to_node: "sub".to_string(),
+        to_input: 1,
+        kind: ConnectionKind::Forward,
+        segment: None,
+        presentation: InputPresentation::Cable,
+        presentation_override: None,
+        source: None,
+        authored_reference: None,
+    });
+    let binary = generate::generate_patch_source(&patch, PatcherIntent::Effect).unwrap();
+    assert!(
+        binary.source.contains("(def sub (- a b))"),
+        "expected binary subtract when both inlets are wired:\n{}",
+        binary.source
+    );
+}
+
+#[test]
+fn generate_patch_source_preserves_cables_beyond_declared_node_args() {
+    // Regression: even when a node's `args` vector has fewer entries than an
+    // attached inbound cable's `to_input` (e.g. a multi-cable operator whose
+    // header was retyped without `?`), code generation must still emit every
+    // cabled argument instead of silently dropping it.
+    let mut patch = parse(
+        "(def a (in 1 @name a))\n\
+         (def b (in 2 @name b))\n\
+         (def c (param c @default 1))\n\
+         (def s (+ a b))\n\
+         (out s 1)",
+    );
+    patch.connections.push(PatchConnection {
+        from_node: "c".to_string(),
+        from_output: 0,
+        to_node: "s".to_string(),
+        to_input: 2,
+        kind: ConnectionKind::Forward,
+        segment: None,
+        presentation: InputPresentation::Cable,
+        presentation_override: None,
+        source: None,
+        authored_reference: None,
+    });
+    let sum_node = patch.nodes.iter().find(|node| node.id == "s").unwrap();
+    assert_eq!(sum_node.args.len(), 2);
+
+    let generated = generate::generate_patch_source(&patch, PatcherIntent::Effect).unwrap();
+    assert!(
+        generated.source.contains("(def s (+ a b c))"),
+        "cabled slot 2 beyond node.args.len() must not be dropped:\n{}",
+        generated.source
+    );
 }
 
 #[test]
@@ -26594,8 +26915,7 @@ fn probe_frame(last: f32, stale: bool) -> eseqlisp_live_audio::ProbeFrame {
         max: 0.75,
         seq: 1,
         stale,
-        scope: None,
-        display_range: None,
+        ..eseqlisp_live_audio::ProbeFrame::default()
     }
 }
 
@@ -27011,7 +27331,7 @@ fn scope_frame(pairs: Vec<(f32, f32)>, stale: bool) -> eseqlisp_live_audio::Prob
         seq: 1,
         stale,
         scope: Some(std::sync::Arc::new(pairs)),
-        display_range: None,
+        ..eseqlisp_live_audio::ProbeFrame::default()
     }
 }
 
@@ -28443,6 +28763,20 @@ fn comment_widens_with_its_text_then_wraps_and_grows_taller() {
 }
 
 #[test]
+fn an_auto_sized_comment_stays_on_one_line_at_every_zoom() {
+    for text in ["excess", "target", "log_level", "over", "a comment that fits"] {
+        let node = node_from_editor_text("c", &format!("; {text}"), (0.0, 0.0), &HashMap::new(), false);
+        let (width, height) = node_size(&node);
+        for step in 1..=400 {
+            let zoom = step as f32 * 0.01;
+            let rect = Rect { row: 0.0, col: 0.0, width: width * zoom, height: height * zoom };
+            let lines = comment::comment_lines_in_rect(text, rect, zoom);
+            assert_eq!(lines.len(), 1, "{text:?} at zoom {zoom}: {lines:?}");
+        }
+    }
+}
+
+#[test]
 fn comment_cursor_maps_pointer_rows_onto_wrapped_lines() {
     let text = "alpha beta gamma";
     let rect = Rect {
@@ -29579,4 +29913,62 @@ fn cables_sharing_two_ties_visit_them_in_order_and_never_swap_lanes() {
         failures.len(),
         &failures[..failures.len().min(3)]
     );
+}
+
+/// Opening a macro and coming back puts the root canvas where it was left,
+/// and Cmd+Left / Cmd+Right (view-back / view-forward) walk the views visited.
+#[test]
+fn each_view_keeps_its_pan_and_back_forward_walk_the_visits() {
+    let path = temp_patcher_source_path("patcher-view-trail");
+    std::fs::write(&path, "(defmacro gain (x) (* x 0.5))\n(def sig (in 1))\n(out (gain sig) 1)\n").unwrap();
+    let node = patcher_test_node(&path);
+    let key = patcher_state_key(&node);
+    state::reset_patcher_widget_state(key);
+    let pan_to = |x: f32, y: f32| {
+        let mut pan = get_patcher_pan_state(key);
+        (pan.content_width, pan.content_height) = (1000.0, 1000.0);
+        (pan.viewport_width, pan.viewport_height) = (100.0, 100.0);
+        (pan.offset_x, pan.offset_y) = (x, y);
+        set_patcher_pan_state(key, pan);
+    };
+    let offset = || {
+        let pan = get_patcher_pan_state(key);
+        (pan.offset_x, pan.offset_y)
+    };
+    let view = || get_patcher_interaction_state(key).active_macro;
+
+    assert!(run_patcher_command(&node, "view-back").is_none(), "nowhere to go back to yet");
+    pan_to(40.0, 25.0);
+    let (_, root_patch) = load_patch_from_props(&node.props).unwrap();
+    let instance = (root_patch.nodes.iter())
+        .find(|patch_node| patch_node.kind == NodeKind::MacroInstance)
+        .expect("the gain instance")
+        .id
+        .clone();
+    let mut interaction = get_patcher_interaction_state(key);
+    interaction.selected_nodes.insert(instance);
+    set_patcher_interaction_state(key, interaction);
+    assert!(run_patcher_command(&node, "open-macro").is_some());
+    assert_eq!(view().as_deref(), Some("gain"));
+    assert_eq!(offset(), (0.0, 0.0), "a view seen for the first time starts at its origin");
+    pan_to(7.0, 3.0);
+
+    assert!(run_patcher_command(&node, "view-back").is_some());
+    assert_eq!(view(), None);
+    assert_eq!(offset(), (40.0, 25.0), "the root is where it was left");
+    assert!(run_patcher_command(&node, "view-back").is_none(), "the start of the trail");
+
+    assert!(run_patcher_command(&node, "view-forward").is_some());
+    assert_eq!(view().as_deref(), Some("gain"));
+    assert_eq!(offset(), (7.0, 3.0), "and so is the macro");
+    assert!(run_patcher_command(&node, "view-forward").is_none(), "the end of the trail");
+
+    // The back button is a step back on the same trail.
+    let mut interaction = get_patcher_interaction_state(key);
+    interaction::navigate_patcher_to_root(key, &mut interaction);
+    assert_eq!(offset(), (40.0, 25.0));
+    assert!(run_patcher_command(&node, "view-back").is_none(), "already at the start");
+    assert!(run_patcher_command(&node, "view-forward").is_some());
+    assert_eq!(view().as_deref(), Some("gain"));
+    state::reset_patcher_widget_state(key);
 }

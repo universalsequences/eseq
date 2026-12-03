@@ -765,3 +765,280 @@ fn rack_panel_layouts_are_saved_with_the_views_and_survive_the_project_reset() {
     h.eval("(eseq.effects.state/reset-rack-panel-views!)");
     assert_eq!(layout(&mut h), defaults);
 }
+
+/// Closing a tile with its own header's close button takes only that tile
+/// away: the header goes with it and no other tile draws it. (The press is
+/// routed to the header, which closes its host mid-event; the editor then
+/// has to hand activity to a content tile with that tile's own widgets.)
+#[test]
+fn a_tile_closed_from_its_header_leaves_the_other_tiles_their_own_widgets() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    fn find<'a>(node: &'a eseqlisp::layout::LayoutNode, ty: &str) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        if node.widget_type == ty {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find(child, ty))
+    }
+    // Each content tile's buffer, and whether it draws a tile header.
+    let tiles = |h: &Harness| -> Vec<(String, bool)> {
+        (h.editor.tile_root.content_leaf_ids().into_iter())
+            .map(|id| {
+                let buffer = &h.editor.buffers[h.editor.tile_root.find_leaf(id).unwrap().buffer_idx];
+                (buffer.name.clone(), format!("{:?}", buffer.widget_tree).contains("surface-header"))
+            })
+            .collect()
+    };
+    let settle = |h: &mut Harness| {
+        for _ in 0..3 {
+            h.drain();
+            h.sync();
+            h.show_all();
+            h.editor.update_tile_rects(200, 60);
+            let _ = eseqlisp::ui::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+        }
+    };
+    let mut h = distro();
+    h.eval(
+        "(setopt eseq.seq-layout/transport-row false) (setopt eseq.seq-layout/titlebar-corner true)
+         (setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)",
+    );
+    settle(&mut h);
+    h.eval(
+        "(eseq.views/add-view \"x\" \"X\" (list :rows 0.5 \"*sequencer*\" 0.5 \"*mixer*\"))
+         (eseq.views/show-view \"x\")",
+    );
+    settle(&mut h);
+    let before = tiles(&h);
+    assert!(before.iter().any(|(name, _)| name == "*mixer*"), "{before:?}");
+
+    let host = (h.editor.tile_root.content_leaf_ids().into_iter())
+        .find(|id| h.editor.buffers[h.editor.tile_root.find_leaf(*id).unwrap().buffer_idx].name == "*mixer*")
+        .unwrap();
+    let header = h.editor.tile_root.header_of(host).expect("the mixer tile's header");
+    let rect = h.editor.tile_rect(header).unwrap();
+    let layout = h.editor.tile_root.find_leaf(header).unwrap().cached_layout.clone().expect("laid out");
+    let icon = find(&layout, "header-close-icon").expect("the close button").rect;
+    let (col, row) = (rect.col + icon.col + icon.width * 0.5, rect.row + icon.row + icon.height * 0.5);
+    for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+        let event = MouseEvent { kind, column: col as u16, row: row as u16, modifiers: KeyModifiers::NONE };
+        h.editor.handle_tiled_mouse_precise(event, col, row, 0);
+        settle(&mut h);
+    }
+
+    let after = tiles(&h);
+    let expected: Vec<(String, bool)> = (before.iter())
+        .filter(|(name, _)| name != "*mixer*")
+        .map(|(name, _)| (name.clone(), false))
+        .collect();
+    assert_eq!(after, expected, "the mixer tile alone is gone, and no tile draws a header as its content");
+    let bands: Vec<&str> = (h.editor.tile_root.footers.iter())
+        .map(|band| h.editor.buffers[band.leaf.buffer_idx].name.as_str())
+        .collect();
+    assert!(!bands.iter().any(|name| name.contains("*mixer*")), "{bands:?}");
+}
+
+/// With the views rail the patch editor is a tab of its own: its rail column
+/// shows the editor's toolbar over the macros in place of the browser, Main keeps the sequencer, the
+/// transport's panel toggles drive the tab's panels only while it shows, the
+/// tab is not saved with the project, and leaving the editor takes it away.
+#[test]
+fn the_patch_editor_is_a_tab_with_the_macros_as_its_sidebar() {
+    let tiles = |h: &Harness| -> Vec<String> {
+        (h.editor.tile_root.content_leaf_ids().into_iter())
+            .map(|id| h.editor.buffers[h.editor.tile_root.find_leaf(id).unwrap().buffer_idx].name.clone())
+            .collect()
+    };
+    let has = |tiles: &[String], name: &str| tiles.iter().any(|tile| tile == name);
+    // A view switch lands with the editor's side effects, not in the eval.
+    let run = |h: &mut Harness, source: &str| {
+        h.eval(source);
+        for _ in 0..3 {
+            h.drain();
+            h.sync();
+            h.show_all();
+            h.editor.update_tile_rects(200, 60);
+            let _ = eseqlisp::ui::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+        }
+    };
+    let mut h = distro();
+    run(&mut h, "(setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)");
+    run(&mut h, "(effect-buffer \"*instrument-patcher:test*\" (label \"canvas\"))");
+    // The agent pane was open beside Main when the editor opened.
+    run(&mut h, "(eseq.agent-pane/agent-pane-open)");
+    assert!(has(&tiles(&h), "*agent-pane*"));
+    run(&mut h, "(eseq.seq-layout/apply-instrument-patcher-layout \"*instrument-patcher:test*\")");
+
+    assert_eq!(h.editor.current_view(), "patch");
+    let patch = tiles(&h);
+    for shown in ["*patch-macros*", "*instrument-patcher:test*", "*patch-mixer*", "*fx*"] {
+        assert!(has(&patch, shown), "{shown} missing from the patch tab: {patch:?}");
+    }
+    // The agent pane opens beside the patch, as it does beside Main: from
+    // the canvas, `/`, "agent pane", Enter.
+    {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let canvas = (h.editor.tile_root.content_leaf_ids().into_iter())
+            .find(|id| {
+                h.editor.buffers[h.editor.tile_root.find_leaf(*id).unwrap().buffer_idx].name
+                    == "*instrument-patcher:test*"
+            })
+            .expect("the canvas tile");
+        h.editor.switch_active_tile(canvas);
+        h.editor.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(h.editor.palette_is_open(), "`/` opens the palette from the canvas");
+        for ch in "agent pane".chars() {
+            h.editor.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        h.editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        run(&mut h, "nil");
+    }
+    let with_agent = tiles(&h);
+    assert!(has(&with_agent, "*agent-pane*"), "{with_agent:?} view={}", h.editor.current_view());
+    assert_eq!(h.editor.current_view(), "patch");
+    // It stays through what the session does while you patch: the host
+    // re-applying the layout, a panel toggled, a refresh.
+    for step in [
+        "(eseq.seq-layout/apply-instrument-patcher-layout \"*instrument-patcher:test*\")",
+        "(eseq.seq-layout/refresh-current-layout)",
+        "(eseq.seq-panels/seq-toggle-mixer-panel)",
+        "(eseq.seq-panels/seq-toggle-mixer-panel)",
+        "(eseq.seq-layout/refresh-current-layout)",
+    ] {
+        run(&mut h, step);
+        let now = tiles(&h);
+        assert!(has(&now, "*agent-pane*"), "after {step}: {now:?}");
+        assert!(has(&now, "*patch-macros*") && has(&now, "*fx*"), "after {step}: {now:?}");
+    }
+    run(&mut h, "(eseq.agent-pane/agent-pane-close)");
+    let closed = tiles(&h);
+    assert!(!has(&closed, "*agent-pane*"), "{closed:?}");
+    // No inspector tile beside the device panel: a selection shows at the
+    // foot of the sidebar, and only while there is one.
+    assert!(!has(&patch, "*patch-inspector*"), "{patch:?}");
+    let sidebar_tree = |h: &Harness| {
+        (h.editor.buffers.iter())
+            .find(|buffer| buffer.name == "*patch-macros*")
+            .and_then(|buffer| buffer.widget_tree.as_ref())
+            .map(|tree| format!("{tree:?}"))
+            .expect("the sidebar's widget tree")
+    };
+    assert!(!sidebar_tree(&h).contains("Host-visible scalar parameter"));
+    run(
+        &mut h,
+        "(present-fixture \"editor\" (dict :selected-node-ids (list \"n1\") :selected-node-texts (list \"param mix @min 0 @max 1\")))",
+    );
+    assert!(sidebar_tree(&h).contains("Host-visible scalar parameter"));
+    run(&mut h, "(present-fixture \"editor\" (dict :selected-node-ids (list) :selected-node-texts (list)))");
+    assert!(!sidebar_tree(&h).contains("Host-visible scalar parameter"));
+    // No toolbar row over the canvas: its controls head the sidebar.
+    assert!(!has(&patch, "*patch-toolbar*"), "{patch:?}");
+    // `/` opens the command palette from the canvas and from the sidebar.
+    for buffer in ["*instrument-patcher:test*", "*patch-macros*"] {
+        assert_eq!(
+            h.editor.buffer_mode_keybinding(
+                buffer,
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char('/'),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+            ),
+            Some("eseq.sequencer-keys/open-command-palette"),
+            "{buffer}"
+        );
+    }
+    let sidebar = (h.editor.buffers.iter())
+        .find(|buffer| buffer.name == "*patch-macros*")
+        .and_then(|buffer| buffer.widget_tree.as_ref())
+        .map(|tree| format!("{tree:?}"))
+        .expect("the sidebar's widget tree");
+    for control in ["Save", "Done"] {
+        assert!(sidebar.contains(control), "the sidebar carries the toolbar's {control}");
+    }
+    assert!(!has(&patch, "*samples*"), "the macros replace the browser: {patch:?}");
+    assert_eq!(
+        patch.iter().filter(|tile| *tile == "*patch-macros*").count(),
+        1,
+        "one sidebar: {patch:?}"
+    );
+    let saved = eseqlisp::vm::format_lisp_value(&h.eval("(eseq.views/saved-state)"));
+    assert!(!saved.contains("patch"), "the patch tab is the session's, not the project's: {saved}");
+
+    // A panel toggle on the tab hides the tab's strip.
+    run(&mut h, "(eseq.seq-panels/seq-toggle-mixer-panel)");
+    assert!(!has(&tiles(&h), "*patch-mixer*"));
+    run(&mut h, "(eseq.seq-panels/seq-toggle-mixer-panel)");
+    assert!(has(&tiles(&h), "*patch-mixer*"));
+
+    // With the sidebar hidden the toolbar row is back over the canvas (Save
+    // and Done would be gone with the sidebar otherwise), and leaves again.
+    run(&mut h, "(eseq.seq-layout/toggle-views-rail)");
+    let hidden = tiles(&h);
+    assert!(has(&hidden, "*patch-toolbar*") && !has(&hidden, "*patch-macros*"), "{hidden:?}");
+    assert!(has(&hidden, "*patch-inspector*"), "the inspector is a tile again: {hidden:?}");
+    run(&mut h, "(eseq.seq-layout/toggle-views-rail)");
+    let shown = tiles(&h);
+    assert!(!has(&shown, "*patch-toolbar*") && has(&shown, "*patch-macros*"), "{shown:?}");
+
+    // Main still holds the sequencer and the browser, and its toggles are its own.
+    run(&mut h, "(eseq.views/show-view \"main\")");
+    let main = tiles(&h);
+    assert!(has(&main, "*sequencer*") && has(&main, "*samples*"), "{main:?}");
+    assert!(!has(&main, "*patch-macros*"), "{main:?}");
+    assert!(matches!(h.eval("(eseq.seq-panels/seq-patcher-layout?)"), Value::Bool(false) | Value::Nil));
+
+    // Leaving the editor closes the tab.
+    run(&mut h, "(eseq.views/show-view \"patch\")");
+    run(&mut h, "(eseq.seq-panels/seq-restore-instrument-patcher-layout)");
+    assert_eq!(h.editor.current_view(), "main");
+    assert!(matches!(h.eval("(eseq.views/view-listed? \"patch\")"), Value::Bool(false) | Value::Nil));
+    let main = tiles(&h);
+    assert!(has(&main, "*sequencer*") && has(&main, "*samples*"), "{main:?}");
+    // Nothing of the tab is left for the project to save.
+    let saved = eseqlisp::vm::format_lisp_value(&h.eval("(eseq.views/saved-state)"));
+    assert!(!saved.contains("patch"), "the closed patch tab left something saved: {saved}");
+}
+
+/// "Show Generated DGenLisp" and "Show Generated C" open the open patch's
+/// code in read-only panes on the patch tab, and close them when run again.
+#[test]
+fn the_patch_editors_generated_code_opens_in_read_only_panes() {
+    let shown = |h: &Harness| -> Vec<String> {
+        (h.editor.tile_root.content_leaf_ids().into_iter())
+            .map(|id| h.editor.buffers[h.editor.tile_root.find_leaf(id).unwrap().buffer_idx].name.clone())
+            .collect()
+    };
+    let run = |h: &mut Harness, source: &str| {
+        h.eval(source);
+        for _ in 0..3 {
+            h.drain();
+            h.sync();
+            h.show_all();
+            h.editor.update_tile_rects(200, 60);
+            let _ = eseqlisp::ui::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+        }
+    };
+    let mut h = distro();
+    run(&mut h, "(setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)");
+    run(&mut h, "(host-command \"enter-new-instrument-editor\" (dict))");
+    assert_eq!(h.editor.current_view(), "patch", "{:?}", shown(&h));
+
+    run(&mut h, "(eseq.patch-toolbar/show-generated-c)");
+    let tiles = shown(&h);
+    assert!(tiles.iter().any(|name| name == "*generated-c*"), "{tiles:?}");
+    let c = (h.editor.buffers.iter()).find(|buffer| buffer.name == "*generated-c*").expect("the C buffer");
+    assert_eq!(c.mode, eseqlisp::BufferMode::C, "the C highlights as C");
+    assert!(c.read_only);
+    let text = c.lines.join("\n");
+    assert!(text.contains("process"), "the compiler's C: {}", &text[..text.len().min(200)]);
+
+    run(&mut h, "(eseq.patch-toolbar/show-generated-dgenlisp)");
+    let tiles = shown(&h);
+    let lisp = (tiles.iter()).find(|name| name.contains("emitted") || name.contains("source")).cloned();
+    assert!(lisp.is_some(), "the DGenLisp pane: {tiles:?}");
+    assert!(tiles.iter().any(|name| name == "*generated-c*"), "both are up: {tiles:?}");
+    assert_eq!(h.editor.current_view(), "patch");
+
+    // Run again: each closes.
+    run(&mut h, "(eseq.patch-toolbar/show-generated-c)");
+    assert!(!shown(&h).iter().any(|name| name == "*generated-c*"), "{:?}", shown(&h));
+}

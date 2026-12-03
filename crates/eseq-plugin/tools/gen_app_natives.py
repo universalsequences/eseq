@@ -10,7 +10,9 @@ import pathlib, re
 root = pathlib.Path(__file__).resolve().parents[3]
 names = set()
 for path in (root / "crates/sequencer/src").rglob("*.rs"):
-    names.update(re.findall(r'register_native\(\s*"([^"]+)"', path.read_text()))
+    # `"register_native("` inside a string literal (the coverage test in
+    # plugin_export) is not a registration: skip a match preceded by a quote.
+    names.update(re.findall(r'(?<!")register_native\(\s*"([^"]+)"', path.read_text()))
 out = root / "crates/eseq-plugin/src/app_natives.rs"
 body = "\n".join(f'    "{n}",' for n in sorted(names))
 out.write_text(

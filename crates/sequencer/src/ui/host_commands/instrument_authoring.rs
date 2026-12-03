@@ -3,6 +3,8 @@ use crate::*;
 pub(super) const COMMANDS: &[&str] = &[
     "open-current-instrument-ui-source",
     "enter-new-instrument-editor",
+    "enter-new-sequencer-editor",
+    "enter-edit-sequencer",
     "enter-fork-instrument-editor",
     "enter-fork-effect-editor",
     "fork-editor-session",
@@ -17,6 +19,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "promote-editor-to-patch",
     "eject-editor-to-code",
     "toggle-instrument-patcher-source",
+    "show-editor-generated-code",
     "open-editor-macro-view",
     "enter-new-effect-editor",
     "save-new-effect",
@@ -139,15 +142,9 @@ pub(super) fn handle(
             sync_after_instrument_track_apply(
                 &mut app,
                 &mut editor,
-                &state,
+                ctx.shared,
                 draft_track,
-                &current_track,
                 &mut *ctx.track_names,
-                &track_pan_ids,
-                &record_armed,
-                &accumulator_names,
-                &ui_epoch,
-                lg_raw,
             );
 
             let Some(engine_id) = app
@@ -217,6 +214,223 @@ pub(super) fn handle(
                 "Created draft instrument track {}",
                 draft_track + 1
             )));
+        }
+
+        "enter-new-sequencer-editor" => {
+            if ctx.sessions.editor_mode.is_some() || ctx.sessions.instrument_edit_session.is_some() {
+                editor.handle_host_event(HostEvent::Error(
+                    "Close the current editor before creating a new sequencer".to_string(),
+                ));
+                return;
+            }
+            let target_track = extract_usize_from_payload(&payload, "track")
+                .unwrap_or_else(|| current_track.load(Ordering::Relaxed));
+            let temp_dir = match create_new_instrument_draft_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    editor.handle_host_event(HostEvent::Error(error));
+                    return;
+                }
+            };
+            let file_path = temp_dir.join("dsp.lisp");
+            if let Err(error) = std::fs::write(&file_path, NEW_SEQUENCER_STARTER_DSP) {
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                editor.handle_host_event(HostEvent::Error(format!(
+                    "Failed to write starter sequencer: {error}"
+                )));
+                return;
+            }
+            let seq_slot = match app.add_transient_sequencer_device_sync(
+                target_track,
+                NEW_SEQUENCER_DRAFT_NAME,
+                NEW_SEQUENCER_STARTER_DSP,
+                Some(&temp_dir),
+            ) {
+                Ok(slot) => slot,
+                Err(error) => {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    editor.handle_host_event(HostEvent::Error(format!(
+                        "Failed to attach draft sequencer: {error}"
+                    )));
+                    return;
+                }
+            };
+            let buf_name = "*instrument-patcher:new-sequencer*".to_string();
+            editor.remove_buffer_by_name(&buf_name);
+            editor.create_scratch_buffer(&buf_name, "", BufferMode::ESeqLisp);
+            let patcher_source = instrument_patcher_buffer_source(&buf_name, &file_path);
+            if let Err(error) = editor.runtime_mut().eval_str(&patcher_source) {
+                let _ = app.remove_sequencer_device(target_track, seq_slot);
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                editor.handle_host_event(HostEvent::Error(format!(
+                    "Failed to build patch editor: {error:?}"
+                )));
+                editor.remove_buffer_by_name(&buf_name);
+                return;
+            }
+            reset_instrument_patcher_state(&file_path);
+            let layout_source = show_instrument_patcher_layout_source(&buf_name);
+            if let Err(error) = editor.runtime_mut().eval_str(&layout_source) {
+                let _ = app.remove_sequencer_device(target_track, seq_slot);
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                editor.handle_host_event(HostEvent::Error(format!(
+                    "Failed to show patch editor: {error:?}"
+                )));
+                editor.remove_buffer_by_name(&buf_name);
+                return;
+            }
+            let mut session = InstrumentEditSession::begin_create_draft(
+                NEW_SEQUENCER_DRAFT_NAME.to_string(),
+                file_path,
+                buf_name.clone(),
+                0,
+                NEW_SEQUENCER_STARTER_DSP.to_string(),
+                temp_dir,
+                target_track,
+                target_track,
+                EditorSurface::Patch,
+            );
+            session.sequencer_target = Some((target_track, seq_slot));
+            ctx.sessions.editor_buffer_name = Some(buf_name.clone());
+            ctx.sessions.editor_mode = Some("new-instrument".to_string());
+            ctx.sessions.instrument_edit_session = Some(session);
+            let rt = editor.runtime_mut();
+            let _ = rt.eval_str("(eseq.browser/clear-editor-name!)");
+            present_editor_open(
+                rt,
+                "new-instrument",
+                &buf_name,
+                Some(CustomInstrumentRunMode::Instrument),
+                EditorSurface::Patch,
+            );
+            rt.run_reactive_cycle();
+            editor.refresh_runtime_side_effects();
+            fx_epoch.fetch_add(1, Ordering::Relaxed);
+            ui_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+
+        "enter-edit-sequencer" => {
+            if ctx.sessions.editor_mode.is_some() || ctx.sessions.instrument_edit_session.is_some() {
+                editor.handle_host_event(HostEvent::Error(
+                    "Close the current editor before editing a sequencer".to_string(),
+                ));
+                return;
+            }
+            let target_track = extract_usize_from_payload(&payload, "track")
+                .unwrap_or_else(|| current_track.load(Ordering::Relaxed));
+            let Some(seq_slot) = extract_usize_from_payload(&payload, "slot") else {
+                editor.handle_host_event(HostEvent::Error(
+                    "enter-edit-sequencer requires :slot".to_string(),
+                ));
+                return;
+            };
+            let seq_name = match &payload {
+                Value::Map(map) => map.get("name").and_then(|c| match &*c.borrow() {
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            let Some(seq_name) = seq_name else {
+                editor.handle_host_event(HostEvent::Error(
+                    "enter-edit-sequencer requires :name".to_string(),
+                ));
+                return;
+            };
+            let file_path = match sequencer::lisp_host::instrument_source_path(&seq_name) {
+                Ok(path) => path,
+                Err(e) => {
+                    editor.handle_host_event(HostEvent::Error(format!(
+                        "Sequencer file not found: {e}"
+                    )));
+                    return;
+                }
+            };
+            if !file_path.exists() {
+                editor.handle_host_event(HostEvent::Error(format!(
+                    "Sequencer file not found: {}",
+                    file_path.display()
+                )));
+                return;
+            }
+            let persisted_source = match std::fs::read_to_string(&file_path) {
+                Ok(source) => source,
+                Err(error) => {
+                    editor.handle_host_event(HostEvent::Error(format!(
+                        "Failed to read '{}': {error}",
+                        file_path.display()
+                    )));
+                    return;
+                }
+            };
+            let surface = editor_surface_for_existing(
+                &file_path,
+                &persisted_source,
+                eseqlisp::widget_render::patcher::PatcherIntent::Instrument,
+            );
+            let buf_name = match surface {
+                EditorSurface::Patch => {
+                    let buf_name = format!("*instrument-patcher:{seq_name}*");
+                    editor.remove_buffer_by_name(&buf_name);
+                    editor.create_scratch_buffer(&buf_name, "", BufferMode::ESeqLisp);
+                    let patcher_source = instrument_patcher_buffer_source(&buf_name, &file_path);
+                    if let Err(error) = editor.runtime_mut().eval_str(&patcher_source) {
+                        editor.handle_host_event(HostEvent::Error(format!(
+                            "Failed to build patch editor: {error:?}"
+                        )));
+                        editor.remove_buffer_by_name(&buf_name);
+                        return;
+                    }
+                    reset_instrument_patcher_state(&file_path);
+                    buf_name
+                }
+                EditorSurface::Code => {
+                    let buf_name = instrument_code_buffer_name(&seq_name);
+                    editor.remove_buffer_by_name(&buf_name);
+                    editor.create_scratch_buffer(&buf_name, &persisted_source, BufferMode::DGenLisp);
+                    buf_name
+                }
+            };
+            let layout_source = show_instrument_patcher_layout_source(&buf_name);
+            if let Err(error) = editor.runtime_mut().eval_str(&layout_source) {
+                editor.handle_host_event(HostEvent::Error(format!(
+                    "Failed to show patch editor: {error:?}"
+                )));
+                editor.remove_buffer_by_name(&buf_name);
+                return;
+            }
+            editor.refresh_runtime_side_effects();
+            let mut session = InstrumentEditSession::begin_edit_existing(
+                seq_name.clone(),
+                file_path,
+                buf_name.clone(),
+                0,
+                target_track,
+                persisted_source,
+                CustomInstrumentRunMode::Instrument,
+                surface,
+            );
+            session.sequencer_target = Some((target_track, seq_slot));
+            ctx.sessions.editor_buffer_name = Some(buf_name.clone());
+            ctx.sessions.editor_mode = Some("edit-instrument".to_string());
+            ctx.sessions.instrument_edit_session = Some(session);
+            let rt = editor.runtime_mut();
+            present_editor_open(
+                rt,
+                "edit-instrument",
+                &buf_name,
+                Some(CustomInstrumentRunMode::Instrument),
+                surface,
+            );
+            present_editor_saved(
+                rt,
+                &display_instrument_name(&seq_name),
+                editor_release_of(&seq_name),
+                false,
+            );
+            present_editor_releases(rt, instrument_release_listing(app, &seq_name));
+            rt.run_reactive_cycle();
+            editor.refresh_runtime_side_effects();
         }
 
         // Fork = the draft flow with a different seed. Everything downstream
@@ -304,15 +518,9 @@ pub(super) fn handle(
             sync_after_instrument_track_apply(
                 &mut app,
                 &mut editor,
-                &state,
+                ctx.shared,
                 draft_track,
-                &current_track,
                 &mut *ctx.track_names,
-                &track_pan_ids,
-                &record_armed,
-                &accumulator_names,
-                &ui_epoch,
-                lg_raw,
             );
 
             let Some(engine_id) = app
@@ -555,11 +763,23 @@ pub(super) fn handle(
                             }
                         };
 
-                        let final_slug =
+                        let is_sequencer_draft = session.sequencer_target.is_some();
+                        let final_slug_raw =
                             sequencer::agent::actions::normalize_patch_name(
                                 &inst_name,
-                                "new-instrument",
+                                if is_sequencer_draft {
+                                    "new-sequencer"
+                                } else {
+                                    "new-instrument"
+                                },
                             );
+                        let final_slug = if is_sequencer_draft
+                            && !final_slug_raw.starts_with("Sequencers/")
+                        {
+                            format!("Sequencers/{final_slug_raw}")
+                        } else {
+                            final_slug_raw
+                        };
                         let final_name = format!("{final_slug}/");
                         let (final_dir, legacy_file) =
                             finalized_instrument_storage_paths(&final_slug);
@@ -666,32 +886,67 @@ pub(super) fn handle(
                             );
                             return;
                         }
-                        if let Err(error) = app.replace_custom_instrument_track_sync(
-                            draft_track,
-                            &final_name,
-                            &source,
-                        ) {
-                            // The forked preset bank lives *inside* final_dir
-                            // (that is where the loader resolves "<slug>/"), so
-                            // removing the directory takes it with it.
-                            let _ = std::fs::remove_dir_all(&final_dir);
-                            editor_error(
-                                editor,
-                                format!("Failed to load finalized instrument: {error}"),
-                            );
-                            return;
+                        let had_staged_ui = session.staged_ui_source.is_some();
+                        if let Some(ui_source) = session.staged_ui_source.as_deref() {
+                            if let Err(error) =
+                                std::fs::write(final_dir.join("ui.lisp"), ui_source)
+                            {
+                                let _ = std::fs::remove_dir_all(&final_dir);
+                                editor_error(
+                                    editor,
+                                    format!("Failed to save finalized instrument UI: {error}"),
+                                );
+                                return;
+                            }
                         }
-                        if let Err(error) =
-                            app.graph_controller().set_track_instrument_run_mode(
+                        if let Some((seq_track, seq_slot)) = session.sequencer_target {
+                            let trimmed_name = final_name.trim_end_matches('/');
+                            if let Err(error) = app.finalize_sequencer_slot_to_saved(
+                                seq_track,
+                                seq_slot,
+                                trimmed_name,
+                            ) {
+                                let _ = std::fs::remove_dir_all(&final_dir);
+                                editor_error(
+                                    editor,
+                                    format!("Failed to load finalized sequencer: {error}"),
+                                );
+                                return;
+                            }
+                            crate::host_kinds::invalidate_sequencer_options();
+                            fx_epoch.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            if let Err(error) = app.replace_custom_instrument_track_sync(
                                 draft_track,
-                                session.run_mode,
-                            )
-                        {
-                            editor_error(
-                                editor,
-                                format!("Failed to apply finalized instrument mode: {error}"),
-                            );
-                            return;
+                                &final_name,
+                                &source,
+                            ) {
+                                // The forked preset bank lives *inside* final_dir
+                                // (that is where the loader resolves "<slug>/"), so
+                                // removing the directory takes it with it.
+                                let _ = std::fs::remove_dir_all(&final_dir);
+                                editor_error(
+                                    editor,
+                                    format!("Failed to load finalized instrument: {error}"),
+                                );
+                                return;
+                            }
+                            if let Err(error) =
+                                app.graph_controller().set_track_instrument_run_mode(
+                                    draft_track,
+                                    session.run_mode,
+                                )
+                            {
+                                editor_error(
+                                    editor,
+                                    format!("Failed to apply finalized instrument mode: {error}"),
+                                );
+                                return;
+                            }
+                        }
+                        if had_staged_ui || crate::custom_ui::session_instrument_ui().is_some() {
+                            crate::custom_ui::set_session_instrument_ui(None);
+                            crate::custom_ui::reload_instrument_panels(editor);
                         }
 
                         if stay {
@@ -712,6 +967,7 @@ pub(super) fn handle(
                             session.save_path = Some(target_dsp.clone());
                             session.saved_draft_dir = Some(draft_temp_dir.clone());
                             session.persisted_run_mode = session.run_mode;
+                            session.staged_ui_source = None;
                             session.fork_restore = None;
                             // The new instrument's files are this session's
                             // until a project save could pin them (§5.2).
@@ -724,7 +980,7 @@ pub(super) fn handle(
                                 session.engine_id = engine_id;
                             }
                             ctx.sessions.editor_mode = Some("edit-instrument".to_string());
-                            current_track.store(draft_track, Ordering::Relaxed);
+                            ctx.shared.select_single_track(draft_track, app.tracks.len());
                             app.ui.cursor_track = draft_track;
                             *ctx.track_names = app.tracks.clone();
                             sync_shared_track_collapsed(&track_collapsed, &app);
@@ -785,7 +1041,7 @@ pub(super) fn handle(
                         }
                         ctx.sessions.editor_buffer_name = None;
                         ctx.sessions.editor_mode = None;
-                        current_track.store(draft_track, Ordering::Relaxed);
+                        ctx.shared.select_single_track(draft_track, app.tracks.len());
                         app.ui.cursor_track = draft_track;
                         *ctx.track_names = app.tracks.clone();
                         sync_shared_track_collapsed(&track_collapsed, &app);
@@ -870,15 +1126,9 @@ pub(super) fn handle(
                         sync_after_instrument_track_apply(
                             &mut app,
                             &mut editor,
-                            &state,
+                            ctx.shared,
                             track,
-                            &current_track,
                             &mut *ctx.track_names,
-                            &track_pan_ids,
-                            &record_armed,
-                            &accumulator_names,
-                            &ui_epoch,
-                            lg_raw,
                         );
                         let surface = editor_surface_for_existing(
                             &file_path,
@@ -1036,6 +1286,19 @@ pub(super) fn handle(
                                 editor_error(editor, format!("Failed to save: {e}"));
                                 return;
                             }
+                            let wrote_staged_ui =
+                                if let Some(ui_source) = session.staged_ui_source.as_deref() {
+                                    if let Err(e) = std::fs::write(
+                                        target.source_path.with_file_name("ui.lisp"),
+                                        ui_source,
+                                    ) {
+                                        editor_error(editor, format!("Failed to save custom UI: {e}"));
+                                        return;
+                                    }
+                                    true
+                                } else {
+                                    false
+                                };
                             if session.run_mode != session.persisted_run_mode {
                                 if let Err(error) =
                                     sequencer::lisp_host::save_instrument_run_mode(
@@ -1077,6 +1340,10 @@ pub(super) fn handle(
                                 }
                             }
                             rebase_patcher_after_save(&session.path, &target.source_path);
+                            if wrote_staged_ui || crate::custom_ui::session_instrument_ui().is_some() {
+                                crate::custom_ui::set_session_instrument_ui(None);
+                                crate::custom_ui::reload_instrument_panels(editor);
+                            }
 
                             if stay {
                                 let session = ctx
@@ -1088,6 +1355,7 @@ pub(super) fn handle(
                                     persisted_source: source_to_save.clone(),
                                 };
                                 session.persisted_run_mode = session.run_mode;
+                                session.staged_ui_source = None;
                                 session.working_release =
                                     Some(target.release.unwrap_or(0));
                                 session.project_saved_since_release = false;
@@ -1097,13 +1365,22 @@ pub(super) fn handle(
                                     let old_name =
                                         std::mem::replace(&mut session.name, pinned.clone());
                                     session.save_path = Some(target.source_path.clone());
-                                    bind_engine_to_release(
-                                        &mut app,
-                                        &mut *ctx.track_names,
-                                        session.engine_id,
-                                        &old_name,
-                                        pinned,
-                                    );
+                                    if let Some((seq_track, seq_slot)) = session.sequencer_target {
+                                        let _ = app.finalize_sequencer_slot_to_saved(
+                                            seq_track,
+                                            seq_slot,
+                                            pinned.trim_end_matches('/'),
+                                        );
+                                        fx_epoch.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        bind_engine_to_release(
+                                            &mut app,
+                                            &mut *ctx.track_names,
+                                            session.engine_id,
+                                            &old_name,
+                                            pinned,
+                                        );
+                                    }
                                 }
                                 let dirty = session.is_dirty();
                                 let title = display_instrument_name(&session.name);
@@ -1952,6 +2229,93 @@ pub(super) fn handle(
             }
         }
 
+        // The open patch's generated code in a read-only pane: the DGenLisp
+        // the patch emits (`:name "dgenlisp"`) or the C the compiler made of
+        // it (`"c"`). Asked for again, the pane closes.
+        "show-editor-generated-code" => {
+            let kind = payload_name(&payload).unwrap_or_default();
+            let session = if let Some(session) = ctx.sessions.instrument_edit_session.as_ref() {
+                Some((session.buffer_name.clone(), session.path.clone(), session.last_valid_source.clone(), Some(session.engine_id)))
+            } else {
+                ctx.sessions.effect_edit_session.as_ref().map(|session| {
+                    (session.buffer_name.clone(), session.path.clone(), session.last_valid_source.clone(), None)
+                })
+            };
+            let Some((patcher_buffer, path, source, engine_id)) = session else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Open an instrument or effect in the editor to see its generated code".to_string(),
+                ));
+                return;
+            };
+            let shown = if kind == "c" {
+                if editor.buffer_named_is_showing(GENERATED_C_BUFFER) {
+                    editor.close_tile_showing_buffer_named(GENERATED_C_BUFFER);
+                    return;
+                }
+                // The last good preview's C; before any edit, the C of what
+                // is loaded (an instrument's engine, or the effect compiled
+                // again, which the dylib cache answers).
+                let known = (ctx.sessions.editor_generated_c.as_ref())
+                    .filter(|(of, _)| *of == path)
+                    .map(|(_, c)| c.clone());
+                let c_path = match known {
+                    Some(c_path) => Ok(c_path),
+                    None => match engine_id {
+                        Some(engine_id) => (app.editor.engine_registry.get(engine_id))
+                            .map(|engine| engine.manifest.dylib_path.with_extension("c"))
+                            .ok_or_else(|| "The instrument has not compiled yet".to_string()),
+                        None => sequencer::lisp_host::compile_and_load_with_asset_base(
+                            &source,
+                            app.graph.sample_rate,
+                            path.parent(),
+                        )
+                        .map(|result| result.manifest.dylib_path.with_extension("c")),
+                    },
+                };
+                let text = c_path.and_then(|c_path| {
+                    std::fs::read_to_string(&c_path)
+                        .map_err(|error| format!("No generated C at {}: {error}", c_path.display()))
+                });
+                match text {
+                    Ok(text) => {
+                        editor.upsert_read_only_c_buffer(GENERATED_C_BUFFER, &text);
+                        Ok(GENERATED_C_BUFFER.to_string())
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                let name = eseqlisp::widget_render::patcher::emitted_source_buffer_name(&path.to_string_lossy());
+                if editor.buffer_named_is_showing(&name) {
+                    editor.close_tile_showing_buffer_named(&name);
+                    return;
+                }
+                editor.upsert_patcher_emitted_source_buffer(&patcher_buffer, &path, &source)
+            };
+            match shown {
+                Ok(name) => {
+                    // Beside the agent pane when it is up (the side pane is
+                    // one tile, and the question is usually about this code).
+                    // The other generated pane likewise: both can be up.
+                    let emitted = eseqlisp::widget_render::patcher::emitted_source_buffer_name(&path.to_string_lossy());
+                    let beside = ["*agent-pane*", GENERATED_C_BUFFER, emitted.as_str()]
+                        .into_iter()
+                        .filter(|anchor| *anchor != name)
+                        .any(|anchor| editor.show_buffer_beside(anchor, &name));
+                    if !beside {
+                        let show = format!("(show-in-side-pane \"{}\")", escape_lisp_string(&name));
+                        match editor.runtime_mut().eval_str(&show) {
+                            Ok(_) => editor.refresh_runtime_side_effects(),
+                            Err(error) => editor.handle_host_event(HostEvent::Error(format!(
+                                "Failed to show the generated code: {error:?}"
+                            ))),
+                        }
+                    }
+                    editor.mark_needs_redraw();
+                }
+                Err(error) => editor.handle_host_event(HostEvent::Error(error)),
+            }
+        }
+
         "enter-new-effect-editor" => {
             if ctx.sessions.editor_mode.is_some()
                 || ctx.sessions.instrument_edit_session.is_some()
@@ -2388,6 +2752,19 @@ pub(super) fn handle(
                                 return;
                             }
                         }
+                        let had_staged_ui = session.staged_ui_source.is_some();
+                        if let Some(ui_source) = session.staged_ui_source.as_deref() {
+                            if let Err(error) =
+                                std::fs::write(final_dir.join("ui.lisp"), ui_source)
+                            {
+                                let _ = std::fs::remove_dir_all(&final_dir);
+                                editor_error(
+                                    editor,
+                                    format!("Failed to save finalized effect UI: {error}"),
+                                );
+                                return;
+                            }
+                        }
                         let (track, slot) = match session.target {
                             EffectEditTarget::Track { track, slot } => (track, slot),
                             EffectEditTarget::Bus { .. } => {
@@ -2409,6 +2786,10 @@ pub(super) fn handle(
                             );
                             return;
                         }
+                        if had_staged_ui || crate::custom_ui::session_audio_fx_ui().is_some() {
+                            crate::custom_ui::set_session_audio_fx_ui(None);
+                            crate::custom_ui::reload_audio_fx_panels(editor);
+                        }
                         if stay {
                             // Carry on editing the saved effect, as the
                             // instrument path does (`save-new-instrument`).
@@ -2426,6 +2807,7 @@ pub(super) fn handle(
                             session.last_valid_source = source.clone();
                             session.name = final_name.clone();
                             session.save_path = Some(final_dsp.clone());
+                            session.staged_ui_source = None;
                             session.fork_restore = None;
                             ctx.sessions.editor_mode = Some("edit-effect".to_string());
                             if let Some(status) =
@@ -2672,6 +3054,17 @@ pub(super) fn handle(
                 editor_error(editor, format!("Failed to save: {e}"));
                 return;
             }
+            let wrote_staged_ui = if let Some(ui_source) = session.staged_ui_source.as_deref() {
+                if let Err(e) =
+                    std::fs::write(session.save_target().with_file_name("ui.lisp"), ui_source)
+                {
+                    editor_error(editor, format!("Failed to save custom UI: {e}"));
+                    return;
+                }
+                true
+            } else {
+                false
+            };
             // Patch surface only — see the instrument twin in `update-instrument`.
             if let Some(layout) = session
                 .last_valid_layout
@@ -2694,11 +3087,16 @@ pub(super) fn handle(
                 }
             }
             rebase_patcher_after_save(&session.path, session.save_target());
+            if wrote_staged_ui || crate::custom_ui::session_audio_fx_ui().is_some() {
+                crate::custom_ui::set_session_audio_fx_ui(None);
+                crate::custom_ui::reload_audio_fx_panels(editor);
+            }
             if stay {
                 let session = ctx.sessions.effect_edit_session.as_mut().expect("session exists");
                 session.mode = EffectEditMode::EditExisting {
                     persisted_source: source_to_save.clone(),
                 };
+                session.staged_ui_source = None;
                 let dirty = session.is_dirty();
                 let title = display_instrument_name(&session.name);
                 if let Some(status) = staged_library_macro_flush_status(&flushed_macros) {
@@ -3194,6 +3592,25 @@ pub(super) fn handle(
                             editor.mark_needs_redraw();
                             return;
                         }
+                        if let Some((seq_track, seq_slot)) = session.sequencer_target {
+                            let _ = app.remove_sequencer_device(seq_track, seq_slot);
+                            let _ = std::fs::remove_dir_all(&temp_dir);
+                            let buf_name = session.buffer_name;
+                            let _ = editor
+                                .runtime_mut()
+                                .eval_str(restore_instrument_patcher_layout_source());
+                            editor.refresh_runtime_side_effects();
+                            editor.remove_buffer_by_name(&buf_name);
+                            ctx.sessions.editor_buffer_name = None;
+                            ctx.sessions.editor_mode = None;
+                            let rt = editor.runtime_mut();
+                            present_editor_closed(rt);
+                            rt.run_reactive_cycle();
+                            editor.refresh_runtime_side_effects();
+                            fx_epoch.fetch_add(1, Ordering::Relaxed);
+                            ui_epoch.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
                         let delete_result = if app.tracks.len() > 1 {
                             app.graph_controller().delete_track(draft_track)
                         } else {
@@ -3206,7 +3623,7 @@ pub(super) fn handle(
                                 } else {
                                     original_track.min(app.tracks.len() - 1)
                                 };
-                                current_track.store(restored_track, Ordering::Relaxed);
+                                ctx.shared.select_single_track(restored_track, app.tracks.len());
                                 app.ui.cursor_track = restored_track;
                                 {
                                     let mut pan_ids = track_pan_ids.lock().unwrap();
@@ -3244,6 +3661,7 @@ pub(super) fn handle(
                             }
                         }
                         let _ = std::fs::remove_dir_all(temp_dir);
+                        crate::custom_ui::clear_session_instrument_ui_and_reload(editor);
                     }
                 }
             }
@@ -3347,6 +3765,7 @@ pub(super) fn handle(
                             }
                         }
                         let _ = std::fs::remove_dir_all(temp_dir);
+                        crate::custom_ui::clear_session_audio_fx_ui_and_reload(editor);
                     }
                 }
             }
@@ -3443,6 +3862,7 @@ pub(super) fn handle(
                     let _ = std::fs::remove_dir_all(dir);
                 }
                 reset_effect_patcher_state(&session.path);
+                crate::custom_ui::clear_session_audio_fx_ui_and_reload(editor);
                 if let Err(error) = editor
                     .runtime_mut()
                     .eval_str(restore_instrument_patcher_layout_source())
@@ -3482,6 +3902,7 @@ pub(super) fn handle(
                 let _ = std::fs::remove_dir_all(dir);
             }
             reset_instrument_patcher_state(&session.path);
+            crate::custom_ui::clear_session_instrument_ui_and_reload(editor);
             if let Err(error) = editor
                 .runtime_mut()
                 .eval_str(restore_instrument_patcher_layout_source())
@@ -3572,7 +3993,7 @@ pub(super) fn handle(
             sequencer::lisp_host::invalidate_instrument_release_index();
             let track = session.track;
             app.ui.cursor_track = track;
-            current_track.store(track, Ordering::Relaxed);
+            ctx.shared.select_single_track(track, app.tracks.len());
             if let Err(error) = app.replace_current_custom_instrument_sync(&cut.id, &source) {
                 editor_error(editor, format!("Failed to load v{release}: {error}"));
                 return;
@@ -3617,7 +4038,7 @@ fn editor_release_struct(name: &str) -> Option<sequencer::lisp_host::InstrumentR
 /// The releases of `name`'s lineage (1..=current) and how many tracks of the
 /// open project play each, for the toolbar's release menu. Empty when
 /// unversioned.
-pub(super) fn instrument_release_listing(app: &app::App, name: &str) -> (Vec<i64>, Vec<i64>) {
+pub(crate) fn instrument_release_listing(app: &app::App, name: &str) -> (Vec<i64>, Vec<i64>) {
     let Some(subject) = editor_release_struct(name) else {
         return (Vec::new(), Vec::new());
     };
@@ -3773,7 +4194,7 @@ fn bind_engine_to_release(
 /// The release of instrument `name` the toolbar shows; 0 when unversioned. A
 /// bare user id names the folder's current files, so its release is the
 /// lineage's `current`.
-pub(super) fn editor_release_of(name: &str) -> u32 {
+pub(crate) fn editor_release_of(name: &str) -> u32 {
     editor_release_struct(name).map_or(0, |release| release.release)
 }
 
@@ -3931,5 +4352,19 @@ mod toolbar_save_tests {
         session.save_path = Some(PathBuf::from("/tmp/eseq-toolbar-home/dsp.lisp"));
         let target = prepare_instrument_save_target(&session).expect("save target");
         assert_eq!(target.source_path, Path::new("/tmp/eseq-toolbar-home/dsp.lisp"));
+    }
+}
+
+/// The pane "Show Generated C" opens.
+const GENERATED_C_BUFFER: &str = "*generated-c*";
+
+/// A preview compiled: the generated C pane, when it is up, shows the new C.
+pub(crate) fn refresh_generated_c_buffer(editor: &mut Editor, c_path: Option<&Path>) {
+    let Some(c_path) = c_path else { return };
+    if !editor.buffer_named_is_showing(GENERATED_C_BUFFER) {
+        return;
+    }
+    if let Ok(text) = std::fs::read_to_string(c_path) {
+        editor.upsert_read_only_c_buffer(GENERATED_C_BUFFER, &text);
     }
 }

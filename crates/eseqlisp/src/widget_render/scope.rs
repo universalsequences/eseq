@@ -145,7 +145,15 @@ fn scope_trace(props: &HashMap<String, Value>, request: &ScopeRequest, columns: 
     let window = get_f32_prop(props, "window", request.frame_count as f32).max(2.0) as usize;
     let gain = get_f32_prop(props, "gain", 1.0).clamp(0.0, 64.0);
     match crate::live_audio::scope_frame(&request.data_key) {
-        Some(frame) => trace_points(display_window(&frame.samples, window, trigger), columns, gain),
+        Some(frame) => {
+            let samples = display_window(&frame.samples, window, trigger);
+            let smooth = get_f32_prop(props, "smooth", 0.0).clamp(0.0, 32.0);
+            if smooth > 0.0 {
+                smooth_trace_points(samples, columns, gain, smooth.round().max(1.0) as usize)
+            } else {
+                trace_points(samples, columns, gain)
+            }
+        }
         None => vec![(0.0, 0.0), (1.0, 0.0)],
     }
 }
@@ -222,6 +230,40 @@ fn trace_points(samples: &[f32], columns: usize, gain: f32) -> Vec<(f32, f32)> {
     points
 }
 
+/// `samples` as one clean line: each of `columns` points is the mean of the
+/// samples under it, then the points are averaged twice over `radius`
+/// neighbours each side. Content finer than a few pixels (hiss, a dense
+/// high partial) is drawn as its local average instead of the fuzzy band
+/// [`trace_points`] makes of it, so the trace stays one thin stroke.
+fn smooth_trace_points(samples: &[f32], columns: usize, gain: f32, radius: usize) -> Vec<(f32, f32)> {
+    let count = samples.len();
+    if count < 2 {
+        return Vec::new();
+    }
+    let columns = columns.max(2).min(count);
+    let mut values: Vec<f32> = (0..columns)
+        .map(|column| {
+            let from = column * count / columns;
+            let to = ((column + 1) * count / columns).max(from + 1).min(count);
+            samples[from..to].iter().sum::<f32>() / (to - from) as f32
+        })
+        .collect();
+    for _ in 0..2 {
+        let source = values.clone();
+        for (index, value) in values.iter_mut().enumerate() {
+            let from = index.saturating_sub(radius);
+            let to = (index + radius + 1).min(columns);
+            *value = source[from..to].iter().sum::<f32>() / (to - from) as f32;
+        }
+    }
+    let last = (columns - 1) as f32;
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| (index as f32 / last, (value * gain).clamp(-1.0, 1.0)))
+        .collect()
+}
+
 impl WidgetDefinition for ScopeWidget {
     fn names(&self) -> &'static [&'static str] {
         &["scope"]
@@ -237,7 +279,8 @@ before or after the track's effects. :frames is the window length in samples \
 the latest upward zero crossing, and :window (samples, default all of :frames) is how \
 much is drawn after it, so give :frames a few times :window. :gain scales the trace \
 (1). :line-width is the trace width in pixels (1.4); :glow 0..1 adds a soft halo \
-under it (0). The host only captures audio for visible scopes. \
+under it (0). :smooth N draws one clean line by averaging the trace over N points each \
+side (0, off: every peak is kept, so hiss draws as a fuzzy band). The host only captures audio for visible scopes. \
 Colours: :waveform-color, :background-color, :grid-color. Defaults to full width, 6 \
 cells tall; :height :fill takes the height its parent offers. For a stereo phase/Lissajous view use xy-scope. \
 Example: (scope :source (dict :kind :track :index 0) :frames 4096 :window 1024 :trigger true :height 5)"
@@ -245,7 +288,7 @@ Example: (scope :source (dict :kind :track :index 0) :frames 4096 :window 1024 :
 
     fn completion_props(&self) -> &'static [&'static str] {
         &[
-            "source", "tap-point", "frames", "window", "trigger", "gain", "line-width", "glow",
+            "source", "tap-point", "frames", "window", "trigger", "gain", "line-width", "glow", "smooth",
             "data-key", "waveform-color", "background-color", "grid-color", "width", "height",
         ]
     }
@@ -680,6 +723,24 @@ mod tests {
 
     /// More samples than columns: a one-sample spike still reaches its full
     /// height, and points stay in time order.
+    #[test]
+    fn smooth_traces_average_out_hiss_and_keep_the_slow_wave() {
+        // One slow cycle with sample-rate hiss riding on it.
+        let samples: Vec<f32> = (0..4000)
+            .map(|index| {
+                let slow = (index as f32 / 4000.0 * std::f32::consts::TAU).sin() * 0.5;
+                slow + if index % 2 == 0 { 0.2 } else { -0.2 }
+            })
+            .collect();
+        let points = smooth_trace_points(&samples, 200, 1.0, 2);
+        assert_eq!(points.len(), 200);
+        assert_eq!((points[0].0, points[199].0), (0.0, 1.0));
+        let roughest = points.windows(2).map(|pair| (pair[1].1 - pair[0].1).abs()).fold(0.0, f32::max);
+        assert!(roughest < 0.03, "hiss survived: {roughest}");
+        let peak = points.iter().map(|point| point.1).fold(f32::MIN, f32::max);
+        assert!((peak - 0.5).abs() < 0.03, "slow wave lost: {peak}");
+    }
+
     #[test]
     fn dense_traces_keep_their_peaks() {
         let mut samples = vec![0.0_f32; 8000];

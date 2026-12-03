@@ -72,6 +72,10 @@ pub struct ExportJobSettings {
     pub sample_rate: u32,
     pub tail_seconds: f64,
     pub selection: Option<(f64, f64)>,
+    pub target: super::BounceTarget,
+    /// Optional override forwarded via `ESEQ_AUDIO_STORE_DIR` so the worker
+    /// resolves audio-track sources from the same store as the caller.
+    pub audio_store_dir: Option<PathBuf>,
 }
 
 pub struct ExportJob {
@@ -130,6 +134,21 @@ impl ExportJob {
                 .arg(start.to_string())
                 .arg("--end-beat")
                 .arg(end.to_string());
+        }
+        match options.target {
+            super::BounceTarget::Master => {}
+            super::BounceTarget::Track { index, pre_fx } => {
+                command.arg("--target-track").arg(index.to_string());
+                if pre_fx {
+                    command.arg("--pre-fx");
+                }
+            }
+            super::BounceTarget::Group { bus_id } => {
+                command.arg("--target-group-bus").arg(bus_id.to_string());
+            }
+        }
+        if let Some(store_dir) = &options.audio_store_dir {
+            command.env("ESEQ_AUDIO_STORE_DIR", store_dir);
         }
         let child = command.spawn()?;
         Ok(Self {
@@ -284,6 +303,8 @@ exit 1
                 sample_rate: 48_000,
                 tail_seconds: 0.0,
                 selection: None,
+                target: crate::bounce::BounceTarget::Master,
+                audio_store_dir: None,
             },
         )
         .unwrap();

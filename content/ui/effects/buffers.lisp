@@ -14,6 +14,7 @@
 (import eseq.effects.drag-drop :as dd)
 (import eseq.effects.effect-panels :as ep)
 (import eseq.effects.instrument-panel :as ip)
+(import eseq.effects.sequencer-panel :as seqp)
 (import eseq.effects.panel-data :as pd)
 (import eseq.effects.panel-frame :as pf)
 (import eseq.effects.panel-widgets :as pw)
@@ -103,7 +104,7 @@
 (def track-drop-placeholder-panel ()
   (box :debug-name "fx-track-drop-placeholder-panel" :part "fx/drop-zone"
        :background-color :buffer-bg
-       :corner-radius 10
+       :corner-radius 20
        :border-color :mixer-strip-border
        :border-width 2
        :drop-types (list "audio-effect" "midi-effect" "effect-instance")
@@ -116,7 +117,7 @@
        :drop-hover-background-color :mixer-control-bg
        :on-drop (lambda (event) (dd/drop-on-effect event))
        :height st/fx-fixed-panel-height
-       :width 34
+       :width 28
        :padding 0
        :h-align :center
        :v-align :center
@@ -288,7 +289,9 @@
                       (ip/rack-slot-fx-drop-panel inst)
                       (ip/rack-slot-track-fx-divider))
                     (box :width 0 :height 0)))
-                (ip/instrument-panel inst))))
+                (h-stack :gap 0.2 :height st/fx-fixed-panel-height :align :stretch
+                  (seqp/sequencer-devices-strip d.track.index true false)
+                  (ip/instrument-panel inst)))))
           (pf/device-output-meter d.meter)))
       (each (pd/track-midi-effects selection.track) |d slot-idx|
         (subtree :key (str "midi-fx-panel-" d.slot "-" d.name)
@@ -368,14 +371,22 @@
     ;; Mapping changes the wrapper structure of every compatible parameter.
     ;; A distinct root forces those cached parameter subtrees to be rebuilt
     ;; immediately when mapping is armed from this same panel.
+    (if (pc/plock-map-active?)
+      (box :debug-name "fx-plock-map-active-root" :padding 0
+        (subtree :key (pc/plock-map-structure-key)
+          (track-selection-panel)))
     (if (pc/param-macro-mapping-active?)
       (box :debug-name "fx-param-map-active-root" :padding 0
         (subtree :key (pc/param-macro-structure-key)
           (track-selection-panel)))
+    (if (pc/explorer-map-active?)
+      (box :debug-name "fx-explorer-map-active-root" :padding 0
+        (subtree :key (pc/explorer-map-structure-key)
+          (track-selection-panel)))
     (if (pc/process-map-active?)
       (box :debug-name "fx-param-map-active-root" :padding 0
         (track-selection-panel))
-      (track-selection-panel)))))
+      (track-selection-panel)))))))
   (subtree :key "fx-param-plock-menu" (pc/param-plock-context-menu "fx"))
   (subtree :key "fx-polyphony-menu" (tp/polyphony-context-menu))))
 

@@ -38,6 +38,10 @@ pub struct PackageManifest {
     /// `New <kind>` before any code is evaluated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<PackageKind>,
+    /// Optional descriptive tags for filtering in the Packages browser
+    /// (e.g. `["sequencer", "p-lock"]`, `["skins"]`, `["samples"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// One `kinds` entry of a package manifest: a kind name and the module whose
@@ -53,12 +57,44 @@ pub struct PackageKind {
     /// saved overrides still match. Absent: the kind name is assumed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_sequencer: Option<String>,
+    /// Optional per-kind tags merged with the package's `tags` in the browser.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// Normalize a list of tags: trim, lowercase, drop empty entries, deduplicate
+/// preserving order.
+pub fn normalize_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out = Vec::new();
+    for tag in tags {
+        let normalized = tag.trim().to_ascii_lowercase();
+        if !normalized.is_empty() && !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    out
 }
 
 impl PackageManifest {
     /// `<package name>:<kind name>`, the id instances of a declared kind carry.
     pub fn kind_id(&self, kind: &str) -> String {
         format!("{}:{kind}", self.name)
+    }
+
+    /// Normalized package-level tags.
+    pub fn normalized_tags(&self) -> Vec<String> {
+        normalize_tags(self.tags.iter().map(String::as_str))
+    }
+
+    /// Effective normalized tags for a declared kind: package tags plus
+    /// kind-specific tags, deduplicated preserving order.
+    pub fn kind_tags(&self, kind: &PackageKind) -> Vec<String> {
+        normalize_tags(
+            self.tags
+                .iter()
+                .chain(kind.tags.iter())
+                .map(String::as_str),
+        )
     }
 }
 
@@ -613,6 +649,7 @@ mod tests {
                 name: "neural".into(),
                 module: "alec.neural.seq".into(),
                 legacy_sequencer: None,
+                tags: Vec::new(),
             }]
         );
         assert_eq!(installed.manifest.kind_id("neural"), "alec/neural:neural");
@@ -810,5 +847,25 @@ mod tests {
         .unwrap();
         let errors = PackageCatalog::scan(&root).expect_err("foreign module must reject package");
         assert!(errors[0].to_string().contains("outside package namespace"));
+    }
+
+    #[test]
+    fn manifest_and_kind_tags_normalize_and_merge() {
+        let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
+            "name": "alec/neural",
+            "version": "1.0.0",
+            "tags": [" Sequencer ", "sequencer", ""],
+            "kinds": [
+                { "name": "neural", "module": "alec.neural.main" },
+                { "name": "cascade", "module": "alec.neural.cascade", "tags": ["P-Lock", "sequencer"] }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(manifest.normalized_tags(), vec!["sequencer"]);
+        assert_eq!(manifest.kind_tags(&manifest.kinds[0]), vec!["sequencer"]);
+        assert_eq!(
+            manifest.kind_tags(&manifest.kinds[1]),
+            vec!["sequencer", "p-lock"]
+        );
     }
 }

@@ -4,7 +4,7 @@ use super::*;
 use super::worker::{check_cancel_file, ExportOptions};
 use crate::app::{import_forms, App, LatencyPlan};
 use crate::audio::{engine, offline::OfflineAudioSession};
-use crate::lisp_host::{kind_is_registered, scheduler_scratch_runtime_with_fallbacks};
+use crate::lisp_host::{kind_is_registered, kind_may_play, scheduler_scratch_runtime_with_fallbacks};
 use crate::paths::user_init_path;
 use crate::scheduler::build_scheduler_scratch_runtime;
 use crate::sequencer::{AudibleSongRowApplied, SequencerState, SongPlaybackNotice};
@@ -25,14 +25,158 @@ pub(super) struct PreparedExport {
     engine: WorkerEngine,
     plan: BouncePlan,
     latency: LatencyPlan,
+    /// Declared last: the graph nodes hold these pointers' addresses, so they
+    /// are dropped after the engine.
+    stems: Vec<Stem>,
+    capture_tap: Option<Box<super::tap::AudioCaptureBuffer>>,
+    /// The dynamics effects whose gain meters are read as the render runs.
+    dynamics: Vec<super::dynamics::DynamicsWatch>,
+}
+
+/// One track's or bus's post-fader output, measured as the master renders.
+struct Stem {
+    kind: &'static str,
+    index: usize,
+    name: String,
+    meter: Box<crate::mix_analysis::StemMeter>,
+}
+
+/// Tap every track and bus after its fader and delay compensation, where it
+/// leaves for the mix.
+fn install_stem_taps(app: &App, engine: &engine::HeadlessEngine) -> io::Result<Vec<Stem>> {
+    let tracks = app.graph.track_node_ids.iter().enumerate().map(|(index, nodes)| {
+        ("track", index, app.tracks.get(index).cloned().unwrap_or_default(), nodes.pdc_id)
+    });
+    let buses = app.graph.bus_node_ids.iter().enumerate().map(|(index, nodes)| {
+        ("bus", index, app.buses.get(index).map(|bus| bus.name.clone()).unwrap_or_default(), nodes.pdc_id)
+    });
+    let mut stems = Vec::new();
+    for (kind, index, name, source) in tracks.chain(buses).collect::<Vec<_>>() {
+        let mut meter = crate::mix_analysis::StemMeter::new(engine.sample_rate);
+        unsafe {
+            crate::mix_analysis::add_stem_tap(engine.lg_ptr.0, &format!("stem_tap_{kind}_{index}"), source, &mut meter)
+        }
+        .map_err(io::Error::other)?;
+        stems.push(Stem { kind, index, name, meter });
+    }
+    Ok(stems)
+}
+
+fn write_stem_analysis(
+    path: &std::path::Path,
+    sample_rate: u32,
+    stems: &mut [Stem],
+    dynamics: &[super::dynamics::DynamicsWatch],
+) -> io::Result<()> {
+    let rows: Vec<serde_json::Value> = stems
+        .iter_mut()
+        .map(|stem| {
+            serde_json::json!({
+                "kind": stem.kind,
+                "index": stem.index,
+                "name": stem.name,
+                "report": stem.meter.report(),
+            })
+        })
+        .collect();
+    let document = serde_json::json!({
+        "sample_rate": sample_rate,
+        "stems": rows,
+        "dynamics": super::dynamics::rows(dynamics),
+    });
+    std::fs::write(path, serde_json::to_vec(&document)?)
+}
+
+fn unmute_target_in_project(project: &mut crate::project::ProjectFile, target: BounceTarget) {
+    match target {
+        BounceTarget::Master => {}
+        BounceTarget::Track { index, .. } => {
+            for bus in &mut project.buses {
+                bus.solo = false;
+            }
+            for pattern in &mut project.patterns {
+                for params in &mut pattern.track_params {
+                    params.solo = false;
+                }
+                if let Some(params) = pattern.track_params.get_mut(index) {
+                    params.mute = false;
+                }
+            }
+        }
+        BounceTarget::Group { bus_id } => {
+            for bus in &mut project.buses {
+                bus.solo = false;
+                if bus.id == bus_id {
+                    bus.mute = false;
+                }
+            }
+            for pattern in &mut project.patterns {
+                for params in &mut pattern.track_params {
+                    params.solo = false;
+                }
+            }
+        }
+    }
+}
+
+fn install_capture_tap(
+    app: &App,
+    engine: &engine::HeadlessEngine,
+    target: BounceTarget,
+) -> io::Result<Option<Box<super::tap::AudioCaptureBuffer>>> {
+    let (name, left_node, left_port, right_node, right_port) = match target {
+        BounceTarget::Master => return Ok(None),
+        BounceTarget::Track { index, pre_fx } => {
+            let nodes = app
+                .graph
+                .track_node_ids
+                .get(index)
+                .ok_or_else(|| invalid(format!("Bounce target track {index} does not exist")))?;
+            if pre_fx {
+                (
+                    format!("bounce_tap_track_{index}_prefx"),
+                    nodes.voice_sum_id,
+                    0,
+                    nodes.voice_sum_r_id,
+                    0,
+                )
+            } else {
+                (format!("bounce_tap_track_{index}"), nodes.pdc_id, 0, nodes.pdc_id, 1)
+            }
+        }
+        BounceTarget::Group { bus_id } => {
+            let nodes = app
+                .graph
+                .bus_node_ids
+                .iter()
+                .find(|nodes| nodes.id.0 == bus_id)
+                .ok_or_else(|| invalid(format!("Bounce target group bus {bus_id} does not exist")))?;
+            (format!("bounce_tap_bus_{bus_id}"), nodes.pdc_id, 0, nodes.pdc_id, 1)
+        }
+    };
+    let mut buffer = super::tap::AudioCaptureBuffer::new(engine.block_size);
+    unsafe {
+        super::tap::add_audio_capture_tap(
+            engine.lg_ptr.0,
+            &name,
+            left_node,
+            left_port,
+            right_node,
+            right_port,
+            &mut buffer,
+        )
+    }
+    .map_err(io::Error::other)?;
+    Ok(Some(buffer))
 }
 
 impl PreparedExport {
     pub(super) fn prepare(
         options: &ExportOptions,
-        project: crate::project::ProjectFile,
+        mut project: crate::project::ProjectFile,
         cancel: &BounceCancellation,
     ) -> io::Result<Self> {
+        unmute_target_in_project(&mut project, options.target);
         let name = project.name.clone();
         let owner = WorkerEngine(
             engine::init_headless_engine(options.sample_rate, 2)
@@ -58,6 +202,23 @@ impl PreparedExport {
                 return Err(io::Error::other("Project graph preparation failed"));
             }
         }
+        let mut dynamics = Vec::new();
+        let mut needs_graph_prepare = false;
+        let stems = if options.analysis_path.is_some() {
+            let stems = install_stem_taps(&app, engine)?;
+            dynamics = super::dynamics::install(&app, engine.lg_ptr.0);
+            needs_graph_prepare = true;
+            stems
+        } else {
+            Vec::new()
+        };
+        let capture_tap = install_capture_tap(&app, engine, options.target)?;
+        if capture_tap.is_some() {
+            needs_graph_prepare = true;
+        }
+        if needs_graph_prepare && !unsafe { crate::audiograph::prepare_graph_for_render(engine.lg_ptr.0) } {
+            return Err(io::Error::other("Project graph preparation failed after adding bounce taps"));
+        }
         let end_beat = engine
             .state
             .committed_arrangement()
@@ -69,17 +230,22 @@ impl PreparedExport {
         app.start_bounce_playback(options.selection.map(|(_, end)| end).unwrap_or(end_beat))
             .map_err(io::Error::other)?;
         let latency = unsafe { app.prepare_bounce_latency() }.map_err(io::Error::other)?;
+        let preroll_latency = if matches!(options.target, BounceTarget::Track { pre_fx: true, .. }) {
+            0
+        } else {
+            latency.mix_latency
+        };
         let plan = BouncePlan::new(
             engine.sample_rate,
             engine.block_size,
             engine.state.latest_scheduler_snapshot().transport.bpm,
             end_beat,
             options.selection,
-            latency.mix_latency,
+            preroll_latency,
             options.tail_seconds,
         )?;
         check_cancel_file(options, cancel)?;
-        Ok(Self { app, engine: owner, plan, latency })
+        Ok(Self { app, engine: owner, plan, latency, stems, capture_tap, dynamics })
     }
 
     pub(super) fn render(
@@ -90,10 +256,12 @@ impl PreparedExport {
         let engine = &self.engine.0;
         let plan = &self.plan;
         let latency = &self.latency;
+        let dynamics = &mut self.dynamics;
+        let capture_tap = &mut self.capture_tap;
         let source_end = plan.source_range().end;
         let mut renderer = OfflineAudioSession::new(engine, source_end).map_err(ExportError::preparation)?;
         let mut rows = VecDeque::<AudibleSongRowApplied>::new();
-        render_to_wav(
+        let summary = render_to_wav(
             plan,
             &options.destination,
             if options.replace {
@@ -104,6 +272,9 @@ impl PreparedExport {
             cancel,
             |start, output| {
                 check_cancel_file(options, cancel)?;
+                if let Some(tap) = capture_tap.as_deref_mut() {
+                    tap.clear();
+                }
                 renderer.render_block_with_controls(start, output, |frame| {
                     for notice in engine.state.drain_song_playback_notices() {
                         match notice {
@@ -134,10 +305,26 @@ impl PreparedExport {
                         )));
                     }
                     Ok(())
-                })
+                })?;
+                if let Some(tap) = capture_tap.as_deref() {
+                    let copied = tap.interleaved.len().min(output.len());
+                    output[..copied].copy_from_slice(&tap.interleaved[..copied]);
+                    if copied < output.len() {
+                        output[copied..].fill(0.0);
+                    }
+                }
+                for watch in dynamics.iter_mut() {
+                    watch.sample(engine.lg_ptr.0);
+                }
+                Ok(())
             },
             |update| progress(update),
-        )
+        )?;
+        drop(renderer);
+        if let Some(path) = &options.analysis_path {
+            write_stem_analysis(path, engine.sample_rate, &mut self.stems, &self.dynamics).map_err(ExportError::writing)?;
+        }
+        Ok(summary)
     }
 }
 
@@ -147,7 +334,9 @@ impl PreparedExport {
 /// project imports (its scratch, then the user's init.lisp imports) and
 /// publish every instance before playback starts. An instance whose kind
 /// still did not register fails the export rather than silently dropping
-/// its notes.
+/// its notes, unless its `def-kind` declares neither a `:sequencer` nor a
+/// `:generator`: a view-only kind (alez/mixer, which imports the factory UI
+/// modules this headless runtime cannot load) has no notes to drop.
 fn publish_instance_sequencers(app: &App, state: &Arc<SequencerState>) -> io::Result<()> {
     let any_unregistered = || {
         app.instances.list.iter().any(|instance| !kind_is_registered(&instance.kind))
@@ -178,6 +367,9 @@ fn publish_instance_sequencers(app: &App, state: &Arc<SequencerState>) -> io::Re
     app.publish_instance_sequencers();
     let missing: Vec<String> = app.instances.list.iter()
         .filter(|instance| !kind_is_registered(&instance.kind))
+        .filter(|instance| {
+            kind_may_play(&instance.kind)
+        })
         .map(|instance| format!("{} ({})", instance.label, instance.kind))
         .collect();
     if missing.is_empty() {

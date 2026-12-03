@@ -298,7 +298,8 @@ fn macro_edit(map: &Payload, app: &mut app::App, ctx: &mut LoopCtx<'_>) -> Resul
         }
         (None, other) => return Err(format!("a macro has no settable field {other}")),
     };
-    let script = ScriptEdit::begin(app, ctx, false);
+    let continuous = field == "value" && current.scene_slot.is_some();
+    let script = ScriptEdit::begin(app, ctx, continuous);
     let changed = script.apply(app, command);
     if changed {
         // As the macro commands do: a UI epoch resync.

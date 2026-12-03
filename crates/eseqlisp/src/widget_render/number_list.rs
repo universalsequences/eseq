@@ -86,29 +86,82 @@ fn format_value(value: f64, decimals: usize, signed: bool) -> String {
     }
 }
 
+/// Compact magnitude-aware formatting for mixed-scale parameter readouts
+/// (e.g. `0.37`, `-1.82`, `12.4`, `440`, `4.3k`, `18.5k`), keeping chips
+/// within ~5 characters while preserving precision on small ranges.
+fn format_compact_value(value: f64, signed: bool) -> String {
+    let abs = value.abs();
+    if abs < 0.005 {
+        return "0.00".to_string();
+    }
+    let sign = if value < 0.0 {
+        "-"
+    } else if signed {
+        "+"
+    } else {
+        ""
+    };
+    if abs >= 100_000.0 {
+        format!("{sign}{:.0}k", abs / 1_000.0)
+    } else if abs >= 1_000.0 {
+        let k = abs / 1_000.0;
+        let text = format!("{k:.1}");
+        let trimmed = text.strip_suffix(".0").unwrap_or(&text);
+        format!("{sign}{trimmed}k")
+    } else if abs >= 100.0 {
+        format!("{sign}{abs:.0}")
+    } else if abs >= 10.0 {
+        format!("{sign}{abs:.1}")
+    } else {
+        format!("{sign}{abs:.2}")
+    }
+}
+
+fn chip_colors(props: &HashMap<String, Value>) -> Vec<Option<Color>> {
+    let Some(Value::List(items)) = props.get("chip-colors") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|item| theme::parse_color_value(&item.borrow()))
+        .collect()
+}
+
 /// The chips that fit in `slots`: every value when they fit, otherwise the
 /// first `slots - 1` and a `…k` overflow chip at the loudest hidden level.
-fn chips(props: &HashMap<String, Value>, slots: usize) -> Vec<(String, f32)> {
+fn chips(props: &HashMap<String, Value>, slots: usize) -> Vec<(String, f32, Option<Color>)> {
     let decimals = get_f32_prop(props, "decimals", 0.0).round().clamp(0.0, 6.0) as usize;
     let signed = super::get_bool_prop(props, "signed", false);
+    let compact = super::get_bool_prop(props, "compact", false);
+    let fmt = |value: f64| {
+        if compact {
+            format_compact_value(value, signed)
+        } else {
+            format_value(value, decimals, signed)
+        }
+    };
     let values = live_values(props);
+    let colors = chip_colors(props);
+    let color_at = |idx: usize| colors.get(idx).copied().flatten();
     if slots == 0 {
         return Vec::new();
     }
     if values.len() <= slots {
         return values
             .iter()
-            .map(|(value, level)| (format_value(*value, decimals, signed), *level))
+            .enumerate()
+            .map(|(idx, (value, level))| (fmt(*value), *level, color_at(idx)))
             .collect();
     }
     let shown = slots - 1;
-    let mut chips: Vec<(String, f32)> = values[..shown]
+    let mut chips: Vec<(String, f32, Option<Color>)> = values[..shown]
         .iter()
-        .map(|(value, level)| (format_value(*value, decimals, signed), *level))
+        .enumerate()
+        .map(|(idx, (value, level))| (fmt(*value), *level, color_at(idx)))
         .collect();
     let hidden_level = values[shown..].iter().map(|(_, level)| *level).fold(0.0, f32::max);
     // Not `+k`: on a signed readout that reads as a value.
-    chips.push((format!("\u{2026}{}", values.len() - shown), hidden_level));
+    chips.push((format!("\u{2026}{}", values.len() - shown), hidden_level, None));
     chips
 }
 
@@ -126,7 +179,9 @@ fn fade_toward(fg: Color, under: Color, amount: f32) -> Color {
 fn chip_geometry(props: &HashMap<String, Value>, rect: Rect) -> (f32, f32, usize) {
     let chip_width = get_f32_prop(props, "chip-width", DEFAULT_CHIP_WIDTH).max(0.5);
     let gap = get_f32_prop(props, "gap", DEFAULT_GAP).max(0.0);
-    let slots = ((rect.width + gap) / (chip_width + gap)).floor().max(0.0) as usize;
+    let slots = (((rect.width + gap) / (chip_width + gap)) + 1e-4)
+        .floor()
+        .max(0.0) as usize;
     (chip_width, gap, slots)
 }
 
@@ -191,18 +246,21 @@ something is currently sounding. :values is a list of numbers (or float bindings
 :count (bindable) says how many of them are live, all of them when omitted. Each \
 chip is :chip-width cells wide (default 2.4) with :gap between (default 0.25), so \
 the layout never depends on the values; when more are live than fit, the last chip \
-reads \"…k\" for the k hidden ones. :decimals (default 0) formats them and :signed \
-true prefixes positives with +. :levels, a parallel list of 0..1, fades each chip \
-(e.g. by velocity) down to :min-alpha (default 0.2). It has no callbacks. Colours: \
-:chip-color for the chip, :color for the text; :corner-radius in pixels (default \
-4), :font-size. Without :width it is 10 cells wide and 1 tall. Example: \
-(number-list :values '(-12 0 7) :signed true :width 12)"
+reads \"…k\" for the k hidden ones. :decimals (default 0) formats them, :compact \
+true switches to magnitude-aware formatting (0.37, 12.4, 440, 4.3k) for mixed-scale \
+parameters, and :signed true prefixes positives with +. :levels, a parallel list \
+of 0..1, fades each chip (e.g. by velocity) down to :min-alpha (default 0.2). It \
+has no callbacks. Colours: :chip-color for the default chip fill, :chip-colors for \
+an optional parallel list of per-chip colours, :color for the text; :corner-radius \
+in pixels (default 4), :font-size. Without :width it is 10 cells wide and 1 tall. \
+Example: (number-list :values '(-12 0 7) :signed true :width 12)"
     }
 
     fn completion_props(&self) -> &'static [&'static str] {
         &[
-            "values", "count", "levels", "min-alpha", "decimals", "signed", "chip-width", "gap", "chip-color",
-            "color", "font-size", "corner-radius", "width", "height", "key",
+            "values", "count", "levels", "min-alpha", "decimals", "compact", "signed",
+            "chip-width", "gap", "chip-color", "chip-colors", "color", "font-size",
+            "corner-radius", "width", "height", "key",
         ]
     }
 
@@ -224,7 +282,7 @@ true prefixes positives with +. :levels, a parallel list of 0..1, fades each chi
         let (_, _, slots) = chip_geometry(props, rect);
         let text = chips(props, slots)
             .into_iter()
-            .map(|(label, _)| label)
+            .map(|(label, _, _)| label)
             .collect::<Vec<_>>()
             .join(" ");
         let fg = resolve_named_color(props, "color", theme::WIDGET_LABEL_FG());
@@ -247,15 +305,17 @@ true prefixes positives with +. :levels, a parallel list of 0..1, fades each chi
         let chips = chips(props, slots);
         let min_alpha = get_f32_prop(props, "min-alpha", 0.2).clamp(0.0, 1.0);
         let fg = resolve_named_color(props, "color", theme::WIDGET_LABEL_FG());
-        let chip_color = resolve_named_color(props, "chip-color", theme::WIDGET_SLIDER_TRACK());
+        let base_chip_color =
+            resolve_named_color(props, "chip-color", theme::WIDGET_SLIDER_TRACK());
         let font_size = get_f32_prop(props, "font-size", DEFAULT_FONT_SIZE);
         let radius_px = get_f32_prop(props, "corner-radius", 4.0);
         let text_row = node.rect.row + (node.rect.height - 1.0).max(0.0) * 0.5;
         let mut prims = Vec::with_capacity(chips.len() * 2);
-        for (idx, (text, level)) in chips.into_iter().enumerate() {
+        for (idx, (text, level, custom_color)) in chips.into_iter().enumerate() {
+            let chip_base = custom_color.unwrap_or(base_chip_color);
             let alpha = min_alpha + (1.0 - min_alpha) * level;
-            let text_color = fade_toward(fg, chip_color, alpha);
-            let chip_color = with_alpha(chip_color, alpha);
+            let text_color = fade_toward(fg, chip_base, alpha);
+            let chip_color = with_alpha(chip_base, alpha);
             let chip = Rect {
                 row: node.rect.row,
                 col: node.rect.col + idx as f32 * (chip_width + gap),
@@ -297,7 +357,7 @@ mod tests {
     }
 
     fn labels(props: &HashMap<String, Value>, slots: usize) -> Vec<String> {
-        chips(props, slots).into_iter().map(|(label, _)| label).collect()
+        chips(props, slots).into_iter().map(|(label, _, _)| label).collect()
     }
 
     #[test]
@@ -322,14 +382,54 @@ mod tests {
             ("values".to_string(), list(&[1.0, 2.0, 3.0, 4.0])),
             ("levels".to_string(), list(&[0.5, 2.0, 0.25, 0.75])),
         ]);
-        let levels: Vec<f32> = chips(&props, 3).into_iter().map(|(_, level)| level).collect();
+        let levels: Vec<f32> = chips(&props, 3).into_iter().map(|(_, level, _)| level).collect();
         assert_eq!(levels, vec![0.5, 1.0, 0.75]);
+    }
+
+    #[test]
+    fn per_chip_colors_map_by_index_and_overflow_uses_default() {
+        let colors = Value::List(vec![
+            Rc::new(RefCell::new(Value::String("#10b0a0".to_string()))),
+            Rc::new(RefCell::new(Value::String("#e09020".to_string()))),
+            Rc::new(RefCell::new(Value::String("#9060e0".to_string()))),
+            Rc::new(RefCell::new(Value::String("#e05060".to_string()))),
+        ]);
+        let props = HashMap::from([
+            ("values".to_string(), list(&[1.0, 2.0, 3.0, 4.0])),
+            ("chip-colors".to_string(), colors),
+        ]);
+        let result = chips(&props, 3);
+        assert!(result[0].2.is_some());
+        assert!(result[1].2.is_some());
+        assert_ne!(result[0].2, result[1].2);
+        assert!(result[2].2.is_none(), "overflow chip should fall back to :chip-color");
     }
 
     #[test]
     fn zero_never_carries_a_sign() {
         assert_eq!(format_value(0.0, 0, true), "0");
         assert_eq!(format_value(-0.2, 0, true), "0");
+    }
+
+    #[test]
+    fn compact_formats_mixed_magnitude_parameter_values() {
+        let props = HashMap::from([
+            (
+                "values".to_string(),
+                list(&[0.0, -0.001, 0.37, -1.82, 12.44, 440.2, 4280.0, 20000.0]),
+            ),
+            ("compact".to_string(), Value::Bool(true)),
+        ]);
+        assert_eq!(
+            labels(&props, 8),
+            vec!["0.00", "0.00", "0.37", "-1.82", "12.4", "440", "4.3k", "20k"]
+        );
+        let exact_rect = Rect { row: 0.0, col: 0.0, width: 14.2, height: 1.0 };
+        let exact_props = HashMap::from([
+            ("chip-width".to_string(), Value::Number(3.4)),
+            ("gap".to_string(), Value::Number(0.2)),
+        ]);
+        assert_eq!(chip_geometry(&exact_props, exact_rect).2, 4);
     }
 
     #[test]

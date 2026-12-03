@@ -39,19 +39,12 @@ pub(super) fn handle(
             match app.reload_custom_instrument_from_disk(track) {
                 Ok(instrument) => {
                     rescan_content_library(editor);
-                    let state = ctx.shared.state.clone();
                     sync_after_instrument_track_apply_with_selection(
                         app,
                         editor,
-                        &state,
+                        ctx.shared,
                         track,
-                        &current_track,
                         &mut *ctx.track_names,
-                        &ctx.shared.track_pan_ids,
-                        &ctx.shared.record_armed,
-                        &ctx.shared.accumulator_names,
-                        &ui_epoch,
-                        ctx.shared.lg_raw,
                         true,
                     );
                     editor.handle_host_event(HostEvent::Status(format!(

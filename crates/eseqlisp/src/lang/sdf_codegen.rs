@@ -7,6 +7,7 @@ use std::fmt::Write;
 mod arrays;
 mod geometry;
 mod mesh;
+mod shading;
 
 pub use arrays::{
     SDF_ARRAY_BASE_UNIFORM, SDF_ARRAY_HEADER_FLOATS, SDF_ARRAY_REV_UNIFORM,
@@ -126,6 +127,8 @@ struct ShaderEmitter {
     mesh: Option<mesh::MeshEmit>,
     /// A 2-D widget's array states (`arrays.rs`): name -> (slot, offset, len).
     arrays: HashMap<String, (usize, usize, usize)>,
+    /// Helper functions the shader calls (`shading.rs`), emitted before it.
+    helpers: Vec<shading::Helper>,
 }
 
 struct MaterialSpec<'a> {
@@ -206,6 +209,7 @@ impl ShaderEmitter {
             splicing: Vec::new(),
             mesh: None,
             arrays: HashMap::new(),
+            helpers: Vec::new(),
         }
     }
 
@@ -352,6 +356,10 @@ impl ShaderEmitter {
         if name == SLOT_COLOR_SYMBOL {
             return self.resolve_symbol("input-color");
         }
+        // `v.xy`: a component swizzle of a bound vector.
+        if let Some((base, suffix)) = self.split_swizzle(name) {
+            return format!("{}.{}", self.resolve_symbol(base), suffix);
+        }
         // Remap Lisp names to Metal-safe identifiers
         name.replace('-', "_")
     }
@@ -365,7 +373,13 @@ impl ShaderEmitter {
         if self.scopes.iter().any(|scope| scope.contains_key(name)) {
             return None;
         }
-        self.uniform_types.get(name).copied()
+        if let Some(type_name) = self.uniform_types.get(name) {
+            return Some(*type_name);
+        }
+        // A one-component swizzle is a float, the default (`None`).
+        self.split_swizzle(name)
+            .map(|(_, suffix)| shading::swizzle_type(suffix.len()))
+            .filter(|type_name| *type_name != "float")
     }
 
     /// Emit a color expression, widening a `float3` (an `:rgb` field such
@@ -434,6 +448,12 @@ impl ShaderEmitter {
                         Some("float4")
                     }
                     "let" | "do" => items.last().and_then(|expr| self.expr_type(expr)),
+                    "sdf/fold" => match items.get(2) {
+                        Some(Expression::List(acc_pair)) if acc_pair.len() == 2 => {
+                            self.expr_type(&acc_pair[1])
+                        }
+                        _ => None,
+                    },
                     "if" => items
                         .get(2)
                         .and_then(|expr| self.expr_type(expr))
@@ -453,7 +473,7 @@ impl ShaderEmitter {
                         .iter()
                         .filter_map(|expr| self.expr_type(expr))
                         .max_by_key(|type_name| vector_width(type_name)),
-                    _ => None,
+                    _ => self.shading_form_type(head, &items[1..]),
                 }
             }
             _ => None,
@@ -563,8 +583,11 @@ impl ShaderEmitter {
                     "sdf/stroke" => self.emit_sdf_stroke(args),
                     "sdf/ellipse" => self.emit_ellipse(args),
                     "sdf/stroke-px" => self.emit_pixel_stroke(args),
+                    "sdf/fold" => self.emit_sdf_fold(args),
 
-                    _ => Err(CodegenError::UnknownFunction(head.clone())),
+                    _ => self
+                        .emit_shading_form(head, args)
+                        .unwrap_or_else(|| Err(CodegenError::UnknownFunction(head.clone()))),
                 }
             }
 
@@ -1334,6 +1357,128 @@ impl ShaderEmitter {
         self.emit_body(args)
     }
 
+    /// Bounded loop over an integer range `0 .. min(count, max_iters)`:
+    /// `(sdf/fold (i count max-iters) (acc init-expr) step-expr)`
+    ///
+    /// Binds `i` as a `float` (so array indexing `(arr i)` and float math work
+    /// seamlessly) and mutates `acc` (any `float`/`float2`/`float3`/`float4`
+    /// inferred from `init-expr`) to the result of `step-expr` each iteration.
+    fn emit_sdf_fold(&mut self, args: &[Expression]) -> Result<String, CodegenError> {
+        const MAX_FOLD_ITERS: u32 = 256;
+        if args.len() != 3 {
+            return Err(CodegenError::UnsupportedExpression(
+                "sdf/fold requires ((i count max-iters) (acc init) step)".into(),
+            ));
+        }
+        let Expression::List(iter_spec) = &args[0] else {
+            return Err(CodegenError::UnsupportedExpression(
+                "sdf/fold iter spec must be (i count max-iters)".into(),
+            ));
+        };
+        if iter_spec.len() != 3 {
+            return Err(CodegenError::UnsupportedExpression(
+                "sdf/fold iter spec must be (i count max-iters)".into(),
+            ));
+        }
+        let Expression::Symbol(idx_name) = &iter_spec[0] else {
+            return Err(CodegenError::UnsupportedExpression(
+                "sdf/fold loop variable must be a symbol".into(),
+            ));
+        };
+        let Expression::Number(max_raw) = &iter_spec[2] else {
+            return Err(CodegenError::UnsupportedExpression(
+                "sdf/fold max-iters must be a positive integer literal".into(),
+            ));
+        };
+        if !max_raw.is_finite()
+            || *max_raw < 1.0
+            || max_raw.fract() != 0.0
+            || *max_raw > MAX_FOLD_ITERS as f64
+        {
+            return Err(CodegenError::UnsupportedExpression(format!(
+                "sdf/fold max-iters must be an integer in 1..={MAX_FOLD_ITERS}"
+            )));
+        }
+        let max_iters = *max_raw as u32;
+
+        let Expression::List(acc_spec) = &args[1] else {
+            return Err(CodegenError::UnsupportedExpression(
+                "sdf/fold accumulator spec must be (acc init)".into(),
+            ));
+        };
+        if acc_spec.len() != 2 {
+            return Err(CodegenError::UnsupportedExpression(
+                "sdf/fold accumulator spec must be (acc init)".into(),
+            ));
+        }
+        let Expression::Symbol(acc_name) = &acc_spec[0] else {
+            return Err(CodegenError::UnsupportedExpression(
+                "sdf/fold accumulator name must be a symbol".into(),
+            ));
+        };
+
+        let count_expr = self.emit_expr(&iter_spec[1])?;
+        let count_var = self.fresh_var();
+        let uint = self.uint_cast();
+        match self.language {
+            ShaderLanguage::Metal => self.statements.push(format!(
+                "uint {count_var} = min({uint}(max({count_expr}, 0.0)), {max_iters}u);"
+            )),
+            ShaderLanguage::Wgsl => self.statements.push(format!(
+                "let {count_var}: u32 = min({uint}(max({count_expr}, 0.0)), {max_iters}u);"
+            )),
+        }
+
+        let acc_type = self.expr_type(&acc_spec[1]).unwrap_or("float");
+        let init_val = self.emit_expr(&acc_spec[1])?;
+        let acc_var = self.fresh_var();
+        self.statements
+            .push(self.mutable_declaration(acc_type, &acc_var, &init_val));
+
+        let loop_var = self.fresh_var();
+        let idx_var = self.fresh_var();
+        match self.language {
+            ShaderLanguage::Metal => {
+                self.statements.push(format!(
+                    "for (uint {loop_var} = 0u; {loop_var} < {max_iters}u; {loop_var}++) {{"
+                ));
+                self.statements
+                    .push(format!("if ({loop_var} >= {count_var}) {{ break; }}"));
+                self.statements
+                    .push(format!("float {idx_var} = float({loop_var});"));
+            }
+            ShaderLanguage::Wgsl => {
+                self.statements.push(format!(
+                    "for (var {loop_var}: u32 = 0u; {loop_var} < {max_iters}u; {loop_var} = {loop_var} + 1u) {{"
+                ));
+                self.statements
+                    .push(format!("if ({loop_var} >= {count_var}) {{ break; }}"));
+                self.statements
+                    .push(format!("let {idx_var}: f32 = f32({loop_var});"));
+            }
+        }
+
+        let mut scope = HashMap::new();
+        scope.insert(idx_name.clone(), idx_var);
+        scope.insert(acc_name.clone(), acc_var.clone());
+        self.scopes.push(scope);
+
+        let mut type_scope = HashMap::new();
+        if acc_type != "float" {
+            type_scope.insert(acc_name.clone(), acc_type);
+        }
+        self.type_scopes.push(type_scope);
+
+        let step_val = self.emit_expr(&args[2])?;
+        self.statements.push(format!("{acc_var} = {step_val};"));
+        self.statements.push("}".to_string());
+
+        self.scopes.pop();
+        self.type_scopes.pop();
+
+        Ok(acc_var)
+    }
+
     fn emit_body(&mut self, exprs: &[Expression]) -> Result<String, CodegenError> {
         if exprs.is_empty() {
             return Ok("0.0".to_string());
@@ -1492,6 +1637,12 @@ fn returns_float4_with<'a>(expr: &'a Expression, scope: &mut Vec<(&'a str, bool)
                     returns
                 }
                 "do" => items.last().is_some_and(|body| returns_float4_with(body, scope)),
+                "sdf/fold" => match items.get(2) {
+                    Some(Expression::List(acc_pair)) if acc_pair.len() == 2 => {
+                        returns_float4_with(&acc_pair[1], scope)
+                    }
+                    _ => false,
+                },
                 // As `expr_type`: the then branch or the else, the first
                 // operand or (for `mix`) the second.
                 "if" => items.iter().skip(2).take(2).any(|branch| returns_float4_with(branch, scope)),
@@ -1500,6 +1651,7 @@ fn returns_float4_with<'a>(expr: &'a Expression, scope: &mut Vec<(&'a str, bool)
                 "+" | "-" | "*" | "/" => {
                     items.get(1).is_some_and(|first| returns_float4_with(first, scope))
                 }
+                head if shading::is_color_form(head) => true,
                 _ => false,
             }
         }
@@ -1700,6 +1852,28 @@ pub fn walk_free_symbols(
                 scopes.pop();
                 return;
             }
+            if let Some(Expression::Symbol(head)) = items.first()
+                && head == "sdf/fold"
+                && items.len() == 4
+                && let Expression::List(iter_spec) = &items[1]
+                && iter_spec.len() == 3
+                && let Expression::List(acc_spec) = &items[2]
+                && acc_spec.len() == 2
+            {
+                walk_free_symbols(&iter_spec[1], scopes, visit);
+                walk_free_symbols(&acc_spec[1], scopes, visit);
+                let mut scope = HashSet::new();
+                if let Expression::Symbol(idx_name) = &iter_spec[0] {
+                    scope.insert(idx_name.clone());
+                }
+                if let Expression::Symbol(acc_name) = &acc_spec[0] {
+                    scope.insert(acc_name.clone());
+                }
+                scopes.push(scope);
+                walk_free_symbols(&items[3], scopes, visit);
+                scopes.pop();
+                return;
+            }
 
             for arg in items.iter().skip(1) {
                 walk_free_symbols(arg, scopes, visit);
@@ -1875,6 +2049,7 @@ fn compile_sdf_to_metal_full(
     let region_count = emitter.next_region_id;
 
     let mut shader = String::with_capacity(2048);
+    shader.push_str(&shading::helper_sources(&emitter.helpers, ShaderLanguage::Metal));
     if arrays.is_empty() {
         writeln!(shader, "fragment float4 widget_frag(WidgetVaryings in [[stage_in]])").unwrap();
     } else {
@@ -2048,6 +2223,7 @@ fn compile_sdf_to_wgsl_full(
     if !arrays.is_empty() {
         shader.push_str(arrays::SDF_ARRAYS_WGSL_BINDING);
     }
+    shader.push_str(&shading::helper_sources(&emitter.helpers, ShaderLanguage::Wgsl));
     writeln!(
         shader,
         "@fragment\nfn widget_frag(input: WidgetVaryings) -> @location(0) vec4<f32> {{"
@@ -2929,6 +3105,107 @@ mod tests {
         }
     }
 
+    /// Compile `fragment_source` onto the widget preamble with the real
+    /// Metal compiler, as the backend does. Skips on a machine with no
+    /// Metal device.
+    #[cfg(target_os = "macos")]
+    fn assert_valid_msl(fragment_source: &str) {
+        use objc2_foundation::NSString;
+        use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
+        let Some(device) = MTLCreateSystemDefaultDevice() else { return };
+        let source = format!(
+            "{}\n{}\n{}",
+            crate::ui::metal_backend::WIDGET_SHADER_PREAMBLE,
+            crate::ui::metal_backend::DEFAULT_WIDGET_VERTEX_SHADER,
+            fragment_source
+        );
+        device
+            .newLibraryWithSource_options_error(&NSString::from_str(&source), None)
+            .unwrap_or_else(|error| panic!("MSL compile failed: {error:?}\n\n{source}"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn assert_valid_msl(_fragment_source: &str) {}
+
+    #[test]
+    fn procedural_shading_forms_compile_for_both_backends() {
+        let state = vec!["orb-x".to_string(), "orb-y".to_string()];
+        for source in [
+            // Swizzles of let-bound vectors, including a swizzle of a swizzle.
+            "(let ((p (vec3 x y 0.5)) (q p.xy)) (rgba q.x q.y p.z 1))",
+            "(let ((c (rgba 0.2 0.4 0.6 1))) (rgba c.b c.g c.r c.a))",
+            "(let ((v (vec4 x y 1 2)) (w v.zw)) (rgba w.x w.y 0 1))",
+            // Extra intrinsics.
+            "(rgba (acos (clamp x -1 1)) (step 0.5 y) (sign x) 1)",
+            "(rgba (distance (vec2 x y) (vec2 0.1 0.2)) (atan x) (tan 0.3) 1)",
+            "(rgba (floor-mod (- x) 0.3) (log (+ 2 y)) (asin 0.2) 1)",
+            // Noise, also fed from a uniform-derived vector.
+            "(let ((n (perlin (vec3 (* x 4) (* y 4) (+ itime orb-x))))) (rgba n n n 1))",
+            // HSL shifts of literals, theme colours and computed colours.
+            "(hue-shift (rgba 0.07 0.59 0.14 1) (* orb-y 0.3))",
+            "(light-shift :white -0.2)",
+            "(saturate-by (hue-shift (light-shift (rgba 0.5 0.4 1 1) -0.05) 0.01) 0.5)",
+            "(let ((c (light-shift (rgba 0.9 0.86 1 1) (perlin (vec3 x y 0))))) (mix c (rgba 0 0 0 1) 0.5))",
+            // Inside a fill's material.
+            "(sdf/fill (sdf/circle 0.5) (material :color (hue-shift :white (perlin (vec3 x y itime)))))",
+        ] {
+            let expr = expand_sdf(source);
+            let metal = compile_sdf_to_metal_with_state(&expr, &state)
+                .unwrap_or_else(|error| panic!("{source}: {error:?}"));
+            let wgsl = compile_sdf_to_wgsl_with_state(&expr, &state)
+                .unwrap_or_else(|error| panic!("{source}: {error:?}"));
+            assert_valid_msl(&metal.shader_source);
+            assert_valid_wgsl(&wgsl.shader_source);
+        }
+    }
+
+    #[test]
+    fn shading_helpers_are_emitted_once_and_only_when_used() {
+        let plain = compile_sdf_to_metal(&expand_sdf("(rgba x y 0 1)")).unwrap();
+        assert!(!plain.shader_source.contains("eseq_perlin3"));
+        assert!(!plain.shader_source.contains("eseq_hue_shift"));
+
+        let both = expand_sdf(
+            "(let ((a (perlin (vec3 x y 0))) (b (perlin (vec3 y x 1)))) (hue-shift (light-shift (rgba a b 0 1) 0.1) 0.2))",
+        );
+        for shader in [
+            compile_sdf_to_metal(&both).unwrap().shader_source,
+            compile_sdf_to_wgsl(&both).unwrap().shader_source,
+        ] {
+            for helper in ["eseq_perlin3(", "eseq_hue_shift(", "eseq_light_shift(", "eseq_floor_mod3("] {
+                // A definition is the line whose first call-paren follows the
+                // helper's name and that has a body.
+                let name = helper.trim_end_matches('(');
+                let defined = shader.lines().filter(|line| {
+                    let line = line.trim();
+                    line.contains('{')
+                        && line.split('(').next().is_some_and(|head| head.ends_with(&format!(" {name}")))
+                }).count();
+                assert_eq!(defined, 1, "{helper} defined {defined} times in\n{shader}");
+            }
+        }
+    }
+
+    #[test]
+    fn swizzle_resolves_to_the_bound_variable_not_the_lisp_name() {
+        let (statements, result) = macro_to_metal("(let ((p (vec2 x y))) (+ p.x p.y))");
+        let bound = statements.iter().find(|line| line.contains("float2(x, y)")).expect("p bound");
+        let var = bound.split_whitespace().nth(1).unwrap();
+        assert_eq!(result, format!("({var}.x + {var}.y)"));
+        // A dotted name that is not a swizzle of anything bound stays as is.
+        let (_, result) = macro_to_metal("(+ step.active 1)");
+        assert_eq!(result, "(step.active + 1.0)");
+    }
+
+    #[test]
+    fn swizzle_types_flow_into_vector_arithmetic() {
+        let state: Vec<String> = Vec::new();
+        let expr = expand_sdf("(let ((c (rgba 0.1 0.2 0.3 1)) (rgb (* c.rgb 0.5))) (rgba rgb.x rgb.y rgb.z 1))");
+        let wgsl = compile_sdf_to_wgsl_with_state(&expr, &state).unwrap();
+        assert!(wgsl.shader_source.contains("vec3<f32>"), "{}", wgsl.shader_source);
+        assert_valid_wgsl(&wgsl.shader_source);
+    }
+
     #[test]
     fn ellipse_pixel_stroke_rejects_wrong_arity() {
         for source in ["(sdf/ellipse 1)", "(sdf/ellipse 1 2 3)",
@@ -3404,5 +3681,48 @@ mod tests {
         let output = compile_sdf_to_metal(&expr).unwrap();
         assert!(output.shader_source.contains("float itime = in.itime;"));
         assert!(output.shader_source.contains("sin(itime)"));
+    }
+
+    #[test]
+    fn sdf_fold_emits_bounded_loop_for_metal_and_wgsl_with_arrays() {
+        let expr = expand_sdf(
+            "(let ((acc (sdf/fold (i (size pts) 16) (best (vec4 0.0 0.0 0.0 0.0))
+                          (let ((px (pts i))
+                                (d (length (vec2 (- x px) y)))
+                                (g (exp (* -20.0 d))))
+                            (+ best (rgba g (* 0.5 g) 0.0 g))))))
+               (rgba acc.r acc.g acc.b 1.0))",
+        );
+        let states = [
+            "sdf-array-base".to_string(),
+            "sdf-array-rev".to_string(),
+        ];
+        let arrays = [MeshArrayState {
+            name: "pts".to_string(),
+            len: 16,
+        }];
+        let metal = compile_sdf_to_metal_with_arrays(
+            &expr,
+            &states,
+            &arrays,
+            SdfShaderOptions::default(),
+        )
+        .unwrap()
+        .shader_source;
+        assert!(metal.contains("for (uint "), "{metal}");
+        assert!(metal.contains("< 16u;"), "{metal}");
+        assert!(metal.contains("sdf_arrays["), "{metal}");
+
+        let wgsl = compile_sdf_to_wgsl_with_arrays(
+            &expr,
+            &states,
+            &arrays,
+            SdfShaderOptions::default(),
+        )
+        .unwrap()
+        .shader_source;
+        assert!(wgsl.contains("for (var "), "{wgsl}");
+        assert!(wgsl.contains("< 16u;"), "{wgsl}");
+        assert_valid_wgsl(&wgsl);
     }
 }

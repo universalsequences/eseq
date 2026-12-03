@@ -123,6 +123,9 @@ pub(crate) fn create_editor_with_root(
         .join()
         .map_err(|_| "custom UI source build panicked".to_string())?
         .load(&mut editor);
+    editor.set_pathless_save_handler(Some(
+        crate::host_commands::new_file::SAVE_HANDLER.to_string(),
+    ));
     push_project_scratch_to_named_buffer(&mut editor, &app);
     load_user_init(&mut editor, user_init_path.as_deref());
     if root == UiRoot::Distro {

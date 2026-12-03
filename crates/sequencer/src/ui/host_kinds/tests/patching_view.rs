@@ -137,6 +137,8 @@ fn the_project_mapping_table_reads_mappings_and_edits_them_through_their_setters
     let ensure = app::AppCommand::MacroEnsure {
         key: "delay-push".to_string(),
         name: "Delay Push".to_string(),
+        owner_instance_id: None,
+        scene_slot: None,
     };
     app::apply_command(&mut h.app, ensure);
     let id = h.app.macro_engine.macros()[0].id;
@@ -150,7 +152,7 @@ fn the_project_mapping_table_reads_mappings_and_edits_them_through_their_setters
         &mut h.app,
         app::AppCommand::MacroMapParam {
             id,
-            track: 0,
+            scope: sequencer::macro_engine::ParamScope::Track(0),
             target,
         },
     );
@@ -262,6 +264,8 @@ fn player_controls_resolve_a_scripted_macro_by_key_and_bind_its_value() {
     let ensure = app::AppCommand::MacroEnsure {
         key: "player/delay-push".to_string(),
         name: "Delay Push".to_string(),
+        owner_instance_id: None,
+        scene_slot: None,
     };
     app::apply_command(&mut h.app, ensure);
     h.sync();

@@ -2,12 +2,13 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eseqlisp::vm::Value;
 
-use sequencer::sample_db::{SampleDb, SampleRow, SampleSort, TagFacet};
+use sequencer::sample_db::{BrowserSampleRow, SampleDb, SampleRow, SampleSort, TagFacet};
 use sequencer::app;
 
 use super::current_custom_instrument_name;
@@ -34,6 +35,14 @@ pub(crate) struct InstrumentTreeNode {
     /// the tree unless favorited (instrument-versioning spec §Deprecation).
     deprecated: bool,
     children: Vec<InstrumentTreeNode>,
+}
+
+#[derive(Clone)]
+pub(crate) struct EffectTreeNode {
+    label: String,
+    name: Option<String>,
+    folder: Option<String>,
+    children: Vec<EffectTreeNode>,
 }
 
 #[derive(Clone)]
@@ -269,8 +278,9 @@ pub(crate) fn source_listing_value(
     query: &str,
     tags: &[&str],
     origins: &[&str],
+    sort: sequencer::sample_db::SourceSort,
 ) -> rusqlite::Result<Value> {
-    let listings = db.list_sources_matching(kind, tags, origins, Some(query))?;
+    let listings = db.list_sources_matching(kind, tags, origins, Some(query), sort)?;
     Ok(list_value(listings.iter().map(|listing| {
         let Value::Map(mut source) = source_value(db, &listing.source) else {
             unreachable!("source_value builds a map");
@@ -289,7 +299,30 @@ fn sample_origin_is_a_source(origin: &str) -> bool {
     !matches!(origin, "user" | "factory" | sequencer::package_samples::FACTORY_SAMPLES_ORIGIN)
 }
 
+fn current_track_palette_rgb() -> Vec<[f32; 3]> {
+    sequencer::track_color::TRACK_COLOR_PALETTE
+        .iter()
+        .map(|color| crate::state_values::themed_track_rgb([color.r, color.g, color.b]))
+        .collect()
+}
+
+fn sample_color_rgb_value(palette: &[[f32; 3]], color: u8) -> Option<Value> {
+    let [r, g, b] = *palette.get(usize::from(color))?;
+    Some(eseqlisp::vm::tagged_list(
+        "rgb",
+        vec![Value::Number(r as f64), Value::Number(g as f64), Value::Number(b as f64)],
+    ))
+}
+
 pub(crate) fn sample_tree_nodes_to_value(items: &[SampleTreeNode]) -> Value {
+    sample_tree_nodes_to_value_with_colors(items, &[], |_| None)
+}
+
+fn sample_tree_nodes_to_value_with_colors(
+    items: &[SampleTreeNode],
+    palette: &[[f32; 3]],
+    color_for_path: impl Fn(&str) -> Option<u8> + Copy,
+) -> Value {
     Value::List(
         items
             .iter()
@@ -299,17 +332,37 @@ pub(crate) fn sample_tree_nodes_to_value(items: &[SampleTreeNode]) -> Value {
                     "label".to_string(),
                     Rc::new(RefCell::new(Value::String(item.label.clone()))),
                 );
-                // Category groups read as folders; sample leaves get the
-                // waveform glyph so search results are not bare text.
-                let icon = if item.children.is_empty() { "waveform" } else { "folder" };
-                map.insert(
-                    "icon".to_string(),
-                    Rc::new(RefCell::new(Value::Keyword(icon.to_string()))),
-                );
+                let collection = item
+                    .children
+                    .is_empty()
+                    .then(|| item.path.as_deref().and_then(color_for_path))
+                    .flatten();
+                let swatch = collection.and_then(|color| sample_color_rgb_value(palette, color));
+                if let Some(swatch) = swatch {
+                    map.insert("swatch".to_string(), Rc::new(RefCell::new(swatch)));
+                } else {
+                    // Category groups read as folders; sample leaves get the
+                    // waveform glyph so search results are not bare text.
+                    let icon = if item.children.is_empty() { "waveform" } else { "folder" };
+                    map.insert(
+                        "icon".to_string(),
+                        Rc::new(RefCell::new(Value::Keyword(icon.to_string()))),
+                    );
+                }
+                if item.children.is_empty() {
+                    map.insert(
+                        "collection".to_string(),
+                        Rc::new(RefCell::new(Value::Number(collection.map_or(-1.0, f64::from)))),
+                    );
+                }
                 if !item.children.is_empty() {
                     map.insert(
                         "children".to_string(),
-                        Rc::new(RefCell::new(sample_tree_nodes_to_value(&item.children))),
+                        Rc::new(RefCell::new(sample_tree_nodes_to_value_with_colors(
+                            &item.children,
+                            palette,
+                            color_for_path,
+                        ))),
                     );
                 }
                 if !item.available {
@@ -336,6 +389,97 @@ pub(crate) fn sample_tree_nodes_to_value(items: &[SampleTreeNode]) -> Value {
             })
             .collect(),
     )
+}
+
+fn sample_path_hash(path: &str) -> Option<&str> {
+    Path::new(path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| sequencer::sample_db::is_content_hash(stem))
+}
+
+fn sample_path_exists(db: &SampleDb, path: &str) -> bool {
+    if let Some(hash) = sample_path_hash(path) {
+        if db.contains_sample(hash).unwrap_or(false) {
+            return true;
+        }
+    }
+    sequencer::app_paths::resolve_sample_ref(Path::new(path)).exists()
+}
+
+fn collection_sample_colors_from(db: &SampleDb, entries: &[(String, u8)]) -> Vec<u8> {
+    let mut colors: Vec<u8> = entries
+        .iter()
+        .filter(|(path, _)| sample_path_exists(db, path))
+        .map(|(_, color)| *color)
+        .collect();
+    colors.sort_unstable();
+    colors.dedup();
+    colors
+}
+
+/// Track-palette color indices that hold at least one collected sample.
+pub(crate) fn collection_sample_colors(db: &SampleDb) -> Vec<u8> {
+    let entries = super::collections::entries_with_prefix("sample:");
+    collection_sample_colors_from(db, &entries)
+}
+
+fn collection_sample_nodes_from(
+    db: &SampleDb,
+    paths: &[String],
+    query: &str,
+) -> Vec<SampleTreeNode> {
+    let query_lower = query.trim().to_lowercase();
+    let mut nodes: Vec<SampleTreeNode> = paths
+        .iter()
+        .filter_map(|path| {
+            let (label, available) = if let Some(hash) = sample_path_hash(path) {
+                if !db.contains_sample(hash).unwrap_or(false) {
+                    return None;
+                }
+                let label = db
+                    .title_for_hash(hash)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| hash.to_string());
+                let available = sequencer::app_paths::resolve_sample_ref(Path::new(path)).exists();
+                (label, available)
+            } else {
+                let resolved = sequencer::app_paths::resolve_sample_ref(Path::new(path));
+                if !resolved.exists() {
+                    return None;
+                }
+                let label = Path::new(path)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .filter(|stem| !stem.is_empty())
+                    .unwrap_or(path)
+                    .to_string();
+                (label, true)
+            };
+            let label_lower = label.to_lowercase();
+            if !query_lower.is_empty() && !label_lower.contains(&query_lower) {
+                return None;
+            }
+            Some(SampleTreeNode {
+                label,
+                label_lower,
+                path: Some(path.clone()),
+                origins: Vec::new(),
+                available,
+                children: Vec::new(),
+            })
+        })
+        .collect();
+    nodes.sort_by(|a, b| a.label_lower.cmp(&b.label_lower).then_with(|| a.path.cmp(&b.path)));
+    nodes
+}
+
+/// Samples assigned to colored collection `color`, filtered by `query`,
+/// keeping their waveform icons (the collection tab itself carries the color).
+pub(crate) fn collection_sample_nodes(db: &SampleDb, color: u8, query: &str) -> Vec<SampleTreeNode> {
+    let paths = super::collections::keys_for_prefix_and_color("sample:", color);
+    collection_sample_nodes_from(db, &paths, query)
 }
 
 pub(crate) fn build_sample_tree_nodes_from_db(
@@ -408,7 +552,7 @@ struct SampleBrowserData {
 }
 
 impl SampleBrowserData {
-    fn into_value(self) -> Value {
+    fn to_value(&self, palette: &[[f32; 3]]) -> Value {
         map_value([
             ("tags", tag_facets_to_value(&self.tags)),
             ("origins", list_value(self.origins.iter().map(|origin| map_value([
@@ -431,8 +575,19 @@ impl SampleBrowserData {
                 ("count", Value::Number(pack.count as f64)),
                 ("selected", Value::Bool(pack.selected)),
             ])))),
-            ("items", sample_tree_nodes_to_value(&self.items)),
+            (
+                "items",
+                sample_tree_nodes_to_value_with_colors(&self.items, palette, |path| {
+                    super::collections::color_of(&format!("sample:{path}"))
+                }),
+            ),
+            ("loading", Value::Bool(false)),
         ])
+    }
+
+    fn into_value(self) -> Value {
+        let palette = current_track_palette_rgb();
+        self.to_value(&palette)
     }
 }
 
@@ -459,14 +614,14 @@ fn query_sample_browser(
     };
     // Unfiltered, the list is the whole library (up to the cap) in the
     // chosen order, so "newest first" answers "what did I just import".
-    let rows = db.query_samples_for_browser_sorted(
+    let rows = db.query_browser_rows_sorted(
         selected_tags,
         selected_origins,
         (!query.is_empty()).then_some(query),
         SAMPLE_BROWSER_MAX_RESULTS,
         sort,
     )?;
-    let items = sample_rows_to_flat_nodes(rows, sort);
+    let items = browser_rows_to_flat_nodes(rows, sort);
     let selected_origin_names: HashSet<_> = selected_origins
         .iter()
         .map(|origin| origin.to_lowercase())
@@ -549,7 +704,12 @@ pub(crate) struct DebouncedSampleBrowser {
     last_requested: Option<SampleBrowserRequest>,
     generation: u64,
     pending: bool,
+    has_loaded: bool,
+    cached_data: Option<SampleBrowserData>,
+    cached_collections_epoch: u64,
+    cached_palette: Vec<[f32; 3]>,
     cached_value: Value,
+    waker: Arc<Mutex<Option<eseqlisp::backend::EventLoopWaker>>>,
     requests: Sender<SampleBrowserWork>,
     results: Receiver<(u64, Result<SampleBrowserData, String>)>,
 }
@@ -583,6 +743,16 @@ pub(crate) fn register_sample_browser_native(
     });
 }
 
+fn notify_sample_browser_generation(editor: &mut eseqlisp::Editor, generation: u64) {
+    // Notify every reader, including the embedded learning-target browser.
+    // A direct refresh of *samples* alone would leave other consumers stale.
+    let runtime = editor.runtime_mut();
+    runtime.set_reactive("SAMPLE_BROWSER", "generation", Value::Number(generation as f64));
+    runtime.run_reactive_cycle();
+    editor.refresh_runtime_side_effects();
+    editor.mark_needs_redraw();
+}
+
 pub(crate) fn publish_sample_browser_results(
     editor: &mut eseqlisp::Editor,
     browser: &RefCell<DebouncedSampleBrowser>,
@@ -592,13 +762,23 @@ pub(crate) fn publish_sample_browser_results(
         if !browser.poll_ready()? { return Ok(false); }
         browser.generation
     };
-    // Notify every reader, including the embedded learning-target browser.
-    // A direct refresh of *samples* alone would leave other consumers stale.
-    let runtime = editor.runtime_mut();
-    runtime.set_reactive("SAMPLE_BROWSER", "generation", Value::Number(generation as f64));
-    runtime.run_reactive_cycle();
-    editor.refresh_runtime_side_effects();
-    editor.mark_needs_redraw();
+    notify_sample_browser_generation(editor, generation);
+    Ok(true)
+}
+
+/// Wait up to `timeout` for the initial startup query to land so Frame 1
+/// renders the populated sample browser instead of an empty placeholder.
+pub(crate) fn settle_initial_sample_browser(
+    editor: &mut eseqlisp::Editor,
+    browser: &RefCell<DebouncedSampleBrowser>,
+    timeout: Duration,
+) -> Result<bool, String> {
+    let generation = {
+        let mut browser = browser.borrow_mut();
+        if !browser.wait_initial_ready(timeout)? { return Ok(false); }
+        browser.generation
+    };
+    notify_sample_browser_generation(editor, generation);
     Ok(true)
 }
 
@@ -618,6 +798,8 @@ impl DebouncedSampleBrowser {
     ) -> Self {
         let (requests, receiver) = mpsc::channel::<SampleBrowserWork>();
         let (sender, results) = mpsc::channel();
+        let waker: Arc<Mutex<Option<eseqlisp::backend::EventLoopWaker>>> = Arc::new(Mutex::new(None));
+        let worker_waker = Arc::clone(&waker);
         std::thread::Builder::new().name("sample-browser".to_string()).spawn(move || {
             while let Ok(mut work) = receiver.recv() {
                 // Coalesce edits before starting SQL. Edits arriving during a
@@ -631,6 +813,9 @@ impl DebouncedSampleBrowser {
                 }
                 let result = query(&work.request);
                 if sender.send((work.generation, result)).is_err() { return; }
+                if let Some(waker) = worker_waker.lock().unwrap().as_ref() {
+                    waker.wake();
+                }
             }
         }).expect("start sample browser query worker");
         Self {
@@ -638,10 +823,27 @@ impl DebouncedSampleBrowser {
             last_requested: None,
             generation: 0,
             pending: false,
+            has_loaded: false,
+            cached_data: None,
+            cached_collections_epoch: 0,
+            cached_palette: Vec::new(),
             cached_value: empty_sample_browser_value(),
+            waker,
             requests,
             results,
         }
+    }
+
+    /// Enqueue the default unfiltered listing immediately so the worker runs
+    /// in parallel with Lisp UI and renderer startup.
+    pub(crate) fn prefetch_default(&mut self) {
+        let _ = self.query_at("", &[], &[], SampleSort::default(), Instant::now());
+    }
+
+    /// Wake the host event loop the instant a background query completes
+    /// instead of waiting for the next idle poll tick.
+    pub(crate) fn set_waker(&self, waker: Option<eseqlisp::backend::EventLoopWaker>) {
+        *self.waker.lock().unwrap() = waker;
     }
 
     pub(crate) fn query(&mut self, query: &str, selected_tags: &[&str]) -> Result<Value, String> {
@@ -667,12 +869,35 @@ impl DebouncedSampleBrowser {
         self.query_at(query, selected_tags, selected_origins, sort, Instant::now())
     }
 
+    fn store_data(&mut self, data: SampleBrowserData) {
+        let epoch = super::collections::epoch();
+        let palette = current_track_palette_rgb();
+        self.cached_value = data.to_value(&palette);
+        self.cached_collections_epoch = epoch;
+        self.cached_palette = palette;
+        self.cached_data = Some(data);
+        self.has_loaded = true;
+    }
+
+    fn refresh_cached_collections(&mut self) {
+        let Some(data) = self.cached_data.as_ref() else {
+            return;
+        };
+        let epoch = super::collections::epoch();
+        let palette = current_track_palette_rgb();
+        if epoch != self.cached_collections_epoch || palette != self.cached_palette {
+            self.cached_value = data.to_value(&palette);
+            self.cached_collections_epoch = epoch;
+            self.cached_palette = palette;
+        }
+    }
+
     pub(crate) fn poll_ready(&mut self) -> Result<bool, String> {
         loop {
             match self.results.try_recv() {
                 Ok((generation, result)) if generation == self.generation => {
                     self.pending = false;
-                    self.cached_value = result?.into_value();
+                    self.store_data(result?);
                     return Ok(true);
                 }
                 Ok(_) => continue,
@@ -680,6 +905,35 @@ impl DebouncedSampleBrowser {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     let pending = std::mem::replace(&mut self.pending, false);
                     return if pending { Err("sample browser worker stopped".to_string()) } else { Ok(false) };
+                }
+            }
+        }
+    }
+
+    pub(crate) fn wait_initial_ready(&mut self, timeout: Duration) -> Result<bool, String> {
+        if self.has_loaded || !self.pending {
+            return Ok(false);
+        }
+        if self.poll_ready()? {
+            return Ok(true);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            match self.results.recv_timeout(remaining) {
+                Ok((generation, result)) if generation == self.generation => {
+                    self.pending = false;
+                    self.store_data(result?);
+                    return Ok(true);
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(false),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.pending = false;
+                    return Err("sample browser worker stopped".to_string());
                 }
             }
         }
@@ -708,7 +962,11 @@ impl DebouncedSampleBrowser {
             self.last_requested = Some(request);
             self.pending = true;
         }
-        Ok(self.cached_value.deep_clone())
+        self.refresh_cached_collections();
+        // `cached_value` is immutable query output; shallow-cloning preserves
+        // Rc cell identities so downstream widget caches (e.g. tree ROW_CACHE)
+        // hit instead of re-flattening 2,000 rows on every reactive render.
+        Ok(self.cached_value.clone())
     }
 }
 
@@ -716,15 +974,19 @@ fn empty_sample_browser_value() -> Value {
     map_value([
         ("tags", Value::List(vec![])),
         ("origins", Value::List(vec![])),
+        ("packs", Value::List(vec![])),
         ("items", Value::List(vec![])),
+        ("loading", Value::Bool(true)),
     ])
 }
 
 fn default_sample_tag_facets(db: &SampleDb, max_tags: usize) -> rusqlite::Result<Vec<TagFacet>> {
-    let global = db.adjacent_tags(&[], None, 256)?;
-    let mut by_name: HashMap<String, TagFacet> = global
-        .iter()
-        .cloned()
+    // Fast path: fetch counts only for the curated default tags using the
+    // `tags(name)` index. Only scan the full tag table if fewer than `max_tags`
+    // default tags exist in the library.
+    let curated = db.tag_facets_for_names(DEFAULT_SAMPLE_BROWSER_TAGS)?;
+    let mut by_name: HashMap<String, TagFacet> = curated
+        .into_iter()
         .map(|facet| (facet.name.to_lowercase(), facet))
         .collect();
     let mut tags = Vec::new();
@@ -736,6 +998,7 @@ fn default_sample_tag_facets(db: &SampleDb, max_tags: usize) -> rusqlite::Result
             return Ok(tags);
         }
     }
+    let global = db.adjacent_tags(&[], None, 256)?;
     for facet in global {
         if tags
             .iter()
@@ -768,15 +1031,38 @@ const DEFAULT_SAMPLE_BROWSER_TAGS: &[&str] = &[
 
 /// The browser's flat list. Rows arrive in `sort` order from SQL; by name
 /// they are ordered again on the cleaned display title, which is what shows.
-fn sample_rows_to_flat_nodes(rows: Vec<SampleRow>, sort: SampleSort) -> Vec<SampleTreeNode> {
+fn browser_rows_to_flat_nodes(rows: Vec<BrowserSampleRow>, sort: SampleSort) -> Vec<SampleTreeNode> {
+    let mut nodes: Vec<SampleTreeNode> = rows
+        .into_iter()
+        .map(|row| {
+            let label = row
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&row.hash)
+                .to_string();
+            SampleTreeNode {
+                label_lower: label.to_lowercase(),
+                label,
+                path: Some(format!("samples/{}.wav", row.hash)),
+                origins: row.origins,
+                available: row.available,
+                children: Vec::new(),
+            }
+        })
+        .collect();
     if sort.by_name() {
-        let mut nodes = sample_rows_to_tree_nodes(rows, false);
+        nodes.sort_by(|a, b| {
+            a.label_lower
+                .cmp(&b.label_lower)
+                .then_with(|| a.path.cmp(&b.path))
+        });
         if sort == SampleSort::NameDescending {
             nodes.reverse();
         }
-        return nodes;
     }
-    rows.into_iter().map(sample_row_to_leaf).map(|(_, node)| node).collect()
+    nodes
 }
 
 fn sample_row_to_leaf(row: SampleRow) -> (String, SampleTreeNode) {
@@ -1199,6 +1485,16 @@ fn filter_instrument_tree_nodes(
     items: &[InstrumentTreeNode],
     query_lower: &str,
 ) -> Vec<InstrumentTreeNode> {
+    filter_instrument_tree_nodes_matching(items, query_lower, &|_| false)
+}
+
+/// [`filter_instrument_tree_nodes`], also keeping an instrument when
+/// `extra_match` accepts its name (one of its presets matches the search).
+fn filter_instrument_tree_nodes_matching(
+    items: &[InstrumentTreeNode],
+    query_lower: &str,
+    extra_match: &dyn Fn(&str) -> bool,
+) -> Vec<InstrumentTreeNode> {
     if query_lower.is_empty() {
         return items.to_vec();
     }
@@ -1212,11 +1508,11 @@ fn filter_instrument_tree_nodes(
             if label_matches {
                 return Some(item.clone());
             }
-            let children = filter_instrument_tree_nodes(&item.children, query_lower);
+            let children = filter_instrument_tree_nodes_matching(&item.children, query_lower, extra_match);
             let name_matches = item
                 .name
                 .as_ref()
-                .map(|name| name.to_lowercase().contains(query_lower))
+                .map(|name| name.to_lowercase().contains(query_lower) || extra_match(name))
                 .unwrap_or(false);
             if name_matches || !children.is_empty() {
                 let mut filtered = item.clone();
@@ -1361,6 +1657,82 @@ fn mark_favorite_instrument_value(
     }
 }
 
+/// Whether any of the instrument's presets matches a (lowercased) search.
+fn instrument_presets_match(instrument_id: &str, query_lower: &str) -> bool {
+    !query_lower.is_empty()
+        && sequencer::lisp_host::load_instrument_preset_names(instrument_id)
+            .is_ok_and(|names| names.iter().any(|name| name.to_lowercase().contains(query_lower)))
+}
+
+/// Nest each instrument row's presets under it, Ableton-style: the row
+/// stays an item (`:activate-parent`, so double-click loads it with no
+/// preset) and opens on its chevron onto `instrument-preset` rows that load
+/// it with that preset. Under a search, an instrument found by its own name
+/// lists every preset but stays closed (`:auto-expand false`); one found
+/// through its presets lists only the matching ones, open.
+fn attach_instrument_preset_values(items: &mut [Value], query_lower: &str) {
+    for item in items {
+        attach_instrument_preset_value(item, query_lower);
+    }
+}
+
+fn attach_instrument_preset_value(item: &mut Value, query_lower: &str) {
+    let Value::Map(map) = item else {
+        return;
+    };
+    let field = |key: &str| match map.get(key).map(|v| v.borrow().clone()) {
+        Some(Value::String(text)) => Some(text),
+        _ => None,
+    };
+    if field("kind").as_deref() != Some("instrument") {
+        if let Some(children) = map.get("children") {
+            if let Value::List(children) = &*children.borrow() {
+                for child in children {
+                    attach_instrument_preset_value(&mut child.borrow_mut(), query_lower);
+                }
+            }
+        }
+        return;
+    }
+    let (Some(name), Some(id)) = (field("name"), field("instrument-id")) else {
+        return;
+    };
+    let mut presets = sequencer::lisp_host::load_instrument_preset_names(&id).unwrap_or_default();
+    presets.sort_by_key(|preset| preset.to_lowercase());
+    let found_by_name = query_lower.is_empty()
+        || field("label").is_some_and(|label| label.to_lowercase().contains(query_lower))
+        || name.to_lowercase().contains(query_lower);
+    if !found_by_name {
+        presets.retain(|preset| preset.to_lowercase().contains(query_lower));
+    }
+    if presets.is_empty() {
+        return;
+    }
+    let cell = |value: Value| Rc::new(RefCell::new(value));
+    let text = |value: &str| cell(Value::String(value.to_string()));
+    let children = presets
+        .iter()
+        .map(|preset| {
+            let mut row = HashMap::new();
+            row.insert("label".to_string(), text(preset));
+            row.insert("kind".to_string(), text("instrument-preset"));
+            row.insert("name".to_string(), text(&name));
+            row.insert("instrument".to_string(), text(&id));
+            row.insert("preset".to_string(), text(preset));
+            // Identity for the tree's open/selection state, apart from the
+            // instrument row's `:name`.
+            row.insert("path".to_string(), text(&format!("preset:{id}/{preset}")));
+            row.insert("drag-type".to_string(), text("instrument-preset"));
+            cell(Value::Map(row))
+        })
+        .collect();
+    map.insert("children".to_string(), cell(Value::List(children)));
+    map.insert("activate-parent".to_string(), cell(Value::Bool(true)));
+    if found_by_name {
+        map.insert("auto-expand".to_string(), cell(Value::Bool(false)));
+    }
+}
+
 /// One tier's saved-instrument nodes: categorized unless `movable` (the user
 /// tier), package names qualified, deprecated rows pruned unless favorited.
 fn instrument_tier_nodes(
@@ -1408,11 +1780,19 @@ pub(crate) fn build_instrument_tree_value_with_favorites(
                       tier: &sequencer::app_paths::ContentTier,
                       qualify: Option<&sequencer::app_paths::ContentTier>| {
         let nodes = instrument_tier_nodes(&root, movable, tier, qualify, favorites)?;
-        let mut values = list_items(instrument_tree_nodes_to_value(&filter_instrument_tree_nodes(
+        let preset_match = |name: &str| {
+            instrument_presets_match(
+                &super::instrument_favorites::canonical_instrument_id(Some(tier), name),
+                &query_lower,
+            )
+        };
+        let mut values = list_items(instrument_tree_nodes_to_value(&filter_instrument_tree_nodes_matching(
             &narrow(nodes, Some(tier)),
             &query_lower,
+            &preset_match,
         )));
         mark_favorite_instrument_values(&mut values, favorites, Some(tier));
+        attach_instrument_preset_values(&mut values, &query_lower);
         Ok::<_, String>(values)
     };
     let factory = if instrument_origin_visible(origin_filter, "factory") {
@@ -1442,11 +1822,19 @@ pub(crate) fn build_instrument_tree_value_with_favorites(
     } else {
         builtin_instrument_values(&query_lower)
     };
-    let mut engines = list_items(instrument_tree_nodes_to_value(&filter_instrument_tree_nodes(
+    let engine_preset_match = |name: &str| {
+        instrument_presets_match(
+            &super::instrument_favorites::canonical_instrument_id(None, name),
+            &query_lower,
+        )
+    };
+    let mut engines = list_items(instrument_tree_nodes_to_value(&filter_instrument_tree_nodes_matching(
         &narrow(project_engine_nodes(project_engines), None),
         &query_lower,
+        &engine_preset_match,
     )));
     mark_favorite_instrument_values(&mut engines, favorites, None);
+    attach_instrument_preset_values(&mut engines, &query_lower);
 
     let mut items = Vec::new();
     if query_lower.is_empty() {
@@ -1827,6 +2215,7 @@ fn effect_leaf_named(label: String, name: String, kind: &'static str) -> Value {
         ("name", Value::String(name)),
         ("kind", Value::String(kind.to_string())),
         ("icon", Value::Keyword(icon.to_string())),
+        ("drop-target", Value::Bool(false)),
     ])
 }
 
@@ -1841,10 +2230,196 @@ fn filter_effect_names(names: Vec<String>, query_lower: &str) -> Vec<String> {
     }
 }
 
-fn build_audio_effect_tree_from_names(
+fn build_effect_tree_nodes(dir: &std::path::Path, root: &std::path::Path) -> Vec<EffectTreeNode> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    let mut folders: Vec<EffectTreeNode> = Vec::new();
+    let mut leaves: Vec<(String, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            if path.join("dsp.lisp").exists() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let effect_name = rel.to_string_lossy().replace('\\', "/");
+                    leaves.push((name, effect_name));
+                }
+                // A folder effect owns everything beneath it (captures,
+                // research snapshots, helper Lisp); none of it is an effect.
+                continue;
+            }
+            let children = build_effect_tree_nodes(&path, root);
+            if !children.is_empty() {
+                let folder = path
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .filter(|folder| !folder.is_empty());
+                folders.push(EffectTreeNode {
+                    label: name,
+                    name: None,
+                    folder,
+                    children,
+                });
+            }
+        } else if path.extension().map(|ext| ext == "lisp").unwrap_or(false) {
+            let label = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            if matches!(label.as_str(), "dsp" | "ui" | "presets") {
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(root) {
+                let effect_name = rel.with_extension("").to_string_lossy().replace('\\', "/");
+                leaves.push((label, effect_name));
+            }
+        }
+    }
+    folders.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    leaves.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+    let mut items = folders;
+    for (label, name) in leaves {
+        items.push(EffectTreeNode {
+            label,
+            name: Some(name),
+            folder: None,
+            children: Vec::new(),
+        });
+    }
+    items
+}
+
+fn qualify_effect_tree_names(
+    items: &mut [EffectTreeNode],
+    tier: &sequencer::app_paths::ContentTier,
+) {
+    for item in items {
+        if let Some(name) = &item.name {
+            item.name = Some(tier.qualify(name));
+        }
+        qualify_effect_tree_names(&mut item.children, tier);
+    }
+}
+
+/// Factory and package folders cannot receive a move: `move-saved-effect` only
+/// writes the user tier, so clearing the folder id marks the row
+/// `drop-target: false`.
+fn clear_effect_folder_ids(items: &mut [EffectTreeNode]) {
+    for item in items {
+        item.folder = None;
+        clear_effect_folder_ids(&mut item.children);
+    }
+}
+
+fn filter_effect_tree_nodes(items: &[EffectTreeNode], query_lower: &str) -> Vec<EffectTreeNode> {
+    if query_lower.is_empty() {
+        return items.to_vec();
+    }
+
+    items
+        .iter()
+        .filter_map(|item| {
+            let label_matches = item.label.to_lowercase().contains(query_lower);
+            // Matching a folder keeps its contents as well, matching instruments.
+            if label_matches {
+                return Some(item.clone());
+            }
+            let children = filter_effect_tree_nodes(&item.children, query_lower);
+            let name_matches = item
+                .name
+                .as_ref()
+                .map(|name| name.to_lowercase().contains(query_lower))
+                .unwrap_or(false);
+            if name_matches || !children.is_empty() {
+                let mut filtered = item.clone();
+                filtered.children = children;
+                Some(filtered)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn effect_tree_nodes_to_value(items: &[EffectTreeNode]) -> Value {
+    Value::List(
+        items
+            .iter()
+            .map(|item| {
+                let mut map = std::collections::HashMap::new();
+                map.insert(
+                    "label".to_string(),
+                    Rc::new(RefCell::new(Value::String(item.label.clone()))),
+                );
+                if let Some(name) = &item.name {
+                    map.insert(
+                        "name".to_string(),
+                        Rc::new(RefCell::new(Value::String(name.clone()))),
+                    );
+                    map.insert(
+                        "kind".to_string(),
+                        Rc::new(RefCell::new(Value::String("custom-audio-effect".to_string()))),
+                    );
+                    map.insert(
+                        "icon".to_string(),
+                        Rc::new(RefCell::new(Value::Keyword("drop".to_string()))),
+                    );
+                    map.insert(
+                        "drop-target".to_string(),
+                        Rc::new(RefCell::new(Value::Bool(false))),
+                    );
+                } else if item.folder.is_some() || !item.children.is_empty() {
+                    match &item.folder {
+                        Some(folder) => {
+                            map.insert(
+                                "folder".to_string(),
+                                Rc::new(RefCell::new(Value::String(folder.clone()))),
+                            );
+                        }
+                        None => {
+                            map.insert(
+                                "drop-target".to_string(),
+                                Rc::new(RefCell::new(Value::Bool(false))),
+                            );
+                        }
+                    }
+                    map.insert(
+                        "kind".to_string(),
+                        Rc::new(RefCell::new(Value::String("folder".to_string()))),
+                    );
+                    map.insert(
+                        "icon".to_string(),
+                        Rc::new(RefCell::new(Value::Keyword("folder".to_string()))),
+                    );
+                }
+                if !item.children.is_empty() {
+                    map.insert(
+                        "children".to_string(),
+                        Rc::new(RefCell::new(effect_tree_nodes_to_value(&item.children))),
+                    );
+                }
+                Rc::new(RefCell::new(Value::Map(map)))
+            })
+            .collect(),
+    )
+}
+
+fn build_audio_effect_tree_in_roots(
     query: &str,
     mut builtin_names: Vec<String>,
-    custom_names: Vec<String>,
+    roots: &[sequencer::app_paths::ContentRoot],
 ) -> Value {
     builtin_names.sort_by_key(|name| name.to_ascii_lowercase());
     let query_lower = query.trim().to_lowercase();
@@ -1853,35 +2428,49 @@ fn build_audio_effect_tree_from_names(
         .map(|name| effect_leaf(name, "builtin-audio-effect"))
         .collect();
 
-    // Package effects list under their qualified id; the row shows the path
-    // inside the package and sits in a section headed by the package
-    // identity (the provenance badge), after the user's own Custom section.
-    let mut custom = Vec::new();
+    let mut factory = Vec::new();
+    let mut library = Vec::new();
     let mut packages: Vec<(String, Vec<Value>)> = Vec::new();
-    for name in filter_effect_names(custom_names, &query_lower) {
-        match sequencer::app_paths::ContentTier::parse_id(&name) {
-            Ok(Some((tier @ sequencer::app_paths::ContentTier::Package(_), logical))) => {
-                let leaf = effect_leaf_named(logical.to_string(), name.clone(), "custom-audio-effect");
-                let label = tier.label();
-                match packages.iter_mut().find(|(existing, _)| *existing == label) {
-                    Some((_, items)) => items.push(leaf),
-                    None => packages.push((label, vec![leaf])),
+    for root in roots {
+        let mut nodes = build_effect_tree_nodes(&root.path, &root.path);
+        match &root.tier {
+            sequencer::app_paths::ContentTier::Factory => {
+                clear_effect_folder_ids(&mut nodes);
+                let filtered = filter_effect_tree_nodes(&nodes, &query_lower);
+                factory.extend(list_items(effect_tree_nodes_to_value(&filtered)));
+            }
+            sequencer::app_paths::ContentTier::User => {
+                let filtered = filter_effect_tree_nodes(&nodes, &query_lower);
+                library.extend(list_items(effect_tree_nodes_to_value(&filtered)));
+            }
+            tier @ sequencer::app_paths::ContentTier::Package(_) => {
+                clear_effect_folder_ids(&mut nodes);
+                qualify_effect_tree_names(&mut nodes, tier);
+                let filtered = filter_effect_tree_nodes(&nodes, &query_lower);
+                let values = list_items(effect_tree_nodes_to_value(&filtered));
+                if !values.is_empty() {
+                    let label = tier.label();
+                    match packages.iter_mut().find(|(existing, _)| *existing == label) {
+                        Some((_, items)) => items.extend(values),
+                        None => packages.push((label, values)),
+                    }
                 }
             }
-            _ => custom.push(effect_leaf(name, "custom-audio-effect")),
         }
     }
 
     let mut items = Vec::new();
     if query_lower.is_empty() {
         append_tree_section(&mut items, "Built-in", builtin);
-        append_tree_section(&mut items, "Custom", custom);
+        append_tree_section(&mut items, "Factory", factory);
+        append_tree_section(&mut items, "Library", library);
         for (label, children) in packages {
             append_tree_section_owned(&mut items, label, children);
         }
     } else {
         items.extend(builtin);
-        items.extend(custom);
+        items.extend(factory);
+        items.extend(library);
         for (_, children) in packages {
             items.extend(children);
         }
@@ -1894,10 +2483,10 @@ pub(crate) fn build_audio_effect_tree(query: &str) -> Value {
         .into_iter()
         .map(str::to_string)
         .collect();
-    build_audio_effect_tree_from_names(
+    build_audio_effect_tree_in_roots(
         query,
         builtin_names,
-        sequencer::lisp_host::list_saved_effects(),
+        &sequencer::app_paths::app_paths().effect_roots(),
     )
 }
 
@@ -2393,6 +2982,67 @@ mod tests {
         assert!(!labels.iter().any(|label| label == "Other"));
     }
 
+    /// Instrument rows carry their presets as `instrument-preset` children.
+    /// Found by its own name an instrument lists every preset but stays
+    /// closed; found through a preset name it lists only the matches, open.
+    #[test]
+    fn instrument_rows_nest_their_presets_and_search_finds_presets() {
+        fn find_instrument(items: &Value, id: &str) -> Option<HashMap<String, Value>> {
+            let Value::List(items) = items else { return None };
+            items.iter().find_map(|item| {
+                let Value::Map(map) = &*item.borrow() else { return None };
+                let get = |key: &str| map.get(key).map(|v| v.borrow().clone());
+                if get("instrument-id") == Some(Value::String(id.to_string())) {
+                    return Some(map.iter().map(|(k, v)| (k.clone(), v.borrow().clone())).collect());
+                }
+                get("children").and_then(|children| find_instrument(&children, id))
+            })
+        }
+        fn preset_labels(row: &HashMap<String, Value>) -> Vec<String> {
+            let Some(Value::List(children)) = row.get("children") else { return Vec::new() };
+            children
+                .iter()
+                .map(|child| {
+                    let Value::Map(map) = &*child.borrow() else { panic!("preset row") };
+                    assert_eq!(map.get("kind").map(|v| v.borrow().clone()), Some(Value::String("instrument-preset".into())));
+                    match map.get("preset").map(|v| v.borrow().clone()) {
+                        Some(Value::String(preset)) => preset,
+                        other => panic!("preset field: {other:?}"),
+                    }
+                })
+                .collect()
+        }
+        let id = "factory:Synths/Beads";
+        let presets = sequencer::lisp_host::load_instrument_preset_names(id).unwrap();
+        // A preset whose name the instrument's own name does not contain.
+        let target = presets
+            .iter()
+            .find(|name| !name.to_lowercase().contains("beads") && name.len() > 4)
+            .expect("Beads ships presets");
+        let preset_query = target.to_lowercase();
+        let matching: Vec<String> = {
+            let mut names: Vec<String> =
+                presets.iter().filter(|name| name.to_lowercase().contains(&preset_query)).cloned().collect();
+            names.sort_by_key(|name| name.to_lowercase());
+            names
+        };
+
+        let all = build_instrument_tree_value("", &[], "factory").unwrap();
+        let row = find_instrument(&all, id).expect("Beads row");
+        assert_eq!(row.get("activate-parent"), Some(&Value::Bool(true)));
+        assert_eq!(preset_labels(&row).len(), presets.len());
+
+        let by_name = build_instrument_tree_value("beads", &[], "factory").unwrap();
+        let row = find_instrument(&by_name, id).expect("found by name");
+        assert_eq!(preset_labels(&row).len(), presets.len(), "every preset");
+        assert_eq!(row.get("auto-expand"), Some(&Value::Bool(false)), "closed");
+
+        let by_preset = build_instrument_tree_value(&preset_query, &[], "factory").unwrap();
+        let row = find_instrument(&by_preset, id).expect("found through its preset");
+        assert_eq!(preset_labels(&row), matching, "only the matching presets");
+        assert_eq!(row.get("auto-expand"), None, "open under the search");
+    }
+
     #[test]
     fn instrument_tree_origin_filter_hides_the_other_tier() {
         let labels_for = |origin: &str| top_level_tree_labels(&build_instrument_tree_value("", &[], origin).unwrap());
@@ -2523,43 +3173,123 @@ mod tests {
     }
 
     #[test]
-    fn audio_effect_tree_omits_empty_custom_header() {
-        let tree = build_audio_effect_tree_from_names("", vec!["EQ8".to_string()], Vec::new());
+    fn audio_effect_tree_omits_empty_tier_headers() {
+        let tree = build_audio_effect_tree_in_roots("", vec!["EQ8".to_string()], &[]);
         assert_eq!(top_level_tree_labels(&tree), vec!["Built-in", "EQ8"]);
     }
 
     #[test]
-    fn audio_effect_tree_groups_package_effects_under_their_package() {
-        let tree = build_audio_effect_tree_from_names(
-            "",
-            Vec::new(),
-            vec![
-                "pkg:alec.fx/verb".to_string(),
-                "mine".to_string(),
-                "pkg:alec.fx/chains/comp".to_string(),
-                "pkg:zed.pack/gate".to_string(),
-            ],
-        );
+    fn audio_effect_tree_groups_folders_across_factory_library_and_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = dir.path().join("factory");
+        let user = dir.path().join("user");
+        let pkg_a = dir.path().join("packages/alec.fx/effects");
+        let pkg_z = dir.path().join("packages/zed.pack/effects");
+        let write_fx = |root: &Path, rel: &str| {
+            let folder = root.join(rel);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("dsp.lisp"), "(out (in 1) 1)").unwrap();
+        };
+        write_fx(&factory, "lexilush");
+        write_fx(&factory, "Spectral/bloom");
+        write_fx(&user, "mine");
+        write_fx(&user, "Analog/Neve1073");
+        write_fx(&user, "Analog/Tape");
+        // Helper file inside an effect folder must not show up as an effect.
+        std::fs::write(user.join("Analog/Tape/helper.lisp"), "(def x 1)").unwrap();
+        // Empty folder is omitted.
+        std::fs::create_dir_all(user.join("EmptyFolder")).unwrap();
+        write_fx(&pkg_a, "verb");
+        write_fx(&pkg_a, "chains/comp");
+        write_fx(&pkg_z, "gate");
+
+        let roots = vec![
+            sequencer::app_paths::ContentRoot {
+                tier: sequencer::app_paths::ContentTier::Factory,
+                path: factory,
+            },
+            sequencer::app_paths::ContentRoot {
+                tier: sequencer::app_paths::ContentTier::User,
+                path: user,
+            },
+            sequencer::app_paths::ContentRoot {
+                tier: sequencer::app_paths::ContentTier::Package("alec.fx".into()),
+                path: pkg_a,
+            },
+            sequencer::app_paths::ContentRoot {
+                tier: sequencer::app_paths::ContentTier::Package("zed.pack".into()),
+                path: pkg_z,
+            },
+        ];
+
+        let tree = build_audio_effect_tree_in_roots("", Vec::new(), &roots);
         assert_eq!(
             top_level_tree_labels(&tree),
-            vec!["Custom", "mine", "alec/fx", "verb", "chains/comp", "zed/pack", "gate"]
+            vec![
+                "Factory",
+                "Spectral",
+                "lexilush",
+                "Library",
+                "Analog",
+                "mine",
+                "alec/fx",
+                "chains",
+                "verb",
+                "zed/pack",
+                "gate",
+            ]
         );
-        // The row's name is the qualified id the graph binds; the label is
-        // the path inside the package.
-        let Value::List(items) = tree else { panic!("tree is a list") };
-        let name_of = |index: usize| match &*items[index].borrow() {
-            Value::Map(map) => map.get("name").map(|value| value.borrow().clone()),
+
+        let Value::List(items) = &tree else { panic!("tree is a list") };
+        let field = |val: &Value, key: &str| match val {
+            Value::Map(map) => map.get(key).map(|v| v.borrow().clone()),
             _ => None,
         };
-        assert_eq!(name_of(3), Some(Value::String("pkg:alec.fx/verb".to_string())));
 
-        // A query flattens sections but keeps the qualified names.
-        let filtered = build_audio_effect_tree_from_names(
-            "comp",
-            Vec::new(),
-            vec!["mine".to_string(), "pkg:alec.fx/chains/comp".to_string()],
-        );
-        assert_eq!(top_level_tree_labels(&filtered), vec!["chains/comp"]);
+        // Factory folders are read-only (no :folder, :drop-target false).
+        let spectral = items[1].borrow().clone();
+        assert_eq!(field(&spectral, "kind"), Some(Value::String("folder".into())));
+        assert_eq!(field(&spectral, "icon"), Some(Value::Keyword("folder".into())));
+        assert_eq!(field(&spectral, "folder"), None);
+        assert_eq!(field(&spectral, "drop-target"), Some(Value::Bool(false)));
+
+        // Library folders carry their movable :folder id and contain leaf rows
+        // whose :label is the leaf and :name is the relative path.
+        let analog = items[4].borrow().clone();
+        assert_eq!(field(&analog, "kind"), Some(Value::String("folder".into())));
+        assert_eq!(field(&analog, "folder"), Some(Value::String("Analog".into())));
+        let Some(Value::List(analog_children)) = field(&analog, "children") else {
+            panic!("Analog folder should have children");
+        };
+        assert_eq!(analog_children.len(), 2);
+        let neve = analog_children[0].borrow().clone();
+        assert_eq!(field(&neve, "label"), Some(Value::String("Neve1073".into())));
+        assert_eq!(field(&neve, "name"), Some(Value::String("Analog/Neve1073".into())));
+        assert_eq!(field(&neve, "kind"), Some(Value::String("custom-audio-effect".into())));
+
+        // Package folders are read-only and qualify their children's :name.
+        let chains = items[7].borrow().clone();
+        assert_eq!(field(&chains, "folder"), None);
+        assert_eq!(field(&chains, "drop-target"), Some(Value::Bool(false)));
+        let Some(Value::List(chain_children)) = field(&chains, "children") else {
+            panic!("chains folder should have children");
+        };
+        let comp = chain_children[0].borrow().clone();
+        assert_eq!(field(&comp, "label"), Some(Value::String("comp".into())));
+        assert_eq!(field(&comp, "name"), Some(Value::String("pkg:alec.fx/chains/comp".into())));
+
+        // Searching by folder name keeps the folder and all its children, without headers.
+        let by_folder = build_audio_effect_tree_in_roots("analog", Vec::new(), &roots);
+        assert_eq!(top_level_tree_labels(&by_folder), vec!["Analog"]);
+        let Value::List(by_folder_items) = &by_folder else { panic!("list") };
+        let Some(Value::List(matched_children)) = field(&by_folder_items[0].borrow(), "children") else {
+            panic!("matched Analog folder should retain children");
+        };
+        assert_eq!(matched_children.len(), 2);
+
+        // Searching by effect name keeps its parent folder wrapper with only the match.
+        let by_effect = build_audio_effect_tree_in_roots("comp", Vec::new(), &roots);
+        assert_eq!(top_level_tree_labels(&by_effect), vec!["chains"]);
     }
 
     #[test]
@@ -2576,7 +3306,7 @@ mod tests {
 
     #[test]
     fn audio_effect_tree_sorts_builtins_case_insensitively() {
-        let tree = build_audio_effect_tree_from_names(
+        let tree = build_audio_effect_tree_in_roots(
             "",
             vec![
                 "Tape".to_string(),
@@ -2584,7 +3314,7 @@ mod tests {
                 "Filter Table".to_string(),
                 "Filter".to_string(),
             ],
-            Vec::new(),
+            &[],
         );
         assert_eq!(
             top_level_tree_labels(&tree),
@@ -2836,5 +3566,98 @@ mod tests {
             &build_sample_browser_value_from_db(&db, "", &["kick"]).expect("browser"),
         );
         assert_eq!(labels.len(), SAMPLE_BROWSER_MAX_RESULTS);
+    }
+
+    fn sample_browser_loading_flag(value: &Value) -> bool {
+        let Value::Map(map) = value else {
+            return false;
+        };
+        matches!(map.get("loading").map(|cell| cell.borrow().clone()), Some(Value::Bool(true)))
+    }
+
+    #[test]
+    fn debounced_sample_browser_prefetch_and_wait_initial_ready_populate_before_first_frame() {
+        let mut browser = DebouncedSampleBrowser::new(sample_browser_db(), Duration::from_millis(100));
+        assert!(sample_browser_loading_flag(&browser.cached_value));
+        browser.prefetch_default();
+        assert!(browser.wait_initial_ready(Duration::from_secs(5)).unwrap());
+        assert!(!browser.is_pending());
+        assert!(!sample_browser_loading_flag(&browser.cached_value));
+        assert_eq!(
+            sample_browser_item_labels(&browser.cached_value),
+            vec!["Kick 808", "Kick 909", "Snare"]
+        );
+        // A second wait_initial_ready is an immediate no-op.
+        assert!(!browser.wait_initial_ready(Duration::from_secs(5)).unwrap());
+        // Unchanged queries reuse the cached cells by identity so tree caches hit.
+        let first = browser.query("", &[]).unwrap();
+        let second = browser.query("", &[]).unwrap();
+        let (Value::Map(m1), Value::Map(m2)) = (&first, &second) else {
+            panic!("browser maps");
+        };
+        assert!(Rc::ptr_eq(&m1["items"], &m2["items"]));
+    }
+
+    #[test]
+    fn debounced_sample_browser_clears_loading_flag_even_when_empty() {
+        let mut browser = DebouncedSampleBrowser::with_query(Duration::ZERO, |_request| {
+            Ok(SampleBrowserData {
+                tags: vec![],
+                origins: vec![],
+                packs: vec![],
+                items: vec![],
+                origin_labels: HashMap::new(),
+            })
+        });
+        let initial = browser.query("", &[]).unwrap();
+        assert!(sample_browser_loading_flag(&initial));
+        settle_sample_browser(&mut browser).unwrap();
+        let settled = browser.query("", &[]).unwrap();
+        assert!(!sample_browser_loading_flag(&settled));
+    }
+
+    #[test]
+    fn sample_collection_swatches_and_collection_sample_queries_work() {
+        let mut db = SampleDb::open_in_memory().expect("db");
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        let missing = "c".repeat(64);
+        db.insert_sample_with_tags(&h1, Some("Zebra Snare"), &[]).unwrap();
+        db.insert_sample_with_tags(&h2, Some("Alpha Kick"), &[]).unwrap();
+
+        let p1 = format!("samples/{h1}.wav");
+        let p2 = format!("samples/{h2}.wav");
+        let p_missing = format!("samples/{missing}.wav");
+
+        let colors = collection_sample_colors_from(
+            &db,
+            &[(p1.clone(), 3), (p2.clone(), 1), (p_missing.clone(), 5)],
+        );
+        assert_eq!(colors, vec![1, 3], "only existing samples contribute collection tabs");
+
+        let nodes = collection_sample_nodes_from(&db, &[p1.clone(), p2.clone(), p_missing], "");
+        let labels: Vec<&str> = nodes.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels, vec!["Alpha Kick", "Zebra Snare"]);
+
+        let filtered = collection_sample_nodes_from(&db, &[p1.clone(), p2.clone()], "kick");
+        let filtered_labels: Vec<&str> = filtered.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(filtered_labels, vec!["Alpha Kick"]);
+
+        let palette = [[1.0, 0.2, 0.4], [0.2, 0.8, 0.3]];
+        let Value::List(rows) = sample_tree_nodes_to_value_with_colors(
+            &nodes,
+            &palette,
+            |path| (path == p2).then_some(1),
+        ) else {
+            panic!("list");
+        };
+        let Value::Map(first) = &*rows[0].borrow() else { panic!("row 0") };
+        let Value::Map(second) = &*rows[1].borrow() else { panic!("row 1") };
+        assert!(first.contains_key("swatch"), "collected sample shows a color swatch");
+        assert!(!first.contains_key("icon"), "color swatch replaces waveform icon");
+        assert_eq!(first["collection"].borrow().clone(), Value::Number(1.0));
+        assert!(!second.contains_key("swatch"));
+        assert_eq!(second["icon"].borrow().clone(), Value::Keyword("waveform".into()));
+        assert_eq!(second["collection"].borrow().clone(), Value::Number(-1.0));
     }
 }

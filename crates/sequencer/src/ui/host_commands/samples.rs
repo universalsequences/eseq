@@ -40,12 +40,58 @@ pub(super) fn handle(
                     ));
                     return;
                 };
+                // When the current track is an Instrument Rack whose selected
+                // slot is a sampler, auditioning replaces that slot's sample
+                // instead of collapsing the rack into a plain sampler track.
+                let selected_rack_sampler_slot =
+                    if app.graph.track_instrument_types.get(track)
+                        == Some(&sequencer::sequencer::InstrumentType::Rack)
+                    {
+                        crate::state_values::rack_slot_selection(app, track).and_then(
+                            |(slot, _)| {
+                                app.state
+                                    .live_rack_track_snapshot(track)
+                                    .and_then(|rack| rack.slots.get(slot).map(|s| s.instrument_type))
+                                    .filter(|kind| {
+                                        *kind == sequencer::sequencer::InstrumentType::Sampler
+                                    })
+                                    .map(|_| slot)
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                if let Some(slot) = selected_rack_sampler_slot {
+                    match app.swap_rack_slot_to_sample(track, slot, path, app::SwapScope::Bank(None))
+                    {
+                        Ok(_) => {
+                            register_waveform_sample(path);
+                            reset_sampler_waveform_view(&mut editor);
+                            sync_after_instrument_track_apply(
+                                &mut app,
+                                &mut editor,
+                                ctx.shared,
+                                track,
+                                &mut *ctx.track_names,
+                            );
+                            ctx.shared.fx_epoch.fetch_add(1, Ordering::Relaxed);
+                            let name = sequencer::sample_db::display_title_for_sample_path(path)
+                                .unwrap_or_else(|| app.rack_slot_display_name(track, slot));
+                            editor.handle_host_event(HostEvent::Status(format!("Audition: {name}")));
+                        }
+                        Err(e) => {
+                            editor.handle_host_event(HostEvent::Status(format!(
+                                "Error loading sample: {e}"
+                            )));
+                        }
+                    }
+                    return;
+                }
                 match load_or_convert_sampler_track(
                     &mut app,
                     &mut editor,
-                    &current_track,
+                    ctx.shared,
                     &mut *ctx.track_names,
-                    lg_raw,
                     track,
                     Some(path),
                     false,
@@ -199,15 +245,9 @@ pub(super) fn handle(
                             sync_after_instrument_track_apply_with_selection(
                                 &mut app,
                                 &mut editor,
-                                &ctx.shared.state.clone(),
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &ctx.shared.track_pan_ids.clone(),
-                                &ctx.shared.record_armed.clone(),
-                                &ctx.shared.accumulator_names.clone(),
-                                &ctx.shared.ui_epoch.clone(),
-                                lg_raw,
                                 preserve_track_selection,
                             );
                             ctx.shared.fx_epoch.fetch_add(1, Ordering::Relaxed);
@@ -227,9 +267,8 @@ pub(super) fn handle(
                     match load_or_convert_sampler_track(
                         &mut app,
                         &mut editor,
-                        &current_track,
+                        ctx.shared,
                         &mut *ctx.track_names,
-                        lg_raw,
                         track,
                         Some(path),
                         preserve_track_selection,

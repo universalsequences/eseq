@@ -873,6 +873,11 @@ pub(crate) fn sound_preset_from_project(
         track: track_payload,
         rack: rack_payload,
         voice: pattern.track_params.get(track).map(crate::project::ProjectSoundVoice::from),
+        sequencers: pattern
+            .sequencer_slots
+            .get(track)
+            .cloned()
+            .unwrap_or_default(),
     };
     Ok(sound)
 }
@@ -1325,6 +1330,8 @@ impl App {
     }
 
     pub fn start_new_project(&mut self) {
+        // A preset preview belongs to the project being replaced.
+        self.preset_preview = None;
         // Import-shared samples belong to the project being replaced.
         self.import_samples.clear();
         self.editor.pending_project_load = None;
@@ -1623,6 +1630,8 @@ impl App {
         name: &str,
         mut project: project::ProjectFile,
     ) -> Result<(), String> {
+        // A preset preview belongs to the project being replaced.
+        self.preset_preview = None;
         eprintln!(
             "project-load: file loaded name={} version={} tracks={} patterns={} custom_effect_tracks={}",
             name,
@@ -1636,6 +1645,24 @@ impl App {
             eprintln!("project-load: instance migration: {note}");
         }
 
+        let precompile_tasks =
+            super::project_precompile::collect_project_precompile_tasks(&project);
+        let precompile_total = precompile_tasks.len();
+        let phase = if precompile_tasks.is_empty() {
+            super::PendingProjectLoadPhase::ClearExisting
+        } else {
+            eprintln!(
+                "project-load: starting background precompile name={name} targets={precompile_total}"
+            );
+            super::PendingProjectLoadPhase::Precompile(
+                super::project_precompile::ProjectPrecompileJob::start(
+                    precompile_tasks,
+                    self.editor.dylib_cache.clone(),
+                    self.graph.sample_rate,
+                ),
+            )
+        };
+
         self.editor.pending_project_load = Some(super::PendingProjectLoad {
             name: name.to_string(),
             tick: 0,
@@ -1645,7 +1672,8 @@ impl App {
             built_bus_patterns: Vec::new(),
             fallback_samples: 0,
             strict_samples: false,
-            phase: super::PendingProjectLoadPhase::ClearExisting,
+            precompile_total,
+            phase,
             migration_notes,
         });
         Ok(())
@@ -1708,7 +1736,18 @@ impl App {
     }
 
     pub fn advance_pending_project_load(&mut self) -> Result<(), String> {
-        let result = self.advance_project_load();
+        let result = self.advance_project_load_with_mode(true);
+        if result.is_err() {
+            self.editor.pending_project_load = None;
+        }
+        result
+    }
+
+    /// UI-loop entry point: polls background DSP precompilation without
+    /// blocking the main thread so window events, animations, and the loading
+    /// toast remain responsive while `DGenLisp` compiles off-thread.
+    pub fn advance_pending_project_load_nonblocking(&mut self) -> Result<(), String> {
+        let result = self.advance_project_load_with_mode(false);
         if result.is_err() {
             self.editor.pending_project_load = None;
         }
@@ -1908,6 +1947,7 @@ impl App {
         sound: crate::project::ProjectSoundPreset,
         fallback_name: &str,
     ) -> Result<(), String> {
+        let saved_sequencers = sound.sequencers;
         let source_slots = match &sound.track.kind {
             ProjectTrackKind::Rack { slots, .. } => slots.clone(),
             _ => return Err("Container preset does not contain a rack".to_string()),
@@ -2049,6 +2089,9 @@ impl App {
                 return Err("Failed to restore Sound effect parameters".to_string());
             }
             self.push_rack_slot_effect_defaults(track, rack_slot, effect_slot);
+        }
+        if !saved_sequencers.is_empty() {
+            self.restore_sequencer_slots_from_project(track, saved_sequencers)?;
         }
         self.push_all_restored_defaults();
         Ok(())
@@ -2354,11 +2397,29 @@ impl App {
     /// failed to load — a kit missing one sample still loads the rest — and the
     /// whole load squashes into one undo entry.
     pub fn load_kit_as_rack(&mut self, path: &Path) -> Result<(u64, Vec<String>), String> {
+        let kit = crate::project::load_kit_preset(path).map_err(|error| error.to_string())?;
+        let fallback_name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("Kit");
+        self.load_kit_preset_as_rack_recorded(kit, fallback_name)
+    }
+
+    /// [`App::load_kit_as_rack`] for a kit already parsed into memory (used by
+    /// the UI after background DSP precompilation so the `.kit` file is read
+    /// once). Squashes into one undo entry and syncs imported expr classes.
+    pub fn load_kit_preset_as_rack_recorded(
+        &mut self,
+        kit: crate::project::ProjectKitPreset,
+        fallback_name: &str,
+    ) -> Result<(u64, Vec<String>), String> {
         let history_len = self.history.undo_len();
         // As a controlled import: the load's patches must all survive until
         // the squash, whatever the byte budget.
         self.history.hold_budget();
-        let result = self.load_kit_as_rack_inner(path);
+        let result = self
+            .load_kit_preset_as_rack(kit, fallback_name)
+            .map(|(group_id, failures, _)| (group_id, failures));
         if result.is_ok() {
             crate::app::edit::squash_history_since(self, history_len, "Load kit");
             self.sync_expr_process_classes_after_import();
@@ -2376,16 +2437,6 @@ impl App {
         for (source, error) in crate::lisp_host::sync_expr_process_classes(&self.state) {
             eprintln!("[expr] imported body does not compile ({error}): {source}");
         }
-    }
-
-    fn load_kit_as_rack_inner(&mut self, path: &Path) -> Result<(u64, Vec<String>), String> {
-        let kit = crate::project::load_kit_preset(path).map_err(|error| error.to_string())?;
-        let fallback_name = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("Kit");
-        self.load_kit_preset_as_rack(kit, fallback_name)
-            .map(|(group_id, failures, _)| (group_id, failures))
     }
 
     /// [`App::load_kit_as_rack`] for a kit already in hand (one read from a
@@ -2622,16 +2673,27 @@ impl App {
     /// and new notes receive new, empty member lanes. Undo restores the exact
     /// previous rack topology and every member instrument.
     pub fn load_kit_onto_rack(&mut self, group_id: u64, path: &Path) -> Result<String, String> {
-        let mut kit = crate::project::load_kit_preset(path).map_err(|error| error.to_string())?;
+        let kit = crate::project::load_kit_preset(path).map_err(|error| error.to_string())?;
+        let fallback_name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("Kit");
+        self.load_kit_preset_onto_rack(group_id, kit, fallback_name)
+    }
+
+    /// [`App::load_kit_onto_rack`] for a kit already parsed into memory (used
+    /// by the UI after background DSP precompilation).
+    pub fn load_kit_preset_onto_rack(
+        &mut self,
+        group_id: u64,
+        mut kit: crate::project::ProjectKitPreset,
+        fallback_name: &str,
+    ) -> Result<String, String> {
         let migration_notes = super::break_kits::migrate_kit_sequencers(
             &mut kit,
             crate::lisp_host::declared_kinds_for_module,
         );
         super::break_kits::lift_plain_pad_clip_lanes(&mut kit);
-        let fallback_name = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("Kit");
         let kit_name = if kit.metadata.name.trim().is_empty() {
             fallback_name.to_string()
         } else {
@@ -3066,6 +3128,17 @@ impl App {
         };
         sound.metadata.name = preset_name.to_string();
         crate::project::save_sound_preset(preset_name, &sound).map_err(|error| error.to_string())
+    }
+
+    /// Saves `track` as it stands (instrument, insert chain, voice settings)
+    /// as the Sound `name`, replacing a Sound of that name.
+    pub fn save_track_as_sound(&mut self, track: usize, name: &str) -> Result<PathBuf, String> {
+        if name.trim().is_empty() {
+            return Err("A Sound needs a name".to_string());
+        }
+        let sound =
+            self.capture_track_as_container_preset(track, name, Vec::new(), String::new())?;
+        crate::project::save_sound_preset(name, &sound).map_err(|error| error.to_string())
     }
 
     /// Capture current authoring state for an isolated export without saving the
@@ -4081,24 +4154,47 @@ impl App {
         find_sample_by_stem(sample_name)
     }
 
-    /// Resolve a saved Convolution Reverb IR reference to an absolute path: the
-    /// bundled default, otherwise a sample looked up by stem under `samples/`.
+    /// Resolve a saved Convolution Reverb / ConVerb IR reference to an absolute path:
+    /// bundled default, factory impulse catalog ref (`impulse:<rel>`), existing absolute
+    /// file path (e.g. dropped from Finder), or sample looked up by stem under `samples/`.
     fn resolve_conv_reverb_ir_path(&self, ir_ref: &str) -> Option<PathBuf> {
-        if ir_ref == crate::effects::conv_reverb::DEFAULT_IR_REF {
-            crate::effects::conv_reverb::default_ir_path()
-        } else {
-            self.resolve_sample_path_by_name(ir_ref)
+        if let Some(p) = crate::effects::converb::ir::resolve_catalog_ir_ref(ir_ref) {
+            return Some(p);
         }
+        let resolved = crate::app_paths::resolve_sample_ref(Path::new(ir_ref));
+        if resolved.is_file() {
+            return Some(resolved);
+        }
+        self.resolve_sample_path_by_name(ir_ref)
     }
 
-    /// Re-apply a saved IR to a freshly-created track Convolution Reverb. The
-    /// default IR is loaded on create, so only a non-default reference needs work.
+    /// Re-apply a saved IR (and synchronous ConVerb IR shape) to a freshly-created
+    /// track Convolution Reverb or ConVerb.
     fn restore_conv_reverb_ir_track(
         &mut self,
         track: usize,
         slot_idx: usize,
         ir_ref: Option<&str>,
     ) -> Result<(), String> {
+        // Sync ConVerb shape params (Attack / Decay / Size) synchronously on restore
+        // even when using the default IR.
+        if let (Some(desc), Some(slot)) = (
+            self.graph
+                .effect_descriptors
+                .get(track)
+                .and_then(|d| d.get(slot_idx)),
+            self.state
+                .pattern
+                .effect_chains
+                .get(track)
+                .and_then(|c| c.get(slot_idx)),
+        ) {
+            let node_id = slot.node_id.load(Ordering::Relaxed) as i32;
+            let defaults: Vec<f32> = (0..desc.params.len())
+                .map(|i| slot.defaults.get(i))
+                .collect();
+            self.sync_converb_shape_from_defaults(node_id, desc, &defaults);
+        }
         let Some(ir_ref) = ir_ref else { return Ok(()); };
         if ir_ref.is_empty() || ir_ref == crate::effects::conv_reverb::DEFAULT_IR_REF {
             return Ok(());
@@ -4200,6 +4296,14 @@ impl App {
         effect_slot: usize,
         ir_ref: Option<&str>,
     ) -> Result<(), String> {
+        if let Ok(rack) = self.rack_slot_effect_snapshot(track, rack_slot) {
+            if let (Some(desc), Some(slot)) = (
+                rack.effect_descriptors.get(effect_slot),
+                rack.effect_slots.get(effect_slot),
+            ) {
+                self.sync_converb_shape_from_defaults(slot.node_id as i32, desc, &slot.defaults);
+            }
+        }
         let Some(ir_ref) = ir_ref else { return Ok(()); };
         if ir_ref.is_empty() || ir_ref == crate::effects::conv_reverb::DEFAULT_IR_REF {
             return Ok(());
@@ -4217,6 +4321,14 @@ impl App {
         slot_idx: usize,
         ir_ref: Option<&str>,
     ) -> Result<(), String> {
+        if let Some(bus) = self.buses.get(bus_idx) {
+            if let (Some(desc), Some(slot)) = (
+                bus.effect_descriptors.get(slot_idx),
+                bus.effect_slots.get(slot_idx),
+            ) {
+                self.sync_converb_shape_from_defaults(slot.node_id as i32, desc, &slot.defaults);
+            }
+        }
         let Some(ir_ref) = ir_ref else { return Ok(()); };
         if ir_ref.is_empty() || ir_ref == crate::effects::conv_reverb::DEFAULT_IR_REF {
             return Ok(());
@@ -4227,13 +4339,46 @@ impl App {
             .map_err(|error| format!("bus Convolution Reverb IR '{ir_ref}' could not be restored: {error}"))
     }
 
-    pub(super) fn advance_project_load(&mut self) -> Result<(), String> {
+    pub(super) fn advance_project_load_with_mode(
+        &mut self,
+        block_on_precompile: bool,
+    ) -> Result<(), String> {
         let Some(mut pending) = self.editor.pending_project_load.take() else {
             return Ok(());
         };
         pending.tick += 1;
 
         match pending.phase {
+            super::PendingProjectLoadPhase::Precompile(mut job) => {
+                if block_on_precompile {
+                    job.wait_all()?;
+                    eprintln!(
+                        "project-load: tick={} phase=Precompile done compiled={} total={}",
+                        pending.tick,
+                        job.compiled_count(),
+                        job.total()
+                    );
+                    pending.phase = super::PendingProjectLoadPhase::ClearExisting;
+                } else {
+                    match job.poll_nonblocking() {
+                        super::project_precompile::PrecompilePoll::Pending => {
+                            pending.phase = super::PendingProjectLoadPhase::Precompile(job);
+                        }
+                        super::project_precompile::PrecompilePoll::Done => {
+                            eprintln!(
+                                "project-load: tick={} phase=Precompile done compiled={} total={}",
+                                pending.tick,
+                                job.compiled_count(),
+                                job.total()
+                            );
+                            pending.phase = super::PendingProjectLoadPhase::ClearExisting;
+                        }
+                        super::project_precompile::PrecompilePoll::Failed(error) => {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
             super::PendingProjectLoadPhase::ClearExisting => {
                 eprintln!(
                     "project-load: tick={} phase=ClearExisting existing_tracks={}",
@@ -5348,11 +5493,13 @@ impl App {
             self.effective_sidebar_mode()
         };
 
-        // Track-sound spec §5.3.1: the state's ownership context is a mirror
-        // of the App's view flag. A load can hand us a fresh `SequencerState`
-        // (default `false`), so re-assert before anything reads the masks.
-        self.state
-            .set_arrangement_context(self.arrangement_view_visible);
+        // Track-sound spec §2.10 (v22): older files kept `track_sounds`
+        // dormant outside the arrangement view, so the mirror must load the
+        // current scene's sound, not a stock carrier forked at track-add time.
+        if file_version < crate::project::ACTIVE_TRACK_SOUND_VERSION {
+            self.state
+                .with_scenes_mut(|scenes| scenes.adopt_effective_pattern_sounds());
+        }
         let current_sample_ids = self
             .state
             .restore_current_pattern_from_repository()
@@ -5367,6 +5514,7 @@ impl App {
             current_sample_ids.len(),
             self.graph.track_node_ids.len()
         );
+        self.sync_all_sequencer_audio_runtimes();
         self.state.publish_scheduler_snapshot();
         {
             let mut graph = self.graph_controller();
@@ -5679,6 +5827,7 @@ impl App {
                                 param,
                                 param_index,
                             ),
+                            crate::sequencer::RackMacroTarget::SequencerParam { .. } => return true,
                         };
                         // Only a genuinely ambiguous legacy name is dropped.
                         // A descriptor that is not loadable here (an engine that
@@ -5823,6 +5972,7 @@ impl App {
             track_params,
             effect_slots,
             midi_fx_slots,
+            sequencer_slots,
             instrument_slots,
             instrument_base_note_offsets,
             track_sound_states,
@@ -5917,6 +6067,29 @@ impl App {
                                     .and_then(|chain| chain.get(slot_idx))
                                     .map(String::as_str),
                             )
+                        })
+                        .collect()
+                })
+                .collect(),
+            sequencer_slots: (0..num_tracks)
+                .map(|track_idx| {
+                    sequencer_slots
+                        .get(track_idx)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|saved_slot| {
+                            let fallback_name = saved_slot.kind.display_name().to_string();
+                            match self.hydrate_project_sequencer_slot(saved_slot.clone()) {
+                                Ok(hydrated) => hydrated,
+                                Err(error) => {
+                                    eprintln!(
+                                        "Project load: failed to hydrate sequencer '{fallback_name}' on track {}: {error}",
+                                        track_idx + 1
+                                    );
+                                    saved_slot.into_snapshot_placeholder()
+                                }
+                            }
                         })
                         .collect()
                 })
@@ -6178,6 +6351,7 @@ impl App {
     /// note that is still ringing across the boundary — the same stomp the
     /// sampler/custom-instrument exemptions already avoid.
     pub fn push_all_restored_defaults_except(&mut self, hold_mask: u64) {
+        let scene_macro_touched = self.sync_scene_backed_macros();
         let state = Arc::clone(&self.state);
         let effect_descriptors = &self.graph.effect_descriptors;
         let instrument_descriptors = &self.graph.instrument_descriptors;
@@ -6194,6 +6368,13 @@ impl App {
         });
         self.state
             .publish_macro_overrides(self.macro_engine.override_snapshot());
+        let bus_macro_touched: Vec<_> = scene_macro_touched
+            .into_iter()
+            .filter(|(scope, _)| matches!(scope, crate::macro_engine::ParamScope::Bus(_)))
+            .collect();
+        if !bus_macro_touched.is_empty() {
+            self.send_macro_targets(bus_macro_touched);
+        }
 
         self.push_master_volume();
         for track_idx in 0..self.tracks.len() {
@@ -6243,6 +6424,7 @@ impl App {
         }
         self.push_solo_mutes();
         self.push_all_restored_instrument_defaults_except(hold_mask);
+        self.sync_all_sequencer_audio_runtimes();
         self.state.publish_scheduler_snapshot();
     }
 }
@@ -6521,6 +6703,105 @@ mod tests {
             crate::audiograph::engine_stop_workers();
             crate::audiograph::destroy_live_graph(lg.0);
         }
+    }
+
+    #[test]
+    fn nonblocking_project_load_precompiles_dgen_dsp_in_background_with_monotonic_progress() {
+        if !crate::lisp_host::dgenlisp_tool_path().exists() {
+            eprintln!("skipping: DGenLisp tool not found");
+            return;
+        }
+        let engine = crate::audio::engine::init_headless_engine(48_000, 1).unwrap();
+        let mut app = App::new(
+            Arc::clone(&engine.state),
+            engine.lg_ptr,
+            engine.sample_rate,
+            engine.buses.clone(),
+            Arc::clone(&engine.master_recorder),
+            engine.keyboard_tx.clone(),
+        );
+        app.graph_controller()
+            .add_blank_sampler_track()
+            .expect("add sampler track");
+        app.load_builtin_effect_to_slot_sync(
+            0,
+            crate::effects::BUILTIN_SLOT_COUNT,
+            crate::effects::es_compressor::NAME,
+        )
+        .expect("install ES Compressor");
+        let saved = app.capture_project("cold-precompile").expect("capture project");
+
+        // Switch to a brand-new cold cache root so the reload must compile ES Compressor.
+        let cold_root = std::env::temp_dir().join(format!(
+            "eseq-project-precompile-cold-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        app.editor.dylib_cache =
+            crate::lisp_host::dylib_cache::DylibCacheManager::new(cold_root.clone());
+
+        app.queue_loaded_project("cold-precompile", saved)
+            .expect("queue project load");
+        let (initial_msg, initial_progress) = app
+            .pending_project_load_progress()
+            .expect("precompile progress should be present");
+        assert!(initial_msg.starts_with("Loading cold-precompile"), "{initial_msg}");
+        assert!(initial_msg.contains("compiling"), "{initial_msg}");
+        assert_eq!(initial_progress, 0.0);
+
+        // Existing track must remain intact while Precompile is still running.
+        assert_eq!(app.tracks.len(), 1);
+
+        let mut last_progress = 0.0f32;
+        let mut saw_pending_precompile_poll = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.has_pending_project_load() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nonblocking project load timed out"
+            );
+            let (message, progress) = app
+                .pending_project_load_progress()
+                .expect("pending project load progress");
+            assert!(message.starts_with("Loading cold-precompile"), "{message}");
+            assert!(
+                (last_progress..1.0).contains(&progress),
+                "progress regressed: {last_progress} -> {progress} ({message})"
+            );
+            let still_precompiling = message.contains("compiling");
+            last_progress = progress;
+            app.advance_pending_project_load_nonblocking()
+                .expect("nonblocking project load advance");
+            unsafe {
+                crate::audiograph::prepare_graph_for_render(engine.lg_ptr.0);
+            }
+            if still_precompiling
+                && app
+                    .pending_project_load_progress()
+                    .is_some_and(|(m, _)| m.contains("compiling"))
+            {
+                saw_pending_precompile_poll = true;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(
+            saw_pending_precompile_poll,
+            "cold DGenLisp compile should yield non-blocking polls while running off-thread"
+        );
+        assert!(last_progress > 0.5);
+        assert_eq!(
+            app.graph.effect_descriptors[0][crate::effects::BUILTIN_SLOT_COUNT].name,
+            crate::effects::es_compressor::NAME
+        );
+
+        unsafe {
+            crate::audiograph::engine_stop_workers();
+            crate::audiograph::destroy_live_graph(engine.lg_ptr.0);
+        }
+        let _ = std::fs::remove_dir_all(cold_root);
     }
 
     /// Bead eseq-jo7.21: a project switch used to leave the outgoing
@@ -7191,6 +7472,7 @@ mod tests {
                 track_params: Vec::new(),
                 effect_slots: vec![effect_slots],
                 midi_fx_slots: Vec::new(),
+                sequencer_slots: Vec::new(),
                 instrument_slots: Vec::new(),
                 instrument_base_note_offsets: Vec::new(),
                 instrument_run_modes: Vec::new(),

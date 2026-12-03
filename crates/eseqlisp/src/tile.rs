@@ -127,6 +127,9 @@ pub struct TileLeaf {
     pub header_rows: f32,
     pub show_status: bool,
     pub show_border: bool,
+    /// Extend this tile through the window's outer gap (`:outer-gap`) on any
+    /// outer window edge it touches, keeping sibling tiles' margins intact.
+    pub flush: bool,
     /// Pixel width for Metal tile borders. TUI rendering ignores this.
     pub border_width_px: f32,
     /// Pixel radius for Metal tile borders. TUI rendering ignores this.
@@ -422,6 +425,7 @@ impl TileLeaf {
             selected_tab: None,
             show_status: true,
             show_border: true,
+            flush: false,
             border_width_px: 2.0,
             border_radius_px: 0.0,
             background_color: None,
@@ -769,6 +773,127 @@ mod tests {
         assert!(close.col >= hovered[0].label_rect.col + hovered[0].label_rect.width);
         assert!(hovered[0].label_rect.width < idle[0].label_rect.width);
     }
+
+    #[test]
+    fn fixed_height_panes_keep_exact_fractional_height_across_window_heights() {
+        let mut transport = TileLeaf::new(1, 0);
+        transport.min_height = Some(3.4);
+        transport.max_height = Some(3.4);
+
+        let sequencer = TileLeaf::new(2, 1);
+
+        let mut fx = TileLeaf::new(3, 2);
+        fx.min_height = Some(11.5);
+        fx.max_height = Some(11.5);
+
+        let mut root = TileNode::Split(TileSplit {
+            id: 10,
+            dir: SplitDir::Horizontal,
+            ratio: 0.05,
+            gap: 1.0,
+            remember_key: None,
+            a: Box::new(TileNode::Leaf(transport)),
+            b: Box::new(TileNode::Split(TileSplit {
+                id: 11,
+                dir: SplitDir::Horizontal,
+                ratio: 0.95,
+                gap: 1.0,
+                remember_key: None,
+                a: Box::new(TileNode::Leaf(sequencer)),
+                b: Box::new(TileNode::Leaf(fx)),
+            })),
+        });
+
+        let gap_px_per_unit = 15.0;
+        let cell_w = 18.0;
+        let cell_h = 38.0;
+
+        fn clamp_tree(node: &mut TileNode, area: Rect, gap_px: f32, cell_w: f32, cell_h: f32) {
+            let TileNode::Split(split) = node else { return };
+            split.ratio = split.clamp_ratio(split.ratio, area, gap_px, cell_w, cell_h);
+            let gap = gap_to_cells(split.dir, split.gap, gap_px, cell_w, cell_h);
+            let (a_rect, b_rect) = split_rect(area, split.dir, split.ratio, gap);
+            clamp_tree(&mut split.a, a_rect, gap_px, cell_w, cell_h);
+            clamp_tree(&mut split.b, b_rect, gap_px, cell_w, cell_h);
+        }
+
+        // Sweep across fractional window heights to exercise every remainder in [0, 1).
+        for step in 0..300 {
+            let height = 35.0 + step as f32 * 0.07;
+            let area = Rect { row: 1.75, col: 0.5, width: 160.0, height };
+            clamp_tree(&mut root, area, gap_px_per_unit, cell_w, cell_h);
+            let rects = root.compute_rects(area, gap_px_per_unit, cell_w, cell_h);
+            let transport_rect = rects.iter().find(|(id, _)| *id == 1).unwrap().1;
+            let fx_rect = rects.iter().find(|(id, _)| *id == 3).unwrap().1;
+            assert!(
+                (transport_rect.height - 3.4).abs() < 1e-4,
+                "transport height drifted at area height {height}: {}",
+                transport_rect.height
+            );
+            assert!(
+                (fx_rect.height - 11.5).abs() < 1e-4,
+                "fx height drifted at area height {height}: {}",
+                fx_rect.height
+            );
+        }
+    }
+
+    #[test]
+    fn nested_fixed_panes_include_inner_gap_in_extent_constraints() {
+        let sequencer = TileLeaf::new(1, 0);
+
+        let mut mixer = TileLeaf::new(2, 1);
+        mixer.min_height = Some(10.5);
+        mixer.max_height = Some(10.5);
+
+        let mut fx = TileLeaf::new(3, 2);
+        fx.min_height = Some(11.5);
+        fx.max_height = Some(11.5);
+
+        let mut root = TileNode::Split(TileSplit {
+            id: 10,
+            dir: SplitDir::Horizontal,
+            ratio: 0.5,
+            gap: 1.0,
+            remember_key: None,
+            a: Box::new(TileNode::Leaf(sequencer)),
+            b: Box::new(TileNode::Split(TileSplit {
+                id: 11,
+                dir: SplitDir::Horizontal,
+                ratio: 0.5,
+                gap: 1.0,
+                remember_key: None,
+                a: Box::new(TileNode::Leaf(mixer)),
+                b: Box::new(TileNode::Leaf(fx)),
+            })),
+        });
+
+        let gap_px = 15.0;
+        let cell_w = 18.0;
+        let cell_h = 30.0;
+        let expected_gap = gap_px / cell_h; // 0.5 cells
+        let area = Rect { row: 0.0, col: 0.0, width: 120.0, height: 50.37 };
+
+        fn clamp_tree(node: &mut TileNode, area: Rect, gap_px: f32, cell_w: f32, cell_h: f32) {
+            let TileNode::Split(split) = node else { return };
+            split.ratio = split.clamp_ratio(split.ratio, area, gap_px, cell_w, cell_h);
+            let gap = gap_to_cells(split.dir, split.gap, gap_px, cell_w, cell_h);
+            let (a_rect, b_rect) = split_rect(area, split.dir, split.ratio, gap);
+            clamp_tree(&mut split.a, a_rect, gap_px, cell_w, cell_h);
+            clamp_tree(&mut split.b, b_rect, gap_px, cell_w, cell_h);
+        }
+
+        clamp_tree(&mut root, area, gap_px, cell_w, cell_h);
+        let rects = root.compute_rects(area, gap_px, cell_w, cell_h);
+        let mixer_rect = rects.iter().find(|(id, _)| *id == 2).unwrap().1;
+        let fx_rect = rects.iter().find(|(id, _)| *id == 3).unwrap().1;
+        assert!((mixer_rect.height - 10.5).abs() < 1e-4, "mixer height: {}", mixer_rect.height);
+        assert!((fx_rect.height - 11.5).abs() < 1e-4, "fx height: {}", fx_rect.height);
+        assert!(
+            ((fx_rect.row - (mixer_rect.row + mixer_rect.height)) - expected_gap).abs() < 1e-4,
+            "inner gap should stay {expected_gap}"
+        );
+    }
 }
 
 // ── Tree operations ──────────────────────────────────────────────────────
@@ -798,47 +923,73 @@ impl TileNode {
         }
     }
 
-    /// Compute the minimum width of this subtree in cells.
-    pub fn min_width(&self) -> f32 {
+    /// Compute the minimum extent of this subtree along `dir`'s split axis
+    /// (width for `Vertical`, height for `Horizontal`), in cells, including
+    /// gaps of nested splits along the same axis when either child has a
+    /// minimum constraint.
+    pub fn min_extent(
+        &self,
+        dir: SplitDir,
+        gap_px_per_unit: f32,
+        cell_w: f32,
+        cell_h: f32,
+    ) -> f32 {
         match self {
-            TileNode::Leaf(leaf) => leaf.min_width.unwrap_or(0.0),
-            TileNode::Split(s) => match s.dir {
-                SplitDir::Vertical => s.a.min_width() + s.b.min_width(),
-                SplitDir::Horizontal => s.a.min_width().max(s.b.min_width()),
+            TileNode::Leaf(leaf) => match dir {
+                SplitDir::Vertical => leaf.min_width.unwrap_or(0.0),
+                SplitDir::Horizontal => leaf.min_height.unwrap_or(0.0),
             },
+            TileNode::Split(s) => {
+                let a = s.a.min_extent(dir, gap_px_per_unit, cell_w, cell_h);
+                let b = s.b.min_extent(dir, gap_px_per_unit, cell_w, cell_h);
+                if s.dir == dir {
+                    if a > 0.0 || b > 0.0 {
+                        a + b + gap_to_cells(s.dir, s.gap, gap_px_per_unit, cell_w, cell_h)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    a.max(b)
+                }
+            }
         }
     }
 
-    /// Compute the minimum height of this subtree in cells.
-    pub fn min_height(&self) -> f32 {
+    /// Compute the maximum extent of this subtree along `dir`'s split axis
+    /// (width for `Vertical`, height for `Horizontal`), in cells, including
+    /// gaps of nested splits along the same axis. Returns `None` when
+    /// unbounded.
+    pub fn max_extent(
+        &self,
+        dir: SplitDir,
+        gap_px_per_unit: f32,
+        cell_w: f32,
+        cell_h: f32,
+    ) -> Option<f32> {
         match self {
-            TileNode::Leaf(leaf) => leaf.min_height.unwrap_or(0.0),
-            TileNode::Split(s) => match s.dir {
-                SplitDir::Horizontal => s.a.min_height() + s.b.min_height(),
-                SplitDir::Vertical => s.a.min_height().max(s.b.min_height()),
+            TileNode::Leaf(leaf) => match dir {
+                SplitDir::Vertical => leaf.max_width,
+                SplitDir::Horizontal => leaf.max_height,
             },
-        }
-    }
-
-    /// Compute the maximum width of this subtree in cells.
-    pub fn max_width(&self) -> f32 {
-        match self {
-            TileNode::Leaf(leaf) => leaf.max_width.unwrap_or(f32::MAX),
-            TileNode::Split(s) => match s.dir {
-                SplitDir::Vertical => s.a.max_width() + s.b.max_width(),
-                SplitDir::Horizontal => s.a.max_width().min(s.b.max_width()),
-            },
-        }
-    }
-
-    /// Compute the maximum height of this subtree in cells.
-    pub fn max_height(&self) -> f32 {
-        match self {
-            TileNode::Leaf(leaf) => leaf.max_height.unwrap_or(f32::MAX),
-            TileNode::Split(s) => match s.dir {
-                SplitDir::Horizontal => s.a.max_height() + s.b.max_height(),
-                SplitDir::Vertical => s.a.max_height().min(s.b.max_height()),
-            },
+            TileNode::Split(s) => {
+                let a = s.a.max_extent(dir, gap_px_per_unit, cell_w, cell_h);
+                let b = s.b.max_extent(dir, gap_px_per_unit, cell_w, cell_h);
+                if s.dir == dir {
+                    match (a, b) {
+                        (Some(a), Some(b)) => Some(
+                            a + b + gap_to_cells(s.dir, s.gap, gap_px_per_unit, cell_w, cell_h),
+                        ),
+                        _ => None,
+                    }
+                } else {
+                    match (a, b) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    }
+                }
+            }
         }
     }
 
@@ -1010,20 +1161,42 @@ impl TileNode {
                     return Some(hit);
                 }
 
-                let divider_hit = match s.dir {
-                    SplitDir::Vertical => {
-                        let divider_col = b_rect.col;
-                        (col - divider_col).abs() <= tolerance
-                            && row >= area.row
-                            && row < area.row + area.height
-                    }
-                    SplitDir::Horizontal => {
-                        let divider_row = b_rect.row;
-                        (row - divider_row).abs() <= tolerance
-                            && col >= area.col
-                            && col < area.col + area.width
-                    }
+                if !s.is_draggable(area, gap_px_per_unit, cell_w, cell_h) {
+                    return None;
+                }
+
+                let (gap_start, gap_end, coord, cross, cross_start, cross_end, cell_axis) = match s.dir {
+                    SplitDir::Vertical => (
+                        a_rect.col + a_rect.width,
+                        b_rect.col,
+                        col,
+                        row,
+                        area.row,
+                        area.row + area.height,
+                        cell_w,
+                    ),
+                    SplitDir::Horizontal => (
+                        a_rect.row + a_rect.height,
+                        b_rect.row,
+                        row,
+                        col,
+                        area.col,
+                        area.col + area.width,
+                        cell_h,
+                    ),
                 };
+                let gap = (gap_end - gap_start).max(0.0);
+                // Cover the entire gap between siblings, plus a small physical
+                // bleed (~quarter of a gap unit) onto each tile border. With
+                // zero gap this reduces to `±tolerance`; with a wider gap the
+                // bleed stays tight so the divider does not reach deep into an
+                // adjacent tile header.
+                let min_bleed = (gap_px_per_unit * 0.25 / cell_axis.max(1.0)).min(tolerance);
+                let bleed = (tolerance - gap * 0.5).max(min_bleed);
+                let divider_hit = coord >= gap_start - bleed
+                    && coord <= gap_end + bleed
+                    && cross >= cross_start
+                    && cross < cross_end;
 
                 divider_hit.then_some(SplitDividerHit {
                     split_id: s.id,
@@ -1217,6 +1390,74 @@ impl TileDropEdge {
     }
 }
 
+impl TileSplit {
+    /// Whether dragging this split's divider can do anything: either its ratio
+    /// has room to move between its min/max constraints, or a direct leaf child
+    /// can collapse past a drag threshold.
+    pub fn is_draggable(
+        &self,
+        area: Rect,
+        gap_px_per_unit: f32,
+        cell_w: f32,
+        cell_h: f32,
+    ) -> bool {
+        let min_ratio = self.clamp_ratio(0.0, area, gap_px_per_unit, cell_w, cell_h);
+        let max_ratio = self.clamp_ratio(1.0, area, gap_px_per_unit, cell_w, cell_h);
+        if max_ratio - min_ratio > 1e-4 {
+            return true;
+        }
+        let collapsible = |node: &TileNode| match node {
+            TileNode::Leaf(leaf) => {
+                leaf.collapse_threshold.is_some()
+                    && match self.dir {
+                        SplitDir::Vertical => leaf.min_width.is_some(),
+                        SplitDir::Horizontal => leaf.min_height.is_some(),
+                    }
+            }
+            TileNode::Split(_) => false,
+        };
+        collapsible(&self.a) || collapsible(&self.b)
+    }
+
+    /// Clamp `ratio` so children `a` and `b` satisfy their min/max extent
+    /// constraints inside `area`, accounting for this split's gap.
+    pub fn clamp_ratio(
+        &self,
+        mut ratio: f32,
+        area: Rect,
+        gap_px_per_unit: f32,
+        cell_w: f32,
+        cell_h: f32,
+    ) -> f32 {
+        let total = match self.dir {
+            SplitDir::Vertical => area.width,
+            SplitDir::Horizontal => area.height,
+        };
+        let gap = gap_to_cells(self.dir, self.gap, gap_px_per_unit, cell_w, cell_h);
+        let content = (total - gap.min(total.max(0.0))).max(0.0);
+        if content <= 0.0 {
+            return ratio.clamp(0.0, 1.0);
+        }
+        let a_min = self.a.min_extent(self.dir, gap_px_per_unit, cell_w, cell_h);
+        let b_min = self.b.min_extent(self.dir, gap_px_per_unit, cell_w, cell_h);
+        let a_max = self.a.max_extent(self.dir, gap_px_per_unit, cell_w, cell_h);
+        let b_max = self.b.max_extent(self.dir, gap_px_per_unit, cell_w, cell_h);
+        if a_min > 0.0 {
+            ratio = ratio.max(a_min / content);
+        }
+        if b_min > 0.0 {
+            ratio = ratio.min(1.0 - b_min / content);
+        }
+        if let Some(a_max) = a_max {
+            ratio = ratio.min(a_max / content);
+        }
+        if let Some(b_max) = b_max {
+            ratio = ratio.max(1.0 - b_max / content);
+        }
+        ratio.clamp(0.0, 1.0)
+    }
+}
+
 /// Divide a rect by direction and ratio.
 pub fn split_rect(area: Rect, dir: SplitDir, ratio: f32, gap: f32) -> (Rect, Rect) {
     let ratio = ratio.clamp(0.0, 1.0);
@@ -1226,7 +1467,7 @@ pub fn split_rect(area: Rect, dir: SplitDir, ratio: f32, gap: f32) -> (Rect, Rec
             // Stacked top/bottom — split height
             let effective_gap = gap.min(area.height.max(0.0));
             let content_height = (area.height - effective_gap).max(0.0);
-            let a_height = (content_height * ratio).round();
+            let a_height = content_height * ratio;
             let b_height = (content_height - a_height).max(0.0);
             (
                 Rect {
@@ -1247,7 +1488,7 @@ pub fn split_rect(area: Rect, dir: SplitDir, ratio: f32, gap: f32) -> (Rect, Rec
             // Stacked left/right — split width
             let effective_gap = gap.min(area.width.max(0.0));
             let content_width = (area.width - effective_gap).max(0.0);
-            let a_width = (content_width * ratio).round();
+            let a_width = content_width * ratio;
             let b_width = (content_width - a_width).max(0.0);
             (
                 Rect {

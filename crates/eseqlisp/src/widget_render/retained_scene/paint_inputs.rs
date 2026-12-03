@@ -88,5 +88,5 @@ fn paint_prop(key: &str) -> bool {
     !is_internal_source_prop(key) && !matches!(key,
         "on-click" | "on-right-click" | "on-double-click" | "on-change"
         | "on-press" | "on-release" | "on-drag" | "on-drop" | "on-drag-over"
-        | "on-mouse-down" | "on-mouse-up")
+        | "on-mouse-down" | "on-mouse-up" | "on-pointer")
 }

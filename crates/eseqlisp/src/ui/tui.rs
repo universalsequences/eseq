@@ -329,6 +329,14 @@ fn completion_entry_line(entry: &crate::backend::CompletionEntry, width: usize) 
 
 // ── Tiled renderer ───────────────────────────────────────────────────────────
 
+fn snap_tui_rect(rect: crate::layout::Rect, bounds: Rect) -> Rect {
+    let left = (rect.col.round().max(0.0) as u16).min(bounds.width);
+    let top = (rect.row.round().max(0.0) as u16).min(bounds.height);
+    let right = ((rect.col + rect.width).round().max(0.0) as u16).min(bounds.width);
+    let bottom = ((rect.row + rect.height).round().max(0.0) as u16).min(bounds.height);
+    Rect::new(left, top, right.saturating_sub(left), bottom.saturating_sub(top))
+}
+
 /// Render a `TiledRenderFrame` — each tile in its sub-rect with borders.
 pub fn render_tiled(frame: &mut Frame, tiled: &TiledRenderFrame) {
     let area = frame.area();
@@ -336,12 +344,7 @@ pub fn render_tiled(frame: &mut Frame, tiled: &TiledRenderFrame) {
     // Render each tile
     for tile in &tiled.tiles {
         render_tile_tab_header(frame, tile);
-        let body_area = Rect::new(
-            tile.body_rect.col.round() as u16,
-            tile.body_rect.row.round() as u16,
-            tile.body_rect.width.round() as u16,
-            tile.body_rect.height.round() as u16,
-        );
+        let body_area = snap_tui_rect(tile.body_rect, area);
 
         if body_area.width < 3 || body_area.height < 3 {
             continue; // too small to render
@@ -369,14 +372,7 @@ pub fn render_tiled(frame: &mut Frame, tiled: &TiledRenderFrame) {
             .tiles
             .iter()
             .find(|t| t.is_active)
-            .map(|t| {
-                Rect::new(
-                    t.body_rect.col.round() as u16,
-                    t.body_rect.row.round() as u16,
-                    t.body_rect.width.round() as u16,
-                    t.body_rect.height.round() as u16,
-                )
-            })
+            .map(|t| snap_tui_rect(t.body_rect, area))
             .unwrap_or(area);
 
         render_completion_popup(frame, comp, active_tile_area);

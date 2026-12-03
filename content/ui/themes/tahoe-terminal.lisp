@@ -106,7 +106,7 @@
       :scene-clip-fg                  '(0.931 0.967 0.980 1.0)
       :clip-label-fg                  '(0.022 0.077 0.098 1.0)
       :icon-fg                        '(0.817 0.849 0.860 1.0)
-      :icon-active-fg                 '(0.0 0.0 0.0 1.0)
+      :icon-active-fg                 '(1.0 0.93 0.93 1.0)
       :save-icon-fg                   '(0.817 0.849 0.860 1.0)
       :play-active-base               '(0.064 0.301 0.242 1.0)
       :arrangement-return-base        '(0.150 0.640 0.580 1.0)

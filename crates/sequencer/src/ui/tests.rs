@@ -2151,6 +2151,12 @@
         let phase = Instant::now();
         reveal_sequencer_current_track(&mut editor, &app, ct);
         let sequencer_reveal = phase.elapsed();
+        let reveal_key = sequencer_track_row_key(&app, ct)
+            .expect("selected track should have a grid row key");
+        assert!(
+            editor.visible_buffer_layout_contains_stable_key("*sequencer*", &reveal_key),
+            "reveal key {reveal_key} should name a rendered *sequencer* row"
+        );
 
         let phase = Instant::now();
         editor.mark_needs_redraw();

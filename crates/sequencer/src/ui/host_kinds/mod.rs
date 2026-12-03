@@ -126,6 +126,9 @@ mod racks;
 mod registry;
 mod scenes;
 mod settings;
+pub(crate) use settings::invalidate_sequencer_options;
+#[cfg(test)]
+pub(crate) use settings::track_sequencers_value;
 mod steps;
 mod table_editor;
 mod tracks;
@@ -224,6 +227,7 @@ pub(crate) const EDITOR_MACRO: &str = "eseq.kinds:editor-macro";
 pub(crate) const EDITOR_ASSET: &str = "eseq.kinds:editor-asset";
 pub(crate) const ASSET_INFO: &str = "eseq.kinds:asset-info";
 pub(crate) const LEARN: &str = "eseq.kinds:learn";
+pub(crate) const EXPLORER: &str = "eseq.kinds:explorer";
 pub(crate) const LEARN_PLAN_PARAM: &str = "eseq.kinds:learn-plan-param";
 pub(crate) const LEARN_EPOCH_PARAM: &str = "eseq.kinds:learn-epoch-param";
 pub(crate) const LEARN_DELTA: &str = "eseq.kinds:learn-delta";
@@ -303,6 +307,7 @@ pub(crate) mod f {
     pub(crate) const TRACK_TIMEBASE: FieldKey = (TRACK, "timebase");
     pub(crate) const TRACK_INSTRUMENT_TYPE: FieldKey = (TRACK, "instrument-type");
     pub(crate) const TRACK_RACK: FieldKey = (TRACK, "rack");
+    pub(crate) const TRACK_RACK_SLOT: FieldKey = (TRACK, "rack-slot");
     pub(crate) const TRACK_GROUP: FieldKey = (TRACK, "group");
     pub(crate) const TRACK_SENDS: FieldKey = (TRACK, "sends");
     pub(crate) const TRACK_POLY: FieldKey = (TRACK, "poly");
@@ -339,6 +344,8 @@ pub(crate) mod f {
     pub(crate) const TRACK_MODULE: FieldKey = (TRACK, "module");
     /// Labels of ext inputs 1-4, "" when the patch names none.
     pub(crate) const TRACK_EXT_INPUT_NAMES: FieldKey = (TRACK, "ext-input-names");
+    /// Pre-instrument sequencer device slots (docs/sequencer-devices-spec.md).
+    pub(crate) const TRACK_SEQUENCERS: FieldKey = (TRACK, "sequencers");
     pub(crate) const TRACK_MOD_IN: [FieldKey; 4] = [
         (TRACK, "mod-in-1"),
         (TRACK, "mod-in-2"),
@@ -422,6 +429,7 @@ pub(crate) mod f {
     pub(crate) const GRAPH_NODE_EDGES: FieldKey = (GRAPH_NODE, "edges");
     pub(crate) const GRAPH_NODE_PROCESSES: FieldKey = (GRAPH_NODE, "processes");
     pub(crate) const GRAPH_NODE_SOUNDING: FieldKey = (GRAPH_NODE, "sounding");
+    pub(crate) const GRAPH_NODE_LOCK_VALUES: FieldKey = (GRAPH_NODE, "lock-values");
 
     pub(crate) const GRAPH_EDGE_FROM: FieldKey = (GRAPH_EDGE, "from");
     pub(crate) const GRAPH_EDGE_TO: FieldKey = (GRAPH_EDGE, "to");
@@ -612,6 +620,37 @@ pub(crate) mod f {
     pub(crate) const LEARN_FINAL_WAV: FieldKey = (LEARN, "final-wav");
     pub(crate) const LEARN_APPLIED: FieldKey = (LEARN, "applied");
     pub(crate) const LEARN_ERROR: FieldKey = (LEARN, "error");
+
+    pub(crate) const EXPLORER_STATUS: FieldKey = (EXPLORER, "status");
+    pub(crate) const EXPLORER_STATUS_MESSAGE: FieldKey = (EXPLORER, "status-message");
+    pub(crate) const EXPLORER_TRACK_INDEX: FieldKey = (EXPLORER, "track-index");
+    pub(crate) const EXPLORER_INSTRUMENT_NAME: FieldKey = (EXPLORER, "instrument-name");
+    pub(crate) const EXPLORER_TARGET_PATH: FieldKey = (EXPLORER, "target-path");
+    pub(crate) const EXPLORER_TARGET_NAME: FieldKey = (EXPLORER, "target-name");
+    pub(crate) const EXPLORER_PITCH_HZ: FieldKey = (EXPLORER, "pitch-hz");
+    pub(crate) const EXPLORER_START_HZ: FieldKey = (EXPLORER, "start-hz");
+    pub(crate) const EXPLORER_DECAY_MS: FieldKey = (EXPLORER, "decay-ms");
+    pub(crate) const EXPLORER_MODE_COUNT: FieldKey = (EXPLORER, "mode-count");
+    pub(crate) const EXPLORER_GENERATION: FieldKey = (EXPLORER, "generation");
+    pub(crate) const EXPLORER_TOTAL_GENERATIONS: FieldKey = (EXPLORER, "total-generations");
+    pub(crate) const EXPLORER_BEST_BAND_DB: FieldKey = (EXPLORER, "best-band-db");
+    pub(crate) const EXPLORER_BEST_MR: FieldKey = (EXPLORER, "best-mr");
+    pub(crate) const EXPLORER_SELECTED_ID: FieldKey = (EXPLORER, "selected-id");
+    pub(crate) const EXPLORER_SELECTED_LABEL: FieldKey = (EXPLORER, "selected-label");
+    pub(crate) const EXPLORER_SELECTED_BAND_DB: FieldKey = (EXPLORER, "selected-band-db");
+    pub(crate) const EXPLORER_SELECTED_MR: FieldKey = (EXPLORER, "selected-mr");
+    pub(crate) const EXPLORER_NODE_COUNT: FieldKey = (EXPLORER, "node-count");
+    pub(crate) const EXPLORER_NODES_X: FieldKey = (EXPLORER, "nodes-x");
+    pub(crate) const EXPLORER_NODES_Y: FieldKey = (EXPLORER, "nodes-y");
+    pub(crate) const EXPLORER_NODES_FIT: FieldKey = (EXPLORER, "nodes-fit");
+    pub(crate) const EXPLORER_NODES_BASIN: FieldKey = (EXPLORER, "nodes-basin");
+    pub(crate) const EXPLORER_NODES_PARENT: FieldKey = (EXPLORER, "nodes-parent");
+    pub(crate) const EXPLORER_MAP_MODE: FieldKey = (EXPLORER, "map-mode");
+    pub(crate) const EXPLORER_PITCH_PARAMS: FieldKey = (EXPLORER, "pitch-params");
+    pub(crate) const EXPLORER_DECAY_PARAMS: FieldKey = (EXPLORER, "decay-params");
+    pub(crate) const EXPLORER_LOCKED_PARAMS: FieldKey = (EXPLORER, "locked-params");
+    pub(crate) const EXPLORER_FOCUS_PARAMS: FieldKey = (EXPLORER, "focus-params");
+    pub(crate) const EXPLORER_ERROR: FieldKey = (EXPLORER, "error");
 
     pub(crate) const PLAN_PARAM_INDEX: FieldKey = (LEARN_PLAN_PARAM, "index");
     pub(crate) const PLAN_PARAM_NAME: FieldKey = (LEARN_PLAN_PARAM, "name");
@@ -1110,6 +1149,7 @@ pub(crate) mod f {
     pub(crate) const DEVICE_NODE_ID: FieldKey = (DEVICE, "node-id");
     pub(crate) const DEVICE_STRIP_MACROS: FieldKey = (DEVICE, "strip-macros");
     pub(crate) const DEVICE_SOUND_BINDING: FieldKey = (DEVICE, "sound-binding");
+    pub(crate) const DEVICE_SOUND_BINDING_COLOR: FieldKey = (DEVICE, "sound-binding-color");
     pub(crate) const DEVICE_METER: FieldKey = (DEVICE, "meter");
     pub(crate) const DEVICE_MODULATORS: FieldKey = (DEVICE, "modulators");
     pub(crate) const DEVICE_MODULATOR_PHASE: FieldKey = (DEVICE, "modulator-phase");
@@ -1120,6 +1160,10 @@ pub(crate) mod f {
     pub(crate) const DEVICE_TABLE_ENGINE: FieldKey = (DEVICE, "table-engine");
     pub(crate) const DEVICE_TABLE_DATA_KEY: FieldKey = (DEVICE, "table-data-key");
     pub(crate) const DEVICE_IR_NAME: FieldKey = (DEVICE, "ir-name");
+    pub(crate) const DEVICE_IR_CATEGORY: FieldKey = (DEVICE, "ir-category");
+    pub(crate) const DEVICE_IR_DURATION: FieldKey = (DEVICE, "ir-duration");
+    pub(crate) const DEVICE_IR_WAVEFORM_KEY: FieldKey = (DEVICE, "ir-waveform-key");
+    pub(crate) const DEVICE_IR_OPTIONS: FieldKey = (DEVICE, "ir-options");
     pub(crate) const DEVICE_SAMPLE_BUFFER: FieldKey = (DEVICE, "sample-buffer");
     pub(crate) const DEVICE_SAMPLE_DURATION: FieldKey = (DEVICE, "sample-duration");
     pub(crate) const DEVICE_START_TIME: FieldKey = (DEVICE, "start-time");
@@ -1241,6 +1285,8 @@ pub(crate) mod f {
     pub(crate) const MACRO_INDEX: FieldKey = (MACRO, "index");
     pub(crate) const MACRO_MID: FieldKey = (MACRO, "mid");
     pub(crate) const MACRO_KEY: FieldKey = (MACRO, "script-key");
+    pub(crate) const MACRO_OWNER_INSTANCE: FieldKey = (MACRO, "owner-instance");
+    pub(crate) const MACRO_SCENE_SLOT: FieldKey = (MACRO, "scene-slot");
     pub(crate) const MACRO_NAME: FieldKey = (MACRO, "name");
     pub(crate) const MACRO_TYPE: FieldKey = (MACRO, "type");
     pub(crate) const MACRO_VALUE: FieldKey = (MACRO, "value");
@@ -1339,6 +1385,7 @@ pub(crate) mod f {
     pub(crate) const PROJECT_FTS_OPTIONS: FieldKey = (PROJECT, "fts-options");
     pub(crate) const PROJECT_SYNC_OPTIONS: FieldKey = (PROJECT, "sync-options");
     pub(crate) const PROJECT_ACCUMULATOR_OPTIONS: FieldKey = (PROJECT, "accumulator-options");
+    pub(crate) const PROJECT_SEQUENCER_OPTIONS: FieldKey = (PROJECT, "sequencer-options");
     pub(crate) const PROJECT_OUTPUT_OPTIONS: FieldKey = (PROJECT, "output-options");
     pub(crate) const PROJECT_STEP_PARAM_OPTIONS: FieldKey = (PROJECT, "step-param-options");
     pub(crate) const PROJECT_FOCUS_STEP_PARAMS: FieldKey = (PROJECT, "focus-step-params");
@@ -1396,6 +1443,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRACK_TIMEBASE, ":string", Live),
     (f::TRACK_INSTRUMENT_TYPE, ":string", Model),
     (f::TRACK_RACK, ":bool", Model),
+    (f::TRACK_RACK_SLOT, ":int", Model),
     (f::TRACK_GROUP, "group", Model),
     (f::TRACK_SENDS, "(list-of send)", Model),
     // Track settings: read from the `App` at the model sync, pushed when
@@ -1422,6 +1470,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRACK_MOD_OUTPUT_NAMES, "(list-of :string)", Model),
     (f::TRACK_MODULE, ":bool", Model),
     (f::TRACK_EXT_INPUT_NAMES, "(list-of :string)", Model),
+    (f::TRACK_SEQUENCERS, "(list-of :any)", Model),
     (f::TRACK_MOD_OUT_LEVEL, ":number", Live),
     (f::TRACK_MOD_OUT[0], ":number", Live),
     (f::TRACK_MOD_OUT[1], ":number", Live),
@@ -1685,6 +1734,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::DEVICE_NODE_ID, ":int", Live),
     // Computed while observed (`devices::sync_sound_bindings`).
     (f::DEVICE_SOUND_BINDING, ":string", Model),
+    (f::DEVICE_SOUND_BINDING_COLOR, ":rgb", Model),
     (f::DEVICE_METER, ":any", Model),
     (f::DEVICE_MODULATORS, "(list-of modulator)", Model),
     // The meter cache's modulator envelope (`KindsShared::modulator_phases`).
@@ -1697,6 +1747,10 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::DEVICE_TABLE_ENGINE, ":string", Live),
     (f::DEVICE_TABLE_DATA_KEY, ":string", Live),
     (f::DEVICE_IR_NAME, ":string", Live),
+    (f::DEVICE_IR_CATEGORY, ":string", Live),
+    (f::DEVICE_IR_DURATION, ":string", Live),
+    (f::DEVICE_IR_WAVEFORM_KEY, ":string", Live),
+    (f::DEVICE_IR_OPTIONS, "(list-of :any)", Live),
     // A sampler's media (`media`): computed from the `App` only while
     // observed, when their key moved (start and end every tick, compared).
     (f::DEVICE_SAMPLE_BUFFER, ":any", Model),
@@ -1820,6 +1874,8 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::MACRO_INDEX, ":int", Model),
     (f::MACRO_MID, ":int", Model),
     (f::MACRO_KEY, ":string", Model),
+    (f::MACRO_OWNER_INSTANCE, ":int", Model),
+    (f::MACRO_SCENE_SLOT, ":string", Model),
     (f::MACRO_NAME, ":string", Model),
     (f::MACRO_TYPE, ":string", Model),
     (f::MACRO_VALUE, ":number", Model),
@@ -1994,6 +2050,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::PROJECT_FTS_OPTIONS, "(list-of :string)", Model),
     (f::PROJECT_SYNC_OPTIONS, "(list-of :string)", Model),
     (f::PROJECT_ACCUMULATOR_OPTIONS, "(list-of :string)", Model),
+    (f::PROJECT_SEQUENCER_OPTIONS, "(list-of :string)", Model),
     (f::PROJECT_OUTPUT_OPTIONS, "(list-of bus)", Model),
     (f::PROJECT_STEP_PARAM_OPTIONS, "(list-of :string)", Model),
     (f::PROJECT_GROOVE_POOL, "(list-of pool-groove)", Model),
@@ -2243,6 +2300,36 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::LEARN_FINAL_WAV, ":string", Model),
     (f::LEARN_APPLIED, ":bool", Model),
     (f::LEARN_ERROR, ":string", Model),
+    (f::EXPLORER_STATUS, ":string", Model),
+    (f::EXPLORER_STATUS_MESSAGE, ":string", Model),
+    (f::EXPLORER_TRACK_INDEX, ":int", Model),
+    (f::EXPLORER_INSTRUMENT_NAME, ":string", Model),
+    (f::EXPLORER_TARGET_PATH, ":string", Model),
+    (f::EXPLORER_TARGET_NAME, ":string", Model),
+    (f::EXPLORER_PITCH_HZ, ":number", Model),
+    (f::EXPLORER_START_HZ, ":number", Model),
+    (f::EXPLORER_DECAY_MS, ":number", Model),
+    (f::EXPLORER_MODE_COUNT, ":int", Model),
+    (f::EXPLORER_GENERATION, ":int", Model),
+    (f::EXPLORER_TOTAL_GENERATIONS, ":int", Model),
+    (f::EXPLORER_BEST_BAND_DB, ":number", Model),
+    (f::EXPLORER_BEST_MR, ":number", Model),
+    (f::EXPLORER_SELECTED_ID, ":int", Model),
+    (f::EXPLORER_SELECTED_LABEL, ":string", Model),
+    (f::EXPLORER_SELECTED_BAND_DB, ":number", Model),
+    (f::EXPLORER_SELECTED_MR, ":number", Model),
+    (f::EXPLORER_NODE_COUNT, ":int", Model),
+    (f::EXPLORER_NODES_X, "(list-of :number)", Model),
+    (f::EXPLORER_NODES_Y, "(list-of :number)", Model),
+    (f::EXPLORER_NODES_FIT, "(list-of :number)", Model),
+    (f::EXPLORER_NODES_BASIN, "(list-of :number)", Model),
+    (f::EXPLORER_NODES_PARENT, "(list-of :number)", Model),
+    (f::EXPLORER_MAP_MODE, ":string", Model),
+    (f::EXPLORER_PITCH_PARAMS, "(list-of :string)", Model),
+    (f::EXPLORER_DECAY_PARAMS, "(list-of :string)", Model),
+    (f::EXPLORER_LOCKED_PARAMS, "(list-of :string)", Model),
+    (f::EXPLORER_FOCUS_PARAMS, "(list-of :string)", Model),
+    (f::EXPLORER_ERROR, ":string", Model),
     (f::PLAN_PARAM_INDEX, ":int", Model),
     (f::PLAN_PARAM_NAME, ":string", Model),
     (f::PLAN_PARAM_STATUS, ":string", Model),
@@ -2401,6 +2488,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::GRAPH_NODE_EDGES, "(list-of graph-edge)", Model),
     (f::GRAPH_NODE_PROCESSES, "(list-of process)", Model),
     (f::GRAPH_NODE_SOUNDING, "(list-of (list-of :number))", Live),
+    (f::GRAPH_NODE_LOCK_VALUES, "(list-of (list-of :number))", Live),
     (f::GRAPH_EDGE_FROM, "graph-node", Model),
     (f::GRAPH_EDGE_TO, "graph-node", Model),
     (f::GRAPH_EDGE_PARAMS, "(list-of graph-param)", Model),
@@ -2831,6 +2919,8 @@ pub(crate) struct HostKinds {
     selection_tracks: Option<Vec<usize>>,
     steps: HashMap<InstanceId, StepDiff>,
     selection: StepSelection,
+    /// Last `active_delete_target_version` pushed into `t.sequencers` `:selected`.
+    seq_delete_target_version: usize,
     /// Per-step changed-field masks, reused across tracks and ticks.
     step_changes: Vec<ObservedMask>,
     /// The transport's queued scene and launch quantization last pushed.
@@ -2838,8 +2928,9 @@ pub(crate) struct HostKinds {
     launch_quantize: Option<LaunchQuantize>,
     /// The scene launch quantization the transport picker sets
     /// (`set-scene-launch-quantize`): UI state of record, not saved in the
-    /// project; `transport.launch-quantize` reads it.
-    scene_launch_quantize: LaunchQuantize,
+    /// project; `transport.launch-quantize` reads it. `None` until the
+    /// picker sets it, which reads as `DEFAULT_SCENE_LAUNCH_QUANTIZE`.
+    scene_launch_quantize: Option<LaunchQuantize>,
     /// Whether any track's `peak`, any bus's `peak`, or a master peak
     /// was observed at the last sync.
     peaks_observed: bool,
@@ -3009,6 +3100,7 @@ impl HostKinds {
             self.macros.invalidate();
             self.media.invalidate();
             self.panel.table_options.clear();
+            self.panel.ir_options.clear();
             self.lanes.invalidate(&self.shared);
             self.presented.invalidate();
             self.piano_roll.invalidate();

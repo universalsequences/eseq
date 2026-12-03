@@ -111,7 +111,7 @@ impl Editor {
     }
 
     /// Drop the keyboard focus held by docked leaves, except `keep`.
-    fn release_docked_focus(&mut self, keep: Option<TileId>) {
+    pub(super) fn release_docked_focus(&mut self, keep: Option<TileId>) {
         let mut released = false;
         for leaf in self.tile_root.docked_leaves_mut() {
             if Some(leaf.id) != keep && leaf.focused_widget_id.is_some() {

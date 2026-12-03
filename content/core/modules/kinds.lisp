@@ -61,7 +61,7 @@
         process-library set-process-enabled! set-inlet! set-fanout! set-lane-steps! move-process!
         add-process! remove-process! bind-port! add-fanout! unbind-port! clear-port!
         remove-fanout!
-        browser sound-palette editor learn retro song-export settings agent
+        browser sound-palette editor learn explorer retro song-export settings agent
         factory-promote
         apply-sound! apply-sound-with-mix! fork-sound! open-sound-palette! close-sound-palette!
         learn-method-options learn-refine-mode-options
@@ -600,6 +600,8 @@
   :host ((index :int)
          (mid   :int    :doc "The host's stable macro id")
          (script-key :string :doc "A script's key for it (macro-ensure), optional: empty when none (a rack macro's stable-key is always set)")
+         (owner-instance :int :doc "Project instance id that owns this macro's lifecycle, or -1 when project-global")
+         (scene-slot :string :doc "Scene-slot name (defscene / :document) storing this macro's value per scene; empty when project-global")
          (name  :string :set (macro-setter "name"))
          (type  :string :doc "mapped or scene")
          (value :number :range (0 1) :set (macro-setter "value")
@@ -718,6 +720,7 @@
          (banks (list-of bank) :doc "An Instrument Rack slot's banks: those with a scene that plays it; empty when no scene does (unused) and for any other device (docs/rig-spec.md §4 recall)")
          (node-id :int :doc "An effect's graph node (a track chain, bus or drum rack slot effect's), which the effect commands check; 0 while it has none and for any other device")
          (sound-binding :string :doc "A track instrument's bound sound (the header badge): the patch name, else the binding's (Take 2 · bars 0-2, Pattern 2); empty when unbound or for any other device. Computed while observed (an unobserved one reads its last value, empty before)")
+         (sound-binding-color :rgb :doc "A track instrument's bound sound palette color (RGB) for tinting the header Sound badge; falls back to a soft blue when uncolored. Computed while observed alongside sound-binding")
          (meter :any :doc "The device's output meter selector, a device-meter's :source (names the device, not a node); nil for a MIDI effect")
          (modulators (list-of modulator) :doc "An instrument's fixed modulation sources (its descriptor's); empty otherwise")
          (modulator-phase :number :doc "A modulator instrument's envelope phase; 0 for any other device")
@@ -728,7 +731,11 @@
          (table-mode :string :doc "A Filter Table's table analysis mode; empty when none or for any other device")
          (table-engine :string :doc "A Filter Table's engine; empty for any other device")
          (table-data-key :string :doc "A Filter Table's prepared table (a table viewer's data key); empty while none is prepared")
-         (ir-name :string :doc "A Convolution Reverb's impulse response (No IR when none); empty for any other device")
+         (ir-name :string :doc "A Convolution Reverb or ConVerb's impulse response (No IR when none); empty for any other device")
+         (ir-category :string :doc "A ConVerb's impulse response category (Factory, User, etc.); empty for any other device")
+         (ir-duration :string :doc "A ConVerb's formatted size/duration readout (e.g. 100% / 1.04 s); empty for any other device")
+         (ir-waveform-key :string :doc "A ConVerb's registered shaped IR waveform buffer key; empty for any other device")
+         (ir-options (list-of :any) :doc "A ConVerb's loadable impulse catalog entries ((dict :category :name :ref)); empty for any other device")
          ;; A sampler's media (a track's sampler instrument, a sampler rack
          ;; slot); any other device reads the defaults each doc names.
          ;; Computed only while observed: by value, an unobserved one reads
@@ -971,7 +978,9 @@
          (edges      (list-of graph-edge) :doc "Its outgoing edges, by target index")
          (processes  (list-of process) :doc "Its process patch, in run order (each fire runs it)")
          (sounding   (list-of (list-of :number))
-                     :doc "The notes it sounds now, (note velocity) per open gate, oldest first; empty while stopped")))
+                     :doc "The notes it sounds now, (note velocity) per open gate, oldest first; empty while stopped")
+         (lock-values (list-of (list-of :number))
+                     :doc "The effective parameter-lock values it is holding now, (value level) per active lock; empty while stopped")))
 
 ;; One neuron of a native neural network: (nth nw.neurons 3). Positional
 ;; (the network numbers them).
@@ -1117,6 +1126,7 @@
          (instrument-type :string :doc "Instrument kind: synth, sampler, rack, …")
          (instrument-id :string :doc "The instrument it plays, as the browser's Instruments tab names it (builtin:sampler, …); empty for an empty track or a drum rack")
          (rack      :bool   :doc "A drum rack track")
+         (rack-slot :int    :doc "A drum rack track's own selected slot, kept while another track is current; -1 for any other track")
          (group     group   :doc "The group holding the track, or nil")
          (sends     (list-of send))
          ;; Track settings (the track panel). Setters take what the field reads.
@@ -1153,6 +1163,8 @@
          (mod-output-names (list-of :string) :doc "The declared @modulator output names, in port order")
          (module    :bool  :doc "Makes no audio, only mod outputs (a modulator, or a patch whose every out is @modulator): the mixer shows it as a module with labeled jacks and all four inputs")
          (ext-input-names (list-of :string) :doc "Labels of ext inputs 1-4: the @name of the (in ... @modulator N) slot a patch reads with (ext N), empty when unnamed")
+         (sequencers (list-of :any)
+                     :doc "Pre-instrument sequencer device slots (docs/sequencer-devices-spec.md)")
          (mod-out-1 :number :range (0 1) :doc "Mod output port levels, outputs 1-4; (mod-out-signal t i) binds output i")
          (mod-out-2 :number :range (0 1))
          (mod-out-3 :number :range (0 1))
@@ -1768,6 +1780,40 @@
          (applied :bool :doc "The result was applied to the instrument")
          (error :string)))
 
+;; Synth Explorer: Synplant-style timbral exploration & sample matching state.
+(def-kind explorer
+  :key ()
+  :host ((status :string :doc "idle, analyzing, compiling, screening, evolving, ready or error")
+         (status-message :string)
+         (track-index :int)
+         (instrument-name :string)
+         (target-path :string)
+         (target-name :string)
+         (pitch-hz :number)
+         (start-hz :number)
+         (decay-ms :number)
+         (mode-count :int)
+         (generation :int)
+         (total-generations :int)
+         (best-band-db :number)
+         (best-mr :number)
+         (selected-id :int)
+         (selected-label :string)
+         (selected-band-db :number)
+         (selected-mr :number)
+         (node-count :int)
+         (nodes-x (list-of :number))
+         (nodes-y (list-of :number))
+         (nodes-fit (list-of :number))
+         (nodes-basin (list-of :number))
+         (nodes-parent (list-of :number))
+         (map-mode :string :doc "Active parameter role brush: empty, lock, focus, pitch or decay")
+         (pitch-params (list-of :string))
+         (decay-params (list-of :string))
+         (locked-params (list-of :string))
+         (focus-params (list-of :string))
+         (error :string)))
+
 ;; A frozen MIDI capture's lane (one per played track and pitch) and note.
 (def-kind retro-lane
   :key (index)
@@ -1927,6 +1973,7 @@
          (fts-options (list-of :string) :doc "The built-in scales, for track.fts")
          (sync-options (list-of :string) :doc "step.sync labels, by value")
          (accumulator-options (list-of :string) :doc "Built-in and script accumulators, for track.accumulator")
+         (sequencer-options (list-of :string) :doc "Saved DGenLisp sequencer devices available to slot ahead of an instrument/rack")
          (output-options (list-of bus) :doc "The buses a track's output may be set to (nil is sends only)")
          (step-param-options (list-of :string) :doc "The step params a process port may write (bind-port! pt name)")
          (focus-step-params (list-of :any) :doc "The step params a focus step holds, in the automation lane's order: (dict :name :label :min :max :default :increment) each")
@@ -2058,10 +2105,11 @@
 (def graph-max-poly-selection-options
   '("deterministic" "propagation" "random" "markov" "loudest" "lowest-transpose" "highest-transpose" "seed-first"))
 
-;; The transport's launch quantization; "off" until the host publishes it.
+;; The transport's launch quantization; "1/16" (the host's default) until
+;; the host publishes it.
 (def launch-quantize ()
   (let ((q transport.launch-quantize))
-    (if (or (= q nil) (= q "")) "off" q)))
+    (if (or (= q nil) (= q "")) "1/16" q)))
 
 ;; Launch a scene with the transport's launch quantization.
 (def launch! (s)
@@ -2521,11 +2569,15 @@
 
 ;; Open the sound palette on track t's sounds; target is take, pattern or
 ;; cell (the track's bound sound when nil), id the take or pattern id.
+;; A palette command's payload: track t, with an explicit target
+;; ("take"/"pattern"/"cell" and its id) when one is given.
+(def palette-target-payload (t target id)
+  (if target
+    (dict :track-id t.tid :target-kind target :target-id id)
+    (dict :track-id t.tid)))
+
 (def open-sound-palette! (t &key (target nil) (id nil))
-  (host-command "sound-palette-open"
-    (if target
-      (dict :track-id t.tid :target-kind target :target-id id)
-      (dict :track-id t.tid))))
+  (host-command "sound-palette-open" (palette-target-payload t target id)))
 (def close-sound-palette! () (host-command "sound-palette-close" (dict)))
 
 ;; Make sound s what the palette's target plays (by reference: later edits
@@ -2538,8 +2590,10 @@
   (host-command "sound-apply-with-mix"
     (dict :track-id s.track.tid :patch s.patch-id :mix s.mix-id)))
 
-;; Give track t's palette target its own copy of its current sound.
-(def fork-sound! (t) (host-command "sound-fork" (dict :track-id t.tid)))
+;; Give track t's palette target (or an explicit take/pattern/cell target)
+;; its own copy of its current sound.
+(def fork-sound! (t &key (target nil) (id nil))
+  (host-command "sound-fork" (palette-target-payload t target id)))
 
 ;; Patch Learn's methods and shortlist execution modes (the host checks they
 ;; match its own).

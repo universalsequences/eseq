@@ -15,6 +15,11 @@ pub const NAMES: &[&str] = &[
     super::es_compressor::NAME,
 ];
 
+/// DGenLisp built-ins superseded by newer native built-ins: omitted from
+/// user-facing pickers (`builtin_effect_names`) while remaining loadable via
+/// `find` so saved projects keep rendering unchanged.
+pub const RETIRED_NAMES: &[&str] = &[super::conv_reverb::NAME];
+
 pub fn find(name: &str) -> Option<DGenBuiltin> {
     if name == super::conv_reverb::NAME {
         Some(DGenBuiltin {
@@ -48,6 +53,7 @@ pub fn contains(name: &str) -> bool {
 pub fn clear_instance(node_id: i32) {
     crate::lisp_host::clear_effect_probes(node_id);
     super::conv_reverb::clear_instance(node_id);
+    super::converb::clear_instance(node_id);
     super::filter_table::clear_instance(node_id);
     // ES Compressor keeps no per-instance state.
 }

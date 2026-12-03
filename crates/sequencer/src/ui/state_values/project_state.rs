@@ -611,6 +611,17 @@ pub(crate) fn load_instrument_preset_into_track(
     track: usize,
     preset_name: &str,
 ) -> Result<(), String> {
+    load_instrument_preset_into_track_as(app, track, preset_name, true)
+}
+
+/// `record` false writes the preset without an undo entry: a live preview
+/// bracketed by `app.preset_preview`'s checkpoint.
+pub(crate) fn load_instrument_preset_into_track_as(
+    app: &mut app::App,
+    track: usize,
+    preset_name: &str,
+    record: bool,
+) -> Result<(), String> {
     let instrument_name = current_custom_instrument_name(app, track)
         .ok_or_else(|| "Current track is not a custom instrument".to_string())?;
     let presets = sequencer::lisp_host::load_instrument_presets_shared(&instrument_name)
@@ -629,46 +640,51 @@ pub(crate) fn load_instrument_preset_into_track(
 
     let engine_id = app.graph.track_engine_ids.get(track).and_then(|id| *id);
     let preset_label = preset.name.clone();
-    sequencer::app::edit::apply_recorded_instrument_values_mutation(
-        app,
-        track,
-        format!("Load preset '{preset_label}'"),
-        move |app| {
-            let slot = &app.state.pattern.instrument_slots[track];
-            for (param_idx, param) in desc.params.iter().enumerate() {
-                let value = preset
-                    .params
-                    .get(&param.name)
-                    .copied()
-                    .unwrap_or(param.default);
-                let clamped = param.clamp(value);
-                slot.defaults.set(param_idx, clamped);
-                app.send_instrument_param(track, param_idx, clamped);
-            }
-            sequencer::effects::restore_key_locks_by_param_name(
-                slot,
-                &desc,
-                &preset.key_locks,
-            );
-            app.state.pattern.instrument_base_note_offsets[track]
-                .store(preset.base_note_offset.to_bits(), Ordering::Relaxed);
-            app.state.schedule_mod_resync();
-            if let Some(meta) = app
-                .state
-                .pattern
-                .track_sound_state
-                .lock()
-                .unwrap()
-                .get_mut(track)
-            {
-                meta.engine_id = engine_id;
-                meta.loaded_preset = Some(preset.name.clone());
-                meta.dirty = false;
-            }
-            Ok(())
-        },
-    )
-    .map(|_| ())
+    let mutate = move |app: &mut app::App| {
+        let slot = &app.state.pattern.instrument_slots[track];
+        for (param_idx, param) in desc.params.iter().enumerate() {
+            let value = preset
+                .params
+                .get(&param.name)
+                .copied()
+                .unwrap_or(param.default);
+            let clamped = param.clamp(value);
+            slot.defaults.set(param_idx, clamped);
+            app.send_instrument_param(track, param_idx, clamped);
+        }
+        sequencer::effects::restore_key_locks_by_param_name(
+            slot,
+            &desc,
+            &preset.key_locks,
+        );
+        app.state.pattern.instrument_base_note_offsets[track]
+            .store(preset.base_note_offset.to_bits(), Ordering::Relaxed);
+        app.state.schedule_mod_resync();
+        if let Some(meta) = app
+            .state
+            .pattern
+            .track_sound_state
+            .lock()
+            .unwrap()
+            .get_mut(track)
+        {
+            meta.engine_id = engine_id;
+            meta.loaded_preset = Some(preset.name.clone());
+            meta.dirty = false;
+        }
+        Ok(())
+    };
+    if record {
+        sequencer::app::edit::apply_recorded_instrument_values_mutation(
+            app,
+            track,
+            format!("Load preset '{preset_label}'"),
+            mutate,
+        )
+        .map(|_| ())
+    } else {
+        sequencer::app::edit::apply_unrecorded_instrument_values_mutation(app, track, None, mutate)
+    }
     .map_err(|error| format!("{error:?}"))
 }
 
@@ -701,6 +717,17 @@ pub(crate) fn load_instrument_preset_into_rack_slot(
     instrument_name: &str,
     preset_name: &str,
 ) -> Result<(), String> {
+    load_instrument_preset_into_rack_slot_as(app, track, slot_idx, instrument_name, preset_name, true)
+}
+
+pub(crate) fn load_instrument_preset_into_rack_slot_as(
+    app: &mut app::App,
+    track: usize,
+    slot_idx: usize,
+    instrument_name: &str,
+    preset_name: &str,
+    record: bool,
+) -> Result<(), String> {
     let slot = app.rack_slot_effect_snapshot(track, slot_idx)?;
     if slot.instrument_type != sequencer::sequencer::InstrumentType::Custom
         || rack_slot_raw_name(app, slot_idx, &slot) != instrument_name
@@ -721,25 +748,191 @@ pub(crate) fn load_instrument_preset_into_rack_slot(
     let defaults: Vec<f32> = desc.params.iter().map(|param| {
         param.clamp(preset.params.get(&param.name).copied().unwrap_or(param.default))
     }).collect();
-    sequencer::app::edit::apply_recorded_rack_instrument_values_mutation(
-        app, track, slot_idx, format!("Load preset '{}'", preset.name), move |app| {
-            if !app.state.update_live_rack_slot(track, slot_idx, |slot| {
-                slot.instrument_slot.defaults = defaults.clone();
-                slot.instrument_slot.key_locks = key_locks.key_locks.clone();
-                slot.instrument_slot.key_lock_param_ids = key_locks.key_lock_param_ids.clone();
-                slot.instrument_base_note_offset = preset.base_note_offset;
-                slot.track_sound_state.loaded_preset = Some(preset.name.clone());
-                slot.track_sound_state.dirty = false;
-            }) {
-                return Err("Rack slot no longer exists".to_string());
-            }
-            for (param_idx, value) in defaults.iter().copied().enumerate() {
-                app.send_rack_slot_instrument_param(track, slot_idx, param_idx, value);
-            }
-            app.state.schedule_mod_resync();
-            Ok(())
-        },
-    ).map(|_| ()).map_err(|error| format!("{error:?}"))
+    let label = format!("Load preset '{}'", preset.name);
+    let mutate = move |app: &mut app::App| {
+        if !app.state.update_live_rack_slot(track, slot_idx, |slot| {
+            slot.instrument_slot.defaults = defaults.clone();
+            slot.instrument_slot.key_locks = key_locks.key_locks.clone();
+            slot.instrument_slot.key_lock_param_ids = key_locks.key_lock_param_ids.clone();
+            slot.instrument_base_note_offset = preset.base_note_offset;
+            slot.track_sound_state.loaded_preset = Some(preset.name.clone());
+            slot.track_sound_state.dirty = false;
+        }) {
+            return Err("Rack slot no longer exists".to_string());
+        }
+        for (param_idx, value) in defaults.iter().copied().enumerate() {
+            app.send_rack_slot_instrument_param(track, slot_idx, param_idx, value);
+        }
+        app.state.schedule_mod_resync();
+        Ok(())
+    };
+    if record {
+        sequencer::app::edit::apply_recorded_rack_instrument_values_mutation(app, track, slot_idx, label, mutate)
+            .map(|_| ())
+    } else {
+        sequencer::app::edit::apply_unrecorded_instrument_values_mutation(app, track, Some(slot_idx), mutate)
+    }
+    .map_err(|error| format!("{error:?}"))
+}
+
+/// Convert a preset's parameter values into the user/display domain that
+/// `ProjectRackPad.values` stores. Every sound parameter in `desc` gets either
+/// its preset value or its default so the variant pad is self-contained and
+/// never bleeds the plain pad's tweaks; the device's `enabled` bypass stays
+/// owned by the track.
+fn preset_pad_variant_values(
+    desc: &sequencer::effects::EffectDescriptor,
+    preset: &sequencer::lisp_host::InstrumentPreset,
+) -> std::collections::BTreeMap<String, f32> {
+    let enabled_idx = desc.enabled_param_idx();
+    let mut values = std::collections::BTreeMap::new();
+    for (idx, param) in desc.params.iter().enumerate() {
+        if Some(idx) == enabled_idx {
+            continue;
+        }
+        let raw = preset
+            .params
+            .get(&param.name)
+            .copied()
+            .filter(|value| value.is_finite())
+            .unwrap_or(param.default);
+        let stored = param.clamp(raw);
+        let user = param.stored_to_user(stored);
+        if user.is_finite() {
+            values.insert(param.name.clone(), user);
+        }
+    }
+    values
+}
+
+pub(crate) fn load_instrument_preset_into_pad_variant(
+    app: &mut app::App,
+    track: usize,
+    group_id: u64,
+    pad_note: i32,
+    preset_name: &str,
+) -> Result<(), String> {
+    load_instrument_preset_into_pad_variant_as(app, track, group_id, pad_note, preset_name, true)
+}
+
+/// Pad-lock `preset_name` of `track`'s custom instrument onto the drum-rack
+/// variant pad `(group_id, pad_note)`. `record` false writes without an undo
+/// entry (a live preview bracketed by `app.preset_preview`).
+pub(crate) fn load_instrument_preset_into_pad_variant_as(
+    app: &mut app::App,
+    track: usize,
+    group_id: u64,
+    pad_note: i32,
+    preset_name: &str,
+    record: bool,
+) -> Result<(), String> {
+    let instrument_name = current_custom_instrument_name(app, track)
+        .ok_or_else(|| "Current track is not a custom instrument".to_string())?;
+    let presets = sequencer::lisp_host::load_instrument_presets_shared(&instrument_name)
+        .map_err(|e| e.to_string())?;
+    let preset = presets
+        .iter()
+        .find(|preset| preset.name == preset_name)
+        .cloned()
+        .ok_or_else(|| format!("Preset '{preset_name}' not found"))?;
+    let desc = app
+        .graph
+        .instrument_descriptors
+        .get(track)
+        .cloned()
+        .ok_or_else(|| "Instrument descriptor unavailable".to_string())?;
+    let values = preset_pad_variant_values(&desc, &preset);
+    app.apply_rack_pad_variant_preset_values(
+        group_id,
+        track,
+        pad_note,
+        &preset.name,
+        values,
+        true,
+        record,
+    )
+    .map(|_| ())
+    .map_err(|error| format!("{error:?}"))
+}
+
+pub(crate) fn load_rack_slot_preset_into_pad_variant(
+    app: &mut app::App,
+    track: usize,
+    slot_idx: usize,
+    instrument_name: &str,
+    group_id: u64,
+    pad_note: i32,
+    preset_name: &str,
+) -> Result<(), String> {
+    load_rack_slot_preset_into_pad_variant_as(
+        app,
+        track,
+        slot_idx,
+        instrument_name,
+        group_id,
+        pad_note,
+        preset_name,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_rack_slot_preset_into_pad_variant_as(
+    app: &mut app::App,
+    track: usize,
+    slot_idx: usize,
+    instrument_name: &str,
+    group_id: u64,
+    pad_note: i32,
+    preset_name: &str,
+    record: bool,
+) -> Result<(), String> {
+    let slot = app.rack_slot_effect_snapshot(track, slot_idx)?;
+    if slot.instrument_type != sequencer::sequencer::InstrumentType::Custom
+        || rack_slot_raw_name(app, slot_idx, &slot) != instrument_name
+    {
+        return Err("Rack slot instrument changed; select its preset again".to_string());
+    }
+    let desc = app
+        .rack_slot_instrument_descriptor(&slot)
+        .ok_or_else(|| "Rack instrument descriptor unavailable".to_string())?;
+    let presets = sequencer::lisp_host::load_instrument_presets_shared(instrument_name)
+        .map_err(|error| error.to_string())?;
+    let preset = presets
+        .iter()
+        .find(|preset| preset.name == preset_name)
+        .cloned()
+        .ok_or_else(|| format!("Preset '{preset_name}' not found"))?;
+    let values = preset_pad_variant_values(&desc, &preset);
+    app.apply_rack_pad_variant_preset_values(
+        group_id,
+        track,
+        pad_note,
+        &preset.name,
+        values,
+        false,
+        record,
+    )
+    .map(|_| ())
+    .map_err(|error| format!("{error:?}"))
+}
+
+/// Optional drum-rack variant pad target (`:pad-group-id` + `:pad-note`)
+/// attached when a preset is loaded or previewed while a variant pad is
+/// focused in the instrument's `pads` tab.
+pub(crate) fn extract_pad_variant_target_from_payload(payload: &Value) -> Option<(u64, i32)> {
+    let Value::Map(map) = payload else {
+        return None;
+    };
+    let group_id = match &*map.get("pad-group-id")?.borrow() {
+        Value::Number(n) if n.is_finite() && *n >= 0.0 => *n as u64,
+        _ => return None,
+    };
+    let pad_note = match &*map.get("pad-note")?.borrow() {
+        Value::Number(n) if n.is_finite() => n.round() as i32,
+        _ => return None,
+    };
+    Some((group_id, pad_note))
 }
 
 /// Extract the :path string from a host-command payload dict.

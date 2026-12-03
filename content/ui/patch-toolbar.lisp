@@ -9,35 +9,32 @@
 ;; changes).
 ;;
 ;; The editor state is the host's `editor` kind; the toolbar's own state is the
-;; `patch-toolbar` singleton below (the name being typed for a draft, and
-;; whether Done is asking about unsaved changes).
+;; `patch-toolbar` singleton below. What Save and Done have to ask (a draft's
+;; name, what to do with unsaved changes) is asked in the command palette, as
+;; a project's Save does (ui/file-dialogs.lisp): no modal.
 ;;
 ;; MODULE NOTE (spec §10, S3b): this file is a RENDER ROOT — it registers the
 ;; *patch-toolbar* effect-buffer at top level. NEVER import it from a library
 ;; file.
 (module eseq.patch-toolbar)
 (import eseq.kinds :refer (editor))
-(import eseq.view-kit :refer (open-menu! menu-of))
+(import eseq.view-kit :refer (open-menu! menu-of hairline))
 
 (export patch-toolbar
+        show-generated-c
+        show-generated-dgenlisp
         status-row
         save!
         save-as!
+        sidebar-header
+        settings-panel
         commit-name!
         done!)
 
 (def-kind patch-toolbar
   :key ()
-  :state ((name "")
-          ;; The session (buffer and mode, see session-key) the name was
-          ;; typed for: a new session starts with an empty name instead of
-          ;; the last one's.
+  :state (;; The session (buffer and mode, see session-key) last seen.
           (buffer "")
-          (confirming-done false)
-          ;; The Save-as-name modal a draft's Save opens, and whether its
-          ;; Save then leaves (Done's "Save").
-          (naming false)
-          (naming-done false)
           ;; Save as… forks into a draft session; its name is asked once
           ;; that session is up.
           (name-after-fork false)))
@@ -69,84 +66,88 @@
 ;; `*instrument-patcher:new-instrument*`, and a draft saved in place keeps that
 ;; buffer as it turns into an edit, so Save as… on it forks into a draft with
 ;; the very same buffer name: keyed on the buffer alone, the fork looked like
-;; the same session and its naming modal never opened.
+;; the same session and its name was never asked.
 (def session-key ()
   (str editor.buffer "|" editor.mode))
 
-;; Reset the typed name when a different session opens.
+;; A different session opened. Mode and buffer may land in separate updates,
+;; each a session change: the name a fork is waiting to ask is asked on the
+;; one that makes the session a draft.
 (def sync-session! ()
   (if (= patch-toolbar.buffer (session-key))
     nil
     (do
       (set! patch-toolbar.buffer (session-key))
-      (set! patch-toolbar.name "")
-      (set! patch-toolbar.confirming-done false)
-      (set! patch-toolbar.naming-done false)
-      ;; Mode and buffer may land in separate updates, each a session
-      ;; change: a naming modal the fork opened on the first must survive the
-      ;; second. Leaving drafts (Done, a save that stays) always closes it.
-      (set! patch-toolbar.naming
-        (and (draft?) (or patch-toolbar.name-after-fork patch-toolbar.naming)))
-      (if (draft?) (set! patch-toolbar.name-after-fork false) nil))))
+      (if (and (draft?) patch-toolbar.name-after-fork)
+        (do
+          (set! patch-toolbar.name-after-fork false)
+          (open-naming! false))
+        nil))))
 
 ;; ── Actions ──
 
 (def save! ()
   :doc "Save the patch being edited, staying in the editor. A draft asks for its name first; a saved patch saves at once and a toast says what it did."
-  (do
-    (set! patch-toolbar.confirming-done false)
-    (if (macro-action?)
-      (host-command "save-active-editor-macro" (dict))
-      (if (draft?)
-        (open-naming! false)
-        (host-command "editor-save" (dict))))))
+  (if (macro-action?)
+    (host-command "save-active-editor-macro" (dict))
+    (if (draft?)
+      (open-naming! false)
+      (host-command "editor-save" (dict)))))
 
+;; A draft's name, asked in the command palette: type it, Enter (or the Save
+;; row) saves; Esc leaves the draft unsaved. `done` also leaves the editor.
 (def open-naming! (done)
-  (do
-    (set! patch-toolbar.naming-done done)
-    (set! patch-toolbar.naming true)))
+  (palette-prompt (if (instrument?) "Save Instrument" "Save Effect")
+    :placeholder (if (instrument?) "Instrument name" "Effect name")
+    :submit-label (if done "Save & Close" "Save")
+    ;; No name: ask again.
+    :on-submit (lambda (text)
+                 (if (= text "") (open-naming! done) (commit-name! text done)))))
 
-(def commit-name! ()
-  :doc "Save the draft under the name typed in the naming modal."
-  (if (= patch-toolbar.name "")
+(def commit-name! (name done)
+  :doc "Save the draft under `name`; `done` also leaves the editor."
+  (if (= name "")
     nil
-    (do
-      (set! patch-toolbar.naming false)
-      (host-command "editor-save"
-        (dict :name patch-toolbar.name :done patch-toolbar.naming-done)))))
+    (host-command "editor-save" (dict :name name :done done))))
 
 (def save-as! ()
   :doc "Save the patch being edited as a new instrument or effect, asking its name."
-  (do
-    (set! patch-toolbar.confirming-done false)
-    (set! patch-toolbar.name "")
-    ;; A draft has no saved copy to fork (the host's editor-save-as is a
-    ;; no-op on one), so its Save as… is its first Save: ask the name now.
-    (if (draft?)
-      (open-naming! false)
-      (do
-        (set! patch-toolbar.name-after-fork true)
-        (host-command "editor-save-as" (dict))))))
+  ;; A draft has no saved copy to fork (the host's editor-save-as is a
+  ;; no-op on one), so its Save as… is its first Save: ask the name now.
+  (if (draft?)
+    (open-naming! false)
+    (do
+      (set! patch-toolbar.name-after-fork true)
+      (host-command "editor-save-as" (dict)))))
+
+;; Done with unsaved changes asks in the command palette, the modal's three
+;; buttons as its rows: Save & Close on top (Enter), Discard Changes and
+;; Keep Editing under it. A draft's name is typed in the same field.
+(def open-unsaved-prompt! ()
+  (palette-prompt "Unsaved Changes"
+    :placeholder (if (draft?)
+                   (if (instrument?) "Instrument name" "Effect name")
+                   "Save changes before closing?")
+    :submit-label "Save & Close"
+    :on-submit (lambda (text) (save-and-done! text))
+    :actions (list (dict :label "Discard Changes" :on-select (lambda () (discard!)))
+                   (dict :label "Keep Editing" :on-select (lambda () nil)))))
 
 (def done! ()
   :doc "Leave the patch editor, asking first when there are unsaved changes."
-  (if (and editor.dirty (not patch-toolbar.confirming-done))
-    (set! patch-toolbar.confirming-done true)
-    (do
-      (set! patch-toolbar.confirming-done false)
-      (host-command "editor-done" (dict)))))
+  (if editor.dirty
+    (open-unsaved-prompt!)
+    (host-command "editor-done" (dict))))
 
 (def discard! ()
-  (do
-    (set! patch-toolbar.confirming-done false)
-    (host-command "cancel-editor" (dict))))
+  (host-command "cancel-editor" (dict)))
 
-(def save-and-done! ()
-  (do
-    (set! patch-toolbar.confirming-done false)
-    (if (draft?)
-      (open-naming! true)
-      (host-command "editor-save" (dict :done true)))))
+;; `name` is what was typed in the unsaved-changes prompt: a draft saves
+;; under it (asking, when it is empty); a saved patch has its name already.
+(def save-and-done! (name)
+  (if (draft?)
+    (if (= name "") (open-naming! true) (commit-name! name true))
+    (host-command "editor-save" (dict :done true))))
 
 ;; ── Pieces ──
 
@@ -226,50 +227,7 @@
         :color :fg))))
 
 (def name-field ()
-  (if (draft?)
-    (toolbar-label (if (instrument?) "untitled instrument" "untitled effect") :color :dim :size 12.5)
-    (toolbar-label (if (= editor.title "") editor.buffer editor.title) :size 12.5)))
-
-;; The naming modal: a draft's Save asks for its name here, so the toolbar
-;; need not carry an always-on name field. Saving a saved patch has nothing
-;; to ask, so it saves at once and toasts what it did (no confirm modal).
-(def naming-title ()
-  (if (instrument?) "Save instrument" "Save effect"))
-
-;; Laid out here rather than with the modal's :title header, which sits tight
-;; against the top edge: the title gets real room above it, the buttons a
-;; bottom margin like the sides (a native macOS sheet's balance). Each
-;; variant's height fits its content, so the margins come out even.
-(def naming-modal ()
-  (modal :key "patch-toolbar-naming" :is-open patch-toolbar.naming
-    :on-close (lambda () (set! patch-toolbar.naming false))
-    :width-px 460 :height-px 260
-    (if patch-toolbar.naming
-      ;; Cells are about twice as tall as they are wide: 0.75 extra columns
-      ;; each side and 0.35 rows above the title land near equal pixels. A
-      ;; stack ignores :padding-left, so the sides are spacer columns.
-      (h-stack :width :fill :height :fill :gap 0
-        (box :width 0.75 :height 1)
-      (v-stack :flex 1 :width 1 :height :fill :gap 0
-        (box :height 0.35 :width 1)
-        (label (naming-title) :bg :transparent :font-size 14 :color :fg)
-        (box :height 0.7 :width 1)
-        (text-input :key "patch-toolbar-name" :width :fill :height 1.5 :font-size 12
-          :value patch-toolbar.name
-          :placeholder (if (instrument?) "instrument name" "effect name")
-          :on-change (lambda (v) (set! patch-toolbar.name v))
-          :on-submit (lambda () (commit-name!)))
-        (box :height 0.9 :width 1)
-        (h-stack :width :fill :gap 0.8 :align :center
-          (box :height 0 :flex 1)
-          (button "Cancel" :key "cancel" :variant :ghost
-            :on-click |event| (set! patch-toolbar.naming false))
-          (button (if patch-toolbar.naming-done "Save & Close" "Save") :key "commit" :variant :primary
-            :disabled (= patch-toolbar.name "")
-            :on-click |event| (commit-name!)))
-        (box :height 0.45 :width 1))
-        (box :width 0.75 :height 1))
-      (box :height 0 :width 0))))
+  (toolbar-label (header-name) :color (if (draft?) :dim :fg) :size 12.5))
 
 ;; v3 while a saved release is open; nothing for drafts and unversioned
 ;; instruments. It opens the release menu: every release with the tracks of
@@ -355,22 +313,15 @@
 (def actions ()
   (if (busy?)
     (box :width 0 :height 0)
-;; The question lapses once nothing is unsaved (a Save landed).
-    (if (and patch-toolbar.confirming-done editor.dirty)
-      (h-stack :gap 0.5 :align :center
-        (toolbar-label "Unsaved changes" :color :dim :size 10.5)
-        (action-button "Save" :primary |x y r| (save-and-done!))
-        (action-button "Discard" :secondary |x y r| (discard!))
-        (action-button "Keep editing" :secondary |x y r| (set! patch-toolbar.confirming-done false)))
-      (h-stack :gap 0.5 :align :center
-        (action-button (if (macro-action?)
-                         (if (= editor.active-macro-action "fork") "Fork Macro" "Save Macro to Library")
-                         "Save")
-          :primary |x y r| (save!))
-        (if (and (editing-existing?) (not (macro-action?)))
-          (action-button "Save as…" :secondary |x y r| (save-as!))
-          (box :width 0 :height 0))
-        (action-button "Done" :secondary |x y r| (done!))))))
+    (h-stack :gap 0.5 :align :center
+      (action-button (if (macro-action?)
+                       (if (= editor.active-macro-action "fork") "Fork Macro" "Save Macro to Library")
+                       "Save")
+        :primary |x y r| (save!))
+      (if (and (editing-existing?) (not (macro-action?)))
+        (action-button "Save as…" :secondary |x y r| (save-as!))
+        (box :width 0 :height 0))
+      (action-button "Done" :secondary |x y r| (done!)))))
 
 ;; `root / dsp.lisp / <macro>`, each segment clickable to go back to it. The
 ;; canvas no longer draws its own (patcher-set-breadcrumb-overlay! below).
@@ -391,14 +342,204 @@
             :color (if (= i (- (len segs) 1)) :fg :dim)
             :on-click |x y r| (patcher-breadcrumb-pop! i)))))))
 
+;; ── The sidebar's header and settings ──
+;; With the views rail the patch tab has no toolbar row over the canvas: the
+;; macro sidebar (ui/patch-macros.lisp) carries the toolbar instead, in two
+;; places. `sidebar-header` is one line that shows whichever tab is up: the
+;; patch's name, a dot while there are unsaved edits (the spinner while it
+;; compiles), Save and Done; inside a macro view, a back button and the
+;; breadcrumb instead. What is decided once and then left alone (the
+;; run mode, the editing surface, the releases, Save as…) is the sidebar's
+;; settings tab, `settings-panel`, at the foot of its column of tabs.
+
+(def in-macro? () (not (= editor.open-macro "")))
+
+;; Back out of a macro view to the patch (the breadcrumb's first segment).
+;; Large: inside a macro it is the header's main control.
+(def header-back-button ()
+  (button "‹"
+    :background-color :mixer-control-bg
+    :border-width 0
+    :corner-radius 8
+    :width 2.6
+    :height 1.5
+    :font-size 18
+    :on-click |x y r| (patcher-breadcrumb-pop! 0)
+    :color :fg))
+
+;; Where the open macro view is: the patch's file (click: back to it), then
+;; the macro, cut short when the rail is narrow. The toolbar's "root"
+;; segment is left out: the back button is that.
+(def header-breadcrumb ()
+  (let ((segs (patcher-breadcrumb)))
+    (h-stack :width 0 :flex 1 :gap 0.2 :align :center
+      (when (> (len segs) 2)
+        (button (nth segs 1)
+          :background-color :transparent
+          :border-width 0
+          :height 1.4
+          :font-size 10
+          :color :dim
+          :on-click |x y r| (patcher-breadcrumb-pop! 1)))
+      (when (> (len segs) 2)
+        (toolbar-label "/" :color :dim :size 10))
+      (label editor.open-macro
+        :width 0 :flex 1 :truncate true
+        :font-size 11.5 :color :fg :bg :transparent
+        :height 1.4 :v-align :center))))
+
+(def header-name ()
+  (if (draft?)
+    (if (instrument?) "untitled instrument" "untitled effect")
+    (if (= editor.title "") editor.buffer editor.title)))
+
+;; Compiling / canceling, else a dot while there are unsaved edits.
+(def header-state ()
+  (if editor.canceling
+    (compile-spinner :width 2.8 :height 1.15)
+    (if (= editor.error "Preview compiling...")
+      (compile-spinner :width 2.8 :height 1.15)
+      (if editor.dirty
+        (box :width 0.7 :height 0.35 :corner-radius :pill :background-color '(rgba 0.96 0.65 0.14 1.0))
+        (box :width 0 :height 0)))))
+
+(def header-error? ()
+  (and (not editor.canceling)
+       (not (= editor.error ""))
+       (not (= editor.error "Preview compiling..."))))
+
+(def header-button (text variant on-click)
+  (button text
+    :variant variant
+    :height 1.15
+    :font-size 9.5
+    :on-click on-click
+    :color (if (= variant :primary) :browser-primary-fg :fg)))
+
+(def sidebar-header ()
+  (do
+    (sync-session!)
+    (v-stack :width :fill :gap 0
+      (box :width :fill :height 0.45)
+      ;; A stack ignores :padding-left, so the sides are spacer columns.
+      (h-stack :width :fill :gap 0
+        (box :width 1.1 :height 0)
+        (v-stack :width 0 :flex 1 :gap 0.45
+          (h-stack :width :fill :gap 0.6 :align :center
+            ;; Inside a macro view the patch's name and its Save / Done
+            ;; give way to a large back button and the breadcrumb: a
+            ;; macro's own actions (save to the library, fork) are the
+            ;; patcher's context menu's (ui/patcher.lisp).
+            (when (in-macro?) (header-back-button))
+            (when (in-macro?) (header-breadcrumb))
+            ;; The state leads the name (an editor tab's unsaved dot), so
+            ;; a long name cannot push it out of sight.
+            (when (not (in-macro?)) (header-state))
+            ;; The name takes what the buttons leave, cut short with an
+            ;; ellipsis when it is longer.
+            (when (not (in-macro?))
+              (label (header-name)
+                :width 0 :flex 1 :truncate true
+                :font-size 11.5 :color (if (draft?) :dim :fg) :bg :transparent
+                :height 1.4 :v-align :center))
+            (when (and (not (in-macro?)) (not (busy?)))
+              (header-button "Save" :primary |x y r| (save!)))
+            (when (and (not (in-macro?)) (not (busy?)))
+              (header-button "Done" :secondary |x y r| (done!))))
+          ;; One line, cut short: the failing node carries the whole message
+          ;; on the canvas. (A wrapping label here is measured at no width
+          ;; and takes the sidebar's whole height.)
+          (when (header-error?)
+            (h-stack :width :fill :gap 0 :align :center
+              (label editor.error
+                :width 0 :flex 1 :truncate true
+                :font-size 9.5 :color :red :bg :transparent))))
+        (box :width 1.1 :height 0))
+      (box :width :fill :height 0.45)
+      (hairline))))
+
+;; The mark on a setting's chosen option.
+(defwidget option-check
+  :width 1.7 :height 1.2
+  :shader
+  (let ((fg (rgba 0.04 0.52 1.0 1)))
+    (sdf/layer
+      (sdf/fill (- (sdf/line -0.5 0.02 -0.14 0.38) 0.15) fg)
+      (sdf/fill (- (sdf/line -0.14 0.38 0.52 -0.4) 0.15) fg))))
+
+;; One option of a setting: its name, and the mark while it is the one
+;; chosen. The whole row is the target.
+(def option-row (text on on-click)
+  (box :width :fill :height 1.7 :corner-radius 6
+    :hover-background-color :mixer-strip-bg
+    :on-click on-click
+    (h-stack :width :fill :height :fill :gap 0.5 :align :center
+      (box :width 0.7 :height 0)
+      (label text :width 0 :flex 1 :truncate true
+        :font-size 11 :color (if on :fg :dim) :bg :transparent)
+      (if on (option-check) (box :width 1.7 :height 1.2))
+      (box :width 0.6 :height 0))))
+
+;; A setting: its title over its options, one per row in an inset list.
+(def settings-section (title &rest body)
+  (v-stack :width :fill :gap 0.3
+    (h-stack :width :fill :gap 0
+      (box :width 0.7 :height 0)
+      (toolbar-label title :color :dim :size 9.5))
+    (box :width :fill :corner-radius 8 :background-color :mixer-control-bg :padding 0.15
+      (apply v-stack (append (list :width :fill :gap 0.1) body)))))
+
+(def settings-release-row (i)
+  (let ((n (nth editor.releases i))
+        (tracks (nth editor.release-tracks i)))
+    (h-stack :width :fill :height 1.7 :gap 0.5 :align :center
+      (box :width 0.7 :height 0)
+      (toolbar-label (str "v" n (if (= n editor.release) " (open)" "")) :size 11)
+      (when (> tracks 0)
+        (toolbar-label (str tracks (if (= tracks 1) " track" " tracks")) :color :dim :size 10))
+      (box :flex 1 :height 1)
+      (when (not (= n editor.release))
+        (button "Restore"
+          :variant :secondary :height 1.3 :font-size 10
+          :disabled editor.dirty
+          :on-click |x y r| (host-command "editor-restore-release" (dict :release n))))
+      (box :width 0.4 :height 0))))
+
+;; The sidebar's settings tab: each setting a titled list of its options,
+;; the chosen one marked.
+(def settings-panel ()
+  (box :width :fill :padding 0.5
+    (v-stack :width :fill :gap 1.0
+      (when (instrument?)
+        (settings-section "Run mode"
+          (option-row "Instrument" (= editor.run-mode "instrument")
+            |x y r| (set! editor.run-mode "instrument"))
+          (option-row "Free" (= editor.run-mode "free_patch")
+            |x y r| (set! editor.run-mode "free_patch"))))
+      (when (editing-existing?)
+        (settings-section "Editing surface"
+          (option-row "Patch" (= editor.surface "patch")
+            |x y r| (if (= editor.surface "patch") nil (host-command "promote-editor-to-patch" (dict))))
+          (option-row "Code" (= editor.surface "code")
+            |x y r| (if (= editor.surface "code") nil (host-command "eject-editor-to-code" (dict))))))
+      (when (and (editing-existing?) (= editor.surface "code")) (eval-button))
+      (when (> (len editor.releases) 0)
+        (apply settings-section
+          (cons "Releases"
+            (map settings-release-row (range 0 (len editor.releases))))))
+      (when (and (editing-existing?) (not (macro-action?)))
+        (button "Save as…"
+          :variant :secondary :width :fill :height 1.3 :font-size 10
+          :on-click |x y r| (save-as!))))))
+
 (patcher-set-breadcrumb-overlay! false)
 
 (set-buffer-mode-for "*patch-toolbar*" "eseq.sequencer-keys/sequencer-keys")
 (effect-buffer "*patch-toolbar*"
   (do
     (sync-session!)
-    ;; An h-stack root, not a box (a box lays out one child): the menu and
-    ;; the modal ride beside the bar with zero footprint.
+    ;; An h-stack root, not a box (a box lays out one child): the menu
+    ;; rides beside the bar with zero footprint.
     (h-stack :width :fill :height :fill :gap 0
       (box :width :fill :height :fill :padding 0.3
         (h-stack :width :fill :height :fill :gap 0.7 :align :center
@@ -416,6 +557,20 @@
           (separator)
           (actions)))
       (subtree :key "patch-toolbar-release-menu"
-        (apply menu-of release-menu (release-menu-items)))
-      (subtree :key "patch-toolbar-naming-modal"
-        (naming-modal)))))
+        (apply menu-of release-menu (release-menu-items))))))
+
+;; ── Generated code ──
+;; What the open patch compiles to, each in a read-only pane beside the
+;; canvas (beside the agent pane when that is up); run again to close it.
+;; The DGenLisp follows the patch as it is edited, the C each good compile.
+(def show-generated-dgenlisp ()
+  :doc "Show the DGenLisp the open patch generates, read-only, in a side pane."
+  :command "Show Generated DGenLisp"
+  :group "View"
+  (host-command "show-editor-generated-code" (dict :name "dgenlisp")))
+
+(def show-generated-c ()
+  :doc "Show the C the compiler generated for the open patch's DSP, read-only, in a side pane."
+  :command "Show Generated C"
+  :group "View"
+  (host-command "show-editor-generated-code" (dict :name "c")))

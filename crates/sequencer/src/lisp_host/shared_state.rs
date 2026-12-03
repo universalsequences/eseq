@@ -153,6 +153,16 @@ pub(super) type SharedRegisteredSequencers = Arc<Mutex<Vec<RegisteredSequencer>>
 pub(super) type SharedGeneratorTickContext = Arc<Mutex<Option<GeneratorTickContext>>>;
 pub(super) type SharedProcessAuthoring = Arc<Mutex<ProcessAuthoringRegistry>>;
 pub(super) type SharedProcessEvalContext = Arc<Mutex<Option<ProcessEvalContext>>>;
+/// One audible hit recorded on a track, exposed read-only to generator ticks
+/// via `(gen-track-events track)` so reactive parallel sequencers can watch
+/// steps, neural graphs, and other generators uniformly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeneratorTrackEvent {
+    pub beat: f64,
+    pub note: f32,
+    pub velocity: f32,
+}
+
 /// Process-channel values and their payload generation, published atomically
 /// for generator ticks once per lookahead chunk.
 #[derive(Clone, Default)]
@@ -161,6 +171,8 @@ pub(super) struct GeneratorChannelSnapshot {
     pub(super) values: Arc<HashMap<String, EValue>>,
     /// Every track's harmony over the chunk, for `gen-track-harmony`.
     pub(super) harmony: Arc<crate::process::TrackHarmonyTimeline>,
+    /// Recent audible hits per track (ascending beat), for `gen-track-events`.
+    pub(super) track_events: Arc<Vec<Vec<GeneratorTrackEvent>>>,
 }
 
 pub(super) type SharedGeneratorChannels = Arc<Mutex<GeneratorChannelSnapshot>>;
@@ -458,6 +470,11 @@ pub struct ScratchControlRuntime {
     pub(super) process_eval: SharedProcessEvalContext,
     pub(super) graph_node: SharedGraphNodeContext,
     pub(super) graph_updates: HashMap<u64, CompiledGraphUpdate>,
+    /// A graph's failed `:requires` import, by graph id, with the module list
+    /// it failed for: `graph_update_callback` answers from here rather than
+    /// re-importing on every node evaluation. Cleared when the sequencer is
+    /// published again (`import_required_modules`).
+    pub(super) graph_require_failures: HashMap<u64, (Vec<String>, String)>,
     sequencer_tick_callbacks: HashMap<u64, CompiledSequencerTick>,
     /// Generator id → its compiled `:trigger` (a project track index, or
     /// negative for none), read once per chunk.
@@ -627,6 +644,7 @@ impl ScratchControlRuntime {
             process_eval,
             graph_node,
             graph_updates: HashMap::new(),
+            graph_require_failures: HashMap::new(),
             sequencer_tick_callbacks: HashMap::new(),
             sequencer_triggers: HashMap::new(),
             process_run_callbacks: HashMap::new(),
@@ -662,6 +680,13 @@ impl ScratchControlRuntime {
     pub fn set_generator_track_harmony(&self, harmony: crate::process::TrackHarmonyTimeline) {
         if let Ok(mut guard) = self.generator_channels.lock() {
             guard.harmony = Arc::new(harmony);
+        }
+    }
+
+    /// Publish recent per-track audible hit histories for `gen-track-events`.
+    pub fn set_generator_track_events(&self, track_events: Vec<Vec<GeneratorTrackEvent>>) {
+        if let Ok(mut guard) = self.generator_channels.lock() {
+            guard.track_events = Arc::new(track_events);
         }
     }
 
@@ -1133,6 +1158,7 @@ impl ScratchControlRuntime {
             process_eval,
             graph_node,
             graph_updates: HashMap::new(),
+            graph_require_failures: HashMap::new(),
             sequencer_tick_callbacks: HashMap::new(),
             sequencer_triggers: HashMap::new(),
             process_run_callbacks: HashMap::new(),
@@ -1149,24 +1175,16 @@ impl ScratchControlRuntime {
         this
     }
 
-    /// Register a generator whose `:tick` is shipped source (from a UI-runtime
-    /// `def-sequencer` published via `SequencerState`). Upserts by id so re-evaluating
-    /// the authoring file hot-reloads the body without duplicating the generator.
-    pub fn register_published_sequencer(
+    /// Import declared `:requires` modules into this scheduler VM (load-once
+    /// dedups repeats; missing or invalid modules fail loudly).
+    pub fn import_required_modules(
         &mut self,
+        name: &str,
         id: u64,
-        name: String,
-        resolution: Timebase,
-        tick_source: String,
         requires: &[String],
     ) -> Result<(), String> {
-        // Import the tick's declared modules (`:requires`) before compiling.
-        // This runtime carries the full package module load path, so shipped
-        // ticks that call package functions resolve without the authoring
-        // file's source ever crossing the VM boundary. `__import-module`
-        // reports failure through its return value (and load-once dedups
-        // repeat registrations), so a bad module fails registration loudly
-        // instead of surfacing as per-tick UnknownVariable errors.
+        // A fresh publish (or the first node evaluation) tries again.
+        self.graph_require_failures.remove(&id);
         for module in requires {
             if !eseqlisp::modules::is_valid_module_name(module) {
                 return Err(format!(
@@ -1174,9 +1192,6 @@ impl ScratchControlRuntime {
                 ));
             }
             let result = self.runtime.eval_str(&format!("(import {module})"));
-            // `eval_str` does not consume load errors itself; drain them so a
-            // failure is reported here and can never poison a later
-            // path-based eval on this runtime.
             let load_errors = self.runtime.take_source_load_errors();
             match result {
                 Ok(_) if load_errors.is_empty() => {}
@@ -1193,6 +1208,21 @@ impl ScratchControlRuntime {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Register a generator whose `:tick` is shipped source (from a UI-runtime
+    /// `def-sequencer` published via `SequencerState`). Upserts by id so re-evaluating
+    /// the authoring file hot-reloads the body without duplicating the generator.
+    pub fn register_published_sequencer(
+        &mut self,
+        id: u64,
+        name: String,
+        resolution: Timebase,
+        tick_source: String,
+        requires: &[String],
+    ) -> Result<(), String> {
+        self.import_required_modules(&name, id, requires)?;
         if let Err(error) = self.sequencer_tick_callback(id, &tick_source) {
             self.sequencers
                 .lock()

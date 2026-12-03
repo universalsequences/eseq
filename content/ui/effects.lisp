@@ -29,5 +29,6 @@
 (load "@/ui/effects/panel-bodies.lisp")
 (load "@/ui/effects/sampler-panel.lisp")
 (load "@/ui/effects/modulator-panel.lisp")
+(load "@/ui/effects/sequencer-panel.lisp")
 (load "@/ui/effects/instrument-panel.lisp")
 (load "@/ui/effects/buffers.lisp")

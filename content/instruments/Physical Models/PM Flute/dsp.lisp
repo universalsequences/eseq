@@ -53,10 +53,13 @@
   (make-history breath_h)
   (make-history dc_x1)
   (make-history dc_y1)
+  (make-history emb_h)
   (make-history lp_h)
   (def clip-0 (clip breath 0 1.5))
   (def breath_s (mix clip-0 (read-history breath_h) 0.995))
-  (def clip-0-2 (clip embouchure 0.1 0.9))
+  ;; Smoothed so stepped modulation glides the jet delay instead of clicking.
+  (def emb_s (mix embouchure (read-history emb_h) 0.995))
+  (def clip-0-2 (clip emb_s 0.1 0.9))
   (def clip-1-2 (clip feedback 0 0.999))
   (def max-0 (max breath_s 0))
   (def max-0-2 (max freq 20))
@@ -97,6 +100,7 @@
   (write-history breath_h breath_s)
   (write-history dc_x1 bore_out)
   (write-history dc_y1 dc)
+  (write-history emb_h emb_s)
   (write-history lp_h lp)
   return)
 
@@ -111,7 +115,7 @@
 (param resbodymix @min 0 @max 1)
 (param stretch @min 0.9 @max 1.1 @default 0.98 @mod true @mod-mode additive)
 (param sustain @group amp @env amp-env @role sustain @default 0.8 @min 0 @max 1)
-(def value (param embouchure @min 0.1 @max 0.9 @default 0.7))
+(param embouchure @min 0.1 @max 0.9 @default 0.7 @mod true @mod-mode additive)
 (def value-2 (param breathnoise @min 0 @max 1 @default 0.2))
 (def value-3-2 (param wvfb @min 0.3 @max .9 @default 0.7))
 
@@ -144,7 +148,7 @@
 (def mul-3 (* env scale-3))
 (def mul-4 (* mul-3 add))
 (def clip-2 (clip mul-4 0 1))
-(def flute-jet-waveguide-2 (flute-jet-waveguide pitch-transpose-2 clip-2 value value-2 wvfb))
+(def flute-jet-waveguide-2 (flute-jet-waveguide pitch-transpose-2 clip-2 (mod embouchure) value-2 wvfb))
 (def n2 2)
 (def flute-body-bank-2 (flute-body-bank flute-jet-waveguide-2 (mod freq) n2 bright (mod stretch) resbodymix))
 

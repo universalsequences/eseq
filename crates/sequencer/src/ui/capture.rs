@@ -275,6 +275,7 @@ struct CaptureTrackSpec {
     /// beats in, after its samples.
     recording: Option<usize>,
     instruments: Vec<String>,
+    sequencers: Vec<String>,
     midi_fx: Vec<String>,
     audio_fx: Vec<String>,
     rack_slot_audio_fx: Vec<String>,
@@ -548,6 +549,7 @@ fn parse_capture_track(expression: &Expression) -> Result<CaptureTrackSpec, Stri
     let mut samples = Vec::new();
     let mut recording = None;
     let mut instruments = Vec::new();
+    let mut sequencers = Vec::new();
     let mut midi_fx = Vec::new();
     let mut audio_fx = Vec::new();
     let mut rack_slot_audio_fx = Vec::new();
@@ -607,6 +609,7 @@ fn parse_capture_track(expression: &Expression) -> Result<CaptureTrackSpec, Stri
             "rack-slot-audio-fx" => {
                 rack_slot_audio_fx = expression_string_list(value, ":rack-slot-audio-fx")?
             }
+            "sequencers" => sequencers = expression_string_list(value, ":sequencers")?,
             "filter-table-editor" => {
                 filter_table_editor = expression_bool(value)
                     .ok_or_else(|| ":filter-table-editor expects true or false".to_string())?;
@@ -657,6 +660,7 @@ fn parse_capture_track(expression: &Expression) -> Result<CaptureTrackSpec, Stri
         samples,
         recording,
         instruments,
+        sequencers,
         midi_fx,
         audio_fx,
         rack_slot_audio_fx,
@@ -889,6 +893,15 @@ fn apply_capture_project(app: &mut app::App, project: &CaptureProjectSpec) -> Re
                     )
                 })?;
         }
+        for seq_name in &spec.sequencers {
+            app.add_dgen_sequencer_device_sync(track, seq_name)
+                .map_err(|error| {
+                    format!(
+                        "failed to add sequencer device {seq_name:?} to track {}: {error}",
+                        track + 1
+                    )
+                })?;
+        }
         if spec.filter_table_editor {
             use sequencer::effects::filter_table_editor::{
                 EditOp, EditorTarget, ParametricKind,
@@ -1036,6 +1049,94 @@ impl Drop for HeadlessGraphGuard {
     }
 }
 
+/// `enter-edit-instrument` / `enter-edit-effect` in a capture: the patch
+/// editor opened on the saved instrument or effect `name`, as the event loop's
+/// handler presents it (the patcher buffer on the real source, the patch
+/// layout, the toolbar's title / mode / release and the macro sidebar). A
+/// capture has no edit session behind it: nothing previews, compiles or
+/// saves, so the editor shows the saved patch untouched.
+fn open_capture_editor_session(
+    editor: &mut Editor,
+    app: &app::App,
+    command: &str,
+    payload: &Value,
+) -> Result<(), String> {
+    let name = crate::host_commands::payload_name(payload)
+    .ok_or_else(|| format!("capture setup {command}: payload has no :name: {payload:?}"))?;
+    let instrument = command == "enter-edit-instrument";
+    let path = if instrument {
+        sequencer::lisp_host::instrument_source_path(&name)
+            .map_err(|error| format!("capture setup {command}: {error}"))?
+    } else {
+        sequencer::lisp_host::effect_source_path(&name)
+    };
+    let source = std::fs::read_to_string(&path)
+        .map_err(|error| format!("capture setup {command}: cannot read '{}': {error}", path.display()))?;
+    let intent = if instrument {
+        eseqlisp::widget_render::patcher::PatcherIntent::Instrument
+    } else {
+        eseqlisp::widget_render::patcher::PatcherIntent::Effect
+    };
+    let surface = editor_surface_for_existing(&path, &source, intent);
+    let buffer = match (surface, instrument) {
+        (EditorSurface::Patch, true) => format!("*instrument-patcher:{name}*"),
+        (EditorSurface::Patch, false) => format!("*effect-patcher:{name}*"),
+        (EditorSurface::Code, true) => instrument_code_buffer_name(&name),
+        (EditorSurface::Code, false) => effect_code_buffer_name(&name),
+    };
+    editor.remove_buffer_by_name(&buffer);
+    match surface {
+        EditorSurface::Patch => {
+            editor.create_scratch_buffer(&buffer, "", BufferMode::ESeqLisp);
+            let patcher_source = if instrument {
+                instrument_patcher_buffer_source(&buffer, &path)
+            } else {
+                effect_patcher_buffer_source(&buffer, &path)
+            };
+            editor
+                .runtime_mut()
+                .eval_str(&patcher_source)
+                .map_err(|error| format!("capture setup {command}: patch editor: {error:?}"))?;
+            if instrument {
+                reset_instrument_patcher_state(&path);
+            } else {
+                reset_effect_patcher_state(&path);
+            }
+        }
+        EditorSurface::Code => {
+            editor.create_scratch_buffer(&buffer, &source, BufferMode::DGenLisp);
+        }
+    }
+    editor
+        .runtime_mut()
+        .eval_str(&show_instrument_patcher_layout_source(&buffer))
+        .map_err(|error| format!("capture setup {command}: patch layout: {error:?}"))?;
+    editor.refresh_runtime_side_effects();
+    let run_mode = if instrument {
+        Some(
+            sequencer::lisp_host::load_instrument_run_mode(&name)
+                .map_err(|error| format!("capture setup {command}: run mode: {error}"))?,
+        )
+    } else {
+        None
+    };
+    let mode = if instrument { "edit-instrument" } else { "edit-effect" };
+    {
+        let rt = editor.runtime_mut();
+        present_editor_open(rt, mode, &buffer, run_mode, surface);
+        if instrument {
+            present_editor_saved(rt, &display_instrument_name(&name), crate::host_commands::editor_release_of(&name), false);
+            present_editor_releases(rt, crate::host_commands::instrument_release_listing(app, &name));
+        } else {
+            present_editor_saved(rt, &name, 0, false);
+        }
+    }
+    super::reactive_tick::present_editor_macro_sidebar(editor, Some(&source), Some(&path));
+    editor.runtime_mut().run_reactive_cycle();
+    editor.refresh_runtime_side_effects();
+    Ok(())
+}
+
 fn apply_capture_macro_host_commands(
     editor: &mut Editor,
     app: &mut app::App,
@@ -1055,10 +1156,21 @@ fn apply_capture_host_commands(
 ) -> Result<(bool, Vec<String>), String> {
     let mut dropped: Vec<String> = Vec::new();
     let mut applied = false;
+    let mut explorer_state = crate::explorer::ExplorerSessionState::default();
+    let mut explorer_dirty = false;
     for command in editor.drain_host_commands() {
         let HostCommand::Custom { name, payload } = command else {
             continue;
         };
+        if crate::host_commands::apply_explorer_role_command(
+            &name,
+            &payload,
+            &mut explorer_state,
+        ) {
+            explorer_dirty = true;
+            applied = true;
+            continue;
+        }
         // An instrument param edit on the capture track, so a fixture can
         // show a panel in a state other than its defaults (a mode, a shape).
         if name == "set-instrument-param" {
@@ -1086,6 +1198,14 @@ fn apply_capture_host_commands(
                 app::AppCommand::SetInstrumentParam { track: current_track, param_idx, value },
             )
             .map_err(|error| format!("capture setup {name} failed: {error:?}"))?;
+            applied = true;
+            continue;
+        }
+        // The patch editor on a saved instrument or effect, so a fixture can
+        // show the editor as a session presents it (see
+        // `open_capture_editor_session`).
+        if matches!(name.as_str(), "enter-edit-instrument" | "enter-edit-effect") {
+            open_capture_editor_session(editor, app, &name, &payload)?;
             applied = true;
             continue;
         }
@@ -1239,6 +1359,9 @@ fn apply_capture_host_commands(
                 }
             }
         }
+    }
+    if explorer_dirty {
+        crate::explorer::sync_roles_to_view(editor, &explorer_state);
     }
     Ok((applied, dropped))
 }
@@ -1503,7 +1626,11 @@ impl HeadlessSession {
         let bus_state = Arc::new(Mutex::new(app.buses.clone()));
         let bus_node_ids = Arc::new(Mutex::new(app.graph.bus_node_ids.clone()));
         let current_track = Arc::new(AtomicUsize::new(track));
-        let selected_tracks = Arc::new(Mutex::new(HashSet::new()));
+        let selected_tracks = Arc::new(Mutex::new(if track < app.tracks.len() {
+            HashSet::from([track])
+        } else {
+            HashSet::new()
+        }));
         let track_groups = Arc::new(Mutex::new(app.groups.clone()));
         let selected_steps = Arc::new(Mutex::new(HashSet::new()));
         let selected_neural_neurons: sequencer::lisp_host::SharedSelectedNeuralNeurons =
@@ -2195,6 +2322,7 @@ mod tests {
                 samples: vec![],
                 recording: None,
                 instruments: vec![],
+                sequencers: vec![],
                 midi_fx: vec!["arp".to_string()],
                 audio_fx: vec!["filter".to_string()],
                 rack_slot_audio_fx: vec![],

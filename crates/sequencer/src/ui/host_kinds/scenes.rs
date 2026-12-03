@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// A fresh session's launch quantization: 1/16, the same grid as
+/// `RecordQuantize::DEFAULT`, since the titlebar picker sets both.
+const DEFAULT_SCENE_LAUNCH_QUANTIZE: LaunchQuantize = LaunchQuantize::Sixteenth;
+
 impl HostKinds {
     /// Scenes, banks, their fields, and the transport's scene fields.
     /// Returns false when the scene or bank ids were not distinct this frame
@@ -115,7 +119,7 @@ impl HostKinds {
         let Some(transport) = pusher.singleton(TRANSPORT) else {
             return;
         };
-        let quantize = self.scene_launch_quantize;
+        let quantize = self.scene_launch_quantize();
         if self.launch_quantize != Some(quantize) {
             self.launch_quantize = Some(quantize);
             pusher.push(
@@ -129,11 +133,11 @@ impl HostKinds {
     /// The scene launch quantization (`transport.launch-quantize`), pushed
     /// at the next sync.
     pub(crate) fn scene_launch_quantize(&self) -> LaunchQuantize {
-        self.scene_launch_quantize
+        self.scene_launch_quantize.unwrap_or(DEFAULT_SCENE_LAUNCH_QUANTIZE)
     }
 
     /// Set the scene launch quantization (`set-scene-launch-quantize`).
     pub(crate) fn set_scene_launch_quantize(&mut self, quantize: LaunchQuantize) {
-        self.scene_launch_quantize = quantize;
+        self.scene_launch_quantize = Some(quantize);
     }
 }

@@ -61,6 +61,9 @@ pub(super) struct SchedulerLookaheadState {
     /// ([`with_live_rack_config`]), so a song row that plays for many
     /// chunks after a groove or member edit is cloned once, not per chunk.
     pub(super) live_rack_config_chunk: Option<LiveRackConfigChunk>,
+    /// Recent per-track audible hits (from steps, neural graphs, and generators),
+    /// published to generator ticks via `(gen-track-events track)`.
+    pub(super) recent_track_events: Vec<Vec<crate::lisp_host::GeneratorTrackEvent>>,
     /// The last prebuilt chunk snapshot with the live macro layer folded in
     /// ([`with_live_macro_overrides`]), so a held scene push costs one clone
     /// per change, not one per chunk.
@@ -176,8 +179,9 @@ pub(super) fn with_live_macro_overrides(
     mut prebuilt: Arc<SequencerSnapshot>,
     base: &SequencerSnapshot,
     beat: f64,
+    scene_latched: bool,
 ) -> Arc<SequencerSnapshot> {
-    let table = match base.scene_push_schedule.as_deref() {
+    let table = match base.scene_push_schedule.as_deref().filter(|_| !scene_latched) {
         Some(schedule) => std::borrow::Cow::Owned(schedule.fold_at(&base.macro_overrides, beat)),
         None => std::borrow::Cow::Borrowed(base.macro_overrides.as_ref()),
     };
@@ -246,6 +250,7 @@ impl SchedulerLookaheadState {
             last_scene_slot_debug: None,
             graph_replay: Vec::new(),
             live_rack_config_chunk: None,
+            recent_track_events: Vec::new(),
             live_macro_override_chunk: None,
             latched_sources: LatchedSources::default(),
         }
@@ -397,6 +402,11 @@ pub(crate) fn build_scheduler_scratch_runtime(
         }
     }
 
+    // A view-only kind module (alez/mixer) imports the factory UI, which
+    // needs editor natives this runtime lacks; its import failing would
+    // fail the whole scratch, and an offline render with it. It gives the
+    // scheduler nothing, so leave it to the UI runtime.
+    let user_source = &lisp_host::without_imports(user_source, lisp_host::scheduler_may_skip_import);
     if !user_source.trim().is_empty() {
         match runtime.eval_source_at_path(crate::paths::project_scratch_source_path(), user_source)
         {
@@ -517,7 +527,9 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
     let generator_before_steps = &scheduler.generator_before_steps;
     let gate_conflicts_reported = &mut scheduler.gate_conflicts_reported;
     let graph_replay = &mut scheduler.graph_replay;
+    let recent_track_events = &mut scheduler.recent_track_events;
     let latched_sources = &mut scheduler.latched_sources;
+    let mut track_event_record_cursor = 0_usize;
     // Read once per call: nothing scans p-locks while nothing observes them.
     let record_plocks = state.plock_output_observed();
     let mut track_output_events = Vec::new();
@@ -605,6 +617,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
 
     let groove_floor = clock.groove_floor(rendered);
     process_runtime.lock_holds.release_through(rendered);
+    state.prune_live_lock_holds_through(rendered);
     clock.forget_sounded_step_hits(rendered);
     // Graph emissions a mid-play resync cleared from the queue: the graph
     // runtimes already consumed those boundaries, so re-enqueue what they
@@ -801,6 +814,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                         neural_runtime.reset_state(0.0);
                         generator_runtime.reset_for_wrap(wrap_beats, samples_per_quarter);
                         process_runtime.lock_holds.end_at(scheduled_until_sample);
+                        state.truncate_live_lock_holds_at(scheduled_until_sample);
                         // Hand the reads the previous run's tail first, so
                         // the reset drops it instead of the next chunk's
                         // feed replaying it into the new run.
@@ -946,6 +960,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                     prebuilt,
                     base_snapshot,
                     song_beat,
+                    state.song_scene_latch(),
                 )
             });
         let snapshot: &SequencerSnapshot = prebuilt_snapshot.as_deref().unwrap_or(base_snapshot);
@@ -1166,6 +1181,345 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 );
             }
         }
+        let log_graph_drive_chunk = debug_graph && debug_graph_drive_chunks < 60;
+        // The graph stage: native gather/scatter over this chunk for the
+        // graphs whose `:before-steps` equals `$before_steps`. It runs twice,
+        // ahead of the step sequencer for `:before-steps` graphs (so a
+        // `(emit :lock true …)` hold they start on a boundary covers the steps
+        // on it; they see this chunk's step seeds one boundary late) and after
+        // the step, neural and generator stages for the rest. A local macro
+        // rather than a function: the stage reads and writes most of this
+        // loop's state.
+        macro_rules! drive_graph_stage {
+            ($before_steps:expr) => {
+            for graph_index in 0..graph_runtimes.len() {
+                if graph_runtimes[graph_index].is_empty() {
+                    continue;
+                }
+                if graph_manifests
+                    .get(graph_index)
+                    .is_some_and(|manifest| manifest.before_steps)
+                    != $before_steps
+                {
+                    continue;
+                }
+                // A switched-off kit's rack-owned graphs do not run in this
+                // chunk's scene (docs/rig-spec.md §6): no fires, no state
+                // advance; they resume where they stood when the kit is on.
+                if graph_manifests
+                    .get(graph_index)
+                    .and_then(|manifest| manifest.owner_rack)
+                    .is_some_and(|group_id| snapshot.rack_parked(group_id))
+                {
+                    continue;
+                }
+                // Nor do the graphs of project-owned instances this scene
+                // switches off (docs/rig-spec.md §10).
+                if graph_manifests
+                    .get(graph_index)
+                    .is_some_and(|manifest| snapshot.instance_parked(manifest.id))
+                {
+                    continue;
+                }
+                // Graphs earlier in the order, and everything the trigger loop
+                // enqueued, are what this graph's `:output` reads can see.
+                feed_track_output_reads(
+                    process_runtime,
+                    &track_output_events,
+                    &mut track_output_read_cursor,
+                );
+                let mut graph_emissions = Vec::new();
+                let mut graph_eval_count = 0_usize;
+                if scratch_runtime.is_some() {
+                    let manifest = &graph_manifests[graph_index];
+                    // Resolved (override-or-manifest) cap, carried on the runtime.
+                    let max_poly = graph_runtimes[graph_index].max_poly();
+                    // The driver pairs the node-rule predicate with the emit-time
+                    // process-patch hook (scheduler/node_process.rs).
+                    let mut driver = super::node_process::SchedulerGraphDriver {
+                        scratch_runtime,
+                        process_runtime,
+                        snapshot,
+                        manifest,
+                        debug_graph,
+                        debug_accum,
+                        eval_count: 0,
+                        last_delay_offset_steps: 0.0,
+                        pending_resets: Vec::new(),
+                    };
+                    graph_runtimes[graph_index].process_block_with_driver(
+                        chunk_start_beats,
+                        chunk_end_beats,
+                        scheduled_until_sample,
+                        samples_per_quarter,
+                        max_poly,
+                        &mut driver,
+                        &mut graph_emissions,
+                    );
+                    graph_eval_count += driver.eval_count;
+                } else if debug_routing_enabled() {
+                    eprintln!(
+                        "[routing] skip graph-block reason=no-scratch-runtime graph_index={} chunk=({:.6}..{:.6})",
+                        graph_index, chunk_start_beats, chunk_end_beats
+                    );
+                }
+                if log_graph_drive_chunk {
+                    eprintln!(
+                        "[graph-drive]   runtime[{graph_index}] evals={} emissions={} node0_pending={}",
+                        graph_eval_count,
+                        graph_emissions.len(),
+                        graph_runtimes[graph_index]
+                            .pending_count_for_node(0)
+                            .unwrap_or(0)
+                    );
+                }
+                // Graph lock emissions (`(emit :lock true :params ...)`) stamp
+                // sustaining voices/FX immediately AND hold their params for any
+                // other source's hits landing in `[sample, sample + dur)`. They do
+                // not play notes, gate generators, or seed other graphs.
+                let mut graph_lock_emissions = Vec::new();
+                graph_emissions.retain(|emission| {
+                    if emission.lock {
+                        graph_lock_emissions.push(emission.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for emission in graph_lock_emissions {
+                    let mut by_track: Vec<(usize, Vec<(crate::process::ParamRef, f32)>)> = Vec::new();
+                    let mut push_param = |track: usize, param: crate::process::ParamRef, val: f32| {
+                        if track >= snapshot.tracks.len() {
+                            return;
+                        }
+                        if let Some((_, list)) = by_track.iter_mut().find(|(t, _)| *t == track) {
+                            list.push((param, val));
+                        } else {
+                            by_track.push((track, vec![(param, val)]));
+                        }
+                    };
+                    if let Some(track) = emission.event.track {
+                        for (param, val) in emission.event.named_params {
+                            push_param(track, param, val);
+                        }
+                    }
+                    for (track, param, val) in emission.lock_targets {
+                        push_param(track, param, val);
+                    }
+                    let dur_samples =
+                        (emission.event.resolved.duration.max(0.0) as f64 * samples_per_quarter)
+                            .round() as u64;
+                    let owner_id = u64::MAX ^ graph_runtimes[graph_index].id;
+                    let release_sample = emission.sample_time.saturating_add(dur_samples);
+                    for (track, params) in by_track {
+                        if params.is_empty() {
+                            continue;
+                        }
+                        if !enqueue_named_param_stamp(
+                            queue,
+                            snapshot,
+                            pattern_epoch,
+                            emission.sample_time,
+                            track,
+                            &params,
+                            Some((state, owner_id, release_sample)),
+                        ) {
+                            chunk_enqueued = false;
+                            break;
+                        }
+                        if dur_samples > 0 {
+                            process_runtime.lock_holds.engage(
+                                track,
+                                crate::generator::LockHoldEmission {
+                                    generator_id: owner_id,
+                                    engage_sample: emission.sample_time,
+                                    release_sample,
+                                    hold: crate::generator::EmittedLockHold {
+                                        track: Some(track),
+                                        offset_beats: 0.0,
+                                        duration_beats: emission.event.resolved.duration,
+                                        params,
+                                        sustain_only: false,
+                                    },
+                                },
+                            );
+                        }
+                    }
+                    if !chunk_enqueued {
+                        break;
+                    }
+                }
+                if !chunk_enqueued {
+                    break;
+                }
+                // A node routed to a generator gates (or restarts) it instead of
+                // sounding a note: its fire becomes a gate trigger for the generator's
+                // second pass below, and is neither enqueued nor retained for
+                // replay (docs/jaki-trig-modes-spec.md §4, §6). Split before the
+                // accent merge, which would fold two gate targets' coincident
+                // same-note fires (both track `None`) into one.
+                graph_emissions.retain(|emission| {
+                    let Some(target) =
+                        graph_runtimes[graph_index].node_gate_target(emission.node_index)
+                    else {
+                        return true;
+                    };
+                    generator_runtime.push_gate_trigger(
+                        target.id,
+                        crate::generator::GateTrigger {
+                            kind: if target.restart {
+                                crate::generator::GateTriggerKind::Restart
+                            } else {
+                                crate::generator::GateTriggerKind::Play
+                            },
+                            beat: emission.grid_beats,
+                            duration_beats: emission.event.resolved.duration as f64,
+                            note: emission.event.resolved.transpose as f32,
+                            velocity: emission.event.resolved.velocity as f32,
+                        },
+                    );
+                    false
+                });
+                // Velocity-merge coincident hits only when they are the same note.
+                // Different notes at the same sample/track are polyphony.
+                let mut cross_graph_seeds: Vec<(usize, f64, f32, f32, f32)> = Vec::new();
+                for mut emission in merge_graph_emission_accents(graph_emissions) {
+                    let straight_emission = emission.clone();
+                    let graph_source = EmittedNetworkEventSource::Graph {
+                        graph_index,
+                        node_index: emission.node_index,
+                    };
+                    // The step the fire lands on, at its straight beat, supplies
+                    // its device p-locks.
+                    let landing = graph_source.resolve_track(emission.event.track).and_then(|track| {
+                        StepLanding::resolve(
+                            &*clock,
+                            state,
+                            snapshot,
+                            track,
+                            emission.grid_beats,
+                            samples_per_quarter,
+                        )
+                    });
+                    // Like a step there, the fire opens the gate of generators
+                    // whose `:trigger` is its track (they tick in the second pass)
+                    // and seeds any OTHER graph sequencer listening via `:seed-from`.
+                    if let Some(track) = graph_source.resolve_track(emission.event.track) {
+                        cross_graph_seeds.push((
+                            track,
+                            emission.grid_beats,
+                            emission.event.resolved.transpose,
+                            emission.event.resolved.velocity,
+                            emission.event.resolved.duration,
+                        ));
+                        seed_generator_gates_from_hit(
+                            generator_runtime,
+                            &generator_trigger_tracks,
+                            track,
+                            crate::generator::GateTrigger {
+                                kind: crate::generator::GateTriggerKind::Play,
+                                beat: emission.grid_beats,
+                                duration_beats: emission.event.resolved.duration as f64,
+                                note: emission.event.resolved.transpose as f32,
+                                velocity: emission.event.resolved.velocity as f32,
+                            },
+                            None,
+                        );
+                    }
+                    // A fire aimed at a rack member plays through the rack's
+                    // groove, keyed on its straight (quantized) beat (rack
+                    // groove spec §Sites 2). No groove: unchanged.
+                    // `None`: an early hit that already sounded before a
+                    // mid-play resync.
+                    let Some(sample_time) = grooved_emission_sample_time(
+                        snapshot,
+                        emission.event.track,
+                        emission.sample_time,
+                        emission.grid_beats,
+                        samples_per_quarter,
+                        groove_floor,
+                    ) else {
+                        continue;
+                    };
+                    emission.sample_time = sample_time;
+                    emission.event.resolved.velocity = grooved_velocity(
+                        snapshot,
+                        emission.event.track,
+                        emission.event.resolved.velocity,
+                        emission.grid_beats,
+                    );
+                    let event_beats = sample_time_to_beats(
+                        chunk_start_beats,
+                        scheduled_until_sample,
+                        emission.sample_time,
+                        samples_per_quarter,
+                    ) as f32;
+                    if debug_routing_enabled() {
+                        eprintln!(
+                            "[routing] graph-emission graph={} node={} track={:?} sample={} beats={:.6} chain={:?} transpose={} vel={}",
+                            graph_index,
+                            emission.node_index,
+                            emission.event.track,
+                            emission.sample_time,
+                            event_beats,
+                            emission
+                                .event
+                                .track
+                                .and_then(|track| snapshot.tracks.get(track))
+                                .map(|track| track.params.midi_fx_chain.as_slice())
+                                .unwrap_or(&[]),
+                            emission.event.resolved.transpose,
+                            emission.event.resolved.velocity
+                        );
+                    }
+                    if !enqueue_emitted_network_event_with_midi_fx(
+                        queue,
+                        snapshot,
+                        &mut track_output_events,
+                        scratch_runtime,
+                        process_runtime,
+                        Some(&mut *midi_fx_quantizer_state),
+                        pattern_epoch,
+                        emission.sample_time,
+                        samples_per_quarter as f32,
+                        event_beats,
+                        graph_source,
+                        emission.event,
+                        landing,
+                        Some(LockQuery {
+                            straight_sample: straight_emission.sample_time,
+                            own_generator: None,
+                        }),
+                        debug_accum,
+                    ) {
+                        chunk_enqueued = false;
+                        break;
+                    }
+                    graph_replay.push(RetainedGraphEmission {
+                        generation: clock.seek_generation,
+                        graph_id: graph_runtimes[graph_index].id,
+                        route: graph_runtimes[graph_index].node_route(straight_emission.node_index),
+                        enqueued_sample: emission.sample_time,
+                        emission: straight_emission,
+                    });
+                }
+                for (track, beat, note, vel, dur) in cross_graph_seeds {
+                    seed_graph_runtimes_from_hit(
+                        graph_runtimes,
+                        Some(graph_index),
+                        track,
+                        beat,
+                        note,
+                        vel,
+                        dur,
+                    );
+                }
+                if !chunk_enqueued {
+                    break;
+                }
+            }
+            };
+        }
         // `:before-steps` generators tick ahead of the step sequencer, so a
         // `seq-emit :lock` hold they start on a boundary covers the steps on
         // it. They see none of this chunk's step output.
@@ -1174,6 +1528,8 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 generator_runtime,
                 scratch_runtime,
                 process_runtime,
+                graph_runtimes,
+                recent_track_events,
                 parked_generators,
                 generator_owner_racks,
                 clock,
@@ -1194,6 +1550,12 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 |id| generator_before_steps.contains(&id) && !gated_generators.contains(&id),
             )
         {
+            break;
+        }
+        // `:before-steps` graphs run here too, after the generators whose
+        // holds their own fires should see.
+        drive_graph_stage!(true);
+        if !chunk_enqueued {
             break;
         }
         for trigger in triggers {
@@ -2466,6 +2828,23 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 sample_time,
                 samples_per_quarter,
             ) as f32;
+            if output.emit_trigger {
+                let dur_beats = if samples_per_quarter.is_finite() && samples_per_quarter > 0.0 {
+                    (output.event.resolved.duration as f64 * output.event.samples_per_step as f64
+                        / samples_per_quarter) as f32
+                } else {
+                    0.25
+                };
+                seed_graph_runtimes_from_hit(
+                    graph_runtimes,
+                    None,
+                    output.event.track,
+                    event_beats as f64,
+                    output.event.resolved.transpose,
+                    output.event.resolved.velocity,
+                    dur_beats,
+                );
+            }
             if !enqueue_neural_output_with_midi_fx(
                 queue,
                 snapshot,
@@ -2501,12 +2880,19 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 &track_output_events,
                 &mut track_output_read_cursor,
             );
+            record_recent_track_events(
+                recent_track_events,
+                &track_output_events,
+                &mut track_event_record_cursor,
+            );
         }
         if !generator_runtime.is_empty()
             && !run_generator_stage(
                 generator_runtime,
                 scratch_runtime,
                 process_runtime,
+                graph_runtimes,
+                recent_track_events,
                 parked_generators,
                 generator_owner_racks,
                 clock,
@@ -2533,6 +2919,11 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
         // plays (a jaki route, no steps) is otherwise never fed, so its
         // `:output` reads (and the next chunk's harmony) stay empty.
         feed_track_output_reads(process_runtime, &track_output_events, &mut track_output_read_cursor);
+        record_recent_track_events(
+            recent_track_events,
+            &track_output_events,
+            &mut track_event_record_cursor,
+        );
 
         // Scheduler-owned processes: self-clocked like generators, but with
         // named inlets/outlets/channels and a pending store for future emits.
@@ -2663,7 +3054,6 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
         // fired node's :update predicate runs on the scheduler VM; firings
         // resolve to NetworkTriggers (velocity-merged + max_poly), additive
         // like the neural/generator layers.
-        let log_graph_drive_chunk = debug_graph && debug_graph_drive_chunks < 60;
         if log_graph_drive_chunk {
             eprintln!(
                 "[graph-drive] runtimes={} scratch={} chunk=({:.3}..{:.3})",
@@ -2676,226 +3066,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 eprintln!("[graph-drive]   runtime[{i}] is_empty={}", rt.is_empty());
             }
         }
-        for graph_index in 0..graph_runtimes.len() {
-            if graph_runtimes[graph_index].is_empty() {
-                continue;
-            }
-            // A switched-off kit's rack-owned graphs do not run in this
-            // chunk's scene (docs/rig-spec.md §6): no fires, no state
-            // advance; they resume where they stood when the kit is on.
-            if graph_manifests
-                .get(graph_index)
-                .and_then(|manifest| manifest.owner_rack)
-                .is_some_and(|group_id| snapshot.rack_parked(group_id))
-            {
-                continue;
-            }
-            // Nor do the graphs of project-owned instances this scene
-            // switches off (docs/rig-spec.md §10).
-            if graph_manifests
-                .get(graph_index)
-                .is_some_and(|manifest| snapshot.instance_parked(manifest.id))
-            {
-                continue;
-            }
-            // Graphs earlier in the order, and everything the trigger loop
-            // enqueued, are what this graph's `:output` reads can see.
-            feed_track_output_reads(
-                process_runtime,
-                &track_output_events,
-                &mut track_output_read_cursor,
-            );
-            let mut graph_emissions = Vec::new();
-            let mut graph_eval_count = 0_usize;
-            if scratch_runtime.is_some() {
-                let manifest = &graph_manifests[graph_index];
-                // Resolved (override-or-manifest) cap, carried on the runtime.
-                let max_poly = graph_runtimes[graph_index].max_poly();
-                // The driver pairs the node-rule predicate with the emit-time
-                // process-patch hook (scheduler/node_process.rs).
-                let mut driver = super::node_process::SchedulerGraphDriver {
-                    scratch_runtime,
-                    process_runtime,
-                    snapshot,
-                    manifest,
-                    debug_graph,
-                    debug_accum,
-                    eval_count: 0,
-                    last_delay_offset_steps: 0.0,
-                    pending_resets: Vec::new(),
-                };
-                graph_runtimes[graph_index].process_block_with_driver(
-                    chunk_start_beats,
-                    chunk_end_beats,
-                    scheduled_until_sample,
-                    samples_per_quarter,
-                    max_poly,
-                    &mut driver,
-                    &mut graph_emissions,
-                );
-                graph_eval_count += driver.eval_count;
-            } else if debug_routing_enabled() {
-                eprintln!(
-                    "[routing] skip graph-block reason=no-scratch-runtime graph_index={} chunk=({:.6}..{:.6})",
-                    graph_index, chunk_start_beats, chunk_end_beats
-                );
-            }
-            if log_graph_drive_chunk {
-                eprintln!(
-                    "[graph-drive]   runtime[{graph_index}] evals={} emissions={} node0_pending={}",
-                    graph_eval_count,
-                    graph_emissions.len(),
-                    graph_runtimes[graph_index]
-                        .pending_count_for_node(0)
-                        .unwrap_or(0)
-                );
-            }
-            // A node routed to a generator gates (or restarts) it instead of
-            // sounding a note: its fire becomes a gate trigger for the generator's
-            // second pass below, and is neither enqueued nor retained for
-            // replay (docs/jaki-trig-modes-spec.md §4, §6). Split before the
-            // accent merge, which would fold two gate targets' coincident
-            // same-note fires (both track `None`) into one.
-            graph_emissions.retain(|emission| {
-                let Some(target) =
-                    graph_runtimes[graph_index].node_gate_target(emission.node_index)
-                else {
-                    return true;
-                };
-                generator_runtime.push_gate_trigger(
-                    target.id,
-                    crate::generator::GateTrigger {
-                        kind: if target.restart {
-                            crate::generator::GateTriggerKind::Restart
-                        } else {
-                            crate::generator::GateTriggerKind::Play
-                        },
-                        beat: emission.grid_beats,
-                        duration_beats: emission.event.resolved.duration as f64,
-                        note: emission.event.resolved.transpose as f32,
-                        velocity: emission.event.resolved.velocity as f32,
-                    },
-                );
-                false
-            });
-            // Velocity-merge coincident hits only when they are the same note.
-            // Different notes at the same sample/track are polyphony.
-            for mut emission in merge_graph_emission_accents(graph_emissions) {
-                let straight_emission = emission.clone();
-                let graph_source = EmittedNetworkEventSource::Graph {
-                    graph_index,
-                    node_index: emission.node_index,
-                };
-                // The step the fire lands on, at its straight beat, supplies
-                // its device p-locks.
-                let landing = graph_source.resolve_track(emission.event.track).and_then(|track| {
-                    StepLanding::resolve(
-                        &*clock,
-                        state,
-                        snapshot,
-                        track,
-                        emission.grid_beats,
-                        samples_per_quarter,
-                    )
-                });
-                // Like a step there, the fire opens the gate of generators
-                // whose `:trigger` is its track (they tick in the second pass).
-                if let Some(track) = graph_source.resolve_track(emission.event.track) {
-                    seed_generator_gates_from_hit(
-                        generator_runtime,
-                        &generator_trigger_tracks,
-                        track,
-                        crate::generator::GateTrigger {
-                            kind: crate::generator::GateTriggerKind::Play,
-                            beat: emission.grid_beats,
-                            duration_beats: emission.event.resolved.duration as f64,
-                            note: emission.event.resolved.transpose as f32,
-                            velocity: emission.event.resolved.velocity as f32,
-                        },
-                        None,
-                    );
-                }
-                // A fire aimed at a rack member plays through the rack's
-                // groove, keyed on its straight (quantized) beat (rack
-                // groove spec §Sites 2). No groove: unchanged.
-                // `None`: an early hit that already sounded before a
-                // mid-play resync.
-                let Some(sample_time) = grooved_emission_sample_time(
-                    snapshot,
-                    emission.event.track,
-                    emission.sample_time,
-                    emission.grid_beats,
-                    samples_per_quarter,
-                    groove_floor,
-                ) else {
-                    continue;
-                };
-                emission.sample_time = sample_time;
-                emission.event.resolved.velocity = grooved_velocity(
-                    snapshot,
-                    emission.event.track,
-                    emission.event.resolved.velocity,
-                    emission.grid_beats,
-                );
-                let event_beats = sample_time_to_beats(
-                    chunk_start_beats,
-                    scheduled_until_sample,
-                    emission.sample_time,
-                    samples_per_quarter,
-                ) as f32;
-                if debug_routing_enabled() {
-                    eprintln!(
-                        "[routing] graph-emission graph={} node={} track={:?} sample={} beats={:.6} chain={:?} transpose={} vel={}",
-                        graph_index,
-                        emission.node_index,
-                        emission.event.track,
-                        emission.sample_time,
-                        event_beats,
-                        emission
-                            .event
-                            .track
-                            .and_then(|track| snapshot.tracks.get(track))
-                            .map(|track| track.params.midi_fx_chain.as_slice())
-                            .unwrap_or(&[]),
-                        emission.event.resolved.transpose,
-                        emission.event.resolved.velocity
-                    );
-                }
-                if !enqueue_emitted_network_event_with_midi_fx(
-                    queue,
-                    snapshot,
-                    &mut track_output_events,
-                    scratch_runtime,
-                    process_runtime,
-                    Some(&mut *midi_fx_quantizer_state),
-                    pattern_epoch,
-                    emission.sample_time,
-                    samples_per_quarter as f32,
-                    event_beats,
-                    graph_source,
-                    emission.event,
-                    landing,
-                    Some(LockQuery {
-                        straight_sample: straight_emission.sample_time,
-                        own_generator: None,
-                    }),
-                    debug_accum,
-                ) {
-                    chunk_enqueued = false;
-                    break;
-                }
-                graph_replay.push(RetainedGraphEmission {
-                    generation: clock.seek_generation,
-                    graph_id: graph_runtimes[graph_index].id,
-                    route: graph_runtimes[graph_index].node_route(straight_emission.node_index),
-                    enqueued_sample: emission.sample_time,
-                    emission: straight_emission,
-                });
-            }
-            if !chunk_enqueued {
-                break;
-            }
-        }
+        drive_graph_stage!(false);
         publish_graph_visualizations(state, &graph_runtimes, chunk_end_beats);
         if log_graph_drive_chunk {
             debug_graph_drive_chunks += 1;
@@ -2903,11 +3074,18 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
         if !chunk_enqueued {
             break;
         }
+        record_recent_track_events(
+            recent_track_events,
+            &track_output_events,
+            &mut track_event_record_cursor,
+        );
         if !gated_generators.is_empty()
             && !run_generator_stage(
                 generator_runtime,
                 scratch_runtime,
                 process_runtime,
+                graph_runtimes,
+                recent_track_events,
                 parked_generators,
                 generator_owner_racks,
                 clock,
@@ -2953,6 +3131,11 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
             break;
         }
         feed_track_output_reads(process_runtime, &track_output_events, &mut track_output_read_cursor);
+        record_recent_track_events(
+            recent_track_events,
+            &track_output_events,
+            &mut track_event_record_cursor,
+        );
 
         if let Some(runtime) = scratch_runtime.as_mut() {
             for pending in midi_fx_quantizer_state.drain_due(chunk_end_beats) {
@@ -3136,11 +3319,39 @@ fn feed_track_output_reads(
 /// tick first, their hits enqueued (seeding gates) before the rest tick: a
 /// hit one generator plays on another's trigger track then opens its gate on
 /// that boundary whatever the buffer size.
+const RECENT_TRACK_EVENTS_CAP: usize = 64;
+
+fn record_recent_track_events(
+    recent: &mut Vec<Vec<crate::lisp_host::GeneratorTrackEvent>>,
+    events: &[TrackOutputEvent],
+    cursor: &mut usize,
+) {
+    while *cursor < events.len() {
+        let ev = &events[*cursor];
+        *cursor += 1;
+        if recent.len() <= ev.track {
+            recent.resize_with(ev.track + 1, Vec::new);
+        }
+        let bucket = &mut recent[ev.track];
+        bucket.push(crate::lisp_host::GeneratorTrackEvent {
+            beat: ev.beat,
+            note: ev.transpose,
+            velocity: ev.velocity,
+        });
+        if bucket.len() > RECENT_TRACK_EVENTS_CAP {
+            let drain = bucket.len() - RECENT_TRACK_EVENTS_CAP;
+            bucket.drain(0..drain);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_generator_stage<const QUEUE_CAP: usize>(
     generator_runtime: &mut crate::generator::GeneratorRuntime,
     scratch_runtime: &mut Option<lisp_host::ScratchControlRuntime>,
     process_runtime: &mut crate::process::ProcessRuntime,
+    graph_runtimes: &mut [crate::graph::GraphRuntime],
+    recent_track_events: &[Vec<crate::lisp_host::GeneratorTrackEvent>],
     parked_generators: &mut std::collections::HashSet<u64>,
     generator_owner_racks: &std::collections::HashMap<u64, u64>,
     clock: &SnapshotSequencerClock,
@@ -3174,6 +3385,7 @@ fn run_generator_stage<const QUEUE_CAP: usize>(
         scratch.set_generator_track_harmony(
             process_runtime.track_harmony_timeline(chunk_start_beats, chunk_end_beats),
         );
+        scratch.set_generator_track_events(recent_track_events.to_vec());
     }
     let triggered = |id: u64| trigger_tracks.iter().any(|&(gated, _)| gated == id);
     // Splitting only reorders anything when the pass mixes generators with
@@ -3209,6 +3421,7 @@ fn run_generator_stage<const QUEUE_CAP: usize>(
                 generator_runtime,
                 scratch_runtime,
                 process_runtime,
+                graph_runtimes,
                 parked_generators,
                 generator_owner_racks,
                 clock,
@@ -3246,6 +3459,7 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
     generator_runtime: &mut crate::generator::GeneratorRuntime,
     scratch_runtime: &mut Option<lisp_host::ScratchControlRuntime>,
     process_runtime: &mut crate::process::ProcessRuntime,
+    graph_runtimes: &mut [crate::graph::GraphRuntime],
     parked_generators: &mut std::collections::HashSet<u64>,
     generator_owner_racks: &std::collections::HashMap<u64, u64>,
     clock: &SnapshotSequencerClock,
@@ -3315,10 +3529,13 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
                 let tick = scratch.invoke_sequencer_tick(generator_index, input);
                 timer.finish(generator_id, tick_beat);
                 match tick {
-                    // A hold opened after the step stage would cover this
-                    // chunk's steps only past the chunk edge: coverage would
-                    // depend on the buffer size.
-                    Ok(result) if !allow_locks && !result.locks.is_empty() => {
+                    // A hit-window hold (`:lock true`) opened after the step
+                    // stage would cover this chunk's steps only past the chunk
+                    // edge. `:lock :sustain` is allowed on any stage.
+                    Ok(result)
+                        if !allow_locks
+                            && result.locks.iter().any(|hold| !hold.sustain_only) =>
+                    {
                         tick_failures.push((
                             generator_id,
                             "seq-emit :lock needs a :before-steps generator no graph gates"
@@ -3384,14 +3601,31 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
                 emission.control.target,
             );
         }
-        // Lock holds stay on the scheduler: every hit enqueued on the track
-        // from here on takes their params while it is inside the window.
+        // Lock holds stay on the scheduler AND immediately stamp sustaining
+        // voices / FX chains at `engage_sample` without retriggering notes.
         for emission in generator_lock_emissions.drain(..) {
             // Track-less, like a track-less `seq-emit`, means track 0.
             let track = emission.hold.track.unwrap_or(0);
             if track < snapshot.tracks.len() {
-                process_runtime.lock_holds.engage(track, emission);
+                if !enqueue_named_param_stamp(
+                    queue,
+                    snapshot,
+                    pattern_epoch,
+                    emission.engage_sample,
+                    track,
+                    &emission.hold.params,
+                    Some((state, emission.generator_id, emission.release_sample)),
+                ) {
+                    chunk_enqueued = false;
+                    break;
+                }
+                if emission.release_sample > emission.engage_sample {
+                    process_runtime.lock_holds.engage(track, emission);
+                }
             }
+        }
+        if !chunk_enqueued {
+            return false;
         }
     } else if debug_routing_enabled() {
         eprintln!(
@@ -3423,20 +3657,31 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
             )
         });
         // Like a step there, the hit opens the gate of other generators
-        // whose `:trigger` is its track, at its straight beat.
+        // whose `:trigger` is its track, and seeds graph sequencers whose
+        // `:seed-from` listens to its track, at its straight beat.
         if let Some(track) = generator_source.resolve_track(emission.event.track) {
+            let straight_beat = sample_time_to_beats(
+                chunk_start_beats,
+                scheduled_until_sample,
+                emission.sample_time,
+                samples_per_quarter,
+            );
+            seed_graph_runtimes_from_hit(
+                graph_runtimes,
+                None,
+                track,
+                straight_beat,
+                emission.event.resolved.transpose,
+                emission.event.resolved.velocity,
+                emission.event.resolved.duration,
+            );
             seed_generator_gates_from_hit(
                 generator_runtime,
                 trigger_tracks,
                 track,
                 crate::generator::GateTrigger {
                     kind: crate::generator::GateTriggerKind::Play,
-                    beat: sample_time_to_beats(
-                        chunk_start_beats,
-                        scheduled_until_sample,
-                        emission.sample_time,
-                        samples_per_quarter,
-                    ),
+                    beat: straight_beat,
                     duration_beats: emission.event.resolved.duration as f64,
                     note: emission.event.resolved.transpose as f32,
                     velocity: emission.event.resolved.velocity as f32,

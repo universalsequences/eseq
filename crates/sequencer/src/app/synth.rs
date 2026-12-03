@@ -927,6 +927,44 @@ impl App {
         Ok(changed)
     }
 
+    /// The rack header's on/off dot: switch EVERY slot of `track`'s rack on
+    /// or off in every scene of `bank` (`None`: the playing scene's bank),
+    /// as ONE scene-structure undo step. A rack has no enable of its own;
+    /// this is `set_rack_slot_enabled_in_bank_recorded` over all its slots.
+    /// Returns whether anything changed.
+    pub fn set_rack_enabled_in_bank_recorded(
+        &mut self,
+        track: usize,
+        value: bool,
+        bank: Option<crate::sequencer::SceneBankId>,
+    ) -> Result<bool, String> {
+        let slot_ids = self.state.live_rack_slot_ids(track);
+        if slot_ids.is_empty() {
+            return Err(format!("Track {} has no rack slots", track + 1));
+        }
+        let (_, range) = self.bank_scene_range(bank)?;
+        let changes = self.state.with_project_scenes(|scenes| {
+            slot_ids
+                .iter()
+                .any(|id| scenes.rack_slot_enable_would_change(track, *id, value, range.clone()))
+        });
+        if !changes {
+            return Ok(false);
+        }
+        let changed = self.apply_recorded_scene_structure_mutation(
+            if value { "Enable rack in bank" } else { "Disable rack in bank" },
+            |app| {
+                let mut changed = false;
+                for id in &slot_ids {
+                    changed |= app.state.set_rack_slot_enabled_in_scenes(track, *id, value, range.clone());
+                }
+                Ok(changed)
+            },
+        )?;
+        self.state.publish_scheduler_snapshot();
+        Ok(changed)
+    }
+
     /// Push each slot effect's `enabled` node param for the live slot's
     /// enable state in the playing scene: 0 while the slot is parked, the
     /// effect's own stored value once it plays (eseq-bw9v). For paths that
@@ -1447,6 +1485,7 @@ impl App {
                             effect_slot: *effect_slot,
                             param_index: *param_index,
                         },
+                        crate::sequencer::RackMacroTarget::SequencerParam { .. } => return None,
                     };
                     Some(TransientRackMacroMapping {
                         target,

@@ -405,6 +405,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Quarter,
@@ -474,6 +476,91 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
     }
 
     #[test]
+    fn a_failed_graph_requires_import_is_remembered_until_the_next_publish() {
+        use crate::graph::{EdgeSetSpec, GraphManifest, NodeProto, ShapeSpec, Topology};
+        use crate::sequencer::Timebase;
+
+        let manifest = GraphManifest {
+            id: 99,
+            name: "g".into(),
+            owner_rack: None,
+            shape: ShapeSpec::Line(1),
+            energy_decay: 1.0,
+            reset_every_beats: 0.0,
+            seed_on_reset: 2.0,
+            max_poly: 0,
+            max_poly_selection: NeuralMaxPolySelection::Deterministic,
+            duration: crate::graph::GraphDurationSpec::default(),
+            swing: crate::graph::GraphSwingSpec::default(),
+            requires: vec!["eseq.no-such-module-for-this-test".into()],
+            before_steps: false,
+            node: NodeProto {
+                name: "n".into(),
+                resolution: Timebase::Quarter,
+                update_source: Some("true".into()),
+                ..NodeProto::default()
+            },
+            edge_sets: vec![EdgeSetSpec {
+                from: "n".into(),
+                to: "n".into(),
+                topology: Topology::AllToAll,
+                distribution: crate::graph::EdgeDistribution::BroadcastWeighted,
+                gather_source: None,
+                params: Vec::new(),
+            }],
+        };
+        let state = Arc::new(SequencerState::new(1, vec![default_empty_effect_chain()]));
+        let mut scratch = ScratchControlRuntime::new(
+            Arc::clone(&state),
+            fallback_effect_descriptors(1),
+            fallback_instrument_descriptors(1),
+            0,
+            0,
+        );
+        let mut runtime = manifest.materialize();
+        let mut errors = Vec::new();
+        runtime.process_block(
+            0.0,
+            4.0,
+            0,
+            48_000.0,
+            manifest.max_poly,
+            |eval| match scratch.invoke_graph_update(&manifest, eval) {
+                Ok(fire) => fire,
+                Err(error) => {
+                    errors.push(error);
+                    Default::default()
+                }
+            },
+            &mut Vec::new(),
+        );
+        // Every evaluation reports the same failure, from the one import.
+        assert!(errors.len() > 1, "{errors:?}");
+        assert!(errors.iter().all(|error| error == &errors[0]), "{errors:?}");
+        assert!(errors[0].contains("eseq.no-such-module-for-this-test"), "{errors:?}");
+        let (requires, error) = scratch.graph_require_failures.get(&99).expect("remembered");
+        assert_eq!((requires, error), (&manifest.requires, &errors[0]));
+        // A different module list is not answered from the old failure.
+        let mut edited = manifest.clone();
+        edited.requires = vec!["eseq.another-missing-module".into()];
+        let eval_error = {
+            let mut runtime = edited.materialize();
+            let mut first = None;
+            runtime.process_block(0.0, 1.0, 0, 48_000.0, 0, |eval| {
+                if let Err(error) = scratch.invoke_graph_update(&edited, eval) {
+                    first.get_or_insert(error);
+                }
+                Default::default()
+            }, &mut Vec::new());
+            first.expect("the edited graph fails too")
+        };
+        assert!(eval_error.contains("eseq.another-missing-module"), "{eval_error}");
+        // Publishing again clears it, so the import is tried afresh.
+        let _ = scratch.import_required_modules("g", 99, &manifest.requires);
+        assert!(!scratch.graph_require_failures.contains_key(&99));
+    }
+
+    #[test]
     fn graph_update_reads_input_event_through_vm() {
         use crate::graph::{
             EdgeSetSpec, GraphManifest, GraphPayload, NodeProto, ParamSpec, SeedFrom, ShapeSpec,
@@ -496,6 +583,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Quarter,
@@ -535,6 +624,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 note: 4.0,
                 velocity: 1.0,
                 duration_beats: 0.25,
+                ..GraphPayload::default()
             },
         );
         let mut out = Vec::new();
@@ -582,6 +672,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Quarter,
@@ -621,6 +713,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 note: 10.0,
                 velocity: 1.0,
                 duration_beats: 0.25,
+                ..GraphPayload::default()
             },
         );
         let mut out = Vec::new();
@@ -667,6 +760,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: GraphDurationSpec::Steps { value: 1.0 },
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Quarter,
@@ -700,8 +795,10 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                     note: 12.0,
                     velocity: 0.5,
                     duration_beats: 0.25,
+                    ..GraphPayload::default()
                 }),
                 params,
+                state: HashMap::new(),
             }
         };
 
@@ -736,6 +833,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Sixteenth,
@@ -778,6 +877,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 note: 10.0,
                 velocity: 1.0,
                 duration_beats: 0.75,
+                ..GraphPayload::default()
             },
         );
         let mut out = Vec::new();
@@ -819,6 +919,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Sixteenth,
@@ -860,6 +962,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 note: 10.0,
                 velocity: 1.0,
                 duration_beats: 0.25,
+                ..GraphPayload::default()
             },
         );
         let mut out = Vec::new();
@@ -901,6 +1004,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Quarter,
@@ -943,6 +1048,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 note: 9.0,
                 velocity: 0.25,
                 duration_beats: 0.25,
+                ..GraphPayload::default()
             },
         );
         let mut out = Vec::new();
@@ -994,6 +1100,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "n".into(),
                 resolution: Timebase::Quarter,
@@ -1344,6 +1452,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 note: 0.0,
                 velocity: 1.0,
                 duration_beats: 0.25,
+                ..GraphPayload::default()
             },
         );
 
@@ -1396,6 +1505,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "nrn".into(),
                 params: vec![ParamSpec {
@@ -1560,6 +1671,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "nrn".into(),
                 params: vec![ParamSpec {
@@ -1725,6 +1838,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "nrn".into(),
                 params: vec![ParamSpec {
@@ -1837,6 +1952,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "nrn".into(),
                 params: vec![ParamSpec {
@@ -2031,6 +2148,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
             max_poly_selection: NeuralMaxPolySelection::Deterministic,
             duration: crate::graph::GraphDurationSpec::default(),
             swing: crate::graph::GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             node: NodeProto {
                 name: "nrn".into(),
                 params: vec![ParamSpec {
@@ -3190,10 +3309,60 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                     output.slot,
                     output.channel,
                     output.name.as_str(),
-                    output.range.as_str()
+                    output.range.as_str(),
+                    output.role,
                 ))
                 .collect::<Vec<_>>(),
-            vec![(1, 2, "macro-a", "unipolar"), (2, 3, "macro-b", "unipolar")]
+            vec![
+                (1, 2, "macro-a", "unipolar", super::DGenModOutputRole::Mod),
+                (2, 3, "macro-b", "unipolar", super::DGenModOutputRole::Mod),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_manifest_reads_modulation_output_roles() {
+        let json = r#"
+        {
+          "processAbi": "dgen-host-abi-v1",
+          "totalMemorySlots": 64,
+          "inputs": [],
+          "outputs": [
+            { "channel": 0, "name": "trig" },
+            { "channel": 1, "name": "gate" },
+            { "channel": 2, "name": "vel" },
+            { "channel": 3, "name": "dur" },
+            { "channel": 4, "name": "note" },
+            { "channel": 5, "name": "lfo" },
+            { "channel": 6, "name": "plain" }
+          ],
+          "modOutputs": [
+            { "slot": 1, "channel": 0, "name": "trig", "range": "unipolar", "role": "trigger" },
+            { "slot": 2, "channel": 1, "name": "gate", "range": "unipolar", "role": "gate" },
+            { "slot": 3, "channel": 2, "name": "vel", "range": "unipolar", "role": "velocity" },
+            { "slot": 4, "channel": 3, "name": "dur", "range": "unipolar", "role": "duration" },
+            { "slot": 5, "channel": 4, "name": "note", "range": "unipolar", "role": "note" },
+            { "slot": 6, "channel": 5, "name": "lfo", "range": "unipolar", "role": "mod" },
+            { "slot": 7, "channel": 6, "name": "plain", "range": "unipolar" }
+          ],
+          "tensors": [],
+          "tensorInitData": []
+        }
+        "#;
+
+        let manifest = parse_manifest(json).expect("manifest parses");
+        let roles: Vec<_> = manifest.mod_outputs.iter().map(|o| o.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                super::DGenModOutputRole::Trigger,
+                super::DGenModOutputRole::Gate,
+                super::DGenModOutputRole::Velocity,
+                super::DGenModOutputRole::Duration,
+                super::DGenModOutputRole::Note,
+                super::DGenModOutputRole::Mod,
+                super::DGenModOutputRole::Mod,
+            ]
         );
     }
 
@@ -16291,7 +16460,10 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
 
     #[test]
     fn spectral_cumsum_soothe_amount_zero_full_wet_preserves_stereo_energy() {
-        let path = crate::app_paths::app_paths().effects_dir().join("spectral-cumsum-soothe/dsp.lisp");
+        let path = crate::app_paths::app_paths()
+            .dev_effect_fixtures_dir()
+            .expect("dev effect fixtures")
+            .join("spectral-cumsum-soothe/dsp.lisp");
         let source = std::fs::read_to_string(&path).expect("read spectral cumsum soothe effect");
         let asset_base = path.parent();
         let compiled = super::compile_and_load_with_asset_base(&source, 44_100, asset_base)
@@ -16337,21 +16509,23 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
     #[test]
     fn spectral_cumsum_soothe_is_listed_and_ui_validates() {
         let effect_name = "spectral-cumsum-soothe";
-        let listed = super::list_saved_effects();
+        let resolved = super::effect_source_path(effect_name);
         assert!(
-            listed.iter().any(|name| name == effect_name),
-            "effect picker list should include {effect_name:?}; listed={listed:?}"
+            resolved.is_file(),
+            "effect resolver should find {effect_name:?}; resolved={}",
+            resolved.display()
         );
 
-        let path = crate::app_paths::app_paths().effects_dir().join("spectral-cumsum-soothe/dsp.lisp");
+        let fixtures = crate::app_paths::app_paths()
+            .dev_effect_fixtures_dir()
+            .expect("dev effect fixtures");
+        let path = fixtures.join("spectral-cumsum-soothe/dsp.lisp");
         let source = std::fs::read_to_string(&path).expect("read spectral cumsum soothe effect");
         let asset_base = path.parent();
         let compiled = super::compile_and_load_with_asset_base(&source, 44_100, asset_base)
             .expect("effect should compile");
-        let ui_source = std::fs::read_to_string(
-            crate::app_paths::app_paths().effects_dir().join("spectral-cumsum-soothe/ui.lisp"),
-        )
-        .expect("read spectral cumsum soothe ui");
+        let ui_source = std::fs::read_to_string(fixtures.join("spectral-cumsum-soothe/ui.lisp"))
+            .expect("read spectral cumsum soothe ui");
         crate::agent::ui_validate::validate_effect_ui_source(&ui_source, &compiled.manifest)
             .expect("effect ui should validate");
     }
@@ -16359,28 +16533,33 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
     #[test]
     fn spectral_notch_phaser_is_listed_and_ui_validates() {
         let effect_name = "spectral-notch-phaser";
-        let listed = super::list_saved_effects();
+        let resolved = super::effect_source_path(effect_name);
         assert!(
-            listed.iter().any(|name| name == effect_name),
-            "effect picker list should include {effect_name:?}; listed={listed:?}"
+            resolved.is_file(),
+            "effect resolver should find {effect_name:?}; resolved={}",
+            resolved.display()
         );
 
-        let path = crate::app_paths::app_paths().effects_dir().join("spectral-notch-phaser/dsp.lisp");
+        let fixtures = crate::app_paths::app_paths()
+            .dev_effect_fixtures_dir()
+            .expect("dev effect fixtures");
+        let path = fixtures.join("spectral-notch-phaser/dsp.lisp");
         let source = std::fs::read_to_string(&path).expect("read spectral notch phaser effect");
         let asset_base = path.parent();
         let compiled = super::compile_and_load_with_asset_base(&source, 44_100, asset_base)
             .expect("effect should compile");
-        let ui_source = std::fs::read_to_string(
-            crate::app_paths::app_paths().effects_dir().join("spectral-notch-phaser/ui.lisp"),
-        )
-        .expect("read spectral notch phaser ui");
+        let ui_source = std::fs::read_to_string(fixtures.join("spectral-notch-phaser/ui.lisp"))
+            .expect("read spectral notch phaser ui");
         crate::agent::ui_validate::validate_effect_ui_source(&ui_source, &compiled.manifest)
             .expect("effect ui should validate");
     }
 
     #[test]
     fn spectral_notch_phaser_depth_changes_signal() {
-        let path = crate::app_paths::app_paths().effects_dir().join("spectral-notch-phaser/dsp.lisp");
+        let path = crate::app_paths::app_paths()
+            .dev_effect_fixtures_dir()
+            .expect("dev effect fixtures")
+            .join("spectral-notch-phaser/dsp.lisp");
         let source = std::fs::read_to_string(&path).expect("read spectral notch phaser effect");
         let asset_base = path.parent();
         let compiled = super::compile_and_load_with_asset_base(&source, 44_100, asset_base)

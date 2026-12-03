@@ -301,7 +301,8 @@ impl App {
             });
         });
         let owned_processes = self.state.owned_process_slots(&ids);
-        InstanceOverridesState { ids, sites, documents, owned_processes }
+        let owned_macros = self.macro_engine.owned_macros(&ids);
+        InstanceOverridesState { ids, sites, documents, owned_processes, owned_macros }
     }
 
     /// Rewrite the `:document` slots of `ids` wherever they live (every
@@ -330,7 +331,7 @@ impl App {
         changed
     }
 
-    fn restore_instance_overrides(&self, state: &InstanceOverridesState) {
+    fn restore_instance_overrides(&mut self, state: &InstanceOverridesState) {
         self.state.set_process_slot_owners(&state.ids, &state.owned_processes);
         self.edit_instance_documents(&state.ids, |site, _| {
             state
@@ -340,6 +341,16 @@ impl App {
                 .map(|(_, slots)| slots.clone())
                 .unwrap_or_default()
         });
+        let mut touched = self
+            .macro_engine
+            .restore_owned_macros(&state.ids, &state.owned_macros);
+        touched.extend(self.sync_scene_backed_macros());
+        if !touched.is_empty() {
+            self.send_macro_targets(touched);
+        } else {
+            self.state
+                .publish_macro_overrides(self.macro_engine.override_snapshot());
+        }
         self.state.with_scenes_mut(|scenes| {
             for_each_override_list(scenes, |site, graphs| {
                 graphs.retain(|graph| !state.ids.contains(&graph.sequencer_id));
@@ -398,9 +409,20 @@ impl App {
         {
             self.state.publish_scheduler_snapshot();
         }
+        let mut disappearing = Vec::new();
         for instance in &self.instances.list {
             if !target.instances.contains(instance.id) {
                 self.state.unpublish_sequencer_by_id(instance.id);
+                disappearing.push(instance.id);
+            }
+        }
+        if !disappearing.is_empty() {
+            let touched = self.macro_engine.remove_owned_macros(&disappearing);
+            if !touched.is_empty() {
+                self.send_macro_targets(touched);
+            } else {
+                self.state
+                    .publish_macro_overrides(self.macro_engine.override_snapshot());
             }
         }
         let revision = self.instances.revision;
@@ -550,6 +572,13 @@ impl App {
             app.edit_instance_documents(&[id], |_, _| Vec::new());
             app.forget_parked_instances(&[id]);
             app.state.set_process_slot_owners(&[id], &[]);
+            let touched = app.macro_engine.remove_owned_macros(&[id]);
+            if !touched.is_empty() {
+                app.send_macro_targets(touched);
+            } else {
+                app.state
+                    .publish_macro_overrides(app.macro_engine.override_snapshot());
+            }
             Ok(removed)
         })
     }
@@ -589,6 +618,13 @@ impl App {
             app.edit_instance_documents(&ids, |_, _| Vec::new());
             app.forget_parked_instances(&ids);
             app.state.set_process_slot_owners(&ids, &[]);
+            let touched = app.macro_engine.remove_owned_macros(&ids);
+            if !touched.is_empty() {
+                app.send_macro_targets(touched);
+            } else {
+                app.state
+                    .publish_macro_overrides(app.macro_engine.override_snapshot());
+            }
             if let Some(module) = detach_import {
                 app.set_evaluated_scratch_import(&ScratchImportState {
                     module: module.to_string(),
@@ -705,6 +741,8 @@ impl App {
             // It plays where its source plays (docs/rig-spec.md §10).
             app.state
                 .with_scenes_mut(|scenes| scenes.copy_instance_parking(source.id, new_id));
+            app.macro_engine.duplicate_owned_macros(source.id, new_id);
+            app.sync_scene_backed_macros_and_send();
             Ok(new_id)
         })
     }

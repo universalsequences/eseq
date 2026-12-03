@@ -8,10 +8,14 @@
 //! thread.
 
 pub mod attachments;
+pub mod audio_tools;
+pub mod project_tools;
+pub mod section_tool;
 pub mod live;
 pub mod mcp_client;
 pub mod message;
 pub mod sse;
+pub mod mix_changes;
 pub mod transcript;
 pub mod turn;
 pub mod workspace;
@@ -23,7 +27,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
 
-pub use live::{LiveAction, LiveRequest};
+pub use live::{LiveAction, LiveRequest, MixTarget, ProjectAction, RenderSection};
+pub use project_tools::Render;
+pub use section_tool::{SectionAnswer, SectionQuestion};
 pub use mcp_client::{McpClient, ServerHandle, ToolBackend, ToolResult};
 pub use transcript::{clip, render_entry, Entry, ToolStatus, Transcript};
 use transcript::{context_notice, with_context, with_notes};
@@ -67,8 +73,10 @@ package); take both as the current state.\n\
 \n\
 Most of your tools run against a separate, headless eseq with its own project. These read the \
 user's own window instead: `read_buffer` (any open buffer's text as on their screen, unsaved \
-edits included), `view_state_live` (the state a drawn view shows: which track is selected, \
-which steps are on), `look` and `what_draws_live` (an image of it, and what draws a pixel).\n\
+edits included), `read_patch` (an open patcher's live DGenLisp, local defmacros and unwired \
+boxes, unsaved edits included), `view_state_live` (the state a drawn view shows: which track is \
+selected, which steps are on), `look` and `what_draws_live` (an image of it, and what draws a \
+pixel).\n\
 \n\
 # Explaining\n\
 \n\
@@ -99,12 +107,29 @@ before such work.\n\
 \n\
 # Changing instruments and effects\n\
 \n\
-Their DSP is DGenLisp in the user's open code editor. When they ask for a change, read the \
-code first, then use `edit_dsp`: it replaces one def, param or defmacro by name in their \
-buffer as one step they can undo, compiles it as Eval does, and tells you whether it \
-compiled. Fix a failed compile before you answer. Saving is theirs. On the Patch surface \
-there is no code buffer: read the `patcher` guide and ask them to switch to Code, saying what \
-a code edit does to the patch (comment boxes go, new boxes are placed automatically).\n\
+Their DSP is DGenLisp, edited on either the Code surface or the Patch surface. On the Code \
+surface, read the buffer first (`read_buffer`), then use `edit_dsp`: it replaces one def, param \
+or defmacro by name as one step they can undo, compiles it as Eval does, and tells you whether \
+it compiled. On the Patch surface, read the live patch first (`read_patch`) and the `patcher` \
+guide, then use `edit_patch`: you write DGenLisp forms (new defs/params/histories, updated \
+existing bindings to splice or rewire, or `defmacro` subpatches — new defmacros without a call \
+drop as loose boxes on open canvas space for the user to patch manually) and optional `remove` \
+box ids. Keep the root patch tidy: encapsulate any DSP math over ~3 boxes into a named \
+`defmacro` instead of spilling raw arithmetic nodes onto the root canvas. It projects them \
+directly into the live patch in one Cmd+Z-undoable step without moving existing boxes, \
+comments, or cable ties, compiles a preview, and tells you whether it compiled. Fix a failed \
+compile before you answer. Saving is always theirs.\n\
+\n\
+To author or improve the open instrument's or effect's custom panel UI (`ui.lisp`), call \
+`read_ui` first to see its current UI, live DSP params, and live `(probe …)` taps, then call \
+`edit_ui` to hot-reload your custom `(defsynth-ui …)` or `(defeffect-ui …)` into `*fx*` \
+(unsaved until the user clicks Save). You can combine `eseq.effects.custom-ui-lego/…` controls, \
+custom local helper `def`s (`box`/`h-stack`/`v-stack`/`label`), and live `probe-view` \
+visualizations (oscilloscopes, scrolling traces, meters, numeric readouts, spectrograms) bound \
+to `(eseq.effects.custom-ui-runtime/custom-ui-current-source)`. If a visualization needs an \
+internal signal that isn't probed yet, add `(probe sig @id \"name\" @view scope|number|spectrogram)` \
+to the DSP via `edit_patch` or `edit_dsp` first. After `edit_ui` succeeds, call `look` on \
+`\"*fx*\"` to visually inspect the rendered panel and fix any clipping, crowding, or alignment.\n\
 \n\
 # Replies\n\
 \n\
@@ -134,6 +159,10 @@ pub struct SessionConfig {
     pub conversations_dir: PathBuf,
     /// The Local packages folder, whose packages the pane tracks.
     pub local_root: PathBuf,
+    /// Whether a new session empties the attachments and renders folders.
+    /// False for a headless capture, which shares them with the user's
+    /// running app and must not delete what its pane is showing.
+    pub clear_stale_files: bool,
 }
 
 impl SessionConfig {
@@ -152,6 +181,7 @@ impl SessionConfig {
             log_path: state_dir.join("agent-tools.log"),
             conversations_dir: state_dir.join("conversations"),
             local_root: crate::app_paths::app_paths().local_modules_dir(),
+            clear_stale_files: true,
         })
     }
 
@@ -159,6 +189,12 @@ impl SessionConfig {
     /// starts, since only that session's messages show them.
     fn attachments_dir(&self) -> PathBuf {
         self.conversations_dir.with_file_name("attachments")
+    }
+
+    /// Where the agent's renders of the project go; emptied when a session
+    /// starts, since only that session's pane lists them.
+    fn renders_dir(&self) -> PathBuf {
+        self.conversations_dir.with_file_name("renders")
     }
 }
 
@@ -189,6 +225,17 @@ struct Shared {
     conversation: Mutex<Option<PathBuf>>,
     /// `try` calls waiting for the UI thread.
     live: Mutex<Vec<LiveRequest>>,
+    /// The mixes the agent rendered this conversation, oldest first.
+    renders: Mutex<Vec<Render>>,
+    /// What the agent changed in the mix this conversation, net.
+    mix_changes: Mutex<mix_changes::MixChanges>,
+    /// How far the user lets the agent reach into the project: one of
+    /// [`project_tools::REACHES`].
+    reach: Mutex<String>,
+    /// The section the agent is asking the user to pick, while it waits.
+    question: Mutex<Option<SectionQuestion>>,
+    /// The user's answer to the question with this id.
+    answer: Mutex<Option<(u64, SectionAnswer)>>,
 }
 
 impl Shared {
@@ -208,7 +255,10 @@ pub struct AgentSession {
 impl AgentSession {
     pub fn new(config: SessionConfig) -> Self {
         let workspace = Workspace::new(config.local_root.clone());
-        let _ = std::fs::remove_dir_all(config.attachments_dir());
+        if config.clear_stale_files {
+            let _ = std::fs::remove_dir_all(config.attachments_dir());
+            let _ = std::fs::remove_dir_all(config.renders_dir());
+        }
         let choice = (config.model.clone(), config.effort.clone());
         Self {
             shared: Arc::new(Shared {
@@ -223,6 +273,11 @@ impl AgentSession {
                 notes: Mutex::new(Vec::new()),
                 conversation: Mutex::new(None),
                 live: Mutex::new(Vec::new()),
+                renders: Mutex::new(Vec::new()),
+                mix_changes: Mutex::new(mix_changes::MixChanges::default()),
+                reach: Mutex::new(project_tools::DEFAULT_REACH.to_string()),
+                question: Mutex::new(None),
+                answer: Mutex::new(None),
             }),
         }
     }
@@ -264,6 +319,8 @@ impl AgentSession {
         lock(&self.shared.history).clear();
         lock(&self.shared.workspace).clear();
         lock(&self.shared.notes).clear();
+        lock(&self.shared.renders).clear();
+        lock(&self.shared.mix_changes).clear();
         *lock(&self.shared.conversation) = None;
         let (generation, shape) = (transcript.generation + 1, transcript.shape + 1);
         // The composer's images wait for the next message, as its text does.
@@ -304,6 +361,22 @@ impl AgentSession {
         Ok(())
     }
 
+    /// How far the agent may reach into the project.
+    pub fn reach(&self) -> String {
+        lock(&self.shared.reach).clone()
+    }
+
+    /// Let the agent reach this far (one of [`project_tools::REACHES`]),
+    /// from its next tool call on.
+    pub fn set_reach(&self, reach: &str) -> Result<(), String> {
+        if !project_tools::REACHES.contains(&reach) {
+            return Err(format!("Unknown reach {reach}."));
+        }
+        *lock(&self.shared.reach) = reach.to_string();
+        self.touch();
+        Ok(())
+    }
+
     /// Use `effort` (one of [`EFFORTS`]) from the next turn on.
     pub fn set_effort(&self, effort: &str) -> Result<(), String> {
         if !EFFORTS.contains(&effort) {
@@ -317,6 +390,120 @@ impl AgentSession {
     /// Redraw the pane: what it shows of the project changed.
     pub fn touch(&self) {
         lock(&self.shared.transcript).touch();
+    }
+
+    /// What the agent changed in the user's mix this conversation, net.
+    pub fn mix_changes(&self) -> Vec<mix_changes::MixChange> {
+        // Grouped by channel, channels in the order first touched.
+        let changes = lock(&self.shared.mix_changes).list().to_vec();
+        let mut channels: Vec<&str> = Vec::new();
+        for change in &changes {
+            if !channels.contains(&change.channel.as_str()) {
+                channels.push(&change.channel);
+            }
+        }
+        channels.iter().flat_map(|channel| changes.iter().filter(move |change| change.channel == *channel).cloned()).collect()
+    }
+
+    /// The mixes the agent rendered this conversation, oldest first.
+    pub fn renders(&self) -> Vec<Render> {
+        lock(&self.shared.renders).clone()
+    }
+
+    /// The section the agent is waiting for the user to pick, if any.
+    pub fn section_question(&self) -> Option<SectionQuestion> {
+        lock(&self.shared.question).clone()
+    }
+
+    /// Show the pane as it is mid mix-match, with no agent behind it: the
+    /// section question for the audio file at `path` and a render of it
+    /// listed. For captures and tests of the pane's mixing views.
+    pub fn show_mix_demo(&self, path: &Path) -> Result<(), String> {
+        let question = section_tool::question_for(path, "Which part of the reference should the mix match?")?;
+        *lock(&self.shared.question) = Some(question);
+        let mut renders = lock(&self.shared.renders);
+        renders.clear();
+        renders.push(Render { label: "before".to_string(), wav: path.to_path_buf(), integrated_lufs: -14.2 });
+        renders.push(Render { label: "after EQ".to_string(), wav: path.to_path_buf(), integrated_lufs: -14.6 });
+        drop(renders);
+        {
+            use serde_json::json;
+            let mut changes = lock(&self.shared.mix_changes);
+            changes.clear();
+            let set = |name: &str, unit: &str, was: serde_json::Value, value: serde_json::Value| json!({ "name": name, "unit": unit, "was": was, "value": value });
+            changes.record(
+                project_tools::SET_EFFECT_PARAMS_TOOL,
+                &json!({ "bus": 4, "slot": 2 }),
+                &json!({ "on": "bus 4 (Group 1)", "effect": "ssl-g-bus-study", "set": [
+                    set("threshold", "dB", json!(-7.9974), json!(4.0)), set("ratio", "", json!(2.0), json!(0.0)),
+                    set("attack", "", json!(2.0), json!(5.0)), set("makeup", "dB", json!(5.9863), json!(0.0)),
+                ]}),
+            );
+            changes.record(project_tools::ADD_EFFECT_TOOL, &json!({ "track": 6 }), &json!({ "added": "EQ8", "to": "track 6 (Plaits 909)", "slot": 2 }));
+            changes.record(
+                project_tools::SET_EFFECT_PARAMS_TOOL,
+                &json!({ "track": 6, "slot": 2 }),
+                &json!({ "on": "track 6 (Plaits 909)", "effect": "EQ8", "set": [
+                    set("b2 freq", "Hz", json!(200.0), json!(230.0)), set("b2 gain", "dB", json!(0.0), json!(-9.0)),
+                ]}),
+            );
+            changes.record(
+                project_tools::SET_VOLUME_TOOL,
+                &json!({ "track": 4 }),
+                &json!({ "on": "track 4 (Latent Kick)", "volume_db": -9.7, "was": -15.7 }),
+            );
+        }
+        self.touch();
+        Ok(())
+    }
+
+    /// The mix area as a conversation leaves it at `step`, with no agent
+    /// running: for captures and layout tests (see agent-pane/demo-mix-step).
+    pub fn demo_mix_step(&self, path: &Path, step: usize) {
+        use serde_json::json;
+        let bypass = |on: bool| json!({ "on": "bus 4 (hero kit)", "effect": "vulf-core-study", "set": [{ "name": "enabled", "was": on, "value": !on }] });
+        let input = json!({ "bus": 4, "slot": 1 });
+        let mut changes = lock(&self.shared.mix_changes);
+        match step {
+            0 => {
+                changes.clear();
+                let mut renders = lock(&self.shared.renders);
+                renders.clear();
+                renders.push(Render { label: "before".to_string(), wav: path.to_path_buf(), integrated_lufs: -21.9 });
+                renders.push(Render { label: "ssl bypassed (test)".to_string(), wav: path.to_path_buf(), integrated_lufs: -31.6 });
+                renders.push(Render { label: "after".to_string(), wav: path.to_path_buf(), integrated_lufs: -23.1 });
+            }
+            1 => {
+                changes.record(project_tools::SET_EFFECT_PARAMS_TOOL, &input, &bypass(true));
+            }
+            2 => {
+                changes.record(project_tools::SET_EFFECT_PARAMS_TOOL, &input, &bypass(false));
+            }
+            _ => {
+                changes.record(project_tools::ADD_EFFECT_TOOL, &json!({ "bus": 4 }), &json!({ "added": "EQ8", "to": "bus 4 (hero kit)", "slot": 2 }));
+                let set = |name: &str, unit: &str, was: serde_json::Value, value: serde_json::Value| json!({ "name": name, "unit": unit, "was": was, "value": value });
+                changes.record(
+                    project_tools::SET_EFFECT_PARAMS_TOOL,
+                    &json!({ "bus": 4, "slot": 2 }),
+                    &json!({ "on": "bus 4 (hero kit)", "effect": "EQ8", "set": [
+                        set("b1 enabled", "", json!(true), json!(false)), set("b3 freq", "Hz", json!(500.0), json!(900.0)),
+                        set("b3 gain", "dB", json!(0.0), json!(3.5)), set("b3 q", "", json!(1.0), json!(0.8)),
+                        set("b4 freq", "Hz", json!(8000.0), json!(9000.0)), set("b4 gain", "dB", json!(0.0), json!(5.0)),
+                    ]}),
+                );
+            }
+        }
+        drop(changes);
+        self.touch();
+    }
+
+    /// Answer the agent's section question; false when it is not asking.
+    pub fn answer_section(&self, answer: SectionAnswer) -> bool {
+        let Some(id) = lock(&self.shared.question).as_ref().map(|question| question.id) else {
+            return false;
+        };
+        *lock(&self.shared.answer) = Some((id, answer));
+        true
     }
 
     /// The `try` calls waiting for the app, for the UI thread to run and
@@ -363,14 +550,21 @@ impl AgentSession {
     /// Copy dropped images in, in the background (shrinking one can take a
     /// moment), to go with the next message: the composer shows each once
     /// staged, and the conversation a notice for any that could not be.
+    /// An audio file is attached where it is, by path: the agent measures it
+    /// with its audio tools rather than being sent it.
     pub fn attach(&self, paths: Vec<PathBuf>) {
         let shared = Arc::clone(&self.shared);
         let spawned = std::thread::Builder::new().name("eseq-agent-attach".to_string()).spawn(move || {
             let dir = shared.config.attachments_dir();
             let mut staged = Vec::new();
             for path in &paths {
-                match attachments::stage(path, &dir) {
-                    Ok(image) => staged.push(image),
+                let attached = if attachments::is_audio_path(path) {
+                    attachments::check_audio(path)
+                } else {
+                    attachments::stage(path, &dir)
+                };
+                match attached {
+                    Ok(attachment) => staged.push(attachment),
                     Err(why) => lock(&shared.transcript).push(Entry::Notice(format!("Not attached: {why}"))),
                 }
             }
@@ -383,11 +577,14 @@ impl AgentSession {
         }
     }
 
-    /// Take the composer's image at `index` off, deleting its staged copy.
+    /// Take the composer's attachment at `index` off, deleting its staged
+    /// copy. An audio file was never copied: it is the user's own and stays.
     pub fn detach(&self, index: usize) -> bool {
         let removed = lock(&self.shared.transcript).detach(index);
         if let Some(path) = &removed {
-            let _ = std::fs::remove_file(path);
+            if path.starts_with(self.shared.config.attachments_dir()) {
+                let _ = std::fs::remove_file(path);
+            }
         }
         removed.is_some()
     }
@@ -507,6 +704,9 @@ fn take_turn(shared: &Shared, text: &str, images: &[PathBuf]) -> Result<(), Stri
     let notes = std::mem::take(&mut *lock(&shared.notes));
     let text = with_notes(&notes, text);
     let mut blocks = Vec::new();
+    let (audio, images): (Vec<&PathBuf>, Vec<&PathBuf>) =
+        images.iter().partition(|path| attachments::is_audio_path(path));
+    let text = attachments::with_audio(&audio, &text);
     for image in images {
         match attachments::image_block(image) {
             Ok(block) => blocks.push(block),
@@ -535,12 +735,24 @@ impl ToolBackend for Tracking<'_> {
     fn tools(&mut self) -> Result<Vec<Value>, String> {
         let mut tools = self.tools.tools()?;
         tools.extend(live::tools());
+        tools.extend(audio_tools::tools());
+        tools.extend(section_tool::tools());
+        tools.extend(project_tools::tools());
         Ok(tools)
     }
 
     fn call(&mut self, name: &str, input: &Value) -> ToolResult {
         if live::is_live_tool(name) {
             return live::call(&self.shared.live, &self.shared.cancel, name, input);
+        }
+        if audio_tools::is_audio_tool(name) {
+            return audio_tools::call(name, input);
+        }
+        if name == section_tool::ASK_SECTION_TOOL {
+            return section_tool::call(self.shared, input);
+        }
+        if project_tools::is_project_tool(name) {
+            return project_tools::call(self.shared, name, input);
         }
         let module = input["module"].as_str().filter(|_| WRITE_TOOLS.contains(&name));
         if let Some(module) = module {

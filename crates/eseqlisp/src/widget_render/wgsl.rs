@@ -522,6 +522,41 @@ fn widget_frag(input: WidgetVaryings) -> @location(0) vec4<f32>
         } else {
             d = min(abs(drop) - stroke, glint);
         }
+    } else if (input.value_t > 26.5) {
+        // module: compact Eurorack-style faceplate — rounded vertical unit
+        // with a shaded lower patchbay, an upper rotary dial with pointer
+        // notch, and two patch-jack sockets along the bottom.
+        let plate = button_icon_round_rect(p, vec2<f32>(0.41, 0.48), 0.10);
+        let knob_body = length(p - vec2<f32>(0.0, -0.15)) - 0.175;
+        let knob_ptr = button_icon_segment(p, vec2<f32>(0.0, -0.15), vec2<f32>(0.09, -0.25)) - 0.036;
+        let jack_l = length(p - vec2<f32>(-0.165, 0.23)) - 0.082;
+        let jack_r = length(p - vec2<f32>(0.165, 0.23)) - 0.082;
+        if (filled) {
+            d = plate;
+            let bay = button_icon_round_rect(p - vec2<f32>(0.0, 0.24), vec2<f32>(0.41, 0.24), 0.08);
+            shade_d = -bay;
+            detail_d = min(max(knob_body, -knob_ptr), min(jack_l, jack_r));
+        } else {
+            let outline = abs(plate) - stroke;
+            let knob_ring = abs(length(p - vec2<f32>(0.0, -0.15)) - 0.155) - stroke * 0.85;
+            let ptr = button_icon_segment(p, vec2<f32>(0.0, -0.15), vec2<f32>(0.08, -0.24)) - stroke * 0.85;
+            let jacks = min(jack_l, jack_r);
+            d = min(min(outline, min(knob_ring, ptr)), jacks);
+        }
+    } else if (input.value_t > 25.5) {
+        // knob: rotary dial ring with an upper-right pointer tick.
+        var ring: f32 = abs(length(p) - 0.44) - stroke;
+        var pointer: f32 = button_icon_segment(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.26, -0.26)) - stroke;
+        d = min(ring, pointer);
+    } else if (input.value_t > 24.5) {
+        // list: three bulleted rows with stroke weight matching the sidebar rail.
+        d = 1.0;
+        for (var i: i32 = 0; i < 3; i = i + 1) {
+            var y: f32 = -0.32 + f32(i) * 0.32;
+            var dot: f32 = length(p - vec2<f32>(-0.44, y)) - 0.082;
+            var line: f32 = button_icon_segment(p, vec2<f32>(-0.16, y), vec2<f32>(0.48, y)) - stroke;
+            d = min(d, min(dot, line));
+        }
     } else if (input.value_t > 23.5) {
         // package: a box seen from a corner, its three visible faces
         // outlined; the same in either style.

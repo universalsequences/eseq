@@ -35,12 +35,16 @@ pub(crate) fn dispatch_custom_host_command(
         n if super::audio_tracks::COMMANDS.contains(&n) => super::audio_tracks::handle(name, payload, app, editor, ctx),
         n if super::arrangement::COMMANDS.contains(&n) => super::arrangement::handle(name, payload, app, editor, ctx),
         n if super::rack::COMMANDS.contains(&n) => super::rack::handle(name, payload, app, editor, ctx),
+        n if super::sequencer_devices::COMMANDS.contains(&n) => {
+            super::sequencer_devices::handle(name, payload, app, editor, ctx)
+        }
         n if super::drum_rack_v2::COMMANDS.contains(&n) => super::drum_rack_v2::handle(name, payload, app, editor, ctx),
         n if super::rack_grooves::COMMANDS.contains(&n) => super::rack_grooves::handle(name, payload, app, editor, ctx),
         n if super::rack_kinds::COMMANDS.contains(&n) => super::rack_kinds::handle(name, payload, app, editor, ctx),
         n if super::instances::COMMANDS.contains(&n) => super::instances::handle(name, payload, app, editor, ctx),
         n if super::instrument_params::COMMANDS.contains(&n) => super::instrument_params::handle(name, payload, app, editor, ctx),
         n if super::learn::COMMANDS.contains(&n) => super::learn::handle(name, payload, app, editor, ctx),
+        n if super::explorer::COMMANDS.contains(&n) => super::explorer::handle(name, payload, app, editor, ctx),
         n if super::devices::COMMANDS.contains(&n) => super::devices::handle(name, payload, app, editor, ctx),
         n if super::lanes::COMMANDS.contains(&n) => super::lanes::handle(name, payload, app, editor, ctx),
         n if super::notes::COMMANDS.contains(&n) => super::notes::handle(name, payload, app, editor, ctx),
@@ -61,9 +65,11 @@ pub(crate) fn dispatch_custom_host_command(
         n if super::audio_settings::COMMANDS.contains(&n) => super::audio_settings::handle(name, payload, app, editor, ctx),
         n if super::customize::COMMANDS.contains(&n) => super::customize::handle(name, payload, app, editor, ctx),
         n if super::drafts::COMMANDS.contains(&n) => super::drafts::handle(name, payload, app, editor, ctx),
+        n if super::new_file::COMMANDS.contains(&n) => super::new_file::handle(name, payload, app, editor, ctx),
         n if super::shape_lab::COMMANDS.contains(&n) => super::shape_lab::handle(name, payload, app, editor, ctx),
         n if super::script_solves::COMMANDS.contains(&n) => super::script_solves::handle(name, payload, app, editor, ctx),
         n if super::agent::COMMANDS.contains(&n) => super::agent::handle(name, payload, app, editor, ctx),
+        n if n == crate::agent_pane::project::SERVE_COMMAND => crate::agent_pane::project::serve_parked(app, editor, ctx),
         n if crate::agent_pane::COMMANDS.contains(&n) => {
             let host_views: Vec<_> = crate::edit_sessions::agent_pane_view(&ctx.sessions).into_iter().collect();
             crate::agent_pane::handle_command(name, &payload, editor, &host_views)

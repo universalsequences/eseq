@@ -33,6 +33,55 @@ pub struct SourceListing {
     pub samples: usize,
 }
 
+/// The order of a grid of sources.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SourceSort {
+    /// Newest year first, then by name.
+    #[default]
+    YearDescending,
+    YearAscending,
+    /// The source whose sample was most recently added to the index first.
+    Newest,
+    Oldest,
+    NameAscending,
+    NameDescending,
+}
+
+impl SourceSort {
+    /// The browser's name for the order; anything unknown is newest year
+    /// first.
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "year" => Self::YearAscending,
+            "added-desc" => Self::Newest,
+            "added" => Self::Oldest,
+            "name" => Self::NameAscending,
+            "name-desc" => Self::NameDescending,
+            _ => Self::YearDescending,
+        }
+    }
+
+    // A source's name is its creator (or its title, when it has none); the
+    // nameless go last in either direction. Under the sample filters `s` is
+    // only the samples that pass, so "newest" is the newest of those. `id`
+    // breaks ties in `added_at`, as it does for the list of samples.
+    fn order_by(self) -> String {
+        const NAME: &str = "COALESCE(so.creator_sort, so.creator, so.title)";
+        let by_name = |direction: &str| {
+            format!("{NAME} IS NULL, LOWER({NAME}){direction}, LOWER(COALESCE(so.title, '')){direction}")
+        };
+        const YEAR: &str = "COALESCE(so.original_year, so.year)";
+        match self {
+            Self::YearDescending => format!("{YEAR} IS NULL, {YEAR} DESC, {}", by_name("")),
+            Self::YearAscending => format!("{YEAR} IS NULL, {YEAR}, {}", by_name("")),
+            Self::Newest => "MAX(s.added_at) DESC, MAX(s.id) DESC".to_string(),
+            Self::Oldest => "MAX(s.added_at), MAX(s.id)".to_string(),
+            Self::NameAscending => by_name(""),
+            Self::NameDescending => by_name(" DESC"),
+        }
+    }
+}
+
 impl SampleDb {
     /// What the sample `hash` is from. Records come first, then the other
     /// kinds by name.
@@ -75,20 +124,21 @@ impl SampleDb {
     /// year first and then by creator (or title, for a source with no
     /// creator), with the nameless last.
     pub fn list_sources(&self, kind: &str) -> Result<Vec<SourceListing>> {
-        self.list_sources_matching(kind, &[], &[], None)
+        self.list_sources_matching(kind, &[], &[], None, SourceSort::default())
     }
 
     /// [`Self::list_sources`] narrowed the way the browser's list is: only
     /// the samples carrying every one of `tags` and passing every one of
     /// `origins` count, and a source with none of them is left out. `text`
     /// keeps a source whose own name contains it, or that has a sample whose
-    /// title or tag does.
+    /// title or tag does. `sort` orders them.
     pub fn list_sources_matching(
         &self,
         kind: &str,
         tags: &[&str],
         origins: &[&str],
         text: Option<&str>,
+        sort: SourceSort,
     ) -> Result<Vec<SourceListing>> {
         let columns: String =
             SOURCE_ROW_COLUMNS.split(", ").map(|column| format!("so.{column}")).collect::<Vec<_>>().join(", ");
@@ -111,12 +161,7 @@ impl SampleDb {
             );
             values.extend(std::iter::repeat(pattern).take(4));
         }
-        sql.push_str(
-            " GROUP BY so.id \
-             ORDER BY COALESCE(so.original_year, so.year) IS NULL, COALESCE(so.original_year, so.year) DESC, \
-             COALESCE(so.creator_sort, so.creator, so.title) IS NULL, \
-             LOWER(COALESCE(so.creator_sort, so.creator, so.title)), LOWER(COALESCE(so.title, ''))",
-        );
+        sql.push_str(&format!(" GROUP BY so.id ORDER BY {}", sort.order_by()));
         let mut stmt = self.conn.prepare(&sql)?;
         let listings = stmt
             .query_map(rusqlite::params_from_iter(values.iter()), |row| {

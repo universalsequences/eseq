@@ -1187,6 +1187,7 @@ pub enum LayoutSpec {
         tabs: Vec<LayoutTabSpec>,
         hide_status: bool,
         borderless: bool,
+        flush: bool,
         border_width_px: f32,
         border_radius_px: f32,
         background_color: Option<Color>,
@@ -1238,6 +1239,11 @@ pub struct CommandChoice {
     pub stands_for_parent: bool,
     /// A `sound-glyph` source key (`:glyph`): the row draws that glyph.
     pub glyph: Option<String>,
+    /// A `button-icon` glyph name (`:icon`): drawn before the label.
+    pub icon: Option<String>,
+    /// Whether this choice shows a checkmark (`:checked true`), independent of
+    /// a single-valued `:current` match (e.g. multi-membership packs).
+    pub checked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1293,7 +1299,9 @@ pub struct SharedBufferInfo {
 
 /// `(palette-prompt title ...)`: the command palette as a one-line text
 /// prompt. Enter with text calls `on_submit` with it; with the field empty
-/// it runs the highlighted action instead.
+/// it runs the highlighted action instead. With `choices`, the highlighted
+/// row decides: a choice calls `on_submit` with the text (which may be
+/// empty) and the choice's value, an action runs.
 #[derive(Clone, Debug)]
 pub struct PalettePrompt {
     pub title: String,
@@ -1302,6 +1310,22 @@ pub struct PalettePrompt {
     pub on_submit: Value,
     /// Rows under the field: a label and a zero-argument callable.
     pub actions: Vec<(String, Value)>,
+    /// Rows above the actions, one of which goes with the text.
+    pub choices: Vec<PaletteChoice>,
+    /// A first row with this label that submits the field (`Save  ⏎`): the
+    /// prompt's button. Enter on it calls `on_submit` with the text, empty
+    /// or not.
+    pub submit_label: Option<String>,
+}
+
+/// A `palette-prompt` choice row.
+#[derive(Clone, Debug)]
+pub struct PaletteChoice {
+    pub label: String,
+    /// What `on_submit` gets as its second argument.
+    pub value: Value,
+    /// A color chip before the label.
+    pub swatch: Option<crate::backend::Color>,
 }
 
 #[derive(Clone, Default)]
@@ -2731,7 +2755,7 @@ impl Runtime {
             ),
             (
                 "box",
-                "(box :background value :background-color color :border-color color :border-width px :corner-radius px :padding cells :width cells :height cells :aspect ratio :align mode :h-align mode :v-align mode :flex weight :selected bool :selected-background-color color :selected-border-color color :muted bool :muted-background-color color :muted-border-color color :drop-hover-background-color color :drop-hover-border-color color :drag-type type :drag-payload value :drag-modifier modifier :capture-pointer bool :hidden-drag bool :focusable bool :focus-decoration :corners :focus-color color :key value :on-click callback :on-right-click callback :on-double-click callback :on-drag callback :on-drop callback :on-mouse-down callback :on-mouse-up callback child ...)",
+                "(box :background value :background-color color :border-color color :border-width px :corner-radius px :padding cells :width cells :height cells :aspect ratio :align mode :h-align mode :v-align mode :flex weight :selected bool :selected-background-color color :selected-border-color color :muted bool :muted-background-color color :muted-border-color color :drop-hover-background-color color :drop-hover-border-color color :drag-type type :drag-payload value :drag-modifier modifier :capture-pointer bool :hidden-drag bool :cursor mode :focusable bool :focus-decoration :corners :focus-color color :key value :on-click callback :on-right-click callback :on-double-click callback :on-drag callback :on-drop callback :on-mouse-down callback :on-mouse-up callback child ...)",
                 "Create a layout container with optional background, border, interaction, drag/drop, and selection styling.",
             ),
             (
@@ -4680,7 +4704,14 @@ impl Runtime {
                     Some(Value::String(key)) if !key.is_empty() => Some(key),
                     _ => None,
                 };
-                CommandChoice { label, value, detail, searchable, stands_for_parent, glyph }
+                let icon = match field("icon") {
+                    Some(Value::Keyword(name)) | Some(Value::String(name)) if !name.is_empty() => {
+                        Some(name)
+                    }
+                    _ => None,
+                };
+                let checked = matches!(field("checked"), Some(Value::Bool(true)));
+                CommandChoice { label, value, detail, searchable, stands_for_parent, glyph, icon, checked }
             })
             .collect())
     }
@@ -4702,6 +4733,16 @@ impl Runtime {
         };
         let name = if symbol == "true" { command.to_string() } else { self.header_symbol_global(command, &symbol) };
         self.invoke_global(&name, vec![value]).map(|_| true).map_err(|error| format!("{symbol}: {error:?}"))
+    }
+
+    /// Calls `command`'s `:revert` (no arguments). Returns false when it
+    /// has none.
+    pub fn command_revert(&mut self, command: &str) -> Result<bool, String> {
+        let Some(symbol) = self.definition_header(command).and_then(|header| header.revert.clone()) else {
+            return Ok(false);
+        };
+        let name = self.header_symbol_global(command, &symbol);
+        self.invoke_global(&name, vec![]).map(|_| true).map_err(|error| format!("{symbol}: {error:?}"))
     }
 
     /// A command's `:current` value, if it declares one and it resolves.
@@ -5734,7 +5775,8 @@ impl Runtime {
     }
 
     fn flush_widget_trees(&mut self) -> ReactiveFlushStats {
-        let trees = std::mem::take(&mut self.vm.pending_widget_trees);
+        let mut trees = std::mem::take(&mut self.vm.pending_widget_trees);
+        crate::vm::VM::drop_parked_updates(&mut trees);
         let pending_widget_tree_count = trees.len();
         let (current_buffer_id, current_buffer_name) = {
             let shared = self.shared.borrow();

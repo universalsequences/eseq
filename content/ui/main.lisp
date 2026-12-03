@@ -25,8 +25,10 @@
 
 (import eseq.browser)
 (import eseq.mixer)
-(import eseq.patch-macros)
+;; The toolbar first: with the views rail its controls head the macro
+;; sidebar (eseq.patch-toolbar/sidebar-header, reached late-bound).
 (import eseq.patch-toolbar)
+(import eseq.patch-macros)
 (import eseq.patch-inspector)
 (load "@/ui/effects.lisp")
 (import eseq.macros)
@@ -37,6 +39,7 @@
 (import eseq.patcher)
 (import eseq.transport)
 (import eseq.midi-midimix)
+(import eseq.midi-fm1)
 (import eseq.agent)
 (import eseq.manual)
 ;; *shape-lab*: design a modal script's solids live (M-x Shape Lab).
@@ -65,6 +68,7 @@
 
 (def seq-clear-ui-selection ()
   (do
+    (eseq.effects.param-controls/plock-map-clear!)
     (seq-clear-selection)))
 
 ;; Ctrl+P used to toggle play here, which shadowed the arrangement's

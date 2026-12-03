@@ -1090,7 +1090,7 @@ impl App {
         Ok(self.editor.engine_registry.upsert(entry))
     }
 
-    fn push_instrument_lib(
+    pub(super) fn push_instrument_lib(
         &mut self,
         lib: lisp_host::LoadedDGenLib,
         lease: Option<lisp_host::DylibLease>,
@@ -1733,6 +1733,28 @@ impl App {
         slot_id: usize,
         desc: &EffectDescriptor,
     ) -> Result<i32, String> {
+        if desc.name == crate::effects::converb::NAME {
+            let pending = crate::effects::converb::create_pending_node(self.graph.sample_rate);
+            let name = CString::new(format!("builtin_fx_{}_converb", slot_id)).unwrap();
+            let state_bytes = pending.initial_state.len() * std::mem::size_of::<f32>();
+            let node_id = unsafe {
+                crate::audiograph::add_node(
+                    self.graph.lg.0,
+                    crate::effects::converb::converb_vtable(),
+                    state_bytes,
+                    name.as_ptr(),
+                    desc.input_channels as i32,
+                    desc.output_channels as i32,
+                    pending.initial_state.as_ptr() as *const std::os::raw::c_void,
+                    state_bytes,
+                )
+            };
+            if node_id < 0 {
+                return Err(format!("Failed to create built-in effect '{}'", desc.name));
+            }
+            crate::effects::converb::register_node(node_id, pending);
+            return Ok(node_id);
+        }
         let (vtable, state_size) = match desc.name.as_str() {
             "Filter" => (
                 crate::effects::filter::filter_vtable(),
@@ -1802,6 +1824,14 @@ impl App {
             "Limiter" => (
                 crate::effects::limiter::limiter_vtable(),
                 crate::effects::limiter::LIMITER_STATE_SIZE * std::mem::size_of::<f32>(),
+            ),
+            "Loudness Meter" => (
+                crate::effects::mix_meter::loudness_meter_vtable(),
+                crate::effects::mix_meter::LOUDNESS_METER_STATE_SIZE * std::mem::size_of::<f32>(),
+            ),
+            "Band Analyzer" => (
+                crate::effects::mix_meter::band_analyzer_vtable(),
+                crate::effects::mix_meter::BAND_ANALYZER_STATE_SIZE * std::mem::size_of::<f32>(),
             ),
             "Tape" => (
                 crate::effects::tape::tape_vtable(),
@@ -2200,15 +2230,209 @@ impl App {
         reference: &str,
     ) -> Result<(), String> {
         if node_id == 0 {
-            return Err("Convolution Reverb node not live".to_string());
+            return Err("Convolution reverb node not live".to_string());
+        }
+        if crate::effects::converb::ir_ref_for(node_id).is_some() {
+            let (display, category) = Self::converb_ir_display_and_category(abs_path, reference);
+            crate::effects::converb::set_ir_from_path_sync(
+                node_id,
+                abs_path,
+                reference,
+                &display,
+                &category,
+            )?;
+            return Ok(());
         }
         let slots = crate::effects::conv_reverb::ir_slots_for(node_id)
-            .ok_or_else(|| "slot is not a Convolution Reverb".to_string())?;
+            .ok_or_else(|| "slot is not a Convolution Reverb or ConVerb".to_string())?;
         let ir = Arc::new(crate::effects::conv_reverb::prepare_ir(
             abs_path,
             self.graph.sample_rate,
         )?);
         self.apply_prepared_conv_reverb_ir_to_node(node_id, ir, reference, abs_path)
+    }
+
+    fn converb_ir_display_and_category(
+        abs_path: &std::path::Path,
+        reference: &str,
+    ) -> (String, String) {
+        if reference == crate::effects::converb::ir::DEFAULT_IR_REF {
+            return (
+                crate::effects::converb::ir::DEFAULT_IR_NAME.to_string(),
+                "Factory".to_string(),
+            );
+        }
+        let impulses_dir = crate::app_paths::app_paths().impulses_dir();
+        let catalog = crate::effects::converb::ir::scan_impulse_catalog(&impulses_dir);
+        if let Some(entry) = catalog
+            .iter()
+            .find(|e| e.reference == reference || e.path == abs_path)
+        {
+            return (entry.name.clone(), entry.category.clone());
+        }
+        let display = crate::sample_db::display_title_for_sample_path(abs_path)
+            .or_else(|| {
+                abs_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| reference.to_string());
+        (display, "User".to_string())
+    }
+
+    /// Synchronously apply a ConVerb slot's stored IR shape params (`ir attack`,
+    /// `ir decay`, `ir size`) to its live node (used after project restore / bounce).
+    pub(crate) fn sync_converb_shape_from_defaults(
+        &self,
+        node_id: i32,
+        desc: &EffectDescriptor,
+        defaults: &[f32],
+    ) {
+        if desc.name != crate::effects::converb::NAME || node_id == 0 {
+            return;
+        }
+        let read = |name: &str, fallback: f32| -> f32 {
+            desc.params
+                .iter()
+                .position(|p| p.name == name)
+                .and_then(|idx| defaults.get(idx).copied())
+                .unwrap_or(fallback)
+        };
+        let shape = crate::effects::converb::ir::IrShape {
+            attack_ms: read("ir attack", 0.0),
+            decay_s: read("ir decay", crate::effects::converb::ir::MAX_IR_DECAY_S),
+            size: read("ir size", 1.0),
+        };
+        crate::effects::converb::update_shape(node_id, shape, true);
+        let warp_enabled = read("warp", 0.0) >= 0.5;
+        let routing = read("routing", crate::effects::converb::ROUTE_PARALLEL).round() as i32;
+        crate::effects::converb::sync_latency_state(node_id, warp_enabled, routing);
+    }
+
+    /// Load a ConVerb IR by catalog reference (`"lexicon-300-rich-plate"`, `"impulse:<rel>"`),
+    /// sample stem, or filesystem path on a track, bus, or rack slot.
+    pub fn set_converb_ir_target(
+        &mut self,
+        track: Option<usize>,
+        bus: Option<usize>,
+        rack_slot: Option<usize>,
+        slot_idx: usize,
+        path_or_ref: &str,
+    ) -> Result<String, String> {
+        let (path, reference) = self.resolve_converb_ir_path_and_ref(path_or_ref)?;
+        if let Some(bus_idx) = bus {
+            self.set_conv_reverb_ir_bus(bus_idx, slot_idx, &path, &reference)?;
+        } else if let (Some(track_idx), Some(r_slot)) = (track, rack_slot) {
+            self.set_conv_reverb_ir_rack_slot(track_idx, r_slot, slot_idx, &path, &reference)?;
+        } else if let Some(track_idx) = track {
+            self.set_conv_reverb_ir(track_idx, slot_idx, &path, &reference)?;
+        } else {
+            return Err("ConVerb IR target requires a track or bus".to_string());
+        }
+        let (display, _) = Self::converb_ir_display_and_category(&path, &reference);
+        Ok(display)
+    }
+
+    /// Step to the previous (`delta < 0`) or next (`delta > 0`) IR in the factory catalog.
+    pub fn step_converb_ir_target(
+        &mut self,
+        track: Option<usize>,
+        bus: Option<usize>,
+        rack_slot: Option<usize>,
+        slot_idx: usize,
+        delta: i32,
+    ) -> Result<String, String> {
+        let impulses_dir = crate::app_paths::app_paths().impulses_dir();
+        let catalog = crate::effects::converb::ir::scan_impulse_catalog(&impulses_dir);
+        if catalog.is_empty() {
+            return Err("No impulse responses found in impulses library".to_string());
+        }
+        let node_id = if let Some(bus_idx) = bus {
+            self.buses
+                .get(bus_idx)
+                .and_then(|b| b.effect_slots.get(slot_idx))
+                .map(|s| s.node_id as i32)
+                .unwrap_or(0)
+        } else if let (Some(track_idx), Some(r_slot)) = (track, rack_slot) {
+            self.rack_slot_effect_snapshot(track_idx, r_slot)
+                .ok()
+                .and_then(|r| r.effect_slots.get(slot_idx).map(|s| s.node_id as i32))
+                .unwrap_or(0)
+        } else if let Some(track_idx) = track {
+            self.state
+                .pattern
+                .effect_chains
+                .get(track_idx)
+                .and_then(|c| c.get(slot_idx))
+                .map(|s| s.node_id.load(Ordering::Relaxed) as i32)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let cur_ref = crate::effects::converb::ir_ref_for(node_id).unwrap_or_default();
+        let cur_idx = catalog
+            .iter()
+            .position(|e| e.reference == cur_ref)
+            .unwrap_or(0);
+        let len = catalog.len() as isize;
+        let next_idx = (cur_idx as isize + delta as isize).rem_euclid(len) as usize;
+        let target = &catalog[next_idx];
+        self.set_converb_ir_target(track, bus, rack_slot, slot_idx, &target.reference)
+    }
+
+    pub fn resolve_converb_ir_path_and_ref(
+        &self,
+        path_or_ref: &str,
+    ) -> Result<(std::path::PathBuf, String), String> {
+        let trimmed = path_or_ref.trim();
+        if trimmed.is_empty() {
+            return Err("Empty IR reference".to_string());
+        }
+        if let Some(p) = crate::effects::converb::ir::resolve_catalog_ir_ref(trimmed) {
+            return Ok((p, trimmed.to_string()));
+        }
+        // Resolve portable browser/project sample refs (`samples/<hash>.wav`)
+        // against the configured sample library; absolute and other paths pass
+        // through unchanged.
+        let resolved = crate::app_paths::resolve_sample_ref(std::path::Path::new(trimmed));
+        if resolved.exists() && resolved.is_file() {
+            // 1. Inside the factory impulses dir -> store portable catalog ref.
+            let impulses_dir = crate::app_paths::app_paths().impulses_dir();
+            if let (Ok(canon_file), Ok(canon_dir)) =
+                (resolved.canonicalize(), impulses_dir.canonicalize())
+            {
+                if let Ok(rel) = canon_file.strip_prefix(&canon_dir) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let reference = if rel_str == "lexicon-300-rich-plate.wav" {
+                        crate::effects::converb::ir::DEFAULT_IR_REF.to_string()
+                    } else {
+                        format!("impulse:{rel_str}")
+                    };
+                    return Ok((canon_file, reference));
+                }
+            }
+            // 2. Inside the sample library dir -> store portable stem (e.g.
+            //    content hash) so saved projects resolve across machines/roots.
+            let samples_dir = crate::app_paths::app_paths().samples_dir();
+            if let (Ok(canon_file), Ok(canon_samples)) =
+                (resolved.canonicalize(), samples_dir.canonicalize())
+            {
+                if canon_file.starts_with(&canon_samples) {
+                    if let Some(stem) = canon_file.file_stem().and_then(|s| s.to_str()).map(str::to_string) {
+                        return Ok((canon_file, stem));
+                    }
+                }
+            }
+            // 3. External file (e.g. dropped from Finder) -> store absolute path.
+            let abs = resolved.canonicalize().unwrap_or(resolved);
+            let reference = abs.to_string_lossy().to_string();
+            return Ok((abs, reference));
+        }
+        if let Some(p) = self.resolve_sample_path_by_name(trimmed) {
+            return Ok((p, trimmed.to_string()));
+        }
+        Err(format!("Impulse response '{trimmed}' not found"))
     }
 
     pub(crate) fn apply_prepared_conv_reverb_ir_to_node(
@@ -6210,7 +6434,7 @@ mod tests {
         for param in desc.params.iter().filter(|p| p.is_host_modulatable()) {
             // Use the production mapper: live slots have stable parameter IDs,
             // so an index-only synthetic mapping does not identify this node.
-            app.map_macro_param(macro_id, 0, crate::process::ParamTarget::EffectParam {
+            app.map_macro_param(macro_id, crate::macro_engine::ParamScope::Track(0), crate::process::ParamTarget::EffectParam {
                 slot: track_slot, effect: desc.name.clone(), param: param.name.clone(), param_id: None,
             }).unwrap();
         }
@@ -7273,6 +7497,7 @@ mod tests {
     fn register_routed_kind() {
         crate::lisp_host::register_kind(crate::lisp_host::KindDefinition {
             routes: vec![vec!["rows".to_string(), "*".to_string(), "route".to_string()]],
+            tags: Vec::new(),
             id: ROUTED_KIND.to_string(),
             name: "routed".to_string(),
             package: Some("test/routed".to_string()),
@@ -8255,6 +8480,9 @@ mod tests {
         app.record_scene_push_at(Value(1.0), 6.0);
         app.record_scene_push_at(End, 8.0);
         app.finish_song_capture_take(16.0).expect("commit");
+        // Capture stop / punch-out clears the scene latch taken during setup so
+        // the committed arrangement owns playback (song_transport.rs).
+        app.state.clear_song_manual_latch();
 
         let value = |app: &App| app.effective_slot_param_value(track, 0, 0).unwrap();
         app.drive_arrangement_scene_push(Some(2.0));
@@ -8274,6 +8502,101 @@ mod tests {
         app.end_scene_push();
         app.drive_arrangement_scene_push(None);
         assert!((value(&app) - lo).abs() < 1.0e-4, "stopped: nothing pushed");
+        graph.process_block();
+    }
+
+    /// Manual scene launch (`song_scene_latch`, Back to Arrangement lit)
+    /// suspends the arrangement's scene lane and must suspend its recorded
+    /// push lane too — including on group/bus effects — while keeping live
+    /// scene pushes working and resuming replay once the latch clears.
+    #[test]
+    fn scene_latch_suspends_arrangement_scene_push_replay() {
+        use crate::app::song_capture::ScenePushStep::{Begin, End, Value};
+        use crate::quantized_launch::PatternLaunchTarget;
+        let graph = TestLiveGraph::new("scene-push-latch", 64, 44_100, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        let track = app.graph_controller().add_blank_sampler_track().unwrap();
+        app.graph_controller().add_blank_sampler_track().unwrap();
+        let bus_id = app.group_tracks_recorded(vec![0, 1]).unwrap();
+        let bus_idx = app.buses.iter().position(|bus| bus.id == bus_id).unwrap();
+        app.add_builtin_effect_sync(track, "Filter").unwrap();
+        app.add_builtin_bus_effect_sync(bus_idx, "OTT").unwrap();
+
+        let track_desc = app.graph.effect_descriptors[track][0].params[0].clone();
+        let track_lo = track_desc.min + (track_desc.max - track_desc.min) * 0.2;
+        let track_hi = track_desc.min + (track_desc.max - track_desc.min) * 0.8;
+        let bus_desc = app.buses[bus_idx].effect_descriptors[0].params[0].clone();
+        let bus_lo = bus_desc.min + (bus_desc.max - bus_desc.min) * 0.2;
+        let bus_hi = bus_desc.min + (bus_desc.max - bus_desc.min) * 0.8;
+
+        let set_track = |app: &mut App, value: f32| {
+            crate::app::command::apply_command(app, crate::app::command::AppCommand::SetEffectParam {
+                track, slot_idx: 0, param_idx: 0, value,
+            });
+        };
+        set_track(&mut app, track_lo);
+        app.set_bus_effect_param(bus_idx, 0, 0, bus_lo).unwrap();
+        let second = app
+            .apply_recorded_scene_structure_mutation("Create scene", |app| {
+                Ok(crate::app::test_rig::new_scene(app))
+            })
+            .unwrap();
+        app.apply_pattern_launch(&PatternLaunchTarget::Scene { scene: second }).unwrap();
+        set_track(&mut app, track_hi);
+        app.set_bus_effect_param(bus_idx, 0, 0, bus_hi).unwrap();
+        app.apply_pattern_launch(&PatternLaunchTarget::Scene { scene: 0 }).unwrap();
+
+        app.begin_song_capture_take(0.0);
+        app.record_scene_push_at(Begin { target_scene: second, value: 0.0 }, 4.0);
+        app.record_scene_push_at(Value(1.0), 6.0);
+        app.record_scene_push_at(End, 8.0);
+        app.finish_song_capture_take(16.0).expect("commit");
+        app.state.clear_song_manual_latch();
+        assert!(!app.state.song_scene_latch(), "arrangement playback is unlatched");
+
+        let track_val = |app: &App| app.effective_slot_param_value(track, 0, 0).unwrap();
+        let bus_val = |app: &App| app.effective_bus_slot_param_value(bus_idx, 0, 0).unwrap();
+
+        // Unlatched: arrangement push replays on both track and group bus FX.
+        app.drive_arrangement_scene_push(Some(7.0));
+        assert!((track_val(&app) - track_hi).abs() < 1.0e-3, "unlatched track pushed");
+        assert!((bus_val(&app) - bus_hi).abs() < 1.0e-3, "unlatched bus pushed");
+
+        // Manually launching a scene latches `song_scene_latch`, ending the
+        // active replayed push and keeping subsequent ticks inside the push
+        // region from morphing either FX.
+        app.apply_pattern_launch(&PatternLaunchTarget::Scene { scene: 0 }).unwrap();
+        assert!(app.state.song_scene_latch(), "manual scene launch sets scene latch");
+        app.drive_arrangement_scene_push(Some(7.0));
+        assert!((track_val(&app) - track_lo).abs() < 1.0e-4, "latched track restored to base");
+        assert!((bus_val(&app) - bus_lo).abs() < 1.0e-4, "latched bus restored to base");
+        app.drive_arrangement_scene_push(Some(6.5));
+        assert!((track_val(&app) - track_lo).abs() < 1.0e-4, "latched track stays at base");
+        assert!((bus_val(&app) - bus_lo).abs() < 1.0e-4, "latched bus stays at base");
+
+        // A live scene push still works while scene-latched.
+        app.begin_scene_push(second, 1.0);
+        app.drive_arrangement_scene_push(Some(6.5));
+        assert!((track_val(&app) - track_hi).abs() < 1.0e-3, "live push still morphs track");
+        assert!((bus_val(&app) - bus_hi).abs() < 1.0e-3, "live push still morphs bus");
+        app.end_scene_push();
+        assert!((track_val(&app) - track_lo).abs() < 1.0e-4, "live push released track");
+        assert!((bus_val(&app) - bus_lo).abs() < 1.0e-4, "live push released bus");
+
+        // Back to Arrangement clears the latch and resumes recorded push replay.
+        app.state.clear_song_manual_latch();
+        app.drive_arrangement_scene_push(Some(7.0));
+        assert!((track_val(&app) - track_hi).abs() < 1.0e-3, "unlatched again: track replays");
+        assert!((bus_val(&app) - bus_hi).abs() < 1.0e-3, "unlatched again: bus replays");
+
+        // Latching directly while a replayed push is already active ends it
+        // on the next drive tick and restores base values.
+        app.state.latch_song_scene_override();
+        app.drive_arrangement_scene_push(Some(7.0));
+        assert!((track_val(&app) - track_lo).abs() < 1.0e-4, "direct latch ends track replay");
+        assert!((bus_val(&app) - bus_lo).abs() < 1.0e-4, "direct latch ends bus replay");
+
+        app.drive_arrangement_scene_push(None);
         graph.process_block();
     }
 
@@ -10370,6 +10693,8 @@ mod tests {
             max_poly_selection: crate::neural::NeuralMaxPolySelection::Deterministic,
             duration: GraphDurationSpec::default(),
             swing: GraphSwingSpec::default(),
+            requires: Vec::new(),
+            before_steps: false,
             // Default route 0 is track 1 (outside the rack); once owned it
             // reads as member 0, so it must not block the move.
             node: NodeProto { route: Some(0), ..NodeProto::default() },

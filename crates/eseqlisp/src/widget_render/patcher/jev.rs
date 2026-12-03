@@ -904,7 +904,8 @@ pub(super) fn accept_all_ghosts(
         }
         jev.cables.clone()
     };
-    let (mut patch, _, view_key) = load_interactive_patch_for_node(node)?;
+    let (patch, _, view_key) = load_interactive_patch_for_node(node)?;
+    let mut patch = (*patch).clone();
     let mut state = get_patcher_interaction_state(key);
     if view_key != state.jev.as_ref()?.view_key {
         return None;

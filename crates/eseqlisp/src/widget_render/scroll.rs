@@ -89,6 +89,19 @@ fn edge_fade_mesh(
     (!vertices.is_empty()).then_some(GpuShadedMeshPrimitive { vertices })
 }
 
+/// `rect` with its top and bottom moved out to whole pixels, as the scroll's
+/// clip is (`ScissorRect::from_cells`). The fade has to reach the clip's edge:
+/// a fade that stops at the fractional row leaves the last pixel row of
+/// content at full strength, a bright line along the edge.
+fn pixel_snapped_rows(rect: Rect, cell_h: f32) -> Rect {
+    if cell_h <= 0.0 {
+        return rect;
+    }
+    let top = (rect.row * cell_h).floor().max(0.0) / cell_h;
+    let bottom = ((rect.row + rect.height) * cell_h).ceil() / cell_h;
+    Rect { row: top, height: (bottom - top).max(0.0), ..rect }
+}
+
 // ── Scroll state ─────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, PartialEq)]
@@ -419,17 +432,25 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
         // Width: use explicit :width, or fill available space (like a block element).
         // Falls back to child width only if max_width is unbounded.
         let explicit_width = get_prop_num(node, "width").map(f64_to_f32);
-        let child_max_width = explicit_width.unwrap_or(constraints.max_width);
-        let child_size = children.first().and_then(|child| {
-            measure_child(
-                child,
-                Constraints {
-                    max_width: child_max_width,
-                    max_height: f32::INFINITY,
-                    ..constraints
-                },
-            )
-        });
+        let explicit_height = get_prop_num(node, "height").map(f64_to_f32);
+        let fit_content = prop_is_true(node, "fit-content");
+        let needs_child_width = explicit_width.is_none() && constraints.max_width >= f32::MAX;
+        let needs_child_height = explicit_height.is_none() && fit_content;
+        let child_size = if needs_child_width || needs_child_height {
+            let child_max_width = explicit_width.unwrap_or(constraints.max_width);
+            children.first().and_then(|child| {
+                measure_child(
+                    child,
+                    Constraints {
+                        max_width: child_max_width,
+                        max_height: f32::INFINITY,
+                        ..constraints
+                    },
+                )
+            })
+        } else {
+            None
+        };
         let width = explicit_width.unwrap_or_else(|| {
             if constraints.max_width < f32::MAX {
                 constraints.max_width
@@ -440,11 +461,9 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
         // `:fit-content true` reports the content height as the natural height,
         // so a parent can size the scroll to its content and only clip (via
         // `:shrink`) when space runs out.
-        let height = match get_prop_num(node, "height").map(f64_to_f32) {
+        let height = match explicit_height {
             Some(height) => height,
-            None if prop_is_true(node, "fit-content") => {
-                child_size.map(|s| s.height).unwrap_or(0.0)
-            }
+            None if fit_content => child_size.map(|s| s.height).unwrap_or(0.0),
             None => 0.0,
         };
         Some(Size { width, height })
@@ -595,7 +614,7 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
 
         let mut primitives = Vec::new();
         if super::get_bool_prop(&node.props, "edge-fade", true) {
-            let view = Rect { height: viewport_height, ..node.rect };
+            let view = pixel_snapped_rows(Rect { height: viewport_height, ..node.rect }, viewport.cell_h);
             let hidden_below = content_height - viewport_height - state.offset_y;
             // Resolving the surface colour walks props: only when an edge hides content.
             let mesh = (state.offset_y.max(hidden_below) > 0.005)
@@ -652,6 +671,18 @@ mod edge_fade_tests {
     }
 
     #[test]
+    fn the_fade_reaches_the_pixel_edges_of_the_clip() {
+        // 2.3 rows of 10 px starts mid-pixel at 23 px and ends at 23 + 71.5.
+        let rect = Rect { row: 2.33, col: 0.0, width: 10.0, height: 7.12 };
+        let snapped = super::pixel_snapped_rows(rect, 10.0);
+        assert!((snapped.row * 10.0 - 23.0).abs() < 1e-3, "{snapped:?}");
+        assert!(((snapped.row + snapped.height) * 10.0 - 95.0).abs() < 1e-3, "{snapped:?}");
+        // Already on whole pixels: unchanged.
+        let whole = Rect { row: 2.0, col: 0.0, width: 10.0, height: 7.0 };
+        assert_eq!(super::pixel_snapped_rows(whole, 10.0), whole);
+    }
+
+    #[test]
     fn an_edge_with_nothing_hidden_past_it_is_not_faded() {
         assert!(edge_fade_mesh(view(), 0.0, 0.0).is_none());
         // Scrolled to the end: only the top edge hides content.
@@ -675,6 +706,75 @@ mod edge_fade_tests {
         assert!(alpha_at_edge(0.5) < alpha_at_edge(1.0));
         assert_eq!(alpha_at_edge(1.5), 1.0);
         assert_eq!(alpha_at_edge(40.0), 1.0);
+    }
+
+    #[test]
+    fn edge_fade_false_omits_the_fade_mesh_while_keeping_the_scrollbar() {
+        let layout_scroll = |id: u64, extra_props: Vec<Value>| {
+            let mut args = vec![
+                Value::Keyword("__stable-widget-id".to_string()),
+                Value::Number(id as f64),
+                Value::Keyword("width".to_string()),
+                Value::Number(30.0),
+                Value::Keyword("height".to_string()),
+                Value::Number(20.0),
+            ];
+            args.extend(extra_props);
+            args.push(crate::widgets::build_widget(
+                "box",
+                vec![
+                    Value::Keyword("width".to_string()),
+                    Value::Number(30.0),
+                    Value::Keyword("height".to_string()),
+                    Value::Number(60.0),
+                ],
+            ));
+            let tree = crate::widgets::build_widget("scroll", args);
+            let engine = crate::layout::LayoutEngine::new(80, 30, 1.0);
+            let node = engine.layout(&tree).expect("scroll layout");
+            let mut state = sync_node_state(&node);
+            state.offset_y = 10.0;
+            set_scroll_state(scroll_state_key(&node), state);
+            node
+        };
+        let viewport = WidgetViewport {
+            vp_w: 800.0,
+            vp_h: 600.0,
+            cell_w: 10.0,
+            cell_h: 20.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            overlay_viewport_bottom: 30.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            inherited_hover: false,
+            time_seconds: 0.0,
+        };
+
+        let with_fade_node = layout_scroll(910_001, vec![]);
+        let with_fade = SCROLL_WIDGET.build_primitives("scroll", &with_fade_node, viewport);
+        assert!(
+            with_fade.iter().any(|p| matches!(p, GpuPrimitive::ForegroundMesh(_))),
+            "default scroll should emit the edge fade mesh when scrolled past an edge"
+        );
+        assert!(
+            with_fade.iter().any(|p| matches!(p, GpuPrimitive::WidgetInstance { .. })),
+            "default scroll should emit the scrollbar"
+        );
+
+        let without_fade_node = layout_scroll(
+            910_002,
+            vec![Value::Keyword("edge-fade".to_string()), Value::Bool(false)],
+        );
+        let without_fade = SCROLL_WIDGET.build_primitives("scroll", &without_fade_node, viewport);
+        assert!(
+            !without_fade.iter().any(|p| matches!(p, GpuPrimitive::ForegroundMesh(_))),
+            ":edge-fade false must omit the edge fade mesh"
+        );
+        assert!(
+            without_fade.iter().any(|p| matches!(p, GpuPrimitive::WidgetInstance { .. })),
+            ":edge-fade false should still emit the scrollbar"
+        );
     }
 }
 

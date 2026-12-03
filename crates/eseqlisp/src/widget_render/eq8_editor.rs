@@ -394,6 +394,22 @@ fn calculate_coefficients(band: &Eq8Band, sample_rate: f32) -> BiquadCoefficient
                 (a + 1.0) - (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha,
             )
         }
+        "lowcut" | "low-cut" => (
+            (1.0 + cos_w0) * 0.5,
+            -(1.0 + cos_w0),
+            (1.0 + cos_w0) * 0.5,
+            1.0 + alpha,
+            -2.0 * cos_w0,
+            1.0 - alpha,
+        ),
+        "highcut" | "high-cut" => (
+            (1.0 - cos_w0) * 0.5,
+            1.0 - cos_w0,
+            (1.0 - cos_w0) * 0.5,
+            1.0 + alpha,
+            -2.0 * cos_w0,
+            1.0 - alpha,
+        ),
         _ => (
             1.0 + alpha * a,
             -2.0 * cos_w0,

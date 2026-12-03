@@ -1485,8 +1485,8 @@ its instance and field.
      cursor), `arr-select` (also `scenes`, `rect`, `clips`, the
      defstate / def selection), `arr-lanes`, `arr-drag` (also the scene
      ghost `scene`, the track drag `track` and the sweep `region`, read by
-     no render), `arr-placement` (`active`, and `choice`: the cell the
-     dropdown picked, replacing the (track id, pattern id) pair) and the
+     no render), `arr-placement` (`active`; its `choice`, the cell the
+     removed pattern dropdown picked, was dropped 2026-11-30) and the
      menus `arr-scene-menu` (`open`, `at`, `time`, `span`) and
      `arr-pattern-menu` (`open`, `at`, `track`, `source`, `time`, `clip`),
      through `eseq.view-kit`'s `open-menu!` / `menu-of` (a menu's items

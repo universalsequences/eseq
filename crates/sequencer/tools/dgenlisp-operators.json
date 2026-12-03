@@ -789,9 +789,15 @@
       "inputs": [
         {
           "kind": "value",
-          "name": "x",
+          "name": "a",
           "required": true,
-          "summary": "Input value."
+          "summary": "Left operand, or sole value to negate."
+        },
+        {
+          "kind": "value",
+          "name": "b",
+          "required": false,
+          "summary": "Optional right operand to subtract from a; omit to negate a."
         }
       ],
       "name": "-",

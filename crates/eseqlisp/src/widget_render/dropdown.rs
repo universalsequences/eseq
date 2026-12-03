@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 
@@ -135,9 +136,16 @@ struct DropdownState {
     list_top: f32,
     /// Rows the open menu shows after filtering (set at render time).
     row_count: usize,
+    /// The `:on-cancel` callback, armed once `:on-highlight` has fired:
+    /// closing the menu without a pick queues it (see [`take_pending_cancels`]).
+    cancel: Option<Value>,
 }
 
 thread_local! {
+    /// `:on-cancel` callbacks of menus that closed without a pick after a
+    /// keyboard highlight previewed something; the editor drains and runs
+    /// them after each input event.
+    static PENDING_CANCELS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
     /// Dropdown state keyed by stable widget identity when available, falling
     /// back to the current layout-local widget ID.
     static STATES: RefCell<HashMap<DropdownStateKey, DropdownState>> = RefCell::new(HashMap::new());
@@ -228,6 +236,7 @@ fn close_other_dropdowns(active_widget_id: u64) {
             state.hovered_idx = None;
             state.scroll_offset = 0.0;
             state.filter.clear();
+            queue_cancel(state);
             changed = true;
         }
         if changed {
@@ -248,8 +257,56 @@ pub fn close_dropdown(widget_id: u64) {
             state.hovered_idx = None;
             state.scroll_offset = 0.0;
             state.filter.clear();
+            queue_cancel(state);
         }
     });
+}
+
+/// Arms nothing for a pick; a close without one queues the armed cancel.
+fn queue_cancel(state: &mut DropdownState) {
+    if let Some(callback) = state.cancel.take() {
+        PENDING_CANCELS.with(|pending| pending.borrow_mut().push(callback));
+    }
+}
+
+/// The `:on-cancel` callbacks queued since the last call, oldest first.
+pub fn take_pending_cancels() -> Vec<Value> {
+    PENDING_CANCELS.with(|pending| std::mem::take(&mut *pending.borrow_mut()))
+}
+
+/// The event a keyboard highlight sends when the menu has `:on-highlight`:
+/// the highlighted row's value, tagged apart from a pick.
+const HIGHLIGHT_TAG: &str = "dropdown-highlight";
+
+fn callback_prop(props: &HashMap<String, Value>, name: &str) -> Option<Value> {
+    props
+        .get(name)
+        .filter(|v| !matches!(v, Value::Nil | Value::Bool(false)))
+        .cloned()
+}
+
+/// After Up/Down moved the highlight: with `:on-highlight`, report the row
+/// (arming `:on-cancel`); otherwise the plain redraw event.
+fn highlight_event(node: &LayoutNode, state: &mut DropdownState, rows: &[MenuRow]) -> WidgetEvent {
+    let value = state
+        .hovered_idx
+        .and_then(|idx| rows.get(idx).copied())
+        .and_then(|row| match row {
+            MenuRow::Option(_) => row_value(&node.props, row),
+            _ => None,
+        });
+    match (callback_prop(&node.props, "on-highlight"), value) {
+        (Some(_), Some(value)) => {
+            if state.cancel.is_none() {
+                state.cancel = callback_prop(&node.props, "on-cancel");
+            }
+            WidgetEvent::Custom(Value::List(vec![
+                Rc::new(RefCell::new(Value::Keyword(HIGHLIGHT_TAG.to_string()))),
+                Rc::new(RefCell::new(Value::String(value))),
+            ]))
+        }
+        _ => WidgetEvent::Custom(Value::Nil),
+    }
 }
 
 pub fn is_dropdown_open(widget_id: u64) -> bool {
@@ -602,6 +659,15 @@ pub(super) fn is_action_menu(props: &HashMap<String, Value>) -> bool {
     matches!(props.get("action-menu"), Some(Value::Bool(true)))
 }
 
+/// A menu-button `:icon` that names a button icon (`:waveform`, `:dial`…),
+/// drawn as that glyph instead of text.
+fn named_icon(props: &HashMap<String, Value>) -> Option<f32> {
+    match props.get("icon") {
+        Some(Value::Keyword(name)) => super::button::icon_name_value(name),
+        _ => None,
+    }
+}
+
 fn action_menu_icon(props: &HashMap<String, Value>) -> String {
     match props.get("icon") {
         Some(Value::String(icon)) => icon.clone(),
@@ -852,8 +918,11 @@ action row whose own text is sent to :on-change; :details (parallel to :options)
 adds dim right-hand text per row, :detail dim text on the trigger; :filterable \
 true lets typing narrow an open menu (:filter-placeholder) and caps it at about \
 ten rows, the rest scrolling; :menu-max-rows sets that cap on any menu (0 = no \
-cap). `menu-button` is the \
-same menu behind an icon trigger (:icon text, default \"•••\") that does not show a \
+cap). :on-highlight receives the option text as Up/Down move the highlight (live \
+preview); once it has fired, closing without a pick calls :on-cancel (no \
+arguments) to undo the preview. `menu-button` is the \
+same menu behind an icon trigger (:icon text, default \"•••\", or a button icon keyword \
+such as :waveform drawn as its glyph) that does not show a \
 selection: use it for action menus. Colours: :text-color, :bg-color, \
 :border-color, :chevron-color (:badge false drops the chevron's plate), :menu-bg, :hover-bg, :check-color; :font-size, \
 :menu-min-width. The trigger is as wide as its text unless :width is given. \
@@ -872,7 +941,7 @@ draw passes. Example: \
             "menu-bg", "menu-border-color", "ring-color", "scrollbar-color", "text-color",
             "on-change", "plock-active", "plock-color-r", "plock-color-g", "plock-color-b",
             "detail", "details", "filterable", "filter-placeholder", "footer", "footer-color",
-            "menu-min-width", "menu-max-rows",
+            "menu-min-width", "menu-max-rows", "on-highlight", "on-cancel",
         ]
     }
 
@@ -987,6 +1056,7 @@ draw passes. Example: \
                     set_state(node.widget_id, state);
                     if matches!(mouse_kind, MouseEventKind::Down(MouseButton::Left)) {
                         let mut state = get_state(node.widget_id);
+                        state.cancel = None;
                         state.open = false;
                         state.hovered_idx = None;
                         state.ignore_opening_mouse_up = false;
@@ -1003,6 +1073,7 @@ draw passes. Example: \
             }
 
             if matches!(mouse_kind, MouseEventKind::Up(MouseButton::Left)) {
+                queue_cancel(&mut state);
                 state.open = false;
                 state.hovered_idx = None;
                 state.ignore_opening_mouse_up = false;
@@ -1052,6 +1123,7 @@ draw passes. Example: \
 
         // Menu is open
         let close = |mut state: DropdownState| {
+            queue_cancel(&mut state);
             state.open = false;
             state.hovered_idx = None;
             state.scroll_offset = 0.0;
@@ -1086,8 +1158,9 @@ draw passes. Example: \
             KeyCode::Down => {
                 state.hovered_idx = step_row(&rows, state.hovered_idx, true);
                 ensure_visible(&mut state, rows.len());
+                let event = highlight_event(node, &mut state, &rows);
                 set_state(node.widget_id, state);
-                Some(WidgetEvent::Custom(Value::Nil))
+                Some(event)
             }
             KeyCode::Up => {
                 state.hovered_idx = match state.hovered_idx {
@@ -1095,8 +1168,9 @@ draw passes. Example: \
                     from => step_row(&rows, from, false),
                 };
                 ensure_visible(&mut state, rows.len());
+                let event = highlight_event(node, &mut state, &rows);
                 set_state(node.widget_id, state);
-                Some(WidgetEvent::Custom(Value::Nil))
+                Some(event)
             }
             KeyCode::Enter => {
                 let picked = state
@@ -1107,6 +1181,8 @@ draw passes. Example: \
                     // Enter on a header (reached by the mouse) picks nothing.
                     Some(None) => Some(WidgetEvent::Custom(Value::Nil)),
                     Some(Some(value)) => {
+                        // A pick keeps what the highlight previewed.
+                        state.cancel = None;
                         close(state);
                         Some(WidgetEvent::Custom(Value::String(value)))
                     }
@@ -1130,6 +1206,15 @@ draw passes. Example: \
         };
         if matches!(value, Value::Nil) {
             return None;
+        }
+        if let Value::List(items) = value
+            && let [tag, highlighted] = items.as_slice()
+            && matches!(&*tag.borrow(), Value::Keyword(tag) if tag == HIGHLIGHT_TAG)
+        {
+            return Some(EventOutput {
+                callback: callback_prop(&node.props, "on-highlight")?,
+                args: vec![highlighted.borrow().clone()],
+            });
         }
         let Value::String(new_value) = value else {
             return None;
@@ -1303,7 +1388,44 @@ draw passes. Example: \
         };
 
         let text_row = trigger_text_row(&node.props, node.rect);
-        if action_menu {
+        if let Some(icon) = action_menu.then(|| named_icon(&node.props)).flatten() {
+            // `:icon :waveform` (any button icon name): the SDF glyph,
+            // centered like an icon-only button's.
+            let size = (node.rect.height * 0.78)
+                .min(1.12)
+                .min(node.rect.width * 0.78 / cell_aspect.max(1.0));
+            let width = size * cell_aspect.max(1.0);
+            let icon_rect = Rect {
+                row: node.rect.row + (node.rect.height - size) * 0.5,
+                col: node.rect.col + (node.rect.width - width) * 0.5,
+                width,
+                height: size,
+            };
+            let (ndc_min, ndc_max) = ndc_bounds(icon_rect, viewport);
+            let px_w = icon_rect.width * viewport.cell_w;
+            let px_h = icon_rect.height * viewport.cell_h;
+            prims.push(GpuPrimitive::WidgetInstance {
+                widget_type: "button-icon".to_string(),
+                instance: WidgetInstance {
+                    ndc_min,
+                    ndc_max,
+                    value_t: icon,
+                    orientation: 0.0,
+                    itime: viewport.time_seconds,
+                    uniform_a: [0.0; 4],
+                    uniform_b: [0.0; 4],
+                    uniform_c: [0.0; 4],
+                    uniform_d: [0.0; 4],
+                    color_a: text_color.to_rgba(),
+                    color_b: [0.0; 4],
+                    color_c: [0.0; 4],
+                    color_d: [0.0; 4],
+                    corner_radius: 0.0,
+                    pixel_aspect: if px_h > 0.0 { px_w / px_h } else { 1.0 },
+                },
+                is_background: false,
+            });
+        } else if action_menu {
             prims.push(GpuPrimitive::ProportionalText(
                 GpuProportionalTextPrimitive {
                     row: text_row,

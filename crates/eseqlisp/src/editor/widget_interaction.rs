@@ -163,19 +163,18 @@ fn widget_drag_threshold_reached(
     dx.hypot(dy) >= WIDGET_DRAG_START_THRESHOLD_ROWS
 }
 
-fn deepest_double_click_node(node: &LayoutNode, row: f32, col: f32) -> Option<LayoutNode> {
-    if !node_contains_point(node, row, col) {
+/// Double-clicks fall back to the nearest ancestor of the hit node carrying an
+/// `:on-double-click` handler when the hit node itself handles none (mirrors
+/// `right_click_dispatch_node` and preserves scroll-adjusted hit-testing).
+fn double_click_dispatch_node(layout: &LayoutNode, hit_node: &LayoutNode) -> Option<LayoutNode> {
+    let mut path = Vec::new();
+    if !path_to_widget_id(layout, hit_node.widget_id, &mut path) {
         return None;
     }
-    node.children
-        .iter()
+    path.into_iter()
         .rev()
-        .find_map(|child| deepest_double_click_node(child, row, col))
-        .or_else(|| {
-            node.props
-                .contains_key("on-double-click")
-                .then(|| node.clone())
-        })
+        .find(|node| node.props.contains_key("on-double-click"))
+        .cloned()
 }
 
 fn path_to_widget_id<'a>(
@@ -1128,6 +1127,7 @@ impl Editor {
         }
 
         let gen_before = widget_render::widget_state_generation();
+        let layout_gen_before = widget_render::widget_layout_state_generation();
         // The widget under a left press, hit-tested before on-patch-miss runs:
         // the miss callback re-lays out, and a control it hides (the patch
         // bay's "× cable" chip, shown only while a cable is selected) must
@@ -1206,8 +1206,11 @@ impl Editor {
         };
         if self.apply_widget_output(output) {
             true
-        } else if widget_render::widget_state_generation() != gen_before {
+        } else if widget_render::widget_layout_state_generation() != layout_gen_before {
             self.runtime.invalidate_layout_deferred();
+            self.mark_needs_redraw();
+            true
+        } else if widget_render::widget_state_generation() != gen_before {
             self.mark_needs_redraw();
             true
         } else if matches!(
@@ -1461,11 +1464,16 @@ impl Editor {
             .runtime
             .current_layout
             .as_ref()
-            .and_then(|layout| deepest_double_click_node(layout, scrolled_row, scrolled_col))
+            .and_then(|layout| double_click_dispatch_node(layout, &node))
         else {
             crate::widget_render::scroll::set_current_event_scroll_offset(None);
             return false;
         };
+        let double_click_scroll_offset = event_scroll_offset_for(
+            self.runtime.current_layout.as_deref(),
+            double_click_node.widget_id,
+        );
+        crate::widget_render::scroll::set_current_event_scroll_offset(double_click_scroll_offset);
         let Some(widget_event) =
             map_double_click_event(&double_click_node, scrolled_col, scrolled_row, modifiers)
         else {
@@ -2128,6 +2136,22 @@ impl Editor {
         output
     }
 
+    /// A modifier key changed during a pointer gesture: tell the gesture's
+    /// SDF widget through `:on-pointer` (phase `:modifiers`). Outside a
+    /// gesture, or on a widget without `:on-pointer`, nothing happens.
+    pub(crate) fn dispatch_gesture_modifiers(&mut self, modifiers: KeyModifiers) {
+        let Some(gesture) = self.active_leaf().active_widget_gesture.clone() else {
+            return;
+        };
+        if let Some(output) = crate::widget_render::sdf_widget::sdf_modifiers_event(
+            &gesture.node,
+            gesture.gesture_data.as_ref(),
+            modifiers,
+        ) {
+            let _ = self.apply_widget_output(Some(output));
+        }
+    }
+
     pub(super) fn dispatch_gesture_widget_mouse_event(
         &self,
         gesture: WidgetGesture,
@@ -2136,9 +2160,17 @@ impl Editor {
         content_row: u16,
         precise_col: f32,
         precise_row: f32,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
     ) -> Option<crate::widget_render::EventOutput> {
         let node = gesture.node;
+        // SDF widgets see the modifiers held now, so a Shift pressed mid-drag
+        // reaches their pointer dict; other widgets keep the ones from the
+        // press that started the gesture.
+        let modifiers = if crate::widget_render::sdf_widget::sdf_widget_def(&node.widget_type).is_some() {
+            modifiers
+        } else {
+            gesture.modifiers
+        };
         self.dispatch_widget_mouse_event(
             &node,
             mouse_kind,
@@ -2148,7 +2180,7 @@ impl Editor {
             precise_row,
             Some((gesture.start_precise_col, gesture.start_precise_row)),
             gesture.gesture_data.as_ref(),
-            gesture.modifiers,
+            modifiers,
         )
     }
 
@@ -2224,6 +2256,64 @@ impl Editor {
         Some(crate::widget_render::EventOutput {
             callback,
             args: vec![drop_event(&target, &drag_type, payload, hit_col, hit_row)],
+        })
+    }
+
+    /// Build a widget drop event for an OS file drop (e.g. from macOS Finder)
+    /// landing on the deepest widget under `(precise_col, precise_row)` whose
+    /// `:drop-types` accepts `drag_type` (such as `"sample"`).
+    pub(super) fn dispatch_external_file_drop_at(
+        &self,
+        drag_type: &str,
+        paths: &[std::path::PathBuf],
+        content_col: u16,
+        content_row: u16,
+        precise_col: f32,
+        precise_row: f32,
+    ) -> Option<crate::widget_render::EventOutput> {
+        let first_path = paths.first()?;
+        let layout = self.runtime.current_layout.as_ref()?;
+        let local_col = precise_col - content_col as f32 + self.widget_layout_scroll_left();
+        let local_row = precise_row - content_row as f32 + self.total_scroll_top();
+        let (target, hit_row, hit_col) =
+            deepest_drop_target(layout, local_row, local_col, drag_type)?;
+        if target.widget_type == "patcher" {
+            return None;
+        }
+        let callback = target.props.get("on-drop")?.clone();
+        let mut payload_map = std::collections::HashMap::new();
+        payload_map.insert(
+            "path".to_string(),
+            std::rc::Rc::new(std::cell::RefCell::new(Value::String(
+                first_path.to_string_lossy().to_string(),
+            ))),
+        );
+        payload_map.insert(
+            "paths".to_string(),
+            std::rc::Rc::new(std::cell::RefCell::new(Value::List(
+                paths
+                    .iter()
+                    .map(|p| {
+                        std::rc::Rc::new(std::cell::RefCell::new(Value::String(
+                            p.to_string_lossy().to_string(),
+                        )))
+                    })
+                    .collect(),
+            ))),
+        );
+        payload_map.insert(
+            "type".to_string(),
+            std::rc::Rc::new(std::cell::RefCell::new(Value::String(drag_type.to_string()))),
+        );
+        Some(crate::widget_render::EventOutput {
+            callback,
+            args: vec![drop_event(
+                &target,
+                drag_type,
+                Value::Map(payload_map),
+                hit_col,
+                hit_row,
+            )],
         })
     }
 
@@ -2379,6 +2469,7 @@ impl Editor {
             return;
         };
         let gen_before = widget_render::widget_state_generation();
+        let layout_gen_before = widget_render::widget_layout_state_generation();
         let offset =
             event_scroll_offset_for(self.runtime.current_layout.as_deref(), node.widget_id);
         crate::widget_render::scroll::set_current_event_scroll_offset(offset);
@@ -2391,8 +2482,10 @@ impl Editor {
         if !self.apply_widget_output(output) {
             self.mark_needs_redraw();
         }
-        if widget_render::widget_state_generation() != gen_before {
+        if widget_render::widget_layout_state_generation() != layout_gen_before {
             self.runtime.invalidate_layout_deferred();
+            self.mark_needs_redraw();
+        } else if widget_render::widget_state_generation() != gen_before {
             self.mark_needs_redraw();
         }
     }
@@ -2473,14 +2566,14 @@ impl Editor {
             map_scroll_gesture_event(&node, scrolled_col, scrolled_row, delta_x, delta_y);
         crate::widget_render::scroll::set_current_event_scroll_offset(None);
         if let Some(widget_event) = leaf_event {
-            let gen_before = widget_render::widget_state_generation();
+            let layout_gen_before = widget_render::widget_layout_state_generation();
             let output = handle_event(&node, widget_event);
             if !self.apply_widget_output(output) {
                 // Scroll widgets update internal state without a Lisp callback,
                 // so we still need to redraw even when there's no EventOutput.
                 self.mark_needs_redraw();
             }
-            if widget_render::widget_state_generation() != gen_before
+            if widget_render::widget_layout_state_generation() != layout_gen_before
                 || (node.widget_type == "scroll" && scroll_layout_depends_on_offset(&node))
             {
                 self.runtime.invalidate_layout_deferred();
@@ -2511,12 +2604,12 @@ impl Editor {
                 );
                 crate::widget_render::scroll::set_current_event_scroll_offset(None);
                 if let Some(widget_event) = ancestor_event {
-                    let gen_before = widget_render::widget_state_generation();
+                    let layout_gen_before = widget_render::widget_layout_state_generation();
                     let output = handle_event(&scroll_node, widget_event);
                     if !self.apply_widget_output(output) {
                         self.mark_needs_redraw();
                     }
-                    if widget_render::widget_state_generation() != gen_before
+                    if widget_render::widget_layout_state_generation() != layout_gen_before
                         || (scroll_node.widget_type == "scroll"
                             && scroll_layout_depends_on_offset(&scroll_node))
                     {

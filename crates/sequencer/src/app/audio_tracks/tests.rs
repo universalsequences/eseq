@@ -636,7 +636,7 @@ fn a_multi_selection_moves_together_in_one_undo_step() {
     let ids = app.audio_regions_drop(f.track, 0.0, &[a, b, c]).unwrap();
     // The first two move a beat right: they keep their spacing, and only
     // the unselected third one is truncated (its head, under the second).
-    app.audio_regions_move(&ids[..2], 1.0).unwrap();
+    app.audio_regions_move(&ids[..2], 1.0, None, false).unwrap();
     // (The files differ by a frame so they store apart: round it away.)
     let round = |beat: f64| (beat * 1000.0).round() / 1000.0;
     let spans: Vec<_> =
@@ -912,5 +912,409 @@ fn a_take_starts_on_the_pass_or_where_it_was_punched_in() {
     assert_eq!(early.sample, 39_500);
     // Punched in at sample 54_000 of a pass long under way: beat 4.25.
     let punch = resolve_take_start(54_000, true, 9_000, 60_000, Some(mapping(9_000))).unwrap();
-    assert_eq!((punch.sample, punch.beat), (54_000, 4.25));
+    assert_eq!(punch.sample, 54_000);
+    assert_eq!(punch.beat, 4.25);
+}
+
+#[test]
+fn left_trim_of_transposed_region_advances_offset_by_pitched_speed() {
+    let mut f = fixture();
+    // 4 seconds at 48 kHz (8 beats at 120 bpm).
+    let wav = write_wav(f.dir.path(), "pitched.wav", 48_000 * 4, 48_000);
+    let app = f.rig.app();
+    let id = app.audio_regions_drop(f.track, 0.0, &[wav]).unwrap()[0];
+    // Octave up: speed = 2x, so 1 beat traverses 48_000 frames instead of 24_000.
+    app.audio_region_update(id, AudioRegionPatch { transpose: Some(12.0), ..Default::default() }, false).unwrap();
+    app.audio_region_resize(id, 1.0, 8.0).unwrap();
+    let region = &lane(app, f.track)[0];
+    assert_eq!((region.start_beat, region.end_beat), (1.0, 8.0));
+    assert_eq!(region.source_offset, 48_000, "left trim must scale by region speed");
+}
+
+#[test]
+fn slip_edit_shifts_source_offset_within_fixed_edges_and_coalesces_live_undo() {
+    let mut f = fixture();
+    // 4 seconds at 48 kHz = 192_000 frames; 1 beat at 120 bpm = 24_000 frames.
+    let wav = write_wav(f.dir.path(), "slip.wav", 48_000 * 4, 48_000);
+    let app = f.rig.app();
+    let id = app.audio_regions_drop(f.track, 0.0, &[wav]).unwrap()[0];
+    // Trim head by 2 beats -> source_offset = 48_000, span = [2.0, 8.0).
+    app.audio_region_resize(id, 2.0, 8.0).unwrap();
+    let depth = app.history.undo_len();
+    // Slipping waveform right (+0.5 beat) pulls earlier audio in -> offset - 12_000.
+    app.audio_region_slip(id, 0.5, true).unwrap();
+    app.audio_region_slip(id, 0.5, true).unwrap();
+    crate::app::edit::finish_active_gesture(app);
+    let region = &lane(app, f.track)[0];
+    assert_eq!((region.start_beat, region.end_beat), (2.0, 8.0), "edges stay fixed");
+    assert_eq!(region.source_offset, 24_000);
+    assert_eq!(app.history.undo_len(), depth + 1, "live slip drag coalesces into one undo step");
+
+    // One undo reverts both live slip steps back to 48_000.
+    crate::app::edit::undo(app);
+    assert_eq!(lane(app, f.track)[0].source_offset, 48_000);
+    crate::app::edit::redo(app);
+    assert_eq!(lane(app, f.track)[0].source_offset, 24_000);
+
+    // Slipping further right clamps at 0.
+    app.audio_region_slip(id, 10.0, false).unwrap();
+    assert_eq!(lane(app, f.track)[0].source_offset, 0);
+
+    // Slipping left (-1 beat) advances source_offset by 24_000.
+    app.audio_region_slip(id, -1.0, false).unwrap();
+    assert_eq!(lane(app, f.track)[0].source_offset, 24_000);
+
+    crate::app::edit::undo(app);
+    assert_eq!(lane(app, f.track)[0].source_offset, 0);
+}
+
+#[test]
+fn regions_move_copies_and_moves_across_audio_tracks_in_one_undo_step() {
+    let mut f = fixture();
+    let a = write_wav(f.dir.path(), "a.wav", 48_000, 48_000);
+    let b = write_wav(f.dir.path(), "b.wav", 48_001, 48_000);
+    let app = f.rig.app();
+    let target = app.add_audio_track().unwrap();
+    let ids = app.audio_regions_drop(f.track, 0.0, &[a, b]).unwrap();
+
+    // Alt-drag copy both regions onto `target`, shifted +2 beats.
+    let copied = app.audio_regions_move(&ids, 2.0, Some(target), true).unwrap();
+    assert_eq!(copied.len(), 2);
+    assert_eq!(lane(app, f.track).len(), 2, "originals remain on source track");
+    let round = |beat: f64| (beat * 1000.0).round() / 1000.0;
+    let dst_spans: Vec<_> =
+        lane(app, target).iter().map(|r| (round(r.start_beat), round(r.end_beat))).collect();
+    assert_eq!(dst_spans, vec![(2.0, 4.0), (4.0, 6.0)]);
+
+    // Moving across tracks without copy removes them from source track.
+    app.audio_regions_move(&ids, 0.0, Some(target), false).unwrap();
+    assert!(lane(app, f.track).is_empty());
+    assert_eq!(lane(app, target).len(), 3, "moved [0,2)+[2,4) occludes [2,4) leaving [4,6)");
+
+    crate::app::edit::undo(app);
+    assert_eq!(lane(app, f.track).len(), 2, "one undo restores cross-track move");
+}
+
+#[test]
+fn region_rename_and_batch_mute_update_views_in_one_undo_step() {
+    let mut f = fixture();
+    let a = write_wav(f.dir.path(), "take1.wav", 24_000, 48_000);
+    let b = write_wav(f.dir.path(), "take2.wav", 24_001, 48_000);
+    let app = f.rig.app();
+    let ids = app.audio_regions_drop(f.track, 0.0, &[a, b]).unwrap();
+
+    app.audio_region_update(ids[0], AudioRegionPatch { name: Some("Chorus Vox".into()), ..Default::default() }, false).unwrap();
+    let views = &app.audio_region_views()[f.track];
+    assert_eq!(views[0].name, "Chorus Vox");
+    assert_eq!(views[1].name, "take2");
+
+    // Empty name clears the custom override back to the source name.
+    app.audio_region_update(ids[0], AudioRegionPatch { name: Some("   ".into()), ..Default::default() }, false).unwrap();
+    assert_eq!(app.audio_region_views()[f.track][0].name, "take1");
+
+    // Batch mute updates both regions in one undo step.
+    let depth = app.history.undo_len();
+    app.audio_regions_update(&ids, AudioRegionPatch { muted: Some(true), ..Default::default() }, false).unwrap();
+    assert!(lane(app, f.track).iter().all(|r| r.muted));
+    assert_eq!(app.history.undo_len(), depth + 1);
+    crate::app::edit::undo(app);
+    assert!(lane(app, f.track).iter().all(|r| !r.muted));
+}
+
+#[test]
+fn splitting_and_trimming_a_reversed_region_preserves_the_upper_and_lower_windows() {
+    let mut f = fixture();
+    // 4 seconds = 8 beats at 120 bpm, 24_000 frames per beat.
+    let wav = write_wav(f.dir.path(), "rev.wav", 48_000 * 4, 48_000);
+    let app = f.rig.app();
+    let id = app.audio_regions_drop(f.track, 0.0, &[wav]).unwrap()[0];
+    app.audio_region_update(id, AudioRegionPatch { reversed: Some(true), ..Default::default() }, false).unwrap();
+
+    // Split [0, 8) at beat 2: head [0, 2) plays frames [144_000, 192_000) backwards,
+    // tail [2, 8) plays frames [0, 144_000) backwards.
+    let tail_id = app.audio_region_split(id, 2.0).unwrap();
+    let regions = lane(app, f.track);
+    assert_eq!(regions.len(), 2);
+    assert!(regions[0].reversed && regions[1].reversed);
+    assert_eq!((regions[0].id, regions[0].start_beat, regions[0].end_beat, regions[0].source_offset), (id, 0.0, 2.0, 144_000));
+    assert_eq!((regions[1].id, regions[1].start_beat, regions[1].end_beat, regions[1].source_offset), (tail_id, 2.0, 8.0, 0));
+
+    // Right-trimming the reversed tail [2, 8) -> [2, 6) drops the bottom 2 beats
+    // (48_000 frames), advancing source_offset to 48_000.
+    app.audio_region_resize(tail_id, 2.0, 6.0).unwrap();
+    let trimmed = &lane(app, f.track)[1];
+    assert_eq!((trimmed.start_beat, trimmed.end_beat, trimmed.source_offset), (2.0, 6.0, 48_000));
+}
+
+#[test]
+fn normalize_sets_clip_gain_from_active_span_peak_in_one_undo_step() {
+    let mut f = fixture();
+    // Write a quiet 0.25-peak float WAV (-12.04 dB).
+    let path = f.dir.path().join("quiet.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+    for _ in 0..48_000 {
+        writer.write_sample(0.25_f32).unwrap();
+        writer.write_sample(-0.10_f32).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let app = f.rig.app();
+    let id = app.audio_regions_drop(f.track, 0.0, &[path]).unwrap()[0];
+    let depth = app.history.undo_len();
+    let normalized = app.audio_regions_normalize(&[id], 0.0).unwrap();
+    assert_eq!(normalized, 1);
+    let gain = lane(app, f.track)[0].gain_db;
+    assert!((gain - 12.0412).abs() < 0.05, "expected ~+12.04 dB, got {gain}");
+    assert_eq!(app.history.undo_len(), depth + 1);
+
+    // Audition starts and stops cleanly via preview voice.
+    assert!(app.audio_region_audition(id, None, false).unwrap());
+    assert!(crate::audio::preview::is_playing());
+    assert!(!app.audio_region_audition(id, None, true).unwrap());
+    assert!(!crate::audio::preview::is_playing());
+
+    crate::app::edit::undo(app);
+    assert_eq!(lane(app, f.track)[0].gain_db, 0.0);
+}
+
+#[test]
+fn warp_locks_beat_span_across_tempo_changes_scales_on_half_double_and_stretches() {
+    let mut f = fixture();
+    // 2 seconds at 48 kHz = 4 beats at 120 BPM.
+    let wav = write_wav(f.dir.path(), "loop120.wav", 96_000, 48_000);
+    let app = f.rig.app();
+    app.sample_analysis = crate::analysis::AnalysisService::synchronous();
+    let id = app.audio_regions_drop(f.track, 0.0, &[wav]).unwrap()[0];
+    assert!((lane(app, f.track)[0].end_beat - 4.0).abs() < 1e-6);
+
+    // Enable Warp in Beats mode with explicit 120 BPM: beat span stays 4.0.
+    app.audio_region_update(
+        id,
+        AudioRegionPatch {
+            warp_enabled: Some(true),
+            sample_bpm: Some(120.0),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    assert!(lane(app, f.track)[0].warp.enabled);
+    assert!((lane(app, f.track)[0].end_beat - 4.0).abs() < 1e-6);
+
+    // Changing project BPM to 150 must keep beat span = 4.0 AND source span_seconds = 2.0!
+    app.state.transport.bpm.store(150, std::sync::atomic::Ordering::Relaxed);
+    let view = &app.audio_region_views()[f.track][0];
+    assert!((view.end_beat - 4.0).abs() < 1e-6);
+    assert!((view.span_seconds - 2.0).abs() < 1e-6);
+    assert!(view.warp_enabled);
+    assert_eq!(view.warp_mode, WarpMode::Beats);
+
+    // Verify published PlaybackRegion carries BeatsWarpConfig.
+    app.sync_audio_track_playback();
+    let slot = app.graph.track_node_ids[f.track].audio_player.unwrap().slot;
+    let snap = app.audio_players.published(slot).expect("published");
+    assert!(snap.regions[0].beats_warp.is_some());
+    assert!(snap.regions[0].repitch_frames_per_beat.is_none());
+
+    // Audition in Beats mode succeeds cleanly.
+    assert!(app.audio_region_audition(id, None, false).unwrap());
+    app.audio_region_audition(id, None, true).unwrap();
+
+    // Pressing ÷2 halves sample_bpm (120 -> 60) and halves musical length (4 -> 2 beats).
+    app.audio_region_update(
+        id,
+        AudioRegionPatch { warp_scale: Some(0.5), ..Default::default() },
+        false,
+    )
+    .unwrap();
+    assert!((lane(app, f.track)[0].warp.sample_bpm.unwrap() - 60.0).abs() < 1e-3);
+    assert!((lane(app, f.track)[0].end_beat - 2.0).abs() < 1e-3);
+
+    // Pressing ×2 restores 120 BPM and 4 beats.
+    app.audio_region_update(
+        id,
+        AudioRegionPatch { warp_scale: Some(2.0), ..Default::default() },
+        false,
+    )
+    .unwrap();
+    assert!((lane(app, f.track)[0].warp.sample_bpm.unwrap() - 120.0).abs() < 1e-3);
+    assert!((lane(app, f.track)[0].end_beat - 4.0).abs() < 1e-3);
+
+    // Shift+drag edge stretch to 8 beats doubles sample_bpm (120 -> 240) and preserves 2.0s source span.
+    app.audio_region_stretch(id, 8.0, false).unwrap();
+    assert!((lane(app, f.track)[0].end_beat - 8.0).abs() < 1e-3);
+    assert!((lane(app, f.track)[0].warp.sample_bpm.unwrap() - 240.0).abs() < 1e-2);
+    assert!((app.audio_region_views()[f.track][0].span_seconds - 2.0).abs() < 1e-3);
+
+    // Switch to Re-Pitch mode: PlaybackRegion uses repitch_frames_per_beat instead of beats_warp.
+    app.audio_region_update(
+        id,
+        AudioRegionPatch { warp_mode: Some(WarpMode::Repitch), ..Default::default() },
+        false,
+    )
+    .unwrap();
+    app.sync_audio_track_playback();
+    let snap = app.audio_players.published(slot).expect("published");
+    assert!(snap.regions[0].beats_warp.is_none());
+    assert!(snap.regions[0].repitch_frames_per_beat.is_some());
+}
+
+#[test]
+fn consolidate_merges_clips_with_gap_bakes_transforms_and_undoes_in_one_step() {
+    let mut f = fixture();
+    // 0.5s at 48 kHz = 1 beat at 120 BPM.
+    let wav_a = write_wav(f.dir.path(), "part_a.wav", 24_000, 48_000);
+    let wav_b = write_wav(f.dir.path(), "part_b.wav", 24_000, 48_000);
+    let app = f.rig.app();
+    app.sample_analysis = crate::analysis::AnalysisService::synchronous();
+    let id_a = app.audio_regions_drop(f.track, 0.0, &[wav_a]).unwrap()[0];
+    let id_b = app.audio_regions_drop(f.track, 2.0, &[wav_b]).unwrap()[0];
+    app.audio_region_update(
+        id_a,
+        AudioRegionPatch {
+            gain_db: Some(-6.0),
+            reversed: Some(true),
+            polarity_invert: Some(true),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    app.audio_region_update(
+        id_b,
+        AudioRegionPatch {
+            warp_enabled: Some(true),
+            sample_bpm: Some(120.0),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(lane(app, f.track).len(), 2);
+
+    let (merged_id, had_locks) = app.consolidate_audio_regions(&[id_a, id_b]).unwrap();
+    assert!(!had_locks);
+    let merged_lane = lane(app, f.track);
+    assert_eq!(merged_lane.len(), 1);
+    let merged = &merged_lane[0];
+    assert_eq!(merged.id, merged_id);
+    assert!((merged.start_beat - 0.0).abs() < 1e-6);
+    assert!((merged.end_beat - 3.0).abs() < 1e-6);
+    assert_eq!(merged.gain_db, 0.0);
+    assert!(!merged.reversed);
+    assert!(!merged.polarity_invert);
+    assert!(!merged.warp.enabled);
+
+    // Inspect decoded consolidated PCM: active in beat 0, silent in beat 1, active in beat 2.
+    let meta = app
+        .state
+        .with_committed_arrangement(|arr| arr.unwrap().audio_source(merged.source).cloned())
+        .unwrap();
+    let pcm = app.audio_tracks.pcm.get(&meta.file).expect("consolidated pcm cached");
+    assert_eq!(pcm.frames(), 72_000); // 3 beats @ 120 BPM @ 48 kHz
+    let rms = |start: usize, end: usize| -> f32 {
+        let sum: f32 = (start..end)
+            .map(|i| {
+                let s = pcm.samples[i * 2];
+                s * s
+            })
+            .sum();
+        (sum / (end - start) as f32).sqrt()
+    };
+    assert!(rms(1_000, 20_000) > 1e-3, "beat 0 should have baked audio");
+    assert!(rms(26_000, 46_000) < 1e-6, "beat 1 gap should be silent");
+    assert!(rms(50_000, 70_000) > 1e-3, "beat 2 should have baked warped audio");
+
+    // Single undo restores both original clips with their settings.
+    crate::app::edit::undo(app);
+    let restored = lane(app, f.track);
+    assert_eq!(restored.len(), 2);
+    assert!(restored[0].reversed && restored[0].polarity_invert);
+    assert!(restored[1].warp.enabled);
+}
+
+#[test]
+fn consolidate_refuses_offline_source_and_runs_async_background_worker() {
+    let mut f = fixture();
+    let wav = write_wav(f.dir.path(), "bg.wav", 24_000, 48_000);
+    let app = f.rig.app();
+    let id = app.audio_regions_drop(f.track, 0.0, &[wav]).unwrap()[0];
+
+    // Background worker completes and commits via poll_audio_consolidates.
+    app.start_audio_consolidate_regions(&[id]).unwrap();
+    assert!(app.has_pending_audio_consolidates());
+    let mut results = Vec::new();
+    for _ in 0..200 {
+        results.extend(app.poll_audio_consolidates());
+        if !results.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_ok(), "{:?}", results[0]);
+    assert!(!app.has_pending_audio_consolidates());
+    assert_eq!(lane(app, f.track).len(), 1);
+
+    // Offline source must be refused rather than baking silence.
+    app.audio_tracks.pcm.clear();
+    let err = app.consolidate_audio_span(f.track, 0.0, 1.0).unwrap_err();
+    assert!(err.contains("offline"), "expected offline error, got: {err}");
+}
+
+#[test]
+fn commit_bounced_audio_track_places_member_inside_group_and_group_bounce_outside() {
+    let mut f = fixture();
+    let wav_member = write_wav(f.dir.path(), "member_bounce.wav", 48_000, 48_000);
+    let wav_group = write_wav(f.dir.path(), "group_bounce.wav", 48_000, 48_000);
+    let app = f.rig.app();
+    // Create two non-audio tracks and group them into Group G.
+    let t_a = app.graph_controller().add_empty_track().unwrap();
+    let t_b = app.graph_controller().add_empty_track().unwrap();
+    let bus_id = app.group_tracks_recorded(vec![t_a, t_b]).unwrap();
+    let group_id = app.groups.iter().find(|g| g.bus_id == bus_id.0).unwrap().id;
+
+    // 1. Bounce member track `t_a` with mute_source = true:
+    //    new audio track must live INSIDE Group G, and `t_a` must be muted.
+    let member_spec = app.resolve_bounce_to_audio_track(t_a, false, 4.0, true).unwrap();
+    assert_eq!(member_spec.parent_group_id, Some(group_id));
+    let (new_member_track, member_clip) = app
+        .commit_bounced_audio_track(&wav_member, &member_spec)
+        .unwrap();
+    assert!(app.is_audio_track(new_member_track));
+    assert_eq!(app.tracks[new_member_track], member_spec.name);
+    let group_after_member = app.groups.iter().find(|g| g.id == group_id).unwrap();
+    assert!(
+        group_after_member.members.contains(&new_member_track),
+        "bounced member track must be placed inside its parent group"
+    );
+    assert!(app.state.pattern.track_params[t_a].mute.load(Ordering::Relaxed));
+    assert_eq!(lane(app, new_member_track).len(), 1);
+    assert_eq!(lane(app, new_member_track)[0].id, member_clip);
+    assert!((lane(app, new_member_track)[0].start_beat - 4.0).abs() < 1e-6);
+
+    // 2. Bounce Group G with mute_source = true:
+    //    new audio track must live OUTSIDE Group G, and Group G's bus must be muted.
+    let group_spec = app.resolve_bounce_to_audio_group(group_id, 0.0, true).unwrap();
+    assert_eq!(group_spec.parent_group_id, None);
+    let (new_group_track, group_clip) = app
+        .commit_bounced_audio_track(&wav_group, &group_spec)
+        .unwrap();
+    assert!(app.is_audio_track(new_group_track));
+    assert_eq!(app.tracks[new_group_track], group_spec.name);
+    let group_after_bounce = app.groups.iter().find(|g| g.id == group_id).unwrap();
+    assert!(
+        !group_after_bounce.members.contains(&new_group_track),
+        "bounced group audio track must be placed OUTSIDE the group"
+    );
+    let bus = app.buses.iter().find(|b| b.id == bus_id).unwrap();
+    assert!(bus.mute, "group bus should be muted when mute_source is true");
+    assert_eq!(lane(app, new_group_track).len(), 1);
+    assert_eq!(lane(app, new_group_track)[0].id, group_clip);
 }

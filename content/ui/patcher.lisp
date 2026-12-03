@@ -18,9 +18,11 @@
 ;;   (eseq.patcher/unbind-key "Tab")
 ;; Commands: create-below create-comment connect-last-two undo redo copy paste encapsulate
 ;; toggle-cable-style retry-bubble dismiss-bubble open-bubble connect-bubble
-;; open-macro edit-node delete-selection accept-suggestions insert-probe
+;; open-macro view-back view-forward edit-node delete-selection accept-suggestions insert-probe
 ;; insert-scope insert-spectrogram show-as-scope show-as-spectrogram show-as-number
 (module eseq.patcher)
+;; The editor session's state (which macro action the open macro view has).
+(import eseq.kinds :refer (editor))
 
 (export handle-focus-key
         bind-key
@@ -71,6 +73,18 @@
     :shortcut (shortcut-hint name)
     :on-select (lambda (event) (run-menu-command name))))
 
+;; An item that runs a host command instead of a patcher command.
+(def host-menu-entry (label name)
+  (menu-item label
+    :key (str "patcher-menu-host-" name)
+    :on-select (lambda (event)
+                 (do
+                   (set! menu-open false)
+                   (host-command name (dict))))))
+
+(def selected-count (event)
+  (if (= event nil) 0 (or (get event :selected) 0)))
+
 (def menu-entries ()
   (let ((event menu-event)
         (node (if (= menu-event nil) nil (get menu-event :node)))
@@ -84,6 +98,15 @@
       ;; this patch its own copy to edit.
       (if (and (not (= node nil)) (get node :library-macro?))
         (list (menu-entry "Fork into Patch" "fork-macro"))
+        (list))
+      ;; The macro whose view is open: saving it to the library when the
+      ;; patch defines it, forking it when it is the library's. (The editor's
+      ;; toolbar had a button for these.)
+      (if (= editor.active-macro-action "save-to-library")
+        (list (host-menu-entry "Save Macro to Library" "save-active-editor-macro"))
+        (list))
+      (if (= editor.active-macro-action "fork")
+        (list (host-menu-entry "Fork Macro" "save-active-editor-macro"))
         (list))
       (if (and (not (= node nil)) (not (get node :macro?)))
         (list (menu-entry "Edit" "edit-node"))
@@ -118,9 +141,13 @@
       (if (and (not (= event nil)) (get event :ghosts))
         (list (menu-entry "Accept Suggested Cables" "accept-suggestions"))
         (list))
-      (if (and (not (= node nil)) (not (get node :comment?)))
-        (list (menu-entry "Encapsulate" "encapsulate"))
-        (list))
+      ;; Several selected nodes encapsulate from anywhere, the empty canvas
+      ;; included; a single one from its own menu.
+      (if (> (selected-count event) 1)
+        (list (menu-entry (str "Encapsulate " (selected-count event) " Nodes") "encapsulate"))
+        (if (and (not (= node nil)) (not (get node :comment?)))
+          (list (menu-entry "Encapsulate" "encapsulate"))
+          (list)))
       (if (not (= node nil))
         (list (menu-entry "Copy" "copy"))
         (list))
@@ -156,6 +183,8 @@
 (bind-key "P-k" "open-bubble")
 (bind-key "P-S-k" "connect-bubble")
 (bind-key "RET" "open-macro")
+(bind-key "P-LEFT" "view-back")
+(bind-key "P-RIGHT" "view-forward")
 (bind-key "ESC" "dismiss-bubble")
 (bind-key "BS" "delete-selection")
 (bind-key "Delete" "delete-selection")

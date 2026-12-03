@@ -13,7 +13,7 @@
 ;; module's view state: `:key ()` singletons below.
 (module eseq.effects.param-controls)
 
-(import eseq.kinds :refer (selection macros))
+(import eseq.kinds :refer (selection macros explorer))
 (import eseq.macro-state :as ms :refer (macro-arm rack-armed?))
 (import eseq.effects.state :refer (instrument-view key-lock-view effect-mods))
 (import eseq.effects.pad-variants :as pv)
@@ -34,8 +34,22 @@
         process-send-bindable?
         process-bind-send-target
         process-send-map-wrapper
+        plock-map
+        plock-map-active?
+        plock-map-armed-for?
+        plock-map-arm!
+        plock-map-toggle-arm!
+        plock-map-clear!
+        plock-map-mapped?
+        plock-map-toggle!
+        plock-map-structure-key
+        plock-map-target-spec
+        plock-map-box
         param-macro-mapping-active?
         param-macro-structure-key
+        explorer-map-active?
+        explorer-map-structure-key
+        explorer-param-tagged?
         instrument-key-lock-has-selection?
         instrument-key-lock-authoring-active?
         instrument-param-base-value
@@ -60,6 +74,7 @@
         param-option-label
         param-plock-active?
         param-plock-context-menu
+        param-plock-menu-in
         open-target-plock-menu
         open-host-plock-menu
         param-plock-default
@@ -155,6 +170,7 @@
     (do
       (ms/clear-mapping-arm)
       (ms/rack-clear-mapping-arm)
+      (plock-map-clear!)
       (set! instrument-view.mods-open false)
       (set! effect-mods.open false)
       (set! process-map.track track)
@@ -175,10 +191,168 @@
       (set! process-map.target-kind ""))
     false))
 
+;; ── P-lock target map arm (non-owning, multi-target) ──
+;;
+;; Lets any parallel p-lock sequencer (`cascade`, `phasor`, `cells`, `wake`, …)
+;; arm a row/slot, highlight lockable parameters across track instruments,
+;; track audio FX, and rack macros/slots in teal, and toggle parameters onto
+;; that row on click without ever freezing or owning the mapped knobs.
+(def-kind plock-map
+  :key ()
+  :state ((active false)
+          (owner "")
+          (label "")
+          (rev 0)
+          (is-mapped :any :default nil)
+          (on-toggle :any :default nil)))
+
+(def plock-map-active? ()
+  (and plock-map.active (not (= plock-map.owner ""))))
+
+(def plock-map-armed-for? (owner)
+  (and (plock-map-active?) (= plock-map.owner owner)))
+
+(def plock-map-structure-key ()
+  (str "fx-plock-map-" plock-map.owner "-" plock-map.rev))
+
+(def plock-map-clear! ()
+  (if (or plock-map.active (not (= plock-map.owner "")))
+    (do
+      (set! plock-map.active false)
+      (set! plock-map.owner "")
+      (set! plock-map.label "")
+      (set! plock-map.is-mapped nil)
+      (set! plock-map.on-toggle nil)
+      true)
+    false))
+
+(def plock-map-arm! (owner label is-mapped-fn on-toggle-fn)
+  (do
+    (ms/clear-mapping-arm)
+    (ms/rack-clear-mapping-arm)
+    (process-map-clear)
+    (set! instrument-view.mods-open false)
+    (set! effect-mods.open false)
+    (set! plock-map.owner owner)
+    (set! plock-map.label label)
+    (set! plock-map.is-mapped is-mapped-fn)
+    (set! plock-map.on-toggle on-toggle-fn)
+    (set! plock-map.active true)
+    (set! plock-map.rev (+ plock-map.rev 1))
+    true))
+
+(def plock-map-toggle-arm! (owner label is-mapped-fn on-toggle-fn)
+  (if (plock-map-armed-for? owner)
+    (do (plock-map-clear!) false)
+    (plock-map-arm! owner label is-mapped-fn on-toggle-fn)))
+
+(def plock-map-mapped? (track param-label)
+  (let ((f plock-map.is-mapped))
+    (if (and (plock-map-active?) f)
+      (if (f track param-label) true false)
+      false)))
+
+;; Enrich a clicked control spec with the engine's canonical stored-unit range
+;; and exponential curve from `(track-param-targets track)` so display-unit
+;; controls (e.g. % knobs) always map in exact scheduler units.
+(def plock-map-enrich-spec (spec)
+  (let ((track (get spec :track))
+        (param (get spec :param)))
+    (let ((items (if (and (number? track) (>= track 0)) (track-param-targets track) (list))))
+      (let ((found (first (filter (lambda (it) (= (get it :label) param)) items))))
+        (if found
+          (merge spec
+            :min (get found :min)
+            :max (get found :max)
+            :exp (if (get found :exp) true false)
+            :group (get found :group))
+          spec)))))
+
+(def plock-map-toggle! (spec)
+  (let ((f plock-map.on-toggle))
+    (if (and (plock-map-active?) f spec)
+      (do
+        (f (plock-map-enrich-spec spec))
+        (set! plock-map.rev (+ plock-map.rev 1))
+        true)
+      false)))
+
+;; Canonical `{ :track :param :display :min :max :exp }` for track instruments,
+;; track audio FX, and rack slot instruments; nil for bus FX, MIDI FX,
+;; rack-slot FX, or non-indexed controls.
+(def plock-map-target-spec (fx p)
+  (if (or (not (fx-param-has-idx? p)) (= (get p :control) "base-note"))
+    nil
+    (if fx
+      (if (or (get fx :bus-fx) (get fx :midi-fx) (get fx :rack-fx))
+        nil
+        (let ((prm (dv/param-of fx p)))
+          (let ((d (if prm prm.device (dv/param-device fx p))))
+            (if (and d d.track (= d.role "effect"))
+              (dict :track d.track.index
+                    :param (str "fx" (+ d.slot 1) ":" d.type ":" (get p :name))
+                    :display (get p :name)
+                    :min (if (number? (get p :min)) (get p :min) 0)
+                    :max (if (number? (get p :max)) (get p :max) 1)
+                    :exp false)
+              (let ((cur (dv/current-track-index)))
+                (if (and (>= cur 0) (number? (get fx :slot-idx)) (string? (get fx :name)))
+                  (dict :track cur
+                        :param (str "fx" (+ (get fx :slot-idx) 1) ":" (get fx :name) ":" (get p :name))
+                        :display (get p :name)
+                        :min (if (number? (get p :min)) (get p :min) 0)
+                        :max (if (number? (get p :max)) (get p :max) 1)
+                        :exp false)
+                  nil))))))
+      (if (instrument-rack-target? p)
+        (dict :track (get p :rack-track)
+              :param (str "rack" (+ (get p :rack-slot) 1) ":instrument:" (get p :name))
+              :display (get p :name)
+              :min (if (number? (get p :min)) (get p :min) 0)
+              :max (if (number? (get p :max)) (get p :max) 1)
+              :exp false)
+        (let ((prm (dv/param-of false p)))
+          (let ((d (if prm prm.device (dv/param-device false p))))
+            (if (and d d.track (= d.role "instrument"))
+              (dict :track d.track.index
+                    :param (str "instrument:" (get p :name))
+                    :display (get p :name)
+                    :min (if (number? (get p :min)) (get p :min) 0)
+                    :max (if (number? (get p :max)) (get p :max) 1)
+                    :exp false)
+              (let ((cur (dv/current-track-index)))
+                (if (>= cur 0)
+                  (dict :track cur
+                        :param (str "instrument:" (get p :name))
+                        :display (get p :name)
+                        :min (if (number? (get p :min)) (get p :min) 0)
+                        :max (if (number? (get p :max)) (get p :max) 1)
+                        :exp false)
+                  nil)))))))))
+
+;; Reusable teal highlight wrapper for non-owning p-lock click-to-map mode.
+;; Note: rounded `box` fills the full rect with `:border-color` before drawing
+;; `:background-color` inside, so `:background-color` uses near-opaque alpha
+;; to prevent bright border bleed from washing out text contrast.
+(def plock-map-box (key spec pad on-right-click body)
+  (let ((mapped (plock-map-mapped? (get spec :track) (get spec :param))))
+    (subtree :key (str key "-plock-map")
+      (box :background-color (if mapped (rgba 0.09 0.34 0.38 0.98) (rgba 0.08 0.25 0.29 0.96))
+           :debug-name (if mapped "plock-param-mapped-wrapper" "plock-param-map-wrapper")
+           :corner-radius 8
+           :border-width (if mapped 2 1)
+           :border-color (if mapped (rgba 0.26 0.94 0.88 1.0) (rgba 0.14 0.64 0.64 0.85))
+           :padding pad
+           :capture-pointer true
+           :on-click (lambda (info) (plock-map-toggle! spec))
+           :on-right-click on-right-click
+        body))))
+
 (add-hook "macro-mapping-arm-enter-hook" "param-controls"
   (lambda ()
     (do
       (process-map-clear)
+      (plock-map-clear!)
       (ms/rack-clear-mapping-arm)
       (set! instrument-view.mods-open false)
       (set! effect-mods.open false))))
@@ -226,6 +400,69 @@
         (seq-bind-process-port process-map.track process-map.instance-id process-map.port target)
         (process-map-clear))
       nil)))
+
+(def explorer-map-active? ()
+  (not (= explorer.map-mode "")))
+
+;; Names the active explorer role brush and tagged param lists so the *fx*
+;; buffer rebuilds cached parameter subtrees immediately when arming a brush
+;; or clicking a knob to tag/untag it.
+(def explorer-map-structure-key ()
+  (str "fx-explorer-map-" explorer.map-mode
+       "-l:" explorer.locked-params
+       "-f:" explorer.focus-params
+       "-p:" explorer.pitch-params
+       "-d:" explorer.decay-params))
+
+(def explorer-param-in-list? (items name)
+  (and items (not (empty? (filter (lambda (x) (= x name)) items)))))
+
+(def explorer-param-tagged? (p)
+  (let ((nm (get p :name))
+        (m explorer.map-mode))
+    (match m
+      "lock"  (explorer-param-in-list? explorer.locked-params nm)
+      "focus" (explorer-param-in-list? explorer.focus-params nm)
+      "pitch" (explorer-param-in-list? explorer.pitch-params nm)
+      "decay" (explorer-param-in-list? explorer.decay-params nm)
+      _ false)))
+
+(def explorer-param-map-bg (p)
+  (let ((tagged (explorer-param-tagged? p))
+        (m explorer.map-mode))
+    (match m
+      "lock"  (if tagged (rgba 0.30 0.10 0.10 0.96) (rgba 0.14 0.11 0.11 0.88))
+      "focus" (if tagged (rgba 0.08 0.27 0.17 0.96) (rgba 0.10 0.13 0.12 0.88))
+      "pitch" (if tagged (rgba 0.07 0.22 0.32 0.96) (rgba 0.10 0.12 0.14 0.88))
+      "decay" (if tagged (rgba 0.20 0.11 0.32 0.96) (rgba 0.12 0.11 0.14 0.88))
+      _ :transparent)))
+
+(def explorer-param-map-border (p)
+  (let ((tagged (explorer-param-tagged? p))
+        (m explorer.map-mode))
+    (match m
+      "lock"  (if tagged (rgba 1.00 0.42 0.34 1.00) (rgba 0.96 0.32 0.26 0.36))
+      "focus" (if tagged (rgba 0.24 0.98 0.60 1.00) (rgba 0.16 0.84 0.48 0.36))
+      "pitch" (if tagged (rgba 0.32 0.86 1.00 1.00) (rgba 0.20 0.72 0.96 0.36))
+      "decay" (if tagged (rgba 0.82 0.56 1.00 1.00) (rgba 0.68 0.42 0.96 0.36))
+      _ :transparent)))
+
+(def explorer-toggle-param (p)
+  (host-command "explorer-toggle-param-role"
+    (dict :param (get p :name) :role explorer.map-mode)))
+
+(def explorer-param-map-box (p key body)
+  (let ((tagged (explorer-param-tagged? p)))
+    (subtree :key (str key "-explorer-map-" explorer.map-mode "-" (if tagged "1" "0"))
+      (box :background-color (explorer-param-map-bg p)
+        :border-color (explorer-param-map-border p)
+        :debug-name (if tagged "explorer-param-tagged-wrapper" "explorer-param-map-wrapper")
+        :corner-radius 8
+        :border-width (if tagged 2 1)
+        :padding 0.08
+        :capture-pointer true
+        :on-click (lambda (info) (explorer-toggle-param p))
+        body))))
 
 (def process-param-map-bg (fx p)
   (if (and (process-map-active?) (process-param-bindable? fx p))
@@ -312,10 +549,41 @@
   (let ((prm (dv/param-of fx p)))
     (when prm (first (filter (lambda (rm) (mapping-onto rm prm)) (rack-macros))))))
 
+;; The macro-map-param command's target dict for a track instrument, track
+;; effect, or bus effect param. Resolves the owning track or bus directly from
+;; the param's device instance so popped-out device tiles in custom views map
+;; their own track/bus even when another track is selected.
+(def macro-map-target-map (fx p)
+  (if (not (fx-param-has-idx? p))
+    false
+    (let ((prm (dv/param-of fx p))
+          (d (if prm prm.device (dv/param-device fx p))))
+      (if d
+        (if d.bus
+          (dict :kind "bus-effect" :bus-id d.bus.bid :slot-idx d.slot
+                :effect d.type :param-idx (get p :idx) :param (get p :name))
+          (if d.track
+            (if (= d.role "effect")
+              (dict :kind "effect" :track d.track.index :slot-idx d.slot
+                    :effect d.type :param-idx (get p :idx) :param (get p :name))
+              (if (= d.role "instrument")
+                (dict :kind "instrument" :track d.track.index
+                      :param-idx (get p :idx) :param (get p :name))
+                false))
+            false))
+        ;; Fallback when rendering without published device kinds (tests).
+        (let ((fallback (process-map-target-map fx p)))
+          (if fallback
+            (merge fallback :track (dv/current-track-index))
+            false))))))
+
+;; Macros drive any param with an index, modulatable or not (they write the
+;; param's value through the override seam, unlike a process OUT port, which
+;; needs a modulation input).
 (def param-macro-bindable? (fx p)
   (if (rack-armed?)
     (rack-macro-target-map fx p)
-    (and (get p :modulatable) (process-map-target-map fx p))))
+    (macro-map-target-map fx p)))
 
 (def project-macro-selected ()
   (first (filter (lambda (m) (= m.mid macro-arm.mid)) (macros))))
@@ -369,13 +637,17 @@
             :mapping-idx mapped.index))
         (if target (host-command "map-rack-macro-param"
           (merge target :id macro-arm.rack-index :track (dv/current-track-index))) false)))
-    (let ((target (process-map-target-map fx p)))
-      (if (and target
-               (not (rack-macro-owner-for fx p))
-               (not (param-macro-owner-mapping-for fx p)))
-        (host-command "macro-map-param"
-          (merge target :id macro-arm.mid :track (dv/current-track-index)))
-        false))))
+    (let ((mapped (param-macro-mapping-for fx p)))
+      (if mapped
+        (host-command "macro-unmap"
+          (dict :id macro-arm.mid :mapping-idx mapped.index))
+        (let ((target (macro-map-target-map fx p)))
+          (if (and target
+                   (not (rack-macro-owner-for fx p))
+                   (not (param-macro-owner-mapping-for fx p)))
+            (host-command "macro-map-param"
+              (merge target :id macro-arm.mid))
+            false))))))
 
 ;; ── Key locks (the instrument panel's keys tab) ──
 
@@ -833,17 +1105,47 @@
 
 ;; Key tuple the host command clears by: the real slot indices of the
 ;; param's storage.
+;; A rack slot's instrument param (no fx, the param dict names its rack track
+;; and slot) stores its locks on the slot, not on the track's instrument.
+;; The track whose steps hold p's locks: its device's own (a panel in a tile
+;; of its own shows a device of any track), else the selected one.
+(def param-track-index (fx p)
+  (let ((prm (dv/param-of fx p)))
+    (if (and prm prm.device prm.device.track)
+      prm.device.track.index
+      (dv/current-track-index))))
+
 (def param-plock-menu-target (fx p)
-  (dict :track (dv/current-track-index) :target (param-plock-row-target fx)
-        :slot-idx (if fx (get fx :slot-idx) 0)
-        :rack-slot (if (and fx (get fx :rack-fx)) (get fx :rack-slot) 0)
-        :param-idx (get p :idx)))
+  (if (and (not fx) (instrument-rack-target? p))
+    (dict :track (get p :rack-track) :target "rack-slot-instrument"
+          :slot-idx (get p :rack-slot) :rack-slot 0
+          :param-idx (get p :idx))
+    (dict :track (param-track-index fx p) :target (param-plock-row-target fx)
+          :slot-idx (if fx (get fx :slot-idx) 0)
+          :rack-slot (if (and fx (get fx :rack-fx)) (get fx :rack-slot) 0)
+          :param-idx (get p :idx))))
 
 (def open-param-plock-menu (event fx p)
   (open-target-plock-menu event (param-plock-menu-target fx p) (param-plock-any? fx p)))
 
 (def open-target-plock-menu (event target has-locks)
-  (open-host-plock-menu event "fx" target has-locks))
+  (open-host-plock-menu event (panel-plock-menu-host) target has-locks))
+
+;; A device panel's knobs open the menu in *fx*, where the panels are drawn,
+;; unless the buffer they were clicked in hosts the menu itself: a panel
+;; drawn in a tile of its own (`param-plock-menu-in`).
+(def plock-menu-buffers (list))
+
+(def panel-plock-menu-host ()
+  (let ((buffer (current-buffer-name)))
+    (if (> (len (filter (lambda (b) (= b buffer)) plock-menu-buffers)) 0) buffer "fx")))
+
+;; The menu, for a buffer other than *fx* that draws device panels.
+(def param-plock-menu-in (buffer)
+  (do
+    (when (= (len (filter (lambda (b) (= b buffer)) plock-menu-buffers)) 0)
+      (set! plock-menu-buffers (cons buffer plock-menu-buffers)))
+    (param-plock-context-menu buffer)))
 
 (def open-host-plock-menu (event host target has-locks)
   (if has-locks
@@ -1080,6 +1382,13 @@
     :transparent))
 
 (def param-mod-wrapper (fx p key body)
+  (if (plock-map-active?)
+    (let ((spec (plock-map-target-spec fx p)))
+      (if spec
+        (plock-map-box key spec 0.08
+          (lambda (event) (open-param-plock-menu event fx p))
+          body)
+        body))
   (if (param-macro-mapping-active?)
     (if (param-macro-bindable? fx p)
       (let ((mapped (if (rack-armed?)
@@ -1111,7 +1420,9 @@
           :on-click (lambda (info) false)
           :on-right-click (lambda (event) (open-param-plock-menu event fx p))
           body))
-      (if (process-map-active?)
+      (if (and (not fx) (explorer-map-active?))
+        (explorer-param-map-box p key body)
+        (if (process-map-active?)
         (if (process-param-bindable? fx p)
           (subtree :key (str key "-process-map")
             (box :background-color (process-param-map-bg fx p)
@@ -1141,7 +1452,7 @@
               :on-double-click (lambda (info) (param-toggle-modulation fx p))
               :on-right-click (lambda (event) (open-param-plock-menu event fx p))
               body))
-          (param-plock-wrapper fx p body))))))
+          (param-plock-wrapper fx p body))))))))
 
 ;; A param control's neutral wrapper: a borderless box carrying the bound
 ;; p-lock dot and print overlay, so a param's first p-lock or a print latch
@@ -1333,6 +1644,13 @@
 ;; The instrument panel's own wrapper look (fainter macro borders, an
 ;; unbordered mods box) over the same states as param-mod-wrapper.
 (def instrument-param-mod-wrapper (p key body)
+  (if (plock-map-active?)
+    (let ((spec (plock-map-target-spec false p)))
+      (if spec
+        (plock-map-box key spec 0.08
+          (lambda (event) (open-param-plock-menu event false p))
+          body)
+        body))
   (if (param-macro-mapping-active?)
     (if (param-macro-bindable? false p)
       (let ((mapped (if (rack-armed?)
@@ -1364,6 +1682,8 @@
            :on-click (lambda (info) false)
            :on-right-click (lambda (event) (open-param-plock-menu event false p))
         body))
+  (if (explorer-map-active?)
+    (explorer-param-map-box p key body)
   (if (process-map-active?)
     (if (process-param-bindable? false p)
       (subtree :key (str key "-process-map")
@@ -1391,4 +1711,4 @@
              :on-double-click (lambda (info) (param-toggle-modulation false p))
              :on-right-click (lambda (event) (open-param-plock-menu event false p))
           body))
-      (param-plock-wrapper false p body))))))
+      (param-plock-wrapper false p body))))))))

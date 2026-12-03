@@ -2,6 +2,7 @@
   "name": "alez/analyzer",
   "version": "1.0.0",
   "entry": "alez.analyzer.kind",
+  "tags": ["metering", "utility"],
   "kinds": [
     {
       "name": "analyzer",

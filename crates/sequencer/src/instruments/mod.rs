@@ -4,6 +4,7 @@ pub mod beats_warp;
 pub mod mod_trigger_lanes;
 pub mod sample_core;
 pub mod sampler;
+pub mod seq_mod_lanes;
 pub mod track_modulator;
 pub mod voice_modulator;
 pub mod warp_grid;

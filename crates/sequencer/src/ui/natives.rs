@@ -62,6 +62,7 @@ pub(super) fn register_factory_path_native(runtime: &mut Runtime) {
         },
     );
     super::drag_preview::register_natives(runtime);
+    super::explorer::register_natives(runtime);
     runtime.register_native("seq-factory-path", |args, _ctx| {
         let Some(Value::String(relative)) = args.first() else {
             return Err("seq-factory-path expects one relative path string".to_string());
@@ -1884,6 +1885,13 @@ fn toggle_master_recording_native(
             payload: Value::String(path.to_string_lossy().into_owned()),
         });
     }
+    if active {
+        // The host knows the project's name; it labels the take with it.
+        ctx.enqueue_command(HostCommand::Custom {
+            name: "master-recording-started".to_string(),
+            payload: Value::Nil,
+        });
+    }
     Ok(Value::Bool(active))
 }
 
@@ -1949,7 +1957,9 @@ fn toggle_master_recording_capture_in(
         };
         master_recording.store(false, Ordering::Release);
 
-        let path = recordings_dir.join(sequencer::recorder::default_recording_name());
+        let path = recordings_dir.join(sequencer::recorder::recording_file_name(
+            master_recorder.take_project().as_deref(),
+        ));
         sequencer::recorder::save_recording_wav(&path, &take)
             .map_err(|error| format!("Failed to save master recording: {error}"))?;
         Ok((
@@ -2091,6 +2101,13 @@ fn parse_delete_target(kind: &Value, payload: &Value) -> Result<ActiveDeleteTarg
                 .ok_or_else(|| "rack-slot delete target expects :slot".to_string())?;
             Ok(ActiveDeleteTarget::RackSlot { track, slot })
         }
+        Some("sequencer-device") => {
+            let track = value_number_field(payload, "track")
+                .ok_or_else(|| "sequencer-device delete target expects :track".to_string())?;
+            let slot = value_number_field(payload, "slot")
+                .ok_or_else(|| "sequencer-device delete target expects :slot".to_string())?;
+            Ok(ActiveDeleteTarget::SequencerDevice { track, slot })
+        }
         Some(other) => Err(format!("unknown delete target kind :{other}")),
         None => Err("delete target kind must be a keyword or string".to_string()),
     }
@@ -2127,6 +2144,9 @@ fn active_delete_target_kind(target: Option<&ActiveDeleteTarget>) -> Value {
         Some(ActiveDeleteTarget::FxEffect { .. }) => Value::String("fx-effect".to_string()),
         Some(ActiveDeleteTarget::RackEffect { .. }) => Value::String("fx-effect".to_string()),
         Some(ActiveDeleteTarget::RackSlot { .. }) => Value::String("rack-slot".to_string()),
+        Some(ActiveDeleteTarget::SequencerDevice { .. }) => {
+            Value::String("sequencer-device".to_string())
+        }
         None => Value::Bool(false),
     }
 }
@@ -2165,14 +2185,19 @@ impl CurrentTrackSwitch {
     }
 
     /// Make `track` (in range) the current track and the only selected one;
-    /// a change clears the step and piano-roll selections and a step
-    /// delete target. Returns whether the current track changed.
+    /// disarms a multi-track `MixerTracks` delete target, and a change clears
+    /// the step and piano-roll selections and a step delete target. Returns
+    /// whether the current track changed.
     pub(crate) fn select(&self, track: usize) -> bool {
         {
             let mut set = self.selected_tracks.lock().unwrap();
             set.clear();
             set.insert(track);
         }
+        disarm_mixer_tracks_delete_target(
+            &self.active_delete_target,
+            &self.active_delete_target_version,
+        );
         let previous = self.current_track.swap(track, Ordering::Relaxed);
         if previous == track {
             return false;
@@ -3566,6 +3591,40 @@ pub(crate) fn init_runtime(
                     payload: Value::Map(map),
                 });
             }
+            ActiveDeleteTarget::SequencerDevice { track, slot } => {
+                if current_buffer != "*fx*" {
+                    return Ok(Value::Bool(false));
+                }
+                let valid = track < st.active_track_count()
+                    && st
+                        .pattern
+                        .sequencer_slots
+                        .lock()
+                        .unwrap()
+                        .get(track)
+                        .is_some_and(|slots| slot < slots.len());
+                if !valid {
+                    ctx.set_status("Cannot delete missing sequencer device");
+                    let mut guard = delete_target.lock().unwrap();
+                    if guard.take().is_some() {
+                        bump_delete_target_version(&delete_target_version);
+                    }
+                    return Ok(Value::Bool(false));
+                }
+                let mut map = std::collections::HashMap::new();
+                map.insert(
+                    "track".to_string(),
+                    Rc::new(RefCell::new(Value::Number(track as f64))),
+                );
+                map.insert(
+                    "slot".to_string(),
+                    Rc::new(RefCell::new(Value::Number(slot as f64))),
+                );
+                ctx.enqueue_command(HostCommand::Custom {
+                    name: "remove-sequencer-device".to_string(),
+                    payload: Value::Map(map),
+                });
+            }
         }
 
         let mut guard = delete_target.lock().unwrap();
@@ -3801,6 +3860,34 @@ pub(crate) fn init_runtime(
             step,
         ));
         Ok(Value::Number(val as f64))
+    });
+
+    // seq-track-step-param-stored — (seq-track-step-param-stored track step
+    // :param): the value the pattern holds, read now. A step's kind field
+    // shows the live print latch instead on the step the step panel edits
+    // (`shown_step_param`), so a view of every step's own value (the step
+    // param grid) reads that one step here while a print is held.
+    let st = state.clone();
+    runtime.register_native("seq-track-step-param-stored", move |args, _ctx| {
+        let (
+            Some(Value::Number(track)),
+            Some(Value::Number(step)),
+            Some(Value::Keyword(param_name)),
+        ) = (args.first(), args.get(1), args.get(2))
+        else {
+            return Err("seq-track-step-param-stored: expected (track step :param)".into());
+        };
+        let (track, step) = (*track as usize, *step as usize);
+        if track >= st.active_track_count() || step >= MAX_STEPS {
+            return Err(format!(
+                "seq-track-step-param-stored: track {track} step {step} out of range"
+            )
+            .into());
+        }
+        let Some(param) = step_param_named(param_name) else {
+            return Err(format!("seq-track-step-param-stored: unknown param :{param_name}").into());
+        };
+        Ok(Value::Number(f64::from(st.pattern.step_data[track].get(step, param))))
     });
 
     // seq-print-step-param — live step-param printing (bead eseq-jc9): same
@@ -4506,8 +4593,9 @@ pub(crate) fn init_runtime(
         if track >= st.active_track_count() {
             return Err(format!("seq-toggle-track-selected: track {track} out of range").into());
         }
-        let selected = {
+        let (selected, next_current) = {
             let mut set = sel_tracks.lock().unwrap();
+            let current = ct.load(Ordering::Relaxed);
             let selected = if set.contains(&track) {
                 set.remove(&track);
                 if set.is_empty() {
@@ -4521,9 +4609,16 @@ pub(crate) fn init_runtime(
                 true
             };
             arm_selected_tracks_delete_target(&set, &delete_target, &delete_target_version);
-            selected
+            let next_current = if selected {
+                track
+            } else if set.contains(&current) {
+                current
+            } else {
+                set.iter().copied().max().unwrap_or(track)
+            };
+            (selected, next_current)
         };
-        ct.store(track, Ordering::Relaxed);
+        ct.store(next_current, Ordering::Relaxed);
         Ok(Value::Bool(selected))
     });
 
@@ -6652,6 +6747,9 @@ pub(crate) fn init_runtime(
             .expect("open sample browser query connection"),
         Duration::from_millis(150),
     )));
+    // Start loading the default unfiltered listing immediately so it runs in
+    // parallel with Lisp UI evaluation and Metal backend initialization.
+    sample_browser.borrow_mut().prefetch_default();
     register_sample_browser_native(&mut runtime, sample_browser.clone());
     let scratch_state = state.clone();
     super::agent_pane::register_agent_pane_natives(&mut runtime, move || scratch_state.scratch_source());
@@ -6732,7 +6830,11 @@ pub(crate) fn init_runtime(
         let (tags, origins) = (strings(2), strings(3));
         let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
         let origins: Vec<&str> = origins.iter().map(String::as_str).collect();
-        crate::browser::source_listing_value(&sample_db_for_sources, kind, query, &tags, &origins)
+        let sort = match args.get(4) {
+            Some(Value::String(sort)) => sequencer::sample_db::SourceSort::parse(sort),
+            _ => Default::default(),
+        };
+        crate::browser::source_listing_value(&sample_db_for_sources, kind, query, &tags, &origins, sort)
             .map_err(|error| format!("failed to list {kind} sources: {error}"))
     });
     let sample_db_for_filter_source = sample_db.clone();
@@ -6876,6 +6978,47 @@ pub(crate) fn init_runtime(
             Some(Value::String(id)) => super::instrument_favorites::is_favorite_instrument(id),
             _ => false,
         }))
+    });
+    runtime.register_native("seq-collection-color", move |args, _ctx| {
+        let color = match args.first() {
+            Some(Value::String(key)) => super::collections::color_of(key),
+            _ => None,
+        };
+        Ok(Value::Number(color.map_or(-1.0, f64::from)))
+    });
+    runtime.register_native("seq-set-collection-color", move |args, _ctx| {
+        match (args.first(), args.get(1)) {
+            (Some(Value::String(key)), Some(Value::Number(color))) if !key.is_empty() => {
+                let color = (*color >= 0.0).then_some(*color as u8);
+                super::collections::set_color(key, color);
+                Ok(Value::Nil)
+            }
+            _ => Err("seq-set-collection-color expects a key and a color index".to_string()),
+        }
+    });
+    let sample_db_for_collection_colors = sample_db.clone();
+    runtime.register_native("seq-collection-sample-colors", move |_args, _ctx| {
+        let colors = crate::browser::collection_sample_colors(&sample_db_for_collection_colors);
+        Ok(list_value(colors.into_iter().map(|color| Value::Number(f64::from(color)))))
+    });
+    let sample_db_for_collection_samples = sample_db.clone();
+    runtime.register_native("seq-collection-samples", move |args, _ctx| {
+        let Some(Value::Number(color)) = args.first() else {
+            return Err("seq-collection-samples expects a color index".to_string());
+        };
+        if *color < 0.0 {
+            return Ok(Value::List(vec![]));
+        }
+        let query = match args.get(1) {
+            Some(Value::String(s)) => s.as_str(),
+            _ => "",
+        };
+        let nodes = crate::browser::collection_sample_nodes(
+            &sample_db_for_collection_samples,
+            *color as u8,
+            query,
+        );
+        Ok(crate::browser::sample_tree_nodes_to_value(&nodes))
     });
     runtime.register_native("seq-audio-effect-tree", move |args, _ctx| {
         let query = match args.first() {
@@ -7780,6 +7923,11 @@ fn document_metal_seq_natives(runtime: &mut Runtime) {
             "Set one step's parameter (:velocity, :duration, :transpose, …) on any track.",
         ),
         (
+            "seq-track-step-param-stored",
+            "(seq-track-step-param-stored track step :param)",
+            "The value the pattern holds for one step's parameter, read now (a step's field shows a held print latch instead on the edit step).",
+        ),
+        (
             "seq-set-effect-param",
             "(seq-set-effect-param slot param value)",
             "Set an effect parameter default on the current track.",
@@ -8041,8 +8189,8 @@ fn document_metal_seq_natives(runtime: &mut Runtime) {
         ),
         (
             "seq-sample-sources",
-            "(seq-sample-sources kind [query] [tags] [origins])",
-            "The sources of a kind (\"record\", \"gear\", \"pack\") that have samples, newest year first: each a source map as in seq-sample-source plus :count. tags and origins narrow it exactly as they narrow seq-sample-browser, counting only the samples that pass; a query keeps a source whose name contains it or that has a sample whose title or tag does.",
+            "(seq-sample-sources kind [query] [tags] [origins] [sort])",
+            "The sources of a kind (\"record\", \"gear\", \"pack\") that have samples: each a source map as in seq-sample-source plus :count. sort is \"year-desc\" (the default, newest year first), \"year\", \"added-desc\" (the one with the most recently added sample first), \"added\", \"name\" or \"name-desc\". tags and origins narrow it exactly as they narrow seq-sample-browser, counting only the samples that pass; a query keeps a source whose name contains it or that has a sample whose title or tag does.",
         ),
         (
             "seq-sample-filter-source",
@@ -8103,6 +8251,26 @@ fn document_metal_seq_natives(runtime: &mut Runtime) {
             "seq-favorite-instrument?",
             "(seq-favorite-instrument? favorite-id)",
             "True when the saved instrument with that canonical id is favorited.",
+        ),
+        (
+            "seq-collection-color",
+            "(seq-collection-color key)",
+            "The track-palette color index of the collection the browser item `key` (\"sound:<path>\", \"kit:<path>\", \"sample:<path>\") is in, or -1 for none.",
+        ),
+        (
+            "seq-set-collection-color",
+            "(seq-set-collection-color key color)",
+            "Put the browser item `key` in the collection of track-palette color `color` (persisted in collections.json); a negative color takes it out.",
+        ),
+        (
+            "seq-collection-sample-colors",
+            "(seq-collection-sample-colors)",
+            "Track-palette color indices that contain at least one collected sample.",
+        ),
+        (
+            "seq-collection-samples",
+            "(seq-collection-samples color [query])",
+            "Samples assigned to colored collection `color`, filtered by `query`, as sample tree rows.",
         ),
         (
             "seq-audio-effect-tree",

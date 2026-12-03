@@ -38,7 +38,7 @@
                                  bank-tracks))
 (import eseq.view-kit :refer (open-menu! menu-of nothing listed? index-of prop-if bare-text palette-color-names
                               rgb-part color-rgba track-color-part find))
-(import eseq.kinds :refer (track tracks buses groups routes graphs selection master project
+(import eseq.kinds :refer (track tracks buses groups routes graphs selection master project song
                            delete-rack-clip!
                            mod-in-level mod-out-signal launch-cell! stop-track-cell! launch-rack-clip! silence-rack! save-rack-clip-as!
                            convert-rack-to-clips!))
@@ -177,7 +177,8 @@
 ;; panel of its own (the `mixer` kind, alez.mixer) passes the strip functions
 ;; a style `mx` instead, a dict:
 ;;   :clips    whether each strip shows its clip pads
-;;   :devices  whether it shows its device chain instead
+;;   :devices  whether it shows its device chain (under the clips, with both)
+;;   :pop-device  called with a device double-clicked in that chain
 ;; A styled strip fills the height it is given: it is the compact strip (no
 ;; clip grid, its fixed spacers) with one slot that takes whatever height is
 ;; left, where the clip grid would be. Every strip kind has that slot in the
@@ -739,14 +740,15 @@
 (def device-pill-kind (d)
   (if (not d.enabled) 3 (if (= d.role "instrument") 1 2)))
 
-(def device-pill (key d on-open)
+(def device-pill (key d on-open on-pop)
   (box :key (str key "-dev-" d.did)
     :debug-name "mixer-device-row"
     :width :fill :height device-row-height :padding 0.07
     :on-click (lambda (event) (on-open d))
+    :on-double-click (lambda (event) (when on-pop (on-pop d)))
     (box :width :fill :height (- device-row-height 0.14)
       :background "device-pill-bg" :kind (device-pill-kind d)
-      (apply label (substring d.name 0 (name-chars device-row-chars))
+      (apply label (substring (if (= d.role "instrument") d.name d.display-name) 0 (name-chars device-row-chars))
         :key (str key "-dev-label-" d.did)
         :width :fill :font-size 9 :h-align :center :v-align :center
         :color (if d.enabled :button-primary-fg :dim)
@@ -757,7 +759,9 @@
 
 ;; The instrument in a slot of its own, then the effects in a well that
 ;; takes the rest of the height (and scrolls past it).
-(def device-list (key devices on-open)
+;; `on-pop` (nil: nothing) is called with the device a row is double-clicked
+;; on: the style's :pop-device, a panel giving the device a tile of its own.
+(def device-list (key devices on-open on-pop)
   (let ((instruments (filter (lambda (d) (= d.role "instrument")) devices))
         (effects (filter (lambda (d) (not (= d.role "instrument"))) devices)))
     (v-stack :key (str key "-devices") :gap 0.3 :width :fill :height :fill
@@ -766,14 +770,14 @@
         (box :key (str key "-instrument-well") :width :fill :padding 0.14
           :corner-radius (eseq.seq-core-state/radius 10) :background-color device-well-color
           (v-stack :gap 0 :width :fill
-            (each instruments |d| (device-pill key d on-open))))
+            (each instruments |d| (device-pill key d on-open on-pop))))
         nil)
       (box :key (str key "-effect-well") :width :fill :flex 1 :shrink 1 :padding 0.14
         :align :top
         :corner-radius (eseq.seq-core-state/radius 10) :background-color device-well-color
         (scroll :key (str key "-device-scroll") :width :fill :height :fill
           (v-stack :gap 0 :width :fill
-            (each effects |d| (device-pill key d on-open))))))))
+            (each effects |d| (device-pill key d on-open on-pop))))))))
 
 (def open-track-device (t d)
   (select-track t)
@@ -783,27 +787,41 @@
   (select-bus b)
   (reveal-widget "*fx*" (str "bus-fx-panel-" b.index "-" d.slot "-")))
 
-(def track-device-list (t)
+(def track-device-list (t mx)
   (subtree :key (str "mixer-track-devices-" t.index)
     (device-list (str "mixer-track-" t.index) t.devices
-      (lambda (d) (open-track-device t d)))))
+      (lambda (d) (open-track-device t d))
+      (get mx :pop-device))))
 
-(def bus-device-list (b)
+(def bus-device-list (b mx)
   (subtree :key (str "mixer-bus-devices-" b.index)
     (device-list (str "mixer-bus-" b.index) b.devices
-      (lambda (d) (open-bus-device b d)))))
+      (lambda (d) (open-bus-device b d))
+      (get mx :pop-device))))
 
+;; The clip pads' height where a slot holds the devices under them.
+(def stacked-clips-height 4.0)
+
+;; With both, the clips stand over the devices: the pads at a fixed height,
+;; the chain taking the rest.
 (def track-fill-slot (t mx)
-  (if (mx-devices? mx)
-    (fill-slot (track-device-list t))
-  (if (mx-clips? mx)
-    (v-stack :gap 0 :width :fill :flex 1 :shrink 1
-      (fill-slot
-        (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
-          (track-pattern-cell-grid t :fill)))
-      (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
-        (track-clip-stop-bar t 1.0)))
-    (fill-slot))))
+  (let ((clips (mx-clips? mx))
+        (devices (mx-devices? mx)))
+    (if clips
+      (v-stack :gap 0 :width :fill :flex 1 :shrink 1
+        (if devices
+          (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
+            (track-pattern-cell-grid t stacked-clips-height))
+          (fill-slot
+            (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
+              (track-pattern-cell-grid t :fill))))
+        (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
+          (track-clip-stop-bar t 1.0))
+        (if devices (box :width :fill :height 0.2) nil)
+        (if devices (fill-slot (track-device-list t mx)) nil))
+      (if devices
+        (fill-slot (track-device-list t mx))
+        (fill-slot)))))
 
 ;; ── Clip stop ──
 
@@ -1528,6 +1546,15 @@
   (set! strip-rename.track t)
   (set! strip-rename.group g))
 
+(def bounce-payload (t g mute-source pre-fx)
+  (let ((base (if g
+                (dict :group-id g.gid :mute-source mute-source)
+                (dict :track t.index :mute-source mute-source :pre-fx pre-fx)))
+        (r song.region))
+    (if (and (not (= r nil)) (> r.end r.start))
+      (merge base :start r.start :end r.end)
+      base)))
+
 (def track-context-menu-actions ()
   (let ((g strip-menu.group)
         (t strip-menu.track))
@@ -1535,12 +1562,19 @@
       (if (listed? g (groups))
         (append
           (if g.rack (rack-group-menu-actions g) group-menu-actions)
+          (list
+            (dict :id :bounce-to-audio :label "Bounce Group to Audio" :icon :export)
+            (dict :id :bounce-to-audio-mute :label "Bounce Group & Mute" :icon :export))
           (if g.rack (list collect-menu-action) (list))
           (list (color-menu-action g.color)))
         (list))
       (if (and t (listed? t (tracks)))
         (append
           track-menu-actions
+          (list
+            (dict :id :bounce-to-audio :label "Bounce to Audio Track" :icon :export)
+            (dict :id :bounce-to-audio-mute :label "Bounce to Audio & Mute" :icon :export)
+            (dict :id :bounce-to-audio-prefx :label "Bounce Pre-FX to Audio" :icon :export))
           (list collect-menu-action (color-menu-action t.color))
           (if t.group
             (list (dict :id :ungroup-track :label "Ungroup track" :icon :ungroup))
@@ -1559,6 +1593,9 @@
     (match (get action :id)
       :rename (begin-rename t g)
       :duplicate (duplicate-track t)
+      :bounce-to-audio (host-command "bounce-to-audio" (bounce-payload t g false false))
+      :bounce-to-audio-mute (host-command "bounce-to-audio" (bounce-payload t g true false))
+      :bounce-to-audio-prefx (host-command "bounce-to-audio" (bounce-payload t g false true))
       :set-color
       (if g
         (host-command "set-group-color" (dict :group-id g.gid :color (get action :color)))
@@ -1599,7 +1636,8 @@
 ;; clips, the modules a rack could own, its kit, grouping, colour. A rule
 ;; goes between two sections, so related rows read as one block.
 (def track-menu-sections
-  (list (list :move-sequencer-into-rack :detach-sequencer)
+  (list (list :bounce-to-audio :bounce-to-audio-mute :bounce-to-audio-prefx)
+        (list :move-sequencer-into-rack :detach-sequencer)
         (list :export-kit :kit-on :kit-off)
         (list :ungroup :ungroup-track :group)
         (list :collect :color-menu)))
@@ -1823,7 +1861,7 @@
     (v-stack :gap 0.25 :height (if mx :fill nil)
       (bus-output-dropdown b)
       (if mx
-        (if (mx-devices? mx) (fill-slot (bus-device-list b)) (fill-slot))
+        (if (mx-devices? mx) (fill-slot (bus-device-list b mx)) (fill-slot))
         (clip-growth-spacer))
       (h-stack :gap 0.45 :align :center
         (box :width 3.0 :height (if (compact-in? mx) 1.0 5.0))
@@ -1897,9 +1935,15 @@
 ;; The clip column and its stop bar: stop silences the rack in the current
 ;; scene (its clip pointer cleared), at the launch quantize boundary; dimmed
 ;; while the current scene plays no clip of it.
-(def rack-clip-area (g &optional (mx nil))
-  (v-stack :gap 0 :width :fill :height (if mx :fill nil)
-    (if mx (fill-slot (rack-clip-column g mx)) (rack-clip-column g))
+;; `height` (a styled strip with its devices under the clips): the pads at
+;; that height instead of filling.
+(def rack-clip-area (g &optional (mx nil) (height nil))
+  (v-stack :gap 0 :width :fill :height (if (and mx (not height)) :fill nil)
+    (if mx
+      (if height
+        (box :width :fill :height height (rack-clip-column g mx))
+        (fill-slot (rack-clip-column g mx)))
+      (rack-clip-column g))
     (subtree :key (str "mixer-rack-clip-stop-" g.gid)
       (clip-stop-bar (str "rack-clip-stop-" g.gid) (not (= g.rack-clip nil))
         (lambda ()
@@ -1966,7 +2010,11 @@
         ;; spacer that levels the meters.
         (if mx
           (if (and b (mx-devices? mx))
-            (fill-slot (bus-device-list b))
+            (if show-clips
+              (v-stack :gap 0.2 :width :fill :flex 1 :shrink 1
+                (rack-clip-area g mx stacked-clips-height)
+                (fill-slot (bus-device-list b mx)))
+              (fill-slot (bus-device-list b mx)))
             (if show-clips (fill-slot (rack-clip-area g mx)) (fill-slot)))
           (if show-clips (rack-clip-area g) (clip-growth-spacer :gap group-header-slot-gap)))
         (if b

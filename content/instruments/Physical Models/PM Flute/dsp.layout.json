@@ -4,140 +4,144 @@
   "root": {
     "nodes": {
       "-#0": {
-        "x": 235.84999,
-        "y": 78.36
+        "x": 182.36,
+        "y": 80.840004
       },
       "-#1": {
-        "x": 251.95,
-        "y": 83.32
+        "x": 198.46,
+        "y": 85.8
       },
       "-1": {
-        "x": 226.76,
-        "y": 83.32
+        "x": 168.07,
+        "y": 90.14
       },
       "1": {
-        "x": 235.84999,
-        "y": 72.78
+        "x": 182.36,
+        "y": 74.020004
       },
       "1~1": {
-        "x": 235.56,
-        "y": 83.32
+        "x": 176.87001,
+        "y": 90.14
       },
       "1~2": {
-        "x": 251.95,
-        "y": 78.36
+        "x": 198.46,
+        "y": 80.840004
       },
       "2": {
         "x": 168.18,
-        "y": 118.04
+        "y": 119.259995
       },
       "add": {
-        "x": 135.43666,
-        "y": 31.892859
+        "x": 218.39001,
+        "y": 69.68
       },
       "amp": {
         "x": 247.37001,
-        "y": 127.32
+        "y": 128.56
       },
       "attack": {
         "x": 4.0,
         "y": 8.0
       },
       "audio": {
-        "x": 57.344017,
-        "y": 48.410133
+        "x": 110.53,
+        "y": 128.56
       },
       "breath": {
-        "x": -9.567066,
-        "y": 35.73941
+        "x": 4.0,
+        "y": 10.68
       },
       "bright": {
-        "x": 78.99464,
-        "y": 42.971283
+        "x": 4.0,
+        "y": 13.360001
       },
       "clip#0": {
-        "x": 199.82999,
-        "y": 68.44001
+        "x": 141.14,
+        "y": 74.020004
       },
       "clip#1": {
-        "x": 217.95999,
-        "y": 68.44001
+        "x": 159.27,
+        "y": 74.020004
       },
       "clip#2": {
-        "x": 258.62,
-        "y": 72.78
+        "x": 205.13,
+        "y": 74.020004
       },
       "clip#3": {
-        "x": 261.15,
+        "x": 233.40001,
         "y": 74.020004
       },
       "clip-2": {
-        "x": 110.914536,
-        "y": 36.215065
+        "x": 176.34001,
+        "y": 113.079994
       },
       "clock": {
-        "x": 117.96822,
-        "y": 7.928317
+        "x": 237.01999,
+        "y": 8.0
       },
       "cos-2": {
-        "x": 170.34262,
-        "y": 18.470268
+        "x": 159.27,
+        "y": 90.14
       },
       "cos-3": {
-        "x": 152.57245,
-        "y": 20.686604
+        "x": 141.14,
+        "y": 90.14
       },
       "decay": {
         "x": 4.0,
-        "y": 10.68
+        "y": 16.04
       },
       "depth": {
         "x": 4.0,
         "y": 50.880005
       },
       "depth-max": {
-        "x": 244.65,
-        "y": 72.78
+        "x": 191.16,
+        "y": 74.020004
       },
       "depth-min": {
-        "x": 260.75,
-        "y": 78.36
+        "x": 207.26001,
+        "y": 80.840004
       },
       "detunex": {
         "x": 4.0,
-        "y": 16.04
+        "y": 18.720001
       },
       "drift_hz": {
         "x": 4.0,
         "y": 48.200005
       },
+      "embouchure": {
+        "x": 4.0,
+        "y": 37.480003
+      },
       "env": {
-        "x": 110.59031,
-        "y": 23.683308
+        "x": 176.34001,
+        "y": 69.68
       },
       "floor": {
         "x": 4.0,
         "y": 53.560005
       },
       "flute-body-bank-2": {
-        "x": 57.344017,
-        "y": 45.61083
+        "x": 110.53,
+        "y": 119.259995
       },
       "flute-jet-waveguide-2": {
-        "x": 57.344017,
-        "y": 38.699203
+        "x": 110.53,
+        "y": 116.159996
       },
       "freq": {
-        "x": 4.645378,
-        "y": 24.998623
+        "x": 4.0,
+        "y": 21.400002
       },
       "gain": {
         "x": 4.0,
-        "y": 13.360001
+        "y": 24.080002
       },
       "gate": {
-        "x": 115.166214,
-        "y": 13.835746
+        "x": 165.98999,
+        "y": 8.0
       },
       "gt#0": {
         "x": 242.20001,
@@ -148,70 +152,69 @@
         "y": 74.020004
       },
       "mod#1": {
-        "x": 203.39998,
-        "y": 8.0
+        "x": 141.14,
+        "y": 69.68
       },
       "mod#3": {
-        "x": 225.68997,
-        "y": 8.0
+        "x": 149.94,
+        "y": 69.68
       },
       "mod#4": {
-        "x": 235.04999,
-        "y": 68.44001
+        "x": 158.74,
+        "y": 69.68
       },
       "mod#5": {
-        "x": 243.84999,
-        "y": 68.44001
+        "x": 167.54001,
+        "y": 69.68
       },
-      "mod#8": {
+      "mod#9": {
         "x": 233.40001,
         "y": 69.68
       },
       "mul": {
-        "x": 170.34262,
-        "y": 15.689004
+        "x": 159.27,
+        "y": 85.8
       },
       "mul-2": {
-        "x": 152.57245,
-        "y": 18.470268
+        "x": 141.14,
+        "y": 85.8
       },
       "mul-3": {
-        "x": 110.59031,
-        "y": 25.808052,
-        "width": 45.050987
+        "x": 176.34001,
+        "y": 105.64
       },
       "mul-4": {
-        "x": 110.914536,
-        "y": 34.238758,
-        "width": 28.82212
+        "x": 176.34001,
+        "y": 109.979996,
+        "width": 46.34999
       },
       "n1": {
-        "x": 163.60158,
-        "y": 67.02
+        "x": 144.10751,
+        "y": 95.1
       },
       "n1-2": {
-        "x": 172.40158,
-        "y": 67.02
+        "x": 152.90752,
+        "y": 95.1
       },
       "n2": {
-        "x": 147.9416,
-        "y": 86.840004
+        "x": 168.18,
+        "y": 116.159996
       },
       "phasor-2": {
-        "x": 152.62518,
-        "y": 16.177029
+        "x": 141.14,
+        "y": 80.840004
       },
       "phasor-3": {
-        "x": 170.34262,
-        "y": 12.834561
+        "x": 159.27,
+        "y": 80.840004
       },
       "pitch": {
-        "x": 59.058372,
-        "y": 29.222012
+        "x": 110.53,
+        "y": 8.0
       },
       "pitch-transpose-2": {
-        "x": 59.058372,
-        "y": 32.02804
+        "x": 110.53,
+        "y": 69.68
       },
       "rate": {
         "x": 4.0,
@@ -219,130 +222,142 @@
       },
       "release": {
         "x": 4.0,
-        "y": 16.04
+        "y": 26.760002
       },
       "resbodymix": {
-        "x": 106.81554,
-        "y": 42.971283
+        "x": 4.0,
+        "y": 29.440002
       },
       "scale-2": {
-        "x": 170.34262,
-        "y": 21.09494
+        "x": 161.70752,
+        "y": 95.1,
+        "width": 43.48999
       },
       "scale-3": {
-        "x": 152.793,
-        "y": 23.471184,
-        "width": 27.699512
+        "x": 141.14,
+        "y": 100.68
       },
       "stretch": {
-        "x": 4.576042,
-        "y": 27.047787
+        "x": 4.0,
+        "y": 32.120003
       },
       "sustain": {
         "x": 4.0,
-        "y": 18.720001
+        "y": 34.800003
       },
       "trigger": {
-        "x": 120.81454,
-        "y": 15.946547
-      },
-      "value": {
-        "x": 33.581055,
-        "y": 21.51455
+        "x": 187.23999,
+        "y": 8.0
       },
       "value-2": {
-        "x": 4.576042,
-        "y": 29.222012
+        "x": 4.0,
+        "y": 40.160004
       },
       "value-3-2": {
-        "x": 4.576042,
-        "y": 31.600578
+        "x": 4.0,
+        "y": 42.840004
       },
       "value-4": {
-        "x": 135.43666,
-        "y": 29.298912
+        "x": 259.31,
+        "y": 8.0
       },
       "velocity": {
-        "x": 104.342545,
-        "y": 10.68
+        "x": 211.60999,
+        "y": 8.0
       },
       "voice-amp#0": {
         "x": 247.37001,
-        "y": 124.22
+        "y": 125.45999
       },
       "voice_out": {
         "x": 110.53,
-        "y": 121.12
+        "y": 122.35999
       }
     },
     "cables": {
       "-#0:0->scale-2:3": {
         "segmented": true,
-        "y": 85.575005
+        "y": 89.380005
       },
       "-#1:0->scale-2:4": {
         "segmented": true,
-        "y": 86.28
+        "y": 91.240005
       },
       "-1:0->scale-2:1": {
         "segmented": true,
-        "y": 87.520004
+        "y": 94.65
       },
       "1:0->-#0:0": {
         "segmented": true,
-        "y": 78.01
+        "y": 80.08
       },
       "1~1:0->scale-2:2": {
         "segmented": true,
-        "y": 86.9
+        "y": 92.07
       },
       "1~2:0->-#1:0": {
         "segmented": true,
-        "y": 82.97
+        "y": 82.770004
       },
       "2:0->voice_out:1": {
         "segmented": true,
-        "y": 120.36
+        "y": 121.59999
+      },
+      "add:0->mul-4:1": {
+        "segmented": true,
+        "y": 90.619995
       },
       "attack:0->env:2": {
         "segmented": true,
         "y": 9.93
       },
+      "bright:0->flute-body-bank-2:3": {
+        "segmented": true,
+        "y": 15.290001
+      },
       "clip#0:0->phasor-2:0": {
         "segmented": true,
-        "y": 71.40001
+        "y": 78.22
       },
       "clip#1:0->phasor-3:0": {
         "segmented": true,
-        "y": 70.78001
+        "y": 77.6
       },
       "clip#2:0->depth-min:1": {
         "segmented": true,
-        "y": 74.71
+        "y": 76.36
       },
       "clip#3:0->voice_out:2": {
         "segmented": true,
-        "y": 99.61
+        "y": 96.82
       },
       "clip-2:0->flute-jet-waveguide-2:1": {
         "segmented": true,
-        "y": 38.247135
+        "y": 115.409996
+      },
+      "cos-2:0->scale-2:0": {
+        "segmented": true,
+        "y": 92.79
+      },
+      "cos-3:0->scale-3:0": {
+        "segmented": true,
+        "y": 96.2
       },
       "decay:0->env:3": {
         "segmented": true,
-        "y": 12.610001
+        "y": 17.970001
       },
       "depth-max:0->-#0:1": {
         "segmented": true,
-        "y": 76.98
+        "y": 78.840004
       },
       "depth-max:0->depth-min:0": {
         "segmented": true,
-        "y": 76.98
+        "y": 78.840004
       },
       "depth-min:0->-#1:1": {
         "segmented": true,
-        "y": 82.25001
+        "y": 84.73
       },
       "depth:0->mod#4:0": {
         "segmented": true,
@@ -356,21 +371,29 @@
         "segmented": true,
         "y": 73.670006
       },
+      "env:0->mul-3:0": {
+        "segmented": true,
+        "y": 73.670006
+      },
       "floor:0->mod#5:0": {
         "segmented": true,
         "y": 55.490005
       },
       "flute-body-bank-2:0->voice_out:0": {
         "segmented": true,
-        "y": 120.36
+        "y": 121.59999
       },
-      "gain:0->mod#8:0": {
+      "flute-jet-waveguide-2:0->flute-body-bank-2:0": {
+        "segmented": true,
+        "y": 118.5
+      },
+      "gain:0->mod#9:0": {
         "segmented": true,
         "y": 26.010002
       },
       "gate:0->env:0": {
         "segmented": true,
-        "y": 19.11
+        "y": 40.25
       },
       "gate:0->gt#0:0": {
         "segmented": true,
@@ -382,47 +405,71 @@
       },
       "max#0:0->voice-amp#0:0": {
         "segmented": true,
-        "y": 100.53001
+        "y": 100.53
       },
       "mod#1:0->clip#0:0": {
         "segmented": true,
-        "y": 35.910007
+        "y": 72.64
       },
       "mod#3:0->clip#1:0": {
         "segmented": true,
-        "y": 38.390007
+        "y": 72.02
       },
       "mod#4:0->depth-max:0": {
         "segmented": true,
-        "y": 72.02001
+        "y": 72.64
       },
       "mod#5:0->clip#2:0": {
         "segmented": true,
-        "y": 71.40001
-      },
-      "mod#8:0->clip#3:0": {
-        "segmented": true,
         "y": 72.02
+      },
+      "mod#9:0->clip#3:0": {
+        "segmented": true,
+        "y": 73.26
+      },
+      "mul-2:0->cos-3:0": {
+        "segmented": true,
+        "y": 88.76
+      },
+      "mul-3:0->mul-4:0": {
+        "segmented": true,
+        "y": 108.6
+      },
+      "mul-4:0->clip-2:0": {
+        "segmented": true,
+        "y": 112.31999
+      },
+      "mul:0->cos-2:0": {
+        "segmented": true,
+        "y": 88.14
       },
       "n1-2:0->scale-3:2": {
         "segmented": true,
-        "y": 69.979996
+        "y": 99.3
       },
       "n1:0->scale-3:1": {
         "segmented": true,
-        "y": 70.6
+        "y": 98.06
       },
       "n2:0->flute-body-bank-2:2": {
         "segmented": true,
-        "y": 89.18001
+        "y": 118.5
+      },
+      "phasor-2:0->mul-2:0": {
+        "segmented": true,
+        "y": 84.11
+      },
+      "phasor-3:0->mul:0": {
+        "segmented": true,
+        "y": 83.49
       },
       "pitch-transpose-2:0->flute-jet-waveguide-2:0": {
         "segmented": true,
-        "y": 35.224926
+        "y": 93.71
       },
       "pitch:0->pitch-transpose-2:0": {
         "segmented": true,
-        "y": 31.274836
+        "y": 38.39
       },
       "rate:0->mod#1:0": {
         "segmented": true,
@@ -430,79 +477,59 @@
       },
       "release:0->env:5": {
         "segmented": true,
-        "y": 17.970001
+        "y": 28.690002
+      },
+      "resbodymix:0->flute-body-bank-2:5": {
+        "segmented": true,
+        "y": 31.370003
+      },
+      "scale-2:0->scale-3:3": {
+        "segmented": true,
+        "y": 98.68
+      },
+      "scale-3:0->mul-3:1": {
+        "segmented": true,
+        "y": 103.95
       },
       "sustain:0->env:4": {
         "segmented": true,
-        "y": 20.650002
+        "y": 36.730003
       },
       "trigger:0->env:1": {
         "segmented": true,
-        "y": 21.633762
+        "y": 40.870003
       },
       "value-2:0->flute-jet-waveguide-2:3": {
         "segmented": true,
-        "y": 29.33
+        "y": 42.090004
       },
-      "value:0->flute-jet-waveguide-2:2": {
+      "value-4:0->add:0": {
         "segmented": true,
-        "y": 31.29
+        "y": 42.73
       },
       "voice-amp#0:0->amp:0": {
         "segmented": true,
-        "y": 126.56
+        "y": 127.799995
       },
       "voice_out:0->audio:0": {
         "segmented": true,
-        "y": 123.46001
+        "y": 124.7
       },
       "voice_out:0->voice-amp#0:1": {
         "segmented": true,
-        "y": 123.46001
+        "y": 124.7
       },
       "voice_out:0->voice-amp#0:2": {
         "segmented": true,
-        "y": 123.46001
+        "y": 124.7
       }
-    },
-    "inputPresentation": {
-      "add:0": "cable",
-      "add:1": "inline-mod-param",
-      "audio:0": "cable",
-      "clip-2:0": "cable",
-      "cos-2:0": "cable",
-      "cos-3:0": "cable",
-      "env:2": "inline-raw-param",
-      "env:3": "inline-raw-param",
-      "env:4": "inline-raw-param",
-      "env:5": "inline-raw-param",
-      "flute-body-bank-2:0": "cable",
-      "flute-body-bank-2:1": "inline-mod-param",
-      "flute-body-bank-2:3": "cable",
-      "flute-body-bank-2:4": "inline-mod-param",
-      "flute-jet-waveguide-2:0": "cable",
-      "flute-jet-waveguide-2:1": "cable",
-      "flute-jet-waveguide-2:2": "inline-raw-param",
-      "flute-jet-waveguide-2:3": "inline-raw-param",
-      "mul-2:0": "cable",
-      "mul-3:0": "cable",
-      "mul-3:1": "cable",
-      "mul-4:0": "cable",
-      "mul-4:1": "cable",
-      "mul:0": "cable",
-      "phasor-2:0": "cable",
-      "phasor-3:0": "cable",
-      "pitch-transpose-2:1": "inline-mod-param",
-      "scale-2:0": "cable",
-      "scale-3:0": "cable",
-      "scale-3:3": "cable"
     }
   },
   "macros": {
     "flute-body-bank": {
       "nodes": {
         "base_hz": {
-          "x": 62.558907,
+          "x": 64.22,
           "y": 4.0
         },
         "body": {
@@ -511,31 +538,31 @@
           "width": 21.300003
         },
         "br": {
-          "x": 144.55946,
+          "x": 156.81,
           "y": 9.58
         },
         "brightness": {
-          "x": 131.59473,
+          "x": 143.43,
           "y": 4.0
         },
         "clip-0": {
-          "x": 175.41838,
+          "x": 190.4,
           "y": 9.58
         },
         "f1": {
-          "x": 62.558907,
+          "x": 64.22,
           "y": 9.58
         },
         "f2": {
-          "x": 62.558907,
+          "x": 64.22,
           "y": 20.74
         },
         "f3": {
-          "x": 79.02963,
+          "x": 83.39,
           "y": 26.32
         },
         "f4": {
-          "x": 95.50036,
+          "x": 102.56,
           "y": 26.32
         },
         "input": {
@@ -559,42 +586,41 @@
           "y": 31.9
         },
         "mix-0": {
-          "x": 135.86218,
+          "x": 143.96,
           "y": 15.16
         },
         "mix-1": {
-          "x": 158.86218,
+          "x": 166.96,
           "y": 15.16
         },
         "mix-2": {
-          "x": 187.40054,
+          "x": 197.98999,
           "y": 15.16
         },
         "mix_amt": {
-          "x": 157.28001,
+          "x": 170.92,
           "y": 4.0
         },
         "mul-0": {
-          "x": 62.558907,
+          "x": 64.22,
           "y": 15.16,
-          "width": 52.703278
+          "width": 59.14
         },
         "mul-1": {
-          "x": 79.02963,
+          "x": 83.39,
           "y": 20.74,
-          "width": 67.9709
+          "width": 74.19998
         },
         "mul-2": {
-          "x": 148.76218,
+          "x": 156.86,
           "y": 15.16
         },
         "mul-3": {
-          "x": 150.00053,
-          "y": 20.74,
-          "width": 86.8709
+          "x": 160.58998,
+          "y": 20.74
         },
         "mul-4": {
-          "x": 174.50055,
+          "x": 185.09,
           "y": 15.16
         },
         "mul-5": {
@@ -618,27 +644,27 @@
           "y": 44.300003
         },
         "n0-05": {
-          "x": 188.31837,
+          "x": 204.37,
           "y": 9.58
         },
         "n0-15": {
-          "x": 157.45946,
+          "x": 170.78,
           "y": 9.58
         },
         "n0-35": {
-          "x": 126.60055,
+          "x": 137.19,
           "y": 9.58
         },
         "n0-5": {
-          "x": 197.29784,
+          "x": 214.18,
           "y": 9.58
         },
         "n0-65": {
-          "x": 166.43892,
+          "x": 180.59,
           "y": 9.58
         },
         "n0-85": {
-          "x": 135.58,
+          "x": 147.0,
           "y": 9.58
         },
         "n1-3": {
@@ -646,15 +672,15 @@
           "y": 40.58
         },
         "n2": {
-          "x": 78.19727,
+          "x": 82.35,
           "y": 9.58
         },
         "n3": {
-          "x": 118.262184,
+          "x": 126.36,
           "y": 15.16
         },
         "n4": {
-          "x": 127.06219,
+          "x": 135.16,
           "y": 15.16
         },
         "out": {
@@ -662,11 +688,11 @@
           "y": 53.6
         },
         "q": {
-          "x": 86.99728,
+          "x": 91.15,
           "y": 9.58
         },
         "resonance": {
-          "x": 83.19145,
+          "x": 88.59,
           "y": 4.0
         },
         "return": {
@@ -674,11 +700,11 @@
           "y": 50.5
         },
         "s": {
-          "x": 110.96218,
+          "x": 119.06,
           "y": 9.58
         },
         "stretch": {
-          "x": 110.96218,
+          "x": 119.06,
           "y": 4.0
         },
         "tanh-0": {
@@ -936,235 +962,244 @@
     "flute-jet-waveguide": {
       "nodes": {
         "add-0": {
-          "x": 88.66051,
-          "y": 81.5,
-          "width": 13.177231
+          "x": 94.17,
+          "y": 82.12,
+          "width": 14.110001
         },
         "add-0-2": {
-          "x": 88.66051,
-          "y": 39.339996,
-          "width": 26.079887
+          "x": 94.17,
+          "y": 39.96,
+          "width": 27.630005
         },
         "air_noise": {
-          "x": 97.537735,
-          "y": 26.939999
+          "x": 103.979996,
+          "y": 26.94
         },
         "air_out": {
-          "x": 97.537735,
-          "y": 31.899998
+          "x": 103.979996,
+          "y": 32.52
         },
         "bore_fb": {
-          "x": 103.18538,
-          "y": 15.16
+          "x": 111.259995,
+          "y": 15.78
         },
         "bore_in": {
-          "x": 88.66051,
-          "y": 56.699997,
-          "width": 60.508377
+          "x": 94.17,
+          "y": 57.32,
+          "width": 63.17
         },
         "bore_len": {
-          "x": 75.71539,
-          "y": 15.16
+          "x": 66.67,
+          "y": 15.78
         },
         "bore_out": {
-          "x": 88.66051,
-          "y": 63.519997
+          "x": 94.17,
+          "y": 64.76
         },
         "breath": {
-          "x": 88.66051,
+          "x": 94.17,
           "y": 4.0
         },
         "breath_h": {
-          "x": 64.21383,
-          "y": 15.16
+          "x": 76.77,
+          "y": 15.78
         },
         "breath_s": {
-          "x": 88.66051,
-          "y": 15.16
+          "x": 94.17,
+          "y": 15.78
         },
         "clip-0": {
-          "x": 88.66051,
+          "x": 95.65,
           "y": 9.58
         },
         "clip-0-2": {
-          "x": 120.54039,
-          "y": 9.58
+          "x": 128.35,
+          "y": 15.78
         },
         "clip-1": {
-          "x": 98.760506,
-          "y": 21.98
+          "x": 105.02,
+          "y": 22.6
         },
         "clip-1-2": {
-          "x": 147.6689,
+          "x": 155.84001,
           "y": 9.58
         },
         "clip-2": {
-          "x": 44.01383,
-          "y": 21.98
+          "x": 46.469997,
+          "y": 22.6
         },
         "dc": {
-          "x": 88.66051,
-          "y": 71.58
+          "x": 94.17,
+          "y": 72.200005
         },
         "dc_x1": {
-          "x": 77.15894,
-          "y": 67.86
+          "x": 81.24,
+          "y": 68.48
         },
         "dc_y1": {
-          "x": 98.760506,
-          "y": 71.58
+          "x": 104.27,
+          "y": 72.200005
+        },
+        "emb_h": {
+          "x": 82.72,
+          "y": 9.58
+        },
+        "emb_s": {
+          "x": 128.35,
+          "y": 9.58
         },
         "embouchure": {
-          "x": 145.79,
+          "x": 154.8,
           "y": 4.0
         },
         "excitation": {
-          "x": 88.66051,
-          "y": 34.999996,
-          "width": 26.077232
+          "x": 94.17,
+          "y": 35.62,
+          "width": 27.010002
         },
         "feedback": {
-          "x": 172.9185,
+          "x": 182.29001,
           "y": 4.0
         },
         "freq": {
-          "x": 44.01383,
+          "x": 46.469997,
           "y": 4.0
         },
         "jet": {
-          "x": 88.66051,
-          "y": 43.059998,
-          "width": 40.638474
+          "x": 94.17,
+          "y": 43.68,
+          "width": 45.169983
         },
         "jet_len": {
-          "x": 124.998985,
-          "y": 21.98
+          "x": 135.04,
+          "y": 22.6
         },
         "jet_nl": {
-          "x": 88.66051,
-          "y": 53.6
+          "x": 94.17,
+          "y": 54.22
         },
         "jx": {
-          "x": 88.66051,
-          "y": 46.78
+          "x": 94.17,
+          "y": 47.4
         },
         "lp": {
-          "x": 88.66051,
-          "y": 59.799995
+          "x": 94.17,
+          "y": 61.04
         },
         "lp_h": {
           "x": 20.0,
-          "y": 59.799995
+          "y": 61.04
         },
         "max-0": {
-          "x": 114.89899,
-          "y": 21.98
+          "x": 124.189995,
+          "y": 22.6
         },
         "max-0-2": {
-          "x": 44.01383,
+          "x": 46.469997,
           "y": 9.58
         },
         "max-1": {
-          "x": 88.66051,
-          "y": 21.98
+          "x": 94.17,
+          "y": 22.6
         },
         "mul-0": {
-          "x": 54.11383,
-          "y": 15.16
+          "x": 56.57,
+          "y": 15.78
         },
         "mul-0-2": {
-          "x": 110.44039,
+          "x": 117.5,
           "y": 4.0
         },
         "mul-1": {
-          "x": 44.01383,
-          "y": 15.16
+          "x": 46.469997,
+          "y": 15.78
         },
         "mul-1-2": {
-          "x": 88.66051,
-          "y": 49.879997
+          "x": 94.17,
+          "y": 50.5
         },
         "mul-2": {
-          "x": 88.66051,
-          "y": 78.4
+          "x": 94.17,
+          "y": 79.020004
         },
         "mul-2-2": {
-          "x": 144.8689,
-          "y": 15.16
+          "x": 153.04001,
+          "y": 15.78
         },
         "mul-3": {
           "x": 11.366666,
           "y": 9.58
         },
         "n0-15": {
-          "x": 113.23773,
-          "y": 26.939999
+          "x": 121.06999,
+          "y": 26.94
         },
         "n0-995": {
           "x": 11.366667,
           "y": 4.0
         },
         "noise-0": {
-          "x": 33.75445,
+          "x": 35.62,
           "y": 4.0
         },
         "noise_amt": {
-          "x": 120.54039,
+          "x": 128.35,
           "y": 4.0
         },
         "out": {
-          "x": 88.66051,
-          "y": 87.7
+          "x": 94.17,
+          "y": 88.32
         },
         "return": {
-          "x": 88.66051,
-          "y": 84.6
+          "x": 94.17,
+          "y": 85.22
         },
         "samplerate": {
-          "x": 79.6,
+          "x": 66.67,
           "y": 9.58
         },
         "sqrt-0": {
-          "x": 122.11496,
-          "y": 26.939999
+          "x": 130.87999,
+          "y": 26.94
         },
         "sqrt-1": {
-          "x": 88.66051,
-          "y": 26.939999
+          "x": 94.17,
+          "y": 26.94
         },
         "sub-0": {
-          "x": 88.66051,
-          "y": 67.86
+          "x": 94.17,
+          "y": 68.48
         },
         "tone": {
-          "x": 88.66051,
-          "y": 75.3
+          "x": 94.17,
+          "y": 75.920006
         },
         "turb": {
-          "x": 110.43774,
-          "y": 31.899998
+          "x": 116.88,
+          "y": 32.52,
+          "width": 11.609993
         }
       },
       "cables": {
         "add-0-2:0->jet:0": {
           "segmented": true,
-          "y": 41.269997
+          "y": 41.89
         },
         "add-0:0->return:0": {
           "segmented": true,
-          "y": 83.84
+          "y": 84.46001
         },
         "air_noise:0->air_out:0": {
           "segmented": true,
-          "y": 29.589998
+          "y": 29.9
         },
         "air_noise:0->turb:0": {
           "segmented": true,
-          "y": 29.589998
+          "y": 29.9
         },
         "air_out:0->add-0:1": {
           "segmented": true,
-          "y": 50.67
+          "y": 59.97
         },
         "bore_fb:0->mul-0-2:0": {
           "segmented": true,
@@ -1176,27 +1211,27 @@
         },
         "bore_in:0->lp:0": {
           "segmented": true,
-          "y": 59.039997
+          "y": 59.25
         },
         "bore_len:0->bore_out:1": {
           "segmented": true,
-          "y": 21.009998
+          "y": 22.25
         },
         "bore_len:0->jet_len:0": {
           "segmented": true,
-          "y": 21.009998
+          "y": 22.25
         },
         "bore_out:0->bore_fb:0": {
           "segmented": true,
-          "y": 66.0
+          "y": 67.240005
         },
         "bore_out:0->dc_x1:0": {
           "segmented": true,
-          "y": 70.340004
+          "y": 70.96001
         },
         "bore_out:0->sub-0:0": {
           "segmented": true,
-          "y": 66.479996
+          "y": 67.41
         },
         "breath:0->clip-0:0": {
           "segmented": true,
@@ -1204,67 +1239,79 @@
         },
         "breath_h:0->breath_s:1": {
           "segmented": true,
-          "y": 18.95
+          "y": 18.330002
         },
         "breath_s:0->breath_h:0": {
           "segmented": true,
-          "y": 17.64
+          "y": 18.26
         },
         "breath_s:0->excitation:0": {
           "segmented": true,
-          "y": 19.980001
+          "y": 19.359999
         },
         "breath_s:0->max-0:0": {
           "segmented": true,
-          "y": 19.980001
+          "y": 19.359999
         },
         "breath_s:0->max-1:0": {
           "segmented": true,
-          "y": 19.980001
+          "y": 19.359999
         },
         "clip-0-2:0->jet_len:1": {
           "segmented": true,
-          "y": 15.33
+          "y": 20.6
         },
         "clip-0:0->breath_s:0": {
           "segmented": true,
-          "y": 13.16
+          "y": 13.469999
         },
         "clip-1-2:0->mul-2-2:1": {
           "segmented": true,
-          "y": 11.92
+          "y": 14.709999
         },
         "clip-1:0->air_noise:1": {
           "segmented": true,
-          "y": 25.87
+          "y": 26.180002
         },
         "clip-2:0->tone:1": {
           "segmented": true,
-          "y": 49.12
+          "y": 49.74
         },
         "dc:0->dc_y1:0": {
           "segmented": true,
-          "y": 74.060005
+          "y": 74.68001
         },
         "dc:0->tone:0": {
           "segmented": true,
-          "y": 74.23
+          "y": 74.850006
         },
         "dc_x1:0->sub-0:1": {
           "segmented": true,
-          "y": 69.79
+          "y": 70.41
         },
         "dc_y1:0->mul-3:1": {
           "segmented": true,
-          "y": 73.51
+          "y": 74.130005
         },
-        "embouchure:0->clip-0-2:0": {
+        "emb_h:0->emb_s:1": {
+          "segmented": true,
+          "y": 11.51
+        },
+        "emb_s:0->clip-0-2:0": {
+          "segmented": true,
+          "y": 12.23
+        },
+        "emb_s:0->emb_h:0": {
+          "segmented": true,
+          "y": 12.059999
+        },
+        "embouchure:0->emb_s:0": {
           "segmented": true,
           "y": 8.82
         },
         "excitation:0->add-0-2:0": {
           "segmented": true,
-          "y": 37.96
+          "y": 38.58
         },
         "feedback:0->clip-1-2:0": {
           "segmented": true,
@@ -1276,95 +1323,95 @@
         },
         "jet:0->jx:0": {
           "segmented": true,
-          "y": 45.71
+          "y": 46.33
         },
         "jet_len:0->jet:1": {
           "segmented": true,
-          "y": 35.704998
+          "y": 36.015
         },
         "jet_nl:0->bore_in:0": {
           "segmented": true,
-          "y": 55.94
+          "y": 56.56
         },
         "jx:0->jet_nl:0": {
           "segmented": true,
-          "y": 49.12
+          "y": 49.74
         },
         "jx:0->mul-1-2:0": {
           "segmented": true,
-          "y": 49.12
+          "y": 49.74
         },
         "jx:0->mul-1-2:1": {
           "segmented": true,
-          "y": 49.12
+          "y": 49.74
         },
         "jx:0->mul-1-2:2": {
           "segmented": true,
-          "y": 49.12
+          "y": 49.74
         },
         "lp:0->bore_out:0": {
           "segmented": true,
-          "y": 62.449997
+          "y": 63.690002
         },
         "lp:0->lp_h:0": {
           "segmented": true,
-          "y": 62.28
+          "y": 63.520004
         },
         "lp_h:0->lp:1": {
           "segmented": true,
-          "y": 61.729996
+          "y": 62.97
         },
         "max-0-2:0->bore_len:1": {
           "segmented": true,
-          "y": 14.4
+          "y": 15.429999
         },
         "max-0-2:0->mul-0:0": {
           "segmented": true,
-          "y": 14.4
+          "y": 15.429999
         },
         "max-0-2:0->mul-1:0": {
           "segmented": true,
-          "y": 14.4
+          "y": 15.429999
         },
         "max-0:0->sqrt-0:0": {
           "segmented": true,
-          "y": 25.25
+          "y": 25.560001
         },
         "max-1:0->sqrt-1:0": {
           "segmented": true,
-          "y": 24.63
+          "y": 24.94
         },
         "mul-0-2:0->add-0-2:1": {
           "segmented": true,
-          "y": 21.925
+          "y": 16.88
         },
         "mul-0:0->clip-1:0": {
           "segmented": true,
-          "y": 21.220001
+          "y": 21.84
         },
         "mul-1-2:0->jet_nl:1": {
           "segmented": true,
-          "y": 52.53
+          "y": 53.15
         },
         "mul-1:0->clip-2:0": {
           "segmented": true,
-          "y": 19.36
+          "y": 19.98
         },
         "mul-2-2:0->bore_in:1": {
           "segmented": true,
-          "y": 36.719997
+          "y": 37.34
         },
         "mul-2:0->add-0:0": {
           "segmented": true,
-          "y": 80.740005
+          "y": 81.36
         },
         "mul-3:0->dc:1": {
           "segmented": true,
-          "y": 41.989998
+          "y": 42.61
         },
         "n0-15:0->air_out:1": {
           "segmented": true,
-          "y": 30.21
+          "y": 30.52
         },
         "n0-995:0->mul-3:0": {
           "segmented": true,
@@ -1372,39 +1419,39 @@
         },
         "noise-0:0->air_noise:0": {
           "segmented": true,
-          "y": 10.68
+          "y": 10.369999
         },
         "noise_amt:0->turb:1": {
           "segmented": true,
-          "y": 16.57
+          "y": 19.98
         },
         "return:0->out:0": {
           "segmented": true,
-          "y": 86.94
+          "y": 87.56
         },
         "samplerate:0->bore_len:0": {
           "segmented": true,
-          "y": 13.16
+          "y": 13.469999
         },
         "sqrt-0:0->turb:2": {
           "segmented": true,
-          "y": 30.83
+          "y": 31.140001
         },
         "sqrt-1:0->air_out:2": {
           "segmented": true,
-          "y": 31.549997
+          "y": 28.87
         },
         "sub-0:0->dc:0": {
           "segmented": true,
-          "y": 70.51
+          "y": 71.130005
         },
         "tone:0->mul-2:0": {
           "segmented": true,
-          "y": 77.64
+          "y": 78.26001
         },
         "turb:0->excitation:1": {
           "segmented": true,
-          "y": 34.239998
+          "y": 34.86
         }
       }
     }
@@ -1555,16 +1602,16 @@
         }
       },
       {
-        "id": "value",
+        "id": "embouchure",
         "op": "param",
         "kind": "param",
-        "label": "param embouchure @min 0.1 @max 0.9 @default 0.7",
+        "label": "param embouchure @min 0.1 @max 0.9 @default 0.7 @mod true @mod-mode additive",
         "outputs": [
           "out"
         ],
         "param": {
           "name": "embouchure",
-          "modulatable": false
+          "modulatable": true
         }
       },
       {
@@ -2313,6 +2360,22 @@
         ]
       },
       {
+        "id": "mod#6",
+        "op": "mod",
+        "kind": "builtin",
+        "label": "mod",
+        "args": [
+          {
+            "kind": "symbol-ref",
+            "name": "embouchure"
+          }
+        ],
+        "outputs": [
+          "out"
+        ],
+        "synthesized": true
+      },
+      {
         "id": "flute-jet-waveguide-2",
         "op": "flute-jet-waveguide",
         "kind": "macro-instance",
@@ -2327,8 +2390,7 @@
             "name": "clip-2"
           },
           {
-            "kind": "symbol-ref",
-            "name": "value"
+            "kind": "connected"
           },
           {
             "kind": "symbol-ref",
@@ -2353,7 +2415,7 @@
         ]
       },
       {
-        "id": "mod#6",
+        "id": "mod#7",
         "op": "mod",
         "kind": "builtin",
         "label": "mod",
@@ -2369,7 +2431,7 @@
         "synthesized": true
       },
       {
-        "id": "mod#7",
+        "id": "mod#8",
         "op": "mod",
         "kind": "builtin",
         "label": "mod",
@@ -2418,7 +2480,7 @@
         ]
       },
       {
-        "id": "mod#8",
+        "id": "mod#9",
         "op": "mod",
         "kind": "builtin",
         "label": "mod",
@@ -2966,12 +3028,20 @@
         "presentation": "cable"
       },
       {
-        "fromNode": "value",
+        "fromNode": "embouchure",
+        "fromOutput": 0,
+        "toNode": "mod#6",
+        "toInput": 0,
+        "kind": "forward",
+        "presentation": "cable"
+      },
+      {
+        "fromNode": "mod#6",
         "fromOutput": 0,
         "toNode": "flute-jet-waveguide-2",
         "toInput": 2,
         "kind": "forward",
-        "presentation": "inline-raw-param"
+        "presentation": "inline-mod-param"
       },
       {
         "fromNode": "value-2",
@@ -2992,13 +3062,13 @@
       {
         "fromNode": "freq",
         "fromOutput": 0,
-        "toNode": "mod#6",
+        "toNode": "mod#7",
         "toInput": 0,
         "kind": "forward",
         "presentation": "cable"
       },
       {
-        "fromNode": "mod#6",
+        "fromNode": "mod#7",
         "fromOutput": 0,
         "toNode": "flute-body-bank-2",
         "toInput": 1,
@@ -3019,18 +3089,18 @@
         "toNode": "flute-body-bank-2",
         "toInput": 3,
         "kind": "forward",
-        "presentation": "cable"
+        "presentation": "inline-raw-param"
       },
       {
         "fromNode": "stretch",
         "fromOutput": 0,
-        "toNode": "mod#7",
+        "toNode": "mod#8",
         "toInput": 0,
         "kind": "forward",
         "presentation": "cable"
       },
       {
-        "fromNode": "mod#7",
+        "fromNode": "mod#8",
         "fromOutput": 0,
         "toNode": "flute-body-bank-2",
         "toInput": 4,
@@ -3056,13 +3126,13 @@
       {
         "fromNode": "gain",
         "fromOutput": 0,
-        "toNode": "mod#8",
+        "toNode": "mod#9",
         "toInput": 0,
         "kind": "forward",
         "presentation": "cable"
       },
       {
-        "fromNode": "mod#8",
+        "fromNode": "mod#9",
         "fromOutput": 0,
         "toNode": "clip#3",
         "toInput": 0,
@@ -4703,6 +4773,15 @@
               ]
             },
             {
+              "id": "emb_h",
+              "op": "make-history",
+              "kind": "history",
+              "label": "history",
+              "outputs": [
+                "out"
+              ]
+            },
+            {
               "id": "lp_h",
               "op": "make-history",
               "kind": "history",
@@ -4757,6 +4836,28 @@
               ]
             },
             {
+              "id": "emb_s",
+              "op": "mix",
+              "kind": "builtin",
+              "label": "mix emb_s",
+              "args": [
+                {
+                  "kind": "symbol-ref",
+                  "name": "embouchure"
+                },
+                {
+                  "kind": "connected"
+                },
+                {
+                  "kind": "literal",
+                  "value": "0.995"
+                }
+              ],
+              "outputs": [
+                "out"
+              ]
+            },
+            {
               "id": "clip-0-2",
               "op": "clip",
               "kind": "builtin",
@@ -4764,7 +4865,7 @@
               "args": [
                 {
                   "kind": "symbol-ref",
-                  "name": "embouchure"
+                  "name": "emb_s"
                 },
                 {
                   "kind": "literal",
@@ -5513,6 +5614,22 @@
             {
               "fromNode": "embouchure",
               "fromOutput": 0,
+              "toNode": "emb_s",
+              "toInput": 0,
+              "kind": "forward",
+              "presentation": "cable"
+            },
+            {
+              "fromNode": "emb_h",
+              "fromOutput": 0,
+              "toNode": "emb_s",
+              "toInput": 1,
+              "kind": "forward",
+              "presentation": "cable"
+            },
+            {
+              "fromNode": "emb_s",
+              "fromOutput": 0,
               "toNode": "clip-0-2",
               "toInput": 0,
               "kind": "forward",
@@ -5986,6 +6103,14 @@
               "fromNode": "dc",
               "fromOutput": 0,
               "toNode": "dc_y1",
+              "toInput": 0,
+              "kind": "feedback",
+              "presentation": "cable"
+            },
+            {
+              "fromNode": "emb_s",
+              "fromOutput": 0,
+              "toNode": "emb_h",
               "toInput": 0,
               "kind": "feedback",
               "presentation": "cable"

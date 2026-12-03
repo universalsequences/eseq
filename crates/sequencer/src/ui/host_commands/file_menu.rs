@@ -5,6 +5,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "project-new-request",
     "project-quit-confirmed",
     "app-quit-request",
+    "master-recording-started",
     "master-recording-saved",
     "reveal-path",
     "open-help",
@@ -13,7 +14,26 @@ pub(super) const COMMANDS: &[&str] = &[
     "settings-open",
     "midi-refresh",
     "midi-set-enabled",
+    "midi-send",
 ];
+
+/// The `:bytes` of a "midi-send" payload, flattened: numbers are bytes and a
+/// string is its characters (non-ASCII ones become `?`, so every text byte
+/// is a valid 7-bit SysEx data byte).
+fn midi_send_bytes(map: &HashMap<String, Rc<RefCell<Value>>>) -> Option<Vec<u8>> {
+    let Value::List(items) = &*map.get("bytes")?.borrow() else { return None; };
+    let mut bytes = Vec::new();
+    for item in items {
+        match &*item.borrow() {
+            Value::Number(n) if (0.0..=255.0).contains(n) && n.fract() == 0.0 => bytes.push(*n as u8),
+            Value::String(text) => {
+                bytes.extend(text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c as u8 } else { b'?' }))
+            }
+            _ => return None,
+        }
+    }
+    Some(bytes)
+}
 
 /// The Save / Save As / About modals are mounted in the step-panel buffers,
 /// and a modal only receives pointer input through the active tile.
@@ -179,6 +199,19 @@ pub(super) fn handle(
                 ctx.sessions.midi_commands.as_ref().ok_or("MIDI service is unavailable")?
                     .send(command).map_err(|e| e.to_string())?;
             }
+            "midi-send" => {
+                // Controller feedback (content/ui/midi-fm1.lisp): `:bytes` is a
+                // list of numbers and strings, a string standing for its ASCII
+                // bytes. Without a MIDI service (tests, a failed start) there
+                // is nothing to send to, as for a device that is not plugged in.
+                let Value::Map(ref map) = payload else { return Err("Missing MIDI message".into()); };
+                let device = map_string(map, "device").ok_or("Missing MIDI output name")?;
+                let bytes = midi_send_bytes(map).ok_or("MIDI bytes must be 0..255 numbers or strings")?;
+                if let Some(commands) = &ctx.sessions.midi_commands {
+                    commands.send(sequencer::midi_input::service::Command::Send { device, bytes })
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             "project-save-open" => {
                 let (mode, then) = match payload {
                     Value::Map(ref map) => (
@@ -223,6 +256,11 @@ pub(super) fn handle(
                     .runtime_mut()
                     .eval_str("(eseq.file-dialogs/open-unsaved-prompt)")
                     .map_err(|e| format!("{e:?}"))?;
+            }
+            // A take began: its file is named for the project it is played
+            // from.
+            "master-recording-started" => {
+                app.master_recorder.set_take_project(app.current_project_name.clone());
             }
             // The WAV transport button finished a take: keep the toast up
             // until dismissed, with a link to the file.

@@ -120,6 +120,9 @@ pub struct PatternState {
     pub instrument_run_modes: Vec<AtomicU32>,
     pub track_sound_state: Mutex<Vec<TrackSoundState>>,
     pub rack_tracks: RevisionedMutex<Vec<Option<RackTrackSnapshot>>>,
+    /// Per-track pre-instrument sequencer device chains
+    /// (`docs/sequencer-devices-spec.md`).
+    pub sequencer_slots: RevisionedMutex<Vec<Vec<SequencerSlotSnapshot>>>,
     pub process_chains: Mutex<Vec<crate::process::TrackProcessChain>>,
     /// Per-track roster of user-added process slots (eseq-53y7): the
     /// scene-INDEPENDENT structure half of a track's own process chain.
@@ -861,6 +864,26 @@ impl SequencerState {
     }
 }
 
+/// Resolved parameter destination for a live trigless lock hold displayed on
+/// instrument, audio FX, rack slot, and rack macro knobs during playback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LiveLockTarget {
+    Instrument { track: usize, param_idx: usize },
+    Effect { track: usize, slot: usize, param_idx: usize },
+    RackMacro { track: usize, macro_idx: usize },
+    RackSlotInstrument { track: usize, slot: usize, param_idx: usize },
+}
+
+/// One resolved parameter lock hold in the scheduler's absolute sample clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveLockEntry {
+    pub owner_id: u64,
+    pub target: LiveLockTarget,
+    pub value: f32,
+    pub engage_sample: u64,
+    pub release_sample: u64,
+}
+
 pub struct SequencerState {
     pub(crate) live_instrument_params: crate::audio::live_params::LiveInstrumentParams,
     pub note_audition: crate::scheduler::audition::AuditionMailbox,
@@ -887,6 +910,9 @@ pub struct SequencerState {
     /// and of the outgoing snapshot back to a non-realtime thread that frees it
     /// (bead eseq-sj01). The audio thread never touches `scheduler_snapshot`.
     pub(super) snapshot_handoff: SchedulerSnapshotHandoff,
+    /// Lock-free control -> audio handoff for compiled pre-instrument sequencer
+    /// runtimes (`docs/sequencer-devices-spec.md`).
+    pub(super) sequencer_runtime_handoff: crate::audio::sequencer_stage::SequencerRuntimeHandoff,
     /// Depth of the active `publish coalescing` scopes. While non-zero,
     /// `publish_scheduler_snapshot` records the intent in
     /// `pending_coalesced_publish` instead of capturing, and the scope's exit
@@ -1044,6 +1070,12 @@ pub struct SequencerState {
     /// Shares the version counter above so one UI gate covers both feeds.
     pub(super) process_effective_sends:
         Mutex<HashMap<(usize, u64), crate::process::ProcessEffectiveSend>>,
+    /// Audio-clock mirror of active/upcoming trigless lock holds from parallel
+    /// p-lock sequencers (`cascade`, `phasor`, `cells`, `wake`, etc.), so
+    /// instrument, audio FX, rack slot, and rack macro knobs visibly animate
+    /// to their locked values during playback.
+    pub(super) live_lock_holds: Mutex<Vec<LiveLockEntry>>,
+    pub(super) has_live_lock_holds: AtomicBool,
     pub(super) scratch_effect_descriptors: Mutex<Vec<Vec<EffectDescriptor>>>,
     pub(super) scratch_instrument_descriptors: Mutex<Vec<EffectDescriptor>>,
     /// Instrument descriptors by engine id (the UI's engine registry), so the
@@ -1090,13 +1122,6 @@ pub struct SequencerState {
     /// "playing" while the lane is actually playing a take. Transient
     /// transport state; never serialized. Bit `t` = track `t`.
     pub(super) song_take_lane_mask: AtomicU64,
-    /// True while the user is standing in the ARRANGEMENT view (track-sound
-    /// spec §2.2.2). Ownership of a lane's sound is view-keyed, and the
-    /// state-side consumers (save-back masks, the stop resync,
-    /// `mirror_device_pattern_id`) cannot see the `App` — so the App mirrors
-    /// its `arrangement_view_visible` here on every view switch. Control-side
-    /// intent, not transport state; never serialized.
-    pub(super) arrangement_context: AtomicBool,
     /// Tracks whose live device state is on loan to a sound binding (takes
     /// spec 16.2): the mirror shows a take's or a track clip's frozen
     /// devices instead of the effective scene pattern's. Any session

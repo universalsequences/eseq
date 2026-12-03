@@ -1,6 +1,9 @@
 ;; Built-in effect panel shell, enable controls, and instrument header controls.
 (module eseq.effects.effect-panels)
 
+(import eseq.kinds :refer (song))
+(import eseq.view-kit :refer (color-rgba nothing))
+(import eseq.effects.devices :as dv)
 (import eseq.effects.state :as st :refer (effect-mods instrument-view))
 (import eseq.effects.param-controls :as pc)
 (import eseq.effects.drag-drop :as dd)
@@ -199,6 +202,7 @@
       (do
         (eseq.macro-state/clear-mapping-arm)
         (eseq.effects.param-controls/process-map-clear)
+        (eseq.effects.param-controls/plock-map-clear!)
         (eseq.macro-state/rack-clear-mapping-arm)))
     (set! instrument-view.mods-open (not instrument-view.mods-open))))
 
@@ -206,23 +210,41 @@
   (instrument-header-tab-button "mods" (and (= instrument-view.tab 0) instrument-view.mods-open) 4.0
     (lambda (info) (instrument-toggle-mods-view))))
 
-;; Sound-binding badge (takes spec 16.6): which source the panel below is
-;; actually showing and editing — `Take 2 - bars 1-3` vs `Pattern 2 (scene)`.
-;; Rides inside the existing header row so the panel's tuned height is
-;; unchanged, and collapses to nothing when the track has no binding.
+;; Sound-binding badge (track-sound spec §2.10): Apple-esque dark-tinted pill
+;; with color-tinted foreground and hairline border using the bound sound's
+;; palette color. Clicking opens the Sound Palette on that track; when a
+;; timeline clip is explicitly bound (Rule 1), a matching `×` pill clears the
+;; selection back to the track's active sound.
+(def sound-pill (key text padding padding-h bg border fg on-click)
+  (box :key key
+    :height 0.7 :padding padding :padding-h padding-h :v-align :center :h-align :center
+    :corner-radius 5
+    :background-color bg
+    :border-width 0.5
+    :border-color border
+    :on-click on-click
+    (label text :height 0.7 :font-size 8 :v-align :center :color fg :bg :transparent)))
+
 (def instrument-sound-binding-badge (inst)
-  (let ((binding (get inst :sound-binding)))
-    (if (= binding nil)
-      (box :width 0 :height 0 :bg :transparent)
-      ;; Clicking the badge opens the sound palette on this track's binding
-      ;; (takes spec 17.6). The badge text itself rides the `inst` map -- a
-      ;; panel-scope SEQ.* read here would break the *fx* buffer.
-      ;; seq-sound-palette-open is a Rust native (src/ui/natives.rs).
-      (box :key (str "sound-binding-badge-" (get inst :track))
-        :bg :transparent
-        :on-click |x y r| (seq-sound-palette-open (get inst :track))
-        (label (str "> " binding)
-          :font-size 9 :color :dim :bg :transparent)))))
+  (let ((d (if (= (get inst :rack-slot) nil) (dv/inst-device inst) nil))
+        (track (get inst :track)))
+    (if (or (= d nil) (= d.sound-binding ""))
+      (nothing)
+      ;; The host always publishes a tint (its fallback when uncolored).
+      (let ((tint d.sound-binding-color)
+            (bound-clip (and song.bound-clip (= song.bound-clip.track.index track)))
+            (bg (color-rgba tint (if bound-clip 0.22 0.14)))
+            (border (color-rgba tint (if bound-clip 0.45 0.30)))
+            (fg (color-rgba tint 0.96)))
+        (h-stack :key (str "sound-binding-badge-" track)
+          :debug-name "instrument-sound-binding-badge"
+          :height 0.7 :gap 0.18 :align :center
+          (sound-pill (str "sound-binding-chip-" track) (substring d.sound-binding 0 24)
+            0.3 0.42 bg border fg |x y r| (seq-sound-palette-open track))
+          (if bound-clip
+            (sound-pill (str "sound-binding-clear-" track) "×"
+              0 0.28 bg border fg |x y r| (set! song.bound-clip nil))
+            (nothing)))))))
 
 (def instrument-keys-button ()
   (instrument-header-tab-button "keys" (= instrument-view.tab 1) 4.0
@@ -252,6 +274,7 @@
       (do
         (ms/clear-mapping-arm)
         (pc/process-map-clear)
+        (pc/plock-map-clear!)
         (ms/rack-clear-mapping-arm)
         (set! effect-mods.open true)
         (set! effect-mods.chain chain)

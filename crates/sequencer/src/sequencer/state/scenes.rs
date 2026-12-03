@@ -249,6 +249,21 @@ impl TrackPatternPool {
         };
         let (seq, patch, mix) = data.split();
         let sound = stored.sound;
+        self.store_seq(id, seq);
+        self.sounds.patches.insert(sound.patch, Arc::new(patch));
+        self.sounds.mixes.insert(sound.mix, Arc::new(mix));
+        true
+    }
+
+    /// Replace only the sequence half of a stored pattern, leaving its
+    /// Patch/Mix entities untouched (track-sound spec §2.10: sequence saves
+    /// target the cell pattern while device/mix saves target the track's
+    /// active sound).
+    pub fn store_seq(&mut self, id: PatternId, seq: TrackPatternSeq) -> bool {
+        let Some(stored) = self.patterns.get_mut(&id) else {
+            return false;
+        };
+        let sound = stored.sound;
         // A full replacement need not clone the outgoing sequence just to
         // discard it when a history snapshot shares this stored pattern.
         if let Some(stored) = Arc::get_mut(stored) {
@@ -256,8 +271,6 @@ impl TrackPatternPool {
         } else {
             *stored = Arc::new(StoredPattern { seq, sound });
         }
-        self.sounds.patches.insert(sound.patch, Arc::new(patch));
-        self.sounds.mixes.insert(sound.mix, Arc::new(mix));
         true
     }
 
@@ -779,6 +792,37 @@ impl ProjectScenes {
         self.track_sounds.get(track).copied().flatten()
     }
 
+    /// The track sound carrier composed (the device half the mirror loads
+    /// for a lane rules 1/2 do not claim, track-sound spec §2.10).
+    pub fn track_sound_data(&self, track: usize) -> Option<TrackPatternData> {
+        let id = self.track_sound_pattern(track)?;
+        self.track_pools.get(track)?.get(id)
+    }
+
+    /// Whether the track sound carrier holds a different sound than the
+    /// lane's effective pattern (or the lane has none): only then does a
+    /// restore that already installed the effective pattern's device half
+    /// need to install the carrier's on top.
+    pub fn track_sound_diverges_from_effective(&self, track: usize) -> bool {
+        let effective = self
+            .effective_pattern_id(track)
+            .and_then(|id| self.track_pools.get(track)?.refs(id));
+        effective.is_none() || effective != self.track_sound_refs(track)
+    }
+
+    /// The pattern that names track's active sound (track-sound spec §2.10):
+    /// the effective cell when the carrier shares its sound (the usual case),
+    /// else the carrier, else the effective cell. Preferring the cell gives
+    /// edits and history a pattern id that a later launch never repoints —
+    /// the carrier is repointed to the launched scene's sound.
+    pub fn active_sound_pattern(&self, track: usize) -> Option<PatternId> {
+        let effective = self.effective_pattern_id(track);
+        if effective.is_some() && !self.track_sound_diverges_from_effective(track) {
+            return effective;
+        }
+        self.track_sound_pattern(track).or(effective)
+    }
+
     /// The track sound's `(patch_ref, mix_ref)` pair.
     pub fn track_sound_refs(&self, track: usize) -> Option<SoundRefs> {
         let id = self.track_sound_pattern(track)?;
@@ -817,24 +861,27 @@ impl ProjectScenes {
         pool.sounds.resolves(refs) && pool.patterns.values().any(|stored| stored.sound != refs)
     }
 
-    /// Seed one track's sound (track-sound spec §2.6): clone (fork) the refs
-    /// of the first resolving cell — scene-0-first scan — else fork the
-    /// newest take's sound (the takes-only workflow this feature exists for:
-    /// a default Patch would carry an empty device chain while the takes
-    /// hold the sound the user actually hears), else mint a fresh default
-    /// Patch/Mix. Always a fork, never an alias — edits to the track sound
-    /// must not retune the seeding cell or take. Replaces any existing
-    /// entry.
+    /// Seed one track's active sound (track-sound spec §2.10): SHARE the refs
+    /// of the current scene's cell (or first resolving cell, scene-0-first
+    /// scan), else the newest take's sound, else mint a fresh default
+    /// Patch/Mix. Sharing by default means a brand-new track has ONE sound
+    /// across Session and Arrangement — never a hidden second stock copy that
+    /// surprises the user on view switch. Replaces any existing entry.
     pub fn seed_track_sound(&mut self, track: usize) -> Option<PatternId> {
         if track >= self.track_pools.len() {
             return None;
         }
-        let source_refs = self
+        let current_cell_refs = self
             .scenes
-            .iter()
-            .find_map(|scene| {
-                let id = scene.cells.get(track).copied().flatten()?;
-                self.track_pools.get(track)?.refs(id)
+            .get(self.current_scene)
+            .and_then(|scene| scene.cells.get(track).copied().flatten())
+            .and_then(|id| self.track_pools.get(track)?.refs(id));
+        let source_refs = current_cell_refs
+            .or_else(|| {
+                self.scenes.iter().find_map(|scene| {
+                    let id = scene.cells.get(track).copied().flatten()?;
+                    self.track_pools.get(track)?.refs(id)
+                })
             })
             .or_else(|| {
                 self.take_pools
@@ -846,15 +893,76 @@ impl ProjectScenes {
             });
         let pool = &mut self.track_pools[track];
         let sound = match source_refs {
-            Some(refs) => pool.sounds.fork(refs),
+            Some(refs) => refs,
             None => pool.sounds.insert(Patch::new_default(), Mix::default()),
         };
-        let id = pool.insert_bare_sound_pattern(sound)?;
+        self.install_track_sound_carrier(track, sound)
+    }
+
+    /// Mint a bare carrier pattern holding `refs` and make it `track`'s
+    /// track sound.
+    fn install_track_sound_carrier(&mut self, track: usize, refs: SoundRefs) -> Option<PatternId> {
+        let id = self.track_pools.get_mut(track)?.insert_bare_sound_pattern(refs)?;
         while self.track_sounds.len() <= track {
             self.track_sounds.push(None);
         }
         self.track_sounds[track] = Some(id);
         Some(id)
+    }
+
+    /// Point `track`'s active sound carrier at `refs` (track-sound spec §2.10).
+    /// Creates the carrier if missing. Returns whether the refs moved.
+    pub fn set_track_sound_refs(&mut self, track: usize, refs: SoundRefs) -> bool {
+        let carrier = self.track_sound_pattern(track);
+        let Some(pool) = self.track_pools.get_mut(track) else {
+            return false;
+        };
+        if !pool.sounds.resolves(refs) {
+            return false;
+        }
+        match carrier {
+            Some(id) if pool.contains(id) => pool.relink_sound(id, refs),
+            _ => self.install_track_sound_carrier(track, refs).is_some(),
+        }
+    }
+
+    /// Sync `track`'s active sound to its current effective scene/override
+    /// sound (called on explicit scene create and scene/pattern launches —
+    /// never on transport stop resync or view switches, spec §2.10).
+    pub fn sync_track_sound_to_effective(&mut self, track: usize) -> bool {
+        let Some(refs) = self.effective_sound_refs(track) else {
+            return false;
+        };
+        self.set_track_sound_refs(track, refs)
+    }
+
+    /// Legacy load (files below v22, track-sound spec §2.10): point each
+    /// track's active sound at its current effective pattern's sound, so a
+    /// project whose track sounds were dormant outside the arrangement view
+    /// opens with the sound its Session cells hold. Lanes with no resolving
+    /// pattern keep their saved track sound. The old carrier's entities stay
+    /// in the pool. Returns how many tracks moved.
+    pub fn adopt_effective_pattern_sounds(&mut self) -> usize {
+        let mut moved = 0;
+        for track in 0..self.track_pools.len() {
+            let Some(refs) = self
+                .effective_pattern_id(track)
+                .and_then(|id| self.track_pools.get(track)?.refs(id))
+            else {
+                continue;
+            };
+            if self.set_track_sound_refs(track, refs) {
+                moved += 1;
+            }
+        }
+        moved
+    }
+
+    /// Sync every track's active sound to its effective scene/override sound.
+    pub fn sync_all_track_sounds_to_effective(&mut self) {
+        for track in 0..self.track_pools.len() {
+            self.sync_track_sound_to_effective(track);
+        }
     }
 
     /// Repair pass: every track holds a resolving track sound. Missing or
@@ -983,14 +1091,11 @@ impl ProjectScenes {
     /// latched lane's mirror is the performer's clip — its device deltas
     /// must not leak into the track sound.
     ///
-    /// `track_owned_mask` (the other subset of `stale_mask`) marks lanes whose
-    /// sound the TRACK owns (track-sound spec §2.2.2, rev 4): arrangement
-    /// context, rules 1/2 unclaimed. Their mirror IS the track sound — a
-    /// resolving cell there is inert-but-visible — so the device half persists
-    /// into the TRACK SOUND and the cell's own entities stay untouched. In Seq
-    /// context the mask is empty and every lane saves to its cell, exactly as
-    /// rev 1. The view flag lives on `SequencerState`, which is why it arrives
-    /// as a mask.
+    /// `track_owned_mask` marks lanes whose sound the track's active sound
+    /// owns (track-sound spec §2.10, in either view): every lane rules 1/2
+    /// do not claim. Their save splits: the sequence half lands on the
+    /// resolved cell (when installed), the device half on the track sound —
+    /// which shares the cell's entities unless the user forked it.
     pub fn save_scene_snapshot_masked(
         &mut self,
         scene_idx: usize,
@@ -1106,9 +1211,9 @@ impl ProjectScenes {
             let latched = track < 64 && latched_mask >> track & 1 == 1;
             let track_owned = track < 64 && track_owned_mask >> track & 1 == 1;
             let pinned = self.track_overrides.get(track).copied().flatten().is_some();
-            // A track-owned lane never reaches a cell (§2.2.2): its mirror is
-            // the track sound, whatever cells happen to exist. Otherwise:
-            // a stale lane holds foreign content — its cell is not what the
+            // A track-owned lane saves split (below): only its sequence half
+            // reaches the cell, its device half goes to the track sound.
+            // Otherwise: a stale lane holds foreign content — its cell is not what the
             // live grid is showing, so the save-back must never clone the
             // mirror over the pattern the cell really points at. A track
             // override pins the lane's own pattern id, so that write is a
@@ -1122,20 +1227,26 @@ impl ProjectScenes {
                     continue;
                 }
             }
-            // Sticky bare lane (track-sound spec §2.3) and — rev 4, §2.2.2 —
-            // the track-owned lane whose cell still resolves: never mint a
-            // cell from leftover live content (the ghost-step resurrection,
-            // spec §1.2), and never write the uninstalled cell's entities.
-            // The live mirror's device/mixer state on such a lane belongs to
-            // the TRACK SOUND, so persist it there instead of dropping the
-            // user's edits. A latched lane's mirror is the performer's clip,
-            // not the track's own sound — skip it. A cell holding a dangling
-            // pattern id is ambiguous, not bare — skip it too.
+            // View-independent split save-back (track-sound spec §2.10):
+            // - Sequence half (`seq`) persists into `resolved` whenever the
+            //   live grid holds `resolved`'s steps (`installed`), never
+            //   minting a ghost cell on a bare lane.
+            // - Device/mix half (`patch`, `mix`) persists into `track_sounds`
+            //   (the track's active sound), skipping borrowed/latched lanes
+            //   and dangling cells. When `track_sounds` shares refs with
+            //   `resolved` (the common case), both stay converged; when
+            //   explicitly forked, `resolved`'s own sound stays untouched.
             let composed_cell = match rack_cells.get(track).copied() {
                 Some(Some(cell)) => cell,
                 _ => scene.cells.get(track).copied().flatten(),
             };
             let cell_dangling = resolved.is_none() && composed_cell.is_some();
+            let (seq, patch, mix) = data.split();
+            if track_owned {
+                if let Some(id) = resolved.filter(|_| installed) {
+                    self.track_pools[track].store_seq(id, seq);
+                }
+            }
             if latched || cell_dangling || (!track_owned && resolved.is_some()) {
                 continue;
             }
@@ -1146,7 +1257,6 @@ impl ProjectScenes {
                 .flatten()
                 .and_then(|id| self.track_pools[track].refs(id))
             {
-                let (_seq, patch, mix) = data.split();
                 let sounds = &mut self.track_pools[track].sounds;
                 sounds.patches.insert(refs.patch, Arc::new(patch));
                 sounds.mixes.insert(refs.mix, Arc::new(mix));
@@ -1758,6 +1868,9 @@ impl ProjectScenes {
         self.banks[bank_index].len += 1;
         self.current_scene = scene_idx;
         self.track_overrides.fill(None);
+        // Creating and entering a new scene updates every track's active sound
+        // to the new scene's freshly forked variation (§2.10).
+        self.sync_all_track_sounds_to_effective();
         Ok(scene_idx)
     }
 

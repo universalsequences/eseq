@@ -1,0 +1,12 @@
+{
+  "name": "alez/spore",
+  "version": "0.1.0",
+  "entry": "alez.spore.kind",
+  "tags": ["modulation", "controllers"],
+  "kinds": [
+    {
+      "name": "spore",
+      "module": "alez.spore.kind"
+    }
+  ]
+}

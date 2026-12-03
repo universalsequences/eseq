@@ -163,6 +163,8 @@ fn same_structure(a: &Macro, b: &Macro) -> bool {
         && a.key == b.key
         && a.name == b.name
         && a.kind == b.kind
+        && a.owner_instance_id == b.owner_instance_id
+        && a.scene_slot == b.scene_slot
         && a.mappings == b.mappings
 }
 
@@ -319,6 +321,16 @@ impl HostKinds {
             pusher.push(id, f::MACRO_MID, number(definition.id));
             let key = definition.key.clone().unwrap_or_default();
             pusher.push(id, f::MACRO_KEY, Value::String(key));
+            pusher.push(
+                id,
+                f::MACRO_OWNER_INSTANCE,
+                number(definition.owner_instance_id.map_or(-1.0, |owner| owner as f64)),
+            );
+            pusher.push(
+                id,
+                f::MACRO_SCENE_SLOT,
+                Value::String(definition.scene_slot.clone().unwrap_or_default()),
+            );
             pusher.push(id, f::MACRO_NAME, Value::String(definition.name.clone()));
             let (kind, scene) = match &definition.kind {
                 MacroKind::Mapped => ("mapped", None),
@@ -471,7 +483,8 @@ impl HostKinds {
                                 },
                                 *param_index,
                             )),
-                            RackMacroTarget::SlotParam { .. } => None,
+                            RackMacroTarget::SlotParam { .. }
+                            | RackMacroTarget::SequencerParam { .. } => None,
                         };
                         MappingModel {
                             target: device
@@ -578,13 +591,26 @@ fn rack_macro_field(
     key: FieldKey,
 ) -> Option<Value> {
     let lock_at = |step: usize| rack_macro.plocks.get(step).copied().flatten();
+    let macro_idx = rack_macro.id.index();
+    let live_lock = || {
+        live::live_lock_value(
+            sources,
+            shared,
+            track,
+            sequencer::sequencer::LiveLockTarget::RackMacro { track, macro_idx },
+        )
+    };
     Some(match key {
         f::RACK_MACRO_VALUE => {
             let state = &sources.state;
-            let macro_idx = rack_macro.id.index();
             let take = state.take_rack_macro_override.values_for_track(track)[macro_idx];
             let take =
                 take.or_else(|| sources.print_latch(track, PrintTarget::RackMacro { macro_idx }));
+            if take.is_none() {
+                if let Some(locked_value) = live_lock() {
+                    return Some(number(locked_value));
+                }
+            }
             let step = sources.plock_display_step(track);
             let overrides = &shared.borrow().macro_overrides;
             number(app::rack_macro_shown_value(
@@ -593,6 +619,9 @@ fn rack_macro_field(
         }
         f::RACK_MACRO_BASE => number(rack_macro.value),
         f::RACK_MACRO_LOCKED => {
+            if live_lock().is_some() {
+                return Some(Value::Bool(true));
+            }
             let step = sources.plock_display_step(track);
             Value::Bool(step.and_then(lock_at).is_some())
         }

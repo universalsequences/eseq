@@ -1,13 +1,13 @@
 //! Live device discovery and preferences. Only the worker touches MIDI drivers
 //! or disk; callbacks and lifecycle changes share one ordered event stream.
 use super::{parse_message, MidiInputEvent, MidiMessage, MidiNoteEvent, WakeFn, MAX_INPUT_PORTS};
-use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
+use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort, MidiOutput, MidiOutputConnection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 #[path = "service_run_loop.rs"]
@@ -41,6 +41,10 @@ pub enum Event {
 pub enum Command {
     Refresh,
     SetEnabled { id: String, enabled: bool },
+    /// Raw bytes (one complete message, SysEx included) to the output named
+    /// `device`: controller feedback such as LEDs and displays. Dropped when
+    /// no output has that name.
+    Send { device: String, bytes: Vec<u8> },
     Stop,
 }
 
@@ -377,6 +381,65 @@ impl<D: Driver> Manager<D> {
     }
 }
 
+/// Feedback outputs, opened by exact driver name on the first send and kept
+/// until a send fails or the port leaves the system (its handle does not
+/// survive a replug).
+#[derive(Default)]
+struct Outputs {
+    open: BTreeMap<String, MidiOutputConnection>,
+}
+
+impl Outputs {
+    fn send(&mut self, device: &str, bytes: &[u8]) {
+        if !self.open.contains_key(device) {
+            let Some(connection) = Self::connect(device) else {
+                return;
+            };
+            self.open.insert(device.to_string(), connection);
+        }
+        if self.open.get_mut(device).is_some_and(|c| c.send(bytes).is_err()) {
+            self.open.remove(device);
+        }
+    }
+
+    fn connect(device: &str) -> Option<MidiOutputConnection> {
+        let output = MidiOutput::new("eseq-midi-output").ok()?;
+        let port = output
+            .ports()
+            .into_iter()
+            .find(|port| output.port_name(port).is_ok_and(|name| name == device))?;
+        output.connect(&port, "eseq-midi-output").ok()
+    }
+
+    /// Drops the outputs whose port has left the system. Presence is read from
+    /// the output ports, not the input scan: a controller's output port need
+    /// not share its input's name.
+    fn retain_present(&mut self) {
+        if self.open.is_empty() {
+            return;
+        }
+        let present = MidiOutput::new("eseq-midi-output").ok().map(|output| {
+            output.ports().iter().filter_map(|port| output.port_name(port).ok()).collect::<Vec<_>>()
+        });
+        for name in departed_outputs(self.open.keys(), present.as_deref()) {
+            self.open.remove(&name);
+        }
+    }
+}
+
+/// The open outputs that are no longer among the system's output ports. With
+/// no port list (the backend could not be reached) nothing is dropped: a dead
+/// handle still closes on its next failed send.
+fn departed_outputs<'a>(
+    open: impl Iterator<Item = &'a String>,
+    present: Option<&[String]>,
+) -> Vec<String> {
+    let Some(present) = present else {
+        return Vec::new();
+    };
+    open.filter(|name| !present.contains(name)).cloned().collect()
+}
+
 /// midir's ALSA backend exposes client:port addresses, which can be assigned
 /// to unrelated devices on a later launch. Never persist those addresses.
 pub fn persistent_device_ids() -> bool {
@@ -422,12 +485,22 @@ impl Service {
                     persistent_device_ids(),
                 );
                 let mut previous = None;
+                let mut outputs = Outputs::default();
+                // A stream of sends (a playhead, eight a second) must neither
+                // enumerate the ports for every message nor starve the scan.
+                let mut scanned: Option<Instant> = None;
+                let mut sent = false;
                 loop {
-                    manager.scan();
-                    if previous.as_ref() != Some(&manager.snapshot) {
-                        sink.send(Event::Snapshot(manager.snapshot.clone()));
-                        previous = Some(manager.snapshot.clone());
+                    if !sent || scanned.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                        manager.scan();
+                        scanned = Some(Instant::now());
+                        outputs.retain_present();
+                        if previous.as_ref() != Some(&manager.snapshot) {
+                            sink.send(Event::Snapshot(manager.snapshot.clone()));
+                            previous = Some(manager.snapshot.clone());
+                        }
                     }
+                    sent = false;
                     #[cfg(target_os = "macos")]
                     let command = native_loop.recv_timeout(&command_rx, Duration::from_secs(1));
                     #[cfg(not(target_os = "macos"))]
@@ -436,6 +509,10 @@ impl Service {
                         Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Ok(Command::SetEnabled { id, enabled }) => {
                             manager.set_enabled(&id, enabled, &path)
+                        }
+                        Ok(Command::Send { device, bytes }) => {
+                            outputs.send(&device, &bytes);
+                            sent = true;
                         }
                         Ok(Command::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
@@ -778,5 +855,15 @@ mod tests {
             });
             assert!(source.0.wait().unwrap().success());
         }
+    }
+
+    #[test]
+    fn an_output_is_kept_while_its_own_port_is_present() {
+        let open = ["FM-1 Out".to_string(), "Gone".to_string()];
+        // Kept by its output port, whatever the inputs are called.
+        let present = ["FM-1 Out".to_string(), "Other".to_string()];
+        assert_eq!(departed_outputs(open.iter(), Some(&present)), vec!["Gone".to_string()]);
+        // An unreachable backend drops nothing.
+        assert!(departed_outputs(open.iter(), None).is_empty());
     }
 }

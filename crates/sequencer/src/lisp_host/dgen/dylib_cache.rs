@@ -354,6 +354,60 @@ impl DylibCacheManager {
         }
     }
 
+    /// Ensure a compiled, audited artifact exists on disk for this source
+    /// without leasing or dlopen'ing it. Safe to call concurrently from
+    /// background worker threads; participates in the same per-key in-flight
+    /// coordination as [`Self::acquire`].
+    ///
+    /// Returns `Ok(true)` if this call compiled a fresh artifact, or
+    /// `Ok(false)` if a valid artifact was already cached (or published by a
+    /// concurrent leader).
+    pub fn warm(
+        &self,
+        kind: DGenCompileKind,
+        origin: DGenSourceOrigin,
+        source: &str,
+        sample_rate: u32,
+        asset_base: Option<&Path>,
+    ) -> Result<bool, String> {
+        let request = build_request(kind, origin, source, sample_rate, asset_base)?;
+
+        loop {
+            if self.has_valid_cached_artifact(&request)? {
+                return Ok(false);
+            }
+            match self.begin_compile_turn(&request.key)? {
+                CompileTurn::Leader(_guard) => {
+                    if self.has_valid_cached_artifact(&request)? {
+                        return Ok(false);
+                    }
+                    let _ = self.compile_artifact_to_disk(&request, asset_base)?;
+                    return Ok(true);
+                }
+                CompileTurn::Waiter(latch) => {
+                    latch.wait_done();
+                }
+            }
+        }
+    }
+
+    fn has_valid_cached_artifact(&self, request: &CacheRequest) -> Result<bool, String> {
+        let artifact_dirs = self.artifact_dirs(&request.key)?;
+        for artifact_dir in artifact_dirs {
+            match metadata_matches(&artifact_dir, request) {
+                Ok(true) => return Ok(true),
+                Ok(false) => continue,
+                Err(error) => {
+                    eprintln!(
+                        "[dgenlisp cache] ignoring cached artifact {}: {error}",
+                        artifact_dir.display()
+                    );
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn begin_compile_turn(&self, key: &str) -> Result<CompileTurn, String> {
         let mut inner = self
             .inner
@@ -523,6 +577,15 @@ impl DylibCacheManager {
         request: &CacheRequest,
         asset_base: Option<&Path>,
     ) -> Result<CompileResult, String> {
+        let artifact_dir = self.compile_artifact_to_disk(request, asset_base)?;
+        self.load_artifact(&artifact_dir)
+    }
+
+    fn compile_artifact_to_disk(
+        &self,
+        request: &CacheRequest,
+        asset_base: Option<&Path>,
+    ) -> Result<PathBuf, String> {
         let (artifact_id, staging_dir, _staging_lock, artifact_dir) =
             self.allocate_artifact_dirs(&request.key)?;
 
@@ -581,7 +644,7 @@ impl DylibCacheManager {
 
         std::fs::rename(&staging_dir, &artifact_dir)
             .map_err(|e| format!("commit dylib cache artifact: {e}"))?;
-        self.load_artifact(&artifact_dir)
+        Ok(artifact_dir)
     }
 
     fn load_artifact(&self, artifact_dir: &Path) -> Result<CompileResult, String> {
@@ -2568,6 +2631,151 @@ mod tests {
 
         assert_eq!(second_dir, first_dir);
         drop(second);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn warm_populates_cache_without_holding_lease_and_acquire_reuses_it() {
+        if !dgenlisp_tool_path().exists() {
+            eprintln!(
+                "skipping: DGenLisp tool not found at {:?}",
+                dgenlisp_tool_path()
+            );
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "eseq-dylib-cache-warm-test-{}-{}",
+            process_id(),
+            now_unix_ms()
+        ));
+        let source = r#"
+            (def input_l (in 1 @name Left))
+            (out (* input_l 0.5) 1 @name Left)
+        "#;
+        let manager = DylibCacheManager::new(root.clone());
+
+        let compiled_first = manager
+            .warm(
+                DGenCompileKind::Effect,
+                DGenSourceOrigin::Custom,
+                source,
+                44_100,
+                None,
+            )
+            .expect("first warm should compile");
+        assert!(compiled_first);
+        assert!(
+            manager.inner.lock().unwrap().live_leases.is_empty(),
+            "warm must not hold a live lease"
+        );
+
+        let compiled_second = manager
+            .warm(
+                DGenCompileKind::Effect,
+                DGenSourceOrigin::Custom,
+                source,
+                44_100,
+                None,
+            )
+            .expect("second warm should hit cache");
+        assert!(!compiled_second);
+
+        let request = build_request(
+            DGenCompileKind::Effect,
+            DGenSourceOrigin::Custom,
+            source,
+            44_100,
+            None,
+        )
+        .expect("build request");
+        let warmed_dirs = manager.artifact_dirs(&request.key).expect("artifact dirs");
+        assert_eq!(warmed_dirs.len(), 1);
+
+        let acquired = manager
+            .acquire(
+                DGenCompileKind::Effect,
+                DGenSourceOrigin::Custom,
+                source,
+                44_100,
+                None,
+            )
+            .expect("acquire after warm");
+        assert_eq!(
+            acquired
+                .lease
+                .as_ref()
+                .expect("lease")
+                .artifact_dir(),
+            warmed_dirs[0].as_path()
+        );
+        assert_eq!(
+            manager.artifact_dirs(&request.key).expect("artifact dirs after acquire").len(),
+            1,
+            "acquire should reuse the warmed artifact without compiling a second one"
+        );
+
+        drop(acquired);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn warm_concurrent_same_key_compiles_once() {
+        if !dgenlisp_tool_path().exists() {
+            eprintln!(
+                "skipping: DGenLisp tool not found at {:?}",
+                dgenlisp_tool_path()
+            );
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "eseq-dylib-cache-warm-concurrent-test-{}-{}",
+            process_id(),
+            now_unix_ms()
+        ));
+        let source = r#"
+            (def input_l (in 1 @name Left))
+            (out (* input_l 0.25) 1 @name Left)
+        "#;
+        let manager = DylibCacheManager::new(root.clone());
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let manager = manager.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                manager
+                    .warm(
+                        DGenCompileKind::Effect,
+                        DGenSourceOrigin::Custom,
+                        source,
+                        44_100,
+                        None,
+                    )
+                    .expect("concurrent warm")
+            }));
+        }
+
+        let compiled_count = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("worker join"))
+            .filter(|&compiled| compiled)
+            .count();
+        assert_eq!(compiled_count, 1);
+
+        let request = build_request(
+            DGenCompileKind::Effect,
+            DGenSourceOrigin::Custom,
+            source,
+            44_100,
+            None,
+        )
+        .expect("build request");
+        assert_eq!(
+            manager.artifact_dirs(&request.key).expect("artifact dirs").len(),
+            1
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

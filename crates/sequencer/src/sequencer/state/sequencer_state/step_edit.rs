@@ -39,6 +39,19 @@ impl SequencerState {
             chord_ids.push(self.pattern.chord_data[track].get_id(step, note_idx));
         }
 
+        let sequencer_plocks = self
+            .pattern
+            .sequencer_slots
+            .lock()
+            .unwrap()
+            .get(track)
+            .map(|slots| {
+                slots
+                    .iter()
+                    .map(|slot| capture_snapshot_slot_step_plocks(&slot.params, step))
+                    .collect()
+            })
+            .unwrap_or_default();
         let midi_fx_plocks = self.pattern.midi_fx_slots[track]
             .iter()
             .map(|slot| capture_live_slot_step_plocks(slot, step))
@@ -115,6 +128,7 @@ impl SequencerState {
                 .get(step)
                 .cloned()
                 .unwrap_or_default(),
+            sequencer_plocks,
             midi_fx_plocks,
             effect_plocks,
             instrument_plocks,
@@ -217,11 +231,30 @@ impl SequencerState {
                 .map(capture_track_params_snapshot)
                 .ok_or_else(|| "live track target no longer exists".to_string());
         }
-        scenes
+        let pool = scenes
             .track_pools
             .get(track)
-            .and_then(|pool| pool.get(pattern_id))
-            .map(|data| data.track_params.clone())
+            .ok_or_else(|| "Track Pattern target no longer exists".to_string())?;
+        // The mirror's device half IS this pattern (the track's active sound,
+        // track-sound spec §2.10): its sound/mixer fields are live, while the
+        // step-grid fields stay the stored ones — the live ones belong to the
+        // effective scene pattern. The read twin of
+        // `restore_pattern_track_params_no_publish`'s mirror-device branch;
+        // reads only the stored sequence params, never composes the pattern.
+        if self.mirror_device_pattern_id(track, &scenes) == Some(pattern_id) {
+            let params = &pool
+                .seq(pattern_id)
+                .ok_or_else(|| "Track Pattern target no longer exists".to_string())?
+                .params;
+            let mut merged = self.capture_live_track_params(track)?;
+            merged.num_steps = params.num_steps;
+            merged.timebase = params.timebase.clone();
+            merged.swing = params.swing;
+            merged.swing_resolution = params.swing_resolution;
+            return Ok(merged);
+        }
+        pool.get(pattern_id)
+            .map(|data| data.track_params)
             .ok_or_else(|| "Track Pattern target no longer exists".to_string())
     }
 
@@ -248,6 +281,8 @@ impl SequencerState {
     ) -> Result<bool, String> {
         let mut scenes = self.pattern.scenes.lock().unwrap();
         let is_effective = scenes.effective_pattern_id(track) == Some(pattern_id);
+        let is_mirror_device =
+            !is_effective && self.mirror_device_pattern_id(track, &scenes) == Some(pattern_id);
         let stored = scenes
             .track_pools
             .get_mut(track)
@@ -255,15 +290,22 @@ impl SequencerState {
         if !stored {
             return Err("Track Pattern target no longer exists".to_string());
         }
-        if is_effective {
+        if is_effective || is_mirror_device {
             let live = self
                 .pattern
                 .track_params
                 .get(track)
                 .ok_or_else(|| "live track target no longer exists".to_string())?;
-            restore_track_params_snapshot(live, snapshot);
+            if is_effective {
+                restore_track_params_snapshot(live, snapshot);
+            } else {
+                // The mirror's step grid belongs to the effective pattern.
+                let mut merged = snapshot.clone();
+                merged.keep_step_grid_of(&capture_track_params_snapshot(live));
+                restore_track_params_snapshot(live, &merged);
+            }
         }
-        Ok(is_effective)
+        Ok(is_effective || is_mirror_device)
     }
 
     pub(crate) fn capture_pattern_instrument_base_note_offset(
@@ -2091,6 +2133,15 @@ impl SequencerState {
                 .set(step, send.destination, send.amount);
         }
 
+        if let Some(seq_slots) = self.pattern.sequencer_slots.lock().unwrap().get_mut(track) {
+            for (slot_idx, slot) in seq_slots.iter_mut().enumerate() {
+                restore_snapshot_slot_step_plocks(
+                    &mut slot.params,
+                    step,
+                    snapshot.sequencer_plocks.get(slot_idx),
+                );
+            }
+        }
         for (slot_idx, slot) in self.pattern.midi_fx_slots[track].iter().enumerate() {
             restore_live_slot_step_plocks(slot, step, snapshot.midi_fx_plocks.get(slot_idx));
         }

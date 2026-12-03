@@ -70,17 +70,20 @@ unsafe extern "C" fn mod_in_clip_process(
     state: *mut c_void,
     _buffers: *mut c_void,
 ) {
-    // Mod input roles (docs/mod-input-roles-spec.md): an armed track's clips
-    // hand their block to the audio callback for trigger detection.
-    let publish_lane = if state.is_null() {
+    let clip_lane = if state.is_null() {
         None
     } else {
         let cell = *(state as *const f32).add(MOD_IN_CLIP_STATE_PUBLISH);
-        (cell >= 1.0)
-            .then(|| cell as usize - 1)
-            .filter(|lane| super::mod_trigger_lanes::lane_armed(*lane))
+        (cell >= 1.0).then(|| cell as usize - 1)
     };
-    if crate::effects::silence::inputs_silent() {
+    // Mod input roles (docs/mod-input-roles-spec.md): an armed track's clips
+    // hand their external cable block to the audio callback for trigger
+    // detection and sequencer-device ext1..4 input (never self-feeding back the
+    // track's own sequencer mod output).
+    let publish_lane = clip_lane.filter(|lane| super::mod_trigger_lanes::lane_armed(*lane));
+    let seq_lane = clip_lane.filter(|lane| super::seq_mod_lanes::lane_active(*lane));
+    let ext_silent = crate::effects::silence::inputs_silent();
+    if ext_silent && seq_lane.is_none() {
         crate::effects::silence::emit(out, 1, nframes);
         if !state.is_null() {
             *(state as *mut f32).add(MOD_TAP_STATE_LEVEL) = 0.0;
@@ -92,20 +95,49 @@ unsafe extern "C" fn mod_in_clip_process(
     }
     let input = *inp.add(0);
     let output = *out.add(0);
+    let frames = nframes.max(0) as usize;
     let mut peak = 0.0_f32;
-    for i in 0..nframes as usize {
-        let value = (*input.add(i)).clamp(0.0, 1.0);
-        *output.add(i) = value;
-        peak = peak.max(value);
+    if let Some(seq_lane) = seq_lane {
+        // When a sequencer mod lane is active, publish only the external cable
+        // signal to `mod_trigger_lanes` so cross-track cables never loop back.
+        if let Some(lane) = publish_lane {
+            if ext_silent {
+                super::mod_trigger_lanes::publish(lane, None);
+            } else {
+                let mut ext_buf = [0.0_f32; super::mod_trigger_lanes::LANE_FRAMES];
+                let count = frames.min(ext_buf.len());
+                for i in 0..count {
+                    ext_buf[i] = (*input.add(i)).clamp(0.0, 1.0);
+                }
+                super::mod_trigger_lanes::publish(lane, Some(&ext_buf[..count]));
+            }
+        }
+        for i in 0..frames {
+            let ext_val = if ext_silent {
+                0.0
+            } else {
+                (*input.add(i)).clamp(0.0, 1.0)
+            };
+            let seq_val = super::seq_mod_lanes::read_sample(seq_lane, i);
+            let value = (ext_val + seq_val).clamp(0.0, 1.0);
+            *output.add(i) = value;
+            peak = peak.max(value);
+        }
+    } else {
+        for i in 0..frames {
+            let value = (*input.add(i)).clamp(0.0, 1.0);
+            *output.add(i) = value;
+            peak = peak.max(value);
+        }
+        if let Some(lane) = publish_lane {
+            super::mod_trigger_lanes::publish(
+                lane,
+                Some(std::slice::from_raw_parts(output, frames)),
+            );
+        }
     }
     if !state.is_null() {
         *(state as *mut f32).add(MOD_TAP_STATE_LEVEL) = peak;
-    }
-    if let Some(lane) = publish_lane {
-        super::mod_trigger_lanes::publish(
-            lane,
-            Some(std::slice::from_raw_parts(output, nframes as usize)),
-        );
     }
 }
 

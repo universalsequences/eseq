@@ -51,6 +51,7 @@ pub use instances::{
 };
 pub mod mixer_controls;
 mod params;
+pub mod project_precompile;
 mod projects;
 mod project_save;
 pub use project_save::ProjectSaveOutcome;
@@ -65,6 +66,7 @@ pub mod rack_grooves;
 pub mod rack_chop;
 pub mod rack_pad_variants;
 mod rack_sequencers;
+pub mod sequencer_devices;
 mod rack_swap;
 #[cfg(test)]
 pub(crate) mod test_rig;
@@ -281,6 +283,7 @@ struct PendingAgentRequest {
 }
 
 enum PendingProjectLoadPhase {
+    Precompile(project_precompile::ProjectPrecompileJob),
     ClearExisting,
     AddTrack(usize),
     AddEffect { track_idx: usize, offset: usize },
@@ -297,14 +300,17 @@ struct PendingProjectLoad {
     built_bus_patterns: Vec<Vec<BusPatternSnapshot>>,
     fallback_samples: usize,
     strict_samples: bool,
+    precompile_total: usize,
     phase: PendingProjectLoadPhase,
     /// Load-time migration notes (instance-kinds spec §10), appended to the
     /// open status.
     migration_notes: Vec<String>,
 }
 
-// Relative cost of each load step, for the progress bar. Tracks and effects
-// compile DSP; patterns only rebuild snapshots.
+// Relative cost of each load step, for the progress bar. Precompile runs
+// DGenLisp off-thread; tracks and effects wire nodes; patterns rebuild
+// snapshots.
+const LOAD_WEIGHT_PRECOMPILE: usize = 4;
 const LOAD_WEIGHT_CLEAR: usize = 1;
 const LOAD_WEIGHT_TRACK: usize = 4;
 const LOAD_WEIGHT_EFFECT: usize = 2;
@@ -322,17 +328,33 @@ impl PendingProjectLoad {
         };
         let effects = effects_before(project.custom_effects.len());
         let patterns = project.patterns.len();
-        let total = LOAD_WEIGHT_CLEAR
+        let precompile_weight = self.precompile_total * LOAD_WEIGHT_PRECOMPILE;
+        let total = precompile_weight
+            + LOAD_WEIGHT_CLEAR
             + tracks * LOAD_WEIGHT_TRACK
             + effects * LOAD_WEIGHT_EFFECT
             + patterns * LOAD_WEIGHT_PATTERN
             + LOAD_WEIGHT_FINALIZE;
-        let after_tracks = LOAD_WEIGHT_CLEAR + tracks * LOAD_WEIGHT_TRACK;
+        let after_clear = precompile_weight + LOAD_WEIGHT_CLEAR;
+        let after_tracks = after_clear + tracks * LOAD_WEIGHT_TRACK;
         let after_effects = after_tracks + effects * LOAD_WEIGHT_EFFECT;
         let name = &self.name;
-        let (done, step) = match self.phase {
-            PendingProjectLoadPhase::ClearExisting => (0, String::new()),
-            PendingProjectLoadPhase::AddTrack(index) if index < tracks => {
+        let (done, step) = match &self.phase {
+            PendingProjectLoadPhase::Precompile(job) => {
+                let completed = job.completed().min(self.precompile_total);
+                let total_jobs = job.total().max(1);
+                let step = match job.active_label() {
+                    Some(label) => format!(
+                        " · compiling {}/{total_jobs} · {label}",
+                        (completed + 1).min(total_jobs)
+                    ),
+                    None => format!(" · compiling {completed}/{total_jobs}"),
+                };
+                (completed * LOAD_WEIGHT_PRECOMPILE, step)
+            }
+            PendingProjectLoadPhase::ClearExisting => (precompile_weight, String::new()),
+            PendingProjectLoadPhase::AddTrack(index) if *index < tracks => {
+                let index = *index;
                 let track = &project.tracks[index];
                 let label = match &track.kind {
                     crate::project::ProjectTrackKind::Custom { instrument_name } => Some(
@@ -344,17 +366,20 @@ impl PendingProjectLoad {
                     Some(label) => format!(" · track {}/{tracks} · {label}", index + 1),
                     None => format!(" · track {}/{tracks}", index + 1),
                 };
-                (LOAD_WEIGHT_CLEAR + index * LOAD_WEIGHT_TRACK, step)
+                (after_clear + index * LOAD_WEIGHT_TRACK, step)
             }
             PendingProjectLoadPhase::AddTrack(_) => (after_tracks, " · effects".to_string()),
             PendingProjectLoadPhase::AddEffect { track_idx, offset } => (
-                after_tracks + (effects_before(track_idx) + offset).min(effects) * LOAD_WEIGHT_EFFECT,
+                after_tracks + (effects_before(*track_idx) + *offset).min(effects) * LOAD_WEIGHT_EFFECT,
                 " · effects".to_string(),
             ),
-            PendingProjectLoadPhase::BuildPattern(index) => (
-                after_effects + index.min(patterns) * LOAD_WEIGHT_PATTERN,
-                format!(" · pattern {}/{patterns}", (index + 1).min(patterns.max(1))),
-            ),
+            PendingProjectLoadPhase::BuildPattern(index) => {
+                let index = *index;
+                (
+                    after_effects + index.min(patterns) * LOAD_WEIGHT_PATTERN,
+                    format!(" · pattern {}/{patterns}", (index + 1).min(patterns.max(1))),
+                )
+            }
             PendingProjectLoadPhase::Finalize => (total - LOAD_WEIGHT_FINALIZE, " · finishing".to_string()),
         };
         (format!("Loading {name}{step}"), done as f32 / total as f32)
@@ -630,6 +655,8 @@ pub struct EditorState {
     effect_chain_leases: fx_chain::FxChainLeaseStore,
     pub instrument_libs: Vec<LoadedDGenLib>,
     instrument_lib_leases: Vec<Option<DylibLease>>,
+    /// Live patch-editor preview overrides for sequencer slots: `slot_id -> (manifest, lib_index)`.
+    pub compiled_sequencer_overrides: HashMap<u64, (crate::lisp_host::DGenManifest, usize)>,
     pub picker_cursor: usize,
     pub picker_filter: String,
     pub picker_items: Vec<String>,
@@ -1282,6 +1309,11 @@ pub struct App {
     /// during a coalescing drag records its pool pattern here and the
     /// gesture end re-preflights once, instead of per drag frame.
     pub(crate) pending_song_row_invalidation: Option<(usize, crate::sequencer::PatternId)>,
+    /// Live preset browsing (palette Load Preset, the instrument header's
+    /// preset menu): the instrument's or variant pad's values before the first
+    /// previewed preset, restored on cancel or before the committing recorded
+    /// load.
+    pub preset_preview: Option<edit::PresetPreviewCheckpoint>,
     /// An open device-value drag has written values the scheduler snapshot
     /// does not hold yet. Sounding voices hear a drag through the direct
     /// engine push, but a sequenced trigger resolves its params from the
@@ -2364,6 +2396,22 @@ impl App {
                 }
             }
         }
+        // Explicit scene/pattern launch clears any timeline clip selection on
+        // the launched tracks so the devices panel immediately reflects the
+        // launched scene/pattern's sound (track-sound spec §2.10).
+        let clear_selection = match (self.song_clip_selection, target) {
+            (Some(_), PatternLaunchTarget::Scene { .. }) => true,
+            (Some(sel), PatternLaunchTarget::SceneTracks { tracks, .. }) => {
+                tracks.contains(&sel.track)
+            }
+            (Some(sel), PatternLaunchTarget::TrackPattern { track, .. }) => sel.track == *track,
+            _ => false,
+        };
+        // The setter resyncs the bindings itself; a launch that clears
+        // nothing still resyncs, since the launched tracks' sounds moved.
+        if !(clear_selection && self.set_song_clip_selection(None)) {
+            self.sync_track_sound_bindings();
+        }
         // Slice C capture observation (spec 8.1/10.3): record the audible
         // launch after it successfully applied. Cheap control-thread Vec
         // push; no-op unless an arrangement-capture take is active.
@@ -3212,6 +3260,7 @@ impl App {
                 effect_chain_leases: fx_chain::FxChainLeaseStore::default(),
                 instrument_libs: Vec::new(),
                 instrument_lib_leases: Vec::new(),
+                compiled_sequencer_overrides: HashMap::new(),
                 picker_cursor: 0,
                 picker_filter: String::new(),
                 picker_items: Vec::new(),
@@ -3281,6 +3330,7 @@ impl App {
             song_held_sources: Vec::new(),
             sound_binding_monitored: Vec::new(),
             pending_song_row_invalidation: None,
+            preset_preview: None,
             gesture_scheduler_publish_pending: false,
             last_gesture_scheduler_publish: None,
             pending_drag: None,

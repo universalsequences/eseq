@@ -9,11 +9,12 @@
 ;; `track.audio-regions`.
 
 (module eseq.audio-clip)
-(import eseq.kinds :refer (track song piano-roll select-region! clear-region!))
+(import eseq.kinds :refer (track song piano-roll browser select-region! clear-region!))
 
 (export audio-clip bind! clear! bound-region editor region-label waveform-action
-        audio-track? song-region-copy song-region-paste song-region-duplicate
-        song-region-key region-copy-key region-paste-key region-duplicate-key focus-key)
+        audio-track? audition-toggle! toggle-reverse! toggle-warp! song-region-copy
+        song-region-paste song-region-duplicate song-region-key region-copy-key
+        region-paste-key region-duplicate-key focus-key)
 
 ;; The bound region (track position and region id, -1 for none), the marker
 ;; window a drag is previewing (nil when none), the range a body drag selects
@@ -156,22 +157,108 @@
 
 ;; ── The clip panel (Ableton's Clip / Audio boxes) ──────────────────────────
 
-(def panel-width 15)
+(def panel-width 29)
 
 (def section-label (key text)
   (label text :key key :font-size 10 :color :dim :bg :transparent))
 
 ;; A seconds field: drag or type; a drag is one undo step.
 (def seconds-field (key value lo hi on-change)
-  (number-picker :key key :width 6.6 :height 1.05 :font-size 10
+  (number-picker :key key :width 6.4 :height 1.05 :font-size 10
     :value value :min lo :max hi :decimals 3 :unit " s"
     :on-change on-change))
+
+(def channel-modes (list "stereo" "mono" "left" "right" "swap"))
+
+(def channel-mode-label (mode)
+  (match mode
+    "mono" "Mono"
+    "left" "Left"
+    "right" "Right"
+    "swap" "Swap"
+    _ "Stereo"))
+
+(def next-channel-mode (mode)
+  (match mode
+    "stereo" "mono"
+    "mono" "left"
+    "left" "right"
+    "right" "swap"
+    _ "stereo"))
+
+(def audition-toggle! ()
+  (if browser.preview-playing
+    (do (host-command "audio-region-audition" (dict :stop true)) true)
+    (let ((r (bound-region (track audio-clip.track))))
+      (if (= r nil)
+        false
+        (let ((range audio-clip.range))
+          (if range
+            (host-command "audio-region-audition"
+              (dict :id r.cid :start (get range :start) :end (get range :end)))
+            (host-command "audio-region-audition" (dict :id r.cid)))
+          true)))))
+
+(def toggle-reverse! ()
+  (let ((r (bound-region (track audio-clip.track))))
+    (if (= r nil)
+      false
+      (do
+        (host-command "audio-region-set" (dict :id r.cid :reversed (not r.reversed)))
+        true))))
+
+(def toggle-warp! ()
+  (let ((r (bound-region (track audio-clip.track))))
+    (if (= r nil)
+      false
+      (do
+        (host-command "audio-region-set" (dict :id r.cid :warp (not r.warp)))
+        true))))
+
+(def warp-mode-label (mode)
+  (if (= mode "repitch") "Re-Pitch" "Beats"))
+
+(def next-warp-mode (mode)
+  (if (= mode "repitch") "beats" "repitch"))
+
+(def warp-preserve-label (p)
+  (match (round p)
+    0 "1 Bar"
+    1 "1/2"
+    2 "1/4"
+    3 "1/8"
+    4 "1/16"
+    5 "1/32"
+    _ "Transients"))
+
+;; Cycle order puts Transients first, then 1 Bar down to 1/32.
+(def next-warp-preserve (p)
+  (match (round p)
+    6 0
+    0 1
+    1 2
+    2 3
+    3 4
+    4 5
+    _ 6))
+
+(def warp-fill-label (f)
+  (match (round f)
+    0 "Off"
+    2 "Ping-Pong"
+    _ "Loop"))
+
+(def next-warp-fill (f)
+  (match (round f)
+    0 1
+    1 2
+    _ 0))
 
 (def clip-section (r)
   (let ((start (region-window-start r))
         (end (region-window-end r))
         (duration r.duration))
-    (v-stack :key "audio-clip-clip" :width :fill :gap 0.15
+    (v-stack :key "audio-clip-clip" :width 13.4 :gap 0.3
       (section-label "audio-clip-clip-label" "Clip")
       (h-stack :width :fill :gap 0.4
         (v-stack :gap 0.1
@@ -182,15 +269,80 @@
           (section-label "audio-clip-end-label" (if r.loop "Loop end" "End"))
           (seconds-field "audio-clip-end" end (+ start 0.001) duration
             (lambda (v) (set-window! r start v true)))))
-      ;; Looping: extending the region on the timeline repeats the loop.
-      (button "Loop" :key "audio-clip-loop" :width :fill :height 1.05 :font-size 10
-        :active r.loop
-        :active-background-color '(rgba 0.95 0.62 0.25 1)
-        :active-color :black
-        :on-click (lambda (e) (host-command "audio-region-set" (dict :id r.cid :loop (not r.loop))))))))
+      ;; Looping & standalone clip audition.
+      (h-stack :width :fill :gap 0.4
+        (button "Loop" :key "audio-clip-loop" :width 6.4 :height 1.05 :font-size 10
+          :active r.loop
+          :active-background-color '(rgba 0.95 0.62 0.25 1)
+          :active-color :black
+          :on-click (lambda (e) (host-command "audio-region-set" (dict :id r.cid :loop (not r.loop)))))
+        (button (if browser.preview-playing "Stop" "Play") :key "audio-clip-audition"
+          :width 6.4 :height 1.05 :font-size 10
+          :active browser.preview-playing
+          :active-background-color '(rgba 0.40 0.78 0.55 1)
+          :active-color :black
+          :on-click (lambda (e) (audition-toggle!))))
+      ;; Warp & Reverse toggles.
+      (h-stack :width :fill :gap 0.4
+        (button "Warp" :key "audio-clip-warp" :width 6.4 :height 1.05 :font-size 10
+          :active r.warp
+          :active-background-color '(rgba 0.95 0.62 0.25 1)
+          :active-color :black
+          :on-click (lambda (e)
+            (host-command "audio-region-set" (dict :id r.cid :warp (not r.warp)))))
+        (button "Reverse" :key "audio-clip-reverse" :width 6.4 :height 1.05 :font-size 10
+          :active r.reversed
+          :active-background-color '(rgba 0.95 0.62 0.25 1)
+          :active-color :black
+          :on-click (lambda (e)
+            (host-command "audio-region-set" (dict :id r.cid :reversed (not r.reversed)))))))))
+
+(def warp-section (r)
+  (when r.warp
+    (v-stack :key "audio-clip-warp-controls" :width :fill :gap 0.3
+      (section-label "audio-clip-warp-label" "Warp")
+      (h-stack :width :fill :gap 0.35
+        (button (warp-mode-label r.warp-mode) :key "audio-clip-warp-mode"
+          :width 6.4 :height 1.05 :font-size 10
+          :active (= r.warp-mode "repitch")
+          :active-background-color '(rgba 0.45 0.72 0.92 1)
+          :active-color :black
+          :on-click (lambda (e)
+            (host-command "audio-region-set"
+              (dict :id r.cid :warp-mode (next-warp-mode r.warp-mode)))))
+        (number-picker :key "audio-clip-warp-bpm"
+          :width 10.2 :height 1.05 :font-size 10
+          :value r.sample-bpm :min 20 :max 400 :decimals 2 :unit " BPM"
+          :on-change (lambda (v)
+            (host-command "audio-region-set"
+              (dict :id r.cid :sample-bpm v :live true))))
+        (button "÷2" :key "audio-clip-warp-half" :width 4.6 :height 1.05 :font-size 10
+          :on-click (lambda (e)
+            (host-command "audio-region-set" (dict :id r.cid :warp-scale 0.5))))
+        (button "×2" :key "audio-clip-warp-double" :width 4.6 :height 1.05 :font-size 10
+          :on-click (lambda (e)
+            (host-command "audio-region-set" (dict :id r.cid :warp-scale 2.0)))))
+      (when (= r.warp-mode "beats")
+        (h-stack :width :fill :gap 0.35
+          (button (warp-preserve-label r.warp-preserve) :key "audio-clip-warp-preserve"
+            :width 9.6 :height 1.05 :font-size 10
+            :on-click (lambda (e)
+              (host-command "audio-region-set"
+                (dict :id r.cid :warp-preserve (next-warp-preserve r.warp-preserve)))))
+          (button (warp-fill-label r.warp-fill) :key "audio-clip-warp-fill"
+            :width 8.8 :height 1.05 :font-size 10
+            :on-click (lambda (e)
+              (host-command "audio-region-set"
+                (dict :id r.cid :warp-fill (next-warp-fill r.warp-fill)))))
+          (number-picker :key "audio-clip-warp-decay"
+            :width 7.8 :height 1.05 :font-size 10
+            :value (* r.warp-decay 100.0) :min 0 :max 100 :decimals 0 :unit "%"
+            :on-change (lambda (v)
+              (host-command "audio-region-set"
+                (dict :id r.cid :warp-decay (/ v 100.0) :live true)))))))))
 
 (def audio-section (r)
-  (v-stack :key "audio-clip-audio" :width :fill :gap 0.15
+  (v-stack :key "audio-clip-audio" :width 12.8 :gap 0.3
     (section-label "audio-clip-audio-label" "Audio")
     ;; The standard device knobs: focus one and type a value, as on any
     ;; instrument or effect panel.
@@ -198,28 +350,45 @@
       (knob-number :key "audio-clip-gain" :label "Gain" :unit "dB" :decimals 1
         :min -36 :max 12 :origin 0 :value r.gain
         :font-size 9.5 :label-font-size 9.0 :text-color :dim :label-color :dim
-        :width 5.35 :height 3.55 :knob-size 2.85
+        :width 6.1 :height 3.25 :knob-size 2.85
         :on-change (lambda (v)
           (host-command "audio-region-set" (dict :id r.cid :gain v :live true))))
       (knob-number :key "audio-clip-pitch" :label "Pitch" :unit "st" :decimals 0
         :min -24 :max 24 :step 1 :origin 0 :value r.pitch
         :font-size 9.5 :label-font-size 9.0 :text-color :dim :label-color :dim
-        :width 5.35 :height 3.55 :knob-size 2.85
+        :width 6.1 :height 3.25 :knob-size 2.85
         :on-change (lambda (v)
           (host-command "audio-region-set" (dict :id r.cid :pitch (round v) :live true)))))
-    ;; Warp and reverse arrive with the sampler-shaped device
-    ;; (docs/audio-tracks-spec.md §6.3, §8.3).
-    (h-stack :width :fill :gap 0.4
-      (button "Warp" :key "audio-clip-warp" :width 6.6 :height 1.05 :font-size 10 :disabled true)
-      (button "Reverse" :key "audio-clip-reverse" :width 6.6 :height 1.05 :font-size 10 :disabled true))))
+    ;; Polarity invert, non-destructive normalize, and channel mode utilities.
+    (h-stack :width :fill :gap 0.35
+      (button "Ø" :key "audio-clip-polarity" :width 2.4 :height 1.05 :font-size 10
+        :active r.polarity-invert
+        :active-background-color '(rgba 0.95 0.62 0.25 1)
+        :active-color :black
+        :on-click (lambda (e)
+          (host-command "audio-region-set"
+            (dict :id r.cid :polarity-invert (not r.polarity-invert)))))
+      (button "Norm" :key "audio-clip-normalize" :width 4.1 :height 1.05 :font-size 10
+        :on-click (lambda (e)
+          (host-command "audio-regions-normalize" (dict :id r.cid :target-db -0.3))))
+      (button (channel-mode-label r.channel-mode) :key "audio-clip-channel-mode"
+        :width 5.4 :height 1.05 :font-size 10
+        :active (not (= r.channel-mode "stereo"))
+        :active-background-color '(rgba 0.45 0.72 0.92 1)
+        :active-color :black
+        :on-click (lambda (e)
+          (host-command "audio-region-set"
+            (dict :id r.cid :channel-mode (next-channel-mode r.channel-mode))))))))
 
 (def clip-panel (r)
-  (box :key "audio-clip-panel" :width panel-width :height :fill :padding 0.4
+  (box :key "audio-clip-panel" :width panel-width :height :fill :padding 0.8
     :background-color :mixer-strip-bg
-    (v-stack :width :fill :gap 0.4
-      (label (truncate-text (region-label r) 24) :key "audio-clip-name" :font-size 11 :bg :transparent)
-      (clip-section r)
-      (audio-section r))))
+    (v-stack :width :fill :gap 0.45
+      (label (region-label r) :truncate true :key "audio-clip-name" :font-size 11 :bg :transparent)
+      (h-stack :width :fill :gap 1.0
+        (clip-section r)
+        (audio-section r))
+      (warp-section r))))
 
 (def waveform-view (r)
   (subtree :key (str "audio-clip-waveform-" r.sample)
@@ -245,6 +414,7 @@
         :waveform-color :fg
         :inactive-waveform-color '(rgba 0.32 0.32 0.32 1)
         :buffer (dict :registry-key r.sample)
+        :gain (pow 10 (/ r.gain 20))
         :view-start (clamp-view-start audio-clip.view-start r.duration)
         :view-duration (visible-duration r.duration)
         :cursor-time audio-clip.cursor
@@ -257,7 +427,8 @@
         ;; loop-start/-end are 0 when the region does not loop, which the
         ;; widget reads as no loop.
         :playhead-map (dict :start r.start :end r.end :offset r.offset :span r.span
-                        :loop-start r.loop-start :loop-end r.loop-end)
+                        :loop-start r.loop-start :loop-end r.loop-end
+                        :reversed r.reversed)
         :selection-start (window-start r)
         :selection-end (window-end r)
         :range-start (when audio-clip.range (get audio-clip.range :start))
@@ -323,6 +494,9 @@
   (cond
     ((not (editing-audio?)) false)
     ((or (= key "s-c") (= key "C-c")) (range-copy))
+    ((= key "r") (toggle-reverse!))
+    ((= key "w") (toggle-warp!))
+    ((= key "SPC") (audition-toggle!))
     (else (song-region-key key))))
 
 (define-mode "audio-clip-mode" :read-only true :live-keys true

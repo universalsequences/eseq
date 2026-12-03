@@ -559,10 +559,10 @@
           :height 3.6
           :header-height 0.3
           :ruler-font-size 8
-          :ruler-color :sampler-grid
+          :ruler-color :dimmer
           :ruler-bg :sampler-control-bg
           :grid-major-color :sampler-grid
-          :grid-minor-color :dimmer
+          :grid-minor-color :black
           :bg :sampler-control-bg
           :focusable true
           ;; Slice mode turns the body into a slice picker: no
@@ -571,7 +571,7 @@
           :marker-selection (not slicing)
           :active-slice #'sampler-view.selected-slice
           :active-marker sampler-view.active-marker
-          :marker-color :sampler-grid
+          :marker-color :dim
           :active-marker-color :widget-knob-filled
           :waveform-color :yellow
           :inactive-waveform-color '(rgba 0.25 0.25 0.25 1)
@@ -638,6 +638,7 @@
           (ep/instrument-mods-toggle-button)
           (ep/instrument-pads-button)
           (box :flex 1 :height 0.15)
+          (ep/instrument-sound-binding-badge inst)
           (ip/instrument-polyphony-control)
           (pf/instrument-header-actions-menu inst)
           (box :width 0.25 :height 0.1)))

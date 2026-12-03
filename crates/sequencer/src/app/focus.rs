@@ -51,6 +51,13 @@ impl App {
     /// live-when-effective-else-pool rule applied at resolution time, so the
     /// editors and the write path always agree on where the truth is.
     pub fn track_edit_focus(&self, track: usize) -> EditFocus {
+        // Note editors (step grid / Session piano roll) always address the
+        // live session grid when the arrangement view is off screen (clip-edit
+        // spec §3.3.2), even while a selected clip's SOUND binding stays active
+        // on the devices panel across view switches (track-sound spec §2.10).
+        if !self.arrangement_view_visible {
+            return EditFocus::Live { track };
+        }
         match self.track_sound_binding(track).source {
             Some(BoundSource::Take(take)) => EditFocus::Take { track, take },
             Some(BoundSource::Pattern(pattern)) => {

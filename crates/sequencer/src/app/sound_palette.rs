@@ -193,29 +193,25 @@ impl App {
                 })
             }
             PaletteTarget::Cell => self.state.with_project_scenes(|scenes| {
-                // View-keyed ownership (track-sound spec §2.2.2): on a
-                // track-owned lane — arrangement context, rules 1/2
-                // unclaimed — the TRACK SOUND is the effective sound. The
-                // current scene's cell is inert-but-visible there, so the
-                // gesture must never repoint it: the user hears (and edits)
-                // the track sound, and a fork/apply that silently moved the
-                // cell instead would diverge the palette from the monitor.
-                // An override pin is exempt: a track-pattern launch is a
-                // rule-2 claim and its pattern is what is actually sounding
-                // (§17.3's launch-override deviation below).
+                // View-independent active sound (§2.10):
+                // - In Session view (or on a manually launched/pinned track),
+                //   repointing `Cell` updates the effective scene/override
+                //   pattern AND keeps `track_sounds[track]` (`active_sound`)
+                //   in sync — preserving the "new scene → Apply old patch"
+                //   gesture (§17.6).
+                // - In Arrangement view (unpinned, no clip selected),
+                //   repointing `Cell` updates `track_sounds[track]` alone so
+                //   forking or applying a sound before recording a take leaves
+                //   existing scene patterns untouched.
                 let pinned = scenes
                     .track_overrides
                     .get(track)
                     .copied()
                     .flatten()
                     .is_some();
-                let track_owned = track < 64
-                    && self.state.track_owned_lane_mask() >> track & 1 == 1
-                    && !pinned;
-                if !track_owned {
-                    // Effective resolution (§17.3 via the launch override):
-                    // an active track-pattern launch wins, so the gesture
-                    // hits the entity that is actually sounding.
+                let carrier = scenes.track_sound_pattern(track);
+                let carrier_refs = scenes.track_sound_refs(track);
+                if !self.arrangement_view_visible || pinned {
                     if let Some(id) = scenes.effective_pattern_id(track) {
                         let refs = scenes
                             .track_pools
@@ -227,24 +223,21 @@ impl App {
                                     track + 1
                                 )
                             })?;
+                        let mut patterns = vec![id];
+                        if let Some(carrier_id) = carrier {
+                            if carrier_id != id {
+                                patterns.push(carrier_id);
+                            }
+                        }
                         return Ok(ResolvedPaletteTarget {
-                            patterns: vec![id],
+                            patterns,
                             takes: Vec::new(),
                             cells: Vec::new(),
-                            current: refs,
+                            current: carrier_refs.unwrap_or(refs),
                         });
                     }
                 }
-                // Bare or track-owned lane (track-sound spec §2.2 rule 3b):
-                // the TRACK SOUND is the target — it is what the lane monitors,
-                // edits, and records with, and unlike the cell's refs it
-                // does not flap when arrangement playback moves
-                // `current_scene`. The carrier pattern rides the ordinary
-                // pattern re-link path.
-                if let (Some(id), Some(refs)) = (
-                    scenes.track_sound_pattern(track),
-                    scenes.track_sound_refs(track),
-                ) {
+                if let (Some(id), Some(refs)) = (carrier, carrier_refs) {
                     return Ok(ResolvedPaletteTarget {
                         patterns: vec![id],
                         takes: Vec::new(),
@@ -428,17 +421,46 @@ impl App {
     /// by Scene 1, Take 2, …") grows without bound. Shared by the
     /// instrument panels and the host kinds' `device.sound-binding`.
     pub fn sound_binding_label(&self, track: usize) -> Option<String> {
+        self.sound_binding_label_and_color(track).0
+    }
+
+    /// [`Self::sound_binding_label`] plus the bound Patch's palette color
+    /// index (the instrument header's Sound chip tints to match the palette
+    /// card and the clip's dot). One binding resolution and one scenes lock
+    /// for both.
+    pub fn sound_binding_label_and_color(&self, track: usize) -> (Option<String>, Option<u8>) {
+        let binding = self.track_sound_binding(track);
         let target = self.palette_target_or_binding(track, None);
-        let current = self.resolve_palette_target(track, target).ok();
-        let named = current.and_then(|resolved| {
-            let patch = resolved.current.patch;
-            self.state.with_project_scenes(|scenes| {
-                let pool = scenes.track_pools.get(track)?;
-                (pool.sounds.patches.contains_key(&patch))
-                    .then(|| patch_name(pool.sounds.patch_meta.get(&patch), patch))
-            })
+        let patch = self
+            .resolve_palette_target(track, target)
+            .ok()
+            .map(|resolved| resolved.current.patch);
+        let (named, color, source_tag) = self.state.with_project_scenes(|scenes| {
+            let (named, color) = patch
+                .and_then(|patch| {
+                    let pool = scenes.track_pools.get(track)?;
+                    let meta = pool.sounds.patch_meta.get(&patch);
+                    (pool.sounds.patches.contains_key(&patch))
+                        .then(|| (patch_name(meta, patch), meta.and_then(|meta| meta.color)))
+                })
+                .unzip();
+            let source_tag = match binding.source {
+                Some(BoundSource::Take(id)) => scenes
+                    .take_pools
+                    .get(track)
+                    .and_then(|pool| pool.get(id))
+                    .map(|take| take.name.clone()),
+                Some(BoundSource::Pattern(id)) => Some(format!("Pattern {}", id.0)),
+                None => None,
+            };
+            (named, color.flatten(), source_tag)
         });
-        named.or_else(|| self.track_binding_label(track))
+        let label = match (named, source_tag) {
+            (Some(patch), Some(source)) => Some(format!("{patch} · {source}")),
+            (Some(patch), None) => Some(patch),
+            (None, _) => self.track_binding_label(track),
+        };
+        (label, color)
     }
 
     /// The palette overlay's rows for `track` (§17.6): every Patch in the
@@ -801,7 +823,6 @@ mod tests {
         // A scene workflow: in Seq view the Cell target is the scene's cell
         // (§2.2.2 — in arrangement view it would be the track sound).
         app.arrangement_view_visible = false;
-        app.state.set_arrangement_context(false);
         let old_refs = app
             .state
             .with_project_scenes(|scenes| scenes.track_pools[0].refs(scene_pattern))
@@ -866,9 +887,12 @@ mod tests {
             .resolve_palette_target(0, PaletteTarget::Cell)
             .expect("cell target resolves");
         assert_eq!(
-            resolved.patterns,
-            vec![other],
-            "the override pattern is the deliberate target"
+            resolved.patterns[0], other,
+            "the override pattern is the primary target"
+        );
+        assert!(
+            resolved.patterns.contains(&other),
+            "the override pattern is repointed alongside active_sound"
         );
         assert_eq!(resolved.current, other_refs);
         let scene_refs = app
@@ -1091,27 +1115,24 @@ mod tests {
         });
     }
 
-    /// The Seq-view half of §2.2.2: the classic scene+pattern world is
-    /// untouched — a Cell fork targets the scene's effective pattern, the
-    /// track sound stays dormant, and the pattern's note content survives.
+    /// Forking in Seq view targets the current scene cell AND keeps
+    /// `active_sound` (`track_sounds[0]`) in sync (§2.10), while preserving
+    /// the pattern's note content.
     #[test]
-    fn fork_in_seq_view_targets_the_scene_cell_and_spares_the_track_sound() {
+    fn fork_in_seq_view_targets_the_scene_cell_and_syncs_active_sound() {
         let (mut app, _take, scene_pattern, _chunks) = app_with_take();
         app.arrangement_view_visible = false;
-        app.state.set_arrangement_context(false);
-        let (carrier_before, cell_refs_before, cell_bits_before) =
-            app.state.with_project_scenes(|scenes| {
-                (
-                    scenes.track_sound_refs(0).expect("track sound resolves"),
-                    scenes.track_pools[0]
-                        .refs(scene_pattern)
-                        .expect("cell refs"),
-                    scenes.track_pools[0]
-                        .get(scene_pattern)
-                        .expect("cell data")
-                        .track_bits,
-                )
-            });
+        let (cell_refs_before, cell_bits_before) = app.state.with_project_scenes(|scenes| {
+            (
+                scenes.track_pools[0]
+                    .refs(scene_pattern)
+                    .expect("cell refs"),
+                scenes.track_pools[0]
+                    .get(scene_pattern)
+                    .expect("cell data")
+                    .track_bits,
+            )
+        });
 
         app.palette_fork(0, PaletteTarget::Cell).expect("fork succeeds");
 
@@ -1126,8 +1147,8 @@ mod tests {
             );
             assert_eq!(
                 scenes.track_sound_refs(0),
-                Some(carrier_before),
-                "the track sound is dormant in Seq view"
+                Some(cell_refs_after),
+                "active_sound stays synced with the forked Seq cell (§2.10)"
             );
             assert_eq!(
                 scenes.track_pools[0]
@@ -1211,6 +1232,9 @@ mod tests {
     #[test]
     fn palette_marks_the_track_sound_entry() {
         let (mut app, take, _scene_pattern, _chunks) = app_with_take();
+        // Explicitly fork the track sound in Arrangement view so it becomes a
+        // carrier-only pair (by default rev 6 shares Scene 1's sound).
+        app.palette_fork(0, PaletteTarget::Cell).expect("fork carrier");
         let carrier_refs = app
             .state
             .with_project_scenes(|scenes| scenes.track_sound_refs(0))
@@ -1294,7 +1318,6 @@ mod tests {
         // Seq view: the Cell target is the scene's cell (§2.2.2), which is
         // how the palette is used from the mixer.
         app.arrangement_view_visible = false;
-        app.state.set_arrangement_context(false);
         // Sound A, written through the real edit path so mirror and cell agree.
         crate::app::edit::try_apply_command(
             &mut app,

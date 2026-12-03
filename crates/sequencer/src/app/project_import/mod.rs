@@ -340,6 +340,37 @@ fn plan(source: &ImportSource, request: &ImportRequest) -> Result<Plan, String> 
     })
 }
 
+/// Collect the deduplicated DGenLisp DSP targets referenced by the kits,
+/// groups, tracks, and banks selected by `request`, so callers can warm the
+/// dylib cache off the UI thread before running [`App::import_from_project`].
+pub fn precompile_tasks(
+    source: &ImportSource,
+    request: &ImportRequest,
+) -> Result<Vec<crate::app::project_precompile::PrecompileTask>, String> {
+    let plan = plan(source, request)?;
+    let mut track_indices: BTreeSet<usize> = plan.tracks.iter().copied().collect();
+    let mut bus_ids: BTreeSet<u64> = BTreeSet::new();
+
+    for group_id in &plan.kits {
+        if let Some(group) = source.group(*group_id) {
+            track_indices.extend(group.members.iter().copied());
+            bus_ids.insert(group.bus_id);
+        }
+    }
+    for planned_group in &plan.groups {
+        track_indices.extend(planned_group.tracks.iter().copied());
+        if let Some(group) = source.group(planned_group.id) {
+            bus_ids.insert(group.bus_id);
+        }
+    }
+
+    Ok(crate::app::project_precompile::collect_project_subset_precompile_tasks(
+        &source.file,
+        &track_indices,
+        &bus_ids,
+    ))
+}
+
 /// A kit the import installed, with where its source scenes point.
 pub(super) struct PlacedKit {
     source_group: u64,

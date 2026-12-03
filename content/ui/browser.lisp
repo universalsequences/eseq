@@ -20,7 +20,7 @@
 
 (import eseq.track-collapse)
 (import eseq.drum-rack-v2)
-(import eseq.view-kit :refer (open-menu! menu-of listed? find nothing))
+(import eseq.view-kit :refer (open-menu! menu-of listed? find nothing palette-color-names))
 (import eseq.preview-strip :refer (sync-preview! toggle-preview! preview-strip))
 (import eseq.kinds :refer (track tracks scenes groups project selection browser banks
                            instance-row activate-instance-like-bank! purge-unused-instances!))
@@ -28,10 +28,11 @@
 (import eseq.instance-frame :refer (instance-viewed-state instance-power-menu-label
                                     toggle-instance-in-viewed-bank!))
 (import eseq.scene-banks :refer (scene-viewed-bank scene-viewed-bank-id))
+(import eseq.effects.pad-variants :as pv)
 (import eseq.project-browser :refer (peek-mode? peek-project! peek-open? peek-mode-button peek-panel))
 
 (export browser-view
-        rail-tab-row
+        rail-tab-column
         sample-pick
         sample-preview
         instrument-pick
@@ -63,10 +64,20 @@
         sample-menu
         open-sample-menu
         sample-pack-command
+        open-add-to-sample-pack
+        add-to-sample-pack
+        palette-sample-pack-choices
+        sample-collection
+        set-menu-sample-collection
+        sample-context-menu
+        collections-in-use
+        collection-panel
+        select-collection
         activate-sample
         sample-selected-path
         add-selected-rack-layer
         select-tab
+        set-search-filter
         next-tab
         active-tree-key
         list-contains?
@@ -83,6 +94,7 @@
         focus-create-item
         fork-selected-instrument
         drop-instrument-on-folder
+        drop-audio-effect-on-folder
         enter-kit-save
         drop-preset-on-sounds
         tab-rail
@@ -90,15 +102,32 @@
         active-tab-panel
         tabbed-content
         enter-preset-save
+        preset-save-payload
+        load-preset
+        preview-preset
+        end-preset-preview
+        browser-preset-items
+        browser-loaded-preset
         build-widgets
         refresh-buffer
         sample-browser-here
         ;; Packages tab rows (instance-kinds spec §8.3); exported for the
         ;; host-command tests in src/ui/state_values/tests.rs.
         activate-package-item
+        set-package-filter
+        toggle-package-tag
+        clear-package-tags
         open-package-menu
         package-menu-actions
         select-package-menu-action)
+
+;; ── The lists' look ──
+;; Every tree of the browser: tight rows, no alternating stripe, and names
+;; a step down from the brightest text so a selected row stands out.
+(def browser-row-height 1.25)
+(def browser-row-font 12)
+(def browser-row-alt '(rgba 0 0 0 0))
+(def browser-row-fg :widget-label-fg)
 
 ;; ── State ──
 
@@ -120,10 +149,24 @@
           ;; Sections of the Sounds tab's "all" list folded shut, by name
           ;; ("kits", "sounds").
           (sound-folds (list))
-          ;; What heads the Packages tab's list, as a function of the search
-          ;; text (nil: nothing). ui/views.lisp puts the available panels
-          ;; there: what a package adds is what you place in a view.
-          (packages-top :any :default nil)
+          ;; The collection the "collection" tab lists, as a track-palette
+          ;; color index.
+          (collection -1)
+          ;; Moves when a row's collection changes (the colors live in the
+          ;; host's collections.json): read it to re-list.
+          (collections-epoch 0)
+          ;; What the Packages tab lists: "all", "modules", "panels" or "packages".
+          (package-filter "all")
+          ;; Selected tag filters in the Packages tab.
+          (package-tags (list))
+          ;; Sections of the Packages tab's "all" list folded shut ("modules",
+          ;; "panels", "packages").
+          (package-folds (list))
+          ;; Bumped when the user adds or removes a package/module tag so the
+          ;; listing reads `package_tags.json` again.
+          (package-tags-epoch 0)
+          ;; Panels provider set by ui/views.lisp: (dict :count fn :render fn).
+          (packages-panels :any :default nil)
           (revision 0)))
 
 ;; The Samples tab: the tag and origin filters, the filter drawers that are
@@ -143,6 +186,9 @@
           ;; its header's back arrow then returns to them.
           (from-covers false)
           (sort "name")
+          ;; The covers' own order: "year-desc", "year", "added-desc",
+          ;; "added", "name" or "name-desc".
+          (cover-sort "year-desc")
           (sample "")
           (auditioned "")
           (shown-track track :default nil)
@@ -199,8 +245,9 @@
 
 (def-kind preset-save
   :key ()
-  :state ((open false)
-          (name "")))
+  :state (;; The rack slot whose instrument preset is being saved, or -1
+          ;; for the selected track's own (or whole-rack) preset.
+          (rack-slot -1)))
 
 ;; The Packages tree's context menu and the Instruments tree's (the row each
 ;; was opened on), the inline New Package field, and the inline rename of a
@@ -210,7 +257,8 @@
   :key ()
   :state ((open false)
           (at :point :default nil)
-          (item :any :default nil)))
+          (item :any :default nil)
+          (all-tags :any :default '())))
 
 ;; The samples list header's ⋯ menu: what the list is ordered by.
 (def-kind sample-sort-menu
@@ -218,14 +266,20 @@
   :state ((open false)
           (at :point :default nil)))
 
-;; A sample row's context menu: the row, and every pack with whether the
-;; sample is in it (`seq-sample-packs`), read when the menu opens.
+;; A sample row's context menu: the row, and the path targeted by the
+;; "Add to Sample Pack" command palette stage when opened from the menu.
 (def-kind sample-menu
   :key ()
   :state ((open false)
           (at :point :default nil)
           (item :any :default nil)
-          (packs :any :default '())))
+          (pack-target "")))
+
+(def-kind preset-menu
+  :key ()
+  :state ((open false)
+          (at :point :default nil)
+          (item :any :default nil)))
 
 (def-kind instrument-menu
   :key ()
@@ -380,16 +434,22 @@
 ;; i: the track's position (a drop target's address). The swap applies to
 ;; the viewed bank only (:bank-id): when another bank plays the track, the
 ;; host keeps that bank's device (docs/rig-spec.md §4).
-(def swap-track-instrument (i name preserve-track-selection)
+;; `preset` (optional) loads with the instrument; on a track already running
+;; the instrument the host only switches the preset.
+(def swap-track-instrument (i name preserve-track-selection &optional (preset ""))
   (if (or (= name nil) (= name ""))
     (status "Drop an instrument, not a folder")
     (if (replaceable? (track-at i))
       (do
         (show-loading! name)
-        (host-command "swap-track-instrument"
-          (dict :track i :name name
-            :preserve-track-selection preserve-track-selection
-            :bank-id (eseq.scene-banks/scene-viewed-bank-id)))
+        (let ((base (dict :track i :name name
+                      :preset preset
+                      :preserve-track-selection preserve-track-selection
+                      :bank-id (eseq.scene-banks/scene-viewed-bank-id))))
+          (host-command "swap-track-instrument"
+            (if (and (not (= preset "")) (not preserve-track-selection))
+              (pv/with-pad-variant-preset-target base i)
+              base)))
         (eseq.seq-panels/seq-show-fx-lower-panel)
         (status (str "Loading instrument swap: " name)))
       (status "This track cannot load an instrument"))))
@@ -502,22 +562,25 @@
         (if (replaceable? (track-at i))
           (do
             (show-loading! instrument)
-            (host-command "swap-track-instrument"
-              (dict :track i :name instrument :preset (get payload :preset)
-                :preserve-track-selection (get target :from-pad)
-                :bank-id (eseq.scene-banks/scene-viewed-bank-id)))
+            (let ((base (dict :track i :name instrument :preset (get payload :preset)
+                          :preserve-track-selection (get target :from-pad)
+                          :bank-id (eseq.scene-banks/scene-viewed-bank-id))))
+              (host-command "swap-track-instrument"
+                (if (not (get target :from-pad))
+                  (pv/with-pad-variant-preset-target base i)
+                  base)))
             (eseq.seq-panels/seq-show-fx-lower-panel)
             (status (str "Loading preset: " (get payload :preset))))
           (status "This track cannot load an instrument"))
         (status "Drop an instrument preset")))))
 
-(def activate-instrument (name)
+(def activate-instrument (name &optional (preset ""))
   (if (>= (selected-drum-rack-id) 0)
     (status "Saved instruments cannot replace a selected drum rack")
     (if (replaceable? selection.track)
-      (swap-track-instrument (current-index) name false)
+      (swap-track-instrument (current-index) name false preset)
       (do
-        (add-instrument-track name)
+        (add-instrument-track name preset)
         (status (str "Adding instrument track: " name))))))
 
 (def add-sampler-track ()
@@ -617,12 +680,27 @@
 
 ;; ── Actions ──
 
+;; The selected rack slot index when the current track is an Instrument Rack
+;; whose selected slot is a sampler, else nil.
+(def selected-rack-sampler-slot ()
+  (let ((t selection.track)
+        (slot selection.rack-slot))
+    (if (and t t.rack (>= slot 0))
+      (let ((rack (first (filter (lambda (d) (= d.slot -1)) t.devices))))
+        (let ((sd (if rack (first (filter (lambda (d) (= d.slot slot)) rack.devices)) nil)))
+          (if (and sd (= sd.type "sampler")) slot nil)))
+      nil)))
+
 (def audition (item)
   (let ((path (get item :path)))
     (if path
-      (do
+      (let ((rack-slot (selected-rack-sampler-slot)))
         (set! sample-pick.auditioned path)
-        (host-command "audition-sample" (dict :path path))
+        (if (= rack-slot nil)
+          (host-command "audition-sample" (dict :path path))
+          (host-command "replace-rack-slot-sample"
+            (dict :track (current-index) :slot rack-slot :path path
+                  :preserve-browser-context true)))
         (status (str "Audition: " (get item :label))))
       (status (str (get item :label))))))
 
@@ -724,13 +802,14 @@
       (if art
         (box :key "sample-preview-cover" :bg :transparent
           :on-click (lambda (event) (open-preview-source))
-          (image :key "sample-preview-cover-image" :src art :width 2.8 :aspect 1 :radius 3))
+          (image :key "sample-preview-cover-image" :src art :width 4.0 :aspect 1 :radius 3))
         (box :width 0 :height 0)))))
 
 (def select-sample (item)
   (let ((path (get item :path)))
     (if path
       (do
+        (set! sample-menu.pack-target "")
         (set! sample-pick.sample path)
         (sync-sample-preview path))
       (status (str (get item :label))))))
@@ -750,7 +829,8 @@
         (if (instrument-type? selection.track "empty")
           (host-command "load-sample-into-track"
             (dict :track (current-index) :path path :preserve-browser-context true))
-          (if (= browser.instrument-kind "sampler")
+          (if (or (= browser.instrument-kind "sampler")
+                  (not (= (selected-rack-sampler-slot) nil)))
             (audition item)
             (status "Drop samples onto a sampler track or the new-track drop zone"))))
       (status "Choose a sample file, not a folder"))))
@@ -802,17 +882,23 @@
     (add-track item)))
 
 (def select-item (item)
-  (if (or (create-sampler-mode?) (no-tracks?) (= browser.instrument-kind "instrument"))
+  (if (or (create-sampler-mode?) (no-tracks?)
+          (and (= browser.instrument-kind "instrument")
+               (= (selected-rack-sampler-slot) nil)))
     (add-track item)
     (audition item)))
 
 (def select-tab (name)
   (let ((changed (not (= browser-view.tab name))))
-    (set! browser-view.tab name)
     (if changed
       (do
-        (set! browser-view.search "")
-        (set! browser-view.preset-search "")))
+        ;; Leaving a tab keeps its search; coming back puts it back.
+        (let ((others (filter |e| (not (= (get e :tab) browser-view.tab)) browser-view.tab-searches))
+              (back (find-by-key browser-view.tab-searches :tab name)))
+          (set! browser-view.tab-searches
+            (append others (list (dict :tab browser-view.tab :search browser-view.search))))
+          (set! browser-view.search (if back (get back :search) "")))))
+    (set! browser-view.tab name)
     (if (not (= name "samples"))
       (set! sample-pick.tags (list)))))
 
@@ -846,7 +932,10 @@
       (if (= browser-view.tab "audio-fx") (tree-key "audio-fx-tab-tree")
         (if (= browser-view.tab "midi-fx") (tree-key "midi-fx-tab-tree")
           (if (= browser-view.tab "presets") (tree-key "presets-tab-tree")
-            (if (= browser-view.tab "packages") (tree-key "packages-tab-tree")
+            (if (= browser-view.tab "packages")
+              (tree-key (if (= browser-view.package-filter "modules")
+                          "packages-modules-tree"
+                          "packages-tab-tree"))
               (tree-key "projects-tab-tree"))))))))))
 
 ;; COMPAT(eseq-0l17): eseq.view-kit/listed? with its arguments swapped,
@@ -898,12 +987,18 @@
         (toggle-tag name)
         ))))
 
+;; The colored collection a sample is in, as a palette index; -1: none.
+(def sample-collection (path)
+  (if (and path (not (= path "")))
+    (seq-collection-color (str "sample:" path))
+    -1))
+
 (def open-sample-menu (event)
   (let ((item (get event :item)))
     (if (and item (get item :path))
       (do
         (set! sample-menu.item item)
-        (set! sample-menu.packs (seq-sample-packs (get item :path)))
+        (set! sample-menu.pack-target "")
         (open-menu! sample-menu event))
       nil)))
 
@@ -911,24 +1006,95 @@
   (set! sample-menu.open false)
   (host-command command (dict :pack pack :path (get sample-menu.item :path))))
 
-;; Add to / Remove from each pack, then New Pack… (eseq.sample-region).
-(def sample-context-menu ()
-  (apply menu-of sample-menu
+(def sample-pack-target-path ()
+  (if (not (= sample-menu.pack-target ""))
+    sample-menu.pack-target
+    (sample-selected-path)))
+
+(def open-add-to-sample-pack ()
+  (let ((item sample-menu.item))
+    (set! sample-menu.open false)
+    (when (and item (get item :path))
+      (set! sample-menu.pack-target (get item :path))
+      (command-palette "eseq.browser/add-to-sample-pack"))))
+
+(def palette-sample-pack-choices ()
+  (let ((path (sample-pack-target-path)))
+    (if (= path "")
+      (list)
+      (append
+        (map (lambda (pack)
+               (let ((name (get pack :name))
+                     (member (get pack :member)))
+                 (if member
+                   (dict :label name
+                         :value (dict :action "remove" :pack name)
+                         :checked true
+                         :detail "In pack")
+                   (dict :label name
+                         :value (dict :action "add" :pack name)))))
+             (seq-sample-packs path))
+        (list (dict :label "New Pack…"
+                    :value (dict :action "new")
+                    :icon :plus))))))
+
+(def add-to-sample-pack (choice)
+  :doc "Add or remove the current sample from a sample pack, or create a new pack."
+  :command "Add to Sample Pack"
+  :icon :folder
+  :prompt "Sample Pack"
+  :choices palette-sample-pack-choices
+  (let ((path (sample-pack-target-path))
+        (action (if (map? choice) (get choice :action) "add"))
+        (pack (if (map? choice) (get choice :pack) choice)))
+    (set! sample-menu.pack-target "")
+    (if (= path "")
+      (status "Choose a sample first")
+      (if (= action "new")
+        (host-command "sample-pack-new" (dict :path path))
+        (if (= action "remove")
+          (host-command "sample-pack-remove" (dict :pack pack :path path))
+          (host-command "sample-pack-add" (dict :pack pack :path path)))))))
+
+;; Move the sample menu's row to collection `color`; -1 takes it out of its own.
+(def set-menu-sample-collection (color)
+  (let ((item sample-menu.item))
+    (set! sample-menu.open false)
+    (when (and item (get item :path))
+      (seq-set-collection-color (str "sample:" (get item :path)) color)
+      (set! browser-view.collections-epoch (+ browser-view.collections-epoch 1)))))
+
+;; Shared colored-collection items for both preset and sample context menus.
+(def collection-menu-items (key-prefix current-color on-pick)
+  (let ((palette (seq-track-palette)))
     (append
-      (map (lambda (pack)
-             (let ((name (get pack :name)))
-               (if (get pack :member)
-                 (menu-item (str "Remove from " name) :key (str "sample-menu-remove/" name)
-                   :on-select (lambda (e) (sample-pack-command "sample-pack-remove" name)))
-                 (menu-item (str "Add to " name) :key (str "sample-menu-add/" name)
-                   :on-select (lambda (e) (sample-pack-command "sample-pack-add" name))))))
-           sample-menu.packs)
+      (each (range 0 (len palette)) |i|
+        (menu-item (nth palette-color-names i)
+          :key (str key-prefix "-" i)
+          :icon :swatch :icon-color (nth palette i)
+          :checked (= current-color i)
+          :on-select (lambda (event) (on-pick i))))
       (list
-        (menu-item "New Pack…" :key "sample-menu-new-pack"
-          :on-select (lambda (e)
-            (do
-              (set! sample-menu.open false)
-              (host-command "sample-pack-new" (dict :path (get sample-menu.item :path))))))))))
+        (menu-separator :key (str key-prefix "-sep"))
+        (menu-item "No Collection" :key (str key-prefix "-none")
+          :on-select (lambda (event) (on-pick -1)))))))
+
+;; Add to Sample Pack… (opens the command palette on `add-to-sample-pack`),
+;; then the colored collections.
+(def sample-context-menu ()
+  (let ((item sample-menu.item))
+    browser-view.collections-epoch
+    (apply menu-of sample-menu
+      (if (and sample-menu.open item)
+        (append
+          (list
+            (menu-item "Add to Sample Pack…" :key "sample-menu-add-to-pack" :icon :folder
+              :on-select (lambda (event) (open-add-to-sample-pack)))
+            (menu-separator :key "sample-menu-pack-sep"))
+          (collection-menu-items "sample-collection"
+            (sample-collection (get item :path))
+            set-menu-sample-collection))
+        (list)))))
 
 (def origin-chip (origin)
   (let ((name (get origin :name))
@@ -949,6 +1115,7 @@
 
 (def search-placeholder ()
   (if (= browser-view.tab "samples") "Search samples..."
+    (if (= browser-view.tab "collection") "Search this collection..."
     (if (= browser-view.tab "sounds")
       (if (= browser-view.sound-filter "kits") "Search kits..."
         (if (= browser-view.sound-filter "sounds") "Search sounds..." "Search sounds and kits..."))
@@ -956,8 +1123,12 @@
       (if (= browser-view.tab "audio-fx") "Search audio effects..."
         (if (= browser-view.tab "midi-fx") "Search MIDI effects..."
           (if (= browser-view.tab "presets") "Search presets..."
-            (if (= browser-view.tab "packages") "Search packages..."
-              "Search projects..."))))))))
+            (if (= browser-view.tab "packages")
+              (if (= browser-view.package-filter "modules") "Search modules..."
+                (if (= browser-view.package-filter "panels") "Search panels..."
+                  (if (= browser-view.package-filter "packages") "Search packages..."
+                    "Search modules, panels, packages...")))
+              "Search projects...")))))))))
 
 (def empty-message (message)
   (box :width :fill :height :fill :padding 1
@@ -976,7 +1147,22 @@
         false
         (if (or (= kind "builtin-audio-effect") (= kind "custom-audio-effect"))
           (status (str label))
-          (status "Choose an effect"))))))
+          (if (= kind "folder")
+            (status (str "Folder: " label))
+            (status "Choose an effect")))))))
+
+(def drop-audio-effect-on-folder (event)
+  (let ((payload (get event :payload))
+        (target (get event :target)))
+    (let ((name (get payload :name))
+          (folder (get target :folder)))
+      (if (and (= (get payload :kind) "custom-audio-effect") name folder)
+        (do
+          (host-command "move-saved-effect" (dict :name name :folder folder))
+          (status (str "Move effect to " (get target :label))))
+        (if (= (get payload :kind) "builtin-audio-effect")
+          (status "Builtin effects cannot be moved into a folder")
+          (status "Drop effects onto a folder"))))))
 
 (def fork-selected-audio-effect ()
   (if (= instrument-pick.audio-effect "")
@@ -1049,7 +1235,10 @@
 
 (def browser-loaded-preset ()
   (let ((s (selected-rack-preset-context)))
-    (if s s.preset browser.preset)))
+    (if (and (pv/pads-authoring-pad)
+             (or s (instrument-type? browser.track "custom")))
+      ""
+      (if s s.preset browser.preset))))
 
 ;; The instrument whose presets the list shows, stamped on each row so a dragged
 ;; preset knows what to load; "" for a rack track's rack presets.
@@ -1061,15 +1250,31 @@
         browser.instrument
         ""))))
 
-(def load-preset (name &optional quiet)
+(def preset-command-payload (name)
   (let ((s (selected-rack-preset-context)))
-    (host-command "load-instrument-preset"
-      (if s
+    (if s
+      (pv/with-pad-variant-preset-target
         (dict :name name :track s.device.track.index :rack-slot s.index
           :instrument s.instrument)
-        (dict :name name))))
+        s.device.track.index)
+      (if (instrument-type? browser.track "custom")
+        (pv/with-pad-variant-preset-target (dict :name name))
+        (dict :name name)))))
+
+(def load-preset (name &optional quiet)
+  (host-command "load-instrument-preset" (preset-command-payload name))
   (eseq.seq-panels/seq-show-fx-lower-panel)
   (if quiet nil (status (str "Load preset: " name))))
+
+;; Live preset browsing: `preview-preset` auditions a preset without an
+;; undo entry (the host checkpoints the sound on the first one);
+;; `load-preset` then commits the pick as one undo step, and
+;; `end-preset-preview` abandons it, restoring the checkpointed sound.
+(def preview-preset (name)
+  (host-command "preview-instrument-preset" (preset-command-payload name)))
+
+(def end-preset-preview ()
+  (host-command "end-instrument-preset-preview" (dict)))
 
 (def load-project (name)
   (host-command "load-project" (dict :name name))
@@ -1079,7 +1284,7 @@
 ;; ── Search bar widget ──
 
 (def search-header ()
-  (box :key "header" :width :fill :height 2.0 :padding 0.25
+  (box :key "header" :width :fill :height 1.6 :padding 0.15
     (h-stack :width :fill :gap 0.5 :align :center
       (text-input
         :key "search-input"
@@ -1089,7 +1294,7 @@
         :clearable true
         :on-change (lambda (v) (set-search-filter v))
         :height 1.5
-        :font-size 12
+        :font-size 11
         (mag-glass)))))
 
 (def instrument-header ()
@@ -1346,7 +1551,8 @@ selected, the effect goes on the bus."
 (def palette-track-presets () (browser-preset-items))
 (def palette-track-preset () (browser-loaded-preset))
 (def preview-track-preset (name)
-  (if (= name "") nil (load-preset name true)))
+  (if (= name "") (end-preset-preview) (preview-preset name)))
+(def revert-track-preset () (end-preset-preview))
 
 (def load-track-preset (preset)
   :doc "Load a preset on the selected track's instrument.
@@ -1358,6 +1564,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
   :choices palette-track-presets
   :current palette-track-preset
   :preview preview-track-preset
+  :revert revert-track-preset
   (load-preset preset))
 
 (def select-create-item (item)
@@ -1372,7 +1579,11 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
             (enter-new-instrument-editor)
             (if (= kind "instrument")
               (activate-instrument (get item :name))
-              (status "Choose an instrument"))))))))
+              ;; A preset nested under its instrument: that instrument at
+              ;; that preset.
+              (if (= kind "instrument-preset")
+                (activate-instrument (get item :name) (get item :preset))
+                (status "Choose an instrument")))))))))
 
 (def focus-create-item (item)
   (let ((kind (get item :kind)))
@@ -1381,7 +1592,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
         (if (= kind "instrument") (get item :name) ""))
       (if (= kind "header")
         false
-        (if (or (= kind "instrument") (= kind "builtin-instrument"))
+        (if (or (= kind "instrument") (= kind "builtin-instrument") (= kind "instrument-preset"))
           (status (str (get item :label)))
           (if (= kind "folder")
             (status (str "Folder: " (get item :label)))
@@ -1426,6 +1637,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
           :key "create-picker-tree"
           :width :fill
           :background-color :buffer-bg
+          :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
           :items (create-items)
           :expand-all (not (= browser-view.search ""))
           :drag-type "instrument"
@@ -1451,17 +1663,140 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 
 ;; A saved Sound or kit (preset-file) as a tree row; a dragged row carries
 ;; its :path.
-(def preset-row (p)
-  (dict :kind p.type :icon p.icon :label p.name :name p.name :path p.path
-        :pads p.pads :author p.author :tags p.tags))
+;; ── Collections ──
+;; A Sound or kit can sit in one colored collection (a track-palette color).
+;; The mixer's "Save to Collection" puts a track or drum rack straight into
+;; one; a row's right-click menu moves it. Each collection in use is a tab
+;; of its own beside the library tabs (`collection-tab-button`), and the
+;; Sounds tab shows a row's color as its chip.
 
-;; The saved Sounds or kits whose name has the search text, as tree rows.
+;; The collection a saved Sound or kit is in, as a palette index; -1: none.
+(def preset-collection (p)
+  (seq-collection-color (str p.type ":" p.path)))
+
+;; In the Sounds tab a collected row shows its color where the others show
+;; their type's icon. In a collection's own tab the color is the tab, so
+;; every row keeps its type icon there.
+(def preset-row (p)
+  (let ((color (preset-collection p))
+        (chip (and (>= (preset-collection p) 0) (not (= browser-view.tab "collection")))))
+    (dict :kind p.type :label p.name :name p.name :path p.path
+          :icon (if chip nil p.icon)
+          :swatch (if chip (nth (seq-track-palette) color) nil)
+          :collection color
+          :pads p.pads :author p.author :tags p.tags)))
+
+;; The saved Sounds or kits whose name has the search text and which are in
+;; the chosen collection, as tree rows.
 (def preset-rows (files)
-  (let ((search (string-downcase browser-view.search)))
-    (map preset-row
-      (if (= search "")
-        files
-        (filter |p| (string-contains? (string-downcase p.name) search) files)))))
+  (let ((search (string-downcase browser-view.search))
+        (wanted (if (= browser-view.tab "collection") browser-view.collection -1)))
+    browser-view.collections-epoch
+    (filter (lambda (row) (or (< wanted 0) (= (get row :collection) wanted)))
+      (map preset-row
+        (if (= search "")
+          files
+          (filter |p| (string-contains? (string-downcase p.name) search) files))))))
+
+;; The colors some Sound, kit or sample is in, in palette order.
+(def collections-in-use ()
+  browser-view.collections-epoch
+  (let ((used (append
+                (map preset-collection (append browser.sound-presets browser.kit-presets))
+                (seq-collection-sample-colors))))
+    (filter (lambda (i) (listed? i used)) (range 0 (len (seq-track-palette))))))
+
+;; Show collection `i`'s tab.
+(def select-collection (i)
+  (set! browser-view.collection i)
+  (select-tab "collection"))
+
+(def visible-collection-samples ()
+  browser-view.collections-epoch
+  (if (and (= browser-view.tab "collection") (>= browser-view.collection 0))
+    (seq-collection-samples browser-view.collection browser-view.search)
+    (list)))
+
+(def collection-samples-tree (items)
+  (tree :key "collection-samples-tree"
+    :width :fill
+    :background-color :buffer-bg
+    :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
+    :items items
+    :font-size browser-row-font
+    :selected-path (sample-selected-path)
+    :expand-all true
+    :focusable true
+    :drag-type "sample"
+    :on-select (lambda (item) (select-sample item))
+    :on-cursor-change (lambda (item) (select-sample item))
+    :on-activate (lambda (item) (activate-sample item))
+    :on-modified-activate (lambda (item) (modified-activate-sample item))
+    :on-right-click (lambda (event) (open-sample-menu event))))
+
+;; Everything in the shown collection: its kits, Sounds and samples, a section each.
+(def collection-panel ()
+  (let ((kits (visible-kits))
+        (sounds (visible-sounds))
+        (samples (visible-collection-samples)))
+    (v-stack :key "collection-panel" :width :fill :gap 0 :flex 1 :shrink 1
+      (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
+        (if (and (= (len kits) 0) (= (len sounds) 0) (= (len samples) 0))
+          (empty-message
+            (if (= browser-view.search "")
+              "Nothing in this collection."
+              "No matching items in this collection."))
+          (scroll :key "collection-tab-scroll" :width :fill :flex 1
+            (v-stack :width :fill :gap 0
+              (if (> (len kits) 0) (sound-section-title "kits" "Kits" (len kits)) (nothing))
+              (if (and (> (len kits) 0) (not (sound-section-folded? "kits"))) (kits-tree kits) (nothing))
+              (if (> (len sounds) 0) (sound-section-title "sounds" "Sounds" (len sounds)) (nothing))
+              (if (and (> (len sounds) 0) (not (sound-section-folded? "sounds"))) (sounds-tree sounds) (nothing))
+              (if (> (len samples) 0) (sound-section-title "samples" "Samples" (len samples)) (nothing))
+              (if (and (> (len samples) 0) (not (sound-section-folded? "samples"))) (collection-samples-tree samples) (nothing))))))
+      (if (> (len samples) 0) (sample-preview-strip) (nothing)))))
+
+(def open-preset-menu (event)
+  (let ((item (get event :item)))
+    (when (and item (get item :path))
+      (set! preset-menu.item item)
+      (open-menu! preset-menu event))))
+
+;; Move the menu's row to collection `color`; -1 takes it out of its own.
+(def set-menu-preset-collection (color)
+  (let ((item preset-menu.item))
+    (set! preset-menu.open false)
+    (when item
+      (seq-set-collection-color (str (get item :kind) ":" (get item :path)) color)
+      (set! browser-view.collections-epoch (+ browser-view.collections-epoch 1)))))
+
+;; Rename the menu's row: the command palette as the name prompt. The host
+;; renames the file and the name in it, and its color goes along.
+(def rename-menu-preset ()
+  (let ((item preset-menu.item))
+    (set! preset-menu.open false)
+    (when item
+      (palette-prompt "Rename"
+        :placeholder (get item :name)
+        :submit-label "Rename"
+        :on-submit (lambda (text)
+          (when (not (= text ""))
+            (host-command "rename-preset"
+              (dict :path (get item :path) :kind (get item :kind) :name text))))))))
+
+(def preset-context-menu ()
+  (let ((item preset-menu.item))
+    (apply menu-of preset-menu
+      (if (and preset-menu.open item)
+        (append
+          (list
+            (menu-item "Rename…" :key "preset-rename" :icon :pencil
+              :on-select (lambda (event) (rename-menu-preset)))
+            (menu-separator :key "preset-rename-sep"))
+          (collection-menu-items "preset-collection"
+            (get item :collection)
+            set-menu-preset-collection))
+        (list)))))
 
 (def visible-sounds ()
   (preset-rows browser.sound-presets))
@@ -1491,7 +1826,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
       (each (sound-filters) |f|
         (let ((on (= browser-view.sound-filter f.name)))
           (box :key (str "sound-filter-" f.name) :debug-name (str "sound-filter-" f.name)
-            :flex 1 :height 1.2 :corner-radius 6
+            :flex 1 :height 1.05 :corner-radius 6
             :background-color (if on :buffer-tab-selected-bg '(rgba 0 0 0 0))
             :on-click |x y r| (set! browser-view.sound-filter f.name)
             (label f.label :font-size 10 :width :fill :height :fill :h-align :center :v-align :center
@@ -1517,20 +1852,24 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
   (tree :key "sounds-tab-tree"
     :width :fill
     :background-color :buffer-bg
+    :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
     :items items
-    :font-size 12
+    :font-size browser-row-font
     :focusable true
     :drag-type "sound"
+    :on-right-click (lambda (event) (open-preset-menu event))
     :on-activate (lambda (item) (load-sound item))))
 
 (def kits-tree (items)
   (tree :key "kits-tab-tree"
     :width :fill
     :background-color :buffer-bg
+    :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
     :items items
-    :font-size 12
+    :font-size browser-row-font
     :focusable true
     :drag-type "kit"
+    :on-right-click (lambda (event) (open-preset-menu event))
     :on-activate (lambda (item) (load-kit item))))
 
 ;; The list for `which`: one kind's rows, or under "all" a section each
@@ -1566,6 +1905,8 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 ;; A kit is a drum rack saved as a browser object: group config + one Sound
 ;; per pad, no patterns. Activating one replaces the selected drum rack's kit;
 ;; with no rack selected it builds a new rack beside the existing tracks.
+;; Dragged, it says which by where it lands (eseq.drum-rack-v2, "Kit drops"):
+;; on a drum rack it replaces that rack's kit, anywhere else it adds a rack.
 
 (def visible-kits ()
   (preset-rows browser.kit-presets))
@@ -1579,7 +1920,6 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 (def enter-kit-save (g)
   (set! browser-view.search "")
   (set! browser-view.mode "audition")
-  (set! preset-save.open false)
   (set! kit-save.group-id g.gid)
   (set! kit-save.name g.name)
   ;; Default: every scene this rack actually plays. A LEGACY rack (no bank)
@@ -1725,9 +2065,9 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                 (get tab :icon)))))))))
 
 (def sample-preview-strip ()
-  (box :padding 0.0 :background-color :mixer-strip-selected-bg
+  (box :padding 0.2 :background-color :mixer-strip-bg
     (v-stack :width :fill :gap 0
-      (h-stack :width :fill :gap 0 :align :center
+      (h-stack :width :fill :gap 0.5 :align :center
         (box :width 0 :flex 1 :bg :transparent
           (preview-strip sample-preview "sample-" :transparent (box :height 0)
             (lambda () (toggle-auto-preview))
@@ -1756,7 +2096,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
   (let ((open (drawer-open? name))
         (shown (if open facets (filter (lambda (facet) (get facet :selected)) facets))))
     (v-stack :key (str "sample-drawer-" name) :width :fill :gap 0
-      (box :width :fill :padding 0.4
+      (box :width :fill :padding 1.0
         (v-stack :width :fill :gap 0.3
           (label (str title (if open "  ▾" "  ▸"))
             :key (str "sample-drawer-" name "-title") :width :fill
@@ -1784,10 +2124,11 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 
 (def sample-results-bar (count origins)
   (let ((filters (sample-filter-count))
-        (named (named-filter origins)))
+      (named (named-filter origins)))
     (box :key "sample-results-bar" :width :fill :padding 0.4
       :background-color :mixer-strip-selected-bg
-      (h-stack :width :fill :gap 0.6 :align :center
+      (h-stack :width :fill :gap 0.4 :align :center
+        (box :width 0.)
         (label (str count (if (>= count 2000) "+" "") (if (= count 1) " result" " results"))
           :font-size 11.5 :color :fg :wrap false :bg :transparent)
         (label (or named (str filters (if (= filters 1) " filter" " filters")))
@@ -1822,13 +2163,54 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
   (set! sample-sort-menu.open false)
   (set! sample-pick.sort sort))
 
+;; The covers are ordered by year, by when their samples were added, or by
+;; name; each runs both ways.
+(def cover-sort-by? (what)
+  (or (= sample-pick.cover-sort what) (= sample-pick.cover-sort (str what "-desc"))))
+
+(def cover-sort-label ()
+  (if (cover-sort-by? "added") "Date Added"
+    (if (cover-sort-by? "name") "Name" "Year")))
+
+(def cover-sort-descending? ()
+  (or (= sample-pick.cover-sort "year-desc")
+    (or (= sample-pick.cover-sort "added-desc") (= sample-pick.cover-sort "name-desc"))))
+
+(def flip-cover-sort ()
+  (let ((what (if (cover-sort-by? "added") "added" (if (cover-sort-by? "name") "name" "year"))))
+    (set! sample-pick.cover-sort
+      (if (cover-sort-descending?) what (str what "-desc")))))
+
+(def pick-cover-sort (sort)
+  (set! sample-sort-menu.open false)
+  (set! sample-pick.cover-sort sort))
+
+;; The direction of the order, drawn (a glyph triangle is whatever the font
+;; makes of it): pointing down for descending, up for ascending.
+(defwidget sort-arrow
+  :width 1.05 :height 0.4
+  :paint-margin 0.1
+  :state (down)
+  :shader
+  (sdf/fill
+    ;; A triangle whose apex is along +a; a is y, flipped for ascending.
+    (let ((a (* y (- (* 2.0 down) 1.0)))
+          (b x)
+          (p1a -0.7) (p1b -0.85) (p2a -0.7) (p2b 0.85) (p3a 0.7) (p3b 0.0))
+      (let ((d1 (- (* (- p2a p1a) (- b p1b)) (* (- p2b p1b) (- a p1a))))
+            (d2 (- (* (- p3a p2a) (- b p2b)) (* (- p3b p2b) (- a p2a))))
+            (d3 (- (* (- p1a p3a) (- b p3b)) (* (- p1b p3b) (- a p3a)))))
+        (max (max d1 d2) d3)))
+    (material :color :dim)))
+
 ;; The list's column header: the order's name and direction (click to flip)
 ;; and the ⋯ menu that picks what to order by.
-;; One row: the list/covers switch, then the list's sort controls. The
-;; covers have their own order, so in that view the row is just the switch.
+;; One row: the list/covers switch, then the sort controls. The covers have
+;; their own order, so the same controls then show and change that one.
 (def sample-list-header ()
   (box :key "sample-list-header" :width :fill :background-color :bg
     (h-stack :width :fill :gap 0 :align :center
+      (box :width 0.1)
       (sample-view-switch)
       (if (= sample-pick.view "list")
         (box :key "sample-sort-direction" :width 0 :flex 1 :padding 0.4
@@ -1837,15 +2219,17 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
             (label (if (sample-sort-by-date?) "Date Added" "Name")
               :font-size 11.5 :color :widget-label-fg :hover-color :fg :wrap false :bg :transparent)
             (box :width 0 :flex 1)
-            (label (if (sample-sort-descending?) "▾" "▴")
-              :font-size 11.5 :color :dim :wrap false :bg :transparent)))
-        (box :width 0 :flex 1 :padding 0.4
-          (label "Records" :font-size 11.5 :color :widget-label-fg :wrap false :bg :transparent)))
-      (if (= sample-pick.view "list")
-        (box :key "sample-sort-menu-button" :padding 0.4
-          :on-click (lambda (event) (open-menu! sample-sort-menu event))
-          (label "•••" :font-size 9 :color :dim :hover-color :fg :wrap false :bg :transparent))
-        (box :width 0 :height 0)))))
+            (sort-arrow :key "sample-sort-arrow" :down (if (sample-sort-descending?) 1 0))))
+        (box :key "cover-sort-direction" :width 0 :flex 1 :padding 0.4
+          :on-click (lambda (event) (flip-cover-sort))
+          (h-stack :width :fill :gap 0 :align :center
+            (label (cover-sort-label)
+              :font-size 11.5 :color :widget-label-fg :hover-color :fg :wrap false :bg :transparent)
+            (box :width 0 :flex 1)
+            (sort-arrow :key "cover-sort-arrow" :down (if (cover-sort-descending?) 1 0)))))
+      (box :key "sample-sort-menu-button" :padding 0.4
+        :on-click (lambda (event) (open-menu! sample-sort-menu event))
+        (label "•••" :font-size 9 :color :dim :hover-color :fg :wrap false :bg :transparent)))))
 
 (def sample-sort-menu-view ()
   (menu-of sample-sort-menu
@@ -1855,6 +2239,19 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
     (menu-item "Date Added" :key "sample-sort-added"
       :checked (sample-sort-by-date?)
       :on-select (lambda (e) (pick-sample-sort "added-desc")))))
+
+;; The same menu while the covers are showing: what they are ordered by.
+(def cover-sort-menu-view ()
+  (menu-of sample-sort-menu
+    (menu-item "Date Added" :key "cover-sort-added"
+      :checked (cover-sort-by? "added")
+      :on-select (lambda (e) (pick-cover-sort "added-desc")))
+    (menu-item "Name" :key "cover-sort-name"
+      :checked (cover-sort-by? "name")
+      :on-select (lambda (e) (pick-cover-sort "name")))
+    (menu-item "Year" :key "cover-sort-year"
+      :checked (cover-sort-by? "year")
+      :on-select (lambda (e) (pick-cover-sort "year-desc")))))
 
 ;; ── Browsing by cover ──
 ;; The list can give way to a grid of the sources of one kind (records, by
@@ -1873,18 +2270,23 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 (def list-view-icon (selected)
   (v-stack :gap 0.1
     (each (range 0 3) |i|
-      (box :width 0.9 :height 0.1 :background-color (view-icon-color selected)))))
+      (box :width 1.05 :height 0.08 :background-color (view-icon-color selected)))))
 
 (def cover-view-icon (selected)
   (v-stack :gap 0.1
     (each (range 0 2) |row|
       (h-stack :gap 0.2
         (each (range 0 2) |col|
-          (box :width 0.35 :height 0.2 :background-color (view-icon-color selected)))))))
+          (box :width 0.4 :height 0.2 
+            :background-color (view-icon-color selected)))))))
 
 (def sample-view-icon (key view icon)
   (let ((selected (= sample-pick.view view)))
-    (box :key key :padding 0.3 :corner-radius 5
+    (box :key key :padding 0.5 :corner-radius 5
+      :width 2.25
+      :height 1
+      :h-align :center
+      :v-align :center
       :background-color (if selected :mixer-strip-selected-bg :transparent)
       :on-click (lambda (event) (pick-sample-view view))
       (icon selected))))
@@ -1935,7 +2337,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
           (name (if source (get source :line) "(unknown source)"))
           (meta (if source (get source :meta) "")))
       (box :key "sample-source-header" :width :fill :padding 0.3
-        :background-color :mixer-strip-selected-bg
+        :background-color :mixer-strip-bg
         (h-stack :width :fill :gap 0.5 :align :center
           (box :key "sample-source-back" :padding 0.3 :corner-radius 5 :bg :transparent
             :on-click (lambda (event) (close-opened-source))
@@ -1970,7 +2372,8 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 ;; The covers share the width equally, as many to a row as stay at least
 ;; :min-item-width wide: one big cover in a narrow sidebar, two once they fit.
 (def source-grid (kind)
-  (let ((sources (or (seq-sample-sources kind browser-view.search sample-pick.tags sample-pick.origins)
+  (let ((sources (or (seq-sample-sources kind browser-view.search sample-pick.tags sample-pick.origins
+                       sample-pick.cover-sort)
                    (list))))
     (if (= (len sources) 0)
       (empty-message "Nothing found.")
@@ -1986,19 +2389,24 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
               (source-tile (nth sources i)))))))))
 
 (def samples-panel-with-activation (tree-key activation)
+  browser-view.collections-epoch
   (let ((listing (seq-sample-browser browser-view.search sample-pick.tags sample-pick.origins sample-pick.sort)))
     (let ((tags (get listing :tags))
         (origins (get listing :origins))
         (packs (if (get listing :packs) (get listing :packs) (list)))
-        (items (get listing :items)))
+        (items (get listing :items))
+        (loading (if (get listing :loading) true false)))
       ;; :shrink lets the tab column take the search header's height back:
       ;; the panel measures against the column's full height, so without it
       ;; a chip filter tall enough to scroll pushed the preview strip below
       ;; the buffer and made the whole sidebar scroll.
       (v-stack :key "samples-browser-panel" :width :fill :gap 0 :flex 1 :shrink 1
         ;; The drawers size to their content but shrink (scrolling) once
-        ;; the results list would drop below its :min-height.
-        (box :key "sample-tag-filter" :width :fill :background-color :buffer-bg :shrink 1 :min-height 4
+        ;; the results list would drop below its :min-height. Only reserve
+        ;; multi-row height when chips or packs are present so an empty or
+        ;; loading filter area does not leave a blank gap.
+        (box :key "sample-tag-filter" :width :fill :background-color :buffer-bg :shrink 1
+          :min-height (if (or (> (len tags) 0) (> (len packs) 0)) 4 0)
           (scroll :key "sample-tag-filter-scroll" :width :fill :fit-content true
             (v-stack :width :fill :gap 0
               ;; Packs filter like origins (`pack/<name>`); a drawer of
@@ -2007,7 +2415,9 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
               (if (> (len packs) 0)
                 (filter-drawer "packs" "Packs" packs origin-chip))
               (filter-drawer "tags" "Tags" tags tag-chip))))
-        (if (and (= sample-pick.view "list") (> (sample-filter-count) 0))
+        ;; In both views: the covers are narrowed by the same filters, and
+        ;; the bar is the one place that says so and clears them.
+        (if (> (sample-filter-count) 0)
           (if (opened-source-filter)
             (opened-source-header (opened-source-filter))
             (sample-results-bar (len items) origins)))
@@ -2019,15 +2429,16 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
           (if (not (= sample-pick.view "list"))
             (source-grid sample-pick.view)
           (if (= (len items) 0)
-            (empty-message "No samples found.")
+            (empty-message (if loading "Loading samples..." "No samples found."))
             (scroll :key "samples-tab-scroll" :width :fill :flex 1
               (tree
                 :key tree-key
                 :width :fill
                 :focusable true
                 :background-color :buffer-bg
+                :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
                 :items items
-                :font-size 12
+                :font-size browser-row-font
                 :selected-path (sample-selected-path)
                 :expand-all true
                 :drag-type "sample"
@@ -2039,8 +2450,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
         ;; The preview belongs to the list's selection. The covers have no
         ;; selection, and their room is better spent on covers.
         (if (= sample-pick.view "list") (sample-preview-strip))
-        (sample-context-menu)
-        (sample-sort-menu-view)))))
+        (if (= sample-pick.view "list") (sample-sort-menu-view) (cover-sort-menu-view))))))
 
 (def samples-panel ()
   (samples-panel-with-activation
@@ -2066,7 +2476,8 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
         (search-header)
         (samples-panel-with-activation
           "learn-target-samples-tree"
-          (lambda (item) (choose-learn-target item))))
+          (lambda (item) (choose-learn-target item)))
+        (sample-context-menu))
       (box :key "learn-target-row" :width :fill :height 3.2
         :background-color :buffer-bg :corner-radius 8 :padding 0.35
         (h-stack :width :fill :height :fill :gap 0.5 :align :center
@@ -2105,7 +2516,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 (def instruments-panel ()
   (let ((items (create-items)))
    (v-stack :key "instrument-tab-panel" :width :fill :gap 0.1 :flex 1
-    (instruments-filter-row)
+;;    (instruments-filter-row)
     (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
      (if (and instrument-pick.favorites-only (= (len items) 0))
       (empty-message "No favorites yet. Right-click an instrument to add it.")
@@ -2114,8 +2525,9 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
           :key "instruments-tab-tree"
           :width :fill
           :background-color :buffer-bg
+          :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
           :items items
-          :font-size 12
+          :font-size browser-row-font
           :expand-all (if instrument-pick.favorites-only true (not (= browser-view.search "")))
           :focusable true
           :drag-type "instrument"
@@ -2161,11 +2573,14 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
               :key "audio-fx-tab-tree"
               :width :fill
               :background-color :buffer-bg
+              :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
               :items items
               :expand-all (not (= browser-view.search ""))
-              :font-size 12
+              :font-size browser-row-font
               :focusable true
               :drag-type "audio-effect"
+              :drop-types (list "audio-effect")
+              :on-drop (lambda (event) (drop-audio-effect-on-folder event))
               :on-select (lambda (item) (select-audio-effect item))
               :on-cursor-change (lambda (item) (select-audio-effect item))
               :on-activate (lambda (item) (activate-audio-effect item))
@@ -2181,8 +2596,9 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
             :key "midi-fx-tab-tree"
             :width :fill
             :background-color :buffer-bg
+            :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
             :items items
-            :font-size 12
+            :font-size browser-row-font
             :expand-all (not (= browser-view.search ""))
             :focusable true
             :drag-type "midi-effect"
@@ -2205,11 +2621,12 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                 :key "presets-tab-tree"
                 :width :fill
                 :background-color :buffer-bg
+                :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
                 ;; Like the instrument and effect lists, a click only
                 ;; selects (so the row can be dragged); double-click or
                 ;; Enter loads it onto the current instrument.
                 :items items
-                :font-size 12
+                :font-size browser-row-font
                 :current-key "label"
                 :current-value (browser-loaded-preset)
                 :expand-all false
@@ -2243,9 +2660,21 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 (def instance-item? (item)
   (= (get item :kind) "instance"))
 
+(def join-tags (tags)
+  (if (or (= tags nil) (= (len tags) 0))
+    ""
+    (reduce (lambda (acc tag) (if (= acc "") tag (str acc ", " tag))) "" tags)))
+
+(def package-tags-suffix (item)
+  (let ((tags (get item :tags)))
+    (if (and tags (> (len tags) 0))
+      (str "  [" (join-tags tags) "]")
+      "")))
+
 (def describe-package-item (item)
   (let ((kind (get item :kind))
-        (label (get item :label)))
+        (label (get item :label))
+        (tags-text (package-tags-suffix item)))
     (if (= kind "module")
       (status (str (get item :module)
         (if (get item :attached?) "  (attached to project)" "")
@@ -2253,15 +2682,16 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
         (if (> (package-item-instance-count item) 0)
           (str "  " (package-item-instance-count item) " instance"
             (if (= (package-item-instance-count item) 1) "" "s"))
-          "")))
+          "")
+        tags-text))
       (if (= kind "instance")
         (status (str label ": " (get item :kind-id) " instance, owned by " (get item :owner)
           (if (get item :registered?) "" " (its package is not loaded)")))
         (if (= kind "package")
-          (status (str label " " (get item :detail)))
+          (status (str label " " (get item :detail) tags-text))
           (if (= kind "file")
-            (status (str label ": no (module ...) header, so it cannot be attached"))
-            (status (str label))))))))
+            (status (str label ": no (module ...) header, so it cannot be attached" tags-text))
+            (status (str label tags-text))))))))
 
 ;; `kind` is one of the row's :kinds. One read off an unattached module's
 ;; source has no :id yet; the host resolves it by :kind-name after attaching.
@@ -2275,31 +2705,6 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                         :bank-id (scene-viewed-bank-id)))))
     (host-command "packages-new-instance"
       (if (< group-id 0) fields (merge fields :group-id group-id)))))
-
-;; The palette's "New Instance" choices: every kind, attached or not (see
-;; `seq-package-kind-choices`), each labelled with the module defining it.
-(def palette-instance-kind-choices ()
-  (map (lambda (choice)
-         (dict :label (get choice :name)
-               :value choice
-               :detail (if (get choice :module) (get choice :module) "project")))
-    (seq-package-kind-choices)))
-
-(def new-package-instance (choice)
-  :doc "Create an instance of a package kind (a sequencer like plockchain).
-Lists every kind in your Local, Installed and Factory packages, attached or
-not; picking one attaches its package to the project first when needed,
-then creates the instance and opens its tab."
-  :command "New Instance"
-  :icon :midi-fx
-  :searchable true
-  :prompt "Kind"
-  :choices palette-instance-kind-choices
-  ;; A kind read off an unloaded module's source has no :kind id yet; the
-  ;; host resolves it by :kind-name once the attach has loaded it.
-  (host-command "packages-new-instance"
-    (dict :module (get choice :module) :kind (get choice :kind) :kind-name (get choice :name)
-          :bank-id (scene-viewed-bank-id))))
 
 ;; Enter or double-click (instance-kinds spec §8.3). An instance row opens
 ;; its tab (a placeholder row only says why it cannot). A module row: no kinds -> attach it (the host loads the module
@@ -2330,13 +2735,15 @@ then creates the instance and opens its tab."
             (status "This file has no (module ...) header, so it cannot be attached")
             nil))))))
 
-(def open-package-menu (event)
+(def open-package-menu (event &optional (all-tags '()))
   (let ((item (get event :item)))
     (if (and (not (= item nil))
              (not (= (get item :kind) "header"))
-             (not (= (get item :kind) "folder")))
+             (or (not (= (get item :kind) "folder"))
+                 (not (= (get item :tag-key) nil))))
       (do
         (set! package-menu.item item)
+        (set! package-menu.all-tags (if all-tags all-tags (list)))
         (open-menu! package-menu event))
       nil)))
 
@@ -2427,30 +2834,52 @@ then creates the instance and opens its tab."
         (instance-bank-actions item)
         (list (package-action :delete-instance "delete" "Delete" nil :delete))))))
 
-;; Module row: `New <kind>` per kind first (attaching first if needed) --
+(def item-tag-actions (item)
+  (let ((tag-key (get item :tag-key))
+        (tags (let ((t (get item :tags))) (if t t (list)))))
+    (if (or (= tag-key nil) (= tag-key ""))
+      (list)
+      (append
+        (map (lambda (tag)
+               (dict :id :remove-tag
+                     :key (str "tag-" tag)
+                     :tag tag
+                     :label tag
+                     :checked true
+                     :icon nil
+                     :group :tags))
+          tags)
+        (list (package-action :add-tag "add-tag" "Add Tag…" :plus :tags))))))
+
+;; Module / package row: `New <kind>` per kind first (attaching first if needed) --
 ;; the reason a kind module is in the tree -- then Attach/Remove + Always
-;; Load, then the source actions, each section divided from the next.
+;; Load, then Tags (current tags checked to remove + Add Tag…), then the
+;; source actions, each section divided from the next.
 (def module-menu-actions (item)
   (append
     (append
-      (map (lambda (kind)
-             (dict :id :new-instance
-                   :key (str "new-" (get kind :name))
-                   :kind kind
-                   :label (str "New " (get kind :name))
-                   :icon :plus
-                   :group :create))
-        (package-item-kinds item))
-      (if (package-item-attachable? item)
-        (list
-          (if (get item :attached?)
-            (package-action :detach "detach" "Remove from Project" :unlink :load)
-            (package-action :attach "attach" "Attach to Project" :link :load))
-          (if (get item :always?)
-            (package-action :stop-always "stop-always" "Stop Always Loading" :bookmark :load)
-            (package-action :always "always" "Always Load" :bookmark :load)))
-        (list)))
-    (if (and (not (= (get item :path) nil)) (not (= (get item :kind) "package")))
+      (append
+        (map (lambda (kind)
+               (dict :id :new-instance
+                     :key (str "new-" (get kind :name))
+                     :kind kind
+                     :label (str "New " (get kind :name))
+                     :icon :plus
+                     :group :create))
+          (package-item-kinds item))
+        (if (package-item-attachable? item)
+          (list
+            (if (get item :attached?)
+              (package-action :detach "detach" "Remove from Project" :unlink :load)
+              (package-action :attach "attach" "Attach to Project" :link :load))
+            (if (get item :always?)
+              (package-action :stop-always "stop-always" "Stop Always Loading" :bookmark :load)
+              (package-action :always "always" "Always Load" :bookmark :load)))
+          (list)))
+      (item-tag-actions item))
+    (if (and (not (= (get item :path) nil))
+             (not (= (get item :kind) "package"))
+             (not (= (get item :kind) "folder")))
       (append
         (list (if (get item :read-only?)
                 (package-action :view "view" "View Source" :document :source)
@@ -2539,6 +2968,38 @@ then creates the instance and opens its tab."
                       (purge-unused-instances!)
                       nil)))))))))))
 
+(def apply-package-tag! (item tags-text)
+  (let ((tag-key (get item :tag-key))
+        (manifest-tags (let ((t (get item :manifest-tags))) (if t t (list)))))
+    (when (and tag-key (not (= tags-text "")))
+      (let ((added (seq-package-add-tag tag-key tags-text manifest-tags)))
+        (when (and added (> (len added) 0))
+          (set! browser-view.package-tags-epoch (+ browser-view.package-tags-epoch 1))
+          (status (str "Tagged " (get item :label) ": " (join-tags added))))))))
+
+(def remove-package-tag! (item tag)
+  (let ((tag-key (get item :tag-key))
+        (manifest-tags (let ((t (get item :manifest-tags))) (if t t (list)))))
+    (when tag-key
+      (when (seq-package-remove-tag tag-key tag manifest-tags)
+        (set! browser-view.package-tags-epoch (+ browser-view.package-tags-epoch 1))
+        (status (str "Removed tag '" tag "' from " (get item :label)))))))
+
+;; Prompt for a new tag (or comma-separated tags) on `item`, with existing tags
+;; not yet on `item` offered below as one-click actions.
+(def prompt-add-package-tag (item)
+  (let ((current (let ((t (get item :tags))) (if t t (list))))
+        (suggestions (filter (lambda (tag) (not (listed? tag current)))
+                       package-menu.all-tags)))
+    (palette-prompt "Add Tag"
+      :placeholder "tag name (or comma-separated)..."
+      :submit-label "Add Tag"
+      :on-submit (lambda (text) (apply-package-tag! item text))
+      :actions (map (lambda (tag)
+                      (dict :label tag
+                            :on-select (lambda () (apply-package-tag! item tag))))
+                 suggestions))))
+
 (def select-module-menu-action (item action)
   (let ((id (get action :id)))
     (if (= id :new-instance)
@@ -2552,12 +3013,16 @@ then creates the instance and opens its tab."
             (host-command "packages-always-load" (dict :module (get item :module)))
             (if (= id :stop-always)
               (host-command "packages-stop-always-load" (dict :module (get item :module)))
-              (if (= id :view)
-                (host-command "packages-open-source"
-                  (dict :path (get item :path) :read-only (get item :read-only?)))
-                (if (= id :copy)
-                  (host-command "packages-copy-to-local" (dict :path (get item :path)))
-                  nil)))))))))
+              (if (= id :add-tag)
+                (prompt-add-package-tag item)
+                (if (= id :remove-tag)
+                  (remove-package-tag! item (get action :tag))
+                  (if (= id :view)
+                    (host-command "packages-open-source"
+                      (dict :path (get item :path) :read-only (get item :read-only?)))
+                    (if (= id :copy)
+                      (host-command "packages-copy-to-local" (dict :path (get item :path)))
+                      nil)))))))))))
 
 (def select-package-menu-action (action)
   (let ((item package-menu.item))
@@ -2587,6 +3052,7 @@ then creates the instance and opens its tab."
         (menu-item (get action :label)
           :key (str "package-menu-" (get action :key))
           :icon (get action :icon)
+          :checked (if (get action :checked) true false)
           :on-select (lambda (event) (select-package-menu-action action)))))))
 
 (def begin-new-package ()
@@ -2633,46 +3099,176 @@ then creates the instance and opens its tab."
           :on-click |x y r| (cancel-new-package)
           :color :gray)))))
 
-;; Packages tab: everything importable, sectioned Local / Installed /
-;; Factory by `seq-package-tree` (src/ui/host_commands/packages.rs). It is
-;; sugar over the textual import record: attach writes the (import …) line
-;; into the project scratch, "Always Load" into ~/.eseq.d/init.lisp, and the
-;; check / bookmark glyphs read those files back. The C-x p text view
-;; drives the same host commands.
+;; Packages tab: high-order filters (All / Modules / Panels / Packages, mirroring
+;; the Sounds tab) plus tag filter chips. Modules are flat instantiable kinds
+;; (with active instances nested only when present); Panels are draggable view
+;; panels from `eseq.views`; Packages are loose/non-module packages (skins,
+;; sample packs, scripts, libraries) and local files.
+
+(def package-filters ()
+  (list (dict :name "all" :label "All" :flex 0.7)
+        (dict :name "modules" :label "Modules" :flex 1.1)
+        (dict :name "panels" :label "Panels" :flex 0.95)
+        (dict :name "packages" :label "Packages" :flex 1.25)))
+
+(def set-package-filter (name)
+  (when (not (= browser-view.package-filter name))
+    (set! browser-view.package-filter name)
+    (set! browser-view.package-tags (list))))
+
+(def package-filter-row ()
+  (box :key "package-filter-row" :width :fill :corner-radius 8 :padding 0.15
+    :background-color :transport-led-bg
+    (h-stack :width :fill :gap 0.12 :align :center
+      (each (package-filters) |f|
+        (let ((on (= browser-view.package-filter f.name)))
+          (box :key (str "package-filter-" f.name) :debug-name (str "package-filter-" f.name)
+            :flex f.flex :height 1.05 :corner-radius 6
+            :background-color (if on :buffer-tab-selected-bg '(rgba 0 0 0 0))
+            :on-click |x y r| (set-package-filter f.name)
+            (label f.label :font-size 9.5 :width :fill :height :fill :h-align :center :v-align :center
+              :color (if on :fg :fg-muted) :bg :transparent)))))))
+
+(def toggle-package-tag (tag)
+  (if (listed? tag browser-view.package-tags)
+    (set! browser-view.package-tags (list-remove browser-view.package-tags tag))
+    (set! browser-view.package-tags (append browser-view.package-tags (list tag)))))
+
+(def clear-package-tags ()
+  (set! browser-view.package-tags (list)))
+
+(def package-tag-chip (tag)
+  (let ((name (get tag :name))
+        (selected (get tag :selected)))
+    (button name
+      :key (str "package-tag-" name)
+      :debug-name (str "package-tag-" name)
+      :variant :ghost
+      :background-color (if selected :mixer-strip-selected-bg :mixer-control-bg)
+      :color (if selected :fg :dim)
+      :border-color (if selected :dim :none)
+      :height 0.9
+      :padding 0.65
+      :font-size 10.5
+      :corner-radius 6
+      :on-click |x y r| (toggle-package-tag name))))
+
+(def package-tag-filter-row (tags)
+  (if (= (len tags) 0)
+    (nothing)
+    (box :key "package-tag-filter" :width :fill :padding 0.18
+      (wrap :width :fill :gap 0.18 :row-gap 0.14 :align :center
+        (each (range 0 (len tags)) |i|
+          (package-tag-chip (nth tags i)))
+        (if (> (len browser-view.package-tags) 0)
+          (button "Clear"
+            :key "package-tags-clear"
+            :debug-name "package-tags-clear"
+            :variant :ghost
+            :background-color :transparent
+            :color :fg-muted
+            :border-color :none
+            :height 0.9
+            :padding 0.45
+            :font-size 10.0
+            :corner-radius 6
+            :on-click |x y r| (clear-package-tags))
+          (nothing))))))
+
+(def package-section-folded? (name) (listed? name browser-view.package-folds))
+
+(def package-section-title (name text count)
+  (box :key (str "package-section-" name) :debug-name (str "package-section-" name)
+    :width :fill :height 1.5
+    :on-click |x y r| (set! browser-view.package-folds
+                        (if (package-section-folded? name)
+                          (list-remove browser-view.package-folds name)
+                          (append browser-view.package-folds (list name))))
+    (h-stack :width :fill :height :fill :gap 0 :align :center
+      (box :width 0.8 :height 0)
+      (label (str text "  " count)
+        :font-size 9 :color :fg-muted :bg :transparent))))
+
+(def package-items-tree (key items all-tags)
+  (tree
+    :key key
+    :width :fill
+    :background-color :buffer-bg
+    :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
+    :items items
+    :font-size browser-row-font
+    :expand-all (or (not (= browser-view.search "")) (> (len browser-view.package-tags) 0))
+    :focusable true
+    ;; A module row with instances is a parent; its double-click
+    ;; still reaches `activate-package-item` (spec §8.3).
+    :activate-parents true
+    :on-select (lambda (item) (describe-package-item item))
+    :on-cursor-change (lambda (item) (describe-package-item item))
+    :on-activate (lambda (item) (activate-package-item item))
+    :on-right-click (lambda (event) (open-package-menu event all-tags))))
+
+(def packages-panel-count (search)
+  (let ((panels browser-view.packages-panels))
+    (if panels ((get panels :count) search) 0)))
+
+(def packages-panel-rows (search)
+  (let ((panels browser-view.packages-panels))
+    (if panels ((get panels :render) search) (nothing))))
 
 (def packages-tab-panel ()
-  (let ((items (bank-annotated-items (seq-package-tree browser-view.search project.instances))))
-    (v-stack :key "packages-tab-panel" :width :fill :gap 0.1 :flex 1
-      (if package-draft.open
-        (package-new-panel)
-        (box :width :fill :height 0))
-      (if (>= instance-rename.target 0)
-        (instance-rename-panel)
-        (box :width :fill :height 0))
-      (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
-        ;; One list: the panels (a section like Loaded, Local and the rest,
-        ;; narrowed by the same search), then the packages.
-        (scroll :key "packages-tab-scroll" :width :fill :flex 1
-          (v-stack :key "packages-tab-list" :width :fill :gap 0
-            (let ((top browser-view.packages-top))
-              (if top (top browser-view.search) (box :width :fill :height 0)))
-            (if (= (len items) 0)
-              (empty-message "No packages found.")
-            (tree
-              :key "packages-tab-tree"
-              :width :fill
-              :background-color :buffer-bg
-              :items items
-              :font-size 12
-              :expand-all (not (= browser-view.search ""))
-              :focusable true
-              ;; A module row with instances is a parent; its double-click
-              ;; still reaches `activate-package-item` (spec §8.3).
-              :activate-parents true
-              :on-select (lambda (item) (describe-package-item item))
-              :on-cursor-change (lambda (item) (describe-package-item item))
-              :on-activate (lambda (item) (activate-package-item item))
-              :on-right-click (lambda (event) (open-package-menu event))))))))))
+  (do
+    browser-view.revision
+    browser-view.package-tags-epoch
+    (let ((which browser-view.package-filter)
+          (has-tags (> (len browser-view.package-tags) 0))
+          (listing (seq-package-browser browser-view.search project.instances which browser-view.package-tags)))
+      (let ((modules (bank-annotated-items (or (get listing :modules) (list))))
+            (module-count (or (get listing :module-count) 0))
+            (packages (bank-annotated-items (or (get listing :packages) (list))))
+            (package-count (or (get listing :package-count) 0))
+            (tags (or (get listing :tags) (list)))
+            (all-tags (or (get listing :all-tags) (list)))
+            ;; Panels carry no tags, so hide them while tag chips are active in All.
+            (panel-count (if (and (= which "all") has-tags) 0 (packages-panel-count browser-view.search))))
+        (v-stack :key "packages-tab-panel" :width :fill :gap 0.25 :flex 1
+          (if package-draft.open
+            (package-new-panel)
+            (box :width :fill :height 0))
+          (if (>= instance-rename.target 0)
+            (instance-rename-panel)
+            (box :width :fill :height 0))
+          (package-filter-row)
+          (package-tag-filter-row tags)
+          (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
+            (scroll :key "packages-tab-scroll" :width :fill :flex 1
+              (if (= which "modules")
+                (if (= (len modules) 0)
+                  (empty-message (if has-tags "No modules match these tags." "No modules found."))
+                  (package-items-tree "packages-modules-tree" modules all-tags))
+                (if (= which "panels")
+                  (if (= panel-count 0)
+                    (empty-message "No panels found.")
+                    (packages-panel-rows browser-view.search))
+                  (if (= which "packages")
+                    (if (= (len packages) 0)
+                      (empty-message (if has-tags "No packages match these tags." "No packages found."))
+                      (package-items-tree "packages-tab-tree" packages all-tags))
+                    ;; "all": collapsible sections matching the filter bar order.
+                    (if (and (= (len modules) 0) (= panel-count 0) (= (len packages) 0))
+                      (empty-message (if has-tags "Nothing matches these tags." "Nothing found."))
+                      (v-stack :key "packages-tab-list" :width :fill :gap 0
+                        (if (> (len modules) 0) (package-section-title "modules" "Modules" module-count) (nothing))
+                        (if (and (> (len modules) 0) (not (package-section-folded? "modules")))
+                          (package-items-tree "packages-modules-tree" modules all-tags)
+                          (nothing))
+                        (if (> panel-count 0) (package-section-title "panels" "Panels" panel-count) (nothing))
+                        (if (and (> panel-count 0) (not (package-section-folded? "panels")))
+                          (packages-panel-rows browser-view.search)
+                          (nothing))
+                        (if (> (len packages) 0) (package-section-title "packages" "Packages" package-count) (nothing))
+                        (if (and (> (len packages) 0) (not (package-section-folded? "packages")))
+                          (package-items-tree "packages-tab-tree" packages all-tags)
+                          (nothing))))))))))))))
 
 ;; A project row opens the project, or, with Peek on, shows it read-only
 ;; for controlled import (docs/rig-spec.md §8, `eseq.project-browser`).
@@ -2703,8 +3299,9 @@ then creates the instance and opens its tab."
               :key "projects-tab-tree"
               :width :fill
               :background-color :buffer-bg
+              :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
               :items items
-              :font-size 12
+              :font-size browser-row-font
               :selected-label project.name
               :expand-all false
               :focusable true
@@ -2718,6 +3315,7 @@ then creates the instance and opens its tab."
 
 (def active-tab-panel ()
   (if (= browser-view.tab "samples") (samples-panel)
+    (if (= browser-view.tab "collection") (collection-panel)
     (if (= browser-view.tab "sounds") (sounds-panel)
     (if (= browser-view.tab "kits") (kits-panel)
     (if (= browser-view.tab "instruments") (instruments-panel)
@@ -2725,27 +3323,27 @@ then creates the instance and opens its tab."
         (if (= browser-view.tab "midi-fx") (midi-fx-panel)
           (if (= browser-view.tab "presets") (presets-tab-panel)
             (if (= browser-view.tab "packages") (packages-tab-panel)
-              (projects-tab-panel))))))))))
+              (projects-tab-panel)))))))))))
 
 (def rail-tab-selected-bg :buffer-tab-selected-bg)
 
-;; One tab of the views rail's segmented control: an icon, on a lighter
-;; chip while its tab shows.
+;; One library tab of the rail's column: an icon, on a lighter chip while
+;; its tab shows.
 (def icon-tab-button (name label icon)
   (button ""
     :key (str "icon-tab-" name)
     :variant :ghost
     :icon icon
     :active (= browser-view.tab name)
-    :width 0 :flex 1
-    :height 1.5
+    :width :fill
+    :height 1.4
     :font-size 13
     :background-color '(rgba 1 1 1 0.0)
     :active-background-color rail-tab-selected-bg
     :border-color '(rgba 1 1 1 0.0)
     :highlight-color '(rgba 1 1 1 0.0)
     :shadow-color '(rgba 0 0 0 0.0)
-    :corner-radius 20
+    :corner-radius 8
     :drop-types (if (= name "sounds") (list "instrument-preset") (list))
     :drop-meta (dict :kind "browser-tab" :name name)
     :drop-hover-background-color '(rgba 0.15 0.45 0.70 0.28)
@@ -2764,26 +3362,65 @@ then creates the instance and opens its tab."
   (let ((all (tab-items)))
     (map (lambda (name) (find-by-key all :name name)) rail-tab-names)))
 
-;; The rail's row of library tabs, a segmented control (the views are a
-;; section of their own above the browser, ui/views.lisp).
-(def rail-tab-row ()
-  (let ((tabs (rail-tabs)))
-    (box :key "icon-tabs" :width :fill :padding 0.12 :corner-radius :pill
-      :background-color :transport-led-bg
-      (h-stack :key "icon-tabs-row" :width :fill :gap 0.1 :align :center
+;; A collection's tab: its color, on the selected chip while it shows.
+(def collection-tab-button (i color)
+  (let ((on (and (= browser-view.tab "collection") (= browser-view.collection i))))
+    (box :key (str "collection-tab-" i) :debug-name (str "collection-tab-" i)
+      :width :fill :height 1.55 :corner-radius 8
+      :background-color (if on rail-tab-selected-bg '(rgba 0 0 0 0))
+      :on-click |x y r| (select-collection i)
+      (v-stack :width :fill :height :fill :gap 0
+        (box :width 0 :height 0 :flex 1)
+        (h-stack :width :fill :gap 0
+          (box :width 0 :height 0 :flex 1)
+          (box :width 1.4 :height 0.62 :corner-radius :pill :background-color color)
+          (box :width 0 :height 0 :flex 1))
+        (box :width 0 :height 0 :flex 1)))))
+
+;; The rail's tabs, a column down the browser's left edge: the library tabs,
+;; then one per collection in use (the views are a section of their own above
+;; the browser, ui/views.lisp).
+(def rail-tab-column ()
+  (let ((tabs (rail-tabs))
+      (used (collections-in-use))
+      (palette (seq-track-palette)))
+    (box :key "icon-tabs" :width 3.8 :height :fill :padding 0
+      (v-stack :key "icon-tabs-column" :width 3.0 :gap 0.42
+        (box :height 0.2)
         (each (range 0 (len tabs)) |i|
           (let ((tab (nth tabs i)))
-            (icon-tab-button (get tab :name) (get tab :label) (get tab :icon))))))))
+            (box :width 3
+            (icon-tab-button (get tab :name) (get tab :label) (get tab :icon)))))
+        (if (> (len used) 0)
+          (v-stack (box :height 0.5)
+            (box :key "collection-tabs-rule" :width :fill :height 0.06
+              :background-color :mixer-strip-selected-bg)
+            (nothing)))
+        (each used |i| (collection-tab-button i (nth palette i)))))))
 
+;; Full-bleed 1px hairline across the flush sidebar (Logic-style).
+(def sidebar-hairline (key)
+  (box :key key :width :fill :height 0.045 :background-color :border-active))
+
+;; The search field across the top, a full-bleed hairline under it, and below
+;; that the icon rail beside the active tab panel.
 (def narrow-tabbed-content ()
-  (v-stack :key "tabbed-browser-column" :width :fill :height :fill :gap 0.15 :flex 1
-    (rail-tab-row)
-    (search-header)
-    ;; What is left under the tabs and the search field (a :fill height
-    ;; here would be the whole column, overflowing the buffer by those two).
-    (box :key "active-tab-panel" :width :fill :height 0 :flex 1 :padding 0
-      (v-stack :key "active-tab-column" :width :fill :height :fill :gap 0.15
-        (active-tab-panel)))))
+  (v-stack :key "tabbed-browser-column" :width :fill :height :fill :gap 0 :flex 1
+    (box :height 0.2 :width 0)
+    (h-stack :key "narrow-search-row" :width :fill :gap 0 :align :center
+      (box :width 0.45 :height 0)
+      (box :width 0 :flex 1 :padding 0 (search-header))
+      (box :width 0.25 :height 0))
+    (box :height 0.25 :width 0)
+    (sidebar-hairline "sidebar-search-separator")
+    ;; What is left under the search field (a :fill height here would be
+    ;; the whole column, overflowing the buffer by it).
+    (h-stack :key "tabbed-browser-row" :width :fill :height 0 :gap 0.3 :flex 1 :align :stretch
+      (box :width 0.55 :height 0)
+      (rail-tab-column)
+      (box :key "active-tab-panel" :width 0 :flex 1 :height :fill :padding 0
+        (v-stack :key "active-tab-column" :width :fill :height :fill :gap 0.15
+          (active-tab-panel))))))
 
 (def tabbed-content ()
   (if layout/views-rail
@@ -2833,6 +3470,7 @@ then creates the instance and opens its tab."
           :key "preset-list-tree"
           :width :fill
           :background-color :buffer-bg
+          :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
           :items (seq-preset-tree (browser-preset-items) browser-view.preset-search
                    (browser-preset-instrument))
           :current-key "label"
@@ -2856,6 +3494,7 @@ then creates the instance and opens its tab."
             :key "project-list-tree"
             :width :fill
             :background-color :buffer-bg
+            :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
             :items items
             :selected-label project.name
             :expand-all false
@@ -2864,65 +3503,38 @@ then creates the instance and opens its tab."
 
 ;; ── Preset save sidebar ──
 
-(def preset-save-mode? ()
-  preset-save.open)
+;; The preset an Overwrite would replace: the target slot's, else the track's.
+(def preset-save-loaded ()
+  (if (< preset-save.rack-slot 0)
+    browser.preset
+    (let ((s (nth (filter |s| (= s.index preset-save.rack-slot) browser.rack-slots) 0)))
+      (if s s.preset ""))))
 
-(def enter-preset-save ()
-  (set! preset-save.name "")
-  (set! preset-save.open true))
+(def preset-save-payload (name overwrite)
+  (if (< preset-save.rack-slot 0)
+    (dict :name name :overwrite overwrite)
+    (dict :name name :overwrite overwrite :rack-slot preset-save.rack-slot)))
 
-(def exit-preset-save ()
-  (set! preset-save.open false))
-
-(def preset-save-header ()
-  (box :width :fill :padding 0.55
-    (v-stack :width :fill :gap 0.4
-      (h-stack :width :fill :gap 0.5 :align :center
-        (label "Save Preset"
-          :font-size 12
-          :color :white
-          :bg :transparent)
-        (box :bg :dark-gray :width 6 :height 1.5 :align :center
-          :on-click |x y r| (exit-preset-save)
-          (label "cancel"
-            :font-size 9
-            :color :gray
-            :bg :transparent)))
-      (text-input
-        :width :fill
-        :value preset-save.name
-        :placeholder "preset name..."
-        :clearable true
-        :on-change (lambda (v) (set! preset-save.name v))
-        :height 1.5
-        :font-size 12)
-      ;; Save as New button
-      (button "Save as New"
-        :variant :primary
-        :width 10
-        :height 1.2
-        :font-size 11
-        :on-click |x y r|
-          (do
-            (host-command "save-preset" (dict :name preset-save.name :overwrite false))
-            (exit-preset-save))
-        :color :white)
-      ;; Overwrite button (only if a preset is currently loaded)
-      (if (not (= browser.preset ""))
-        (button (str "Overwrite: " browser.preset)
-          :variant :secondary
-          :width 16
-          :height 1.2
-          :font-size 10
-          :on-click |x y r|
-            (do
-              (host-command "overwrite-preset" (dict))
-              (exit-preset-save))
-          :color :white)
-        (box)))))
-
-(def preset-save-panel ()
-  (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1))
+;; Save Preset: the command palette as the name prompt. Its Save row saves
+;; a new preset under the typed name; with a preset loaded, the row under it
+;; overwrites that one.
+(def enter-preset-save (&optional (rack-slot -1))
+  (set! preset-save.rack-slot rack-slot)
+  (let ((loaded (preset-save-loaded)))
+    (palette-prompt "Save Preset"
+      :placeholder "Preset name"
+      :submit-label "Save"
+      :on-submit (lambda (text)
+        (if (= text "")
+          (status "Enter a preset name")
+          (host-command "save-preset" (preset-save-payload text false))))
+      :actions (if (= loaded "")
+                 (list)
+                 (list (dict :label (str "Overwrite " loaded)
+                             :on-select (lambda ()
+                               (if (< rack-slot 0)
+                                 (host-command "overwrite-preset" (dict))
+                                 (host-command "save-preset" (preset-save-payload loaded true))))))))))
 
 ;; ── Build widgets ──
 
@@ -2931,22 +3543,21 @@ then creates the instance and opens its tab."
 (def build-widgets ()
   (do
     (sync-track-search)
-    (if (preset-save-mode?)
-      (list
-        (preset-save-header)
-        (preset-save-panel))
-      (list
-        (tabbed-content)))))
+    (list (tabbed-content))))
 
 ;; ── Reactive rendering (like ui/main.lisp) ──
 
 (def root-widget ()
   (do
     browser-view.revision
-    (v-stack :width :fill :height :fill :gap 0.4 :padding 0.15
-      (build-widgets)
-      (package-context-menu)
-      (instrument-context-menu))))
+      (v-stack :width :fill :height :fill
+        :gap (if layout/views-rail 0 0.4)
+        :padding (if layout/views-rail 0 0.15)
+        (build-widgets)
+        (package-context-menu)
+        (preset-context-menu)
+        (sample-context-menu)
+        (instrument-context-menu))))
 
 ;; Host commands call this after the files behind a tree change. It re-runs
 ;; the `effect-buffer` below rather than rendering the tree a second way: a
@@ -2967,7 +3578,10 @@ then creates the instance and opens its tab."
   (set! source-buffer (current-buffer-name))
   (set! browser-view.search "")
   (set! browser-view.mode "audition")
-  (set! browser-view.tab (if (= browser.instrument-kind "instrument") "presets" "samples"))
+  (set! browser-view.tab
+    (if (and (= browser.instrument-kind "instrument")
+             (= (selected-rack-sampler-slot) nil))
+      "presets" "samples"))
   (switch-to-buffer "*samples*"))
 
 (bind-key "C-x s" "sample-browser-here")

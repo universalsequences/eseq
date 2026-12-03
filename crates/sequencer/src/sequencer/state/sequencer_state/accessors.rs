@@ -132,6 +132,9 @@ impl SequencerState {
                         .collect(),
                 ),
                 rack_tracks: RevisionedMutex::new((0..MAX_TRACKS).map(|_| None).collect()),
+                sequencer_slots: RevisionedMutex::new(
+                    (0..MAX_TRACKS).map(|_| Vec::new()).collect(),
+                ),
                 process_chains: Mutex::new(
                     (0..MAX_TRACKS)
                         .map(|_| crate::process::TrackProcessChain::default())
@@ -289,6 +292,7 @@ impl SequencerState {
             scheduler_snapshot: Mutex::new(Arc::new(SequencerSnapshot::empty())),
             scheduler_snapshot_version: AtomicU64::new(0),
             snapshot_handoff: SchedulerSnapshotHandoff::new(),
+            sequencer_runtime_handoff: crate::audio::sequencer_stage::SequencerRuntimeHandoff::new(),
             live_instrument_params: crate::audio::live_params::LiveInstrumentParams::default(),
             publish_coalesce_depth: AtomicU64::new(0),
             pending_coalesced_publish: AtomicBool::new(false),
@@ -360,6 +364,8 @@ impl SequencerState {
             process_effective_params: Mutex::new(HashMap::new()),
             process_effective_params_version: AtomicU64::new(0),
             process_effective_sends: Mutex::new(HashMap::new()),
+            live_lock_holds: Mutex::new(Vec::new()),
+            has_live_lock_holds: AtomicBool::new(false),
             scratch_effect_descriptors: Mutex::new(Vec::new()),
             scratch_instrument_descriptors: Mutex::new(Vec::new()),
             engine_instrument_descriptors: Mutex::new((0, Arc::new(Vec::new()))),
@@ -376,9 +382,6 @@ impl SequencerState {
             audio_track_lanes: AtomicU64::new(0),
             song_scene_latch: AtomicBool::new(false),
             song_take_lane_mask: AtomicU64::new(0),
-            // Matches `App::arrangement_view_visible`'s initial value; the
-            // App re-asserts it on every view switch and on project load.
-            arrangement_context: AtomicBool::new(false),
             sound_binding_borrowed: AtomicU64::new(0),
             sound_binding_patterns: Mutex::new(HashMap::new()),
         };
@@ -931,18 +934,12 @@ impl SequencerState {
             .track_sound_pattern(track)
     }
 
-    /// Load the track sound's device state into the live mirror. Only
-    /// meaningful on a bare lane (track-sound spec §2.2: the mirror there IS
-    /// the track sound) — a repoint of the track sound has no cell restore
-    /// to make it audible, so the caller re-loads it explicitly.
+    /// Load the track sound's device state into the live mirror (the
+    /// lane's active sound, track-sound spec §2.10). A repoint of the track
+    /// sound has no cell restore to make it audible, so the caller re-loads
+    /// it explicitly. False when the track has no carrier.
     pub fn restore_track_sound_to_mirror(&self, track: usize) -> bool {
-        let data = {
-            let scenes = self.pattern.scenes.lock().unwrap();
-            let Some(id) = scenes.track_sound_pattern(track) else {
-                return false;
-            };
-            scenes.track_pools.get(track).and_then(|pool| pool.get(id))
-        };
+        let data = self.pattern.scenes.lock().unwrap().track_sound_data(track);
         match data {
             Some(data) => data.restore_device_state_to(self, track),
             None => false,
@@ -969,26 +966,14 @@ impl SequencerState {
         }
     }
 
-    /// Entering-arrangement-view half of the view-switch seam (track-sound
-    /// spec §2.9 step 2): install the TRACK SOUND into the mirror on every
-    /// lane rules 1/2 do not claim. Only the device half moves — note content
-    /// on a playing lane is never touched.
-    ///
-    /// Call AFTER the context flag flips, so `track_owned_lane_mask` names
-    /// the lanes the arrangement view now owns.
-    pub fn install_track_sounds_into_mirror(&self) {
-        self.restore_track_sounds_to_mirror_masked(u64::MAX);
-    }
-
     /// Claim-end half of the §2.8 invariant: reinstall the TRACK SOUND's
     /// device half for the lanes in `mask` that the track owns NOW. Every
-    /// path that ends a rule-1/2 claim in arrangement context must put the
-    /// owner back into the mirror — the borrow release already does
-    /// (`release_borrowed_lanes` falls back to the carrier); this is the
-    /// LATCH-release counterpart. Callers pass the latch mask captured
-    /// before the clear; the intersection with `track_owned_lane_mask`
-    /// drops lanes something still claims (re-borrowed selections) and makes
-    /// the whole call a no-op in Seq context, where the cells own the lanes.
+    /// path that ends a rule-1/2 claim must put the owner back into the
+    /// mirror — the borrow release already does (`release_borrowed_lanes`);
+    /// this is the LATCH-release counterpart. Callers pass the latch mask
+    /// captured before the clear; the intersection with
+    /// `track_owned_lane_mask` drops lanes something still claims
+    /// (re-borrowed selections).
     pub fn restore_track_sounds_to_mirror_masked(&self, mask: u64) {
         let mask = mask & self.track_owned_lane_mask();
         if mask == 0 {
@@ -998,10 +983,7 @@ impl SequencerState {
             let scenes = self.pattern.scenes.lock().unwrap();
             (0..self.pattern.track_params.len().min(64))
                 .filter(|track| mask >> track & 1 == 1)
-                .filter_map(|track| {
-                    let id = scenes.track_sound_pattern(track)?;
-                    Some((track, scenes.track_pools.get(track)?.get(id)?))
-                })
+                .filter_map(|track| Some((track, scenes.track_sound_data(track)?)))
                 .collect()
         };
         for (track, data) in restore {
@@ -1749,6 +1731,10 @@ impl SequencerState {
                 *cell_sound = refs;
             }
         }
+        // Materializing a fresh cell in the current scene makes its newly
+        // forked sound the track's active sound (§2.10), so subsequent tweaks
+        // edit the new cell rather than retroactively retuning older takes.
+        scenes.set_track_sound_refs(track, refs);
         drop(scenes);
         // The scene now resolves a pattern for this track; the launch-time
         // silencing for the empty cell no longer applies.
@@ -1931,15 +1917,14 @@ impl SequencerState {
                     self.set_scene_silenced(track, false);
                 } else {
                     self.set_scene_silenced(track, true);
-                    // §2.8 load seam (symptom 7): a bare lane's mirror must
-                    // come up holding the TRACK SOUND — with fresh-track
-                    // defaults left there, the next stop save-back would
-                    // overwrite the user's sound (and every take sharing its
-                    // refs) with stock.
-                    if let Some(data) = scenes
-                        .track_sound_pattern(track)
-                        .and_then(|id| scenes.track_pools.get(track)?.get(id))
-                    {
+                }
+                // §2.8 / §2.10 load seam: every lane's device mirror comes up
+                // holding its persisted `active_sound` (`track_sounds[track]`).
+                // When it shares refs with the current scene cell (the common
+                // case) the restore above already installed it; when forked or
+                // on a bare lane, the saved active sound goes in on top.
+                if scenes.track_sound_diverges_from_effective(track) {
+                    if let Some(data) = scenes.track_sound_data(track) {
                         data.restore_device_state_to(self, track);
                     }
                 }
@@ -2166,6 +2151,23 @@ impl SequencerState {
             }
         }
         patterns.len()
+    }
+
+    pub fn save_live_sequencer_chain_to_active_pattern(
+        &self,
+        track: usize,
+        chain: Vec<SequencerSlotSnapshot>,
+    ) {
+        let mut scenes = self.pattern.scenes.lock().unwrap();
+        let Some(pattern_id) = scenes.effective_pattern_id(track) else {
+            return;
+        };
+        if let Some(patch) = scenes.track_pools.get_mut(track).and_then(|pool| {
+            let refs = pool.refs(pattern_id)?;
+            pool.sounds.patches.get_mut(&refs.patch).map(Arc::make_mut)
+        }) {
+            patch.sequencer_slots = chain;
+        }
     }
 
 }

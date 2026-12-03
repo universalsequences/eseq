@@ -49,6 +49,24 @@ pub(super) enum EncapsulationRefusal {
     NoAvailableName,
 }
 
+impl EncapsulationRefusal {
+    pub(super) fn message(&self) -> &'static str {
+        match self {
+            Self::EmptySelection => "Nothing to encapsulate",
+            Self::ScopeBoundNode => {
+                "Can't encapsulate: the selection includes a param, in, out, macro definition or code node"
+            }
+            Self::NotConvex => {
+                "Can't encapsulate: a node outside the selection sits between selected nodes. Select it too"
+            }
+            Self::HistoryStraddlesBoundary => {
+                "Can't encapsulate: a history node is written and read from outside the selection"
+            }
+            Self::NoAvailableName => "Can't encapsulate: no free macro name",
+        }
+    }
+}
+
 /// A node inside the macro body, keyed by where it came from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum BodyKey {
@@ -763,16 +781,7 @@ pub(super) fn apply_encapsulation_plan(
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Cmd+E. Returns true when the selection was encapsulated; a refusal leaves
-/// the interaction state untouched.
-pub(super) fn encapsulate_patcher_selection(
-    node: &crate::layout::LayoutNode,
-    state: &mut PatcherInteractionState,
-    view_key: &str,
-) -> bool {
-    encapsulate_patcher_selection_result(node, state, view_key).is_ok()
-}
-
+/// Cmd+E. A refusal leaves the interaction state untouched.
 pub(super) fn encapsulate_patcher_selection_result(
     node: &crate::layout::LayoutNode,
     state: &mut PatcherInteractionState,

@@ -388,10 +388,12 @@ pub(crate) fn run_event_loop(
         pending_instrument_preview: None,
         pending_instrument_cancel_restore: None,
         pending_saved_instrument_load: None,
+        pending_kit_load: None,
         pending_project_import: None,
         pending_key_lock_auditions: Vec::new(),
         effect_edit_session: None,
         pending_effect_preview: None,
+        editor_generated_c: None,
         pending_effect_cancel_restore: None,
         package_view_session: None,
         drafts: Vec::new(),
@@ -403,6 +405,7 @@ pub(crate) fn run_event_loop(
         queued_jev_suggestions: Vec::new(),
         pending_learn_job: None,
         learn_param_preview: None,
+        explorer: Default::default(),
         quit_confirmed: false,
         pending_lisp_history_transactions: HashMap::new(),
     };
@@ -483,6 +486,18 @@ pub(crate) fn run_event_loop(
         Ok(server) => Some(server),
         Err(error) => { eprintln!("UI benchmark endpoint unavailable: {error}"); None }
     };
+    shared.sample_browser.borrow().set_waker(backend.event_loop_waker());
+    // The default query was prefetched during runtime init; settle it before
+    // Frame 1 so the sample browser never flashes empty and jumps layout.
+    if let Err(error) = settle_initial_sample_browser(
+        &mut editor,
+        &shared.sample_browser,
+        Duration::from_millis(100),
+    ) {
+        editor.handle_host_event(HostEvent::Error(format!(
+            "Failed to query samples.db browser state: {error}"
+        )));
+    }
     let mut pointer_is_down = false;
     // Hardware MIDI note-ons a Lisp mapping consumed, so their note-offs route
     // the same way even if the mapping's answer has changed meanwhile.
@@ -720,7 +735,7 @@ pub(crate) fn run_event_loop(
         #[cfg(not(target_os = "macos"))]
         let timeout = {
             let now = Instant::now();
-            frame_pacer.next_host_tick(now, editor.needs_redraw(), playing_now || sessions.pending_learn_job.is_some() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty())
+            frame_pacer.next_host_tick(now, editor.needs_redraw(), playing_now || sessions.pending_learn_job.is_some() || sessions.explorer.is_active() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty() || shared.sample_browser.borrow().is_pending() || sessions.pending_kit_load.is_some() || sessions.pending_project_import.is_some() || sessions.pending_saved_instrument_load.is_some())
                 .saturating_duration_since(now)
         };
         let mut input_batch = live_input_batch::LiveInputBatch::new();
@@ -744,8 +759,10 @@ pub(crate) fn run_event_loop(
             match event {
                 BackendEvent::Quit => editor.request_quit(),
                 BackendEvent::FileDrop(paths, drop_position) => {
-                    if let Some(message) = agent_pane::attach_dropped(&mut editor, &paths) {
+                    if let Some(message) = agent_pane::attach_dropped(&mut editor, &paths, drop_position) {
                         editor.show_transient_message(message);
+                    } else if editor.handle_widget_sample_file_drop(&paths, drop_position, 0) {
+                        // Consumed by a sample drop target (e.g. ConVerb IR waveform).
                     } else {
                         match editor.handle_patcher_file_drop(&paths, drop_position, 0) {
                             Ok(Some(imported)) => {
@@ -784,6 +801,16 @@ pub(crate) fn run_event_loop(
                             }
                         }
                     }
+                }
+                BackendEvent::Terminal(Event::Key(raw_key))
+                    if matches!(raw_key.code, crossterm::event::KeyCode::Modifier(_)) =>
+                {
+                    // A bare modifier change (Shift pressed mid-drag) goes
+                    // only to the pointer gesture in progress: no musical
+                    // typing, no gesture finish, no keymaps.
+                    editor.handle_key(raw_key);
+                    ui_loop_stats.note_event(event_started.elapsed(), editor.needs_redraw());
+                    return Ok(HostLoopControl::WaitUntil(Instant::now()));
                 }
                 BackendEvent::Terminal(Event::Key(raw_key)) => {
                     if raw_key.kind == crossterm::event::KeyEventKind::Press {
@@ -939,13 +966,18 @@ pub(crate) fn run_event_loop(
                                 if !topology_changed {
                                     track_names.clone_from(&app.tracks);
                                 }
+                                let prev_track = shared.current_track.load(Ordering::Relaxed);
                                 let replay_track = if topology_changed {
                                     app.ui.cursor_track
                                 } else {
-                                    shared.current_track.load(Ordering::Relaxed)
+                                    prev_track
                                 }
                                 .min(app.tracks.len().saturating_sub(1));
-                                shared.current_track.store(replay_track, Ordering::Relaxed);
+                                if topology_changed || replay_track != prev_track {
+                                    shared.select_single_track(replay_track, app.tracks.len());
+                                } else {
+                                    shared.prune_selected_tracks(app.tracks.len());
+                                }
                                 *shared.bus_state.lock().unwrap() = app.buses.clone();
                                 *shared.bus_node_ids.lock().unwrap() =
                                     app.graph.bus_node_ids.clone();
@@ -1105,6 +1137,7 @@ pub(crate) fn run_event_loop(
                         // evaluated panel source (ui.lisp) needs it.
                         let should_reload_custom_ui = should_reload_custom_ui_after_key(&key)
                             && active_buffer_is_custom_ui_source(&editor);
+                        let was_text_input = editor.focused_widget_captures_text_input();
                         let previous_track = shared.current_track.load(Ordering::Relaxed);
                         editor.handle_key(key);
                         if should_reload_custom_ui {
@@ -1116,6 +1149,31 @@ pub(crate) fn run_event_loop(
                         {
                             let track = shared.current_track.load(Ordering::Relaxed);
                             reveal_sequencer_current_track(&mut editor, &app, track);
+                        }
+                        // Plain typing / caret navigation inside a focused text
+                        // input can drain queued bursts before rendering one
+                        // frame so heavy CPU load doesn't snowball input lag.
+                        if was_text_input
+                            && !should_reload_custom_ui
+                            && editor.focused_widget_captures_text_input()
+                            && !key.modifiers.intersects(
+                                crossterm::event::KeyModifiers::CONTROL
+                                    | crossterm::event::KeyModifiers::SUPER,
+                            )
+                            && matches!(
+                                key.code,
+                                crossterm::event::KeyCode::Char(_)
+                                    | crossterm::event::KeyCode::Backspace
+                                    | crossterm::event::KeyCode::Delete
+                                    | crossterm::event::KeyCode::Left
+                                    | crossterm::event::KeyCode::Right
+                                    | crossterm::event::KeyCode::Up
+                                    | crossterm::event::KeyCode::Down
+                                    | crossterm::event::KeyCode::Home
+                                    | crossterm::event::KeyCode::End
+                            )
+                        {
+                            live_key_consumed = true;
                         }
                     }
                 }
@@ -1133,7 +1191,11 @@ pub(crate) fn run_event_loop(
                         crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left)
                     ) {
                         pending_drag = Some((mouse, (precise_col, precise_row)));
+                        live_key_consumed = true;
                     } else {
+                        if matches!(mouse.kind, crossterm::event::MouseEventKind::Moved) {
+                            live_key_consumed = true;
+                        }
                         if matches!(mouse.kind, crossterm::event::MouseEventKind::Up(_)) {
                             // The backend may deliver drag and release in the same
                             // poll batch. Preserve their order instead of letting
@@ -1305,21 +1367,22 @@ pub(crate) fn run_event_loop(
             gesture.scroll_inertia.cancel();
         }
         let line_px = backend.viewport_size().1.max(1) as f32 / (rows.max(1) as f32);
-        while let Some(((delta_x, delta_y), (precise_col, precise_row))) =
-            backend.take_pending_scroll()
-        {
-            gesture.scroll_inertia.note_scroll(
-                Instant::now(),
-                (delta_x, delta_y),
-                (precise_col, precise_row),
-            );
+        let mut coalesced_scroll: Option<((f32, f32), (f32, f32))> = None;
+        while let Some(((delta_x, delta_y), pos)) = backend.take_pending_scroll() {
+            coalesced_scroll = Some(match coalesced_scroll {
+                Some(((acc_x, acc_y), _)) => ((acc_x + delta_x, acc_y + delta_y), pos),
+                None => ((delta_x, delta_y), pos),
+            });
+        }
+        if let Some((delta, pos)) = coalesced_scroll {
+            gesture.scroll_inertia.note_scroll(Instant::now(), delta, pos);
             apply_touchpad_scroll_delta(
                 &mut editor,
                 line_px,
                 &mut scroll_accum_x,
                 &mut scroll_accum_y,
-                (delta_x, delta_y),
-                (precise_col, precise_row),
+                delta,
+                pos,
             );
         }
         if backend.take_scroll_phase_ended() {
@@ -1470,9 +1533,10 @@ pub(crate) fn run_event_loop(
                 shared: &shared,
             };
             host_commands::notes::flush_note_drag(&mut app, &mut editor, &mut ctx);
-            // A queued project import runs one turn after it was asked for,
-            // so its loading toast draws first.
+            // A queued project import or kit load runs once its off-thread DSP
+            // precompilation finishes (or one turn later so its toast draws).
             crate::project_import_ui::run_pending_import(&mut app, &mut editor, &mut ctx);
+            host_commands::poll_pending_kit_load(&mut app, &mut editor, &mut ctx);
         }
 
         let mut project_load_still_pending = false;
@@ -1481,7 +1545,7 @@ pub(crate) fn run_event_loop(
                 editor.mark_needs_redraw();
             }
             let was_pending = true;
-            match app.advance_pending_project_load() {
+            match app.advance_pending_project_load_nonblocking() {
                 Ok(()) => {
                     if let Some((message, progress)) = app.pending_project_load_progress() {
                         editor.show_loading_toast(message, Some(progress));
@@ -1518,9 +1582,7 @@ pub(crate) fn run_event_loop(
                         } else {
                             app.ui.cursor_track.min(app.tracks.len() - 1)
                         };
-                        shared
-                            .current_track
-                            .store(restored_track, Ordering::Relaxed);
+                        shared.select_single_track(restored_track, app.tracks.len());
                         app.ui.cursor_track = restored_track;
                         {
                             let mut pan_ids = shared.track_pan_ids.lock().unwrap();
@@ -1544,13 +1606,6 @@ pub(crate) fn run_event_loop(
                         // Push loaded groups into the shared runtime store; the
                         // host kinds publish them.
                         *shared.track_groups.lock().unwrap() = app.groups.clone();
-                        {
-                            let mut sel = shared.selected_tracks.lock().unwrap();
-                            sel.clear();
-                            if !app.tracks.is_empty() {
-                                sel.insert(restored_track);
-                            }
-                        }
 
                         let ct = shared.current_track.load(Ordering::Relaxed);
                         let playhead = if app.tracks.is_empty() {
@@ -1698,17 +1753,10 @@ pub(crate) fn run_event_loop(
                             AddTrackInstrumentCtx {
                                 app: &mut app,
                                 editor: &mut editor,
-                                state: &shared.state,
-                                current_track: &shared.current_track,
+                                shared: &shared,
                                 track_names: &mut track_names,
-                                track_pan_ids: &shared.track_pan_ids,
-                                record_armed: &shared.record_armed,
-                                accumulator_names: &shared.accumulator_names,
                                 group_id,
                                 pad_note,
-                                track_groups: &shared.track_groups,
-                                ui_epoch: &shared.ui_epoch,
-                                lg_raw: shared.lg_raw,
                             },
                         );
                         if let (true, Some(preset)) = (committed, pending.preset.as_deref()) {
@@ -1736,10 +1784,8 @@ pub(crate) fn run_event_loop(
                             SwapTrackInstrumentCtx {
                                 app: &mut app,
                                 editor: &mut editor,
-                                current_track: &shared.current_track,
+                                shared: &shared,
                                 track_names: &mut track_names,
-                                fx_epoch: &shared.fx_epoch,
-                                ui_epoch: &shared.ui_epoch,
                             },
                         );
                         if let Some(preset) = pending.preset.as_deref() {
@@ -1799,12 +1845,16 @@ pub(crate) fn run_event_loop(
                 .expect("completed cancel restore must have pending state");
             let session = pending.session;
             match completed_cancel_restore {
-                Ok(result) => match app.apply_compiled_instrument_engine(
-                    session.engine_id,
-                    &session.name,
-                    &pending.persisted_source,
-                    result,
-                ) {
+                Ok(result) => match if let Some((seq_track, seq_slot)) = session.sequencer_target {
+                    app.apply_compiled_sequencer_slot(seq_track, seq_slot, &session.name, result)
+                } else {
+                    app.apply_compiled_instrument_engine(
+                        session.engine_id,
+                        &session.name,
+                        &pending.persisted_source,
+                        result,
+                    )
+                } {
                     Ok(()) => {
                         // A fork-cancel discards its draft only now that the
                         // original is audible again; a failed restore below
@@ -1825,6 +1875,7 @@ pub(crate) fn run_event_loop(
                             editor.remove_buffer_by_name(&buf_name);
                         }
                         sessions.editor_mode = None;
+                        crate::custom_ui::clear_session_instrument_ui_and_reload(&mut editor);
                         let rt = editor.runtime_mut();
                         present_editor_closed(rt);
                         rt.run_reactive_cycle();
@@ -1926,6 +1977,7 @@ pub(crate) fn run_event_loop(
                                 editor.remove_buffer_by_name(&buf_name);
                             }
                             sessions.editor_mode = None;
+                            crate::custom_ui::clear_session_audio_fx_ui_and_reload(&mut editor);
                             let rt = editor.runtime_mut();
                             present_editor_closed(rt);
                             if let EffectEditTarget::Bus { .. } = session.target {
@@ -1994,13 +2046,35 @@ pub(crate) fn run_event_loop(
                             // presented value changes (a repeat failure).
                             editor.mark_needs_redraw();
                             match outcome.result {
-                                Ok(CompiledPreview { source, layout, result }) => match app.apply_compiled_instrument_engine(
-                                    session.engine_id,
-                                    &session.name,
-                                    &source,
-                                    result,
-                                ) {
+                                Ok(CompiledPreview { source, layout, result }) => {
+                                  let generated_c = result.manifest.dylib_path.with_extension("c");
+                                  let apply_result = if let Some((seq_track, seq_slot)) =
+                                      session.sequencer_target
+                                  {
+                                      app.apply_compiled_sequencer_slot(
+                                          seq_track,
+                                          seq_slot,
+                                          &session.name,
+                                          result,
+                                      )
+                                  } else {
+                                      app.apply_compiled_instrument_engine(
+                                          session.engine_id,
+                                          &session.name,
+                                          &source,
+                                          result,
+                                      )
+                                  };
+                                  match apply_result {
                                     Ok(()) => {
+                                        if session.sequencer_target.is_some() {
+                                            shared.fx_epoch.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        sessions.editor_generated_c = Some((session.path.clone(), generated_c));
+                                        super::host_commands::refresh_generated_c_buffer(
+                                            &mut editor,
+                                            sessions.editor_generated_c.as_ref().map(|(_, c)| c.as_path()),
+                                        );
                                         session.last_valid_source = source;
                                         session.last_valid_layout = layout_override.or(layout);
                                         session.visible_revision_valid = true;
@@ -2023,6 +2097,7 @@ pub(crate) fn run_event_loop(
                                         session.visible_revision_valid = false;
                                         editor_error(&mut editor, error);
                                     }
+                                  }
                                 },
                                 Err(error) => {
                                     session.visible_revision_valid = false;
@@ -2095,6 +2170,7 @@ pub(crate) fn run_event_loop(
                             match outcome.result {
                                 Ok(CompiledPreview { source, layout, result }) => {
                                     let name = session.name.clone();
+                                    let generated_c = result.manifest.dylib_path.with_extension("c");
                                     match apply_compiled_effect_edit_session(
                                         &mut app,
                                         session,
@@ -2109,6 +2185,11 @@ pub(crate) fn run_event_loop(
                                             session.last_valid_layout = layout_override.or(layout);
                                             session.visible_revision_valid = true;
                                             let dirty = session.is_dirty();
+                                            sessions.editor_generated_c = Some((session.path.clone(), generated_c));
+                                            super::host_commands::refresh_generated_c_buffer(
+                                                &mut editor,
+                                                sessions.editor_generated_c.as_ref().map(|(_, c)| c.as_path()),
+                                            );
                                             let rt = editor.runtime_mut();
                                             present_editor(rt, |e| {
                                                 e.error.clear();
@@ -2169,6 +2250,7 @@ pub(crate) fn run_event_loop(
             &mut sessions,
             &mut editor,
         );
+        crate::explorer::poll_explorer_job(&app, &mut sessions, &shared, &mut editor);
         // Jev ghost-cable suggestions (eseq-c049): the patcher render pass
         // queues one request per newly selected node. Hold each until the
         // selection has settled on it (clicking through nodes sends one call,
@@ -2458,7 +2540,9 @@ pub(crate) fn run_event_loop(
             // Loading skips the reactive tick (App state is half-built), but
             // the editor still holds the pre-load UI, so present it with the
             // progress toast on top between steps.
-            if editor.needs_redraw() && frame_pacer.is_due(Instant::now()) {
+            if (editor.needs_redraw() || editor.toast_animating())
+                && frame_pacer.is_due(Instant::now())
+            {
                 render_live_resize(&mut editor, &mut backend, &mut frame_pacer, &mut ui_loop_stats);
             }
             // Keep asynchronous progress bounded by the existing UI cadence
@@ -2506,8 +2590,12 @@ pub(crate) fn run_event_loop(
         Ok(HostLoopControl::WaitUntil(frame_pacer.next_host_tick(
             Instant::now(),
             editor.needs_redraw() || host_animation_active(&editor, backend, &gesture),
-            shared.state.transport.playing.load(Ordering::Relaxed) || sessions.pending_learn_job.is_some() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty()
-                || sessions.shape_solves.busy() || sessions.script_solves.busy() || !sessions.pending_draft_compiles.is_empty(),
+            shared.state.transport.playing.load(Ordering::Relaxed) || sessions.pending_learn_job.is_some() || sessions.explorer.is_active() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty()
+                || sessions.shape_solves.busy() || sessions.script_solves.busy() || !sessions.pending_draft_compiles.is_empty()
+                || shared.sample_browser.borrow().is_pending()
+                || sessions.pending_kit_load.is_some()
+                || sessions.pending_project_import.is_some()
+                || sessions.pending_saved_instrument_load.is_some(),
         )))
     })?;
 

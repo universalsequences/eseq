@@ -138,14 +138,75 @@ impl App {
             key_locks: crate::effects::capture_key_locks_by_param_name(slot, &desc),
         };
 
+        self.write_user_instrument_preset(&instrument_name, preset, overwrite)?;
+        let engine_id = self.graph.track_engine_ids.get(track).and_then(|id| *id);
+        self.set_track_sound_state(track, engine_id, Some(preset_name.to_string()), false);
+        Ok(())
+    }
+
+    /// Saves one rack slot's instrument as a preset of that instrument (not
+    /// a rack preset), so the slot's preset menu lists it.
+    pub fn save_rack_slot_instrument_preset(
+        &mut self,
+        track: usize,
+        slot_idx: usize,
+        preset_name: &str,
+        overwrite: bool,
+    ) -> Result<(), String> {
+        let slot = self.rack_slot_effect_snapshot(track, slot_idx)?;
+        if slot.instrument_type != InstrumentType::Custom {
+            return Err("This rack slot's instrument has no presets".to_string());
+        }
+        // The same name the slot's preset list is read under.
+        let instrument_name = slot
+            .track_sound_state
+            .engine_id
+            .and_then(|engine_id| self.editor.engine_registry.get(engine_id))
+            .map(|engine| engine.name.clone())
+            .ok_or_else(|| "Rack slot instrument unavailable".to_string())?;
+        let desc = self
+            .rack_slot_instrument_descriptor(&slot)
+            .ok_or_else(|| "Rack instrument descriptor unavailable".to_string())?;
+        let mut params = std::collections::BTreeMap::new();
+        for (idx, param) in desc.params.iter().enumerate() {
+            let value = slot.instrument_slot.defaults.get(idx).copied().unwrap_or(param.default);
+            params.insert(param.name.clone(), value);
+        }
+        let key_lock_state = crate::effects::EffectSlotState::new(&desc, 0);
+        slot.instrument_slot.restore(&key_lock_state);
+        let preset = lisp_host::InstrumentPreset {
+            id: preset_name.to_string(),
+            name: preset_name.to_string(),
+            base_note_offset: slot.instrument_base_note_offset,
+            params,
+            key_locks: crate::effects::capture_key_locks_by_param_name(&key_lock_state, &desc),
+        };
+        self.write_user_instrument_preset(&instrument_name, preset, overwrite)?;
+        let name = preset_name.to_string();
+        self.state.update_live_rack_slot(track, slot_idx, |slot| {
+            slot.track_sound_state.loaded_preset = Some(name.clone());
+            slot.track_sound_state.dirty = false;
+        });
+        Ok(())
+    }
+
+    /// Adds or replaces `preset` in `instrument_name`'s user preset bank,
+    /// reporting the outcome in the status line.
+    fn write_user_instrument_preset(
+        &mut self,
+        instrument_name: &str,
+        preset: lisp_host::InstrumentPreset,
+        overwrite: bool,
+    ) -> Result<(), String> {
+        let preset_name = preset.name.clone();
         // The name check runs against the merged list (factory ∪ user), but the
         // mutation runs against the writable user bank only: for a factory
         // instrument the user bank is an overlay, and saving the merged list
         // would copy every factory preset into it.
-        let name_taken = lisp_host::load_instrument_preset_names(&instrument_name)
+        let name_taken = lisp_host::load_instrument_preset_names(instrument_name)
             .unwrap_or_default()
             .iter()
-            .any(|name| name == preset_name);
+            .any(|name| *name == preset_name);
         if name_taken && !overwrite {
             self.editor.status_message = Some((
                 format!("Preset '{}' already exists", preset_name),
@@ -153,7 +214,7 @@ impl App {
             ));
             return Err(format!("Preset '{preset_name}' already exists"));
         }
-        let mut presets = match lisp_host::load_user_instrument_presets(&instrument_name) {
+        let mut presets = match lisp_host::load_user_instrument_presets(instrument_name) {
             Ok(p) => p,
             Err(e) => {
                 self.editor.status_message = Some((format!("Error: {e}"), Instant::now()));
@@ -167,10 +228,8 @@ impl App {
             presets.sort_by(|a, b| a.name.cmp(&b.name));
         }
 
-        match lisp_host::save_instrument_presets(&instrument_name, &presets) {
+        match lisp_host::save_instrument_presets(instrument_name, &presets) {
             Ok(()) => {
-                let engine_id = self.graph.track_engine_ids.get(track).and_then(|id| *id);
-                self.set_track_sound_state(track, engine_id, Some(preset_name.to_string()), false);
                 self.editor.status_message =
                     Some((format!("Saved preset '{}'", preset_name), Instant::now()));
                 Ok(())

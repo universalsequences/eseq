@@ -73,16 +73,16 @@
 ;; in seconds, marks part of the sample instead of the whole of it.
 (def preview-strip (p prefix bg empty on-toggle &key (span nil))
   (if p.buffer
-    (box :key (str prefix "preview-strip") :width :fill :height 1.5
+    (box :key (str prefix "preview-strip") :width :fill :height 2.5
       :background-color bg :corner-radius 8 :padding 0.03
       (h-stack :width :fill :gap 0.35 :align :baseline
-        (box :key (str prefix "preview-headphone") :width 2.3 :height 1.5 :align :center
+        (box :key (str prefix "preview-headphone") :width 2.3 :height 2.5 :align :center
           :on-click |x y r| (on-toggle)
           (preview-headphone-icon :active (if p.auto 1 0)))
-        (box :width 0 :flex 1 :height 1.5
+        (box :width 0 :flex 1 :height 2.5
           (subtree :key (str prefix "preview-wave-" p.path)
             (waveform
-              :height 1.5
+              :height 2.5
               :header-height 0
               :bg :transparent
               :waveform-color :dim

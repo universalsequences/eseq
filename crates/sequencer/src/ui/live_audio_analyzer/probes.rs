@@ -42,7 +42,7 @@ exactly while some visible patcher resolves to a live instance that exposes
 probes.
 */
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -50,12 +50,14 @@ use std::time::{Duration, Instant};
 use eseqlisp::layout::LayoutNode;
 use eseqlisp::live_audio::{self, ProbeFrame};
 use eseqlisp::vm::Value;
+use eseqlisp::widget_render::live_audio::LiveAudioSourceSelector;
 use sequencer::app;
 use sequencer::audio_tap::SpectrogramProcessor;
 use sequencer::lisp_host::{
     self, ProbeInstance, ProbeReading, ProbeSetHandle, ProbeView, ProbeWatchGuard,
 };
 
+use crate::constants::LIVE_AUDIO_ANALYZER_POLL_INTERVAL;
 use crate::edit_sessions::EffectEditTarget;
 use crate::loop_ctx::EditSessionState;
 
@@ -86,6 +88,10 @@ const SCOPE_RANGE_HEADROOM: f32 = 0.08;
 /// Fraction of the way a scope's displayed range narrows toward a smaller
 /// target per published frame. Widening is immediate.
 const SCOPE_RANGE_RELAX: f32 = 0.2;
+
+/// Maximum rolling history entries kept per watched `:timebase :scroll` probe
+/// (~10.5 seconds at 33 ms analyzer polls).
+pub(crate) const PROBE_HISTORY_MAX_POINTS: usize = 320;
 
 /// FFT window of a `spectrogram` probe: ~43 ms at 48 kHz.
 const PROBE_SPECTROGRAM_FFT_SIZE: usize = 2048;
@@ -205,6 +211,40 @@ pub(crate) fn resolve_probe_instance(
             .get(bus)
             .and_then(|bus| bus.effect_slots.get(slot))
             .and_then(|slot| effect(slot.node_id as i32)),
+    }
+}
+
+/// Resolve a UI `LiveAudioSourceSelector` (from a `probe-view` widget) to the
+/// live DGen instance currently occupying that track, rack slot, or FX slot.
+pub(crate) fn resolve_probe_instance_for_source(
+    app: &app::App,
+    source: &LiveAudioSourceSelector,
+) -> Option<ProbeInstance> {
+    match source {
+        LiveAudioSourceSelector::Track { index } => app
+            .graph
+            .track_engine_ids
+            .get(*index)
+            .copied()
+            .flatten()
+            .map(|engine_id| ProbeInstance::Instrument { engine_id }),
+        LiveAudioSourceSelector::RackSlot { index, rack_slot } => app
+            .state
+            .pattern
+            .rack_tracks
+            .lock()
+            .unwrap()
+            .get(*index)
+            .and_then(Option::as_ref)
+            .and_then(|rack| rack.slots.get(*rack_slot))
+            .and_then(|slot| slot.track_sound_state.engine_id)
+            .map(|engine_id| ProbeInstance::Instrument { engine_id }),
+        LiveAudioSourceSelector::TrackEffect { .. }
+        | LiveAudioSourceSelector::RackEffect { .. }
+        | LiveAudioSourceSelector::BusEffect { .. } => {
+            super::resolve_effect_node(app, source).map(|node_id| ProbeInstance::Effect { node_id })
+        }
+        LiveAudioSourceSelector::Master | LiveAudioSourceSelector::Bus { .. } => None,
     }
 }
 
@@ -331,6 +371,9 @@ pub(crate) struct ProbeTrack {
     published: Option<ProbeFrame>,
     /// `spectrogram` view: its waterfall.
     spectrogram: Option<ProbeSpectrogram>,
+    /// Publisher-side rolling `(min, max)` history for UI `:timebase :scroll`
+    /// scopes. Empty unless a visible UI probe requests scrolling history.
+    history: VecDeque<(f32, f32)>,
 }
 
 impl ProbeTrack {
@@ -342,6 +385,7 @@ impl ProbeTrack {
             scope_target: None,
             published: None,
             spectrogram: None,
+            history: VecDeque::new(),
         }
     }
 
@@ -356,7 +400,19 @@ impl ProbeTrack {
         scope: Option<&[(f32, f32)]>,
         now: Instant,
     ) -> Option<ProbeFrame> {
-        if self.published.is_none() || reading.seq != self.seq {
+        self.observe_with_history(reading, scope, false, 0.0, now)
+    }
+
+    pub(crate) fn observe_with_history(
+        &mut self,
+        reading: ProbeReading,
+        scope: Option<&[(f32, f32)]>,
+        record_history: bool,
+        history_step_seconds: f32,
+        now: Instant,
+    ) -> Option<ProbeFrame> {
+        let advanced = self.published.is_none() || reading.seq != self.seq;
+        if advanced {
             self.seq_changed_at = now;
         }
         self.seq = reading.seq;
@@ -370,6 +426,41 @@ impl ProbeTrack {
             }
             (None, previous) => previous.cloned(),
         };
+
+        let previous_history = self.published.as_ref().and_then(|frame| frame.history.as_ref());
+        let history = if record_history {
+            if advanced {
+                let sample = (reading.min, reading.max);
+                let already_flat = self.history.len() == PROBE_HISTORY_MAX_POINTS
+                    && self.history.iter().all(|&(a, b)| {
+                        !value_moved(a, sample.0) && !value_moved(b, sample.1)
+                    });
+                if already_flat && previous_history.is_some() {
+                    previous_history.cloned()
+                } else {
+                    if self.history.len() >= PROBE_HISTORY_MAX_POINTS {
+                        self.history.pop_front();
+                    }
+                    self.history.push_back(sample);
+                    let vec: Vec<(f32, f32)> = self.history.iter().copied().collect();
+                    if scope.is_none() {
+                        self.scope_target = scope_target_range(&vec);
+                    }
+                    Some(Arc::new(vec))
+                }
+            } else {
+                previous_history.cloned()
+            }
+        } else {
+            self.history.clear();
+            None
+        };
+        let history_step_seconds = if history.is_some() {
+            history_step_seconds
+        } else {
+            0.0
+        };
+
         let previous_range = self.published.as_ref().and_then(|frame| frame.display_range);
         let display_range = match (previous_range, self.scope_target) {
             (Some(previous), Some(target)) => Some(relax_scope_range(previous, target)),
@@ -389,6 +480,11 @@ impl ProbeTrack {
                         (None, None) => false,
                         _ => true,
                     }
+                    || match (&previous.history, &history) {
+                        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                        (None, None) => false,
+                        _ => true,
+                    }
             }
         };
         if !moved {
@@ -403,6 +499,8 @@ impl ProbeTrack {
             stale,
             scope,
             display_range,
+            history,
+            history_step_seconds,
         };
         self.published = Some(frame.clone());
         Some(frame)
@@ -463,17 +561,35 @@ impl ProbePublisher {
         self.watch.is_some()
     }
 
-    /// One poll. `bindings` pairs each visible patcher path with the instance
-    /// it resolved to. Rebinds paths, keeps the capture gate open exactly
-    /// while some binding exposes probes, and publishes every probe whose
-    /// value moved. Returns whether anything a patcher paints changed. With
-    /// no bindings and nothing left from earlier passes it returns at once.
+    /// One poll for patcher bindings only (convenience wrapper over
+    /// [`Self::sync_with_sources`]).
     pub(crate) fn sync(&mut self, bindings: &[(String, Option<ProbeInstance>)], now: Instant) -> bool {
-        if bindings.is_empty() && !self.bound && self.watch.is_none() && self.instances.is_empty() {
+        self.sync_with_sources(bindings, &[], &HashSet::new(), now)
+    }
+
+    /// One poll combining visible patcher path bindings and UI `probe-view`
+    /// source bindings. Rebinds paths/sources, keeps the capture gate open
+    /// exactly while some binding exposes probes, and publishes every probe
+    /// whose value moved. `history_targets` lists `(instance, probe_id,
+    /// occurrence)` triples currently watched by `:timebase :scroll` scopes.
+    pub(crate) fn sync_with_sources(
+        &mut self,
+        bindings: &[(String, Option<ProbeInstance>)],
+        source_bindings: &[(String, Option<ProbeInstance>)],
+        history_targets: &HashSet<(ProbeInstance, String, u32)>,
+        now: Instant,
+    ) -> bool {
+        if bindings.is_empty()
+            && source_bindings.is_empty()
+            && !self.bound
+            && self.watch.is_none()
+            && self.instances.is_empty()
+        {
             return false;
         }
         let mut changed = false;
         let mut active_paths = HashSet::new();
+        let mut active_sources = HashSet::new();
         let mut watched: Vec<ProbeInstance> = Vec::new();
         for (path, instance) in bindings {
             active_paths.insert(path.clone());
@@ -485,8 +601,19 @@ impl ProbePublisher {
                 }
             }
         }
+        for (source_key, instance) in source_bindings {
+            active_sources.insert(source_key.clone());
+            let key = instance.map(probe_instance_key);
+            changed |= live_audio::publish_source_probe_instance(source_key, key.as_deref());
+            if let Some(instance) = instance {
+                if !watched.contains(instance) {
+                    watched.push(*instance);
+                }
+            }
+        }
         live_audio::retain_patch_probe_instances(&active_paths);
-        self.bound = !bindings.is_empty();
+        live_audio::retain_source_probe_instances(&active_sources);
+        self.bound = !bindings.is_empty() || !source_bindings.is_empty();
 
         // One registry lookup per watched instance; frame keys are built
         // only when an instance's probe set is new or was rebuilt.
@@ -530,7 +657,7 @@ impl ProbePublisher {
         keys_changed |= !previous.is_empty();
         drop(previous);
 
-        // The gate is open exactly while some visible patcher shows probes.
+        // The gate is open while any visible patcher or UI probe-view watches probes.
         match (self.instances.is_empty(), self.watch.is_some()) {
             (false, false) => self.watch = Some(ProbeWatchGuard::new()),
             (true, true) => self.watch = None,
@@ -548,7 +675,8 @@ impl ProbePublisher {
         lisp_host::reclaim_retired_probe_sets();
         let scratch = &mut self.scope_scratch;
         let spectrum_scratch = &mut self.spectrum_scratch;
-        for entry in self.instances.values_mut() {
+        let history_step = LIVE_AUDIO_ANALYZER_POLL_INTERVAL.as_secs_f32();
+        for (&instance, entry) in &mut self.instances {
             for (index, (probe, track)) in entry.set.probes().zip(&mut entry.tracks).enumerate() {
                 let Some(reading) = entry.set.reading(index) else {
                     continue;
@@ -566,7 +694,12 @@ impl ProbePublisher {
                 let scope = (scope_changed
                     && entry.set.read_scope(index, PROBE_SCOPE_PUBLISH_PAIRS, scratch))
                 .then_some(scratch.as_slice());
-                if let Some(frame) = track.observe(reading, scope, now) {
+                // Empty for most instances: no key to build for them.
+                let record_history = !history_targets.is_empty()
+                    && history_targets.contains(&(instance, probe.id.clone(), probe.occurrence));
+                if let Some(frame) =
+                    track.observe_with_history(reading, scope, record_history, history_step, now)
+                {
                     live_audio::publish_probe_frame(track.frame_key.clone(), frame);
                     changed = true;
                 }
@@ -582,6 +715,7 @@ impl ProbePublisher {
         self.instances.clear();
         self.bound = false;
         live_audio::retain_patch_probe_instances(&HashSet::new());
+        live_audio::retain_source_probe_instances(&HashSet::new());
         live_audio::retain_probe_frames(&HashSet::new());
         had_live_data
     }
@@ -1111,6 +1245,50 @@ mod tests {
         let k = live_audio::patch_probe_frame(&path, "k", 0).expect("k published");
         let s = live_audio::patch_probe_frame(&path, "s", 0).expect("s published");
         assert_eq!((k.last, s.last), (0.75, 0.25));
+        drop(publisher);
+        drop(app);
+        unsafe { audiograph::destroy_live_graph(lg.0) };
+    }
+
+    #[test]
+    fn ui_source_probe_bindings_open_watch_gate_and_record_scroll_history() {
+        let (app, lg, instance) = install_probe_effect(
+            r#"
+(def in_l (in 1 @name left))
+(def in_r (in 2 @name right))
+(out in_l 1 @name left)
+(out in_r 2 @name right)
+(probe -4.5 @id "gr")
+"#,
+            c"ui-probe-scroll",
+        );
+        let source = LiveAudioSourceSelector::TrackEffect { index: 0, slot: 0 };
+        assert_eq!(resolve_probe_instance_for_source(&app, &source), Some(instance));
+
+        let source_bindings = [(source.key_fragment(), Some(instance))];
+        let history_targets = HashSet::from([(instance, "gr".to_string(), 0)]);
+        let mut publisher = ProbePublisher::new();
+        assert!(!publisher.watching());
+        publisher.sync_with_sources(&[], &source_bindings, &history_targets, Instant::now());
+        assert!(publisher.watching(), "UI probe-view must open PROBES_WATCHED gate");
+
+        render_blocks(lg);
+        publisher.sync_with_sources(&[], &source_bindings, &history_targets, Instant::now());
+        render_blocks(lg);
+        publisher.sync_with_sources(&[], &source_bindings, &history_targets, Instant::now());
+
+        let frame = live_audio::source_probe_frame(&source.key_fragment(), "gr", 0)
+            .expect("source probe frame published");
+        assert!((frame.last - -4.5).abs() < 1e-4);
+        let hist = frame.history.as_ref().expect("scrolling history recorded");
+        assert!(hist.len() >= 2, "history should accumulate polls: {hist:?}");
+        assert!(frame.history_step_seconds > 0.0);
+
+        // Removing UI probe closes the watch gate cleanly.
+        publisher.sync_with_sources(&[], &[], &HashSet::new(), Instant::now());
+        assert!(!publisher.watching());
+        assert!(live_audio::source_probe_instance(&source.key_fragment()).is_none());
+
         drop(publisher);
         drop(app);
         unsafe { audiograph::destroy_live_graph(lg.0) };

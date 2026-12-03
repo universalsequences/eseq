@@ -255,6 +255,24 @@ pub(super) fn render_audio_block(
         if kt.track >= num_tracks {
             continue;
         }
+        // Pre-instrument sequencer stage (docs/sequencer-devices-spec.md):
+        // live keyboard notes excite active sequencer devices rather than
+        // bypassing them (even when transport is stopped). In Transform mode
+        // the sequencer consumes the live note and emits the resulting triggers.
+        data.sequencer_stage
+            .drain_handoff(data.state.sequencer_runtime_handoff());
+        if data
+            .sequencer_stage
+            .track_has_active_sequencer(kt.track, &data.scheduler_snapshot)
+        {
+            data.sequencer_stage.record_live_keyboard_note(&kt);
+            if data
+                .sequencer_stage
+                .track_intercepts_live_keyboard(kt.track, &data.scheduler_snapshot)
+            {
+                continue;
+            }
+        }
         let instrument_type = InstrumentType::from_runtime_flag(
             data.state.runtime.instrument_type_flags[kt.track].load(Ordering::Relaxed),
         );
@@ -708,12 +726,14 @@ pub(super) fn render_audio_block(
             unsafe { live_expect_load_change(data.lg.0) };
             data.pending_accum_reset = [true; MAX_TRACKS];
             data.mod_triggers.clear_latches();
+            data.sequencer_stage.reset_for_transport(&data.scheduler_snapshot);
         }
         if !playing && data.last_playing {
             data.scheduled_events.clear();
             clear_transport_countdown_events(data);
             data.mod_triggers.clear_latches();
             data.mod_triggers.clear_pending();
+            data.sequencer_stage.reset_for_transport(&data.scheduler_snapshot);
         }
         data.last_playing = playing;
         data.last_pattern = pattern;
@@ -808,6 +828,13 @@ pub(super) fn render_audio_block(
     drain_scheduled_events_for_callback(data, block_start_sample, nframes, current_pattern_epoch);
     #[cfg(feature = "audio-experiments")]
     { data.event_profile.queue_us = super::experiment::phase_elapsed(&mut event_clock); }
+    run_sequencer_stage(
+        data,
+        num_tracks,
+        nframes,
+        transport_playing,
+        host_transport_clock,
+    );
     let source_end = match purpose {
         AudioOutputPurpose::Playback => None,
         AudioOutputPurpose::Export { source_end_sample } => Some(source_end_sample),

@@ -49,6 +49,10 @@ pub(crate) enum ActiveDeleteTarget {
         track: usize,
         slot: usize,
     },
+    SequencerDevice {
+        track: usize,
+        slot: usize,
+    },
 }
 
 /// Which editing surface a dsp edit session uses
@@ -210,6 +214,13 @@ pub(super) struct InstrumentEditSession {
     /// The project was saved since `working_release` was cut, so a project
     /// file may pin it: the next Save cuts another.
     pub(super) project_saved_since_release: bool,
+    /// Unsaved custom `ui.lisp` authored live in this session (via Agent Pane
+    /// `edit_ui`). Persisted beside `dsp.lisp` on Save, discarded on Cancel.
+    pub(super) staged_ui_source: Option<String>,
+    /// When `Some((track, seq_slot))`, this edit session targets a track's
+    /// pre-instrument Sequencer Device slot rather than the track's main
+    /// instrument engine (keeping the track's instrument/rack live underneath).
+    pub(super) sequencer_target: Option<(usize, usize)>,
 }
 
 impl InstrumentEditSession {
@@ -245,6 +256,8 @@ impl InstrumentEditSession {
             saved_draft_dir: None,
             working_release: None,
             project_saved_since_release: false,
+            staged_ui_source: None,
+            sequencer_target: None,
         }
     }
 
@@ -286,6 +299,8 @@ impl InstrumentEditSession {
             saved_draft_dir: None,
             working_release: None,
             project_saved_since_release: false,
+            staged_ui_source: None,
+            sequencer_target: None,
         }
     }
 }
@@ -297,14 +312,16 @@ impl InstrumentEditSession {
     }
 
     /// Unsaved changes, for the toolbar. A draft always has them; otherwise
-    /// the evaluated patch or its run mode differs from what was saved.
-    /// Moving boxes alone does not count (the layout is written on Save).
+    /// the evaluated patch, its run mode, or a staged custom UI differs from
+    /// what was saved. Moving boxes alone does not count (the layout is
+    /// written on Save).
     pub(super) fn is_dirty(&self) -> bool {
         match &self.mode {
             InstrumentEditMode::CreateDraft { .. } => true,
             InstrumentEditMode::EditExisting { persisted_source } => {
                 self.last_valid_source != *persisted_source
                     || self.run_mode != self.persisted_run_mode
+                    || self.staged_ui_source.is_some()
             }
         }
     }
@@ -322,6 +339,7 @@ impl EffectEditSession {
             EffectEditMode::CreateDraft { .. } => true,
             EffectEditMode::EditExisting { persisted_source } => {
                 self.last_valid_source != *persisted_source
+                    || self.staged_ui_source.is_some()
             }
         }
     }
@@ -580,6 +598,9 @@ pub(super) struct EffectEditSession {
     /// saved from the toolbar, and that draft's dir, deleted on close.
     pub(super) save_path: Option<PathBuf>,
     pub(super) saved_draft_dir: Option<PathBuf>,
+    /// Unsaved custom `ui.lisp` authored live in this session (via Agent Pane
+    /// `edit_ui`). Persisted beside `dsp.lisp` on Save, discarded on Cancel.
+    pub(super) staged_ui_source: Option<String>,
 }
 
 impl EffectEditSession {
@@ -606,6 +627,7 @@ impl EffectEditSession {
             ejected_patch: None,
             save_path: None,
             saved_draft_dir: None,
+            staged_ui_source: None,
         }
     }
 
@@ -633,6 +655,7 @@ impl EffectEditSession {
             ejected_patch: None,
             save_path: None,
             saved_draft_dir: None,
+            staged_ui_source: None,
         }
     }
 }
@@ -1340,7 +1363,47 @@ pub(super) fn effect_patcher_buffer_source(buffer_name: &str, path: &Path) -> St
 }
 
 pub(super) const NEW_INSTRUMENT_DRAFT_NAME: &str = "new-instrument-draft/";
+pub(super) const NEW_SEQUENCER_DRAFT_NAME: &str = "Sequencers/new-sequencer-draft/";
 pub(super) const NEW_EFFECT_DRAFT_NAME: &str = "new-effect-draft/";
+
+pub(super) const NEW_SEQUENCER_STARTER_DSP: &str = r#";; Pre-instrument Sequencer Device starter (docs/sequencer-devices-spec.md)
+(def gate (in 1 @name gate))
+(def pitch (in 2 @name pitch))
+(def velocity (in 3 @name velocity))
+(def trigger (in 4 @name trigger))
+(def clock (in 5 @name clock))
+
+(param rate       @default 8.0 @min 0.5  @max 64.0 @unit hz @mod true @mod-mode additive)
+(param pitch_step @default 2.0 @min -12  @max 12   @unit st @mod true @mod-mode additive)
+(param decay      @default 0.35 @min 0.02 @max 2.0 @unit s  @mod true @mod-mode additive)
+
+(make-history prev_ramp)
+(make-history burst_env)
+(make-history hit_count)
+
+(def trig_on (gt trigger 0.5))
+(def ramp (phasor (mod rate) trigger))
+(def prev_r (read-history prev_ramp))
+(def _wr (write-history prev_ramp ramp))
+
+(def env_coef (exp (/ -6.907755 (* (max (mod decay) 0.005) (max samplerate 1.0)))))
+(def env_next (gswitch trig_on 1.0 (* (read-history burst_env) env_coef)))
+(def _we (write-history burst_env env_next))
+
+(def wrapped (* (lt (- ramp prev_r) -0.5) (gt env_next 0.05)))
+(def pulse (min (+ trig_on wrapped) 1.0))
+
+(def hits_next (gswitch trig_on 0.0 (+ (read-history hit_count) wrapped)))
+(def _wh (write-history hit_count hits_next))
+
+(def note_st (* hits_next (mod pitch_step)))
+(def vel_out (clip (* velocity (+ 0.25 (* 0.75 env_next))) 0.1 1.0))
+
+(out pulse    1 @modulator 1 @name trig @role trigger)
+(out note_st  2 @modulator 2 @name note @role note)
+(out vel_out  3 @modulator 3 @name vel  @role velocity)
+(out env_next 4 @modulator 4 @name env  @role mod)
+"#;
 
 pub(super) const NEW_INSTRUMENT_STARTER_DSP: &str = r#"(def gate (in 1 @name gate))
 (def pitch (in 2 @name pitch))
@@ -1569,7 +1632,8 @@ impl ActiveDeleteTarget {
             ActiveDeleteTarget::TrackSteps { .. } => "*sequencer*",
             ActiveDeleteTarget::FxEffect { .. }
             | ActiveDeleteTarget::RackEffect { .. }
-            | ActiveDeleteTarget::RackSlot { .. } => "*fx*",
+            | ActiveDeleteTarget::RackSlot { .. }
+            | ActiveDeleteTarget::SequencerDevice { .. } => "*fx*",
         }
     }
 }
@@ -1698,11 +1762,19 @@ pub(super) fn current_track_for_app(app: &mut app::App, current_track: &Arc<Atom
     Some(track)
 }
 
+/// Stable key of a track's row in the `*sequencer*` grid. Must match the
+/// `(str "sequencer-track-" t.tid)` subtree keys in content/ui/sequencer.lisp,
+/// where `tid` is the track registry id (host_kinds/tracks.rs), not the pan
+/// node id the rows were keyed by before the kinds port.
+pub(super) fn sequencer_track_row_key(app: &app::App, track: usize) -> Option<String> {
+    let track_id = app.track_registry.id_at(track)?;
+    Some(format!("sequencer-track-{}", track_id.0))
+}
+
 pub(super) fn reveal_sequencer_current_track(editor: &mut Editor, app: &app::App, track: usize) {
-    let Some(track_id) = app.graph.track_node_ids.get(track).map(|ids| ids.pan_id) else {
+    let Some(key) = sequencer_track_row_key(app, track) else {
         return;
     };
-    let key = format!("sequencer-track-{track_id}");
     if !editor.visible_buffer_layout_contains_stable_key("*sequencer*", &key) {
         editor.refresh_visible_layouts_for_buffer_named("*sequencer*");
     }
@@ -1946,7 +2018,7 @@ fn readable_shape(shape: &str) -> String {
 /// it: its buffer, what that shows and how it stands, and the guide for it.
 pub(crate) fn agent_pane_view(sessions: &EditSessionState) -> Option<crate::agent_pane::HostView> {
     let shown = crate::presented::presented(|p| p.editor.get().clone());
-    let (kind, name, path, surface, valid, dirty, playing, guide, session_buffer) =
+    let (kind, name, path, surface, valid, dirty, has_staged_ui, playing, guide, session_buffer) =
         if let Some(session) = &sessions.instrument_edit_session {
             let run = match session.run_mode {
                 CustomInstrumentRunMode::Instrument => "played by its notes",
@@ -1956,7 +2028,7 @@ pub(crate) fn agent_pane_view(sessions: &EditSessionState) -> Option<crate::agen
             let draft = matches!(session.mode, InstrumentEditMode::CreateDraft { .. });
             let kind = if draft { "new instrument" } else { "instrument" };
             (kind, &session.name, &session.path, session.surface, session.visible_revision_valid,
-                session.is_dirty(), playing, "instrument", &session.buffer_name)
+                session.is_dirty(), session.staged_ui_source.is_some(), playing, "instrument", &session.buffer_name)
         } else {
             let session = sessions.effect_edit_session.as_ref()?;
             let playing = match session.target {
@@ -1966,7 +2038,7 @@ pub(crate) fn agent_pane_view(sessions: &EditSessionState) -> Option<crate::agen
             let draft = matches!(session.mode, EffectEditMode::CreateDraft { .. });
             let kind = if draft { "new effect" } else { "effect" };
             (kind, &session.name, &session.path, session.surface, session.visible_revision_valid,
-                session.is_dirty(), playing, "effect", &session.buffer_name)
+                session.is_dirty(), session.staged_ui_source.is_some(), playing, "effect", &session.buffer_name)
         };
     let what = match surface {
         EditorSurface::Code => "the DGenLisp code",
@@ -1982,6 +2054,9 @@ pub(crate) fn agent_pane_view(sessions: &EditSessionState) -> Option<crate::agen
     });
     if dirty {
         about.push("not saved".to_string());
+    }
+    if has_staged_ui {
+        about.push("custom UI (`ui.lisp`) staged in memory (unsaved)".to_string());
     }
     let selected: Vec<String> = shown
         .selected_node_ids
@@ -2002,8 +2077,9 @@ pub(crate) fn agent_pane_view(sessions: &EditSessionState) -> Option<crate::agen
     }
     if surface == EditorSurface::Patch {
         about.push(
-            "the patcher buffer draws boxes and has no text: read the generated code in *patcher-emitted:…* if open, \
-             else the file (the last save); edit_dsp needs the Code surface"
+            "the patcher buffer draws boxes and has no text: use `read_patch` to read the live patch \
+             as DGenLisp (unsaved edits and unwired boxes included) and `edit_patch` to splice, \
+             rewire, or add/edit defmacro subpatches directly on the Patch surface"
                 .to_string(),
         );
     }
@@ -2064,6 +2140,6 @@ mod agent_pane_view_tests {
         assert_eq!(view.guide, "patcher");
         assert!(view.about.contains(&"selected: box lfo `phasor rate` (signal-tensor [8], 8 lanes)".to_string()), "{:?}", view.about);
         assert!(view.about.contains(&"selected cable: phasor · outlet 1 -> * · inlet 2 (signal scalar)".to_string()), "{:?}", view.about);
-        assert!(view.about.iter().any(|fact| fact.contains("edit_dsp needs the Code surface")), "{:?}", view.about);
+        assert!(view.about.iter().any(|fact| fact.contains("read_patch") && fact.contains("edit_patch")), "{:?}", view.about);
     }
 }

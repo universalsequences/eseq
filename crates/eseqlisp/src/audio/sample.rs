@@ -546,6 +546,14 @@ pub fn register_sample(sample: SampleBuffer) -> Arc<SampleBuffer> {
     sample.register()
 }
 
+pub fn unregister_sample(key: &str) {
+    if let Some(registry) = SAMPLE_REGISTRY.get() {
+        if let Ok(mut registry) = registry.lock() {
+            registry.remove(key);
+        }
+    }
+}
+
 fn read_u16_le(bytes: &[u8]) -> u16 {
     u16::from_le_bytes([bytes[0], bytes[1]])
 }

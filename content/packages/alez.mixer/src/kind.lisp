@@ -6,9 +6,14 @@
 ;;
 ;;   scope   what it shows: every track, or one rack / group and nothing else
 ;;           (a rack's mixer beside the sequencer that plays it)
-;;   clips   what fills the room above each strip's controls: its clip
-;;           pads ("on"), its device chain ("devices"), or nothing ("off")
+;;   show    what fills the room above each strip's controls: its clip
+;;           pads, its device chain, both (clips over devices) or nothing
 ;;   buses   whether the sends and the main bus stand after the strips
+;;
+;; These belong to the project, not to a scene (a mixer that changed with the
+;; scene would make no sense), so they are not the kind's :document, which is
+;; per scene: they are kept here per instance and saved with the project's
+;; views (see "Settings").
 ;;
 ;; Its settings are a context menu (right-click the panel, or the end of any
 ;; strip's menu): there is no toolbar.
@@ -24,26 +29,255 @@
 
 (module alez.mixer.kind)
 
-(import eseq.kinds :refer (groups selection))
+(import eseq.kinds :refer (groups selection tracks buses))
+(import eseq.effects.effect-panels :as ep)
+(import eseq.effects.instrument-panel :as ip)
+(import eseq.effects.panel-data :as pd)
+(import eseq.effects.param-controls :as pc)
 (import eseq.seq-core-state)
 (import eseq.mixer :as mixer)
 (import eseq.scene-banks :refer (scene-viewed-bank))
 (import eseq.views :as views)
 (import eseq.view-kit)
 
-(export panel scoped-group in-scope? focus-scope panel-menu show!)
+(export panel scoped-group in-scope? focus-scope panel-menu
+        set-scope! show! toggle-buses! scope-of show-of buses? clips? devices?
+        pop-device device-buffer)
 
 (def all-label "All tracks")
+
+;; ── Settings ──
+;; One row per mixer that changed something: (instance-id scope show buses).
+;; `scope`: the gid of the rack or group it shows, 0 for every track.
+;; `show`: what fills the room above the strips' controls, "clips",
+;; "devices", "both" or "none". `buses`: 1 with the sends and the main bus, else 0.
+(defstate settings (list))
+
+(def default-settings (list 0 "clips" 0))
+
+;; A project saved while these were the kind's :document (scope, clips
+;; "on" / "devices" / "off", buses "on" / "off") still carries them in the
+;; instance's document slots, though the kind declares none now. A mixer
+;; with no row of its own reads them, so it reopens as it was saved; its
+;; first change writes a row, which then wins. -1 and "" are "never saved".
+(def legacy-settings (self)
+  (let ((scope (__instance-doc-read self.id "scope" -1))
+        (clips (__instance-doc-read self.id "clips" ""))
+        (buses (__instance-doc-read self.id "buses" "")))
+    (if (and (= scope -1) (= clips "") (= buses ""))
+      default-settings
+      (list (if (and (number? scope) (> scope 0)) scope 0)
+            (cond ((= clips "devices") "devices")
+                  ((= clips "off") "none")
+                  (else "clips"))
+            (if (= buses "on") 1 0)))))
+
+(def settings-of (self)
+  (let ((row (first (filter (lambda (r) (= (first r) self.id)) settings))))
+    (if row (rest row) (legacy-settings self))))
+
+(def scope-of (self) (nth (settings-of self) 0))
+(def show-of (self) (nth (settings-of self) 1))
+(def clips? (self) (or (= (show-of self) "clips") (= (show-of self) "both")))
+(def devices? (self) (or (= (show-of self) "devices") (= (show-of self) "both")))
+(def buses? (self) (= (nth (settings-of self) 2) 1))
+
+(def set-settings! (self scope show buses)
+  (set! settings
+    (cons (list self.id scope show buses)
+          (filter (lambda (r) (not (= (first r) self.id))) settings))))
+
+(views/def-saved-state "alez.mixer"
+  (lambda () settings)
+  (lambda (rows)
+    (set! settings
+      (filter (lambda (r) (and (list? r) (= (len r) 4))) (if (list? rows) rows (list))))))
 
 ;; The rack or group instance `self` is scoped to; nil for every track, or
 ;; when the group is gone.
 (def scoped-group (self)
-  (if (> self.scope 0)
-    (first (filter (lambda (g) (= g.gid self.scope)) (groups)))
+  (if (> (scope-of self) 0)
+    (first (filter (lambda (g) (= g.gid (scope-of self))) (groups)))
     nil))
 
 (def style (self)
-  (dict :clips (= self.clips "on") :devices (= self.clips "devices")))
+  (dict :clips (clips? self) :devices (devices? self)
+        :pop-device (lambda (d) (pop-device self d))))
+
+;; ── Device tiles ──
+;; Double-click a device in a strip's chain and it gets a tile of its own,
+;; beside the mixer in the view showing (the mixer's pane splits; the rest of
+;; the view keeps its shape). It is a tile like any other: it has a header,
+;; drags, resizes and closes, and is saved with its view.
+;;
+;; Which device a tile shows is kept here, one row per tile:
+;; (buffer kind owner did role slot). `kind` and `owner`: "track" and its
+;; tid, or "bus" and its bid. An effect's `did` is the host's id for it,
+;; which lasts only as long as the session: a reorder keeps it, a project
+;; reopened gives every effect a new one. So the rows are saved with the
+;; device's place (its role and slot in its chain) and come back with no
+;; `did`: the tile finds its device by place, then holds on to its id again.
+(defstate tiles (list))
+
+(def device-buffer-prefix "*device ")
+
+(def holder-devices (kind owner)
+  (let ((holder (if (= kind "track")
+                  (first (filter (lambda (t) (= t.tid owner)) (tracks)))
+                  (first (filter (lambda (b) (= b.bid owner)) (buses))))))
+    (if holder holder.devices (list))))
+
+(def find-device (kind owner did)
+  (first (filter (lambda (d) (= d.did did)) (holder-devices kind owner))))
+
+(def tile-row (buffer)
+  (first (filter (lambda (r) (= (first r) buffer)) tiles)))
+
+;; The device tile `buffer` shows, or nil when it is gone.
+(def tile-device (buffer)
+  (let ((r (tile-row buffer)))
+    (if r
+      (if (nth r 3)
+        (find-device (nth r 1) (nth r 2) (nth r 3))
+        (first (filter (lambda (d) (and (= d.role (nth r 4)) (= d.slot (nth r 5))))
+                       (holder-devices (nth r 1) (nth r 2)))))
+      nil)))
+
+(def device-kind (d) (if d.track "track" "bus"))
+(def device-owner (d) (if d.track d.track.tid d.bus.bid))
+
+(def set-tile-row! (row)
+  (when (not (= (tile-row (first row)) row))
+    (set! tiles (cons row (filter (lambda (r) (not (= (first r) (first row)))) tiles)))))
+
+;; The tile already showing device d, else a name no tile has (a tile that
+;; came with the project can carry the id another device has now).
+(def free-buffer (d n)
+  (let ((buffer (str device-buffer-prefix (device-kind d) " " (device-owner d) " " d.did
+                     (if (> n 0) (str "." n) "") " *")))
+    (if (tile-row buffer) (free-buffer d (+ n 1)) buffer)))
+
+(def device-buffer (d)
+  (let ((showing (first (filter (lambda (r)
+                                  (let ((shown (tile-device (first r))))
+                                    (and shown (= (nth r 1) (device-kind d))
+                                         (= (nth r 2) (device-owner d)) (= shown.did d.did))))
+                                tiles))))
+    (if showing (first showing) (free-buffer d 0))))
+
+;; The device's own panel, as the device panel draws it.
+(def device-tile (buffer)
+  (let ((d (tile-device buffer)))
+    (box :key (str "device-tile-" buffer)
+      :width :fill :height :fill :padding 0.4 :align :top
+      (if d
+        (if (= d.role "instrument")
+          (ip/instrument-panel (pd/instrument-panel-of d.track d))
+          (let ((fx (pd/fx-panel-of d)))
+            (if (= d.role "midi-fx")
+              (ep/midi-fx-panel (get fx :name) (get fx :params) fx)
+              (ep/fx-panel (get fx :name) (get fx :params) fx))))
+        (label "This device is no longer in the project"
+          :font-size 10 :color :dim :bg :transparent))
+      ;; A knob's "Clear p-locks" menu opens in the tile it was clicked in.
+      (subtree :key (str "device-tile-plock-menu-" buffer) (pc/param-plock-menu-in buffer)))))
+
+;; A device tile's icon: a module's faceplate, as a device pulled out of the
+;; rack and stood on its own. One knob with its pointer up top; underneath,
+;; what tells the two kinds apart: an effect has its in and out jacks, an
+;; instrument its keys.
+(defwidget device-tile-fx-icon
+  :width 1 :height 1
+  :state (selected)
+  :shader
+  (let ((fg (rgba 1 1 1 1)))
+    (sdf/layer
+      (sdf/stroke (sdf/rounded-rect 0.74 0.88 0.24) 0.12 fg)
+      (sdf/stroke (sdf/translate 0.0 -0.26 (sdf/circle 0.3)) 0.12 fg)
+      (sdf/fill (- (sdf/line 0.0 -0.26 0.15 -0.44) 0.07) fg)
+      (sdf/fill (sdf/translate -0.32 0.46 (sdf/circle 0.13)) fg)
+      (sdf/fill (sdf/translate 0.32 0.46 (sdf/circle 0.13)) fg))))
+
+(defwidget device-tile-instrument-icon
+  :width 1 :height 1
+  :state (selected)
+  :shader
+  (let ((fg (rgba 1 1 1 1)))
+    (sdf/layer
+      (sdf/stroke (sdf/rounded-rect 0.74 0.88 0.24) 0.12 fg)
+      (sdf/stroke (sdf/translate 0.0 -0.26 (sdf/circle 0.3)) 0.12 fg)
+      (sdf/fill (- (sdf/line 0.0 -0.26 0.15 -0.44) 0.07) fg)
+      (sdf/fill (sdf/translate -0.36 0.44 (sdf/rounded-rect 0.1 0.2 0.06)) fg)
+      (sdf/fill (sdf/translate 0.0 0.44 (sdf/rounded-rect 0.1 0.2 0.06)) fg)
+      (sdf/fill (sdf/translate 0.36 0.44 (sdf/rounded-rect 0.1 0.2 0.06)) fg))))
+
+;; The chip behind the icon on a view's tab: the device slots' blue.
+(def device-tile-fill '(0.14 0.42 0.92))
+
+;; Draw tile `buffer`, which has a row. Its device's id is taken into the
+;; row here (a row that came with the project has none yet).
+(def define-device-panel (buffer)
+  (let ((d (tile-device buffer))
+        (r (tile-row buffer)))
+    (do
+      (when d
+        (set-tile-row! (list buffer (nth r 1) (nth r 2) d.did d.role d.slot)))
+      (views/def-panel buffer (if d d.name "Device") device-tile buffer)
+      (views/def-buffer-icon buffer
+        (if (and d (= d.role "instrument")) "device-tile-instrument-icon" "device-tile-fx-icon")
+        device-tile-fill))))
+
+;; The tile mixer `self` draws in: its own view's buffer; failing that the
+;; buffer the click came from, or the one mixer the showing view holds.
+(def host-buffer (self)
+  (let ((own (views/instance-buffer self.id))
+        (clicked (current-buffer-name)))
+    (if own
+      own
+      (if (mixer-buffer? clicked)
+        clicked
+        (first (filter mixer-buffer? (views/showing-buffers)))))))
+
+(def pop-device (self d)
+  (let ((buffer (device-buffer d)))
+    (do
+      (set-tile-row! (list buffer (device-kind d) (device-owner d) d.did d.role d.slot))
+      (define-device-panel buffer)
+      (views/pop-out-beside (host-buffer self) buffer))))
+
+;; Saved with each device's place as it is now; a device that is gone keeps
+;; the place it had.
+(views/def-saved-state "alez.mixer.tiles"
+  (lambda ()
+    (map (lambda (r)
+           (let ((d (tile-device (first r))))
+             (list (first r) (nth r 1) (nth r 2)
+                   (if d d.role (nth r 4)) (if d d.slot (nth r 5)))))
+         tiles))
+  (lambda (rows)
+    (set! tiles
+      (map (lambda (r) (list (nth r 0) (nth r 1) (nth r 2) nil (nth r 3) (nth r 4)))
+           (filter (lambda (r) (and (list? r) (= (len r) 5))) (if (list? rows) rows (list)))))))
+
+;; A saved view naming a device tile asks for its panel after a load. A tile
+;; from a project saved before the rows were kept has only its name, which
+;; carries the id: an instrument's (0) still finds it, an effect's does not
+;; (its tile says the device is gone).
+(views/def-panel-provider "alez.mixer.devices"
+  (lambda (buffer)
+    (when (string-starts-with? buffer device-buffer-prefix)
+      (do
+        (when (not (tile-row buffer))
+          (let ((parts (string-split buffer " ")))
+            (when (= (len parts) 5)
+              (let ((kind (nth parts 1))
+                    (owner (read-string (nth parts 2)))
+                    (did (read-string (nth parts 3))))
+                (when (number? owner)
+                  (set-tile-row! (list buffer kind owner nil
+                                       (if (= did 0) "instrument" "") -1)))))))
+        (when (tile-row buffer)
+          (define-device-panel buffer))))))
 
 ;; ── Selection ──
 
@@ -84,17 +318,23 @@
 
 ;; Show group gid alone (0: every track).
 (def set-scope! (self gid)
-  (set! self.scope gid)
+  (set-settings! self gid (show-of self) (if (buses? self) 1 0))
   (focus-scope self))
 
 ;; ── Settings menu ──
 ;; The panel has no toolbar: its settings are a context menu, on a right-click
 ;; of the panel's own ground and at the end of every strip's menu.
 
-(def flip (value) (if (= value "on") "off" "on"))
+;; Clips and devices are each on or off; `what` flips one.
+(def show! (self what)
+  (let ((clips (if (= what "clips") (not (clips? self)) (clips? self)))
+        (devices (if (= what "devices") (not (devices? self)) (devices? self))))
+    (set-settings! self (scope-of self)
+      (if clips (if devices "both" "clips") (if devices "devices" "none"))
+      (if (buses? self) 1 0))))
 
-;; The strips' filling slot shows one thing: choosing what it shows clears it.
-(def show! (self what) (set! self.clips (if (= self.clips what) "off" what)))
+(def toggle-buses! (self)
+  (set-settings! self (scope-of self) (show-of self) (if (buses? self) 0 1)))
 
 ;; The panel menu, and the mixer it was opened on (each mixer mounts it and
 ;; shows it only for itself).
@@ -118,19 +358,19 @@
                (let ((gid (first choice)))
                  (menu-item (nth choice 1)
                    :key (str "mixer-menu-scope-" gid)
-                   :checked (= self.scope gid)
+                   :checked (= (scope-of self) gid)
                    :on-select (pick (lambda () (set-scope! self gid))))))
              (cons (list 0 all-label) (map (lambda (g) (list g.gid g.name)) (groups)))))
       (menu-separator :key "mixer-menu-sep")
       (menu-item "Clips" :key "mixer-menu-clips"
-        :checked (= self.clips "on")
-        :on-select (pick (lambda () (show! self "on"))))
+        :checked (clips? self)
+        :on-select (pick (lambda () (show! self "clips"))))
       (menu-item "Devices" :key "mixer-menu-devices"
-        :checked (= self.clips "devices")
+        :checked (devices? self)
         :on-select (pick (lambda () (show! self "devices"))))
       (menu-item "Buses" :key "mixer-menu-buses"
-        :checked (= self.buses "on")
-        :on-select (pick (lambda () (set! self.buses (flip self.buses))))))))
+        :checked (buses? self)
+        :on-select (pick (lambda () (toggle-buses! self)))))))
 
 (def panel-context-menu (self)
   (apply eseq.view-kit/menu-of panel-menu
@@ -149,7 +389,7 @@
       (mixer/render-order))))
 
 (def panel-buses (self)
-  (if (= self.buses "on")
+  (if (buses? self)
     (filter (lambda (b) (not (mixer/group-bus? b))) (mixer/display-buses))
     (list)))
 
@@ -194,11 +434,9 @@
       (sdf/fill (sdf/translate 0.0 -0.3 (sdf/rounded-rect 0.24 0.14 0.06)) fg)
       (sdf/fill (sdf/translate 0.6 0.1 (sdf/rounded-rect 0.24 0.14 0.06)) fg))))
 
-;; `scope`: the gid of the rack or group it shows, 0 for every track.
-;; `clips`: "on" (clip pads), "devices" or "off"; `buses`: "on" / "off".
-;; Saved with the instance.
+;; No :document: nothing about a mixer is per scene (see "Settings").
 (def-kind mixer
-  :document ((scope 0) (clips "on") (buses "off"))
+  :document ()
   :view panel
   :icon "mixer-kind-tab-icon"
   :icon-fill '(0.22 0.74 0.42))

@@ -439,6 +439,29 @@ fn read_param(
     let region_view = matches!(device.device, DeviceSlot::Effect(_))
         .then(|| state.audio_lock_view_for(owner))
         .flatten();
+    let live_lock = shown
+        .then(|| {
+            use sequencer::sequencer::LiveLockTarget;
+            let target = match device.device {
+                DeviceSlot::Instrument => LiveLockTarget::Instrument {
+                    track: owner,
+                    param_idx: index,
+                },
+                DeviceSlot::Effect(slot) => LiveLockTarget::Effect {
+                    track: owner,
+                    slot,
+                    param_idx: index,
+                },
+                DeviceSlot::RackSlot(slot) => LiveLockTarget::RackSlotInstrument {
+                    track: owner,
+                    slot,
+                    param_idx: index,
+                },
+                _ => return None,
+            };
+            live::live_lock_value(sources, shared, owner, target)
+        })
+        .flatten();
     device.device.with_values(state, buses, owner, |values| {
         let display = match values {
             DeviceValues::Live(slot) => shown.then(|| {
@@ -449,34 +472,42 @@ fn read_param(
                         return region.map_or((slot.defaults.get(index), false), |value| (value, true));
                     }
                 }
+                if let Some(locked_value) = live_lock {
+                    return (locked_value, true);
+                }
                 let effective = device.device.macro_key(state, buses, owner, index).map(|key| {
                     let overrides = &shared.borrow().macro_overrides;
                     (overrides.get(&key).copied()).unwrap_or_else(|| slot.defaults.get(index))
                 });
                 device_param_display(state, owner, slot, pdesc, index, step(), effective)
             }),
-            DeviceValues::Rack { rack, values } => shown.then(|| match device.device {
-                DeviceSlot::RackEffect { rack_slot, slot } => rack_effect_param_display(
-                    rack,
-                    rack_slot,
-                    slot,
-                    values,
-                    pdesc.default,
-                    index,
-                    step(),
-                ),
-                DeviceSlot::RackSlot(slot) => rack_slot_instrument_param_display(
-                    rack,
-                    slot,
-                    &rack.slots[slot],
-                    pdesc.default,
-                    index,
-                    step(),
-                ),
-                _ => (
-                    values.defaults.get(index).copied().unwrap_or(pdesc.default),
-                    false,
-                ),
+            DeviceValues::Rack { rack, values } => shown.then(|| {
+                if let Some(locked_value) = live_lock {
+                    return (locked_value, true);
+                }
+                match device.device {
+                    DeviceSlot::RackEffect { rack_slot, slot } => rack_effect_param_display(
+                        rack,
+                        rack_slot,
+                        slot,
+                        values,
+                        pdesc.default,
+                        index,
+                        step(),
+                    ),
+                    DeviceSlot::RackSlot(slot) => rack_slot_instrument_param_display(
+                        rack,
+                        slot,
+                        &rack.slots[slot],
+                        pdesc.default,
+                        index,
+                        step(),
+                    ),
+                    _ => (
+                        values.defaults.get(index).copied().unwrap_or(pdesc.default),
+                        false,
+                    ),
+                }
             }),
             // A bus effect shows its own value (no p-lock), under an engaged
             // macro / scene push like a track chain param does. Always read:
@@ -814,6 +845,11 @@ impl HostKinds {
                 f::DEVICE_SOUND_BINDING,
                 Value::String(String::new()),
             );
+            pusher.push(
+                device_id,
+                f::DEVICE_SOUND_BINDING_COLOR,
+                rgb3([0.46, 0.70, 0.98]),
+            );
         }
         let same_desc = existing
             .as_ref()
@@ -959,6 +995,9 @@ impl HostKinds {
         (self.panel.table_options).retain(|id, _| {
             (observed.iter()).any(|(entry, mask, _)| entry == id && mask & bits.table_options != 0)
         });
+        (self.panel.ir_options).retain(|id, _| {
+            (observed.iter()).any(|(entry, mask, _)| entry == id && mask & bits.ir_options != 0)
+        });
         // Rebuilt from the registered devices' params only when the observer
         // epoch moved: a tick between costs work in proportion to the
         // observed params.
@@ -1086,9 +1125,10 @@ struct DeviceBits {
     strips: ObservedMask,
     modulator_phase: ObservedMask,
     modulator_level: ObservedMask,
-    /// The effect table fields' ([`table_keys`]), `table-options`'s.
+    /// The effect table fields' ([`table_keys`]), `table-options`'s, and `ir-options`'s.
     tables: ObservedMask,
     table_options: ObservedMask,
+    ir_options: ObservedMask,
 }
 
 impl DeviceBits {
@@ -1109,6 +1149,7 @@ impl DeviceBits {
                 modulator_level: DEVICE_LIVE.bit(f::DEVICE_MODULATOR_LEVEL),
                 tables: DEVICE_LIVE.bits(&table_keys().collect::<Vec<_>>()),
                 table_options: DEVICE_LIVE.bit(f::DEVICE_TABLE_OPTIONS),
+                ir_options: DEVICE_LIVE.bit(f::DEVICE_IR_OPTIONS),
             }
         });
         &BITS

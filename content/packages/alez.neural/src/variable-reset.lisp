@@ -43,14 +43,19 @@
 
 (module alez.neural.variable-reset)
 
-(import eseq.kinds :refer (tracks generators graph-of graph-param-named gate-generator! process-library
+(import eseq.kinds :refer (tracks generators graphs graph-of graph-param-named gate-generator! process-library
                            set-process-enabled! set-inlet! add-process! remove-process! bind-port!
-                           clear-port! graph-quantize-options graph-max-poly-selection-options))
-(import eseq.view-kit :refer (rgb-part index-of nothing named))
+                           clear-port! graph-quantize-options graph-max-poly-selection-options
+                           set-graph-node-route-variant))
+(import eseq.view-kit :refer (rgb-part index-of nothing named listed? open-menu! menu-of))
 (import eseq.glance)
+(import eseq.effects.pad-variants :refer (pad-variant-rgb))
 (import eseq.graph-kit :refer (route-tracks route-menu-tracks route-track route-label route-entries
+                               track-variants
                                node-route-label set-route-label!
                                weight-rows set-weight! column res-options set-param-on-nodes!))
+
+(import eseq.views :as views)
 
 (export gvr-panel gvr-init-ring-defaults gvr-expand-node gvr-map-arm gvr-jakis gvr-route-menu
         gvr-route-label gvr-set-route-label!)
@@ -173,7 +178,7 @@
 (def gvr-matrix-column-gap 0.35)
 (def gvr-route-bar-width 0.28)
 (def gvr-node-width 1.4)
-(def gvr-route-control-width 7.5)
+(def gvr-route-control-width 9.5)
 (def gvr-control-width 5.5)
 (def gvr-seed-control-width 4.8)
 (def gvr-group-width 5.0)
@@ -264,6 +269,59 @@
       :track-g (channel 1)
       :track-b (channel 2))))
 
+;; ── route pads ──
+;; Which pad of its routed drum-rack member a node plays, as a run of small
+;; swatches after the route: the plain pad (the theme's base gray), then the
+;; member's variants in their own colors, the node's own lit and the rest
+;; dim. A click routes the node to that pad. Nothing for a route with one
+;; pad.
+
+(def gvr-route-pad-max 4)
+(def gvr-route-pad-width 1.1)
+(def gvr-route-pad-gap 0.25)
+(def gvr-route-pads-width
+  (+ (* gvr-route-pad-max gvr-route-pad-width)
+     (* (- gvr-route-pad-max 1) gvr-route-pad-gap)))
+
+(def gvr-first (k xs)
+  (map (lambda (i) (nth xs i)) (range 0 (min k (len xs)))))
+
+;; The variants (0: the plain pad) a row shows for a member with variant
+;; pads `variants`, `current` the node's own: the first gvr-route-pad-max,
+;; the last making way for the node's own when that lies past them.
+(def gvr-route-pad-variants (variants current)
+  (let ((all (cons 0 (map (lambda (v) v.variant) variants)))
+        (shown (gvr-first gvr-route-pad-max all)))
+    (if (or (listed? current shown) (not (listed? current all)))
+      shown
+      (append (gvr-first (- gvr-route-pad-max 1) all) (list current)))))
+
+(def gvr-route-pad (n t variant current)
+  (let ((c (if (> variant 0) (pad-variant-rgb variant) THEME.plock_base))
+        (on (= variant current)))
+    (box
+      :key (str "graph-variable-reset-route-pad-" n.index "-" variant)
+      :width gvr-route-pad-width :height 0.5 :corner-radius 2
+      :background-color (rgba (nth c 0) (nth c 1) (nth c 2) (if on 1.0 0.22))
+      :border-width (if on 0.6 0)
+      :border-color (rgba 1 1 1 0.85)
+      :on-click (lambda (event) (set-graph-node-route-variant n t variant)))))
+
+(def gvr-route-pads (n)
+  (let ((t n.route)
+        (variants (if (and t (< n.generator 0)) (track-variants t) (list))))
+    (box
+      :key (str "graph-variable-reset-route-pads-" n.index)
+      :width gvr-route-pads-width :height gvr-row-height :padding 0 :v-align :center
+      (if (> (len variants) 0)
+        ;; A variant whose pad is gone plays the plain pad.
+        (let ((current (if (listed? n.route-variant (map (lambda (v) v.variant) variants))
+                         n.route-variant 0)))
+          (h-stack :gap gvr-route-pad-gap :align :center
+            (each (gvr-route-pad-variants variants current) |variant|
+              (gvr-route-pad n t variant current))))
+        (nothing)))))
+
 ;; Node n's controls, in a subtree of their own: a weight-cell press,
 ;; which lights a row, re-runs only the rows' highlight boxes (gvr-row),
 ;; which reuse these. `jakis` (gvr-jakis) and the route menu `menu`
@@ -276,6 +334,7 @@
       (gvr-pick (str "graph-variable-reset-route-" n.index)
         (gvr-route-label n jakis) menu
         (lambda (label) (gvr-set-route-label! n jakis label)))
+      (gvr-route-pads n)
       (gvr-pick-sized (str "graph-variable-reset-group-" n.index)
         (nth gvr-group-options n.group) gvr-group-options gvr-group-width
         (lambda (v) (set! n.group (index-of gvr-group-options v))))
@@ -346,6 +405,7 @@
     (label "" :width gvr-route-bar-width :height 1.0 :font-size 1 :bg :transparent)
     (gvr-header-label "node" gvr-node-width)
     (gvr-header-label "route" gvr-route-control-width)
+    (gvr-header-label "pad" gvr-route-pads-width)
     (gvr-header-label "grp" gvr-group-width)
     (gvr-header-label "seed rt" gvr-seed-control-width)
     (gvr-header-label "rst seed" gvr-seed-control-width)
@@ -808,8 +868,11 @@
               (gvr-edge-strip g rows (str "out (" n.index " -> to node)") n :out))))
         (gvr-node-patch self g n)))))
 
-(def gvr-config-label (text)
-  (label text :width 6 :height 1.2 :font-size 9 :h-align :right :color :dim :bg :transparent))
+;; A config control under its name's label, as one item of the config row.
+(def gvr-config (text control)
+  (h-stack :gap 0.5 :align :center
+    (label text :height 1.2 :font-size 9 :color :dim :bg :transparent)
+    control))
 
 ;; A playback column (each node's trigger or energy), in a subtree of its
 ;; own so playback re-runs only it.
@@ -827,6 +890,78 @@
         :max hi
         :value (column (values))))))
 
+;; ── The decay matrix, in the panel or a tile of its own ──
+;; Each edge's dampening (what its firing has taken off its weight) as a
+;; grid. A right-click moves it out of the neural's panel into a tile of the
+;; same view (eseq.views' panels), and back. Where it sits is saved with the
+;; project: the tile's buffer is named by the instance's id, and the
+;; observer under the kind draws the buffers a loaded project's views hold.
+
+(def gvr-neural-kind "alez/neural:neural")
+
+(def gvr-decay-buffer (self) (str "*neural decay · " self.id "*"))
+(def gvr-decay-label (self) (str self.label " decay"))
+
+;; The right-click menu, and the instance whose matrix it opened on.
+(def-kind gvr-decay-menu
+  :key ()
+  :state ((open false)
+          (at :point :default nil)
+          (instance -1)))
+
+(def gvr-decay-menu-open (self event)
+  (set! gvr-decay-menu.instance self.id)
+  (open-menu! gvr-decay-menu event))
+
+;; The menu's one item `text`, running `action`; drawn where it opened.
+(def gvr-decay-menu-of (self text action)
+  (if (= gvr-decay-menu.instance self.id)
+    (menu-of gvr-decay-menu
+      (menu-item text
+        :key "graph-variable-reset-decay-menu-move"
+        :on-select (lambda (event)
+          (do (set! gvr-decay-menu.open false)
+              (action)))))
+    (nothing)))
+
+;; The grid, `width` by `height`, in a subtree of its own (playback re-runs
+;; only it) inside the box that takes the right-click.
+(def gvr-decay-matrix (self g key width height)
+  (box
+    :key (str key "-box") :width width :height height :padding 0
+    :on-right-click (lambda (event) (gvr-decay-menu-open self event))
+    (subtree :key key
+      (matrix
+        :key key
+        :rows (len g.nodes)
+        :cols (len g.nodes)
+        :width width
+        :height height
+        :control :grid
+        :background-color :bg
+        :fill :primary
+        :min 0
+        :max 1
+        :value g.dampening))))
+
+(def gvr-decay-pop-out (self)
+  (do
+    (views/def-panel (gvr-decay-buffer self) (gvr-decay-label self) gvr-decay-panel self)
+    (views/pop-out (gvr-decay-buffer self) :share 0.25
+      :beside (str "*neural · " self.label "*"))))
+
+;; The tile's content: the grid filling it.
+(def gvr-decay-panel (self)
+  (let ((g (graph-of self)))
+    (if g
+      (v-stack :width :fill :height :fill :padding 0.6
+        (gvr-decay-matrix self g "graph-variable-reset-decay-panel-matrix" :fill :fill)
+        (gvr-decay-menu-of self "Move Back"
+          (lambda ()
+            (do (views/pop-in (gvr-decay-buffer self))
+                (views/undef-panel (gvr-decay-buffer self))))))
+      (nothing))))
+
 ;; The kind's :view: the whole panel of instance `self`, empty until the
 ;; host publishes its graph (at its next sync). Playback is read only inside
 ;; the visualizers' subtrees, so a firing history or a track's notes never
@@ -843,82 +978,34 @@
       :padding 0.85
       :gap 0.6
       (v-stack :gap 0.5
-        ;; ── sequencer-level config (on top) ──
+        ;; ── sequencer-level config: one row of controls ──
         (box
-          ;; Rack-owned: room for the corner chip past the spectrogram.
-          :width (if g.owner 85 90.5)
-          :background-color :mixer-strip-bg :border-color :mixer-strip-border :padding 1 :corner-radius 16
-          (h-stack
-            (v-stack
-              (h-stack :gap 0.6 :align :center
-                (label "variable graph" :width 8 :height 1.2 :font-size 11 :color :foreground :bg :transparent)
-                (label "nodes" :width 6 :height 1.2 :font-size 9 :h-align :right :color :dim :bg :transparent)
-                (gvr-num "graph-variable-reset-node-count" #'g.node-count 1 16 1 0
-                  (lambda (v) (set! g.node-count v))))
-              (h-stack :gap 0.6 :align :center
-                (gvr-config-label "reset bars")
-                (gvr-num "graph-variable-reset-reset-bars" #'g.reset-bars 0 64 1 0
-                  (lambda (v) (set! g.reset-bars v))))
-              (h-stack :gap 0.6 :align :center
-                (gvr-config-label "max poly")
-                (gvr-num "graph-variable-reset-max-poly" #'g.max-poly 0 16 1 0
-                  (lambda (v) (set! g.max-poly v))))
-              (h-stack :gap 0.6 :align :center
-                (gvr-config-label "poly mode")
-                (gvr-pick-sized "graph-variable-reset-max-poly-selection"
-                  g.max-poly-selection graph-max-poly-selection-options 9.5
-                  (lambda (v) (set! g.max-poly-selection v))))
-              ;; Batch params: node 0's shows the value every node carries;
-              ;; an edit sets them all (the threshold every node up to the
-              ;; capacity, so a node that becomes active later carries it).
-              (h-stack :gap 0.6 :align :center
-                (gvr-config-label "threshold")
-                (gvr-global-param g g.max-nodes "graph-variable-reset-threshold" "threshold" 0 4 0.01 2))
-              (h-stack :gap 0.6 :align :center
-                (gvr-config-label "global trn")
-                (gvr-global-param g active-count "graph-variable-reset-global-transpose" "global-transpose" -48 48 1 0)
-                (gvr-config-label "dur x")
-                (gvr-global-param g active-count "graph-variable-reset-dur-factor" "dur-factor" 0 8 0.25 2)))
-            (subtree :key "graph-variable-reset-dampening-matrix"
-              (matrix
-                :key "graph-variable-reset-dampening-matrix"
-                :rows active-count
-                :cols active-count
-                :width 16
-                :height 7
-                :control :grid
-                :background-color :bg
-                :fill :primary
-                :min 0
-                :max 1
-                :value g.dampening))
-            (subtree :key "graph-variable-reset-event-view"
-              (event-view
-                :key "graph-variable-reset-event-view"
-                :events g.events
-                :current-beat #'g.beat
-                :renderer :isometric
-                :x :transpose
-                :x-min -24
-                :x-max 24
-                :y :node
-                :y-min 0
-                :y-max (- active-count 1)
-                :z :beat-phase
-                :z-min 0
-                :z-max 16
-                :phase-beats 16
-                :auto-rotate true
-                :window-beats 16
-                :brightness :velocity
-                :background :bg
-                :width 16
-                :height 7))
-            ;; Top-right corner of the config block, past the spectrogram.
-            (box :flex 1 :height 1.0)
-            (gvr-owner-rack-badge g)
-            (box :width 1 :height 1.0)))
-        
+          :background-color :mixer-strip-bg :border-color :mixer-strip-border :padding 0.6 :corner-radius 16
+          (h-stack :gap 1.4 :align :center
+            (gvr-config "nodes"
+              (gvr-num "graph-variable-reset-node-count" #'g.node-count 1 16 1 0
+                (lambda (v) (set! g.node-count v))))
+            (gvr-config "reset bars"
+              (gvr-num "graph-variable-reset-reset-bars" #'g.reset-bars 0 64 1 0
+                (lambda (v) (set! g.reset-bars v))))
+            (gvr-config "max poly"
+              (gvr-num "graph-variable-reset-max-poly" #'g.max-poly 0 16 1 0
+                (lambda (v) (set! g.max-poly v))))
+            (gvr-config "poly mode"
+              (gvr-pick-sized "graph-variable-reset-max-poly-selection"
+                g.max-poly-selection graph-max-poly-selection-options 9.5
+                (lambda (v) (set! g.max-poly-selection v))))
+            ;; Batch params: node 0's shows the value every node carries;
+            ;; an edit sets them all (the threshold every node up to the
+            ;; capacity, so a node that becomes active later carries it).
+            (gvr-config "threshold"
+              (gvr-global-param g g.max-nodes "graph-variable-reset-threshold" "threshold" 0 4 0.01 2))
+            (gvr-config "global trn"
+              (gvr-global-param g active-count "graph-variable-reset-global-transpose" "global-transpose" -48 48 1 0))
+            (gvr-config "dur x"
+              (gvr-global-param g active-count "graph-variable-reset-dur-factor" "dur-factor" 0 8 0.25 2))
+            (gvr-owner-rack-badge g)))
+
         (h-stack
           (let ((jakis (gvr-jakis g))
               (menu (gvr-route-menu (gvr-route-tracks-labels g) jakis)))
@@ -958,7 +1045,22 @@
                 :value (weight-rows g)
                 :on-cell-press (lambda (r c) (set! self.selected-neuron c))
                 :on-cell-release (lambda (r c) (set! self.selected-neuron -1))
-                :on-cell-change (lambda (r c v) (set-weight! g r c v))))))
+                :on-cell-change (lambda (r c v) (set-weight! g r c v)))))
+          ;; Each edge's dampening, cell for cell beside the weights, unless
+          ;; it was moved to a panel of its own (right-click it).
+          (if (views/popped-out? (gvr-decay-buffer self))
+            (nothing)
+            (h-stack :gap 0
+              (box :width 0.8 :height 1)
+              (v-stack :gap gvr-matrix-column-gap
+                (label "" :width 0.1 :height (gvr-matrix-header-spacer-height) :font-size 1 :bg :transparent)
+                ;; Square on screen: a layout cell is about 2.18 times as
+                ;; tall as it is wide.
+                (gvr-decay-matrix self g "graph-variable-reset-dampening-matrix"
+                  (* 2.18 (gvr-matrix-data-height active-count))
+                  (gvr-matrix-data-height active-count))
+                (gvr-decay-menu-of self "Move to Panel"
+                  (lambda () (gvr-decay-pop-out self)))))))
         (box
           :debug-name "graph-variable-reset-piano-panel"
           :padding 1
@@ -1067,6 +1169,20 @@
   :icon-fill '(0.56 0.36 0.96)
   :keymap eseq.sequencer-keys/sequencer-keys
   :on-create gvr-init-ring-defaults)
+
+;; The decay panels follow the project: a view that holds a neural's decay
+;; buffer (saved with the project) asks for it by name when it opens.
+(def gvr-neural-instances ()
+  (filter (lambda (inst) (and inst (= inst.kind gvr-neural-kind)))
+          (map (lambda (g) (instance-ref g.gid)) (graphs))))
+
+(views/def-panel-provider "alez.neural/decay"
+  (lambda (buffer)
+    (for-each
+      (lambda (inst)
+        (when (= (gvr-decay-buffer inst) buffer)
+          (views/def-panel buffer (gvr-decay-label inst) gvr-decay-panel inst)))
+      (gvr-neural-instances))))
 
 ;; The kind's glance (docs/rig-spec.md §7, eseq.glance): the instance's
 ;; firing history as a heatmap (one row per node, 16 beats across,

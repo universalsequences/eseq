@@ -8,6 +8,7 @@ pub struct PatternSnapshot {
     pub track_params: Vec<TrackParamsSnapshot>,
     pub effect_slots: Vec<Vec<EffectSlotSnapshot>>,
     pub midi_fx_slots: Vec<Vec<EffectSlotSnapshot>>,
+    pub sequencer_slots: Vec<Vec<SequencerSlotSnapshot>>,
     pub instrument_slots: Vec<EffectSlotSnapshot>,
     pub instrument_base_note_offsets: Vec<f32>,
     pub track_sound_states: Vec<TrackSoundState>,
@@ -739,6 +740,7 @@ impl PatternSnapshot {
         remove_track_lane_if_present(&mut self.track_params, track_idx);
         remove_track_lane_if_present(&mut self.effect_slots, track_idx);
         remove_track_lane_if_present(&mut self.midi_fx_slots, track_idx);
+        remove_track_lane_if_present(&mut self.sequencer_slots, track_idx);
         remove_track_lane_if_present(&mut self.instrument_slots, track_idx);
         remove_track_lane_if_present(&mut self.instrument_base_note_offsets, track_idx);
         remove_track_lane_if_present(&mut self.track_sound_states, track_idx);
@@ -904,6 +906,7 @@ impl PatternSnapshot {
             self.effect_slots
                 .push(Self::default_effect_slots(track, slot_descriptors));
             self.midi_fx_slots.push(Self::default_midi_fx_slots());
+            self.sequencer_slots.push(Vec::new());
             self.instrument_slots.push(Self::default_instrument_slot());
             self.instrument_base_note_offsets.push(0.0);
             self.track_sound_states.push(TrackSoundState::default());
@@ -943,6 +946,9 @@ impl PatternSnapshot {
         }
         while self.rack_tracks.len() < track_count {
             self.rack_tracks.push(None);
+        }
+        while self.sequencer_slots.len() < track_count {
+            self.sequencer_slots.push(Vec::new());
         }
         while self.process_chains.len() < track_count {
             self.process_chains
@@ -984,6 +990,7 @@ impl PatternSnapshot {
         self.track_params.truncate(track_count);
         self.effect_slots.truncate(track_count);
         self.midi_fx_slots.truncate(track_count);
+        self.sequencer_slots.truncate(track_count);
         self.instrument_slots.truncate(track_count);
         self.instrument_base_note_offsets.truncate(track_count);
         self.track_sound_states.truncate(track_count);
@@ -1022,6 +1029,7 @@ impl PatternSnapshot {
         let mut track_params = Vec::with_capacity(num_tracks);
         let mut effect_slots = Vec::with_capacity(num_tracks);
         let mut midi_fx_slots = Vec::with_capacity(num_tracks);
+        let mut sequencer_slots = Vec::with_capacity(num_tracks);
         let mut instrument_slots = Vec::with_capacity(num_tracks);
         let mut instrument_base_note_offsets = Vec::with_capacity(num_tracks);
         let track_sound_state = state.pattern.track_sound_state.lock().unwrap();
@@ -1134,6 +1142,16 @@ impl PatternSnapshot {
                     .cloned()
                     .unwrap_or(None),
             );
+            sequencer_slots.push(
+                state
+                    .pattern
+                    .sequencer_slots
+                    .lock()
+                    .unwrap()
+                    .get(t)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
             process_chains.push(
                 state
                     .pattern
@@ -1184,6 +1202,7 @@ impl PatternSnapshot {
             track_params,
             effect_slots,
             midi_fx_slots,
+            sequencer_slots,
             instrument_slots,
             instrument_base_note_offsets,
             track_sound_states: sound_states,
@@ -1281,6 +1300,9 @@ impl PatternSnapshot {
         if let Some(slots) = self.midi_fx_slots.get_mut(track) {
             *slots = data.midi_fx_slots.clone();
         }
+        if let Some(slots) = self.sequencer_slots.get_mut(track) {
+            *slots = data.sequencer_slots.clone();
+        }
         if let Some(slot) = self.instrument_slots.get_mut(track) {
             *slot = data.instrument_slot.clone();
         }
@@ -1313,6 +1335,7 @@ impl PatternSnapshot {
     pub(crate) fn into_track_pattern_data(self) -> impl Iterator<Item = TrackPatternData> {
         let mut neural_reset_bits = self.neural_reset_bits.into_iter();
         let mut midi_fx_slots = self.midi_fx_slots.into_iter();
+        let mut sequencer_slots = self.sequencer_slots.into_iter();
         let mut instrument_slots = self.instrument_slots.into_iter();
         let mut instrument_base_note_offsets = self.instrument_base_note_offsets.into_iter();
         let mut track_sound_states = self.track_sound_states.into_iter();
@@ -1339,6 +1362,7 @@ impl PatternSnapshot {
                 effect_slots,
                 midi_fx_slots: midi_fx_slots.next().unwrap_or_else(||
                     vec![EffectSlotSnapshot::new_empty(); crate::lisp_host::MAX_MIDI_FX_SLOTS]),
+                sequencer_slots: sequencer_slots.next().unwrap_or_default(),
                 instrument_slot: instrument_slots.next().unwrap_or_else(EffectSlotSnapshot::new_empty),
                 instrument_base_note_offset: instrument_base_note_offsets.next().unwrap_or(0.0),
                 track_sound_state: track_sound_states.next().unwrap_or_default(),
@@ -1373,6 +1397,7 @@ impl PatternSnapshot {
             midi_fx_slots: self.midi_fx_slots.get(track).cloned().unwrap_or_else(|| {
                 vec![EffectSlotSnapshot::new_empty(); crate::lisp_host::MAX_MIDI_FX_SLOTS]
             }),
+            sequencer_slots: self.sequencer_slots.get(track).cloned().unwrap_or_default(),
             instrument_slot: self
                 .instrument_slots
                 .get(track)
@@ -1464,6 +1489,7 @@ impl PatternSnapshot {
         self.track_params[track] = data.track_params;
         self.effect_slots[track] = data.effect_slots;
         self.midi_fx_slots[track] = data.midi_fx_slots;
+        self.sequencer_slots[track] = data.sequencer_slots;
         self.instrument_slots[track] = data.instrument_slot;
         self.instrument_base_note_offsets[track] = data.instrument_base_note_offset;
         self.track_sound_states[track] = data.track_sound_state;
@@ -1504,6 +1530,7 @@ impl PatternSnapshot {
         self.track_params[track] = TrackParamsSnapshot::default();
         self.effect_slots[track] = Self::default_effect_slots(track, slot_descriptors);
         self.midi_fx_slots[track] = Self::default_midi_fx_slots();
+        self.sequencer_slots[track].clear();
         self.instrument_slots[track] = Self::default_instrument_slot();
         self.instrument_base_note_offsets[track] = 0.0;
         self.track_sound_states[track] = TrackSoundState::default();
@@ -1567,6 +1594,7 @@ impl PatternSnapshot {
         self.effect_slots
             .push(Self::default_effect_slots(t, slot_descriptors));
         self.midi_fx_slots.push(Self::default_midi_fx_slots());
+        self.sequencer_slots.push(Vec::new());
         self.instrument_slots.push(Self::default_instrument_slot());
         self.instrument_base_note_offsets.push(0.0);
         self.track_sound_states.push(TrackSoundState::default());
@@ -1600,6 +1628,7 @@ impl PatternSnapshot {
             track_params: Vec::with_capacity(num_tracks),
             effect_slots: Vec::with_capacity(num_tracks),
             midi_fx_slots: Vec::with_capacity(num_tracks),
+            sequencer_slots: Vec::with_capacity(num_tracks),
             instrument_slots: Vec::with_capacity(num_tracks),
             instrument_base_note_offsets: Vec::with_capacity(num_tracks),
             track_sound_states: Vec::with_capacity(num_tracks),

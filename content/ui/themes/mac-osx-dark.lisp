@@ -186,8 +186,8 @@
       ;; Buffer/panel surfaces
       :buffer-bg        '(0.12 0.12 0.145 1.0)  ; Main rounded buffer surface
       :buffer-tab-bar-bg '(0.14 0.14 0.15)
-      :buffer-tab-selected-bg '(0.154 0.154 0.165)
-      :buffer-tab-selected-border '(0.43 0.43 0.46)
+      :buffer-tab-selected-bg '(0.206 0.206 0.253 1.0)
+      :buffer-tab-selected-border '(0.757 0.757 0.81 1.0)
       :buffer-tab-fg '(0.52 0.52 0.55)
       :buffer-tab-selected-fg '(0.92 0.92 0.94)
       :buffer-tab-selected-highlight '(1.00 1.00 1.00 0.16)
@@ -225,7 +225,7 @@
       :list-icon-preset     '(0.96 0.79 0.10)
       :list-icon-lfo        '(0.89 0.15 0.53)
       :list-icon-misc       '(0.56 0.56 0.58)
-      :tree-row-alt-bg '(0.13 0.135 0.139 1.0)   ; Subtle tree zebra stripe
+      :tree-row-alt-bg '(0.145 0.15 0.179 1.0)   ; Subtle tree zebra stripe
       
       ;; Sequencer panels
       :fx-panel-bg       '(0.118 0.118 0.125 1.0)
@@ -238,11 +238,11 @@
       :instrument-control-bg '(0.04 0.04 0.045)
       :instrument-group-bg '(0.165 0.165 0.18 1.0)
       :instrument-group-selected-bg '(0.11 0.115 0.11)
-      :mixer-strip-bg    '(0.16 0.16 0.17)
-      :mixer-strip-selected-bg '(0.24 0.24 0.25)
+      :mixer-strip-bg    '(0.184 0.184 0.206 1.0)
+      :mixer-strip-selected-bg '(0.271 0.271 0.29 1.0)
       :mixer-strip-muted-bg '(0.095 0.095 0.10)
-      :mixer-strip-border '(0.21 0.21 0.22)
-      :mixer-strip-selected-border '(0.436 0.436 0.469 1.0)
+      :mixer-strip-border '(0.252 0.252 0.276 1.0)
+      :mixer-strip-selected-border '(0.415 0.415 0.468 1.0)
       :mixer-control-bg  '(0.07 0.075 0.08)
       :mixer-label-bg    '(0.13 0.13 0.14)
       :mixer-label-muted-bg '(0.09 0.09 0.09)
@@ -279,8 +279,8 @@
       :widget-knob-mod-dot  '(1.00 0.80 0.35)
       :sequencer-step-border          '(0.08 0.08 0.09)
       :sequencer-step-selected-border '(0.90 0.92 0.96)
-      :sequencer-step-off-fill        '(0.015 0.028 0.025)
-      :sequencer-step-off-fill-alt    '(0.15 0.155 0.16)
+      :sequencer-step-off-fill        '(0.211 0.211 0.211 1.0)
+      :sequencer-step-off-fill-alt    '(0.332 0.347 0.363 1.0)
       ;:patcher-bg           '(0.08 0.08 0.08)
       :patcher-bg '(0.12 0.13 0.14)  ; Main rounded buffer surface
       :patcher-grid-minor   '(0.22 0.23 0.25 0.34)
@@ -357,7 +357,7 @@
       :patcher-back-button-hover-border '(0.00 0.48 0.95)
       :patcher-back-button-text '(0.62 0.63 0.66)
       :patcher-back-button-hover-text '(0.88 0.93 1.00)
-      :sampler-grid                   '(0.562 0.562 0.569 1.0)
+      :sampler-grid                   '(0.212 0.212 0.212 1.0)
       :timeline-ruler-bg              '(0.098 0.098 0.107 1.0)
       )))
 

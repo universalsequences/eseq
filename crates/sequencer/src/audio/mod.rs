@@ -47,6 +47,7 @@ mod graph_dispatch;
 pub(crate) mod live_params;
 mod metrics;
 mod mod_trigger;
+pub mod sequencer_stage;
 #[cfg(target_os = "macos")]
 mod workgroup;
 mod params;
@@ -74,7 +75,7 @@ pub use voices::{DEFAULT_RACK_SLOT_MAX_POLYPHONY, MAX_VOICES};
 #[allow(unused_imports)]
 use {
     callback::*, device::*, events::*, fire::*, graph_dispatch::*, mod_trigger::*, params::*, rack::*,
-    render::*, state::*, session::*, stream::*, voices::*,
+    render::*, sequencer_stage::*, state::*, session::*, stream::*, voices::*,
 };
 
 use arrayvec::ArrayVec;

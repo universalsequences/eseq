@@ -277,15 +277,9 @@ fn create_draft(
     sync_after_instrument_track_apply(
         app,
         editor,
-        &ctx.shared.state,
+        ctx.shared,
         track,
-        &ctx.shared.current_track,
         &mut *ctx.track_names,
-        &ctx.shared.track_pan_ids,
-        &ctx.shared.record_armed,
-        &ctx.shared.accumulator_names,
-        &ctx.shared.ui_epoch,
-        ctx.shared.lg_raw,
     );
     editor.handle_host_event(HostEvent::Status(status));
     Ok(())

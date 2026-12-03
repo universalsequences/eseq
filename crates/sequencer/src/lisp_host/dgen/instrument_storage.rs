@@ -1215,9 +1215,14 @@ pub(in crate::lisp_host) fn source_name_from_path(kind: &CompileKind, path: &Pat
     match kind {
         CompileKind::Instrument => instrument_name_from_source_path(path),
         CompileKind::Effect => {
+            let paths = crate::app_paths::app_paths();
+            let mut effect_dirs = paths.effect_dirs();
+            if let Some(fixtures) = paths.dev_effect_fixtures_dir() {
+                effect_dirs.push(fixtures);
+            }
             if path.file_name().and_then(|name| name.to_str()) == Some("dsp.lisp") {
                 let parent = path.parent()?;
-                for root in crate::app_paths::app_paths().effect_roots() {
+                for root in paths.effect_roots() {
                     if !root.tier.is_package() {
                         continue;
                     }
@@ -1228,15 +1233,26 @@ pub(in crate::lisp_host) fn source_name_from_path(kind: &CompileKind, path: &Pat
                         }
                     }
                 }
-                strip_source_root(
-                    parent,
-                    &crate::app_paths::app_paths().effect_dirs(),
-                    "effects",
-                )
-                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                strip_source_root(parent, &effect_dirs, "effects")
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
             } else {
-                path.file_stem()
-                    .map(|stem| stem.to_string_lossy().to_string())
+                for root in paths.effect_roots() {
+                    if !root.tier.is_package() {
+                        continue;
+                    }
+                    if let Ok(rel) = path.strip_prefix(&root.path) {
+                        let rel = rel.with_extension("").to_string_lossy().replace('\\', "/");
+                        if !rel.is_empty() {
+                            return Some(root.tier.qualify(&rel));
+                        }
+                    }
+                }
+                strip_source_root(path, &effect_dirs, "effects")
+                    .map(|rel| rel.with_extension("").to_string_lossy().replace('\\', "/"))
+                    .or_else(|| {
+                        path.file_stem()
+                            .map(|stem| stem.to_string_lossy().to_string())
+                    })
             }
         }
     }

@@ -397,6 +397,7 @@ fn remove_rack_slot(rack: &mut ProjectRackTrackPattern, slot: usize) {
                 ProjectRackMacroTarget::SlotParam { slot, .. }
                 | ProjectRackMacroTarget::SlotInstrumentParam { slot, .. }
                 | ProjectRackMacroTarget::SlotEffectParam { slot, .. } => slot,
+                ProjectRackMacroTarget::SequencerParam { .. } => return true,
             };
             if *target_slot == slot {
                 return false;

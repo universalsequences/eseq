@@ -99,13 +99,20 @@
 (def show-piano-roll () :doc "Show the piano roll for the selected track." :command "Go to Piano Roll"
   :group "View" :pinned true
   (eseq.seq-panels/seq-open-piano-roll-preferred))
-(def browser-visible? () eseq.seq-core-state/samples-sidebar-visible)
+;; With the views rail on, the sidebar is the rail (as the titlebar's sidebar
+;; button has it); otherwise it is the browser pane.
+(def browser-visible? ()
+  (if eseq.seq-layout/views-rail
+    (eseq.seq-layout/views-rail-showing?)
+    eseq.seq-core-state/samples-sidebar-visible))
 (def mixer-visible? () eseq.seq-core-state/mixer-panel-visible)
 (def track-fx-visible? () eseq.seq-core-state/lower-panel-visible)
 (def patch-macros-visible? () eseq.seq-core-state/patch-macros-panel-visible)
 (def toggle-browser () :doc "Show or hide the browser sidebar." :command "Show Browser" :group "View"
-  :current browser-visible? :pinned true
-  (eseq.seq-panels/seq-toggle-samples-sidebar))
+  :current browser-visible? :pinned true :shortcut "s-b"
+  (if eseq.seq-layout/views-rail
+    (eseq.seq-layout/toggle-views-rail)
+    (eseq.seq-panels/seq-toggle-samples-sidebar)))
 (def toggle-mixer () :doc "Show or hide the mixer." :command "Show Mixer" :group "View"
   :current mixer-visible? :pinned true
   (eseq.seq-panels/seq-toggle-mixer-panel))
@@ -150,6 +157,21 @@
   (host-command "export-instrument-plugin" (dict)))
 (def show-settings () :doc "Open the Settings window." :command "Settings…" :icon :sliders :shortcut "s-," :group "File"
   (host-command "settings-open" (dict)))
+(def new-lisp-file () :doc "Open an untitled eseqlisp file: evaluate it as you go, and save it as a module of your local packages when you want to keep it." :command "New eseqlisp File" :icon :document :group "File"
+  (host-command "new-lisp-file" (dict)))
+;; Buffers whose view another module's `effect-buffer` took over (an
+;; experiment in an untitled file, a package): the palette lists them by
+;; name, so it is plain which one goes back.
+(def replaced-buffer-choices ()
+  (map (lambda (entry)
+         (dict :label (str (get entry :buffer) "   (replaced by " (get entry :module) ")")
+               :value (get entry :buffer)))
+       (replaced-buffers)))
+(def restore-buffer-view (buffer) :doc "Give a buffer back its original view, dropping whatever replaced it with effect-buffer. Lists the buffers that are replaced right now."
+  :command "Restore Buffer" :icon :document :group "File" :prompt "Restore which buffer" :choices replaced-buffer-choices
+  (if (restore-buffer buffer)
+    (status (str "Restored " buffer))
+    (status (str buffer " already shows its original view"))))
 (def open-init () :doc "Open your init.lisp, loaded at every start." :command "Open init.lisp" :icon :document :group "File"
   (host-command "packages-open-init" (dict)))
 (def open-project-scratch () :doc "Open this project's scratch Lisp buffer." :command "Open Project Scratch" :icon :document :group "File"
@@ -219,6 +241,7 @@
       (application-menu-entry "file-menu-export-plugin" "Export Instrument as Plugin…" "" (lambda () (export-instrument-plugin)))
       (application-menu-entry "file-menu-settings" "Settings…" "," (lambda () (show-settings)))
       (application-menu-entry "file-menu-customize" "Customize…" "" (lambda () (eseq.customize/customize)))
+      (application-menu-entry "file-menu-new-lisp-file" "New eseqlisp File" "" (lambda () (new-lisp-file)))
       (application-menu-entry "file-menu-open-init" "Open init.lisp" "" (lambda () (open-init)))
       (application-menu-entry "file-menu-open-scratch" "Open Project Scratch" "" (lambda () (open-project-scratch)))
       nil

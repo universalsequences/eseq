@@ -94,6 +94,13 @@ pub enum RackMacroTarget {
         param: String,
         param_index: usize,
     },
+    /// A parameter on one of the track's pre-instrument sequencer devices
+    /// (`docs/sequencer-devices-spec.md` §3.3).
+    SequencerParam {
+        seq_slot: usize,
+        param: String,
+        param_index: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -148,6 +155,11 @@ impl RackMacroTarget {
                 param_index,
                 ..
             } => format!("slot:{slot}:effect:{effect_slot}:{param_index}"),
+            Self::SequencerParam {
+                seq_slot,
+                param_index,
+                ..
+            } => format!("seq:{seq_slot}:{param_index}"),
         }
     }
 
@@ -155,7 +167,8 @@ impl RackMacroTarget {
         match self {
             Self::SlotParam { param, .. }
             | Self::SlotInstrumentParam { param, .. }
-            | Self::SlotEffectParam { param, .. } => param.capacity(),
+            | Self::SlotEffectParam { param, .. }
+            | Self::SequencerParam { param, .. } => param.capacity(),
         }
     }
 }
@@ -273,11 +286,12 @@ pub fn default_rack_macros() -> Vec<RackMacro> {
 }
 
 impl RackMacroTarget {
-    fn slot_mut(&mut self) -> &mut usize {
+    fn slot_mut(&mut self) -> Option<&mut usize> {
         match self {
             Self::SlotParam { slot, .. }
             | Self::SlotInstrumentParam { slot, .. }
-            | Self::SlotEffectParam { slot, .. } => slot,
+            | Self::SlotEffectParam { slot, .. } => Some(slot),
+            Self::SequencerParam { .. } => None,
         }
     }
 }
@@ -290,7 +304,9 @@ pub(super) fn remap_rack_macro_slot_targets(
 ) {
     for rack_macro in macros {
         rack_macro.mappings.retain_mut(|mapping| {
-            let slot = mapping.target.slot_mut();
+            let Some(slot) = mapping.target.slot_mut() else {
+                return true;
+            };
             match shift.apply(*slot) {
                 Some(moved) => {
                     *slot = moved;

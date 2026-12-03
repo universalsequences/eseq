@@ -67,6 +67,36 @@ impl App {
         Ok((index, &rack.pads[index]))
     }
 
+    pub(crate) fn rack_member_variant_pad_index(
+        &self,
+        group_id: u64,
+        track: usize,
+        pad_note: i32,
+    ) -> Result<(usize, u32), String> {
+        let group = self
+            .groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .ok_or_else(|| format!("Track group {group_id} does not exist"))?;
+        let rack = group
+            .rack
+            .as_ref()
+            .ok_or_else(|| format!("Track group {group_id} is not a drum rack"))?;
+        let index = rack
+            .pad_index_for_note(pad_note)
+            .ok_or_else(|| format!("Drum rack has no pad {pad_note}"))?;
+        let pad = &rack.pads[index];
+        if pad.is_plain() {
+            return Err(
+                "A member's plain pad plays the patch; edit the patch instead".to_string(),
+            );
+        }
+        if group.members.get(pad.member) != Some(&track) {
+            return Err(format!("Pad {pad_note} does not belong to track {track}"));
+        }
+        Ok((index, pad.variant))
+    }
+
     /// Add a variant pad of member track `track` on the empty note
     /// `pad_note` (spec §6.1, "click an empty cell"). It starts with no
     /// values, so it sounds like the plain pad until a knob is turned.
@@ -241,5 +271,55 @@ impl App {
         let outcome = self.apply_rack_pads_edit(group_id, "Clear pad variant values", key, after)?;
         crate::app::edit::finish_active_gesture(self);
         Ok(outcome)
+    }
+
+    /// Write a preset's display-unit param values onto a variant pad belonging
+    /// to member `track`.
+    ///
+    /// When `replace` is true (a plain instrument track), the pad's existing
+    /// values are replaced so stale overrides do not bleed through; when false
+    /// (one layer slot of a rack track), `values` are merged over the pad's map
+    /// so sibling layers' values stay intact.
+    ///
+    /// `record` false writes without an undo entry (for a live preset preview
+    /// bracketed by `app.preset_preview`).
+    pub fn apply_rack_pad_variant_preset_values(
+        &mut self,
+        group_id: u64,
+        track: usize,
+        pad_note: i32,
+        preset_name: &str,
+        values: std::collections::BTreeMap<String, f32>,
+        replace: bool,
+        record: bool,
+    ) -> Result<(), EditError> {
+        let fail = EditError::ReplayFailed;
+        if values
+            .iter()
+            .any(|(name, value)| name.trim().is_empty() || !value.is_finite())
+        {
+            return Err(fail("Variant values need param names and numbers".to_string()));
+        }
+        let (index, _) = self
+            .rack_member_variant_pad_index(group_id, track, pad_note)
+            .map_err(fail)?;
+        let mut after = self.rack_pads_state(group_id).map_err(fail)?;
+        if replace {
+            after.pads[index].values = values;
+        } else {
+            after.pads[index].values.extend(values);
+        }
+        if record {
+            let key = MergeKey::new(format!(
+                "rack-pad-preset:{group_id}:{pad_note}:{preset_name}"
+            ));
+            self.apply_rack_pads_edit(group_id, "Load preset to pad", key, after)?;
+            crate::app::edit::finish_active_gesture(self);
+            Ok(())
+        } else {
+            crate::app::edit::finish_active_gesture(self);
+            self.write_rack_pads(group_id, &after).map_err(fail)?;
+            Ok(())
+        }
     }
 }

@@ -138,3 +138,389 @@ fn resample_errors_and_prints_land_in_the_modal_state() {
     assert_eq!(view(&mut h, "open"), Value::Bool(false));
     assert_eq!(view(&mut h, "buffer"), Value::Bool(false));
 }
+
+/// Each sidebar tab keeps its own search text: hopping to Presets and back
+/// to Instruments finds the instrument search still typed.
+#[test]
+fn each_browser_tab_keeps_its_search_across_tab_switches() {
+    let mut h = distro();
+    let search = |h: &mut Harness| {
+        h.eval_browser("(let ((v eseq.browser/browser-view)) v.search)")
+    };
+    h.eval_browser("(eseq.browser/select-tab \"instruments\")");
+    h.eval_browser("(eseq.browser/set-search-filter \"mono-2k\")");
+    h.eval_browser("(eseq.browser/select-tab \"presets\")");
+    assert_eq!(search(&mut h), Value::String(String::new()), "a fresh tab starts empty");
+    h.eval_browser("(eseq.browser/set-search-filter \"bass\")");
+    h.eval_browser("(eseq.browser/select-tab \"instruments\")");
+    assert_eq!(search(&mut h), Value::String("mono-2k".into()));
+    h.eval_browser("(eseq.browser/select-tab \"presets\")");
+    assert_eq!(search(&mut h), Value::String("bass".into()));
+}
+
+/// The views-rail sidebar (`*samples*`) sits flush against the window's left
+/// edge so its search separator spans the full sidebar width from `col = 0`,
+/// while hiding the sidebar preserves the workspace's outer margin.
+#[test]
+fn views_rail_sidebar_is_flush_with_full_bleed_search_separator() {
+    fn find_key<'a>(
+        node: &'a eseqlisp::layout::LayoutNode,
+        key: &str,
+    ) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        if node
+            .stable_key
+            .as_deref()
+            .is_some_and(|k| k == key || k.ends_with(&format!("/{key}")))
+        {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find_key(child, key))
+    }
+    let settle = |h: &mut Harness| {
+        for _ in 0..3 {
+            h.drain();
+            h.sync();
+            h.show_all();
+            h.editor.update_tile_rects(200, 60);
+            let _ = eseqlisp::ui::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+        }
+    };
+    let tile_id_for = |h: &Harness, name: &str| {
+        h.editor
+            .tile_root
+            .content_leaf_ids()
+            .into_iter()
+            .find(|id| {
+                h.editor
+                    .tile_root
+                    .find_leaf(*id)
+                    .and_then(|leaf| h.editor.buffers.get(leaf.buffer_idx))
+                    .is_some_and(|buf| buf.name == name)
+            })
+    };
+
+    let mut h = distro();
+    h.eval(
+        "(setopt eseq.seq-layout/transport-row false) (setopt eseq.seq-layout/titlebar-corner true)
+         (setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)",
+    );
+    settle(&mut h);
+
+    let samples_id = tile_id_for(&h, "*samples*").expect("*samples* tile");
+    let seq_id = tile_id_for(&h, "*sequencer*").expect("*sequencer* tile");
+    let samples_rect = h.editor.tile_rect(samples_id).expect("*samples* rect");
+    let seq_rect = h.editor.tile_rect(seq_id).expect("*sequencer* rect");
+    assert!(
+        samples_rect.col.abs() < 1e-3,
+        "flush sidebar must start at col 0, got {}",
+        samples_rect.col
+    );
+    assert!(
+        seq_rect.col + seq_rect.width < 200.0 - 0.5,
+        "workspace must keep its right outer gap, got {}",
+        seq_rect.col + seq_rect.width
+    );
+
+    let layout = h
+        .editor
+        .tile_root
+        .find_leaf(samples_id)
+        .and_then(|leaf| leaf.cached_layout.clone())
+        .expect("*samples* layout");
+    let search = find_key(&layout, "search-input").expect("search-input node");
+    let sep = find_key(&layout, "sidebar-search-separator").expect("sidebar-search-separator node");
+    assert!(search.rect.width.is_finite() && search.rect.width > 1.0);
+    assert!(search.rect.height.is_finite() && search.rect.height > 0.5);
+    assert!(sep.rect.width.is_finite() && sep.rect.height.is_finite());
+    assert!(sep.rect.height > 0.0, "separator must have nonzero height");
+    assert!(
+        sep.rect.col.abs() < 1e-3,
+        "separator must start at local col 0 (flush left edge), got {}",
+        sep.rect.col
+    );
+    assert!(
+        sep.rect.width >= samples_rect.width - 0.2,
+        "separator must span full sidebar width ({} vs {})",
+        sep.rect.width,
+        samples_rect.width
+    );
+    assert!(
+        sep.rect.row >= search.rect.row + search.rect.height,
+        "separator must sit below the search bar ({} vs {})",
+        sep.rect.row,
+        search.rect.row + search.rect.height
+    );
+
+    // Hiding the sidebar keeps the workspace's left outer gap.
+    h.eval("(eseq.seq-layout/toggle-views-rail) (eseq.seq-layout/refresh-current-layout)");
+    settle(&mut h);
+    let seq_only_id = tile_id_for(&h, "*sequencer*").expect("*sequencer* tile after hide");
+    let seq_only_rect = h.editor.tile_rect(seq_only_id).expect("*sequencer* rect after hide");
+    assert!(
+        seq_only_rect.col > 0.5,
+        "hidden sidebar must leave workspace with its left outer gap, got {}",
+        seq_only_rect.col
+    );
+}
+
+/// The Packages tab provides high-order filters (`All | Modules | Panels |
+/// Packages`) plus tag filter chips, separates flat instantiable modules from
+/// loose packages (like skins/sample packs), and lays out with finite,
+/// nonzero geometry across every mode.
+#[test]
+fn packages_tab_filters_modules_panels_packages_and_tags_with_nonzero_layout() {
+    fn find_key<'a>(
+        node: &'a eseqlisp::layout::LayoutNode,
+        key: &str,
+    ) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        if node
+            .stable_key
+            .as_deref()
+            .is_some_and(|k| k == key || k.ends_with(&format!("/{key}")))
+        {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find_key(child, key))
+    }
+    fn tree_labels(node: &eseqlisp::layout::LayoutNode) -> Vec<String> {
+        let Some(Value::List(items)) = node.props.get("items") else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                let Value::Map(map) = &*item.borrow() else {
+                    return None;
+                };
+                match map.get("label").map(|v| v.borrow().clone()) {
+                    Some(Value::String(label)) => Some(label),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    let mut h = distro();
+    h.eval(
+        "(setopt eseq.seq-layout/views-rail true)
+         (eseq.browser/select-tab \"packages\")",
+    );
+    h.sync();
+    h.show_all();
+
+    let layout_of = |h: &mut Harness| {
+        let (tree, _) = h.buffer_tree("*samples*");
+        h.editor
+            .runtime_mut()
+            .layout_snapshot_for_tree_with_viewport(&tree, Some((28.0, 48.0)))
+            .expect("packages tab lays out")
+    };
+
+    // 1. Default "all" view: all 4 filter pills lay out with finite nonzero rects,
+    //    and Modules, Panels, and Packages sections are all present.
+    let layout = layout_of(&mut h);
+    for pill in [
+        "package-filter-all",
+        "package-filter-modules",
+        "package-filter-panels",
+        "package-filter-packages",
+    ] {
+        let node = find_key(&layout, pill).unwrap_or_else(|| panic!("missing {pill}"));
+        assert!(
+            node.rect.width.is_finite() && node.rect.width > 1.0 && node.rect.height > 0.5,
+            "{pill} must have finite nonzero rect, got {:?}",
+            node.rect
+        );
+    }
+    let mod_tree = find_key(&layout, "packages-modules-tree").expect("modules tree in All");
+    let pkg_tree = find_key(&layout, "packages-tab-tree").expect("packages tree in All");
+    let mod_labels = tree_labels(mod_tree);
+    let pkg_labels = tree_labels(pkg_tree);
+    assert!(
+        mod_labels.contains(&"neural".to_string())
+            && mod_labels.contains(&"cascade".to_string())
+            && mod_labels.contains(&"analyzer".to_string()),
+        "flat modules should list kind names directly: {mod_labels:?}"
+    );
+    assert!(
+        pkg_labels.contains(&"alez/lanes".to_string())
+            && !pkg_labels.contains(&"alez/neural".to_string()),
+        "packages should keep non-module packages separate from module packages: {pkg_labels:?}"
+    );
+
+    // 2. Modules filter + "sequencer" tag narrows to sequencer modules only.
+    h.eval("(eseq.browser/set-package-filter \"modules\")");
+    h.sync();
+    h.show_all();
+    let layout = layout_of(&mut h);
+    assert!(find_key(&layout, "packages-tab-tree").is_none());
+    let seq_chip = find_key(&layout, "package-tag-sequencer").expect("sequencer tag chip");
+    assert!(seq_chip.rect.width > 1.0 && seq_chip.rect.height > 0.4);
+
+    h.eval("(eseq.browser/toggle-package-tag \"sequencer\")");
+    h.sync();
+    h.show_all();
+    let layout = layout_of(&mut h);
+    let filtered_mods = tree_labels(find_key(&layout, "packages-modules-tree").unwrap());
+    assert!(filtered_mods.contains(&"neural".to_string()));
+    assert!(filtered_mods.contains(&"jaki".to_string()));
+    assert!(
+        !filtered_mods.contains(&"analyzer".to_string()),
+        "analyzer is not tagged sequencer: {filtered_mods:?}"
+    );
+
+    // 3. Switching to Panels clears tags, hides tag strip, and shows panels.
+    h.eval("(eseq.browser/set-package-filter \"panels\")");
+    h.sync();
+    h.show_all();
+    let layout = layout_of(&mut h);
+    assert!(find_key(&layout, "package-tag-filter").is_none());
+    assert!(find_key(&layout, "panel-tray").is_some());
+
+    // 4. Switching to Packages + "skins" tag narrows to skins (alez/lanes).
+    h.eval("(eseq.browser/set-package-filter \"packages\")");
+    h.sync();
+    h.show_all();
+    let layout = layout_of(&mut h);
+    let skins_chip = find_key(&layout, "package-tag-skins").expect("skins tag chip");
+    assert!(skins_chip.rect.width > 1.0 && skins_chip.rect.height > 0.4);
+
+    h.eval("(eseq.browser/toggle-package-tag \"skins\")");
+    h.sync();
+    h.show_all();
+    let layout = layout_of(&mut h);
+    let skin_pkgs = tree_labels(find_key(&layout, "packages-tab-tree").unwrap());
+    assert!(skin_pkgs.contains(&"alez/lanes".to_string()));
+    assert!(
+        !skin_pkgs.contains(&"universalsequences/factory-samples".to_string()),
+        "samples pack is not tagged skins: {skin_pkgs:?}"
+    );
+}
+
+#[test]
+fn activating_sample_in_browser_replaces_selected_instrument_rack_sampler_slot() {
+    use super::panel_extras::wav_fixture;
+
+    let mut h = distro();
+    let sample_a = wav_fixture("rack-browser-sample-a", 44_100);
+    let sample_b = wav_fixture("rack-browser-sample-b", 44_100);
+    let rack = h
+        .app
+        .graph_controller()
+        .add_empty_layer_rack_track()
+        .expect("instrument rack track");
+    let synth_slot = h
+        .app
+        .add_saved_instrument_slot_to_rack_sync(rack, "factory:Synths/Digi Drift")
+        .expect("synth slot in rack");
+    let sampler_slot = h
+        .app
+        .graph_controller()
+        .add_sampler_slot_to_rack(rack, &sample_a)
+        .expect("sampler slot in rack");
+    assert_eq!((synth_slot, sampler_slot), (0, 1));
+
+    let settle = |h: &mut Harness| {
+        for _ in 0..3 {
+            h.editor.runtime_mut().run_reactive_cycle();
+            h.editor.refresh_runtime_side_effects();
+            h.share_buses_and_groups();
+            h.sync();
+            h.show_all();
+        }
+    };
+    let slot_sample_name = |h: &Harness, slot: usize| -> Option<String> {
+        h.app
+            .state
+            .live_rack_track_snapshot(rack)
+            .and_then(|r| {
+                r.slots
+                    .get(slot)
+                    .and_then(|s| s.sample_id.as_ref().map(|(_, name, _)| name.clone()))
+            })
+    };
+    let slot_types = |h: &Harness| -> Vec<sequencer::sequencer::InstrumentType> {
+        h.app
+            .state
+            .live_rack_track_snapshot(rack)
+            .expect("rack snapshot")
+            .slots
+            .iter()
+            .map(|s| s.instrument_type)
+            .collect()
+    };
+
+    h.shared.current_track.store(rack, Ordering::Relaxed);
+    h.shared.ui_epoch.fetch_add(1, Ordering::Relaxed);
+    crate::state_values::sync_sidebar_browser(&h.app, rack);
+
+    // 1. With the SYNTH slot selected, activating a sample in the browser
+    // does not overwrite the synth slot or collapse the rack.
+    let select_slot = |h: &mut Harness, slot: usize| {
+        let payload = h.eval(&format!("(dict :track {rack} :slot {slot})"));
+        h.command("select-rack-slot", payload);
+        settle(h);
+    };
+    select_slot(&mut h, synth_slot);
+    let _ = h.custom_commands();
+    h.eval(&format!(
+        "(eseq.browser/activate-sample (dict :label \"b.wav\" :path {:?}))",
+        sample_b.to_string_lossy()
+    ));
+    assert!(
+        h.custom_commands().is_empty(),
+        "activating a sample while a rack synth slot is selected must not replace it"
+    );
+
+    // 2. With the SAMPLER slot selected, double-clicking / activating a sample
+    // replaces that sampler slot in place while keeping the synth slot intact.
+    select_slot(&mut h, sampler_slot);
+    let before_name = slot_sample_name(&h, sampler_slot).expect("initial sampler slot sample");
+    let undo_before = h.app.history.undo_len();
+    let _ = h.custom_commands();
+    h.eval(&format!(
+        "(eseq.browser/activate-sample (dict :label \"b.wav\" :path {:?}))",
+        sample_b.to_string_lossy()
+    ));
+    let commands = h.custom_commands();
+    assert_eq!(commands.len(), 1, "expected one replace command: {commands:?}");
+    assert_eq!(commands[0].0, "replace-rack-slot-sample");
+    for (name, payload) in commands {
+        h.command(&name, payload);
+    }
+    settle(&mut h);
+
+    assert_eq!(
+        slot_types(&h),
+        vec![
+            sequencer::sequencer::InstrumentType::Custom,
+            sequencer::sequencer::InstrumentType::Sampler,
+        ],
+        "rack must keep both slots intact"
+    );
+    let after_name = slot_sample_name(&h, sampler_slot).expect("replaced sampler slot sample");
+    assert_ne!(after_name, before_name, "sampler slot should now hold sample B");
+    assert_eq!(h.app.history.undo_len(), undo_before + 1);
+
+    // 3. Direct `audition-sample` on the selected rack sampler slot also
+    // replaces that slot instead of collapsing the multi-slot rack.
+    let payload = h.eval(&format!("(dict :path {:?})", sample_a.to_string_lossy()));
+    h.command("audition-sample", payload);
+    settle(&mut h);
+    assert_eq!(
+        slot_types(&h),
+        vec![
+            sequencer::sequencer::InstrumentType::Custom,
+            sequencer::sequencer::InstrumentType::Sampler,
+        ],
+        "audition-sample must not collapse a multi-slot instrument rack"
+    );
+    assert_eq!(
+        slot_sample_name(&h, sampler_slot).as_deref(),
+        Some(before_name.as_str()),
+        "audition-sample should replace the selected sampler slot with sample A"
+    );
+
+    let _ = std::fs::remove_file(sample_a);
+    let _ = std::fs::remove_file(sample_b);
+}

@@ -359,6 +359,9 @@ pub(super) fn icon_name_value(value: &str) -> Option<f32> {
         "swatch" | "color" => Some(22.0),
         "lane" | "automation" | "envelope" => Some(23.0),
         "package" | "box" => Some(24.0),
+        "list" | "layers" | "chains" => Some(25.0),
+        "knob" | "macro" => Some(26.0),
+        "module" => Some(27.0),
         _ => None,
     }
 }
@@ -684,6 +687,41 @@ fragment float4 widget_frag(WidgetVaryings in [[stage_in]])
             detail_d = glint;
         } else {
             d = min(abs(drop) - stroke, glint);
+        }
+    } else if (in.value_t > 26.5) {
+        // module: compact Eurorack-style faceplate — rounded vertical unit
+        // with a shaded lower patchbay, an upper rotary dial with pointer
+        // notch, and two patch-jack sockets along the bottom.
+        float plate = button_icon_round_rect(p, float2(0.41, 0.48), 0.10);
+        float knob_body = length(p - float2(0.0, -0.15)) - 0.175;
+        float knob_ptr = button_icon_segment(p, float2(0.0, -0.15), float2(0.09, -0.25)) - 0.036;
+        float jack_l = length(p - float2(-0.165, 0.23)) - 0.082;
+        float jack_r = length(p - float2(0.165, 0.23)) - 0.082;
+        if (filled) {
+            d = plate;
+            float bay = button_icon_round_rect(p - float2(0.0, 0.24), float2(0.41, 0.24), 0.08);
+            shade_d = -bay;
+            detail_d = min(max(knob_body, -knob_ptr), min(jack_l, jack_r));
+        } else {
+            float outline = abs(plate) - stroke;
+            float knob_ring = abs(length(p - float2(0.0, -0.15)) - 0.155) - stroke * 0.85;
+            float ptr = button_icon_segment(p, float2(0.0, -0.15), float2(0.08, -0.24)) - stroke * 0.85;
+            float jacks = min(jack_l, jack_r);
+            d = min(min(outline, min(knob_ring, ptr)), jacks);
+        }
+    } else if (in.value_t > 25.5) {
+        // knob: rotary dial ring with an upper-right pointer tick.
+        float ring = abs(length(p) - 0.44) - stroke;
+        float pointer = button_icon_segment(p, float2(0.0, 0.0), float2(0.26, -0.26)) - stroke;
+        d = min(ring, pointer);
+    } else if (in.value_t > 24.5) {
+        // list: three bulleted rows with stroke weight matching the sidebar rail.
+        d = 1.0;
+        for (int i = 0; i < 3; i++) {
+            float y = -0.32 + float(i) * 0.32;
+            float dot = length(p - float2(-0.44, y)) - 0.082;
+            float line = button_icon_segment(p, float2(-0.16, y), float2(0.48, y)) - stroke;
+            d = min(d, min(dot, line));
         }
     } else if (in.value_t > 23.5) {
         // package: a box seen from a corner, its three visible faces
@@ -1662,6 +1700,7 @@ mod tests {
             "lfo",
             "heart",
             "package",
+            "module",
         ] {
             let props = HashMap::from([("icon".to_string(), Value::Keyword(icon.to_string()))]);
             assert!(icon_value(&props).is_some(), "{icon} should resolve");

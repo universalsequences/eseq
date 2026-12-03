@@ -10,8 +10,10 @@
 //! renderer cached stays valid; the revision changes with the data, so the
 //! cached draw does not.
 //!
-//! The first block (base 0) is all zeros and belongs to no instance: a
-//! shader drawn without a block (a `:background`, a face) reads zeros.
+//! An instance is the widget itself or a container drawing it as its
+//! `:background`, which gives the arrays as its own props. The first block
+//! (base 0) is all zeros and belongs to no instance: a shader drawn without
+//! a block (a face inlined into another widget) reads zeros.
 //!
 //! The backend uploads what [`with_changes`] hands it when [`generation`]
 //! moved. The buffer never grows past [`MAX_STORE_FLOATS`]: an instance that
@@ -35,6 +37,11 @@
 //!       spectra over time, newest first: row r (r slices ago) is entries
 //!       `r * bins` to `r * bins + bins - 1`; the array's length / `:bins`
 //!       rows
+//!   (dict :feed :sequencer-notes :slot-id id :window 4.0)
+//!       recent notes emitted by sequencer slot `id`, newest first, 4 floats
+//!       per note: `[age_norm, dur_norm, midi_note, velocity]` where
+//!       `age_norm = age_secs / window` (`0` = right edge / just fired, `1` =
+//!       left edge) and `dur_norm = duration_secs / window`
 //!
 //! The host captures audio only for feeds of visible instances
 //! ([`feed_requests`], collected with the scope and spectrogram requests).
@@ -224,6 +231,7 @@ enum Feed {
     Scope(ScopeRequest),
     Spectrum { request: SpectrogramRequest, range: FreqRange },
     Waterfall { request: SpectrogramRequest, range: FreqRange, bins: usize },
+    SequencerNotes { slot_id: u64, window_secs: f32 },
 }
 
 /// How a spectrum's linear bins are laid along an array.
@@ -267,6 +275,13 @@ impl Feed {
                 props.insert("time-slices".into(), Value::Number((array_len / bins).max(1) as f64));
                 Some(Self::Waterfall { request: super::spectrogram::request_from_props(&props), range, bins })
             }
+            "sequencer-notes" => {
+                let slot_id = number(&props, "slot-id")
+                    .filter(|n| *n > 0.0)
+                    .map(|n| n.round() as u64)?;
+                let window_secs = number(&props, "window").unwrap_or(4.0).clamp(0.5, 16.0);
+                Some(Self::SequencerNotes { slot_id, window_secs })
+            }
             _ => None,
         }
     }
@@ -297,6 +312,17 @@ impl Feed {
                     let slice = (frame.write_head as usize + slices - 1 - row) % slices;
                     let spectrum = &frame.waterfall[slice * source_bins..(slice + 1) * source_bins];
                     resample_spectrum(spectrum, frame.sample_rate, *range, *bins, out);
+                }
+            }
+            Self::SequencerNotes { slot_id, window_secs } => {
+                let Some(frame) = crate::live_audio::sequencer_note_roll(*slot_id) else { return };
+                let win = frame.window_secs.max(*window_secs).max(0.5);
+                let max_notes = len / 4;
+                for ev in frame.notes.iter().rev().take(max_notes) {
+                    out.push((ev.age_secs / win).max(0.0));
+                    out.push((ev.duration_secs / win).max(0.0));
+                    out.push(ev.midi_note);
+                    out.push(ev.velocity.clamp(0.0, 1.0));
                 }
             }
         }
@@ -340,6 +366,7 @@ fn resample_spectrum(spectrum: &[f32], sample_rate: f32, range: FreqRange, count
 pub struct FeedRequests {
     pub scopes: Vec<ScopeRequest>,
     pub spectrograms: Vec<SpectrogramRequest>,
+    pub sequencer_notes: Vec<(u64, f32)>,
 }
 
 /// Whether any instance has packed a feed: without one, layouts need no walk.
@@ -352,18 +379,55 @@ pub fn feed_requests(node: &crate::layout::LayoutNode) -> Option<FeedRequests> {
     if !STORE.with(|store| store.borrow().fed.contains(&node.widget_id)) {
         return None;
     }
-    let def = super::sdf_widget::sdf_widget_def(&node.widget_type)?;
-    let mut requests = FeedRequests { scopes: Vec::new(), spectrograms: Vec::new() };
+    // The instance is the widget itself, or a container it backgrounds.
+    let def = super::sdf_widget::sdf_widget_def(&node.widget_type).or_else(|| match node.props.get("background") {
+        Some(Value::String(widget)) => super::sdf_widget::sdf_widget_def(widget),
+        _ => None,
+    })?;
+    let mut requests = FeedRequests {
+        scopes: Vec::new(),
+        spectrograms: Vec::new(),
+        sequencer_notes: Vec::new(),
+    };
     for array in &def.arrays {
         match node.props.get(&array.name).and_then(|value| Feed::with_len(value, array.len)) {
             Some(Feed::Scope(request)) => requests.scopes.push(request),
             Some(Feed::Spectrum { request, .. } | Feed::Waterfall { request, .. }) => {
                 requests.spectrograms.push(request)
             }
+            Some(Feed::SequencerNotes { slot_id, window_secs }) => {
+                requests.sequencer_notes.push((slot_id, window_secs));
+            }
             None => {}
         }
     }
     Some(requests)
+}
+
+/// Collect `(slot_id -> max_window_secs)` for every visible `defwidget`
+/// instance consuming a `:sequencer-notes` live feed.
+pub fn collect_sequencer_note_requests(
+    layout: &crate::layout::LayoutNode,
+    out: &mut HashMap<u64, f32>,
+) {
+    if !any_feeds() {
+        return;
+    }
+    fn walk(node: &crate::layout::LayoutNode, out: &mut HashMap<u64, f32>) {
+        if node.rect.width > 0.0 && node.rect.height > 0.0 {
+            if let Some(feeds) = feed_requests(node) {
+                for (slot_id, window_secs) in feeds.sequencer_notes {
+                    out.entry(slot_id)
+                        .and_modify(|existing| *existing = existing.max(window_secs))
+                        .or_insert(window_secs);
+                }
+            }
+        }
+        for child in &node.children {
+            walk(child, out);
+        }
+    }
+    walk(layout, out);
 }
 
 /// Moves whenever the buffer's contents or length do.
@@ -525,6 +589,18 @@ mod tests {
         }
         assert_eq!(instance_array(again.widget_id, &def.arrays, 0), Some(vec![4.0, 5.0]));
 
+        // As a box's :background the box is the instance: its props give
+        // the arrays and its id owns the block.
+        let props = HashMap::from([("levels".to_string(), list(&[7.0, 8.0, 9.0, 10.0]))]);
+        let rect = crate::layout::Rect { row: 0.0, col: 0.0, width: 10.0, height: 5.0 };
+        let primitives = super::super::sdf_widget::sdf_widget_background_primitives(
+            "test-bars-face", 424_242, rect, test_viewport(), &props);
+        assert_eq!(instance_array(424_242, &def.arrays, 0), Some(vec![7.0, 8.0, 9.0, 10.0]));
+        let crate::widget_render::GpuPrimitive::WidgetInstance { instance, .. } = &primitives[0] else {
+            panic!("a widget instance");
+        };
+        assert!(instance.uniform_a[1] as usize >= ZERO_BLOCK_FLOATS, "the block's base rides in the uniforms");
+
         // Scalars plus the two array uniforms must fit the 16-float budget.
         let error = runtime
             .eval_str(
@@ -589,5 +665,51 @@ mod tests {
         // Octaves 50-100, 100-200, 200-400 Hz: bins 1, 2-3, 4-7.
         assert_eq!(log.len(), 3);
         assert!((log[1] - 0.9).abs() < 1e-6 && (log[2] - 0.5).abs() < 1e-6, "{log:?}");
+    }
+
+    #[test]
+    fn a_sequencer_notes_feed_packs_live_notes_into_a_defwidget_array() {
+        use crate::live_audio::{
+            SequencerNoteEvent, SequencerNoteRollFrame, publish_sequencer_note_roll,
+        };
+        let mut runtime = crate::runtime::Runtime::new();
+        runtime.set_layout_viewport(40, 10);
+        runtime
+            .eval_str(
+                "(defwidget test-seq-notes-face :width 10 :height 5 :state ((notes :floats 16))
+                   :shader (rgba (if (> (size notes) 0) (/ (notes 2) 127.0) 0.0) 0 0 1))",
+            )
+            .expect("defwidget");
+        runtime
+            .eval_str(
+                "(effect (test-seq-notes-face :notes (dict :feed :sequencer-notes :slot-id 77 :window 4.0)))",
+            )
+            .expect("render");
+        let def = super::super::sdf_widget::sdf_widget_def("test-seq-notes-face").unwrap();
+        let (node, _, first) = instance_block(&runtime, "test-seq-notes-face");
+        assert_eq!(instance_array(node.widget_id, &def.arrays, 0), Some(vec![]));
+
+        let mut reqs = HashMap::new();
+        collect_sequencer_note_requests(&node, &mut reqs);
+        assert_eq!(reqs.get(&77), Some(&4.0));
+
+        publish_sequencer_note_roll(
+            77,
+            SequencerNoteRollFrame {
+                window_secs: 4.0,
+                notes: vec![
+                    SequencerNoteEvent { age_secs: 2.0, duration_secs: 0.4, midi_note: 60.0, velocity: 0.5 },
+                    SequencerNoteEvent { age_secs: 0.2, duration_secs: 0.8, midi_note: 67.0, velocity: 0.9 },
+                ],
+                latest_midi: Some(67.0),
+            },
+        );
+        let (_, _, second) = instance_block(&runtime, "test-seq-notes-face");
+        assert_ne!(second, first);
+        // Newest first: [age_norm, dur_norm, midi_note, velocity].
+        assert_eq!(
+            instance_array(node.widget_id, &def.arrays, 0),
+            Some(vec![0.05, 0.2, 67.0, 0.9, 0.5, 0.1, 60.0, 0.5])
+        );
     }
 }

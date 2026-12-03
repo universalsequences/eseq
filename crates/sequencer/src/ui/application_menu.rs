@@ -484,6 +484,39 @@ mod tests {
         assert!(state.borrow().nodes.is_empty());
     }
 
+    /// A reload that installs a menu callback and then fails rolls the VM
+    /// back, but the host menu keeps the callback. Clicking it must not
+    /// reach a chunk the rollback removed (crash 2026-11-22: `VM::chunk`
+    /// unwrap from `NativeMenu::drain`).
+    #[test]
+    fn menu_callback_survives_failed_reload_rollback() {
+        let mut editor = Editor::new(Runtime::new(), eseqlisp::EditorConfig::default());
+        let state = register_natives(editor.runtime_mut());
+        editor.runtime_mut().eval_str("(defstate hits 0)").unwrap();
+        let report = editor.runtime_mut().eval_source_transactional(
+            None,
+            r#"
+            (native-menu-set! (list (dict :id "m" :label "M" :items (list
+              (dict :id "m-run" :label "Run" :on-select (lambda () (set! hits (+ hits 1))))))))
+            (this-function-does-not-exist)
+            "#,
+            vec![],
+        );
+        assert!(!report.success);
+        assert_eq!(state.borrow().nodes.len(), 1);
+        activate(&state, &mut editor, "m-run");
+        // Later compiles must not reuse the rolled-back chunk indices.
+        editor
+            .runtime_mut()
+            .eval_str("(def unrelated (lambda () (set! hits 100)))")
+            .unwrap();
+        activate(&state, &mut editor, "m-run");
+        assert!(matches!(
+            editor.runtime_mut().eval_str("hits").unwrap(),
+            Some(Value::Number(n)) if n == 2.0
+        ));
+    }
+
     #[test]
     fn invalid_menu_replacement_preserves_previous_definition() {
         let mut runtime = Runtime::new();

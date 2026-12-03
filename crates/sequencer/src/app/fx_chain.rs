@@ -1191,6 +1191,22 @@ pub(super) fn push_fx_param(
             );
         }
     }
+    if node_id != 0 && node_param_idx < crate::instruments::voice_modulator::MOD_PARAM_BASE {
+        if crate::effects::converb::is_ir_shape_param(node_param_idx as u64) {
+            crate::effects::converb::on_shape_param_written(
+                node_id as i32,
+                node_param_idx as u64,
+                value,
+                false,
+            );
+        } else if crate::effects::converb::is_latency_param(node_param_idx as u64) {
+            crate::effects::converb::on_latency_param_written(
+                node_id as i32,
+                node_param_idx as u64,
+                value,
+            );
+        }
+    }
 }
 
 pub(super) fn connect_fx_chain_gap(

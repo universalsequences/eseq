@@ -284,7 +284,7 @@
                 (max body (- level y))))
         (lock step.lock-kind)
         (lock-col (if (= lock 2) (rgba step.variant-color 1.0) (rgba 0.545 0.545 0.588 1.0)))
-        (tick (sdf/translate 0.0 (* -0.74 h) (sdf/rounded-rect (* w 0.13) (* h 0.06) 0.03))))
+        (tick (sdf/translate 0.0 (* 1.04 h) (sdf/rounded-rect (* w 0.23) (* h 0.12) 0.03))))
     (sdf/layer
       (sdf/fill body (rgba (mix off top on) 1.0))
       (sdf/fill fill (if (= on 1.0) (rgba lit 1.0) none))

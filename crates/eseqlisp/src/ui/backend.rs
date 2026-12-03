@@ -178,6 +178,9 @@ pub struct PaletteRowFrame {
     pub label: String,
     /// A `button-icon` glyph name drawn before the label.
     pub icon: Option<String>,
+    /// A color chip drawn before the label, for a row that stands for a
+    /// color.
+    pub swatch: Option<Color>,
     /// The current value (`Merino Dark`), dim, truncated from the left.
     pub detail: Option<String>,
     /// A key binding label (`⇧⌘P`).
@@ -855,5 +858,53 @@ mod tests {
 
         assert!(!panel.show_doc);
         assert!(panel.popup_col + panel.pane_width < 48);
+    }
+}
+
+/// Key events for a modifier-state change (winit reports one as
+/// `ModifiersChanged`, not as a key): one `KeyCode::Modifier` press or
+/// release per modifier that changed, each carrying the new state. The
+/// editor routes them only to an in-progress pointer gesture, so a Shift
+/// pressed mid-drag reaches the widget being dragged at once, without
+/// waiting for the pointer to move.
+pub fn modifier_change_events(
+    old: crossterm::event::KeyModifiers,
+    new: crossterm::event::KeyModifiers,
+) -> Vec<crossterm::event::Event> {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode};
+    [
+        (KeyModifiers::SHIFT, ModifierKeyCode::LeftShift),
+        (KeyModifiers::CONTROL, ModifierKeyCode::LeftControl),
+        (KeyModifiers::ALT, ModifierKeyCode::LeftAlt),
+        (KeyModifiers::SUPER, ModifierKeyCode::LeftSuper),
+    ]
+    .into_iter()
+    .filter(|(flag, _)| old.contains(*flag) != new.contains(*flag))
+    .map(|(flag, code)| {
+        let kind = if new.contains(flag) { KeyEventKind::Press } else { KeyEventKind::Release };
+        Event::Key(KeyEvent::new_with_kind(KeyCode::Modifier(code), new, kind))
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod modifier_event_tests {
+    use super::modifier_change_events;
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, ModifierKeyCode};
+
+    #[test]
+    fn a_modifier_change_becomes_one_press_or_release_per_changed_key() {
+        let events = modifier_change_events(KeyModifiers::NONE, KeyModifiers::SHIFT);
+        let [Event::Key(press)] = events.as_slice() else { panic!("{events:?}") };
+        assert_eq!(press.code, KeyCode::Modifier(ModifierKeyCode::LeftShift));
+        assert_eq!(press.kind, KeyEventKind::Press);
+        assert_eq!(press.modifiers, KeyModifiers::SHIFT);
+
+        let events = modifier_change_events(KeyModifiers::SHIFT | KeyModifiers::ALT, KeyModifiers::ALT);
+        let [Event::Key(release)] = events.as_slice() else { panic!("{events:?}") };
+        assert_eq!(release.kind, KeyEventKind::Release);
+        assert_eq!(release.modifiers, KeyModifiers::ALT);
+
+        assert!(modifier_change_events(KeyModifiers::SHIFT, KeyModifiers::SHIFT).is_empty());
     }
 }

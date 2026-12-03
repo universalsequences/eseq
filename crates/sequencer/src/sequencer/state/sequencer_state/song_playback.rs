@@ -485,67 +485,37 @@ impl SequencerState {
         self.song_manual_latch.load(Ordering::Acquire)
     }
 
-    /// Bitmask of lanes whose live-grid content does not belong to the
+    /// Bitmask of lanes whose live-grid step content does not belong to the
     /// current scene: song-latched lanes (the performer's launch is live
     /// there), scene-silenced lanes (an explicit-empty row override left
-    /// stale STEP content in the live grid on purpose — see the mirror
-    /// comment in `apply_song_row_latched`), and — in arrangement context —
-    /// track-owned lanes, whose mirror is the TRACK SOUND by construction
-    /// (track-sound spec §2.2.2). Pass this to `save_scene_snapshot_masked`
-    /// so a live-grid save-back never clones foreign content over a scene
-    /// cell's real pattern.
+    /// stale STEP content in the live grid), and borrowed lanes (rule-1/2
+    /// binding). Pass this to `save_scene_snapshot_masked` so a live-grid
+    /// save-back never clones foreign step content over a scene cell's pattern.
     pub fn stale_live_lane_mask(&self) -> u64 {
         self.song_manual_latch_mask()
             | self.scene_silenced_mask()
-            | self.track_owned_lane_mask()
-            | self.arrangement_borrowed_lane_mask()
-    }
-
-    /// Borrowed lanes while the user stands in the ARRANGEMENT view. There
-    /// the live grid holds rule-1/2 content — the selection's or the audible
-    /// arrangement source's — and the current scene's cell is
-    /// inert-but-visible (track-sound spec §2.2.2), so a masked save-back
-    /// must treat the lane like a latched one: no cell write (the grid's
-    /// STEP content is the arrangement's, not the cell's — storing it
-    /// clobbers the session pattern's notes) and no track-sound write (the
-    /// mirror's device half is the borrow's, which the selection's own
-    /// edit-time write-through already persists). In Seq context a borrow
-    /// replaces only the device half and the capture substitutes it back
-    /// (`capture_current_pattern_snapshot`), so the cell save there stays a
-    /// self-write and the mask is empty.
-    pub(crate) fn arrangement_borrowed_lane_mask(&self) -> u64 {
-        if self.arrangement_context() {
-            self.sound_binding_borrowed_mask()
-        } else {
-            0
-        }
+            | self.sound_binding_borrowed_mask()
     }
 
     /// The `(stale, latched, track_owned)` masks `save_scene_snapshot_masked`
     /// consumes, captured together. Every capture → release-device-loans →
-    /// masked-save path MUST read this BEFORE the release: the snapshot
-    /// substituted each borrowed lane's device half with its CELL's entity
-    /// state (`capture_current_pattern_snapshot`), so a lane whose borrow is
-    /// released in between must still count as claimed at save time.
-    /// Recomputing the masks after the release promotes the lane into
-    /// `track_owned_lane_mask`, and the save then writes the cell's stock
-    /// device state into the shared track-sound entities — retuning the
-    /// track sound and every take sharing it (track-sound spec §2.8 litmus:
-    /// the user never heard or dialed that in).
+    /// masked-save path MUST read this BEFORE the release: a borrowed lane's
+    /// mirror holds the bound clip/take's device state, so releasing the loan
+    /// before deriving the masks would promote it into `track_owned_lane_mask`
+    /// and write foreign device state into `track_sounds`.
     pub(crate) fn masked_save_masks(&self) -> (u64, u64, u64) {
         (
             self.stale_live_lane_mask(),
-            // Arrangement-context borrows ride the latched mask: same
-            // treatment (skip the cell, skip the track sound), same reason
-            // (the mirror is the claim's, not the owner's).
-            self.song_manual_latch_mask() | self.arrangement_borrowed_lane_mask(),
+            // Borrowed lanes ride the latched mask: skip device save-back into
+            // `track_sounds` (the borrow's own edit-time write-through already
+            // persists edits to the bound clip/take).
+            self.song_manual_latch_mask() | self.sound_binding_borrowed_mask(),
             self.track_owned_lane_mask(),
         )
     }
 
-    /// Scene-silenced lanes as a bitmask. Playback DISPLAY state only since
-    /// rev 4 (the silenced flag no longer gates ownership, §2.2.1's
-    /// supersession note) — kept for the surfaces that render "this lane is
+    /// Scene-silenced lanes as a bitmask. Playback DISPLAY state only
+    /// (track-sound spec §2.10) — kept for surfaces that render "this lane is
     /// not sounding its cell".
     pub fn scene_silenced_mask(&self) -> u64 {
         let mut mask = 0u64;
@@ -557,34 +527,11 @@ impl SequencerState {
         mask
     }
 
-    /// True while the user is standing in the arrangement view — the rev-4
-    /// ownership discriminator (track-sound spec §2.2.2). Written by the App
-    /// on every view switch.
-    pub fn arrangement_context(&self) -> bool {
-        self.arrangement_context.load(Ordering::Acquire)
-    }
-
-    pub fn set_arrangement_context(&self, arrangement: bool) {
-        self.arrangement_context.store(arrangement, Ordering::Release);
-    }
-
-    /// Lanes whose sound the TRACK owns right now (track-sound spec §2.2.2):
-    /// in arrangement context every lane rules 1/2 do not claim; in Seq
-    /// context none — the classic scene+pattern world, where the track sound
-    /// is dormant.
-    ///
-    /// Rule 1/2 claims are read here in their machine-readable state-side
-    /// form: a LATCHED lane (the performer's own launch — it keeps its
-    /// self-write carve-out through its override pin) and a BORROWED lane
-    /// (the sound binding installed a selected clip's or an audible take's
-    /// devices into the mirror, so the mirror is not the track's sound).
+    /// Lanes whose sound `track_sounds[track]` (`active_sound`) owns right now
+    /// (track-sound spec §2.10, view-independent): every lane rules 1/2
+    /// (borrowed or latched) do not claim, plus audio tracks always.
     pub fn track_owned_lane_mask(&self) -> u64 {
-        // Audio tracks own their sound in either view (they never latch or
-        // borrow, docs/audio-tracks-spec.md).
         let audio = self.audio_track_lanes.load(Ordering::Acquire);
-        if !self.arrangement_context() {
-            return audio;
-        }
         !(self.song_manual_latch_mask() | self.sound_binding_borrowed_mask()) | audio
     }
 
@@ -663,19 +610,9 @@ impl SequencerState {
                 return Some(*pattern);
             }
         }
-        // §2.2.2 (rev 4): in arrangement context the mirror is the TRACK
-        // SOUND on every unborrowed lane — a resolving cell is inert-but-
-        // visible there and must not name what the live surface is showing.
-        // Seq context is the classic scene+pattern world.
-        // An audio track's mirror is always its track sound (one sound,
-        // docs/audio-tracks-spec.md), in either view.
-        let track_owned = self.is_audio_track_lane(track);
-        if !self.arrangement_context() && !track_owned {
-            if let Some(id) = scenes.effective_pattern_id(track) {
-                return Some(id);
-            }
-        }
-        scenes.track_sound_pattern(track)
+        // View-independent active sound (track-sound spec §2.10): every
+        // unborrowed lane's mirror holds the track's active sound.
+        scenes.active_sound_pattern(track)
     }
 
     /// Put every borrowed lane's effective scene pattern back behind the
@@ -719,35 +656,26 @@ impl SequencerState {
             let mut bound = self.sound_binding_patterns.lock().unwrap();
             bound.retain(|track, _| *track >= 64 || mask >> *track & 1 == 0);
         }
-        // Read once, after the borrow bits cleared: a released lane is
-        // track-owned unless a latch still claims it.
-        let track_owned = self.track_owned_lane_mask();
+        let latched = self.song_manual_latch_mask();
         let restore: Vec<(usize, TrackPatternData)> = {
             let scenes = self.pattern.scenes.lock().unwrap();
             (0..64)
                 .filter(|track| mask >> track & 1 == 1)
                 .filter_map(|track| {
-                    // §2.8 borrow-release seam, re-keyed to the owner (§2.9):
-                    // the released lane is repainted by whoever owns it —
-                    // the cell in Seq context, the TRACK SOUND in arrangement
-                    // context. Restoring nothing would leave the borrow's
-                    // device state behind for the next save-back to write
-                    // into the track sound.
-                    //
-                    // A LATCHED lane is the performer's launch in either
-                    // view (rule 2), never the track's: its owner is the
-                    // pattern it plays. Installing the track sound there
-                    // hands the next save-back a mirror the latch's override
-                    // pin files straight over that pattern.
-                    let installed = track_owned >> track & 1 == 0;
-                    let data = installed
-                        .then(|| scenes.effective_track_pattern(track))
-                        .flatten()
-                        .or_else(|| {
-                            scenes
-                                .track_sound_pattern(track)
-                                .and_then(|id| scenes.track_pools.get(track)?.get(id))
-                        })?;
+                    // §2.8 / §2.10 borrow-release seam: a latched lane is the
+                    // performer's manual launch (its owner is the pattern it
+                    // plays); every other released lane returns to the track's
+                    // `active_sound` (`track_sounds[track]`).
+                    let is_latched = latched >> track & 1 == 1;
+                    let data = if is_latched {
+                        scenes
+                            .effective_track_pattern(track)
+                            .or_else(|| scenes.track_sound_data(track))
+                    } else {
+                        scenes
+                            .track_sound_data(track)
+                            .or_else(|| scenes.effective_track_pattern(track))
+                    }?;
                     Some((track, data))
                 })
                 .collect()

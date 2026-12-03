@@ -103,6 +103,7 @@ pub(crate) struct KindsShared {
     /// stems) and the key it was listed under; how many listings that took
     /// and how many times an observer was pushed it, for tests.
     pub(super) table_options: Option<(TableOptionsKey, Value)>,
+    pub(super) ir_options: Option<(TableOptionsKey, Value)>,
     pub(crate) table_listings: u64,
     pub(crate) table_option_pushes: u64,
     /// The scheduler's last send writes (`send.process-value`), copied
@@ -151,6 +152,37 @@ pub(super) struct TickMemo {
     display_steps: HashMap<usize, Option<usize>>,
     /// The longest pattern's length, the grid `track.playhead-row` lights.
     grid_rows: Option<usize>,
+    /// Active trigless lock-hold values at `audio_rendered_sample`, snapshotted
+    /// at most once per UI tick when any parallel p-lock sequencer holds locks.
+    live_locks: Option<HashMap<sequencer::sequencer::LiveLockTarget, f32>>,
+}
+
+/// Active trigless lock-hold value for `target` on `track` during playback,
+/// unless the user has manually selected a step on `track` for step-p-lock
+/// editing. Cached once per tick in `TickMemo` (zero mutex locks when no lock
+/// holds are active).
+pub(super) fn live_lock_value(
+    sources: &KindsHandles,
+    shared: &RefCell<KindsShared>,
+    track: usize,
+    target: sequencer::sequencer::LiveLockTarget,
+) -> Option<f32> {
+    if !sources.state.is_playing() || !sources.state.has_live_lock_holds() {
+        return None;
+    }
+    if sources.current_track.load(Ordering::Relaxed) == track
+        && selected_plock_step(&sources.selected_steps).is_some()
+    {
+        return None;
+    }
+    let sample = sources.state.audio_rendered_sample();
+    if let Some(tick) = shared.borrow_mut().tick.as_mut() {
+        let map = tick
+            .live_locks
+            .get_or_insert_with(|| sources.state.active_live_lock_values_at(sample));
+        return map.get(&target).copied();
+    }
+    sources.state.live_lock_value_at(target, sample)
 }
 
 /// A per-track cache under its [`PlockKey`] and the descriptor it read

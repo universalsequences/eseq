@@ -17,9 +17,10 @@ use super::display::{
 };
 use super::emit::debug_log_patch_lisp;
 use super::geometry::{
-    connection_endpoints_at, hit_patcher_cable, hit_patcher_cable_handle, hit_patcher_input_port,
-    hit_patcher_label_arg, hit_patcher_node, hit_patcher_node_resize_handle,
-    hit_patcher_output_port, hit_patcher_segmented_cable_horizontal_segment,
+    connection_endpoints_at, hit_patcher_cable, hit_patcher_cable_handle,
+    hit_patcher_input_port_with_rects, hit_patcher_label_arg_with_rects, hit_patcher_node,
+    hit_patcher_node_resize_handle_with_rects, hit_patcher_node_with_rects,
+    hit_patcher_output_port_with_rects, hit_patcher_segmented_cable_horizontal_segment,
     nearest_patcher_input_port, nearest_patcher_output_port, patch_content_size,
     patch_input_indices, patch_input_slot_counts, patch_node_rects, patch_output_counts,
     patcher_back_button_rect, patcher_breadcrumb_rect, patcher_origin, patcher_zoom,
@@ -47,7 +48,7 @@ use super::state::{
     ordered_patch_nodes, patch_with_created_macros, patch_with_interaction_state,
     patcher_state_key, set_connection_segment_edit, set_node_edit_position, set_node_edit_size,
     set_patcher_clipboard, set_patcher_interaction_state, set_patcher_pan_state,
-    source_connection_id, sync_patcher_z_order,
+    source_connection_id, sync_patcher_z_order, update_patcher_hover_state,
 };
 use super::text::{
     begin_patcher_text_edit, patcher_text_cursor_at_col_with_zoom,
@@ -145,15 +146,14 @@ pub(super) fn zoom_patcher_by_magnify(
 
 pub(super) fn load_interactive_patch_for_node(
     node: &LayoutNode,
-) -> Option<(Patch, PatcherPanState, String)> {
+) -> Option<(std::sync::Arc<Patch>, PatcherPanState, String)> {
     let key = patcher_state_key(node);
     let mut interaction_state = get_patcher_interaction_state(key);
-    let (_, root_patch) = load_patch_from_props(&node.props).ok()?;
-    let view_key = active_patcher_view_key(&interaction_state);
-    let patch = active_patcher_patch(&root_patch, &interaction_state);
-    let patch = patch_with_interaction_state(patch, &interaction_state, &view_key);
-    sync_patcher_z_order(&mut interaction_state, &view_key, &patch);
-    set_patcher_interaction_state(key, interaction_state);
+    let (_, _, patch, view_key) =
+        super::load_materialized_patch_for_props(key, &node.props, &interaction_state).ok()?;
+    if sync_patcher_z_order(&mut interaction_state, &view_key, &patch) {
+        set_patcher_interaction_state(key, interaction_state);
+    }
     let mut pan_state = get_patcher_pan_state(key);
     sync_patcher_pan_bounds_from_patch(node, &mut pan_state, &patch);
     Some((patch, pan_state, view_key))
@@ -182,14 +182,8 @@ pub(super) fn handle_patcher_pointer_down(
     };
     sync_patcher_z_order(&mut state, &view_key, &patch);
     let ordered_nodes = ordered_patch_nodes(&patch, &state, &view_key);
-    let hit = hit_patcher_node(
-        &patch,
-        &ordered_nodes,
-        node.rect,
-        &pan_state,
-        local_col,
-        local_row,
-    );
+    let node_rects = patch_node_rects(&patch, node.rect, &pan_state);
+    let hit = hit_patcher_node_with_rects(&node_rects, &ordered_nodes, local_col, local_row);
     state.last_pointer_model_position = Some(screen_to_model(
         node.rect,
         &pan_state,
@@ -197,7 +191,7 @@ pub(super) fn handle_patcher_pointer_down(
     ));
     if let Some(edit_node_id) = state.text_edit.as_ref().map(|edit| edit.node_id.clone()) {
         if hit.as_deref() == Some(edit_node_id.as_str()) {
-            if let Some(rect) = patch_node_rects(&patch, node.rect, &pan_state).get(&edit_node_id)
+            if let Some(rect) = node_rects.get(&edit_node_id)
                 && let Some(edit_node) = patch.nodes.iter().find(|node| node.id == edit_node_id)
                 && let Some(edit) = &mut state.text_edit
             {
@@ -230,15 +224,15 @@ pub(super) fn handle_patcher_pointer_down(
     // selection or tie it belongs to.
     let origin = patcher_origin(node.rect, &pan_state);
     let zoom = patcher_zoom(&pan_state);
-    let (_, tie_layout) = super::ties::patch_tie_layout(
-        &patch,
-        &patch_node_rects(&patch, node.rect, &pan_state),
-        origin,
-        zoom,
-    );
-    if let Some((anchor, items)) =
-        super::render::wire_overlay_content(&patch, &state, &tie_layout, origin, zoom)
-    {
+    let wire_overlay = (state.wire_selection.is_some() || state.selected_tie.is_some())
+        .then(|| {
+            let (_, tie_layout) = super::ties::patch_tie_layout(&patch, &node_rects, origin, zoom);
+            let (anchor, items) =
+                super::render::wire_overlay_content(&patch, &state, &tie_layout, origin, zoom)?;
+            Some((tie_layout, anchor, items))
+        })
+        .flatten();
+    if let Some((tie_layout, anchor, items)) = wire_overlay {
         let selection = state.wire_selection.take();
         let selected_tie = state.selected_tie.take();
         let (_, items) = super::render::wire_overlay_layout(anchor, items, zoom);
@@ -263,7 +257,7 @@ pub(super) fn handle_patcher_pointer_down(
                 // A segmented cable tied for the first time splits into two
                 // runs; the one before the tie starts where the bundle would
                 // put it, and the one after follows the bundle until dragged.
-                let mut tied_patch = patch.clone();
+                let mut tied_patch = (*patch).clone();
                 if let Some(ties) = state.edit_state.cable_ties.get(&view_key) {
                     tied_patch.cable_ties = ties.clone();
                 }
@@ -357,15 +351,16 @@ pub(super) fn handle_patcher_pointer_down(
     let input_indices = patch_input_indices(&patch);
     let input_slot_counts = patch_input_slot_counts(&patch, &input_indices);
     let output_counts = patch_output_counts(&patch);
-    if let Some((node_id, corner)) = hit_patcher_node_resize_handle(
-        &patch,
+    if let Some((node_id, corner)) = hit_patcher_node_resize_handle_with_rects(
+        &node_rects,
         &ordered_nodes,
         &state.selected_nodes,
-        node.rect,
         &pan_state,
         local_col,
         local_row,
-    ) && let Some(node_rect) = patch_node_rects(&patch, node.rect, &pan_state).get(&node_id)
+        cell_w,
+        cell_h,
+    ) && let Some(node_rect) = node_rects.get(&node_id)
         && let Some(patch_node) = patch.nodes.iter().find(|node| node.id == node_id)
     {
         bring_nodes_to_front(&mut state, &view_key, std::slice::from_ref(&node_id));
@@ -398,7 +393,7 @@ pub(super) fn handle_patcher_pointer_down(
         .find(|connection| source_connection_id(connection) == cable_id)
         && let Some((start, end)) = connection_endpoints_at(
             connection,
-            &patch_node_rects(&patch, node.rect, &pan_state),
+            &node_rects,
             &input_indices,
             &input_slot_counts,
             &output_counts,
@@ -430,10 +425,9 @@ pub(super) fn handle_patcher_pointer_down(
         set_patcher_interaction_state(key, state);
         return;
     }
-    if let Some(output) = hit_patcher_output_port(
-        &patch,
+    if let Some(output) = hit_patcher_output_port_with_rects(
+        &node_rects,
         &ordered_nodes,
-        node.rect,
         &pan_state,
         &output_counts,
         local_col,
@@ -442,10 +436,7 @@ pub(super) fn handle_patcher_pointer_down(
         cell_h,
     ) {
         bring_nodes_to_front(&mut state, &view_key, std::slice::from_ref(&output.node_id));
-        let Some(node_rect) = patch_node_rects(&patch, node.rect, &pan_state)
-            .get(&output.node_id)
-            .copied()
-        else {
+        let Some(node_rect) = node_rects.get(&output.node_id).copied() else {
             return;
         };
         let output_count = output_counts.get(&output.node_id).copied().unwrap_or(1);
@@ -481,13 +472,13 @@ pub(super) fn handle_patcher_pointer_down(
         set_patcher_interaction_state(key, state);
         return;
     }
-    if hit.is_none() {
+    if hit.is_none() && !patch.cable_ties.is_empty() {
         // Ties sit over the cables, so they claim the click ahead of cable
         // selection: drag one to move it, Option-click it to cut it.
         let zoom = patcher_zoom(&pan_state);
         let (_, tie_layout) = super::ties::patch_tie_layout(
             &patch,
-            &patch_node_rects(&patch, node.rect, &pan_state),
+            &node_rects,
             patcher_origin(node.rect, &pan_state),
             zoom,
         );
@@ -1298,34 +1289,24 @@ pub(super) fn handle_patcher_pointer_moved(
 ) {
     super::ties::note_cell_size(cell_w, cell_h);
     let key = patcher_state_key(node);
-    let Some((patch, pan_state, _view_key)) = load_interactive_patch_for_node(node) else {
+    let Some((patch, pan_state, view_key)) = load_interactive_patch_for_node(node) else {
         return;
     };
     let input_indices = patch_input_indices(&patch);
     let input_slot_counts = patch_input_slot_counts(&patch, &input_indices);
     let output_counts = patch_output_counts(&patch);
-    let mut state = get_patcher_interaction_state(key);
-    state.last_pointer_model_position = Some(screen_to_model(
-        node.rect,
-        &pan_state,
-        (local_col, local_row),
-    ));
-    state.hover_back_button = state.active_macro.is_some()
+    let node_rects = patch_node_rects(&patch, node.rect, &pan_state);
+    let state = get_patcher_interaction_state(key);
+    let pointer_pos = screen_to_model(node.rect, &pan_state, (local_col, local_row));
+    let hover_back_button = state.active_macro.is_some()
         && breadcrumb_overlay_enabled(node)
         && rect_contains(patcher_back_button_rect(node.rect), local_col, local_row);
-    let ordered_nodes = ordered_patch_nodes(&patch, &state, &_view_key);
-    state.hovered_node = hit_patcher_node(
-        &patch,
+    let ordered_nodes = ordered_patch_nodes(&patch, &state, &view_key);
+    let hovered_node =
+        hit_patcher_node_with_rects(&node_rects, &ordered_nodes, local_col, local_row);
+    let hovered_input_port = hit_patcher_input_port_with_rects(
+        &node_rects,
         &ordered_nodes,
-        node.rect,
-        &pan_state,
-        local_col,
-        local_row,
-    );
-    state.hovered_input_port = hit_patcher_input_port(
-        &patch,
-        &ordered_nodes,
-        node.rect,
         &pan_state,
         &input_indices,
         &input_slot_counts,
@@ -1334,11 +1315,10 @@ pub(super) fn handle_patcher_pointer_moved(
         cell_w,
         cell_h,
     );
-    state.hovered_output_port = if state.hovered_input_port.is_none() {
-        hit_patcher_output_port(
-            &patch,
+    let hovered_output_port = if hovered_input_port.is_none() {
+        hit_patcher_output_port_with_rects(
+            &node_rects,
             &ordered_nodes,
-            node.rect,
             &pan_state,
             &output_counts,
             local_col,
@@ -1350,20 +1330,26 @@ pub(super) fn handle_patcher_pointer_moved(
         None
     };
     // A port is the more specific target, so it wins whenever both would hit.
-    state.hovered_label_arg =
-        if state.hovered_input_port.is_none() && state.hovered_output_port.is_none() {
-            hit_patcher_label_arg(
-                &patch,
-                &ordered_nodes,
-                node.rect,
-                &pan_state,
-                local_col,
-                local_row,
-            )
-        } else {
-            None
-        };
-    set_patcher_interaction_state(key, state);
+    let hovered_label_arg = if hovered_input_port.is_none() && hovered_output_port.is_none() {
+        hit_patcher_label_arg_with_rects(
+            &node_rects,
+            &ordered_nodes,
+            &pan_state,
+            local_col,
+            local_row,
+        )
+    } else {
+        None
+    };
+    update_patcher_hover_state(
+        key,
+        pointer_pos,
+        hover_back_button,
+        hovered_node,
+        hovered_input_port,
+        hovered_output_port,
+        hovered_label_arg,
+    );
 }
 
 pub(super) fn open_selected_macro_node(
@@ -1990,13 +1976,52 @@ pub(super) fn navigate_patcher_to_root(key: u64, state: &mut PatcherInteractionS
     state.hover_back_button = false;
     state.drag = None;
     debug_log_edit_event("navigate-root", state);
+    // Writing the state puts the root back where it was left.
     set_patcher_interaction_state(key, state.clone());
-    reset_patcher_pan(key);
 }
 
-pub(super) fn reset_patcher_pan(key: u64) {
-    let mut pan = get_patcher_pan_state(key);
-    pan.offset_x = 0.0;
-    pan.offset_y = 0.0;
-    set_patcher_pan_state(key, pan);
+/// Cmd+Left / Cmd+Right: the view visited before or after this one. A macro
+/// view with nothing behind it goes back to the root, like the back button.
+pub(super) fn step_patcher_view(
+    node: &LayoutNode,
+    key: u64,
+    state: &mut PatcherInteractionState,
+    step: isize,
+) -> bool {
+    let known = |name: &str| {
+        load_patch_from_props(&node.props).is_ok_and(|(_, root)| {
+            patch_with_created_macros(root, state).macros.iter().any(|macro_patch| macro_patch.name == name)
+        })
+    };
+    // A step that opens nothing leaves the trail where it stood.
+    let stood = super::state::patcher_view_trail_position(key);
+    let target = loop {
+        match super::state::step_patcher_view_trail(key, step) {
+            Some(view) => match view.strip_prefix("macro:") {
+                Some(name) if !known(name) => continue,
+                Some(name) => break Some(name.to_string()),
+                None => break None,
+            },
+            None if step < 0 && state.active_macro.is_some() => break None,
+            None => {
+                super::state::restore_patcher_view_trail_position(key, stood);
+                return false;
+            }
+        }
+    };
+    if target == state.active_macro {
+        super::state::restore_patcher_view_trail_position(key, stood);
+        return false;
+    }
+    state.active_macro = target;
+    state.selected_nodes.clear();
+    state.touched_nodes.clear();
+    state.selected_cable = None;
+    state.hovered_node = None;
+    state.hover_back_button = false;
+    state.drag = None;
+    state.text_edit = None;
+    debug_log_edit_event("step-view", state);
+    set_patcher_interaction_state(key, state.clone());
+    true
 }

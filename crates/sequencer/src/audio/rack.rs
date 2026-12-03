@@ -228,6 +228,9 @@ fn apply_rack_macro_mappings(
                         }
                     }
                 }
+                crate::sequencer::RackMacroTarget::SequencerParam { .. } => {
+                    // Applied directly by the pre-dispatch sequencer stage.
+                }
             }
         }
     }
@@ -1639,6 +1642,27 @@ pub(super) fn apply_rack_params_off_step(
     apply_rack_param_updates(data, track_idx, Some(step));
 }
 
+/// Apply direct trigless rack macro and slot parameter overrides to active
+/// voices and slot chains without retriggering (`ScheduledEventKind::RackParamValues`).
+pub(super) fn apply_rack_param_values(
+    data: &mut AudioCallbackData,
+    track_idx: usize,
+    rack_macro_values: [Option<f32>; crate::sequencer::RACK_MACRO_COUNT],
+    rack_slot_params: &ScheduledRackSlotParams,
+) {
+    let snapshot = Arc::clone(&data.scheduler_snapshot);
+    let Some(rack) = snapshot
+        .tracks
+        .get(track_idx)
+        .and_then(|track| track.rack_track.as_ref())
+    else {
+        return;
+    };
+    let print_values = data.state.rack_macro_values_for_track(track_idx);
+    let update = RackParams::for_direct(rack, rack_macro_values, print_values, rack_slot_params);
+    dispatch_rack_param_updates(data, track_idx, &update);
+}
+
 fn apply_rack_param_updates(data: &mut AudioCallbackData, track_idx: usize, step: Option<usize>) {
     // Retain the immutable snapshot while mutating callback-owned voice state.
     // Cloning the rack itself copies every p-lock row and tensor on the audio
@@ -1697,7 +1721,10 @@ fn dispatch_rack_param_updates(
             let muted_by_solo = has_solo && !slot_params.solo;
             let slot_pan_lid = data.state.runtime.rack_slot_pan_lids[track_idx][slot_idx]
                 .load(Ordering::Acquire);
-            if slot_param_locked || update.targets_slot_param(slot_idx) {
+            if slot_param_locked
+                || update.targets_slot_param(slot_idx)
+                || update.has_direct_slot_param(slot_idx)
+            {
                 unsafe {
                     push_rack_slot_panner_params(
                         data.lg.0,
@@ -1728,7 +1755,9 @@ fn dispatch_rack_param_updates(
             unsafe { push_rack_slot_effects_bypassed(data.lg.0, slot) };
         }
         let device = update.instrument(slot_idx);
-        let params = resolve_rack_slot_instrument_updates(&slot.instrument_slot, step, |param| device.macro_value(param));
+        let params = resolve_rack_slot_instrument_updates(&slot.instrument_slot, step, |param| {
+            device.hit_value(param).or_else(|| device.macro_value(param))
+        });
         dispatch_rack_slot_params_to_active_voices(data, track_idx, slot_idx, slot, &params);
     }
 }

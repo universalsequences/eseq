@@ -365,7 +365,7 @@ struct PackageEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum CreateTarget {
+pub(super) enum CreateTarget {
     Module { name: String, path: PathBuf },
     Directory(PathBuf),
 }
@@ -441,6 +441,7 @@ pub(super) fn handle(
             else {
                 return;
             };
+            super::new_file::release_untitled(editor, &buffer);
             close_source_tab(editor, &buffer);
         }
         "packages-open-init" => {
@@ -986,7 +987,7 @@ fn declared_module(source: &str) -> Option<String> {
     })
 }
 
-fn create_target(root: &Path, input: &str) -> Result<CreateTarget, String> {
+pub(super) fn create_target(root: &Path, input: &str) -> Result<CreateTarget, String> {
     let trimmed = input.trim();
     if trimmed.ends_with('/') {
         let relative = trimmed.trim_end_matches('/');
@@ -1259,7 +1260,7 @@ pub(crate) fn apply_replayed_scratch_imports(
 
 /// `packages-new-instance {:module :kind [:group-id]}`: "New <kind>" from a
 /// module row's menu, the double-click that creates a module's first
-/// instance, the rack menu's kind picker, and the palette's New Instance
+/// instance, the rack menu's kind picker, and the palette's Add Module
 /// (which may name the kind by `:kind-name` when it was read off an unloaded
 /// module's source). Attaches the module to the
 /// project first when it is not (the attach loads it, which registers the
@@ -1814,7 +1815,7 @@ fn buffer_source(editor: &Editor, path: &Path, name: &str) -> Option<String> {
 // menu and the text view's keys. The same path serves init.lisp and the
 // project scratch from the File menu.
 
-fn source_tab_label(path: &Path) -> String {
+pub(super) fn source_tab_label(path: &Path) -> String {
     path.file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("source")
@@ -1847,7 +1848,7 @@ pub(crate) fn open_source_tab(
 
 /// Register `buffer` as a closable source tab in the sequencer tile and
 /// switch to it.
-fn register_source_tab(editor: &mut Editor, label: &str, buffer: &str) -> Result<String, String> {
+pub(super) fn register_source_tab(editor: &mut Editor, label: &str, buffer: &str) -> Result<String, String> {
     let label_literal = crate::edit_sessions::escape_lisp_string(label);
     let buffer_literal = crate::edit_sessions::escape_lisp_string(buffer);
     editor
@@ -1867,7 +1868,7 @@ fn register_source_tab(editor: &mut Editor, label: &str, buffer: &str) -> Result
 /// The tab's × handler: unregister the tab and drop the buffer. The project
 /// scratch is never dropped, and a buffer with unsaved edits is kept (with
 /// its tab gone) rather than silently saved or discarded.
-fn close_source_tab(editor: &mut Editor, buffer: &str) {
+pub(super) fn close_source_tab(editor: &mut Editor, buffer: &str) {
     let buffer_literal = crate::edit_sessions::escape_lisp_string(buffer);
     let _ = editor.runtime_mut().eval_str(&format!(
         "(eseq.seq-step-tabs/seq-unregister-step-sequencer-tab \"{buffer_literal}\")"
@@ -1965,9 +1966,9 @@ pub(super) fn refresh_package_listings(editor: &mut Editor, ctx: &mut LoopCtx<'_
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PackageTreeNode {
     label: String,
-    /// "root" | "folder" | "package" | "module" | "file"
+    /// "root" | "folder" | "package" | "module" | "file" | "instance" | "orphan"
     kind: &'static str,
-    /// "local" | "installed" | "factory"
+    /// "local" | "installed" | "factory" | "loaded"
     tier: &'static str,
     path: Option<PathBuf>,
     module: Option<String>,
@@ -1985,6 +1986,54 @@ pub(crate) struct PackageTreeNode {
     instance_count: usize,
     /// Set on "instance" rows only.
     instance: Option<TreeInstance>,
+    /// Effective normalized tags (manifest/source tags layered with user tags).
+    tags: Vec<String>,
+    /// Manifest/source tags before user overrides (needed when toggling a tag).
+    manifest_tags: Vec<String>,
+    /// Canonical key for persisting user tags (`kind:<id>`, `pkg:<name>`, `local:<mod>`).
+    tag_key: Option<String>,
+    /// Owning package identity (`author/name`), used for search matching on flat module rows.
+    package_name: Option<String>,
+}
+
+/// High-order category filter in the sidebar Packages tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackageBrowserFilter {
+    All,
+    Modules,
+    Panels,
+    Packages,
+}
+
+impl PackageBrowserFilter {
+    pub(crate) fn parse(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "modules" => Self::Modules,
+            "panels" => Self::Panels,
+            "packages" => Self::Packages,
+            _ => Self::All,
+        }
+    }
+}
+
+/// One tag chip facet returned by `seq-package-browser`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PackageTagFacet {
+    pub name: String,
+    pub count: usize,
+    pub selected: bool,
+}
+
+/// Structured listing for the sidebar Packages tab: flat instantiable modules,
+/// non-module packages & local files, and tag facets for the active filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PackageBrowserData {
+    pub modules: Vec<PackageTreeNode>,
+    pub module_count: usize,
+    pub packages: Vec<PackageTreeNode>,
+    pub package_count: usize,
+    pub tags: Vec<PackageTagFacet>,
+    pub all_tags: Vec<String>,
 }
 
 /// One kind a module row offers as `New <kind>`.
@@ -2015,6 +2064,7 @@ pub(crate) struct TreeInstance {
 }
 
 pub(crate) fn register_package_tree_natives(runtime: &mut Runtime, state: Arc<SequencerState>) {
+    let browser_state = Arc::clone(&state);
     runtime.register_native_with_docs(
         "seq-package-tree",
         "(seq-package-tree query [instances])",
@@ -2047,6 +2097,86 @@ pub(crate) fn register_package_tree_natives(runtime: &mut Runtime, state: Arc<Se
         },
     );
     runtime.register_native_with_docs(
+        "seq-package-browser",
+        "(seq-package-browser query [instances] [filter] [tags])",
+        "Return structured data for the Packages tab: flat :modules (instantiable kinds with \
+         instances nested only when present), :packages (non-module packages and local files), \
+         counts (:module-count :package-count), and tag facets (:tags :all-tags) for `filter` \
+         (\"all\", \"modules\", \"panels\", or \"packages\") and selected `tags`.",
+        move |args, _ctx| {
+            let query = match args.first() {
+                Some(Value::String(query)) => query.as_str(),
+                _ => "",
+            };
+            let instances = args.get(1).map(tree_instances_from_value).unwrap_or_default();
+            let filter = match args.get(2) {
+                Some(Value::String(name)) => PackageBrowserFilter::parse(name),
+                _ => PackageBrowserFilter::All,
+            };
+            let selected_tags = crate::natives::value_string_list(args.get(3));
+            let app_paths = sequencer::app_paths::app_paths();
+            let catalog = app_paths.package_catalog();
+            let init = std::fs::read_to_string(user_init_path()).unwrap_or_default();
+            let app_root = [eseqlisp::ModuleLoadRoot {
+                path: app_paths.factory_root(),
+                module_prefix: None,
+            }];
+            let registered = sequencer::lisp_host::registered_kinds();
+            let user_tags = crate::package_tags::snapshot();
+            let data = build_package_browser(
+                &app_paths.local_modules_dir(),
+                &catalog,
+                &app_paths.packages_dir(),
+                &browser_state.scratch_source(),
+                &init,
+                &registered,
+                &instances,
+                query,
+                filter,
+                &selected_tags,
+                &user_tags,
+                |module| sequencer::agent::forms::resolve_module_file(&app_root, module).is_some(),
+                cached_file_meta,
+            );
+            Ok(package_browser_to_value(&data))
+        },
+    );
+    runtime.register_native_with_docs(
+        "seq-package-add-tag",
+        "(seq-package-add-tag key tags [manifest-tags])",
+        "Add one or more comma-separated user tags to a package or module row (persisted in \
+         package_tags.json). Returns the normalized tags parsed from `tags`.",
+        move |args, _ctx| {
+            let (Some(Value::String(key)), Some(Value::String(input))) =
+                (args.first(), args.get(1))
+            else {
+                return Err("seq-package-add-tag expects key and tags string".into());
+            };
+            let manifest_tags = crate::natives::value_string_list(args.get(2));
+            let added = crate::package_tags::add_tags(key, input, &manifest_tags);
+            Ok(crate::values::list_value(added.into_iter().map(Value::String)))
+        },
+    );
+    runtime.register_native_with_docs(
+        "seq-package-remove-tag",
+        "(seq-package-remove-tag key tag [manifest-tags])",
+        "Remove a tag from a package or module row (persisted in package_tags.json; manifest tags \
+         are hidden via user override without editing package files). Returns whether anything changed.",
+        move |args, _ctx| {
+            let (Some(Value::String(key)), Some(Value::String(tag))) =
+                (args.first(), args.get(1))
+            else {
+                return Err("seq-package-remove-tag expects key and tag string".into());
+            };
+            let manifest_tags = crate::natives::value_string_list(args.get(2));
+            Ok(Value::Bool(crate::package_tags::remove_tag(
+                key,
+                tag,
+                &manifest_tags,
+            )))
+        },
+    );
+    runtime.register_native_with_docs(
         "seq-instance-kinds",
         "(seq-instance-kinds)",
         "Every kind an instance can be created from: each installed package's manifest `kinds`, \
@@ -2075,7 +2205,7 @@ pub(crate) fn register_package_tree_natives(runtime: &mut Runtime, state: Arc<Se
     runtime.register_native_with_docs(
         "seq-package-kind-choices",
         "(seq-package-kind-choices)",
-        "Every kind a New Instance can make, including the `def-kind`s of package modules not yet \
+        "Every kind Add Module can make, including the `def-kind`s of package modules not yet \
          attached. Each is a dict with :name :module (nil for project code), :kind (the kind id, \
          nil until the module is loaded) and :view? (false for a kind with no `:view`, which has \
          no panel to open). Pass one to `packages-new-instance`, which attaches the \
@@ -2172,7 +2302,7 @@ pub(crate) fn module_kinds(
     kinds
 }
 
-/// One kind the palette's "New Instance" offers.
+/// One kind the palette's "Add Module" offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KindChoice {
     pub name: String,
@@ -2222,21 +2352,140 @@ pub(crate) fn package_kind_choices(
     choices
 }
 
-/// The top-level `def-kind`s in `source`: each name, and whether the form
-/// gives a `:view` (a kind without one has no panel to open).
-fn def_kinds_in(source: &str) -> Vec<(String, bool)> {
-    sequencer::agent::forms::top_level_forms(source)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|form| form.head == "def-kind")
-        .filter_map(|form| {
-            let name = form.name?;
-            // Comments and string contents do not count: a `:view` there is not the key.
-            let code = sequencer::agent::forms::code_only(source.get(form.start_byte..form.end_byte).unwrap_or_default());
-            let has_view = code
-                .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
-                .any(|token| token == ":view");
-            Some((name, has_view))
+/// Static metadata read from a module `.lisp` source without evaluating it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ParsedFileMeta {
+    pub kinds: Vec<ParsedDefKind>,
+    pub header_tags: Vec<String>,
+    pub imports: Vec<String>,
+}
+
+/// One top-level project-instance `def-kind` parsed statically from source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedDefKind {
+    pub name: String,
+    pub has_view: bool,
+    pub tags: Vec<String>,
+}
+
+/// Extract normalized tags from a `def-kind` `:tags` value expression:
+/// supports `'("a" "b")`, `(quote ("a" "b"))`, `(list "a" "b")`, or `("a" "b")`.
+fn parse_def_kind_tags_expr(expr: &eseqlisp::parser::Expr) -> Vec<String> {
+    use eseqlisp::parser::ExprKind;
+    let items: &[eseqlisp::parser::Expr] = match &expr.kind {
+        ExprKind::QuoteList(items) => items.as_slice(),
+        ExprKind::List(items) => match items.as_slice() {
+            [head, rest @ ..]
+                if matches!(&head.kind, ExprKind::Symbol(sym) if sym == "list") =>
+            {
+                rest
+            }
+            [head, inner]
+                if matches!(&head.kind, ExprKind::Symbol(sym) if sym == "quote") =>
+            {
+                match &inner.kind {
+                    ExprKind::List(inner) | ExprKind::QuoteList(inner) => inner.as_slice(),
+                    _ => &[],
+                }
+            }
+            _ => items.as_slice(),
+        },
+        _ => &[],
+    };
+    let raw: Vec<String> = items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ExprKind::String(s) | ExprKind::Symbol(s) | ExprKind::QuoteSymbol(s) => Some(s.clone()),
+            ExprKind::Keyword(k) => Some(k.trim_start_matches(':').to_string()),
+            _ => None,
+        })
+        .collect();
+    eseqlisp::package::normalize_tags(raw.iter().map(String::as_str))
+}
+
+/// Leading comment tags in a manifest-free `.lisp` file (`;; tags: skins, dark`).
+/// Stops at the first non-comment, non-blank line.
+pub(crate) fn file_header_tags(source: &str) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.starts_with(';') {
+            break;
+        }
+        let body = trimmed.trim_start_matches(';').trim();
+        let lower = body.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("tags:") {
+            let offset = body.len() - rest.len();
+            let value = &body[offset..];
+            if value.contains(',') {
+                raw.extend(value.split(',').map(|part| part.trim().to_string()));
+            } else {
+                raw.extend(value.split_whitespace().map(|part| part.to_string()));
+            }
+        }
+    }
+    eseqlisp::package::normalize_tags(raw.iter().map(String::as_str))
+}
+
+/// The top-level project-instance `def-kind`s in `source`: each name,
+/// whether the form gives a `:view` (a kind without one has no panel to open),
+/// and any statically declared `:tags`. Keyed/singleton kinds (`:key ...`) are
+/// skipped: they are never project instances.
+pub(crate) fn def_kinds_in(source: &str) -> Vec<ParsedDefKind> {
+    use eseqlisp::parser::{ExprKind, Parser, SpannedASTParser};
+    let Ok(tokens) = Parser::new(source.to_string()).parse_spanned() else {
+        return Vec::new();
+    };
+    let Ok(exprs) = SpannedASTParser::new(tokens).parse() else {
+        return Vec::new();
+    };
+    exprs
+        .iter()
+        .filter_map(|expr| {
+            let ExprKind::List(items) = &expr.kind else {
+                return None;
+            };
+            let [head, name, slots @ ..] = items.as_slice() else {
+                return None;
+            };
+            let ExprKind::Symbol(head) = &head.kind else {
+                return None;
+            };
+            if head != "def-kind" {
+                return None;
+            }
+            let name = match &name.kind {
+                ExprKind::Symbol(name) | ExprKind::String(name) => name.clone(),
+                _ => return None,
+            };
+            let mut has_view = false;
+            let mut tags = Vec::new();
+            for pair in slots.chunks(2) {
+                let ExprKind::Keyword(slot) = &pair[0].kind else {
+                    continue;
+                };
+                match slot.trim_start_matches(':') {
+                    "key" => return None,
+                    "view" => {
+                        let is_nil = pair.get(1).is_some_and(|val| {
+                            matches!(&val.kind, ExprKind::Symbol(symbol) if symbol == "nil")
+                        });
+                        if !is_nil {
+                            has_view = true;
+                        }
+                    }
+                    "tags" => {
+                        if let Some(val) = pair.get(1) {
+                            tags = parse_def_kind_tags_expr(val);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(ParsedDefKind { name, has_view, tags })
         })
         .collect()
 }
@@ -2244,33 +2493,51 @@ fn def_kinds_in(source: &str) -> Vec<(String, bool)> {
 /// The top-level `def-kind` names in `source`.
 #[cfg(test)]
 fn def_kind_names(source: &str) -> Vec<String> {
-    def_kinds_in(source).into_iter().map(|(name, _)| name).collect()
+    def_kinds_in(source).into_iter().map(|kind| kind.name).collect()
 }
 
-/// [`def_kinds_in`] the module file at `path`, parsed again only when its
-/// size or modification time changed: the palette asks for every module's
-/// kinds each time it opens.
-fn cached_def_kinds(path: &Path) -> Vec<(String, bool)> {
+/// Static file metadata (`def-kind`s + leading comment tags) for `path`,
+/// parsed again only when its size or modification time changed.
+pub(crate) fn cached_file_meta(path: &Path) -> ParsedFileMeta {
     type Stamp = (Option<std::time::SystemTime>, u64);
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, (Stamp, Vec<(String, bool)>)>>> =
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, (Stamp, ParsedFileMeta)>>> =
         std::sync::OnceLock::new();
     let Ok(metadata) = std::fs::metadata(path) else {
-        return Vec::new();
+        return ParsedFileMeta::default();
     };
     let stamp = (metadata.modified().ok(), metadata.len());
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
-    if let Some((cached, kinds)) = cache.get(path) {
+    if let Some((cached, meta)) = cache.get(path) {
         if *cached == stamp {
-            return kinds.clone();
+            return meta.clone();
         }
     }
-    let kinds = def_kinds_in(&std::fs::read_to_string(path).unwrap_or_default());
-    cache.insert(path.to_path_buf(), (stamp, kinds.clone()));
-    kinds
+    let source = std::fs::read_to_string(path).unwrap_or_default();
+    let mut imports: Vec<String> = import_modules(&source).into_iter().collect();
+    imports.sort();
+    let meta = ParsedFileMeta {
+        kinds: def_kinds_in(&source),
+        header_tags: file_header_tags(&source),
+        imports,
+    };
+    cache.insert(path.to_path_buf(), (stamp, meta.clone()));
+    meta
+}
+
+fn cached_def_kinds(path: &Path) -> Vec<(String, bool)> {
+    cached_file_meta(path)
+        .kinds
+        .into_iter()
+        .map(|kind| (kind.name, kind.has_view))
+        .collect()
 }
 
 fn cached_def_kind_names(path: &Path) -> Vec<String> {
-    cached_def_kinds(path).into_iter().map(|(name, _)| name).collect()
+    cached_file_meta(path)
+        .kinds
+        .into_iter()
+        .map(|kind| kind.name)
+        .collect()
 }
 
 /// The (module, kind name) of every `def-kind` without a `:view` in the
@@ -2346,6 +2613,10 @@ fn instance_tree_node(instance: &TreeInstance) -> PackageTreeNode {
         kinds: Vec::new(),
         instance_count: 0,
         instance: Some(instance.clone()),
+        tags: Vec::new(),
+        manifest_tags: Vec::new(),
+        tag_key: None,
+        package_name: None,
     }
 }
 
@@ -2438,6 +2709,10 @@ pub(crate) fn annotate_package_kinds(
             children: rows,
             kinds: row_kinds,
             instance: None,
+            tags: Vec::new(),
+            manifest_tags: Vec::new(),
+            tag_key: None,
+            package_name: None,
         });
     }
 }
@@ -2476,6 +2751,10 @@ pub(crate) fn build_package_tree(
             kinds: Vec::new(),
             instance_count: 0,
             instance: None,
+            tags: Vec::new(),
+            manifest_tags: Vec::new(),
+            tag_key: None,
+            package_name: None,
         },
         PackageTreeNode {
             label: "Installed".to_string(),
@@ -2491,6 +2770,10 @@ pub(crate) fn build_package_tree(
             kinds: Vec::new(),
             instance_count: 0,
             instance: None,
+            tags: Vec::new(),
+            manifest_tags: Vec::new(),
+            tag_key: None,
+            package_name: None,
         },
         PackageTreeNode {
             label: "Factory".to_string(),
@@ -2506,6 +2789,10 @@ pub(crate) fn build_package_tree(
             kinds: Vec::new(),
             instance_count: 0,
             instance: None,
+            tags: Vec::new(),
+            manifest_tags: Vec::new(),
+            tag_key: None,
+            package_name: None,
         },
     ];
     let scratch_imports = import_modules(scratch_source);
@@ -2564,6 +2851,10 @@ fn loaded_section(
                 kinds: Vec::new(),
                 instance_count: 0,
                 instance: None,
+                tags: Vec::new(),
+                manifest_tags: Vec::new(),
+                tag_key: None,
+                package_name: None,
             }
         })
         .collect();
@@ -2581,6 +2872,10 @@ fn loaded_section(
         kinds: Vec::new(),
         instance_count: 0,
         instance: None,
+        tags: Vec::new(),
+        manifest_tags: Vec::new(),
+        tag_key: None,
+        package_name: None,
     }
 }
 
@@ -2618,6 +2913,7 @@ fn package_node(package: &eseqlisp::package::InstalledPackage, tier: &'static st
         .as_deref()
         .map(|source_root| scan_tree_nodes(source_root, tier, true))
         .unwrap_or_default();
+    let manifest_tags = package.manifest.normalized_tags();
     PackageTreeNode {
         label: package.manifest.name.clone(),
         kind: "package",
@@ -2632,6 +2928,10 @@ fn package_node(package: &eseqlisp::package::InstalledPackage, tier: &'static st
         kinds: Vec::new(),
         instance_count: 0,
         instance: None,
+        tags: manifest_tags.clone(),
+        manifest_tags,
+        tag_key: Some(format!("pkg:{}", package.manifest.name)),
+        package_name: Some(package.manifest.name.clone()),
     }
 }
 
@@ -2663,10 +2963,22 @@ fn scan_tree_nodes(
                     kinds: Vec::new(),
                     instance_count: 0,
                     instance: None,
+                    tags: Vec::new(),
+                    manifest_tags: Vec::new(),
+                    tag_key: None,
+                    package_name: None,
                 }
             } else {
                 let module = entry.module;
                 let kind = if module.is_some() { "module" } else { "file" };
+                let tag_key = if tier == "local" {
+                    Some(match &module {
+                        Some(m) => format!("local:{m}"),
+                        None => format!("local:{}", entry.name),
+                    })
+                } else {
+                    None
+                };
                 // No detail column: the file name already says which module
                 // it is, and a second dotted name only crowds the row (the
                 // status line spells the module out on select).
@@ -2684,10 +2996,27 @@ fn scan_tree_nodes(
                     kinds: Vec::new(),
                     instance_count: 0,
                     instance: None,
+                    tags: Vec::new(),
+                    manifest_tags: Vec::new(),
+                    tag_key,
+                    package_name: None,
                 }
             }
         })
         .collect()
+}
+
+fn node_matches_query(item: &PackageTreeNode, query: &str) -> bool {
+    item.label.to_lowercase().contains(query)
+        || item
+            .module
+            .as_ref()
+            .is_some_and(|module| module.to_lowercase().contains(query))
+        || item
+            .package_name
+            .as_ref()
+            .is_some_and(|name| name.to_lowercase().contains(query))
+        || item.tags.iter().any(|tag| tag.contains(query))
 }
 
 pub(crate) fn filter_package_tree(items: &[PackageTreeNode], query: &str) -> Vec<PackageTreeNode> {
@@ -2697,11 +3026,7 @@ pub(crate) fn filter_package_tree(items: &[PackageTreeNode], query: &str) -> Vec
     items
         .iter()
         .filter_map(|item| {
-            let matches = item.label.to_lowercase().contains(query)
-                || item
-                    .module
-                    .as_ref()
-                    .is_some_and(|module| module.to_lowercase().contains(query));
+            let matches = node_matches_query(item, query);
             // A matching module keeps every instance row: they are its
             // contents, not separate search hits.
             let children = if matches && item.kind == "module" {
@@ -2718,6 +3043,802 @@ pub(crate) fn filter_package_tree(items: &[PackageTreeNode], query: &str) -> Vec
             }
         })
         .collect()
+}
+
+fn find_module_node<'a>(
+    nodes: &'a [PackageTreeNode],
+    module: &str,
+) -> Option<&'a PackageTreeNode> {
+    for node in nodes {
+        if node.kind == "module" && node.module.as_deref() == Some(module) {
+            return Some(node);
+        }
+        if let Some(found) = find_module_node(&node.children, module) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collect_module_nodes<'a>(nodes: &'a [PackageTreeNode], out: &mut Vec<&'a PackageTreeNode>) {
+    for node in nodes {
+        if node.kind == "module" {
+            out.push(node);
+        }
+        collect_module_nodes(&node.children, out);
+    }
+}
+
+fn node_has_all_tags(node: &PackageTreeNode, selected: &[String]) -> bool {
+    selected
+        .iter()
+        .all(|wanted| node.tags.iter().any(|tag| tag.eq_ignore_ascii_case(wanted)))
+}
+
+/// Filter a non-module packages tree by selected tags. Matching `"package"`
+/// nodes keep all their children; folders survive only while they contain
+/// matching descendants.
+fn filter_packages_by_tags(nodes: &[PackageTreeNode], selected: &[String]) -> Vec<PackageTreeNode> {
+    if selected.is_empty() {
+        return nodes.to_vec();
+    }
+    nodes
+        .iter()
+        .filter_map(|node| match node.kind {
+            "root" => {
+                let children = filter_packages_by_tags(&node.children, selected);
+                if children.is_empty() {
+                    None
+                } else {
+                    let mut filtered = node.clone();
+                    filtered.children = children;
+                    Some(filtered)
+                }
+            }
+            "folder" => {
+                if node_has_all_tags(node, selected) {
+                    Some(node.clone())
+                } else {
+                    let children = filter_packages_by_tags(&node.children, selected);
+                    if children.is_empty() {
+                        None
+                    } else {
+                        let mut filtered = node.clone();
+                        filtered.children = children;
+                        Some(filtered)
+                    }
+                }
+            }
+            "package" => {
+                if node_has_all_tags(node, selected) {
+                    Some(node.clone())
+                } else {
+                    None
+                }
+            }
+            _ => {
+                if node_has_all_tags(node, selected) {
+                    Some(node.clone())
+                } else {
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// Prune local kind-defining `.lisp` modules (and their internal helper modules
+/// in the same folder, plus folders left empty) from the `Packages` tree, and
+/// populate `manifest_tags`/`tags` on surviving folders and files.
+fn prune_local_kind_nodes(
+    local_root: &Path,
+    nodes: &[PackageTreeNode],
+    kind_modules: &HashSet<String>,
+    user_tags: &crate::package_tags::PackageTagsStore,
+    file_meta: &dyn Fn(&Path) -> ParsedFileMeta,
+) -> Vec<PackageTreeNode> {
+    nodes
+        .iter()
+        .filter_map(|node| match node.kind {
+            "folder" => {
+                let children = prune_local_kind_nodes(
+                    local_root,
+                    &node.children,
+                    kind_modules,
+                    user_tags,
+                    file_meta,
+                );
+                if children.is_empty() {
+                    None
+                } else {
+                    let mut copy = node.clone();
+                    copy.children = children;
+                    let rel = copy
+                        .path
+                        .as_deref()
+                        .and_then(|path| path.strip_prefix(local_root).ok())
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|| copy.label.clone());
+                    let key = format!("local-folder:{rel}");
+                    copy.tags = user_tags.effective_tags(&key, &[]);
+                    copy.tag_key = Some(key);
+                    Some(copy)
+                }
+            }
+            "module" => {
+                if node
+                    .module
+                    .as_deref()
+                    .is_some_and(|module| kind_modules.contains(module))
+                {
+                    return None;
+                }
+                let mut copy = node.clone();
+                let manifest_tags = copy
+                    .path
+                    .as_deref()
+                    .map(|path| file_meta(path).header_tags)
+                    .unwrap_or_default();
+                let key = copy
+                    .tag_key
+                    .clone()
+                    .unwrap_or_else(|| format!("local:{}", copy.label));
+                copy.tags = user_tags.effective_tags(&key, &manifest_tags);
+                copy.manifest_tags = manifest_tags;
+                copy.tag_key = Some(key);
+                Some(copy)
+            }
+            "file" => {
+                let mut copy = node.clone();
+                let manifest_tags = copy
+                    .path
+                    .as_deref()
+                    .map(|path| file_meta(path).header_tags)
+                    .unwrap_or_default();
+                let key = copy
+                    .tag_key
+                    .clone()
+                    .unwrap_or_else(|| format!("local:{}", copy.label));
+                copy.tags = user_tags.effective_tags(&key, &manifest_tags);
+                copy.manifest_tags = manifest_tags;
+                copy.tag_key = Some(key);
+                Some(copy)
+            }
+            _ => Some(node.clone()),
+        })
+        .collect()
+}
+
+/// Collect one tag list per distinct non-module item under `packages_roots`
+/// (each manifest package, each local file/module, and any unlocated Loaded
+/// import) so tag facet counts and `package_count` never double-count Loaded.
+fn collect_package_tag_sets(roots: &[PackageTreeNode]) -> Vec<Vec<String>> {
+    fn walk_local(nodes: &[PackageTreeNode], out: &mut Vec<Vec<String>>) {
+        for node in nodes {
+            if node.kind == "folder" {
+                if !node.tags.is_empty() {
+                    out.push(node.tags.clone());
+                } else {
+                    walk_local(&node.children, out);
+                }
+            } else {
+                out.push(node.tags.clone());
+            }
+        }
+    }
+    let mut sets = Vec::new();
+    for root in roots {
+        match root.tier {
+            "installed" | "factory" => {
+                for pkg in &root.children {
+                    sets.push(pkg.tags.clone());
+                }
+            }
+            "local" => walk_local(&root.children, &mut sets),
+            "loaded" => {
+                for row in &root.children {
+                    if row.path.is_none() {
+                        sets.push(row.tags.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    sets
+}
+
+fn compute_tag_facets(
+    tag_sets: &[Vec<String>],
+    selected: &[String],
+) -> Vec<PackageTagFacet> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for tags in tag_sets {
+        let matches_selected = selected
+            .iter()
+            .all(|wanted| tags.iter().any(|tag| tag.eq_ignore_ascii_case(wanted)));
+        if !matches_selected {
+            continue;
+        }
+        for tag in tags {
+            *counts.entry(tag.clone()).or_insert(0) += 1;
+        }
+    }
+    for tag in selected {
+        counts.entry(tag.clone()).or_insert(0);
+    }
+    let mut facets: Vec<PackageTagFacet> = counts
+        .into_iter()
+        .map(|(name, count)| {
+            let is_selected = selected.iter().any(|s| s.eq_ignore_ascii_case(&name));
+            PackageTagFacet {
+                name,
+                count,
+                selected: is_selected,
+            }
+        })
+        .collect();
+    facets.sort_by(|a, b| {
+        b.selected
+            .cmp(&a.selected)
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    facets
+}
+
+/// Build the structured Packages browser data:
+/// - `modules`: flat list of instantiable module kinds (by kind name, with
+///   instances nested only when present, plus orphan placeholder groups).
+/// - `packages`: non-module packages (skins, sample packs, scripts, libraries)
+///   and local non-kind files/folders, with empty tier headers omitted.
+/// - `tags`: adjacent tag facets for the active `filter`, `query`, and
+///   `selected_tags`.
+/// - `all_tags`: every tag present in the current category (for Add Tag suggestions).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_package_browser(
+    local_root: &Path,
+    catalog: &eseqlisp::package::PackageCatalog,
+    installed_dir: &Path,
+    scratch_source: &str,
+    init_source: &str,
+    registered: &[sequencer::lisp_host::KindDefinition],
+    instances: &[TreeInstance],
+    query: &str,
+    filter: PackageBrowserFilter,
+    selected_tags: &[String],
+    user_tags: &crate::package_tags::PackageTagsStore,
+    is_app_module: impl Fn(&str) -> bool,
+    file_meta: impl Fn(&Path) -> ParsedFileMeta,
+) -> PackageBrowserData {
+    let mut base_roots = build_package_tree(
+        local_root,
+        catalog,
+        installed_dir,
+        scratch_source,
+        init_source,
+    );
+    hide_app_modules(&mut base_roots, is_app_module);
+    let scratch_imports = import_modules(scratch_source);
+    let init_imports = import_modules(init_source);
+
+    // Build flat module entries + track which packages & modules belong to Modules.
+    let mut modules: Vec<PackageTreeNode> = Vec::new();
+    let mut module_packages: HashSet<String> = HashSet::new();
+    let mut kind_modules: HashSet<String> = HashSet::new();
+    let mut claimed_kind_ids: HashSet<String> = HashSet::new();
+    let mut seen_module_kind: HashSet<(String, String)> = HashSet::new();
+
+    let push_module = |modules: &mut Vec<PackageTreeNode>,
+                       claimed_kind_ids: &mut HashSet<String>,
+                       seen_module_kind: &mut HashSet<(String, String)>,
+                       kind_id: String,
+                       kind_name: String,
+                       module_name: String,
+                       tier: &'static str,
+                       path: Option<PathBuf>,
+                       read_only: bool,
+                       manifest_tags: Vec<String>,
+                       package_name: Option<String>| {
+        if !seen_module_kind.insert((module_name.clone(), kind_name.clone())) {
+            return;
+        }
+        let canonical_id = if !kind_id.is_empty() {
+            kind_id.clone()
+        } else {
+            format!("{module_name}:{kind_name}")
+        };
+        claimed_kind_ids.insert(canonical_id.clone());
+        if !kind_id.is_empty() {
+            claimed_kind_ids.insert(kind_id.clone());
+        }
+        let tag_key = format!("kind:{canonical_id}");
+        let tags = user_tags.effective_tags(&tag_key, &manifest_tags);
+        let rows: Vec<PackageTreeNode> = instances
+            .iter()
+            .filter(|inst| {
+                inst.kind == canonical_id || (!kind_id.is_empty() && inst.kind == kind_id)
+            })
+            .map(instance_tree_node)
+            .collect();
+        let instance_count = rows.len();
+        modules.push(PackageTreeNode {
+            label: kind_name.clone(),
+            kind: "module",
+            tier,
+            path,
+            module: Some(module_name.clone()),
+            detail: None,
+            read_only,
+            attached: scratch_imports.contains(&module_name),
+            always: init_imports.contains(&module_name),
+            children: rows,
+            kinds: vec![TreeKind {
+                id: kind_id,
+                name: kind_name,
+                module: module_name,
+            }],
+            instance_count,
+            instance: None,
+            tags,
+            manifest_tags,
+            tag_key: Some(tag_key),
+            package_name,
+        });
+    };
+
+    // 1. Catalog packages (Installed & Factory).
+    for package in catalog.ordered() {
+        let is_installed = package.root.starts_with(installed_dir);
+        let tier = if is_installed { "installed" } else { "factory" };
+        let pkg_node = base_roots
+            .iter()
+            .find(|root| root.tier == tier)
+            .and_then(|root| root.children.iter().find(|n| n.label == package.manifest.name));
+
+        let mut package_has_kinds = false;
+        for kind in &package.manifest.kinds {
+            package_has_kinds = true;
+            kind_modules.insert(kind.module.clone());
+            let kind_id = package.manifest.kind_id(&kind.name);
+            let source_node = pkg_node.and_then(|n| find_module_node(&n.children, &kind.module));
+            let reg_tags = registered
+                .iter()
+                .find(|r| r.id == kind_id)
+                .map(|r| r.tags.clone())
+                .unwrap_or_default();
+            let mut raw_tags = package.manifest.kind_tags(kind);
+            raw_tags.extend(reg_tags);
+            let manifest_tags =
+                eseqlisp::package::normalize_tags(raw_tags.iter().map(String::as_str));
+            push_module(
+                &mut modules,
+                &mut claimed_kind_ids,
+                &mut seen_module_kind,
+                kind_id,
+                kind.name.clone(),
+                kind.module.clone(),
+                tier,
+                source_node.and_then(|n| n.path.clone()),
+                true,
+                manifest_tags,
+                Some(package.manifest.name.clone()),
+            );
+        }
+
+        // Also catch any `def-kind` in the package's `src/` missing from `manifest.kinds`.
+        if let Some(pkg_node) = pkg_node {
+            let mut pkg_mod_nodes = Vec::new();
+            collect_module_nodes(&pkg_node.children, &mut pkg_mod_nodes);
+            for mod_node in pkg_mod_nodes {
+                let (Some(mod_name), Some(path)) =
+                    (mod_node.module.as_ref(), mod_node.path.as_deref())
+                else {
+                    continue;
+                };
+                let meta = file_meta(path);
+                for parsed in meta.kinds {
+                    package_has_kinds = true;
+                    kind_modules.insert(mod_name.clone());
+                    let kind_id = package.manifest.kind_id(&parsed.name);
+                    let mut raw_tags = package.manifest.normalized_tags();
+                    raw_tags.extend(parsed.tags);
+                    raw_tags.extend(meta.header_tags.clone());
+                    let manifest_tags =
+                        eseqlisp::package::normalize_tags(raw_tags.iter().map(String::as_str));
+                    push_module(
+                        &mut modules,
+                        &mut claimed_kind_ids,
+                        &mut seen_module_kind,
+                        kind_id,
+                        parsed.name,
+                        mod_name.clone(),
+                        tier,
+                        Some(path.to_path_buf()),
+                        true,
+                        manifest_tags,
+                        Some(package.manifest.name.clone()),
+                    );
+                }
+            }
+        }
+
+        if package_has_kinds {
+            module_packages.insert(package.manifest.name.clone());
+            // Every module inside a module package belongs to Modules (not Packages).
+            if let Some(pkg_node) = pkg_node {
+                let mut pkg_mod_nodes = Vec::new();
+                collect_module_nodes(&pkg_node.children, &mut pkg_mod_nodes);
+                for mod_node in pkg_mod_nodes {
+                    if let Some(mod_name) = &mod_node.module {
+                        kind_modules.insert(mod_name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Manifest-free local modules (`~/.eseq.d/packages/local`).
+    if let Some(local_tier) = base_roots.iter().find(|root| root.tier == "local") {
+        let mut local_mod_nodes = Vec::new();
+        collect_module_nodes(&local_tier.children, &mut local_mod_nodes);
+        // Track each local module's directory & imports so helper modules
+        // imported by a local kind module within the same folder stay out of
+        // the Packages tree (just like internal helpers inside manifest module
+        // packages).
+        let mut local_info: HashMap<String, (Option<PathBuf>, Vec<String>)> = HashMap::new();
+        let mut local_kind_seeds: Vec<(String, Option<PathBuf>)> = Vec::new();
+        for mod_node in &local_mod_nodes {
+            let (Some(mod_name), Some(path)) =
+                (mod_node.module.as_ref(), mod_node.path.as_deref())
+            else {
+                continue;
+            };
+            let meta = file_meta(path);
+            let dir = path.parent().map(Path::to_path_buf);
+            local_info.insert(mod_name.clone(), (dir.clone(), meta.imports.clone()));
+            if meta.kinds.is_empty() {
+                continue;
+            }
+            kind_modules.insert(mod_name.clone());
+            local_kind_seeds.push((mod_name.clone(), dir));
+            for parsed in meta.kinds {
+                let reg = registered.iter().find(|r| {
+                    r.module.as_deref() == Some(mod_name.as_str()) && r.name == parsed.name
+                });
+                let kind_id = reg.map(|r| r.id.clone()).unwrap_or_default();
+                let mut raw_tags = parsed.tags;
+                raw_tags.extend(meta.header_tags.clone());
+                if let Some(reg) = reg {
+                    raw_tags.extend(reg.tags.clone());
+                }
+                let manifest_tags =
+                    eseqlisp::package::normalize_tags(raw_tags.iter().map(String::as_str));
+                push_module(
+                    &mut modules,
+                    &mut claimed_kind_ids,
+                    &mut seen_module_kind,
+                    kind_id,
+                    parsed.name,
+                    mod_name.clone(),
+                    "local",
+                    Some(path.to_path_buf()),
+                    false,
+                    manifest_tags,
+                    None,
+                );
+            }
+        }
+        // Transitive closure of imports inside each local kind's own folder
+        // (and nested subfolders, excluding `local_root` itself so unrelated
+        // top-level files never get swept up).
+        let mut stack = local_kind_seeds;
+        while let Some((mod_name, origin_dir)) = stack.pop() {
+            let Some(origin_dir) = origin_dir.filter(|dir| dir != local_root) else {
+                continue;
+            };
+            let Some((_, imports)) = local_info.get(&mod_name) else {
+                continue;
+            };
+            for imported in imports.clone() {
+                let Some((imp_dir, _)) = local_info.get(&imported) else {
+                    continue;
+                };
+                if imp_dir
+                    .as_deref()
+                    .is_some_and(|dir| dir.starts_with(&origin_dir))
+                    && kind_modules.insert(imported.clone())
+                {
+                    stack.push((imported, Some(origin_dir.clone())));
+                }
+            }
+        }
+    }
+
+    // 3. Registered module-owned kinds not yet covered by disk files.
+    for kind in registered {
+        let Some(mod_name) = kind.module.as_ref() else {
+            continue;
+        };
+        kind_modules.insert(mod_name.clone());
+        let manifest_tags =
+            eseqlisp::package::normalize_tags(kind.tags.iter().map(String::as_str));
+        push_module(
+            &mut modules,
+            &mut claimed_kind_ids,
+            &mut seen_module_kind,
+            kind.id.clone(),
+            kind.name.clone(),
+            mod_name.clone(),
+            "loaded",
+            None,
+            true,
+            manifest_tags,
+            kind.package.clone(),
+        );
+    }
+
+    modules.sort_by(|a, b| {
+        a.label
+            .to_lowercase()
+            .cmp(&b.label.to_lowercase())
+            .then_with(|| a.module.cmp(&b.module))
+    });
+
+    // 4. Orphan instances (project-code kinds or missing packages).
+    let mut orphan_kinds: Vec<&str> = Vec::new();
+    for instance in instances {
+        if !claimed_kind_ids.contains(&instance.kind)
+            && !orphan_kinds.contains(&instance.kind.as_str())
+        {
+            orphan_kinds.push(&instance.kind);
+        }
+    }
+    for kind_id in orphan_kinds {
+        let rows: Vec<PackageTreeNode> = instances
+            .iter()
+            .filter(|instance| instance.kind == kind_id)
+            .map(instance_tree_node)
+            .collect();
+        let is_registered = rows
+            .iter()
+            .any(|row| row.instance.as_ref().is_some_and(|i| i.registered));
+        let name = sequencer::lisp_host::kind_name_of(kind_id);
+        let package = sequencer::lisp_host::kind_package_of(kind_id);
+        let (label, row_kinds) = if is_registered {
+            (
+                format!("{name} (project code)"),
+                vec![TreeKind {
+                    id: kind_id.to_string(),
+                    name: name.to_string(),
+                    module: String::new(),
+                }],
+            )
+        } else {
+            (format!("{name} (package {package} missing)"), Vec::new())
+        };
+        modules.push(PackageTreeNode {
+            label,
+            kind: "orphan",
+            tier: "loaded",
+            path: None,
+            module: None,
+            detail: None,
+            read_only: true,
+            attached: false,
+            always: false,
+            instance_count: rows.len(),
+            children: rows,
+            kinds: row_kinds,
+            instance: None,
+            tags: Vec::new(),
+            manifest_tags: Vec::new(),
+            tag_key: None,
+            package_name: None,
+        });
+    }
+
+    // 5. Build non-module packages tree (excluding module packages & local kind files).
+    let mut packages_roots: Vec<PackageTreeNode> = Vec::new();
+    let mut module_tag_lookup: HashMap<String, (Vec<String>, Vec<String>, Option<String>)> =
+        HashMap::new();
+
+    for root in &base_roots {
+        match root.tier {
+            "installed" | "factory" => {
+                let children: Vec<PackageTreeNode> = root
+                    .children
+                    .iter()
+                    .filter(|pkg| !module_packages.contains(&pkg.label))
+                    .map(|pkg| {
+                        let mut copy = pkg.clone();
+                        let key = copy
+                            .tag_key
+                            .clone()
+                            .unwrap_or_else(|| format!("pkg:{}", copy.label));
+                        copy.tags = user_tags.effective_tags(&key, &copy.manifest_tags);
+                        copy.tag_key = Some(key.clone());
+                        // Record every module in this package so Loaded inherits its tags.
+                        let mut pkg_mods = Vec::new();
+                        collect_module_nodes(&copy.children, &mut pkg_mods);
+                        for m in pkg_mods {
+                            if let Some(mod_name) = &m.module {
+                                module_tag_lookup.insert(
+                                    mod_name.clone(),
+                                    (copy.tags.clone(), copy.manifest_tags.clone(), Some(key.clone())),
+                                );
+                            }
+                        }
+                        copy
+                    })
+                    .collect();
+                if !children.is_empty() {
+                    let mut copy = root.clone();
+                    copy.children = children;
+                    packages_roots.push(copy);
+                }
+            }
+            "local" => {
+                let children = prune_local_kind_nodes(
+                    local_root,
+                    &root.children,
+                    &kind_modules,
+                    user_tags,
+                    &file_meta,
+                );
+                let mut local_mods = Vec::new();
+                collect_module_nodes(&children, &mut local_mods);
+                for m in local_mods {
+                    if let Some(mod_name) = &m.module {
+                        module_tag_lookup.insert(
+                            mod_name.clone(),
+                            (m.tags.clone(), m.manifest_tags.clone(), m.tag_key.clone()),
+                        );
+                    }
+                }
+                if !children.is_empty() {
+                    let mut copy = root.clone();
+                    copy.children = children;
+                    packages_roots.push(copy);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(loaded) = base_roots.iter().find(|root| root.tier == "loaded") {
+        let children: Vec<PackageTreeNode> = loaded
+            .children
+            .iter()
+            .filter(|row| {
+                row.kind == "module"
+                    && !row
+                        .module
+                        .as_deref()
+                        .is_some_and(|module| kind_modules.contains(module))
+            })
+            .map(|row| {
+                let mut copy = row.clone();
+                if let Some(mod_name) = copy.module.as_deref() {
+                    if let Some((tags, manifest_tags, tag_key)) = module_tag_lookup.get(mod_name) {
+                        copy.tags = tags.clone();
+                        copy.manifest_tags = manifest_tags.clone();
+                        copy.tag_key = tag_key.clone();
+                    }
+                }
+                copy
+            })
+            .collect();
+        if !children.is_empty() {
+            let mut copy = loaded.clone();
+            copy.children = children;
+            packages_roots.insert(0, copy);
+        }
+    }
+
+    // All unique tags in the current category (ignoring query/selected) for Add Tag suggestions.
+    let mut all_tags_raw: Vec<String> = Vec::new();
+    match filter {
+        PackageBrowserFilter::Modules => {
+            for m in &modules {
+                all_tags_raw.extend(m.tags.iter().cloned());
+            }
+        }
+        PackageBrowserFilter::Packages => {
+            for tags in collect_package_tag_sets(&packages_roots) {
+                all_tags_raw.extend(tags);
+            }
+        }
+        PackageBrowserFilter::All => {
+            for m in &modules {
+                all_tags_raw.extend(m.tags.iter().cloned());
+            }
+            for tags in collect_package_tag_sets(&packages_roots) {
+                all_tags_raw.extend(tags);
+            }
+        }
+        PackageBrowserFilter::Panels => {}
+    }
+    all_tags_raw.extend(user_tags.all_added_tags());
+    let mut all_tags =
+        eseqlisp::package::normalize_tags(all_tags_raw.iter().map(String::as_str));
+    all_tags.sort();
+
+    // Apply text query to modules and packages.
+    let q = query.trim().to_lowercase();
+    let query_modules = filter_package_tree(&modules, &q);
+    let query_packages: Vec<PackageTreeNode> = filter_package_tree(&packages_roots, &q)
+        .into_iter()
+        .filter(|root| !root.children.is_empty())
+        .collect();
+
+    // Compute tag facets for the active filter over query-matched items.
+    let selected_norm =
+        eseqlisp::package::normalize_tags(selected_tags.iter().map(String::as_str));
+    let mut facet_tag_sets: Vec<Vec<String>> = Vec::new();
+    match filter {
+        PackageBrowserFilter::Modules => {
+            for m in &query_modules {
+                facet_tag_sets.push(m.tags.clone());
+            }
+        }
+        PackageBrowserFilter::Packages => {
+            facet_tag_sets.extend(collect_package_tag_sets(&query_packages));
+        }
+        PackageBrowserFilter::All => {
+            for m in &query_modules {
+                facet_tag_sets.push(m.tags.clone());
+            }
+            facet_tag_sets.extend(collect_package_tag_sets(&query_packages));
+        }
+        PackageBrowserFilter::Panels => {}
+    }
+    let tags = if filter == PackageBrowserFilter::Panels {
+        Vec::new()
+    } else {
+        compute_tag_facets(&facet_tag_sets, &selected_norm)
+    };
+
+    // Apply selected tags filter.
+    let final_modules: Vec<PackageTreeNode> = if selected_norm.is_empty() {
+        query_modules
+    } else {
+        query_modules
+            .into_iter()
+            .filter(|m| node_has_all_tags(m, &selected_norm))
+            .collect()
+    };
+    let final_packages = filter_packages_by_tags(&query_packages, &selected_norm);
+    let module_count = final_modules.len();
+    let package_count = collect_package_tag_sets(&final_packages).len();
+
+    PackageBrowserData {
+        modules: final_modules,
+        module_count,
+        packages: final_packages,
+        package_count,
+        tags,
+        all_tags,
+    }
+}
+
+pub(crate) fn package_browser_to_value(data: &PackageBrowserData) -> Value {
+    let tags = crate::values::list_value(data.tags.iter().map(|facet| {
+        crate::values::map_value([
+            ("name", Value::String(facet.name.clone())),
+            ("count", Value::Number(facet.count as f64)),
+            ("selected", Value::Bool(facet.selected)),
+        ])
+    }));
+    let all_tags = crate::values::list_value(data.all_tags.iter().cloned().map(Value::String));
+    crate::values::map_value([
+        ("modules", package_nodes_to_value(&data.modules)),
+        ("module-count", Value::Number(data.module_count as f64)),
+        ("packages", package_tree_to_value(&data.packages)),
+        ("package-count", Value::Number(data.package_count as f64)),
+        ("tags", tags),
+        ("all-tags", all_tags),
+    ])
 }
 
 /// The Lisp tree: each root becomes a non-interactive section header
@@ -2752,8 +3873,8 @@ fn package_nodes_to_value(items: &[PackageTreeNode]) -> Value {
                 let icon = match item.kind {
                     "root" | "folder" => "folder",
                     "package" | "orphan" => "project",
-                    "instance" => "midi-fx",
-                    "module" if !item.kinds.is_empty() => "midi-fx",
+                    "instance" => "module",
+                    "module" if !item.kinds.is_empty() => "module",
                     _ => "document",
                 };
                 let mut fields: Vec<(&str, Value)> = vec![
@@ -2783,6 +3904,23 @@ fn package_nodes_to_value(items: &[PackageTreeNode]) -> Value {
                 }
                 if let Some(detail) = &item.detail {
                     fields.push(("detail", Value::String(detail.clone())));
+                }
+                if !item.tags.is_empty() {
+                    fields.push((
+                        "tags",
+                        crate::values::list_value(item.tags.iter().cloned().map(Value::String)),
+                    ));
+                }
+                if !item.manifest_tags.is_empty() {
+                    fields.push((
+                        "manifest-tags",
+                        crate::values::list_value(
+                            item.manifest_tags.iter().cloned().map(Value::String),
+                        ),
+                    ));
+                }
+                if let Some(tag_key) = &item.tag_key {
+                    fields.push(("tag-key", Value::String(tag_key.clone())));
                 }
                 if !item.kinds.is_empty() || item.kind == "orphan" {
                     fields.push((
@@ -3586,11 +4724,252 @@ mod tests {
 
     #[test]
     fn a_def_kind_reports_whether_it_gives_a_view() {
-        let source = "(module m)\n(def-kind helper :key () :doc \":view\" :state ((mark 0))) ; :view later\n(def-kind scope\n  :state ((src 0))\n  :view scope-panel)";
-        assert_eq!(def_kinds_in(source), vec![("helper".to_string(), false), ("scope".to_string(), true)]);
+        let source = concat!(
+            "(module m)\n",
+            "(def-kind helper :key () :state ((mark 0)))\n",
+            "(def-kind headless :doc \":view\" :state ((mark 0)) :generator (:tick (dict :key 1 :view 2))) ; :view later\n",
+            "(def-kind nil-view :state ((n 0)) :view nil :tags '(\"Sequencer\" \"p-lock\"))\n",
+            "(def-kind scope\n  :state ((src 0))\n  :tags (list \"metering\" \"utility\")\n  :view scope-panel)",
+        );
+        assert_eq!(
+            def_kinds_in(source),
+            vec![
+                ParsedDefKind {
+                    name: "headless".to_string(),
+                    has_view: false,
+                    tags: Vec::new(),
+                },
+                ParsedDefKind {
+                    name: "nil-view".to_string(),
+                    has_view: false,
+                    tags: vec!["sequencer".to_string(), "p-lock".to_string()],
+                },
+                ParsedDefKind {
+                    name: "scope".to_string(),
+                    has_view: true,
+                    tags: vec!["metering".to_string(), "utility".to_string()],
+                },
+            ]
+        );
     }
 
-    /// The palette's New Instance lists a local package's kinds before it
+    #[test]
+    fn package_browser_splits_flat_modules_from_packages_and_filters_by_tags() {
+        let root = temp_root("pkg-browser");
+        let local = root.join("local");
+        std::fs::create_dir_all(local.join("my")).unwrap();
+        std::fs::create_dir_all(local.join("euclid")).unwrap();
+        std::fs::create_dir_all(local.join("brushed")).unwrap();
+        std::fs::write(
+            local.join("my/skin.lisp"),
+            ";; tags: skins, dark\n(module my.skin)\n(def x 1)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            local.join("my/arp.lisp"),
+            "(module my.arp)\n(def-kind arp :tags '(\"sequencer\" \"local-seq\") :state ((n 1)))\n",
+        )
+        .unwrap();
+        // Local module folder with an internal helper imported by its kind file:
+        // neither file should leak into Packages.
+        std::fs::write(
+            local.join("euclid/core.lisp"),
+            "(module euclid.core)\n(def tick () 1)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            local.join("euclid/view.lisp"),
+            "(module euclid.view)\n(import euclid.core)\n(def-kind euclid :tags '(\"sequencer\") :state ((n 1)))\n",
+        )
+        .unwrap();
+        // Local loose skin folder tagged via user-defined folder tag.
+        std::fs::write(
+            local.join("brushed/skin.lisp"),
+            "(module brushed.skin)\n(def style 1)\n",
+        )
+        .unwrap();
+        let installed = root.join("packages");
+        std::fs::create_dir_all(installed.join("alez.neural/src")).unwrap();
+        std::fs::write(
+            installed.join("alez.neural/manifest.json"),
+            r#"{"name":"alez/neural","version":"0.2.0","entry":"alez.neural.variable-reset",
+                "tags":["sequencer"],
+                "kinds":[
+                  {"name":"neural","module":"alez.neural.variable-reset"},
+                  {"name":"cascade","module":"alez.neural.cascade","tags":["p-lock"]}
+                ]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            installed.join("alez.neural/src/variable-reset.lisp"),
+            "(module alez.neural.variable-reset)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            installed.join("alez.neural/src/cascade.lisp"),
+            "(module alez.neural.cascade)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            installed.join("alez.neural/src/helper.lisp"),
+            "(module alez.neural.helper)\n",
+        )
+        .unwrap();
+
+        let factory = root.join("factory");
+        std::fs::create_dir_all(factory.join("alez.lanes/src")).unwrap();
+        std::fs::write(
+            factory.join("alez.lanes/manifest.json"),
+            r#"{"name":"alez/lanes","version":"0.1.0","entry":"alez.lanes.ui","tags":["skins","sequencer"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            factory.join("alez.lanes/src/ui.lisp"),
+            "(module alez.lanes.ui)\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(factory.join("alez.analyzer/src")).unwrap();
+        std::fs::write(
+            factory.join("alez.analyzer/manifest.json"),
+            r#"{"name":"alez/analyzer","version":"1.0.0","entry":"alez.analyzer.kind",
+                "tags":["metering","utility"],
+                "kinds":[{"name":"analyzer","module":"alez.analyzer.kind"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            factory.join("alez.analyzer/src/kind.lisp"),
+            "(module alez.analyzer.kind)\n",
+        )
+        .unwrap();
+
+        let (catalog, errors) = eseqlisp::package::PackageCatalog::scan_layered_reporting(&[
+            installed.clone(),
+            factory.clone(),
+        ]);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let mut user_tags = crate::package_tags::PackageTagsStore::default();
+        user_tags.add_tag("kind:alez/analyzer:analyzer", "favorite", &["metering".into(), "utility".into()]);
+        user_tags.add_tag("local-folder:brushed", "skins", &[]);
+
+        let instances = vec![TreeInstance {
+            id: 1,
+            kind: "alez/neural:neural".into(),
+            label: "neural 1".into(),
+            owner: "project".into(),
+            owner_rack: None,
+            registered: true,
+        }];
+
+        let data = build_package_browser(
+            &local,
+            &catalog,
+            &installed,
+            "(import alez.neural.variable-reset)\n",
+            "",
+            &[],
+            &instances,
+            "",
+            PackageBrowserFilter::All,
+            &[],
+            &user_tags,
+            |_| false,
+            cached_file_meta,
+        );
+        // Flat modules by kind name, alphabetically; no package/file folders.
+        assert_eq!(
+            data.modules.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(),
+            ["analyzer", "arp", "cascade", "euclid", "neural"]
+        );
+        // Only neural has an instance child; 0-instance modules are clean leaf rows.
+        assert_eq!(data.modules[0].children.len(), 0);
+        assert_eq!(data.modules[4].children.len(), 1);
+        assert_eq!(data.modules[4].children[0].label, "neural 1");
+        assert!(data.modules[0].tags.contains(&"favorite".to_string()));
+        assert_eq!(data.modules[2].tags, vec!["sequencer", "p-lock"]);
+
+        // Packages excludes module packages (alez/neural, alez/analyzer), local kind
+        // files (my/arp.lisp), and local module helper folders (euclid/core.lisp).
+        assert_eq!(
+            data.packages.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            ["Local", "Factory"]
+        );
+        let local_folders: Vec<&str> = data.packages[0]
+            .children
+            .iter()
+            .map(|n| n.label.as_str())
+            .collect();
+        assert_eq!(local_folders, ["brushed", "my"]);
+        assert_eq!(data.packages[0].children[1].children.len(), 1);
+        assert_eq!(data.packages[0].children[1].children[0].label, "skin.lisp");
+        assert_eq!(data.packages[1].children.len(), 1);
+        assert_eq!(data.packages[1].children[0].label, "alez/lanes");
+        assert_eq!(data.package_count, 3);
+
+        // Tag filtering in Modules narrows to matching kinds and exposes adjacent tags.
+        let seq_mods = build_package_browser(
+            &local,
+            &catalog,
+            &installed,
+            "",
+            "",
+            &[],
+            &instances,
+            "",
+            PackageBrowserFilter::Modules,
+            &["sequencer".to_string()],
+            &user_tags,
+            |_| false,
+            cached_file_meta,
+        );
+        assert_eq!(
+            seq_mods.modules.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(),
+            ["arp", "cascade", "euclid", "neural"]
+        );
+        assert!(seq_mods.tags.iter().any(|t| t.name == "sequencer" && t.selected && t.count == 4));
+        assert!(seq_mods.tags.iter().any(|t| t.name == "p-lock" && !t.selected && t.count == 1));
+        assert!(!seq_mods.tags.iter().any(|t| t.name == "metering"));
+
+        // Tag filtering in Packages narrows to "skins" (includes user-tagged local folder `brushed`).
+        let skin_pkgs = build_package_browser(
+            &local,
+            &catalog,
+            &installed,
+            "",
+            "",
+            &[],
+            &[],
+            "",
+            PackageBrowserFilter::Packages,
+            &["skins".to_string()],
+            &user_tags,
+            |_| false,
+            cached_file_meta,
+        );
+        assert_eq!(skin_pkgs.package_count, 3);
+
+        // Panels filter emits no tag facets.
+        let panels = build_package_browser(
+            &local,
+            &catalog,
+            &installed,
+            "",
+            "",
+            &[],
+            &[],
+            "",
+            PackageBrowserFilter::Panels,
+            &[],
+            &user_tags,
+            |_| false,
+            cached_file_meta,
+        );
+        assert!(panels.tags.is_empty());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The palette's Add Module lists a local package's kinds before it
     /// is attached (read off its `def-kind`s), keeps known kinds with their
     /// ids, and lists a kind a module both registered and declares once.
     #[test]
@@ -3672,7 +5051,7 @@ mod tests {
             let Value::List(rows) = package_tree_to_value(&tree) else { panic!("tree value is a list") };
             walk(&rows, label)
         };
-        assert_eq!(icon_of("view.lisp"), Some(Value::Keyword("midi-fx".into())));
+        assert_eq!(icon_of("view.lisp"), Some(Value::Keyword("module".into())));
         assert_eq!(icon_of("core.lisp"), Some(Value::Keyword("document".into())));
         std::fs::remove_dir_all(root).unwrap();
     }

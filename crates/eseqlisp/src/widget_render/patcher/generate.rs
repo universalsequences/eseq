@@ -37,9 +37,14 @@ pub(super) struct GeneratedPatchSource {
     /// canonical emitted identity differs from the model id. Shape matches the
     /// map consumed by `sidecar::emitted_layout_json_with_node_map`.
     pub(super) renamed_node_ids: HashMap<(String, String), String>,
+    /// Root-view node id -> emitted binding name (for every emitted root node).
+    pub(super) root_binding_names: HashMap<String, String>,
     /// Root-view multi-output node id -> its destructured output bindings, by
     /// outlet (`(def (re im) (fft …))` -> `["re", "im"]`).
     pub(super) root_output_names: HashMap<String, Vec<String>>,
+    /// Root-view node ids omitted from the emitted source (incomplete dead
+    /// nodes such as freshly dropped unwired boxes).
+    pub(super) root_omitted_node_ids: HashSet<String>,
 }
 
 pub(super) fn generate_patch_source(
@@ -124,7 +129,9 @@ pub(super) fn generate_patch_source(
     }
 
     let scope = ScopeEmitter::new(patch, &patch.macros, "root".to_string(), intent, false)?;
+    let root_binding_names = scope.names.clone();
     let root_output_names = scope.output_names.clone();
+    let root_omitted_node_ids = scope.omitted.clone();
     let emitted = scope.emit(&mut renames)?;
     for group in emitted.root_groups {
         if !group.is_empty() {
@@ -135,7 +142,9 @@ pub(super) fn generate_patch_source(
     Ok(GeneratedPatchSource {
         source: format!("{}\n", sections.join("\n\n")),
         renamed_node_ids: renames,
+        root_binding_names,
         root_output_names,
+        root_omitted_node_ids,
     })
 }
 
@@ -832,7 +841,7 @@ impl<'a> ScopeEmitter<'a> {
     /// for gaps in front of a filled slot.
     fn last_needed_arg_index(&self, node: &PatchNode) -> Option<usize> {
         let mut last: Option<usize> = None;
-        for idx in 0..node.args.len() {
+        for idx in 0..arg_slot_count(&self.inbound, node) {
             let filled = self.inbound.contains_key(&(node.id.as_str(), idx))
                 || matches!(node.args.get(idx), Some(ArgValue::Literal(_)));
             if filled {
@@ -851,7 +860,7 @@ impl<'a> ScopeEmitter<'a> {
         if !is_constant_literal {
             return false;
         }
-        (idx + 1..node.args.len())
+        (idx + 1..arg_slot_count(&self.inbound, node))
             .any(|later| self.inbound.contains_key(&(node.id.as_str(), later)))
     }
 
@@ -1310,6 +1319,23 @@ fn fixed_macro_arity(macros: &[MacroPatch], node: &PatchNode) -> Option<usize> {
         .copied()
 }
 
+/// Total positional argument slots a node must consider: its declared `args`
+/// plus any live inbound cable past `args.len()` (e.g. an n-ary or multi-arity
+/// call whose header was retyped without `?` placeholders). `geometry.rs` draws
+/// every inbound cable's slot, so generation must never silently drop cables
+/// beyond `node.args.len()`.
+fn arg_slot_count(
+    inbound: &BTreeMap<(&str, usize), Vec<&PatchConnection>>,
+    node: &PatchNode,
+) -> usize {
+    let max_inbound = inbound
+        .range((node.id.as_str(), 0)..=(node.id.as_str(), usize::MAX))
+        .next_back()
+        .map(|((_, idx), _)| idx + 1)
+        .unwrap_or(0);
+    node.args.len().max(max_inbound)
+}
+
 fn node_call_is_incomplete(
     macros: &[MacroPatch],
     inbound: &BTreeMap<(&str, usize), Vec<&PatchConnection>>,
@@ -1337,7 +1363,7 @@ fn node_call_is_incomplete(
         return true;
     }
     let mut last_filled: Option<usize> = None;
-    for idx in 0..node.args.len() {
+    for idx in 0..arg_slot_count(inbound, node) {
         if slot_filled(idx) {
             last_filled = Some(idx);
         }

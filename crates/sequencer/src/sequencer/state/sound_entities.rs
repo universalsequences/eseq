@@ -55,6 +55,7 @@ pub struct Patch {
     pub instrument_slot: EffectSlotSnapshot,
     pub effect_slots: Vec<EffectSlotSnapshot>,
     pub midi_fx_slots: Vec<EffectSlotSnapshot>,
+    pub sequencer_slots: Vec<SequencerSlotSnapshot>,
     pub instrument_base_note_offset: f32,
     pub track_sound_state: TrackSoundState,
     pub sample_id: (i32, String, u32),
@@ -300,6 +301,7 @@ impl Patch {
             instrument_slot: EffectSlotSnapshot::new_empty(),
             effect_slots: Vec::new(),
             midi_fx_slots: PatternSnapshot::default_midi_fx_slots(),
+            sequencer_slots: Vec::new(),
             instrument_base_note_offset: 0.0,
             track_sound_state: TrackSoundState::default(),
             sample_id: (-1, String::new(), 44_100),
@@ -366,6 +368,7 @@ impl TrackPatternData {
             track_params,
             effect_slots,
             midi_fx_slots,
+            sequencer_slots,
             instrument_slot,
             instrument_base_note_offset,
             track_sound_state,
@@ -437,6 +440,7 @@ impl TrackPatternData {
             instrument_slot,
             effect_slots,
             midi_fx_slots,
+            sequencer_slots,
             instrument_base_note_offset,
             track_sound_state,
             sample_id,
@@ -501,6 +505,7 @@ impl TrackPatternData {
             },
             effect_slots: patch.effect_slots.clone(),
             midi_fx_slots: patch.midi_fx_slots.clone(),
+            sequencer_slots: patch.sequencer_slots.clone(),
             instrument_slot: patch.instrument_slot.clone(),
             instrument_base_note_offset: patch.instrument_base_note_offset,
             track_sound_state: patch.track_sound_state.clone(),
@@ -888,6 +893,9 @@ mod tests {
         );
         let mut data = snapshot.track_pattern_data(0).expect("lane data");
         data.track_bits[0] |= 1;
+        let old_track_refs = state
+            .with_project_scenes(|scenes| scenes.track_sound_refs(0))
+            .expect("track sound before materialize");
         let id = state
             .materialize_current_scene_pattern(0, data)
             .expect("content gesture materializes a cell");
@@ -896,8 +904,12 @@ mod tests {
             let cell_refs = scenes.track_pools[0].refs(id).expect("cell refs");
             let track_refs = scenes.track_sound_refs(0).expect("track sound");
             assert_ne!(
+                cell_refs, old_track_refs,
+                "the new cell CLONES the previous track sound (§2.5), never aliasing existing takes"
+            );
+            assert_eq!(
                 cell_refs, track_refs,
-                "the new cell CLONES the track sound (§2.5), never aliases it"
+                "materializing the current scene's cell promotes its sound to active_sound (§2.10)"
             );
             let cell = scenes.track_pools[0].get(id).expect("cell data");
             assert_eq!(
@@ -906,12 +918,12 @@ mod tests {
                 "the new cell's sound content comes from the track sound"
             );
             let absorbed = scenes.track_pools[0]
-                .compose_bare_sound(track_refs)
-                .expect("track sound composes");
+                .compose_bare_sound(old_track_refs)
+                .expect("old track sound composes");
             assert_eq!(
                 absorbed.instrument_base_note_offset.to_bits(),
                 9.0f32.to_bits(),
-                "the mirror's un-saved edit was absorbed into the track sound"
+                "the mirror's un-saved edit was absorbed into the old track sound before forking"
             );
             scenes.validate_sound_refs().expect("refs resolve");
         });
@@ -944,7 +956,7 @@ mod tests {
             let cell_refs = scenes.scenes[1].cells[0]
                 .and_then(|id| scenes.track_pools[0].refs(id))
                 .expect("cell refs");
-            assert_ne!(refs, cell_refs, "forked, never aliased");
+            assert_eq!(refs, cell_refs, "shares the resolving cell's sound (§2.10, no eager fork)");
         });
 
         // Takes-only project: the seed comes from the newest take's sound.
@@ -964,7 +976,36 @@ mod tests {
                 "a takes-only lane seeds from the take's sound"
             );
             let take_sound = scenes.take_pools[0].get(take).expect("take").sound;
-            assert_ne!(refs, take_sound, "forked, never aliased");
+            assert_eq!(refs, take_sound, "shares the newest take's sound (§2.10)");
+        });
+    }
+
+    /// Legacy-load migration (v22, track-sound spec §2.10): a pre-rev-6 file
+    /// whose track sound is a stale fork of the cell (the symptom-9 shape)
+    /// adopts the current cell's sound; a bare lane keeps its track sound.
+    #[test]
+    fn legacy_load_adopts_the_current_cell_sound_and_spares_bare_lanes() {
+        let state = state_with_scenes(2, 1);
+        state.with_scenes_mut(|scenes| {
+            for track in 0..2 {
+                let old = scenes.track_sound_refs(track).expect("track sound");
+                let stale = scenes.track_pools[track].sounds.fork(old);
+                scenes.set_track_sound_refs(track, stale);
+            }
+            let bare = scenes.scenes[0].cells[1].expect("cell");
+            assert!(scenes.delete_track_pattern(1, bare));
+            let bare_sound = scenes.track_sound_refs(1).expect("bare track sound");
+
+            assert_eq!(scenes.adopt_effective_pattern_sounds(), 1, "only the lane with a cell moves");
+            let cell = scenes.scenes[0].cells[0].expect("cell");
+            assert_eq!(
+                scenes.track_sound_refs(0),
+                scenes.track_pools[0].refs(cell),
+                "the lane's active sound is its Session cell's"
+            );
+            assert_eq!(scenes.track_sound_refs(1), Some(bare_sound), "a bare lane keeps its sound");
+            assert_eq!(scenes.adopt_effective_pattern_sounds(), 0, "idempotent");
+            scenes.validate_sound_refs().expect("refs resolve");
         });
     }
 
@@ -977,6 +1018,12 @@ mod tests {
         let types = [InstrumentType::Sampler];
         let source = state_with_scenes(1, 1);
         source.with_scenes_mut(|scenes| {
+            // Explicitly fork the track sound away from the bare cell's sound
+            // so the round-trip proves distinct cell + track sounds stay
+            // distinct across save/load.
+            let old = scenes.track_sound_refs(0).expect("track sound");
+            let forked = scenes.track_pools[0].sounds.fork(old);
+            scenes.set_track_sound_refs(0, forked);
             let id = scenes.scenes[0].cells[0].expect("cell");
             assert!(scenes.delete_track_pattern(0, id));
         });

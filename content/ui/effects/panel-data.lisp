@@ -55,12 +55,15 @@
 (def has-lanes? (prm) (> (len prm.mod-targets) 0))
 
 ;; An instrument param (a track's or a drum rack slot's): `name` as its
-;; list shows it; a boolean is one named enabled or sync with no options.
+;; list shows it; a boolean is one declared boolean or named enabled/sync
+;; with no options.
 (def inst-param (prm name)
   (let ((options (enum-options prm)))
     (dict :name name :control "param" :idx prm.index :min prm.min :max prm.max
           :options options
-          :boolean (if (and (= options nil) (or (= name "enabled") (= name "sync"))) true nil)
+          :boolean (if (or (= prm.type "boolean")
+                           (and (= options nil) (or (= name "enabled") (= name "sync"))))
+                     true nil)
           :prm prm)))
 
 ;; A sampler's param: a boolean is its descriptor's.
@@ -189,25 +192,27 @@
 
 ;; A drum rack slot instrument's param (its slot's address rides along).
 (def rack-slot-param (t sd prm name)
-  (merge (inst-param prm name) :rack-track t.index :rack-slot sd.slot))
+  (merge (if (= sd.type "sampler") (sampler-param prm name) (inst-param prm name))
+         :rack-track t.index :rack-slot sd.slot))
 
 ;; The panel of the instrument in drum rack slot `sd` of t (the rack's
 ;; selected slot's).
 (def rack-slot-instrument-panel (t sd)
-  (let ((synth (cons (merge (base-note-row "base_note") :rack-track t.index :rack-slot sd.slot)
-                 (map (lambda (prm)
-                        (with-meta
-                          (merge (rack-slot-param t sd prm prm.name)
-                            :modulatable (if (has-lanes? prm) true nil))
-                          prm))
-                      (params-in sd "main")))))
-    (dict :type sd.type :track t.index :rack-track t.index :rack-slot sd.slot
-          :meter sd.meter :name sd.name :display-name sd.display-name
-          :synth synth :params synth
-          :mod (map (lambda (prm) (rack-slot-param t sd prm prm.label)) (params-in sd "mod"))
-          :modulators (modulators-of sd)
-          :source-names source-names
-          :sources (source-sections sd (lambda (prm) (rack-slot-param t sd prm prm.label))))))
+  (let ((is-sampler (= sd.type "sampler")))
+    (let ((synth (cons (merge (base-note-row (if is-sampler "base" "base_note"))
+                              :rack-track t.index :rack-slot sd.slot)
+                   (map (lambda (prm)
+                          (let ((p (merge (rack-slot-param t sd prm prm.name)
+                                     :modulatable (if (has-lanes? prm) true nil))))
+                            (if is-sampler p (with-meta p prm))))
+                        (params-in sd "main")))))
+      (dict :type sd.type :track t.index :rack-track t.index :rack-slot sd.slot
+            :meter sd.meter :name sd.name :display-name sd.display-name
+            :synth synth :params synth
+            :mod (map (lambda (prm) (rack-slot-param t sd prm prm.label)) (params-in sd "mod"))
+            :modulators (modulators-of sd)
+            :source-names source-names
+            :sources (source-sections sd (lambda (prm) (rack-slot-param t sd prm prm.label)))))))
 
 ;; Whether drum rack slot `sd` holds an instrument (its panel shows, a
 ;; param-less custom instrument's too; an empty slot shows the drop panel).
@@ -237,7 +242,9 @@
 ;; The panel of t's drum rack `d`: its slots, the selected slot's
 ;; instrument.
 (def rack-panel (t d)
-  (let ((selected selection.rack-slot)
+  ;; The rack's own selected slot, not the selection's (the current track's):
+  ;; a rack's panel also shows in a tile of its own, whatever is selected.
+  (let ((selected t.rack-slot)
         (slots d.devices))
     (let ((sd (first (filter (lambda (sd) (= sd.slot selected)) slots))))
       (dict :type "rack" :track-id (str t.tid) :track t.index
@@ -300,7 +307,7 @@
 ;; The panel of effect `d` of track t's chain.
 (def track-effect-panel (t d)
   (with-sources
-    (dict :name d.name :slot-idx d.slot :track-idx t.index :builtin d.builtin
+    (dict :name d.name :display-name d.display-name :slot-idx d.slot :track-idx t.index :builtin d.builtin
           :meter d.meter :collapse-key (collapse-key d)
           :params (map (lambda (prm) (effect-main-param d prm)) (params-in d "main")))
     d effect-source-param))
@@ -317,21 +324,21 @@
 ;; The panel of bus effect `d` (of the bus at position `bus`).
 (def bus-effect-panel (bus d)
   (with-sources
-    (dict :name d.name :slot-idx d.slot :bus-idx bus :bus-fx true :builtin d.builtin
+    (dict :name d.name :display-name d.display-name :slot-idx d.slot :bus-idx bus :bus-fx true :builtin d.builtin
           :meter d.meter :collapse-key (collapse-key d)
           :params (map (lambda (prm) (effect-main-param d prm)) (params-in d "main")))
     d bus-source-param))
 
 ;; The panel of MIDI effect `d`: every param.
 (def midi-effect-panel (d)
-  (dict :name d.name :slot-idx d.slot :midi-fx true
+  (dict :name d.name :display-name d.display-name :slot-idx d.slot :midi-fx true
         :collapse-key (collapse-key d)
         :params (map (lambda (prm) (fx-param prm prm.name)) d.params)))
 
 ;; The panel of effect `d` of drum rack slot `sd` of track t.
 (def rack-effect-panel (t sd d)
   (with-sources
-    (dict :slot-idx d.slot :name d.name :track-idx t.index :rack-slot sd.slot
+    (dict :slot-idx d.slot :name d.name :display-name d.display-name :track-idx t.index :rack-slot sd.slot
           :rack-fx true :meter d.meter :builtin d.builtin
           :collapse-key (collapse-key d)
           :params (map (lambda (prm) (rack-effect-main-param d prm)) (params-in d "main")))

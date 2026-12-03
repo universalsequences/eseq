@@ -244,12 +244,54 @@ pub struct DGenSidechainInput {
     pub name: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DGenModOutputRole {
+    #[default]
+    Mod,
+    Trigger,
+    Gate,
+    Velocity,
+    Duration,
+    Note,
+}
+
+impl DGenModOutputRole {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mod" => Some(Self::Mod),
+            "trigger" => Some(Self::Trigger),
+            "gate" => Some(Self::Gate),
+            "velocity" => Some(Self::Velocity),
+            "duration" => Some(Self::Duration),
+            "note" => Some(Self::Note),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mod => "mod",
+            Self::Trigger => "trigger",
+            Self::Gate => "gate",
+            Self::Velocity => "velocity",
+            Self::Duration => "duration",
+            Self::Note => "note",
+        }
+    }
+
+    pub fn is_event_trigger(self) -> bool {
+        matches!(self, Self::Trigger | Self::Gate)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DGenModOutput {
     pub slot: usize,
     pub channel: usize,
     pub name: String,
     pub range: String,
+    pub role: DGenModOutputRole,
 }
 
 /// One `(probe …)` site. `occurrence` counts repeated `@id`s (a probe inside
@@ -496,6 +538,10 @@ pub fn parse_manifest_with_base(json: &str, base_dir: &Path) -> Result<DGenManif
                     channel: m["channel"].as_u64().unwrap_or(0) as usize,
                     name: m["name"].as_str().unwrap_or("").to_string(),
                     range: m["range"].as_str().unwrap_or("unipolar").to_string(),
+                    role: m["role"]
+                        .as_str()
+                        .and_then(DGenModOutputRole::parse)
+                        .unwrap_or_default(),
                 })
                 .collect()
         })

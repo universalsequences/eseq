@@ -7,7 +7,7 @@
 
 (module eseq.view-kit)
 
-(export open-menu! menu-of menu-tree nothing listed? index-of find without named prop-if
+(export open-menu! menu-of menu-tree nothing hairline listed? index-of find without named prop-if
         bare-text rgb-part color-rgba dimmed dimmed-part track-color-part
         palette-color-names)
 
@@ -46,6 +46,10 @@
 
 ;; An empty slot where a widget shows only sometimes.
 (def nothing () (box :width 0 :height 0))
+
+;; A full-width 1px rule between a sidebar's sections.
+(def hairline ()
+  (box :width :fill :height 0.045 :background-color :border-active))
 
 ;; Whether x is one of xs (instances compare by identity).
 (def listed? (x xs) (reduce |found y| (or found (= y x)) false xs))

@@ -209,6 +209,16 @@ cargo run -q -p sequencer --bin metal_seq -- capture --script $SCRATCH/cap-patch
   --width 700 --height 1100 --out $SCRATCH/patch.png
 ```
 
+## The patch editor on a saved instrument or effect
+
+`(host-command "enter-edit-instrument" (dict :name "factory/digidrift"))` (or
+`"enter-edit-effect"`) in `capture-after-sync` opens the patch editor the way
+a session presents it: the patcher on the real source, the patch layout (its
+own tab with the macro sidebar when `eseq.seq-layout/views-rail` is on), the
+toolbar's name, run mode and surface, and the macro sidebar. A capture has no
+edit session behind it, so nothing previews, compiles or saves. See
+`crates/sequencer/ui/capture-fixtures/patch-editor-session.lisp`.
+
 ## Bus and group routing
 
 `(group 0 1)` inside `capture-project` groups the named zero-based track indices

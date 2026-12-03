@@ -167,8 +167,8 @@ scene's linked patterns from the marker to the next marker or arrangement end,
 truncating overlapping clips (§14). Empty scene cells clear that span on their
 tracks. The whole action is one undo entry.
 
-The header's starting-scene selector sets a marker at beat 0. The scene-lane
-context menu offers Set Scene Here, Change Scene, Place Scene Patterns, and
+The scene-lane context menu (Set Scene Here at beat 0 sets the starting
+scene; the header's starting-scene selector was removed 2026-11-30) offers Set Scene Here, Change Scene, Place Scene Patterns, and
 Remove Scene. Scene drops set state only. Performed scene launches during
 arrangement recording still capture patterns as heard.
 

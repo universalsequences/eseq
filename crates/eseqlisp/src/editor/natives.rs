@@ -570,13 +570,15 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
         "patcher-key",
         "(patcher-key key)",
         "Run the patch editor command bound to a key against the patcher that just refused it. Returns whether a command applied.",
-        |args, _ctx| {
+        |args, ctx| {
             let Some(Value::String(key)) = args.first() else {
                 return Err("patcher-key expects a key string".to_string());
             };
-            Ok(Value::Bool(
-                crate::widget_render::patcher::run_focus_key_patcher_key(key),
-            ))
+            // A refusal nobody showed (a key the widget ran itself) is not this command's.
+            crate::widget_render::patcher::take_pending_patcher_command_notice();
+            let applied = crate::widget_render::patcher::run_focus_key_patcher_key(key);
+            show_patcher_command_notice(ctx);
+            Ok(Value::Bool(applied))
         },
     );
 
@@ -584,13 +586,15 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
         "patcher-command",
         "(patcher-command name)",
         "Run a named patch editor command against the patcher that last refused a key. Returns whether it applied.",
-        |args, _ctx| {
+        |args, ctx| {
             let Some(Value::String(name)) = args.first() else {
                 return Err("patcher-command expects a command name".to_string());
             };
-            Ok(Value::Bool(
-                crate::widget_render::patcher::run_focus_key_patcher_command(name),
-            ))
+            // A refusal nobody showed (a key the widget ran itself) is not this command's.
+            crate::widget_render::patcher::take_pending_patcher_command_notice();
+            let applied = crate::widget_render::patcher::run_focus_key_patcher_command(name);
+            show_patcher_command_notice(ctx);
+            Ok(Value::Bool(applied))
         },
     );
 
@@ -1769,8 +1773,8 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
 
     runtime.register_native_with_docs(
         "palette-prompt",
-        "(palette-prompt title &key placeholder on-submit actions)",
-        "Open the command palette as a text prompt titled `title` (the badge in the field). Enter with text calls `on-submit` with it; Enter on an empty field runs the highlighted entry of `actions`, a list of (dict :label \"…\" :on-select (lambda () …)). `placeholder` is shown in the empty field, e.g. the current name for a rename. Esc closes it. Example: (palette-prompt \"Rename\" :placeholder name :on-submit (lambda (text) (rename! text)) :actions (list (dict :label \"Restore Default Title\" :on-select reset!)))",
+        "(palette-prompt title &key placeholder on-submit actions choices submit-label)",
+        "Open the command palette as a text prompt titled `title` (the badge in the field). Enter with text calls `on-submit` with it; Enter on an empty field runs the highlighted entry of `actions`, a list of (dict :label \"…\" :on-select (lambda () …)). `placeholder` is shown in the empty field, e.g. the current name for a rename. With `choices`, a list of (dict :label \"…\" :value v) shown above the actions (an optional :swatch color draws a chip before the label), the highlighted row decides instead: Enter on a choice calls `on-submit` with the text (\"\" when empty) and that choice's value, Enter on an action runs it. `submit-label` (e.g. \"Save\") adds a first row with that label, the prompt's button: Enter or a click on it calls `on-submit` with the text, empty or not, and the actions run only from their own rows. Esc closes it. Example: (palette-prompt \"Rename\" :placeholder name :on-submit (lambda (text) (rename! text)) :actions (list (dict :label \"Restore Default Title\" :on-select reset!)))",
         |args, ctx| {
             let Some(Value::String(title)) = args.first() else {
                 return Err("palette-prompt expects a title string".to_string());
@@ -1780,6 +1784,8 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
                 placeholder: String::new(),
                 on_submit: Value::Nil,
                 actions: Vec::new(),
+                choices: Vec::new(),
+                submit_label: None,
             };
             let mut rest = args[1..].iter();
             while let Some(key) = rest.next() {
@@ -1799,7 +1805,25 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
                             prompt.actions.push((label, action));
                         }
                     }
-                    (Value::Keyword(key), Value::Nil) if key == "actions" => {}
+                    (Value::Keyword(key), Value::List(items)) if key == "choices" => {
+                        for item in items.iter() {
+                            let Value::Map(map) = &*item.borrow() else { continue };
+                            let label = match map.get("label").map(|v| v.borrow().clone()) {
+                                Some(Value::String(label)) => label,
+                                _ => continue,
+                            };
+                            let value = map.get("value").map(|v| v.borrow().clone()).unwrap_or(Value::Nil);
+                            let swatch = map
+                                .get("swatch")
+                                .and_then(|color| crate::theme::parse_color_value(&color.borrow()));
+                            prompt.choices.push(crate::runtime::PaletteChoice { label, value, swatch });
+                        }
+                    }
+                    (Value::Keyword(key), Value::String(label)) if key == "submit-label" => {
+                        prompt.submit_label = Some(label);
+                    }
+                    (Value::Keyword(key), Value::Nil)
+                        if key == "actions" || key == "choices" || key == "submit-label" => {}
                     (key, _) => return Err(format!("palette-prompt: unexpected argument {key:?}")),
                 }
             }
@@ -1956,7 +1980,9 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
          :remember \"stable-key\" to a split to restore its last user-resized ratio\n\
          when a later set-layout rebuilds that split. :gap sets the space between\n\
          a split's panes; on the root split it is also the margin to the window\n\
-         edges unless :outer-gap gives that margin separately.",
+         edges unless :outer-gap gives that margin separately. Add :flush true on\n\
+         a :buf pane to let that tile run through the outer gap to the window\n\
+         edges it touches while leaving other tiles inset.",
         |args, ctx| {
             let spec_val = args.first().ok_or("set-layout: expected spec argument")?;
             let spec = parse_layout_spec(spec_val).map_err(|e| format!("set-layout: {e}"))?;
@@ -3104,6 +3130,7 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
             tabs: Vec::new(),
             hide_status: false,
             borderless: false,
+            flush: false,
             border_width_px: 2.0,
             border_radius_px: 0.0,
             background_color: None,
@@ -3129,6 +3156,7 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
                 .ok_or("(:buf ...) requires a buffer name string")?;
             let mut hide_status = false;
             let mut borderless = false;
+            let mut flush = false;
             let mut border_width_px = 2.0f32;
             let mut border_radius_px = 0.0f32;
             let mut background_color = None;
@@ -3158,6 +3186,12 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
                                 Value::Bool(b) => borderless = *b,
                                 Value::Symbol(s) if s == "true" => borderless = true,
                                 Value::Symbol(s) if s == "false" => borderless = false,
+                                _ => {}
+                            },
+                            "flush" => match &*v {
+                                Value::Bool(b) => flush = *b,
+                                Value::Symbol(s) if s == "true" => flush = true,
+                                Value::Symbol(s) if s == "false" => flush = false,
                                 _ => {}
                             },
                             "border-radius" => {
@@ -3236,6 +3270,7 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
                 tabs,
                 hide_status,
                 borderless,
+                flush,
                 border_width_px,
                 border_radius_px,
                 background_color,
@@ -3344,5 +3379,12 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
             })
         }
         _ => Err("layout spec must be a string or list".into()),
+    }
+}
+
+/// A patcher command that refused says why, so its key is not a dead key.
+fn show_patcher_command_notice(ctx: &mut crate::runtime::NativeContext) {
+    if let Some(notice) = crate::widget_render::patcher::take_pending_patcher_command_notice() {
+        ctx.show_toast(notice, crate::host::ToastKind::Error);
     }
 }

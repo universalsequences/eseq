@@ -136,8 +136,8 @@
   :paint-margin 0.1
   :shader
   (sdf/layer
-    (sdf/fill (sdf/circle 0.86)
-      (material :color :mixer-control-bg))
+    (sdf/fill (sdf/rounded-rect 0.86 0.86 0.6)
+      (material :color :mixer-strip-bg))
     (sdf/fill (sdf/rounded-rect 0.46 0.09 0.04)
       (material :color :fg))))
 
@@ -273,6 +273,10 @@
           :height 0.82 :font-size 10 :h-align :center
           :color :fg :bg :transparent)))))
 
+(def fx-display-title (fx title)
+  (let ((display (get fx :display-name)))
+    (if (and display (not (= display ""))) display title)))
+
 ;; A folded effect panel's content: the enable dot and the fold button in
 ;; its double-height header, then the name down the strip. The whole strip
 ;; is the header: it selects (for delete, copy) and drags; the fold button
@@ -290,7 +294,7 @@
       (box :width :fill :height 1 :padding 0 :h-align :center :v-align :center
         (fx-collapse-button fx))
       (box :width 0.1 :height 0.25)
-      (fx-collapsed-title title))))
+      (fx-collapsed-title (fx-display-title fx title)))))
 
 (def fx-panel-header (title params fx)
   (box :width :fill :height 1 :padding 0 :v-align :center :h-align :start
@@ -301,7 +305,7 @@
     (h-stack :gap 0.5 :align :center :width :fill
       (fx-panel-header-leading-spacer)
       (ep/enabled-toggle (ep/enabled-param params) fx (fx-enabled-toggle-key fx))
-      (label title :v-align :center :font-size 11 :color :fg :bg :transparent)
+      (label (fx-display-title fx title) :v-align :center :font-size 11 :color :fg :bg :transparent)
       (if (pc/fx-has-modulators? fx)
         (ep/effect-mods-toggle-button fx)
         (box))

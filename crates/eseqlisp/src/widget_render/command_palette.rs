@@ -445,6 +445,17 @@ fn item_row(
         let tint = if selected { fg } else { fg.with_alpha(0.55) };
         prims.push(icon_primitive(rect, span.start - 0.3, FONT_SIZE, icon, tint, viewport));
         label_left += ICON_SLOT_COLS;
+    } else if let Some(swatch) = row.swatch {
+        // A square chip (in pixels) in the icon slot.
+        let side_px = (0.72 * viewport.cell_h).round();
+        let chip = Rect {
+            row: rect.row + (rect.height - side_px / viewport.cell_h.max(1.0)) * 0.5,
+            col: span.start + 0.2,
+            width: side_px / viewport.cell_w.max(1.0),
+            height: side_px / viewport.cell_h.max(1.0),
+        };
+        prims.push(rounded_rect_primitive(chip, swatch, 4.0, viewport));
+        label_left += ICON_SLOT_COLS;
     }
     // The title keeps its full width when it fits beside a short value; a
     // value takes the rest and is cut from the left, the title from the

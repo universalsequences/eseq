@@ -228,12 +228,10 @@ pub(super) fn node_display_input_slots(node: &PatchNode) -> Vec<usize> {
 /// argument indices.
 ///
 /// `node_display_label` alone is not enough: it stops at the last literal or
-/// inline slot, so a node whose trailing slots are all cabled (a two-cable
-/// `(- a b)`) renders as a bare `-`. Rebuilding that text sizes the node from
-/// the operator's documented arity — one input for `-` — and the second cable
-/// is dropped with no diagnostic. Every slot up to the highest one carrying
-/// anything, cables included, therefore gets an explicit token, `?` standing in
-/// for a cable.
+/// inline slot, so a node whose trailing slots are all cabled (such as a
+/// multi-cable n-ary or optional-arity operator) renders as a bare op name.
+/// Every slot up to the highest one carrying anything, cables included,
+/// therefore gets an explicit token, `?` standing in for a cable.
 ///
 /// `inbound_slots` is the set of argument indices this node has cables landing
 /// on.
@@ -273,7 +271,11 @@ fn editable_input_slots(node: &PatchNode, inbound_slots: &HashSet<usize>) -> Opt
                 Some(ArgValue::Literal(value)) if value != "<expr>" && value != MISSING_INPUT_SENTINEL
             )
     };
-    let highest_used = (1..node.args.len())
+    let max_slot = node
+        .args
+        .len()
+        .max(inbound_slots.iter().copied().max().map_or(0, |idx| idx + 1));
+    let highest_used = (1..max_slot)
         .filter(|idx| carries(*idx))
         .next_back()?;
     // A slot the label draws nothing for would leave a hole that shifts every

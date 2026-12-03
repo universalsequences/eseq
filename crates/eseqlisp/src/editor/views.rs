@@ -23,6 +23,16 @@ pub(super) struct StoredView {
     outer_gap: f32,
 }
 
+fn apply_remembered_ratios(node: &mut TileNode, remembered: &HashMap<String, f32>) {
+    if let TileNode::Split(split) = node {
+        if let Some(ratio) = split.remember_key.as_ref().and_then(|key| remembered.get(key)) {
+            split.ratio = *ratio;
+        }
+        apply_remembered_ratios(&mut split.a, remembered);
+        apply_remembered_ratios(&mut split.b, remembered);
+    }
+}
+
 impl Editor {
     /// Name of the view showing in the window.
     pub fn current_view(&self) -> &str {
@@ -78,6 +88,10 @@ impl Editor {
         let mut preferred = None;
         if let Some(stored) = self.stored_views.remove(&name) {
             self.tile_root.content = stored.content;
+            // A split with a remembered ratio is the same split in every
+            // view that has it (the sidebar's column): it comes back at the
+            // width it was last dragged to, in whichever view that was.
+            apply_remembered_ratios(&mut self.tile_root.content, &self.remembered_split_ratios);
             self.tile_outer_gap = stored.outer_gap;
             preferred = Some(stored.active_tile);
         } else if rebuild.is_none() {
@@ -289,6 +303,33 @@ mod tests {
         // A spec for a stashed view rebuilds it on the way in.
         eval(&mut editor, r#"(select-view "main") (select-view "viz" "*b*")"#);
         assert_eq!(shown_buffers(&editor), ["*b*"]);
+    }
+
+    /// A sidebar's column is in every view's tree under one `:remember` key:
+    /// dragged in one view, it is that wide in the others too.
+    #[test]
+    fn a_remembered_split_dragged_in_one_view_is_that_wide_in_the_others() {
+        let mut editor = editor();
+        let root = |editor: &Editor| match &editor.tile_root.content {
+            TileNode::Split(split) => (split.id, split.dir, split.ratio),
+            TileNode::Leaf(_) => panic!("a split"),
+        };
+        let drag_to = |editor: &mut Editor, col: f32| {
+            let (id, dir, _) = root(editor);
+            let whole = crate::layout::Rect { row: 0.0, col: 0.0, width: 100.0, height: 100.0 };
+            editor.update_tile_split_ratio(id, dir, whole, col, 0.0);
+        };
+        eval(&mut editor, r#"(select-view "one" (list :cols :remember "side" 0.2 "*c*" 0.8 "*a*"))"#);
+        drag_to(&mut editor, 30.0);
+        let one = root(&editor).2;
+        eval(&mut editor, r#"(select-view "two" (list :cols :remember "side" 0.2 "*c*" 0.8 "*b*"))"#);
+        assert_eq!(root(&editor).2, one, "a view built later starts at the dragged width");
+        drag_to(&mut editor, 45.0);
+        let two = root(&editor).2;
+        assert_ne!(two, one);
+        eval(&mut editor, r#"(select-view "one")"#);
+        assert_eq!(shown_buffers(&editor), ["*c*", "*a*"]);
+        assert_eq!(root(&editor).2, two, "the first view comes back at the width dragged in the second");
     }
 
     #[test]
@@ -818,5 +859,199 @@ mod tests {
         assert!(editor.delete_view("scratch").is_err());
         eval(&mut editor, r#"(select-view "main") (delete-view "scratch")"#);
         assert_eq!(editor.view_names(), ["main"]);
+    }
+
+    #[test]
+    fn resizing_near_a_tile_header_resizes_instead_of_dragging_the_tile() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+        editor.set_layout_cell_dimensions(9.0, 18.0);
+        editor.set_layout_viewport(80, 30);
+        editor.update_tile_rects(80, 30);
+        eval(
+            &mut editor,
+            r#"
+            (effect-buffer "*a*" (box :width 4 :height 4))
+            (effect-buffer "*b*" (box :width 4 :height 4))
+            (effect-buffer "*b-header*"
+              (h-stack :width :fill :height :fill
+                (tab :key "b-handle" :label "b" :width 12 :height 2
+                  :drag-type "tile" :drag-payload (dict :buffer "*b*"))))
+            (set-layout (list :rows :gap 1 0.5 "*a*" 0.5 "*b*"))
+            (set-buffer-header "*b*" "*b-header*" :rows 2)
+            "#,
+        );
+        editor.update_tile_rects(80, 30);
+        let _ = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, 80, 30);
+        let tile_id_of = |editor: &Editor, name: &str| {
+            let idx = editor.buffers.iter().position(|b| b.name == name).unwrap();
+            editor.tile_root.content.find_leaf_by_buffer_idx(idx).unwrap().id
+        };
+        let send = |editor: &mut Editor, kind: MouseEventKind, col: f32, row: f32| {
+            let event = MouseEvent { kind, column: col as u16, row: row as u16, modifiers: KeyModifiers::NONE };
+            editor.handle_tiled_mouse_precise(event, col, row, 0);
+        };
+        let b_id = tile_id_of(&editor, "*b*");
+        let b_header = editor.tile_rect(editor.tile_root.header_of(b_id).unwrap()).unwrap();
+        let initial_ratio = match &editor.tile_root.content {
+            crate::tile::TileNode::Split(split) => split.ratio,
+            _ => panic!("expected horizontal split"),
+        };
+
+        // Just inside the top edge of *b*'s header, where the resize cursor shows:
+        // dragging must resize the split rather than starting a tile header drag.
+        let edge_col = b_header.col + 4.0;
+        let edge_row = b_header.row + 0.05;
+        send(&mut editor, MouseEventKind::Moved, edge_col, edge_row);
+        assert_eq!(editor.widget_cursor(), crate::widget_render::WidgetCursor::NsResize);
+        send(&mut editor, MouseEventKind::Down(MouseButton::Left), edge_col, edge_row);
+        send(&mut editor, MouseEventKind::Drag(MouseButton::Left), edge_col, edge_row - 4.0);
+        assert!(editor.tile_drag_ghost_tab().is_none(), "resizing must not drag the tile header");
+        send(&mut editor, MouseEventKind::Up(MouseButton::Left), edge_col, edge_row - 4.0);
+
+        let resized_ratio = match &editor.tile_root.content {
+            crate::tile::TileNode::Split(split) => split.ratio,
+            _ => panic!("expected horizontal split"),
+        };
+        assert!(resized_ratio < initial_ratio - 0.05, "ratio should shrink: {initial_ratio} -> {resized_ratio}");
+        assert_eq!(shown_buffers(&editor), ["*a*", "*b*"], "tile order must remain unchanged");
+
+        // Truly on top of *b*'s header grab region: no resize cursor, and dragging moves *b*.
+        editor.update_tile_rects(80, 30);
+        let _ = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, 80, 30);
+        let a = editor.tile_rect(tile_id_of(&editor, "*a*")).unwrap();
+        let b_header = editor.tile_rect(editor.tile_root.header_of(b_id).unwrap()).unwrap();
+        let grab_col = b_header.col + 4.0;
+        let grab_row = b_header.row + b_header.height * 0.5;
+        send(&mut editor, MouseEventKind::Moved, grab_col, grab_row);
+        assert_ne!(editor.widget_cursor(), crate::widget_render::WidgetCursor::NsResize);
+        send(&mut editor, MouseEventKind::Down(MouseButton::Left), grab_col, grab_row);
+        send(&mut editor, MouseEventKind::Drag(MouseButton::Left), a.col + 2.0, a.row + a.height * 0.5);
+        assert!(editor.tile_drag_ghost_tab().is_some(), "header grab must start the move-panel flow");
+        send(&mut editor, MouseEventKind::Up(MouseButton::Left), a.col + 2.0, a.row + a.height * 0.5);
+        assert_eq!(shown_buffers(&editor), ["*b*", "*a*"], "*b* moved to *a*'s left");
+    }
+
+    #[test]
+    fn vertical_split_gap_and_edge_near_header_resizes_while_header_grab_moves() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+        editor.set_layout_cell_dimensions(9.0, 18.0);
+        editor.set_layout_viewport(80, 30);
+        editor.update_tile_rects(80, 30);
+        eval(
+            &mut editor,
+            r#"
+            (effect-buffer "*a*" (box :width 4 :height 4))
+            (effect-buffer "*b*" (box :width 4 :height 4))
+            (effect-buffer "*b-header*"
+              (h-stack :width :fill :height :fill
+                (tab :key "b-handle" :label "b" :width 12 :height 2
+                  :drag-type "tile" :drag-payload (dict :buffer "*b*"))))
+            (set-layout (list :cols :gap 1 0.5 "*a*" 0.5 "*b*"))
+            (set-buffer-header "*b*" "*b-header*" :rows 2)
+            "#,
+        );
+        editor.update_tile_rects(80, 30);
+        let _ = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, 80, 30);
+        let tile_id_of = |editor: &Editor, name: &str| {
+            let idx = editor.buffers.iter().position(|b| b.name == name).unwrap();
+            editor.tile_root.content.find_leaf_by_buffer_idx(idx).unwrap().id
+        };
+        let send = |editor: &mut Editor, kind: MouseEventKind, col: f32, row: f32| {
+            let event = MouseEvent { kind, column: col as u16, row: row as u16, modifiers: KeyModifiers::NONE };
+            editor.handle_tiled_mouse_precise(event, col, row, 0);
+        };
+        let a = editor.tile_rect(tile_id_of(&editor, "*a*")).unwrap();
+        let b_id = tile_id_of(&editor, "*b*");
+        let b = editor.tile_rect(b_id).unwrap();
+        let b_header = editor.tile_rect(editor.tile_root.header_of(b_id).unwrap()).unwrap();
+
+        // Center of the gap between *a* and *b* must show the resize cursor.
+        let gap_mid = (a.col + a.width + b.col) * 0.5;
+        send(&mut editor, MouseEventKind::Moved, gap_mid, b_header.row + 1.0);
+        assert_eq!(editor.widget_cursor(), crate::widget_render::WidgetCursor::EwResize);
+
+        // Just inside the left edge of *b*'s header where the resize cursor shows:
+        // dragging must resize the vertical split, not move *b*.
+        let edge_col = b_header.col + 0.05;
+        let edge_row = b_header.row + 1.0;
+        send(&mut editor, MouseEventKind::Moved, edge_col, edge_row);
+        assert_eq!(editor.widget_cursor(), crate::widget_render::WidgetCursor::EwResize);
+        send(&mut editor, MouseEventKind::Down(MouseButton::Left), edge_col, edge_row);
+        send(&mut editor, MouseEventKind::Drag(MouseButton::Left), edge_col + 10.0, edge_row);
+        assert!(editor.tile_drag_ghost_tab().is_none(), "resizing must not drag the tile header");
+        send(&mut editor, MouseEventKind::Up(MouseButton::Left), edge_col + 10.0, edge_row);
+        let resized_ratio = match &editor.tile_root.content {
+            crate::tile::TileNode::Split(split) => split.ratio,
+            _ => panic!("expected vertical split"),
+        };
+        assert!(resized_ratio > 0.55, "ratio should grow: {resized_ratio}");
+
+        // Truly on top of *b*'s header grab region: moves *b*.
+        editor.update_tile_rects(80, 30);
+        let _ = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, 80, 30);
+        let a = editor.tile_rect(tile_id_of(&editor, "*a*")).unwrap();
+        let b_header = editor.tile_rect(editor.tile_root.header_of(b_id).unwrap()).unwrap();
+        let grab_col = b_header.col + 4.0;
+        let grab_row = b_header.row + 1.0;
+        send(&mut editor, MouseEventKind::Moved, grab_col, grab_row);
+        assert_ne!(editor.widget_cursor(), crate::widget_render::WidgetCursor::EwResize);
+        send(&mut editor, MouseEventKind::Down(MouseButton::Left), grab_col, grab_row);
+        send(&mut editor, MouseEventKind::Drag(MouseButton::Left), a.col + 2.0, a.row + a.height * 0.5);
+        assert!(editor.tile_drag_ghost_tab().is_some());
+        send(&mut editor, MouseEventKind::Up(MouseButton::Left), a.col + 2.0, a.row + a.height * 0.5);
+        assert_eq!(shown_buffers(&editor), ["*b*", "*a*"]);
+    }
+
+    #[test]
+    fn fixed_non_resizable_split_above_header_does_not_steal_header_drag() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+        editor.set_layout_cell_dimensions(9.0, 18.0);
+        editor.set_layout_viewport(80, 30);
+        editor.update_tile_rects(80, 30);
+        eval(
+            &mut editor,
+            r#"
+            (effect-buffer "*strip*" (box :width 4 :height 2))
+            (effect-buffer "*a*" (box :width 4 :height 4))
+            (effect-buffer "*b*" (box :width 4 :height 4))
+            (effect-buffer "*a-header*"
+              (h-stack :width :fill :height :fill
+                (tab :key "a-handle" :label "a" :width 12 :height 2
+                  :drag-type "tile" :drag-payload (dict :buffer "*a*"))))
+            (set-layout
+              (list :rows :gap 0.3
+                0.05 (list :buf "*strip*" :borderless true :min-height 2 :max-height 2)
+                0.95 (list :cols :gap 1 0.5 "*a*" 0.5 "*b*")))
+            (set-buffer-header "*a*" "*a-header*" :rows 2)
+            "#,
+        );
+        editor.update_tile_rects(80, 30);
+        let _ = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, 80, 30);
+        let tile_id_of = |editor: &Editor, name: &str| {
+            let idx = editor.buffers.iter().position(|b| b.name == name).unwrap();
+            editor.tile_root.content.find_leaf_by_buffer_idx(idx).unwrap().id
+        };
+        let send = |editor: &mut Editor, kind: MouseEventKind, col: f32, row: f32| {
+            let event = MouseEvent { kind, column: col as u16, row: row as u16, modifiers: KeyModifiers::NONE };
+            editor.handle_tiled_mouse_precise(event, col, row, 0);
+        };
+        let a_id = tile_id_of(&editor, "*a*");
+        let a_header = editor.tile_rect(editor.tile_root.header_of(a_id).unwrap()).unwrap();
+        let b = editor.tile_rect(tile_id_of(&editor, "*b*")).unwrap();
+
+        // Top edge of *a*'s header directly under the fixed *strip* must not show
+        // a resize cursor and must still drag *a* when pulled onto *b*.
+        let top_col = a_header.col + 4.0;
+        let top_row = a_header.row + 0.05;
+        send(&mut editor, MouseEventKind::Moved, top_col, top_row);
+        assert_ne!(editor.widget_cursor(), crate::widget_render::WidgetCursor::NsResize);
+        send(&mut editor, MouseEventKind::Down(MouseButton::Left), top_col, top_row);
+        send(&mut editor, MouseEventKind::Drag(MouseButton::Left), b.col + b.width - 2.0, b.row + b.height * 0.5);
+        assert!(editor.tile_drag_ghost_tab().is_some(), "fixed strip must not block header drag");
+        send(&mut editor, MouseEventKind::Up(MouseButton::Left), b.col + b.width - 2.0, b.row + b.height * 0.5);
+        assert_eq!(shown_buffers(&editor), ["*strip*", "*b*", "*a*"]);
     }
 }

@@ -52,6 +52,7 @@
         ui-control-panel-small-s
         ui-control-panel-medium-s
         ui-control-block-full-s
+        ui-control-panel-full-wide-s
         ui-readout-block-small
         ui-readout-block-small-s
         ui-readout-block-small-wide-s
@@ -91,6 +92,7 @@
         ui-lego-xy-pad-s
         ui-lego-option
         ui-lego-option-s
+        ui-lego-option-sized-s
         ui-lego-micro-option-s
         ui-lego-micro-toggle-s
         ui-lego-micro-base-note-s
@@ -297,6 +299,11 @@
 
 (def ui-control-block-full-s (title accent section body)
   (ui-lego-surface-s title (ui-lego-full-h) accent section :instrument-group-bg body))
+
+;; Untitled full-height wide panel, for single-block instruments whose name
+;; the device header already shows.
+(def ui-control-panel-full-wide-s (section body)
+  (ui-lego-panel-width-s (ui-lego-wide-col-w) (ui-lego-full-h) section :instrument-group-bg body))
 
 (def ui-readout-block-small (title accent body)
   (ui-lego-plain-surface (ui-lego-small-h) :instrument-control-bg body))
@@ -805,6 +812,34 @@
               :on-change (eseq.effects.custom-ui-runtime/custom-ui-param-change-callback p)))))
       (label (str "missing: " name) :font-size 9 :color :red :bg :transparent))))
 
+;; Dropdown with caller-chosen box and type sizes, for sparse panels (a drum
+;; model selector next to three knobs) where the 0.78-cell ui-lego-option-s
+;; box reads as an afterthought. `height` is the dropdown box alone; the cell
+;; is that plus the title row.
+(def ui-lego-option-sized-s (section name title width height font-size label-font-size options accent)
+  (let ((p (eseq.effects.custom-ui-runtime/custom-ui-current-param name)))
+    (if p
+      (eseq.effects.custom-ui-runtime/custom-ui-param-mod-wrapper p (str "custom-ui-lego-option-mod-" (eseq.effects.custom-ui-runtime/custom-ui-scope-name) "-" name)
+        (subtree :key (str "custom-ui-lego-option-" (eseq.effects.custom-ui-runtime/custom-ui-scope-name) "-" name)
+          (v-stack :width width :height (+ height 0.72) :gap 0.12 :align :start
+            (label title :font-size label-font-size :v-align :center :width width :height 0.60 :color :dim :bg :transparent)
+            (dropdown :value-index (eseq.effects.custom-ui-runtime/custom-ui-param-binding p)
+              :value-index-offset (get p :min)
+              :options options
+              :bg-color :mixer-strip-selected-bg
+              :text-color accent
+              :chevron-color accent
+              :badge-color :dropdown-badge-bg
+              :border-color accent
+              :border-width 0.05
+              :plock-active (eseq.effects.custom-ui-runtime/custom-ui-param-plock-active-prop p)
+              :plock-color-r (eseq.effects.param-controls/param-plock-color-r)
+              :plock-color-g (eseq.effects.param-controls/param-plock-color-g)
+              :plock-color-b (eseq.effects.param-controls/param-plock-color-b)
+              :width width :height height :font-size font-size
+              :on-change (eseq.effects.custom-ui-runtime/custom-ui-param-change-callback-s section p)))))
+      (label (str "missing: " name) :font-size 9 :color :red :bg :transparent))))
+
 (def ui-lego-base-note (width accent)
   (let ((p (eseq.effects.custom-ui-runtime/custom-ui-current-base-note-param)))
     (if p
@@ -1283,8 +1318,9 @@
     (if p
       ;; the value is read concretely, so it must be part of the subtree key
       ;; for the chip to rebuild when the param changes
-      (let ((idx (round (- (eseq.effects.custom-ui-runtime/custom-ui-param-value p) (get p :min))))
-            (n (length labels)))
+      (let ((n (len labels))
+            (idx (max 0 (min (- (len labels) 1)
+                        (round (- (eseq.effects.custom-ui-runtime/custom-ui-param-value p) (get p :min)))))))
         (subtree :key (str "custom-ui-lego-chip-cycle-" (eseq.effects.custom-ui-runtime/custom-ui-scope-name) "-" name "-" idx)
           (box :width width :height 1.18 :v-align :end
             (button (nth labels idx)

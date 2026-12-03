@@ -33,6 +33,8 @@ pub(crate) struct GraphNodeContext {
     params: HashMap<String, f64>,
     /// Author-defined state cells (`node-state`/`node-set!`) beyond engine `energy`.
     state: HashMap<String, f64>,
+    /// Persistent state writes performed during this `:update` evaluation.
+    state_writes: Vec<(String, f64)>,
     /// The payload that arrived this boundary (`node-input-event`), if any (Ext 1).
     input_event: Option<crate::graph::GraphPayload>,
     dampen_incoming: Option<f64>,
@@ -46,10 +48,31 @@ pub(in crate::lisp_host) struct CompiledGraphUpdate {
 }
 
 impl ScratchControlRuntime {
-    fn graph_update_callback(&mut self, id: u64, source: &str) -> Result<EValue, String> {
-        if let Some(compiled) = self.graph_updates.get(&id) {
+    fn graph_update_callback(
+        &mut self,
+        manifest: &crate::graph::GraphManifest,
+        source: &str,
+    ) -> Result<EValue, String> {
+        if let Some(compiled) = self.graph_updates.get(&manifest.id) {
             if compiled.source == source {
                 return Ok(compiled.callback.clone());
+            }
+        }
+        if !manifest.requires.is_empty() {
+            // A missing module fails once, not on every node evaluation of
+            // every boundary: the failure stands until the sequencer is
+            // published again or its `:requires` changes.
+            if let Some((requires, error)) = self.graph_require_failures.get(&manifest.id) {
+                if *requires == manifest.requires {
+                    return Err(error.clone());
+                }
+            }
+            if let Err(error) =
+                self.import_required_modules(&manifest.name, manifest.id, &manifest.requires)
+            {
+                self.graph_require_failures
+                    .insert(manifest.id, (manifest.requires.clone(), error.clone()));
+                return Err(error);
             }
         }
 
@@ -62,7 +85,7 @@ impl ScratchControlRuntime {
         match callback {
             EValue::Closure(_, _) | EValue::NativeFunction(_) => {
                 self.graph_updates.insert(
-                    id,
+                    manifest.id,
                     CompiledGraphUpdate {
                         source: source.to_string(),
                         callback: callback.clone(),
@@ -109,7 +132,7 @@ impl ScratchControlRuntime {
                 ..crate::graph::NodeFire::default()
             });
         };
-        let callback = self.graph_update_callback(manifest.id, source)?;
+        let callback = self.graph_update_callback(manifest, source)?;
         {
             let mut ctx = self
                 .graph_node
@@ -124,7 +147,8 @@ impl ScratchControlRuntime {
                 resolution: eval.resolution,
                 delay_steps: eval.delay_steps,
                 params,
-                state: HashMap::new(),
+                state: eval.state.clone(),
+                state_writes: Vec::new(),
                 input_event: eval.input_event,
                 dampen_incoming: None,
                 recover_incoming: None,
@@ -144,11 +168,13 @@ impl ScratchControlRuntime {
         let mut dampen_incoming = None;
         let mut recover_incoming = None;
         let mut reset_graph_state = false;
+        let mut state_writes = Vec::new();
         if let Ok(mut ctx) = self.graph_node.lock() {
             if let Some(ctx) = ctx.take() {
                 dampen_incoming = ctx.dampen_incoming;
                 recover_incoming = ctx.recover_incoming;
                 reset_graph_state = ctx.reset_graph_state;
+                state_writes = ctx.state_writes;
             }
         }
         let fired = matches!(&result, Ok(Some(v)) if evalue_is_truthy(v));
@@ -163,6 +189,7 @@ impl ScratchControlRuntime {
             reset_graph_state,
             dampen_incoming,
             recover_incoming,
+            state_writes,
         })
     }
 }
@@ -191,6 +218,22 @@ fn parse_emit_spec(value: &EValue) -> Option<crate::graph::EmitSpec> {
             _ => None,
         })
     };
+    let lock = map
+        .get("lock")
+        .map(|cell| {
+            let v = cell.borrow();
+            !matches!(&*v, EValue::Bool(false) | EValue::Nil)
+                && !matches!(&*v, EValue::Number(n) if *n == 0.0)
+        })
+        .unwrap_or(false);
+    let named_params = map
+        .get("params")
+        .and_then(|cell| super::sequencer_natives::parse_seq_emit_named_params(&cell.borrow()).ok())
+        .unwrap_or_default();
+    let lock_targets = map
+        .get("targets")
+        .and_then(|cell| parse_graph_lock_targets(&cell.borrow()).ok())
+        .unwrap_or_default();
     Some(crate::graph::EmitSpec {
         note: field("note"),
         velocity: field("vel"),
@@ -204,7 +247,50 @@ fn parse_emit_spec(value: &EValue) -> Option<crate::graph::EmitSpec> {
         swing: map
             .get("swing")
             .and_then(|cell| graph_parse_swing_spec(&cell.borrow()).ok()),
+        aux: [field("aux0"), field("aux1"), field("aux2"), field("aux3")],
+        lock,
+        named_params,
+        lock_targets,
     })
+}
+
+fn parse_graph_lock_targets(
+    value: &EValue,
+) -> Result<Vec<(usize, crate::process::ParamRef, f32)>, String> {
+    let items = match value {
+        EValue::Nil => return Ok(Vec::new()),
+        EValue::List(items) => items,
+        _ => {
+            return Err(
+                "emit :targets expects a list of (track label value) lists".to_string(),
+            );
+        }
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items {
+        let EValue::List(tuple) = &*entry.borrow() else {
+            return Err("emit :targets entry must be a (track label value) list".to_string());
+        };
+        if tuple.len() != 3 {
+            return Err("emit :targets entry must have 3 elements: (track label value)".to_string());
+        }
+        let track = match &*tuple[0].borrow() {
+            EValue::Number(n) if n.is_finite() && *n >= 0.0 => n.round() as usize,
+            _ => return Err("emit :targets track must be a non-negative track index".to_string()),
+        };
+        let label = match &*tuple[1].borrow() {
+            EValue::String(s) | EValue::Symbol(s) | EValue::Keyword(s) => s.clone(),
+            _ => return Err("emit :targets param label must be a string".to_string()),
+        };
+        let param_ref = crate::process::ParamRef::parse(&label)
+            .map_err(|error| format!("emit :targets {error}"))?;
+        let val = match &*tuple[2].borrow() {
+            EValue::Number(n) if n.is_finite() => *n as f32,
+            _ => return Err(format!("emit :targets value for \"{label}\" must be a number")),
+        };
+        out.push((track, param_ref, val));
+    }
+    Ok(out)
 }
 
 pub(in crate::lisp_host) fn build_graph_emit_value(args: &[EValue]) -> Result<EValue, String> {
@@ -222,13 +308,20 @@ pub(in crate::lisp_host) fn build_graph_emit_value(args: &[EValue]) -> Result<EV
             "vel" | "velocity" => "vel",
             "dur" | "duration" => "dur",
             "swing" => "swing",
+            "aux0" => "aux0",
+            "aux1" => "aux1",
+            "aux2" => "aux2",
+            "aux3" => "aux3",
+            "lock" => "lock",
+            "params" => "params",
+            "targets" => "targets",
             other => return Err(format!("emit: unknown field :{other}")),
         };
         let value = args
             .get(i + 1)
             .ok_or_else(|| format!("emit field :{key} expects a value"))?;
         match field {
-            "note" | "vel" => {
+            "note" | "vel" | "aux0" | "aux1" | "aux2" | "aux3" => {
                 let EValue::Number(value) = value else {
                     return Err(format!("emit field :{key} expects a number"));
                 };
@@ -251,6 +344,26 @@ pub(in crate::lisp_host) fn build_graph_emit_value(args: &[EValue]) -> Result<EV
             "swing" => {
                 graph_parse_swing_spec(value)
                     .map_err(|error| format!("emit field :swing {error}"))?;
+                map.insert(
+                    field.to_string(),
+                    std::rc::Rc::new(std::cell::RefCell::new(value.clone())),
+                );
+            }
+            "lock" => {
+                map.insert(
+                    field.to_string(),
+                    std::rc::Rc::new(std::cell::RefCell::new(value.clone())),
+                );
+            }
+            "params" => {
+                super::sequencer_natives::parse_seq_emit_named_params(value)?;
+                map.insert(
+                    field.to_string(),
+                    std::rc::Rc::new(std::cell::RefCell::new(value.clone())),
+                );
+            }
+            "targets" => {
+                parse_graph_lock_targets(value)?;
                 map.insert(
                     field.to_string(),
                     std::rc::Rc::new(std::cell::RefCell::new(value.clone())),
@@ -414,7 +527,8 @@ pub(in crate::lisp_host) fn register_graph_node_natives(
             let mut guard = gn.lock().map_err(|_| "graph node context".to_string())?;
             let ctx = guard.as_mut().ok_or("node-set! called outside :update")?;
             if key != "energy" {
-                ctx.state.insert(key, value);
+                ctx.state.insert(key.clone(), value);
+                ctx.state_writes.push((key, value));
             }
             Ok(EValue::Number(value))
         },
@@ -528,9 +642,69 @@ pub(in crate::lisp_host) fn register_graph_node_natives(
             let mut guard = gn.lock().map_err(|_| "graph node context".to_string())?;
             let ctx = guard.as_mut().ok_or("set-state! called outside :update")?;
             if key != "energy" {
-                ctx.state.insert(key, value);
+                ctx.state.insert(key.clone(), value);
+                ctx.state_writes.push((key, value));
             }
             Ok(EValue::Number(value))
+        },
+    );
+
+    let gn = Arc::clone(&graph_node);
+    runtime.register_native_with_docs(
+        "get-state",
+        "(get-state :key [default])",
+        "Read a persistent author state cell of this node (default 0.0 when unset).",
+        move |args, _ctx| {
+            let key = ctx_key(args.first()).ok_or("get-state expects (get-state :key [default])")?;
+            let default = match args.get(1) {
+                Some(EValue::Number(n)) => *n,
+                _ => 0.0,
+            };
+            let guard = gn.lock().map_err(|_| "graph node context".to_string())?;
+            let ctx = guard.as_ref().ok_or("get-state called outside :update")?;
+            let value = if key == "energy" {
+                ctx.energy
+            } else {
+                ctx.state.get(&key).copied().unwrap_or(default)
+            };
+            Ok(EValue::Number(value))
+        },
+    );
+
+    let gn = Arc::clone(&graph_node);
+    runtime.register_native_with_docs(
+        "in-aux",
+        "(in-aux index [default])",
+        "Read carried scalar channel 0..3 of the event arriving this boundary.",
+        move |args, _ctx| {
+            let Some(EValue::Number(idx)) = args.first() else {
+                return Err("in-aux expects an index 0..3".to_string());
+            };
+            let idx = *idx as usize;
+            if idx >= 4 {
+                return Err("in-aux index must be in 0..3".to_string());
+            }
+            let fallback = match args.get(1) {
+                Some(EValue::Number(n)) => *n,
+                _ => crate::graph::GraphPayload::default().aux[idx] as f64,
+            };
+            let guard = gn.lock().map_err(|_| "graph node context".to_string())?;
+            let ctx = guard.as_ref().ok_or("in-aux called outside :update")?;
+            Ok(EValue::Number(
+                ctx.input_event.map(|p| p.aux[idx] as f64).unwrap_or(fallback),
+            ))
+        },
+    );
+
+    let gn = Arc::clone(&graph_node);
+    runtime.register_native_with_docs(
+        "beat",
+        "(beat)",
+        "Musical position of this node's evaluation boundary in quarter-note beats.",
+        move |_args, _ctx| {
+            let guard = gn.lock().map_err(|_| "graph node context".to_string())?;
+            let ctx = guard.as_ref().ok_or("beat called outside :update")?;
+            Ok(EValue::Number(ctx.beat))
         },
     );
 
@@ -694,15 +868,15 @@ pub(in crate::lisp_host) fn register_graph_node_natives(
 
     runtime.register_native_with_docs(
         "emit",
-        "(emit :note n :vel v :dur d :swing s)",
-        "Fire this node with a shaped event. Each named field overrides the emitted and \
-         propagated payload; unnamed fields relay the incoming event verbatim. Returning \
-         it from `:update` is the fire decision (truthy).",
+        "(emit :note n :vel v :dur d :swing s :aux0 a0 :aux1 a1 :aux2 a2 :aux3 a3 :lock bool :params (list label value ...))",
+        "Fire this node with a shaped event or parameter lock. Each named field overrides \
+         the emitted and propagated payload; unnamed fields relay the incoming event verbatim. \
+         With `:lock true`, emits a trigless + hit-window parameter lock instead of a note.",
         move |args, _ctx| build_graph_emit_value(&args),
     );
 }
 
-/// Build the `{note, vel}` Map an `:update` sees for an arrived payload, or nil.
+/// Build the `{note, vel, dur, aux0..aux3}` Map an `:update` sees for an arrived payload, or nil.
 fn payload_to_event(payload: Option<crate::graph::GraphPayload>) -> EValue {
     match payload {
         Some(payload) => {
@@ -723,6 +897,14 @@ fn payload_to_event(payload: Option<crate::graph::GraphPayload>) -> EValue {
                     payload.duration_beats as f64,
                 ))),
             );
+            for i in 0..4 {
+                map.insert(
+                    format!("aux{i}"),
+                    std::rc::Rc::new(std::cell::RefCell::new(EValue::Number(
+                        payload.aux[i] as f64,
+                    ))),
+                );
+            }
             EValue::Map(map)
         }
         None => EValue::Nil,

@@ -641,6 +641,7 @@ impl Editor {
             return false;
         }
         let gen_before = crate::widget_render::widget_state_generation();
+        let layout_gen_before = crate::widget_render::widget_layout_state_generation();
         let widget_event = map_key_event(
             &node,
             WidgetKeyEvent {
@@ -656,8 +657,10 @@ impl Editor {
             return false;
         }
         let _ = self.apply_widget_output(output);
-        if crate::widget_render::widget_state_generation() != gen_before {
+        if crate::widget_render::widget_layout_state_generation() != layout_gen_before {
             self.runtime.invalidate_layout_deferred();
+            self.mark_needs_redraw();
+        } else if crate::widget_render::widget_state_generation() != gen_before {
             self.mark_needs_redraw();
         }
         true
@@ -782,15 +785,19 @@ impl Editor {
     /// Notification reads interaction state without writing it, so it does not
     /// open a second undo step.
     pub fn notify_patcher_semantic_change(&mut self, path: &std::path::Path) -> bool {
-        let Some(layout) = self.runtime.current_layout.clone() else {
-            return false;
-        };
-        let mut patchers = Vec::new();
-        collect_patcher_nodes(&layout, &mut patchers);
-        let Some(node) = patchers
-            .into_iter()
-            .find(|node| patcher_node_path(node).is_some_and(|node_path| node_path == path))
-        else {
+        let mut target = None;
+        for layout in self.visible_widget_layouts() {
+            let mut patchers = Vec::new();
+            collect_patcher_nodes(&layout, &mut patchers);
+            if let Some(node) = patchers
+                .into_iter()
+                .find(|node| patcher_node_path(node).is_some_and(|node_path| node_path == path))
+            {
+                target = Some(node);
+                break;
+            }
+        }
+        let Some(node) = target else {
             return false;
         };
         let output = handle_event(
@@ -800,6 +807,28 @@ impl Editor {
         self.apply_widget_output(output);
         self.mark_needs_redraw();
         true
+    }
+
+    /// Find a visible patcher widget — in `buffer_name` when named, otherwise
+    /// across all visible tiles — returning its source path and `LayoutNode`.
+    pub fn find_visible_patcher_node(
+        &self,
+        buffer_name: Option<&str>,
+    ) -> Option<(std::path::PathBuf, LayoutNode)> {
+        let layouts: Vec<std::sync::Arc<LayoutNode>> = match buffer_name {
+            Some(name) => self.layout_for_buffer_named(name).into_iter().collect(),
+            None => self.visible_widget_layouts(),
+        };
+        for layout in layouts {
+            let mut patchers = Vec::new();
+            collect_patcher_nodes(&layout, &mut patchers);
+            for node in patchers {
+                if let Some(path) = patcher_node_path(&node) {
+                    return Some((path.to_path_buf(), node));
+                }
+            }
+        }
+        None
     }
 
     /// Snapshot the latest visible revision after a deferred patch notification.
@@ -825,6 +854,7 @@ impl Editor {
     /// widget produced. Returns whether the widget consumed the key.
     fn forward_key_to_widget(&mut self, node: &LayoutNode, key: KeyEvent) -> bool {
         let gen_before = crate::widget_render::widget_state_generation();
+        let layout_gen_before = crate::widget_render::widget_layout_state_generation();
         let widget_event = map_key_event(
             node,
             WidgetKeyEvent {
@@ -838,8 +868,10 @@ impl Editor {
             return false;
         }
         let _ = self.apply_widget_output(output);
-        if crate::widget_render::widget_state_generation() != gen_before {
+        if crate::widget_render::widget_layout_state_generation() != layout_gen_before {
             self.runtime.invalidate_layout_deferred();
+            self.mark_needs_redraw();
+        } else if crate::widget_render::widget_state_generation() != gen_before {
             self.mark_needs_redraw();
         }
         true
@@ -903,7 +935,7 @@ impl Editor {
         })
     }
 
-    fn focused_widget_captures_text_input(&self) -> bool {
+    pub fn focused_widget_captures_text_input(&self) -> bool {
         self.focused_widget_node()
             .is_some_and(|node| node_captures_text_input(&node))
     }

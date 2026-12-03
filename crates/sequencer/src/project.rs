@@ -133,7 +133,21 @@ pub use crate::groove::{
 //       and the arrangement's `audio_lanes`/`audio_sources` naming files in
 //       the user-data audio store. Older files have neither. Older builds
 //       cannot parse the track kind, so they refuse the file.
-const PROJECT_FILE_VERSION: u32 = 21;
+//  22 - view-independent active sound (docs/track-sound-binding-spec.md
+//       §2.10): `track_sounds` is the sound every lane's mirror loads with,
+//       in either view. Older files kept it dormant outside the arrangement
+//       view, usually as a stock fork made when the track was added, while
+//       Session edits went to the scene cells. The loader points each
+//       track's sound at its current scene's resolving pattern
+//       (`ProjectScenes::adopt_effective_pattern_sounds`) so those projects
+//       open sounding as they did; bare lanes keep their saved track sound.
+//       Older builds would read the shared sound as dormant again, so they
+//       refuse the file.
+const PROJECT_FILE_VERSION: u32 = 22;
+
+/// The first file version whose `track_sounds` is the lane's loaded sound in
+/// either view (version history entry 22).
+pub const ACTIVE_TRACK_SOUND_VERSION: u32 = 22;
 
 /// The first file version whose rack slots and scenes carry the scene-owned
 /// swap state (version history entry 18).
@@ -150,6 +164,10 @@ pub struct ProjectSoundPreset {
     /// target track's settings alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<ProjectSoundVoice>,
+    /// Pre-instrument sequencer devices attached to this Sound/Rack
+    /// (`docs/sequencer-devices-spec.md`). Absent when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sequencers: Vec<ProjectSequencerSlot>,
 }
 
 /// The device-shaped track params a Sound carries: how the track voices a
@@ -1294,6 +1312,10 @@ pub struct ProjectMacro {
     pub kind: ProjectMacroKind,
     #[serde(default)]
     pub mappings: Vec<ProjectMacroMapping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_instance_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_slot: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1371,6 +1393,8 @@ impl From<&Macro> for ProjectMacro {
                 .filter(|_| matches!(value.kind, MacroKind::Mapped))
                 .map(ProjectMacroMapping::from)
                 .collect(),
+            owner_instance_id: value.owner_instance_id,
+            scene_slot: value.scene_slot.clone(),
         }
     }
 }
@@ -1390,6 +1414,8 @@ impl TryFrom<ProjectMacro> for Macro {
         let mut macro_definition = Macro::new(value.id, value.name, kind);
         macro_definition.key = key;
         macro_definition.value = value.value.clamp(0.0, 1.0);
+        macro_definition.owner_instance_id = value.owner_instance_id;
+        macro_definition.scene_slot = value.scene_slot.filter(|slot| !slot.trim().is_empty());
         macro_definition.mappings = value
             .mappings
             .into_iter()
@@ -2531,6 +2557,13 @@ pub struct ProjectPattern {
     pub effect_slots: Vec<Vec<ProjectEffectSlot>>,
     #[serde(default, serialize_with = "lane_table::serialize", deserialize_with = "lane_table::deserialize")]
     pub midi_fx_slots: Vec<Vec<ProjectEffectSlot>>,
+    #[serde(
+        default,
+        skip_serializing_if = "sequencer_slots_are_empty",
+        serialize_with = "lane_table::serialize",
+        deserialize_with = "lane_table::deserialize"
+    )]
+    pub sequencer_slots: Vec<Vec<ProjectSequencerSlot>>,
     #[serde(serialize_with = "lane_table::serialize", deserialize_with = "lane_table::deserialize")]
     pub instrument_slots: Vec<ProjectEffectSlot>,
     pub instrument_base_note_offsets: Vec<f32>,
@@ -2806,6 +2839,76 @@ pub enum ProjectRackMacroTarget {
         param: String,
         param_index: usize,
     },
+    SequencerParam {
+        seq_slot: usize,
+        param: String,
+        param_index: usize,
+    },
+}
+
+fn default_sequencer_slot_enabled() -> bool {
+    true
+}
+
+fn sequencer_slots_are_empty(lanes: &[Vec<ProjectSequencerSlot>]) -> bool {
+    lanes.iter().all(Vec::is_empty)
+}
+
+/// Persisted pre-instrument sequencer slot (`docs/sequencer-devices-spec.md`).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProjectSequencerSlot {
+    pub kind: crate::sequencer::SequencerDeviceKind,
+    #[serde(default)]
+    pub mode: crate::sequencer::SequencerChainMode,
+    #[serde(default)]
+    pub quantize: crate::sequencer::SequencerPitchQuantize,
+    #[serde(default)]
+    pub reset_mode: crate::sequencer::SequencerResetMode,
+    #[serde(default = "default_sequencer_slot_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_routes: Vec<crate::sequencer::SequencerOutputRoute>,
+    pub params: ProjectEffectSlot,
+}
+
+impl From<&crate::sequencer::SequencerSlotSnapshot> for ProjectSequencerSlot {
+    fn from(slot: &crate::sequencer::SequencerSlotSnapshot) -> Self {
+        Self {
+            kind: slot.kind.clone(),
+            mode: slot.mode,
+            quantize: slot.quantize,
+            reset_mode: slot.reset_mode,
+            enabled: slot.enabled,
+            output_routes: slot.output_routes.clone(),
+            params: ProjectEffectSlot::from(&slot.params),
+        }
+    }
+}
+
+impl ProjectSequencerSlot {
+    /// Convert to a runtime slot snapshot before its compiled descriptor is
+    /// hydrated by the app loader (preserves persisted routes and params).
+    pub fn into_snapshot_placeholder(self) -> crate::sequencer::SequencerSlotSnapshot {
+        let descriptor = crate::effects::EffectDescriptor::from_lisp_manifest(
+            self.kind.display_name(),
+            &[],
+            0,
+            0,
+            None,
+        );
+        let params = self.params.into_snapshot_with_node_id(0);
+        crate::sequencer::SequencerSlotSnapshot {
+            id: crate::sequencer::next_sequencer_slot_id(),
+            kind: self.kind,
+            mode: self.mode,
+            quantize: self.quantize,
+            reset_mode: self.reset_mode,
+            enabled: self.enabled,
+            output_routes: self.output_routes,
+            params,
+            descriptor,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -2948,6 +3051,7 @@ impl ProjectPattern {
             track_params,
             effect_slots,
             midi_fx_slots,
+            sequencer_slots,
             instrument_slots,
             instrument_base_note_offsets,
             track_sound_states,
@@ -2996,6 +3100,7 @@ impl ProjectPattern {
             track_params,
             effect_slots,
             midi_fx_slots,
+            sequencer_slots,
             instrument_slots,
             instrument_base_note_offsets,
             track_sound_states,
@@ -3050,6 +3155,7 @@ impl ProjectPattern {
             track_params,
             effect_slots,
             midi_fx_slots,
+            sequencer_slots,
             instrument_slots,
             instrument_base_note_offsets,
             track_sound_states,
@@ -3098,6 +3204,7 @@ impl ProjectPattern {
             track_params,
             effect_slots,
             midi_fx_slots,
+            sequencer_slots,
             instrument_slots,
             instrument_base_note_offsets,
             track_sound_states,
@@ -3155,6 +3262,11 @@ impl ProjectPattern {
                 .midi_fx_slots
                 .iter()
                 .map(|slots| slots.iter().map(ProjectEffectSlot::from).collect())
+                .collect(),
+            sequencer_slots: snapshot
+                .sequencer_slots
+                .iter()
+                .map(|slots| slots.iter().map(ProjectSequencerSlot::from).collect())
                 .collect(),
             instrument_slots: snapshot
                 .instrument_slots
@@ -3522,7 +3634,8 @@ impl From<&EffectSlotSnapshot> for ProjectEffectSlot {
             // host-managed references from the live node registries here so
             // their latest IR/table selections reach every persistence path.
             // Keep the snapshot value as a fallback for decoded/offline data.
-            ir: crate::effects::conv_reverb::ir_ref_for(value.node_id as i32)
+            ir: crate::effects::converb::ir_ref_for(value.node_id as i32)
+                .or_else(|| crate::effects::conv_reverb::ir_ref_for(value.node_id as i32))
                 .or_else(|| value.ir.clone()),
             table: crate::effects::filter_table::persisted_table_ref_for(value.node_id as i32)
                 .or_else(|| value.table.clone()),
@@ -3758,6 +3871,15 @@ impl From<crate::sequencer::RackMacroTarget> for ProjectRackMacroTarget {
                 param,
                 param_index,
             },
+            crate::sequencer::RackMacroTarget::SequencerParam {
+                seq_slot,
+                param,
+                param_index,
+            } => Self::SequencerParam {
+                seq_slot,
+                param,
+                param_index,
+            },
         }
     }
 }
@@ -3782,6 +3904,15 @@ impl From<ProjectRackMacroTarget> for crate::sequencer::RackMacroTarget {
             } => Self::SlotEffectParam {
                 slot,
                 effect_slot,
+                param,
+                param_index,
+            },
+            ProjectRackMacroTarget::SequencerParam {
+                seq_slot,
+                param,
+                param_index,
+            } => Self::SequencerParam {
+                seq_slot,
                 param,
                 param_index,
             },
@@ -4122,6 +4253,51 @@ pub fn save_kit_preset(name: &str, kit: &ProjectKitPreset) -> std::io::Result<Pa
     })?;
     std::fs::write(&path, json)?;
     Ok(path)
+}
+
+/// Renames a saved Sound or kit of the user's own: its file and the name
+/// inside it. Factory files, and a name another file already has, are
+/// refused. Returns the new path.
+pub fn rename_user_preset(path: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let refuse = |kind, message: String| Err(std::io::Error::new(kind, message));
+    let name = name.trim();
+    if name.is_empty() {
+        return refuse(std::io::ErrorKind::InvalidInput, "A name is needed".to_string());
+    }
+    let paths = crate::app_paths::app_paths();
+    let parent = path.parent().unwrap_or(Path::new(""));
+    if parent != paths.sounds_dir() && parent != paths.user_kits_dir() {
+        return refuse(
+            std::io::ErrorKind::PermissionDenied,
+            "Factory Sounds and kits cannot be renamed".to_string(),
+        );
+    }
+    rename_preset_file(path, name)
+}
+
+/// [`rename_user_preset`] without the check that the file is the user's.
+fn rename_preset_file(path: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let refuse = |kind, message: String| Err(std::io::Error::new(kind, message));
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or("sound");
+    let target = parent.join(format!("{}.{extension}", sanitize_project_name(name)));
+    if target != path && target.exists() {
+        return refuse(std::io::ErrorKind::AlreadyExists, format!("'{name}' already exists"));
+    }
+    let mut json: serde_json::Value = read_kit_json(path)?;
+    match json.get_mut("metadata").and_then(|metadata| metadata.as_object_mut()) {
+        Some(metadata) => {
+            metadata.insert("name".to_string(), serde_json::Value::String(name.to_string()));
+        }
+        None => {
+            return refuse(std::io::ErrorKind::InvalidData, format!("{} has no metadata", path.display()));
+        }
+    }
+    std::fs::write(&target, json.to_string())?;
+    if target != path {
+        std::fs::remove_file(path)?;
+    }
+    Ok(target)
 }
 
 pub fn load_kit_preset(path: &Path) -> std::io::Result<ProjectKitPreset> {
@@ -5023,6 +5199,25 @@ mod tests {
     /// the user tier. Factory entries lead, a missing factory dir is empty,
     /// the user dir is created, and foreign extensions are ignored.
     #[test]
+    fn renaming_a_preset_moves_the_file_and_the_name_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("Bass.sound");
+        std::fs::write(&old, r#"{"version":1,"metadata":{"name":"Bass","tags":["x"]},"track":{}}"#).unwrap();
+        std::fs::write(dir.path().join("Taken.sound"), "{}").unwrap();
+
+        let taken = rename_preset_file(&old, "Taken").unwrap_err();
+        assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(old.exists(), "a refused rename leaves the file");
+
+        let new = rename_preset_file(&old, "Sub Bass").unwrap();
+        assert_eq!(new, dir.path().join(format!("{}.sound", sanitize_project_name("Sub Bass"))));
+        assert!(!old.exists());
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&new).unwrap()).unwrap();
+        assert_eq!(json["metadata"]["name"], "Sub Bass");
+        assert_eq!(json["metadata"]["tags"][0], "x", "the rest of the file is kept");
+    }
+
+    #[test]
     fn factory_and_user_presets_merge_factory_first() {
         let root = tempfile::tempdir().expect("tempdir");
         let factory = root.path().join("factory-sounds");
@@ -5435,6 +5630,7 @@ mod tests {
                 ],
                 effect_slots: vec![vec![], vec![]],
                 midi_fx_slots: vec![vec![], vec![]],
+                sequencer_slots: vec![vec![], vec![]],
                 instrument_slots: vec![
                     ProjectEffectSlot {
                         num_params: 2,
@@ -7383,6 +7579,8 @@ mod tests {
             name: "Push".to_string(),
             value: 0.75,
             kind: ProjectMacroKind::Mapped,
+            owner_instance_id: None,
+            scene_slot: None,
             mappings: vec![
                 ProjectMacroMapping {
                     scope: ProjectParamScope::Track(1),
@@ -8408,6 +8606,7 @@ mod tests {
                 }],
             },
             voice: None,
+            sequencers: Vec::new(),
         };
         let json = serde_json::to_string(&sound).expect("serialize Sound preset");
         let restored: ProjectSoundPreset =
@@ -8451,6 +8650,7 @@ mod tests {
                 slots: Vec::new(),
             },
             voice: None,
+            sequencers: Vec::new(),
         };
         let kit = ProjectKitPreset {
             version: project_file_version(),
@@ -8731,6 +8931,7 @@ mod tests {
                 slots: Vec::new(),
             },
             voice: None,
+            sequencers: Vec::new(),
         };
 
         let path =

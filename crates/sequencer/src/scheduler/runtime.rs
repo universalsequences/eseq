@@ -88,19 +88,50 @@ pub(super) fn seed_graph_runtimes(
         return;
     }
     let duration_beats = step_duration_beats(event, samples_per_quarter) as f32;
-    let payload = crate::graph::GraphPayload {
-        note: event.resolved.transpose,
-        velocity: event.resolved.velocity,
+    seed_graph_runtimes_from_hit(
+        graphs,
+        None,
+        event.track,
+        seed_beats,
+        event.resolved.transpose,
+        event.resolved.velocity,
         duration_beats,
+    );
+}
+
+/// Seed every graph-mode runtime (except `exclude_graph_index`, so a graph
+/// never self-seeds through its own track output) from an audible hit on
+/// `track` — whether produced by the step sequencer, another graph/neural
+/// sequencer, or a Lisp generator.
+pub(super) fn seed_graph_runtimes_from_hit(
+    graphs: &mut [crate::graph::GraphRuntime],
+    exclude_graph_index: Option<usize>,
+    track: usize,
+    seed_beats: f64,
+    note: f32,
+    velocity: f32,
+    duration_beats: f32,
+) {
+    if graphs.is_empty() {
+        return;
+    }
+    let payload = crate::graph::GraphPayload {
+        note,
+        velocity,
+        duration_beats,
+        aux: [0.0, velocity.clamp(0.0, 1.0), 0.0, 0.0],
     };
     let debug_graph = std::env::var_os("TINYSEQ_DEBUG_GRAPH").is_some();
     for (graph_idx, graph) in graphs.iter_mut().enumerate() {
-        let seeded = graph.seed(event.track, seed_beats, payload);
+        if exclude_graph_index == Some(graph_idx) {
+            continue;
+        }
+        let seeded = graph.seed(track, seed_beats, payload);
         if debug_graph {
             eprintln!(
                 "[graph-seed] graph={} track={} beat={:.6} seeded={} node0_mask={:#x} node0_pending={}",
                 graph_idx,
-                event.track,
+                track,
                 seed_beats,
                 seeded,
                 graph.seed_track_mask_for_node(0).unwrap_or(0),
