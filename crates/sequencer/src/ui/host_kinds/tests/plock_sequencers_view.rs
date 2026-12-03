@@ -407,3 +407,60 @@ fn cascade_phasor_cells_and_wake_discover_instantiate_and_lay_out_cleanly() {
         "wake-live-meter",
     );
 }
+
+#[test]
+fn command_palette_cascade_lays_out_on_first_frame_with_views_rail() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut h = distro();
+    h.eval("(setopt eseq.seq-layout/views-rail true) (eseq.seq-layout/refresh-current-layout)");
+    for _ in 0..3 {
+        h.drain();
+        h.tick();
+        h.editor.update_tile_rects(200, 60);
+        let _ = eseqlisp::ui::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+    }
+    h.editor.warm_palette_search();
+
+    // Command palette -> "cascade" -> Enter (attaches package, creates instance, opens tab).
+    h.editor.runtime_mut().eval_str("(command-palette)").unwrap();
+    h.editor.refresh_runtime_side_effects();
+    for ch in "cascade".chars() {
+        h.editor.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    h.editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    // Exact event-loop sequence: drain host commands -> single reactive tick -> first frame.
+    h.drain();
+    h.tick();
+    h.editor.update_tile_rects(200, 60);
+    let rendered = eseqlisp::ui::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+
+    let cascade_tile = rendered
+        .tiles
+        .iter()
+        .find(|tile| tile.frame.buffer_name.contains("cascade"))
+        .expect("cascade tab tile should be presented on the first frame");
+    let layout = cascade_tile
+        .frame
+        .widget_layout
+        .as_ref()
+        .expect("cascade tile should have a widget layout");
+    let panel = find_debug(layout, "cascade-panel").expect("cascade-panel");
+    assert_laid_out(panel, "cascade-panel");
+    assert!(
+        panel.children.iter().all(|child| child.widget_type != "scroll"),
+        "cascade-panel should rely on viewport scrolling rather than a redundant scroll wrapper"
+    );
+    assert_laid_out(
+        find_debug(layout, "cascade-weight-matrix").expect("cascade-weight-matrix"),
+        "cascade-weight-matrix",
+    );
+    assert_laid_out(
+        find_debug(layout, "csc-map-0").expect("csc-map-0"),
+        "csc-map-0",
+    );
+    assert_laid_out(
+        find_debug(layout, "cascade-mapping-drawer").expect("cascade-mapping-drawer"),
+        "cascade-mapping-drawer",
+    );
+}

@@ -1694,6 +1694,28 @@ fn rebuild_layout_node_at_rect(
 ) -> Result<LayoutNode, String> {
     const SIZE_EPSILON: f32 = 0.01;
     let rect = existing.rect;
+    // Parent containers inspect a child's `:fill` axes, `:flex`, `:shrink`, and
+    // min/max bounds to decide what rect to assign it. If any of those changed
+    // (for example a `(nothing)` placeholder `(box :width 0 :height 0)` turning
+    // into a `:width :fill :height :fill` panel inside a `:v-align :start` box),
+    // the old rect came from a different parent branch and cannot be reused.
+    let existing_fills_width =
+        matches!(existing.props.get("width"), Some(Value::Keyword(value)) if value == "fill");
+    let new_fills_width = prop_is_keyword(tree, "width", "fill");
+    let existing_fills_height =
+        matches!(existing.props.get("height"), Some(Value::Keyword(value)) if value == "fill");
+    let new_fills_height = prop_is_keyword(tree, "height", "fill");
+    if existing_fills_width != new_fills_width || existing_fills_height != new_fills_height {
+        return Err("fill-mode-changed".to_string());
+    }
+    if let Value::Map(map) = tree {
+        for key in PARENT_SIZING_PROPS {
+            let new_value = map.get(*key).map(|cell| cell.borrow());
+            if !value_option_eq(existing.props.get(*key), new_value.as_deref()) {
+                return Err(format!("parent-prop-changed:{key}"));
+            }
+        }
+    }
     // Measure UNCLAMPED: with max_width = rect.width the measurement of any
     // non-explicit-width node clamps to exactly rect.width
     // (clamp_size_for_node), so grown or shrunk content passed the guard and
@@ -1716,15 +1738,12 @@ fn rebuild_layout_node_at_rect(
             true,
         )
         .ok_or_else(|| "measure-failed".to_string())?;
-    // A `:fill` axis is exempt: its assigned extent comes from the parent
-    // rect and the siblings' measures — both already proven unchanged by the
-    // reconcile walk — and a fill child's contribution to its parent's own
-    // measurement is content-independent (it measures to the incoming max),
-    // so nothing outside this subtree can see its content change.
-    let width_ok = prop_is_keyword(tree, "width", "fill")
-        || (measured.width - rect.width).abs() <= SIZE_EPSILON;
-    let height_ok = prop_is_keyword(tree, "height", "fill")
-        || (measured.height - rect.height).abs() <= SIZE_EPSILON;
+    // A `:fill` axis is exempt once proven unchanged above: both the previous
+    // and new nodes fill that axis, so the assigned extent comes from the
+    // parent rect and siblings' measures (already proven unchanged by the
+    // reconcile walk) and is content-independent.
+    let width_ok = new_fills_width || (measured.width - rect.width).abs() <= SIZE_EPSILON;
+    let height_ok = new_fills_height || (measured.height - rect.height).abs() <= SIZE_EPSILON;
     if !width_ok || !height_ok {
         return Err(format!(
             "size-changed:{:.2}x{:.2}->{:.2}x{:.2}",
@@ -2359,6 +2378,18 @@ fn assign_widget_ids(node: &mut LayoutNode, next_widget_id: &mut u64) {
     }
 }
 
+/// Layout props consumed by a node's parent container (or clamp pass) across
+/// every widget type: changing any of these can alter the rect the parent
+/// assigns, so neither blind reuse nor in-place rebuild at the old rect is safe.
+const PARENT_SIZING_PROPS: &[&str] = &[
+    "flex",
+    "shrink",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+];
+
 fn size_affecting_props_equal(
     widget_type: &str,
     old_props: &HashMap<String, Value>,
@@ -2367,6 +2398,12 @@ fn size_affecting_props_equal(
     // Not a size, but a container's `:faces` reaches every control under it
     // at layout (`__inherited-faces`), so a change must lay it out again.
     if !value_option_eq(old_props.get(FACES_PROP), new_props.get(FACES_PROP)) {
+        return false;
+    }
+    if !PARENT_SIZING_PROPS
+        .iter()
+        .all(|key| value_option_eq(old_props.get(*key), new_props.get(*key)))
+    {
         return false;
     }
     if widget_type == "label" {
@@ -5133,6 +5170,107 @@ mod tests {
             assert_eq!(
                 reconciled.children[0].children[0].rect.width,
                 fresh.children[0].children[0].rect.width,
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_escalates_when_placeholder_box_becomes_height_fill_panel() {
+        // Mirror `instance-view-frame`: a `:width :fill :height :fill :v-align :start`
+        // outer box first renders `(nothing)` (`(box :width 0 :height 0)`), which
+        // receives `rect.height == 0.0`. Replacing that child with a `:width :fill
+        // :height :fill` box (including an unpadded one wrapping a `scroll` whose
+        // unclamped `measure` also returns `height == 0.0`) must escalate rather
+        // than rebuilding inside the stale `0.0` rect.
+        let framed = |child: Value| {
+            build_widget(
+                "box",
+                vec![
+                    kw("width"),
+                    kw("fill"),
+                    kw("height"),
+                    kw("fill"),
+                    kw("padding"),
+                    num(0.0),
+                    kw("v-align"),
+                    kw("start"),
+                    child,
+                ],
+            )
+        };
+        let placeholder = framed(bx(Some(0.0), Some(0.0), vec![]));
+        let engine = LayoutEngine::new(120, 44, 1.0);
+        let initial = engine.layout(&placeholder).unwrap();
+        assert_eq!(initial.rect.height, 44.0);
+        assert_eq!(initial.children[0].rect.height, 0.0);
+
+        for padding in [0.85, 0.0] {
+            let scroll = build_widget(
+                "scroll",
+                vec![
+                    kw("width"),
+                    kw("fill"),
+                    kw("height"),
+                    kw("fill"),
+                    bx(Some(60.0), Some(20.0), vec![]),
+                ],
+            );
+            let panel = framed(build_widget(
+                "box",
+                vec![
+                    kw("width"),
+                    kw("fill"),
+                    kw("height"),
+                    kw("fill"),
+                    kw("padding"),
+                    num(padding),
+                    scroll,
+                ],
+            ));
+            let mut dirty = Vec::new();
+            let fresh = engine.layout(&panel).unwrap();
+            assert_eq!(fresh.children[0].rect.height, 44.0);
+            if let Ok((reconciled, _)) = reconcile_layout_node(&initial, &panel, &engine, &mut dirty)
+            {
+                assert_eq!(
+                    reconciled.children[0].rect, fresh.children[0].rect,
+                    "placeholder -> :height :fill panel (padding={padding}) must not keep stale 0-height rect"
+                );
+                assert_eq!(
+                    reconciled.children[0].children[0].rect,
+                    fresh.children[0].children[0].rect,
+                    "inner scroll (padding={padding}) must receive full inner height"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reconcile_escalates_when_parent_facing_flex_prop_changes() {
+        let make = |flex_a: f64| {
+            build_widget(
+                "h-stack",
+                vec![
+                    kw("width"),
+                    kw("fill"),
+                    kw("gap"),
+                    num(0.0),
+                    build_widget("box", vec![kw("flex"), num(flex_a), kw("height"), num(2.0)]),
+                    build_widget("box", vec![kw("flex"), num(1.0), kw("height"), num(2.0)]),
+                ],
+            )
+        };
+        let engine = LayoutEngine::new(90, 20, 1.0);
+        let initial = engine.layout(&make(1.0)).unwrap();
+        assert_eq!(initial.children[0].rect.width, 45.0);
+
+        let updated = make(2.0);
+        let mut dirty = Vec::new();
+        if let Ok((reconciled, _)) = reconcile_layout_node(&initial, &updated, &engine, &mut dirty) {
+            let fresh = engine.layout(&updated).unwrap();
+            assert_eq!(
+                reconciled.children[0].rect.width, fresh.children[0].rect.width,
+                "changing :flex must not keep the stale width"
             );
         }
     }

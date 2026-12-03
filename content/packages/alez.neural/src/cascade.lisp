@@ -540,8 +540,7 @@
         (total-mapped (csc-total-targets self count))
         (palette-keys (csc-palette-keys self.targets count))
         (drawer-open (or self.show-mappings (number? armed-idx))))
-    (box :key (str "csc-panel-" self.id) :debug-name "cascade-panel" :width :fill :height :fill :padding 0.85 :gap 0.55
-      (scroll :width :fill :height :fill
+    (box :key (str "csc-panel-" self.id) :debug-name "cascade-panel" :padding 0.85 :gap 0.55
       (v-stack :gap 0.5
         ;; Global config + arm banner
         (box :background-color :mixer-strip-bg :border-color :mixer-strip-border :padding 0.55 :corner-radius 14
@@ -631,7 +630,7 @@
         ;; Inline multi-target mapping drawer
         (if drawer-open
           (csc-mapping-drawer self count armed-idx palette-keys)
-          (box :width 0 :height 0)))))))
+          (box :width 0 :height 0))))))
 
 ;; ── Tab icon + kind registration ───────────────────────────────────────────
 
