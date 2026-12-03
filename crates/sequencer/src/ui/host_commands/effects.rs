@@ -1591,7 +1591,7 @@ pub(super) fn handle(
                     )));
                     return;
                 }
-                current_track.store(track, Ordering::Relaxed);
+                ctx.shared.select_single_track(track, app.tracks.len());
                 app.ui.cursor_track = track;
                 if let Some(slot_idx) = app.next_free_custom_slot() {
                     app.start_effect_compile(&effect_name, slot_idx);
@@ -1656,7 +1656,7 @@ pub(super) fn handle(
                     )));
                     return;
                 }
-                current_track.store(track, Ordering::Relaxed);
+                ctx.shared.select_single_track(track, app.tracks.len());
                 app.ui.cursor_track = track;
                 match app.apply_recorded_track_effect_chain_mutation(
                     track,
@@ -1726,7 +1726,7 @@ pub(super) fn handle(
                     )));
                     return;
                 }
-                current_track.store(track, Ordering::Relaxed);
+                ctx.shared.select_single_track(track, app.tracks.len());
                 app.ui.cursor_track = track;
                 match app.apply_recorded_track_midi_fx_chain_mutation(
                     track,
@@ -1761,7 +1761,7 @@ pub(super) fn handle(
             if let (Some(track), Some(slot), Some(effect_name)) =
                 (track, slot, effect_name)
             {
-                current_track.store(track, Ordering::Relaxed);
+                ctx.shared.select_single_track(track, app.tracks.len());
                 app.ui.cursor_track = track;
                 match app.apply_recorded_track_effect_chain_mutation(
                     track,
@@ -1798,7 +1798,7 @@ pub(super) fn handle(
             if let (Some(track), Some(slot), Some(effect_name)) =
                 (track, slot, effect_name)
             {
-                current_track.store(track, Ordering::Relaxed);
+                ctx.shared.select_single_track(track, app.tracks.len());
                 app.ui.cursor_track = track;
                 match app.apply_recorded_track_effect_chain_mutation(
                     track,
@@ -1833,7 +1833,7 @@ pub(super) fn handle(
             let slot = extract_usize_from_payload(&payload, "slot");
             let fx_name = extract_string_from_payload(&payload, "name");
             if let (Some(track), Some(slot), Some(fx_name)) = (track, slot, fx_name) {
-                current_track.store(track, Ordering::Relaxed);
+                ctx.shared.select_single_track(track, app.tracks.len());
                 app.ui.cursor_track = track;
                 match app.apply_recorded_track_midi_fx_chain_mutation(
                     track,
@@ -1867,7 +1867,7 @@ pub(super) fn handle(
             if let (Some(source_track), Some(source_slot), Some(target_track)) =
                 (source_track, source_slot, target_track)
             {
-                current_track.store(target_track, Ordering::Relaxed);
+                ctx.shared.select_single_track(target_track, app.tracks.len());
                 app.ui.cursor_track = target_track;
                 match app.move_effect_slot_between_tracks_recorded(
                     source_track,
@@ -1925,7 +1925,7 @@ pub(super) fn handle(
             if let (Some(source_track), Some(source_slot), Some(target_track)) =
                 (source_track, source_slot, target_track)
             {
-                current_track.store(target_track, Ordering::Relaxed);
+                ctx.shared.select_single_track(target_track, app.tracks.len());
                 app.ui.cursor_track = target_track;
                 match app.move_midi_fx_slot_between_tracks_recorded(
                     source_track,

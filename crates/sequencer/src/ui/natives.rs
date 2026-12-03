@@ -2175,14 +2175,19 @@ impl CurrentTrackSwitch {
     }
 
     /// Make `track` (in range) the current track and the only selected one;
-    /// a change clears the step and piano-roll selections and a step
-    /// delete target. Returns whether the current track changed.
+    /// disarms a multi-track `MixerTracks` delete target, and a change clears
+    /// the step and piano-roll selections and a step delete target. Returns
+    /// whether the current track changed.
     pub(crate) fn select(&self, track: usize) -> bool {
         {
             let mut set = self.selected_tracks.lock().unwrap();
             set.clear();
             set.insert(track);
         }
+        disarm_mixer_tracks_delete_target(
+            &self.active_delete_target,
+            &self.active_delete_target_version,
+        );
         let previous = self.current_track.swap(track, Ordering::Relaxed);
         if previous == track {
             return false;
@@ -4544,8 +4549,9 @@ pub(crate) fn init_runtime(
         if track >= st.active_track_count() {
             return Err(format!("seq-toggle-track-selected: track {track} out of range").into());
         }
-        let selected = {
+        let (selected, next_current) = {
             let mut set = sel_tracks.lock().unwrap();
+            let current = ct.load(Ordering::Relaxed);
             let selected = if set.contains(&track) {
                 set.remove(&track);
                 if set.is_empty() {
@@ -4559,9 +4565,16 @@ pub(crate) fn init_runtime(
                 true
             };
             arm_selected_tracks_delete_target(&set, &delete_target, &delete_target_version);
-            selected
+            let next_current = if selected {
+                track
+            } else if set.contains(&current) {
+                current
+            } else {
+                set.iter().copied().max().unwrap_or(track)
+            };
+            (selected, next_current)
         };
-        ct.store(track, Ordering::Relaxed);
+        ct.store(next_current, Ordering::Relaxed);
         Ok(Value::Bool(selected))
     });
 

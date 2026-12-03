@@ -389,14 +389,10 @@ pub(super) fn handle(
     ctx: &mut LoopCtx<'_>,
 ) {
     let state = ctx.shared.state.clone();
-    let lg_raw = ctx.shared.lg_raw;
     let current_track = ctx.shared.current_track.clone();
     let selected_steps = ctx.shared.selected_steps.clone();
     let ui_epoch = ctx.shared.ui_epoch.clone();
     let fx_epoch = ctx.shared.fx_epoch.clone();
-    let track_pan_ids = ctx.shared.track_pan_ids.clone();
-    let record_armed = ctx.shared.record_armed.clone();
-    let accumulator_names = ctx.shared.accumulator_names.clone();
     match name {
         "add-rack-sample-slot" => {
             let path_str = extract_path_from_payload(&payload);
@@ -425,15 +421,9 @@ pub(super) fn handle(
                             sync_after_instrument_track_apply(
                                 &mut app,
                                 &mut editor,
-                                &state,
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &track_pan_ids,
-                                &record_armed,
-                                &accumulator_names,
-                                &ui_epoch,
-                                lg_raw,
                             );
                             editor.handle_host_event(HostEvent::Status(format!(
                                 "Added rack layer {}",
@@ -484,15 +474,9 @@ pub(super) fn handle(
                             sync_after_instrument_track_apply(
                                 &mut app,
                                 &mut editor,
-                                &state,
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &track_pan_ids,
-                                &record_armed,
-                                &accumulator_names,
-                                &ui_epoch,
-                                lg_raw,
                             );
                             fx_epoch.fetch_add(1, Ordering::Relaxed);
                             report_swap(&app, &mut editor, &outcome, "sample");
@@ -1182,15 +1166,9 @@ pub(super) fn handle(
                             sync_after_instrument_track_apply(
                                 &mut app,
                                 &mut editor,
-                                &state,
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &track_pan_ids,
-                                &record_armed,
-                                &accumulator_names,
-                                &ui_epoch,
-                                lg_raw,
                             );
                             fx_epoch.fetch_add(1, Ordering::Relaxed);
                             editor.handle_host_event(HostEvent::Status(
@@ -1231,15 +1209,9 @@ pub(super) fn handle(
                             sync_after_instrument_track_apply(
                                 &mut app,
                                 &mut editor,
-                                &state,
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &track_pan_ids,
-                                &record_armed,
-                                &accumulator_names,
-                                &ui_epoch,
-                                lg_raw,
                             );
                             editor.handle_host_event(HostEvent::Status(match preset_error {
                                 Some(error) => format!("Error loading preset: {error}"),
@@ -1302,15 +1274,9 @@ pub(super) fn handle(
                             sync_after_instrument_track_apply(
                                 &mut app,
                                 &mut editor,
-                                &state,
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &track_pan_ids,
-                                &record_armed,
-                                &accumulator_names,
-                                &ui_epoch,
-                                lg_raw,
                             );
                             editor.handle_host_event(HostEvent::Status(
                                 match (preset_error, preset.as_deref(), replaced) {

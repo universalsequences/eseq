@@ -217,7 +217,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Shared current track index
     let current_track = Arc::new(AtomicUsize::new(0));
     // Multi-select set for mixer group operations (includes current_track when non-empty)
-    let selected_tracks: Arc<Mutex<HashSet<usize>>> = Arc::new(Mutex::new(HashSet::new()));
+    let selected_tracks: Arc<Mutex<HashSet<usize>>> = Arc::new(Mutex::new(
+        if app.tracks.is_empty() {
+            HashSet::new()
+        } else {
+            HashSet::from([0])
+        },
+    ));
     // Shared in-memory track groups (mirror of app.groups, mutated by natives)
     let track_groups: Arc<Mutex<Vec<sequencer::project::ProjectTrackGroup>>> =
         Arc::new(Mutex::new(app.groups.clone()));

@@ -940,13 +940,18 @@ pub(crate) fn run_event_loop(
                                 if !topology_changed {
                                     track_names.clone_from(&app.tracks);
                                 }
+                                let prev_track = shared.current_track.load(Ordering::Relaxed);
                                 let replay_track = if topology_changed {
                                     app.ui.cursor_track
                                 } else {
-                                    shared.current_track.load(Ordering::Relaxed)
+                                    prev_track
                                 }
                                 .min(app.tracks.len().saturating_sub(1));
-                                shared.current_track.store(replay_track, Ordering::Relaxed);
+                                if topology_changed || replay_track != prev_track {
+                                    shared.select_single_track(replay_track, app.tracks.len());
+                                } else {
+                                    shared.prune_selected_tracks(app.tracks.len());
+                                }
                                 *shared.bus_state.lock().unwrap() = app.buses.clone();
                                 *shared.bus_node_ids.lock().unwrap() =
                                     app.graph.bus_node_ids.clone();
@@ -1519,9 +1524,7 @@ pub(crate) fn run_event_loop(
                         } else {
                             app.ui.cursor_track.min(app.tracks.len() - 1)
                         };
-                        shared
-                            .current_track
-                            .store(restored_track, Ordering::Relaxed);
+                        shared.select_single_track(restored_track, app.tracks.len());
                         app.ui.cursor_track = restored_track;
                         {
                             let mut pan_ids = shared.track_pan_ids.lock().unwrap();
@@ -1545,13 +1548,6 @@ pub(crate) fn run_event_loop(
                         // Push loaded groups into the shared runtime store; the
                         // host kinds publish them.
                         *shared.track_groups.lock().unwrap() = app.groups.clone();
-                        {
-                            let mut sel = shared.selected_tracks.lock().unwrap();
-                            sel.clear();
-                            if !app.tracks.is_empty() {
-                                sel.insert(restored_track);
-                            }
-                        }
 
                         let ct = shared.current_track.load(Ordering::Relaxed);
                         let playhead = if app.tracks.is_empty() {
@@ -1699,17 +1695,10 @@ pub(crate) fn run_event_loop(
                             AddTrackInstrumentCtx {
                                 app: &mut app,
                                 editor: &mut editor,
-                                state: &shared.state,
-                                current_track: &shared.current_track,
+                                shared: &shared,
                                 track_names: &mut track_names,
-                                track_pan_ids: &shared.track_pan_ids,
-                                record_armed: &shared.record_armed,
-                                accumulator_names: &shared.accumulator_names,
                                 group_id,
                                 pad_note,
-                                track_groups: &shared.track_groups,
-                                ui_epoch: &shared.ui_epoch,
-                                lg_raw: shared.lg_raw,
                             },
                         );
                         if let (true, Some(preset)) = (committed, pending.preset.as_deref()) {
@@ -1737,10 +1726,8 @@ pub(crate) fn run_event_loop(
                             SwapTrackInstrumentCtx {
                                 app: &mut app,
                                 editor: &mut editor,
-                                current_track: &shared.current_track,
+                                shared: &shared,
                                 track_names: &mut track_names,
-                                fx_epoch: &shared.fx_epoch,
-                                ui_epoch: &shared.ui_epoch,
                             },
                         );
                         if let Some(preset) = pending.preset.as_deref() {

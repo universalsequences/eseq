@@ -335,6 +335,91 @@ pub(crate) struct SharedHandles {
     pub(crate) arrangement_clipboard: app::song_region::ArrangementClipboardHandle,
 }
 
+/// Disarm an active `MixerTracks` multi-track delete target without disturbing
+/// any other delete target kind.
+pub(crate) fn disarm_mixer_tracks_delete_target(
+    active_delete_target: &Mutex<Option<ActiveDeleteTarget>>,
+    active_delete_target_version: &AtomicUsize,
+) {
+    let mut guard = active_delete_target.lock().unwrap();
+    if matches!(guard.as_ref(), Some(ActiveDeleteTarget::MixerTracks { .. })) {
+        guard.take();
+        active_delete_target_version.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl SharedHandles {
+    /// Make `track` the current track and the sole member of `selected_tracks`,
+    /// disarming any multi-track `MixerTracks` delete target so single-track
+    /// navigation never leaves stale tracks highlighted in `in-selection`.
+    pub(crate) fn select_single_track(&self, track: usize, track_count: usize) {
+        self.current_track.store(track, Ordering::Relaxed);
+        {
+            let mut set = self.selected_tracks.lock().unwrap();
+            set.clear();
+            if track < track_count {
+                set.insert(track);
+            }
+        }
+        disarm_mixer_tracks_delete_target(
+            &self.active_delete_target,
+            &self.active_delete_target_version,
+        );
+    }
+
+    /// Drop any out-of-range track indices from `selected_tracks` without
+    /// disturbing an otherwise valid selection, keeping an armed `MixerTracks`
+    /// delete target in sync.
+    pub(crate) fn prune_selected_tracks(&self, track_count: usize) {
+        let surviving: Vec<usize> = {
+            let mut set = self.selected_tracks.lock().unwrap();
+            let before = set.len();
+            set.retain(|&track| track < track_count);
+            if set.len() == before {
+                return;
+            }
+            let mut tracks: Vec<usize> = set.iter().copied().collect();
+            tracks.sort_unstable();
+            tracks
+        };
+        let mut guard = self.active_delete_target.lock().unwrap();
+        if matches!(guard.as_ref(), Some(ActiveDeleteTarget::MixerTracks { .. })) {
+            let next = (surviving.len() >= 2)
+                .then_some(ActiveDeleteTarget::MixerTracks { tracks: surviving });
+            if *guard != next {
+                *guard = next;
+                self.active_delete_target_version.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Update `current_track` and `selected_tracks` after applying an edit or
+    /// addition to `applied_track`. When `preserve_track_selection` is false
+    /// (or the current track is out of range), selects only `applied_track`;
+    /// otherwise keeps the existing selection and prunes out-of-range indices.
+    pub(crate) fn apply_track_selection(
+        &self,
+        applied_track: usize,
+        preserve_track_selection: bool,
+        track_count: usize,
+    ) -> usize {
+        let selected = host_commands::selection_after_track_apply(
+            applied_track,
+            preserve_track_selection,
+            &self.current_track,
+            track_count,
+        );
+        let keeping_current =
+            preserve_track_selection && self.current_track.load(Ordering::Relaxed) < track_count;
+        if keeping_current {
+            self.prune_selected_tracks(track_count);
+        } else {
+            self.select_single_track(selected, track_count);
+        }
+        selected
+    }
+}
+
 /// Borrowed bundle of the event loop's grouped state, passed to the
 /// host-command dispatcher so extracted handlers keep mutating the same
 /// per-loop values `fn main` owns.

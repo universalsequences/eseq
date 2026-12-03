@@ -445,3 +445,136 @@ fn track_audible_follows_mute_and_another_tracks_solo() {
     assert_eq!(h.slot("a0"), 1.0);
     assert_eq!(h.slot("a1"), 0.0, "muted");
 }
+
+#[test]
+fn adding_duplicating_and_deleting_tracks_keeps_only_the_target_track_selected() {
+    let mut h = Harness::new();
+    h.sync();
+
+    // Select track 1 via plain click (sets both current_track and selected_tracks).
+    h.eval("(set! selection.track (track 1))");
+    h.sync();
+    assert_eq!(h.eval("(map (lambda (t) t.in-selection) (tracks))"),
+        Value::List(vec![
+            Rc::new(RefCell::new(Value::Bool(false))),
+            Rc::new(RefCell::new(Value::Bool(true))),
+        ]));
+
+    // Adding a new track via each add-track command must select ONLY the new track,
+    // not leave the previously selected track highlighted in `in-selection`.
+    for (cmd, expected_index) in [
+        ("add-track-empty", 2usize),
+        ("add-track-sampler", 3usize),
+        ("add-track-modulator", 4usize),
+        ("add-track-audio", 5usize),
+        ("add-track-layer-rack", 6usize),
+    ] {
+        // Multi-select two existing tracks (arming MixerTracks delete target)
+        // before adding so we also verify multi-selection + delete target clear.
+        h.eval("(seq-select-track-range 0 1)");
+        h.sync();
+        assert!(matches!(
+            *h.shared.active_delete_target.lock().unwrap(),
+            Some(ActiveDeleteTarget::MixerTracks { .. })
+        ));
+
+        h.command(cmd, Value::Map(HashMap::new()));
+        h.sync();
+
+        assert_eq!(
+            h.shared.current_track.load(Ordering::Relaxed),
+            expected_index,
+            "{cmd} should focus the new track"
+        );
+        assert_eq!(
+            *h.shared.selected_tracks.lock().unwrap(),
+            HashSet::from([expected_index]),
+            "{cmd} should replace selected_tracks with only the new track"
+        );
+        assert_eq!(
+            *h.shared.active_delete_target.lock().unwrap(),
+            None,
+            "{cmd} should disarm MixerTracks delete target"
+        );
+        assert_eq!(
+            h.eval("(map (lambda (t) t.index) (filter (lambda (t) t.in-selection) (tracks)))"),
+            Value::List(vec![Rc::new(RefCell::new(Value::Number(expected_index as f64)))]),
+            "{cmd}: only the new track should render as in-selection"
+        );
+        assert_eq!(
+            h.eval("(map (lambda (t) t.index) selection.tracks)"),
+            Value::List(vec![Rc::new(RefCell::new(Value::Number(expected_index as f64)))]),
+            "{cmd}: selection.tracks should match in-selection"
+        );
+    }
+
+    // Duplicating a non-empty track (track 3, the sampler track) selects only the duplicate.
+    let before_dup = h.app.tracks.len();
+    h.eval("(seq-select-track-range 0 1)");
+    h.sync();
+    let payload = h.eval("(dict :track 3)");
+    h.command("duplicate-track", payload);
+    h.sync();
+    assert_eq!(h.app.tracks.len(), before_dup + 1, "duplicate-track should append a track");
+    let duplicated = before_dup;
+    assert_eq!(h.shared.current_track.load(Ordering::Relaxed), duplicated);
+    assert_eq!(*h.shared.selected_tracks.lock().unwrap(), HashSet::from([duplicated]));
+    assert_eq!(*h.shared.active_delete_target.lock().unwrap(), None);
+    assert_eq!(
+        h.eval("(map (lambda (t) t.index) (filter (lambda (t) t.in-selection) (tracks)))"),
+        Value::List(vec![Rc::new(RefCell::new(Value::Number(duplicated as f64)))])
+    );
+
+    // Deleting a single track replaces selected_tracks with only the fallback track.
+    h.eval("(seq-select-track-range 0 2)");
+    h.sync();
+    let payload = h.eval("(dict :track 2)");
+    h.command("delete-track", payload);
+    h.sync();
+    let after_delete = h.shared.current_track.load(Ordering::Relaxed);
+    assert_eq!(*h.shared.selected_tracks.lock().unwrap(), HashSet::from([after_delete]));
+    assert_eq!(*h.shared.active_delete_target.lock().unwrap(), None);
+    assert_eq!(
+        h.eval("(map (lambda (t) t.index) (filter (lambda (t) t.in-selection) (tracks)))"),
+        Value::List(vec![Rc::new(RefCell::new(Value::Number(after_delete as f64)))])
+    );
+}
+
+#[test]
+fn plain_select_disarms_mixer_tracks_and_toggle_off_moves_current_track() {
+    let mut h = Harness::new();
+    h.command("add-track-empty", Value::Map(HashMap::new()));
+    h.sync();
+
+    // Multi-select tracks 0 and 1 (current_track = 1), arming MixerTracks.
+    h.eval("(seq-select-track-range 0 1)");
+    h.sync();
+    assert!(matches!(
+        *h.shared.active_delete_target.lock().unwrap(),
+        Some(ActiveDeleteTarget::MixerTracks { .. })
+    ));
+
+    // Toggling OFF the currently focused track (1) moves current_track to the
+    // remaining selected track (0) so track 1 does not remain lit in `in-selection`.
+    assert_eq!(h.eval("(seq-toggle-track-selected 1)"), Value::Bool(false));
+    h.sync();
+    assert_eq!(h.shared.current_track.load(Ordering::Relaxed), 0);
+    assert_eq!(*h.shared.selected_tracks.lock().unwrap(), HashSet::from([0]));
+    assert_eq!(
+        h.eval("(map (lambda (t) t.index) (filter (lambda (t) t.in-selection) (tracks)))"),
+        Value::List(vec![Rc::new(RefCell::new(Value::Number(0.0)))])
+    );
+
+    // Re-select range 0..=1 (current_track = 1), then plain-click track 1 itself:
+    // even though current_track does not change, MixerTracks must disarm and only track 1 stays selected.
+    h.eval("(seq-select-track-range 0 1)");
+    h.sync();
+    assert!(matches!(
+        *h.shared.active_delete_target.lock().unwrap(),
+        Some(ActiveDeleteTarget::MixerTracks { .. })
+    ));
+    h.eval("(set! selection.track (track 1))");
+    h.sync();
+    assert_eq!(*h.shared.selected_tracks.lock().unwrap(), HashSet::from([1]));
+    assert_eq!(*h.shared.active_delete_target.lock().unwrap(), None);
+}

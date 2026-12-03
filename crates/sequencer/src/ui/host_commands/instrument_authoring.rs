@@ -139,15 +139,9 @@ pub(super) fn handle(
             sync_after_instrument_track_apply(
                 &mut app,
                 &mut editor,
-                &state,
+                ctx.shared,
                 draft_track,
-                &current_track,
                 &mut *ctx.track_names,
-                &track_pan_ids,
-                &record_armed,
-                &accumulator_names,
-                &ui_epoch,
-                lg_raw,
             );
 
             let Some(engine_id) = app
@@ -304,15 +298,9 @@ pub(super) fn handle(
             sync_after_instrument_track_apply(
                 &mut app,
                 &mut editor,
-                &state,
+                ctx.shared,
                 draft_track,
-                &current_track,
                 &mut *ctx.track_names,
-                &track_pan_ids,
-                &record_armed,
-                &accumulator_names,
-                &ui_epoch,
-                lg_raw,
             );
 
             let Some(engine_id) = app
@@ -724,7 +712,7 @@ pub(super) fn handle(
                                 session.engine_id = engine_id;
                             }
                             ctx.sessions.editor_mode = Some("edit-instrument".to_string());
-                            current_track.store(draft_track, Ordering::Relaxed);
+                            ctx.shared.select_single_track(draft_track, app.tracks.len());
                             app.ui.cursor_track = draft_track;
                             *ctx.track_names = app.tracks.clone();
                             sync_shared_track_collapsed(&track_collapsed, &app);
@@ -785,7 +773,7 @@ pub(super) fn handle(
                         }
                         ctx.sessions.editor_buffer_name = None;
                         ctx.sessions.editor_mode = None;
-                        current_track.store(draft_track, Ordering::Relaxed);
+                        ctx.shared.select_single_track(draft_track, app.tracks.len());
                         app.ui.cursor_track = draft_track;
                         *ctx.track_names = app.tracks.clone();
                         sync_shared_track_collapsed(&track_collapsed, &app);
@@ -870,15 +858,9 @@ pub(super) fn handle(
                         sync_after_instrument_track_apply(
                             &mut app,
                             &mut editor,
-                            &state,
+                            ctx.shared,
                             track,
-                            &current_track,
                             &mut *ctx.track_names,
-                            &track_pan_ids,
-                            &record_armed,
-                            &accumulator_names,
-                            &ui_epoch,
-                            lg_raw,
                         );
                         let surface = editor_surface_for_existing(
                             &file_path,
@@ -3206,7 +3188,7 @@ pub(super) fn handle(
                                 } else {
                                     original_track.min(app.tracks.len() - 1)
                                 };
-                                current_track.store(restored_track, Ordering::Relaxed);
+                                ctx.shared.select_single_track(restored_track, app.tracks.len());
                                 app.ui.cursor_track = restored_track;
                                 {
                                     let mut pan_ids = track_pan_ids.lock().unwrap();
@@ -3572,7 +3554,7 @@ pub(super) fn handle(
             sequencer::lisp_host::invalidate_instrument_release_index();
             let track = session.track;
             app.ui.cursor_track = track;
-            current_track.store(track, Ordering::Relaxed);
+            ctx.shared.select_single_track(track, app.tracks.len());
             if let Err(error) = app.replace_current_custom_instrument_sync(&cut.id, &source) {
                 editor_error(editor, format!("Failed to load v{release}: {error}"));
                 return;

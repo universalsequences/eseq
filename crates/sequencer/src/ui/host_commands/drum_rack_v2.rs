@@ -785,10 +785,15 @@ pub(super) fn sync_after_rack_structure_change(
     focus: Option<usize>,
 ) {
     let state = ctx.shared.state.clone();
-    let current = ctx.shared.current_track.load(Ordering::Relaxed);
-    let current = focus.unwrap_or(current)
+    let prev = ctx.shared.current_track.load(Ordering::Relaxed);
+    let current = focus.unwrap_or(prev)
         .min(app.tracks.len().saturating_sub(1));
-    ctx.shared.current_track.store(current, Ordering::Relaxed);
+    if focus.is_some() || current != prev {
+        ctx.shared.select_single_track(current, app.tracks.len());
+    } else {
+        ctx.shared.prune_selected_tracks(app.tracks.len());
+    }
+    app.ui.cursor_track = current;
     *ctx.shared.track_pan_ids.lock().unwrap() = app.graph.track_node_ids.iter()
         .map(|ids| ids.pan_id).collect();
     *ctx.shared.record_armed.lock().unwrap() = app.graph.record_armed.clone();

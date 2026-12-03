@@ -93,7 +93,8 @@ fn sync_after_track_topology_delete(
     new_idx: usize,
 ) {
     let state = ctx.shared.state.clone();
-    ctx.shared.current_track.store(new_idx, Ordering::Relaxed);
+    ctx.shared.select_single_track(new_idx, app.tracks.len());
+    app.ui.cursor_track = new_idx;
     *ctx.shared.track_pan_ids.lock().unwrap() = app
         .graph
         .track_node_ids
@@ -351,7 +352,8 @@ pub(super) fn handle(
                 Ok(idx)
             }) {
             Ok(idx) => {
-                current_track.store(idx, Ordering::Relaxed);
+                ctx.shared.select_single_track(idx, app.tracks.len());
+                app.ui.cursor_track = idx;
                 let new_name = app.tracks[idx].clone();
                 ctx.track_names.push(new_name.clone());
                 {
@@ -440,15 +442,9 @@ pub(super) fn handle(
                     sync_after_instrument_track_apply(
                         &mut app,
                         &mut editor,
-                        &state,
+                        ctx.shared,
                         idx,
-                        &current_track,
                         &mut *ctx.track_names,
-                        &track_pan_ids,
-                        &record_armed,
-                        &accumulator_names,
-                        &ui_epoch,
-                        lg_raw,
                     );
                     let new_name = app.tracks[idx].clone();
                     editor.handle_host_event(HostEvent::Status(format!(
@@ -471,15 +467,9 @@ pub(super) fn handle(
                 sync_after_instrument_track_apply(
                     &mut app,
                     &mut editor,
-                    &state,
+                    ctx.shared,
                     idx,
-                    &current_track,
                     &mut *ctx.track_names,
-                    &track_pan_ids,
-                    &record_armed,
-                    &accumulator_names,
-                    &ui_epoch,
-                    lg_raw,
                 );
                 let new_name = app.tracks[idx].clone();
                 editor.handle_host_event(HostEvent::Status(format!(
@@ -502,15 +492,9 @@ pub(super) fn handle(
                 sync_after_instrument_track_apply(
                     &mut app,
                     &mut editor,
-                    &state,
+                    ctx.shared,
                     idx,
-                    &current_track,
                     &mut *ctx.track_names,
-                    &track_pan_ids,
-                    &record_armed,
-                    &accumulator_names,
-                    &ui_epoch,
-                    lg_raw,
                 );
                 let new_name = app.tracks[idx].clone();
                 editor.handle_host_event(HostEvent::Status(format!(
@@ -540,15 +524,9 @@ pub(super) fn handle(
                             sync_after_instrument_track_apply_with_selection(
                                 &mut app,
                                 &mut editor,
-                                &state,
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &track_pan_ids,
-                                &record_armed,
-                                &accumulator_names,
-                                &ui_epoch,
-                                lg_raw,
                                 preserve_track_selection,
                             );
                             fx_epoch.fetch_add(1, Ordering::Relaxed);
@@ -574,9 +552,8 @@ pub(super) fn handle(
                     match load_or_convert_sampler_track(
                         &mut app,
                         &mut editor,
-                        &current_track,
+                        ctx.shared,
                         &mut *ctx.track_names,
-                        lg_raw,
                         track,
                         None,
                         preserve_track_selection,
@@ -654,13 +631,12 @@ pub(super) fn handle(
                         }
                         *track_groups.lock().unwrap() = app.groups.clone();
                         register_waveform_sample(path);
-                        let selected = host_commands::selection_after_added_track(
+                        let selected = ctx.shared.apply_track_selection(
                             idx,
-                            rack_pad_note,
-                            &current_track,
+                            rack_pad_note.is_some(),
                             app.tracks.len(),
                         );
-                        current_track.store(selected, Ordering::Relaxed);
+                        app.ui.cursor_track = selected;
                         let new_name = app.tracks[idx].clone();
                         ctx.track_names.push(new_name.clone());
                         // Update pan IDs for new track
@@ -757,15 +733,9 @@ pub(super) fn handle(
                                 sync_after_instrument_track_apply_with_selection(
                                     &mut app,
                                     &mut editor,
-                                    &state,
+                                    ctx.shared,
                                     track,
-                                    &current_track,
                                     &mut *ctx.track_names,
-                                    &track_pan_ids,
-                                    &record_armed,
-                                    &accumulator_names,
-                                    &ui_epoch,
-                                    lg_raw,
                                     preserve_track_selection,
                                 );
                                 fx_epoch.fetch_add(1, Ordering::Relaxed);
@@ -881,17 +851,10 @@ pub(super) fn handle(
                             AddTrackInstrumentCtx {
                                 app: &mut app,
                                 editor: &mut editor,
-                                state: &state,
-                                current_track: &current_track,
+                                shared: ctx.shared,
                                 track_names: &mut *ctx.track_names,
-                                track_pan_ids: &track_pan_ids,
-                                record_armed: &record_armed,
-                                accumulator_names: &accumulator_names,
                                 group_id,
                                 pad_note,
-                                track_groups: &track_groups,
-                                ui_epoch: &ui_epoch,
-                                lg_raw,
                             },
                         );
                         if let (true, Some(preset)) = (committed, preset.as_deref()) {
@@ -918,10 +881,8 @@ pub(super) fn handle(
                             SwapTrackInstrumentCtx {
                                 app: &mut app,
                                 editor: &mut editor,
-                                current_track: &current_track,
+                                shared: ctx.shared,
                                 track_names: &mut *ctx.track_names,
-                                fx_epoch: &fx_epoch,
-                                ui_epoch: &ui_epoch,
                             },
                         );
                         if let Some(preset) = preset.as_deref() {
@@ -1196,15 +1157,9 @@ pub(super) fn handle(
                             sync_after_instrument_track_apply_with_selection(
                                 &mut app,
                                 &mut editor,
-                                &state,
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &track_pan_ids,
-                                &record_armed,
-                                &accumulator_names,
-                                &ui_epoch,
-                                lg_raw,
                                 preserve_track_selection,
                             );
                             fx_epoch.fetch_add(1, Ordering::Relaxed);
@@ -1235,15 +1190,9 @@ pub(super) fn handle(
                         sync_after_instrument_track_apply(
                             &mut app,
                             &mut editor,
-                            &state,
+                            ctx.shared,
                             track,
-                            &current_track,
                             &mut *ctx.track_names,
-                            &track_pan_ids,
-                            &record_armed,
-                            &accumulator_names,
-                            &ui_epoch,
-                            lg_raw,
                         );
                         fx_epoch.fetch_add(1, Ordering::Relaxed);
                         editor.handle_host_event(HostEvent::Status(

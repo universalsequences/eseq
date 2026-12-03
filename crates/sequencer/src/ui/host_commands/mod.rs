@@ -81,13 +81,14 @@ pub(crate) use arrangement::apply_capture_selection_command;
 pub(crate) use lanes::apply_capture_command as apply_capture_process_command;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use eseqlisp::vm::Value;
 use eseqlisp::{Editor, HostEvent};
 use sequencer::sequencer::SequencerState;
 use sequencer::app;
 
+use super::loop_ctx::SharedHandles;
 use super::natives;
 use super::state_values::{
     build_accumulator_names, load_instrument_preset_into_track, push_solo_mutes,
@@ -472,19 +473,12 @@ pub(crate) fn handle_macro_host_command(
 pub(crate) struct AddTrackInstrumentCtx<'a> {
     pub(crate) app: &'a mut app::App,
     pub(crate) editor: &'a mut Editor,
-    pub(crate) state: &'a Arc<SequencerState>,
-    pub(crate) current_track: &'a Arc<AtomicUsize>,
+    pub(crate) shared: &'a SharedHandles,
     pub(crate) track_names: &'a mut Vec<String>,
-    pub(crate) track_pan_ids: &'a Arc<Mutex<Vec<i32>>>,
-    pub(crate) record_armed: &'a Arc<Mutex<Vec<bool>>>,
-    pub(crate) accumulator_names: &'a Arc<Mutex<Vec<String>>>,
     pub(crate) group_id: Option<u64>,
     /// Pad note the new member claims when the drop landed on an empty
     /// drum-rack pad cell (docs/drum-rack-v2-spec.md, "Track budget").
     pub(crate) pad_note: Option<i32>,
-    pub(crate) track_groups: &'a Arc<Mutex<Vec<sequencer::project::ProjectTrackGroup>>>,
-    pub(crate) ui_epoch: &'a Arc<AtomicUsize>,
-    pub(crate) lg_raw: *mut sequencer::audiograph::LiveGraph,
 }
 
 pub(crate) fn handle_add_track_instrument_command(payload: &Value, ctx: AddTrackInstrumentCtx<'_>) {
@@ -511,17 +505,10 @@ pub(crate) fn finish_added_instrument_track(idx: usize, ctx: AddTrackInstrumentC
     let AddTrackInstrumentCtx {
         app,
         editor,
-        state,
-        current_track,
+        shared,
         track_names,
-        track_pan_ids,
-        record_armed,
-        accumulator_names,
         group_id,
         pad_note,
-        track_groups,
-        ui_epoch,
-        lg_raw,
     } = ctx;
 
     let groups_before = app.groups.clone();
@@ -530,38 +517,38 @@ pub(crate) fn finish_added_instrument_track(idx: usize, ctx: AddTrackInstrumentC
         // The attach failed. `add_new_track_to_group` already dropped the new
         // track when it could, so there is nothing to commit — reporting
         // success here is what used to strand a loose, padless track.
-        *track_groups.lock().unwrap() = app.groups.clone();
+        *shared.track_groups.lock().unwrap() = app.groups.clone();
         editor.handle_host_event(HostEvent::Status(status));
         return false;
     }
     if let Err(error) = app.commit_created_track(idx, "Add instrument track") {
         app.groups = groups_before;
-        *track_groups.lock().unwrap() = app.groups.clone();
+        *shared.track_groups.lock().unwrap() = app.groups.clone();
         editor.handle_host_event(HostEvent::Status(format!(
             "Error adding instrument track: {error}"
         )));
         return false;
     }
-    *track_groups.lock().unwrap() = app.groups.clone();
+    *shared.track_groups.lock().unwrap() = app.groups.clone();
 
-    let selected = selection_after_added_track(idx, pad_note, current_track, app.tracks.len());
-    current_track.store(selected, Ordering::Relaxed);
+    let selected = shared.apply_track_selection(idx, pad_note.is_some(), app.tracks.len());
+    app.ui.cursor_track = selected;
     let new_name = app.tracks[idx].clone();
     track_names.push(new_name.clone());
 
     {
-        let mut pan_ids = track_pan_ids.lock().unwrap();
+        let mut pan_ids = shared.track_pan_ids.lock().unwrap();
         pan_ids.push(app.graph.track_node_ids[idx].pan_id);
-        push_solo_mutes(lg_raw, app, state);
+        push_solo_mutes(shared.lg_raw, app, &shared.state);
     }
-    record_armed.lock().unwrap().push(false);
+    shared.record_armed.lock().unwrap().push(false);
     crate::param_words::set_track_word_names(track_names);
 
     let rt = editor.runtime_mut();
-    *accumulator_names.lock().unwrap() = build_accumulator_names(app);
+    *shared.accumulator_names.lock().unwrap() = build_accumulator_names(app);
     rt.run_reactive_cycle();
     editor.refresh_runtime_side_effects();
-    ui_epoch.fetch_add(1, Ordering::Relaxed);
+    shared.ui_epoch.fetch_add(1, Ordering::Relaxed);
     editor.handle_host_event(HostEvent::Status(format!(
         "Added instrument track {}: {new_name}",
         idx + 1
@@ -596,10 +583,8 @@ pub(crate) fn apply_dropped_instrument_preset(
 pub(crate) struct SwapTrackInstrumentCtx<'a> {
     pub(crate) app: &'a mut app::App,
     pub(crate) editor: &'a mut Editor,
-    pub(crate) current_track: &'a Arc<AtomicUsize>,
+    pub(crate) shared: &'a SharedHandles,
     pub(crate) track_names: &'a mut Vec<String>,
-    pub(crate) fx_epoch: &'a Arc<AtomicUsize>,
-    pub(crate) ui_epoch: &'a Arc<AtomicUsize>,
 }
 
 pub(crate) fn finish_swapped_instrument_track(
@@ -612,18 +597,14 @@ pub(crate) fn finish_swapped_instrument_track(
     let SwapTrackInstrumentCtx {
         app,
         editor,
-        current_track,
+        shared,
         track_names,
-        fx_epoch,
-        ui_epoch,
     } = ctx;
-    let selected_track = selection_after_track_apply(
+    let selected_track = shared.apply_track_selection(
         track,
         preserve_track_selection,
-        current_track,
         app.tracks.len(),
     );
-    current_track.store(selected_track, Ordering::Relaxed);
     app.ui.cursor_track = selected_track;
     if !app.tracks.is_empty() {
         let rt = editor.runtime_mut();
@@ -632,8 +613,8 @@ pub(crate) fn finish_swapped_instrument_track(
         editor.refresh_runtime_side_effects();
         editor.refresh_visible_layouts_for_buffer_named("*fx*");
     }
-    fx_epoch.fetch_add(1, Ordering::Relaxed);
-    ui_epoch.fetch_add(1, Ordering::Relaxed);
+    shared.fx_epoch.fetch_add(1, Ordering::Relaxed);
+    shared.ui_epoch.fetch_add(1, Ordering::Relaxed);
     editor.handle_host_event(HostEvent::Status(instrument_swap_status(name, summary)));
 }
 
@@ -833,6 +814,7 @@ pub(crate) fn payload_name(payload: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     fn group(id: u64, bus_id: u64, members: Vec<usize>) -> sequencer::project::ProjectTrackGroup {
         sequencer::project::ProjectTrackGroup {

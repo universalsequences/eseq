@@ -43,9 +43,8 @@ pub(super) fn handle(
                 match load_or_convert_sampler_track(
                     &mut app,
                     &mut editor,
-                    &current_track,
+                    ctx.shared,
                     &mut *ctx.track_names,
-                    lg_raw,
                     track,
                     Some(path),
                     false,
@@ -199,15 +198,9 @@ pub(super) fn handle(
                             sync_after_instrument_track_apply_with_selection(
                                 &mut app,
                                 &mut editor,
-                                &ctx.shared.state.clone(),
+                                ctx.shared,
                                 track,
-                                &current_track,
                                 &mut *ctx.track_names,
-                                &ctx.shared.track_pan_ids.clone(),
-                                &ctx.shared.record_armed.clone(),
-                                &ctx.shared.accumulator_names.clone(),
-                                &ctx.shared.ui_epoch.clone(),
-                                lg_raw,
                                 preserve_track_selection,
                             );
                             ctx.shared.fx_epoch.fetch_add(1, Ordering::Relaxed);
@@ -227,9 +220,8 @@ pub(super) fn handle(
                     match load_or_convert_sampler_track(
                         &mut app,
                         &mut editor,
-                        &current_track,
+                        ctx.shared,
                         &mut *ctx.track_names,
-                        lg_raw,
                         track,
                         Some(path),
                         preserve_track_selection,

@@ -1626,7 +1626,11 @@ impl HeadlessSession {
         let bus_state = Arc::new(Mutex::new(app.buses.clone()));
         let bus_node_ids = Arc::new(Mutex::new(app.graph.bus_node_ids.clone()));
         let current_track = Arc::new(AtomicUsize::new(track));
-        let selected_tracks = Arc::new(Mutex::new(HashSet::new()));
+        let selected_tracks = Arc::new(Mutex::new(if track < app.tracks.len() {
+            HashSet::from([track])
+        } else {
+            HashSet::new()
+        }));
         let track_groups = Arc::new(Mutex::new(app.groups.clone()));
         let selected_steps = Arc::new(Mutex::new(HashSet::new()));
         let selected_neural_neurons: sequencer::lisp_host::SharedSelectedNeuralNeurons =

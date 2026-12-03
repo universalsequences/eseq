@@ -32,7 +32,6 @@ pub(super) fn handle(
     let state = ctx.shared.state.clone();
     let lg_raw = ctx.shared.lg_raw;
     let current_track = ctx.shared.current_track.clone();
-    let selected_tracks = ctx.shared.selected_tracks.clone();
     let selected_steps = ctx.shared.selected_steps.clone();
     let piano_roll_selection = ctx.shared.piano_roll_selection.clone();
     let ui_epoch = ctx.shared.ui_epoch.clone();
@@ -159,15 +158,9 @@ pub(super) fn handle(
                                 sync_after_instrument_track_apply(
                                     &mut app,
                                     &mut editor,
-                                    &state,
+                                    ctx.shared,
                                     track,
-                                    &current_track,
                                     &mut *ctx.track_names,
-                                    &track_pan_ids,
-                                    &record_armed,
-                                    &accumulator_names,
-                                    &ui_epoch,
-                                    lg_raw,
                                 );
                                 fx_epoch.fetch_add(1, Ordering::Relaxed);
                             } else {
@@ -276,7 +269,7 @@ pub(super) fn handle(
                 None => 0,
             } as usize;
             // load-instrument-preset loads onto the current track.
-            current_track.store(track, Ordering::Relaxed);
+            ctx.shared.select_single_track(track, app.tracks.len());
             let mut map = std::collections::HashMap::new();
             map.insert(
                 "name".to_string(),
@@ -361,7 +354,7 @@ pub(super) fn handle(
             *arrangement_clipboard.lock().unwrap() = None;
             *ctx.track_names = app.tracks.clone();
             sync_shared_track_collapsed(&track_collapsed, &app);
-            current_track.store(0, Ordering::Relaxed);
+            ctx.shared.select_single_track(0, app.tracks.len());
             {
                 let mut pan_ids = track_pan_ids.lock().unwrap();
                 *pan_ids = app.graph.track_node_ids.iter().map(|ids| ids.pan_id).collect();
@@ -375,7 +368,6 @@ pub(super) fn handle(
             // Clear group state so the new project starts ungrouped and
             // the frame diff doesn't restore the previous project's groups.
             *track_groups.lock().unwrap() = app.groups.clone();
-            selected_tracks.lock().unwrap().clear();
             *accumulator_names.lock().unwrap() = build_accumulator_names(&app);
             ctx.meters.cached_track_peak_levels =
                 read_track_peak_levels(app.graph.lg, &app.graph.track_node_ids);
