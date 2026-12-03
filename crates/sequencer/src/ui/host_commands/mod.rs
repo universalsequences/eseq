@@ -91,8 +91,9 @@ use sequencer::app;
 use super::loop_ctx::SharedHandles;
 use super::natives;
 use super::state_values::{
-    build_accumulator_names, load_instrument_preset_into_track, push_solo_mutes,
-    refresh_track_names_cache, sync_sidebar_browser,
+    build_accumulator_names, load_instrument_preset_into_pad_variant,
+    load_instrument_preset_into_track, push_solo_mutes, refresh_track_names_cache,
+    sync_sidebar_browser,
 };
 use super::{map_number, map_string, map_u32, map_usize};
 
@@ -578,6 +579,30 @@ pub(crate) fn apply_dropped_instrument_preset(
     editor.refresh_runtime_side_effects();
     ui_epoch.fetch_add(1, Ordering::Relaxed);
     editor.handle_host_event(HostEvent::Status(format!("Loaded preset '{preset}'")));
+}
+
+/// Pad-locks a preset of `track`'s running instrument onto the focused
+/// drum-rack variant pad `(group_id, pad_note)` instead of modifying the patch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_dropped_pad_variant_preset(
+    app: &mut app::App,
+    editor: &mut Editor,
+    track: usize,
+    group_id: u64,
+    pad_note: i32,
+    preset: &str,
+    track_groups: &Arc<std::sync::Mutex<Vec<sequencer::project::ProjectTrackGroup>>>,
+    ui_epoch: &Arc<AtomicUsize>,
+) {
+    let _ = sequencer::app::edit::end_preset_preview(app);
+    if let Err(error) =
+        load_instrument_preset_into_pad_variant(app, track, group_id, pad_note, preset)
+    {
+        editor.handle_host_event(HostEvent::Status(format!("Error loading preset: {error}")));
+        return;
+    }
+    drum_rack_v2::sync_rack_pad_map(app, editor, track_groups, ui_epoch);
+    editor.handle_host_event(HostEvent::Status(format!("Pad-locked preset '{preset}'")));
 }
 
 pub(crate) struct SwapTrackInstrumentCtx<'a> {

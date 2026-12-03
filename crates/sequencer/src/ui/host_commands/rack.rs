@@ -1253,6 +1253,41 @@ pub(super) fn handle(
                     // Replaced for the viewed bank (docs/rig-spec.md §4): the
                     // new device may land in a slot inserted after this one.
                     let scope = swap_scope(&payload);
+                    if let (Some(preset_name), Some((group_id, pad_note))) = (
+                        preset.as_deref(),
+                        extract_pad_variant_target_from_payload(&payload),
+                    ) {
+                        if rack_slot_runs_instrument(&app, track, slot, &name) {
+                            let _ = sequencer::app::edit::end_preset_preview(app);
+                            match load_rack_slot_preset_into_pad_variant(
+                                &mut app,
+                                track,
+                                slot,
+                                &name,
+                                group_id,
+                                pad_note,
+                                preset_name,
+                            ) {
+                                Ok(()) => {
+                                    super::drum_rack_v2::sync_rack_pad_map(
+                                        app,
+                                        editor,
+                                        &ctx.shared.track_groups,
+                                        &ui_epoch,
+                                    );
+                                    editor.handle_host_event(HostEvent::Status(format!(
+                                        "Pad-locked preset '{preset_name}'"
+                                    )));
+                                }
+                                Err(error) => {
+                                    editor.handle_host_event(HostEvent::Status(format!(
+                                        "Error loading preset: {error}"
+                                    )));
+                                }
+                            }
+                            return;
+                        }
+                    }
                     let replaced = if preset.is_some()
                         && rack_slot_runs_instrument(&app, track, slot, &name)
                     {

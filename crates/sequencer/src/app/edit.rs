@@ -8550,6 +8550,26 @@ fn resolve_instrument_values_target(
 pub struct InstrumentValuesCheckpoint {
     target: ResolvedDeviceTarget,
     before: DeviceValueSnapshot,
+    /// What sat at the target when it was captured. A track index or slot
+    /// can come to hold another instrument mid-preview (track delete or
+    /// move, instrument swap, slot removal); the checkpoint is then stale.
+    occupant: InstrumentOccupant,
+}
+
+/// The instrument occupying a checkpoint's target: its kind and engine.
+type InstrumentOccupant = (Option<crate::sequencer::InstrumentType>, Option<usize>);
+
+fn instrument_occupant(app: &App, track: usize, rack_slot: Option<usize>) -> InstrumentOccupant {
+    match rack_slot {
+        Some(slot) => match app.rack_slot_effect_snapshot(track, slot) {
+            Ok(slot) => (Some(slot.instrument_type), slot.track_sound_state.engine_id),
+            Err(_) => (None, None),
+        },
+        None => (
+            app.graph.track_instrument_types.get(track).copied(),
+            app.graph.track_engine_ids.get(track).copied().flatten(),
+        ),
+    }
 }
 
 impl InstrumentValuesCheckpoint {
@@ -8560,6 +8580,63 @@ impl InstrumentValuesCheckpoint {
     pub fn rack_slot(&self) -> Option<usize> {
         self.target.slot_idx
     }
+
+    /// Whether the target still is the device that was captured: the same
+    /// track id at the same index, the same slot device, the same instrument.
+    pub fn is_current(&self, app: &mut App) -> bool {
+        let Some(track_id) = app.track_registry.id_at(self.target.track) else {
+            return false;
+        };
+        let id = match self.target.slot_idx {
+            Some(slot) => DeviceId::RackInstrument(app.device_registry.rack_slot(track_id, slot)),
+            None => DeviceId::TrackInstrument(track_id),
+        };
+        id == self.target.id
+            && instrument_occupant(app, self.target.track, self.target.slot_idx) == self.occupant
+    }
+}
+
+/// A drum-rack variant pad's values as they stood before a run of unrecorded
+/// preset preview writes, to put back when the preview ends.
+#[derive(Debug, Clone)]
+pub struct RackPadVariantCheckpoint {
+    track: usize,
+    group_id: u64,
+    pad_note: i32,
+    variant: u32,
+    before: std::collections::BTreeMap<String, f32>,
+}
+
+impl RackPadVariantCheckpoint {
+    pub fn track(&self) -> usize {
+        self.track
+    }
+
+    pub fn is_current(&self, app: &App) -> bool {
+        app.rack_member_variant_pad_index(self.group_id, self.track, self.pad_note)
+            .is_ok_and(|(_, variant)| variant == self.variant)
+    }
+}
+
+/// What a live preset preview checkpointed: either an instrument (or rack slot
+/// instrument) patch, or a drum-rack variant pad's values.
+#[derive(Debug, Clone)]
+pub enum PresetPreviewCheckpoint {
+    InstrumentValues(InstrumentValuesCheckpoint),
+    RackPadVariant(RackPadVariantCheckpoint),
+}
+
+impl PresetPreviewCheckpoint {
+    pub fn track(&self) -> usize {
+        match self {
+            Self::InstrumentValues(checkpoint) => checkpoint.track(),
+            Self::RackPadVariant(checkpoint) => checkpoint.track(),
+        }
+    }
+
+    pub fn is_pad_variant(&self) -> bool {
+        matches!(self, Self::RackPadVariant(_))
+    }
 }
 
 pub fn capture_instrument_values_checkpoint(
@@ -8569,7 +8646,131 @@ pub fn capture_instrument_values_checkpoint(
 ) -> Result<InstrumentValuesCheckpoint, EditError> {
     let target = resolve_instrument_values_target(app, track, rack_slot)?;
     let before = capture_device_value_snapshot(app, target)?;
-    Ok(InstrumentValuesCheckpoint { target, before })
+    let occupant = instrument_occupant(app, track, rack_slot);
+    Ok(InstrumentValuesCheckpoint { target, before, occupant })
+}
+
+pub fn capture_rack_pad_variant_checkpoint(
+    app: &App,
+    track: usize,
+    group_id: u64,
+    pad_note: i32,
+) -> Result<RackPadVariantCheckpoint, EditError> {
+    let fail = EditError::ReplayFailed;
+    let (index, variant) = app
+        .rack_member_variant_pad_index(group_id, track, pad_note)
+        .map_err(fail)?;
+    let pads = app.rack_pads_state(group_id).map_err(fail)?;
+    Ok(RackPadVariantCheckpoint {
+        track,
+        group_id,
+        pad_note,
+        variant,
+        before: pads.pads[index].values.clone(),
+    })
+}
+
+/// Starts (or continues) a live preset preview of `track`'s instrument or
+/// rack slot. A preview already running on another target is ended first, so
+/// its previewed preset does not stay behind with no undo entry.
+pub fn begin_preset_preview(
+    app: &mut App,
+    track: usize,
+    rack_slot: Option<usize>,
+) -> Result<(), EditError> {
+    if let Some(checkpoint) = app.preset_preview.take() {
+        let same_target = matches!(
+            checkpoint,
+            PresetPreviewCheckpoint::InstrumentValues(ref inner)
+                if inner.track() == track
+                    && inner.rack_slot() == rack_slot
+                    && inner.is_current(app)
+        );
+        if same_target {
+            app.preset_preview = Some(checkpoint);
+            return Ok(());
+        }
+        let _ = restore_preset_preview_checkpoint(app, &checkpoint);
+    }
+    app.preset_preview = Some(PresetPreviewCheckpoint::InstrumentValues(
+        capture_instrument_values_checkpoint(app, track, rack_slot)?,
+    ));
+    Ok(())
+}
+
+/// Starts (or continues) a live preset preview targeting a drum-rack variant
+/// pad. A preview already running on another target is ended first.
+pub fn begin_pad_variant_preset_preview(
+    app: &mut App,
+    track: usize,
+    group_id: u64,
+    pad_note: i32,
+) -> Result<(), EditError> {
+    if let Some(checkpoint) = app.preset_preview.take() {
+        let same_target = matches!(
+            checkpoint,
+            PresetPreviewCheckpoint::RackPadVariant(ref inner)
+                if inner.track == track
+                    && inner.group_id == group_id
+                    && inner.pad_note == pad_note
+                    && inner.is_current(app)
+        );
+        if same_target {
+            app.preset_preview = Some(checkpoint);
+            return Ok(());
+        }
+        let _ = restore_preset_preview_checkpoint(app, &checkpoint);
+    }
+    app.preset_preview = Some(PresetPreviewCheckpoint::RackPadVariant(
+        capture_rack_pad_variant_checkpoint(app, track, group_id, pad_note)?,
+    ));
+    Ok(())
+}
+
+/// Ends the running preset preview, putting the pre-preview values back.
+/// Returns the track it was on, or None when no preview was running.
+pub fn end_preset_preview(app: &mut App) -> Option<(usize, Result<(), EditError>)> {
+    let checkpoint = app.preset_preview.take()?;
+    Some((
+        checkpoint.track(),
+        restore_preset_preview_checkpoint(app, &checkpoint),
+    ))
+}
+
+pub fn restore_preset_preview_checkpoint(
+    app: &mut App,
+    checkpoint: &PresetPreviewCheckpoint,
+) -> Result<(), EditError> {
+    match checkpoint {
+        PresetPreviewCheckpoint::InstrumentValues(inner) => {
+            restore_instrument_values_checkpoint(app, inner)
+        }
+        PresetPreviewCheckpoint::RackPadVariant(inner) => {
+            restore_rack_pad_variant_checkpoint(app, inner)
+        }
+    }
+}
+
+/// Puts a variant pad's checkpointed values back, unrecorded. A stale
+/// checkpoint (pad deleted, replaced, or moved) is dropped without writing.
+pub fn restore_rack_pad_variant_checkpoint(
+    app: &mut App,
+    checkpoint: &RackPadVariantCheckpoint,
+) -> Result<(), EditError> {
+    if !checkpoint.is_current(app) {
+        return Ok(());
+    }
+    let fail = EditError::ReplayFailed;
+    let (index, _) = app
+        .rack_member_variant_pad_index(checkpoint.group_id, checkpoint.track, checkpoint.pad_note)
+        .map_err(fail)?;
+    let mut after = app.rack_pads_state(checkpoint.group_id).map_err(fail)?;
+    if after.pads[index].values == checkpoint.before {
+        return Ok(());
+    }
+    after.pads[index].values = checkpoint.before.clone();
+    app.write_rack_pads(checkpoint.group_id, &after).map_err(fail)?;
+    Ok(())
 }
 
 /// Writes instrument values the way a recorded load does, without an undo
@@ -8599,11 +8800,17 @@ pub fn apply_unrecorded_instrument_values_mutation(
     Ok(())
 }
 
-/// Puts the checkpointed values back, unrecorded, as undo would.
+/// Puts the checkpointed values back, unrecorded, as undo would. A stale
+/// checkpoint is dropped without writing.
 pub fn restore_instrument_values_checkpoint(
     app: &mut App,
     checkpoint: &InstrumentValuesCheckpoint,
 ) -> Result<(), EditError> {
+    // A checkpoint whose device is gone, moved or replaced has nothing to
+    // restore; writing it would land on whatever now sits at that index.
+    if !checkpoint.is_current(app) {
+        return Ok(());
+    }
     let target = checkpoint.target;
     let current = capture_device_value_snapshot(app, target)?;
     if current.bit_exact_eq(&checkpoint.before) {

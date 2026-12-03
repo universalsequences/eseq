@@ -131,18 +131,41 @@ pub(super) fn handle(
                     };
                     let is_rack = app.graph.track_instrument_types.get(track)
                         == Some(&sequencer::sequencer::InstrumentType::Rack);
+                    let pad_target = extract_pad_variant_target_from_payload(&payload)
+                        .filter(|_| !(is_rack && rack_slot.is_none()));
                     // Committing a live preview: put the pre-preview values
                     // back first, so the recorded load's undo entry returns
-                    // to them rather than to the last previewed preset.
-                    if let Some(checkpoint) = app.preset_preview.take() {
-                        if checkpoint.track() == track && checkpoint.rack_slot() == rack_slot {
-                            let _ = sequencer::app::edit::restore_instrument_values_checkpoint(
+                    // to them rather than to the last previewed preset. A
+                    // preview left running on another target ends the same
+                    // way rather than staying behind unrecorded.
+                    let ended_pad_variant = app
+                        .preset_preview
+                        .as_ref()
+                        .is_some_and(sequencer::app::edit::PresetPreviewCheckpoint::is_pad_variant);
+                    let _ = sequencer::app::edit::end_preset_preview(app);
+                    let load_result = if let Some((group_id, pad_note)) = pad_target {
+                        if let Some(slot) = rack_slot {
+                            let instrument = extract_string_from_payload(&payload, "instrument")
+                                .unwrap_or_default();
+                            load_rack_slot_preset_into_pad_variant(
                                 app,
-                                &checkpoint,
-                            );
+                                track,
+                                slot,
+                                &instrument,
+                                group_id,
+                                pad_note,
+                                &preset_name,
+                            )
+                        } else {
+                            load_instrument_preset_into_pad_variant(
+                                app,
+                                track,
+                                group_id,
+                                pad_note,
+                                &preset_name,
+                            )
                         }
-                    }
-                    let load_result = if let Some(slot) = rack_slot {
+                    } else if let Some(slot) = rack_slot {
                         let instrument = extract_string_from_payload(&payload, "instrument")
                             .unwrap_or_default();
                         load_instrument_preset_into_rack_slot(app, track, slot, &instrument, &preset_name)
@@ -153,28 +176,51 @@ pub(super) fn handle(
                     };
                     match load_result {
                         Ok(()) => {
-                            if is_rack && rack_slot.is_none() {
-                                super::initialize_loaded_rack_view(app, editor, track);
-                                sync_after_instrument_track_apply(
-                                    &mut app,
-                                    &mut editor,
-                                    ctx.shared,
-                                    track,
-                                    &mut *ctx.track_names,
+                            if pad_target.is_some() {
+                                super::drum_rack_v2::sync_rack_pad_map(
+                                    app,
+                                    editor,
+                                    &track_groups,
+                                    &ui_epoch,
                                 );
-                                fx_epoch.fetch_add(1, Ordering::Relaxed);
+                                editor.handle_host_event(HostEvent::Status(format!(
+                                    "Pad-locked preset '{preset_name}'"
+                                )));
                             } else {
-                                let rt = editor.runtime_mut();
-                                sync_sidebar_browser(&app, track);
-                                rt.run_reactive_cycle();
-                                editor.refresh_runtime_side_effects();
-                                ui_epoch.fetch_add(1, Ordering::Relaxed);
+                                if ended_pad_variant {
+                                    *track_groups.lock().unwrap() = app.groups.clone();
+                                }
+                                if is_rack && rack_slot.is_none() {
+                                    super::initialize_loaded_rack_view(app, editor, track);
+                                    sync_after_instrument_track_apply(
+                                        &mut app,
+                                        &mut editor,
+                                        ctx.shared,
+                                        track,
+                                        &mut *ctx.track_names,
+                                    );
+                                    fx_epoch.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    let rt = editor.runtime_mut();
+                                    sync_sidebar_browser(&app, track);
+                                    rt.run_reactive_cycle();
+                                    editor.refresh_runtime_side_effects();
+                                    ui_epoch.fetch_add(1, Ordering::Relaxed);
+                                }
+                                editor.handle_host_event(HostEvent::Status(format!(
+                                    "Loaded preset '{preset_name}'"
+                                )));
                             }
-                            editor.handle_host_event(HostEvent::Status(format!(
-                                "Loaded preset '{preset_name}'"
-                            )));
                         }
                         Err(e) => {
+                            if ended_pad_variant {
+                                super::drum_rack_v2::sync_rack_pad_map(
+                                    app,
+                                    editor,
+                                    &track_groups,
+                                    &ui_epoch,
+                                );
+                            }
                             editor.handle_host_event(HostEvent::Status(format!(
                                 "Error loading preset: {e}"
                             )));
@@ -184,10 +230,10 @@ pub(super) fn handle(
             }
         }
         // Live preset browsing: load a preset without an undo entry, after
-        // checkpointing the instrument's values on the first preview. A
-        // later `load-instrument-preset` commits (one undo step); ending the
-        // preview without one restores the checkpoint. Whole-rack presets
-        // rebuild the rack and are not previewed.
+        // checkpointing the instrument's (or variant pad's) values on the
+        // first preview. A later `load-instrument-preset` commits (one undo
+        // step); ending the preview without one restores the checkpoint.
+        // Whole-rack presets rebuild the rack and are not previewed.
         "preview-instrument-preset" => {
             let Some(preset_name) = extract_string_from_payload(&payload, "name") else {
                 return;
@@ -204,20 +250,57 @@ pub(super) fn handle(
             if is_rack && rack_slot.is_none() {
                 return;
             }
-            let same_target = app
+            let pad_target = extract_pad_variant_target_from_payload(&payload);
+            let ended_pad_variant = app
                 .preset_preview
                 .as_ref()
-                .is_some_and(|checkpoint| checkpoint.track() == track && checkpoint.rack_slot() == rack_slot);
-            if !same_target {
-                match sequencer::app::edit::capture_instrument_values_checkpoint(app, track, rack_slot) {
-                    Ok(checkpoint) => app.preset_preview = Some(checkpoint),
-                    Err(error) => {
-                        editor.handle_host_event(HostEvent::Status(format!(
-                            "Error previewing preset: {error:?}"
-                        )));
-                        return;
-                    }
+                .is_some_and(sequencer::app::edit::PresetPreviewCheckpoint::is_pad_variant);
+            if let Some((group_id, pad_note)) = pad_target {
+                if let Err(error) = sequencer::app::edit::begin_pad_variant_preset_preview(
+                    app, track, group_id, pad_note,
+                ) {
+                    editor.handle_host_event(HostEvent::Status(format!(
+                        "Error previewing preset: {error:?}"
+                    )));
+                    return;
                 }
+                let result = if let Some(slot) = rack_slot {
+                    let instrument = extract_string_from_payload(&payload, "instrument")
+                        .unwrap_or_default();
+                    load_rack_slot_preset_into_pad_variant_as(
+                        app,
+                        track,
+                        slot,
+                        &instrument,
+                        group_id,
+                        pad_note,
+                        &preset_name,
+                        false,
+                    )
+                } else {
+                    load_instrument_preset_into_pad_variant_as(
+                        app,
+                        track,
+                        group_id,
+                        pad_note,
+                        &preset_name,
+                        false,
+                    )
+                };
+                if let Err(error) = result {
+                    editor.handle_host_event(HostEvent::Status(format!(
+                        "Error previewing preset: {error}"
+                    )));
+                    return;
+                }
+                super::drum_rack_v2::sync_rack_pad_map(app, editor, &track_groups, &ui_epoch);
+                return;
+            }
+            if let Err(error) = sequencer::app::edit::begin_preset_preview(app, track, rack_slot) {
+                editor.handle_host_event(HostEvent::Status(format!(
+                    "Error previewing preset: {error:?}"
+                )));
+                return;
             }
             let result = if let Some(slot) = rack_slot {
                 let instrument = extract_string_from_payload(&payload, "instrument").unwrap_or_default();
@@ -229,17 +312,27 @@ pub(super) fn handle(
                 editor.handle_host_event(HostEvent::Status(format!("Error previewing preset: {error}")));
                 return;
             }
+            if ended_pad_variant {
+                *track_groups.lock().unwrap() = app.groups.clone();
+            }
             sync_after_preset_preview(app, editor, track, &ui_epoch);
         }
         "end-instrument-preset-preview" => {
-            let Some(checkpoint) = app.preset_preview.take() else {
+            let was_pad_variant = app
+                .preset_preview
+                .as_ref()
+                .is_some_and(sequencer::app::edit::PresetPreviewCheckpoint::is_pad_variant);
+            let Some((track, restored)) = sequencer::app::edit::end_preset_preview(app) else {
                 return;
             };
-            let track = checkpoint.track();
-            if let Err(error) = sequencer::app::edit::restore_instrument_values_checkpoint(app, &checkpoint) {
+            if let Err(error) = restored {
                 editor.handle_host_event(HostEvent::Status(format!("Error restoring sound: {error:?}")));
             }
-            sync_after_preset_preview(app, editor, track, &ui_epoch);
+            if was_pad_variant {
+                super::drum_rack_v2::sync_rack_pad_map(app, editor, &track_groups, &ui_epoch);
+            } else {
+                sync_after_preset_preview(app, editor, track, &ui_epoch);
+            }
         }
         // Groovebox-style preset stepping: load the preset before (-1) or
         // after (+1) the track's loaded one in its preset list, wrapping.

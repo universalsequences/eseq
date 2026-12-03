@@ -12,6 +12,7 @@
 (import eseq.effects.effect-panels :as ep)
 (import eseq.effects.panel-frame :as pf)
 (import eseq.effects.panel-bodies :as pb)
+(import eseq.effects.pad-variants :as pv)
 (import eseq.kinds :refer (browser))
 (import eseq.effects.track-panels :as tp)
 ;; Mutual imports with the sampler/modulator panels (this file dispatches to
@@ -301,9 +302,11 @@
             (let ((instrument (eseq.browser/preset-payload-instrument payload)))
               (if instrument
                 (host-command "replace-rack-slot-instrument"
-                  (rack-swap-payload track slot
-                    (dict :track track :slot slot :name instrument
-                          :preset (get payload :preset))))
+                  (pv/with-pad-variant-preset-target
+                    (rack-swap-payload track slot
+                      (dict :track track :slot slot :name instrument
+                            :preset (get payload :preset)))
+                    track))
                 (status "Drop an instrument preset")))
             ;; A sample onto a sampler slot is content (that pattern's
             ;; sample); onto a synth slot, a new device for the bank.
@@ -907,18 +910,25 @@
     nil
     (nth (filter |s| (= s.index rack-slot) browser.rack-slots) 0)))
 
-(def preset-menu-payload (slot name)
+(def preset-menu-payload (slot name &optional (allow-pad true))
   (if slot
-    (dict :name name :track slot.device.track.index :rack-slot slot.index
-      :instrument slot.instrument)
-    (dict :name name)))
+    (let ((base (dict :name name :track slot.device.track.index :rack-slot slot.index
+                  :instrument slot.instrument)))
+      (if allow-pad
+        (pv/with-pad-variant-preset-target base slot.device.track.index)
+        base))
+    (if allow-pad
+      (pv/with-pad-variant-preset-target (dict :name name))
+      (dict :name name))))
 
 (def preset-menu (key rack-slot previews)
   (let ((slot (preset-menu-slot rack-slot))
         ;; A slot the browser does not list (yet) shows no presets rather
         ;; than falling back to the rack's.
         (for-slot (not (= rack-slot nil)))
-        (loaded (if slot slot.preset (if for-slot "" browser.preset))))
+        (loaded (if (and previews (pv/pads-authoring-pad))
+                  ""
+                  (if slot slot.preset (if for-slot "" browser.preset)))))
     ;; An icon button (no selection text); the menu checks the loaded preset.
     (menu-button :key key
       :debug-name "preset-menu"
@@ -933,7 +943,7 @@
       :width 2.2 :height 0.9 :font-size 10
       :on-highlight (if previews
                       (lambda (name)
-                        (host-command "preview-instrument-preset" (preset-menu-payload slot name)))
+                        (host-command "preview-instrument-preset" (preset-menu-payload slot name previews)))
                       nil)
       :on-cancel (if previews
                    (lambda () (host-command "end-instrument-preset-preview" (dict)))
@@ -943,7 +953,7 @@
           (do
             (if previews (host-command "end-instrument-preset-preview" (dict)) nil)
             (eseq.browser/enter-preset-save (if slot slot.index -1)))
-          (host-command "load-instrument-preset" (preset-menu-payload slot name)))))))
+          (host-command "load-instrument-preset" (preset-menu-payload slot name previews)))))))
 
 (def instrument-panel (inst)
   (if (= (get inst :type) "sampler")

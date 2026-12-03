@@ -1308,9 +1308,10 @@ pub struct App {
     /// gesture end re-preflights once, instead of per drag frame.
     pub(crate) pending_song_row_invalidation: Option<(usize, crate::sequencer::PatternId)>,
     /// Live preset browsing (palette Load Preset, the instrument header's
-    /// preset menu): the instrument's values before the first previewed
-    /// preset, restored on cancel or before the committing recorded load.
-    pub preset_preview: Option<edit::InstrumentValuesCheckpoint>,
+    /// preset menu): the instrument's or variant pad's values before the first
+    /// previewed preset, restored on cancel or before the committing recorded
+    /// load.
+    pub preset_preview: Option<edit::PresetPreviewCheckpoint>,
     /// An open device-value drag has written values the scheduler snapshot
     /// does not hold yet. Sounding voices hear a drag through the direct
     /// engine push, but a sequenced trigger resolves its params from the

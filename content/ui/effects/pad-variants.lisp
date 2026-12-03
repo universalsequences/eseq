@@ -17,6 +17,7 @@
         pads-tab-available?
         pads-tab-active?
         pads-authoring-pad
+        with-pad-variant-preset-target
         pad-variant-value-of
         pad-variant-rgb
         pads-tab-panel
@@ -76,6 +77,16 @@
     (let ((p (member-pad-at pad-variant-view.note)))
       (if (and p (> p.variant 0)) p nil))
     nil))
+
+;; Attach the focused variant pad's target (`:pad-group-id`, `:pad-note`) to a
+;; preset command payload while the pads tab is open on a variant pad of
+;; `track-idx` (or the selected track when `track-idx` is nil). Plain pad or
+;; any other tab: returns `payload` unchanged.
+(def with-pad-variant-preset-target (payload &optional track-idx)
+  (let ((pad (pads-authoring-pad)))
+    (if (and pad (or (= track-idx nil) (= pad.track.index track-idx)))
+      (merge payload :pad-group-id pad.group.gid :pad-note pad.note)
+      payload)))
 
 ;; Variant pad p's value for the param named `name`, or nil.
 (def pad-variant-value-of (p name)

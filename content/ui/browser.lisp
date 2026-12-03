@@ -28,6 +28,7 @@
 (import eseq.instance-frame :refer (instance-viewed-state instance-power-menu-label
                                     toggle-instance-in-viewed-bank!))
 (import eseq.scene-banks :refer (scene-viewed-bank scene-viewed-bank-id))
+(import eseq.effects.pad-variants :as pv)
 (import eseq.project-browser :refer (peek-mode? peek-project! peek-open? peek-mode-button peek-panel))
 
 (export browser-view
@@ -441,11 +442,14 @@
     (if (replaceable? (track-at i))
       (do
         (show-loading! name)
-        (host-command "swap-track-instrument"
-          (dict :track i :name name
-            :preset preset
-            :preserve-track-selection preserve-track-selection
-            :bank-id (eseq.scene-banks/scene-viewed-bank-id)))
+        (let ((base (dict :track i :name name
+                      :preset preset
+                      :preserve-track-selection preserve-track-selection
+                      :bank-id (eseq.scene-banks/scene-viewed-bank-id))))
+          (host-command "swap-track-instrument"
+            (if (and (not (= preset "")) (not preserve-track-selection))
+              (pv/with-pad-variant-preset-target base i)
+              base)))
         (eseq.seq-panels/seq-show-fx-lower-panel)
         (status (str "Loading instrument swap: " name)))
       (status "This track cannot load an instrument"))))
@@ -558,10 +562,13 @@
         (if (replaceable? (track-at i))
           (do
             (show-loading! instrument)
-            (host-command "swap-track-instrument"
-              (dict :track i :name instrument :preset (get payload :preset)
-                :preserve-track-selection (get target :from-pad)
-                :bank-id (eseq.scene-banks/scene-viewed-bank-id)))
+            (let ((base (dict :track i :name instrument :preset (get payload :preset)
+                          :preserve-track-selection (get target :from-pad)
+                          :bank-id (eseq.scene-banks/scene-viewed-bank-id))))
+              (host-command "swap-track-instrument"
+                (if (not (get target :from-pad))
+                  (pv/with-pad-variant-preset-target base i)
+                  base)))
             (eseq.seq-panels/seq-show-fx-lower-panel)
             (status (str "Loading preset: " (get payload :preset))))
           (status "This track cannot load an instrument"))
@@ -1210,7 +1217,10 @@
 
 (def browser-loaded-preset ()
   (let ((s (selected-rack-preset-context)))
-    (if s s.preset browser.preset)))
+    (if (and (pv/pads-authoring-pad)
+             (or s (instrument-type? browser.track "custom")))
+      ""
+      (if s s.preset browser.preset))))
 
 ;; The instrument whose presets the list shows, stamped on each row so a dragged
 ;; preset knows what to load; "" for a rack track's rack presets.
@@ -1222,13 +1232,19 @@
         browser.instrument
         ""))))
 
-(def load-preset (name &optional quiet)
+(def preset-command-payload (name)
   (let ((s (selected-rack-preset-context)))
-    (host-command "load-instrument-preset"
-      (if s
+    (if s
+      (pv/with-pad-variant-preset-target
         (dict :name name :track s.device.track.index :rack-slot s.index
           :instrument s.instrument)
-        (dict :name name))))
+        s.device.track.index)
+      (if (instrument-type? browser.track "custom")
+        (pv/with-pad-variant-preset-target (dict :name name))
+        (dict :name name)))))
+
+(def load-preset (name &optional quiet)
+  (host-command "load-instrument-preset" (preset-command-payload name))
   (eseq.seq-panels/seq-show-fx-lower-panel)
   (if quiet nil (status (str "Load preset: " name))))
 
@@ -1237,12 +1253,7 @@
 ;; `load-preset` then commits the pick as one undo step, and
 ;; `end-preset-preview` abandons it, restoring the checkpointed sound.
 (def preview-preset (name)
-  (let ((s (selected-rack-preset-context)))
-    (host-command "preview-instrument-preset"
-      (if s
-        (dict :name name :track s.device.track.index :rack-slot s.index
-          :instrument s.instrument)
-        (dict :name name)))))
+  (host-command "preview-instrument-preset" (preset-command-payload name)))
 
 (def end-preset-preview ()
   (host-command "end-instrument-preset-preview" (dict)))

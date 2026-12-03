@@ -775,6 +775,166 @@ pub(crate) fn load_instrument_preset_into_rack_slot_as(
     .map_err(|error| format!("{error:?}"))
 }
 
+/// Convert a preset's parameter values into the user/display domain that
+/// `ProjectRackPad.values` stores. Every sound parameter in `desc` gets either
+/// its preset value or its default so the variant pad is self-contained and
+/// never bleeds the plain pad's tweaks; the device's `enabled` bypass stays
+/// owned by the track.
+fn preset_pad_variant_values(
+    desc: &sequencer::effects::EffectDescriptor,
+    preset: &sequencer::lisp_host::InstrumentPreset,
+) -> std::collections::BTreeMap<String, f32> {
+    let enabled_idx = desc.enabled_param_idx();
+    let mut values = std::collections::BTreeMap::new();
+    for (idx, param) in desc.params.iter().enumerate() {
+        if Some(idx) == enabled_idx {
+            continue;
+        }
+        let raw = preset
+            .params
+            .get(&param.name)
+            .copied()
+            .filter(|value| value.is_finite())
+            .unwrap_or(param.default);
+        let stored = param.clamp(raw);
+        let user = param.stored_to_user(stored);
+        if user.is_finite() {
+            values.insert(param.name.clone(), user);
+        }
+    }
+    values
+}
+
+pub(crate) fn load_instrument_preset_into_pad_variant(
+    app: &mut app::App,
+    track: usize,
+    group_id: u64,
+    pad_note: i32,
+    preset_name: &str,
+) -> Result<(), String> {
+    load_instrument_preset_into_pad_variant_as(app, track, group_id, pad_note, preset_name, true)
+}
+
+/// Pad-lock `preset_name` of `track`'s custom instrument onto the drum-rack
+/// variant pad `(group_id, pad_note)`. `record` false writes without an undo
+/// entry (a live preview bracketed by `app.preset_preview`).
+pub(crate) fn load_instrument_preset_into_pad_variant_as(
+    app: &mut app::App,
+    track: usize,
+    group_id: u64,
+    pad_note: i32,
+    preset_name: &str,
+    record: bool,
+) -> Result<(), String> {
+    let instrument_name = current_custom_instrument_name(app, track)
+        .ok_or_else(|| "Current track is not a custom instrument".to_string())?;
+    let presets = sequencer::lisp_host::load_instrument_presets_shared(&instrument_name)
+        .map_err(|e| e.to_string())?;
+    let preset = presets
+        .iter()
+        .find(|preset| preset.name == preset_name)
+        .cloned()
+        .ok_or_else(|| format!("Preset '{preset_name}' not found"))?;
+    let desc = app
+        .graph
+        .instrument_descriptors
+        .get(track)
+        .cloned()
+        .ok_or_else(|| "Instrument descriptor unavailable".to_string())?;
+    let values = preset_pad_variant_values(&desc, &preset);
+    app.apply_rack_pad_variant_preset_values(
+        group_id,
+        track,
+        pad_note,
+        &preset.name,
+        values,
+        true,
+        record,
+    )
+    .map(|_| ())
+    .map_err(|error| format!("{error:?}"))
+}
+
+pub(crate) fn load_rack_slot_preset_into_pad_variant(
+    app: &mut app::App,
+    track: usize,
+    slot_idx: usize,
+    instrument_name: &str,
+    group_id: u64,
+    pad_note: i32,
+    preset_name: &str,
+) -> Result<(), String> {
+    load_rack_slot_preset_into_pad_variant_as(
+        app,
+        track,
+        slot_idx,
+        instrument_name,
+        group_id,
+        pad_note,
+        preset_name,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_rack_slot_preset_into_pad_variant_as(
+    app: &mut app::App,
+    track: usize,
+    slot_idx: usize,
+    instrument_name: &str,
+    group_id: u64,
+    pad_note: i32,
+    preset_name: &str,
+    record: bool,
+) -> Result<(), String> {
+    let slot = app.rack_slot_effect_snapshot(track, slot_idx)?;
+    if slot.instrument_type != sequencer::sequencer::InstrumentType::Custom
+        || rack_slot_raw_name(app, slot_idx, &slot) != instrument_name
+    {
+        return Err("Rack slot instrument changed; select its preset again".to_string());
+    }
+    let desc = app
+        .rack_slot_instrument_descriptor(&slot)
+        .ok_or_else(|| "Rack instrument descriptor unavailable".to_string())?;
+    let presets = sequencer::lisp_host::load_instrument_presets_shared(instrument_name)
+        .map_err(|error| error.to_string())?;
+    let preset = presets
+        .iter()
+        .find(|preset| preset.name == preset_name)
+        .cloned()
+        .ok_or_else(|| format!("Preset '{preset_name}' not found"))?;
+    let values = preset_pad_variant_values(&desc, &preset);
+    app.apply_rack_pad_variant_preset_values(
+        group_id,
+        track,
+        pad_note,
+        &preset.name,
+        values,
+        false,
+        record,
+    )
+    .map(|_| ())
+    .map_err(|error| format!("{error:?}"))
+}
+
+/// Optional drum-rack variant pad target (`:pad-group-id` + `:pad-note`)
+/// attached when a preset is loaded or previewed while a variant pad is
+/// focused in the instrument's `pads` tab.
+pub(crate) fn extract_pad_variant_target_from_payload(payload: &Value) -> Option<(u64, i32)> {
+    let Value::Map(map) = payload else {
+        return None;
+    };
+    let group_id = match &*map.get("pad-group-id")?.borrow() {
+        Value::Number(n) if n.is_finite() && *n >= 0.0 => *n as u64,
+        _ => return None,
+    };
+    let pad_note = match &*map.get("pad-note")?.borrow() {
+        Value::Number(n) if n.is_finite() => n.round() as i32,
+        _ => return None,
+    };
+    Some((group_id, pad_note))
+}
+
 /// Extract the :path string from a host-command payload dict.
 pub(crate) fn extract_path_from_payload(payload: &Value) -> Option<String> {
     extract_string_from_payload(payload, "path")

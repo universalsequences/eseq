@@ -1330,6 +1330,8 @@ impl App {
     }
 
     pub fn start_new_project(&mut self) {
+        // A preset preview belongs to the project being replaced.
+        self.preset_preview = None;
         // Import-shared samples belong to the project being replaced.
         self.import_samples.clear();
         self.editor.pending_project_load = None;
@@ -1628,6 +1630,8 @@ impl App {
         name: &str,
         mut project: project::ProjectFile,
     ) -> Result<(), String> {
+        // A preset preview belongs to the project being replaced.
+        self.preset_preview = None;
         eprintln!(
             "project-load: file loaded name={} version={} tracks={} patterns={} custom_effect_tracks={}",
             name,

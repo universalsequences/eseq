@@ -689,14 +689,29 @@ pub(super) fn handle(
                 ) {
                     if track_runs_instrument(&app, track, &instrument_name) {
                         show_loading(editor, "");
-                        apply_dropped_instrument_preset(
-                            &mut app,
-                            &mut editor,
-                            track,
-                            preset,
-                            &current_track,
-                            &ui_epoch,
-                        );
+                        if let Some((group_id, pad_note)) =
+                            extract_pad_variant_target_from_payload(&payload)
+                        {
+                            apply_dropped_pad_variant_preset(
+                                &mut app,
+                                &mut editor,
+                                track,
+                                group_id,
+                                pad_note,
+                                preset,
+                                &track_groups,
+                                &ui_epoch,
+                            );
+                        } else {
+                            apply_dropped_instrument_preset(
+                                &mut app,
+                                &mut editor,
+                                track,
+                                preset,
+                                &current_track,
+                                &ui_epoch,
+                            );
+                        }
                         return;
                     }
                 }
