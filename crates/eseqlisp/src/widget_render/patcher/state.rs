@@ -60,7 +60,20 @@ impl Default for PatcherPanState {
     }
 }
 
+/// Where each view of one patcher (the root, each macro) was left, and the
+/// order the views were visited in: going back into a view puts the canvas
+/// where it was, and Cmd+Left / Cmd+Right walk the visits.
+#[derive(Default)]
+struct PatcherViewTrail {
+    /// (offset_x, offset_y, zoom) by view key.
+    pans: HashMap<String, (f32, f32, f32)>,
+    visits: Vec<String>,
+    at: usize,
+}
+
 thread_local! {
+    static PATCHER_VIEW_TRAILS: RefCell<HashMap<u64, PatcherViewTrail>> =
+        RefCell::new(HashMap::new());
     static PATCHER_PAN_STATES: RefCell<HashMap<u64, PatcherPanState>> =
         RefCell::new(HashMap::new());
     static PATCHER_INTERACTION_STATES: RefCell<HashMap<u64, PatcherInteractionState>> =
@@ -780,6 +793,76 @@ pub(super) fn selected_asset_for_key(key: u64) -> Option<String> {
     PATCHER_SELECTED_ASSETS.with(|assets| assets.borrow().get(&key).cloned())
 }
 
+/// The open view changed from `old` to `new`: remember where `old` was
+/// panned, put `new` back where it was left (the origin the first time), and
+/// note the visit unless it is a step along the trail itself.
+fn note_patcher_view_change(key: u64, old: Option<&PatcherInteractionState>, new: &PatcherInteractionState) {
+    // Every hover and drag writes the state: leave before building any key.
+    if old.and_then(|state| state.active_macro.as_deref()) == new.active_macro.as_deref() {
+        return;
+    }
+    let from = old.map(active_patcher_view_key).unwrap_or_else(|| "root".to_string());
+    let to = active_patcher_view_key(new);
+    let mut pan = get_patcher_pan_state(key);
+    let restored = PATCHER_VIEW_TRAILS.with(|trails| {
+        let mut trails = trails.borrow_mut();
+        let trail = trails.entry(key).or_default();
+        trail.pans.insert(from.clone(), (pan.offset_x, pan.offset_y, pan.zoom));
+        if trail.visits.is_empty() {
+            trail.visits.push(from);
+            trail.at = 0;
+        }
+        // Arriving at a neighbour on the trail is a step along it (the back
+        // button is Cmd+Left); anywhere else starts a new branch.
+        if trail.visits.get(trail.at) == Some(&to) {
+        } else if trail.at > 0 && trail.visits[trail.at - 1] == to {
+            trail.at -= 1;
+        } else if trail.visits.get(trail.at + 1) == Some(&to) {
+            trail.at += 1;
+        } else {
+            trail.visits.truncate(trail.at + 1);
+            trail.visits.push(to.clone());
+            trail.at = trail.visits.len() - 1;
+        }
+        trail.pans.get(&to).copied()
+    });
+    let (offset_x, offset_y, zoom) = restored.unwrap_or((0.0, 0.0, pan.zoom));
+    pan.offset_x = offset_x;
+    pan.offset_y = offset_y;
+    pan.zoom = zoom;
+    // The content size still belongs to the view being left; clamping the
+    // restored offset against it would pull it back toward the origin.
+    PATCHER_PAN_STATES.with(|states| states.borrow_mut().insert(key, pan));
+    bump_widget_state_revision(key);
+}
+
+/// The view one step back (`-1`) or forward (`1`) along the visits, moving
+/// the trail there. The caller opens it.
+pub(super) fn step_patcher_view_trail(key: u64, step: isize) -> Option<String> {
+    PATCHER_VIEW_TRAILS.with(|trails| {
+        let mut trails = trails.borrow_mut();
+        let trail = trails.get_mut(&key)?;
+        let at = trail.at.checked_add_signed(step)?;
+        let view = trail.visits.get(at)?.clone();
+        trail.at = at;
+        Some(view)
+    })
+}
+
+/// Where the trail stands, for a step that may be called off.
+pub(super) fn patcher_view_trail_position(key: u64) -> Option<usize> {
+    PATCHER_VIEW_TRAILS.with(|trails| trails.borrow().get(&key).map(|trail| trail.at))
+}
+
+/// Put the trail back where it stood before a step that opened nothing.
+pub(super) fn restore_patcher_view_trail_position(key: u64, at: Option<usize>) {
+    PATCHER_VIEW_TRAILS.with(|trails| {
+        if let (Some(trail), Some(at)) = (trails.borrow_mut().get_mut(&key), at) {
+            trail.at = at;
+        }
+    });
+}
+
 thread_local! {
     /// Monotonic revision per patcher state key that advances whenever the
     /// materialized patch structure (`edit_state`, `active_macro`, `text_edit`)
@@ -876,6 +959,7 @@ pub(super) fn set_patcher_interaction_state(key: u64, mut state: PatcherInteract
             return (false, false);
         }
         let patch_changed = patch_materialization_changed(previous, &state);
+        note_patcher_view_change(key, previous, &state);
         record_patcher_history_transition(key, previous, &state);
         states.insert(key, state);
         (true, patch_changed)
@@ -922,6 +1006,7 @@ pub(super) fn set_patcher_interaction_state_without_history(
             return (false, false);
         }
         let patch_changed = patch_materialization_changed(previous, &state);
+        note_patcher_view_change(key, previous, &state);
         states.insert(key, state);
         (true, patch_changed)
     });
@@ -934,6 +1019,7 @@ pub(super) fn set_patcher_interaction_state_without_history(
 }
 
 pub(super) fn reset_patcher_widget_state(key: u64) {
+    PATCHER_VIEW_TRAILS.with(|trails| trails.borrow_mut().remove(&key));
     let pan_changed = PATCHER_PAN_STATES.with(|states| states.borrow_mut().remove(&key).is_some());
     let interaction_changed =
         PATCHER_INTERACTION_STATES.with(|states| states.borrow_mut().remove(&key).is_some());
@@ -1525,7 +1611,6 @@ pub(super) fn allocate_named_created_node(
     bring_nodes_to_front(state, view_key, std::slice::from_ref(&id));
     id
 }
-
 
 pub(super) fn allocate_agentic_bubble(
     state: &mut PatcherInteractionState,

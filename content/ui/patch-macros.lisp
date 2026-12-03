@@ -346,4 +346,10 @@
                 (eseq.patch-toolbar/settings-panel)
                 (tab-list (tab-items))))
             (when selected-asset
-              (asset-inspector selected-asset))))))))
+              (asset-inspector selected-asset)))))
+      ;; The selected box or cable, at the foot (ui/patch-inspector.lisp):
+      ;; nothing selected, nothing here, and the lists run to the bottom.
+      ;; A subtree: a selection must not rebuild the lists.
+      (when eseq.seq-layout/views-rail
+        (subtree :key "node-inspector"
+          (eseq.patch-inspector/sidebar-panel))))))

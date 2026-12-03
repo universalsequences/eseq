@@ -1976,13 +1976,52 @@ pub(super) fn navigate_patcher_to_root(key: u64, state: &mut PatcherInteractionS
     state.hover_back_button = false;
     state.drag = None;
     debug_log_edit_event("navigate-root", state);
+    // Writing the state puts the root back where it was left.
     set_patcher_interaction_state(key, state.clone());
-    reset_patcher_pan(key);
 }
 
-pub(super) fn reset_patcher_pan(key: u64) {
-    let mut pan = get_patcher_pan_state(key);
-    pan.offset_x = 0.0;
-    pan.offset_y = 0.0;
-    set_patcher_pan_state(key, pan);
+/// Cmd+Left / Cmd+Right: the view visited before or after this one. A macro
+/// view with nothing behind it goes back to the root, like the back button.
+pub(super) fn step_patcher_view(
+    node: &LayoutNode,
+    key: u64,
+    state: &mut PatcherInteractionState,
+    step: isize,
+) -> bool {
+    let known = |name: &str| {
+        load_patch_from_props(&node.props).is_ok_and(|(_, root)| {
+            patch_with_created_macros(root, state).macros.iter().any(|macro_patch| macro_patch.name == name)
+        })
+    };
+    // A step that opens nothing leaves the trail where it stood.
+    let stood = super::state::patcher_view_trail_position(key);
+    let target = loop {
+        match super::state::step_patcher_view_trail(key, step) {
+            Some(view) => match view.strip_prefix("macro:") {
+                Some(name) if !known(name) => continue,
+                Some(name) => break Some(name.to_string()),
+                None => break None,
+            },
+            None if step < 0 && state.active_macro.is_some() => break None,
+            None => {
+                super::state::restore_patcher_view_trail_position(key, stood);
+                return false;
+            }
+        }
+    };
+    if target == state.active_macro {
+        super::state::restore_patcher_view_trail_position(key, stood);
+        return false;
+    }
+    state.active_macro = target;
+    state.selected_nodes.clear();
+    state.touched_nodes.clear();
+    state.selected_cable = None;
+    state.hovered_node = None;
+    state.hover_back_button = false;
+    state.drag = None;
+    state.text_edit = None;
+    debug_log_edit_event("step-view", state);
+    set_patcher_interaction_state(key, state.clone());
+    true
 }

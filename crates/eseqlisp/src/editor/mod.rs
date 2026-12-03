@@ -1105,7 +1105,7 @@ impl Editor {
     /// *scratch*, help, lists, the agent pane) stays bare unless toggled on.
     pub fn line_numbers_enabled(&self, buffer: &Buffer) -> bool {
         self.line_number_overrides.get(&buffer.id).copied().unwrap_or_else(|| {
-            self.line_numbers_global && buffer.mode == BufferMode::DGenLisp
+            self.line_numbers_global && matches!(buffer.mode, BufferMode::DGenLisp | BufferMode::C)
         })
     }
 
@@ -6153,6 +6153,14 @@ impl Editor {
         id
     }
 
+    /// A read-only buffer of C source, highlighted as C.
+    pub fn upsert_read_only_c_buffer(&mut self, name: &str, text: &str) -> BufferId {
+        let id = self.upsert_read_only_scratch_buffer_with_mode(name, text, BufferMode::C);
+        self.set_buffer_view_mode_by_name(name, ViewMode::TextOnly);
+        self.mark_needs_redraw();
+        id
+    }
+
     pub fn create_scratch_buffer(&mut self, name: &str, text: &str, mode: BufferMode) -> BufferId {
         let id = self.alloc_buffer_id();
         let mut buffer = Buffer::new(id, name);
@@ -7739,7 +7747,7 @@ impl Editor {
             && self.active_buffer().view_mode != ViewMode::UiOnly
             && matches!(
                 self.active_buffer().mode,
-                BufferMode::ESeqLisp | BufferMode::DGenLisp
+                BufferMode::ESeqLisp | BufferMode::DGenLisp | BufferMode::C
             )
     }
 

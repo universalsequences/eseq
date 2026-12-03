@@ -55,6 +55,10 @@ pub(crate) struct EditSessionState {
     pub(crate) pending_key_lock_auditions: Vec<PendingKeyLockAudition>,
     pub(crate) effect_edit_session: Option<EffectEditSession>,
     pub(crate) pending_effect_preview: Option<PendingEffectPreview>,
+    /// The C the compiler generated for an editor's last good preview (it
+    /// sits beside the dylib), for the "Show Generated C" pane: the edited
+    /// patch's path, then the C file's.
+    pub(crate) editor_generated_c: Option<(std::path::PathBuf, std::path::PathBuf)>,
     pub(crate) pending_effect_cancel_restore: Option<PendingEffectCancelRestore>,
     pub(crate) package_view_session: Option<PackageViewSession>,
     /// Draft tracks driven by program script buffers (docs/program-generators-spec.md).

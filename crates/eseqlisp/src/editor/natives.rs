@@ -570,13 +570,15 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
         "patcher-key",
         "(patcher-key key)",
         "Run the patch editor command bound to a key against the patcher that just refused it. Returns whether a command applied.",
-        |args, _ctx| {
+        |args, ctx| {
             let Some(Value::String(key)) = args.first() else {
                 return Err("patcher-key expects a key string".to_string());
             };
-            Ok(Value::Bool(
-                crate::widget_render::patcher::run_focus_key_patcher_key(key),
-            ))
+            // A refusal nobody showed (a key the widget ran itself) is not this command's.
+            crate::widget_render::patcher::take_pending_patcher_command_notice();
+            let applied = crate::widget_render::patcher::run_focus_key_patcher_key(key);
+            show_patcher_command_notice(ctx);
+            Ok(Value::Bool(applied))
         },
     );
 
@@ -584,13 +586,15 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
         "patcher-command",
         "(patcher-command name)",
         "Run a named patch editor command against the patcher that last refused a key. Returns whether it applied.",
-        |args, _ctx| {
+        |args, ctx| {
             let Some(Value::String(name)) = args.first() else {
                 return Err("patcher-command expects a command name".to_string());
             };
-            Ok(Value::Bool(
-                crate::widget_render::patcher::run_focus_key_patcher_command(name),
-            ))
+            // A refusal nobody showed (a key the widget ran itself) is not this command's.
+            crate::widget_render::patcher::take_pending_patcher_command_notice();
+            let applied = crate::widget_render::patcher::run_focus_key_patcher_command(name);
+            show_patcher_command_notice(ctx);
+            Ok(Value::Bool(applied))
         },
     );
 
@@ -3375,5 +3379,12 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
             })
         }
         _ => Err("layout spec must be a string or list".into()),
+    }
+}
+
+/// A patcher command that refused says why, so its key is not a dead key.
+fn show_patcher_command_notice(ctx: &mut crate::runtime::NativeContext) {
+    if let Some(notice) = crate::widget_render::patcher::take_pending_patcher_command_notice() {
+        ctx.show_toast(notice, crate::host::ToastKind::Error);
     }
 }

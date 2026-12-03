@@ -1641,7 +1641,11 @@
 ;; a panel's own view holds only it: neither adopts.
 (def adopt-docked-tiles ()
   (let ((v (find-view current-view-name)))
+    ;; A session's own view (the patch tab) is laid out by its owner: a pane
+    ;; opened beside it (the agent, the generated code) is not adopted, which
+    ;; would rebuild the tab and drop the pane.
     (when (and v (not (= current-view-name "main")) (not (standing-view? v))
+               (not (transient-view? v.name))
                (built-rail v.name)
                (not (and expanded-tile (= (first expanded-tile) v.name))))
       (let ((have (spec-buffers (view-body v)))

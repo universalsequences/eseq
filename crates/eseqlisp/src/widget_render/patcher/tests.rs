@@ -28656,6 +28656,20 @@ fn comment_widens_with_its_text_then_wraps_and_grows_taller() {
 }
 
 #[test]
+fn an_auto_sized_comment_stays_on_one_line_at_every_zoom() {
+    for text in ["excess", "target", "log_level", "over", "a comment that fits"] {
+        let node = node_from_editor_text("c", &format!("; {text}"), (0.0, 0.0), &HashMap::new(), false);
+        let (width, height) = node_size(&node);
+        for step in 1..=400 {
+            let zoom = step as f32 * 0.01;
+            let rect = Rect { row: 0.0, col: 0.0, width: width * zoom, height: height * zoom };
+            let lines = comment::comment_lines_in_rect(text, rect, zoom);
+            assert_eq!(lines.len(), 1, "{text:?} at zoom {zoom}: {lines:?}");
+        }
+    }
+}
+
+#[test]
 fn comment_cursor_maps_pointer_rows_onto_wrapped_lines() {
     let text = "alpha beta gamma";
     let rect = Rect {
@@ -29792,4 +29806,62 @@ fn cables_sharing_two_ties_visit_them_in_order_and_never_swap_lanes() {
         failures.len(),
         &failures[..failures.len().min(3)]
     );
+}
+
+/// Opening a macro and coming back puts the root canvas where it was left,
+/// and Cmd+Left / Cmd+Right (view-back / view-forward) walk the views visited.
+#[test]
+fn each_view_keeps_its_pan_and_back_forward_walk_the_visits() {
+    let path = temp_patcher_source_path("patcher-view-trail");
+    std::fs::write(&path, "(defmacro gain (x) (* x 0.5))\n(def sig (in 1))\n(out (gain sig) 1)\n").unwrap();
+    let node = patcher_test_node(&path);
+    let key = patcher_state_key(&node);
+    state::reset_patcher_widget_state(key);
+    let pan_to = |x: f32, y: f32| {
+        let mut pan = get_patcher_pan_state(key);
+        (pan.content_width, pan.content_height) = (1000.0, 1000.0);
+        (pan.viewport_width, pan.viewport_height) = (100.0, 100.0);
+        (pan.offset_x, pan.offset_y) = (x, y);
+        set_patcher_pan_state(key, pan);
+    };
+    let offset = || {
+        let pan = get_patcher_pan_state(key);
+        (pan.offset_x, pan.offset_y)
+    };
+    let view = || get_patcher_interaction_state(key).active_macro;
+
+    assert!(run_patcher_command(&node, "view-back").is_none(), "nowhere to go back to yet");
+    pan_to(40.0, 25.0);
+    let (_, root_patch) = load_patch_from_props(&node.props).unwrap();
+    let instance = (root_patch.nodes.iter())
+        .find(|patch_node| patch_node.kind == NodeKind::MacroInstance)
+        .expect("the gain instance")
+        .id
+        .clone();
+    let mut interaction = get_patcher_interaction_state(key);
+    interaction.selected_nodes.insert(instance);
+    set_patcher_interaction_state(key, interaction);
+    assert!(run_patcher_command(&node, "open-macro").is_some());
+    assert_eq!(view().as_deref(), Some("gain"));
+    assert_eq!(offset(), (0.0, 0.0), "a view seen for the first time starts at its origin");
+    pan_to(7.0, 3.0);
+
+    assert!(run_patcher_command(&node, "view-back").is_some());
+    assert_eq!(view(), None);
+    assert_eq!(offset(), (40.0, 25.0), "the root is where it was left");
+    assert!(run_patcher_command(&node, "view-back").is_none(), "the start of the trail");
+
+    assert!(run_patcher_command(&node, "view-forward").is_some());
+    assert_eq!(view().as_deref(), Some("gain"));
+    assert_eq!(offset(), (7.0, 3.0), "and so is the macro");
+    assert!(run_patcher_command(&node, "view-forward").is_none(), "the end of the trail");
+
+    // The back button is a step back on the same trail.
+    let mut interaction = get_patcher_interaction_state(key);
+    interaction::navigate_patcher_to_root(key, &mut interaction);
+    assert_eq!(offset(), (40.0, 25.0));
+    assert!(run_patcher_command(&node, "view-back").is_none(), "already at the start");
+    assert!(run_patcher_command(&node, "view-forward").is_some());
+    assert_eq!(view().as_deref(), Some("gain"));
+    state::reset_patcher_widget_state(key);
 }

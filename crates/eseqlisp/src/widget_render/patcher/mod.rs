@@ -1527,7 +1527,6 @@ pub fn emit_patch_writeback_with_created_phasor_multiply_before_first_output(
 
 use display::{node_display_label, preview};
 use emit::debug_log_patch_lisp;
-use encapsulate::encapsulate_patcher_selection;
 use interaction::{
     PatcherChangeKind, connect_last_touched_nodes, copy_selected_patcher_nodes,
     NodeTextCaret, begin_patcher_node_text_edit, create_patcher_comment_at_pointer,
@@ -1535,7 +1534,7 @@ use interaction::{
     handle_patcher_double_click, handle_patcher_pointer_down,
     handle_patcher_pointer_drag, handle_patcher_pointer_moved, handle_patcher_pointer_up,
     open_selected_macro_node, pan_patcher_by_delta, pan_patcher_by_wheel, paste_patcher_clipboard,
-    promote_created_macro_definition, reset_patcher_pan, zoom_patcher_by_magnify,
+    promote_created_macro_definition, zoom_patcher_by_magnify,
 };
 use metrics::{DEFAULT_HEIGHT, DEFAULT_WIDTH, TOUCHPAD_PAN_SPEED_CELLS_PER_PIXEL};
 use state::{
@@ -2602,6 +2601,8 @@ pub const PATCHER_COMMANDS: &[&str] = &[
     "open-bubble",
     "connect-bubble",
     "open-macro",
+    "view-back",
+    "view-forward",
     "fork-macro",
     "edit-node",
     "delete-selection",
@@ -2631,6 +2632,8 @@ pub const DEFAULT_PATCHER_BINDINGS: &[(&str, &str)] = &[
     ("P-k", "open-bubble"),
     ("P-S-k", "connect-bubble"),
     ("RET", "open-macro"),
+    ("P-LEFT", "view-back"),
+    ("P-RIGHT", "view-forward"),
     ("ESC", "dismiss-bubble"),
     ("BS", "delete-selection"),
     ("Delete", "delete-selection"),
@@ -2778,6 +2781,16 @@ pub fn take_pending_patcher_command_outputs() -> Vec<super::EventOutput> {
     PENDING_COMMAND_OUTPUTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
 }
 
+thread_local! {
+    /// Why the last command did nothing, for the user: a refusal that would
+    /// otherwise look like a dead key.
+    static PENDING_COMMAND_NOTICE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub fn take_pending_patcher_command_notice() -> Option<String> {
+    PENDING_COMMAND_NOTICE.with(|cell| cell.borrow_mut().take())
+}
+
 /// Run the command bound to `key` against the patcher that last refused a
 /// key. `false` when nothing is bound, no patcher is waiting, or the command
 /// does not apply, so the Lisp handler can let the key fall through.
@@ -2867,7 +2880,11 @@ pub fn run_patcher_command(node: &LayoutNode, name: &str) -> Option<WidgetEvent>
         }
         // Encapsulate the selection into a new local defmacro.
         "encapsulate" if !state.selected_nodes.is_empty() && state.drag.is_none() => {
-            let changed = encapsulate_patcher_selection(node, &mut state, &view_key);
+            let result = encapsulate::encapsulate_patcher_selection_result(node, &mut state, &view_key);
+            if let Err(refusal) = &result {
+                PENDING_COMMAND_NOTICE.with(|cell| *cell.borrow_mut() = Some(refusal.message().to_string()));
+            }
+            let changed = result.is_ok();
             if changed && let Some(patch) = debug_patch_for_state(node, &state, &view_key) {
                 debug_log_patch_lisp(&view_key, &patch);
             }
@@ -2951,7 +2968,13 @@ pub fn run_patcher_command(node: &LayoutNode, name: &str) -> Option<WidgetEvent>
                 return None;
             }
             set_patcher_interaction_state(key, state);
-            reset_patcher_pan(key);
+            Some(WidgetEvent::Custom(Value::Nil))
+        }
+        "view-back" | "view-forward" if state.text_edit.is_none() && state.drag.is_none() => {
+            let step = if name == "view-back" { -1 } else { 1 };
+            if !interaction::step_patcher_view(node, key, &mut state, step) {
+                return None;
+            }
             Some(WidgetEvent::Custom(Value::Nil))
         }
         // Give the patch its own copy of a library macro: the selected

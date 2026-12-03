@@ -6309,8 +6309,54 @@ fn real_patcher_lisp_menu_offers_probe_entries() {
         entry_count(r#"(dict :col 1 :row 1 :node nil :cable nil :ghosts false)"#),
         3
     );
+    // Several selected nodes encapsulate from the empty canvas too.
+    assert_eq!(
+        entry_count(r#"(dict :col 1 :row 1 :node nil :cable nil :ghosts false :selected 5)"#),
+        4
+    );
+    assert_eq!(
+        entry_count(
+            r#"(dict :col 1 :row 1 :node (dict :id "ph" :macro? false :probe-view nil) :cable nil :ghosts false :selected 5)"#
+        ),
+        plain,
+        "on a node it replaces the single-node entry"
+    );
+    assert!(source.contains("\"Encapsulate \" (selected-count event) \" Nodes\""));
     assert!(source.contains("\"create-comment\""));
     assert!(crate::widget_render::patcher::PATCHER_COMMANDS.contains(&"create-comment"));
+}
+
+/// Cmd+E on a selection the patcher cannot encapsulate says why instead of
+/// doing nothing, and it reaches the patcher from a buffer whose mode is the
+/// sequencer's read-only key mode (the patch tab's canvas).
+#[test]
+fn a_refused_encapsulate_says_why() {
+    let path = temp_file_path("patcher-encapsulate-refusal");
+    std::fs::write(&path, "(def sig (in 1))\n(out sig 1)\n").unwrap();
+    let mut editor = real_patcher_lisp_editor(&[&path]);
+    editor
+        .runtime_mut()
+        .eval_str(
+            r#"(define-mode "test/view-keys" :read-only true :live-keys true)
+               (mode-bind-key "test/view-keys" "/" "noop")
+               (set-buffer-mode "test/view-keys")"#,
+        )
+        .unwrap();
+    editor.refresh_runtime_side_effects();
+    assert!(matches!(editor.active_buffer().mode, BufferMode::Named(_)));
+    let patcher = patcher_layout_nodes(&editor).remove(0);
+    editor.set_focused_widget(patcher.clone());
+    crate::widget_render::patcher::select_first_patcher_node_for_test(&patcher)
+        .expect("a node to select");
+
+    editor.handle_key(KeyEvent::new(
+        KeyCode::Char('e'),
+        crate::ui::platform::primary_shortcut_modifier(),
+    ));
+
+    let toast = editor.toast().expect("the refusal is shown");
+    assert!(toast.message.starts_with("Can't encapsulate"), "{}", toast.message);
+    assert_eq!(toast.kind, crate::host::ToastKind::Error);
 }
 
 #[test]

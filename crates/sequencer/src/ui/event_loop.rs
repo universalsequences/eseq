@@ -393,6 +393,7 @@ pub(crate) fn run_event_loop(
         pending_key_lock_auditions: Vec::new(),
         effect_edit_session: None,
         pending_effect_preview: None,
+        editor_generated_c: None,
         pending_effect_cancel_restore: None,
         package_view_session: None,
         drafts: Vec::new(),
@@ -2024,28 +2025,34 @@ pub(crate) fn run_event_loop(
                             editor.mark_needs_redraw();
                             match outcome.result {
                                 Ok(CompiledPreview { source, layout, result }) => {
-                                    let apply_result = if let Some((seq_track, seq_slot)) =
-                                        session.sequencer_target
-                                    {
-                                        app.apply_compiled_sequencer_slot(
-                                            seq_track,
-                                            seq_slot,
-                                            &session.name,
-                                            result,
-                                        )
-                                    } else {
-                                        app.apply_compiled_instrument_engine(
-                                            session.engine_id,
-                                            &session.name,
-                                            &source,
-                                            result,
-                                        )
-                                    };
-                                    match apply_result {
+                                  let generated_c = result.manifest.dylib_path.with_extension("c");
+                                  let apply_result = if let Some((seq_track, seq_slot)) =
+                                      session.sequencer_target
+                                  {
+                                      app.apply_compiled_sequencer_slot(
+                                          seq_track,
+                                          seq_slot,
+                                          &session.name,
+                                          result,
+                                      )
+                                  } else {
+                                      app.apply_compiled_instrument_engine(
+                                          session.engine_id,
+                                          &session.name,
+                                          &source,
+                                          result,
+                                      )
+                                  };
+                                  match apply_result {
                                     Ok(()) => {
                                         if session.sequencer_target.is_some() {
                                             shared.fx_epoch.fetch_add(1, Ordering::Relaxed);
                                         }
+                                        sessions.editor_generated_c = Some((session.path.clone(), generated_c));
+                                        super::host_commands::refresh_generated_c_buffer(
+                                            &mut editor,
+                                            sessions.editor_generated_c.as_ref().map(|(_, c)| c.as_path()),
+                                        );
                                         session.last_valid_source = source;
                                         session.last_valid_layout = layout_override.or(layout);
                                         session.visible_revision_valid = true;
@@ -2068,7 +2075,7 @@ pub(crate) fn run_event_loop(
                                         session.visible_revision_valid = false;
                                         editor_error(&mut editor, error);
                                     }
-                                    }
+                                  }
                                 },
                                 Err(error) => {
                                     session.visible_revision_valid = false;
@@ -2141,6 +2148,7 @@ pub(crate) fn run_event_loop(
                             match outcome.result {
                                 Ok(CompiledPreview { source, layout, result }) => {
                                     let name = session.name.clone();
+                                    let generated_c = result.manifest.dylib_path.with_extension("c");
                                     match apply_compiled_effect_edit_session(
                                         &mut app,
                                         session,
@@ -2155,6 +2163,11 @@ pub(crate) fn run_event_loop(
                                             session.last_valid_layout = layout_override.or(layout);
                                             session.visible_revision_valid = true;
                                             let dirty = session.is_dirty();
+                                            sessions.editor_generated_c = Some((session.path.clone(), generated_c));
+                                            super::host_commands::refresh_generated_c_buffer(
+                                                &mut editor,
+                                                sessions.editor_generated_c.as_ref().map(|(_, c)| c.as_path()),
+                                            );
                                             let rt = editor.runtime_mut();
                                             present_editor(rt, |e| {
                                                 e.error.clear();

@@ -19,6 +19,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "promote-editor-to-patch",
     "eject-editor-to-code",
     "toggle-instrument-patcher-source",
+    "show-editor-generated-code",
     "open-editor-macro-view",
     "enter-new-effect-editor",
     "save-new-effect",
@@ -2228,6 +2229,93 @@ pub(super) fn handle(
             }
         }
 
+        // The open patch's generated code in a read-only pane: the DGenLisp
+        // the patch emits (`:name "dgenlisp"`) or the C the compiler made of
+        // it (`"c"`). Asked for again, the pane closes.
+        "show-editor-generated-code" => {
+            let kind = payload_name(&payload).unwrap_or_default();
+            let session = if let Some(session) = ctx.sessions.instrument_edit_session.as_ref() {
+                Some((session.buffer_name.clone(), session.path.clone(), session.last_valid_source.clone(), Some(session.engine_id)))
+            } else {
+                ctx.sessions.effect_edit_session.as_ref().map(|session| {
+                    (session.buffer_name.clone(), session.path.clone(), session.last_valid_source.clone(), None)
+                })
+            };
+            let Some((patcher_buffer, path, source, engine_id)) = session else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Open an instrument or effect in the editor to see its generated code".to_string(),
+                ));
+                return;
+            };
+            let shown = if kind == "c" {
+                if editor.buffer_named_is_showing(GENERATED_C_BUFFER) {
+                    editor.close_tile_showing_buffer_named(GENERATED_C_BUFFER);
+                    return;
+                }
+                // The last good preview's C; before any edit, the C of what
+                // is loaded (an instrument's engine, or the effect compiled
+                // again, which the dylib cache answers).
+                let known = (ctx.sessions.editor_generated_c.as_ref())
+                    .filter(|(of, _)| *of == path)
+                    .map(|(_, c)| c.clone());
+                let c_path = match known {
+                    Some(c_path) => Ok(c_path),
+                    None => match engine_id {
+                        Some(engine_id) => (app.editor.engine_registry.get(engine_id))
+                            .map(|engine| engine.manifest.dylib_path.with_extension("c"))
+                            .ok_or_else(|| "The instrument has not compiled yet".to_string()),
+                        None => sequencer::lisp_host::compile_and_load_with_asset_base(
+                            &source,
+                            app.graph.sample_rate,
+                            path.parent(),
+                        )
+                        .map(|result| result.manifest.dylib_path.with_extension("c")),
+                    },
+                };
+                let text = c_path.and_then(|c_path| {
+                    std::fs::read_to_string(&c_path)
+                        .map_err(|error| format!("No generated C at {}: {error}", c_path.display()))
+                });
+                match text {
+                    Ok(text) => {
+                        editor.upsert_read_only_c_buffer(GENERATED_C_BUFFER, &text);
+                        Ok(GENERATED_C_BUFFER.to_string())
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                let name = eseqlisp::widget_render::patcher::emitted_source_buffer_name(&path.to_string_lossy());
+                if editor.buffer_named_is_showing(&name) {
+                    editor.close_tile_showing_buffer_named(&name);
+                    return;
+                }
+                editor.upsert_patcher_emitted_source_buffer(&patcher_buffer, &path, &source)
+            };
+            match shown {
+                Ok(name) => {
+                    // Beside the agent pane when it is up (the side pane is
+                    // one tile, and the question is usually about this code).
+                    // The other generated pane likewise: both can be up.
+                    let emitted = eseqlisp::widget_render::patcher::emitted_source_buffer_name(&path.to_string_lossy());
+                    let beside = ["*agent-pane*", GENERATED_C_BUFFER, emitted.as_str()]
+                        .into_iter()
+                        .filter(|anchor| *anchor != name)
+                        .any(|anchor| editor.show_buffer_beside(anchor, &name));
+                    if !beside {
+                        let show = format!("(show-in-side-pane \"{}\")", escape_lisp_string(&name));
+                        match editor.runtime_mut().eval_str(&show) {
+                            Ok(_) => editor.refresh_runtime_side_effects(),
+                            Err(error) => editor.handle_host_event(HostEvent::Error(format!(
+                                "Failed to show the generated code: {error:?}"
+                            ))),
+                        }
+                    }
+                    editor.mark_needs_redraw();
+                }
+                Err(error) => editor.handle_host_event(HostEvent::Error(error)),
+            }
+        }
+
         "enter-new-effect-editor" => {
             if ctx.sessions.editor_mode.is_some()
                 || ctx.sessions.instrument_edit_session.is_some()
@@ -4264,5 +4352,19 @@ mod toolbar_save_tests {
         session.save_path = Some(PathBuf::from("/tmp/eseq-toolbar-home/dsp.lisp"));
         let target = prepare_instrument_save_target(&session).expect("save target");
         assert_eq!(target.source_path, Path::new("/tmp/eseq-toolbar-home/dsp.lisp"));
+    }
+}
+
+/// The pane "Show Generated C" opens.
+const GENERATED_C_BUFFER: &str = "*generated-c*";
+
+/// A preview compiled: the generated C pane, when it is up, shows the new C.
+pub(crate) fn refresh_generated_c_buffer(editor: &mut Editor, c_path: Option<&Path>) {
+    let Some(c_path) = c_path else { return };
+    if !editor.buffer_named_is_showing(GENERATED_C_BUFFER) {
+        return;
+    }
+    if let Ok(text) = std::fs::read_to_string(c_path) {
+        editor.upsert_read_only_c_buffer(GENERATED_C_BUFFER, &text);
     }
 }

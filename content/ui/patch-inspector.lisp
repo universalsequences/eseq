@@ -17,9 +17,12 @@
 ;; library file.
 (module eseq.patch-inspector)
 (import eseq.kinds :refer (editor))
+(import eseq.view-kit :refer (hairline nothing))
 
 (export patch-inspector
-        set-attribute!)
+        set-attribute!
+        anything-selected?
+        sidebar-panel)
 
 ;; The field being typed in (an attribute key) and its
 ;; draft, until Enter commits it. A selection change drops it.
@@ -27,14 +30,16 @@
   :key ()
   :state ((field "")
           (draft "")
-          (selection "")))
+          (selection "")
+          ;; In the sidebar: also list the attributes no selected box sets.
+          (expanded-for "")))
 
 (def selection-key ()
   (str editor.selected-node-ids))
 
-;; Guard inspector-local draft state against the active selection key on read
-;; instead of mutating `def-kind` state inside render bodies (which triggered
-;; a second reactive pass on every node selection).
+;; Guard inspector-local draft/expand state against the active selection key
+;; on read instead of mutating `def-kind` state inside render bodies (which
+;; triggered a second reactive pass on every node selection).
 (def selection-matches? ()
   (= patch-inspector.selection (selection-key)))
 
@@ -122,8 +127,9 @@
 
 (def row (label-text input)
   (h-stack :width :fill :gap 0.6 :align :center
-    ;; Wide enough for the manifest's longest name (@mod-resolved-symbol).
-    (box :width 16
+    ;; Wide enough for the manifest's longest name (@mod-resolved-symbol);
+    ;; in the sidebar, as wide as leaves the value room.
+    (box :width (if (eseq.seq-layout/views-rail-showing?) 9 16)
       (label label-text :font-size 10.5 :color :dim :bg :transparent))
     ;; Width from the row, not the value: a long box text would otherwise
     ;; widen every row past the tile.
@@ -267,9 +273,50 @@
                 (docs-section op)
                 (if (= (len keys) 0)
                   (box :width 0 :height 0)
-                  (v-stack :width :fill :gap 0.35
-                    (section "Attributes")
-                    (each keys |key| (attribute-row parsed-nodes key))))))))))))
+                  (attributes-section parsed-nodes keys))))))))))
+
+;; An attribute some selected box carries.
+(def attribute-set? (parsed-nodes key)
+  (not (all? (lambda (p) (= (attr-value-of p key) "")) parsed-nodes)))
+
+;; Every attribute the operator declares is a field in the inspector's own
+;; tile. In the sidebar that is a long run of empty fields under a short
+;; panel, so only the ones in use show until the rest are asked for.
+(def attributes-section (parsed-nodes keys)
+  (let ((all-attrs (= patch-inspector.expanded-for (selection-key)))
+        (brief (and (eseq.seq-layout/views-rail-showing?) (not all-attrs)))
+        (shown (if brief (filter (lambda (k) (attribute-set? parsed-nodes k)) keys) keys))
+        (more (- (len keys) (len shown))))
+    (v-stack :width :fill :gap 0.35
+      (section "Attributes")
+      (each shown |key| (attribute-row parsed-nodes key))
+      (when (> more 0)
+        (button (str "+ " more " more")
+          :key "patch-inspector-more-attributes"
+          :variant :ghost
+          :height 1.2
+          :font-size 10
+          :color :dim
+          :on-click |x y r| (set! patch-inspector.expanded-for (selection-key)))))))
+
+;; ── In the sidebar ──
+;; With the views rail the inspector has no tile of its own (it took the
+;; device panel's width): it is the foot of the patch tab's sidebar
+;; (ui/patch-macros.lisp), there while a box or a cable is selected and gone
+;; otherwise, when the lists run to the bottom.
+(def anything-selected? ()
+  (or (> (selected-count) 0) (cable-selected?)))
+
+;; As tall as what it shows, no scroller of its own: the buffer scrolls.
+(def sidebar-panel ()
+  (if (anything-selected?)
+    (v-stack :width :fill :gap 0
+      (hairline)
+      ;; A padded :fill box, not a flex column between spacers: the
+      ;; wrapping doc lines are measured at the width they are given, and
+      ;; a flex child has none yet, so each would count a row per letter.
+      (box :width :fill :padding 0.7 (inspector-body)))
+    (nothing)))
 
 (set-buffer-mode-for "*patch-inspector*" "eseq.sequencer-keys/sequencer-keys")
 (effect-buffer "*patch-inspector*"

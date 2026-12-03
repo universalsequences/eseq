@@ -18,7 +18,7 @@
 ;;   (eseq.patcher/unbind-key "Tab")
 ;; Commands: create-below create-comment connect-last-two undo redo copy paste encapsulate
 ;; toggle-cable-style retry-bubble dismiss-bubble open-bubble connect-bubble
-;; open-macro edit-node delete-selection accept-suggestions insert-probe
+;; open-macro view-back view-forward edit-node delete-selection accept-suggestions insert-probe
 ;; insert-scope insert-spectrogram show-as-scope show-as-spectrogram show-as-number
 (module eseq.patcher)
 ;; The editor session's state (which macro action the open macro view has).
@@ -82,6 +82,9 @@
                    (set! menu-open false)
                    (host-command name (dict))))))
 
+(def selected-count (event)
+  (if (= event nil) 0 (or (get event :selected) 0)))
+
 (def menu-entries ()
   (let ((event menu-event)
         (node (if (= menu-event nil) nil (get menu-event :node)))
@@ -138,9 +141,13 @@
       (if (and (not (= event nil)) (get event :ghosts))
         (list (menu-entry "Accept Suggested Cables" "accept-suggestions"))
         (list))
-      (if (and (not (= node nil)) (not (get node :comment?)))
-        (list (menu-entry "Encapsulate" "encapsulate"))
-        (list))
+      ;; Several selected nodes encapsulate from anywhere, the empty canvas
+      ;; included; a single one from its own menu.
+      (if (> (selected-count event) 1)
+        (list (menu-entry (str "Encapsulate " (selected-count event) " Nodes") "encapsulate"))
+        (if (and (not (= node nil)) (not (get node :comment?)))
+          (list (menu-entry "Encapsulate" "encapsulate"))
+          (list)))
       (if (not (= node nil))
         (list (menu-entry "Copy" "copy"))
         (list))
@@ -176,6 +183,8 @@
 (bind-key "P-k" "open-bubble")
 (bind-key "P-S-k" "connect-bubble")
 (bind-key "RET" "open-macro")
+(bind-key "P-LEFT" "view-back")
+(bind-key "P-RIGHT" "view-forward")
 (bind-key "ESC" "dismiss-bubble")
 (bind-key "BS" "delete-selection")
 (bind-key "Delete" "delete-selection")

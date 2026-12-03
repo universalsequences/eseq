@@ -21,6 +21,8 @@
 (import eseq.view-kit :refer (open-menu! menu-of hairline))
 
 (export patch-toolbar
+        show-generated-c
+        show-generated-dgenlisp
         status-row
         save!
         save-as!
@@ -556,3 +558,19 @@
           (actions)))
       (subtree :key "patch-toolbar-release-menu"
         (apply menu-of release-menu (release-menu-items))))))
+
+;; ── Generated code ──
+;; What the open patch compiles to, each in a read-only pane beside the
+;; canvas (beside the agent pane when that is up); run again to close it.
+;; The DGenLisp follows the patch as it is edited, the C each good compile.
+(def show-generated-dgenlisp ()
+  :doc "Show the DGenLisp the open patch generates, read-only, in a side pane."
+  :command "Show Generated DGenLisp"
+  :group "View"
+  (host-command "show-editor-generated-code" (dict :name "dgenlisp")))
+
+(def show-generated-c ()
+  :doc "Show the C the compiler generated for the open patch's DSP, read-only, in a side pane."
+  :command "Show Generated C"
+  :group "View"
+  (host-command "show-editor-generated-code" (dict :name "c")))

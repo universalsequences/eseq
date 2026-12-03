@@ -65,8 +65,14 @@ fn glyph_widths(text: &str) -> Vec<f32> {
     })
 }
 
+/// An auto-sized comment is exactly as wide as its text, and the draw pass
+/// recovers that width from a zoomed rect (`width * zoom / zoom`), which lands
+/// a rounding error either side of it. Without slack a line that fits exactly
+/// drops its last character at some zoom levels. Far below a pixel.
+const WRAP_SLACK: f32 = 0.02;
+
 pub(super) fn wrap_comment_text(text: &str, text_width: f32) -> Vec<MeasuredLine> {
-    wrap_text_with_widths(text, &glyph_widths(text), text_width)
+    wrap_text_with_widths(text, &glyph_widths(text), text_width + WRAP_SLACK)
 }
 
 /// Width of the widest hard line, unwrapped.

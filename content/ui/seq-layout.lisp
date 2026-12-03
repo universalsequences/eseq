@@ -528,12 +528,18 @@
         (list :cols 0.62 patcher 0.38 source)
         patcher))))
 
+;; The inspector is the foot of the sidebar while the sidebar shows
+;; (ui/patch-inspector.lisp `sidebar-panel`), leaving the device panel the
+;; row; with the sidebar hidden it is a tile beside the device panel again.
 (def patch-view-bottom ()
-  (if eseq.seq-core-state/patcher-lower-visible
-    (if eseq.seq-core-state/patcher-mixer-visible
-      (list :cols 0.08 "*patch-mixer*" 0.6 "*fx*" 0.32 "*patch-inspector*")
-      (list :cols 0.65 "*fx*" 0.35 "*patch-inspector*"))
-    (if eseq.seq-core-state/patcher-mixer-visible "*patch-mixer*" nil)))
+  (let ((mixer eseq.seq-core-state/patcher-mixer-visible))
+    (if eseq.seq-core-state/patcher-lower-visible
+      (if (views-rail-showing?)
+        (if mixer (list :cols 0.08 "*patch-mixer*" 0.92 "*fx*") "*fx*")
+        (if mixer
+          (list :cols 0.08 "*patch-mixer*" 0.6 "*fx*" 0.32 "*patch-inspector*")
+          (list :cols 0.65 "*fx*" 0.35 "*patch-inspector*")))
+      (if mixer "*patch-mixer*" nil))))
 
 (def patch-view-body ()
   ;; No toolbar row while the sidebar shows: its controls head the sidebar
@@ -630,11 +636,19 @@
     (set! eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")
     (apply-lower-panel-layout "*piano-roll*" lower-panel-ratio eseq.seq-step-tabs/lower-fx-layout-height 50)))
 
+;; The patch canvas is a host-made buffer with no mode of its own, so it
+;; gets the pane's base keys: without them `/` on the Patch tab opens no
+;; command palette. A key the patcher wants (its own bindings, an open text
+;; edit) still reaches the patcher first.
+(def claim-pane-keys (buffer)
+  (set-buffer-mode-for buffer eseq.sequencer-keys/view-mode-name))
+
 (def apply-instrument-patcher-layout (patcher-buffer)
   (do
     (set! eseq.seq-step-tabs/remembered-step-panel-buffer (eseq.seq-panels/seq-current-step-buffer))
     (set! eseq.seq-step-tabs/seq-layout-mode :instrument-patcher)
     (set! eseq.seq-step-tabs/seq-patcher-buffer patcher-buffer)
+    (claim-pane-keys patcher-buffer)
     (set! eseq.seq-step-tabs/seq-patcher-source-buffer "")
     (set! eseq.seq-step-tabs/seq-patcher-learn-buffer "")
     (if views-rail
@@ -647,6 +661,7 @@
     (set! eseq.seq-step-tabs/remembered-step-panel-buffer (eseq.seq-panels/seq-current-step-buffer))
     (set! eseq.seq-step-tabs/seq-layout-mode :instrument-patcher-source)
     (set! eseq.seq-step-tabs/seq-patcher-buffer patcher-buffer)
+    (claim-pane-keys patcher-buffer)
     (set! eseq.seq-step-tabs/seq-patcher-source-buffer source-buffer)
     (set! eseq.seq-step-tabs/seq-patcher-learn-buffer "")
     (if views-rail
@@ -659,6 +674,7 @@
     (set! eseq.seq-step-tabs/remembered-step-panel-buffer (eseq.seq-panels/seq-current-step-buffer))
     (set! eseq.seq-step-tabs/seq-layout-mode :instrument-patcher-learn)
     (set! eseq.seq-step-tabs/seq-patcher-buffer patcher-buffer)
+    (claim-pane-keys patcher-buffer)
     (set! eseq.seq-step-tabs/seq-patcher-source-buffer "")
     (set! eseq.seq-step-tabs/seq-patcher-learn-buffer learn-buffer)
     (if views-rail

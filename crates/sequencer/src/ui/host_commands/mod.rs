@@ -21,7 +21,9 @@ pub(crate) use file_menu::activate_dialog_tile;
 mod menu_actions;
 pub(crate) mod instances;
 mod instrument_authoring;
-pub(crate) use instrument_authoring::{editor_release_of, instrument_release_listing};
+pub(crate) use instrument_authoring::{
+    editor_release_of, instrument_release_listing, refresh_generated_c_buffer,
+};
 mod instrument_params;
 mod lanes;
 mod explorer;
