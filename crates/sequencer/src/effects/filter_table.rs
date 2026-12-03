@@ -32,7 +32,7 @@ pub fn visualization_key(node_id: i32) -> String {
 /// Filtering engine behind the shared magnitude derivation. `Spectral` is the
 /// original zero-phase STFT (one-window latency, PDC-compensated); `Causal`
 /// rebuilds a minimum-phase 256-tap FIR per hop and reports zero latency.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum TableEngine {
     #[default]
     Spectral,

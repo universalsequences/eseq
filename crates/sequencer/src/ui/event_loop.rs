@@ -1482,7 +1482,7 @@ pub(crate) fn run_event_loop(
                 editor.mark_needs_redraw();
             }
             let was_pending = true;
-            match app.advance_pending_project_load() {
+            match app.advance_pending_project_load_nonblocking() {
                 Ok(()) => {
                     if let Some((message, progress)) = app.pending_project_load_progress() {
                         editor.show_loading_toast(message, Some(progress));
@@ -2460,7 +2460,9 @@ pub(crate) fn run_event_loop(
             // Loading skips the reactive tick (App state is half-built), but
             // the editor still holds the pre-load UI, so present it with the
             // progress toast on top between steps.
-            if editor.needs_redraw() && frame_pacer.is_due(Instant::now()) {
+            if (editor.needs_redraw() || editor.toast_animating())
+                && frame_pacer.is_due(Instant::now())
+            {
                 render_live_resize(&mut editor, &mut backend, &mut frame_pacer, &mut ui_loop_stats);
             }
             // Keep asynchronous progress bounded by the existing UI cadence

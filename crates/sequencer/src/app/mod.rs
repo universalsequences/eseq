@@ -51,6 +51,7 @@ pub use instances::{
 };
 pub mod mixer_controls;
 mod params;
+mod project_precompile;
 mod projects;
 mod project_save;
 pub use project_save::ProjectSaveOutcome;
@@ -282,6 +283,7 @@ struct PendingAgentRequest {
 }
 
 enum PendingProjectLoadPhase {
+    Precompile(project_precompile::ProjectPrecompileJob),
     ClearExisting,
     AddTrack(usize),
     AddEffect { track_idx: usize, offset: usize },
@@ -298,14 +300,17 @@ struct PendingProjectLoad {
     built_bus_patterns: Vec<Vec<BusPatternSnapshot>>,
     fallback_samples: usize,
     strict_samples: bool,
+    precompile_total: usize,
     phase: PendingProjectLoadPhase,
     /// Load-time migration notes (instance-kinds spec §10), appended to the
     /// open status.
     migration_notes: Vec<String>,
 }
 
-// Relative cost of each load step, for the progress bar. Tracks and effects
-// compile DSP; patterns only rebuild snapshots.
+// Relative cost of each load step, for the progress bar. Precompile runs
+// DGenLisp off-thread; tracks and effects wire nodes; patterns rebuild
+// snapshots.
+const LOAD_WEIGHT_PRECOMPILE: usize = 4;
 const LOAD_WEIGHT_CLEAR: usize = 1;
 const LOAD_WEIGHT_TRACK: usize = 4;
 const LOAD_WEIGHT_EFFECT: usize = 2;
@@ -323,17 +328,33 @@ impl PendingProjectLoad {
         };
         let effects = effects_before(project.custom_effects.len());
         let patterns = project.patterns.len();
-        let total = LOAD_WEIGHT_CLEAR
+        let precompile_weight = self.precompile_total * LOAD_WEIGHT_PRECOMPILE;
+        let total = precompile_weight
+            + LOAD_WEIGHT_CLEAR
             + tracks * LOAD_WEIGHT_TRACK
             + effects * LOAD_WEIGHT_EFFECT
             + patterns * LOAD_WEIGHT_PATTERN
             + LOAD_WEIGHT_FINALIZE;
-        let after_tracks = LOAD_WEIGHT_CLEAR + tracks * LOAD_WEIGHT_TRACK;
+        let after_clear = precompile_weight + LOAD_WEIGHT_CLEAR;
+        let after_tracks = after_clear + tracks * LOAD_WEIGHT_TRACK;
         let after_effects = after_tracks + effects * LOAD_WEIGHT_EFFECT;
         let name = &self.name;
-        let (done, step) = match self.phase {
-            PendingProjectLoadPhase::ClearExisting => (0, String::new()),
-            PendingProjectLoadPhase::AddTrack(index) if index < tracks => {
+        let (done, step) = match &self.phase {
+            PendingProjectLoadPhase::Precompile(job) => {
+                let completed = job.completed().min(self.precompile_total);
+                let total_jobs = job.total().max(1);
+                let step = match job.active_label() {
+                    Some(label) => format!(
+                        " · compiling {}/{total_jobs} · {label}",
+                        (completed + 1).min(total_jobs)
+                    ),
+                    None => format!(" · compiling {completed}/{total_jobs}"),
+                };
+                (completed * LOAD_WEIGHT_PRECOMPILE, step)
+            }
+            PendingProjectLoadPhase::ClearExisting => (precompile_weight, String::new()),
+            PendingProjectLoadPhase::AddTrack(index) if *index < tracks => {
+                let index = *index;
                 let track = &project.tracks[index];
                 let label = match &track.kind {
                     crate::project::ProjectTrackKind::Custom { instrument_name } => Some(
@@ -345,17 +366,20 @@ impl PendingProjectLoad {
                     Some(label) => format!(" · track {}/{tracks} · {label}", index + 1),
                     None => format!(" · track {}/{tracks}", index + 1),
                 };
-                (LOAD_WEIGHT_CLEAR + index * LOAD_WEIGHT_TRACK, step)
+                (after_clear + index * LOAD_WEIGHT_TRACK, step)
             }
             PendingProjectLoadPhase::AddTrack(_) => (after_tracks, " · effects".to_string()),
             PendingProjectLoadPhase::AddEffect { track_idx, offset } => (
-                after_tracks + (effects_before(track_idx) + offset).min(effects) * LOAD_WEIGHT_EFFECT,
+                after_tracks + (effects_before(*track_idx) + *offset).min(effects) * LOAD_WEIGHT_EFFECT,
                 " · effects".to_string(),
             ),
-            PendingProjectLoadPhase::BuildPattern(index) => (
-                after_effects + index.min(patterns) * LOAD_WEIGHT_PATTERN,
-                format!(" · pattern {}/{patterns}", (index + 1).min(patterns.max(1))),
-            ),
+            PendingProjectLoadPhase::BuildPattern(index) => {
+                let index = *index;
+                (
+                    after_effects + index.min(patterns) * LOAD_WEIGHT_PATTERN,
+                    format!(" · pattern {}/{patterns}", (index + 1).min(patterns.max(1))),
+                )
+            }
             PendingProjectLoadPhase::Finalize => (total - LOAD_WEIGHT_FINALIZE, " · finishing".to_string()),
         };
         (format!("Loading {name}{step}"), done as f32 / total as f32)

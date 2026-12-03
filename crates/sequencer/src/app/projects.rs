@@ -1641,6 +1641,24 @@ impl App {
             eprintln!("project-load: instance migration: {note}");
         }
 
+        let precompile_tasks =
+            super::project_precompile::collect_project_precompile_tasks(&project);
+        let precompile_total = precompile_tasks.len();
+        let phase = if precompile_tasks.is_empty() {
+            super::PendingProjectLoadPhase::ClearExisting
+        } else {
+            eprintln!(
+                "project-load: starting background precompile name={name} targets={precompile_total}"
+            );
+            super::PendingProjectLoadPhase::Precompile(
+                super::project_precompile::ProjectPrecompileJob::start(
+                    precompile_tasks,
+                    self.editor.dylib_cache.clone(),
+                    self.graph.sample_rate,
+                ),
+            )
+        };
+
         self.editor.pending_project_load = Some(super::PendingProjectLoad {
             name: name.to_string(),
             tick: 0,
@@ -1650,7 +1668,8 @@ impl App {
             built_bus_patterns: Vec::new(),
             fallback_samples: 0,
             strict_samples: false,
-            phase: super::PendingProjectLoadPhase::ClearExisting,
+            precompile_total,
+            phase,
             migration_notes,
         });
         Ok(())
@@ -1713,7 +1732,18 @@ impl App {
     }
 
     pub fn advance_pending_project_load(&mut self) -> Result<(), String> {
-        let result = self.advance_project_load();
+        let result = self.advance_project_load_with_mode(true);
+        if result.is_err() {
+            self.editor.pending_project_load = None;
+        }
+        result
+    }
+
+    /// UI-loop entry point: polls background DSP precompilation without
+    /// blocking the main thread so window events, animations, and the loading
+    /// toast remain responsive while `DGenLisp` compiles off-thread.
+    pub fn advance_pending_project_load_nonblocking(&mut self) -> Result<(), String> {
+        let result = self.advance_project_load_with_mode(false);
         if result.is_err() {
             self.editor.pending_project_load = None;
         }
@@ -4247,13 +4277,46 @@ impl App {
             .map_err(|error| format!("bus Convolution Reverb IR '{ir_ref}' could not be restored: {error}"))
     }
 
-    pub(super) fn advance_project_load(&mut self) -> Result<(), String> {
+    pub(super) fn advance_project_load_with_mode(
+        &mut self,
+        block_on_precompile: bool,
+    ) -> Result<(), String> {
         let Some(mut pending) = self.editor.pending_project_load.take() else {
             return Ok(());
         };
         pending.tick += 1;
 
         match pending.phase {
+            super::PendingProjectLoadPhase::Precompile(mut job) => {
+                if block_on_precompile {
+                    job.wait_all()?;
+                    eprintln!(
+                        "project-load: tick={} phase=Precompile done compiled={} total={}",
+                        pending.tick,
+                        job.compiled_count(),
+                        job.total()
+                    );
+                    pending.phase = super::PendingProjectLoadPhase::ClearExisting;
+                } else {
+                    match job.poll_nonblocking() {
+                        super::project_precompile::PrecompilePoll::Pending => {
+                            pending.phase = super::PendingProjectLoadPhase::Precompile(job);
+                        }
+                        super::project_precompile::PrecompilePoll::Done => {
+                            eprintln!(
+                                "project-load: tick={} phase=Precompile done compiled={} total={}",
+                                pending.tick,
+                                job.compiled_count(),
+                                job.total()
+                            );
+                            pending.phase = super::PendingProjectLoadPhase::ClearExisting;
+                        }
+                        super::project_precompile::PrecompilePoll::Failed(error) => {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
             super::PendingProjectLoadPhase::ClearExisting => {
                 eprintln!(
                     "project-load: tick={} phase=ClearExisting existing_tracks={}",
@@ -6564,6 +6627,105 @@ mod tests {
             crate::audiograph::engine_stop_workers();
             crate::audiograph::destroy_live_graph(lg.0);
         }
+    }
+
+    #[test]
+    fn nonblocking_project_load_precompiles_dgen_dsp_in_background_with_monotonic_progress() {
+        if !crate::lisp_host::dgenlisp_tool_path().exists() {
+            eprintln!("skipping: DGenLisp tool not found");
+            return;
+        }
+        let engine = crate::audio::engine::init_headless_engine(48_000, 1).unwrap();
+        let mut app = App::new(
+            Arc::clone(&engine.state),
+            engine.lg_ptr,
+            engine.sample_rate,
+            engine.buses.clone(),
+            Arc::clone(&engine.master_recorder),
+            engine.keyboard_tx.clone(),
+        );
+        app.graph_controller()
+            .add_blank_sampler_track()
+            .expect("add sampler track");
+        app.load_builtin_effect_to_slot_sync(
+            0,
+            crate::effects::BUILTIN_SLOT_COUNT,
+            crate::effects::es_compressor::NAME,
+        )
+        .expect("install ES Compressor");
+        let saved = app.capture_project("cold-precompile").expect("capture project");
+
+        // Switch to a brand-new cold cache root so the reload must compile ES Compressor.
+        let cold_root = std::env::temp_dir().join(format!(
+            "eseq-project-precompile-cold-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        app.editor.dylib_cache =
+            crate::lisp_host::dylib_cache::DylibCacheManager::new(cold_root.clone());
+
+        app.queue_loaded_project("cold-precompile", saved)
+            .expect("queue project load");
+        let (initial_msg, initial_progress) = app
+            .pending_project_load_progress()
+            .expect("precompile progress should be present");
+        assert!(initial_msg.starts_with("Loading cold-precompile"), "{initial_msg}");
+        assert!(initial_msg.contains("compiling"), "{initial_msg}");
+        assert_eq!(initial_progress, 0.0);
+
+        // Existing track must remain intact while Precompile is still running.
+        assert_eq!(app.tracks.len(), 1);
+
+        let mut last_progress = 0.0f32;
+        let mut saw_pending_precompile_poll = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.has_pending_project_load() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nonblocking project load timed out"
+            );
+            let (message, progress) = app
+                .pending_project_load_progress()
+                .expect("pending project load progress");
+            assert!(message.starts_with("Loading cold-precompile"), "{message}");
+            assert!(
+                (last_progress..1.0).contains(&progress),
+                "progress regressed: {last_progress} -> {progress} ({message})"
+            );
+            let still_precompiling = message.contains("compiling");
+            last_progress = progress;
+            app.advance_pending_project_load_nonblocking()
+                .expect("nonblocking project load advance");
+            unsafe {
+                crate::audiograph::prepare_graph_for_render(engine.lg_ptr.0);
+            }
+            if still_precompiling
+                && app
+                    .pending_project_load_progress()
+                    .is_some_and(|(m, _)| m.contains("compiling"))
+            {
+                saw_pending_precompile_poll = true;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(
+            saw_pending_precompile_poll,
+            "cold DGenLisp compile should yield non-blocking polls while running off-thread"
+        );
+        assert!(last_progress > 0.5);
+        assert_eq!(
+            app.graph.effect_descriptors[0][crate::effects::BUILTIN_SLOT_COUNT].name,
+            crate::effects::es_compressor::NAME
+        );
+
+        unsafe {
+            crate::audiograph::engine_stop_workers();
+            crate::audiograph::destroy_live_graph(engine.lg_ptr.0);
+        }
+        let _ = std::fs::remove_dir_all(cold_root);
     }
 
     /// Bead eseq-jo7.21: a project switch used to leave the outgoing
