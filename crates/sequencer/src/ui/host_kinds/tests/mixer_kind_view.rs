@@ -225,6 +225,36 @@ fn a_mixer_panels_settings_are_a_context_menu() {
     );
 }
 
+/// A project saved while scope / clips / buses were the kind's :document
+/// still carries them in the instance's document slots: a mixer with no
+/// saved settings row reopens from those, and its first change takes over.
+#[test]
+fn a_mixer_saved_with_document_settings_reopens_with_them() {
+    let mut h = distro();
+    let (id, _) = create(&mut h);
+    let read = |h: &mut Harness| {
+        format_lisp_value(&h.eval(&format!(
+            "(let ((m (instance-ref {id})))
+               (list (alez.mixer.kind/scope-of m) (alez.mixer.kind/show-of m) (alez.mixer.kind/buses? m)))"
+        )))
+    };
+    assert_eq!(read(&mut h), "(0 \"clips\" false)", "nothing saved: the defaults");
+    for (field, value) in [
+        ("scope", sequencer::process::ProcessLiteral::Number(7.0)),
+        ("clips", sequencer::process::ProcessLiteral::String("devices".into())),
+        ("buses", sequencer::process::ProcessLiteral::String("on".into())),
+    ] {
+        h.app
+            .state
+            .write_current_scene_slot(sequencer::lisp_host::instance_document_slot(id, field), value)
+            .expect("document slot");
+    }
+    assert_eq!(read(&mut h), "(7 \"devices\" true)", "the old document's settings");
+
+    h.eval(&format!("(alez.mixer.kind/toggle-buses! (instance-ref {id}))"));
+    assert_eq!(read(&mut h), "(7 \"devices\" false)", "a change keeps the rest and takes over");
+}
+
 /// A mixer's settings are the project's, not a scene's: they hold across a
 /// scene change, and are saved and restored with the project's views.
 #[test]

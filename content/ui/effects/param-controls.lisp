@@ -577,10 +577,13 @@
             (merge fallback :track (dv/current-track-index))
             false))))))
 
+;; Macros drive any param with an index, modulatable or not (they write the
+;; param's value through the override seam, unlike a process OUT port, which
+;; needs a modulation input).
 (def param-macro-bindable? (fx p)
   (if (rack-armed?)
     (rack-macro-target-map fx p)
-    (and (get p :modulatable) (macro-map-target-map fx p))))
+    (macro-map-target-map fx p)))
 
 (def project-macro-selected ()
   (first (filter (lambda (m) (= m.mid macro-arm.mid)) (macros))))

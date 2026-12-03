@@ -7530,7 +7530,9 @@ tab_icon_glyphs.push((widget, glyph));
                     dropped_paths.push(path);
                 }
                 WindowEvent::ModifiersChanged(mods) => {
-                    self.modifiers = winit_mods_to_crossterm(mods.state());
+                    let new = winit_mods_to_crossterm(mods.state());
+                    self.pending.extend(crate::ui::backend::modifier_change_events(self.modifiers, new));
+                    self.modifiers = new;
                 }
                 WindowEvent::KeyboardInput { event: kev, .. } => {
                     match kev.state {
@@ -12364,4 +12366,3 @@ pub use inner::{
 
 #[cfg(all(target_os = "macos", feature = "capture-harness"))]
 pub use inner::run_native_host_probe;
-

@@ -2,10 +2,6 @@
 //! registers on its Lisp runtime; the panel stubs each one.
 
 pub const APP_NATIVES: &[&str] = &[
-    ");
-                    let mut before = pieces.next().unwrap_or_default();
-                    for rest in pieces {
-                        // `",
     "__defscene-register",
     "__defscene-resolve",
     "__defscene-set",
@@ -18,9 +14,6 @@ pub const APP_NATIVES: &[&str] = &[
     "__process-state-set!",
     "__register-accumulator-preview",
     "__register-midi-fx-preview",
-    "` inside a string literal (this
-                        // test) is not a registration.
-                        let quoted = std::mem::replace(&mut before, rest).ends_with('",
     "agent/accept",
     "agent/artifact",
     "agent/cancel",
@@ -82,6 +75,7 @@ pub const APP_NATIVES: &[&str] = &[
     "seq-clear-project-lane-override",
     "seq-clear-selection",
     "seq-clone-active-track-pattern",
+    "seq-collection-color",
     "seq-collection-sample-colors",
     "seq-collection-samples",
     "seq-copy-selected-effect",
@@ -167,6 +161,7 @@ pub const APP_NATIVES: &[&str] = &[
     "seq-set-bar-transpose",
     "seq-set-bpm",
     "seq-set-bus-volume",
+    "seq-set-collection-color",
     "seq-set-delete-target",
     "seq-set-effect-param",
     "seq-set-effect-param-pair",
@@ -218,6 +213,7 @@ pub const APP_NATIVES: &[&str] = &[
     "seq-toggle-track-solo",
     "seq-toggle-track-step",
     "seq-track-is-rack?",
+    "seq-track-palette",
     "seq-track-step-active?",
     "seq-track-step-param-stored",
     "seq-tuning",

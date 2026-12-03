@@ -70,6 +70,49 @@ fn sample_search_result_arrival_keeps_focus_and_accepts_more_typing() {
     assert_eq!(items.len(), 2000, "query completion must refresh the embedded picker too");
 }
 
+#[test]
+fn sample_browser_loading_and_settled_layouts_have_finite_geometry() {
+    let mut db = sequencer::sample_db::SampleDb::open_in_memory().unwrap();
+    for i in 0..40 {
+        db.insert_sample_with_tags(
+            &format!("hash{i}"),
+            Some(&format!("Kick {i}")),
+            &["kick".to_string(), "808".to_string()],
+        )
+        .unwrap();
+    }
+    let mut editor = browser_editor_on_instrument_tab();
+    let browser = install_browser(&mut editor, db);
+    // Switch to the samples tab without settling yet (loading state).
+    set_browser_view_field(&mut editor, "browser-view", "tab", r#""samples""#);
+    editor.refresh_runtime_side_effects();
+    editor.set_active_buffer(browser_id(&editor));
+    editor.set_layout_viewport(72, 60);
+    let loading_layout = editor.widget_layout().unwrap();
+    let loading_filter =
+        find_layout_node_by_stable_key_suffix(&loading_layout, "/sample-tag-filter").unwrap();
+    assert_finite_nonzero_rect(loading_filter, "loading sample filter container");
+    // Without chips yet, the filter container must stay compact instead of forcing
+    // a 4-row blank gap under the empty Tags header.
+    assert!(
+        loading_filter.rect.height < 3.5,
+        "empty loading filter box should not reserve multi-row chip height: {:?}",
+        loading_filter.rect
+    );
+
+    // After settling, chips and items populate with finite nonzero geometry.
+    settle_browser(&mut editor, &browser);
+    editor.refresh_runtime_side_effects();
+    let settled_layout = editor.widget_layout().unwrap();
+    let settled_filter =
+        find_layout_node_by_stable_key_suffix(&settled_layout, "/sample-tag-filter").unwrap();
+    assert_finite_nonzero_rect(settled_filter, "settled sample filter container");
+    let tree = find_layout_node_by_stable_key_suffix(&settled_layout, "/samples-tab-tree").unwrap();
+    assert_finite_nonzero_rect(tree, "settled sample results tree");
+    let Value::List(items) = &tree.props["items"] else { panic!("result items"); };
+    assert_eq!(items.len(), 40);
+}
+
 /// Compare the old synchronous query and the worker using the same library,
 /// UI, and binary. This measures CPU work through primitive collection, not
 /// display/input-device latency. No audio engine or interactive window.

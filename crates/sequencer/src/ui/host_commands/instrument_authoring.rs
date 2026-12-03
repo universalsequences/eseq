@@ -3661,7 +3661,7 @@ pub(super) fn handle(
                             }
                         }
                         let _ = std::fs::remove_dir_all(temp_dir);
-                        crate::custom_ui::clear_session_audio_fx_ui_and_reload(editor);
+                        crate::custom_ui::clear_session_instrument_ui_and_reload(editor);
                     }
                 }
             }
@@ -3765,7 +3765,7 @@ pub(super) fn handle(
                             }
                         }
                         let _ = std::fs::remove_dir_all(temp_dir);
-                        crate::custom_ui::clear_session_instrument_ui_and_reload(editor);
+                        crate::custom_ui::clear_session_audio_fx_ui_and_reload(editor);
                     }
                 }
             }

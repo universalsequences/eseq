@@ -6747,6 +6747,9 @@ pub(crate) fn init_runtime(
             .expect("open sample browser query connection"),
         Duration::from_millis(150),
     )));
+    // Start loading the default unfiltered listing immediately so it runs in
+    // parallel with Lisp UI evaluation and Metal backend initialization.
+    sample_browser.borrow_mut().prefetch_default();
     register_sample_browser_native(&mut runtime, sample_browser.clone());
     let scratch_state = state.clone();
     super::agent_pane::register_agent_pane_natives(&mut runtime, move || scratch_state.scratch_source());

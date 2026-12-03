@@ -114,6 +114,16 @@ impl MixChanges {
         });
     }
 
+    /// The channel a rack pad's instrument is filed under: the track and the
+    /// pad, so two pads' settings of the same name stay two entries.
+    fn pad_channel(result: &Value) -> String {
+        let channel = result["on"].as_str().unwrap_or_default();
+        match result["pad"].as_u64() {
+            Some(pad) => format!("{channel} · pad {pad}"),
+            None => channel.to_string(),
+        }
+    }
+
     /// Take in the successful result of mix tool `tool` called with `input`.
     /// Whether the list changed.
     pub fn record(&mut self, tool: &str, input: &Value, result: &Value) -> bool {
@@ -133,7 +143,7 @@ impl MixChanges {
                 self.set(channel, "", 0, "fader", shown(&result["was"], Some("dB")), shown(&result["volume_db"], Some("dB")));
             }
             SET_INSTRUMENT_PARAMS_TOOL => {
-                let channel = result["on"].as_str().unwrap_or_default();
+                let channel = &Self::pad_channel(result);
                 let id = result["instrument"].as_str().unwrap_or_default();
                 // "factory:Drums/808 Kick@1" reads as "808 Kick (instrument)".
                 let short = id.rsplit(['/', ':']).next().unwrap_or(id).split('@').next().unwrap_or(id);
@@ -159,7 +169,7 @@ impl MixChanges {
                 self.set(channel, "", 0, &format!("cable {cable}"), state(&result["was"]), state(&result["patched"]));
             }
             TRANSPOSE_TOOL => {
-                let channel = result["on"].as_str().unwrap_or_default();
+                let channel = &Self::pad_channel(result);
                 self.set(channel, "", 0, "transpose", shown(&result["was"], Some("st")), shown(&result["transpose_semitones"], Some("st")));
             }
             ADD_EFFECT_TOOL => {
@@ -254,5 +264,26 @@ mod tests {
             &json!({ "instrument": "factory:Drums/Plaits 909@2", "on": "track 6 (909)", "set": [{ "name": "decay", "value": 0.4, "was": 0.7 }] }),
         );
         assert_eq!((log.list()[3].effect.as_str(), log.list()[3].was.as_str(), log.list()[3].now.as_str()), ("Plaits 909 (instrument)", "0.7", "0.4"));
+    }
+
+    #[test]
+    fn two_rack_pads_settings_of_one_name_stay_two_changes() {
+        let mut log = MixChanges::default();
+        let pad = |pad: u64, was: f64, value: f64| {
+            json!({ "instrument": "factory:Drums/Plaits 909@2", "on": "track 6 (Kit)", "pad": pad, "set": [{ "name": "decay", "value": value, "was": was }] })
+        };
+        log.record(SET_INSTRUMENT_PARAMS_TOOL, &json!({ "track": 6, "pad": 1 }), &pad(1, 0.7, 0.4));
+        // Pad 2 lands on the value pad 1 started from: not pad 1 put back.
+        log.record(SET_INSTRUMENT_PARAMS_TOOL, &json!({ "track": 6, "pad": 2 }), &pad(2, 0.5, 0.7));
+        let listed: Vec<_> = log.list().iter().map(|change| (change.channel.as_str(), change.was.as_str(), change.now.as_str())).collect();
+        assert_eq!(listed, [("track 6 (Kit) · pad 1", "0.7", "0.4"), ("track 6 (Kit) · pad 2", "0.5", "0.7")]);
+
+        let tune = |pad: u64, was: f64, now: f64| json!({ "on": "track 6 (Kit)", "pad": pad, "transpose_semitones": now, "was": was });
+        log.record(TRANSPOSE_TOOL, &json!({ "track": 6, "pad": 1, "semitones": -7 }), &tune(1, 0.0, -7.0));
+        log.record(TRANSPOSE_TOOL, &json!({ "track": 6, "pad": 2, "semitones": 0 }), &tune(2, -7.0, 0.0));
+        assert_eq!(log.list().iter().filter(|change| change.name == "transpose").count(), 2);
+        // Pad 1 put back where it started drops out, pad 2's stays.
+        log.record(SET_INSTRUMENT_PARAMS_TOOL, &json!({ "track": 6, "pad": 1 }), &pad(1, 0.4, 0.7));
+        assert_eq!(log.list().iter().filter(|change| change.name == "decay").count(), 1);
     }
 }

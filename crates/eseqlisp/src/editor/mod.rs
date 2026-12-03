@@ -7458,6 +7458,12 @@ impl Editor {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        // A bare modifier press/release (`backend::modifier_change_events`)
+        // is for the pointer gesture in progress, never a keymap.
+        if matches!(key.code, KeyCode::Modifier(_)) {
+            self.dispatch_gesture_modifiers(key.modifiers);
+            return;
+        }
         self.handle_key_event(key);
         self.run_dropdown_cancels();
     }
@@ -8757,6 +8763,7 @@ impl Editor {
                             precise_row,
                         );
                     }
+                    self.update_widget_cursor(content_col, content_row, precise_col, precise_row);
                 }
                 self.last_mouse_precise = None;
                 crate::widget_render::set_drop_hover_target(None);

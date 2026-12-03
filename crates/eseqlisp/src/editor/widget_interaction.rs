@@ -2136,6 +2136,22 @@ impl Editor {
         output
     }
 
+    /// A modifier key changed during a pointer gesture: tell the gesture's
+    /// SDF widget through `:on-pointer` (phase `:modifiers`). Outside a
+    /// gesture, or on a widget without `:on-pointer`, nothing happens.
+    pub(crate) fn dispatch_gesture_modifiers(&mut self, modifiers: KeyModifiers) {
+        let Some(gesture) = self.active_leaf().active_widget_gesture.clone() else {
+            return;
+        };
+        if let Some(output) = crate::widget_render::sdf_widget::sdf_modifiers_event(
+            &gesture.node,
+            gesture.gesture_data.as_ref(),
+            modifiers,
+        ) {
+            let _ = self.apply_widget_output(Some(output));
+        }
+    }
+
     pub(super) fn dispatch_gesture_widget_mouse_event(
         &self,
         gesture: WidgetGesture,
@@ -2144,9 +2160,17 @@ impl Editor {
         content_row: u16,
         precise_col: f32,
         precise_row: f32,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
     ) -> Option<crate::widget_render::EventOutput> {
         let node = gesture.node;
+        // SDF widgets see the modifiers held now, so a Shift pressed mid-drag
+        // reaches their pointer dict; other widgets keep the ones from the
+        // press that started the gesture.
+        let modifiers = if crate::widget_render::sdf_widget::sdf_widget_def(&node.widget_type).is_some() {
+            modifiers
+        } else {
+            gesture.modifiers
+        };
         self.dispatch_widget_mouse_event(
             &node,
             mouse_kind,
@@ -2156,7 +2180,7 @@ impl Editor {
             precise_row,
             Some((gesture.start_precise_col, gesture.start_precise_row)),
             gesture.gesture_data.as_ref(),
-            gesture.modifiers,
+            modifiers,
         )
     }
 
@@ -2445,6 +2469,7 @@ impl Editor {
             return;
         };
         let gen_before = widget_render::widget_state_generation();
+        let layout_gen_before = widget_render::widget_layout_state_generation();
         let offset =
             event_scroll_offset_for(self.runtime.current_layout.as_deref(), node.widget_id);
         crate::widget_render::scroll::set_current_event_scroll_offset(offset);
@@ -2460,6 +2485,8 @@ impl Editor {
         if widget_render::widget_layout_state_generation() != layout_gen_before {
             self.runtime.invalidate_layout_deferred();
             self.mark_needs_redraw();
+        } else if widget_render::widget_state_generation() != gen_before {
+            self.mark_needs_redraw();
         }
     }
 
@@ -2469,7 +2496,6 @@ impl Editor {
         content_row: u16,
         precise_col: f32,
         precise_row: f32,
-        let layout_gen_before = widget_render::widget_layout_state_generation();
         delta_x: f32,
         delta_y: f32,
     ) -> bool {
@@ -2485,8 +2511,6 @@ impl Editor {
             match entry.kind {
                 widget_render::OverlayKind::Dropdown => {
                     if widget_render::dropdown::scroll_overlay(entry.widget_id, delta_y) {
-        } else if widget_render::widget_state_generation() != gen_before {
-            self.mark_needs_redraw();
                         self.mark_needs_redraw();
                         return true;
                     }

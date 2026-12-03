@@ -537,6 +537,7 @@ pub fn sdf_map_mouse_event(
     local_col: f32,
     local_row: f32,
     gesture: Option<&Value>,
+    modifiers: crossterm::event::KeyModifiers,
     cell_w: f32,
     cell_h: f32,
 ) -> super::MouseEventOutcome {
@@ -551,10 +552,81 @@ pub fn sdf_map_mouse_event(
         sdf_begin_gesture(node, local_col, local_row, cell_w, cell_h));
     let sx = (local_col - node.rect.col) / node.rect.width * 2.0 - 1.0;
     let sy = (super::scroll::event_content_row(local_row) - node.rect.row) / node.rect.height * 2.0 - 1.0;
+    let aspect = node.rect.width * cell_w / (node.rect.height * cell_h).max(0.0001);
     super::MouseEventOutcome::Dispatch(super::WidgetEvent::Custom(Value::List(
-        vec![Value::Keyword(phase.into()), Value::Number(sx as f64), Value::Number(sy as f64), region]
+        vec![Value::Keyword(phase.into()), Value::Number(sx as f64), Value::Number(sy as f64), region,
+             Value::Number(aspect as f64), Value::Number(modifiers.bits() as f64)]
             .into_iter().map(|v| Rc::new(RefCell::new(v))).collect(),
     )))
+}
+
+/// The single argument of an `:on-pointer` callback: the gesture phase
+/// (`:down`, `:drag`, `:up`), the position normalized across the widget
+/// (`sx`, `sy` in -1..1, as the three-argument callbacks get it), the same
+/// point in the shader's own `x`/`y` coordinates (aspect-corrected, so a
+/// shape at `(sdf/translate a b …)` is under the pointer when `x = a`,
+/// `y = b`), the widget's pixel aspect, the captured region and the held
+/// modifier keys (`:shift`, `:alt`, `:ctrl`, `:cmd`).
+fn sdf_pointer_value(
+    phase: &Value,
+    sx: f64,
+    sy: f64,
+    region: Value,
+    aspect: f64,
+    modifiers: crossterm::event::KeyModifiers,
+) -> Value {
+    use crossterm::event::KeyModifiers;
+    let cell = |value: Value| Rc::new(RefCell::new(value));
+    let x = sx * aspect.max(1.0);
+    let y = sy * (1.0 / aspect.max(0.0001)).max(1.0);
+    let held = |key: KeyModifiers| cell(Value::Bool(modifiers.contains(key)));
+    Value::Map(HashMap::from([
+        ("shift".into(), held(KeyModifiers::SHIFT)),
+        ("alt".into(), held(KeyModifiers::ALT)),
+        ("ctrl".into(), held(KeyModifiers::CONTROL)),
+        ("cmd".into(), held(KeyModifiers::SUPER)),
+        ("phase".into(), cell(phase.clone())),
+        ("sx".into(), cell(Value::Number(sx))),
+        ("sy".into(), cell(Value::Number(sy))),
+        ("x".into(), cell(Value::Number(x))),
+        ("y".into(), cell(Value::Number(y))),
+        ("aspect".into(), cell(Value::Number(aspect))),
+        ("region".into(), cell(region)),
+    ]))
+}
+
+/// The `:on-pointer` call for a modifier key pressed or released while this
+/// widget's pointer gesture is in progress: `{:phase :modifiers :shift …
+/// :region …}`, the new modifier state and the captured region, with no
+/// position (the pointer has not moved). `None` when the widget takes no
+/// `:on-pointer`.
+pub fn sdf_modifiers_event(
+    node: &LayoutNode,
+    gesture: Option<&Value>,
+    modifiers: crossterm::event::KeyModifiers,
+) -> Option<super::EventOutput> {
+    use crossterm::event::KeyModifiers;
+    sdf_widget_def(&node.widget_type)?;
+    let callback = sdf_callback(node, "on-pointer")?;
+    let cell = |value: Value| Rc::new(RefCell::new(value));
+    let held = |key: KeyModifiers| cell(Value::Bool(modifiers.contains(key)));
+    let region = gesture.cloned().unwrap_or(Value::Number(-1.0));
+    Some(super::EventOutput {
+        callback,
+        args: vec![Value::Map(HashMap::from([
+            ("phase".into(), cell(Value::Keyword("modifiers".into()))),
+            ("shift".into(), held(KeyModifiers::SHIFT)),
+            ("alt".into(), held(KeyModifiers::ALT)),
+            ("ctrl".into(), held(KeyModifiers::CONTROL)),
+            ("cmd".into(), held(KeyModifiers::SUPER)),
+            ("region".into(), cell(region)),
+        ]))],
+    })
+}
+
+/// A callback prop that is set (not nil or false).
+fn sdf_callback(node: &LayoutNode, name: &str) -> Option<Value> {
+    node.props.get(name).filter(|cb| !matches!(cb, Value::Nil | Value::Bool(false))).cloned()
 }
 
 /// Dispatch SDF widget pointer events to Lisp callbacks (:on-click, :on-drag, :on-mouse-up).
@@ -580,28 +652,44 @@ pub fn sdf_handle_event(
             Value::Keyword(s) if s == "up" => &["on-mouse-up"],
             _ => return None,
         };
+        let number = |index: usize| match values.get(index).map(|v| v.borrow().clone()) {
+            Some(Value::Number(n)) => n,
+            _ => 0.0,
+        };
+        // `:on-pointer` takes every phase as one dict and wins over the
+        // per-phase callbacks.
+        if let Some(callback) = sdf_callback(node, "on-pointer") {
+            let region = values.get(3).map(|v| v.borrow().clone()).unwrap_or(Value::Number(-1.0));
+            let aspect = if values.len() > 4 { number(4) } else { 1.0 };
+            let modifiers = crossterm::event::KeyModifiers::from_bits_truncate(number(5) as u8);
+            return Some(super::EventOutput {
+                callback,
+                args: vec![sdf_pointer_value(&phase, number(1), number(2), region, aspect, modifiers)],
+            });
+        }
         let callback = names.iter().find_map(|name| node.props.get(*name))?.clone();
         if matches!(callback, Value::Nil | Value::Bool(false)) { return None; }
+        // (sx sy region): the aspect riding along is for `:on-pointer` only.
         return Some(super::EventOutput {
             callback,
-            args: values.iter().skip(1).map(|v| v.borrow().clone()).collect(),
+            args: values.iter().skip(1).take(3).map(|v| v.borrow().clone()).collect(),
         });
     }
 
-    let (local_col, local_row, prop_names): (f32, f32, &[&str]) = match event {
+    let (local_col, local_row, prop_names, phase): (f32, f32, &[&str], &str) = match event {
         super::WidgetEvent::PointerDown(pe) => {
-            (pe.local_col, pe.local_row, &["on-mouse-down", "on-click"])
+            (pe.local_col, pe.local_row, &["on-mouse-down", "on-click"], "down")
         }
-        super::WidgetEvent::PointerDrag(pe) => (pe.local_col, pe.local_row, &["on-drag"]),
-        super::WidgetEvent::PointerUp(pe) => (pe.local_col, pe.local_row, &["on-mouse-up"]),
+        super::WidgetEvent::PointerDrag(pe) => (pe.local_col, pe.local_row, &["on-drag"], "drag"),
+        super::WidgetEvent::PointerUp(pe) => (pe.local_col, pe.local_row, &["on-mouse-up"], "up"),
         _ => return None,
     };
 
-    let callback = prop_names
-        .iter()
-        .find_map(|name| node.props.get(*name))
-        .filter(|cb| !matches!(cb, Value::Nil | Value::Bool(false)))?
-        .clone();
+    let pointer = sdf_callback(node, "on-pointer");
+    let callback = match &pointer {
+        Some(callback) => callback.clone(),
+        None => prop_names.iter().find_map(|name| sdf_callback(node, name))?,
+    };
 
     let wc = local_col - node.rect.col;
     let wr = super::scroll::event_content_row(local_row) - node.rect.row;
@@ -613,6 +701,16 @@ pub fn sdf_handle_event(
         1.0
     };
     let region = sdf_widget_hit_test(node, wc, wr, pixel_aspect);
+    if pointer.is_some() {
+        let phase = Value::Keyword(phase.into());
+        return Some(super::EventOutput {
+            callback,
+            args: vec![sdf_pointer_value(
+                &phase, sx, sy, Value::Number(region as f64), pixel_aspect as f64,
+                crossterm::event::KeyModifiers::NONE,
+            )],
+        });
+    }
 
     Some(super::EventOutput {
         callback,
@@ -1699,10 +1797,52 @@ mod tests {
         node.props.insert("offset".into(), Value::Number(-1.0));
         let outcome = sdf_map_mouse_event(&node,
             crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
-            20.0, 8.0, Some(&captured), 10.0, 20.0);
+            20.0, 8.0, Some(&captured), crossterm::event::KeyModifiers::NONE, 10.0, 20.0);
         let super::super::MouseEventOutcome::Dispatch(event) = outcome else { panic!("dispatch"); };
         let output = sdf_handle_event(&node, &event).unwrap();
         assert_eq!(output.args[2], captured);
+    }
+
+    #[test]
+    fn on_pointer_gets_one_dict_with_shader_coordinates_and_aspect() {
+        let mut runtime = crate::Runtime::new();
+        runtime.eval_str("(defwidget sdf-pointer-dict :shader (sdf/region :pad (sdf/circle 0.5) :accent))").unwrap();
+        let node = |props: Vec<(&str, Value)>| LayoutNode {
+            widget_id: 998, stable_widget_id: None, subtree_root_id: None,
+            parent_subtree_root_id: None, stable_key: None,
+            widget_type: "sdf-pointer-dict".into(),
+            rect: Rect { row: 0.0, col: 0.0, width: 8.0, height: 2.0 },
+            props: props.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            children: Vec::new(), focusable: false, animation: Default::default(),
+        };
+        let field = |value: &Value, key: &str| match value {
+            Value::Map(map) => map.get(key).map(|v| v.borrow().clone()).unwrap(),
+            other => panic!("expected a map, got {other:?}"),
+        };
+        // 8x2 cells of 10x20 px: a pixel aspect of 2.
+        let pointer = node(vec![("on-pointer", Value::Bool(true)), ("on-drag", Value::Bool(true))]);
+        let outcome = sdf_map_mouse_event(&pointer,
+            crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+            6.0, 1.5, None, crossterm::event::KeyModifiers::SHIFT, 10.0, 20.0);
+        let super::super::MouseEventOutcome::Dispatch(event) = outcome else { panic!("dispatch"); };
+        let output = sdf_handle_event(&pointer, &event).unwrap();
+        assert_eq!(output.args.len(), 1);
+        let arg = &output.args[0];
+        assert_eq!(field(arg, "phase"), Value::Keyword("drag".into()));
+        assert_eq!(field(arg, "sx"), Value::Number(0.5));
+        assert_eq!(field(arg, "sy"), Value::Number(0.5));
+        assert_eq!(field(arg, "aspect"), Value::Number(2.0));
+        // x spans -aspect..aspect, y -1..1, as in the shader.
+        assert_eq!(field(arg, "x"), Value::Number(1.0));
+        assert_eq!(field(arg, "y"), Value::Number(0.5));
+        assert_eq!(field(arg, "shift"), Value::Bool(true));
+        assert_eq!(field(arg, "cmd"), Value::Bool(false));
+
+        // Without :on-pointer the three-argument callbacks are unchanged.
+        let legacy = node(vec![("on-drag", Value::Bool(true))]);
+        let output = sdf_handle_event(&legacy, &event).unwrap();
+        assert_eq!(output.args.len(), 3);
+        assert_eq!(output.args[0], Value::Number(0.5));
     }
 
     #[test]

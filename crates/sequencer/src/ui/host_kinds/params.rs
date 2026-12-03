@@ -845,6 +845,11 @@ impl HostKinds {
                 f::DEVICE_SOUND_BINDING,
                 Value::String(String::new()),
             );
+            pusher.push(
+                device_id,
+                f::DEVICE_SOUND_BINDING_COLOR,
+                rgb3([0.46, 0.70, 0.98]),
+            );
         }
         let same_desc = existing
             .as_ref()

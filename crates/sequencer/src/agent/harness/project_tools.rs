@@ -124,7 +124,7 @@ const MIX_GUIDE: &str = include_str!("../prompts/mix-matching.md");
 const MODULATION_GUIDE: &str = include_str!("../prompts/modulation.md");
 
 /// Bars of the current scene a render plays when none are asked for.
-const DEFAULT_SCENE_BARS: f64 = 8.0;
+pub const DEFAULT_SCENE_BARS: f64 = 8.0;
 /// Seconds rendered past the end, for reverb and delay tails.
 const TAIL_SECONDS: f64 = 2.0;
 const RENDER_SAMPLE_RATE: u32 = 48_000;
@@ -330,10 +330,14 @@ pub fn tools() -> Vec<Value> {
                 one pass is in beats and bars, and the steps that are on, each with its `note` (semitones from the \
                 track's base note: 0 is the base, 12 an octave up), `velocity` (0 to 1) and `length` (in steps), and \
                 `locks`: the instrument settings that step holds its own value for, by name. \
+                On a rack track the locks are those of one pad's instrument (`pad`, or the only one). \
                 It changes nothing.",
             "input_schema": {
                 "type": "object",
-                "properties": {"track": {"type": "integer", "description": "The track, from 1"}},
+                "properties": {
+                    "track": {"type": "integer", "description": "The track, from 1"},
+                    "pad": {"type": "integer", "description": "On a rack track, which pad's instrument, from 1 (list_mixer shows `rack_pads`); not needed when the rack has one"}
+                },
                 "required": ["track"]
             }
         }),

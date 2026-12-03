@@ -486,6 +486,18 @@ pub(crate) fn run_event_loop(
         Ok(server) => Some(server),
         Err(error) => { eprintln!("UI benchmark endpoint unavailable: {error}"); None }
     };
+    shared.sample_browser.borrow().set_waker(backend.event_loop_waker());
+    // The default query was prefetched during runtime init; settle it before
+    // Frame 1 so the sample browser never flashes empty and jumps layout.
+    if let Err(error) = settle_initial_sample_browser(
+        &mut editor,
+        &shared.sample_browser,
+        Duration::from_millis(100),
+    ) {
+        editor.handle_host_event(HostEvent::Error(format!(
+            "Failed to query samples.db browser state: {error}"
+        )));
+    }
     let mut pointer_is_down = false;
     // Hardware MIDI note-ons a Lisp mapping consumed, so their note-offs route
     // the same way even if the mapping's answer has changed meanwhile.
@@ -723,7 +735,7 @@ pub(crate) fn run_event_loop(
         #[cfg(not(target_os = "macos"))]
         let timeout = {
             let now = Instant::now();
-            frame_pacer.next_host_tick(now, editor.needs_redraw(), playing_now || sessions.pending_learn_job.is_some() || sessions.explorer.is_active() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty() || sessions.pending_kit_load.is_some() || sessions.pending_project_import.is_some() || sessions.pending_saved_instrument_load.is_some())
+            frame_pacer.next_host_tick(now, editor.needs_redraw(), playing_now || sessions.pending_learn_job.is_some() || sessions.explorer.is_active() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty() || shared.sample_browser.borrow().is_pending() || sessions.pending_kit_load.is_some() || sessions.pending_project_import.is_some() || sessions.pending_saved_instrument_load.is_some())
                 .saturating_duration_since(now)
         };
         let mut input_batch = live_input_batch::LiveInputBatch::new();
@@ -789,6 +801,16 @@ pub(crate) fn run_event_loop(
                             }
                         }
                     }
+                }
+                BackendEvent::Terminal(Event::Key(raw_key))
+                    if matches!(raw_key.code, crossterm::event::KeyCode::Modifier(_)) =>
+                {
+                    // A bare modifier change (Shift pressed mid-drag) goes
+                    // only to the pointer gesture in progress: no musical
+                    // typing, no gesture finish, no keymaps.
+                    editor.handle_key(raw_key);
+                    ui_loop_stats.note_event(event_started.elapsed(), editor.needs_redraw());
+                    return Ok(HostLoopControl::WaitUntil(Instant::now()));
                 }
                 BackendEvent::Terminal(Event::Key(raw_key)) => {
                     if raw_key.kind == crossterm::event::KeyEventKind::Press {
@@ -1115,6 +1137,7 @@ pub(crate) fn run_event_loop(
                         // evaluated panel source (ui.lisp) needs it.
                         let should_reload_custom_ui = should_reload_custom_ui_after_key(&key)
                             && active_buffer_is_custom_ui_source(&editor);
+                        let was_text_input = editor.focused_widget_captures_text_input();
                         let previous_track = shared.current_track.load(Ordering::Relaxed);
                         editor.handle_key(key);
                         if should_reload_custom_ui {
@@ -1127,32 +1150,6 @@ pub(crate) fn run_event_loop(
                             let track = shared.current_track.load(Ordering::Relaxed);
                             reveal_sequencer_current_track(&mut editor, &app, track);
                         }
-                    }
-                }
-                BackendEvent::Terminal(Event::Mouse(mouse)) => {
-                    if matches!(mouse.kind, crossterm::event::MouseEventKind::Down(_)) {
-                        pointer_is_down = true;
-                        gesture.pointer_down = true;
-                        gesture.scroll_inertia.cancel();
-                    }
-                    let (precise_col, precise_row) = backend
-                        .take_last_precise_mouse()
-                        .unwrap_or((mouse.column as f32, mouse.row as f32));
-                    if matches!(
-                        mouse.kind,
-                        let was_text_input = editor.focused_widget_captures_text_input();
-                        crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left)
-                    ) {
-                        pending_drag = Some((mouse, (precise_col, precise_row)));
-                    } else {
-                        if matches!(mouse.kind, crossterm::event::MouseEventKind::Up(_)) {
-                            // The backend may deliver drag and release in the same
-                            // poll batch. Preserve their order instead of letting
-                            // release discard the final coalesced drag position.
-                            if flush_pending_pointer_drag(
-                                &mut pending_drag,
-                                |pending_mouse, pending_col, pending_row| {
-                                    editor.handle_tiled_mouse_precise(
                         // Plain typing / caret navigation inside a focused text
                         // input can drain queued bursts before rendering one
                         // frame so heavy CPU load doesn't snowball input lag.
@@ -1178,6 +1175,35 @@ pub(crate) fn run_event_loop(
                         {
                             live_key_consumed = true;
                         }
+                    }
+                }
+                BackendEvent::Terminal(Event::Mouse(mouse)) => {
+                    if matches!(mouse.kind, crossterm::event::MouseEventKind::Down(_)) {
+                        pointer_is_down = true;
+                        gesture.pointer_down = true;
+                        gesture.scroll_inertia.cancel();
+                    }
+                    let (precise_col, precise_row) = backend
+                        .take_last_precise_mouse()
+                        .unwrap_or((mouse.column as f32, mouse.row as f32));
+                    if matches!(
+                        mouse.kind,
+                        crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left)
+                    ) {
+                        pending_drag = Some((mouse, (precise_col, precise_row)));
+                        live_key_consumed = true;
+                    } else {
+                        if matches!(mouse.kind, crossterm::event::MouseEventKind::Moved) {
+                            live_key_consumed = true;
+                        }
+                        if matches!(mouse.kind, crossterm::event::MouseEventKind::Up(_)) {
+                            // The backend may deliver drag and release in the same
+                            // poll batch. Preserve their order instead of letting
+                            // release discard the final coalesced drag position.
+                            if flush_pending_pointer_drag(
+                                &mut pending_drag,
+                                |pending_mouse, pending_col, pending_row| {
+                                    editor.handle_tiled_mouse_precise(
                                         pending_mouse,
                                         pending_col,
                                         pending_row,
@@ -1194,11 +1220,7 @@ pub(crate) fn run_event_loop(
                         editor.handle_tiled_mouse_precise(mouse, precise_col, precise_row, 0);
                         backend.set_widget_cursor(editor.widget_cursor());
                     }
-                        live_key_consumed = true;
                 }
-                        if matches!(mouse.kind, crossterm::event::MouseEventKind::Moved) {
-                            live_key_consumed = true;
-                        }
                 BackendEvent::Terminal(Event::Resize(_, _)) => editor.mark_needs_redraw(),
                 _ => {}
             }
@@ -2570,6 +2592,7 @@ pub(crate) fn run_event_loop(
             editor.needs_redraw() || host_animation_active(&editor, backend, &gesture),
             shared.state.transport.playing.load(Ordering::Relaxed) || sessions.pending_learn_job.is_some() || sessions.explorer.is_active() || !sessions.pending_jev_suggestions.is_empty() || !sessions.queued_jev_suggestions.is_empty()
                 || sessions.shape_solves.busy() || sessions.script_solves.busy() || !sessions.pending_draft_compiles.is_empty()
+                || shared.sample_browser.borrow().is_pending()
                 || sessions.pending_kit_load.is_some()
                 || sessions.pending_project_import.is_some()
                 || sessions.pending_saved_instrument_load.is_some(),

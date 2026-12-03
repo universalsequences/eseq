@@ -802,7 +802,7 @@
       (if art
         (box :key "sample-preview-cover" :bg :transparent
           :on-click (lambda (event) (open-preview-source))
-          (image :key "sample-preview-cover-image" :src art :width 2.8 :aspect 1 :radius 3))
+          (image :key "sample-preview-cover-image" :src art :width 4.0 :aspect 1 :radius 3))
         (box :width 0 :height 0)))))
 
 (def select-sample (item)
@@ -2065,9 +2065,9 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                 (get tab :icon)))))))))
 
 (def sample-preview-strip ()
-  (box :padding 0.0 :background-color :mixer-strip-bg
+  (box :padding 0.2 :background-color :mixer-strip-bg
     (v-stack :width :fill :gap 0
-      (h-stack :width :fill :gap 0 :align :center
+      (h-stack :width :fill :gap 0.5 :align :center
         (box :width 0 :flex 1 :bg :transparent
           (preview-strip sample-preview "sample-" :transparent (box :height 0)
             (lambda () (toggle-auto-preview))
@@ -2096,7 +2096,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
   (let ((open (drawer-open? name))
         (shown (if open facets (filter (lambda (facet) (get facet :selected)) facets))))
     (v-stack :key (str "sample-drawer-" name) :width :fill :gap 0
-      (box :width :fill :padding 0.4
+      (box :width :fill :padding 1.0
         (v-stack :width :fill :gap 0.3
           (label (str title (if open "  ▾" "  ▸"))
             :key (str "sample-drawer-" name "-title") :width :fill
@@ -2124,10 +2124,11 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 
 (def sample-results-bar (count origins)
   (let ((filters (sample-filter-count))
-        (named (named-filter origins)))
+      (named (named-filter origins)))
     (box :key "sample-results-bar" :width :fill :padding 0.4
       :background-color :mixer-strip-selected-bg
-      (h-stack :width :fill :gap 0.6 :align :center
+      (h-stack :width :fill :gap 0.4 :align :center
+        (box :width 0.)
         (label (str count (if (>= count 2000) "+" "") (if (= count 1) " result" " results"))
           :font-size 11.5 :color :fg :wrap false :bg :transparent)
         (label (or named (str filters (if (= filters 1) " filter" " filters")))
@@ -2209,6 +2210,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 (def sample-list-header ()
   (box :key "sample-list-header" :width :fill :background-color :bg
     (h-stack :width :fill :gap 0 :align :center
+      (box :width 0.1)
       (sample-view-switch)
       (if (= sample-pick.view "list")
         (box :key "sample-sort-direction" :width 0 :flex 1 :padding 0.4
@@ -2268,18 +2270,23 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 (def list-view-icon (selected)
   (v-stack :gap 0.1
     (each (range 0 3) |i|
-      (box :width 1.35 :height 0.12 :background-color (view-icon-color selected)))))
+      (box :width 1.05 :height 0.08 :background-color (view-icon-color selected)))))
 
 (def cover-view-icon (selected)
   (v-stack :gap 0.1
     (each (range 0 2) |row|
       (h-stack :gap 0.2
         (each (range 0 2) |col|
-          (box :width 0.5 :height 0.25 :background-color (view-icon-color selected)))))))
+          (box :width 0.4 :height 0.2 
+            :background-color (view-icon-color selected)))))))
 
 (def sample-view-icon (key view icon)
   (let ((selected (= sample-pick.view view)))
     (box :key key :padding 0.5 :corner-radius 5
+      :width 2.25
+      :height 1
+      :h-align :center
+      :v-align :center
       :background-color (if selected :mixer-strip-selected-bg :transparent)
       :on-click (lambda (event) (pick-sample-view view))
       (icon selected))))
@@ -2387,15 +2394,19 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
     (let ((tags (get listing :tags))
         (origins (get listing :origins))
         (packs (if (get listing :packs) (get listing :packs) (list)))
-        (items (get listing :items)))
+        (items (get listing :items))
+        (loading (if (get listing :loading) true false)))
       ;; :shrink lets the tab column take the search header's height back:
       ;; the panel measures against the column's full height, so without it
       ;; a chip filter tall enough to scroll pushed the preview strip below
       ;; the buffer and made the whole sidebar scroll.
       (v-stack :key "samples-browser-panel" :width :fill :gap 0 :flex 1 :shrink 1
         ;; The drawers size to their content but shrink (scrolling) once
-        ;; the results list would drop below its :min-height.
-        (box :key "sample-tag-filter" :width :fill :background-color :buffer-bg :shrink 1 :min-height 4
+        ;; the results list would drop below its :min-height. Only reserve
+        ;; multi-row height when chips or packs are present so an empty or
+        ;; loading filter area does not leave a blank gap.
+        (box :key "sample-tag-filter" :width :fill :background-color :buffer-bg :shrink 1
+          :min-height (if (or (> (len tags) 0) (> (len packs) 0)) 4 0)
           (scroll :key "sample-tag-filter-scroll" :width :fill :fit-content true
             (v-stack :width :fill :gap 0
               ;; Packs filter like origins (`pack/<name>`); a drawer of
@@ -2418,7 +2429,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
           (if (not (= sample-pick.view "list"))
             (source-grid sample-pick.view)
           (if (= (len items) 0)
-            (empty-message "No samples found.")
+            (empty-message (if loading "Loading samples..." "No samples found."))
             (scroll :key "samples-tab-scroll" :width :fill :flex 1
               (tree
                 :key tree-key
@@ -2694,31 +2705,6 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                         :bank-id (scene-viewed-bank-id)))))
     (host-command "packages-new-instance"
       (if (< group-id 0) fields (merge fields :group-id group-id)))))
-
-;; The palette's "New Instance" choices: every kind, attached or not (see
-;; `seq-package-kind-choices`), each labelled with the module defining it.
-(def palette-instance-kind-choices ()
-  (map (lambda (choice)
-         (dict :label (get choice :name)
-               :value choice
-               :detail (if (get choice :module) (get choice :module) "project")))
-    (seq-package-kind-choices)))
-
-(def new-package-instance (choice)
-  :doc "Create an instance of a package kind (a sequencer like plockchain).
-Lists every kind in your Local, Installed and Factory packages, attached or
-not; picking one attaches its package to the project first when needed,
-then creates the instance and opens its tab."
-  :command "New Instance"
-  :icon :midi-fx
-  :searchable true
-  :prompt "Kind"
-  :choices palette-instance-kind-choices
-  ;; A kind read off an unloaded module's source has no :kind id yet; the
-  ;; host resolves it by :kind-name once the attach has loaded it.
-  (host-command "packages-new-instance"
-    (dict :module (get choice :module) :kind (get choice :kind) :kind-name (get choice :name)
-          :bank-id (scene-viewed-bank-id))))
 
 ;; Enter or double-click (instance-kinds spec §8.3). An instance row opens
 ;; its tab (a placeholder row only says why it cannot). A module row: no kinds -> attach it (the host loads the module
@@ -3427,7 +3413,6 @@ then creates the instance and opens its tab."
       (box :width 0.25 :height 0))
     (box :height 0.25 :width 0)
     (sidebar-hairline "sidebar-search-separator")
-    ;(box :height 0.25 :width 0)
     ;; What is left under the search field (a :fill height here would be
     ;; the whole column, overflowing the buffer by it).
     (h-stack :key "tabbed-browser-row" :width :fill :height 0 :gap 0.3 :flex 1 :align :stretch

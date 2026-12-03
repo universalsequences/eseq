@@ -107,14 +107,21 @@ fn launch_quantize(label: &str) -> Result<LaunchQuantize, String> {
         .ok_or_else(|| format!("Unknown scene launch quantization: {label}"))
 }
 
-/// The payload's `:quantize` label (absent: off), parsed.
-fn payload_launch_quantize(payload: &Value) -> Result<LaunchQuantize, String> {
-    launch_quantize(&extract_string_from_payload(payload, "quantize").unwrap_or_else(|| "off".to_string()))
+/// The payload's `:quantize` label (absent: off), parsed. A stopped
+/// transport has no boundary to wait for, so it launches now: off.
+fn payload_launch_quantize(payload: &Value, playing: bool) -> Result<LaunchQuantize, String> {
+    let quantize =
+        launch_quantize(&extract_string_from_payload(payload, "quantize").unwrap_or_else(|| "off".to_string()))?;
+    Ok(if playing { quantize } else { LaunchQuantize::Off })
 }
 
 /// `payload_launch_quantize`, or `None` after an error event naming it.
-fn launch_quantize_from_payload(payload: &Value, editor: &mut Editor) -> Option<LaunchQuantize> {
-    payload_launch_quantize(payload)
+fn launch_quantize_from_payload(
+    payload: &Value,
+    playing: bool,
+    editor: &mut Editor,
+) -> Option<LaunchQuantize> {
+    payload_launch_quantize(payload, playing)
         .map_err(|error| editor.handle_host_event(HostEvent::Error(error)))
         .ok()
 }
@@ -178,7 +185,7 @@ pub(crate) fn clear_scene_cell_command(app: &mut app::App, payload: Value) -> Re
         if app.pending_capture_active() {
             return Err("Clip stop is unavailable while an arrangement capture records".to_string());
         }
-        quantize = payload_launch_quantize(&payload)?;
+        quantize = payload_launch_quantize(&payload, app.state.is_playing())?;
     }
     let queued = current && quantize != LaunchQuantize::Off;
     let mode = match (stop, queued) {
@@ -523,7 +530,7 @@ pub(super) fn handle(
             // a SceneTracks launch — the scheduler applies it with the same
             // chunk split scene launches use. Only a click into the CURRENT
             // scene is a launch; other scenes stay a plain edit.
-            let Some(quantize) = launch_quantize_from_payload(&payload, editor) else {
+            let Some(quantize) = launch_quantize_from_payload(&payload, state.is_playing(), editor) else {
                 return;
             };
             if scene == app.state.current_scene_index() && quantize != LaunchQuantize::Off {
@@ -705,7 +712,7 @@ pub(super) fn handle(
             // deferred apply runs through the central launch seam
             // (`apply_pattern_launch_at` via the due drain), which latches
             // the lane and records the capture event at the boundary beat.
-            let Some(quantize) = launch_quantize_from_payload(&payload, editor) else {
+            let Some(quantize) = launch_quantize_from_payload(&payload, state.is_playing(), editor) else {
                 return;
             };
             if quantize != LaunchQuantize::Off {
@@ -799,7 +806,7 @@ pub(super) fn handle(
                         editor.handle_host_event(HostEvent::Error(message.to_string()));
                         return;
                     }
-                    let Some(quantize) = launch_quantize_from_payload(&payload, editor) else {
+                    let Some(quantize) = launch_quantize_from_payload(&payload, state.is_playing(), editor) else {
                         return;
                     };
                     if quantize != LaunchQuantize::Off {
@@ -1360,6 +1367,8 @@ mod tests {
         state.restore_current_pattern_from_repository().unwrap();
         let cell = state.scene_track_pattern_id(0, TRACK).expect("scene 0 has a cell");
         assert!(state.pattern.patterns[TRACK].is_active(4));
+        // Quantized launches wait only while the transport plays.
+        state.transport.playing.store(true, std::sync::atomic::Ordering::Relaxed);
 
         with_one_track_host(state.clone(), |app, editor, ctx| {
             let tid = app.track_registry.id_at(TRACK).expect("track id").0;
@@ -1478,6 +1487,46 @@ mod tests {
     /// as an edit, the audible restore must NOT happen, and a `SceneTracks`
     /// launch must be pending under the per-track `TrackClip` owner. With
     /// quantize off the legacy immediate restore must be untouched.
+    /// A stopped transport has no boundary to wait for: a clip click with
+    /// launch quantize set (the transport defaults to 1/16) restores the
+    /// pattern now and queues nothing.
+    #[test]
+    fn quantized_clip_click_while_stopped_launches_now() {
+        const TRACK: usize = 0;
+
+        let state = Arc::new(sequencer::sequencer::SequencerState::new(
+            1,
+            vec![sequencer::sequencer::default_empty_effect_chain()],
+        ));
+        let first = sequencer::sequencer::PatternSnapshot::new_default(1, &[]);
+        let mut second = sequencer::sequencer::PatternSnapshot::new_default(1, &[]);
+        second.track_bits[TRACK][0] |= 1u64 << 4;
+        state.replace_pattern_repository(vec![first, second], 0);
+        state.restore_current_pattern_from_repository().unwrap();
+        let target_id = state.scene_track_pattern_id(1, TRACK).unwrap();
+        assert!(!state.is_playing());
+
+        with_one_track_host(state.clone(), |app, editor, ctx| {
+            dispatch_custom_host_command(
+                "set-scene-cell",
+                scene_cell_payload(0.0, TRACK as f64, target_id.0 as f64, "1/16"),
+                app,
+                editor,
+                ctx,
+            );
+            assert!(
+                state.pattern.patterns[TRACK].is_active(4),
+                "a stopped transport launches the clip now"
+            );
+            assert_eq!(
+                state.quantized_launches().pending_target(
+                    sequencer::quantized_launch::QuantizedLaunchOwner::TrackClip(TRACK as u32)
+                ),
+                None,
+            );
+        });
+    }
+
     #[test]
     fn quantized_clip_click_defers_the_audible_launch_and_queues_scene_tracks() {
         const TRACK: usize = 0;
@@ -1494,6 +1543,8 @@ mod tests {
         state.restore_current_pattern_from_repository().unwrap();
         let target_id = state.scene_track_pattern_id(1, TRACK).unwrap();
         assert!(!state.pattern.patterns[TRACK].is_active(4));
+        // Quantized launches wait only while the transport plays.
+        state.transport.playing.store(true, std::sync::atomic::Ordering::Relaxed);
 
         with_one_track_host(state.clone(), |app, editor, ctx| {
             dispatch_custom_host_command(
@@ -1600,6 +1651,9 @@ mod tests {
                     sequencer::quantized_launch::QuantizedLaunchOwner::Transport),
                     Some(sequencer::quantized_launch::PatternLaunchTarget::Scene { scene: expected }));
             }
+            // Stopped (playing, an unquantized switch goes to the
+            // scheduler's frontier instead of applying here).
+            state.transport.playing.store(false, std::sync::atomic::Ordering::Relaxed);
             let payload = Value::Map(HashMap::from([
                 ("delta".into(), Rc::new(RefCell::new(Value::Number(1.0)))),
                 ("quantize".into(), Rc::new(RefCell::new(Value::String("off".into())))),

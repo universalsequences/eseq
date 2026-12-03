@@ -361,6 +361,14 @@ pub struct ProbeFrame {
     /// agrees on it (widens at once, narrows gradually across revisions).
     /// `None` for other views or when the trace has no finite value.
     pub display_range: Option<(f32, f32)>,
+    /// Publisher-side rolling `(min, max)` history across analyzer polls,
+    /// oldest first, populated when a UI `probe-view` watches this probe
+    /// with `:timebase :scroll`. Works for any `(probe …)` regardless of its
+    /// DSP `@view`.
+    pub history: Option<Arc<Vec<(f32, f32)>>>,
+    /// Approximate seconds per entry in [`Self::history`] (the analyzer's poll
+    /// interval). Zero when [`Self::history`] is absent.
+    pub history_step_seconds: f32,
 }
 
 /// Instance-key fragment for a custom instrument engine's probes.
@@ -448,6 +456,52 @@ pub fn retain_patch_probe_instances(active_paths: &HashSet<String>) {
 /// one-call read for the patcher widget. `None` = show `—`.
 pub fn patch_probe_frame(path: &str, id: &str, occurrence: u32) -> Option<Arc<ProbeFrame>> {
     let instance = patch_probe_instance(path)?;
+    probe_frame_for(&instance, id, occurrence)
+}
+
+/// Live audio source key (`LiveAudioSourceSelector::key_fragment()`, e.g.
+/// `track-effect:0:2` or `bus-effect-index:0:0`) → instance key of the live
+/// DGen instance currently occupying that slot. Unlike `PATCH_PROBE_INSTANCES`,
+/// this distinguishes multiple instances of the same `dsp.lisp` mounted on
+/// different tracks, buses, or rack slots.
+static SOURCE_PROBE_INSTANCES: OnceLock<PaintResourceStore<Arc<str>>> = OnceLock::new();
+
+fn source_probe_instances() -> &'static PaintResourceStore<Arc<str>> {
+    SOURCE_PROBE_INSTANCES.get_or_init(PaintResourceStore::default)
+}
+
+/// Bind (`Some`) or unbind (`None`) the live DGen instance backing `source_key`.
+/// Republishes only on change so a steady binding never invalidates paint.
+pub fn publish_source_probe_instance(source_key: &str, instance_key: Option<&str>) -> bool {
+    let store = source_probe_instances();
+    let current = store.get(source_key);
+    match instance_key {
+        Some(key) if current.as_deref() != Some(key) => {
+            store.publish(source_key.to_string(), Arc::from(key));
+            true
+        }
+        None if current.is_some() => {
+            store.retain(|existing| existing != source_key);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The live instance key bound to `source_key`. Reading while painting
+/// registers a paint dependency so recompiles or slot moves repaint the widget.
+pub fn source_probe_instance(source_key: &str) -> Option<Arc<str>> {
+    source_probe_instances().get(source_key)
+}
+
+/// Drop every source binding whose key is not in `active_keys`.
+pub fn retain_source_probe_instances(active_keys: &HashSet<String>) {
+    source_probe_instances().retain(|key| active_keys.contains(key));
+}
+
+/// The live frame of probe `id`#`occurrence` for the device at `source_key`.
+pub fn source_probe_frame(source_key: &str, id: &str, occurrence: u32) -> Option<Arc<ProbeFrame>> {
+    let instance = source_probe_instance(source_key)?;
     probe_frame_for(&instance, id, occurrence)
 }
 
@@ -564,6 +618,8 @@ mod tests {
             stale: false,
             scope: None,
             display_range: None,
+            history: None,
+            history_step_seconds: 0.0,
         };
         publish_probe_frame(probe_frame_key("fx5", "cut", 0), frame.clone());
         publish_probe_frame(
@@ -592,6 +648,35 @@ mod tests {
         retain_probe_frames(&HashSet::from([probe_frame_key("fx6", "cut", 0)]));
         assert!(probe_frame(&probe_frame_key("fx5", "cut", 0)).is_none());
         assert!(probe_frame(&probe_frame_key("fx6", "cut", 0)).is_some());
+        clear_probe_frames();
+    }
+
+    #[test]
+    fn source_probe_frame_isolates_multiple_instances_and_follows_rebind() {
+        clear_probe_frames();
+        let a = ProbeFrame { revision: 1, last: -3.5, ..ProbeFrame::default() };
+        let b = ProbeFrame { revision: 1, last: -9.0, ..ProbeFrame::default() };
+        let c = ProbeFrame { revision: 2, last: -1.25, ..ProbeFrame::default() };
+        publish_probe_frame(probe_frame_key("fx10", "gr", 0), a);
+        publish_probe_frame(probe_frame_key("fx11", "gr", 0), b);
+        publish_probe_frame(probe_frame_key("fx12", "gr", 0), c);
+
+        assert!(publish_source_probe_instance("track-effect:0:0", Some("fx10")));
+        assert!(publish_source_probe_instance("bus-effect-index:0:0", Some("fx11")));
+        assert!(!publish_source_probe_instance("track-effect:0:0", Some("fx10")));
+
+        assert_eq!(source_probe_frame("track-effect:0:0", "gr", 0).unwrap().last, -3.5);
+        assert_eq!(source_probe_frame("bus-effect-index:0:0", "gr", 0).unwrap().last, -9.0);
+
+        // Recompiling track 0 slot 0 rebinds only that source key.
+        assert!(publish_source_probe_instance("track-effect:0:0", Some("fx12")));
+        assert_eq!(source_probe_frame("track-effect:0:0", "gr", 0).unwrap().last, -1.25);
+        assert_eq!(source_probe_frame("bus-effect-index:0:0", "gr", 0).unwrap().last, -9.0);
+
+        retain_source_probe_instances(&HashSet::from(["bus-effect-index:0:0".to_string()]));
+        assert!(source_probe_instance("track-effect:0:0").is_none());
+        assert_eq!(source_probe_instance("bus-effect-index:0:0").as_deref(), Some("fx11"));
+        retain_source_probe_instances(&HashSet::new());
         clear_probe_frames();
     }
 

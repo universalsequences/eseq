@@ -196,9 +196,9 @@
 
       ;; Window, buffer, and tab surfaces
       :buffer-bg                       '(0.0350 0.0450 0.0575)
-      :buffer-tab-bar-bg               '(0.0375 0.0475 0.0610)
-      :buffer-tab-selected-bg          '(0.032 0.040 0.051)
-      :buffer-tab-selected-border      '(0.26 0.32 0.39)
+      :buffer-tab-bar-bg               '(0.089 0.104 0.126 1.0)
+      :buffer-tab-selected-bg          '(0.124 0.15 0.187 1.0)
+      :buffer-tab-selected-border      '(0.455 0.535 0.642 1.0)
       :buffer-tab-fg                   '(0.54 0.60 0.66)
       :buffer-tab-selected-fg          '(0.92 0.95 0.98)
       :buffer-tab-selected-highlight   '(1.00 1.00 1.00 0.07)
@@ -366,7 +366,7 @@
       :patcher-back-button-hover-text '(0.86 0.94 1.00)
 
       ;; Focus borders remain bright enough to communicate active state.
-      :border-active   '(0.40 0.48 0.58)
+      :border-active   '(0.209 0.247 0.295 1.0)
       :border-inactive '(0.0575 0.0740 0.1020)
 
       ;; Browser tree icons (solid colored silhouettes; the rail keeps white strokes)

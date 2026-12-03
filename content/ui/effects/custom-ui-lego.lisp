@@ -1318,8 +1318,9 @@
     (if p
       ;; the value is read concretely, so it must be part of the subtree key
       ;; for the chip to rebuild when the param changes
-      (let ((idx (round (- (eseq.effects.custom-ui-runtime/custom-ui-param-value p) (get p :min))))
-            (n (length labels)))
+      (let ((n (len labels))
+            (idx (max 0 (min (- (len labels) 1)
+                        (round (- (eseq.effects.custom-ui-runtime/custom-ui-param-value p) (get p :min)))))))
         (subtree :key (str "custom-ui-lego-chip-cycle-" (eseq.effects.custom-ui-runtime/custom-ui-scope-name) "-" name "-" idx)
           (box :width width :height 1.18 :v-align :end
             (button (nth labels idx)

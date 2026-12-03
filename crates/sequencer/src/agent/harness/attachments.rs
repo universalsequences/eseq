@@ -156,6 +156,7 @@ mod tests {
         assert!(!is_image_path(Path::new("kick.wav")));
         assert!(is_audio_path(Path::new("kick.wav")) && is_audio_path(Path::new("Mix.MP3")));
         assert!(!is_audio_path(Path::new("knob.png")) && !is_audio_path(Path::new("wav")));
+        assert!(!is_image_path(Path::new("loop.gif")));
     }
 
     #[test]
@@ -172,6 +173,5 @@ mod tests {
         assert_eq!(with_audio(&[], "hello"), "hello");
         assert!(with_audio(&[&source], "").starts_with("<attached-audio>"));
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(!is_image_path(Path::new("loop.gif")));
     }
 }

@@ -51,6 +51,25 @@ fn ctrl_c_ctrl_c_binding_enqueues_host_command() {
     ));
 }
 
+/// A buffer with no file reports that it saves itself once a pathless save
+/// handler is set, so File > Save routes where save-buffer does.
+#[test]
+fn a_pathless_buffer_saves_itself_once_a_pathless_save_handler_is_set() {
+    let mut editor = Editor::new(Runtime::with_init_source(""), EditorConfig::default());
+    editor.open_scratch_buffer("*untitled*", "");
+    editor.refresh_runtime_side_effects();
+    assert_eq!(editor.runtime_mut().eval_str("(current-buffer-saves-itself?)"), Ok(Some(Value::Bool(false))));
+
+    editor.set_pathless_save_handler(Some("save-untitled".to_string()));
+    editor.refresh_runtime_side_effects();
+    assert_eq!(editor.runtime_mut().eval_str("(current-buffer-saves-itself?)"), Ok(Some(Value::Bool(true))));
+
+    // A UI-only view has no file either, but saving from it means the project.
+    editor.active_buffer_mut().view_mode = super::ViewMode::UiOnly;
+    editor.refresh_runtime_side_effects();
+    assert_eq!(editor.runtime_mut().eval_str("(current-buffer-saves-itself?)"), Ok(Some(Value::Bool(false))));
+}
+
 /// `define-mode … :on-save`: save-buffer (the builtin, the native and a
 /// mode-bound chord) commits through the handler instead of a file write; a
 /// truthy result marks the buffer saved, false leaves it modified. The mode's

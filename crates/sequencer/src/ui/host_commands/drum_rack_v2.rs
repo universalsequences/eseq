@@ -316,10 +316,10 @@ pub(super) fn handle(
             let scenes = crate::state_values::extract_usize_list_from_payload(&payload, "scenes");
             match app.save_rack_as_kit(group_id, &name, overwrite, &scenes) {
                 Ok((path, warnings)) => {
-                    if let Some(color) = color {
+                    if let Some(color) = color.and_then(|color| u8::try_from(color).ok()) {
                         crate::collections::set_color(
                             &format!("kit:{}", path.to_string_lossy()),
-                            Some(color as u8),
+                            Some(color),
                         );
                     }
                     let rt = editor.runtime_mut();

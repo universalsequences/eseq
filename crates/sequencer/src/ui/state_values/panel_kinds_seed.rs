@@ -959,6 +959,9 @@ fn seed_effect_tables(rt: &mut Runtime, fx: &Value, device: eseqlisp::vm::Instan
         "table-engine",
         "table-data-key",
         "ir-name",
+        "ir-category",
+        "ir-duration",
+        "ir-waveform-key",
     ] {
         if let Some(Value::String(text)) = dict_value(fx, key) {
             set_field(rt, device, key, Value::String(text));
@@ -966,6 +969,9 @@ fn seed_effect_tables(rt: &mut Runtime, fx: &Value, device: eseqlisp::vm::Instan
     }
     if let Some(options) = dict_value(fx, "table-options") {
         set_field(rt, device, "table-options", options);
+    }
+    if let Some(options) = dict_value(fx, "ir-options") {
+        set_field(rt, device, "ir-options", options);
     }
     let Some(editor) = dict_value(fx, "editor") else {
         return;
@@ -1726,6 +1732,9 @@ fn seed_node_tables(rt: &mut Runtime, id: eseqlisp::vm::InstanceId, name: &str, 
         ("table-engine", &fields.engine),
         ("table-data-key", &fields.data_key),
         ("ir-name", &fields.ir_name),
+        ("ir-category", &fields.ir_category),
+        ("ir-duration", &fields.ir_duration),
+        ("ir-waveform-key", &fields.ir_waveform_key),
     ] {
         set_field(rt, id, key, Value::String(value.clone().unwrap_or_default()));
     }

@@ -3523,48 +3523,6 @@ use panel_kinds_seed::*;
             .clone()
     }
 
-    /// The inspector's widget tree for the patcher selection `nodes`
-    /// (`(id, box text)`), as the host publishes it.
-    fn patch_inspector_tree(editor: &mut Editor, nodes: &[(&str, &str)]) -> Value {
-        patch_toolbar_tree(editor, &[("mode", Value::String("edit-instrument".into()))]);
-        let strings = |values: Vec<&str>| {
-            Value::List(
-                values
-                    .into_iter()
-                    .map(|v| Rc::new(RefCell::new(Value::String(v.to_string()))))
-                    .collect(),
-            )
-        };
-        set_kind_field(editor, "editor", "selected-node-ids", strings(nodes.iter().map(|n| n.0).collect()));
-        set_kind_field(editor, "editor", "selected-node-texts", strings(nodes.iter().map(|n| n.1).collect()));
-        editor.runtime_mut().run_reactive_cycle();
-        editor.refresh_runtime_side_effects();
-        editor
-            .buffers
-            .iter()
-            .find(|buffer| buffer.name == "*patch-inspector*")
-            .expect("inspector lisp should create the *patch-inspector* buffer")
-            .widget_tree
-            .as_ref()
-            .expect("inspector widget tree")
-            .clone()
-    }
-
-    #[test]
-    fn metal_seq_patch_inspector_shows_a_param_boxs_text_and_attributes() {
-        let mut editor = full_grid_editor_for_scroll_tests();
-        let tree = patch_inspector_tree(&mut editor, &[]);
-        assert!(value_contains_string(&tree, "No nodes selected"));
-
-        let tree = patch_inspector_tree(
-            &mut editor,
-            &[("n1", "param attack @group amp @default 5 @min 0 @max 1000 @unit ms")],
-        );
-        for text in ["param", "Attributes", "@group", "@default", "@min", "@max", "@unit", "1000", "ms"] {
-            assert!(value_contains_string(&tree, text), "inspector should show {text}");
-        }
-
-        let tree = patch_inspector_tree(&mut editor, &[("n3", "5")]);
     /// The command palette's open prompt as text (its badge, placeholder and
     /// rows): what the toolbar's Save and Done ask in place of a modal.
     fn open_palette_prompt_text(editor: &mut Editor) -> String {
@@ -3680,6 +3638,48 @@ use panel_kinds_seed::*;
         }
     }
 
+    /// The inspector's widget tree for the patcher selection `nodes`
+    /// (`(id, box text)`), as the host publishes it.
+    fn patch_inspector_tree(editor: &mut Editor, nodes: &[(&str, &str)]) -> Value {
+        patch_toolbar_tree(editor, &[("mode", Value::String("edit-instrument".into()))]);
+        let strings = |values: Vec<&str>| {
+            Value::List(
+                values
+                    .into_iter()
+                    .map(|v| Rc::new(RefCell::new(Value::String(v.to_string()))))
+                    .collect(),
+            )
+        };
+        set_kind_field(editor, "editor", "selected-node-ids", strings(nodes.iter().map(|n| n.0).collect()));
+        set_kind_field(editor, "editor", "selected-node-texts", strings(nodes.iter().map(|n| n.1).collect()));
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        editor
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == "*patch-inspector*")
+            .expect("inspector lisp should create the *patch-inspector* buffer")
+            .widget_tree
+            .as_ref()
+            .expect("inspector widget tree")
+            .clone()
+    }
+
+    #[test]
+    fn metal_seq_patch_inspector_shows_a_param_boxs_text_and_attributes() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        let tree = patch_inspector_tree(&mut editor, &[]);
+        assert!(value_contains_string(&tree, "No nodes selected"));
+
+        let tree = patch_inspector_tree(
+            &mut editor,
+            &[("n1", "param attack @group amp @default 5 @min 0 @max 1000 @unit ms")],
+        );
+        for text in ["param", "Attributes", "@group", "@default", "@min", "@max", "@unit", "1000", "ms"] {
+            assert!(value_contains_string(&tree, text), "inspector should show {text}");
+        }
+
+        let tree = patch_inspector_tree(&mut editor, &[("n3", "5")]);
         for text in ["constant", "5"] {
             assert!(value_contains_string(&tree, text), "a number box shows {text}");
         }
@@ -3881,6 +3881,7 @@ use panel_kinds_seed::*;
                 ("dirty", Value::Bool(true)),
             ],
         );
+        assert!(!editor.palette_is_open());
         editor
             .runtime_mut()
             .eval_str("(eseq.patch-toolbar/save!)")
@@ -3915,7 +3916,6 @@ use panel_kinds_seed::*;
             eseqlisp::host::HostCommand::Custom { name, .. } if name == "editor-save-as"
         )));
         // The host forks into a draft session (fork-editor-session).
-        assert!(!editor.palette_is_open());
         let tree = patch_toolbar_tree(
             &mut editor,
             &[
@@ -11039,8 +11039,15 @@ use panel_kinds_seed::*;
                     .expect("owned mapping click"),
                 vec![Value::Nil],
             )
-            .expect("ignore attempts to remap an owned parameter");
-        assert!(editor.drain_host_commands().is_empty());
+            .expect("click the armed macro's own mapping");
+        // Every param with an index is mappable (modulatable or not), so a
+        // param the armed macro already drives toggles its mapping off, the
+        // same as a modulatable one; range edits stay in the sidebar table.
+        let commands = editor.drain_host_commands();
+        assert!(
+            matches!(commands.as_slice(), [eseqlisp::host::HostCommand::Custom { name, .. }] if name == "macro-unmap"),
+            "commands={commands:?}"
+        );
     }
 
     #[test]
@@ -21215,6 +21222,11 @@ use panel_kinds_seed::*;
             Some(Value::String("dgen-asset".to_string()))
         );
 
+        // Assets are listed under the sidebar's Assets tab.
+        editor
+            .runtime_mut()
+            .eval_str(r#"(let ((m eseq.patch-macros/macro-sidebar)) (set! m.tab "assets"))"#)
+            .expect("show the assets tab");
         editor.runtime_mut().run_reactive_cycle();
         editor.refresh_runtime_side_effects();
         let widget_tree = editor
@@ -21283,11 +21295,6 @@ use panel_kinds_seed::*;
         let picker = find_picker(layout.as_ref()).expect("bpm picker");
         let click_col = transport.col + picker.rect.col + picker.rect.width * 0.5;
         let click_row = transport.row + picker.rect.row + picker.rect.height * 0.5;
-        // Assets are listed under the sidebar's Assets tab.
-        editor
-            .runtime_mut()
-            .eval_str(r#"(let ((m eseq.patch-macros/macro-sidebar)) (set! m.tab "assets"))"#)
-            .expect("show the assets tab");
 
         let mouse = |kind, col: f32, row: f32| MouseEvent {
             kind,
@@ -27726,8 +27733,30 @@ use panel_kinds_seed::*;
         );
         assert!(matches!(
             dropdown.props.get("value"),
-            Some(Value::String(value)) if value == "off"
+            Some(Value::String(value)) if value == "1/16"
         ));
+
+        // The titlebar's grid picker sets launch and record quantize together.
+        editor.drain_host_commands();
+        editor
+            .runtime_mut()
+            .eval_str(r#"(eseq.transport/seq-set-transport-quantize "1/4")"#)
+            .expect("choose transport quantization");
+        let both: Vec<(String, Value)> = editor
+            .drain_host_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                eseqlisp::host::HostCommand::Custom { name, payload } => Some((name, payload)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            both,
+            vec![
+                ("set-scene-launch-quantize".to_string(), Value::String("1/4".to_string())),
+                ("set-record-quantize".to_string(), Value::String("1/4".to_string())),
+            ]
+        );
 
         editor.drain_host_commands();
         editor

@@ -402,6 +402,11 @@ pub(crate) fn build_scheduler_scratch_runtime(
         }
     }
 
+    // A view-only kind module (alez/mixer) imports the factory UI, which
+    // needs editor natives this runtime lacks; its import failing would
+    // fail the whole scratch, and an offline render with it. It gives the
+    // scheduler nothing, so leave it to the UI runtime.
+    let user_source = &lisp_host::without_imports(user_source, lisp_host::scheduler_may_skip_import);
     if !user_source.trim().is_empty() {
         match runtime.eval_source_at_path(crate::paths::project_scratch_source_path(), user_source)
         {

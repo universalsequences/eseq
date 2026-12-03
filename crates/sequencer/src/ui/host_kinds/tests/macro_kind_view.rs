@@ -1,4 +1,4 @@
-//! The Macro kind (`content/packages/alez.macro`): a `def-kind` module owning
+//! The Macro kind (`content/packages/alez.macros`): a `def-kind` module owning
 //! scene-scoped project macros (`Macro::owner_instance_id` + `Macro::scene_slot`)
 //! with inline mapping, cross-track/popped-out device tile + bus FX mapping,
 //! destination parameter locking, and undoable instance lifecycle.

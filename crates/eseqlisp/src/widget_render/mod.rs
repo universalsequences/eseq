@@ -7,6 +7,7 @@ pub mod compressor_display;
 pub mod command_palette;
 pub mod context_menu;
 pub mod device_meter;
+pub mod probe_view;
 pub mod dropdown;
 pub mod eq8_editor;
 pub mod event_view;
@@ -172,8 +173,8 @@ pub(crate) fn pointer_modifier_info(
 // expand/collapse, etc.) so that primitive caches can be invalidated.
 
 static WIDGET_STATE_GENERATION: AtomicU64 = AtomicU64::new(0);
-
 static WIDGET_LAYOUT_STATE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     static POINTER_HOVER_WIDGET_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
     /// The widget with an `:on-hover` the pointer is over, and its callback
@@ -192,7 +193,6 @@ pub fn bump_widget_state_generation() {
     WIDGET_STATE_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Global widget-state change stamp: advances on every shared-state bump AND
 /// Signal that an internal widget state change affects measured layout
 /// (e.g. expanding a tree branch) and requires a deferred relayout. Paint-only
 /// per-widget state changes (carets, hover, pan/zoom, drags) should call
@@ -219,6 +219,7 @@ pub(crate) fn widget_state_owner_key(layout: &LayoutNode) -> Option<u64> {
     }
 }
 
+/// Global widget-state change stamp: advances on every shared-state bump AND
 /// on every per-widget revision bump. Redraw-scheduling diffs and tile-scene
 /// fingerprints observe this, so any widget-state mutation still schedules a
 /// repaint and invalidates whole-tile scene caches.
@@ -1455,6 +1456,7 @@ static WIDGET_DEFINITIONS: &[&dyn WidgetDefinition] = &[
     &gate_led::GATE_LED_WIDGET,
     &mix_meter::MIX_METER_WIDGET,
     &device_meter::DEVICE_METER_WIDGET,
+    &probe_view::PROBE_VIEW_WIDGET,
     &vstack::VSTACK_WIDGET,
     &wrap::WRAP_WIDGET,
     &hstack::HSTACK_WIDGET,
@@ -1574,6 +1576,7 @@ pub fn node_handles_pointer_events(node: &LayoutNode) -> bool {
         || node.props.contains_key("on-change")
         || node.props.contains_key("on-mouse-down")
         || node.props.contains_key("on-mouse-up")
+        || node.props.contains_key("on-pointer")
         || node.props.contains_key("on-double-click")
         || node.props.contains_key("bind");
     if has_pointer_callback {
@@ -3566,7 +3569,7 @@ pub fn map_mouse_event(
     }
     // SDF widgets handle their own mouse events
     if sdf_widget::sdf_widget_def(&node.widget_type).is_some() {
-        return sdf_widget::sdf_map_mouse_event(node, mouse_kind, local_col, local_row, gesture, cell_w, cell_h);
+        return sdf_widget::sdf_map_mouse_event(node, mouse_kind, local_col, local_row, gesture, modifiers, cell_w, cell_h);
     }
     widget_definition(&node.widget_type)
         .map(|definition| {

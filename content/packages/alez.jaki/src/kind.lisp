@@ -824,7 +824,7 @@
           :value-index (jk-menu-index routes menu row)
           :options (jk-route-options menu)
            :bg-color :mixer-strip-bg
-          :width 8 :height jk-row-height :font-size 9
+          :width 12 :height jk-row-height :font-size 9
           :on-change (lambda (label)
             (jk-set-route self k index (jk-route-of-label self label))))
         (if (jk-chords-row? row) (jk-chord-now self k index) nil)

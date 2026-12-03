@@ -680,13 +680,20 @@
 
 ;; A label field the host has not published yet reads "": show its default.
 (def label-or (text default) (if (= text "") default text))
-(def launch-quantize () (label-or transport.launch-quantize "off"))
+(def launch-quantize () (label-or transport.launch-quantize "1/16"))
 
 (def seq-set-scene-launch-quantize (value)
   (set! transport.launch-quantize value))
 
 (def seq-set-record-quantize (value)
   (set! transport.record-quantize value))
+
+;; The titlebar's one grid picker: launch and record quantization together.
+;; Both start at 1/16; the rec button's right-click menu still sets record
+;; quantization alone.
+(def seq-set-transport-quantize (value)
+  (seq-set-scene-launch-quantize value)
+  (seq-set-record-quantize value))
 
 (def seq-switch-pattern (idx)
   (host-command "switch-pattern" (dict :idx idx :quantize (launch-quantize))))
@@ -2128,7 +2135,7 @@
       :chevron-color :fg-muted
       :value (launch-quantize)
       :options launch-quantize-options
-      :on-change seq-set-scene-launch-quantize
+      :on-change seq-set-transport-quantize
       :width 6.6 :height 1.0 :font-size 9)))
 
 (def rail-metronome-toggle ()

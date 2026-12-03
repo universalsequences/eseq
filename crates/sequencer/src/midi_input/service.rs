@@ -382,8 +382,8 @@ impl<D: Driver> Manager<D> {
 }
 
 /// Feedback outputs, opened by exact driver name on the first send and kept
-/// until a send fails or the name leaves the input scan (a controller that
-/// takes feedback is also an input, and its handle does not survive a replug).
+/// until a send fails or the port leaves the system (its handle does not
+/// survive a replug).
 #[derive(Default)]
 struct Outputs {
     open: BTreeMap<String, MidiOutputConnection>,
@@ -411,10 +411,33 @@ impl Outputs {
         output.connect(&port, "eseq-midi-output").ok()
     }
 
-    fn retain_present(&mut self, snapshot: &Snapshot) {
-        self.open
-            .retain(|name, _| snapshot.devices.iter().any(|d| d.connected && &d.name == name));
+    /// Drops the outputs whose port has left the system. Presence is read from
+    /// the output ports, not the input scan: a controller's output port need
+    /// not share its input's name.
+    fn retain_present(&mut self) {
+        if self.open.is_empty() {
+            return;
+        }
+        let present = MidiOutput::new("eseq-midi-output").ok().map(|output| {
+            output.ports().iter().filter_map(|port| output.port_name(port).ok()).collect::<Vec<_>>()
+        });
+        for name in departed_outputs(self.open.keys(), present.as_deref()) {
+            self.open.remove(&name);
+        }
     }
+}
+
+/// The open outputs that are no longer among the system's output ports. With
+/// no port list (the backend could not be reached) nothing is dropped: a dead
+/// handle still closes on its next failed send.
+fn departed_outputs<'a>(
+    open: impl Iterator<Item = &'a String>,
+    present: Option<&[String]>,
+) -> Vec<String> {
+    let Some(present) = present else {
+        return Vec::new();
+    };
+    open.filter(|name| !present.contains(name)).cloned().collect()
 }
 
 /// midir's ALSA backend exposes client:port addresses, which can be assigned
@@ -471,7 +494,7 @@ impl Service {
                     if !sent || scanned.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                         manager.scan();
                         scanned = Some(Instant::now());
-                        outputs.retain_present(&manager.snapshot);
+                        outputs.retain_present();
                         if previous.as_ref() != Some(&manager.snapshot) {
                             sink.send(Event::Snapshot(manager.snapshot.clone()));
                             previous = Some(manager.snapshot.clone());
@@ -832,5 +855,15 @@ mod tests {
             });
             assert!(source.0.wait().unwrap().success());
         }
+    }
+
+    #[test]
+    fn an_output_is_kept_while_its_own_port_is_present() {
+        let open = ["FM-1 Out".to_string(), "Gone".to_string()];
+        // Kept by its output port, whatever the inputs are called.
+        let present = ["FM-1 Out".to_string(), "Other".to_string()];
+        assert_eq!(departed_outputs(open.iter(), Some(&present)), vec!["Gone".to_string()]);
+        // An unreachable backend drops nothing.
+        assert!(departed_outputs(open.iter(), None).is_empty());
     }
 }

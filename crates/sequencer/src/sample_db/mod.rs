@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use fs2::FileExt;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Result};
@@ -24,6 +26,11 @@ CREATE TABLE IF NOT EXISTS samples (
     favorited INTEGER NOT NULL DEFAULT 0,
     added_at  INTEGER NOT NULL DEFAULT (unixepoch())
 );
+
+CREATE INDEX IF NOT EXISTS idx_samples_name_sort
+    ON samples(LOWER(COALESCE(NULLIF(title, ''), hash)), hash);
+CREATE INDEX IF NOT EXISTS idx_samples_added_at
+    ON samples(added_at, id);
 
 CREATE TABLE IF NOT EXISTS tags (
     id   INTEGER PRIMARY KEY,
@@ -263,6 +270,16 @@ pub struct SampleRow {
     pub available: bool,
 }
 
+/// Lightweight sample row for the flat sample browser list (omits unused
+/// per-row tags and avoids N+1 queries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserSampleRow {
+    pub hash: String,
+    pub title: Option<String>,
+    pub origins: Vec<String>,
+    pub available: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagFacet {
     pub name: String,
@@ -309,6 +326,13 @@ impl SampleSort {
 }
 
 #[derive(Debug)]
+struct AvailableStoreCache {
+    mtime: SystemTime,
+    scanned_at: SystemTime,
+    hashes: HashSet<String>,
+}
+
+#[derive(Debug)]
 pub struct SampleDb {
     conn: Connection,
     journal_path: Option<PathBuf>,
@@ -317,6 +341,11 @@ pub struct SampleDb {
     /// A file of its own (not journal facts) so builds that predate packs
     /// still read the journal, and so tools can read a pack without SQLite.
     packs_path: Option<PathBuf>,
+    /// Cached set of `.wav` hash stems present in `store_path`, invalidated
+    /// whenever the store directory's mtime moves (or falls within a 1s
+    /// racy-mtime window). Avoids thousands of per-file `stat()` calls per
+    /// browser query on large sample libraries.
+    available_cache: RefCell<Option<AvailableStoreCache>>,
 }
 
 /// A curated list of samples (a training set, a kit in progress), kept apart
@@ -466,6 +495,7 @@ impl SampleDb {
             journal_path: None,
             store_path: Some(path.parent().unwrap_or_else(|| Path::new(".")).join("samples")),
             packs_path: None,
+            available_cache: RefCell::new(None),
         })
     }
 
@@ -482,6 +512,7 @@ impl SampleDb {
             journal_path: Some(journal_path.clone()),
             store_path: Some(store_path.clone()),
             packs_path: Some(parent.join(PACKS_FILE)),
+            available_cache: RefCell::new(None),
         };
         if existed {
             if !journal_path.is_file() {
@@ -504,6 +535,7 @@ impl SampleDb {
             journal_path: None,
             store_path: None,
             packs_path: None,
+            available_cache: RefCell::new(None),
         })
     }
 
@@ -682,6 +714,61 @@ impl SampleDb {
         self.query_samples_for_browser_with_limit(include_tags, text, origins, Some(max_samples), sort)
     }
 
+    /// Fast browser-list query: fetches origins in the same SQL pass, skips
+    /// unused per-row tags, and checks store availability in batch.
+    pub fn query_browser_rows_sorted(
+        &self,
+        include_tags: &[&str],
+        origins: &[&str],
+        text: Option<&str>,
+        max_samples: usize,
+        sort: SampleSort,
+    ) -> Result<Vec<BrowserSampleRow>> {
+        let mut sql = String::from(
+            "SELECT s.hash, s.title, \
+             (SELECT GROUP_CONCAT(sp.origin, char(31)) \
+              FROM sample_provenance sp \
+              WHERE sp.sample_id = s.id) \
+             FROM samples s WHERE 1 = 1",
+        );
+        let mut values = Vec::new();
+        append_browser_sample_filter(&mut sql, &mut values, include_tags, text);
+        append_origin_filter(&mut sql, &mut values, origins);
+        sql.push_str(sort.order_by());
+        sql.push_str(" LIMIT ");
+        sql.push_str(&max_samples.to_string());
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let raw_rows: Vec<(String, Option<String>, Option<String>)> = stmt
+            .query_map(params_from_iter(values.iter()), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<_>>()?;
+
+        let hashes: Vec<&str> = raw_rows.iter().map(|(hash, _, _)| hash.as_str()).collect();
+        let available = self.check_samples_available(&hashes);
+
+        let samples = raw_rows
+            .into_iter()
+            .zip(available)
+            .map(|((hash, title, origins_raw), available)| {
+                let mut origins: Vec<String> = origins_raw
+                    .map(|raw| raw.split('\x1f').map(str::to_string).collect())
+                    .unwrap_or_default();
+                if origins.len() > 1 {
+                    origins.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+                }
+                BrowserSampleRow {
+                    hash,
+                    title: title.and_then(clean_display_title),
+                    origins,
+                    available,
+                }
+            })
+            .collect();
+        Ok(samples)
+    }
+
     fn query_samples_for_browser_with_limit(
         &self,
         include_tags: &[&str],
@@ -704,20 +791,23 @@ impl SampleDb {
         }
 
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
-            Ok(QueriedSample {
-                id: row.get(0)?,
-                hash: row.get(1)?,
-                title: row.get(2)?,
-                favorited: row.get::<_, i64>(3)? != 0,
-            })
-        })?;
+        let rows: Vec<QueriedSample> = stmt
+            .query_map(params_from_iter(values.iter()), |row| {
+                Ok(QueriedSample {
+                    id: row.get(0)?,
+                    hash: row.get(1)?,
+                    title: row.get(2)?,
+                    favorited: row.get::<_, i64>(3)? != 0,
+                })
+            })?
+            .collect::<Result<_>>()?;
 
-        let mut samples = Vec::new();
-        for row in rows {
-            let row = row?;
+        let hashes: Vec<&str> = rows.iter().map(|row| row.hash.as_str()).collect();
+        let available = self.check_samples_available(&hashes);
+
+        let mut samples = Vec::with_capacity(rows.len());
+        for (row, available) in rows.into_iter().zip(available) {
             let tags = self.tags_for_id(row.id)?;
-            let available = self.sample_available(&row.hash);
             samples.push(SampleRow {
                 hash: row.hash,
                 title: row.title.and_then(clean_display_title),
@@ -728,6 +818,39 @@ impl SampleDb {
             });
         }
         Ok(samples)
+    }
+
+    /// Tag counts for a specific set of tag names (case-insensitive), omitting
+    /// tags with zero matching samples. Uses the `tags(name)` and
+    /// `idx_sample_tags_tag` indexes directly instead of scanning every tag.
+    pub fn tag_facets_for_names(&self, names: &[&str]) -> Result<Vec<TagFacet>> {
+        let names: Vec<&str> = names
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .collect();
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; names.len()].join(", ");
+        let sql = format!(
+            "SELECT t.name, COUNT(*) AS sample_count \
+             FROM tags t \
+             JOIN sample_tags st ON st.tag_id = t.id \
+             WHERE t.name IN ({placeholders}) \
+             GROUP BY t.id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let facets = stmt
+            .query_map(params_from_iter(names.iter()), |row| {
+                Ok(TagFacet {
+                    name: row.get(0)?,
+                    count: row.get::<_, i64>(1)?.max(0) as usize,
+                    selected: false,
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        Ok(facets)
     }
 
     pub fn adjacent_tags(
@@ -747,20 +870,40 @@ impl SampleDb {
         max_tags: usize,
     ) -> Result<Vec<TagFacet>> {
         let selected = normalized_tag_set(include_tags);
-        let mut sql = String::from(
-            "SELECT t.name, COUNT(*) AS sample_count \
-             FROM tags t \
-             JOIN sample_tags st ON st.tag_id = t.id \
-             JOIN samples s ON s.id = st.sample_id \
-             WHERE 1 = 1",
-        );
+        let has_filter = include_tags.iter().any(|tag| !tag.trim().is_empty())
+            || origins.iter().any(|origin| !origin.trim().is_empty())
+            || text.map(str::trim).is_some_and(|t| !t.is_empty());
         let mut values = Vec::new();
-        append_browser_sample_filter(&mut sql, &mut values, include_tags, text);
-        append_origin_filter(&mut sql, &mut values, origins);
-        sql.push_str(
-            " GROUP BY t.id \
-             ORDER BY sample_count DESC, LOWER(t.name), t.name",
-        );
+        let mut sql = if has_filter {
+            let mut sql = String::from(
+                "SELECT t.name, COUNT(*) AS sample_count \
+                 FROM tags t \
+                 JOIN sample_tags st ON st.tag_id = t.id \
+                 JOIN samples s ON s.id = st.sample_id \
+                 WHERE 1 = 1",
+            );
+            append_browser_sample_filter(&mut sql, &mut values, include_tags, text);
+            append_origin_filter(&mut sql, &mut values, origins);
+            sql.push_str(
+                " GROUP BY t.id \
+                 ORDER BY sample_count DESC, LOWER(t.name), t.name",
+            );
+            sql
+        } else {
+            // `sample_tags.sample_id` references `samples(id) ON DELETE CASCADE`,
+            // so unfiltered global counts need not join `samples`.
+            String::from(
+                "SELECT t.name, COUNT(*) AS sample_count \
+                 FROM sample_tags st \
+                 JOIN tags t ON t.id = st.tag_id \
+                 GROUP BY st.tag_id \
+                 ORDER BY sample_count DESC, LOWER(t.name), t.name",
+            )
+        };
+        if !has_filter && max_tags > 0 {
+            sql.push_str(" LIMIT ");
+            sql.push_str(&max_tags.to_string());
+        }
 
         let mut stmt = self.conn.prepare(&sql)?;
         let mut facets = Vec::new();
@@ -986,6 +1129,9 @@ impl SampleDb {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => PacksFile::default(),
             Err(error) => return Err(sql_io_error(error)),
         };
+        if self.packs()? == file.packs {
+            return Ok(());
+        }
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM packs", [])?;
         for pack in &file.packs {
@@ -1542,8 +1688,66 @@ impl SampleDb {
             .is_some_and(|store| store.join(format!("{hash}.wav")).is_file())
     }
 
+    fn check_samples_available(&self, hashes: &[&str]) -> Vec<bool> {
+        let Some(store) = self.store_path.as_deref() else {
+            return vec![false; hashes.len()];
+        };
+        if hashes.len() <= 32 {
+            return hashes
+                .iter()
+                .map(|hash| store.join(format!("{hash}.wav")).is_file())
+                .collect();
+        }
+        let current_mtime = fs::metadata(store).and_then(|meta| meta.modified()).ok();
+        let cache_valid = current_mtime.is_some_and(|mtime| {
+            self.available_cache.borrow().as_ref().is_some_and(|cache| {
+                cache.mtime == mtime
+                    && cache
+                        .scanned_at
+                        .duration_since(cache.mtime)
+                        .is_ok_and(|age| age >= Duration::from_secs(1))
+            })
+        });
+        if !cache_valid {
+            let scanned_at = SystemTime::now();
+            let mut present = HashSet::new();
+            if let Ok(entries) = fs::read_dir(store) {
+                for entry in entries.flatten() {
+                    let file_name = entry.file_name();
+                    let Some(name) = file_name.to_str() else {
+                        continue;
+                    };
+                    let Some(stem) = name.strip_suffix(".wav") else {
+                        continue;
+                    };
+                    let is_file = match entry.file_type() {
+                        Ok(ft) if ft.is_file() => true,
+                        Ok(ft) if ft.is_symlink() => entry.path().is_file(),
+                        Ok(_) => false,
+                        Err(_) => entry.path().is_file(),
+                    };
+                    if is_file {
+                        present.insert(stem.to_string());
+                    }
+                }
+            }
+            if let Some(mtime) = current_mtime {
+                *self.available_cache.borrow_mut() = Some(AvailableStoreCache {
+                    mtime,
+                    scanned_at,
+                    hashes: present,
+                });
+            } else {
+                return hashes.iter().map(|hash| present.contains(*hash)).collect();
+            }
+        }
+        let cache = self.available_cache.borrow();
+        let present = &cache.as_ref().expect("populated store availability cache").hashes;
+        hashes.iter().map(|hash| present.contains(*hash)).collect()
+    }
+
     fn origins_for_id(&self, sample_id: i64) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT origin FROM sample_provenance WHERE sample_id = ? ORDER BY origin COLLATE NOCASE",
         )?;
         let origins = stmt
@@ -1553,7 +1757,7 @@ impl SampleDb {
     }
 
     fn tags_for_origin_id(&self, sample_id: i64, origin: &str) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT t.name FROM tags t \
              JOIN sample_tag_origins sto ON sto.tag_id = t.id \
              WHERE sto.sample_id = ? AND sto.origin = ? ORDER BY t.name COLLATE NOCASE",
@@ -1565,7 +1769,7 @@ impl SampleDb {
     }
 
     fn tags_for_id(&self, sample_id: i64) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT t.name \
              FROM tags t \
              JOIN sample_tags st ON st.tag_id = t.id \
@@ -2188,5 +2392,90 @@ mod tests {
         let rows = db.query(&[], &[], None, false, &[]).expect("query");
         let hashes: Vec<_> = rows.into_iter().map(|row| row.hash).collect();
         assert_eq!(hashes, vec!["aaa111", "bbb222", "ccc333"]);
+    }
+
+    #[test]
+    fn browser_rows_query_matches_full_query_and_batch_availability() {
+        let root = std::env::temp_dir().join(format!(
+            "eseq-sample-db-browser-rows-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = root.join("samples");
+        fs::create_dir_all(&store).unwrap();
+        let db_path = root.join("samples.db");
+        {
+            let mut db = SampleDb::open(&db_path).unwrap();
+            // Insert > 32 rows so batch read_dir availability kicks in.
+            for idx in 0..40 {
+                let hash = format!("h{idx:03}");
+                let title = format!("Sample {idx:03}");
+                db.insert_sample_with_tags(&hash, Some(&title), &["kick".to_string()]).unwrap();
+                if idx % 2 == 0 {
+                    fs::write(store.join(format!("{hash}.wav")), b"RIFF").unwrap();
+                }
+            }
+            // Add a second origin on one sample to verify sorted origin aggregation.
+            db.contribute_sample("h000", Some("Sample 000"), &[], "pkg:alpha").unwrap();
+        }
+
+        let reader = SampleDb::open_read_only(&db_path).unwrap();
+        for sort in [
+            SampleSort::NameAscending,
+            SampleSort::NameDescending,
+            SampleSort::Newest,
+            SampleSort::Oldest,
+        ] {
+            let full = reader.query_samples_for_browser_sorted(&[], &[], None, 100, sort).unwrap();
+            let fast = reader.query_browser_rows_sorted(&[], &[], None, 100, sort).unwrap();
+            assert_eq!(fast.len(), full.len());
+            for (fast_row, full_row) in fast.iter().zip(full.iter()) {
+                assert_eq!(fast_row.hash, full_row.hash);
+                assert_eq!(fast_row.title, full_row.title);
+                assert_eq!(fast_row.origins, full_row.origins);
+                assert_eq!(fast_row.available, full_row.available);
+            }
+        }
+        let available_count = reader
+            .query_browser_rows_sorted(&[], &[], None, 100, SampleSort::NameAscending)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.available)
+            .count();
+        assert_eq!(available_count, 20);
+
+        // Removing a file from the store updates availability on the next query.
+        fs::remove_file(store.join("h000.wav")).unwrap();
+        let after_remove = reader
+            .query_browser_rows_sorted(&[], &[], None, 100, SampleSort::NameAscending)
+            .unwrap();
+        assert!(!after_remove.iter().find(|r| r.hash == "h000").unwrap().available);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tag_facets_for_names_matches_adjacent_tags_case_insensitively() {
+        let db = SampleDb::open_in_memory().expect("open db");
+        insert_sample(&db, "a1", Some("A1"), false);
+        insert_sample(&db, "a2", Some("A2"), false);
+        insert_sample(&db, "a3", Some("A3"), false);
+        db.add_tag("a1", "Kick").unwrap();
+        db.add_tag("a2", "kick").unwrap();
+        db.add_tag("a3", "Snare").unwrap();
+
+        let facets = db.tag_facets_for_names(&["kick", "snare", "missing"]).unwrap();
+        assert_eq!(facets.len(), 2);
+        let kick = facets.iter().find(|f| f.name.eq_ignore_ascii_case("kick")).unwrap();
+        let snare = facets.iter().find(|f| f.name.eq_ignore_ascii_case("snare")).unwrap();
+        assert_eq!(kick.count, 2);
+        assert_eq!(snare.count, 1);
+
+        let global = db.adjacent_tags(&[], None, 16).unwrap();
+        assert_eq!(global.len(), 2);
+        assert_eq!(global[0].count, 2);
+        assert_eq!(global[1].count, 1);
     }
 }

@@ -250,7 +250,10 @@ pub fn stage_promoted_patch(
     Ok(layout)
 }
 
-fn parse_source_with_default_library(source: &str, intent: PatcherIntent) -> Result<Patch, String> {
+pub(super) fn parse_source_with_default_library(
+    source: &str,
+    intent: PatcherIntent,
+) -> Result<Patch, String> {
     match crate::defmacro_library::default_library_root() {
         Some(root) => {
             let (_, library) = cached_defmacro_library(&root);
@@ -3321,37 +3324,11 @@ fn defmacro_library_root_for_props(props: &HashMap<String, Value>) -> Option<Pat
 
 struct LibraryCacheEntry {
     fingerprint: u64,
+    root_mtime: Option<std::time::SystemTime>,
+    checked_at: std::time::Instant,
     library: std::sync::Arc<DefmacroLibrary>,
 }
 
-thread_local! {
-    static DEFMACRO_LIBRARY_CACHE: RefCell<HashMap<PathBuf, LibraryCacheEntry>> =
-        RefCell::new(HashMap::new());
-    static PATCH_LOAD_CACHE: RefCell<HashMap<PatchCacheKey, PatchCacheEntry>> =
-        RefCell::new(HashMap::new());
-}
-
-/// Cheap content stamp for a library root: hashes file names and mtimes one
-/// level deep so edits to package sources invalidate the cache without
-/// re-reading any file contents.
-fn defmacro_library_fingerprint(root: &Path) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let stamp_entry = |path: &Path, hasher: &mut std::collections::hash_map::DefaultHasher| {
-        path.hash(hasher);
-        if let Ok(meta) = std::fs::metadata(path)
-            && let Ok(modified) = meta.modified()
-        {
-            modified.hash(hasher);
-        }
-    };
-    if let Ok(entries) = std::fs::read_dir(root) {
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    root_mtime: Option<std::time::SystemTime>,
-    checked_at: std::time::Instant,
-        paths.sort();
-        for path in paths {
-            stamp_entry(&path, &mut hasher);
 const DEFMACRO_LIBRARY_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub fn invalidate_defmacro_library_cache() {
@@ -3372,13 +3349,39 @@ struct MaterializedPatchEntry {
 
 const MATERIALIZED_PATCH_CACHE_LIMIT: usize = 32;
 
+thread_local! {
+    static DEFMACRO_LIBRARY_CACHE: RefCell<HashMap<PathBuf, LibraryCacheEntry>> =
+        RefCell::new(HashMap::new());
+    static PATCH_LOAD_CACHE: RefCell<HashMap<PatchCacheKey, PatchCacheEntry>> =
+        RefCell::new(HashMap::new());
+    static MATERIALIZED_PATCH_CACHE: RefCell<HashMap<MaterializedPatchKey, MaterializedPatchEntry>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Cheap content stamp for a library root: hashes file names and mtimes one
+/// level deep so edits to package sources invalidate the cache without
+/// re-reading any file contents.
+fn defmacro_library_fingerprint(root: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let stamp_entry = |path: &Path, hasher: &mut std::collections::hash_map::DefaultHasher| {
+        path.hash(hasher);
+        if let Ok(meta) = std::fs::metadata(path)
+            && let Ok(modified) = meta.modified()
+        {
+            modified.hash(hasher);
+        }
+    };
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        paths.sort();
+        for path in paths {
+            stamp_entry(&path, &mut hasher);
             if path.is_dir()
                 && let Ok(children) = std::fs::read_dir(&path)
             {
                 let mut child_paths: Vec<PathBuf> =
                     children.flatten().map(|entry| entry.path()).collect();
-    static MATERIALIZED_PATCH_CACHE: RefCell<HashMap<MaterializedPatchKey, MaterializedPatchEntry>> =
-        RefCell::new(HashMap::new());
                 child_paths.sort();
                 for child in child_paths {
                     stamp_entry(&child, &mut hasher);
@@ -3426,8 +3429,17 @@ pub(super) fn cached_defmacro_library(root: &Path) -> (u64, std::sync::Arc<Defma
         let now = std::time::Instant::now();
         let root_mtime = file_mtime(root);
         if let Some(entry) = cache.get(root)
+            && entry.root_mtime == root_mtime
+            && now.duration_since(entry.checked_at) < DEFMACRO_LIBRARY_RECHECK_INTERVAL
+        {
+            return (entry.fingerprint, std::sync::Arc::clone(&entry.library));
+        }
+        let fingerprint = defmacro_library_fingerprint(root);
+        if let Some(entry) = cache.get_mut(root)
             && entry.fingerprint == fingerprint
         {
+            entry.root_mtime = root_mtime;
+            entry.checked_at = now;
             return (fingerprint, std::sync::Arc::clone(&entry.library));
         }
         let library = match crate::defmacro_library::DefmacroLibrary::load_available(root) {
@@ -3452,17 +3464,10 @@ pub(super) fn cached_defmacro_library(root: &Path) -> (u64, std::sync::Arc<Defma
         cache.insert(
             root.to_path_buf(),
             LibraryCacheEntry {
-            && entry.root_mtime == root_mtime
-            && now.duration_since(entry.checked_at) < DEFMACRO_LIBRARY_RECHECK_INTERVAL
-        {
-            return (entry.fingerprint, std::sync::Arc::clone(&entry.library));
-        }
-        let fingerprint = defmacro_library_fingerprint(root);
-        if let Some(entry) = cache.get_mut(root)
                 fingerprint,
+                root_mtime,
+                checked_at: now,
                 library: std::sync::Arc::clone(&library),
-            entry.root_mtime = root_mtime;
-            entry.checked_at = now;
             },
         );
         (fingerprint, library)
@@ -3488,8 +3493,6 @@ fn parse_patch_source_for_props(
 
 fn interaction_state_for_only_view(
     state: &state::PatcherInteractionState,
-                root_mtime,
-                checked_at: now,
     view_key: &str,
 ) -> state::PatcherInteractionState {
     let mut filtered = state.clone();
@@ -4184,6 +4187,9 @@ fn persist_library_macro_edits(
         write_atomic_text(&package.manifest_path, &manifest_json)?;
         persisted.push(macro_patch.name.clone());
     }
+    if !persisted.is_empty() {
+        invalidate_defmacro_library_cache();
+    }
     Ok(persisted)
 }
 
@@ -4210,9 +4216,6 @@ fn write_atomic_text(path: &Path, contents: &str) -> Result<(), String> {
         path.file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("patcher-write"),
-    if !persisted.is_empty() {
-        invalidate_defmacro_library_cache();
-    }
         std::process::id()
     ));
     std::fs::write(&tmp_path, contents)
@@ -4388,6 +4391,7 @@ fn save_local_macro_to_library(
         package.layout_path.display()
     );
     write_atomic_text(&package.manifest_path, &manifest_json)?;
+    invalidate_defmacro_library_cache();
     eprintln!(
         "[patcher macro-library-action save wrote-manifest] macro={macro_name} path={}",
         package.manifest_path.display()
@@ -4414,7 +4418,6 @@ fn save_local_macro_to_library(
 
 fn fork_library_macro_to_local(
     source: String,
-    invalidate_defmacro_library_cache();
     macro_name: &str,
     root_patch: &Patch,
     intent: PatcherIntent,
@@ -4810,6 +4813,13 @@ fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
 pub(super) fn load_patch_from_props(
     props: &HashMap<String, Value>,
 ) -> Result<(PathBuf, Patch), String> {
+    let (path, _, patch) = load_patch_arc_from_props(props)?;
+    Ok((path, (*patch).clone()))
+}
+
+pub(in crate::widget_render::patcher) fn load_patch_arc_from_props(
+    props: &HashMap<String, Value>,
+) -> Result<(PathBuf, u64, std::sync::Arc<Patch>), String> {
     let path = prop_str(props, "path")
         .or_else(|| prop_str(props, "file"))
         .ok_or_else(|| "patcher requires :path".to_string())?;
@@ -4836,13 +4846,6 @@ pub(super) fn load_patch_from_props(
             (source_mtime.is_some()
                 && entry.source_mtime == source_mtime
                 && entry.sidecar_mtime == sidecar_mtime
-    let (path, _, patch) = load_patch_arc_from_props(props)?;
-    Ok((path, (*patch).clone()))
-}
-
-pub(in crate::widget_render::patcher) fn load_patch_arc_from_props(
-    props: &HashMap<String, Value>,
-) -> Result<(PathBuf, u64, std::sync::Arc<Patch>), String> {
                 && entry.library_fingerprint == library_fingerprint)
                 .then(|| (entry.version, std::sync::Arc::clone(&entry.patch)))
         })
@@ -4872,6 +4875,8 @@ pub(in crate::widget_render::patcher) fn load_patch_arc_from_props(
     };
     // apply_or_materialize may have just written the sidecar; stamp after it ran.
     let sidecar_mtime = file_mtime(&sidecar::sidecar_path_for_source(&path));
+    let version = next_patch_load_version();
+    let patch = std::sync::Arc::new(patch);
     PATCH_LOAD_CACHE.with(|cache| {
         cache.borrow_mut().insert(
             key,
@@ -4945,8 +4950,6 @@ pub(in crate::widget_render::patcher) fn persist_patcher_layout(
 /// (it can only wrap text whose glyph widths are already cached on this thread).
 fn cache_agentic_bubble_text_widths(bubble: &state::AgenticBubble, ctx: &MeasureCtx<'_>) {
     cache_text_widths(bubble.body_text(), 13.0, ctx);
-    let version = next_patch_load_version();
-    let patch = std::sync::Arc::new(patch);
     // The prompt is measured even once an answer has replaced it: the answer's
     // arrival eases the box out of the prompt's layout, so that layout has to
     // stay wrappable for the length of the transition.

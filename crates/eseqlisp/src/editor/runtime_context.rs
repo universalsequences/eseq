@@ -95,8 +95,14 @@ impl Editor {
             self.runtime_context_cache.recency.clone_from(&self.buffer_recency);
         }
 
-        let saves_itself = self.active_mode_on_save().is_some();
         let active = self.active_buffer();
+        // A mode's `:on-save`, or the pathless save handler for a text buffer
+        // with no file. A UI-only view (the sequencer, the mixer) has no file
+        // either, but File > Save from it still means the project.
+        let saves_itself = self.active_mode_on_save().is_some()
+            || (active.path.is_none()
+                && active.view_mode != super::ViewMode::UiOnly
+                && self.pathless_save_handler.is_some());
         {
             let mut shared = self.runtime.shared.borrow_mut();
             shared.current_buffer_saves_itself = saves_itself;

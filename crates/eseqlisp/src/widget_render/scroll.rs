@@ -707,6 +707,75 @@ mod edge_fade_tests {
         assert_eq!(alpha_at_edge(1.5), 1.0);
         assert_eq!(alpha_at_edge(40.0), 1.0);
     }
+
+    #[test]
+    fn edge_fade_false_omits_the_fade_mesh_while_keeping_the_scrollbar() {
+        let layout_scroll = |id: u64, extra_props: Vec<Value>| {
+            let mut args = vec![
+                Value::Keyword("__stable-widget-id".to_string()),
+                Value::Number(id as f64),
+                Value::Keyword("width".to_string()),
+                Value::Number(30.0),
+                Value::Keyword("height".to_string()),
+                Value::Number(20.0),
+            ];
+            args.extend(extra_props);
+            args.push(crate::widgets::build_widget(
+                "box",
+                vec![
+                    Value::Keyword("width".to_string()),
+                    Value::Number(30.0),
+                    Value::Keyword("height".to_string()),
+                    Value::Number(60.0),
+                ],
+            ));
+            let tree = crate::widgets::build_widget("scroll", args);
+            let engine = crate::layout::LayoutEngine::new(80, 30, 1.0);
+            let node = engine.layout(&tree).expect("scroll layout");
+            let mut state = sync_node_state(&node);
+            state.offset_y = 10.0;
+            set_scroll_state(scroll_state_key(&node), state);
+            node
+        };
+        let viewport = WidgetViewport {
+            vp_w: 800.0,
+            vp_h: 600.0,
+            cell_w: 10.0,
+            cell_h: 20.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            overlay_viewport_bottom: 30.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            inherited_hover: false,
+            time_seconds: 0.0,
+        };
+
+        let with_fade_node = layout_scroll(910_001, vec![]);
+        let with_fade = SCROLL_WIDGET.build_primitives("scroll", &with_fade_node, viewport);
+        assert!(
+            with_fade.iter().any(|p| matches!(p, GpuPrimitive::ForegroundMesh(_))),
+            "default scroll should emit the edge fade mesh when scrolled past an edge"
+        );
+        assert!(
+            with_fade.iter().any(|p| matches!(p, GpuPrimitive::WidgetInstance { .. })),
+            "default scroll should emit the scrollbar"
+        );
+
+        let without_fade_node = layout_scroll(
+            910_002,
+            vec![Value::Keyword("edge-fade".to_string()), Value::Bool(false)],
+        );
+        let without_fade = SCROLL_WIDGET.build_primitives("scroll", &without_fade_node, viewport);
+        assert!(
+            !without_fade.iter().any(|p| matches!(p, GpuPrimitive::ForegroundMesh(_))),
+            ":edge-fade false must omit the edge fade mesh"
+        );
+        assert!(
+            without_fade.iter().any(|p| matches!(p, GpuPrimitive::WidgetInstance { .. })),
+            ":edge-fade false should still emit the scrollbar"
+        );
+    }
 }
 
 // ── Metal shader ─────────────────────────────────────────────────────────────

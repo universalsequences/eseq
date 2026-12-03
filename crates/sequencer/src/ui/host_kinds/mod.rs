@@ -2928,8 +2928,9 @@ pub(crate) struct HostKinds {
     launch_quantize: Option<LaunchQuantize>,
     /// The scene launch quantization the transport picker sets
     /// (`set-scene-launch-quantize`): UI state of record, not saved in the
-    /// project; `transport.launch-quantize` reads it.
-    scene_launch_quantize: LaunchQuantize,
+    /// project; `transport.launch-quantize` reads it. `None` until the
+    /// picker sets it, which reads as `DEFAULT_SCENE_LAUNCH_QUANTIZE`.
+    scene_launch_quantize: Option<LaunchQuantize>,
     /// Whether any track's `peak`, any bus's `peak`, or a master peak
     /// was observed at the last sync.
     peaks_observed: bool,

@@ -1,4 +1,4 @@
-;; mac-osx-dark — macOS-inspired dark theme
+;; basalt — dark theme derived from mac-osx-dark
 ;; Modeled after Finder/Notes dark mode
 
 (def basalt-theme () 

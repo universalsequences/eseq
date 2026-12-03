@@ -73,6 +73,7 @@ pub const BUILTIN_WIDGET_NAMES: &[&str] = &[
     "gate-led",
     "mix-meter",
     "device-meter",
+    "probe-view",
     "scroll",
     "tree",
     "xy-pad",

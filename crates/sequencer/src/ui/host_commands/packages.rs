@@ -1260,7 +1260,7 @@ pub(crate) fn apply_replayed_scratch_imports(
 
 /// `packages-new-instance {:module :kind [:group-id]}`: "New <kind>" from a
 /// module row's menu, the double-click that creates a module's first
-/// instance, the rack menu's kind picker, and the palette's New Instance
+/// instance, the rack menu's kind picker, and the palette's Add Module
 /// (which may name the kind by `:kind-name` when it was read off an unloaded
 /// module's source). Attaches the module to the
 /// project first when it is not (the attach loads it, which registers the
@@ -2205,7 +2205,7 @@ pub(crate) fn register_package_tree_natives(runtime: &mut Runtime, state: Arc<Se
     runtime.register_native_with_docs(
         "seq-package-kind-choices",
         "(seq-package-kind-choices)",
-        "Every kind a New Instance can make, including the `def-kind`s of package modules not yet \
+        "Every kind Add Module can make, including the `def-kind`s of package modules not yet \
          attached. Each is a dict with :name :module (nil for project code), :kind (the kind id, \
          nil until the module is loaded) and :view? (false for a kind with no `:view`, which has \
          no panel to open). Pass one to `packages-new-instance`, which attaches the \
@@ -2302,7 +2302,7 @@ pub(crate) fn module_kinds(
     kinds
 }
 
-/// One kind the palette's "New Instance" offers.
+/// One kind the palette's "Add Module" offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KindChoice {
     pub name: String,
@@ -4969,7 +4969,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// The palette's New Instance lists a local package's kinds before it
+    /// The palette's Add Module lists a local package's kinds before it
     /// is attached (read off its `def-kind`s), keeps known kinds with their
     /// ids, and lists a kind a module both registered and declares once.
     #[test]

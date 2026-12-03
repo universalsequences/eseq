@@ -2,12 +2,13 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eseqlisp::vm::Value;
 
-use sequencer::sample_db::{SampleDb, SampleRow, SampleSort, TagFacet};
+use sequencer::sample_db::{BrowserSampleRow, SampleDb, SampleRow, SampleSort, TagFacet};
 use sequencer::app;
 
 use super::current_custom_instrument_name;
@@ -580,6 +581,7 @@ impl SampleBrowserData {
                     super::collections::color_of(&format!("sample:{path}"))
                 }),
             ),
+            ("loading", Value::Bool(false)),
         ])
     }
 
@@ -612,14 +614,14 @@ fn query_sample_browser(
     };
     // Unfiltered, the list is the whole library (up to the cap) in the
     // chosen order, so "newest first" answers "what did I just import".
-    let rows = db.query_samples_for_browser_sorted(
+    let rows = db.query_browser_rows_sorted(
         selected_tags,
         selected_origins,
         (!query.is_empty()).then_some(query),
         SAMPLE_BROWSER_MAX_RESULTS,
         sort,
     )?;
-    let items = sample_rows_to_flat_nodes(rows, sort);
+    let items = browser_rows_to_flat_nodes(rows, sort);
     let selected_origin_names: HashSet<_> = selected_origins
         .iter()
         .map(|origin| origin.to_lowercase())
@@ -702,10 +704,12 @@ pub(crate) struct DebouncedSampleBrowser {
     last_requested: Option<SampleBrowserRequest>,
     generation: u64,
     pending: bool,
+    has_loaded: bool,
     cached_data: Option<SampleBrowserData>,
     cached_collections_epoch: u64,
     cached_palette: Vec<[f32; 3]>,
     cached_value: Value,
+    waker: Arc<Mutex<Option<eseqlisp::backend::EventLoopWaker>>>,
     requests: Sender<SampleBrowserWork>,
     results: Receiver<(u64, Result<SampleBrowserData, String>)>,
 }
@@ -739,6 +743,16 @@ pub(crate) fn register_sample_browser_native(
     });
 }
 
+fn notify_sample_browser_generation(editor: &mut eseqlisp::Editor, generation: u64) {
+    // Notify every reader, including the embedded learning-target browser.
+    // A direct refresh of *samples* alone would leave other consumers stale.
+    let runtime = editor.runtime_mut();
+    runtime.set_reactive("SAMPLE_BROWSER", "generation", Value::Number(generation as f64));
+    runtime.run_reactive_cycle();
+    editor.refresh_runtime_side_effects();
+    editor.mark_needs_redraw();
+}
+
 pub(crate) fn publish_sample_browser_results(
     editor: &mut eseqlisp::Editor,
     browser: &RefCell<DebouncedSampleBrowser>,
@@ -748,13 +762,23 @@ pub(crate) fn publish_sample_browser_results(
         if !browser.poll_ready()? { return Ok(false); }
         browser.generation
     };
-    // Notify every reader, including the embedded learning-target browser.
-    // A direct refresh of *samples* alone would leave other consumers stale.
-    let runtime = editor.runtime_mut();
-    runtime.set_reactive("SAMPLE_BROWSER", "generation", Value::Number(generation as f64));
-    runtime.run_reactive_cycle();
-    editor.refresh_runtime_side_effects();
-    editor.mark_needs_redraw();
+    notify_sample_browser_generation(editor, generation);
+    Ok(true)
+}
+
+/// Wait up to `timeout` for the initial startup query to land so Frame 1
+/// renders the populated sample browser instead of an empty placeholder.
+pub(crate) fn settle_initial_sample_browser(
+    editor: &mut eseqlisp::Editor,
+    browser: &RefCell<DebouncedSampleBrowser>,
+    timeout: Duration,
+) -> Result<bool, String> {
+    let generation = {
+        let mut browser = browser.borrow_mut();
+        if !browser.wait_initial_ready(timeout)? { return Ok(false); }
+        browser.generation
+    };
+    notify_sample_browser_generation(editor, generation);
     Ok(true)
 }
 
@@ -774,6 +798,8 @@ impl DebouncedSampleBrowser {
     ) -> Self {
         let (requests, receiver) = mpsc::channel::<SampleBrowserWork>();
         let (sender, results) = mpsc::channel();
+        let waker: Arc<Mutex<Option<eseqlisp::backend::EventLoopWaker>>> = Arc::new(Mutex::new(None));
+        let worker_waker = Arc::clone(&waker);
         std::thread::Builder::new().name("sample-browser".to_string()).spawn(move || {
             while let Ok(mut work) = receiver.recv() {
                 // Coalesce edits before starting SQL. Edits arriving during a
@@ -787,6 +813,9 @@ impl DebouncedSampleBrowser {
                 }
                 let result = query(&work.request);
                 if sender.send((work.generation, result)).is_err() { return; }
+                if let Some(waker) = worker_waker.lock().unwrap().as_ref() {
+                    waker.wake();
+                }
             }
         }).expect("start sample browser query worker");
         Self {
@@ -794,13 +823,27 @@ impl DebouncedSampleBrowser {
             last_requested: None,
             generation: 0,
             pending: false,
+            has_loaded: false,
             cached_data: None,
             cached_collections_epoch: 0,
             cached_palette: Vec::new(),
             cached_value: empty_sample_browser_value(),
+            waker,
             requests,
             results,
         }
+    }
+
+    /// Enqueue the default unfiltered listing immediately so the worker runs
+    /// in parallel with Lisp UI and renderer startup.
+    pub(crate) fn prefetch_default(&mut self) {
+        let _ = self.query_at("", &[], &[], SampleSort::default(), Instant::now());
+    }
+
+    /// Wake the host event loop the instant a background query completes
+    /// instead of waiting for the next idle poll tick.
+    pub(crate) fn set_waker(&self, waker: Option<eseqlisp::backend::EventLoopWaker>) {
+        *self.waker.lock().unwrap() = waker;
     }
 
     pub(crate) fn query(&mut self, query: &str, selected_tags: &[&str]) -> Result<Value, String> {
@@ -833,6 +876,7 @@ impl DebouncedSampleBrowser {
         self.cached_collections_epoch = epoch;
         self.cached_palette = palette;
         self.cached_data = Some(data);
+        self.has_loaded = true;
     }
 
     fn refresh_cached_collections(&mut self) {
@@ -866,6 +910,35 @@ impl DebouncedSampleBrowser {
         }
     }
 
+    pub(crate) fn wait_initial_ready(&mut self, timeout: Duration) -> Result<bool, String> {
+        if self.has_loaded || !self.pending {
+            return Ok(false);
+        }
+        if self.poll_ready()? {
+            return Ok(true);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            match self.results.recv_timeout(remaining) {
+                Ok((generation, result)) if generation == self.generation => {
+                    self.pending = false;
+                    self.store_data(result?);
+                    return Ok(true);
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(false),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.pending = false;
+                    return Err("sample browser worker stopped".to_string());
+                }
+            }
+        }
+    }
+
     pub(crate) fn is_pending(&self) -> bool { self.pending }
 
     fn query_at(
@@ -890,7 +963,10 @@ impl DebouncedSampleBrowser {
             self.pending = true;
         }
         self.refresh_cached_collections();
-        Ok(self.cached_value.deep_clone())
+        // `cached_value` is immutable query output; shallow-cloning preserves
+        // Rc cell identities so downstream widget caches (e.g. tree ROW_CACHE)
+        // hit instead of re-flattening 2,000 rows on every reactive render.
+        Ok(self.cached_value.clone())
     }
 }
 
@@ -898,15 +974,19 @@ fn empty_sample_browser_value() -> Value {
     map_value([
         ("tags", Value::List(vec![])),
         ("origins", Value::List(vec![])),
+        ("packs", Value::List(vec![])),
         ("items", Value::List(vec![])),
+        ("loading", Value::Bool(true)),
     ])
 }
 
 fn default_sample_tag_facets(db: &SampleDb, max_tags: usize) -> rusqlite::Result<Vec<TagFacet>> {
-    let global = db.adjacent_tags(&[], None, 256)?;
-    let mut by_name: HashMap<String, TagFacet> = global
-        .iter()
-        .cloned()
+    // Fast path: fetch counts only for the curated default tags using the
+    // `tags(name)` index. Only scan the full tag table if fewer than `max_tags`
+    // default tags exist in the library.
+    let curated = db.tag_facets_for_names(DEFAULT_SAMPLE_BROWSER_TAGS)?;
+    let mut by_name: HashMap<String, TagFacet> = curated
+        .into_iter()
         .map(|facet| (facet.name.to_lowercase(), facet))
         .collect();
     let mut tags = Vec::new();
@@ -918,6 +998,7 @@ fn default_sample_tag_facets(db: &SampleDb, max_tags: usize) -> rusqlite::Result
             return Ok(tags);
         }
     }
+    let global = db.adjacent_tags(&[], None, 256)?;
     for facet in global {
         if tags
             .iter()
@@ -950,15 +1031,38 @@ const DEFAULT_SAMPLE_BROWSER_TAGS: &[&str] = &[
 
 /// The browser's flat list. Rows arrive in `sort` order from SQL; by name
 /// they are ordered again on the cleaned display title, which is what shows.
-fn sample_rows_to_flat_nodes(rows: Vec<SampleRow>, sort: SampleSort) -> Vec<SampleTreeNode> {
+fn browser_rows_to_flat_nodes(rows: Vec<BrowserSampleRow>, sort: SampleSort) -> Vec<SampleTreeNode> {
+    let mut nodes: Vec<SampleTreeNode> = rows
+        .into_iter()
+        .map(|row| {
+            let label = row
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&row.hash)
+                .to_string();
+            SampleTreeNode {
+                label_lower: label.to_lowercase(),
+                label,
+                path: Some(format!("samples/{}.wav", row.hash)),
+                origins: row.origins,
+                available: row.available,
+                children: Vec::new(),
+            }
+        })
+        .collect();
     if sort.by_name() {
-        let mut nodes = sample_rows_to_tree_nodes(rows, false);
+        nodes.sort_by(|a, b| {
+            a.label_lower
+                .cmp(&b.label_lower)
+                .then_with(|| a.path.cmp(&b.path))
+        });
         if sort == SampleSort::NameDescending {
             nodes.reverse();
         }
-        return nodes;
     }
-    rows.into_iter().map(sample_row_to_leaf).map(|(_, node)| node).collect()
+    nodes
 }
 
 fn sample_row_to_leaf(row: SampleRow) -> (String, SampleTreeNode) {
@@ -3462,6 +3566,54 @@ mod tests {
             &build_sample_browser_value_from_db(&db, "", &["kick"]).expect("browser"),
         );
         assert_eq!(labels.len(), SAMPLE_BROWSER_MAX_RESULTS);
+    }
+
+    fn sample_browser_loading_flag(value: &Value) -> bool {
+        let Value::Map(map) = value else {
+            return false;
+        };
+        matches!(map.get("loading").map(|cell| cell.borrow().clone()), Some(Value::Bool(true)))
+    }
+
+    #[test]
+    fn debounced_sample_browser_prefetch_and_wait_initial_ready_populate_before_first_frame() {
+        let mut browser = DebouncedSampleBrowser::new(sample_browser_db(), Duration::from_millis(100));
+        assert!(sample_browser_loading_flag(&browser.cached_value));
+        browser.prefetch_default();
+        assert!(browser.wait_initial_ready(Duration::from_secs(5)).unwrap());
+        assert!(!browser.is_pending());
+        assert!(!sample_browser_loading_flag(&browser.cached_value));
+        assert_eq!(
+            sample_browser_item_labels(&browser.cached_value),
+            vec!["Kick 808", "Kick 909", "Snare"]
+        );
+        // A second wait_initial_ready is an immediate no-op.
+        assert!(!browser.wait_initial_ready(Duration::from_secs(5)).unwrap());
+        // Unchanged queries reuse the cached cells by identity so tree caches hit.
+        let first = browser.query("", &[]).unwrap();
+        let second = browser.query("", &[]).unwrap();
+        let (Value::Map(m1), Value::Map(m2)) = (&first, &second) else {
+            panic!("browser maps");
+        };
+        assert!(Rc::ptr_eq(&m1["items"], &m2["items"]));
+    }
+
+    #[test]
+    fn debounced_sample_browser_clears_loading_flag_even_when_empty() {
+        let mut browser = DebouncedSampleBrowser::with_query(Duration::ZERO, |_request| {
+            Ok(SampleBrowserData {
+                tags: vec![],
+                origins: vec![],
+                packs: vec![],
+                items: vec![],
+                origin_labels: HashMap::new(),
+            })
+        });
+        let initial = browser.query("", &[]).unwrap();
+        assert!(sample_browser_loading_flag(&initial));
+        settle_sample_browser(&mut browser).unwrap();
+        let settled = browser.query("", &[]).unwrap();
+        assert!(!sample_browser_loading_flag(&settled));
     }
 
     #[test]

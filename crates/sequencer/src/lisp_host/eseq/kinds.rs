@@ -224,6 +224,120 @@ pub fn declared_module_for_kind(kind_id: &str) -> Option<String> {
         })
 }
 
+/// Heads whose top-level forms give the scheduler something to play or run.
+const PLAYING_HEADS: &[&str] =
+    &["def-sequencer", "def-process", "def-node", "def-accumulator", "def-midi-fx", "def-song"];
+
+/// The source of `module` in its installed package, read off disk without
+/// evaluating it.
+fn package_module_source(module: &str) -> Option<String> {
+    let catalog = crate::app_paths::app_paths().package_catalog();
+    let package = catalog.package_for_module(module)?;
+    let relative = module.strip_prefix(package.module_prefix.as_str())?.trim_start_matches('.');
+    let root = package.source_root.as_ref()?;
+    eseqlisp::modules::module_relative_file_candidates(relative)
+        .into_iter()
+        .find_map(|candidate| std::fs::read_to_string(root.join(candidate)).ok())
+}
+
+fn top_level_lists(source: &str) -> Option<Vec<eseqlisp::parser::Expr>> {
+    use eseqlisp::parser::{Parser, SpannedASTParser};
+    let tokens = Parser::new(source.to_string()).parse_spanned().ok()?;
+    SpannedASTParser::new(tokens).parse().ok()
+}
+
+fn list_head(expr: &eseqlisp::parser::Expr) -> Option<(&str, &[eseqlisp::parser::Expr])> {
+    use eseqlisp::parser::ExprKind;
+    let ExprKind::List(items) = &expr.kind else { return None };
+    match &items.first()?.kind {
+        ExprKind::Symbol(head) => Some((head.as_str(), items.as_slice())),
+        _ => None,
+    }
+}
+
+/// Whether a `(def-kind name …)` form's slots include `:sequencer` or
+/// `:generator`, the two that publish something to play.
+fn def_kind_form_plays(items: &[eseqlisp::parser::Expr]) -> bool {
+    use eseqlisp::parser::ExprKind;
+    items.iter().skip(2).any(|item| {
+        matches!(&item.kind, ExprKind::Keyword(key)
+            if matches!(key.trim_start_matches(':'), "sequencer" | "generator"))
+    })
+}
+
+/// Whether `(def-kind kind_name …)` in `source` declares a `:sequencer` or
+/// `:generator`. None when the source does not parse or holds no such form.
+pub(crate) fn def_kind_plays(source: &str, kind_name: &str) -> Option<bool> {
+    use eseqlisp::parser::ExprKind;
+    top_level_lists(source)?.iter().find_map(|form| {
+        let (head, items) = list_head(form)?;
+        let named = matches!(items.get(1).map(|name| &name.kind), Some(ExprKind::Symbol(name)) if name == kind_name);
+        (head == "def-kind" && named).then(|| def_kind_form_plays(items))
+    })
+}
+
+/// Whether an instance of `kind_id` may publish something to play. False
+/// only when its package's module is on disk and its `def-kind` declares
+/// neither a `:sequencer` nor a `:generator` (a view-only kind such as
+/// alez/mixer); unknown is true, so callers stay strict.
+pub fn kind_may_play(kind_id: &str) -> bool {
+    let Some(module) = declared_module_for_kind(kind_id) else { return true };
+    let name = kind_name_of(kind_id);
+    package_module_source(&module).and_then(|source| def_kind_plays(&source, name)) != Some(false)
+}
+
+/// Whether `source` (one module) declares at least one kind and gives the
+/// scheduler nothing: every `def-kind` is view-only and no form defines a
+/// sequencer, process, node, accumulator, MIDI FX or song.
+pub(crate) fn source_is_view_only_kind_module(source: &str) -> bool {
+    let Some(forms) = top_level_lists(source) else { return false };
+    let mut kinds = 0;
+    for form in &forms {
+        let Some((head, items)) = list_head(form) else { continue };
+        if PLAYING_HEADS.contains(&head) {
+            return false;
+        }
+        if head == "def-kind" {
+            if def_kind_form_plays(items) {
+                return false;
+            }
+            kinds += 1;
+        }
+    }
+    kinds > 0
+}
+
+/// Whether the scheduler's headless runtime may skip `(import module)`: an
+/// installed package declares kinds in it and its source is a view-only
+/// kind module ([`source_is_view_only_kind_module`]). Such a module usually
+/// imports the factory UI (alez/mixer imports eseq.views), which needs
+/// editor natives the scheduler runtime does not have.
+pub fn scheduler_may_skip_import(module: &str) -> bool {
+    !declared_kinds_for_module(module).is_empty()
+        && package_module_source(module).is_some_and(|source| source_is_view_only_kind_module(&source))
+}
+
+/// `source` with its top-level `(import M …)` forms blanked (spaces, so
+/// spans and line numbers hold) wherever `skip(M)`; the source unchanged
+/// when it does not parse or nothing is skipped.
+pub fn without_imports(source: &str, skip: impl Fn(&str) -> bool) -> String {
+    use eseqlisp::parser::ExprKind;
+    let Some(forms) = top_level_lists(source) else { return source.to_string() };
+    let mut out = source.to_string();
+    for form in forms.iter().rev() {
+        let Some(("import", items)) = list_head(form) else { continue };
+        let Some(ExprKind::Symbol(module)) = items.get(1).map(|module| &module.kind) else { continue };
+        if !skip(module) {
+            continue;
+        }
+        let span = &form.origin.primary_span;
+        let Some(text) = out.get(span.start_byte..span.end_byte) else { continue };
+        let blank: String = text.chars().map(|c| if c == '\n' { '\n' } else { ' ' }).collect();
+        out.replace_range(span.start_byte..span.end_byte, &blank);
+    }
+    out
+}
+
 /// The package/module part of a kind id (`alez/neural:neural` -> `alez/neural`).
 pub fn kind_package_of(kind_id: &str) -> &str {
     kind_id.rsplit_once(':').map(|(package, _)| package).unwrap_or("")
@@ -862,6 +976,45 @@ pub fn sync_instance_view_buffers(
 
 #[cfg(test)]
 mod tests {
+
+    /// A view-only kind (no `:sequencer`, no `:generator`) cannot play; one
+    /// with a tick or graph may; a kind the source does not define (here
+    /// only commented out), or a source that does not parse, is unknown.
+    #[test]
+    fn only_a_def_kind_without_sequencer_or_generator_is_known_not_to_play() {
+        let source = "(module m)\n;; (def-kind ghost :generator (tick))\n\
+                      (def-kind mixer :document () :view panel)\n\
+                      (def-kind walker :document ((n 4)) :generator (:tick (fn (s) s)))\n\
+                      (def-kind net :sequencer (graph))\n";
+        assert_eq!(def_kind_plays(source, "mixer"), Some(false));
+        assert_eq!(def_kind_plays(source, "walker"), Some(true));
+        assert_eq!(def_kind_plays(source, "net"), Some(true));
+        assert_eq!(def_kind_plays(source, "ghost"), None);
+        assert_eq!(def_kind_plays("(def-kind mixer", "mixer"), None);
+    }
+
+    /// A module is view-only when it has kinds and every one is a view, and
+    /// nothing else in it gives the scheduler work.
+    #[test]
+    fn view_only_kind_modules_have_kinds_and_nothing_to_play() {
+        let view = "(module v)\n(import eseq.views :as views)\n(defwidget panel (self) nil)\n(def-kind v :view panel)\n";
+        assert!(source_is_view_only_kind_module(view));
+        assert!(!source_is_view_only_kind_module("(module lib)\n(def f () 1)\n"));
+        assert!(!source_is_view_only_kind_module(&format!("{view}(def-kind t :generator (:tick f))\n")));
+        assert!(!source_is_view_only_kind_module(&format!("{view}(def-process \"p\" :run 1)\n")));
+    }
+
+    /// Skipped imports are blanked in place: the other forms keep their
+    /// byte offsets and lines, and an import of the same module inside a
+    /// form is not touched.
+    #[test]
+    fn without_imports_blanks_only_skipped_top_level_imports() {
+        let source = "(import a.seq)\n\n(import b.view :as v)\n(do (import b.view))\n";
+        let out = without_imports(source, |module| module == "b.view");
+        let blank = " ".repeat("(import b.view :as v)".len());
+        assert_eq!(out, format!("(import a.seq)\n\n{blank}\n(do (import b.view))\n"));
+        assert_eq!(without_imports("(import b.view", |_| true), "(import b.view");
+    }
     use super::*;
 
     fn manifest(kinds: &[(&str, &str)]) -> eseqlisp::package::PackageManifest {

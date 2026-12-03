@@ -257,6 +257,82 @@ fn item_identity(item: &Value, label: &str) -> String {
     format!("label:{label}")
 }
 
+fn item_has_visible_label(item: &Value) -> bool {
+    match item {
+        Value::String(_) => true,
+        Value::Map(map) => map.contains_key("label"),
+        Value::List(list) => {
+            let mut i = 0;
+            while i + 1 < list.len() {
+                if matches!(&*list[i].borrow(), Value::Keyword(k) if k == "label") {
+                    return true;
+                }
+                i += 2;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn item_non_empty_children_cell(item: &Value) -> Option<Rc<RefCell<Value>>> {
+    let cell = match item {
+        Value::Map(map) => map.get("children").cloned(),
+        Value::List(list) => {
+            let mut i = 0;
+            let mut found = None;
+            while i + 1 < list.len() {
+                if matches!(&*list[i].borrow(), Value::Keyword(k) if k == "children") {
+                    found = Some(Rc::clone(&list[i + 1]));
+                    break;
+                }
+                i += 2;
+            }
+            found
+        }
+        _ => None,
+    }?;
+    let has_children = matches!(&*cell.borrow(), Value::List(l) if !l.is_empty());
+    has_children.then_some(cell)
+}
+
+/// Count visible rows without allocating `TreeRow`s. Flat leaves touch only
+/// map lookups, so measuring a 2,000-row browser list does zero heap work.
+fn count_flattened_items(
+    items: &Value,
+    parent_id_path: &[String],
+    expanded: &HashSet<NodeIdPath>,
+    expand_all: bool,
+) -> usize {
+    let Value::List(list) = items else { return 0 };
+    let mut count = 0usize;
+    for item_rc in list {
+        let item = item_rc.borrow();
+        if !item_has_visible_label(&item) {
+            continue;
+        }
+        count += 1;
+        let Some(children_cell) = item_non_empty_children_cell(&item) else {
+            continue;
+        };
+        let auto_expand = expand_all && item_bool_field(&item, "auto-expand", true);
+        let label = match get_item_field(&item, "label") {
+            Some(Value::String(s)) => s,
+            Some(other) => crate::vm::format_lisp_value(&other),
+            None => match &*item {
+                Value::String(s) => s.clone(),
+                _ => continue,
+            },
+        };
+        let mut id_path = parent_id_path.to_vec();
+        id_path.push(item_identity(&item, &label));
+        if auto_expand || expanded.contains(&id_path) {
+            count += count_flattened_items(&children_cell.borrow(), &id_path, expanded, expand_all);
+        }
+    }
+    count
+}
+
 /// Walk nested items, producing a flat list of visible rows.
 /// When `expand_all` is true, all folder nodes are treated as expanded regardless
 /// of the `expanded` set — used when a search filter is active so every matching
@@ -1057,7 +1133,6 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
         // widget_id isn't available during measure, but stable widget IDs are.
         // Use the tree-local cached expansion set so sibling trees do not
         // contaminate each other's measured content height.
-        let mut rows = Vec::new();
         let mut expanded = get_last_known_expanded(tree_state_key_from_value(node));
         if !expand_all
             && let Some((_, field, needle)) = external_selection_key_from_value(node)
@@ -1065,7 +1140,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
         {
             expanded.extend(ancestor_paths(&id_path));
         }
-        flatten_items(&items, 0, &[], &expanded, expand_all, &mut rows);
+        let row_count = count_flattened_items(&items, &[], &expanded, expand_all);
 
         let rh = row_height_from_value(node);
 
@@ -1080,7 +1155,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
             });
         let height = get_prop_num(node, "height")
             .map(f64_to_f32)
-            .unwrap_or(rows.len() as f32 * rh);
+            .unwrap_or(row_count as f32 * rh);
 
         Some(Size { width, height })
     }
@@ -2380,5 +2455,29 @@ mod expansion_identity_tests {
         let mut rows = Vec::new();
         flatten_items(&items, 0, &[], &expanded, false, &mut rows);
         assert_eq!(open_folders(&rows), vec!["factory".to_string()]);
+    }
+
+    #[test]
+    fn count_flattened_items_matches_flatten_items_for_nested_and_flat_trees() {
+        let nested = list(library());
+        for expand_all in [false, true] {
+            let mut empty = HashSet::new();
+            let mut rows = Vec::new();
+            flatten_items(&nested, 0, &[], &empty, expand_all, &mut rows);
+            assert_eq!(count_flattened_items(&nested, &[], &empty, expand_all), rows.len());
+
+            if let Some((_, id_path)) = find_item_path_by_field(&nested, "label", "digiwave", &[], &[]) {
+                empty.extend(ancestor_paths(&id_path));
+                rows.clear();
+                flatten_items(&nested, 0, &[], &empty, expand_all, &mut rows);
+                assert_eq!(count_flattened_items(&nested, &[], &empty, expand_all), rows.len());
+            }
+        }
+
+        // Large flat list (like the 2,000-row sample browser).
+        let flat = list((0..2000).map(|i| item(&format!("Sample {i}"), "sample", vec![])).collect());
+        let empty = HashSet::new();
+        assert_eq!(count_flattened_items(&flat, &[], &empty, true), 2000);
+        assert_eq!(count_flattened_items(&flat, &[], &empty, false), 2000);
     }
 }

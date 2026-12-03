@@ -3593,7 +3593,9 @@ impl Backend for WgpuAppBackend {
                     dropped_paths.push(path);
                 }
                 WindowEvent::ModifiersChanged(mods) => {
-                    *modifiers = winit_mods_to_crossterm(mods.state());
+                    let new = winit_mods_to_crossterm(mods.state());
+                    pending.extend(crate::ui::backend::modifier_change_events(*modifiers, new));
+                    *modifiers = new;
                 }
                 WindowEvent::KeyboardInput { event: kev, .. } => {
                     if let Some(ev) = translate_key_with_state(

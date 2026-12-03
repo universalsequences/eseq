@@ -49,7 +49,17 @@
         toggle-views-rail
         main-layout-spec
         buffer-tile-spec
-        tile-gap)
+        tile-gap
+        main-docked
+        main-docked?
+        dock-in-main!
+        undock-from-main!
+        restore-main-docked!
+        main-undocked
+        settle-main-undocked!
+        main-dock-places
+        saved-main-dock
+        capture-main-dock!)
 
 ;; Migration aliases (module spec §10): the names an unconverted caller — or
 ;; Rust — still spells flat. `apply-fx-layout` is the production startup
@@ -217,7 +227,7 @@
     0.48 (list :buf "*step*" :hide-status true :border-radius (eseq.seq-core-state/radius buffer-radius) :border-width border-width :background-color :buffer-bg :min-width 28 :max-width 28)
     0.52 (list :buf "*track*" :hide-status true :border-radius (eseq.seq-core-state/radius buffer-radius) :border-width border-width :background-color :buffer-bg :max-height (track-tile-height) :min-height (track-tile-height) :min-width 28 :max-width 28)))
 
-(def step-and-track-panel-layout-spec ()
+(def factory-step-and-track-layout-spec ()
   (if (or (procs/full-width-tab-showing?)
           (not (or (procs/showing?) step-track-column)))
     (eseq.seq-step-tabs/seq-main-step-tile-layout-spec)
@@ -226,6 +236,348 @@
       0.22 (if (procs/showing?)
         (processes-dock-layout-spec)
         (step-track-column-spec)))))
+
+;; ── Panels docked into Main ─────────────────────────────────────────────
+;; Main's layout is built here, not kept as a tree: the factory layout
+;; follows the transport's toggles (mixer, devices, sidebar), so it is
+;; generated again on each of them. A tile dropped into Main (onto Main's
+;; tab, or straight onto its tiles) is remembered as a buffer name in
+;; `main-docked` and, once placed, as a relative placement in
+;; `main-dock-places`: the buffers it sits beside (its host), the side and
+;; its share of the split. Each build replays the placements onto the
+;; factory layout in order; one whose host is hidden right now (the mixer
+;; toggled off) falls back to the column right of the step sequencer and
+;; returns to its place when the host does. Before each build, the tree as
+;; it stands is read back: a docked tile the user moved or resized since
+;; the last build gets its new placement (`capture-main-dock!`).
+;; eseq.views docks and undocks; both lists are saved with the project's
+;; views.
+(defstate main-docked (list))
+
+;; (buffer host edge share) per placed docked buffer; edge is :left,
+;; :right, :above or :below. The step tile's buffer is spelled
+;; "*sequencer*" in a host, whichever tab it shows.
+(defstate main-dock-places (list))
+
+;; What the last build placed, as (buffer host edge share) in the order
+;; placed (fallbacks included); nil when it placed nothing (the
+;; arrangement, the patcher), so there is no tree to read back.
+(def main-dock-built nil)
+;; The spec that build produced: the tree is read back only while Main's
+;; layout is still that one (not the patcher's, say).
+(def main-dock-built-spec nil)
+
+(defcustom main-dock-ratio 0.3
+  :type :number :min 0.15 :max 0.6 :step 0.01
+  :doc "Share of the main row's width the column of panels docked into Main takes before they are arranged.")
+
+;; Buffers just taken out of the dock whose tiles Main's tree may still
+;; hold until the new layout lands: eseq.views must not re-adopt them in
+;; that window (settle-main-undocked! forgets them once they are gone).
+(defstate main-undocked (list))
+
+(def dock-named? (xs x) (> (len (filter (lambda (y) (= y x)) xs)) 0))
+
+(def settle-main-undocked! (shown)
+  (set! main-undocked (filter (lambda (b) (dock-named? shown b)) main-undocked)))
+
+(def main-docked? (buffer)
+  (dock-named? main-docked buffer))
+
+;; Whether Main's factory layout shows `buffer` itself right now: the step
+;; sequencer always, the mixer and device panels while their toggles are on.
+;; Docking one of those would show it twice.
+(def factory-shows? (buffer)
+  (or (= buffer "*sequencer*")
+      (and (= buffer "*mixer*") eseq.seq-core-state/mixer-panel-visible)
+      (and (= buffer "*fx*") eseq.seq-core-state/lower-panel-visible)))
+
+;; The docked buffers that still exist (a deleted module's goes away) and
+;; that the factory layout is not already showing. A module's view buffer
+;; counts from when its tab registers: the host makes the buffer just before,
+;; but `buffer-list` only lists it after the editor's next refresh.
+(def main-docked-showing ()
+  (let ((open (append (buffer-list)
+                      (map (lambda (tab) (nth tab 1))
+                           (filter (lambda (tab) (and (> (len tab) 3) (= (nth tab 2) :instance)))
+                                   eseq.seq-step-tabs/seq-registered-step-tabs)))))
+    (filter (lambda (b) (and (dock-named? open b) (not (factory-shows? b)))) main-docked)))
+
+(def main-dock-place (buffer)
+  (first (filter (lambda (e) (= (first e) buffer)) main-dock-places)))
+
+(def set-main-dock-place! (entry)
+  (set! main-dock-places
+    (append (filter (lambda (e) (not (= (first e) (first entry)))) main-dock-places)
+            (list entry))))
+
+(def dock-in-main! (buffer)
+  (when (and buffer (not (main-docked? buffer)) (not (factory-shows? buffer)))
+    (set! main-undocked (filter (lambda (b) (not (= b buffer))) main-undocked))
+    (set! main-docked (append main-docked (list buffer)))
+    ;; Docked beside the step sequencer, it should not also fill the step
+    ;; tile: that goes back to the sequencer.
+    (when (= eseq.seq-step-tabs/step-panel-buffer buffer)
+      (eseq.seq-step-tabs/seq-select-main-step-tab-by-buffer "*sequencer*"))
+    (refresh-current-layout)))
+
+(def undock-from-main! (buffer)
+  (when (main-docked? buffer)
+    ;; Where the others sit is read back first, while the tree still has
+    ;; this one to peel off.
+    (capture-main-dock!)
+    (set! main-undocked (cons buffer main-undocked))
+    (set! main-docked (filter (lambda (b) (not (= b buffer))) main-docked))
+    (set! main-dock-places (filter (lambda (e) (not (= (first e) buffer))) main-dock-places))
+    (set! main-dock-built nil)
+    (refresh-current-layout)))
+
+;; The dock as a project saves it: a placed buffer as its placement, one
+;; still in the fallback column as its name.
+(def saved-main-dock ()
+  (do
+    (capture-main-dock!)
+    (map (lambda (b) (let ((e (main-dock-place b))) (if e e b))) main-docked)))
+
+;; A project's saved dock (nil: none), as eseq.views restores it: names
+;; (files from before placements were kept) or placements.
+(def restore-main-docked! (entries)
+  (let ((saved (if (list? entries) entries (list))))
+    (let ((next (map (lambda (e) (if (list? e) (first e) e)) saved)))
+      (do
+        (set! main-undocked
+          (append main-undocked (filter (lambda (b) (not (dock-named? next b))) main-docked)))
+        (set! main-docked next)
+        (set! main-dock-places
+          (filter (lambda (e) (and (list? e) (= (len e) 4) (list? (nth e 1)))) saved))
+        (set! main-dock-built nil)))))
+
+;; ── Layout specs as trees ──
+;; A spec is a buffer name, (:buf name opts...), or (:rows|:cols opts...
+;; ratio child ratio child ...): a child is whatever follows a ratio.
+(def dock-spec-buffers (spec)
+  (if (string? spec)
+    (list spec)
+    (if (list? spec)
+      (if (= (first spec) :buf)
+        (list (nth spec 1))
+        (dock-children-buffers (rest spec) false))
+      (list))))
+
+(def dock-children-buffers (items after-ratio)
+  (if (= (len items) 0)
+    (list)
+    (let ((x (first items)))
+      (append (if (and after-ratio (not (number? x))) (dock-spec-buffers x) (list))
+              (dock-children-buffers (rest items) (number? x))))))
+
+(def dock-children (items after-ratio)
+  (if (= (len items) 0)
+    (list)
+    (let ((x (first items)))
+      (append (if (and after-ratio (not (number? x))) (list x) (list))
+              (dock-children (rest items) (number? x))))))
+
+;; `items` with each child replaced by (f child).
+(def dock-map-children (items after-ratio f)
+  (if (= (len items) 0)
+    (list)
+    (let ((x (first items)))
+      (cons (if (and after-ratio (not (number? x))) (f x) x)
+            (dock-map-children (rest items) (number? x) f)))))
+
+(def dock-split? (spec) (and (list? spec) (not (= (first spec) :buf))))
+
+(def dock-covers? (spec host)
+  (let ((have (dock-spec-buffers spec)))
+    (= (len (filter (lambda (h) (not (dock-named? have h))) host)) 0)))
+
+;; The smallest node of `spec` holding every buffer of `host`.
+(def dock-min-node (spec host)
+  (if (dock-split? spec)
+    (let ((inner (filter (lambda (c) (dock-covers? c host)) (dock-children (rest spec) false))))
+      (if (= (len inner) 1) (dock-min-node (first inner) host) spec))
+    spec))
+
+;; `spec` with `node` replaced by `new`.
+(def dock-replace (spec node new)
+  (if (= spec node)
+    new
+    (if (dock-split? spec)
+      (cons (first spec) (dock-map-children (rest spec) false (lambda (c) (dock-replace c node new))))
+      spec)))
+
+(def dock-wrap (node edge share tile)
+  (let ((keep (- 1.0 share)))
+    (if (= edge :left)
+      (list :cols :gap tile-gap share tile keep node)
+      (if (= edge :above)
+        (list :rows :gap tile-gap share tile keep node)
+        (if (= edge :below)
+          (list :rows :gap tile-gap keep node share tile)
+          (list :cols :gap tile-gap keep node share tile))))))
+
+;; A host as stored (the step tile as "*sequencer*") and as laid out (the
+;; buffer the step tile shows now).
+(def dock-step-buffer () (eseq.seq-step-tabs/seq-visible-main-panel-buffer))
+(def dock-canonical (host)
+  (let ((step (dock-step-buffer)))
+    (map (lambda (b) (if (= b step) "*sequencer*" b)) host)))
+(def dock-live (host)
+  (let ((step (dock-step-buffer)))
+    (map (lambda (b) (if (= b "*sequencer*") step b)) host)))
+
+;; ── Building ──
+;; Place `buffer` beside the smallest node holding `host` in `spec`:
+;; (new-spec built-entry).
+(def dock-put (spec buffer host edge share)
+  (let ((node (dock-min-node spec host)))
+    (list (dock-replace spec node (dock-wrap node edge share (buffer-tile-spec buffer)))
+          (list buffer (dock-canonical (dock-spec-buffers node)) edge share))))
+
+;; Place what can be placed of `pending` (each by its own placement, its
+;; host narrowed to what `spec` shows), passing again while one lands,
+;; since a host can be another docked tile. (spec built left).
+(def dock-place-pass (spec pending built left progressed)
+  (if (= (len pending) 0)
+    (if (and progressed (> (len left) 0))
+      (dock-place-pass spec left built (list) false)
+      (list spec built left))
+    (let ((b (first pending))
+          (e (main-dock-place (first pending))))
+      (let ((have (dock-spec-buffers spec)))
+        (let ((host (if e (filter (lambda (h) (dock-named? have h)) (dock-live (nth e 1))) (list))))
+          (if (> (len host) 0)
+            (let ((put (dock-put spec b host (nth e 2) (nth e 3))))
+              (dock-place-pass (first put) (rest pending) (append built (list (nth put 1))) left true))
+            (dock-place-pass spec (rest pending) built (append left (list b)) progressed)))))))
+
+;; The rest go in the column right of the step sequencer, top to bottom.
+(def dock-fallback (spec left built placed)
+  (if (= (len left) 0)
+    (list spec built)
+    (let ((b (first left)))
+      (let ((put (if (= (len placed) 0)
+                   (let ((region (filter (lambda (h) (dock-named? (dock-spec-buffers spec) h))
+                                         (dock-spec-buffers (factory-step-and-track-layout-spec)))))
+                     (dock-put spec b region :right main-dock-ratio))
+                   (dock-put spec b placed :below (/ 1.0 (+ (len placed) 1))))))
+        (dock-fallback (first put) (rest left) (append built (list (nth put 1))) (append placed (list b)))))))
+
+;; `spec` (Main's factory layout) with the docked tiles placed. Not in the
+;; arrangement, which owns the main row without the step sequencer.
+(def with-main-dock (spec)
+  (if (eseq.seq-step-tabs/seq-arrangement-view?)
+    (do (set! main-dock-built nil) spec)
+    (do
+      (capture-main-dock!)
+      (let ((pass (dock-place-pass spec (main-docked-showing) (list) (list) false)))
+        (let ((done (dock-fallback (first pass) (nth pass 2) (nth pass 1) (list))))
+          (do
+            (set! main-dock-built (nth done 1))
+            (set! main-dock-built-spec (first done))
+            (first done)))))))
+
+;; ── Reading the tree back ──
+;; `tree` is (view-arrangement "main"): a buffer name or (:cols|:rows
+;; ratio a ratio b). (edge share sibling) for the split right above
+;; `buffer`'s tile, or nil.
+(def dock-parent (tree buffer)
+  (if (and (list? tree) (= (len tree) 5))
+    (let ((a (nth tree 2)) (b (nth tree 4)) (cols (= (first tree) :cols)))
+      (if (= a buffer)
+        (list (if cols :left :above) (nth tree 1) b)
+        (if (= b buffer)
+          (list (if cols :right :below) (nth tree 3) a)
+          (let ((in-a (dock-parent a buffer)))
+            (if in-a in-a (dock-parent b buffer))))))
+    nil))
+
+;; `tree` without `buffer`'s tile (its sibling takes the split's place).
+(def dock-remove (tree buffer)
+  (if (and (list? tree) (= (len tree) 5))
+    (let ((a (nth tree 2)) (b (nth tree 4)))
+      (if (= a buffer)
+        b
+        (if (= b buffer)
+          a
+          (list (first tree) (nth tree 1) (dock-remove a buffer) (nth tree 3) (dock-remove b buffer)))))
+    tree))
+
+(def dock-same-place? (x y)
+  (and x y
+       (= (nth x 2) (nth y 2))
+       (let ((hx (nth x 1)) (hy (nth y 1)))
+         (and (= (len hx) (len hy))
+              (= (len (filter (lambda (h) (not (dock-named? hy h))) hx)) 0)))
+       (let ((d (- (nth x 3) (nth y 3)))) (< (* d d) 0.0001))))
+
+;; Peel the docked tiles off the tree, last placed first, reading where
+;; each sits; one that is not where the last build put it was moved or
+;; resized by hand and keeps its new placement. The order they were peeled
+;; in, reversed, is the order that rebuilds the tree, so it becomes the
+;; dock's order.
+(def capture-main-dock! ()
+  (when (and main-dock-built main-layout-spec (= main-layout-spec main-dock-built-spec))
+    (let ((tree (view-arrangement "main"))
+          (built-buffers (dock-spec-buffers main-layout-spec)))
+      (let ((tiles (if (list? tree) (dock-spec-buffers tree) (if (string? tree) (list tree) (list)))))
+        ;; Only a tree that is the last build's, as arranged since: one
+        ;; still landing, expanded to one tile or replaced lacks some of it.
+        (when (= (len (filter (lambda (b) (not (dock-named? tiles b))) built-buffers)) 0)
+          (let ((built-order (map first main-dock-built))
+                (known (append built-buffers main-docked)))
+            (let ((peel (append (filter (lambda (b) (and (dock-named? tiles b) (not (dock-named? built-order b))))
+                                        main-docked)
+                                (reverse (filter (lambda (b) (main-docked? b)) built-order)))))
+              (let ((peeled (reduce
+                            (lambda (acc b)
+                              (let ((tr (first acc)))
+                                (let ((p (dock-parent tr b)))
+                                  (if p
+                                    (let ((host (filter (lambda (h) (dock-named? known h))
+                                                        (dock-spec-buffers (nth p 2)))))
+                                      (list (dock-remove tr b)
+                                            (cons (list b (dock-canonical host) (first p) (nth p 1))
+                                                  (nth acc 1))))
+                                    acc))))
+                            (list tree (list)) peel)))
+                (let ((found (nth peeled 1)))
+                  (let ((moved (filter
+                                 (lambda (e)
+                                   (let ((was (first (filter (lambda (w) (= (first w) (first e))) main-dock-built))))
+                                     (and (> (len (nth e 1)) 0) (not (dock-same-place? e was)))))
+                                 found)))
+                    ;; Untouched, the dock keeps its order: a tree read while
+                    ;; some docked module has not come up yet (a project just
+                    ;; opened) holds fewer tiles, and ordering by it would
+                    ;; nest the rest differently once they arrive.
+                    (when (> (len moved) 0)
+                      (do
+                        (for-each set-main-dock-place! moved)
+                        (let ((order (map first found)))
+                          (set! main-docked
+                            (append order (filter (lambda (b) (not (dock-named? order b))) main-docked))))))))))))))))
+
+(def step-and-track-panel-layout-spec ()
+  (factory-step-and-track-layout-spec))
+;; A docked module's buffer comes into being after the project that docked
+;; it is restored (its instance view is made a tick later), so the build
+;; that ran with the restore had nothing to place. When the modules' tabs
+;; change, a docked buffer that now exists but the last dock build left out
+;; gets its place: Main is built again. Only after a dock build (not in the
+;; arrangement or the patcher, which place none), and once placed it is no
+;; longer missing, so this settles.
+(def place-arrived-docked! ()
+  (when (and main-dock-built-spec (= main-layout-spec main-dock-built-spec))
+    (let ((have (dock-spec-buffers main-layout-spec)))
+      (when (> (len (filter (lambda (b) (not (dock-named? have b))) (main-docked-showing))) 0)
+        (refresh-current-layout)))))
+
+(observe
+  (do
+    eseq.seq-step-tabs/seq-registered-step-tabs
+    (place-arrived-docked!)))
 
 ;; *track* is a fixed 7 rows; the scale editor needs 13 while it is open.
 (def track-tile-height ()
@@ -619,7 +971,7 @@
 (def apply-lower-panel-layout (lower-buffer lower-ratio lower-min-height lower-max-height)
   (do
     (set! eseq.seq-step-tabs/seq-layout-mode :lower-panel)
-    (set-layout-with-transport (lower-panel-layout-spec lower-buffer lower-ratio lower-min-height lower-max-height))
+    (set-layout-with-transport (with-main-dock (lower-panel-layout-spec lower-buffer lower-ratio lower-min-height lower-max-height)))
     (host-command "refresh-mixer-ui" (dict))))
 
 (defcustom lower-panel-ratio 0.33
@@ -687,9 +1039,10 @@
 (def relayout-main-sequencer ()
   (let ((h eseq.seq-step-tabs/lower-fx-layout-height))
     (set-layout-with-transport
-      (if (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")
-        (lower-panel-layout-spec "*piano-roll*" lower-panel-ratio h 50)
-        (lower-panel-layout-spec "*fx*" lower-panel-ratio h h)))))
+      (with-main-dock
+        (if (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")
+          (lower-panel-layout-spec "*piano-roll*" lower-panel-ratio h 50)
+          (lower-panel-layout-spec "*fx*" lower-panel-ratio h h))))))
 
 ;; The patch editor's panels changed (a toggle): the tab's body with the
 ;; rail, the whole layout without.

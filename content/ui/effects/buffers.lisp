@@ -104,7 +104,7 @@
 (def track-drop-placeholder-panel ()
   (box :debug-name "fx-track-drop-placeholder-panel" :part "fx/drop-zone"
        :background-color :buffer-bg
-       :corner-radius 10
+       :corner-radius 20
        :border-color :mixer-strip-border
        :border-width 2
        :drop-types (list "audio-effect" "midi-effect" "effect-instance")
@@ -117,7 +117,7 @@
        :drop-hover-background-color :mixer-control-bg
        :on-drop (lambda (event) (dd/drop-on-effect event))
        :height st/fx-fixed-panel-height
-       :width 34
+       :width 28
        :padding 0
        :h-align :center
        :v-align :center

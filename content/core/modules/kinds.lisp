@@ -2105,10 +2105,11 @@
 (def graph-max-poly-selection-options
   '("deterministic" "propagation" "random" "markov" "loudest" "lowest-transpose" "highest-transpose" "seed-first"))
 
-;; The transport's launch quantization; "off" until the host publishes it.
+;; The transport's launch quantization; "1/16" (the host's default) until
+;; the host publishes it.
 (def launch-quantize ()
   (let ((q transport.launch-quantize))
-    (if (or (= q nil) (= q "")) "off" q)))
+    (if (or (= q nil) (= q "")) "1/16" q)))
 
 ;; Launch a scene with the transport's launch quantization.
 (def launch! (s)

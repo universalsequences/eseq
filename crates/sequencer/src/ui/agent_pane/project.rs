@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 
 use serde_json::{json, Value as Json};
 
-use sequencer::agent::harness::project_tools::{param_row, param_rows};
+use sequencer::agent::harness::project_tools::{param_row, param_rows, DEFAULT_SCENE_BARS};
 use sequencer::agent::harness::{LiveRequest, MixTarget, ProjectAction, RenderSection};
 use sequencer::effects::{EffectDescriptor, ParamKind};
 use sequencer::mixer_volume::{db_to_fader, fader_to_db, FADER_MAX_DB, FADER_MIN_DB};
@@ -997,7 +997,7 @@ fn snapshot(app: &mut app::App, editor: &mut Editor, dir: &Path, section: &Rende
     let scene = app.state.current_scene_index();
     let scene_bars = match section {
         RenderSection::Scene { bars } => Some(*bars),
-        RenderSection::Auto if !arranged => Some(8.0),
+        RenderSection::Auto if !arranged => Some(DEFAULT_SCENE_BARS),
         RenderSection::Auto | RenderSection::Arrangement { .. } => None,
     };
     let mut described = json!({ "bpm": project.bpm });

@@ -25,6 +25,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use sequencer::agent::harness::project_tools::Render;
 use sequencer::agent::harness::{attachments, clip, AgentSession, Artifact, Entry, SectionAnswer, SectionQuestion, SessionConfig, Transcript, EFFORTS, MODELS};
 
 use super::presented::present_agent_pane;
@@ -73,6 +74,9 @@ fn play_file(path: &Path, range: Option<(f64, f64)>) -> Result<(), String> {
 /// The render the pane's play buttons are playing, or have paused.
 struct RenderPlay {
     index: usize,
+    /// The render's file: an index alone is reused by the next conversation's
+    /// renders, which must not pick up this one's audio or pause point.
+    wav: PathBuf,
     samples: std::sync::Arc<Vec<f32>>,
     sample_rate: u32,
     /// Seconds into the render where it was paused; None while it plays.
@@ -108,6 +112,7 @@ fn toggle_render(session: &AgentSession, index: usize) -> Result<(), String> {
     use sequencer::audio::preview;
     let renders = session.renders();
     let render = renders.get(index).ok_or("no such render")?;
+    drop_stale_render_play(&renders);
     let current = RENDER_PLAY.with(|play| {
         play.borrow().as_ref().map(|play| (play.index, play.paused_at, preview::is_playing(), preview::position_seconds()))
     });
@@ -123,7 +128,7 @@ fn toggle_render(session: &AgentSession, index: usize) -> Result<(), String> {
         }
         PlayPress::Start { from_s } => {
             let reuse = RENDER_PLAY.with(|play| {
-                play.borrow().as_ref().filter(|play| play.index == index).map(|play| (std::sync::Arc::clone(&play.samples), play.sample_rate))
+                play.borrow().as_ref().filter(|play| play.index == index && play.wav == render.wav).map(|play| (std::sync::Arc::clone(&play.samples), play.sample_rate))
             });
             let (samples, sample_rate) = match reuse {
                 Some(decoded) => decoded,
@@ -137,7 +142,7 @@ fn toggle_render(session: &AgentSession, index: usize) -> Result<(), String> {
             // Past the end (a longer render was playing): from the top.
             let start = if start + sample_rate as usize / 10 >= frames { 0 } else { start };
             preview::play_region(std::sync::Arc::clone(&samples), sample_rate, start, frames, false);
-            RENDER_PLAY.with(|play| *play.borrow_mut() = Some(RenderPlay { index, samples, sample_rate, paused_at: None }));
+            RENDER_PLAY.with(|play| *play.borrow_mut() = Some(RenderPlay { index, wav: render.wav.clone(), samples, sample_rate, paused_at: None }));
         }
     }
     session.touch();
@@ -154,9 +159,34 @@ fn forget_render_play() {
     }
 }
 
+/// Whether the render in hand (`index`, `wav`) is still the one listed at
+/// its index: not once a new conversation cleared or replaced the renders.
+fn render_play_is_listed(index: usize, wav: &Path, renders: &[Render]) -> bool {
+    renders.get(index).is_some_and(|render| render.wav == wav)
+}
+
+/// Drop the render in hand, and silence it, when `renders` no longer lists
+/// it: a new conversation's render at the same index starts from its own
+/// top.
+fn drop_stale_render_play(renders: &[Render]) {
+    let stale = RENDER_PLAY.with(|play| {
+        play.borrow().as_ref().map(|play| (!render_play_is_listed(play.index, &play.wav, renders), play.paused_at.is_none()))
+    });
+    if let Some((true, playing)) = stale {
+        if playing {
+            sequencer::audio::preview::stop();
+        }
+        forget_render_play();
+    }
+}
+
 /// A render that played to its end is no longer playing: its button goes
-/// back to play. Called every frame.
-fn watch_render_play() {
+/// back to play; one its conversation no longer lists is dropped. Called
+/// every frame.
+fn watch_render_play(session: &AgentSession) {
+    if RENDER_PLAY.with(|play| play.borrow().is_some()) {
+        drop_stale_render_play(&session.renders());
+    }
     let ended = RENDER_PLAY.with(|play| {
         play.borrow().as_ref().is_some_and(|play| play.paused_at.is_none() && !sequencer::audio::preview::is_playing())
     });
@@ -169,6 +199,24 @@ thread_local! {
     /// The waveform buffer registered for the section question being shown:
     /// its question's id, its registry key and its widget value.
     static SECTION_WAVE: std::cell::RefCell<Option<(u64, String, Value)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the waveform registered for question `registered` has outlived
+/// it: the agent is asking nothing now, or something else.
+fn section_wave_is_stale(registered: u64, asking: Option<u64>) -> bool {
+    asking != Some(registered)
+}
+
+/// Release the section waveform (a full copy of the decoded file) once its
+/// question is answered, skipped or gone with its conversation. Called
+/// every frame.
+fn watch_section_wave(session: &AgentSession) {
+    let Some(registered) = SECTION_WAVE.with(|wave| wave.borrow().as_ref().map(|(id, _, _)| *id)) else { return };
+    if section_wave_is_stale(registered, session.section_question().map(|question| question.id)) {
+        if let Some((_, key, _)) = SECTION_WAVE.with(|wave| wave.borrow_mut().take()) {
+            eseqlisp::audio::sample::SampleBuffer::unregister(&key);
+        }
+    }
 }
 
 /// The waveform widget `:buffer` for `question`, registered on first sight;
@@ -869,7 +917,8 @@ pub(crate) fn publish(editor: &mut Editor, mut backend: Option<&mut crate::AppBa
     context::remember_focus(editor);
     focus_composer(editor);
     let Some(Ok(session)) = SESSION.get() else { return };
-    watch_render_play();
+    watch_render_play(session);
+    watch_section_wave(session);
     let requests = session.take_live_requests();
     let served = !requests.is_empty();
     for request in requests.into_iter().filter(|request| !request.abandoned()) {
@@ -920,6 +969,24 @@ pub(crate) fn publish(editor: &mut Editor, mut backend: Option<&mut crate::AppBa
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_render_in_hand_does_not_outlive_its_conversations_list() {
+        use super::{Path, PathBuf, Render};
+        let render = |wav: &str| Render { label: String::new(), wav: PathBuf::from(wav), integrated_lufs: -14.0 };
+        let first = [render("/renders/1-1/mix.wav")];
+        assert!(super::render_play_is_listed(0, Path::new("/renders/1-1/mix.wav"), &first));
+        // A new conversation cleared the list, then rendered at index 0 again.
+        assert!(!super::render_play_is_listed(0, Path::new("/renders/1-1/mix.wav"), &[]));
+        assert!(!super::render_play_is_listed(0, Path::new("/renders/1-1/mix.wav"), &[render("/renders/2-1/mix.wav")]));
+    }
+
+    #[test]
+    fn a_section_waveform_is_released_once_its_question_is_gone() {
+        assert!(!super::section_wave_is_stale(3, Some(3)));
+        assert!(super::section_wave_is_stale(3, None));
+        assert!(super::section_wave_is_stale(3, Some(4)));
+    }
+
     #[test]
     fn a_renders_play_button_plays_pauses_resumes_and_switches() {
         use super::{play_press, PlayPress};

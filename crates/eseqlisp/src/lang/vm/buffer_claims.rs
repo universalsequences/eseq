@@ -82,8 +82,7 @@ impl VM {
         }
         self.buffer_claims.insert(buffer.to_string(), entry);
         self.settle_buffer(buffer, Some(node_id));
-        let target = self.effect_target_of(node_id).unwrap_or_else(|| EffectTarget::BufferName(buffer.to_string()));
-        target
+        self.effect_target_of(node_id).unwrap_or_else(|| EffectTarget::BufferName(buffer.to_string()))
     }
 
     fn effect_target_of(&self, node_id: NodeId) -> Option<EffectTarget> {

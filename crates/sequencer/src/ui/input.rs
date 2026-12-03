@@ -345,11 +345,6 @@ fn focus_samples_browser_search(editor: &mut Editor) -> bool {
         || editor.focus_widget_by_stable_key(LEGACY_BROWSER_SEARCH_INPUT_KEY, Some("text-input"))
 }
 
-/// `ui/transport.lisp` is `(module eseq.transport)`, so its widget `:key`s
-/// auto-qualify (module spec §10 hazard a) and the BPM picker hashes as
-/// `eseq.transport/transport-bpm`. The bare spelling is tried second so a
-/// headerless eval of the transport UI (tests, scratch) still resolves.
-
 fn sample_browser_active_tree_key(editor: &mut Editor) -> Option<String> {
     match editor.runtime_mut().eval_str("(eseq.browser/active-tree-key)") {
         Ok(Some(Value::String(key))) => Some(key),

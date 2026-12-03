@@ -1150,7 +1150,7 @@
     :on-click on-click))
 
 ;; The name's column: room for the fader's old share.
-(def track-name-width 10.4)
+(def track-name-width 14.0)
 
 ;; The row's own fader and level meter, before the pattern controls.
 (defcustom track-row-volume true
@@ -3585,7 +3585,7 @@
             (when b
               (select-group g)
               (toggle! b.soloed))))
-        (box :width 8.6 :height 1
+        (box :width 13.6 :height 1
           :key (group-element-key g "select")
           :background-color :transparent
           ;; Drag a top-level group's name to move its block (eseq-ssd6); a
@@ -4213,8 +4213,8 @@
 (def pad-cell-width 5.4)
 
 ;; A pad cell's glass, layered like the clip cells' `track-pattern-cell-bg`
-;; (ui/mixer.lisp) but untinted: an empty cell is a dark well, an occupied one
-;; a slightly lifted grey, a sounding one (`selected`, bound to `p.triggered`)
+;; (ui/mixer.lisp) but untinted: an empty cell is a dim grey with an accent
+;; fade toward its edge, an occupied one a lifted grey, a sounding one (`selected`, bound to `p.triggered`)
 ;; lights in the theme's accent, and the focused pad wears a pale
 ;; ring.
 (defwidget rack-pad-cell-bg
@@ -4224,8 +4224,7 @@
   :shader
   (let ((base (if (= selected 1)
           :clock-fg
-          (rgba 0.6 0.6 0.6 1)
-          ))
+          (rgba 0.6 0.6 0.6 1)))
       (glow (if (= selected 1) 1.15 (if (= occupied 1) 0.74 0.3)))
       ;; The theme's :rack-cell-wash pulls the glass toward its color by its
       ;; alpha (0 leaves the dark glass); the rgb mask keeps the result opaque.
@@ -4248,17 +4247,16 @@
           :lighting (lighting
             :light (vec3 1.0 -2.1 3.5) :shininess 83
             :edge-max 3.8 :edge-min -0.1)
-          :color (mix middle (eseq.materials/color-cell middle (* 1 outer)) sheen)))
+          :color (mix middle (eseq.materials/color-cell middle outer) sheen)))
       (sdf/fill (sdf/rounded-rect (* 0.99 width) (* 0.95 height) 0.23)
         (material
           :lighting (lighting
             :light (vec3 2.0 1.1 1.5) :shininess 83
             :edge-max 0.8 :edge-min -0.4)
-          :color 
-          (* (mix 0.9 1 (smoothstep 0 -0.2 d)) (mix (mix inner :accent (smoothstep (if (= selected 1) 0.1 -0.1) 1 d)) 
-            (eseq.materials/color-cell inner outer) sheen))
-          )
-        ))))
+          :color
+          (* (mix 0.9 1 (smoothstep 0 -0.2 d))
+            (mix (mix inner :accent (smoothstep (if (= selected 1) 0.1 -0.1) 1 d))
+              (eseq.materials/color-cell inner outer) sheen)))))))
 
 ;; Pad trigger light (eseq-4b5.16): a pad is lit for as long as its member
 ;; track is sounding whatever fired it — a hit on this cell, an armed rack's

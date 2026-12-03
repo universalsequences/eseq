@@ -16,6 +16,7 @@ use eseqlisp::widget_render::device_meter::collect_device_meter_sources;
 use eseqlisp::widget_render::sdf_arrays::collect_sequencer_note_requests;
 use eseqlisp::widget_render::gate_led::collect_gate_led_requests;
 use eseqlisp::widget_render::mix_meter::collect_mix_meter_requests;
+use eseqlisp::widget_render::probe_view::{collect_probe_view_requests, ProbeViewRequest};
 use eseqlisp::widget_render::roar_shaper::collect_roar_meter_requests;
 use eseqlisp::widget_render::scope::{collect_scope_requests, ScopeRequest};
 use eseqlisp::widget_render::spectrogram::{collect_spectrogram_requests, SpectrogramRequest};
@@ -29,7 +30,8 @@ use crate::constants::LIVE_AUDIO_ANALYZER_POLL_INTERVAL;
 pub(crate) mod probes;
 
 use probes::{
-    collect_visible_patcher_paths, patcher_probe_sources, resolve_probe_instance, ProbePublisher,
+    collect_visible_patcher_paths, patcher_probe_sources, resolve_probe_instance,
+    resolve_probe_instance_for_source, ProbePublisher,
 };
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -197,12 +199,14 @@ impl LiveAudioAnalyzerManager {
         let mut device_meter_sources = Vec::new();
         let mut seq_note_roll_requests: HashMap<u64, f32> = HashMap::new();
         let mut patcher_paths = HashSet::new();
+        let mut probe_view_requests: Vec<ProbeViewRequest> = Vec::new();
         let poll_due = self.last_poll_at.elapsed() >= LIVE_AUDIO_ANALYZER_POLL_INTERVAL;
         for layout in editor.visible_widget_layouts() {
             collect_device_meter_sources(layout.as_ref(), &mut device_meter_sources);
             collect_sequencer_note_requests(layout.as_ref(), &mut seq_note_roll_requests);
             if poll_due {
                 collect_visible_patcher_paths(layout.as_ref(), &mut patcher_paths);
+                probe_view_requests.extend(collect_probe_view_requests(layout.as_ref()));
             }
             for request in collect_spectrogram_requests(layout.as_ref()) {
                 grouped
@@ -274,8 +278,27 @@ impl LiveAudioAnalyzerManager {
                     (path, instance)
                 })
                 .collect::<Vec<_>>();
+            let mut source_instances: HashMap<String, Option<sequencer::lisp_host::ProbeInstance>> =
+                HashMap::new();
+            let mut history_targets = HashSet::new();
+            for req in probe_view_requests {
+                let instance = *source_instances
+                    .entry(req.source_key)
+                    .or_insert_with(|| resolve_probe_instance_for_source(app, &req.source));
+                if req.needs_history {
+                    if let Some(instance) = instance {
+                        history_targets.insert((instance, req.probe_id, req.occurrence));
+                    }
+                }
+            }
+            let source_bindings: Vec<_> = source_instances.into_iter().collect();
             self.probes.set_sample_rate(app.graph.sample_rate as f32);
-            self.probes.sync(&probe_bindings, Instant::now())
+            self.probes.sync_with_sources(
+                &probe_bindings,
+                &source_bindings,
+                &history_targets,
+                Instant::now(),
+            )
         };
         let meters_changed = self.sync_band_meters(app, meter_requests, poll_due)
             | self.sync_compressor_meters(app, compressor_requests, poll_due)

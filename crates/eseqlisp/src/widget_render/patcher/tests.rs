@@ -26009,14 +26009,122 @@ fn editable_node_text_spells_out_trailing_cabled_slots() {
         .collect::<HashSet<_>>();
     assert_eq!(inbound, HashSet::from([0, 1]));
 
-    // The drawn label stops at the last written argument. Editable text cannot:
-    // `-` documents a single input, so a bare `-` rebuilds as a one-slot node
-    // and the second cable is dropped with no diagnostic.
+    // The drawn label stops at the last written argument, while editable text
+    // spells out trailing cabled slots so multi-cable nodes keep their indices.
     assert_eq!(node_display_label(subtract), "-");
     let text = editable_node_text(subtract, &inbound);
     assert_eq!(text, "- ?");
     let rebuilt = node_from_editor_text("d", &text, (0.0, 0.0), &HashMap::new(), false);
     assert_eq!(rebuilt.args.len(), 2, "{rebuilt:?}");
+}
+
+#[test]
+fn bare_minus_operator_exposes_two_inlets_and_emits_unary_or_binary() {
+    let shape = super::project::dgenlisp_operator_port_shapes()
+        .get("-")
+        .expect("- port shape");
+    assert_eq!(shape.input_count, 2);
+    assert_eq!(
+        super::project::dgenlisp_operator_required_input_counts()
+            .get("-")
+            .copied(),
+        Some(1)
+    );
+
+    let created = node_from_editor_text("sub", "-", (0.0, 0.0), &HashMap::new(), false);
+    assert_eq!(created.args.len(), 2, "bare `-` should offer two inlets");
+
+    let mut patch = parse("(def a (in 1 @name a))\n(def b (in 2 @name b))\n(out a 1)");
+    patch.nodes.push(created.clone());
+    patch.connections.push(PatchConnection {
+        from_node: "a".to_string(),
+        from_output: 0,
+        to_node: "sub".to_string(),
+        to_input: 0,
+        kind: ConnectionKind::Forward,
+        segment: None,
+        presentation: InputPresentation::Cable,
+        presentation_override: None,
+        source: None,
+        authored_reference: None,
+    });
+    // Point `out` at `sub` so the node is live.
+    let out_id = patch
+        .nodes
+        .iter()
+        .find(|node| node.kind == NodeKind::Out)
+        .expect("out node")
+        .id
+        .clone();
+    for conn in &mut patch.connections {
+        if conn.to_node == out_id {
+            conn.from_node = "sub".to_string();
+        }
+    }
+
+    // With only inlet 0 wired, trailing slot 1 trims cleanly to unary negate.
+    let unary = generate::generate_patch_source(&patch, PatcherIntent::Effect).unwrap();
+    assert!(
+        unary.source.contains("(def sub (- a))"),
+        "expected unary negate when only slot 0 is wired:\n{}",
+        unary.source
+    );
+
+    // Wiring inlet 1 emits binary subtraction without needing `- ?`.
+    patch.connections.push(PatchConnection {
+        from_node: "b".to_string(),
+        from_output: 0,
+        to_node: "sub".to_string(),
+        to_input: 1,
+        kind: ConnectionKind::Forward,
+        segment: None,
+        presentation: InputPresentation::Cable,
+        presentation_override: None,
+        source: None,
+        authored_reference: None,
+    });
+    let binary = generate::generate_patch_source(&patch, PatcherIntent::Effect).unwrap();
+    assert!(
+        binary.source.contains("(def sub (- a b))"),
+        "expected binary subtract when both inlets are wired:\n{}",
+        binary.source
+    );
+}
+
+#[test]
+fn generate_patch_source_preserves_cables_beyond_declared_node_args() {
+    // Regression: even when a node's `args` vector has fewer entries than an
+    // attached inbound cable's `to_input` (e.g. a multi-cable operator whose
+    // header was retyped without `?`), code generation must still emit every
+    // cabled argument instead of silently dropping it.
+    let mut patch = parse(
+        "(def a (in 1 @name a))\n\
+         (def b (in 2 @name b))\n\
+         (def c (param c @default 1))\n\
+         (def s (+ a b))\n\
+         (out s 1)",
+    );
+    patch.connections.push(PatchConnection {
+        from_node: "c".to_string(),
+        from_output: 0,
+        to_node: "s".to_string(),
+        to_input: 2,
+        kind: ConnectionKind::Forward,
+        segment: None,
+        presentation: InputPresentation::Cable,
+        presentation_override: None,
+        source: None,
+        authored_reference: None,
+    });
+    let sum_node = patch.nodes.iter().find(|node| node.id == "s").unwrap();
+    assert_eq!(sum_node.args.len(), 2);
+
+    let generated = generate::generate_patch_source(&patch, PatcherIntent::Effect).unwrap();
+    assert!(
+        generated.source.contains("(def s (+ a b c))"),
+        "cabled slot 2 beyond node.args.len() must not be dropped:\n{}",
+        generated.source
+    );
 }
 
 #[test]
@@ -26807,8 +26915,7 @@ fn probe_frame(last: f32, stale: bool) -> eseqlisp_live_audio::ProbeFrame {
         max: 0.75,
         seq: 1,
         stale,
-        scope: None,
-        display_range: None,
+        ..eseqlisp_live_audio::ProbeFrame::default()
     }
 }
 
@@ -27224,7 +27331,7 @@ fn scope_frame(pairs: Vec<(f32, f32)>, stale: bool) -> eseqlisp_live_audio::Prob
         seq: 1,
         stale,
         scope: Some(std::sync::Arc::new(pairs)),
-        display_range: None,
+        ..eseqlisp_live_audio::ProbeFrame::default()
     }
 }
 

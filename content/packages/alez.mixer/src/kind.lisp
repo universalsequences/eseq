@@ -55,9 +55,26 @@
 
 (def default-settings (list 0 "clips" 0))
 
+;; A project saved while these were the kind's :document (scope, clips
+;; "on" / "devices" / "off", buses "on" / "off") still carries them in the
+;; instance's document slots, though the kind declares none now. A mixer
+;; with no row of its own reads them, so it reopens as it was saved; its
+;; first change writes a row, which then wins. -1 and "" are "never saved".
+(def legacy-settings (self)
+  (let ((scope (__instance-doc-read self.id "scope" -1))
+        (clips (__instance-doc-read self.id "clips" ""))
+        (buses (__instance-doc-read self.id "buses" "")))
+    (if (and (= scope -1) (= clips "") (= buses ""))
+      default-settings
+      (list (if (and (number? scope) (> scope 0)) scope 0)
+            (cond ((= clips "devices") "devices")
+                  ((= clips "off") "none")
+                  (else "clips"))
+            (if (= buses "on") 1 0)))))
+
 (def settings-of (self)
   (let ((row (first (filter (lambda (r) (= (first r) self.id)) settings))))
-    (if row (rest row) default-settings)))
+    (if row (rest row) (legacy-settings self))))
 
 (def scope-of (self) (nth (settings-of self) 0))
 (def show-of (self) (nth (settings-of self) 1))

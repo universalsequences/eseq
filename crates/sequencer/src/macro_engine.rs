@@ -602,7 +602,8 @@ impl MacroEngine {
     }
 
     /// Idempotently resolves or creates a mapped macro with optional instance
-    /// ownership and scene-slot (`defscene` / `:document`) binding.
+    /// ownership and scene-slot (`defscene` / `:document`) binding. Ownership
+    /// is set at creation only.
     pub fn ensure_macro_with_options(
         &mut self,
         key: impl AsRef<str>,
@@ -617,10 +618,14 @@ impl MacroEngine {
             .iter_mut()
             .find(|macro_definition| macro_definition.key.as_deref() == Some(key.as_str()))
         {
-            if existing.owner_instance_id.is_none() {
-                existing.owner_instance_id = owner_instance_id;
-            }
-            if existing.scene_slot.is_none() {
+            // An existing macro keeps its ownership: a project-global macro
+            // whose key collides is resolved, never adopted, or it would be
+            // deleted along with the instance. Only the instance that already
+            // owns it can give it the scene slot it lacks.
+            if existing.owner_instance_id.is_some()
+                && existing.owner_instance_id == owner_instance_id
+                && existing.scene_slot.is_none()
+            {
                 existing.scene_slot = scene_slot;
             }
             return Ok(existing.id);
@@ -733,9 +738,7 @@ impl MacroEngine {
         let src_slot_prefix = format!("%instance/{source_id}/");
         let dst_slot_prefix = format!("%instance/{new_id}/");
         for source in sources {
-            let Some(id) = self.next_id.checked_add(0) else {
-                break;
-            };
+            let id = self.next_id;
             let Some(next_id) = self.next_id.checked_add(1) else {
                 break;
             };
@@ -2245,6 +2248,35 @@ mod tests {
                 }).collect::<Vec<_>>(),
             vec![0, 1, 2],
         );
+    }
+
+    #[test]
+    fn owned_ensure_does_not_adopt_a_project_global_macro() {
+        let mut engine = MacroEngine::default();
+        let global = engine.ensure_macro("shared/key", "Global").unwrap();
+        // An instance asking for the same key resolves it, and it stays
+        // project-global: deleting the instance leaves it alone.
+        let resolved = engine
+            .ensure_macro_with_options("shared/key", "Owned", Some(7), Some("%instance/7/a".into()))
+            .unwrap();
+        assert_eq!(resolved, global);
+        let definition = engine.macros().iter().find(|m| m.id == global).unwrap();
+        assert_eq!(definition.owner_instance_id, None);
+        assert_eq!(definition.scene_slot, None);
+        engine.remove_owned_macros(&[7]);
+        assert!(engine.macros().iter().any(|m| m.id == global));
+
+        // The owning instance can still give its own macro a scene slot.
+        let owned = engine.ensure_macro_with_options("instance/7/a", "A", Some(7), None).unwrap();
+        engine
+            .ensure_macro_with_options("instance/7/a", "A", Some(7), Some("%instance/7/a".into()))
+            .unwrap();
+        engine
+            .ensure_macro_with_options("instance/7/a", "A", Some(8), Some("%instance/8/a".into()))
+            .unwrap();
+        let definition = engine.macros().iter().find(|m| m.id == owned).unwrap();
+        assert_eq!(definition.owner_instance_id, Some(7));
+        assert_eq!(definition.scene_slot.as_deref(), Some("%instance/7/a"));
     }
 
     #[test]

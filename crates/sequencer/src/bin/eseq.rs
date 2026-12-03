@@ -25,7 +25,8 @@ const USAGE: &str = "usage: eseq run
        eseq package index [PACKAGE_DIR]
        eseq package install AUTHOR/NAME GIT_URL
        eseq package import PATH_OR_ARCHIVE
-       eseq package export AUTHOR/NAME VERSION OUT_DIR (instrument:<name>|effect:<name>|presets:<factory-instrument>)...";
+       eseq package export AUTHOR/NAME VERSION OUT_DIR (instrument:<name>|effect:<name>|presets:<factory-instrument>)...
+       eseq samples sync [DB_PATH]";
 
 /// A core VM (no app, no UI) whose imports resolve like the app's: local
 /// modules, installed packages, then factory content (`eseq.modal`).
@@ -327,6 +328,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 eprintln!("eseq: warning: {warning}");
             }
             Ok(())
+        }
+        [samples, sync, db_path @ ..] if samples == "samples" && sync == "sync" && db_path.len() <= 1 => {
+            sync_sample_db(db_path.first().map(PathBuf::from))
         }
         _ => Err(USAGE.to_string()),
     }
@@ -835,6 +839,29 @@ fn render_instance(
         return Err(format!("FAIL {module} (panel render, kind {kind})\n{detail}"));
     }
     println!("ok    panel     {kind}: {}", png_path.display());
+    Ok(())
+}
+
+fn sync_sample_db(db_path: Option<PathBuf>) -> Result<(), String> {
+    let db_path = db_path.unwrap_or_else(|| sequencer::app_paths::app_paths().sample_db_path());
+    let db = sequencer::sample_db::SampleDb::open(&db_path)
+        .map_err(|error| format!("failed to sync {}: {error}", db_path.display()))?;
+    let samples: i64 = db
+        .connection()
+        .query_row("SELECT COUNT(*) FROM samples", [], |row| row.get(0))
+        .map_err(|error| format!("failed to count samples: {error}"))?;
+    let sources: i64 = db
+        .connection()
+        .query_row("SELECT COUNT(*) FROM sources", [], |row| row.get(0))
+        .map_err(|error| format!("failed to count sources: {error}"))?;
+    let packs = db
+        .packs()
+        .map_err(|error| format!("failed to list packs: {error}"))?
+        .len();
+    println!(
+        "synced {} ({samples} samples, {sources} sources, {packs} packs)",
+        db_path.display()
+    );
     Ok(())
 }
 

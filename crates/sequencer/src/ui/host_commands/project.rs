@@ -612,10 +612,10 @@ pub(super) fn handle(
             });
             match app.save_track_as_sound(track, &name) {
                 Ok(path) => {
-                    if let Some(color) = color {
+                    if let Some(color) = color.and_then(|color| u8::try_from(color).ok()) {
                         crate::collections::set_color(
                             &format!("sound:{}", path.to_string_lossy()),
-                            Some(color as u8),
+                            Some(color),
                         );
                     }
                     let rt = editor.runtime_mut();
