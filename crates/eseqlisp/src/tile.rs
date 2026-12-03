@@ -1161,20 +1161,42 @@ impl TileNode {
                     return Some(hit);
                 }
 
-                let divider_hit = match s.dir {
-                    SplitDir::Vertical => {
-                        let divider_col = b_rect.col;
-                        (col - divider_col).abs() <= tolerance
-                            && row >= area.row
-                            && row < area.row + area.height
-                    }
-                    SplitDir::Horizontal => {
-                        let divider_row = b_rect.row;
-                        (row - divider_row).abs() <= tolerance
-                            && col >= area.col
-                            && col < area.col + area.width
-                    }
+                if !s.is_draggable(area, gap_px_per_unit, cell_w, cell_h) {
+                    return None;
+                }
+
+                let (gap_start, gap_end, coord, cross, cross_start, cross_end, cell_axis) = match s.dir {
+                    SplitDir::Vertical => (
+                        a_rect.col + a_rect.width,
+                        b_rect.col,
+                        col,
+                        row,
+                        area.row,
+                        area.row + area.height,
+                        cell_w,
+                    ),
+                    SplitDir::Horizontal => (
+                        a_rect.row + a_rect.height,
+                        b_rect.row,
+                        row,
+                        col,
+                        area.col,
+                        area.col + area.width,
+                        cell_h,
+                    ),
                 };
+                let gap = (gap_end - gap_start).max(0.0);
+                // Cover the entire gap between siblings, plus a small physical
+                // bleed (~quarter of a gap unit) onto each tile border. With
+                // zero gap this reduces to `±tolerance`; with a wider gap the
+                // bleed stays tight so the divider does not reach deep into an
+                // adjacent tile header.
+                let min_bleed = (gap_px_per_unit * 0.25 / cell_axis.max(1.0)).min(tolerance);
+                let bleed = (tolerance - gap * 0.5).max(min_bleed);
+                let divider_hit = coord >= gap_start - bleed
+                    && coord <= gap_end + bleed
+                    && cross >= cross_start
+                    && cross < cross_end;
 
                 divider_hit.then_some(SplitDividerHit {
                     split_id: s.id,
@@ -1369,6 +1391,34 @@ impl TileDropEdge {
 }
 
 impl TileSplit {
+    /// Whether dragging this split's divider can do anything: either its ratio
+    /// has room to move between its min/max constraints, or a direct leaf child
+    /// can collapse past a drag threshold.
+    pub fn is_draggable(
+        &self,
+        area: Rect,
+        gap_px_per_unit: f32,
+        cell_w: f32,
+        cell_h: f32,
+    ) -> bool {
+        let min_ratio = self.clamp_ratio(0.0, area, gap_px_per_unit, cell_w, cell_h);
+        let max_ratio = self.clamp_ratio(1.0, area, gap_px_per_unit, cell_w, cell_h);
+        if max_ratio - min_ratio > 1e-4 {
+            return true;
+        }
+        let collapsible = |node: &TileNode| match node {
+            TileNode::Leaf(leaf) => {
+                leaf.collapse_threshold.is_some()
+                    && match self.dir {
+                        SplitDir::Vertical => leaf.min_width.is_some(),
+                        SplitDir::Horizontal => leaf.min_height.is_some(),
+                    }
+            }
+            TileNode::Split(_) => false,
+        };
+        collapsible(&self.a) || collapsible(&self.b)
+    }
+
     /// Clamp `ratio` so children `a` and `b` satisfy their min/max extent
     /// constraints inside `area`, accounting for this split's gap.
     pub fn clamp_ratio(

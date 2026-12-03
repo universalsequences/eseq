@@ -2778,18 +2778,19 @@ impl Editor {
             return;
         }
 
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && self.begin_tile_resize_drag(precise_col, precise_row, border_inset)
+        {
+            self.release_docked_focus(None);
+            return;
+        }
+
         if self.handle_docked_mouse(mouse, precise_col, precise_row, border_inset) {
             return;
         }
 
         let screen_col = precise_col;
         let screen_row = precise_row;
-
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-            && self.begin_tile_resize_drag(precise_col, precise_row, border_inset)
-        {
-            return;
-        }
 
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && let Some(tile_id) =
@@ -4192,20 +4193,8 @@ impl Editor {
         precise_row: f32,
         border_inset: u16,
     ) -> bool {
-        let Some(root_area) = self.tile_root_rect() else {
-            return false;
-        };
-        let tolerance = if border_inset == 0 { 0.5 } else { 1.0 };
-        let (cell_w, cell_h) = self.runtime.layout_cell_dims();
-        let Some(hit) = self.tile_root.hit_test_split_divider(
-            root_area,
-            precise_col,
-            precise_row,
-            tolerance,
-            crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT),
-            cell_w,
-            cell_h,
-        ) else {
+        let Some(hit) = self.tile_resize_hit_at_screen(precise_col, precise_row, border_inset)
+        else {
             return false;
         };
         self.active_tile_resize_drag = Some(TileResizeDrag {
