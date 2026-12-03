@@ -298,7 +298,30 @@ fn sample_origin_is_a_source(origin: &str) -> bool {
     !matches!(origin, "user" | "factory" | sequencer::package_samples::FACTORY_SAMPLES_ORIGIN)
 }
 
+fn current_track_palette_rgb() -> Vec<[f32; 3]> {
+    sequencer::track_color::TRACK_COLOR_PALETTE
+        .iter()
+        .map(|color| crate::state_values::themed_track_rgb([color.r, color.g, color.b]))
+        .collect()
+}
+
+fn sample_color_rgb_value(palette: &[[f32; 3]], color: u8) -> Option<Value> {
+    let [r, g, b] = *palette.get(usize::from(color))?;
+    Some(eseqlisp::vm::tagged_list(
+        "rgb",
+        vec![Value::Number(r as f64), Value::Number(g as f64), Value::Number(b as f64)],
+    ))
+}
+
 pub(crate) fn sample_tree_nodes_to_value(items: &[SampleTreeNode]) -> Value {
+    sample_tree_nodes_to_value_with_colors(items, &[], |_| None)
+}
+
+fn sample_tree_nodes_to_value_with_colors(
+    items: &[SampleTreeNode],
+    palette: &[[f32; 3]],
+    color_for_path: impl Fn(&str) -> Option<u8> + Copy,
+) -> Value {
     Value::List(
         items
             .iter()
@@ -308,17 +331,37 @@ pub(crate) fn sample_tree_nodes_to_value(items: &[SampleTreeNode]) -> Value {
                     "label".to_string(),
                     Rc::new(RefCell::new(Value::String(item.label.clone()))),
                 );
-                // Category groups read as folders; sample leaves get the
-                // waveform glyph so search results are not bare text.
-                let icon = if item.children.is_empty() { "waveform" } else { "folder" };
-                map.insert(
-                    "icon".to_string(),
-                    Rc::new(RefCell::new(Value::Keyword(icon.to_string()))),
-                );
+                let collection = item
+                    .children
+                    .is_empty()
+                    .then(|| item.path.as_deref().and_then(color_for_path))
+                    .flatten();
+                let swatch = collection.and_then(|color| sample_color_rgb_value(palette, color));
+                if let Some(swatch) = swatch {
+                    map.insert("swatch".to_string(), Rc::new(RefCell::new(swatch)));
+                } else {
+                    // Category groups read as folders; sample leaves get the
+                    // waveform glyph so search results are not bare text.
+                    let icon = if item.children.is_empty() { "waveform" } else { "folder" };
+                    map.insert(
+                        "icon".to_string(),
+                        Rc::new(RefCell::new(Value::Keyword(icon.to_string()))),
+                    );
+                }
+                if item.children.is_empty() {
+                    map.insert(
+                        "collection".to_string(),
+                        Rc::new(RefCell::new(Value::Number(collection.map_or(-1.0, f64::from)))),
+                    );
+                }
                 if !item.children.is_empty() {
                     map.insert(
                         "children".to_string(),
-                        Rc::new(RefCell::new(sample_tree_nodes_to_value(&item.children))),
+                        Rc::new(RefCell::new(sample_tree_nodes_to_value_with_colors(
+                            &item.children,
+                            palette,
+                            color_for_path,
+                        ))),
                     );
                 }
                 if !item.available {
@@ -345,6 +388,97 @@ pub(crate) fn sample_tree_nodes_to_value(items: &[SampleTreeNode]) -> Value {
             })
             .collect(),
     )
+}
+
+fn sample_path_hash(path: &str) -> Option<&str> {
+    Path::new(path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| sequencer::sample_db::is_content_hash(stem))
+}
+
+fn sample_path_exists(db: &SampleDb, path: &str) -> bool {
+    if let Some(hash) = sample_path_hash(path) {
+        if db.contains_sample(hash).unwrap_or(false) {
+            return true;
+        }
+    }
+    sequencer::app_paths::resolve_sample_ref(Path::new(path)).exists()
+}
+
+fn collection_sample_colors_from(db: &SampleDb, entries: &[(String, u8)]) -> Vec<u8> {
+    let mut colors: Vec<u8> = entries
+        .iter()
+        .filter(|(path, _)| sample_path_exists(db, path))
+        .map(|(_, color)| *color)
+        .collect();
+    colors.sort_unstable();
+    colors.dedup();
+    colors
+}
+
+/// Track-palette color indices that hold at least one collected sample.
+pub(crate) fn collection_sample_colors(db: &SampleDb) -> Vec<u8> {
+    let entries = super::collections::entries_with_prefix("sample:");
+    collection_sample_colors_from(db, &entries)
+}
+
+fn collection_sample_nodes_from(
+    db: &SampleDb,
+    paths: &[String],
+    query: &str,
+) -> Vec<SampleTreeNode> {
+    let query_lower = query.trim().to_lowercase();
+    let mut nodes: Vec<SampleTreeNode> = paths
+        .iter()
+        .filter_map(|path| {
+            let (label, available) = if let Some(hash) = sample_path_hash(path) {
+                if !db.contains_sample(hash).unwrap_or(false) {
+                    return None;
+                }
+                let label = db
+                    .title_for_hash(hash)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| hash.to_string());
+                let available = sequencer::app_paths::resolve_sample_ref(Path::new(path)).exists();
+                (label, available)
+            } else {
+                let resolved = sequencer::app_paths::resolve_sample_ref(Path::new(path));
+                if !resolved.exists() {
+                    return None;
+                }
+                let label = Path::new(path)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .filter(|stem| !stem.is_empty())
+                    .unwrap_or(path)
+                    .to_string();
+                (label, true)
+            };
+            let label_lower = label.to_lowercase();
+            if !query_lower.is_empty() && !label_lower.contains(&query_lower) {
+                return None;
+            }
+            Some(SampleTreeNode {
+                label,
+                label_lower,
+                path: Some(path.clone()),
+                origins: Vec::new(),
+                available,
+                children: Vec::new(),
+            })
+        })
+        .collect();
+    nodes.sort_by(|a, b| a.label_lower.cmp(&b.label_lower).then_with(|| a.path.cmp(&b.path)));
+    nodes
+}
+
+/// Samples assigned to colored collection `color`, filtered by `query`,
+/// keeping their waveform icons (the collection tab itself carries the color).
+pub(crate) fn collection_sample_nodes(db: &SampleDb, color: u8, query: &str) -> Vec<SampleTreeNode> {
+    let paths = super::collections::keys_for_prefix_and_color("sample:", color);
+    collection_sample_nodes_from(db, &paths, query)
 }
 
 pub(crate) fn build_sample_tree_nodes_from_db(
@@ -417,7 +551,7 @@ struct SampleBrowserData {
 }
 
 impl SampleBrowserData {
-    fn into_value(self) -> Value {
+    fn to_value(&self, palette: &[[f32; 3]]) -> Value {
         map_value([
             ("tags", tag_facets_to_value(&self.tags)),
             ("origins", list_value(self.origins.iter().map(|origin| map_value([
@@ -440,8 +574,18 @@ impl SampleBrowserData {
                 ("count", Value::Number(pack.count as f64)),
                 ("selected", Value::Bool(pack.selected)),
             ])))),
-            ("items", sample_tree_nodes_to_value(&self.items)),
+            (
+                "items",
+                sample_tree_nodes_to_value_with_colors(&self.items, palette, |path| {
+                    super::collections::color_of(&format!("sample:{path}"))
+                }),
+            ),
         ])
+    }
+
+    fn into_value(self) -> Value {
+        let palette = current_track_palette_rgb();
+        self.to_value(&palette)
     }
 }
 
@@ -558,6 +702,9 @@ pub(crate) struct DebouncedSampleBrowser {
     last_requested: Option<SampleBrowserRequest>,
     generation: u64,
     pending: bool,
+    cached_data: Option<SampleBrowserData>,
+    cached_collections_epoch: u64,
+    cached_palette: Vec<[f32; 3]>,
     cached_value: Value,
     requests: Sender<SampleBrowserWork>,
     results: Receiver<(u64, Result<SampleBrowserData, String>)>,
@@ -647,6 +794,9 @@ impl DebouncedSampleBrowser {
             last_requested: None,
             generation: 0,
             pending: false,
+            cached_data: None,
+            cached_collections_epoch: 0,
+            cached_palette: Vec::new(),
             cached_value: empty_sample_browser_value(),
             requests,
             results,
@@ -676,12 +826,34 @@ impl DebouncedSampleBrowser {
         self.query_at(query, selected_tags, selected_origins, sort, Instant::now())
     }
 
+    fn store_data(&mut self, data: SampleBrowserData) {
+        let epoch = super::collections::epoch();
+        let palette = current_track_palette_rgb();
+        self.cached_value = data.to_value(&palette);
+        self.cached_collections_epoch = epoch;
+        self.cached_palette = palette;
+        self.cached_data = Some(data);
+    }
+
+    fn refresh_cached_collections(&mut self) {
+        let Some(data) = self.cached_data.as_ref() else {
+            return;
+        };
+        let epoch = super::collections::epoch();
+        let palette = current_track_palette_rgb();
+        if epoch != self.cached_collections_epoch || palette != self.cached_palette {
+            self.cached_value = data.to_value(&palette);
+            self.cached_collections_epoch = epoch;
+            self.cached_palette = palette;
+        }
+    }
+
     pub(crate) fn poll_ready(&mut self) -> Result<bool, String> {
         loop {
             match self.results.try_recv() {
                 Ok((generation, result)) if generation == self.generation => {
                     self.pending = false;
-                    self.cached_value = result?.into_value();
+                    self.store_data(result?);
                     return Ok(true);
                 }
                 Ok(_) => continue,
@@ -717,6 +889,7 @@ impl DebouncedSampleBrowser {
             self.last_requested = Some(request);
             self.pending = true;
         }
+        self.refresh_cached_collections();
         Ok(self.cached_value.deep_clone())
     }
 }
@@ -3289,5 +3462,50 @@ mod tests {
             &build_sample_browser_value_from_db(&db, "", &["kick"]).expect("browser"),
         );
         assert_eq!(labels.len(), SAMPLE_BROWSER_MAX_RESULTS);
+    }
+
+    #[test]
+    fn sample_collection_swatches_and_collection_sample_queries_work() {
+        let mut db = SampleDb::open_in_memory().expect("db");
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        let missing = "c".repeat(64);
+        db.insert_sample_with_tags(&h1, Some("Zebra Snare"), &[]).unwrap();
+        db.insert_sample_with_tags(&h2, Some("Alpha Kick"), &[]).unwrap();
+
+        let p1 = format!("samples/{h1}.wav");
+        let p2 = format!("samples/{h2}.wav");
+        let p_missing = format!("samples/{missing}.wav");
+
+        let colors = collection_sample_colors_from(
+            &db,
+            &[(p1.clone(), 3), (p2.clone(), 1), (p_missing.clone(), 5)],
+        );
+        assert_eq!(colors, vec![1, 3], "only existing samples contribute collection tabs");
+
+        let nodes = collection_sample_nodes_from(&db, &[p1.clone(), p2.clone(), p_missing], "");
+        let labels: Vec<&str> = nodes.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels, vec!["Alpha Kick", "Zebra Snare"]);
+
+        let filtered = collection_sample_nodes_from(&db, &[p1.clone(), p2.clone()], "kick");
+        let filtered_labels: Vec<&str> = filtered.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(filtered_labels, vec!["Alpha Kick"]);
+
+        let palette = [[1.0, 0.2, 0.4], [0.2, 0.8, 0.3]];
+        let Value::List(rows) = sample_tree_nodes_to_value_with_colors(
+            &nodes,
+            &palette,
+            |path| (path == p2).then_some(1),
+        ) else {
+            panic!("list");
+        };
+        let Value::Map(first) = &*rows[0].borrow() else { panic!("row 0") };
+        let Value::Map(second) = &*rows[1].borrow() else { panic!("row 1") };
+        assert!(first.contains_key("swatch"), "collected sample shows a color swatch");
+        assert!(!first.contains_key("icon"), "color swatch replaces waveform icon");
+        assert_eq!(first["collection"].borrow().clone(), Value::Number(1.0));
+        assert!(!second.contains_key("swatch"));
+        assert_eq!(second["icon"].borrow().clone(), Value::Keyword("waveform".into()));
+        assert_eq!(second["collection"].borrow().clone(), Value::Number(-1.0));
     }
 }

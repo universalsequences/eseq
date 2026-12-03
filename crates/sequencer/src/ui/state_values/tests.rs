@@ -2178,6 +2178,12 @@ use panel_kinds_seed::*;
             .register_native("seq-set-collection-color", |_args, _ctx| Ok(Value::Nil));
         editor
             .runtime_mut()
+            .register_native("seq-collection-sample-colors", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-collection-samples", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
             .register_native("seq-audio-effect-tree", |_args, _ctx| Ok(test_list(vec![])));
         editor
             .runtime_mut()
@@ -5305,26 +5311,126 @@ use panel_kinds_seed::*;
     }
 
     #[test]
-    fn metal_seq_browser_sample_menu_adds_to_packs_it_lists() {
+    fn metal_seq_browser_sample_menu_opens_pack_palette_and_sets_colored_collection() {
         let mut editor = browser_editor_on_instrument_tab();
+        editor.runtime_mut().register_native("seq-track-palette", |_args, _ctx| {
+            Ok(test_list(vec![
+                eseqlisp::vm::tagged_list("rgb", vec![Value::Number(1.0), Value::Number(0.2), Value::Number(0.4)]),
+                eseqlisp::vm::tagged_list("rgb", vec![Value::Number(1.0), Value::Number(0.6), Value::Number(0.1)]),
+            ]))
+        });
         editor.runtime_mut().register_native("seq-sample-packs", |_args, _ctx| {
             Ok(list_value([
                 map_value([("name", Value::String("training set 1".into())), ("member", Value::Bool(false))]),
                 map_value([("name", Value::String("kit".into())), ("member", Value::Bool(true))]),
             ]))
         });
+        let stored_colors: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, i64>>> =
+            Default::default();
+        let read_colors = stored_colors.clone();
+        editor.runtime_mut().register_native("seq-collection-color", move |args, _ctx| {
+            let key = match args.first() {
+                Some(Value::String(s)) => s.as_str(),
+                _ => "",
+            };
+            Ok(Value::Number(read_colors.borrow().get(key).copied().unwrap_or(-1) as f64))
+        });
+        let write_colors = stored_colors.clone();
+        editor.runtime_mut().register_native("seq-set-collection-color", move |args, _ctx| {
+            let Some(Value::String(key)) = args.first() else { panic!("key") };
+            let Some(Value::Number(color)) = args.get(1) else { panic!("color") };
+            if *color < 0.0 {
+                write_colors.borrow_mut().remove(key);
+            } else {
+                write_colors.borrow_mut().insert(key.clone(), *color as i64);
+            }
+            Ok(Value::Nil)
+        });
+        let sample_colors_store = stored_colors.clone();
+        editor.runtime_mut().register_native("seq-collection-sample-colors", move |_args, _ctx| {
+            let mut colors: Vec<i64> = sample_colors_store
+                .borrow()
+                .iter()
+                .filter_map(|(k, &v)| k.starts_with("sample:").then_some(v))
+                .collect();
+            colors.sort_unstable();
+            colors.dedup();
+            Ok(list_value(colors.into_iter().map(|c| Value::Number(c as f64))))
+        });
+        let sample_rows_store = stored_colors.clone();
+        editor.runtime_mut().register_native("seq-collection-samples", move |args, _ctx| {
+            let Some(Value::Number(color)) = args.first() else { return Ok(test_list(vec![])) };
+            let target = *color as i64;
+            let items: Vec<Value> = sample_rows_store
+                .borrow()
+                .iter()
+                .filter_map(|(k, &v)| {
+                    (v == target).then(|| k.strip_prefix("sample:")).flatten().map(|path| {
+                        map_value([
+                            ("label", Value::String("cut".into())),
+                            ("path", Value::String(path.into())),
+                            ("icon", Value::Keyword("waveform".into())),
+                        ])
+                    })
+                })
+                .collect();
+            Ok(test_list(items))
+        });
+
         let eval = |editor: &mut Editor, src: &str| {
             editor.runtime_mut().eval_str(src).unwrap().unwrap_or(Value::Nil)
         };
         eval(&mut editor, r#"(eseq.browser/open-sample-menu
             (dict :item (dict :label "cut" :path "samples/cut.wav") :at nil))"#);
         assert_eq!(eval(&mut editor, "(let ((m eseq.browser/sample-menu)) m.open)"), Value::Bool(true));
-        assert_eq!(
-            eval(&mut editor, "(let ((m eseq.browser/sample-menu)) (len m.packs))"),
-            Value::Number(2.0)
-        );
+
+        // Context menu has "Add to Sample Pack…" and colored collections, not every pack inline.
+        let menu_widget = eval(&mut editor, "(eseq.browser/sample-context-menu)");
+        let menu_keys = {
+            let mut keys = Vec::new();
+            fn collect_keys(value: &Value, out: &mut Vec<String>) {
+                if let Value::Map(map) = value {
+                    if let Some(cell) = map.get("key") {
+                        if let Value::String(k) = &*cell.borrow() {
+                            out.push(k.clone());
+                        }
+                    }
+                    if let Some(cell) = map.get("children") {
+                        if let Value::List(children) = &*cell.borrow() {
+                            for child in children {
+                                collect_keys(&child.borrow(), out);
+                            }
+                        }
+                    }
+                }
+            }
+            collect_keys(&menu_widget, &mut keys);
+            keys
+        };
+        assert!(menu_keys.iter().any(|k| k == "sample-menu-add-to-pack"));
+        assert!(menu_keys.iter().any(|k| k == "sample-collection-0"));
+        assert!(menu_keys.iter().any(|k| k == "sample-collection-none"));
+        assert!(!menu_keys.iter().any(|k| k.starts_with("sample-menu-add/")));
+        assert!(!menu_keys.iter().any(|k| k.starts_with("sample-menu-remove/")));
+
+        // Choosing "Add to Sample Pack…" opens the command palette set to add-to-sample-pack.
+        eval(&mut editor, "(eseq.browser/open-add-to-sample-pack)");
+        editor.refresh_runtime_side_effects();
+        assert_eq!(eval(&mut editor, "(let ((m eseq.browser/sample-menu)) m.open)"), Value::Bool(false));
+        let frame = editor.palette_frame().expect("command palette open on Sample Pack stage");
+        assert_eq!(frame.badge.as_deref(), Some("Sample Pack"));
+        let labels: Vec<&str> = frame.rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["training set 1", "kit", "New Pack…"]);
+        assert!(!frame.rows[0].checked);
+        assert!(frame.rows[1].checked);
+        assert_eq!(frame.rows[2].icon.as_deref(), Some("plus"));
+
+        // Pressing Enter on the first pack dispatches sample-pack-add for that sample.
+        let key = |code: crossterm::event::KeyCode| {
+            crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+        };
         editor.drain_host_commands();
-        eval(&mut editor, r#"(eseq.browser/sample-pack-command "sample-pack-add" "training set 1")"#);
+        editor.handle_key(key(crossterm::event::KeyCode::Enter));
         let payload = editor.drain_host_commands().into_iter().find_map(|command| match command {
             HostCommand::Custom { name, payload } if name == "sample-pack-add" => Some(payload),
             _ => None,
@@ -5332,7 +5438,63 @@ use panel_kinds_seed::*;
         let Value::Map(map) = payload else { panic!("payload") };
         assert_eq!(map.get("pack").unwrap().borrow().clone(), Value::String("training set 1".into()));
         assert_eq!(map.get("path").unwrap().borrow().clone(), Value::String("samples/cut.wav".into()));
+
+        // Selecting a member pack removes the sample; selecting New Pack… opens sample-pack-new.
+        eval(&mut editor, r#"(eseq.browser/open-sample-menu
+            (dict :item (dict :label "cut" :path "samples/cut.wav") :at nil))"#);
+        eval(&mut editor, "(eseq.browser/open-add-to-sample-pack)");
+        editor.refresh_runtime_side_effects();
+        editor.drain_host_commands();
+        editor.handle_key(key(crossterm::event::KeyCode::Down));
+        editor.handle_key(key(crossterm::event::KeyCode::Enter));
+        let remove_payload = editor.drain_host_commands().into_iter().find_map(|command| match command {
+            HostCommand::Custom { name, payload } if name == "sample-pack-remove" => Some(payload),
+            _ => None,
+        }).expect("remove command");
+        let Value::Map(rmap) = remove_payload else { panic!("remove payload") };
+        assert_eq!(rmap.get("pack").unwrap().borrow().clone(), Value::String("kit".into()));
+        assert_eq!(rmap.get("path").unwrap().borrow().clone(), Value::String("samples/cut.wav".into()));
+
+        eval(&mut editor, r#"(eseq.browser/open-sample-menu
+            (dict :item (dict :label "cut" :path "samples/cut.wav") :at nil))"#);
+        eval(&mut editor, "(eseq.browser/open-add-to-sample-pack)");
+        editor.refresh_runtime_side_effects();
+        editor.drain_host_commands();
+        editor.handle_key(key(crossterm::event::KeyCode::Down));
+        editor.handle_key(key(crossterm::event::KeyCode::Down));
+        editor.handle_key(key(crossterm::event::KeyCode::Enter));
+        let new_payload = editor.drain_host_commands().into_iter().find_map(|command| match command {
+            HostCommand::Custom { name, payload } if name == "sample-pack-new" => Some(payload),
+            _ => None,
+        }).expect("new pack command");
+        let Value::Map(nmap) = new_payload else { panic!("new payload") };
+        assert_eq!(nmap.get("path").unwrap().borrow().clone(), Value::String("samples/cut.wav".into()));
+
+        // Assigning the sample to a colored collection activates that collection tab and lists the sample in it.
+        eval(&mut editor, r#"(eseq.browser/open-sample-menu
+            (dict :item (dict :label "cut" :path "samples/cut.wav") :at nil))"#);
+        eval(&mut editor, "(eseq.browser/set-menu-sample-collection 1)");
         assert_eq!(eval(&mut editor, "(let ((m eseq.browser/sample-menu)) m.open)"), Value::Bool(false));
+        assert_eq!(eval(&mut editor, r#"(eseq.browser/sample-collection "samples/cut.wav")"#), Value::Number(1.0));
+        assert_eq!(eval(&mut editor, "(eseq.browser/collections-in-use)"), test_list(vec![Value::Number(1.0)]));
+        eval(&mut editor, "(eseq.browser/select-collection 1)");
+        editor.refresh_runtime_side_effects();
+        let id = browser_id(&editor);
+        editor.set_active_buffer(id);
+        editor.set_layout_viewport(72, 24);
+        let layout = editor.widget_layout().expect("Collection browser layout");
+        assert_finite_layout_tree(&layout);
+        let section = find_layout_node_by_stable_key_suffix(&layout, "/sound-section-samples")
+            .expect("Samples section header should render in collection tab");
+        assert!(section.rect.width > 0.0 && section.rect.height > 0.0);
+        let tree = find_layout_node_by_stable_key_suffix(&layout, "/collection-samples-tree")
+            .expect("Collected samples tree should render");
+        assert!(tree.rect.width > 0.0 && tree.rect.height > 0.0);
+        let rendered = render_layout_cells(&layout, 72, 24);
+        assert!(
+            rendered.contains("cut"),
+            "collected sample label should be visible in collection tab; rendered:\n{rendered}"
+        );
     }
 
     #[test]
@@ -13445,6 +13607,12 @@ use panel_kinds_seed::*;
         editor
             .runtime_mut()
             .register_native("seq-set-collection-color", |_args, _ctx| Ok(Value::Nil));
+        editor
+            .runtime_mut()
+            .register_native("seq-collection-sample-colors", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-collection-samples", |_args, _ctx| Ok(test_list(vec![])));
         editor
             .runtime_mut()
             .register_native("seq-audio-effect-tree", |_args, _ctx| Ok(test_list(vec![])));

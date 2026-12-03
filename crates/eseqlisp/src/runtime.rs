@@ -1239,6 +1239,11 @@ pub struct CommandChoice {
     pub stands_for_parent: bool,
     /// A `sound-glyph` source key (`:glyph`): the row draws that glyph.
     pub glyph: Option<String>,
+    /// A `button-icon` glyph name (`:icon`): drawn before the label.
+    pub icon: Option<String>,
+    /// Whether this choice shows a checkmark (`:checked true`), independent of
+    /// a single-valued `:current` match (e.g. multi-membership packs).
+    pub checked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4699,7 +4704,14 @@ impl Runtime {
                     Some(Value::String(key)) if !key.is_empty() => Some(key),
                     _ => None,
                 };
-                CommandChoice { label, value, detail, searchable, stands_for_parent, glyph }
+                let icon = match field("icon") {
+                    Some(Value::Keyword(name)) | Some(Value::String(name)) if !name.is_empty() => {
+                        Some(name)
+                    }
+                    _ => None,
+                };
+                let checked = matches!(field("checked"), Some(Value::Bool(true)));
+                CommandChoice { label, value, detail, searchable, stands_for_parent, glyph, icon, checked }
             })
             .collect())
     }

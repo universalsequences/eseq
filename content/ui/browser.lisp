@@ -63,6 +63,15 @@
         sample-menu
         open-sample-menu
         sample-pack-command
+        open-add-to-sample-pack
+        add-to-sample-pack
+        palette-sample-pack-choices
+        sample-collection
+        set-menu-sample-collection
+        sample-context-menu
+        collections-in-use
+        collection-panel
+        select-collection
         activate-sample
         sample-selected-path
         add-selected-rack-layer
@@ -244,14 +253,14 @@
   :state ((open false)
           (at :point :default nil)))
 
-;; A sample row's context menu: the row, and every pack with whether the
-;; sample is in it (`seq-sample-packs`), read when the menu opens.
+;; A sample row's context menu: the row, and the path targeted by the
+;; "Add to Sample Pack" command palette stage when opened from the menu.
 (def-kind sample-menu
   :key ()
   :state ((open false)
           (at :point :default nil)
           (item :any :default nil)
-          (packs :any :default '())))
+          (pack-target "")))
 
 (def-kind preset-menu
   :key ()
@@ -766,6 +775,7 @@
   (let ((path (get item :path)))
     (if path
       (do
+        (set! sample-menu.pack-target "")
         (set! sample-pick.sample path)
         (sync-sample-preview path))
       (status (str (get item :label))))))
@@ -937,12 +947,18 @@
         (toggle-tag name)
         ))))
 
+;; The colored collection a sample is in, as a palette index; -1: none.
+(def sample-collection (path)
+  (if (and path (not (= path "")))
+    (seq-collection-color (str "sample:" path))
+    -1))
+
 (def open-sample-menu (event)
   (let ((item (get event :item)))
     (if (and item (get item :path))
       (do
         (set! sample-menu.item item)
-        (set! sample-menu.packs (seq-sample-packs (get item :path)))
+        (set! sample-menu.pack-target "")
         (open-menu! sample-menu event))
       nil)))
 
@@ -950,24 +966,95 @@
   (set! sample-menu.open false)
   (host-command command (dict :pack pack :path (get sample-menu.item :path))))
 
-;; Add to / Remove from each pack, then New Pack… (eseq.sample-region).
-(def sample-context-menu ()
-  (apply menu-of sample-menu
+(def sample-pack-target-path ()
+  (if (not (= sample-menu.pack-target ""))
+    sample-menu.pack-target
+    (sample-selected-path)))
+
+(def open-add-to-sample-pack ()
+  (let ((item sample-menu.item))
+    (set! sample-menu.open false)
+    (when (and item (get item :path))
+      (set! sample-menu.pack-target (get item :path))
+      (command-palette "eseq.browser/add-to-sample-pack"))))
+
+(def palette-sample-pack-choices ()
+  (let ((path (sample-pack-target-path)))
+    (if (= path "")
+      (list)
+      (append
+        (map (lambda (pack)
+               (let ((name (get pack :name))
+                     (member (get pack :member)))
+                 (if member
+                   (dict :label name
+                         :value (dict :action "remove" :pack name)
+                         :checked true
+                         :detail "In pack")
+                   (dict :label name
+                         :value (dict :action "add" :pack name)))))
+             (seq-sample-packs path))
+        (list (dict :label "New Pack…"
+                    :value (dict :action "new")
+                    :icon :plus))))))
+
+(def add-to-sample-pack (choice)
+  :doc "Add or remove the current sample from a sample pack, or create a new pack."
+  :command "Add to Sample Pack"
+  :icon :folder
+  :prompt "Sample Pack"
+  :choices palette-sample-pack-choices
+  (let ((path (sample-pack-target-path))
+        (action (if (map? choice) (get choice :action) "add"))
+        (pack (if (map? choice) (get choice :pack) choice)))
+    (set! sample-menu.pack-target "")
+    (if (= path "")
+      (status "Choose a sample first")
+      (if (= action "new")
+        (host-command "sample-pack-new" (dict :path path))
+        (if (= action "remove")
+          (host-command "sample-pack-remove" (dict :pack pack :path path))
+          (host-command "sample-pack-add" (dict :pack pack :path path)))))))
+
+;; Move the sample menu's row to collection `color`; -1 takes it out of its own.
+(def set-menu-sample-collection (color)
+  (let ((item sample-menu.item))
+    (set! sample-menu.open false)
+    (when (and item (get item :path))
+      (seq-set-collection-color (str "sample:" (get item :path)) color)
+      (set! browser-view.collections-epoch (+ browser-view.collections-epoch 1)))))
+
+;; Shared colored-collection items for both preset and sample context menus.
+(def collection-menu-items (key-prefix current-color on-pick)
+  (let ((palette (seq-track-palette)))
     (append
-      (map (lambda (pack)
-             (let ((name (get pack :name)))
-               (if (get pack :member)
-                 (menu-item (str "Remove from " name) :key (str "sample-menu-remove/" name)
-                   :on-select (lambda (e) (sample-pack-command "sample-pack-remove" name)))
-                 (menu-item (str "Add to " name) :key (str "sample-menu-add/" name)
-                   :on-select (lambda (e) (sample-pack-command "sample-pack-add" name))))))
-           sample-menu.packs)
+      (each (range 0 (len palette)) |i|
+        (menu-item (nth palette-color-names i)
+          :key (str key-prefix "-" i)
+          :icon :swatch :icon-color (nth palette i)
+          :checked (= current-color i)
+          :on-select (lambda (event) (on-pick i))))
       (list
-        (menu-item "New Pack…" :key "sample-menu-new-pack"
-          :on-select (lambda (e)
-            (do
-              (set! sample-menu.open false)
-              (host-command "sample-pack-new" (dict :path (get sample-menu.item :path))))))))))
+        (menu-separator :key (str key-prefix "-sep"))
+        (menu-item "No Collection" :key (str key-prefix "-none")
+          :on-select (lambda (event) (on-pick -1)))))))
+
+;; Add to Sample Pack… (opens the command palette on `add-to-sample-pack`),
+;; then the colored collections.
+(def sample-context-menu ()
+  (let ((item sample-menu.item))
+    browser-view.collections-epoch
+    (apply menu-of sample-menu
+      (if (and sample-menu.open item)
+        (append
+          (list
+            (menu-item "Add to Sample Pack…" :key "sample-menu-add-to-pack" :icon :folder
+              :on-select (lambda (event) (open-add-to-sample-pack)))
+            (menu-separator :key "sample-menu-pack-sep"))
+          (collection-menu-items "sample-collection"
+            (sample-collection (get item :path))
+            set-menu-sample-collection))
+        (list)))))
 
 (def origin-chip (origin)
   (let ((name (get origin :name))
@@ -1563,10 +1650,12 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
           files
           (filter |p| (string-contains? (string-downcase p.name) search) files))))))
 
-;; The colors some Sound or kit is in, in palette order.
+;; The colors some Sound, kit or sample is in, in palette order.
 (def collections-in-use ()
   browser-view.collections-epoch
-  (let ((used (map preset-collection (append browser.sound-presets browser.kit-presets))))
+  (let ((used (append
+                (map preset-collection (append browser.sound-presets browser.kit-presets))
+                (seq-collection-sample-colors))))
     (filter (lambda (i) (listed? i used)) (range 0 (len (seq-track-palette))))))
 
 ;; Show collection `i`'s tab.
@@ -1574,9 +1663,50 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
   (set! browser-view.collection i)
   (select-tab "collection"))
 
-;; Everything in the shown collection: its kits and Sounds, a section each.
+(def visible-collection-samples ()
+  browser-view.collections-epoch
+  (if (and (= browser-view.tab "collection") (>= browser-view.collection 0))
+    (seq-collection-samples browser-view.collection browser-view.search)
+    (list)))
+
+(def collection-samples-tree (items)
+  (tree :key "collection-samples-tree"
+    :width :fill
+    :background-color :buffer-bg
+    :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
+    :items items
+    :font-size browser-row-font
+    :selected-path (sample-selected-path)
+    :expand-all true
+    :focusable true
+    :drag-type "sample"
+    :on-select (lambda (item) (select-sample item))
+    :on-cursor-change (lambda (item) (select-sample item))
+    :on-activate (lambda (item) (activate-sample item))
+    :on-modified-activate (lambda (item) (modified-activate-sample item))
+    :on-right-click (lambda (event) (open-sample-menu event))))
+
+;; Everything in the shown collection: its kits, Sounds and samples, a section each.
 (def collection-panel ()
-  (sound-library-list "all"))
+  (let ((kits (visible-kits))
+        (sounds (visible-sounds))
+        (samples (visible-collection-samples)))
+    (v-stack :key "collection-panel" :width :fill :gap 0 :flex 1 :shrink 1
+      (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
+        (if (and (= (len kits) 0) (= (len sounds) 0) (= (len samples) 0))
+          (empty-message
+            (if (= browser-view.search "")
+              "Nothing in this collection."
+              "No matching items in this collection."))
+          (scroll :key "collection-tab-scroll" :width :fill :flex 1
+            (v-stack :width :fill :gap 0
+              (if (> (len kits) 0) (sound-section-title "kits" "Kits" (len kits)) (nothing))
+              (if (and (> (len kits) 0) (not (sound-section-folded? "kits"))) (kits-tree kits) (nothing))
+              (if (> (len sounds) 0) (sound-section-title "sounds" "Sounds" (len sounds)) (nothing))
+              (if (and (> (len sounds) 0) (not (sound-section-folded? "sounds"))) (sounds-tree sounds) (nothing))
+              (if (> (len samples) 0) (sound-section-title "samples" "Samples" (len samples)) (nothing))
+              (if (and (> (len samples) 0) (not (sound-section-folded? "samples"))) (collection-samples-tree samples) (nothing))))))
+      (if (> (len samples) 0) (sample-preview-strip) (nothing)))))
 
 (def open-preset-menu (event)
   (let ((item (get event :item)))
@@ -1607,8 +1737,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
               (dict :path (get item :path) :kind (get item :kind) :name text))))))))
 
 (def preset-context-menu ()
-  (let ((item preset-menu.item)
-        (palette (seq-track-palette)))
+  (let ((item preset-menu.item))
     (apply menu-of preset-menu
       (if (and preset-menu.open item)
         (append
@@ -1616,16 +1745,9 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
             (menu-item "Rename…" :key "preset-rename" :icon :pencil
               :on-select (lambda (event) (rename-menu-preset)))
             (menu-separator :key "preset-rename-sep"))
-          (each (range 0 (len palette)) |i|
-            (menu-item (nth palette-color-names i)
-              :key (str "preset-collection-" i)
-              :icon :swatch :icon-color (nth palette i)
-              :checked (= (get item :collection) i)
-              :on-select (lambda (event) (set-menu-preset-collection i))))
-          (list
-            (menu-separator :key "preset-collection-sep")
-            (menu-item "No Collection" :key "preset-collection-none"
-              :on-select (lambda (event) (set-menu-preset-collection -1)))))
+          (collection-menu-items "preset-collection"
+            (get item :collection)
+            set-menu-preset-collection))
         (list)))))
 
 (def visible-sounds ()
@@ -2212,6 +2334,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
               (source-tile (nth sources i)))))))))
 
 (def samples-panel-with-activation (tree-key activation)
+  browser-view.collections-epoch
   (let ((listing (seq-sample-browser browser-view.search sample-pick.tags sample-pick.origins sample-pick.sort)))
     (let ((tags (get listing :tags))
         (origins (get listing :origins))
@@ -2268,7 +2391,6 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
         ;; The preview belongs to the list's selection. The covers have no
         ;; selection, and their room is better spent on covers.
         (if (= sample-pick.view "list") (sample-preview-strip))
-        (sample-context-menu)
         (if (= sample-pick.view "list") (sample-sort-menu-view) (cover-sort-menu-view))))))
 
 (def samples-panel ()
@@ -2295,7 +2417,8 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
         (search-header)
         (samples-panel-with-activation
           "learn-target-samples-tree"
-          (lambda (item) (choose-learn-target item))))
+          (lambda (item) (choose-learn-target item)))
+        (sample-context-menu))
       (box :key "learn-target-row" :width :fill :height 3.2
         :background-color :buffer-bg :corner-radius 8 :padding 0.35
         (h-stack :width :fill :height :fill :gap 0.5 :align :center
@@ -3197,6 +3320,7 @@ then creates the instance and opens its tab."
         (build-widgets)
         (package-context-menu)
         (preset-context-menu)
+        (sample-context-menu)
         (instrument-context-menu))))
 
 ;; Host commands call this after the files behind a tree change. It re-runs

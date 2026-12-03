@@ -849,13 +849,20 @@ impl Editor {
             one_step && self.runtime.definition_header(&command).is_some_and(|header| header.preview.is_some());
         let original = current.clone();
         let mut values = Vec::with_capacity(choices.len());
+        let mut current_entry = None;
         let entries = choices
             .into_iter()
-            .map(|choice| {
+            .enumerate()
+            .map(|(idx, choice)| {
                 let mut entry = PaletteEntry::new(choice.label, String::new(), true);
                 entry.detail = choice.detail;
                 entry.glyph = choice.glyph;
-                entry.checked = current.as_ref() == Some(&choice.value);
+                entry.icon = choice.icon;
+                let is_current = current.as_ref() == Some(&choice.value);
+                if is_current && current_entry.is_none() {
+                    current_entry = Some(idx);
+                }
+                entry.checked = choice.checked || is_current;
                 values.push(choice.value);
                 entry
             })
@@ -877,8 +884,9 @@ impl Editor {
         let kind = StageKind::Choices { command, prompt, picked, picked_labels, values, preview };
         let mut stage = Stage::new(kind, entries);
         stage.refilter(&[]);
-        if let Some(at) =
-            stage.rows.iter().position(|row| matches!(row, Row::Item(entry) if stage.entries[*entry].checked))
+        if let Some(target) = current_entry
+            && let Some(at) =
+                stage.rows.iter().position(|row| matches!(row, Row::Item(entry) if *entry == target))
         {
             stage.selected = at;
             stage.scroll_to_selection(stage.page());
@@ -2227,5 +2235,30 @@ mod tests {
         assert_eq!(editor.palette_frame().unwrap().selected, Some(3), "the highlight follows its value");
         editor.handle_key(key(KeyCode::Enter));
         assert_eq!(ran(&editor), Some(Value::String("three".into())));
+    }
+
+    #[test]
+    fn choices_may_carry_per_row_checked_state_and_icons() {
+        let mut editor = palette_editor();
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(def pal-pack-choices ()
+                     (list (dict :label "Alpha" :value "alpha")
+                           (dict :label "Beta" :value "beta" :checked true :detail "In pack")
+                           (dict :label "New Pack…" :value "new" :icon :plus)))
+                   (def pal-add-pack (pack) :command "Add to Sample Pack" :prompt "Sample Pack"
+                     :choices pal-pack-choices (set! ran pack))"#,
+            )
+            .unwrap();
+        editor.runtime_mut().eval_str(r#"(command-palette "pal-add-pack")"#).unwrap();
+        editor.refresh_runtime_side_effects();
+        let frame = editor.palette_frame().unwrap();
+        assert_eq!(frame.badge.as_deref(), Some("Sample Pack"));
+        assert_eq!(frame.selected, Some(0), "per-row :checked does not hijack initial selection");
+        assert!(!frame.rows[0].checked);
+        assert!(frame.rows[1].checked);
+        assert_eq!(frame.rows[1].detail.as_deref(), Some("In pack"));
+        assert_eq!(frame.rows[2].icon.as_deref(), Some("plus"));
     }
 }

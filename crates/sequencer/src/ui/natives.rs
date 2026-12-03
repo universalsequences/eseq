@@ -6936,6 +6936,30 @@ pub(crate) fn init_runtime(
             _ => Err("seq-set-collection-color expects a key and a color index".to_string()),
         }
     });
+    let sample_db_for_collection_colors = sample_db.clone();
+    runtime.register_native("seq-collection-sample-colors", move |_args, _ctx| {
+        let colors = crate::browser::collection_sample_colors(&sample_db_for_collection_colors);
+        Ok(list_value(colors.into_iter().map(|color| Value::Number(f64::from(color)))))
+    });
+    let sample_db_for_collection_samples = sample_db.clone();
+    runtime.register_native("seq-collection-samples", move |args, _ctx| {
+        let Some(Value::Number(color)) = args.first() else {
+            return Err("seq-collection-samples expects a color index".to_string());
+        };
+        if *color < 0.0 {
+            return Ok(Value::List(vec![]));
+        }
+        let query = match args.get(1) {
+            Some(Value::String(s)) => s.as_str(),
+            _ => "",
+        };
+        let nodes = crate::browser::collection_sample_nodes(
+            &sample_db_for_collection_samples,
+            *color as u8,
+            query,
+        );
+        Ok(crate::browser::sample_tree_nodes_to_value(&nodes))
+    });
     runtime.register_native("seq-audio-effect-tree", move |args, _ctx| {
         let query = match args.first() {
             Some(Value::String(s)) => s.as_str(),
@@ -8171,12 +8195,22 @@ fn document_metal_seq_natives(runtime: &mut Runtime) {
         (
             "seq-collection-color",
             "(seq-collection-color key)",
-            "The track-palette color index of the collection the browser item `key` (\"sound:<path>\", \"kit:<path>\") is in, or -1 for none.",
+            "The track-palette color index of the collection the browser item `key` (\"sound:<path>\", \"kit:<path>\", \"sample:<path>\") is in, or -1 for none.",
         ),
         (
             "seq-set-collection-color",
             "(seq-set-collection-color key color)",
             "Put the browser item `key` in the collection of track-palette color `color` (persisted in collections.json); a negative color takes it out.",
+        ),
+        (
+            "seq-collection-sample-colors",
+            "(seq-collection-sample-colors)",
+            "Track-palette color indices that contain at least one collected sample.",
+        ),
+        (
+            "seq-collection-samples",
+            "(seq-collection-samples color [query])",
+            "Samples assigned to colored collection `color`, filtered by `query`, as sample tree rows.",
         ),
         (
             "seq-audio-effect-tree",

@@ -82,6 +82,8 @@ pub const APP_NATIVES: &[&str] = &[
     "seq-clear-project-lane-override",
     "seq-clear-selection",
     "seq-clone-active-track-pattern",
+    "seq-collection-sample-colors",
+    "seq-collection-samples",
     "seq-copy-selected-effect",
     "seq-delete-active-target",
     "seq-delete-selected-steps",
