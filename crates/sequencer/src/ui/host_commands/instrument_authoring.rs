@@ -885,6 +885,19 @@ pub(super) fn handle(
                             );
                             return;
                         }
+                        let had_staged_ui = session.staged_ui_source.is_some();
+                        if let Some(ui_source) = session.staged_ui_source.as_deref() {
+                            if let Err(error) =
+                                std::fs::write(final_dir.join("ui.lisp"), ui_source)
+                            {
+                                let _ = std::fs::remove_dir_all(&final_dir);
+                                editor_error(
+                                    editor,
+                                    format!("Failed to save finalized instrument UI: {error}"),
+                                );
+                                return;
+                            }
+                        }
                         if let Some((seq_track, seq_slot)) = session.sequencer_target {
                             let trimmed_name = final_name.trim_end_matches('/');
                             if let Err(error) = app.finalize_sequencer_slot_to_saved(
@@ -930,6 +943,10 @@ pub(super) fn handle(
                                 return;
                             }
                         }
+                        if had_staged_ui || crate::custom_ui::session_instrument_ui().is_some() {
+                            crate::custom_ui::set_session_instrument_ui(None);
+                            crate::custom_ui::reload_instrument_panels(editor);
+                        }
 
                         if stay {
                             // Carry on as an edit of the saved instrument. The
@@ -949,6 +966,7 @@ pub(super) fn handle(
                             session.save_path = Some(target_dsp.clone());
                             session.saved_draft_dir = Some(draft_temp_dir.clone());
                             session.persisted_run_mode = session.run_mode;
+                            session.staged_ui_source = None;
                             session.fork_restore = None;
                             // The new instrument's files are this session's
                             // until a project save could pin them (§5.2).
@@ -1267,6 +1285,19 @@ pub(super) fn handle(
                                 editor_error(editor, format!("Failed to save: {e}"));
                                 return;
                             }
+                            let wrote_staged_ui =
+                                if let Some(ui_source) = session.staged_ui_source.as_deref() {
+                                    if let Err(e) = std::fs::write(
+                                        target.source_path.with_file_name("ui.lisp"),
+                                        ui_source,
+                                    ) {
+                                        editor_error(editor, format!("Failed to save custom UI: {e}"));
+                                        return;
+                                    }
+                                    true
+                                } else {
+                                    false
+                                };
                             if session.run_mode != session.persisted_run_mode {
                                 if let Err(error) =
                                     sequencer::lisp_host::save_instrument_run_mode(
@@ -1308,6 +1339,10 @@ pub(super) fn handle(
                                 }
                             }
                             rebase_patcher_after_save(&session.path, &target.source_path);
+                            if wrote_staged_ui || crate::custom_ui::session_instrument_ui().is_some() {
+                                crate::custom_ui::set_session_instrument_ui(None);
+                                crate::custom_ui::reload_instrument_panels(editor);
+                            }
 
                             if stay {
                                 let session = ctx
@@ -1319,6 +1354,7 @@ pub(super) fn handle(
                                     persisted_source: source_to_save.clone(),
                                 };
                                 session.persisted_run_mode = session.run_mode;
+                                session.staged_ui_source = None;
                                 session.working_release =
                                     Some(target.release.unwrap_or(0));
                                 session.project_saved_since_release = false;
@@ -2628,6 +2664,19 @@ pub(super) fn handle(
                                 return;
                             }
                         }
+                        let had_staged_ui = session.staged_ui_source.is_some();
+                        if let Some(ui_source) = session.staged_ui_source.as_deref() {
+                            if let Err(error) =
+                                std::fs::write(final_dir.join("ui.lisp"), ui_source)
+                            {
+                                let _ = std::fs::remove_dir_all(&final_dir);
+                                editor_error(
+                                    editor,
+                                    format!("Failed to save finalized effect UI: {error}"),
+                                );
+                                return;
+                            }
+                        }
                         let (track, slot) = match session.target {
                             EffectEditTarget::Track { track, slot } => (track, slot),
                             EffectEditTarget::Bus { .. } => {
@@ -2649,6 +2698,10 @@ pub(super) fn handle(
                             );
                             return;
                         }
+                        if had_staged_ui || crate::custom_ui::session_audio_fx_ui().is_some() {
+                            crate::custom_ui::set_session_audio_fx_ui(None);
+                            crate::custom_ui::reload_audio_fx_panels(editor);
+                        }
                         if stay {
                             // Carry on editing the saved effect, as the
                             // instrument path does (`save-new-instrument`).
@@ -2666,6 +2719,7 @@ pub(super) fn handle(
                             session.last_valid_source = source.clone();
                             session.name = final_name.clone();
                             session.save_path = Some(final_dsp.clone());
+                            session.staged_ui_source = None;
                             session.fork_restore = None;
                             ctx.sessions.editor_mode = Some("edit-effect".to_string());
                             if let Some(status) =
@@ -2912,6 +2966,17 @@ pub(super) fn handle(
                 editor_error(editor, format!("Failed to save: {e}"));
                 return;
             }
+            let wrote_staged_ui = if let Some(ui_source) = session.staged_ui_source.as_deref() {
+                if let Err(e) =
+                    std::fs::write(session.save_target().with_file_name("ui.lisp"), ui_source)
+                {
+                    editor_error(editor, format!("Failed to save custom UI: {e}"));
+                    return;
+                }
+                true
+            } else {
+                false
+            };
             // Patch surface only — see the instrument twin in `update-instrument`.
             if let Some(layout) = session
                 .last_valid_layout
@@ -2934,11 +2999,16 @@ pub(super) fn handle(
                 }
             }
             rebase_patcher_after_save(&session.path, session.save_target());
+            if wrote_staged_ui || crate::custom_ui::session_audio_fx_ui().is_some() {
+                crate::custom_ui::set_session_audio_fx_ui(None);
+                crate::custom_ui::reload_audio_fx_panels(editor);
+            }
             if stay {
                 let session = ctx.sessions.effect_edit_session.as_mut().expect("session exists");
                 session.mode = EffectEditMode::EditExisting {
                     persisted_source: source_to_save.clone(),
                 };
+                session.staged_ui_source = None;
                 let dirty = session.is_dirty();
                 let title = display_instrument_name(&session.name);
                 if let Some(status) = staged_library_macro_flush_status(&flushed_macros) {
@@ -3503,6 +3573,7 @@ pub(super) fn handle(
                             }
                         }
                         let _ = std::fs::remove_dir_all(temp_dir);
+                        crate::custom_ui::clear_session_audio_fx_ui_and_reload(editor);
                     }
                 }
             }
@@ -3606,6 +3677,7 @@ pub(super) fn handle(
                             }
                         }
                         let _ = std::fs::remove_dir_all(temp_dir);
+                        crate::custom_ui::clear_session_instrument_ui_and_reload(editor);
                     }
                 }
             }
@@ -3702,6 +3774,7 @@ pub(super) fn handle(
                     let _ = std::fs::remove_dir_all(dir);
                 }
                 reset_effect_patcher_state(&session.path);
+                crate::custom_ui::clear_session_audio_fx_ui_and_reload(editor);
                 if let Err(error) = editor
                     .runtime_mut()
                     .eval_str(restore_instrument_patcher_layout_source())
@@ -3741,6 +3814,7 @@ pub(super) fn handle(
                 let _ = std::fs::remove_dir_all(dir);
             }
             reset_instrument_patcher_state(&session.path);
+            crate::custom_ui::clear_session_instrument_ui_and_reload(editor);
             if let Err(error) = editor
                 .runtime_mut()
                 .eval_str(restore_instrument_patcher_layout_source())

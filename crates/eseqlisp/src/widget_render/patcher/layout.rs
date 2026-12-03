@@ -8,8 +8,8 @@ use super::metrics::{
     LAYER_SPACING, NODE_COLUMN_GAP, PORT_EDGE_PADDING_CELLS, VIEW_PADDING_X, VIEW_PADDING_Y,
 };
 use super::model::{
-    CableSegmentInfo, ConnectionKind, NodeKind, Patch, connection_touches_hidden_inline_node,
-    hidden_inline_node_ids,
+    CableSegmentInfo, ConnectionKind, InputPresentation, NodeKind, Patch,
+    connection_touches_hidden_inline_node, hidden_inline_node_ids,
 };
 
 const CROSSING_MIN_ITERATIONS: usize = 6;
@@ -35,7 +35,7 @@ const FEEDBACK_SEGMENT_BOTTOM_PADDING: f32 = 0.9;
 const UPWARD_SEGMENT_EXTRA_RANGE: f32 = 5.4;
 const MAX_AUTO_NODE_WIDTH: f32 = 90.0;
 const PARAM_STACK_MIN_COUNT: usize = 3;
-const PARAM_STACK_VERTICAL_GAP: f32 = 1.1;
+pub(super) const PARAM_STACK_VERTICAL_GAP: f32 = 1.1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkNodeKind {
@@ -86,6 +86,18 @@ pub(super) fn assign_layout(patch: &mut Patch) {
     graph.build_work_graph();
     graph.minimize_crossings();
     graph.assign_coordinates(patch);
+}
+
+/// Route orthogonal segments for every unsegmented visible cable in `patch`,
+/// keeping every existing segmented cable and every node position untouched.
+pub(super) fn route_unsegmented_cables(patch: &mut Patch) {
+    if patch.connections.is_empty() {
+        return;
+    }
+    let Some(graph) = LayoutGraph::new(patch) else {
+        return;
+    };
+    graph.assign_generated_cable_segments(patch);
 }
 
 struct LayoutGraph {
@@ -1063,10 +1075,16 @@ impl LayoutGraph {
             id_to_idx.insert(node.id.as_str(), idx);
         }
 
+        let mut existing_lanes = Vec::<AssignedLane>::new();
         let mut forward_routes = Vec::new();
         let mut generated_segments = Vec::new();
         for (connection_idx, connection) in patch.connections.iter().enumerate() {
-            if connection.segment.is_some() {
+            if let Some(segment) = connection.segment {
+                if segment.is_segmented && connection.presentation == InputPresentation::Cable {
+                    existing_lanes.push(AssignedLane {
+                        row: segment.segment_row,
+                    });
+                }
                 continue;
             }
 
@@ -1125,7 +1143,7 @@ impl LayoutGraph {
                 generated_segments.push((connection_idx, segment_row));
             }
         }
-        generated_segments.extend(self.assign_forward_segment_lanes(forward_routes));
+        generated_segments.extend(self.assign_forward_segment_lanes(forward_routes, existing_lanes));
 
         for (connection_idx, segment_row) in generated_segments {
             patch.connections[connection_idx].segment = Some(CableSegmentInfo {
@@ -1136,7 +1154,11 @@ impl LayoutGraph {
         }
     }
 
-    fn assign_forward_segment_lanes(&self, mut routes: Vec<ForwardRoute>) -> Vec<(usize, f32)> {
+    fn assign_forward_segment_lanes(
+        &self,
+        mut routes: Vec<ForwardRoute>,
+        mut lanes: Vec<AssignedLane>,
+    ) -> Vec<(usize, f32)> {
         routes.sort_by_key(|route| {
             (
                 self.real_nodes[route.source].stable_order,
@@ -1158,7 +1180,6 @@ impl LayoutGraph {
             });
         }
 
-        let mut lanes = Vec::<AssignedLane>::new();
         let mut assignments = Vec::new();
         for group in groups {
             let preferred = source_group_preferred_row(&group.routes);

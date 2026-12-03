@@ -213,6 +213,11 @@ pub(super) fn serve(editor: &mut Editor, action: &LiveAction) -> Result<String, 
         LiveAction::ReadBuffer { buffer, from, to } => super::context::read_buffer(editor, buffer, *from, *to),
         LiveAction::ViewState { buffer } => super::context::view_state(editor, buffer),
         LiveAction::EditDsp { .. } => Err("edit_dsp is served by the pane".to_string()),
+        LiveAction::ReadPatch { buffer } => super::dsp_edit::read_patch(editor, buffer.as_deref()),
+        LiveAction::EditPatch { .. } => Err("edit_patch is served by the pane".to_string()),
+        LiveAction::ReadUi | LiveAction::EditUi { .. } => {
+            Err("UI authoring tools are served by the app".to_string())
+        }
         LiveAction::Project(_) => Err("project tools are served by the app".to_string()),
         LiveAction::DgenValues { buffer, names, track, inputs } => {
             super::context::dgen_values_live(editor, buffer, names, *track, inputs)

@@ -26,7 +26,7 @@ use sequencer::app;
 
 use crate::constants::LIVE_AUDIO_ANALYZER_POLL_INTERVAL;
 
-mod probes;
+pub(crate) mod probes;
 
 use probes::{
     collect_visible_patcher_paths, patcher_probe_sources, resolve_probe_instance, ProbePublisher,

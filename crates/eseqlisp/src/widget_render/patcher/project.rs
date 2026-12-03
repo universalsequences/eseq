@@ -36,12 +36,46 @@ pub(super) struct Projector {
     intent: PatcherIntent,
 }
 
+pub(super) struct FragmentSeed {
+    pub(super) nodes: Vec<PatchNode>,
+    pub(super) symbol_sources: HashMap<String, (String, usize)>,
+    pub(super) unique_param_references: HashMap<String, Option<String>>,
+    pub(super) history_nodes: HashMap<String, String>,
+}
+
 impl Projector {
     pub(super) fn new(
         macro_signatures: HashMap<String, MacroSignature>,
         intent: PatcherIntent,
     ) -> Self {
         Self::new_in_scope(macro_signatures, SourceScopeId::Root, intent)
+    }
+
+    /// Project an incremental DGenLisp fragment against pre-seeded symbols from
+    /// an existing live patch. Seed stub nodes remain in the returned `Patch` so
+    /// inline param detection and inline-sum collapsing see them; the caller
+    /// strips the seed stubs once connections are resolved.
+    pub(super) fn project_fragment(
+        macro_signatures: HashMap<String, MacroSignature>,
+        intent: PatcherIntent,
+        seed: FragmentSeed,
+        exprs: &[Expression],
+    ) -> Patch {
+        let mut projector = Self::new_in_scope(macro_signatures, SourceScopeId::Root, intent);
+        for node in seed.nodes {
+            projector.used_ids.insert(node.id.clone());
+            projector.patch.nodes.push(node);
+        }
+        projector.symbol_sources = seed.symbol_sources;
+        projector.unique_param_references = seed.unique_param_references;
+        projector.history_nodes = seed.history_nodes;
+        projector.index_param_references(exprs);
+        for (idx, expr) in exprs.iter().enumerate() {
+            let form_id = projector.form_id(idx);
+            projector.project_top_level(expr, form_id);
+        }
+        refresh_patch_inline_inputs(&mut projector.patch);
+        projector.patch
     }
 
     fn new_in_scope(

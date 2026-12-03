@@ -20,11 +20,28 @@ pub const READ_BUFFER_TOOL: &str = "read_buffer";
 pub const VIEW_STATE_LIVE_TOOL: &str = "view_state_live";
 pub const DGEN_VALUES_LIVE_TOOL: &str = "dgen_values_live";
 pub const EDIT_DSP_TOOL: &str = "edit_dsp";
+pub const READ_PATCH_TOOL: &str = "read_patch";
+pub const EDIT_PATCH_TOOL: &str = "edit_patch";
+pub const READ_UI_TOOL: &str = "read_ui";
+pub const EDIT_UI_TOOL: &str = "edit_ui";
 
 /// Whether `name` is one of these tools.
 pub fn is_live_tool(name: &str) -> bool {
-    [TRY_TOOL, KEEP_TOOL, LOOK_TOOL, WHAT_DRAWS_LIVE_TOOL, READ_BUFFER_TOOL, VIEW_STATE_LIVE_TOOL, DGEN_VALUES_LIVE_TOOL, EDIT_DSP_TOOL]
-        .contains(&name)
+    [
+        TRY_TOOL,
+        KEEP_TOOL,
+        LOOK_TOOL,
+        WHAT_DRAWS_LIVE_TOOL,
+        READ_BUFFER_TOOL,
+        VIEW_STATE_LIVE_TOOL,
+        DGEN_VALUES_LIVE_TOOL,
+        EDIT_DSP_TOOL,
+        READ_PATCH_TOOL,
+        EDIT_PATCH_TOOL,
+        READ_UI_TOOL,
+        EDIT_UI_TOOL,
+    ]
+    .contains(&name)
 }
 
 /// What a live call asks the app to do.
@@ -50,6 +67,19 @@ pub enum LiveAction {
     /// user's code buffer `buffer` (a new name after `after`, else before the
     /// outputs), then compile it as the editor's Eval does.
     EditDsp { buffer: String, form: String, after: Option<String> },
+    /// Read the user's open patcher (including unsaved edits) as canonical
+    /// DGenLisp plus unwired boxes and view metadata.
+    ReadPatch { buffer: Option<String> },
+    /// Apply a DGenLisp-first incremental edit to the user's open patcher as
+    /// one Cmd+Z-undoable step, then trigger a preview compile.
+    EditPatch { buffer: Option<String>, forms: String, remove: Vec<String> },
+    /// Read the custom UI state (`ui.lisp`, live DSP params, and live DSP
+    /// `(probe …)` taps) for the currently open instrument or audio effect
+    /// editor session.
+    ReadUi,
+    /// Stage and live-reload a custom `ui.lisp` for the currently open
+    /// instrument or audio effect editor session (or revert staged UI edits).
+    EditUi { ui_source: Option<String>, revert: bool },
     /// Read or change the user's project (see [`ProjectAction`]).
     Project(ProjectAction),
 }
@@ -186,7 +216,114 @@ impl LiveRequest {
 
 /// The live tools' Messages API definitions.
 pub fn tools() -> Vec<Value> {
-    vec![try_tool(), keep_tool(), look_tool(), what_draws_live_tool(), read_buffer_tool(), view_state_live_tool(), dgen_values_live_tool(), edit_dsp_tool()]
+    vec![
+        try_tool(),
+        keep_tool(),
+        look_tool(),
+        what_draws_live_tool(),
+        read_buffer_tool(),
+        view_state_live_tool(),
+        dgen_values_live_tool(),
+        edit_dsp_tool(),
+        read_patch_tool(),
+        edit_patch_tool(),
+        read_ui_tool(),
+        edit_ui_tool(),
+    ]
+}
+
+fn read_ui_tool() -> Value {
+    json!({
+        "name": READ_UI_TOOL,
+        "description": "Read the custom UI (`ui.lisp`) state for the currently open instrument or \
+            audio effect editor session — whether it is unsaved/staged, on disk, or currently \
+            auto-generated — along with every live compiled DSP parameter (name, range, default, \
+            unit, options) and every live DSP `(probe … @id \"…\")` tap available for `probe-view` \
+            visualizations. Always call this before `edit_ui`. Changes nothing.",
+        "input_schema": {
+            "type": "object",
+            "properties": {}
+        }
+    })
+}
+
+fn edit_ui_tool() -> Value {
+    json!({
+        "name": EDIT_UI_TOOL,
+        "description": "Author or update the custom `ui.lisp` panel for the currently open \
+            instrument or audio effect editor session and live-reload it in `*fx*` immediately — \
+            unsaved until the user clicks Save (Cancel/Close discards it; pass `revert: true` to \
+            discard staged UI changes now). Always call `read_ui` first so every param name and \
+            `:probe` id matches the live DSP. For instruments write `(defsynth-ui …)`; for audio \
+            effects write `(defeffect-ui …)`. Use module-qualified helpers \
+            (`eseq.effects.custom-ui-lego/…`, `eseq.effects.custom-ui-runtime/…`) or custom local \
+            helper `def`s with `box`/`h-stack`/`v-stack`/`label`, and `probe-view` bound to \
+            `(eseq.effects.custom-ui-runtime/custom-ui-current-source)` for live scopes, meters, \
+            numeric readouts, and spectrograms. To visualize an internal signal that has no probe \
+            yet, add `(probe sig @id \"name\" @view scope|number|spectrogram)` in the DSP via \
+            `edit_patch`/`edit_dsp` first. Validates structure, params, probe ids, and live \
+            compile/render (rolling back cleanly on error). After `edit_ui` succeeds, call `look` \
+            with buffer `\"*fx*\"` to visually inspect your rendered panel and polish layout/spacing.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "ui_source": {"type": "string", "description": "Full `ui.lisp` source containing optional local helper `def`s and exactly one `(defsynth-ui …)` (instrument) or `(defeffect-ui …)` (effect) form"},
+                "revert": {"type": "boolean", "description": "Set true to discard any unsaved staged custom UI and restore the saved `ui.lisp` (or auto-generated panel)"}
+            }
+        }
+    })
+}
+
+fn read_patch_tool() -> Value {
+    json!({
+        "name": READ_PATCH_TOOL,
+        "description": "Read the user's open patch editor (Patch surface) as canonical DGenLisp — \
+            unsaved edits included, even when `*patcher-emitted:…*` is not open. Shows all local \
+            `defmacro` subpatches, the root graph (where binding/outlet names match the live boxes), \
+            multi-output box ids, any unwired boxes sitting on the canvas, comments, and the active \
+            view/selection. Call this before `edit_patch` or when explaining an open patch. It \
+            changes nothing.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "buffer": {"type": "string", "description": "Optional patcher buffer name, e.g. `*instrument-patcher:new-instrument*`; omit to read the visible patcher"}
+            }
+        }
+    })
+}
+
+fn edit_patch_tool() -> Value {
+    json!({
+        "name": EDIT_PATCH_TOOL,
+        "description": "Edit the user's open patch on the Patch surface by writing DGenLisp forms \
+            — no manual coordinates or low-level graph ops needed. Always call `read_patch` first. \
+            KEEP THE ROOT CANVAS CLEAN: treat the root canvas like a modular synth, NOT a raw AST. \
+            Any DSP logic taking more than 3-4 boxes (oscillators, phase distortion, waveshapers, \
+            custom filters, FM cores, multi-step math) MUST be encapsulated into a named \
+            `(defmacro name (params…) body…)` so only 1 clean macro box lands on the root canvas! \
+            Keep loose root boxes for high-level structure (params, `adsr`, `svf`, `*`, macro \
+            instances). Put `(mod p)` in slot >= 1 of binary/variadic ops (e.g. `(+ env (mod pd))`, \
+            not `(+ (mod pd) env)`) so it renders inline as `pd~` instead of spawning a `mod` box. \
+            New `(param …)`, `(def …)`, `(make-history …)`, and `(out …)` forms project into real \
+            patch boxes wired to any existing box whose binding or outlet name they reference, \
+            auto-laid-out with orthogonal cables in collision-free space without moving existing \
+            boxes, cable ties, or comments. Re-defining an existing binding (`(def mul-1 …)`, \
+            `(param cutoff …)`, `(out sig 1)`, `(write-history fb …)`) updates that box in-place. \
+            A new `(defmacro name …)` creates a local subpatch (and drops a loose box on open \
+            canvas space if nothing in `forms` calls it — great for giving the user modules to \
+            patch manually); an existing `(defmacro name …)` updates that subpatch in-place. Use \
+            `remove` to delete boxes by binding name or box id. Everything lands as one \
+            Cmd+Z-undoable step, unsaved, and compiles a live preview; fix any compile error before \
+            replying. Rejects unprojectable forms (`let`, `if`, `lambda`, `do`).",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "buffer": {"type": "string", "description": "Optional patcher buffer name; omit to edit the visible patcher"},
+                "forms": {"type": "string", "description": "One or more top-level DGenLisp forms (`param`, `def`, `make-history`, `write-history`, `out`, `defmacro`, `use-defmacro`)"},
+                "remove": {"type": "array", "items": {"type": "string"}, "description": "Optional existing box ids or binding names to delete"}
+            }
+        }
+    })
 }
 
 fn edit_dsp_tool() -> Value {
@@ -367,6 +504,27 @@ pub(super) fn call(queue: &Mutex<Vec<LiveRequest>>, cancel: &AtomicBool, name: &
             (Some(buffer), Some(form)) => LiveAction::EditDsp { buffer, form, after: text("after") },
             _ => return ToolResult::error("`buffer` and `form` are required"),
         },
+        READ_PATCH_TOOL => LiveAction::ReadPatch { buffer: text("buffer") },
+        EDIT_PATCH_TOOL => {
+            let forms = input["forms"].as_str().unwrap_or_default().to_string();
+            let remove: Vec<String> = input["remove"]
+                .as_array()
+                .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            if forms.trim().is_empty() && remove.is_empty() {
+                return ToolResult::error("`forms` and/or `remove` is required");
+            }
+            LiveAction::EditPatch { buffer: text("buffer"), forms, remove }
+        }
+        READ_UI_TOOL => LiveAction::ReadUi,
+        EDIT_UI_TOOL => {
+            let revert = input["revert"].as_bool().unwrap_or(false);
+            let ui_source = text("ui_source");
+            if !revert && ui_source.is_none() {
+                return ToolResult::error("`ui_source` is required unless `revert` is true");
+            }
+            LiveAction::EditUi { ui_source, revert }
+        }
         DGEN_VALUES_LIVE_TOOL => match text("buffer") {
             Some(buffer) => {
                 let names = input["names"]
@@ -498,5 +656,112 @@ mod tests {
         let result = wait(&answer, &state, &AtomicBool::new(false), Duration::ZERO, Duration::from_secs(30));
         assert_eq!(result.text(), "The app did not answer; it may be busy. Try again.");
         assert!(request.abandoned());
+    }
+
+    #[test]
+    fn read_patch_and_edit_patch_are_live_tools_with_expected_payloads() {
+        assert!(is_live_tool(READ_PATCH_TOOL));
+        assert!(is_live_tool(EDIT_PATCH_TOOL));
+        assert!(tools().iter().any(|t| t["name"] == READ_PATCH_TOOL));
+        assert!(tools().iter().any(|t| t["name"] == EDIT_PATCH_TOOL));
+
+        let queue = std::sync::Arc::new(Mutex::new(Vec::<LiveRequest>::new()));
+        // Empty edit_patch (no forms and no remove) fails before queuing.
+        let empty = call(&queue, &AtomicBool::new(false), EDIT_PATCH_TOOL, &json!({}));
+        assert!(empty.is_error);
+
+        let app = {
+            let queue = std::sync::Arc::clone(&queue);
+            std::thread::spawn(move || loop {
+                if let Some(request) = lock(&queue).pop() {
+                    let LiveAction::EditPatch { buffer, forms, remove } = &request.action else {
+                        panic!("expected EditPatch");
+                    };
+                    assert_eq!(buffer.as_deref(), Some("*instrument-patcher:test*"));
+                    assert_eq!(forms, "(def y (* x 2))");
+                    assert_eq!(remove, &vec!["old".to_string()]);
+                    request.reply(Ok("ok".into()));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            })
+        };
+        let result = call(
+            &queue,
+            &AtomicBool::new(false),
+            EDIT_PATCH_TOOL,
+            &json!({
+                "buffer": "*instrument-patcher:test*",
+                "forms": "(def y (* x 2))",
+                "remove": ["old"]
+            }),
+        );
+        app.join().unwrap();
+        assert!(!result.is_error);
+        assert_eq!(result.text(), "ok");
+    }
+
+    #[test]
+    fn read_ui_and_edit_ui_are_live_tools_with_expected_payloads() {
+        assert!(is_live_tool(READ_UI_TOOL));
+        assert!(is_live_tool(EDIT_UI_TOOL));
+        assert!(tools().iter().any(|t| t["name"] == READ_UI_TOOL));
+        assert!(tools().iter().any(|t| t["name"] == EDIT_UI_TOOL));
+
+        let queue = std::sync::Arc::new(Mutex::new(Vec::<LiveRequest>::new()));
+        // Empty edit_ui (no ui_source and revert != true) fails before queuing.
+        let empty = call(&queue, &AtomicBool::new(false), EDIT_UI_TOOL, &json!({}));
+        assert!(empty.is_error);
+
+        let app = {
+            let queue = std::sync::Arc::clone(&queue);
+            std::thread::spawn(move || loop {
+                if let Some(request) = lock(&queue).pop() {
+                    let LiveAction::EditUi { ui_source, revert } = &request.action else {
+                        panic!("expected EditUi");
+                    };
+                    assert_eq!(ui_source.as_deref(), Some("(defsynth-ui (label \"hi\"))"));
+                    assert!(!revert);
+                    request.reply(Ok("live".into()));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            })
+        };
+        let result = call(
+            &queue,
+            &AtomicBool::new(false),
+            EDIT_UI_TOOL,
+            &json!({ "ui_source": "(defsynth-ui (label \"hi\"))" }),
+        );
+        app.join().unwrap();
+        assert!(!result.is_error);
+        assert_eq!(result.text(), "live");
+
+        // revert: true succeeds without ui_source.
+        let app = {
+            let queue = std::sync::Arc::clone(&queue);
+            std::thread::spawn(move || loop {
+                if let Some(request) = lock(&queue).pop() {
+                    let LiveAction::EditUi { ui_source, revert } = &request.action else {
+                        panic!("expected EditUi revert");
+                    };
+                    assert!(ui_source.is_none());
+                    assert!(*revert);
+                    request.reply(Ok("reverted".into()));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            })
+        };
+        let result = call(
+            &queue,
+            &AtomicBool::new(false),
+            EDIT_UI_TOOL,
+            &json!({ "revert": true }),
+        );
+        app.join().unwrap();
+        assert!(!result.is_error);
+        assert_eq!(result.text(), "reverted");
     }
 }

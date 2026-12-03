@@ -1817,6 +1817,7 @@ pub(crate) fn run_event_loop(
                             editor.remove_buffer_by_name(&buf_name);
                         }
                         sessions.editor_mode = None;
+                        crate::custom_ui::clear_session_instrument_ui_and_reload(&mut editor);
                         let rt = editor.runtime_mut();
                         present_editor_closed(rt);
                         rt.run_reactive_cycle();
@@ -1918,6 +1919,7 @@ pub(crate) fn run_event_loop(
                                 editor.remove_buffer_by_name(&buf_name);
                             }
                             sessions.editor_mode = None;
+                            crate::custom_ui::clear_session_audio_fx_ui_and_reload(&mut editor);
                             let rt = editor.runtime_mut();
                             present_editor_closed(rt);
                             if let EffectEditTarget::Bus { .. } = session.target {

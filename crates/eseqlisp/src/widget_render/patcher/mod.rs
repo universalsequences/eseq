@@ -1,3 +1,4 @@
+mod agent_edit;
 mod alignment;
 mod comment;
 mod assets;
@@ -46,6 +47,9 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use crate::defmacro_library::{DefmacroLibrary, DefmacroPackage};
 use crate::ui::platform::has_primary_shortcut_modifier;
 
+pub use agent_edit::{
+    AgentPatchEditReport, edit_live_patch_for_agent, read_live_patch_for_agent,
+};
 pub use assets::{
     PatcherAssetSidebarEntry, asset_sidebar_entries, register_asset_source_root, set_asset_roots,
 };
@@ -242,7 +246,7 @@ fn parse_source_with_default_library(source: &str, intent: PatcherIntent) -> Res
 /// inlet, and projecting it literally puts a `+` box nobody drew on the
 /// canvas. An authored inline `+` collapses the same way (deliberately — the
 /// cables read cleaner); a named `(def sum (+ …))` keeps its node.
-fn collapse_inline_sums(patch: &mut Patch) {
+pub(super) fn collapse_inline_sums(patch: &mut Patch) {
     loop {
         let candidate = patch.nodes.iter().find_map(|node| {
             let anonymous = matches!(
@@ -315,7 +319,7 @@ fn project_for_promotion(source: &str, intent: PatcherIntent) -> Result<Patch, S
     Ok(patch)
 }
 
-fn patch_is_fully_projectable(patch: &Patch) -> bool {
+pub(super) fn patch_is_fully_projectable(patch: &Patch) -> bool {
     patch.diagnostics.is_empty()
         && !patch
             .nodes
@@ -3350,7 +3354,7 @@ pub fn macro_library_sidebar_entries() -> Vec<MacroLibrarySidebarEntry> {
         .collect()
 }
 
-fn cached_defmacro_library(root: &Path) -> (u64, std::sync::Arc<DefmacroLibrary>) {
+pub(super) fn cached_defmacro_library(root: &Path) -> (u64, std::sync::Arc<DefmacroLibrary>) {
     DEFMACRO_LIBRARY_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let fingerprint = defmacro_library_fingerprint(root);
@@ -4496,7 +4500,7 @@ fn patcher_writeback_payload(node: &LayoutNode) -> Value {
     }
 }
 
-fn patcher_intent_from_props(props: &HashMap<String, Value>) -> PatcherIntent {
+pub(super) fn patcher_intent_from_props(props: &HashMap<String, Value>) -> PatcherIntent {
     match props.get("intent") {
         Some(Value::Keyword(value)) | Some(Value::String(value)) if value == "effect" => {
             PatcherIntent::Effect

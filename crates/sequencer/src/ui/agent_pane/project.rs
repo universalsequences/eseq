@@ -43,10 +43,16 @@ pub(crate) fn serve_parked(app: &mut app::App, editor: &mut Editor, ctx: &mut Lo
     let requests = PARKED.with(|parked| std::mem::take(&mut *parked.borrow_mut()));
     for request in requests {
         let result = match &request.action {
-            sequencer::agent::harness::LiveAction::Project(action) => serve(app, editor, ctx, action),
+            sequencer::agent::harness::LiveAction::Project(action) => {
+                serve(app, editor, ctx, action).map(|value| value.to_string())
+            }
+            sequencer::agent::harness::LiveAction::ReadUi => super::ui_edit::read_ui(app, ctx),
+            sequencer::agent::harness::LiveAction::EditUi { ui_source, revert } => {
+                super::ui_edit::edit_ui(app, editor, ctx, ui_source.as_deref(), *revert)
+            }
             _ => Err("not a project request".to_string()),
         };
-        request.reply(result.map(|value| value.to_string()));
+        request.reply(result);
     }
 }
 

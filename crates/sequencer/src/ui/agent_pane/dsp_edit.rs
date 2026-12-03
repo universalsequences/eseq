@@ -30,6 +30,92 @@ thread_local! {
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
 }
 
+/// Read the live open patch editor (Patch surface) as canonical DGenLisp plus
+/// unwired boxes and view metadata.
+pub(super) fn read_patch(editor: &Editor, buffer: Option<&str>) -> Result<String, String> {
+    let Some((_path, node)) = editor.find_visible_patcher_node(buffer) else {
+        let shown = crate::presented::presented(|p| p.editor.get().clone());
+        if shown.surface == "code" && !shown.buffer.is_empty() {
+            return Err(format!(
+                "The editor is currently on the Code surface ({}); use `read_buffer` for code buffers.",
+                shown.buffer
+            ));
+        }
+        return Err(match buffer {
+            Some(name) => format!("No visible patch editor in buffer {name}."),
+            None => "No patch editor is currently visible.".to_string(),
+        });
+    };
+    eseqlisp::widget_render::patcher::read_live_patch_for_agent(&node)
+}
+
+/// Apply a DGenLisp-first incremental edit to the open patch editor, trigger
+/// its live preview compile, and hold `request` until the compile reports.
+pub(super) fn start_patch(
+    editor: &mut Editor,
+    request: LiveRequest,
+    buffer: Option<&str>,
+    forms: &str,
+    remove: &[String],
+) {
+    let Some((path, node)) = editor.find_visible_patcher_node(buffer) else {
+        let shown = crate::presented::presented(|p| p.editor.get().clone());
+        let why = if shown.surface == "code" && !shown.buffer.is_empty() {
+            format!(
+                "The editor is currently on the Code surface ({}); use `edit_dsp` for code buffers.",
+                shown.buffer
+            )
+        } else if let Some(name) = buffer {
+            format!("No visible patch editor in buffer {name}.")
+        } else {
+            "No patch editor is currently visible.".to_string()
+        };
+        return request.reply(Err(why));
+    };
+    let report = match eseqlisp::widget_render::patcher::edit_live_patch_for_agent(&node, forms, remove) {
+        Ok(report) => report,
+        Err(why) => return request.reply(Err(why)),
+    };
+    let prev_error = crate::presented::presented(|p| p.editor.get().error.clone());
+    let triggered = editor.notify_patcher_semantic_change(&path);
+    editor.runtime_mut().invalidate_layout_deferred();
+    editor.refresh_runtime_side_effects();
+    let shown_buf = buffer
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::presented::presented(|p| p.editor.get().buffer.clone()));
+    if !shown_buf.is_empty() {
+        editor.refresh_visible_layouts_for_buffer_named(&shown_buf);
+    }
+    editor.mark_needs_redraw();
+    if !triggered {
+        return request.reply(Ok(format!(
+            "{} No preview compile started.",
+            report.summary
+        )));
+    }
+    let now_error = crate::presented::presented(|p| p.editor.get().error.clone());
+    if !now_error.is_empty() && now_error != COMPILING && now_error != prev_error {
+        return request.reply(Ok(format!(
+            "{} It did not compile, so the last good version still plays:\n{now_error}",
+            report.summary
+        )));
+    }
+    let previous = PENDING.with(|pending| {
+        pending.borrow_mut().replace(Pending {
+            request,
+            done: report.summary,
+            frames: 0,
+            started: now_error == COMPILING,
+        })
+    });
+    if let Some(previous) = previous {
+        previous.request.reply(Ok(format!(
+            "{} A later edit started its own compile.",
+            previous.done
+        )));
+    }
+}
+
 /// Make the edit and, when `buffer` is the open editor's code, start its
 /// compile and hold `request` until it reports; else answer now.
 pub(super) fn start(editor: &mut Editor, request: LiveRequest, buffer: &str, form: &str, after: Option<&str>) {

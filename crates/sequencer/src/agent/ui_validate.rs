@@ -23,8 +23,24 @@ pub fn check_ui_structure(
     manifest: &DGenManifest,
     kind: super::verify::ArtifactKind,
 ) -> Result<(), String> {
+    check_ui_structure_with_params(
+        ui_source,
+        manifest.params.iter().map(|param| param.name.as_str()),
+        kind,
+    )
+}
+
+/// Same structural check as [`check_ui_structure`], taking an explicit set of
+/// valid DSP parameter names (for live edit sessions whose descriptor is
+/// already loaded without re-compiling a manifest).
+pub fn check_ui_structure_with_params<'a>(
+    ui_source: &str,
+    valid_params: impl IntoIterator<Item = &'a str>,
+    kind: super::verify::ArtifactKind,
+) -> Result<(), String> {
     let exprs = parse_ui(ui_source)?;
-    check_structure(&exprs, manifest, UiRoot::from_kind(kind))?;
+    let valid_params: BTreeSet<&str> = valid_params.into_iter().collect();
+    check_structure_with_params(&exprs, &valid_params, UiRoot::from_kind(kind))?;
     reject_pre_module_spellings(ui_source)
 }
 
@@ -102,6 +118,19 @@ fn check_structure(
     manifest: &DGenManifest,
     root: UiRoot,
 ) -> Result<(), String> {
+    let valid_params = manifest
+        .params
+        .iter()
+        .map(|param| param.name.as_str())
+        .collect::<BTreeSet<_>>();
+    check_structure_with_params(exprs, &valid_params, root)
+}
+
+fn check_structure_with_params(
+    exprs: &[Expression],
+    valid_params: &BTreeSet<&str>,
+    root: UiRoot,
+) -> Result<(), String> {
     let mut root_count = 0;
     let mut referenced_params = BTreeSet::new();
     for expr in exprs {
@@ -120,12 +149,6 @@ fn check_structure(
             root.form_name()
         ));
     }
-
-    let valid_params = manifest
-        .params
-        .iter()
-        .map(|param| param.name.as_str())
-        .collect::<BTreeSet<_>>();
 
     if referenced_params.iter().any(|name| name.trim().is_empty()) {
         return Err(
@@ -146,7 +169,8 @@ fn check_structure(
             "ui.lisp references unknown parameter(s): {}. Valid DSP params: {}",
             unknown.join(", "),
             valid_params
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|name| !name.starts_with("__"))
                 .collect::<Vec<_>>()
                 .join(", ")

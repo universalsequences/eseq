@@ -14,6 +14,7 @@ pub(crate) use context::{dgen_values, view_state, HostView};
 mod live_view;
 pub(crate) mod project;
 mod tried;
+mod ui_edit;
 
 use std::sync::OnceLock;
 
@@ -872,13 +873,23 @@ pub(crate) fn publish(editor: &mut Editor, mut backend: Option<&mut crate::AppBa
     let requests = session.take_live_requests();
     let served = !requests.is_empty();
     for request in requests.into_iter().filter(|request| !request.abandoned()) {
-        if matches!(request.action, sequencer::agent::harness::LiveAction::Project(_)) {
+        if matches!(
+            request.action,
+            sequencer::agent::harness::LiveAction::Project(_)
+                | sequencer::agent::harness::LiveAction::ReadUi
+                | sequencer::agent::harness::LiveAction::EditUi { .. }
+        ) {
             project::park(editor, request);
             continue;
         }
         if let sequencer::agent::harness::LiveAction::EditDsp { buffer, form, after } = &request.action {
             let (buffer, form, after) = (buffer.clone(), form.clone(), after.clone());
             dsp_edit::start(editor, request, &buffer, &form, after.as_deref());
+            continue;
+        }
+        if let sequencer::agent::harness::LiveAction::EditPatch { buffer, forms, remove } = &request.action {
+            let (buffer, forms, remove) = (buffer.clone(), forms.clone(), remove.clone());
+            dsp_edit::start_patch(editor, request, buffer.as_deref(), &forms, &remove);
             continue;
         }
         #[cfg(target_os = "macos")]

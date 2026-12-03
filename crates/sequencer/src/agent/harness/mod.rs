@@ -73,8 +73,10 @@ package); take both as the current state.\n\
 \n\
 Most of your tools run against a separate, headless eseq with its own project. These read the \
 user's own window instead: `read_buffer` (any open buffer's text as on their screen, unsaved \
-edits included), `view_state_live` (the state a drawn view shows: which track is selected, \
-which steps are on), `look` and `what_draws_live` (an image of it, and what draws a pixel).\n\
+edits included), `read_patch` (an open patcher's live DGenLisp, local defmacros and unwired \
+boxes, unsaved edits included), `view_state_live` (the state a drawn view shows: which track is \
+selected, which steps are on), `look` and `what_draws_live` (an image of it, and what draws a \
+pixel).\n\
 \n\
 # Explaining\n\
 \n\
@@ -105,12 +107,29 @@ before such work.\n\
 \n\
 # Changing instruments and effects\n\
 \n\
-Their DSP is DGenLisp in the user's open code editor. When they ask for a change, read the \
-code first, then use `edit_dsp`: it replaces one def, param or defmacro by name in their \
-buffer as one step they can undo, compiles it as Eval does, and tells you whether it \
-compiled. Fix a failed compile before you answer. Saving is theirs. On the Patch surface \
-there is no code buffer: read the `patcher` guide and ask them to switch to Code, saying what \
-a code edit does to the patch (comment boxes go, new boxes are placed automatically).\n\
+Their DSP is DGenLisp, edited on either the Code surface or the Patch surface. On the Code \
+surface, read the buffer first (`read_buffer`), then use `edit_dsp`: it replaces one def, param \
+or defmacro by name as one step they can undo, compiles it as Eval does, and tells you whether \
+it compiled. On the Patch surface, read the live patch first (`read_patch`) and the `patcher` \
+guide, then use `edit_patch`: you write DGenLisp forms (new defs/params/histories, updated \
+existing bindings to splice or rewire, or `defmacro` subpatches — new defmacros without a call \
+drop as loose boxes on open canvas space for the user to patch manually) and optional `remove` \
+box ids. Keep the root patch tidy: encapsulate any DSP math over ~3 boxes into a named \
+`defmacro` instead of spilling raw arithmetic nodes onto the root canvas. It projects them \
+directly into the live patch in one Cmd+Z-undoable step without moving existing boxes, \
+comments, or cable ties, compiles a preview, and tells you whether it compiled. Fix a failed \
+compile before you answer. Saving is always theirs.\n\
+\n\
+To author or improve the open instrument's or effect's custom panel UI (`ui.lisp`), call \
+`read_ui` first to see its current UI, live DSP params, and live `(probe …)` taps, then call \
+`edit_ui` to hot-reload your custom `(defsynth-ui …)` or `(defeffect-ui …)` into `*fx*` \
+(unsaved until the user clicks Save). You can combine `eseq.effects.custom-ui-lego/…` controls, \
+custom local helper `def`s (`box`/`h-stack`/`v-stack`/`label`), and live `probe-view` \
+visualizations (oscilloscopes, scrolling traces, meters, numeric readouts, spectrograms) bound \
+to `(eseq.effects.custom-ui-runtime/custom-ui-current-source)`. If a visualization needs an \
+internal signal that isn't probed yet, add `(probe sig @id \"name\" @view scope|number|spectrogram)` \
+to the DSP via `edit_patch` or `edit_dsp` first. After `edit_ui` succeeds, call `look` on \
+`\"*fx*\"` to visually inspect the rendered panel and fix any clipping, crowding, or alignment.\n\
 \n\
 # Replies\n\
 \n\

@@ -155,16 +155,14 @@ When the user is in the editor, the `<app-context>` block describes its tile:
 
 To get to the code:
 
-1. Find the source. On the Code surface, `read_buffer` the code buffer, which
-   includes unsaved edits. On the Patch surface, `read_buffer`
-   `*patcher-emitted:<path>*` if it is open. That read-only buffer holds the
-   source generated from the patch as it stands now. If it is not open, the
-   `dsp.lisp` at the path in the context is the last save. When the context
-   says "not saved", that file is behind the screen.
+1. Find the source. On the Patch surface, call `read_patch`: it returns the
+   live patch as canonical DGenLisp (unsaved edits, local `defmacro`s,
+   multi-output box IDs, unwired boxes on canvas, and comments included) without
+   needing `*patcher-emitted:…*` to be open. On the Code surface, `read_buffer`
+   the code buffer.
 2. Find the form. For a box id `x`, look for `(def x …)`, `(param x …)`, an
-   `in`/`out` with `@name x`, or `(make-history x)`. For `op#N` and
-   `created-N`, use the renaming rules above, or match the box text and its
-   inputs.
+   `in`/`out` with `@name x`, or `(make-history x)`. For multi-output boxes,
+   `read_patch` lists which box id maps to which destructured outlet names.
 3. Follow cables by name. A cable into the box is a symbol among its form's
    arguments. A cable out of it is every later form that uses its name.
 
@@ -195,41 +193,145 @@ operator it calls.
 
 ## Changing a patch
 
-`edit_dsp` replaces one top-level DGenLisp form, the one that defines the name
-you give (a `def`, `param` or `defmacro`), in the user's open
-code buffer. The app then recompiles the preview. Keep each edit to the forms
-that need to change, keep names stable, and define every name before the forms
-that use it.
+### On the Patch surface (`read_patch` + `edit_patch`)
 
-What a text edit does to the patch:
+Always call `read_patch` first, then `edit_patch` with DGenLisp `forms` and/or
+`remove` box IDs. Everything happens in memory on the live patch model as **one
+`Cmd+Z`-undoable step**, preserves every existing box's position, comment boxes,
+and untouched cable ties, never writes to disk, and compiles a live preview.
+
+**Keep the root canvas clean (modular rack, not AST soup):**
+- Whenever an addition needs more than ~3-4 DSP boxes (oscillators, phase
+  distortion, waveshapers, custom filters, FM/PM cores, multi-step arithmetic),
+  **encapsulate the DSP math into a named `(defmacro …)`** so only ONE clean
+  subpatch box lands on the root canvas (the user can double-click it to inspect
+  or edit the internals).
+- Reserve loose root-canvas boxes for high-level musical stages (`param`,
+  `adsr`, `svf`, `phasor`, `*`, `mix`, and `defmacro` instances).
+- Put `(mod p)` in slot >= 1 of binary/variadic ops (e.g.
+  `(+ (* env pd_env) (mod pd))`, NOT `(+ (mod pd) (* env pd_env))`) so it
+  renders cleanly inline as `pd~` instead of spawning a separate `mod` box with
+  a cable from the param column.
+
+- **Splicing or adding loose nodes**: write new `(param …)`, `(def …)`,
+  `(make-history …)`, and `(write-history …)` forms referencing any existing
+  binding or outlet name (e.g. `gate`, `pitch`, `out-1`, `out-2`, `(mod gain)`),
+  and re-define the downstream binding or `(out … 1)` to wire them in.
+  - Example — splicing an envelope-controlled filter between `cross-fm-2op`
+    (outlets `out-1`, `out-2`) and `mul-1`:
+    ```lisp
+    (param cutoff @default 1200 @min 40 @max 12000 @mod true)
+    (param res @default 0.7 @min 0.5 @max 10)
+    (param fenv_amt @default 2000 @min 0 @max 8000)
+    (def fenv (adsr gate trigger 5 250 0.2 300))
+    (def fcut (clip (+ (* fenv fenv_amt) (mod cutoff)) 40 16000))
+    (def filt (svf (+ out-1 out-2) fcut res 0))
+    (def mul-1 (* filt adsr-1 (mod gain)))
+    ```
+  - New nodes are auto-laid-out as a cohesive subgraph and placed in the nearest
+    collision-free open space near the splice; `mul-1` stays in place and only
+    its changed inlet cables are rewired.
+  - Use `(+ a b)` inside a call to sum multiple cables onto one inlet.
+- **Creating or editing `defmacro` subpatches**:
+  - A new `(defmacro name (params…) body…)` creates a local subpatch. If nothing
+    in `forms` calls `(name …)`, it drops a **loose macro box** in open canvas
+    space so the user can patch and audition it manually (you can drop several
+    in one call to let them mix and match). If a `(def …)` in the same call
+    invokes `(name …)`, it wires that instance in directly.
+  - An existing `(defmacro name (params…) body…)` updates that subpatch
+    in-place (forking a library macro into a local copy if needed) while keeping
+    existing instance boxes and their cables intact.
+  - DGenLisp defmacros are ordinary DSP code (not Common Lisp macros): never
+    use `let`, `if`, `do`, `lambda`, `match`, `each`, quote, or backquote. Use
+    local `(def …)` forms and end with the result expression, or `(tuple a b)`
+    for multiple outlets.
+- **Removing boxes**: pass binding names or box IDs in `remove`.
+
+### On the Code surface (`edit_dsp`)
+
+`edit_dsp` replaces one top-level DGenLisp form, the one that defines the name
+you give (a `def`, `param` or `defmacro`), in the user's open code buffer. The
+app then recompiles the preview. Keep each edit to the forms that need to
+change, keep names stable, and define every name before the forms that use it.
+
+What a Code-surface edit does to the patch:
 
 - **On the Code surface**, nothing in the sidecar changes when you edit or
   compile. If the user saves code that differs from what the patch generated,
   the item becomes code-authored (`"authored": false`; the positions are kept).
-  It then opens on the Code surface until the user switches to Patch and
-  saves.
+  It then opens on the Code surface until the user switches to Patch and saves.
 - **Switching back to Patch** after a text edit rebuilds the boxes from the
-  code:
-  - A box whose id is still a name in the code keeps its position.
-  - New forms are placed by the automatic layout, which can put them on top of
-    boxes that kept their place.
-  - Unnamed nested calls each become their own `op#N` box.
-  - Comment boxes are gone.
-  - If the code has a form the patch cannot draw (`let`, `if`, `do`,
-    `lambda`, `match`, `each`), the switch is refused with
-    "Cannot open as patch: …".
-  - Switching back with the code unchanged restores the patch exactly.
-- **On the Patch surface**, the only code buffer is the read-only
-  `*patcher-emitted:…*` view. Ask the user to switch to Code first, or
-  describe the change box by box and let them make it. Either way, warn them
-  that a code edit costs the patch its comment boxes and puts new boxes in
-  automatic positions.
-
-The patch editor also has its own agent bubbles (right-click > Ask Agent…,
-or "Connect with Agent…" on a box). These change the patch from inside the
-patch editor, and the user stays on the Patch surface. Suggest them when the
-user wants to stay in the patch.
+  code (existing named boxes keep positions, new forms use automatic layout,
+  comment boxes are dropped, and non-patch forms like `let`/`if` are refused).
+  Switching back with the code unchanged restores the patch exactly.
 
 Saving is always the user's choice (Cmd+S or the toolbar). A Save from Patch
 regenerates `dsp.lisp` from the boxes and rewrites the sidecar. A Save from
 Code writes the text as it is.
+
+## Authoring a custom UI (`read_ui` + `edit_ui`)
+
+Instruments and effects without a `ui.lisp` fall back to a plain auto-generated
+knob strip. You can replace it live in `*fx*` using `read_ui` and `edit_ui`
+without touching disk until the user clicks Save (Cancel/Close or
+`edit_ui(revert: true)` discards staged UI edits):
+
+1. Call `read_ui` first to get the exact live DSP parameter names/ranges/units,
+   any existing `ui.lisp`, and the live `(probe … @id "…")` taps.
+2. If you want live visualizations (oscilloscope, scrolling envelope/GR history,
+   level meter, numeric readout, or spectrogram) of an internal DSP signal that
+   isn't probed yet, add `(probe sig @id "name" @view scope|number|spectrogram)`
+   to the DSP first via `edit_patch` (Patch surface) or `edit_dsp` (Code surface)
+   so it compiles into the live instance.
+   - `@view scope` enables audio-rate `:view :scope` (fast oscilloscope).
+   - `@view spectrogram` enables `:view :spectrogram` (FFT waterfall).
+   - Any `@view` (including `@view number` or `@view meter`) works for
+     `:view :number`, `:view :meter`, and `:view :scope :timebase :scroll`.
+3. Call `edit_ui` with the full `ui.lisp` source:
+   - Instruments use `(defsynth-ui <body>)`; audio effects use `(defeffect-ui <body>)`.
+   - You may define local helper `def`s above the root form (the host namespaces
+     them per device automatically). Always call built-in UI helpers
+     module-qualified (`eseq.effects.custom-ui-lego/…`,
+     `eseq.effects.custom-ui-runtime/…`).
+   - Bind `probe-view` to the current instance with
+     `(let ((src (eseq.effects.custom-ui-runtime/custom-ui-current-source))) …)`:
+     ```eseqlisp
+     (def panel-section (title body)
+       (box :padding 0.45 :border :rounded :border-color :border :bg :surface
+         (v-stack :gap 0.35 :align :stretch
+           (label title :font-size 10 :color :muted :bg :transparent)
+           body)))
+
+     (def panel-knob (name title accent decimals)
+       (eseq.effects.custom-ui-lego/ui-lego-knob-s 0 name title 4.6 accent decimals))
+
+     (defeffect-ui
+       (let ((src (eseq.effects.custom-ui-runtime/custom-ui-current-source)))
+         (h-stack :gap 0.5 :align :stretch
+           (panel-section "CORE"
+             (h-stack :gap 0.4 :align :center
+               (panel-knob "drive" "DRIVE" (eseq.effects.custom-ui-lego/ui-accent-orange) 2)
+               (panel-knob "mix" "MIX" (eseq.effects.custom-ui-lego/ui-accent-cyan) 2)))
+           (panel-section "WAVEFORM & LEVEL"
+             (h-stack :gap 0.45 :align :stretch
+               (probe-view :source src :probe "out_wave" :view :scope
+                 :min -1 :max 1 :grid true :color :cyan :border-color :border
+                 :width 18 :height 6.5)
+               (probe-view :source src :probe "gr" :view :scope :timebase :scroll
+                 :window-seconds 4.0 :min -18 :max 0 :fill :top :fill-alpha 0.25
+                 :grid true :show-range true :color :orange :border-color :border
+                 :width 18 :height 6.5)
+               (probe-view :source src :probe "gr" :view :meter
+                 :orientation :vertical :min -18 :max 0 :origin 0 :peak-hold true
+                 :color :orange :border-color :border :width 2.0 :height 6.5)
+               (probe-view :source src :probe "gr" :view :number
+                 :decimals 1 :unit "dB" :font-size 13 :color :orange))))))
+     ```
+   - `probe-view` also supports `:overlay-probe "id2"` and `:overlay-color :cyan`
+     to plot two traces in the same scope, plus `:view :spectrogram` for live
+     spectral waterfalls.
+   - For synth ADSRs, `(eseq.effects.custom-ui-lego/ui-lego-adsr-s 0 "AMP ENV" "attack" "decay" "sustain" "release")`
+     renders an interactive draggable envelope graph.
+4. After `edit_ui` succeeds, call `look` with `buffer: "*fx*"` to inspect the
+   rendered panel visually — check for clipped labels, cramped knobs, or wasted
+   space, and refine with another `edit_ui` if needed.

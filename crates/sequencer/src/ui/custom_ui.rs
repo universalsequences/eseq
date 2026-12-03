@@ -27,6 +27,55 @@ pub(crate) fn set_draft_instrument_uis(uis: DraftInstrumentUis) {
     *DRAFT_INSTRUMENT_UIS.lock().unwrap_or_else(|poison| poison.into_inner()) = uis;
 }
 
+/// Unsaved custom `ui.lisp` staged for the currently open instrument or audio
+/// effect edit session (authored live from the Agent Pane before Save). Kept
+/// separate from [`DRAFT_INSTRUMENT_UIS`] (modal script drafts) so neither
+/// clobbers the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionUiOverride {
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) source: String,
+    pub(crate) is_draft: bool,
+}
+
+static SESSION_INSTRUMENT_UI_OVERRIDE: std::sync::Mutex<Option<SessionUiOverride>> =
+    std::sync::Mutex::new(None);
+static SESSION_AUDIO_FX_UI_OVERRIDE: std::sync::Mutex<Option<SessionUiOverride>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn set_session_instrument_ui(
+    override_ui: Option<SessionUiOverride>,
+) -> Option<SessionUiOverride> {
+    let mut guard = SESSION_INSTRUMENT_UI_OVERRIDE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    std::mem::replace(&mut *guard, override_ui)
+}
+
+pub(crate) fn session_instrument_ui() -> Option<SessionUiOverride> {
+    SESSION_INSTRUMENT_UI_OVERRIDE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+pub(crate) fn set_session_audio_fx_ui(
+    override_ui: Option<SessionUiOverride>,
+) -> Option<SessionUiOverride> {
+    let mut guard = SESSION_AUDIO_FX_UI_OVERRIDE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    std::mem::replace(&mut *guard, override_ui)
+}
+
+pub(crate) fn session_audio_fx_ui() -> Option<SessionUiOverride> {
+    SESSION_AUDIO_FX_UI_OVERRIDE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
 
 fn transform_midi_fx_ui_expr(expr: &eseqlisp::parser::Expression) -> String {
     use eseqlisp::parser::Expression;
@@ -286,6 +335,23 @@ pub(crate) fn build_custom_instrument_ui_source_with_overlay(
 "#
     .to_string();
     let mut dispatch = "false".to_string();
+    let session_override = session_instrument_ui();
+    if let Some(ref staged) = session_override.as_ref().filter(|s| !s.is_draft) {
+        if let Some(existing) = ui_sources.iter_mut().find(|(name, _, _)| {
+            name.trim_end_matches('/') == staged.name.trim_end_matches('/')
+                || (!staged.name.contains(':')
+                    && instrument_logical_name(name) == instrument_logical_name(&staged.name))
+        }) {
+            existing.1 = staged.path.clone();
+            existing.2 = staged.source.clone();
+        } else {
+            ui_sources.push((
+                staged.name.clone(),
+                staged.path.clone(),
+                staged.source.clone(),
+            ));
+        }
+    }
     if let Some((instrument_name, ui_path, src)) = overlay {
         if let Some(existing) = ui_sources
             .iter_mut()
@@ -329,6 +395,15 @@ pub(crate) fn build_custom_instrument_ui_source_with_overlay(
     let first_draft = ui_sources.len();
     let drafts = DRAFT_INSTRUMENT_UIS.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
     ui_sources.extend(drafts.into_iter().map(|(name, (path, src))| (name, path, src)));
+    if let Some(staged) = session_override.filter(|s| s.is_draft) {
+        if let Some(existing) = ui_sources[first_draft..].iter_mut().find(|(name, _, _)| {
+            name.trim_end_matches('/') == staged.name.trim_end_matches('/')
+        }) {
+            *existing = (staged.name, staged.path, staged.source);
+        } else {
+            ui_sources.push((staged.name, staged.path, staged.source));
+        }
+    }
 
     for (index, (instrument_name, ui_path, src)) in ui_sources.into_iter().enumerate() {
         let is_draft = index >= first_draft;
@@ -373,7 +448,11 @@ pub(crate) fn build_custom_instrument_ui_source_with_overlay(
         functions.push_str(&format!("\n{}\n", definitions.function));
         let release_alias_list = release_aliases.get(&instrument_name);
         let aliases = if is_draft {
-            vec![instrument_name.clone()]
+            let mut draft_aliases = BTreeSet::new();
+            draft_aliases.insert(instrument_name.clone());
+            draft_aliases.insert(normalized_instrument_name.to_string());
+            draft_aliases.insert(format!("{normalized_instrument_name}/"));
+            draft_aliases.into_iter().collect()
         } else {
             match release_alias_list {
                 Some(release_aliases) => {
@@ -454,7 +533,10 @@ pub(crate) fn build_custom_midi_fx_ui_source_with_overlay(
     collect(&root, &root, &mut ui_sources);
 
     if let Some((fx_name, ui_path, src)) = overlay {
-        if let Some(existing) = ui_sources.iter_mut().find(|(name, _, _)| name == &fx_name) {
+        if let Some(existing) = ui_sources
+            .iter_mut()
+            .find(|(name, _, _)| name.trim_end_matches('/') == fx_name.trim_end_matches('/'))
+        {
             *existing = (fx_name, ui_path, src);
         } else {
             ui_sources.push((fx_name, ui_path, src));
@@ -513,10 +595,11 @@ pub(crate) fn build_custom_midi_fx_ui_source_with_overlay(
             &lisp_string_literal(&fx_name),
             &body.to_string(),
         ));
+        let normalized_fx_name = fx_name.trim_end_matches('/');
         dispatch = format!(
             "(if (or (= (get fx :name) {}) (= (get fx :name) {})) ({fn_name} fx) {dispatch})",
-            lisp_string_literal(&fx_name),
-            lisp_string_literal(&format!("{}/", fx_name.trim_end_matches('/')))
+            lisp_string_literal(normalized_fx_name),
+            lisp_string_literal(&format!("{normalized_fx_name}/"))
         );
     }
 
@@ -567,6 +650,16 @@ pub(crate) fn build_custom_audio_fx_ui_source_with_overlay(
         // `pkg:author.name/` qualifier, which is the name the graph binds.
         let prefix = if root.tier.is_package() { root.tier.id_prefix() } else { String::new() };
         collect(&root.path, &root.path, &prefix, &mut primary_sources);
+    }
+
+    if let Some(staged) = session_audio_fx_ui() {
+        if let Some(existing) = primary_sources.iter_mut().find(|(name, _, _)| {
+            name.trim_end_matches('/') == staged.name.trim_end_matches('/')
+        }) {
+            *existing = (staged.name, staged.path, staged.source);
+        } else {
+            primary_sources.push((staged.name, staged.path, staged.source));
+        }
     }
 
     if let Some((fx_name, ui_path, src)) = overlay {
@@ -786,6 +879,18 @@ pub(crate) fn build_custom_sequencer_ui_source_with_overlay(
             ui_sources.push((ov_norm.to_string(), ov_path, ov_src));
         }
     }
+    if let Some(staged) = session_instrument_ui() {
+        let st_norm = staged.name.trim_end_matches('/');
+        if let Some(existing) = ui_sources
+            .iter_mut()
+            .find(|(name, _, _)| name.trim_end_matches('/') == st_norm)
+        {
+            existing.1 = staged.path;
+            existing.2 = staged.source;
+        } else {
+            ui_sources.push((st_norm.to_string(), staged.path, staged.source));
+        }
+    }
 
     let mut functions = String::new();
     let mut dispatch = "false".to_string();
@@ -914,36 +1019,113 @@ pub(crate) fn reload_custom_instrument_ui(editor: &mut Editor) -> bool {
 /// Rebuild only the instrument panels (the MIDI FX and audio effect ones are
 /// untouched), for a change that can only affect an instrument's.
 pub(crate) fn reload_instrument_panels(editor: &mut Editor) -> bool {
+    reload_instrument_panels_checked(editor).is_ok()
+}
+
+/// Rebuild and reload instrument and sequencer panels, returning the
+/// compiler/eval diagnostics when transactional evaluation fails.
+pub(crate) fn reload_instrument_panels_checked(editor: &mut Editor) -> Result<(), String> {
     let overlay = active_custom_ui_buffer_overlay(editor);
     let source = build_custom_instrument_ui_source_with_overlay(overlay.clone());
-    let mut ok = source.is_empty()
-        || reload_custom_ui_source(editor, GENERATED_INSTRUMENT_UI_PATH, &source, "custom instrument UI");
+    if !source.is_empty() {
+        reload_custom_ui_source_checked(
+            editor,
+            GENERATED_INSTRUMENT_UI_PATH,
+            &source,
+            "custom instrument UI",
+        )?;
+    }
     let seq_source = build_custom_sequencer_ui_source_with_overlay(overlay);
     if !seq_source.is_empty() {
-        ok &= reload_custom_ui_source(
+        reload_custom_ui_source_checked(
             editor,
             GENERATED_SEQUENCER_UI_PATH,
             &seq_source,
             "custom sequencer UI",
-        );
+        )?;
     }
-    ok
+    Ok(())
+}
+
+/// Rebuild only the audio effect panels (instruments and MIDI FX are untouched).
+pub(crate) fn reload_audio_fx_panels(editor: &mut Editor) -> bool {
+    reload_audio_fx_panels_checked(editor).is_ok()
+}
+
+/// Clear any staged edit-session instrument UI override and reload the
+/// instrument panels if one was active. Returns `true` when an override was
+/// cleared.
+pub(crate) fn clear_session_instrument_ui_and_reload(editor: &mut Editor) -> bool {
+    if set_session_instrument_ui(None).is_some() {
+        reload_instrument_panels(editor);
+        true
+    } else {
+        false
+    }
+}
+
+/// Clear any staged edit-session audio effect UI override and reload the
+/// audio effect panels if one was active. Returns `true` when an override was
+/// cleared.
+pub(crate) fn clear_session_audio_fx_ui_and_reload(editor: &mut Editor) -> bool {
+    if set_session_audio_fx_ui(None).is_some() {
+        reload_audio_fx_panels(editor);
+        true
+    } else {
+        false
+    }
+}
+
+/// Rebuild and reload audio effect panels, returning compiler/eval diagnostics
+/// when transactional evaluation fails.
+pub(crate) fn reload_audio_fx_panels_checked(editor: &mut Editor) -> Result<(), String> {
+    let source = build_custom_audio_fx_ui_source_with_overlay(
+        active_custom_audio_fx_ui_buffer_overlay(editor),
+    );
+    if source.is_empty() {
+        return Ok(());
+    }
+    reload_custom_ui_source_checked(
+        editor,
+        GENERATED_AUDIO_FX_UI_PATH,
+        &source,
+        "custom audio effect UI",
+    )
 }
 
 fn reload_custom_ui_source(editor: &mut Editor, path: &str, source: &str, label: &str) -> bool {
+    reload_custom_ui_source_checked(editor, path, source, label).is_ok()
+}
+
+fn reload_custom_ui_source_checked(
+    editor: &mut Editor,
+    path: &str,
+    source: &str,
+    label: &str,
+) -> Result<(), String> {
     let report = editor.runtime_mut().eval_source_transactional(
         Some(PathBuf::from(path)),
         source,
         Vec::new(),
     );
     let success = report.success;
-    if !success {
+    let error_msg = if success {
+        None
+    } else {
         for diagnostic in &report.diagnostics {
             eprintln!("{label} load error: {diagnostic}");
         }
-    }
+        Some(if report.diagnostics.is_empty() {
+            format!("{label} failed to evaluate")
+        } else {
+            report.diagnostics.join("\n")
+        })
+    };
     editor.process_lisp_reload_report(report);
-    success
+    match error_msg {
+        None => Ok(()),
+        Some(msg) => Err(msg),
+    }
 }
 
 #[cfg(test)]
@@ -1302,6 +1484,60 @@ mod tests {
     }
 
     #[test]
+    fn session_instrument_ui_override_dispatches_draft_and_clears_cleanly() {
+        use super::{set_session_instrument_ui, SessionUiOverride};
+
+        let _prev = set_session_instrument_ui(Some(SessionUiOverride {
+            name: "new-instrument-draft/".to_string(),
+            path: "/tmp/draft/ui.lisp".to_string(),
+            source: r#"(defsynth-ui (label "staged draft synth ui"))"#.to_string(),
+            is_draft: true,
+        }));
+        let source = build_custom_instrument_ui_source_with_overlay(None);
+        set_session_instrument_ui(None);
+
+        assert!(source.contains("staged draft synth ui"), "{source}");
+        assert!(
+            source.contains(r#"(= (get inst :name) "new-instrument-draft")"#),
+            "{source}"
+        );
+        assert!(
+            source.contains(r#"(= (get inst :name) "new-instrument-draft/")"#),
+            "{source}"
+        );
+
+        let cleared = build_custom_instrument_ui_source_with_overlay(None);
+        assert!(!cleared.contains("staged draft synth ui"), "{cleared}");
+    }
+
+    #[test]
+    fn session_audio_fx_ui_override_dispatches_draft_and_clears_cleanly() {
+        use super::{set_session_audio_fx_ui, SessionUiOverride};
+
+        let _prev = set_session_audio_fx_ui(Some(SessionUiOverride {
+            name: "new-effect-draft/".to_string(),
+            path: "/tmp/draft-fx/ui.lisp".to_string(),
+            source: r#"(defeffect-ui (label "staged draft fx ui"))"#.to_string(),
+            is_draft: true,
+        }));
+        let source = build_custom_audio_fx_ui_source_with_overlay(None);
+        set_session_audio_fx_ui(None);
+
+        assert!(source.contains("staged draft fx ui"), "{source}");
+        assert!(
+            source.contains(r#"(= (get fx :name) "new-effect-draft")"#),
+            "{source}"
+        );
+        assert!(
+            source.contains(r#"(= (get fx :name) "new-effect-draft/")"#),
+            "{source}"
+        );
+
+        let cleared = build_custom_audio_fx_ui_source_with_overlay(None);
+        assert!(!cleared.contains("staged draft fx ui"), "{cleared}");
+    }
+
+    #[test]
     fn audio_fx_ui_in_subfolder_dispatches_full_path_and_unique_leaf() {
         let source = build_custom_audio_fx_ui_source_with_overlay(Some((
             "Analog/zz-unique-tape".to_string(),
@@ -1318,6 +1554,30 @@ mod tests {
             source.contains(r#"(= (get fx :name) "zz-unique-tape")"#),
             "moved effect should keep matching its unique leaf name: {source}"
         );
+    }
+
+    #[test]
+    fn reload_custom_ui_source_checked_reports_diagnostics_without_breaking_existing() {
+        use super::reload_custom_ui_source_checked;
+
+        let mut editor =
+            eseqlisp::Editor::new(eseqlisp::Runtime::new(), eseqlisp::EditorConfig::default());
+        reload_custom_ui_source_checked(
+            &mut editor,
+            GENERATED_INSTRUMENT_UI_PATH,
+            r#"(def custom-instrument-synth-ui (inst) (label "good ui"))"#,
+            "test custom instrument UI",
+        )
+        .expect("valid custom UI should load");
+
+        let err = reload_custom_ui_source_checked(
+            &mut editor,
+            GENERATED_INSTRUMENT_UI_PATH,
+            r#"(def custom-instrument-synth-ui (inst) (unclosed"#,
+            "test custom instrument UI",
+        )
+        .expect_err("broken Lisp should return Err diagnostics");
+        assert!(!err.trim().is_empty(), "diagnostics should be non-empty");
     }
 }
 

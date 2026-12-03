@@ -37,9 +37,14 @@ pub(super) struct GeneratedPatchSource {
     /// canonical emitted identity differs from the model id. Shape matches the
     /// map consumed by `sidecar::emitted_layout_json_with_node_map`.
     pub(super) renamed_node_ids: HashMap<(String, String), String>,
+    /// Root-view node id -> emitted binding name (for every emitted root node).
+    pub(super) root_binding_names: HashMap<String, String>,
     /// Root-view multi-output node id -> its destructured output bindings, by
     /// outlet (`(def (re im) (fft …))` -> `["re", "im"]`).
     pub(super) root_output_names: HashMap<String, Vec<String>>,
+    /// Root-view node ids omitted from the emitted source (incomplete dead
+    /// nodes such as freshly dropped unwired boxes).
+    pub(super) root_omitted_node_ids: HashSet<String>,
 }
 
 pub(super) fn generate_patch_source(
@@ -124,7 +129,9 @@ pub(super) fn generate_patch_source(
     }
 
     let scope = ScopeEmitter::new(patch, &patch.macros, "root".to_string(), intent, false)?;
+    let root_binding_names = scope.names.clone();
     let root_output_names = scope.output_names.clone();
+    let root_omitted_node_ids = scope.omitted.clone();
     let emitted = scope.emit(&mut renames)?;
     for group in emitted.root_groups {
         if !group.is_empty() {
@@ -135,7 +142,9 @@ pub(super) fn generate_patch_source(
     Ok(GeneratedPatchSource {
         source: format!("{}\n", sections.join("\n\n")),
         renamed_node_ids: renames,
+        root_binding_names,
         root_output_names,
+        root_omitted_node_ids,
     })
 }
 

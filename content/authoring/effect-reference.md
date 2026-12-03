@@ -147,3 +147,12 @@ Two-block effect UI shape:
           (eseq.effects.custom-ui-lego/ui-lego-knob-s 0 "tone" "tone" 4.8 (eseq.effects.custom-ui-lego/ui-accent-green) 0)
           (eseq.effects.custom-ui-lego/ui-lego-knob-s 0 "output" "out" 4.8 (eseq.effects.custom-ui-lego/ui-accent-blue) 2))))))
 ```
+
+Live UI authoring & `probe-view` visualizations (Agent Pane):
+- When editing an effect in the live editor, use `read_ui` to inspect the current `ui.lisp`, live params, and `(probe …)` taps, and `edit_ui` to hot-reload custom `ui.lisp` into `*fx*` (unsaved until Save). Then call `look` on `"*fx*"` to visually inspect the rendered panel.
+- Custom panels authored with `edit_ui` may define local helper `def`s (`box`, `h-stack`, `v-stack`, `label`, `eseq.effects.custom-ui-lego/…`) and embed live `probe-view` widgets bound to `(let ((src (eseq.effects.custom-ui-runtime/custom-ui-current-source))) …)`:
+  - `:view :scope` (fast audio-rate waveform; requires `(probe sig @id "…" @view scope)` in DSP)
+  - `:view :scope :timebase :scroll :window-seconds 4.0 :min -18 :max 0 :fill :top :fill-alpha 0.25 :grid true :show-range true` (rolling history for envelopes/GR/levels; works on any `@view`; supports `:overlay-probe` + `:overlay-color`)
+  - `:view :meter :orientation :vertical :min -18 :max 0 :origin 0 :peak-hold true`
+  - `:view :number :decimals 1 :unit "dB" :font-size 13`
+  - `:view :spectrogram` (requires `(probe sig @id "…" @view spectrogram)` in DSP)
