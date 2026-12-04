@@ -291,8 +291,8 @@
                       (ip/rack-slot-fx-drop-panel inst)
                       (ip/rack-slot-track-fx-divider))
                     (box :width 0 :height 0)))
-                (h-stack :gap 0.2 :height st/fx-fixed-panel-height :align :stretch
-                  (seqp/sequencer-devices-strip d.track.index true false)
+                (h-stack :gap 0 :height st/fx-fixed-panel-height :align :stretch
+                  (seqp/sequencer-devices-strip d.track.index true false 0.2)
                   (ip/instrument-panel inst)))))
           (pf/device-output-meter d.meter)))
       (each (pd/track-midi-effects selection.track) |d slot-idx|

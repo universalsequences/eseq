@@ -14,6 +14,7 @@
 (import eseq.seq-core-state)
 (import eseq.seq-step-tabs)
 (import eseq.seq-panels)
+(import eseq.views)
 (import eseq.piano-roll :refer (piano-roll-view))
 (import eseq.audio-clip :refer (audio-clip))
 (import eseq.drum-rack-v2 :as rack)
@@ -36,18 +37,32 @@
     (str (substring text 0 (- max-len 1)) "…")
     text))
 
+(def on-main-view? ()
+  (= eseq.views/current-view-name "main"))
+
+(def ensure-main-view! ()
+  (unless (on-main-view?)
+    (eseq.views/show-view "main")))
+
 (def clip-view-active? ()
-  (and eseq.seq-core-state/lower-panel-visible
+  (and (on-main-view?)
+       eseq.seq-core-state/lower-panel-visible
        (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")))
 
 (def fx-view-active? ()
-  (and eseq.seq-core-state/lower-panel-visible
+  (and (on-main-view?)
+       eseq.seq-core-state/lower-panel-visible
        (= eseq.seq-step-tabs/lower-panel-buffer "*fx*")))
 
 (def open-clip-view! ()
+  (ensure-main-view!)
   (when (>= eseq.seq-core-state/selected-bus 0)
     (set! eseq.seq-core-state/selected-bus -1))
   (eseq.seq-panels/seq-open-piano-roll-bottom))
+
+(def open-fx-view! ()
+  (ensure-main-view!)
+  (eseq.seq-panels/seq-show-fx-lower-panel))
 
 (def open-clip-view-if-needed! ()
   (unless (clip-view-active?)
@@ -55,7 +70,7 @@
 
 (def open-fx-view-if-needed! ()
   (unless (fx-view-active?)
-    (eseq.seq-panels/seq-show-fx-lower-panel)))
+    (open-fx-view!)))
 
 (def toggle-clip-selector! ()
   (if (clip-view-active?)
@@ -65,7 +80,7 @@
 (def toggle-fx-selector! ()
   (if (fx-view-active?)
     (eseq.seq-panels/seq-hide-fx-panel)
-    (eseq.seq-panels/seq-show-fx-lower-panel)))
+    (open-fx-view!)))
 
 ;; Selection label shown beside the FX thumbnail (e.g. "1-Kick", "4-Tension",
 ;; drum rack name, or bus name).
@@ -130,13 +145,15 @@
 (def selector-divider ()
   (box :width 0.12 :height :fill :background-color :bg))
 
+(def detail-bar-pill-height 1.2)
+
 ;; Left status/latency pill.
 (def hover-info-pill ()
   (box :key "detail-bar-hover-pill"
        :debug-name "detail-bar-hover-pill"
        :flex 1
        :min-width 14
-       :height 1.05
+       :height detail-bar-pill-height
        :corner-radius 5
        :background-color :buffer-bg
        :border-width 0.5
@@ -248,7 +265,7 @@
     (box :key "detail-bar-clip-selector-box"
          :debug-name "detail-bar-clip-selector"
          :width 29
-         :height 1.05
+         :height detail-bar-pill-height
          :background-color :transparent
          :padding 0
       (h-stack :gap 0 :width :fill :height :fill :align :stretch
@@ -273,7 +290,7 @@
     (box :key "detail-bar-fx-selector-box"
          :debug-name "detail-bar-fx-selector"
          :width 43
-         :height 1.05
+         :height detail-bar-pill-height
          :background-color :transparent
          :padding 0
       (h-stack :gap 0 :width :fill :height :fill :align :stretch
@@ -314,7 +331,7 @@
               :layout-height eseq.seq-step-tabs/lower-fx-layout-height
               :fit :contain
               :width 28.2
-              :height 1.05
+              :height detail-bar-pill-height
               :show-viewport active
               :interactive-scroll active
               :viewport-color (rgba 0.96 0.62 0.24 0.92)
@@ -332,7 +349,7 @@
        :padding 0
        :v-align :start
     (v-stack :gap 0 :width :fill :height :fill
-      (h-stack :gap 0.7 :width :fill :height 1.05 :align :center
+      (h-stack :gap 0.7 :width :fill :height detail-bar-pill-height :align :center
         (box :width 0.55 :height 0.1)
         (subtree :key "detail-bar-hover-subtree"
           (hover-info-pill))

@@ -847,13 +847,15 @@
 
 (def rack-instrument-panel-row (inst)
   (h-stack :debug-name "rack-instrument-panel-row"
-           :gap 0.2
+           :gap 0
            :height st/fx-fixed-panel-height
            :align :stretch
-    (seqp/sequencer-devices-strip (get inst :track) (st/rack-panel-seq-open inst) true)
+    (seqp/sequencer-devices-strip (get inst :track) (st/rack-panel-seq-open inst) true 0.2)
     (rack-panel inst)
     (if (st/rack-panel-selected-chain-open inst)
-      (rack-selected-instrument-panel inst)
+      (h-stack :gap 0 :height st/fx-fixed-panel-height :align :stretch
+        (box :width 1.0 :height 0)
+        (rack-selected-instrument-panel inst))
       (box :width 0 :height 0))))
 
 (def instrument-polyphony-control ()

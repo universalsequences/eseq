@@ -106,7 +106,7 @@
   :type :bool
   :doc "Show the Ableton-style detail bar pinned at the bottom of the window.")
 
-(defcustom detail-bar-height 1.55
+(defcustom detail-bar-height 1.7
   :type :number :min 0.9 :max 3.5 :step 0.05
   :doc "Height (cells) of the bottom detail bar.")
 

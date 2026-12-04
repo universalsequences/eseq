@@ -507,20 +507,28 @@
 ;;   whether 0 or N sequencers are attached.
 ;; - On non-Rack tracks (`show-empty?` = false): shows whenever the track has
 ;;   at least one attached sequencer device.
-(def sequencer-devices-strip (track-idx visible? &optional (show-empty? true))
+(def sequencer-devices-strip (track-idx visible? &optional (show-empty? true) (trailing-gap 0))
   (subtree :key (str "sequencer-devices-strip-" track-idx "-" (if visible? 1 0) "-" (if show-empty? 1 0))
     (if (not visible?)
       (box :width 0 :height 0)
       (let ((t (track-by-index track-idx))
             (seqs (if t t.sequencers '()))
             (n (len seqs)))
-        (if (> n 0)
-          (h-stack :debug-name "sequencer-devices-strip"
-                   :gap 0.2
-                   :height st/fx-fixed-panel-height
-                   :align :stretch
-            (each seqs |seq idx|
-              (sequencer-device-card track-idx seq n)))
-          (if show-empty?
-            (sequencer-empty-add-card track-idx)
-            (box :width 0 :height 0)))))))
+        (let ((content
+                (if (> n 0)
+                  (h-stack :debug-name "sequencer-devices-strip"
+                           :gap 0.2
+                           :height st/fx-fixed-panel-height
+                           :align :stretch
+                    (each seqs |seq idx|
+                      (sequencer-device-card track-idx seq n)))
+                  (if show-empty?
+                    (sequencer-empty-add-card track-idx)
+                    nil))))
+          (if (= content nil)
+            (box :width 0 :height 0)
+            (if (> trailing-gap 0)
+              (h-stack :gap 0 :height st/fx-fixed-panel-height :align :stretch
+                content
+                (box :width trailing-gap :height 0))
+              content)))))))
