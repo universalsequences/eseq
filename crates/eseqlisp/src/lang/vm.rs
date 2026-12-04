@@ -9012,6 +9012,41 @@ impl VM {
         self.hidden_effect_buffer_names = names;
     }
 
+    /// True when a dirty effect specifically targeting `buffer_name` is
+    /// currently deferred (for example because `buffer_name` is hidden).
+    pub(crate) fn has_dirty_effect_for_buffer(&self, buffer_name: &str) -> bool {
+        if self.processing_reactive {
+            return false;
+        }
+        self.dag.dirty_nodes.iter().any(|node_id| {
+            if self.dag.is_detached_subtree_effect(*node_id) {
+                return false;
+            }
+            matches!(
+                self.dag.nodes.get(node_id),
+                Some(ReactiveNode::Effect {
+                    target: EffectTarget::BufferName(name),
+                    ..
+                }) if name == buffer_name
+            )
+        })
+    }
+
+    /// One-shot flush of dirty deferred effects for a single hidden buffer
+    /// (used by offscreen `(preview ...)` capture), restoring its hidden state
+    /// immediately afterward so it never stays hot while unmounted.
+    pub(crate) fn flush_hidden_effect_buffer(&mut self, buffer_name: &str) -> Result<(), VMError> {
+        if self.processing_reactive || !self.has_dirty_effect_for_buffer(buffer_name) {
+            return Ok(());
+        }
+        let was_hidden = self.hidden_effect_buffer_names.remove(buffer_name);
+        let result = self.process_dirty_reactive();
+        if was_hidden {
+            self.hidden_effect_buffer_names.insert(buffer_name.to_string());
+        }
+        result
+    }
+
     pub(crate) fn process_visible_dirty_effects(&mut self) -> Result<(), VMError> {
         self.process_dirty_reactive()
     }

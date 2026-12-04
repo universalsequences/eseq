@@ -12,6 +12,7 @@
 (import eseq.kinds :refer (track song piano-roll browser select-region! clear-region!))
 
 (export audio-clip bind! clear! bound-region editor region-label waveform-action
+        window-start window-end set-view-range!
         audio-track? audition-toggle! toggle-reverse! toggle-warp! song-region-copy
         song-region-paste song-region-duplicate song-region-key region-copy-key
         region-paste-key region-duplicate-key focus-key)
@@ -114,6 +115,14 @@
 ;; out of reach (unzoomed, the view is the whole source and cannot move).
 (def clamp-view-start (start duration)
   (max 0 (min start (max 0 (- duration (visible-duration duration))))))
+
+;; Programmatically set both visible start and duration in source seconds
+;; (used by the bottom detail bar's clip overview scrub/zoom).
+(def set-view-range! (duration start view-duration)
+  (let ((total (max 0.001 duration))
+        (dur (max 0.01 (min (max 0.001 duration) view-duration))))
+    (set! audio-clip.view-duration (if (>= dur (- total 0.001)) 0 dur))
+    (set! audio-clip.view-start (max 0 (min start (max 0 (- total dur)))))))
 
 ;; Bar and marker drags preview locally and commit once on release, so a
 ;; drag is one undo step; a selection made without one commits at once.

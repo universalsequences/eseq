@@ -193,6 +193,9 @@ pub struct TileLeaf {
 pub struct TileTree {
     pub content: TileNode,
     pub titlebar: Option<TileLeaf>,
+    /// Window-level bottom bar (`set-bottom-bar`), pinned below all content
+    /// tiles outside the split tree. Like the titlebar it is never the active tile.
+    pub bottom_bar: Option<TileLeaf>,
     /// Footer leaves (`set-buffer-footer`), each docked in the bottom band
     /// of the content leaf `host`. Like the titlebar they are real leaves
     /// outside the split tree, and never the active tile.
@@ -209,7 +212,7 @@ pub struct TileFooter {
 
 impl TileTree {
     pub fn new(content: TileNode) -> Self {
-        Self { content, titlebar: None, footers: Vec::new() }
+        Self { content, titlebar: None, bottom_bar: None, footers: Vec::new() }
     }
 
     pub fn titlebar_id(&self) -> Option<TileId> {
@@ -218,6 +221,14 @@ impl TileTree {
 
     pub fn is_titlebar(&self, id: TileId) -> bool {
         self.titlebar_id() == Some(id)
+    }
+
+    pub fn bottom_bar_id(&self) -> Option<TileId> {
+        self.bottom_bar.as_ref().map(|leaf| leaf.id)
+    }
+
+    pub fn is_bottom_bar(&self, id: TileId) -> bool {
+        self.bottom_bar_id() == Some(id)
     }
 
     /// The content leaf a footer leaf is docked in.
@@ -242,19 +253,27 @@ impl TileTree {
             .map(|footer| footer.leaf.id)
     }
 
-    /// A leaf outside the split tree: the titlebar or a footer. Docked
-    /// leaves take input without ever becoming the active tile.
+    /// A leaf outside the split tree: the titlebar, bottom bar, or a footer.
+    /// Docked leaves take input without ever becoming the active tile.
     pub fn is_docked(&self, id: TileId) -> bool {
-        self.is_titlebar(id) || self.footer_host(id).is_some()
+        self.is_titlebar(id) || self.is_bottom_bar(id) || self.footer_host(id).is_some()
     }
 
-    /// Docked leaves, footers first.
+    /// Docked leaves, footers first, then titlebar, then bottom bar.
     pub fn docked_leaves(&self) -> impl Iterator<Item = &TileLeaf> {
-        self.footers.iter().map(|footer| &footer.leaf).chain(self.titlebar.as_ref())
+        self.footers
+            .iter()
+            .map(|footer| &footer.leaf)
+            .chain(self.titlebar.as_ref())
+            .chain(self.bottom_bar.as_ref())
     }
 
     pub fn docked_leaves_mut(&mut self) -> impl Iterator<Item = &mut TileLeaf> {
-        self.footers.iter_mut().map(|footer| &mut footer.leaf).chain(self.titlebar.as_mut())
+        self.footers
+            .iter_mut()
+            .map(|footer| &mut footer.leaf)
+            .chain(self.titlebar.as_mut())
+            .chain(self.bottom_bar.as_mut())
     }
 
     pub fn find_leaf(&self, id: TileId) -> Option<&TileLeaf> {
@@ -267,6 +286,9 @@ impl TileTree {
         if let Some(leaf) = self.titlebar.as_mut().filter(|leaf| leaf.id == id) {
             return Some(leaf);
         }
+        if let Some(leaf) = self.bottom_bar.as_mut().filter(|leaf| leaf.id == id) {
+            return Some(leaf);
+        }
         if let Some(footer) = self.footers.iter_mut().find(|footer| footer.leaf.id == id) {
             return Some(&mut footer.leaf);
         }
@@ -274,11 +296,12 @@ impl TileTree {
     }
 
     /// Every visible leaf: the split tree's in order, then each footer (so a
-    /// footer draws over its host), then the titlebar.
+    /// footer draws over its host), then the titlebar, then the bottom bar.
     pub fn leaf_ids(&self) -> Vec<TileId> {
         let mut ids = self.content.leaf_ids();
         ids.extend(self.footers.iter().map(|footer| footer.leaf.id));
         ids.extend(self.titlebar_id());
+        ids.extend(self.bottom_bar_id());
         ids
     }
 

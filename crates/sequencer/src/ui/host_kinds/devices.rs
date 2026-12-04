@@ -1020,6 +1020,34 @@ pub(super) fn device_node_id(sources: &KindsHandles, device: &DeviceSource) -> V
     number(effect_node(sources, device).map_or(0.0, f64::from))
 }
 
+/// `device.latency-samples`: reported audio latency in samples for an effect
+/// device (track chain, bus or drum rack slot effect), 0 for everything else.
+pub(super) fn device_latency_samples(sources: &KindsHandles, device: &DeviceSource) -> u32 {
+    match device.device {
+        DeviceSlot::Effect(_) | DeviceSlot::BusEffect(_) | DeviceSlot::RackEffect { .. } => {
+            let node_id = effect_node(sources, device).map_or(-1, |n| n as i32);
+            device.desc.desc.latency_samples(node_id)
+        }
+        _ => 0,
+    }
+}
+
+/// `device.latency-ms`: reported audio latency in milliseconds at the engine
+/// sample rate (fallback 48 kHz before first model sync).
+pub(super) fn device_latency_ms(
+    sources: &KindsHandles,
+    shared: &RefCell<KindsShared>,
+    device: &DeviceSource,
+) -> f64 {
+    let samples = device_latency_samples(sources, device);
+    if samples == 0 {
+        return 0.0;
+    }
+    let sr = shared.borrow().sample_rate;
+    let sr = if sr > 0 { sr } else { 48_000 };
+    samples as f64 * 1000.0 / sr as f64
+}
+
 /// Track `track`'s instrument base note offset (0 for a track gone).
 fn instrument_base_note(sources: &KindsHandles, track: usize) -> f32 {
     let offsets = &sources.state.pattern.instrument_base_note_offsets;

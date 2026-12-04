@@ -27,7 +27,8 @@
         fx-collapsed-strip
         fx-clear-delete-selection
         fx-clear-selected-effect
-        device-output-meter)
+        device-output-meter
+        fx-latency-hover-info)
 
 ;; Migration aliases (module spec §10). This is the cycle hub of effects/:
 ;; the still-unconverted instrument-panel, sampler-panel, modulator-panel and
@@ -43,6 +44,14 @@
 ;; function, so a package restyles every card with a single override; the
 ;; widget gets each card's :color, :header, :selected-header and :selected.
 (def panel-surface () "fx-panel-bg")
+
+;; Status-bar hover text for an effect or instrument card, matching Ableton's
+;; bottom-left latency strip.
+(def fx-latency-hover-info (samples ms)
+  (let ((n (round (or samples 0))))
+    (if (> n 0)
+      (str "Latency: " n " samples (" (fmt "{:.1}" (or ms 0)) " ms)")
+      "Latency: 0 samples")))
 
 (def fx-panel-body (debug-name children)
   (box

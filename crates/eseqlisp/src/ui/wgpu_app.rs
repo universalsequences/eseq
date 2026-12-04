@@ -380,10 +380,21 @@ struct ImageDecodeResult {
 }
 
 struct ImageRotationState {
-    src: String,
+    source: widget_render::GpuImageSource,
     angle: f32,
     speed: f32,
     time_seconds: f32,
+}
+
+struct WgpuSurfaceTextureResource {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    target_px: [u32; 2],
+    content_px: [u32; 2],
+    stamp: crate::ui::offscreen_surface::SurfaceStamp,
+    bytes: usize,
+    last_used_frame: u64,
 }
 
 fn decode_image_job(job: ImageDecodeJob) -> ImageDecodeResult {
@@ -422,6 +433,7 @@ enum PipelineRef {
     Cable,
     Widget(String),
     Image(PathBuf),
+    OffscreenSurface(crate::ui::offscreen_surface::SurfaceKey),
     Waveform((String, u32)),
     Wavetable(String),
     SpectrogramWaterfall(String),
@@ -601,6 +613,9 @@ pub struct WgpuAppBackend {
     wavetable_buffers: HashMap<String, WavetableGpuResource>,
     live_spectrogram_buffers: HashMap<String, LiveSpectrogramGpuResource>,
     image_textures: HashMap<PathBuf, ImageTextureResource>,
+    surface_textures: HashMap<crate::ui::offscreen_surface::SurfaceKey, WgpuSurfaceTextureResource>,
+    surface_frame_counter: u64,
+    surface_total_bytes: usize,
     image_decode_tx: mpsc::Sender<ImageDecodeJob>,
     image_decode_rx: mpsc::Receiver<ImageDecodeResult>,
     image_decode_in_flight: HashSet<PathBuf>,
@@ -695,6 +710,9 @@ impl WgpuAppBackend {
             wavetable_buffers: HashMap::new(),
             live_spectrogram_buffers: HashMap::new(),
             image_textures: HashMap::new(),
+            surface_textures: HashMap::new(),
+            surface_frame_counter: 0,
+            surface_total_bytes: 0,
             image_decode_tx,
             image_decode_rx,
             image_decode_in_flight: HashSet::new(),
@@ -1093,7 +1111,7 @@ impl WgpuAppBackend {
         let base_angle = image.rotation;
         let mut angle = base_angle;
         if let Some(state) = self.image_rotation_states.get(&image.widget_id)
-            && state.src == image.src
+            && state.source == image.source
         {
             let dt = (time_seconds - state.time_seconds).max(0.0);
             let predicted = state.angle + state.speed * dt;
@@ -1105,7 +1123,7 @@ impl WgpuAppBackend {
         self.image_rotation_states.insert(
             image.widget_id,
             ImageRotationState {
-                src: image.src.clone(),
+                source: image.source.clone(),
                 angle,
                 speed: image.rotation_speed,
                 time_seconds,
@@ -1386,23 +1404,48 @@ impl WgpuAppBackend {
                 if !gpu_scene::image_intersects_scissor(image, seg_scissor, cell_w, cell_h) {
                     continue;
                 }
-                let Some(path) = self.ensure_image_texture(&image.src, image_load_budget) else {
-                    continue;
+                let (pipeline_ref, image_w, image_h, uv_max) = match &image.source {
+                    widget_render::GpuImageSource::File(src) => {
+                        let Some(path) = self.ensure_image_texture(src, image_load_budget) else {
+                            continue;
+                        };
+                        let Some(resource) = self.image_textures.get(&path) else {
+                            continue;
+                        };
+                        (PipelineRef::Image(path), resource.width, resource.height, [1.0, 1.0])
+                    }
+                    widget_render::GpuImageSource::OffscreenSurface(key) => {
+                        let frame_idx = self.surface_frame_counter;
+                        let Some(resource) = self.surface_textures.get_mut(key) else {
+                            continue;
+                        };
+                        resource.last_used_frame = frame_idx;
+                        let [cw, ch] = resource.content_px;
+                        let [tw, th] = resource.target_px;
+                        let u_max = if cw < tw {
+                            ((cw as f32 - 0.5).max(0.5) / tw as f32).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let v_max = if ch < th {
+                            ((ch as f32 - 0.5).max(0.5) / th as f32).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        (PipelineRef::OffscreenSurface(key.clone()), cw, ch, [u_max, v_max])
+                    }
+                    widget_render::GpuImageSource::MeshTarget(_) => continue,
                 };
-                let Some(resource) = self.image_textures.get(&path) else {
-                    continue;
-                };
-                let (image_w, image_h) = (resource.width, resource.height);
                 let rotation = self.effective_image_rotation(image, render_time_seconds);
                 let verts = gpu_scene::image_vertices(
-                    image, image_w, image_h, cell_w, cell_h, vp_w, vp_h, rotation,
+                    image, image_w, image_h, uv_max, cell_w, cell_h, vp_w, vp_h, rotation,
                 );
                 if verts.is_empty() {
                     continue;
                 }
                 plan.push(DrawCmd {
                     scissor: seg_scissor,
-                    pipeline: PipelineRef::Image(path),
+                    pipeline: pipeline_ref,
                     geometry: Self::vertex_bytes(&verts),
                     range: 0..0,
                     kind: DrawKind::Vertices(verts.len() as u32),
@@ -1414,8 +1457,9 @@ impl WgpuAppBackend {
                 let Some(atlas) = self.atlas.as_mut() else {
                     return;
                 };
-                let prim_quads =
-                    gpu_scene::build_widget_primitive_quads(seg_prims, atlas, vp_w, vp_h);
+                let prim_quads = gpu_scene::build_widget_primitive_quads(
+                    seg_prims, atlas, cell_w, cell_h, vp_w, vp_h,
+                );
                 Self::plan_vertices(
                     plan,
                     seg_scissor,
@@ -1614,6 +1658,417 @@ impl WgpuAppBackend {
         }
     }
 
+    fn evict_surface_textures_if_over_budget(&mut self) {
+        while self.surface_total_bytes > crate::ui::offscreen_surface::SURFACE_POOL_MAX_BYTES {
+            let Some(victim) = self
+                .surface_textures
+                .iter()
+                .filter(|(_, entry)| entry.last_used_frame < self.surface_frame_counter)
+                .min_by_key(|(_, entry)| entry.last_used_frame)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.surface_textures.remove(&victim) {
+                self.surface_total_bytes = self.surface_total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_offscreen_surface_jobs(
+        &mut self,
+        jobs: &[crate::ui::offscreen_surface::OffscreenSurfaceJob],
+        native_cell_w: f32,
+        native_cell_h: f32,
+        image_load_budget: &mut usize,
+        render_time_seconds: f32,
+    ) {
+        if jobs.is_empty() || self.gpu.is_none() {
+            return;
+        }
+        let frame_idx = self.surface_frame_counter;
+        for job in jobs {
+            let [target_w, target_h] = job.target_px;
+            let [content_w, content_h] = job.content_px;
+            if target_w == 0 || target_h == 0 || content_w == 0 || content_h == 0 {
+                continue;
+            }
+            if let Some(existing) = self.surface_textures.get_mut(&job.key)
+                && existing.stamp == job.stamp
+                && existing.target_px == job.target_px
+            {
+                existing.last_used_frame = frame_idx;
+                continue;
+            }
+
+            let needs_alloc = self
+                .surface_textures
+                .get(&job.key)
+                .is_none_or(|e| e.target_px != job.target_px);
+            if needs_alloc {
+                let gpu = self.gpu.as_ref().expect("gpu initialized");
+                let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("eseqlisp offscreen preview surface"),
+                    size: wgpu::Extent3d {
+                        width: target_w,
+                        height: target_h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: gpu.config.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&Default::default());
+                let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("eseqlisp offscreen preview bind group"),
+                    layout: &gpu.atlas_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&gpu.linear_sampler),
+                        },
+                    ],
+                });
+                if let Some(old) = self.surface_textures.remove(&job.key) {
+                    self.surface_total_bytes = self.surface_total_bytes.saturating_sub(old.bytes);
+                }
+                let bytes = (target_w as usize)
+                    .saturating_mul(target_h as usize)
+                    .saturating_mul(4);
+                self.surface_total_bytes = self.surface_total_bytes.saturating_add(bytes);
+                self.surface_textures.insert(
+                    job.key.clone(),
+                    WgpuSurfaceTextureResource {
+                        _texture: texture,
+                        view,
+                        bind_group,
+                        target_px: job.target_px,
+                        content_px: job.content_px,
+                        stamp: job.stamp.clone(),
+                        bytes,
+                        last_used_frame: frame_idx,
+                    },
+                );
+            }
+
+            let scaled_cell_w = (content_w as f32 / job.scene_cells[0].max(0.1)).max(0.1);
+            let scaled_cell_h = (content_h as f32 / job.scene_cells[1].max(0.1)).max(0.1);
+            let px_scale = (scaled_cell_h / native_cell_h.max(1.0))
+                .min(scaled_cell_w / native_cell_w.max(1.0))
+                .clamp(0.05, 1.0);
+            let vp_w = target_w as f32;
+            let vp_h = target_h as f32;
+            let content_scissor = ScissorRect {
+                x: 0,
+                y: 0,
+                width: content_w.min(target_w),
+                height: content_h.min(target_h),
+            };
+            let clear_color = job
+                .frame
+                .tiles
+                .first()
+                .and_then(|tile| {
+                    tile.background_color_name
+                        .as_deref()
+                        .and_then(theme::named_color)
+                        .or(tile.background_color)
+                })
+                .unwrap_or_else(theme::BG);
+
+            let mut plan: Vec<DrawCmd> = Vec::new();
+            for tile in &job.frame.tiles {
+                let tile_bg = tile
+                    .background_color_name
+                    .as_deref()
+                    .and_then(theme::named_color)
+                    .or(tile.background_color)
+                    .unwrap_or_else(theme::BG);
+                if !tile.frame.lines.is_empty() {
+                    let zoomed = self.text_atlas.is_some();
+                    let text_verts = if let Some(text_atlas) = self.text_atlas.as_mut() {
+                        gpu_scene::build_tile_text_quads(
+                            &tile.frame,
+                            &mut text_atlas.atlas,
+                            scaled_cell_w,
+                            scaled_cell_h,
+                            vp_w,
+                            vp_h,
+                            gpu_scene::TextOffset {
+                                origin_col: tile.body_rect.col,
+                                origin_row: tile.body_rect.row,
+                                scroll_left: tile.frame.widget_scroll_left,
+                            },
+                            tile_bg,
+                        )
+                    } else if let Some(atlas) = self.atlas.as_mut() {
+                        gpu_scene::build_tile_text_quads(
+                            &tile.frame,
+                            &mut atlas.atlas,
+                            scaled_cell_w,
+                            scaled_cell_h,
+                            vp_w,
+                            vp_h,
+                            gpu_scene::TextOffset {
+                                origin_col: tile.body_rect.col,
+                                origin_row: tile.body_rect.row,
+                                scroll_left: tile.frame.widget_scroll_left,
+                            },
+                            tile_bg,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    Self::plan_vertices(
+                        &mut plan,
+                        content_scissor,
+                        PipelineRef::Text { zoomed },
+                        &text_verts,
+                    );
+                }
+
+                if let Some(ref layout) = tile.frame.widget_layout {
+                    let combined_scroll =
+                        tile.frame.text_scroll_top as f32 + tile.frame.widget_scroll_top;
+                    let max_rows = ((job.scene_cells[1].ceil() as usize).max(1) + 2)
+                        .min(u16::MAX as usize) as u16;
+                    let viewport = widget_render::WidgetViewport {
+                        cell_w: scaled_cell_w,
+                        cell_h: scaled_cell_h,
+                        vp_w,
+                        vp_h,
+                        time_seconds: render_time_seconds,
+                        focused_widget_id: None,
+                        focused_branch: false,
+                        overlay_viewport_bottom: job.scene_cells[1],
+                        scroll_top: combined_scroll,
+                        scroll_left: tile.frame.widget_layout_scroll_left,
+                        inherited_hover: false,
+                    };
+                    let (raw_prims, _overlays) = widget_render::collect_gpu_primitives(
+                        layout,
+                        viewport,
+                        combined_scroll,
+                        max_rows,
+                    );
+                    let col_off = tile.body_rect.col - tile.frame.widget_layout_scroll_left;
+                    let row_off = tile.body_rect.row - combined_scroll;
+                    let offset_prims: Vec<_> = raw_prims
+                        .into_iter()
+                        .filter_map(|p| {
+                            let shifted = gpu_scene::offset_primitive(
+                                p,
+                                col_off,
+                                row_off,
+                                scaled_cell_w,
+                                scaled_cell_h,
+                                vp_w,
+                                vp_h,
+                            );
+                            scale_wgpu_offscreen_primitive(shifted, px_scale, &job.key)
+                        })
+                        .collect();
+                    let segments = gpu_scene::split_prim_segment_ranges(
+                        &offset_prims,
+                        content_scissor,
+                        scaled_cell_w,
+                        scaled_cell_h,
+                    );
+                    for (seg_scissor, seg_range) in &segments {
+                        self.plan_dynamic_segment(
+                            &mut plan,
+                            *seg_scissor,
+                            &offset_prims[seg_range.clone()],
+                            scaled_cell_w,
+                            scaled_cell_h,
+                            vp_w,
+                            vp_h,
+                            image_load_budget,
+                            render_time_seconds,
+                        );
+                    }
+                }
+            }
+
+            {
+                let gpu = self.gpu.as_ref().expect("gpu initialized");
+                if let Some(atlas) = self.atlas.as_mut() {
+                    atlas.sync_texture(&gpu.queue);
+                }
+                if let Some(atlas) = self.text_atlas.as_mut() {
+                    atlas.sync_texture(&gpu.queue);
+                }
+                if let Some(atlas) = self.prop_atlas.as_mut() {
+                    atlas.sync_texture(&gpu.queue);
+                }
+            }
+
+            let mut geom_bytes = Vec::new();
+            for cmd in &mut plan {
+                let start = geom_bytes.len() as u64;
+                geom_bytes.extend_from_slice(&cmd.geometry);
+                cmd.range = start..geom_bytes.len() as u64;
+                geom_bytes.resize(
+                    geom_bytes.len().next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize),
+                    0,
+                );
+            }
+            self.gpu.as_mut().expect("gpu initialized").sync_sdf_arrays();
+            let gpu = self.gpu.as_ref().expect("gpu initialized");
+            let vbuf = (!geom_bytes.is_empty()).then(|| {
+                gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("eseqlisp offscreen surface geometry"),
+                    contents: &geom_bytes,
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+            });
+
+            let Some(surface_res) = self.surface_textures.get(&job.key) else {
+                continue;
+            };
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("eseqlisp offscreen surface pass"),
+                });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("eseqlisp offscreen surface render"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &surface_res.view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: clear_color.r as f64,
+                                g: clear_color.g as f64,
+                                b: clear_color.b as f64,
+                                a: clear_color.a as f64,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                let atlas_group = self.atlas.as_ref().map(|a| &a.bind_group);
+                let text_atlas_group = self.text_atlas.as_ref().map(|a| &a.bind_group);
+                let prop_atlas_group = self.prop_atlas.as_ref().map(|a| &a.bind_group);
+                if let Some(ref vbuf) = vbuf {
+                    for cmd in &plan {
+                        let clamped =
+                            cmd.scissor.intersect(ScissorRect::full(target_w, target_h));
+                        if clamped.width == 0 || clamped.height == 0 {
+                            continue;
+                        }
+                        match &cmd.pipeline {
+                            PipelineRef::Text { zoomed } => {
+                                let group = if *zoomed {
+                                    text_atlas_group.or(atlas_group)
+                                } else {
+                                    atlas_group
+                                };
+                                let Some(group) = group else { continue };
+                                pass.set_pipeline(&gpu.text_pipeline);
+                                pass.set_bind_group(0, group, &[]);
+                            }
+                            PipelineRef::Prop => {
+                                let Some(group) = prop_atlas_group else { continue };
+                                pass.set_pipeline(&gpu.prop_pipeline);
+                                pass.set_bind_group(0, group, &[]);
+                            }
+                            PipelineRef::Cable => {
+                                pass.set_pipeline(&gpu.cable_pipeline);
+                            }
+                            PipelineRef::Widget(name) => {
+                                let Some(pipeline) = gpu.widget_pipelines.get(name) else {
+                                    continue;
+                                };
+                                pass.set_pipeline(pipeline);
+                                if gpu.array_widgets.contains(name) {
+                                    let Some((_, _, group)) = &gpu.sdf_arrays else { continue };
+                                    pass.set_bind_group(0, group, &[]);
+                                }
+                            }
+                            PipelineRef::Image(path) => {
+                                let Some(resource) = self.image_textures.get(path) else {
+                                    continue;
+                                };
+                                pass.set_pipeline(&gpu.image_pipeline);
+                                pass.set_bind_group(0, &resource.bind_group, &[]);
+                            }
+                            PipelineRef::OffscreenSurface(other_key) => {
+                                if *other_key == job.key {
+                                    continue;
+                                }
+                                let Some(resource) = self.surface_textures.get(other_key) else {
+                                    continue;
+                                };
+                                pass.set_pipeline(&gpu.image_pipeline);
+                                pass.set_bind_group(0, &resource.bind_group, &[]);
+                            }
+                            PipelineRef::Waveform(k) => {
+                                let Some(resource) = self.waveform_buffers.get(k) else {
+                                    continue;
+                                };
+                                pass.set_pipeline(&gpu.waveform_pipeline);
+                                pass.set_bind_group(0, &resource.bind_group, &[]);
+                            }
+                            PipelineRef::Wavetable(k) => {
+                                let Some(resource) = self.wavetable_buffers.get(k) else {
+                                    continue;
+                                };
+                                pass.set_pipeline(&gpu.wavetable_pipeline);
+                                pass.set_bind_group(0, &resource.bind_group, &[]);
+                            }
+                            PipelineRef::SpectrogramWaterfall(k) => {
+                                let Some(resource) = self.live_spectrogram_buffers.get(k) else {
+                                    continue;
+                                };
+                                pass.set_pipeline(&gpu.spectrogram_pipelines.waterfall);
+                                pass.set_bind_group(0, &resource.bind_group, &[]);
+                            }
+                            PipelineRef::SpectrogramEq(k) => {
+                                let Some(resource) = self.live_spectrogram_buffers.get(k) else {
+                                    continue;
+                                };
+                                pass.set_pipeline(&gpu.spectrogram_pipelines.eq);
+                                pass.set_bind_group(0, &resource.bind_group, &[]);
+                            }
+                        }
+                        pass.set_scissor_rect(
+                            clamped.x,
+                            clamped.y,
+                            clamped.width,
+                            clamped.height,
+                        );
+                        pass.set_vertex_buffer(0, vbuf.slice(cmd.range.clone()));
+                        match cmd.kind {
+                            DrawKind::Vertices(count) => pass.draw(0..count, 0..1),
+                            DrawKind::Instanced(count) => pass.draw(0..6, 0..count),
+                        }
+                    }
+                }
+            }
+            gpu.queue.submit(Some(encoder.finish()));
+
+            if let Some(entry) = self.surface_textures.get_mut(&job.key) {
+                entry.content_px = job.content_px;
+                entry.stamp = job.stamp.clone();
+                entry.last_used_frame = frame_idx;
+            }
+        }
+    }
+
     /// Render a tiled frame with per-tile scissor clipping. Direct port of the
     /// Metal `render_tiled` flow.
     pub fn render_tiled(
@@ -1624,8 +2079,21 @@ impl WgpuAppBackend {
         self.compile_pending_sdf_pipelines();
         let render_time_seconds = self.elapsed_time_seconds();
         self.sync_window_theme();
+        self.surface_frame_counter = self.surface_frame_counter.wrapping_add(1);
         let mut image_load_budget = crate::widget_render::image::IMAGE_DECODE_REQUESTS_PER_FRAME;
         self.drain_decoded_images(crate::widget_render::image::IMAGE_UPLOAD_PIXELS_PER_FRAME);
+
+        if !tiled.offscreen_jobs.is_empty()
+            && let Some((cw, ch)) = self.atlas.as_ref().map(|a| (a.atlas.cell_w as f32, a.atlas.cell_h as f32))
+        {
+            self.render_offscreen_surface_jobs(
+                &tiled.offscreen_jobs,
+                cw,
+                ch,
+                &mut image_load_budget,
+                render_time_seconds,
+            );
+        }
 
         let Some(window) = self.window.clone() else {
             return Ok(TiledRenderStatus::NotPresented);
@@ -3099,6 +3567,13 @@ tab_icon_glyphs.push((widget, glyph));
                         pass.set_pipeline(&gpu.image_pipeline);
                         pass.set_bind_group(0, &resource.bind_group, &[]);
                     }
+                    PipelineRef::OffscreenSurface(key) => {
+                        let Some(resource) = self.surface_textures.get(key) else {
+                            continue;
+                        };
+                        pass.set_pipeline(&gpu.image_pipeline);
+                        pass.set_bind_group(0, &resource.bind_group, &[]);
+                    }
                     PipelineRef::Waveform(key) => {
                         let Some(resource) = self.waveform_buffers.get(key) else {
                             continue;
@@ -3142,9 +3617,44 @@ tab_icon_glyphs.push((widget, glyph));
         }
         gpu.queue.submit(Some(encoder.finish()));
         frame.present();
+        self.evict_surface_textures_if_over_budget();
         sample.encode = encode_start.elapsed();
         self.frame_stats.end_frame(sample);
         Ok(TiledRenderStatus::Presented)
+    }
+}
+
+fn scale_wgpu_offscreen_primitive(
+    prim: widget_render::GpuPrimitive,
+    px_scale: f32,
+    current_key: &crate::ui::offscreen_surface::SurfaceKey,
+) -> Option<widget_render::GpuPrimitive> {
+    match prim {
+        widget_render::GpuPrimitive::ZLayer { z_index, primitive } => {
+            let inner = scale_wgpu_offscreen_primitive(*primitive, px_scale, current_key)?;
+            Some(widget_render::GpuPrimitive::ZLayer {
+                z_index,
+                primitive: Box::new(inner),
+            })
+        }
+        widget_render::GpuPrimitive::ProportionalText(mut run) => {
+            run.scale = (run.scale * px_scale).max(0.01);
+            Some(widget_render::GpuPrimitive::ProportionalText(run))
+        }
+        widget_render::GpuPrimitive::Image(mut image) => {
+            if let widget_render::GpuImageSource::OffscreenSurface(ref key) = image.source
+                && key == current_key
+            {
+                return None;
+            }
+            image.radius_px *= px_scale;
+            Some(widget_render::GpuPrimitive::Image(image))
+        }
+        widget_render::GpuPrimitive::PatchCable(mut cable) => {
+            cable.radius_px = (cable.radius_px * px_scale).max(0.5);
+            Some(widget_render::GpuPrimitive::PatchCable(cable))
+        }
+        other => Some(other),
     }
 }
 

@@ -43,6 +43,7 @@
         close-patch-view
         toggle-titlebar-corner
         toggle-transport-row
+        toggle-detail-bar
         with-views-rail-always
         with-views-rail
         views-rail-showing?
@@ -98,6 +99,16 @@
 (defcustom titlebar-height 1.75
   :type :number :min 1 :max 4 :step 0.05
   :doc "Height (cells) of the window titlebar band. The native titlebar is the floor.")
+
+;; Bottom detail strip (*detail-bar*): hovered-device latency readout plus
+;; Ableton-style Clip and FX zoomed-out overview / view selectors.
+(defcustom detail-bar true
+  :type :bool
+  :doc "Show the Ableton-style detail bar pinned at the bottom of the window.")
+
+(defcustom detail-bar-height 1.55
+  :type :number :min 0.9 :max 3.5 :step 0.05
+  :doc "Height (cells) of the bottom detail bar.")
 
 ;; Corner band (minimal-layout experiment): the titlebar band only spans the
 ;; column under the traffic lights (the sidebar) and every other tile runs to
@@ -199,13 +210,19 @@
     ;; With the views rail the band carries the transport, so it spans the
     ;; window instead of the corner.
     (set-titlebar "*titlebar*" :height titlebar-height
-      :corner (and titlebar-corner (not views-rail)))))
+      :corner (and titlebar-corner (not views-rail)))
+    (if detail-bar
+      (set-bottom-bar "*detail-bar*" :height detail-bar-height :background-color :bg :avoid-flush true)
+      (set-bottom-bar nil))))
 
 (def toggle-titlebar-corner ()
   (setopt titlebar-corner (not titlebar-corner)))
 
 (def toggle-transport-row ()
   (setopt transport-row (not transport-row)))
+
+(def toggle-detail-bar ()
+  (setopt detail-bar (not detail-bar)))
 
 ;; The width itself lives in the seq-step-tabs hub (which cannot import us);
 ;; edit it there and every tile follows, including *sequencer*.
@@ -1092,7 +1109,7 @@
 (def chrome-knobs-seen nil)
 
 (observe
-  (let ((k (str titlebar-corner "/" transport-row "/" views-rail "/" views-rail-hidden "/" views-rail-width "/" views-rail-rows)))
+  (let ((k (str titlebar-corner "/" transport-row "/" detail-bar "/" detail-bar-height "/" views-rail "/" views-rail-hidden "/" views-rail-width "/" views-rail-rows)))
     (do
       ;; Kind instances leave the sequencer tile for views of their own.
       (when (not (= eseq.seq-step-tabs/instance-tabs-as-views views-rail))

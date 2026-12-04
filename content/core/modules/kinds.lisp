@@ -719,6 +719,8 @@
          (instrument-name :string :doc "A track instrument's or drum rack slot's full name, folder and pin included (factory:Drums/808 Kick/; Modulator or Instrument for an unnamed one): what a custom UI dispatches on; empty for any other device")
          (banks (list-of bank) :doc "An Instrument Rack slot's banks: those with a scene that plays it; empty when no scene does (unused) and for any other device (docs/rig-spec.md §4 recall)")
          (node-id :int :doc "An effect's graph node (a track chain, bus or drum rack slot effect's), which the effect commands check; 0 while it has none and for any other device")
+         (latency-samples :int :doc "Reported audio latency of this device in samples (0 for zero-latency devices, instruments and MIDI effects)")
+         (latency-ms :number :doc "Reported audio latency of this device in milliseconds at the engine sample rate")
          (sound-binding :string :doc "A track instrument's bound sound (the header badge): the patch name, else the binding's (Take 2 · bars 0-2, Pattern 2); empty when unbound or for any other device. Computed while observed (an unobserved one reads its last value, empty before)")
          (sound-binding-color :rgb :doc "A track instrument's bound sound palette color (RGB) for tinting the header Sound badge; falls back to a soft blue when uncolored. Computed while observed alongside sound-binding")
          (meter :any :doc "The device's output meter selector, a device-meter's :source (names the device, not a node); nil for a MIDI effect")

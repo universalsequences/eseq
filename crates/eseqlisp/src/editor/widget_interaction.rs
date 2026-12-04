@@ -2087,7 +2087,7 @@ impl Editor {
     }
 
     pub(super) fn dispatch_widget_mouse_event(
-        &self,
+        &mut self,
         node: &LayoutNode,
         mouse_kind: MouseEventKind,
         content_col: u16,
@@ -2133,6 +2133,7 @@ impl Editor {
             MouseEventOutcome::Dispatch(widget_event) => handle_event(node, widget_event),
         };
         crate::widget_render::scroll::set_current_event_scroll_offset(None);
+        self.drain_pending_preview_scrolls();
         output
     }
 
@@ -2153,7 +2154,7 @@ impl Editor {
     }
 
     pub(super) fn dispatch_gesture_widget_mouse_event(
-        &self,
+        &mut self,
         gesture: WidgetGesture,
         mouse_kind: MouseEventKind,
         content_col: u16,

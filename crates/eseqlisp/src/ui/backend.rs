@@ -814,6 +814,9 @@ pub struct TiledRenderFrame {
     /// While a tile is dragged by its header: its tab, following the
     /// pointer (drawn as a lone selected tab, above the tiles).
     pub tile_drag_ghost: Option<crate::tile::TileTabLayout>,
+    /// Dirty offscreen preview render passes to encode before the main window
+    /// pass inside the same command buffer.
+    pub offscreen_jobs: Vec<crate::ui::offscreen_surface::OffscreenSurfaceJob>,
 }
 
 // ── Backend trait ─────────────────────────────────────────────────────────────

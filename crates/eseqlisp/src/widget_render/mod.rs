@@ -3,6 +3,7 @@ pub mod box_widget;
 pub mod button;
 pub mod button_press;
 pub mod cable;
+pub mod clip_overview;
 pub mod compressor_display;
 pub mod command_palette;
 pub mod context_menu;
@@ -40,6 +41,7 @@ pub mod number_picker;
 pub mod patcher;
 pub mod phaser_notch;
 pub mod piano_keyboard;
+pub mod preview;
 pub mod response_curve_editor;
 pub mod retained_scene;
 pub(crate) mod paint_resources;
@@ -983,11 +985,18 @@ pub struct GpuLiveSpectrogramPrimitive {
     pub background_color: Color,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GpuImageSource {
+    File(String),
+    MeshTarget(u64),
+    OffscreenSurface(crate::ui::offscreen_surface::SurfaceKey),
+}
+
 #[derive(Clone, PartialEq)]
 pub struct GpuImagePrimitive {
     pub widget_id: u64,
     pub rect: Rect,
-    pub src: String,
+    pub source: GpuImageSource,
     pub fit: ImageFit,
     pub radius_px: f32,
     pub opacity: f32,
@@ -1465,6 +1474,8 @@ static WIDGET_DEFINITIONS: &[&dyn WidgetDefinition] = &[
     &grid::RESPONSIVE_GRID_WIDGET,
     &virtual_vstack::VIRTUAL_VSTACK_WIDGET,
     &image::IMAGE_WIDGET,
+    &preview::PREVIEW_WIDGET,
+    &clip_overview::CLIP_OVERVIEW_WIDGET,
     &dropdown::DROPDOWN_WIDGET,
     &number_picker::NUMBER_PICKER_WIDGET,
     &sexp_slot::SEXP_SLOT_WIDGET,
@@ -4142,10 +4153,10 @@ mod tests {
             }
             GpuPrimitive::Image(image) => {
                 format!(
-                    "image:{}:{}:{}",
+                    "image:{}:{}:{:?}",
                     image.widget_id,
                     rect_token(image.rect),
-                    image.src
+                    image.source
                 )
             }
             GpuPrimitive::WidgetInstance {

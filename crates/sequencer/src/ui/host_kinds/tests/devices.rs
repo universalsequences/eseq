@@ -2185,3 +2185,31 @@ fn delete_device_deletes_the_device_it_names_not_the_held_target() {
     h.drain();
     assert!(h.error().contains("never deleted"), "{}", h.error());
 }
+
+#[test]
+fn device_latency_reports_samples_and_ms_for_declared_latency_effect() {
+    let mut h = Harness::new();
+    h.app.graph.sample_rate = 48_000;
+    h.add_effect(0, "Filter");
+    h.sync();
+    let refer = "(import eseq.kinds :refer (track))";
+    h.eval_with(refer, "(def t0 (track 0)) (def flt (first t0.devices))");
+    assert_eq!(h.eval_all("flt.latency-samples"), Value::Number(0.0));
+    assert_eq!(h.eval_all("flt.latency-ms"), Value::Number(0.0));
+
+    // Mutate the descriptor's declared latency (e.g. a 64-sample lookahead effect)
+    // and resync: both latency-samples and latency-ms reflect the new value.
+    h.app.graph.effect_descriptors[0][0].declared_latency_samples = Some(64);
+    h.shared.fx_epoch.fetch_add(1, Ordering::Relaxed);
+    h.sync();
+
+    assert_eq!(h.eval_all("flt.latency-samples"), Value::Number(64.0));
+    let Value::Number(ms) = h.eval_all("flt.latency-ms") else {
+        panic!("expected numeric latency-ms");
+    };
+    let expected_ms = 64.0 * 1000.0 / 48_000.0;
+    assert!(
+        (ms - expected_ms).abs() < 1e-4,
+        "expected {expected_ms} ms, got {ms}"
+    );
+}

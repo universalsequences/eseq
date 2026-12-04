@@ -12,7 +12,7 @@
 //! releases it. Buttons act without holding focus.
 
 use super::*;
-use crate::runtime::TitlebarSpec;
+use crate::runtime::{BottomBarSpec, TitlebarSpec};
 
 /// Widgets that keep the titlebar's keyboard focus after a click.
 fn titlebar_widget_holds_focus(node: &LayoutNode) -> bool {
@@ -84,6 +84,63 @@ impl Editor {
         self.after_titlebar_change();
     }
 
+    /// Name of the buffer mounted in the window bottom bar, if any.
+    pub fn bottom_bar_buffer_name(&self) -> Option<&str> {
+        let leaf = self.tile_root.bottom_bar.as_ref()?;
+        self.buffers.get(leaf.buffer_idx).map(|buffer| buffer.name.as_str())
+    }
+
+    pub(super) fn mount_bottom_bar(&mut self, spec: BottomBarSpec) -> Result<(), String> {
+        let buffer_idx = self
+            .buffers
+            .iter()
+            .position(|buffer| buffer.name == spec.buffer)
+            .ok_or_else(|| format!("no buffer named '{}'", spec.buffer))?;
+        if self.tile_root.content.find_leaf_by_buffer_idx(buffer_idx).is_some() {
+            return Err(format!("'{}' is already showing in a tile", spec.buffer));
+        }
+        let height = spec.height.max(0.0);
+        if self.tile_root.bottom_bar.as_ref().is_some_and(|leaf| {
+            leaf.buffer_idx == buffer_idx
+                && leaf.background_color_name == spec.background_color_name
+        }) && self.bottom_bar_height == height
+            && self.bottom_bar_avoid_flush == spec.avoid_flush
+        {
+            return Ok(());
+        }
+        let mut leaf = match self.tile_root.bottom_bar.take() {
+            Some(leaf) if leaf.buffer_idx == buffer_idx => leaf,
+            _ => TileLeaf::new(self.alloc_tile_id(), buffer_idx),
+        };
+        leaf.show_status = false;
+        leaf.show_border = false;
+        leaf.border_width_px = 0.0;
+        leaf.border_radius_px = 0.0;
+        leaf.background_color_name = spec.background_color_name;
+        leaf.cached_inactive_frame = None;
+        self.tile_root.bottom_bar = Some(leaf);
+        self.bottom_bar_height = height;
+        self.bottom_bar_avoid_flush = spec.avoid_flush;
+        self.after_titlebar_change();
+        self.refresh_inactive_tile_layouts_for_buffer(buffer_idx);
+        Ok(())
+    }
+
+    pub(super) fn unmount_bottom_bar(&mut self) {
+        let Some(bar_id) = self.tile_root.bottom_bar_id() else {
+            return;
+        };
+        if self.active_tile == bar_id
+            && let Some(first) = self.tile_root.content_leaf_ids().first().copied()
+        {
+            self.switch_active_tile(first);
+        }
+        self.tile_root.bottom_bar = None;
+        self.bottom_bar_height = 0.0;
+        self.bottom_bar_avoid_flush = false;
+        self.after_titlebar_change();
+    }
+
     fn after_titlebar_change(&mut self) {
         if let Some((width, height)) = self.cached_tiled_frame_size {
             self.update_tile_rects(width as u16, height as u16);
@@ -136,7 +193,10 @@ impl Editor {
         precise_row: f32,
         border_inset: u16,
     ) -> bool {
-        if self.tile_root.titlebar.is_none() && self.tile_root.footers.is_empty() {
+        if self.tile_root.titlebar.is_none()
+            && self.tile_root.bottom_bar.is_none()
+            && self.tile_root.footers.is_empty()
+        {
             return false;
         }
         let captured = self
@@ -456,6 +516,222 @@ mod tests {
         editor.refresh_runtime_side_effects();
         assert_eq!(editor.titlebar_buffer_name(), Some("*bar*"));
         assert!(editor.minibuffer.as_deref().is_some_and(|m| m.contains("already showing")));
+        reset_chrome();
+    }
+
+    #[test]
+    fn bottom_bar_reserves_band_persists_across_layout_and_keeps_active_tile() {
+        window_chrome::set(WindowChrome { titlebar_rows: 0.0, leading_cols: 0.0, content_rows: 20.0 });
+        let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+        editor.set_layout_viewport(60, 20);
+        editor.update_tile_rects(60, 20);
+        eval(&mut editor, r#"
+            (def clicks 0)
+            (effect-buffer "*main*" (box :width 20 :height 4))
+            (effect-buffer "*detail*"
+              (h-stack :width :fill :height :fill
+                (box :width 6 :height 2
+                     :on-click (lambda (event) (set! clicks (+ clicks 1))))))
+            (set-window-buffer "*main*")
+            (set-bottom-bar "*detail*" :height 2.0)
+        "#);
+        editor.refresh_runtime_side_effects();
+        editor.update_tile_rects(60, 20);
+        let bar_id = editor.tile_root.bottom_bar_id().expect("bottom bar mounted");
+        assert_eq!(editor.bottom_bar_buffer_name(), Some("*detail*"));
+
+        let bar_rect = editor.tile_rect(bar_id).expect("bottom bar rect");
+        assert_eq!((bar_rect.col, bar_rect.row, bar_rect.width, bar_rect.height), (0.0, 18.0, 60.0, 2.0));
+        let main_rect = editor.tile_rect(editor.active_tile).expect("main rect");
+        assert_eq!(main_rect.row + main_rect.height, 18.0, "user tiles end above bottom bar");
+        assert_eq!(editor.tile_root.leaf_count(), 1);
+
+        // Build a frame so the bottom bar lays out its button, then click it.
+        let frame = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, 60, 20);
+        let tile = frame.tiles.iter().find(|t| t.tile_id == bar_id).expect("bottom bar in frame");
+        assert!(!tile.is_active && !tile.show_border && !tile.show_status);
+        assert!(tile.frame.widget_layout.is_some());
+
+        let active = editor.active_tile;
+        click(&mut editor, 2.0, 19.0);
+        assert_eq!(eval(&mut editor, "clicks"), Value::Number(1.0));
+        assert_eq!(editor.active_tile, active, "clicking bottom bar keeps active tile");
+
+        // Persists across set-layout.
+        eval(&mut editor, r#"(set-layout (list :buf "*main*"))"#);
+        editor.refresh_runtime_side_effects();
+        editor.update_tile_rects(60, 20);
+        assert_eq!(editor.bottom_bar_buffer_name(), Some("*detail*"));
+        assert_eq!(editor.tile_rect(editor.active_tile).unwrap().height, 18.0);
+
+        // Unmounting restores full height.
+        eval(&mut editor, "(set-bottom-bar nil)");
+        editor.refresh_runtime_side_effects();
+        editor.update_tile_rects(60, 20);
+        assert!(editor.tile_root.bottom_bar.is_none());
+        assert_eq!(editor.tile_rect(editor.active_tile).unwrap().height, 20.0);
+        reset_chrome();
+    }
+
+    #[test]
+    fn hover_info_inherits_ancestor_and_fires_hook_only_on_change() {
+        window_chrome::set(WindowChrome { titlebar_rows: 0.0, leading_cols: 0.0, content_rows: 0.0 });
+        let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+        editor.set_layout_viewport(60, 20);
+        editor.update_tile_rects(60, 20);
+        eval(&mut editor, r#"
+            (def hook-events (list))
+            (add-hook "hover-info-changed" "test" (lambda (info)
+              (set! hook-events (append hook-events (list info)))))
+            (effect-buffer "*fx-test*"
+              (h-stack :width 40 :height 6
+                (h-stack :width 20 :height 6 :hover-info "Latency: 64 samples (1.3 ms)"
+                  (box :width 10 :height 6 (label "Knob A"))
+                  (box :width 10 :height 6 :hover-info "Nested override" (label "Knob B")))
+                (box :width 20 :height 6 (label "Empty"))))
+            (set-window-buffer "*fx-test*")
+        "#);
+        editor.refresh_runtime_side_effects();
+        editor.update_tile_rects(60, 20);
+        let _ = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, 60, 20);
+
+        let move_to = |editor: &mut Editor, col: f32, row: f32| {
+            let ev = MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: col as u16,
+                row: row as u16,
+                modifiers: KeyModifiers::NONE,
+            };
+            editor.handle_tiled_mouse_precise(ev, col, row, 0);
+            editor.refresh_runtime_side_effects();
+        };
+
+        // Hover child A inside ancestor :hover-info box -> inherits ancestor info.
+        move_to(&mut editor, 3.0, 2.0);
+        assert_eq!(eval(&mut editor, "(hover-info)"), Value::String("Latency: 64 samples (1.3 ms)".into()));
+        assert_eq!(eval(&mut editor, "(len hook-events)"), Value::Number(1.0));
+
+        // Moving within the same ancestor -> no duplicate hook firing!
+        move_to(&mut editor, 6.0, 3.0);
+        assert_eq!(eval(&mut editor, "(len hook-events)"), Value::Number(1.0));
+
+        // Hover nested child B with its own :hover-info -> overrides ancestor.
+        move_to(&mut editor, 14.0, 2.0);
+        assert_eq!(eval(&mut editor, "(hover-info)"), Value::String("Nested override".into()));
+        assert_eq!(eval(&mut editor, "(len hook-events)"), Value::Number(2.0));
+
+        // Hover sibling without :hover-info -> clears to nil.
+        move_to(&mut editor, 25.0, 2.0);
+        assert_eq!(eval(&mut editor, "(hover-info)"), Value::Nil);
+        assert_eq!(eval(&mut editor, "(len hook-events)"), Value::Number(3.0));
+        reset_chrome();
+    }
+
+    #[test]
+    fn bottom_bar_minimap_clicks_fire_on_mouse_down_and_scrub_accurately() {
+        window_chrome::set(WindowChrome { titlebar_rows: 0.0, leading_cols: 0.0, content_rows: 20.0 });
+        let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+        editor.set_layout_viewport(120, 20);
+        editor.update_tile_rects(120, 20);
+        eval(&mut editor, r#"
+            (def clip-downs 0)
+            (def fx-downs 0)
+            (def clip-start 0)
+            (def clip-dur 8)
+            (effect-buffer "*fx*"
+              (h-stack :gap 0
+                (box :width 120 :height 10 :background-color :red)
+                (box :width 120 :height 10 :background-color :blue)))
+            (effect-buffer "*detail*"
+              (h-stack :width :fill :height :fill :gap 0
+                (box :width 40 :height 2)
+                (clip-overview
+                  :width 32 :height 2
+                  :total-duration 32
+                  :view-start clip-start
+                  :view-duration clip-dur
+                  :on-mouse-down (lambda (ev)
+                    (set! clip-downs (+ clip-downs 1))
+                    (set! clip-start (get ev :start)))
+                  :on-change (lambda (ev)
+                    (set! clip-start (get ev :start))
+                    (set! clip-dur (get ev :duration))))
+                (box :width 8 :height 2)
+                (preview "*fx*"
+                  :extent :content
+                  :fit :stretch
+                  :width 40 :height 2
+                  :interactive-scroll true
+                  :on-mouse-down (lambda (ev) (set! fx-downs (+ fx-downs 1))))))
+            (set-window-buffer "*fx*")
+            (set-bottom-bar "*detail*" :height 2.0)
+        "#);
+        editor.refresh_runtime_side_effects();
+        editor.update_tile_rects(120, 20);
+        let _ = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, 120, 20);
+
+        // Click midpoint of clip-overview (cols 40..72 -> midpoint 56, row 19).
+        click(&mut editor, 56.0, 19.0);
+        editor.refresh_runtime_side_effects();
+        assert_eq!(eval(&mut editor, "clip-downs"), Value::Number(1.0), "clip minimap click must fire :on-mouse-down");
+        let Value::Number(cs) = eval(&mut editor, "clip-start") else { panic!("clip-start"); };
+        assert!((cs - 12.0).abs() < 1.0, "clip minimap midpoint click should center at ~12, got {cs}");
+
+        // Click midpoint of fx preview (cols 80..120 -> midpoint 100, row 19).
+        click(&mut editor, 100.0, 19.0);
+        editor.refresh_runtime_side_effects();
+        assert_eq!(eval(&mut editor, "fx-downs"), Value::Number(1.0), "fx minimap click must fire :on-mouse-down");
+        let metrics = editor.tile_scroll_metrics_for_buffer("*fx*").expect("*fx* metrics");
+        let expected_mid = metrics.max_scroll_left() * 0.5;
+        assert!(
+            (metrics.scroll_left - expected_mid).abs() < 1.0,
+            "fx minimap midpoint click should scroll *fx* to ~{expected_mid} (not max {}), got {}",
+            metrics.max_scroll_left(),
+            metrics.scroll_left
+        );
+        reset_chrome();
+    }
+
+    #[test]
+    fn bottom_bar_avoid_flush_lets_flush_sidebar_reach_window_bottom() {
+        window_chrome::set(WindowChrome { titlebar_rows: 0.0, leading_cols: 0.0, content_rows: 20.0 });
+        let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+        editor.set_layout_viewport(80, 20);
+        editor.update_tile_rects(80, 20);
+        eval(&mut editor, r#"
+            (effect-buffer "*side*" (box :width 20 :height 10))
+            (effect-buffer "*main*" (box :width 40 :height 10))
+            (effect-buffer "*detail*" (box :width :fill :height :fill))
+            (set-layout (list :cols 0.25 (list :buf "*side*" :hide-status true :borderless true :flush true)
+                                    0.75 (list :buf "*main*" :hide-status true)))
+            (set-bottom-bar "*detail*" :height 2.0 :avoid-flush true)
+        "#);
+        editor.refresh_runtime_side_effects();
+        editor.update_tile_rects(80, 20);
+
+        let rect_of = |editor: &Editor, name: &str| {
+            let idx = editor.buffers.iter().position(|b| b.name == name).unwrap();
+            let id = editor.tile_root.content.find_leaf_by_buffer_idx(idx).unwrap().id;
+            editor.tile_rect(id).unwrap()
+        };
+        let side = rect_of(&editor, "*side*");
+        let main = rect_of(&editor, "*main*");
+        let bar = editor.tile_rect(editor.tile_root.bottom_bar_id().unwrap()).unwrap();
+
+        assert_eq!(side.col, 0.0, "flush sidebar hugs left edge");
+        assert_eq!(side.row + side.height, 20.0, "flush sidebar reaches window bottom");
+        assert_eq!(main.row + main.height, 18.0, "main tile stops above bottom bar");
+        assert_eq!(bar.row, 18.0);
+        assert_eq!(bar.height, 2.0);
+        assert!((bar.col - (side.col + side.width)).abs() < 1e-3, "bottom bar starts at sidebar right edge");
+        assert!((bar.col + bar.width - 80.0).abs() < 1e-3, "bottom bar runs to window right edge");
+
+        // When the flush sidebar is hidden, bottom bar automatically expands to full width.
+        eval(&mut editor, r#"(set-layout (list :buf "*main*" :hide-status true))"#);
+        editor.refresh_runtime_side_effects();
+        editor.update_tile_rects(80, 20);
+        let bar_full = editor.tile_rect(editor.tile_root.bottom_bar_id().unwrap()).unwrap();
+        assert_eq!((bar_full.col, bar_full.width), (0.0, 80.0));
         reset_chrome();
     }
 }

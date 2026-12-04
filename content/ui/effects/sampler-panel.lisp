@@ -621,6 +621,7 @@
     :height st/fx-fixed-panel-height
     :debug-name "sampler-panel"
     :part "instrument/panel" :device (get inst :display-name)
+    :hover-info (pf/fx-latency-hover-info 0 0)
     :drop-types (sampler-panel-drop-types inst)
     :drop-meta (sampler-panel-drop-meta inst)
     :drop-hover-border-color :mixer-strip-selected-border

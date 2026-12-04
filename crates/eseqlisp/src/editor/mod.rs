@@ -6,6 +6,7 @@ mod minibuffer;
 mod natives;
 mod runtime_context;
 mod footer;
+mod offscreen_surfaces;
 mod titlebar;
 mod views;
 pub use natives::{AssetMetadata, asset_metadata, asset_metadata_lisp_value, asset_option_labels};
@@ -778,6 +779,9 @@ pub struct Editor {
     tile_outer_gap: f32,
     /// Rows the mounted titlebar asks for; the band is at least the native one.
     titlebar_height: f32,
+    /// Rows the mounted bottom bar (`set-bottom-bar`) reserves across the bottom edge.
+    bottom_bar_height: f32,
+    bottom_bar_avoid_flush: bool,
     /// `set-titlebar … :corner true`: the titlebar band only spans the tiles
     /// under the native window buttons; every other tile runs to the top.
     titlebar_corner: bool,
@@ -795,6 +799,8 @@ pub struct Editor {
     /// Declared footers (`set-buffer-footer`), by host buffer name.
     /// The `bool` is the band: `true` a header (`set-buffer-header`).
     buffer_footers: HashMap<(String, bool), crate::runtime::FooterSpec>,
+    /// Offscreen preview capture planner & live native tile-scroll watcher state.
+    offscreen_surfaces: offscreen_surfaces::OffscreenSurfacePlanner,
     /// Guards the one extra `update_tile_rects` pass that settles an
     /// auto-sized footer's band.
     settling_footer_rows: bool,
@@ -1014,12 +1020,15 @@ impl Editor {
             cached_tiled_frame_size: None,
             tile_outer_gap: 0.0,
             titlebar_height: 0.0,
+            bottom_bar_height: 0.0,
+            bottom_bar_avoid_flush: false,
             titlebar_corner: false,
             tile_layout_area: None,
             current_view: views::MAIN_VIEW.to_string(),
             stored_views: HashMap::new(),
             main_view_pending_layout: None,
             buffer_footers: HashMap::new(),
+            offscreen_surfaces: offscreen_surfaces::OffscreenSurfacePlanner::default(),
             settling_footer_rows: false,
             remembered_split_ratios: HashMap::new(),
             remembered_tab_selections: HashMap::new(),
@@ -1401,14 +1410,22 @@ impl Editor {
         // gap the sides keep; otherwise 1 row stays reserved for the global
         // status bar.
         let chrome = crate::ui::window_chrome::current();
-        let full_bottom = if chrome.content_rows > 0.0 {
+        let window_bottom = if chrome.content_rows > 0.0 {
             chrome.content_rows
+        } else if self.tile_root.bottom_bar.is_some() {
+            total_height as f32
         } else {
             (total_height as f32 - 1.0).max(0.0)
         };
-        let bottom = if chrome.content_rows > 0.0 {
+        let bottom_bar_rows = if self.tile_root.bottom_bar.is_some() {
+            self.bottom_bar_height.clamp(0.0, window_bottom)
+        } else {
+            0.0
+        };
+        let full_bottom = (window_bottom - bottom_bar_rows).max(0.0);
+        let bottom = if chrome.content_rows > 0.0 || bottom_bar_rows > 0.0 {
             let bottom_margin = horizontal_margin * cell_w.max(1.0) / cell_h.max(1.0);
-            (chrome.content_rows - bottom_margin).max(0.0)
+            (full_bottom - bottom_margin).max(0.0)
         } else {
             full_bottom
         };
@@ -1469,6 +1486,9 @@ impl Editor {
         let area_right = area.col + area.width;
         let area_bottom = area.row + area.height;
         let full_right = total_width as f32;
+        let avoid_flush = self.bottom_bar_avoid_flush && self.tile_root.bottom_bar.is_some();
+        let mut bottom_bar_left: f32 = 0.0;
+        let mut bottom_bar_right: f32 = full_right;
         for (tile_id, rect) in &mut self.cached_tile_rects {
             if !self
                 .tile_root
@@ -1477,15 +1497,27 @@ impl Editor {
             {
                 continue;
             }
-            if (rect.col - area.col).abs() <= FLUSH_EDGE_EPS {
+            let touches_left = (rect.col - area.col).abs() <= FLUSH_EDGE_EPS;
+            let touches_right = ((rect.col + rect.width) - area_right).abs() <= FLUSH_EDGE_EPS;
+            let touches_bottom = ((rect.row + rect.height) - area_bottom).abs() <= FLUSH_EDGE_EPS;
+            if touches_left {
                 rect.width += rect.col;
                 rect.col = 0.0;
             }
-            if ((rect.col + rect.width) - area_right).abs() <= FLUSH_EDGE_EPS {
+            if touches_right {
                 rect.width = (full_right - rect.col).max(0.0);
             }
-            if ((rect.row + rect.height) - area_bottom).abs() <= FLUSH_EDGE_EPS {
-                rect.height = (full_bottom - rect.row).max(0.0);
+            if touches_bottom {
+                if avoid_flush && (touches_left ^ touches_right) {
+                    rect.height = (window_bottom - rect.row).max(0.0);
+                    if touches_left {
+                        bottom_bar_left = bottom_bar_left.max(rect.col + rect.width);
+                    } else {
+                        bottom_bar_right = bottom_bar_right.min(rect.col);
+                    }
+                } else {
+                    rect.height = (full_bottom - rect.row).max(0.0);
+                }
             }
             if corner && (rect.row - area.row).abs() <= FLUSH_EDGE_EPS {
                 rect.height += rect.row;
@@ -1511,6 +1543,17 @@ impl Editor {
                     col: leading,
                     width: (titlebar_right - leading).max(0.0),
                     height: titlebar_rows,
+                },
+            ));
+        }
+        if let Some(bottom_bar_id) = self.tile_root.bottom_bar_id() {
+            self.cached_tile_rects.push((
+                bottom_bar_id,
+                Rect {
+                    row: full_bottom,
+                    col: bottom_bar_left,
+                    width: (bottom_bar_right - bottom_bar_left).max(0.0),
+                    height: bottom_bar_rows,
                 },
             ));
         }
@@ -2580,6 +2623,9 @@ impl Editor {
         border_inset: u16,
     ) {
         self.last_pointer_screen = Some((precise_col, precise_row));
+        if matches!(mouse.kind, MouseEventKind::Moved) {
+            self.update_hover_info_at_screen(precise_col, precise_row);
+        }
 
         // A held button's pressed look ends on any left-up, including the
         // many early returns below that never reach the widget layer.
@@ -3737,6 +3783,78 @@ impl Editor {
         }
         if let Err(error) = self.runtime.eval_str(r#"(run-hook "tile-drag-changed")"#) {
             self.show_transient_message(format!("tile-drag-changed: {error:?}"));
+        }
+        self.refresh_runtime_side_effects();
+    }
+
+    /// Resolve the deepest `:hover-info` string along the ancestor chain at
+    /// `(precise_col, precise_row)` across any visible tile (active, inactive,
+    /// or docked) so hovering controls inside a device panel never flickers.
+    fn hover_info_at_screen(&self, precise_col: f32, precise_row: f32) -> Option<String> {
+        fn find_deepest_hover_info(
+            node: &LayoutNode,
+            col: f32,
+            row: f32,
+            inherited: Option<&str>,
+        ) -> Option<String> {
+            let r = node.rect;
+            if col < r.col || col > r.col + r.width || row < r.row || row > r.row + r.height {
+                return None;
+            }
+            let own = match node.props.get("hover-info") {
+                Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+                _ => None,
+            };
+            let current = own.or(inherited);
+            let child_row = if node.widget_type == "scroll" {
+                let key = crate::widget_render::scroll::scroll_state_key(node);
+                row + crate::widget_render::scroll::scroll_offset_y(key)
+            } else {
+                row
+            };
+            for child in node.children.iter().rev() {
+                if let Some(found) = find_deepest_hover_info(child, col, child_row, current) {
+                    return Some(found);
+                }
+            }
+            current.map(str::to_string)
+        }
+
+        let tile_id = self.tile_at_screen(precise_col, precise_row)?;
+        let rect = self.tile_rect(tile_id)?;
+        let leaf = self.tile_root.find_leaf(tile_id)?;
+        let body = leaf.content_body_rect(rect);
+        let is_active = tile_id == self.active_tile;
+        let layout = if is_active {
+            self.runtime
+                .current_layout
+                .as_deref()
+                .or(leaf.cached_layout.as_deref())?
+        } else {
+            leaf.cached_layout.as_deref()?
+        };
+        let buffer = self.buffers.get(leaf.buffer_idx)?;
+        let text_scroll = if buffer.view_mode == ViewMode::UiOnly {
+            0.0
+        } else {
+            buffer.scroll_top as f32 * self.text_cell_height_scale
+        };
+        let local_col = precise_col - body.col + leaf.widget_scroll_left;
+        let local_row = precise_row - body.row + leaf.widget_scroll_top + text_scroll;
+        find_deepest_hover_info(layout, local_col, local_row, None)
+    }
+
+    fn update_hover_info_at_screen(&mut self, precise_col: f32, precise_row: f32) {
+        let next = self.hover_info_at_screen(precise_col, precise_row);
+        {
+            let mut shared = self.runtime.shared.borrow_mut();
+            if shared.hover_info == next {
+                return;
+            }
+            shared.hover_info = next;
+        }
+        if let Err(error) = self.runtime.eval_str(r#"(run-hook "hover-info-changed" (hover-info))"#) {
+            self.show_transient_message(format!("hover-info-changed: {error:?}"));
         }
         self.refresh_runtime_side_effects();
     }
@@ -5470,6 +5588,7 @@ impl Editor {
         leaf.widget_scroll_top = (leaf.widget_scroll_top - delta_cells_y).clamp(0.0, max_v);
         leaf.widget_scroll_left = (leaf.widget_scroll_left - delta_cells_x).clamp(0.0, max_h);
         crate::widget_render::sdf_widget::clear_sdf_hit_states_except(None);
+        self.sync_live_surface_metrics();
         self.mark_needs_redraw();
     }
 
@@ -6530,6 +6649,13 @@ impl Editor {
             if self.tile_root.titlebar.as_ref().is_some_and(|leaf| leaf.buffer_idx == idx) {
                 self.unmount_titlebar();
             } else if let Some(leaf) = self.tile_root.titlebar.as_mut()
+                && leaf.buffer_idx > idx
+            {
+                leaf.buffer_idx -= 1;
+            }
+            if self.tile_root.bottom_bar.as_ref().is_some_and(|leaf| leaf.buffer_idx == idx) {
+                self.unmount_bottom_bar();
+            } else if let Some(leaf) = self.tile_root.bottom_bar.as_mut()
                 && leaf.buffer_idx > idx
             {
                 leaf.buffer_idx -= 1;
@@ -11067,8 +11193,17 @@ impl Editor {
                     }
                 }
                 crate::runtime::TileOp::SetTitlebar(None) => self.unmount_titlebar(),
+                crate::runtime::TileOp::SetBottomBar(Some(spec)) => {
+                    if let Err(error) = self.mount_bottom_bar(spec) {
+                        self.minibuffer = Some(format!("set-bottom-bar: {error}"));
+                    }
+                }
+                crate::runtime::TileOp::SetBottomBar(None) => self.unmount_bottom_bar(),
                 crate::runtime::TileOp::SetBufferFooter { buffer, footer, top } => {
                     self.set_buffer_footer(buffer, footer, top);
+                }
+                crate::runtime::TileOp::SetTileScroll { buffer, left, top } => {
+                    self.set_tile_scroll_by_buffer_name(&buffer, left, top);
                 }
                 crate::runtime::TileOp::SetWindowBuffer(name) => {
                     if let Some(idx) = self.buffers.iter().position(|b| b.name == name) {

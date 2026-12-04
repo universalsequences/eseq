@@ -18,7 +18,7 @@ use std::cell::RefCell;
 pub const MAIN_VIEW: &str = "main";
 
 pub(super) struct StoredView {
-    content: TileNode,
+    pub(super) content: TileNode,
     active_tile: TileId,
     outer_gap: f32,
 }

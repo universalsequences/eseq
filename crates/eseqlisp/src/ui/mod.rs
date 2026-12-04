@@ -30,6 +30,7 @@ pub mod hit;
 pub mod host_loop;
 pub mod layout;
 pub mod metal_backend;
+pub mod offscreen_surface;
 #[cfg(target_os = "macos")]
 mod metal_buffer_pool;
 #[cfg(target_os = "macos")]

@@ -1130,9 +1130,13 @@ pub enum TileOp {
     DeleteView(String),
     /// Mount a UI buffer in the window titlebar band, or clear it (`None`).
     SetTitlebar(Option<TitlebarSpec>),
+    /// Mount a UI buffer in the window bottom bar band, or clear it (`None`).
+    SetBottomBar(Option<BottomBarSpec>),
     /// Declare (or clear, with `footer: None`) the footer of a buffer.
     /// `top` declares the header (`set-buffer-header`) instead.
     SetBufferFooter { buffer: String, footer: Option<FooterSpec>, top: bool },
+    /// Programmatically scroll the tile showing `buffer` (clamped natively).
+    SetTileScroll { buffer: String, left: Option<f32>, top: Option<f32> },
 }
 
 /// `set-buffer-footer`: the buffer docked at the bottom of every tile that
@@ -1161,6 +1165,20 @@ pub struct TitlebarSpec {
     /// The band only spans the tiles under the native window buttons; the
     /// other tiles run to the window's top edge.
     pub corner: bool,
+}
+
+/// `set-bottom-bar`: the buffer pinned across the bottom edge of the window,
+/// outside the user's split tree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BottomBarSpec {
+    pub buffer: String,
+    /// Band height in cells.
+    pub height: f32,
+    /// Theme color name painted behind the buffer.
+    pub background_color_name: Option<String>,
+    /// When true, full-height `:flush true` edge sidebars extend all the way
+    /// to the window's bottom edge, and the bottom bar spans between them.
+    pub avoid_flush: bool,
 }
 
 /// Declarative layout specification for `set-layout`.
@@ -1401,6 +1419,8 @@ pub(crate) struct RuntimeBridgeState {
     pub view_arrangements: HashMap<String, Value>,
     /// A tile is being dragged (`:drag-type "tile"`): `tile-dragging?`.
     pub tile_dragging: bool,
+    /// Nearest `:hover-info` string under the pointer across all tiles: `hover-info`.
+    pub hover_info: Option<String>,
     pub pending_cycle_view_mode: bool,
     pub pending_toggle_line_numbers: bool,
     pub pending_toggle_global_line_numbers: bool,
@@ -1730,6 +1750,10 @@ impl NativeContext {
         self.shared.borrow().tile_dragging
     }
 
+    pub fn hover_info(&self) -> Option<String> {
+        self.shared.borrow().hover_info.clone()
+    }
+
     pub fn view_arrangement(&self, view: &str) -> Option<Value> {
         self.shared.borrow().view_arrangements.get(view).cloned()
     }
@@ -1870,11 +1894,25 @@ impl NativeContext {
             .push(TileOp::SetTitlebar(spec));
     }
 
+    pub fn set_bottom_bar(&mut self, spec: Option<BottomBarSpec>) {
+        self.shared
+            .borrow_mut()
+            .pending_tile_ops
+            .push(TileOp::SetBottomBar(spec));
+    }
+
     pub fn set_buffer_footer(&mut self, buffer: String, footer: Option<FooterSpec>, top: bool) {
         self.shared
             .borrow_mut()
             .pending_tile_ops
             .push(TileOp::SetBufferFooter { buffer, footer, top });
+    }
+
+    pub fn set_tile_scroll(&mut self, buffer: String, left: Option<f32>, top: Option<f32>) {
+        self.shared
+            .borrow_mut()
+            .pending_tile_ops
+            .push(TileOp::SetTileScroll { buffer, left, top });
     }
 
     pub fn set_window_buffer(&mut self, name: String) {
@@ -4371,6 +4409,23 @@ impl Runtime {
     /// as soon as their target leaves this set.
     pub fn set_hidden_effect_buffer_names(&mut self, names: HashSet<String>) {
         self.vm.set_hidden_effect_buffer_names(names);
+    }
+
+    pub fn has_dirty_effect_for_buffer(&self, buffer_name: &str) -> bool {
+        self.vm.has_dirty_effect_for_buffer(buffer_name)
+    }
+
+    pub fn flush_hidden_effect_buffer(&mut self, buffer_name: &str) -> Result<(), String> {
+        let current_buffer_id = self.shared.borrow().current_buffer_id;
+        self.vm.set_current_effect_context(current_buffer_id);
+        let result = self
+            .vm
+            .flush_hidden_effect_buffer(buffer_name)
+            .map_err(|err| format!("{err:?}"));
+        if result.is_ok() {
+            let _ = self.flush_widget_trees();
+        }
+        result
     }
 
     /// True when a dirty effect on a visible target waits for a reactive

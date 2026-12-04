@@ -67,6 +67,7 @@ pub use ui::frame;
 pub use ui::glyph_atlas;
 pub use ui::layout;
 pub use ui::metal_backend;
+pub use ui::offscreen_surface;
 pub use ui::theme;
 pub use ui::tui;
 #[cfg(feature = "wgpu")]

@@ -2727,7 +2727,12 @@ pub(crate) fn with_children<R>(v: &Value, f: impl FnOnce(&[&Value]) -> R) -> R {
         return f(&[]);
     };
     let guards = cells.iter().map(|cell| cell.borrow()).collect::<Vec<_>>();
-    let children = guards.iter().map(|guard| &**guard).collect::<Vec<&Value>>();
+    let omit_preview = crate::ui::offscreen_surface::is_capturing_preview();
+    let children = guards
+        .iter()
+        .map(|guard| &**guard)
+        .filter(|child| !(omit_preview && prop_is_true(child, "omit-in-preview")))
+        .collect::<Vec<&Value>>();
     f(&children)
 }
 

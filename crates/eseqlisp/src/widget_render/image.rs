@@ -207,7 +207,7 @@ label. Example: (image :src cover-path :width 12 :aspect 1 :clip :circle \
         vec![GpuPrimitive::Image(GpuImagePrimitive {
             widget_id: node.widget_id,
             rect: node.rect,
-            src,
+            source: super::GpuImageSource::File(src),
             fit: image_fit(&node.props),
             radius_px: super::ui_design_px(radius_px(&node.props)),
             opacity: opacity(&node.props),

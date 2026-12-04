@@ -33,6 +33,8 @@
 
 (export piano-roll-view
         lane-view
+        num-steps
+        set-view-range!
         piano-roll-arrangement-mode?
         set-arrangement-mode!
         piano-roll-request-fit-for-track
@@ -177,6 +179,13 @@
 (def set-view-start (start duration)
   (set! piano-roll-view.start
     (clamp start 0 (max 0 (- (+ (num-steps) 4) duration)))))
+
+;; Programmatically set both visible start and duration (used by the bottom
+;; detail bar's clip overview scrub/zoom).
+(def set-view-range! (start duration)
+  (let ((dur (clamp duration min-view-duration max-view-duration)))
+    (set! piano-roll-view.duration dur)
+    (set-view-start start dur)))
 
 (def zoom-view (event)
   (let ((v piano-roll-view)

@@ -1147,6 +1147,8 @@ pub(crate) mod f {
     /// does), docs/rig-spec.md §4 recall.
     pub(crate) const DEVICE_BANKS: FieldKey = (DEVICE, "banks");
     pub(crate) const DEVICE_NODE_ID: FieldKey = (DEVICE, "node-id");
+    pub(crate) const DEVICE_LATENCY_SAMPLES: FieldKey = (DEVICE, "latency-samples");
+    pub(crate) const DEVICE_LATENCY_MS: FieldKey = (DEVICE, "latency-ms");
     pub(crate) const DEVICE_STRIP_MACROS: FieldKey = (DEVICE, "strip-macros");
     pub(crate) const DEVICE_SOUND_BINDING: FieldKey = (DEVICE, "sound-binding");
     pub(crate) const DEVICE_SOUND_BINDING_COLOR: FieldKey = (DEVICE, "sound-binding-color");
@@ -1730,8 +1732,10 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::DEVICE_DISPLAY_NAME, ":string", Model),
     (f::DEVICE_INSTRUMENT_NAME, ":string", Model),
     (f::DEVICE_BANKS, "(list-of bank)", Model),
-    // The effect's graph node (`panel::effect_node`), read while observed.
+    // The effect's graph node (`panel::effect_node`) and reported latency, read while observed.
     (f::DEVICE_NODE_ID, ":int", Live),
+    (f::DEVICE_LATENCY_SAMPLES, ":int", Live),
+    (f::DEVICE_LATENCY_MS, ":number", Live),
     // Computed while observed (`devices::sync_sound_bindings`).
     (f::DEVICE_SOUND_BINDING, ":string", Model),
     (f::DEVICE_SOUND_BINDING_COLOR, ":rgb", Model),
@@ -3183,6 +3187,7 @@ impl HostKinds {
             let buses_done = self.sync_bus_model(&mut pusher, app);
             let tracks_done = self.sync_track_model(&mut pusher, app);
             let scenes_done = self.sync_scene_model(&mut pusher, app);
+            self.shared.borrow_mut().sample_rate = app.graph.sample_rate;
             self.shared.borrow_mut().model_syncs += 1;
             if buses_done && tracks_done && scenes_done {
                 self.model = Some(revision.clone());

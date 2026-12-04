@@ -1249,6 +1249,13 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
     );
 
     runtime.register_native_with_docs(
+        "hover-info",
+        "(hover-info)",
+        "Return the nearest `:hover-info` string on the widget (or ancestor container) currently under the pointer across any visible tile, or nil when none matches. The editor runs `(run-hook \"hover-info-changed\" info)` whenever this value changes.",
+        |_args, ctx| Ok(ctx.hover_info().map(Value::String).unwrap_or(Value::Nil)),
+    );
+
+    runtime.register_native_with_docs(
         "view-arrangement",
         "(view-arrangement name)",
         "Return view `name`'s split tree as it stands (after tiles were dragged or resized) as a layout body: a buffer name, or (:cols ratio a ratio b) / (:rows ratio a ratio b). nil when the view has no tree yet.",
@@ -1943,6 +1950,55 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
     );
 
     runtime.register_native_with_docs(
+        "set-bottom-bar",
+        "(set-bottom-bar buffer &key height background-color avoid-flush)",
+        "Pin a UI buffer across the bottom edge of the window, outside the split\n\
+         tree (the twin of `set-titlebar`), or clear it with nil. :height is the\n\
+         band height in cells (default 2.0). :background-color is a theme color\n\
+         name. With :avoid-flush true, `:flush true` left/right sidebars extend\n\
+         all the way to the window's bottom edge and the bottom bar spans the\n\
+         space between them. Like the titlebar, the bottom bar never becomes the\n\
+         active tile and stays visible across layout and panel changes.",
+        |args, ctx| {
+            let buffer = match args.first() {
+                Some(Value::String(name)) => name.clone(),
+                Some(Value::Nil) | None => {
+                    ctx.set_bottom_bar(None);
+                    return Ok(Value::Bool(true));
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "set-bottom-bar: expected a buffer name or nil, got {other:?}"
+                    ));
+                }
+            };
+            let mut spec = crate::runtime::BottomBarSpec {
+                buffer,
+                height: 2.0,
+                background_color_name: None,
+                avoid_flush: false,
+            };
+            let mut rest = args.iter().skip(1);
+            while let Some(key) = rest.next() {
+                let (Value::Keyword(key), Some(value)) = (key, rest.next()) else {
+                    return Err("set-bottom-bar: options are :keyword value pairs".to_string());
+                };
+                match (key.as_str(), value) {
+                    ("height", Value::Number(n)) => spec.height = (*n as f32).max(0.0),
+                    ("background-color", Value::Keyword(name) | Value::String(name)) => {
+                        spec.background_color_name = Some(name.clone());
+                    }
+                    ("background-color", Value::Nil) => {}
+                    ("avoid-flush", Value::Bool(b)) => spec.avoid_flush = *b,
+                    _ => return Err(format!("set-bottom-bar: bad option :{key}")),
+                }
+            }
+            ctx.set_bottom_bar(Some(spec));
+            Ok(Value::Bool(true))
+        },
+    );
+
+    runtime.register_native_with_docs(
         "set-buffer-footer",
         "(set-buffer-footer buffer footer-buffer &key rows min-rows max-rows background-color)",
         "Dock a UI buffer as the footer of another: every tile showing BUFFER\n\
@@ -1968,6 +2024,64 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
          inside its border). BUFFER's view scrolls beneath it. Same options;\n\
          nil for HEADER-BUFFER clears it. A buffer can have both.",
         |args, ctx| buffer_band_native(args, ctx, "set-buffer-header", true),
+    );
+
+    runtime.register_native_with_docs(
+        "tile-scroll-info",
+        "(tile-scroll-info buffer)",
+        "Return a dict of native tile scroll and viewport metrics for BUFFER\n\
+         (:scroll-left :scroll-top :viewport-width :viewport-height :content-width\n\
+         :content-height :max-scroll-left :max-scroll-top :mounted), or nil when\n\
+         no metrics have been recorded for BUFFER yet.",
+        |args, _ctx| {
+            let Some(Value::String(buffer)) = args.first() else {
+                return Err("tile-scroll-info: expected a buffer name string".to_string());
+            };
+            let Some(metrics) = crate::ui::offscreen_surface::buffer_metrics(buffer) else {
+                return Ok(Value::Nil);
+            };
+            let cell = |v: Value| Rc::new(RefCell::new(v));
+            let mut map = std::collections::HashMap::new();
+            map.insert("mounted".to_string(), cell(Value::Bool(metrics.mounted)));
+            map.insert("scroll-left".to_string(), cell(Value::Number(metrics.scroll_left as f64)));
+            map.insert("scroll-top".to_string(), cell(Value::Number(metrics.scroll_top as f64)));
+            map.insert("viewport-width".to_string(), cell(Value::Number(metrics.viewport_width as f64)));
+            map.insert("viewport-height".to_string(), cell(Value::Number(metrics.viewport_height as f64)));
+            map.insert("content-width".to_string(), cell(Value::Number(metrics.content_width as f64)));
+            map.insert("content-height".to_string(), cell(Value::Number(metrics.content_height as f64)));
+            map.insert("max-scroll-left".to_string(), cell(Value::Number(metrics.max_scroll_left() as f64)));
+            map.insert("max-scroll-top".to_string(), cell(Value::Number(metrics.max_scroll_top() as f64)));
+            Ok(Value::Map(map))
+        },
+    );
+
+    runtime.register_native_with_docs(
+        "set-tile-scroll!",
+        "(set-tile-scroll! buffer &key left top)",
+        "Programmatically scroll the tile displaying BUFFER using its native\n\
+         tile scroll offsets (:left and/or :top in cells), clamped to the tile's\n\
+         content bounds.",
+        |args, ctx| {
+            let Some(Value::String(buffer)) = args.first() else {
+                return Err("set-tile-scroll!: expected a buffer name string".to_string());
+            };
+            let mut left = None;
+            let mut top = None;
+            let mut rest = args.iter().skip(1);
+            while let Some(key) = rest.next() {
+                let (Value::Keyword(key), Some(value)) = (key, rest.next()) else {
+                    return Err("set-tile-scroll!: options are :keyword value pairs".to_string());
+                };
+                match (key.as_str(), value) {
+                    ("left", Value::Number(n)) if n.is_finite() => left = Some((*n as f32).max(0.0)),
+                    ("top", Value::Number(n)) if n.is_finite() => top = Some((*n as f32).max(0.0)),
+                    ("left", Value::Nil) | ("top", Value::Nil) => {}
+                    _ => return Err(format!("set-tile-scroll!: bad option :{key}")),
+                }
+            }
+            ctx.set_tile_scroll(buffer.clone(), left, top);
+            Ok(Value::Bool(true))
+        },
     );
 
     runtime.register_native_with_docs(

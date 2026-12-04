@@ -98,6 +98,7 @@ impl DeviceDescriptor {
         // IR fields follow the name).
         self.sampler_depths == sampler_depths
             && mine.name == desc.name
+            && mine.declared_latency_samples == desc.declared_latency_samples
             && same_params(&mine.params, &desc.params)
             && mine.tensor_params == desc.tensor_params
             && (mine.instrument_modulators.len()) == desc.instrument_modulators.len()
@@ -1084,6 +1085,14 @@ impl HostKinds {
         if mask & bits.node_id != 0 {
             pusher.push_computed(id, f::DEVICE_NODE_ID, device_node_id(sources, source));
         }
+        if mask & bits.latency_samples != 0 {
+            let samples = device_latency_samples(sources, source);
+            pusher.push_computed(id, f::DEVICE_LATENCY_SAMPLES, number(samples as f64));
+        }
+        if mask & bits.latency_ms != 0 {
+            let ms = device_latency_ms(sources, shared, source);
+            pusher.push_computed(id, f::DEVICE_LATENCY_MS, number(ms));
+        }
         if mask & bits.mod_phases != 0 {
             let phases = device_mod_phases(sources, shared, source);
             pusher.push_numbers(id, f::DEVICE_MOD_PHASES, &phases);
@@ -1117,6 +1126,8 @@ struct DeviceBits {
     playhead: ObservedMask,
     delete_target: ObservedMask,
     node_id: ObservedMask,
+    latency_samples: ObservedMask,
+    latency_ms: ObservedMask,
     mod_phases: ObservedMask,
     key_locked_notes: ObservedMask,
     variants: ObservedMask,
@@ -1140,6 +1151,8 @@ impl DeviceBits {
                 playhead: DEVICE_LIVE.bit(f::DEVICE_PLAYHEAD),
                 delete_target: DEVICE_LIVE.bit(f::DEVICE_DELETE_TARGET),
                 node_id: DEVICE_LIVE.bit(f::DEVICE_NODE_ID),
+                latency_samples: DEVICE_LIVE.bit(f::DEVICE_LATENCY_SAMPLES),
+                latency_ms: DEVICE_LIVE.bit(f::DEVICE_LATENCY_MS),
                 mod_phases: DEVICE_LIVE.bit(f::DEVICE_MOD_PHASES),
                 key_locked_notes,
                 variants,

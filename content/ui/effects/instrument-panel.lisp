@@ -728,7 +728,7 @@
              :drop-hover-background-color :mixer-control-bg
              :on-drop (lambda (event) (rack-slot-drop-fx slot event))
              :height st/fx-fixed-panel-height
-             :width 34
+             :width 24
              :padding 0
              :h-align :center
              :v-align :center
@@ -828,6 +828,7 @@
                           :font-size 9.5 :color :dimmer :bg :transparent))))))
               (box :width 0 :height 0)))))
       :key (str "rack-panel-" (get inst :track)) :debug-name "rack-panel"
+      :hover-info (pf/fx-latency-hover-info 0 0)
       :drop-types (list "sample" "instrument" "instrument-preset" "sound")
       :drop-meta (dict :track (get inst :track))
       :drop-hover-border-color :mixer-strip-selected-border
@@ -999,6 +1000,7 @@
             (str "rack-instrument-panel-" (get inst :track) "-" (get inst :rack-slot)))
           :debug-name "instrument-panel"
           :part "instrument/panel" :device (get inst :display-name)
+          :hover-info (pf/fx-latency-hover-info 0 0)
           :background (pf/panel-surface)
           :color :instrument-panel-bg
           :header :fx-panel-header-bg

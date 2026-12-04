@@ -399,7 +399,7 @@ fragment float4 image_frag(
     ImageVaryings in [[stage_in]],
     texture2d<float> image_tex [[texture(0)]])
 {
-    constexpr sampler s(address::clamp_to_edge, filter::linear);
+    constexpr sampler s(address::clamp_to_edge, filter::linear, mip_filter::linear);
     float2 uv = in.uv;
     if (abs(in.rotation) > 0.0001) {
         float c = cos(in.rotation);
@@ -2455,7 +2455,7 @@ fragment float4 live_spectrogram_frag(
     }
 
     struct ImageRotationState {
-        src: String,
+        source: widget_render::GpuImageSource,
         angle: f32,
         speed: f32,
         time_seconds: f32,
@@ -2724,6 +2724,8 @@ fragment float4 live_spectrogram_frag(
         image_rotation_states: HashMap<u64, ImageRotationState>,
         /// Mesh widgets' pipelines, geometry and offscreen targets.
         mesh: mesh_pass::MeshPassState,
+        /// Pooled GPU-resident offscreen buffer preview textures.
+        surfaces: surface_pass::SurfacePassState,
         sdf_arrays: sdf_arrays_pass::SdfArraysState,
         stats: RenderStats,
         backend_poll_profile: BackendPollProfile,
@@ -2940,6 +2942,7 @@ fragment float4 live_spectrogram_frag(
                 widget_scene_last_keys: HashMap::new(),
                 image_rotation_states: HashMap::new(),
                 mesh: Default::default(),
+                surfaces: Default::default(),
                 sdf_arrays: Default::default(),
                 stats: RenderStats::new(),
                 backend_poll_profile: BackendPollProfile::new(),
@@ -3632,7 +3635,7 @@ fragment float4 live_spectrogram_frag(
 
             let main_vertices = {
                 let atlas = self.atlas.as_mut()?;
-                build_widget_primitive_quads(primitives, atlas, vp_w, vp_h)
+                build_widget_primitive_quads(primitives, atlas, cell_w, cell_h, vp_w, vp_h)
             };
             if !main_vertices.is_empty() {
                 let buffer = self.upload_retained_geometry(main_vertices.as_slice())?;
@@ -3923,7 +3926,8 @@ fragment float4 live_spectrogram_frag(
                     let Some(atlas) = self.atlas.as_mut() else {
                         return;
                     };
-                    let vertices = build_widget_primitive_quads(primitives, atlas, vp_w, vp_h);
+                    let vertices =
+                        build_widget_primitive_quads(primitives, atlas, cell_w, cell_h, vp_w, vp_h);
                     let Some(pipeline) = self.pipeline.as_ref() else {
                         return;
                     };
@@ -4070,7 +4074,7 @@ fragment float4 live_spectrogram_frag(
                     let Some(atlas) = self.atlas.as_mut() else {
                         return metal_prep_time;
                     };
-                    build_widget_primitive_quads(seg_prims, atlas, vp_w, vp_h)
+                    build_widget_primitive_quads(seg_prims, atlas, cell_w, cell_h, vp_w, vp_h)
                 };
                 metal_prep_time += prep_started.map_or(Duration::ZERO, |started| started.elapsed());
                 if let Some(pipeline) = self.pipeline.as_ref() {
@@ -4719,9 +4723,9 @@ fragment float4 live_spectrogram_frag(
             // decoder can catch up. Decode the scene's images before drawing.
             for primitive in primitive_scene.iter().chain(overlay_scene.iter()) {
                 if let widget_render::GpuPrimitive::Image(image) = widget_render::innermost_primitive(primitive)
-                    && widget_render::mesh_widget::mesh_target_widget_id(&image.src).is_none()
+                    && let widget_render::GpuImageSource::File(ref src) = image.source
                 {
-                    let (path, modified) = Self::image_path_and_modified(&image.src)
+                    let (path, modified) = Self::image_path_and_modified(src)
                         .ok_or(BackendError::MetalError)?;
                     if self.image_textures.get(&path).is_none_or(|cached| cached.modified != modified) {
                         let decoded = decode_image_path(&path).ok_or(BackendError::MetalError)?;
@@ -4862,6 +4866,7 @@ fragment float4 live_spectrogram_frag(
 
             self.upload_sdf_arrays();
             enc.endEncoding();
+            self.surfaces.evict_if_over_budget();
             buffer_frame.submit();
             self.upload_arena.finish_frame(cmdbuf.clone());
             cmdbuf.waitUntilCompleted();
@@ -5575,22 +5580,39 @@ fragment float4 live_spectrogram_frag(
                         continue;
                     }
                 }
-                // A mesh widget's image is its offscreen render.
-                let (texture, image_w, image_h) =
-                    if let Some(widget_id) = widget_render::mesh_widget::mesh_target_widget_id(&image.src) {
-                        let Some(target) = self.mesh_target_texture(widget_id, time_seconds) else {
+                let (texture, image_w, image_h, uv_max) = match &image.source {
+                    widget_render::GpuImageSource::MeshTarget(widget_id) => {
+                        let Some((tex, w, h)) = self.mesh_target_texture(*widget_id, time_seconds) else {
                             continue;
                         };
-                        target
-                    } else {
-                        let Some(resource) = self.ensure_image_texture(&image.src, load_budget) else {
+                        (tex, w, h, [1.0, 1.0])
+                    }
+                    widget_render::GpuImageSource::OffscreenSurface(key) => {
+                        let Some((tex, cw, ch, tw, th)) = self.surface_target_texture(key) else {
                             continue;
                         };
-                        (resource.texture.clone(), resource.width, resource.height)
-                    };
+                        let u_max = if cw < tw {
+                            ((cw as f32 - 0.5).max(0.5) / tw as f32).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let v_max = if ch < th {
+                            ((ch as f32 - 0.5).max(0.5) / th as f32).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        (tex, cw, ch, [u_max, v_max])
+                    }
+                    widget_render::GpuImageSource::File(src) => {
+                        let Some(resource) = self.ensure_image_texture(src, load_budget) else {
+                            continue;
+                        };
+                        (resource.texture.clone(), resource.width, resource.height, [1.0, 1.0])
+                    }
+                };
                 let rotation = self.effective_image_rotation(image, time_seconds);
                 let verts = image_vertices(
-                    image, image_w, image_h, cell_w, cell_h, vp_w, vp_h, rotation,
+                    image, image_w, image_h, uv_max, cell_w, cell_h, vp_w, vp_h, rotation,
                 );
                 if verts.is_empty() {
                     continue;
@@ -5625,7 +5647,7 @@ fragment float4 live_spectrogram_frag(
             let base_angle = image.rotation;
             let mut angle = base_angle;
             if let Some(state) = self.image_rotation_states.get(&image.widget_id)
-                && state.src == image.src
+                && state.source == image.source
             {
                 let dt = (time_seconds - state.time_seconds).max(0.0);
                 let predicted = state.angle + state.speed * dt;
@@ -5637,7 +5659,7 @@ fragment float4 live_spectrogram_frag(
             self.image_rotation_states.insert(
                 image.widget_id,
                 ImageRotationState {
-                    src: image.src.clone(),
+                    source: image.source.clone(),
                     angle,
                     speed: image.rotation_speed,
                     time_seconds,
@@ -5677,6 +5699,7 @@ fragment float4 live_spectrogram_frag(
             self.compile_pending_sdf_pipelines();
             self.compile_pending_button_surface_override();
             self.begin_mesh_frame();
+            self.surfaces.begin_frame();
             self.sync_window_theme();
             let mut widget_scene_build_time = Duration::ZERO;
             let mut metal_prep_time = Duration::ZERO;
@@ -5735,6 +5758,22 @@ fragment float4 live_spectrogram_frag(
                 .commandBuffer()
                 .ok_or(BackendError::MetalError)?;
             let buffer_frame = self.geometry_pool.begin_frame(cmdbuf.clone());
+
+            // Pre-pass: render any dirty GPU-resident offscreen preview surfaces
+            // inside the same command buffer before the main window pass begins.
+            if !tiled.offscreen_jobs.is_empty() {
+                self.render_offscreen_surface_jobs(
+                    &cmdbuf,
+                    &tiled.offscreen_jobs,
+                    &pipeline,
+                    &atlas_texture,
+                    cell_w,
+                    cell_h,
+                    &mut image_load_budget,
+                    render_time_seconds,
+                );
+            }
+
             let enc = cmdbuf
                 .renderCommandEncoderWithDescriptor(&desc)
                 .ok_or(BackendError::MetalError)?;
@@ -7230,6 +7269,7 @@ tab_icon_glyphs.push((widget, glyph));
 
             self.upload_sdf_arrays();
             enc.endEncoding();
+            self.surfaces.evict_if_over_budget();
             if let Some(drawable) = &drawable {
                 if let (Some(observer), Some(started)) = (&self.presentation_observer, presentation_started) {
                     observer.observe_metal_drawable(objc2::runtime::ProtocolObject::from_ref(&**drawable), started);
@@ -7915,7 +7955,8 @@ tab_icon_glyphs.push((widget, glyph));
                 };
             }
             let prep_started = self.measure_frame.then(Instant::now);
-            let primitive_quads = build_widget_primitive_quads(&primitive_scene, atlas, vp_w, vp_h);
+            let primitive_quads =
+                build_widget_primitive_quads(&primitive_scene, atlas, cell_w, cell_h, vp_w, vp_h);
             let (primitive_bg_runs, primitive_instance_runs) =
                 partition_widget_instance_runs(&primitive_scene);
             metal_prep_time += prep_started.map_or(Duration::ZERO, |started| started.elapsed());
@@ -8142,6 +8183,7 @@ tab_icon_glyphs.push((widget, glyph));
 
             self.upload_sdf_arrays();
             enc.endEncoding();
+            self.surfaces.evict_if_over_budget();
             buf.presentDrawable(objc2::runtime::ProtocolObject::from_ref(&*drawable));
             buffer_frame.submit();
             self.upload_arena.finish_frame(buf.clone());
@@ -9156,11 +9198,11 @@ tab_icon_glyphs.push((widget, glyph));
     fn build_widget_primitive_quads(
         primitives: &[widget_render::GpuPrimitive],
         atlas: &mut GlyphAtlas,
+        cell_w: f32,
+        cell_h: f32,
         vp_w: f32,
         vp_h: f32,
     ) -> Vec<Vertex> {
-        let cell_w = atlas.cell_w as f32;
-        let cell_h = atlas.cell_h as f32;
         let mut verts = Vec::new();
         for primitive in primitives {
             match widget_render::innermost_primitive(primitive) {
@@ -9188,7 +9230,7 @@ tab_icon_glyphs.push((widget, glyph));
                             ((run.col + idx as i32) as f32, run.row),
                             &CharCtx {
                                 cell_w,
-                                cell_h: atlas.cell_h as f32,
+                                cell_h,
                                 vp_w,
                                 vp_h,
                                 fg: run.fg.to_rgba(),
@@ -9832,6 +9874,7 @@ tab_icon_glyphs.push((widget, glyph));
         image: &widget_render::GpuImagePrimitive,
         image_w: u32,
         image_h: u32,
+        uv_max: [f32; 2],
         cell_w: f32,
         cell_h: f32,
         vp_w: f32,
@@ -9865,6 +9908,10 @@ tab_icon_glyphs.push((widget, glyph));
             }
             widget_render::ImageFit::Contain | widget_render::ImageFit::Stretch => {}
         }
+        u0 *= uv_max[0];
+        u1 *= uv_max[0];
+        v0 *= uv_max[1];
+        v1 *= uv_max[1];
 
         if matches!(image.fit, widget_render::ImageFit::Contain) {
             let mut dx0 = x0;
@@ -11190,6 +11237,7 @@ tab_icon_glyphs.push((widget, glyph));
 
     mod mesh_pass;
     mod sdf_arrays_pass;
+    mod surface_pass;
 
     #[cfg(feature = "capture-harness")]
     mod native_host_probe;
@@ -11767,7 +11815,7 @@ tab_icon_glyphs.push((widget, glyph));
             root.children = vec![label, knob, envelope, styled];
             let area = Rect { col: 3.0, row: 2.0,
                 width: width as f32 / cell_w - 6.0, height: height as f32 / cell_h - 4.0 };
-            let mut tiled = TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, tiles: vec![TileFrame {
+            let mut tiled = TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, offscreen_jobs: vec![], tiles: vec![TileFrame {
                 tile_id: 1, rect: area, body_rect: area, footer_rows: 0.0, header_rows: 0.0, tabs: vec![], is_active: true,
                 show_status: false, show_border: false, border_width_px: 0.0,
                 border_radius_px: 0.0, background_color: None, background_color_name: None,
@@ -11853,7 +11901,7 @@ tab_icon_glyphs.push((widget, glyph));
                 label.rect = Rect { col, row: row + 3.0, width: 6.0, height: 1.0 };
                 root.children.extend([knob, label]);
             }
-            TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, tiles: vec![TileFrame {
+            TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, offscreen_jobs: vec![], tiles: vec![TileFrame {
                 tile_id: 1, rect: area, body_rect: area, footer_rows: 0.0, header_rows: 0.0, tabs: vec![], is_active: true,
                 show_status: false, show_border: false, border_width_px: 0.0,
                 border_radius_px: 0.0, background_color: None, background_color_name: None,
@@ -11903,7 +11951,7 @@ tab_icon_glyphs.push((widget, glyph));
             ]));
             patcher.widget_id = 98500;
             patcher.rect = area;
-            let tiled = TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, tiles: vec![TileFrame {
+            let tiled = TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, offscreen_jobs: vec![], tiles: vec![TileFrame {
                 tile_id: 1, rect: area, body_rect: area, footer_rows: 0.0, header_rows: 0.0, tabs: vec![], is_active: true,
                 show_status: false, show_border: false, border_width_px: 0.0,
                 border_radius_px: 0.0, background_color: None, background_color_name: None,

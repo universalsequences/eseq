@@ -309,6 +309,7 @@
   (with-sources
     (dict :name d.name :display-name d.display-name :slot-idx d.slot :track-idx t.index :builtin d.builtin
           :meter d.meter :collapse-key (collapse-key d)
+          :latency-samples d.latency-samples :latency-ms d.latency-ms
           :params (map (lambda (prm) (effect-main-param d prm)) (params-in d "main")))
     d effect-source-param))
 
@@ -326,6 +327,7 @@
   (with-sources
     (dict :name d.name :display-name d.display-name :slot-idx d.slot :bus-idx bus :bus-fx true :builtin d.builtin
           :meter d.meter :collapse-key (collapse-key d)
+          :latency-samples d.latency-samples :latency-ms d.latency-ms
           :params (map (lambda (prm) (effect-main-param d prm)) (params-in d "main")))
     d bus-source-param))
 
@@ -333,6 +335,7 @@
 (def midi-effect-panel (d)
   (dict :name d.name :display-name d.display-name :slot-idx d.slot :midi-fx true
         :collapse-key (collapse-key d)
+        :latency-samples 0 :latency-ms 0
         :params (map (lambda (prm) (fx-param prm prm.name)) d.params)))
 
 ;; The panel of effect `d` of drum rack slot `sd` of track t.
@@ -341,6 +344,7 @@
     (dict :slot-idx d.slot :name d.name :display-name d.display-name :track-idx t.index :rack-slot sd.slot
           :rack-fx true :meter d.meter :builtin d.builtin
           :collapse-key (collapse-key d)
+          :latency-samples d.latency-samples :latency-ms d.latency-ms
           :params (map (lambda (prm) (rack-effect-main-param d prm)) (params-in d "main")))
     d (lambda (prm) (rack-slot-param t sd prm prm.label))))
 

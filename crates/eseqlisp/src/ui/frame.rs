@@ -1706,6 +1706,12 @@ fn build_tiled_render_frame_impl(
         tiles[idx].host_chrome = Some(chrome);
     }
 
+    editor.drain_pending_preview_scrolls();
+    let (cell_w, cell_h) = editor.runtime().layout_cell_dims();
+    let offscreen_jobs = editor.plan_offscreen_surface_jobs(
+        &tiles,
+        [cell_w.max(1.0), cell_h.max(1.0)],
+    );
     let toast = editor.toast_frame();
     editor.set_toast_placement(
         toast
@@ -1720,7 +1726,43 @@ fn build_tiled_render_frame_impl(
         tile_drop_preview: editor.tile_drop_preview_rect(),
         tile_drag_ghost: editor.tile_drag_ghost_tab(),
         palette: editor.palette_frame(),
+        offscreen_jobs,
     }
+}
+
+/// Build a standalone, overlay-free [`RenderFrame`] for an offscreen buffer
+/// preview snapshot.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_offscreen_buffer_frame(
+    buffer: &Buffer,
+    widget_scroll_top: f32,
+    widget_scroll_left: f32,
+    layout_revision: u64,
+    cached_layout: Option<std::sync::Arc<crate::layout::LayoutNode>>,
+    viewport_width: usize,
+    viewport_height: usize,
+    text_cell_width_scale: f32,
+    text_cell_height_scale: f32,
+    gutter_cols: usize,
+) -> RenderFrame {
+    let frame = build_inactive_tile_frame_from_parts(
+        buffer,
+        None,
+        widget_scroll_top,
+        widget_scroll_left,
+        layout_revision,
+        cached_layout,
+        Vec::new(),
+        None,
+        0,
+        viewport_width,
+        viewport_height,
+        text_cell_width_scale,
+        text_cell_height_scale,
+        gutter_cols,
+        false,
+    );
+    apply_view_mode(frame, buffer.view_mode)
 }
 
 /// Build a simple RenderFrame for an inactive (non-focused) tile.

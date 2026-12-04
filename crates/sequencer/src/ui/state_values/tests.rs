@@ -49809,3 +49809,6 @@ mod application_menu_tests;
 
 #[path = "piano_roll_keys_tests.rs"]
 mod piano_roll_keys_tests;
+
+#[path = "detail_bar_ui_tests.rs"]
+mod detail_bar_ui_tests;

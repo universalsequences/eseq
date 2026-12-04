@@ -571,6 +571,8 @@ fn is_widget_name(name: &str) -> bool {
             | "drum-pad"
             | "automation-lane"
             | "color-picker"
+            | "preview"
+            | "clip-overview"
     )
 }
 

@@ -53,6 +53,8 @@ pub const BUILTIN_WIDGET_NAMES: &[&str] = &[
     "grid",
     "responsive-grid",
     "image",
+    "preview",
+    "clip-overview",
     "tab",
     "tabs",
     "timeline",
@@ -417,6 +419,14 @@ pub fn build_widget(widget_type: &str, args: Vec<Value>) -> Value {
         map.insert(
             "text".to_string(),
             Rc::new(RefCell::new(Value::String(text))),
+        );
+        i = 1;
+    } else if widget_type == "preview"
+        && let Some(Value::String(buffer)) = args.first()
+    {
+        map.insert(
+            "buffer".to_string(),
+            Rc::new(RefCell::new(Value::String(buffer.clone()))),
         );
         i = 1;
     }

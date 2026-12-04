@@ -646,7 +646,7 @@ pub fn mesh_widget_primitives(
     vec![GpuPrimitive::Image(GpuImagePrimitive {
         widget_id: node.widget_id,
         rect: node.rect,
-        src: mesh_target_src(node.widget_id),
+        source: super::GpuImageSource::MeshTarget(node.widget_id),
         fit: ImageFit::Stretch,
         radius_px: super::ui_design_px(super::get_f32_prop(&node.props, "corner-radius", 0.0)),
         opacity: 1.0,
@@ -774,7 +774,7 @@ mod tests {
         let [GpuPrimitive::Image(image)] = primitives.as_slice() else {
             panic!("expected the target image");
         };
-        assert_eq!(mesh_target_widget_id(&image.src), Some(node.widget_id));
+        assert_eq!(image.source, crate::widget_render::GpuImageSource::MeshTarget(node.widget_id));
         let job = mesh_draw_job(node.widget_id).expect("a draw job");
         assert_eq!((job.width_px, job.height_px), (100, 100));
         assert_eq!(job.uniforms.state[0][0], 0.5);

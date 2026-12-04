@@ -75,6 +75,7 @@ impl PresentationMetadata {
         matches_leaves(&tiles.content, &mut previous)
             && tiles.footers.iter().all(|footer| previous.next() == Some(&footer.leaf.buffer_idx))
             && tiles.titlebar.as_ref().is_none_or(|leaf| previous.next() == Some(&leaf.buffer_idx))
+            && tiles.bottom_bar.as_ref().is_none_or(|leaf| previous.next() == Some(&leaf.buffer_idx))
             && previous.next().is_none()
     }
 }

@@ -299,11 +299,11 @@ pub(crate) fn build_status_row_quads(
 pub(crate) fn build_widget_primitive_quads(
     primitives: &[widget_render::GpuPrimitive],
     atlas: &mut GlyphAtlas,
+    cell_w: f32,
+    cell_h: f32,
     vp_w: f32,
     vp_h: f32,
 ) -> Vec<Vertex> {
-    let cell_w = atlas.cell_w as f32;
-    let cell_h = atlas.cell_h as f32;
     let mut verts = Vec::new();
     for primitive in primitives {
         match widget_render::innermost_primitive(primitive) {
@@ -1266,6 +1266,7 @@ pub(crate) fn image_vertices(
     image: &widget_render::GpuImagePrimitive,
     image_w: u32,
     image_h: u32,
+    uv_max: [f32; 2],
     cell_w: f32,
     cell_h: f32,
     vp_w: f32,
@@ -1299,6 +1300,10 @@ pub(crate) fn image_vertices(
         }
         widget_render::ImageFit::Contain | widget_render::ImageFit::Stretch => {}
     }
+    u0 *= uv_max[0];
+    u1 *= uv_max[0];
+    v0 *= uv_max[1];
+    v1 *= uv_max[1];
 
     if matches!(image.fit, widget_render::ImageFit::Contain) {
         let mut dx0 = x0;

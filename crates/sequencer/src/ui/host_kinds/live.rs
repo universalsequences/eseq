@@ -12,6 +12,9 @@ pub(crate) struct KindsShared {
     pub(crate) computed: HashMap<FieldKey, u64>,
     /// Runs of the model half of the sync (gated by `ModelRevision`).
     pub(crate) model_syncs: u64,
+    /// Engine audio sample rate copied on model sync, used to convert
+    /// per-device latency samples to milliseconds.
+    pub(super) sample_rate: u32,
     /// The last meter levels of each track position (`t.peak-l`/`-r`, and
     /// `t.peak`, the louder of the two; the tick
     /// copies the meter cache, pruned to the track count).
@@ -839,6 +842,8 @@ pub(super) fn live_value<S: KindStore>(
                 f::DEVICE_PLAYHEAD => number(device.sampler.as_ref().map_or(0.0, |s| s.seconds())),
                 f::DEVICE_DELETE_TARGET => Value::Bool(device_delete_target(sources, &device)),
                 f::DEVICE_NODE_ID => device_node_id(sources, &device),
+                f::DEVICE_LATENCY_SAMPLES => number(device_latency_samples(sources, &device) as f64),
+                f::DEVICE_LATENCY_MS => number(device_latency_ms(sources, shared, &device)),
                 f::DEVICE_MOD_PHASES => {
                     panel::numbers(&device_mod_phases(sources, shared, &device))
                 }

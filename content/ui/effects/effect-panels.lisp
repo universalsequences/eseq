@@ -109,6 +109,7 @@
     :width (if collapsed st/fx-collapsed-panel-width nil)
     :tall-header (if collapsed 1 0)
     :part "fx/panel" :device title
+    :hover-info (pf/fx-latency-hover-info (get fx :latency-samples) (get fx :latency-ms))
     :background (pf/panel-surface)
     :color :fx-panel-bg
     :header :fx-panel-header-bg
@@ -140,6 +141,7 @@
     :width (if collapsed st/fx-collapsed-panel-width nil)
     :tall-header (if collapsed 1 0)
     :part "fx/panel" :device title
+    :hover-info (pf/fx-latency-hover-info (get fx :latency-samples) (get fx :latency-ms))
     :background (pf/panel-surface)
     :color :fx-panel-bg
     :header :fx-panel-header-bg
