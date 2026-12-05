@@ -208,8 +208,9 @@ fn interrupted_jobs_are_queued_again_and_failures_are_reported() {
 fn real_stem_tool_end_to_end() {
     let song_path = PathBuf::from(std::env::var("ESEQ_STEM_E2E_SONG").expect("ESEQ_STEM_E2E_SONG"));
     let tool = tool::resolve_tool().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("library");
+    // Kept for inspection: the library, the job's events and stderr.
+    let root = std::env::temp_dir().join(format!("eseq-stem-e2e-{}", std::process::id())).join("library");
+    eprintln!("e2e library: {}", root.display());
     fs::create_dir_all(&root).unwrap();
     let mut db = SampleDb::open(&root.join("samples.db")).unwrap();
     let audio = crate::sample_import::decode_audio_file(&song_path).unwrap();

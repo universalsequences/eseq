@@ -115,8 +115,24 @@ pub fn write_flac(
     stream
         .write(&mut sink)
         .map_err(|error| format!("FLAC write failed: {error:?}"))?;
-    fs::write(path, sink.as_slice())
+    let mut bytes = sink.as_slice().to_vec();
+    mark_fixed_block_size(&mut bytes);
+    fs::write(path, &bytes)
         .map_err(|error| format!("failed to write {}: {error}", path.display()))
+}
+
+/// flacenc records the short final block as STREAMINFO's minimum block
+/// size. The FLAC format exempts the last block from that minimum, and
+/// Core Audio (so the stem tool's decoder, and afconvert) reads min != max
+/// as a variable-block stream and refuses it with OSStatus -50. Every block
+/// but the last is `max`, so min = max is the correct value.
+fn mark_fixed_block_size(bytes: &mut [u8]) {
+    // "fLaC", then the first metadata block's header: type 0 is STREAMINFO,
+    // whose body starts with min (2 bytes) and max (2 bytes) block size.
+    if bytes.len() >= 12 && &bytes[..4] == b"fLaC" && bytes[4] & 0x7f == 0 {
+        let (min, max) = bytes[8..12].split_at_mut(2);
+        min.copy_from_slice(max);
+    }
 }
 
 #[cfg(test)]
@@ -148,6 +164,12 @@ mod tests {
         assert!(worst < 1e-5, "24-bit round trip error {worst}");
         let info = eseqlisp::audio::sample::wav_info(&found).unwrap();
         assert_eq!(info.frames, 2000);
+        // A short last block must not lower STREAMINFO's minimum block
+        // size, or Core Audio reads the stream as variable-block and fails.
+        let long = dir.path().join("long.flac");
+        write_flac(&long, 8000, 1, &vec![0.25; 5000], 16).unwrap();
+        let bytes = fs::read(&long).unwrap();
+        assert_eq!(bytes[8..10], bytes[10..12], "fixed-block STREAMINFO");
 
         remove_stored_sample(dir.path(), &hash);
         assert!(stored_sample_path(dir.path(), &hash).is_none());
