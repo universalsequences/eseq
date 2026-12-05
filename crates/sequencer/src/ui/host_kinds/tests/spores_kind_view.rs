@@ -374,3 +374,34 @@ fn tape_speed_moves_the_tempo_without_an_undo_entry_per_slider_step() {
     render(&mut h);
     assert_eq!(eval_str(&mut h, "(let ((tr eseq.kinds/transport)) (str tr.bpm))"), "120");
 }
+
+/// With the views rail on (as ~/.eseq.d/init.lisp has it), the Spores tab's
+/// rail column is its song library, not the browser.
+#[test]
+fn the_spores_tab_rail_shows_its_song_library_sidebar() {
+    let mut h = distro();
+    h.eval("(setopt eseq.seq-layout/views-rail true)");
+    render(&mut h);
+    let (id, _buffer) = create_spores(&mut h);
+    h.eval("(setopt eseq.seq-layout/views-rail true)");
+    for _ in 0..10 {
+        render(&mut h);
+    }
+    let probe = |h: &mut Harness| {
+        eval_str(
+            h,
+            &format!(
+                "(str \"view \" eseq.views/current-view-name \" sidebar \" (eseq.views/instance-sidebar {id}) \
+                  \" view-sidebar \" (eseq.views/view-sidebar eseq.views/current-view-name) \
+                  \" showing \" (eseq.seq-layout/views-rail-showing?) \
+                  \" views \" (map (lambda (v) (list v.name (get v :sidebar))) (eseq.views/all-instance-views)))"
+            ),
+        )
+    };
+    eprintln!("RAIL {}", probe(&mut h));
+    // Creating it opens its own tab (not a new view of its buffer, which
+    // would show the browser), and that tab's rail column is the library.
+    assert_eq!(eval_str(&mut h, "(str eseq.views/current-view-name)"), format!("instance:{id}"));
+    let sidebar = eval_str(&mut h, "(str (eseq.views/view-sidebar eseq.views/current-view-name))");
+    assert!(sidebar.contains("sidebar"), "the tab carries its sidebar: {sidebar}");
+}

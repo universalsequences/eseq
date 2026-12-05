@@ -282,20 +282,28 @@
 (def transpose-text (n)
   (cond ((> n 0) (str "+" n)) ((< n 0) (str n)) (else "±0")))
 
-;; The section a card shows: the one picked (it shows at once, before its
-;; launch lands), else the one the playhead is in.
+;; Card c's display position (seconds; -1 while nothing plays).
+(def card-pos (self card)
+  (cond ((= card :rhythm) self.pos-rhythm) ((= card :vocals) self.pos-vocals) (else self.pos-synths)))
+
+;; The section a card shows (alez.spores.play/shown-section). Reading the
+;; card's position makes what shows it re-run as the playhead moves on.
 (def shown-section (self c)
-  (or (play/slot-section self c c.active) (play/playing-section self c c.active)))
+  (do (card-pos self c.card)
+      (play/shown-section self c c.active)))
 
 (def card-wave (self c height &key (thumb false) (hash nil))
   (let ((o (play/slot-option c c.active))
         (h (if hash hash (if o (first o.stems) nil)))
         (buf (wave-of h))
-        (sec (if thumb nil (shown-section self c)))
-        (dur (if buf (get buf :duration) 1))
-        (pos (cond ((= c.card :rhythm) self.pos-rhythm) ((= c.card :vocals) self.pos-vocals) (else self.pos-synths))))
+        (dur (if buf (get buf :duration) 1)))
     (if buf
+      ;; The playhead and section are read inside the subtree: a keyed
+      ;; subtree re-runs only on what it reads itself.
       (subtree :key (str "spores-wave-" c.card "-" h "-" thumb)
+        (let ((c (play/card-of self c.card))
+              (sec (if thumb nil (shown-section self c)))
+              (pos (card-pos self c.card)))
         (waveform :debug-name (if thumb "spores-thumb-wave" (str "spores-wave-" (ss/card-label c.card)))
           :width :fill :height height :header-height 0
           :bg :transparent :background-color :transparent
@@ -310,7 +318,7 @@
           ;; A click picks the section under it; thumbs leave clicks to their chip.
           :on-action (if thumb nil
                        |e| (when (= e.type :set-cursor) (play/section-at-time! self c.card e.time)))
-          :buffer buf))
+          :buffer buf)))
       (box :width :fill :height height :corner-radius 4 :background-color (rgba 1 1 1 0.03)
         :h-align :center :v-align :center
         (text (if thumb "" "drop a song") 7.5 ink-faint :width 8)))))
@@ -374,10 +382,22 @@
 
 ;; A song dropped on a card (from the sidebar or the browser): it joins the
 ;; session and, unless it is the first, the card cuts to its option.
+;; The browser's rows carry a path (samples/<hash>.wav) and a name, the
+;; sidebar's a hash and a title: either way, the hash and the song's title.
+(def path-hash (p)
+  (let ((parts (string-split p "/")))
+    (first (string-split (nth parts (- (len parts) 1)) "."))))
+
+(def dropped-title (payload hash)
+  (let ((t (or (get payload :title) (get payload :name) (get payload :label)))
+        (hit (first (filter |s| (= s.hash hash) (songs-query "")))))
+    (cond (hit hit.title) ((string? t) t) (else ""))))
+
 (def drop-song! (self card event)
   (let ((payload (get event :payload))
-        (hash (if (map? payload) (or (get payload :hash) (get payload :path)) nil))
-        (title (if (map? payload) (get payload :title) nil)))
+        (raw (if (map? payload) (or (get payload :hash) (get payload :path)) nil))
+        (hash (if (string? raw) (path-hash raw) nil))
+        (title (if (string? hash) (dropped-title payload hash) nil)))
     (when (string? hash)
       (do (play/add-song! self hash (if (string? title) title ""))
           (let ((c (play/card-of self card))

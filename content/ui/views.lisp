@@ -1610,10 +1610,14 @@
       (do
         (set! opened-seen (nth opened 3))
         (let ((buffer (nth opened 2))
+              ;; A kind instance's own view first: it carries the
+              ;; instance's sidebar (def-kind :sidebar), a new view would not.
+              (own (first (filter (lambda (v) (= v.body buffer)) (all-instance-views))))
               (holder (first (filter (lambda (v) (spec-has? (view-body v) buffer)) (rest views)))))
-          (if holder
-            (show-view holder.name)
-            (new-view-titled buffer (nth opened 1))))))))
+          (cond
+            (holder (show-view holder.name))
+            (own (show-view own.name))
+            (else (new-view-titled buffer (nth opened 1)))))))))
 
 ;; A tab's width while there are few (240px on the screen it was measured
 ;; on), and how many tabs it takes before they share the row instead.

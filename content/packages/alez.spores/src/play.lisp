@@ -35,7 +35,7 @@
         slot-section slot-trim song-doc
         add-song! remove-song! set-base! choose-option! shuffle! set-section! section-at-time! step-section!
         set-tape-speed! tape-of toggle-loop! set-loop! set-warp! set-transpose! set-fader! set-xfade! set-quantize! toggle-mute!
-        start-all! apply-gains! on-play-edge! slot-position playing-section tick-sections!
+        start-all! apply-gains! on-play-edge! slot-position playing-section shown-section tick-sections!
         analysis-cache load-song)
 
 ;; ── Library reads ─────────────────────────────────────────────────────────
@@ -474,6 +474,20 @@
     (if (or (= song nil) (= st nil) (= st.clip nil) (<= st.sample-rate 0))
       nil
       (/ st.position st.sample-rate))))
+
+;; Whether the slot's launch is still waiting for its boundary (or its
+;; buffer): what it will play is not what plays yet.
+(def slot-pending? (self c slot)
+  (let ((t (rig/rig-track self (rig/slot-track c.card slot 0)))
+        (st (if t (audio-clip-status t.index) nil)))
+    (and st st.pending)))
+
+;; The section a card shows: a picked one at once, until its launch lands;
+;; then the one the playhead is in.
+(def shown-section (self c slot)
+  (if (slot-pending? self c slot)
+    (or (slot-section self c slot) (playing-section self c slot))
+    (playing-section self c slot)))
 
 (def playing-section (self c slot)
   (let ((t (slot-position self c slot)))

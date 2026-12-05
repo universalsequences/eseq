@@ -300,6 +300,26 @@ fn spores_live_audio_plays_real_stems_in_time_through_the_rig() {
         l.status(t).0 > 0.0
     }));
     assert!(applied, "the base stems never landed");
+
+    // The tab's waveforms draw the playhead, moving as the song plays.
+    let tab = sequencer::lisp_host::instance_view_buffer_name("spores", "spores 1");
+    live.h.eval(&format!("(set-layout (list :buf \"{tab}\" :hide-status true))"));
+    live.h.editor.set_layout_viewport(180, 56);
+    let playhead = |l: &Live| {
+        let mut waves = Vec::new();
+        super::views::widgets_with_prop(&l.h.buffer_tree(&tab).0, "playhead-time", &mut waves);
+        let rhythm = waves.iter().find(|w| w.get("debug-name") == Some(&Value::String("spores-wave-Rhythm".into())));
+        match rhythm.and_then(|w| w.get("playhead-time")) {
+            Some(Value::Number(t)) => *t,
+            other => panic!("no Rhythm waveform playhead: {other:?}"),
+        }
+    };
+    live.run(0.5);
+    let p0 = playhead(&live);
+    live.run(1.0);
+    let p1 = playhead(&live);
+    eprintln!("Rhythm waveform playhead {p0:.2}s -> {p1:.2}s");
+    assert!(p0 >= 0.0 && (p1 - p0 - 1.0).abs() < 0.2, "the waveform playhead follows the song: {p0} -> {p1}");
     let tracks: Vec<usize> = (0..8).map(|k| live.num(&format!("(let ((t (rig/rig-track s {k}))) t.index)")) as usize).collect();
     let land: Vec<(f64, f64)> = tracks.iter().map(|&t| live.status(t)).collect();
     eprintln!("landed: {land:?} at render frame {}", live.rendered);
