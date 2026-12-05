@@ -26,7 +26,10 @@ const USAGE: &str = "usage: eseq run
        eseq package install AUTHOR/NAME GIT_URL
        eseq package import PATH_OR_ARCHIVE
        eseq package export AUTHOR/NAME VERSION OUT_DIR (instrument:<name>|effect:<name>|presets:<factory-instrument>)...
-       eseq samples sync [DB_PATH]";
+       eseq samples sync [DB_PATH]
+       eseq samples import [--stems] [--recipe RECIPE] [--tag TAG]... FILE_OR_DIR...
+       eseq samples songs [QUERY]
+       eseq samples title HASH TITLE";
 
 /// A core VM (no app, no UI) whose imports resolve like the app's: local
 /// modules, installed packages, then factory content (`eseq.modal`).
@@ -331,6 +334,15 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         [samples, sync, db_path @ ..] if samples == "samples" && sync == "sync" && db_path.len() <= 1 => {
             sync_sample_db(db_path.first().map(PathBuf::from))
+        }
+        [samples, import, rest @ ..] if samples == "samples" && import == "import" && !rest.is_empty() => {
+            import_samples(rest)
+        }
+        [samples, songs, query @ ..] if samples == "samples" && songs == "songs" && query.len() <= 1 => {
+            list_songs(query.first().map(String::as_str))
+        }
+        [samples, title_cmd, hash, title] if samples == "samples" && title_cmd == "title" => {
+            set_sample_title(hash, title)
         }
         _ => Err(USAGE.to_string()),
     }
@@ -863,6 +875,217 @@ fn sync_sample_db(db_path: Option<PathBuf>) -> Result<(), String> {
         db_path.display()
     );
     Ok(())
+}
+
+/// Import audio into the app's sample library the way the drag-and-drop
+/// modal commits it (stage, then `import_staged_samples`), titled
+/// "Artist - Title" and tagged with artist and album from the file's own
+/// tags when it has them. `--stems` then queues a stem job per file
+/// ("Split stems & analyse") on the app's job host and waits for the queue
+/// to drain, printing progress.
+fn import_samples(args: &[String]) -> Result<(), String> {
+    let mut stems = false;
+    let mut recipe: Option<String> = None;
+    let mut batch_tags = Vec::new();
+    let mut files = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--stems" => stems = true,
+            "--recipe" => recipe = Some(args.next().ok_or("--recipe needs a value")?.clone()),
+            "--tag" => batch_tags.push(args.next().ok_or("--tag needs a value")?.clone()),
+            flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}\n{USAGE}")),
+            path => files.push(PathBuf::from(path)),
+        }
+    }
+    if files.is_empty() {
+        return Err(USAGE.to_string());
+    }
+    let paths = sequencer::app_paths::app_paths();
+    let db_path = paths.sample_db_path();
+    let mut db = sequencer::sample_db::SampleDb::open(&db_path)
+        .map_err(|error| format!("failed to open {}: {error}", db_path.display()))?;
+    let mut staged = sequencer::sample_import::stage_paths(&files, &db);
+    for sample in &mut staged {
+        let mut meta = audio_file_tags(&sample.source_path);
+        if meta.title.is_none() {
+            meta = folder_tags(&sample.source_path);
+        }
+        if let Some(title) = &meta.title {
+            sample.title = match &meta.artist {
+                Some(artist) => format!("{artist} - {title}"),
+                None => title.clone(),
+            };
+        }
+        sample.tags.extend(meta.artist.iter().chain(meta.album.iter()).cloned());
+        sample.tags = sequencer::sample_import::normalize_tags(&sample.tags);
+    }
+    let summary =
+        sequencer::sample_import::import_staged_samples(&staged, &batch_tags, &paths.samples_dir(), &mut db);
+    println!(
+        "imported {} sample(s) into {}, skipped {} duplicate(s), {} failed",
+        summary.imported,
+        db_path.display(),
+        summary.duplicates,
+        summary.failed
+    );
+    let candidates: Vec<(String, String)> = staged
+        .iter()
+        .filter(|sample| db.contains_sample(sample.hash.as_deref().unwrap_or("")).unwrap_or(false))
+        .filter_map(|sample| Some((sample.hash.clone()?, sample.title.clone())))
+        .collect();
+    drop(db);
+    if !stems {
+        return Ok(());
+    }
+    let host = sequencer::stem_jobs::host();
+    for (hash, title) in &candidates {
+        let queued = host.enqueue(hash, Some(title), recipe.as_deref(), false)?;
+        println!("{} {title} ({hash})", if queued { "queued" } else { "already queued or done:" });
+    }
+    let started = std::time::Instant::now();
+    let mut last = String::new();
+    while host.is_working() {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let line = host
+            .jobs()
+            .iter()
+            .find(|job| job.state.status == sequencer::stem_jobs::JobStatus::Running)
+            .map(|job| {
+                format!(
+                    "{} - {} {:.0}%",
+                    job.request.title.as_deref().unwrap_or(&job.request.song),
+                    job.state.stage,
+                    job.state.progress * 100.0
+                )
+            })
+            .unwrap_or_default();
+        if line != last && !line.is_empty() {
+            println!("[{:>5}s] {line}", started.elapsed().as_secs());
+            last = line;
+        }
+    }
+    let wanted: std::collections::HashSet<&str> = candidates.iter().map(|(hash, _)| hash.as_str()).collect();
+    let mut failed = 0;
+    for job in host.jobs().iter().filter(|job| wanted.contains(job.request.song.as_str())) {
+        let title = job.request.title.as_deref().unwrap_or(&job.request.song);
+        match &job.state.error {
+            Some(error) => {
+                failed += 1;
+                println!("{} {title}: {error}", job.state.status.name());
+            }
+            None => println!("{} {title}", job.state.status.name()),
+        }
+    }
+    println!("stem jobs finished in {}s", started.elapsed().as_secs());
+    if failed > 0 {
+        return Err(format!("{failed} stem job(s) failed"));
+    }
+    Ok(())
+}
+
+/// The library's songs with stems, as Spores and the browser list them.
+fn list_songs(query: Option<&str>) -> Result<(), String> {
+    let db_path = sequencer::app_paths::app_paths().sample_db_path();
+    let db = sequencer::sample_db::SampleDb::open(&db_path)
+        .map_err(|error| format!("failed to open {}: {error}", db_path.display()))?;
+    let songs = db.songs_with_stems(query).map_err(|error| format!("failed to list songs: {error}"))?;
+    for song in &songs {
+        let segments = db.song_analysis(&song.hash, None)?.map_or(0, |doc| doc.segments.len());
+        println!(
+            "{}  {}  bpm {}  key {}  {} segment(s)  stems [{}]",
+            song.hash,
+            song.title.as_deref().unwrap_or("(untitled)"),
+            song.bpm.map_or("-".to_string(), |bpm| format!("{bpm:.1}")),
+            song.key.as_deref().unwrap_or("-"),
+            segments,
+            song.roles.join(" ")
+        );
+    }
+    println!("{} song(s) with stems", songs.len());
+    Ok(())
+}
+
+/// Rename a library sample the way the browser's rename does (a user title).
+fn set_sample_title(hash: &str, title: &str) -> Result<(), String> {
+    let db_path = sequencer::app_paths::app_paths().sample_db_path();
+    let db = sequencer::sample_db::SampleDb::open(&db_path)
+        .map_err(|error| format!("failed to open {}: {error}", db_path.display()))?;
+    if !db.contains_sample(hash).map_err(|error| error.to_string())? {
+        return Err(format!("no sample {hash} in {}", db_path.display()));
+    }
+    db.set_title(hash, Some(title)).map_err(|error| format!("failed to set the title: {error}"))?;
+    println!("{hash}: {title}");
+    Ok(())
+}
+
+/// For an untagged file in an "Artist - Album" folder: the file name less
+/// its track number as the title, artist and album from the folder.
+fn folder_tags(path: &Path) -> AudioFileTags {
+    let mut out = AudioFileTags::default();
+    let folder = path.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str());
+    let Some((artist, album)) = folder.and_then(|folder| folder.split_once(" - ")) else {
+        return out;
+    };
+    let stem = sequencer::sample_import::default_title_for_path(path);
+    let title = stem.trim_start_matches(|ch: char| ch.is_ascii_digit() || matches!(ch, ' ' | '.' | '-'));
+    if !title.is_empty() {
+        out.title = Some(title.to_string());
+    }
+    out.artist = Some(artist.trim().to_string());
+    out.album = Some(album.trim().to_string());
+    out
+}
+
+#[derive(Default)]
+struct AudioFileTags {
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+}
+
+/// Title, artist and album from a file's own tags (ID3, Vorbis comments,
+/// RIFF INFO), as far as symphonia reads them.
+fn audio_file_tags(path: &Path) -> AudioFileTags {
+    use symphonia::core::meta::{MetadataOptions, StandardTagKey};
+    let mut out = AudioFileTags::default();
+    let Ok(file) = std::fs::File::open(path) else {
+        return out;
+    };
+    let stream = symphonia::core::io::MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = symphonia::core::probe::Hint::new();
+    if let Some(ext) = path.extension().and_then(|ext| ext.to_str()) {
+        hint.with_extension(ext);
+    }
+    let Ok(mut probed) = symphonia::default::get_probe().format(
+        &hint,
+        stream,
+        &Default::default(),
+        &MetadataOptions::default(),
+    ) else {
+        return out;
+    };
+    let mut tags = Vec::new();
+    if let Some(revision) = probed.metadata.get().as_ref().and_then(|metadata| metadata.current()) {
+        tags.extend(revision.tags().iter().cloned());
+    }
+    if let Some(revision) = probed.format.metadata().current() {
+        tags.extend(revision.tags().iter().cloned());
+    }
+    for tag in tags {
+        let value = tag.value.to_string().trim().to_string();
+        if value.is_empty() {
+            continue;
+        }
+        let slot = match tag.std_key {
+            Some(StandardTagKey::TrackTitle) => &mut out.title,
+            Some(StandardTagKey::Artist) => &mut out.artist,
+            Some(StandardTagKey::Album) => &mut out.album,
+            _ => continue,
+        };
+        slot.get_or_insert(value);
+    }
+    out
 }
 
 fn index_package(path: PathBuf) -> Result<(), String> {
