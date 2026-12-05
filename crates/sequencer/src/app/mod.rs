@@ -28,6 +28,7 @@ use crate::sequencer::{
 use crate::track_color::TrackColor;
 
 pub mod arr_edit;
+pub mod audio_clips;
 pub mod audio_tracks;
 mod browser;
 pub mod command;
@@ -1171,6 +1172,9 @@ pub struct App {
     /// Audio-track inputs, monitoring and the takes being recorded
     /// (docs/audio-tracks-spec.md §12).
     pub(crate) audio_input: audio_tracks::AudioInputRuntime,
+    /// Session audio clips, their decoded sources and each audio track's
+    /// launch (docs/audio-session-clips-spec.md).
+    pub(crate) audio_clips: audio_clips::AudioClipRuntime,
     pub rack_selected_slots: Vec<usize>,
     pub sample_path_registry: HashMap<String, PathBuf>,
     pub sample_buffer_path_registry: HashMap<i32, PathBuf>,
@@ -3189,6 +3193,7 @@ impl App {
             audio_players: Default::default(),
             audio_tracks: Default::default(),
             audio_input: Default::default(),
+            audio_clips: Default::default(),
             rack_selected_slots: Vec::new(),
             sample_path_registry: HashMap::new(),
             sample_buffer_path_registry: HashMap::new(),

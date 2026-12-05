@@ -143,7 +143,12 @@ pub use crate::groove::{
 //       open sounding as they did; bare lanes keep their saved track sound.
 //       Older builds would read the shared sound as dormant again, so they
 //       refuse the file.
-const PROJECT_FILE_VERSION: u32 = 22;
+//  23 - session audio clips (docs/audio-session-clips-spec.md):
+//       `audio_clips` holds each audio track's clips (by stable track id,
+//       their scene row by index). Older files have none. Older builds would
+//       parse the file and drop every clip on the next save, so they must
+//       refuse it.
+const PROJECT_FILE_VERSION: u32 = 23;
 
 /// The first file version whose `track_sounds` is the lane's loaded sound in
 /// either view (version history entry 22).
@@ -557,6 +562,10 @@ pub struct ProjectFile {
     /// §12.2), by stable track id. Tracks without an input are absent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_inputs: Vec<crate::audio_input::ProjectAudioInput>,
+    /// Session audio clips (docs/audio-session-clips-spec.md §4). Absent
+    /// in files below v23, which have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_clips: Vec<crate::sequencer::ProjectAudioClip>,
     /// Per scene, the rack clip pointers of `ProjectScene::rack_clips`
     /// (rack-clips spec 3): `(group id, clip id)`. Outer index = scene; a rack
     /// with no entry is silent in that scene. Absent in files below v13, whose
@@ -790,6 +799,8 @@ struct ProjectFileWire {
     #[serde(default)]
     audio_inputs: Vec<crate::audio_input::ProjectAudioInput>,
     #[serde(default)]
+    audio_clips: Vec<crate::sequencer::ProjectAudioClip>,
+    #[serde(default)]
     scene_rack_clips: Vec<Vec<(u64, RackClipId)>>,
     #[serde(default)]
     scene_slot_enable: Vec<Vec<(usize, Vec<u64>)>>,
@@ -876,6 +887,7 @@ impl<'de> Deserialize<'de> for ProjectFile {
             track_lane_rosters: wire.track_lane_rosters,
             track_order: wire.track_order,
             audio_inputs: wire.audio_inputs,
+            audio_clips: wire.audio_clips,
             scene_rack_clips: wire.scene_rack_clips,
             scene_slot_enable: wire.scene_slot_enable,
             scene_parked_kits: wire.scene_parked_kits,
@@ -5871,6 +5883,7 @@ mod tests {
             track_lane_rosters: Vec::new(),
             track_order: Vec::new(),
             audio_inputs: Vec::new(),
+            audio_clips: Vec::new(),
         }
     }
 

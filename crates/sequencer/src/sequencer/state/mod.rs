@@ -91,6 +91,8 @@ mod audio_clock;
 use audio_clock::AudioClockStamp;
 mod arrangement;
 mod audio_regions;
+mod audio_clips;
+pub use audio_clips::*;
 pub use audio_regions::*;
 mod scene_push_lane;
 pub use scene_push_lane::*;

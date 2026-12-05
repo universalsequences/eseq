@@ -61,6 +61,7 @@ pub(crate) struct ProjectCapture {
     track_lane_rosters: Vec<crate::process::TrackLaneRoster>,
     track_order: Vec<crate::sequencer::TrackId>,
     audio_inputs: Vec<crate::audio_input::ProjectAudioInput>,
+    audio_clips: Vec<crate::sequencer::ProjectAudioClip>,
 }
 
 /// The sample-source registries [`App::capture_sampler_source_path`]
@@ -3253,6 +3254,7 @@ impl App {
             },
             track_order: self.saved_track_order(),
             audio_inputs: self.saved_audio_inputs(),
+            audio_clips: self.saved_audio_clips(),
         })
     }
 }
@@ -3592,6 +3594,7 @@ impl ProjectCapture {
             track_lane_rosters: self.track_lane_rosters,
             track_order: self.track_order,
             audio_inputs: self.audio_inputs,
+            audio_clips: self.audio_clips,
         })
     }
 
@@ -5087,6 +5090,7 @@ impl App {
             track_lane_rosters,
             track_order,
             audio_inputs,
+            audio_clips,
             instances,
             grooves,
             views,
@@ -5222,6 +5226,7 @@ impl App {
         // dropped by the reader, so a hand-edited list cannot hide a track.
         self.track_order = track_order;
         self.load_audio_inputs(audio_inputs);
+        self.load_audio_clips(audio_clips);
         // Per-track record-arm flags (takes spec 8.1), persisted like
         // mute/solo. The UI-shared arm vector syncs FROM `graph.record_armed`
         // on the next tick via `record_arm_sync_pending`.
@@ -7511,6 +7516,7 @@ mod tests {
             track_lane_rosters: Vec::new(),
             track_order: Vec::new(),
             audio_inputs: Vec::new(),
+            audio_clips: Vec::new(),
         }
     }
 
