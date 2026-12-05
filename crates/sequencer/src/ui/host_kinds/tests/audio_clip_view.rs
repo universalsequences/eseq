@@ -393,3 +393,52 @@ fn audio_clip_slots_launch_in_place_and_move_by_drag() {
     drag(&mut h, u, ids[1], u, "nil");
     assert_eq!(rows(&h, u), vec![(ids[1], None)]);
 }
+
+/// Dragging the strips' sends divider resizes every strip's clip area at
+/// once, and the project keeps the height.
+#[test]
+fn dragging_the_mixer_divider_resizes_the_clip_area_and_saves_it() {
+    let mut h = distro();
+    let t = h.app.add_audio_track().unwrap();
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.sync();
+    h.show_all();
+    let height = |h: &mut Harness| num(h.eval("(eseq.seq-core-state/effective-clip-area-height)"));
+    let before = height(&mut h);
+    let mut keyed = Vec::new();
+    widgets_with_prop(&h.buffer_tree("*mixer*").0, "key", &mut keyed);
+    let split = keyed
+        .into_iter()
+        .find(|w| w.get("key") == Some(&Value::String(format!("mixer-clip-split-{t}"))))
+        .expect("the divider");
+    let down = split.get("on-mouse-down").cloned().expect("on-mouse-down");
+    let drag = split.get("on-drag").cloned().expect("on-drag");
+    let up = split.get("on-mouse-up").cloned().expect("on-mouse-up");
+    let at = |h: &mut Harness, row: f64| h.eval(&format!("(dict :row {row} :col 3)"));
+    let strips = |h: &mut Harness| num(h.eval("(eseq.mixer/clip-area-height)"));
+    let e = at(&mut h, 10.0);
+    h.editor.runtime_mut().invoke(down, vec![e]).expect("down");
+    // One gesture, several moves: the strips follow each, while the tile
+    // (and the project) keep the old height until the release, so no
+    // relayout ends the drag.
+    for (row, more) in [(11.1, 1.0), (13.2, 3.0), (12.4, 2.5)] {
+        let e = at(&mut h, row);
+        h.editor.runtime_mut().invoke(drag.clone(), vec![e]).expect("drag");
+        h.sync();
+        h.show_all();
+        assert_eq!(strips(&mut h), before + more, "{row}: half-cell steps");
+        assert_eq!(height(&mut h), before, "the tile waits for the release");
+    }
+    let e = at(&mut h, 12.4);
+    h.editor.runtime_mut().invoke(up, vec![e]).expect("up");
+    assert_eq!(height(&mut h), before + 2.5, "the release keeps the last height");
+    assert_eq!(strips(&mut h), before + 2.5);
+    // Saved with the project, and a project without it goes back to the knob.
+    let saved = h.eval("(str (eseq.views/saved-state))");
+    let Value::String(saved) = saved else { panic!("saved state") };
+    assert!(saved.contains("eseq.mixer.clip-area-height"), "{saved}");
+    h.eval("(run-hook eseq.views/restore-extras-hook)");
+    h.eval("(set! eseq.views/opened-extras (list))");
+    h.eval("(run-hook eseq.views/restore-extras-hook)");
+    assert_eq!(height(&mut h), before);
+}

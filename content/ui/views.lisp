@@ -1522,6 +1522,12 @@
     ;; package must not reset what it holds.
     (when (extra-value key) (restore (extra-value key)))))
 
+;; The mixer strips' clip area height the project set by dragging their
+;; divider (eseq.mixer); nil: the customize knob's.
+(def-saved-state "eseq.mixer.clip-area-height"
+  (lambda () eseq.seq-core-state/mixer-project-clip-area-height)
+  (lambda (h) (set! eseq.seq-core-state/mixer-project-clip-area-height (if (number? h) h nil))))
+
 (def gather-extras ()
   (do
     (set! gathered-extras (list))

@@ -45,6 +45,7 @@
         group-selected-ref
         track-selected-ref
         mixer-clip-area-height
+        mixer-project-clip-area-height
         mixer-panel-height
         effective-clip-stop-row-height
         corner-radius-scale
@@ -247,8 +248,15 @@
 
 ;; The clip area the strips actually reserve: the knob's height, or nothing
 ;; in compact mode. eseq.mixer and eseq.seq-layout both read this one.
+;; The clip area height the open project set by dragging the mixer strips'
+;; sends divider (nil: it set none, the knob above holds). The project keeps
+;; it (eseq.views saves it with the project).
+(defstate mixer-project-clip-area-height nil)
+
 (def effective-clip-area-height ()
-  (if mixer-show-clip-grid mixer-clip-area-height 0))
+  (if mixer-show-clip-grid
+    (or mixer-project-clip-area-height mixer-clip-area-height)
+    0))
 
 ;; The clip-stop bar under the clip area (one clip-grid row, the Ableton
 ;; clip-stop row): shown with the grid, nothing in compact mode.
