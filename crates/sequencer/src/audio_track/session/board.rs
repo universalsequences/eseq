@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use super::SessionStatus;
-use crate::sequencer::MAX_TRACKS;
+use crate::sequencer::{AudioClip, AudioClipId, MAX_TRACKS};
 
 #[derive(Default)]
 struct TrackBoard {
@@ -36,6 +36,10 @@ pub struct ClipIndexEntry {
     pub name: String,
     /// True from the native that made it until the App holds the clip.
     pub pending: bool,
+    /// The clip's stored settings (warp, start, loop, pitch, gain): the
+    /// App's copy, with `audio-clip-set!` edits applied at call time so
+    /// `audio-clips` reads them back before the App applies them.
+    pub clip: AudioClip,
 }
 
 /// A track's launch status as `audio-clip-status` reports it.
@@ -182,13 +186,28 @@ impl AudioClipBoard {
 
     /// A native made clip `id`: index it at once (pending).
     pub fn add_pending(&self, track: usize, id: u64, source: &str, name: &str) {
+        let mut clip = AudioClip::new(AudioClipId(id), source);
+        clip.name = name.to_string();
         self.index.lock().unwrap().push(ClipIndexEntry {
             track,
             id,
             source: source.to_string(),
             name: name.to_string(),
             pending: true,
+            clip,
         });
+    }
+
+    /// Apply an edit to clip `id`'s indexed settings now (the App applies
+    /// the same edit to its store on its next frame). False when unknown.
+    pub fn edit(&self, id: u64, edit: impl FnOnce(&mut AudioClip)) -> bool {
+        let mut index = self.index.lock().unwrap();
+        let Some(entry) = index.iter_mut().find(|entry| entry.id == id) else {
+            return false;
+        };
+        edit(&mut entry.clip);
+        entry.name.clone_from(&entry.clip.name);
+        true
     }
 
     pub fn remove(&self, id: u64) {
@@ -222,7 +241,9 @@ mod tests {
         // An App rebuild that does not hold it yet keeps it.
         board.replace_index(Vec::new());
         assert_eq!(board.find(2, "samples/a.wav"), Some(id));
-        let held = ClipIndexEntry { track: 2, id, source: "samples/a.wav".into(), name: "A".into(), pending: false };
+        let mut clip = AudioClip::new(AudioClipId(id), "samples/a.wav");
+        clip.name = "A".into();
+        let held = ClipIndexEntry { track: 2, id, source: "samples/a.wav".into(), name: "A".into(), pending: false, clip };
         board.replace_index(vec![held.clone()]);
         assert_eq!(board.clips(2), vec![held]);
         board.reserve_clip_ids_through(40);

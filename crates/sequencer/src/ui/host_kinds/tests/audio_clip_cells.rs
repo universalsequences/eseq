@@ -93,3 +93,37 @@ fn audio_clips_launch_from_lisp_and_show_as_the_tracks_cells() {
     assert_eq!(num(h.clips_eval(&format!("(len (let ((x (track {t}))) x.cells))"))), 0.0);
     assert_eq!(h.clips_eval(&format!("(audio-clips {t})")), Value::List(Vec::new()));
 }
+
+#[test]
+fn audio_clips_list_each_clips_stored_settings_read_back_at_once() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(dir.path(), "loop.wav", 48_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    let id = num(h.clips_eval(&format!(r#"(audio-clip-ensure {t} "{wav}")"#))) as u64;
+    let yes = Value::Bool(true);
+    // Fresh: Beats, no sample BPM of its own, looping the whole source.
+    let fresh = format!(
+        r#"(let ((c (first (audio-clips {t}))))
+             (and (= c.sample-bpm nil) (= c.warp "beats") c.looping (= (first c.loop) 0) (= (nth c.loop 1) 0)))"#
+    );
+    assert_eq!(h.clips_eval(&fresh), yes);
+    // An edit reads back in the same evaluation, before the App applies it.
+    let same_call = format!(
+        r#"(do (audio-clip-set! {t} {id} :sample-bpm 87 :warp :repitch :transpose -2 :gain-db -3 :start 100 :loop (list 100 4100))
+             (let ((c (first (audio-clips {t}))))
+               (and (= c.sample-bpm 87) (= c.warp "repitch") (= c.transpose -2) (= c.gain-db -3)
+                    (= c.start 100) (= (first c.loop) 100) (= (nth c.loop 1) 4100) c.looping)))"#
+    );
+    assert_eq!(h.clips_eval(&same_call), yes);
+    // The App's store agrees once it applied the edit (and the index it
+    // rebuilds from it); nil clears the sample BPM.
+    let stable = h.app.audio_clip_track_id(t).unwrap();
+    assert_eq!(h.app.audio_clip_store().get(stable, sequencer::sequencer::AudioClipId(id)).unwrap().warp.sample_bpm, Some(87.0));
+    assert_eq!(h.clips_eval(&format!("(= (get (first (audio-clips {t})) :sample-bpm) 87)")), yes);
+    h.clips_eval(&format!("(audio-clip-set! {t} {id} :sample-bpm nil :warp :off)"));
+    let cleared = format!(r#"(let ((c (first (audio-clips {t})))) (and (= c.sample-bpm nil) (= c.warp "off")))"#);
+    assert_eq!(h.clips_eval(&cleared), yes);
+    assert_eq!(h.app.audio_clip_store().get(stable, sequencer::sequencer::AudioClipId(id)).unwrap().warp.sample_bpm, None);
+}

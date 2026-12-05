@@ -69,6 +69,17 @@ pub struct AudioClipRuntime {
     rx: Receiver<Decoded>,
     /// Region-player slot -> what it was last given.
     published: HashMap<usize, PublishedSession>,
+    /// The clip each track's Clip View shows: the last launched or clicked
+    /// (Ableton's selected clip; kept across stops).
+    selected: HashMap<TrackId, AudioClipId>,
+    /// The overrides each track's latest clip launch was made with, so an
+    /// edit to the playing clip relaunches it with the same ones.
+    launch_options: HashMap<TrackId, ClipLaunchOptions>,
+    /// Sources that failed to decode (not retried for the Clip View).
+    failed_sources: HashSet<String>,
+    /// Bumped whenever a decode lands or the selection moves: the Clip
+    /// View's push key.
+    view_revision: u64,
     /// Track indices whose status the board shows.
     boarded: Vec<usize>,
     /// (store revision, track generation) the board's index was built at.
@@ -87,6 +98,10 @@ impl Default for AudioClipRuntime {
             tx,
             rx,
             published: HashMap::new(),
+            selected: HashMap::new(),
+            launch_options: HashMap::new(),
+            failed_sources: HashSet::new(),
+            view_revision: 0,
             boarded: Vec::new(),
             indexed: None,
         }
@@ -102,11 +117,31 @@ pub fn clip_source_path(source: &str) -> PathBuf {
     crate::app_paths::resolve_sample_ref(&reference)
 }
 
+/// The waveform registry key a clip of `source` draws with (the Clip View,
+/// the mixer pads): its resolved path.
+pub fn clip_waveform_key(source: &str) -> String {
+    clip_source_path(source).display().to_string()
+}
+
+/// Frames per bucket of a clip waveform's finest level: a stem is minutes
+/// long, and the Clip View shows it whole far more than at sample zoom.
+const CLIP_WAVEFORM_FIRST_BUCKET: usize = 16;
+
 fn decode(path: &Path) -> Result<SourcePcm, String> {
     // Untrimmed: analysis frames index the file as stored, and the stems of
     // one song stay sample-aligned.
     let decoded = crate::instruments::sample_core::decode_stereo(path)?;
-    Ok(SourcePcm { samples: decoded.samples.into_boxed_slice(), sample_rate: decoded.sample_rate.max(1) })
+    let sample_rate = decoded.sample_rate.max(1);
+    // The waveform the Clip View and the pads draw, built here, off the UI
+    // thread.
+    eseqlisp::audio::sample::SampleBuffer::register_coarse(
+        path,
+        sample_rate,
+        2,
+        &decoded.samples,
+        CLIP_WAVEFORM_FIRST_BUCKET,
+    );
+    Ok(SourcePcm { samples: decoded.samples.into_boxed_slice(), sample_rate })
 }
 
 impl AudioClipRuntime {
@@ -135,11 +170,15 @@ impl AudioClipRuntime {
     fn land(&mut self, decoded: Decoded) {
         DECODES_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
         self.decoding.remove(&decoded.source);
+        self.view_revision += 1;
         match decoded.result {
             Ok(pcm) => {
                 self.pcm.insert(decoded.source, Arc::new(pcm));
             }
-            Err(error) => self.failed.push(error),
+            Err(error) => {
+                self.failed_sources.insert(decoded.source);
+                self.failed.push(error);
+            }
         }
     }
 
@@ -301,9 +340,94 @@ impl App {
                 ..launch
             };
             self.audio_clips.request_decode(&found.source);
+            // Launching a clip selects it (Ableton: the Clip View follows).
+            self.audio_clips.selected.insert(track_id, id);
+            self.audio_clips.launch_options.insert(track_id, options);
+            self.audio_clips.view_revision += 1;
         }
         self.audio_clips.launches.insert(track_id, launch);
         Ok(token)
+    }
+
+    /// Show clip `id` in `track`'s Clip View without launching it.
+    pub fn audio_clip_select(&mut self, track: usize, id: AudioClipId) -> Result<(), String> {
+        let track_id = self.require_clip_track(track)?;
+        if self.audio_clips.store.get(track_id, id).is_none() {
+            return Err(format!("no audio clip {} on track {track}", id.0));
+        }
+        if self.audio_clips.selected.insert(track_id, id) != Some(id) {
+            self.audio_clips.view_revision += 1;
+        }
+        Ok(())
+    }
+
+    /// The clip `track`'s Clip View shows: the last launched or selected,
+    /// else the one playing, else the one in the current scene row, else
+    /// its first.
+    pub fn audio_clip_shown(&self, track: usize) -> Option<AudioClipId> {
+        let track_id = self.audio_clip_track_id(track)?;
+        let clips = self.audio_clips.store.clips(track_id);
+        let exists = |id: AudioClipId| clips.iter().any(|clip| clip.id == id);
+        if let Some(id) = self.audio_clips.selected.get(&track_id).copied().filter(|id| exists(*id)) {
+            return Some(id);
+        }
+        let playing = AudioClipId(self.board().status(track).playing_clip);
+        if playing.0 != 0 && exists(playing) {
+            return Some(playing);
+        }
+        let current = self.state.with_project_scenes(|scenes| scenes.scene_id(scenes.current_scene));
+        clips
+            .iter()
+            .find(|clip| current.is_some() && clip.scene == current)
+            .or_else(|| clips.first())
+            .map(|clip| clip.id)
+    }
+
+    /// A clip source's decoded rate and length in frames, once resident.
+    pub fn audio_clip_source_info(&self, source: &str) -> Option<(u32, usize)> {
+        self.audio_clips.resident(source).map(|pcm| (pcm.sample_rate, pcm.frames()))
+    }
+
+    /// Whether `source` is decoding.
+    pub fn audio_clip_source_loading(&self, source: &str) -> bool {
+        self.audio_clips.source_loading(source)
+    }
+
+    /// What the Clip View's push depends on beyond the store and the
+    /// playing clips: decodes landed and selections moved.
+    pub fn audio_clip_view_revision(&self) -> u64 {
+        self.audio_clips.view_revision
+    }
+
+    /// After an edit of clip `id`: when it is what `track` plays, relaunch
+    /// it at once, legato, with the overrides its launch was made with, so
+    /// the playing voice takes the edit (a launch is resolved to numbers,
+    /// so the voice never sees clip edits otherwise); when it is the
+    /// track's current launch while stopped, re-resolve that launch, so
+    /// Play starts the edited clip. Returns whether it relaunched.
+    pub fn audio_clip_refresh_playing(&mut self, track: usize, id: AudioClipId) -> Result<bool, String> {
+        let track_id = self.require_clip_track(track)?;
+        let current = self.audio_clips.launches.get(&track_id).is_some_and(|launch| launch.clip == id.0);
+        let transport = self.state.is_playing();
+        let sounding = transport && self.board().status(track).playing_clip == id.0;
+        // Stopped, the current launch is what Play starts: re-resolve it.
+        // Playing, only a sounding clip relaunches (one waiting for its
+        // boundary keeps what it resolved).
+        if !current || (transport && !sounding) {
+            return Ok(false);
+        }
+        let stored = self.audio_clips.launch_options.get(&track_id).copied().unwrap_or_default();
+        let options = ClipLaunchOptions {
+            token: 0,
+            quantize: Some(LaunchQuantize::Off),
+            legato: sounding,
+            issued_beat: None,
+            ..stored
+        };
+        self.audio_clip_launch(track, Some(id), options)?;
+        // The stored overrides stay the original launch's.
+        self.audio_clips.launch_options.insert(track_id, stored);
+        Ok(true)
     }
 
     /// Decode `source` in the background so a launch of it is instant.
@@ -337,6 +461,19 @@ impl App {
             })
             .collect();
         self.audio_clips.published.retain(|slot, _| players.iter().any(|&(_, live, _)| live == *slot));
+        // The clip each Clip View shows decodes, so its waveform draws.
+        for &(track, _, _) in &players {
+            let Some(source) = self
+                .audio_clip_shown(track)
+                .and_then(|id| self.audio_clips.store.get(self.audio_clip_track_id(track)?, id))
+                .map(|clip| clip.source.clone())
+            else {
+                continue;
+            };
+            if !self.audio_clips.failed_sources.contains(&source) {
+                self.audio_clips.request_decode(&source);
+            }
+        }
         let board = &self.state.audio_player_slots().board;
         for &(track, slot, track_id) in &players {
             let runtime = &self.audio_clips;
@@ -380,6 +517,7 @@ impl App {
                         source: clip.source.clone(),
                         name: clip.name.clone(),
                         pending: false,
+                        clip: clip.clone(),
                     })
                 })
                 .collect();
@@ -422,6 +560,10 @@ impl App {
         }
         self.audio_clips.store = store;
         self.audio_clips.launches.clear();
+        self.audio_clips.selected.clear();
+        self.audio_clips.launch_options.clear();
+        self.audio_clips.failed_sources.clear();
+        self.audio_clips.view_revision += 1;
         self.audio_clips.indexed = None;
     }
 }

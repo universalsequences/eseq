@@ -12,7 +12,9 @@
 //! - `(audio-clip-set! track clip :start f :loop (start end) :looping b
 //!   :sample-bpm b :warp :beats|:repitch|:off :anchor f :transpose st
 //!   :gain-db db :name s :scene n|nil)`
-//! - `(audio-clip-delete! track clip)`, `(audio-clips track)`
+//! - `(audio-clip-delete! track clip)`, `(audio-clips track)` (each
+//!   clip's stored settings; an `audio-clip-set!` reads back at once)
+//! - `(audio-clip-select! track clip)`: show it in the Clip View
 //! - `(audio-clip-launch track clip :quantize q :start f :loop (start end)
 //!   :anchor f :sample-bpm b :legato b :from-beat b)` -> launch token
 //! - `(audio-clip-stop track :quantize q)` -> launch token
@@ -29,13 +31,23 @@ use eseqlisp::vm::Value;
 use eseqlisp::{Editor, HostEvent, NativeContext, Runtime};
 use sequencer::app::{self, audio_clips::ClipLaunchOptions};
 use sequencer::quantized_launch::LaunchQuantize;
-use sequencer::sequencer::{AudioClipId, SequencerState, WarpMode};
+use sequencer::sequencer::{AudioClip, AudioClipId, SequencerState, WarpMode};
 
 use super::{map_number, map_string, map_usize};
 use crate::LoopCtx;
 
-pub(super) const COMMANDS: &[&str] =
-    &["audio-clip-create", "audio-clip-set", "audio-clip-delete", "audio-clip-launch", "audio-clip-preload"];
+pub(super) const COMMANDS: &[&str] = &[
+    "audio-clip-create",
+    "audio-clip-set",
+    "audio-clip-delete",
+    "audio-clip-launch",
+    "audio-clip-preload",
+    "audio-clip-select",
+];
+
+/// The `audio-clip-set!` keys a playing voice hears: an edit with any of
+/// them relaunches the clip in place when it plays.
+const SOUND_KEYS: &[&str] = &["start", "loop", "looping", "sample-bpm", "anchor", "warp", "transpose", "gain-db"];
 
 type Map = HashMap<String, Rc<RefCell<Value>>>;
 
@@ -83,6 +95,69 @@ fn scene_id(app: &app::App, index: usize) -> Option<sequencer::sequencer::SceneI
     app.state.with_project_scenes(|scenes| scenes.scene_id(index))
 }
 
+/// `audio-clip-set!`'s fields but the scene, on `edit`: the App applies
+/// them to its store, the native to the board's index at call time.
+fn edit_fields(map: &Map, edit: &mut AudioClip) {
+    if let Some(start) = map_number(map, "start") {
+        edit.start_frame = start.max(0.0) as u64;
+    }
+    if let Some((start, end)) = map_pair(map, "loop") {
+        edit.loop_start = start.max(0.0) as u64;
+        edit.loop_end = end.max(0.0) as u64;
+        edit.looping = true;
+    }
+    if let Some(looping) = map_flag(map, "looping") {
+        edit.looping = looping;
+    }
+    match map.get("sample-bpm").map(|cell| cell.borrow().clone()) {
+        Some(Value::Number(bpm)) if bpm > 0.0 => edit.warp.sample_bpm = Some(bpm.clamp(20.0, 400.0) as f32),
+        // nil: back to the project tempo.
+        Some(Value::Nil) => edit.warp.sample_bpm = None,
+        _ => {}
+    }
+    if let Some(anchor) = map_number(map, "anchor") {
+        edit.warp.anchor_frame = anchor.max(0.0) as u64;
+    }
+    match map_string(map, "warp").as_deref() {
+        Some("off") => edit.warp.enabled = false,
+        Some("beats") => (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::Beats),
+        Some("repitch" | "re-pitch") => (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::Repitch),
+        _ => {}
+    }
+    if let Some(transpose) = map_number(map, "transpose") {
+        edit.transpose = transpose.clamp(-48.0, 48.0) as f32;
+    }
+    if let Some(gain) = map_number(map, "gain-db") {
+        edit.gain_db = gain.clamp(-96.0, 24.0) as f32;
+    }
+    if let Some(name) = map_string(map, "name") {
+        edit.name = name;
+    }
+}
+
+/// A clip's stored settings as `audio-clips` lists them.
+fn clip_value(clip: &AudioClip) -> Value {
+    let num = |n: f64| cell(Value::Number(n));
+    let mut map = HashMap::new();
+    map.insert("id".into(), num(clip.id.0 as f64));
+    map.insert("source".into(), cell(Value::String(clip.source.clone())));
+    map.insert("name".into(), cell(Value::String(clip.name.clone())));
+    let bpm = clip.warp.sample_bpm.filter(|bpm| bpm.is_finite() && *bpm > 0.0);
+    map.insert("sample-bpm".into(), cell(bpm.map_or(Value::Nil, |bpm| Value::Number(f64::from(bpm)))));
+    let warp = if clip.warp.enabled { clip.warp.mode.name() } else { "off" };
+    map.insert("warp".into(), cell(Value::String(warp.into())));
+    map.insert("transpose".into(), num(f64::from(clip.transpose)));
+    map.insert("gain-db".into(), num(f64::from(clip.gain_db)));
+    map.insert("start".into(), num(clip.start_frame as f64));
+    map.insert(
+        "loop".into(),
+        cell(Value::List(vec![num(clip.loop_start as f64), num(clip.loop_end as f64)])),
+    );
+    map.insert("looping".into(), cell(Value::Bool(clip.looping)));
+    map.insert("anchor".into(), num(clip.warp.anchor_frame as f64));
+    Value::Map(map)
+}
+
 fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
     let track = map_usize(map, "track").ok_or("expected a track index")?;
     let clip = map_number(map, "id").map(|id| AudioClipId(id as u64));
@@ -109,45 +184,19 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
                 Some(Value::Nil) => Some(None),
                 _ => None,
             };
-            let warp = map_string(map, "warp");
-            app.audio_clip_edit(track, clip, |edit| {
-                if let Some(start) = map_number(map, "start") {
-                    edit.start_frame = start.max(0.0) as u64;
-                }
-                if let Some((start, end)) = map_pair(map, "loop") {
-                    edit.loop_start = start.max(0.0) as u64;
-                    edit.loop_end = end.max(0.0) as u64;
-                    edit.looping = true;
-                }
-                if let Some(looping) = map_flag(map, "looping") {
-                    edit.looping = looping;
-                }
-                if let Some(bpm) = map_number(map, "sample-bpm").filter(|bpm| *bpm > 0.0) {
-                    edit.warp.sample_bpm = Some(bpm.clamp(20.0, 400.0) as f32);
-                }
-                if let Some(anchor) = map_number(map, "anchor") {
-                    edit.warp.anchor_frame = anchor.max(0.0) as u64;
-                }
-                match warp.as_deref() {
-                    Some("off") => edit.warp.enabled = false,
-                    Some("beats") => (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::Beats),
-                    Some("repitch" | "re-pitch") => (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::Repitch),
-                    _ => {}
-                }
-                if let Some(transpose) = map_number(map, "transpose") {
-                    edit.transpose = transpose.clamp(-48.0, 48.0) as f32;
-                }
-                if let Some(gain) = map_number(map, "gain-db") {
-                    edit.gain_db = gain.clamp(-96.0, 24.0) as f32;
-                }
-                if let Some(name) = map_string(map, "name") {
-                    edit.name = name;
-                }
+            let sounding = SOUND_KEYS.iter().any(|key| map.contains_key(*key));
+            let edited = app.audio_clip_edit(track, clip, |edit| {
+                edit_fields(map, edit);
                 if let Some(scene) = scene {
                     edit.scene = scene;
                 }
-            })
+            });
+            if edited.is_ok() && sounding {
+                app.audio_clip_refresh_playing(track, clip)?;
+            }
+            edited
         }
+        "audio-clip-select" => app.audio_clip_select(track, clip.ok_or("expected a clip id")?),
         "audio-clip-delete" => app.audio_clip_delete(track, clip.ok_or("expected a clip id")?),
         "audio-clip-launch" => {
             let quantize = map_string(map, "quantize").and_then(|q| parse_quantize(&q));
@@ -453,18 +502,39 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
             Ok(Value::Number(create(&s, ctx, track, source, keyword_args(&args[2..])) as f64))
         },
     );
+    let s = Arc::clone(&state);
     runtime.register_native_with_docs(
         "audio-clip-set!",
-        "(audio-clip-set! track clip :start f :loop (start end) :looping b :sample-bpm b :warp :beats|:repitch|:off :anchor f :transpose st :gain-db db :name s :scene n)",
-        "Edit an audio clip. Frames are source frames; a launch already \
-         made keeps what it resolved.",
+        "(audio-clip-set! track clip :start f :loop (start end) :looping b :sample-bpm b|nil :warp :beats|:repitch|:off :anchor f :transpose st :gain-db db :name s :scene n)",
+        "Edit an audio clip. Frames are source frames. A launch waiting for \
+         its boundary keeps what it resolved; the clip a track plays (or, \
+         stopped, the one Play will start) takes the edit at once, keeping \
+         its launch's overrides.",
         move |args, ctx| {
             let track = arg_track("audio-clip-set!", &args)?;
             let clip = arg_clip("audio-clip-set!", &args)?;
             let mut kw = keyword_args(&args[2..]);
+            // `audio-clips` reads the edit back at once.
+            s.audio_player_slots().board.edit(clip, |edit| edit_fields(&kw, edit));
             kw.insert("track".into(), cell(Value::Number(track as f64)));
             kw.insert("id".into(), cell(Value::Number(clip as f64)));
             enqueue(ctx, "audio-clip-set", kw);
+            Ok(Value::Bool(true))
+        },
+    );
+    runtime.register_native_with_docs(
+        "audio-clip-select!",
+        "(audio-clip-select! track clip)",
+        "Show `clip` in audio track `track`'s Clip View (the lower panel's \
+         audio clip editor) without launching it. Launching a clip selects \
+         it too.",
+        move |args, ctx| {
+            let track = arg_track("audio-clip-select!", &args)?;
+            let clip = arg_clip("audio-clip-select!", &args)?;
+            let mut kw = HashMap::new();
+            kw.insert("track".into(), cell(Value::Number(track as f64)));
+            kw.insert("id".into(), cell(Value::Number(clip as f64)));
+            enqueue(ctx, "audio-clip-select", kw);
             Ok(Value::Bool(true))
         },
     );
@@ -488,7 +558,11 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
     runtime.register_native_with_docs(
         "audio-clips",
         "(audio-clips track)",
-        "Audio track `track`'s clips: a list of {:id :source :name}.",
+        "Audio track `track`'s clips: a list of {:id :source :name \
+         :sample-bpm (nil: the project tempo) :warp (\"beats\" \"repitch\" \
+         \"off\") :transpose :gain-db :start :loop (start end) :looping \
+         :anchor} (frames are source frames). An `audio-clip-set!` reads \
+         back at once.",
         move |args, _ctx| {
             let track = arg_track("audio-clips", &args)?;
             let clips = s
@@ -496,13 +570,7 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
                 .board
                 .clips(track)
                 .into_iter()
-                .map(|entry| {
-                    let mut map = HashMap::new();
-                    map.insert("id".into(), cell(Value::Number(entry.id as f64)));
-                    map.insert("source".into(), cell(Value::String(entry.source)));
-                    map.insert("name".into(), cell(Value::String(entry.name)));
-                    cell(Value::Map(map))
-                })
+                .map(|entry| cell(clip_value(&entry.clip)))
                 .collect();
             Ok(Value::List(clips))
         },

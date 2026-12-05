@@ -137,6 +137,30 @@ impl SampleBuffer {
         Self::from_pcm(path.to_path_buf(), sample_rate, 2, stereo).register();
     }
 
+    /// Register the mixed waveform of interleaved `samples` under `path`,
+    /// its finest level `first_bucket` frames per bucket (a power of two).
+    /// For long sources whose overview matters more than sample-level zoom
+    /// (a session clip's stem): a coarser pyramid is a fraction of the
+    /// memory of [`Self::from_pcm`]'s one-frame finest level.
+    pub fn register_coarse(path: &Path, sample_rate: u32, channels: u16, samples: &[f32], first_bucket: usize) {
+        let channels_n = usize::from(channels.max(1));
+        let mono: Vec<f32> = samples
+            .chunks_exact(channels_n)
+            .map(|frame| (frame.iter().copied().sum::<f32>() / channels_n as f32).clamp(-1.0, 1.0))
+            .collect();
+        let frames = mono.len();
+        Self {
+            id: path.file_name().and_then(|name| name.to_str()).unwrap_or("sample").to_string(),
+            path: path.to_path_buf(),
+            sample_rate,
+            channels: channels.max(1),
+            frames,
+            duration_seconds: frames as f64 / sample_rate.max(1) as f64,
+            peaks: build_peak_pyramid_from(&mono, first_bucket),
+        }
+        .register();
+    }
+
     /// Drop the sample registered under `key` and its channel waveforms.
     pub fn unregister(key: &str) {
         let registry = SAMPLE_REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
