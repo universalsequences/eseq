@@ -69,9 +69,10 @@ pub struct AudioClipRuntime {
     rx: Receiver<Decoded>,
     /// Region-player slot -> what it was last given.
     published: HashMap<usize, PublishedSession>,
-    /// The clip each track's Clip View shows: the last launched or clicked
-    /// (Ableton's selected clip; kept across stops).
-    selected: HashMap<TrackId, AudioClipId>,
+    /// The one selected clip across the tracks, the Clip View's: the last
+    /// launched or clicked (Ableton's selected clip; kept across stops).
+    /// None: no clip is selected.
+    selected: Option<(TrackId, AudioClipId)>,
     /// The overrides each track's latest clip launch was made with, so an
     /// edit to the playing clip relaunches it with the same ones.
     launch_options: HashMap<TrackId, ClipLaunchOptions>,
@@ -98,7 +99,7 @@ impl Default for AudioClipRuntime {
             tx,
             rx,
             published: HashMap::new(),
-            selected: HashMap::new(),
+            selected: None,
             launch_options: HashMap::new(),
             failed_sources: HashSet::new(),
             view_revision: 0,
@@ -270,6 +271,9 @@ impl App {
     pub fn audio_clip_delete(&mut self, track: usize, id: AudioClipId) -> Result<(), String> {
         let track_id = self.require_clip_track(track)?;
         self.audio_clips.store.delete(track_id, id).ok_or_else(|| format!("no audio clip {} on track {track}", id.0))?;
+        if self.audio_clips.selected == Some((track_id, id)) {
+            self.audio_clip_set_selection(None);
+        }
         // Deleting the playing clip stops it.
         if self.audio_clips.launches.get(&track_id).is_some_and(|launch| launch.clip == id.0) {
             self.audio_clip_launch(track, None, ClipLaunchOptions::default())?;
@@ -341,7 +345,7 @@ impl App {
             };
             self.audio_clips.request_decode(&found.source);
             // Launching a clip selects it (Ableton: the Clip View follows).
-            self.audio_clips.selected.insert(track_id, id);
+            self.audio_clips.selected = Some((track_id, id));
             self.audio_clips.launch_options.insert(track_id, options);
             self.audio_clips.view_revision += 1;
         }
@@ -370,6 +374,8 @@ impl App {
             .ok_or_else(|| format!("no audio clip {} on track {track}", id.0))?
             .scene;
         if from_id == to_id && scene == old_scene {
+            // Dropped where it was: only selected.
+            self.audio_clip_set_selection(Some((to_id, id)));
             return Ok(());
         }
         let occupants: Vec<AudioClipId> = match scene {
@@ -409,15 +415,12 @@ impl App {
                 moved.scene = scene;
                 self.audio_clips.store.insert(to_id, moved);
             }
-            if self.audio_clips.selected.get(&from_id) == Some(&id) {
-                self.audio_clips.selected.remove(&from_id);
-            }
         }
         for track in stop {
             let now = ClipLaunchOptions { quantize: Some(LaunchQuantize::Off), ..ClipLaunchOptions::default() };
             self.audio_clip_launch(track, None, now)?;
         }
-        self.audio_clips.selected.insert(to_id, id);
+        self.audio_clips.selected = Some((to_id, id));
         self.audio_clips.view_revision += 1;
         Ok(())
     }
@@ -428,32 +431,29 @@ impl App {
         if self.audio_clips.store.get(track_id, id).is_none() {
             return Err(format!("no audio clip {} on track {track}", id.0));
         }
-        if self.audio_clips.selected.insert(track_id, id) != Some(id) {
-            self.audio_clips.view_revision += 1;
-        }
+        self.audio_clip_set_selection(Some((track_id, id)));
         Ok(())
     }
 
-    /// The clip `track`'s Clip View shows: the last launched or selected,
-    /// else the one playing, else the one in the current scene row, else
-    /// its first.
+    /// The selected clip (its track's stable id and its id), if any.
+    pub fn audio_clip_selection(&self) -> Option<(TrackId, AudioClipId)> {
+        self.audio_clips.selected
+    }
+
+    /// Select a clip (None: none), as `audio_clip_selection` returned it.
+    pub fn audio_clip_set_selection(&mut self, selection: Option<(TrackId, AudioClipId)>) {
+        if self.audio_clips.selected != selection {
+            self.audio_clips.selected = selection;
+            self.audio_clips.view_revision += 1;
+        }
+    }
+
+    /// The clip `track`'s Clip View shows: the selected clip when it is
+    /// this track's, else none.
     pub fn audio_clip_shown(&self, track: usize) -> Option<AudioClipId> {
         let track_id = self.audio_clip_track_id(track)?;
-        let clips = self.audio_clips.store.clips(track_id);
-        let exists = |id: AudioClipId| clips.iter().any(|clip| clip.id == id);
-        if let Some(id) = self.audio_clips.selected.get(&track_id).copied().filter(|id| exists(*id)) {
-            return Some(id);
-        }
-        let playing = AudioClipId(self.board().status(track).playing_clip);
-        if playing.0 != 0 && exists(playing) {
-            return Some(playing);
-        }
-        let current = self.state.with_project_scenes(|scenes| scenes.scene_id(scenes.current_scene));
-        clips
-            .iter()
-            .find(|clip| current.is_some() && clip.scene == current)
-            .or_else(|| clips.first())
-            .map(|clip| clip.id)
+        let (selected_track, id) = self.audio_clips.selected?;
+        (selected_track == track_id && self.audio_clips.store.get(track_id, id).is_some()).then_some(id)
     }
 
     /// A clip source's decoded rate and length in frames, once resident.
@@ -497,7 +497,11 @@ impl App {
             issued_beat: None,
             ..stored
         };
+        // An edit relaunches the clip in place: it is no new launch, and
+        // selects nothing (editing another track's clip keeps the Clip View).
+        let selection = self.audio_clips.selected;
         self.audio_clip_launch(track, Some(id), options)?;
+        self.audio_clips.selected = selection;
         // The stored overrides stay the original launch's.
         self.audio_clips.launch_options.insert(track_id, stored);
         Ok(true)
@@ -534,15 +538,14 @@ impl App {
             })
             .collect();
         self.audio_clips.published.retain(|slot, _| players.iter().any(|&(_, live, _)| live == *slot));
-        // The clip each Clip View shows decodes, so its waveform draws.
-        for &(track, _, _) in &players {
-            let Some(source) = self
-                .audio_clip_shown(track)
-                .and_then(|id| self.audio_clips.store.get(self.audio_clip_track_id(track)?, id))
-                .map(|clip| clip.source.clone())
-            else {
-                continue;
-            };
+        // The selected clip decodes, so the Clip View draws its waveform.
+        let shown = self
+            .audio_clips
+            .selected
+            .filter(|(track_id, _)| players.iter().any(|&(_, _, live)| live == *track_id))
+            .and_then(|(track_id, id)| self.audio_clips.store.get(track_id, id))
+            .map(|clip| clip.source.clone());
+        if let Some(source) = shown {
             if !self.audio_clips.failed_sources.contains(&source) {
                 self.audio_clips.request_decode(&source);
             }
@@ -633,7 +636,7 @@ impl App {
         }
         self.audio_clips.store = store;
         self.audio_clips.launches.clear();
-        self.audio_clips.selected.clear();
+        self.audio_clips.selected = None;
         self.audio_clips.launch_options.clear();
         self.audio_clips.failed_sources.clear();
         self.audio_clips.view_revision += 1;

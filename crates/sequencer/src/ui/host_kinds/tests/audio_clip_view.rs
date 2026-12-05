@@ -119,6 +119,24 @@ fn the_clip_view_shows_and_edits_an_audio_tracks_session_clip() {
     assert_eq!((launch.clip, launch.sample_bpm), (second as u64, 90.0));
     assert_eq!(num(h.eval(&format!("(get (eseq.audio-clip/session-clip (eseq.kinds/track {t})) :sample-bpm)"))), 90.0);
     assert!(h.clip_view_has("audio-clip-warp-mode"));
+    // Warped, the ruler counts the clip's bars and beats; unwarped, time.
+    let ruler = |h: &Harness| {
+        let wave = h
+            .clip_view_widgets()
+            .into_iter()
+            .find(|widget| widget.get("key") == Some(&Value::String("audio-clip-waveform".into())))
+            .expect("the waveform");
+        let Some(Value::Map(ruler)) = wave.get("time-ruler").cloned() else { panic!("time-ruler") };
+        let mode = ruler["mode"].borrow().clone();
+        let bpm = ruler.get("bpm").map(|bpm| bpm.borrow().clone());
+        (mode, bpm)
+    };
+    assert_eq!(ruler(&h), (Value::Keyword("tempo".into()), Some(Value::Number(90.0))));
+    h.eval(&format!(r#"(eseq.audio-clip/set-clip-warp! (eseq.audio-clip/session-clip (eseq.kinds/track {t})) "off")"#));
+    h.clip_view_settle(&hit_wav);
+    assert_eq!(ruler(&h).0, Value::Keyword("seconds".into()));
+    h.eval(&format!(r#"(eseq.audio-clip/set-clip-warp! (eseq.audio-clip/session-clip (eseq.kinds/track {t})) "repitch")"#));
+    h.clip_view_settle(&hit_wav);
     // Dragging the loop brace (a marker drag) writes the loop on release.
     h.eval(&format!(
         "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
@@ -286,6 +304,9 @@ fn audio_clip_slots_launch_in_place_and_move_by_drag() {
         .enumerate()
         .map(|(row, name)| num(h.eval(&format!(r#"(audio-clip-create {t} "{wav}" :name "{name}" :scene {row})"#))) as u64)
         .collect();
+    // No clip is selected yet, so none decodes on its own.
+    assert_eq!(h.app.audio_clip_shown(t), None);
+    h.eval(&format!(r#"(audio-clip-preload "{wav}")"#));
     h.clip_view_settle(&wav);
     let scene_ids: Vec<_> = h.app.state.with_project_scenes(|scenes| scenes.scenes.iter().map(|s| s.id).collect());
     let rows = |h: &Harness, track: usize| -> Vec<(u64, Option<usize>)> {
@@ -348,6 +369,26 @@ fn audio_clip_slots_launch_in_place_and_move_by_drag() {
     assert_eq!(rows(&h, t), vec![(ids[0], Some(2)), (ids[2], Some(0))]);
     assert_eq!(rows(&h, u), vec![(ids[1], Some(1))]);
     assert_eq!(h.app.audio_clip_shown(u), Some(AudioClipId(ids[1])));
+    // One clip is selected across the tracks: B, now u's.
+    assert_eq!(h.app.audio_clip_shown(t), None);
+    // Clicking an empty slot (t's row 1, B's old place) selects none, and
+    // the Clip View says so.
+    h.show_all();
+    let mut keyed = Vec::new();
+    widgets_with_prop(&h.buffer_tree("*mixer*").0, "key", &mut keyed);
+    let empty = keyed
+        .into_iter()
+        .find(|w| w.get("key") == Some(&Value::String(format!("audio-clip-slot-{t}-1"))))
+        .expect("the empty slot");
+    let on_click = empty.get("on-click").cloned().expect("on-click");
+    h.editor.runtime_mut().invoke(on_click, vec![Value::Nil]).expect("click");
+    h.clip_view_settle(&wav);
+    assert_eq!(h.app.audio_clip_selection(), None);
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (track {u}))"));
+    h.eval(&format!("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track {u})"));
+    h.clip_view_settle(&wav);
+    assert!(h.clip_view_has("audio-clip-empty"), "No clip selected");
+
     // Dropped below the slots, a clip leaves its scene row.
     drag(&mut h, u, ids[1], u, "nil");
     assert_eq!(rows(&h, u), vec![(ids[1], None)]);

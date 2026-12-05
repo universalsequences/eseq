@@ -209,17 +209,17 @@ struct CellKey {
 }
 
 /// What the tracks' `audio-session` depends on: the clip store revision,
-/// the App's Clip View revision (decodes, selections), the tempo (the
-/// effective sample BPM of a clip with none), each track's shown and
-/// playing clip, and the track instances.
-type AudioSessionKey = (u64, u64, u32, Vec<(u64, u64)>, Vec<Option<InstanceId>>, u64);
+/// the App's Clip View revision (decodes, the selected clip), the tempo
+/// (the effective sample BPM of a clip with none), each track's playing
+/// clip, and the track instances.
+type AudioSessionKey = (u64, u64, u32, Vec<u64>, Vec<Option<InstanceId>>, u64);
 
 fn audio_session_key(app: &app::App, track_ids: &[Option<InstanceId>]) -> AudioSessionKey {
     let board = &app.state.audio_player_slots().board;
     let tracks = (0..track_ids.len())
         .map(|track| match app.is_audio_track(track) {
-            true => (app.audio_clip_shown(track).map_or(0, |id| id.0), board.status(track).playing_clip),
-            false => (0, 0),
+            true => board.status(track).playing_clip,
+            false => 0,
         })
         .collect();
     (
@@ -835,7 +835,8 @@ impl HostKinds {
                 let Some(track_id) = *id else { continue };
                 let value = match app.audio_clip_track_id(track) {
                     Some(stable) => {
-                        let (shown, playing) = key.3[track];
+                        let shown = app.audio_clip_shown(track).map_or(0, |id| id.0);
+                        let playing = key.3[track];
                         // Each clip's scene row (nil: in no scene), for the
                         // mixer's clip slot list.
                         let scene_rows: Vec<Option<usize>> = app.state.with_project_scenes(|scenes| {
@@ -871,6 +872,7 @@ impl HostKinds {
                                 ("warp-preserve", number(f64::from(clip.warp.preserve))),
                                 ("warp-fill", number(f64::from(clip.warp.fill))),
                                 ("warp-decay", number(f64::from(clip.warp.decay))),
+                                ("warp-anchor", number(seconds(clip.warp.anchor_frame))),
                                 ("transpose", number(f64::from(clip.transpose))),
                                 ("gain", number(f64::from(clip.gain_db))),
                                 ("playing", Value::Bool(clip.id.0 == playing)),

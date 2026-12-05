@@ -14,13 +14,47 @@ const ZOOMED_GRID_SUBDIVISION: f64 = 4.0;
 const ZOOMED_MIN_GRID_SPACING_CELLS: f64 = 1.5;
 /// A tempo grid subdivides its beat this far (sixteenths) once there is
 /// room, and keeps its lines closer than a seconds grid: they are the thing
-/// being read, and only bar lines carry labels.
+/// being read. Bar lines carry labels, and beats too ("1.2") once a beat is
+/// `TEMPO_BEAT_LABEL_CELLS` wide.
 const TEMPO_GRID_SUBDIVISION: f64 = 4.0;
 const TEMPO_MIN_GRID_SPACING_CELLS: f64 = 3.0;
+const TEMPO_BEAT_LABEL_CELLS: f64 = 7.0;
 
 #[derive(Clone)]
 pub struct TimeRuler {
     pub mode: TimeRulerMode,
+}
+
+impl TimeRuler {
+    /// A widget's `:time-ruler` map: `(dict :mode :seconds)`, `(dict :mode
+    /// :bars-beats :beats-per-bar n)` or `(dict :mode :tempo :bpm b :origin
+    /// t :beats-per-bar n)` (origin: bar 1's time, seconds).
+    pub fn from_map(map: &std::collections::HashMap<String, crate::vm::Value>) -> Option<Self> {
+        use crate::vm::Value;
+        let number = |key: &str| {
+            match map.get(key)? {
+                Value::Number(n) => Some(*n),
+                Value::ReactiveRef { slot, .. } => Some(crate::reactive::read_float_slot(slot)),
+                _ => None,
+            }
+            .filter(|n| n.is_finite())
+        };
+        let beats_per_bar = number("beats-per-bar").unwrap_or(4.0).max(1.0) as i64;
+        let mode = match map.get("mode") {
+            Some(Value::Keyword(mode) | Value::String(mode)) => mode.as_str(),
+            _ => return None,
+        };
+        let mode = match mode {
+            "seconds" => TimeRulerMode::Seconds,
+            "bars-beats" => TimeRulerMode::BarsBeats { beats_per_bar },
+            "tempo" => {
+                let bpm = number("bpm").filter(|bpm| *bpm > 0.0)?;
+                TimeRulerMode::Tempo { origin: number("origin").unwrap_or(0.0), beat: 60.0 / bpm, beats_per_bar }
+            }
+            _ => return None,
+        };
+        Some(Self { mode })
+    }
 }
 
 #[derive(Clone)]
@@ -153,7 +187,11 @@ impl TimeViewport {
         };
         let mut labels = Vec::new();
         let mut last_end = None;
+        let minor_labels = self.minor_labels(ruler);
         for (mark, col, is_major) in self.readable().visible_grid_marks(Some(ruler)) {
+            if !minor_labels && !is_major {
+                continue;
+            }
             let Some(label) = ruler.label_for_mark(mark, is_major) else {
                 continue;
             };
@@ -188,6 +226,18 @@ impl TimeViewport {
         lines
     }
 
+    /// Whether marks between the major lines may carry labels: a tempo
+    /// ruler names beats only when they are wide enough that a beat label
+    /// never crowds out the bar label after it.
+    fn minor_labels(&self, ruler: &TimeRuler) -> bool {
+        match ruler.mode {
+            TimeRulerMode::Tempo { beat, .. } => {
+                self.content_rect().width as f64 / self.view_duration.max(0.0001) * beat >= TEMPO_BEAT_LABEL_CELLS
+            }
+            _ => true,
+        }
+    }
+
     pub fn metal_time_ruler_labels(&self, ruler: Option<&TimeRuler>) -> Vec<(f32, String)> {
         let Some(ruler) = ruler else {
             return Vec::new();
@@ -196,7 +246,11 @@ impl TimeViewport {
         let mut last_end = None;
         let content = self.content_rect();
         let max_x = self.rect.col + self.rect.width;
+        let minor_labels = self.minor_labels(ruler);
         for (mark, _, is_major) in self.readable().visible_grid_marks(Some(ruler)) {
+            if !minor_labels && !is_major {
+                continue;
+            }
             let Some(label) = ruler.label_for_mark(mark, is_major) else {
                 continue;
             };
@@ -404,13 +458,21 @@ impl TimeRuler {
                 }
             }
             TimeRulerMode::Tempo { origin, beat, beats_per_bar } => {
-                if !is_major {
+                // Bar 1 starts at the origin; the bar before it is -1. A
+                // mark on a beat inside a bar reads bar.beat ("1.2").
+                let beats = (mark - origin) / beat.max(0.001);
+                if (beats - beats.round()).abs() > 1e-6 {
                     return None;
                 }
-                // Bar 1 starts at the origin; the bar before it is -1.
-                let bar_seconds = beats_per_bar.max(1) as f64 * beat.max(0.001);
-                let bar = ((mark - origin) / bar_seconds).round() as i64;
-                Some(format!("{}", if bar >= 0 { bar + 1 } else { bar }))
+                let beats = beats.round() as i64;
+                let beats_per_bar = beats_per_bar.max(1);
+                let bar = beats.div_euclid(beats_per_bar);
+                let bar = if bar >= 0 { bar + 1 } else { bar };
+                match beats.rem_euclid(beats_per_bar) + 1 {
+                    1 => Some(format!("{bar}")),
+                    _ if is_major => None,
+                    beat_in_bar => Some(format!("{bar}.{beat_in_bar}")),
+                }
             }
             TimeRulerMode::Seconds => {
                 if !is_major {
@@ -694,7 +756,10 @@ mod tests {
         assert_eq!(ruler.label_for_mark(21.484, true).as_deref(), Some("1"));
         assert_eq!(ruler.label_for_mark(23.404, true).as_deref(), Some("2"));
         assert_eq!(ruler.label_for_mark(19.564, true).as_deref(), Some("-1"));
-        assert_eq!(ruler.label_for_mark(21.964, false), None);
+        assert_eq!(ruler.label_for_mark(21.964, false).as_deref(), Some("1.2"));
+        assert_eq!(ruler.label_for_mark(22.084, false), None, "a sixteenth has no label");
+        // 4.8 cells a beat is too narrow for beat labels: bars only.
+        assert!(viewport.time_ruler_labels(Some(&ruler)).iter().all(|(_, label)| !label.contains('.')));
     }
 
     #[test]

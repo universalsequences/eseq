@@ -9,7 +9,7 @@ use super::{
     GpuProportionalTextPrimitive, GpuQuadPrimitive,
     GpuRectPrimitive, MouseEventOutcome, WidgetDefinition, WidgetEvent, WidgetInstance,
     WidgetKeyEvent, WidgetViewport, ndc_bounds, resolve_named_color, styled_cell,
-    time_view::{TimeRuler, TimeRulerMode, TimeViewport},
+    time_view::{TimeRuler, TimeViewport},
 };
 use crate::layout::{Constraints, LayoutNode, MeasureCtx, Rect, Size, f64_to_f32, get_prop_num};
 use crate::theme;
@@ -3075,7 +3075,7 @@ impl TimelineView {
             time_ruler: props
                 .get("time-ruler")
                 .and_then(get_map)
-                .and_then(|map| get_time_ruler(&map)),
+                .and_then(|map| TimeRuler::from_map(&map)),
             playhead_time: props.get("playhead-time").and_then(as_number),
             // Bound as a float, so "no key held" is any negative value.
             pressed_lane: props
@@ -5982,32 +5982,6 @@ fn get_selection_rect(props: &HashMap<String, Value>) -> Option<TimelineSelectio
     })
 }
 
-fn get_time_ruler(map: &HashMap<String, Value>) -> Option<TimeRuler> {
-    let mode = map.get("mode").and_then(as_string)?;
-    match mode.as_str() {
-        "seconds" => Some(TimeRuler { mode: TimeRulerMode::Seconds }),
-        "tempo" => {
-            let bpm = map.get("bpm").and_then(as_number).filter(|bpm| bpm.is_finite() && *bpm > 0.0)?;
-            Some(TimeRuler {
-                mode: TimeRulerMode::Tempo {
-                    origin: map.get("origin").and_then(as_number).filter(|t| t.is_finite()).unwrap_or(0.0),
-                    beat: 60.0 / bpm,
-                    beats_per_bar: map.get("beats-per-bar").and_then(as_number).unwrap_or(4.0).max(1.0) as i64,
-                },
-            })
-        }
-        "bars-beats" => Some(TimeRuler {
-            mode: TimeRulerMode::BarsBeats {
-                beats_per_bar: map
-                    .get("beats-per-bar")
-                    .and_then(as_number)
-                    .unwrap_or(4.0)
-                    .max(1.0) as i64,
-            },
-        }),
-        _ => None,
-    }
-}
 
 fn get_map(value: &Value) -> Option<HashMap<String, Value>> {
     match value {

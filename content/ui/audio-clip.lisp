@@ -10,8 +10,8 @@
 ;;
 ;; With no region bound it is the Clip View of the track's session clip
 ;; (docs/audio-session-clips-spec.md §7.1): the clip the host names in
-;; `track.audio-session` :shown (the last launched or clicked, else the one
-;; playing), with its start marker, loop brace, warp and pitch, written back
+;; `track.audio-session` :shown (the one clip selected across the tracks;
+;; "No clip selected" when it is none or another track's), with its start marker, loop brace, warp and pitch, written back
 ;; with `audio-clip-set!`. Clicking a mixer clip cell (`show-clip!`) shows
 ;; it here.
 
@@ -696,7 +696,11 @@
           :selection-end (window-end c)
           :range-start (when (and audio-clip.range (= audio-clip.view-clip c.id)) (get audio-clip.range :start))
           :range-end (when (and audio-clip.range (= audio-clip.view-clip c.id)) (get audio-clip.range :end))
-          :time-ruler (dict :mode :seconds)
+          ;; Warped, the ruler counts the clip's own bars and beats from
+          ;; its downbeat anchor (Ableton's warped clip view); unwarped, time.
+          :time-ruler (if (and c.warp (number? c.warp-anchor) (> c.sample-bpm 0))
+                        (dict :mode :tempo :bpm c.sample-bpm :origin c.warp-anchor)
+                        (dict :mode :seconds))
           :on-focus-key focus-key
           :on-action |event| (waveform-action c event))))))
 
@@ -709,7 +713,7 @@
   (let ((c (session-clip t)))
     (cond
       ((= c nil)
-       (clip-placeholder "audio-clip-empty" "Double-click an audio region or click a clip to edit it"))
+       (clip-placeholder "audio-clip-empty" "No clip selected"))
       ((not c.loaded)
        (clip-placeholder "audio-clip-loading"
          (if c.loading (str "Loading " (clip-label c) "...") (str (clip-label c) " (offline)"))))

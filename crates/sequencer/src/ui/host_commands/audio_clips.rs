@@ -14,7 +14,8 @@
 //!   :gain-db db :name s :scene n|nil)`
 //! - `(audio-clip-delete! track clip)`, `(audio-clips track)` (each
 //!   clip's stored settings; an `audio-clip-set!` reads back at once)
-//! - `(audio-clip-select! track clip)`: show it in the Clip View
+//! - `(audio-clip-select! track clip)`: select it (one clip across the
+//!   tracks), so the Clip View shows it; clip nil selects none
 //! - host command `audio-clip-move {:track :id :to-track :scene n|nil}`:
 //!   move a clip to a scene row of a (maybe other) audio track, swapping
 //!   with the clip there
@@ -217,7 +218,14 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
             }
             edited
         }
-        "audio-clip-select" => app.audio_clip_select(track, clip.ok_or("expected a clip id")?),
+        // No :id: deselect (clicking an empty slot).
+        "audio-clip-select" => match clip {
+            Some(clip) => app.audio_clip_select(track, clip),
+            None => {
+                app.audio_clip_set_selection(None);
+                Ok(())
+            }
+        },
         "audio-clip-move" => {
             let clip = clip.ok_or("expected a clip id")?;
             let to = map_usize(map, "to-track").unwrap_or(track);
@@ -295,6 +303,8 @@ pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::Ap
         let Some(scene_id) = scene_id(app, scene) else {
             return false;
         };
+        // A scene launch selects nothing (Ableton): the clip selected stays.
+        let selection = app.audio_clip_selection();
         for track in 0..app.tracks.len() {
             let Some(stable) = app.audio_clip_track_id(track) else {
                 continue;
@@ -308,6 +318,7 @@ pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::Ap
                 editor.handle_host_event(HostEvent::Status(format!("audio clip: {error}")));
             }
         }
+        app.audio_clip_set_selection(selection);
         app.sync_audio_clips();
         return false;
     }
@@ -577,16 +588,19 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
     );
     runtime.register_native_with_docs(
         "audio-clip-select!",
-        "(audio-clip-select! track clip)",
-        "Show `clip` in audio track `track`'s Clip View (the lower panel's \
-         audio clip editor) without launching it. Launching a clip selects \
-         it too.",
+        "(audio-clip-select! track clip|nil)",
+        "Select `clip` of audio track `track`, the one clip selected across \
+         the tracks: the Clip View (the lower panel's audio clip editor) \
+         shows it, without launching it. Launching a clip selects it too. \
+         `clip` nil selects no clip, whichever track's was selected.",
         move |args, ctx| {
             let track = arg_track("audio-clip-select!", &args)?;
-            let clip = arg_clip("audio-clip-select!", &args)?;
             let mut kw = HashMap::new();
             kw.insert("track".into(), cell(Value::Number(track as f64)));
-            kw.insert("id".into(), cell(Value::Number(clip as f64)));
+            if !matches!(args.get(1), Some(Value::Nil)) {
+                let clip = arg_clip("audio-clip-select!", &args)?;
+                kw.insert("id".into(), cell(Value::Number(clip as f64)));
+            }
             enqueue(ctx, "audio-clip-select", kw);
             Ok(Value::Bool(true))
         },

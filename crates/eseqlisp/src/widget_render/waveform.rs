@@ -190,7 +190,8 @@ whose :type is :set-cursor (:time), :set-selection (:start :end), :clear-selecti
 :move-slice / :delete-slice (:index and/or :time), :end-slice-drag, :scroll-view \
 (:delta-time) or :zoom-view (:anchor-time :factor); the caller updates its state. \
 :header-height sets the ruler strip (0.5; 0 hides it), :time-ruler (dict :mode \
-:seconds). Set :focusable true for keyboard zoom, scroll, Esc and Delete. \
+:seconds), or a beat grid (dict :mode :tempo :bpm b :origin t) with bar 1 at \
+t seconds. Set :focusable true for keyboard zoom, scroll, Esc and Delete. \
 Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
 :selection-start v.a :selection-end v.b :marker-selection true :height 5 \
 :on-action (lambda (event) (handle-wave-event event)))"
@@ -1045,7 +1046,7 @@ impl WaveformView {
             time_ruler: props
                 .get("time-ruler")
                 .and_then(get_map)
-                .and_then(|map| get_time_ruler(&map))
+                .and_then(|map| TimeRuler::from_map(&map))
                 .or(Some(TimeRuler {
                     mode: TimeRulerMode::Seconds,
                 })),
@@ -1979,18 +1980,6 @@ fn parse_waveform_buffer(value: &Value) -> Option<WaveformBuffer> {
     })
 }
 
-fn get_time_ruler(map: &HashMap<String, Value>) -> Option<TimeRuler> {
-    let mode = match map.get("mode") {
-        Some(Value::Keyword(mode)) | Some(Value::String(mode)) => mode.as_str(),
-        _ => return None,
-    };
-    match mode {
-        "seconds" => Some(TimeRuler {
-            mode: TimeRulerMode::Seconds,
-        }),
-        _ => None,
-    }
-}
 
 fn keyword(name: &str) -> Value {
     Value::Keyword(name.trim_start_matches(':').to_string())

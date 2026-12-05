@@ -1018,12 +1018,18 @@
 (def audio-clip-drag-type "audio-clip")
 (def audio-slot-drop-types (list "sample" audio-clip-drag-type))
 
-;; Track t's session clips (maps from t.audio-session), and the clip the
-;; Clip View shows (nil: none).
+;; Track t's session clips (maps from t.audio-session).
 (def audio-session-clips (t)
   (let ((s t.audio-session)) (if (map? s) (or (get s :clips) (list)) (list))))
-(def audio-session-shown (t)
-  (let ((s t.audio-session)) (if (map? s) (get s :shown) nil)))
+
+;; Whether clip `id` of track t is the selected clip: the host keeps one
+;; across the tracks (Ableton's), which the Clip View shows. Clicking,
+;; launching, dropping or moving a clip selects it; clicking an empty slot
+;; selects none.
+(def audio-clip-selected? (t id)
+  (let ((s t.audio-session)) (and (map? s) (= (get s :shown) id))))
+
+(def deselect-audio-clips! (t) (audio-clip-select! t.index nil))
 
 ;; A dropped browser item's name: its label, else its file name.
 (def dropped-sample-name (payload path)
@@ -1085,32 +1091,41 @@
       (list :key (audio-slot-key t row nil)
         :width :fill :height (* audio-slot-height k)
         :background-color '(rgba 1 1 1 0.07)
-        :style mixer-slot-style)
+        :style mixer-slot-style
+        :on-click (lambda (event) (deselect-audio-clips! t)))
       (audio-slot-drop-props t row nil))))
 
 (def audio-clip-slot (t row clip k)
   (let ((cell (first (filter |x| (= x.pid clip.id) t.cells)))
         (playing (and cell cell.active))
         (queued (and cell cell.queued))
-        (shown (= (audio-session-shown t) clip.id))
+        (shown (audio-clip-selected? t clip.id))
         (h (* audio-slot-height k))
         (title (if (and (string? clip.name) (> (len clip.name) 0)) clip.name clip.source))
         (key (audio-slot-key t row clip))
         (colour (audio-slot-rgba t 1 1)))
-    (apply h-stack
+    ;; A clip's cells sit inside a thin frame (an h-stack draws no border):
+    ;; a muted shade of its colour, the selected-device blue on the selected
+    ;; clip (the one the Clip View shows). Always there, so selecting
+    ;; shifts nothing.
+    (apply box
       (append
         (list :key key
-          :width :fill :height h :gap 0
-          :border-width (if shown 1 0) :border-color '(rgba 1 1 1 0.9)
+          :width :fill :height h
+          :padding 0.12
+          :background-color (if shown :fx-panel-header-selected-bg (audio-slot-rgba t 0.45 1))
           :on-right-click (lambda (event) (when cell (open-clip-pad-menu event cell nil))))
         (audio-slot-drop-props t row clip)
         (list
-          ;; The launch square: the clip's colour, black with a green ▶
-          ;; while it plays (half black, pale ▶ while queued).
+         (h-stack :width :fill :height :fill :gap 0
+          ;; The launch square: the clip's colour (the selected blue when
+          ;; the clip is selected), black with a green ▶ while it plays
+          ;; (half black, pale ▶ while queued).
           (box :key (str key "-launch")
-            :width (* 2.3 k) :height h
+            :width (* 2.3 k) :height :fill
             :background-color (cond (playing '(rgba 0 0 0 1))
                                     (queued '(rgba 0 0 0 0.5))
+                                    (shown :fx-panel-header-selected-bg)
                                     (else colour))
             :style mixer-slot-style
             :on-click (lambda (event) (when cell (launch-track-pattern cell)))
@@ -1122,7 +1137,7 @@
           ;; The name: click selects it into the Clip View, as in Ableton;
           ;; dragging it moves the clip to another slot.
           (box :key (str key "-name")
-            :width 0 :flex 1 :height h
+            :width 0 :flex 1 :height :fill
             :drag-type audio-clip-drag-type :drag-modifier :none
             :drag-payload (dict :track t.index :id clip.id :label title)
             :background-color colour
@@ -1139,7 +1154,7 @@
               (label title :truncate true :width 0 :flex 1 :height :fill :v-align :center
                 :font-size (* 10.5 k) :bg :transparent
                 :color '(rgba 0 0 0 0.88))
-              (box :width (* 0.4 k) :height :fill))))))))
+              (box :width (* 0.4 k) :height :fill)))))))))
 
 (def mixer-slot-style
   (ui/style :hover (dict :brightness 1.18 :transition (dict :brightness 0.06 :ease :smoothstep))))
@@ -1164,7 +1179,8 @@
           (apply box
             (append
               (list :key (str "audio-clip-list-end-" t.index)
-                :width :fill :height :fill :min-height (* audio-slot-height k))
+                :width :fill :height :fill :min-height (* audio-slot-height k)
+                :on-click (lambda (event) (deselect-audio-clips! t)))
               (audio-slot-drop-props t nil nil 0.1))))))))
 
 (def pattern-cell-grid (t height)
