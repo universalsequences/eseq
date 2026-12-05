@@ -1109,9 +1109,12 @@
               (activate-track-control)
               (set! selection.track t.index)
               (when cell (eseq.audio-clip/show-clip! cell)))
-            (label title :truncate true :width :fill :height :fill :v-align :center
-              :padding-left 0.5 :padding-right 0.9 :font-size (* 10.5 k) :bg :transparent
-              :color '(rgba 0 0 0 0.88))))))))
+            (h-stack :width :fill :height :fill :gap 0 :align :center
+              ;; Air between the launch square and the name.
+              (box :width (* 0.8 k) :height :fill)
+              (label title :truncate true :width :fill :height :fill :v-align :center
+                :padding-right 0.9 :font-size (* 10.5 k) :bg :transparent
+                :color '(rgba 0 0 0 0.88)))))))))
 
 (def mixer-slot-style
   (ui/style :hover (dict :brightness 1.18 :transition (dict :brightness 0.06 :ease :smoothstep))))
