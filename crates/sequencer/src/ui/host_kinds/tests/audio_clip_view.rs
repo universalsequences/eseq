@@ -106,7 +106,9 @@ fn the_clip_view_shows_and_edits_an_audio_tracks_session_clip() {
     assert!(h.clip_view_has("audio-clip-waveform"));
 
     // Warp edits in the Clip View write back to the clip, and (stopped) to
-    // the launch Play will start.
+    // the launch Play will start. (The click started the transport.)
+    h.eval("(seq-set-playing false)");
+    h.clip_view_settle(&hit_wav);
     h.eval(&format!("(eseq.audio-clip/set-clip-bpm! (eseq.audio-clip/session-clip (eseq.kinds/track {t})) 90)"));
     h.eval(&format!(r#"(eseq.audio-clip/set-clip-warp! (eseq.audio-clip/session-clip (eseq.kinds/track {t})) "repitch")"#));
     h.clip_view_settle(&hit_wav);
@@ -251,14 +253,102 @@ fn a_sample_dropped_on_an_audio_tracks_clip_slot_becomes_a_session_clip() {
         .expect("the slot");
     assert!(format!("{slot_widget:?}").contains("\"Again\""), "the slot names its clip");
 
-    // Dropped below the last slot, the sample gets a new scene of its own.
+    // Dropped below the last slot, the sample is a clip in no scene: no
+    // scene is added.
     let scenes = h.app.state.scene_count();
     h.eval(&format!(
-        r#"(eseq.mixer/drop-sample-in-new-scene (eseq.kinds/track {t}) (dict :payload (dict :path "{wav}" :label "Fresh")))"#
+        r#"(eseq.mixer/drop-in-clip-slot (eseq.kinds/track {t}) nil nil (dict :drag-type "sample" :payload (dict :path "{wav}" :label "Fresh")))"#
     ));
     h.clip_view_settle(&wav);
-    assert_eq!(h.app.state.scene_count(), scenes + 1, "a scene was added");
-    let last = h.app.state.with_project_scenes(|scenes| scenes.scenes.last().unwrap().id);
+    assert_eq!(h.app.state.scene_count(), scenes, "no scene was added");
     let fresh = h.app.audio_clip_store().clips(stable).iter().find(|c| c.name == "Fresh").cloned().expect("the clip");
-    assert_eq!(fresh.scene, Some(last), "the clip sits in the new scene's slot");
+    assert_eq!(fresh.scene, None, "the clip sits below the scene rows");
+}
+
+/// An audio clip slot's launch button plays the clip where it sits (it does
+/// not move into the current scene's row) and starts a stopped transport;
+/// dragging a clip's name moves it to another slot of its own or another
+/// audio track, swapping with the clip there.
+#[test]
+fn audio_clip_slots_launch_in_place_and_move_by_drag() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let wav = write_wav(dir.path(), "loop.wav", 48_000);
+    let t = h.app.add_audio_track().unwrap();
+    let u = h.app.add_audio_track().unwrap();
+    h.eval(r#"(host-command "clone-pattern" (dict :idx 0))"#);
+    h.eval(r#"(host-command "clone-pattern" (dict :idx 0))"#);
+    h.drain();
+    h.sync();
+    let ids: Vec<u64> = ["A", "B", "C"]
+        .iter()
+        .enumerate()
+        .map(|(row, name)| num(h.eval(&format!(r#"(audio-clip-create {t} "{wav}" :name "{name}" :scene {row})"#))) as u64)
+        .collect();
+    h.clip_view_settle(&wav);
+    let scene_ids: Vec<_> = h.app.state.with_project_scenes(|scenes| scenes.scenes.iter().map(|s| s.id).collect());
+    let rows = |h: &Harness, track: usize| -> Vec<(u64, Option<usize>)> {
+        let stable = h.app.audio_clip_track_id(track).unwrap();
+        let mut rows: Vec<_> = h
+            .app
+            .audio_clip_store()
+            .clips(stable)
+            .iter()
+            .map(|c| (c.id.0, c.scene.and_then(|id| scene_ids.iter().position(|s| *s == id))))
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(rows(&h, t), vec![(ids[0], Some(0)), (ids[1], Some(1)), (ids[2], Some(2))]);
+    assert!(!h.app.state.is_playing());
+
+    // Launch C (row 2) from the stopped transport while scene 0 is current.
+    h.eval(&format!(
+        "(eseq.mixer/launch-track-pattern (first (filter |c| (= c.pid {}) (let ((x (eseq.kinds/track {t}))) x.cells))))",
+        ids[2]
+    ));
+    h.clip_view_settle(&wav);
+    assert_eq!(rows(&h, t), vec![(ids[0], Some(0)), (ids[1], Some(1)), (ids[2], Some(2))], "launching moves no clip");
+    assert!(h.app.state.is_playing(), "the launch started the transport");
+    assert_eq!(h.app.audio_clip_current_launch(t).map(|l| l.clip), Some(ids[2]));
+    assert_eq!(h.app.audio_clip_shown(t), Some(AudioClipId(ids[2])), "the launched clip shows in the Clip View");
+
+    // Clicking B's name, from another track's editor, shows B in the
+    // lower panel's Clip View; the name is the clip's drag handle.
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.eval("(eseq.sequencer/select-track-for-edit (track 0))");
+    h.clip_view_settle(&wav);
+    let mut keyed = Vec::new();
+    widgets_with_prop(&h.buffer_tree("*mixer*").0, "key", &mut keyed);
+    let name = keyed
+        .into_iter()
+        .find(|w| w.get("key") == Some(&Value::String(format!("audio-clip-slot-{t}-1-name"))))
+        .expect("B's name");
+    assert_eq!(name.get("drag-type"), Some(&Value::String("audio-clip".into())));
+    let on_click = name.get("on-click").cloned().expect("on-click");
+    h.editor.runtime_mut().invoke(on_click, vec![Value::Nil]).expect("click");
+    h.clip_view_settle(&wav);
+    assert_eq!(h.app.audio_clip_shown(t), Some(AudioClipId(ids[1])));
+    assert_eq!(h.eval("(let ((x eseq.kinds/selection)) (let ((s x.track)) s.index))"), Value::Number(t as f64));
+    assert_eq!(num(h.eval(&format!("(get (eseq.audio-clip/session-clip (eseq.kinds/track {t})) :id)"))), ids[1] as f64);
+    assert!(h.clip_view_has("audio-clip-editor"), "the lower panel shows the Clip View");
+
+    // C dragged onto A's slot: they swap.
+    let drag = |h: &mut Harness, from: usize, id: u64, to: usize, row: &str| {
+        h.eval(&format!(
+            r#"(eseq.mixer/drop-in-clip-slot (eseq.kinds/track {to}) {row} nil (dict :drag-type "audio-clip" :payload (dict :track {from} :id {id})))"#
+        ));
+        h.clip_view_settle(&wav);
+    };
+    drag(&mut h, t, ids[2], t, "0");
+    assert_eq!(rows(&h, t), vec![(ids[0], Some(2)), (ids[1], Some(1)), (ids[2], Some(0))]);
+    // B dragged to the other track's row 1.
+    drag(&mut h, t, ids[1], u, "1");
+    assert_eq!(rows(&h, t), vec![(ids[0], Some(2)), (ids[2], Some(0))]);
+    assert_eq!(rows(&h, u), vec![(ids[1], Some(1))]);
+    assert_eq!(h.app.audio_clip_shown(u), Some(AudioClipId(ids[1])));
+    // Dropped below the slots, a clip leaves its scene row.
+    drag(&mut h, u, ids[1], u, "nil");
+    assert_eq!(rows(&h, u), vec![(ids[1], None)]);
 }

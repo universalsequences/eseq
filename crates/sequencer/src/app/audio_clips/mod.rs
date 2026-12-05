@@ -349,6 +349,79 @@ impl App {
         Ok(token)
     }
 
+    /// Move clip `id` of `track` to scene row `scene` (`None`: no row) of
+    /// audio track `to` (Ableton's clip drag). The clips already in that
+    /// row of `to` take the moved clip's old place, so nothing is lost. A
+    /// clip leaving a track it plays on stops there at once; the moved clip
+    /// becomes the one `to`'s Clip View shows.
+    pub fn audio_clip_move(
+        &mut self,
+        track: usize,
+        id: AudioClipId,
+        to: usize,
+        scene: Option<SceneId>,
+    ) -> Result<(), String> {
+        let from_id = self.require_clip_track(track)?;
+        let to_id = self.require_clip_track(to)?;
+        let old_scene = self
+            .audio_clips
+            .store
+            .get(from_id, id)
+            .ok_or_else(|| format!("no audio clip {} on track {track}", id.0))?
+            .scene;
+        if from_id == to_id && scene == old_scene {
+            return Ok(());
+        }
+        let occupants: Vec<AudioClipId> = match scene {
+            Some(scene) => self
+                .audio_clips
+                .store
+                .clips(to_id)
+                .iter()
+                .filter(|clip| clip.scene == Some(scene) && clip.id != id)
+                .map(|clip| clip.id)
+                .collect(),
+            None => Vec::new(),
+        };
+        // The store work cannot fail past this point: both tracks and the
+        // clip were checked above.
+        let playing = |app: &Self, track_id: TrackId| app.audio_clips.launches.get(&track_id).map(|launch| launch.clip);
+        let mut stop = Vec::new();
+        if from_id == to_id {
+            for other in occupants {
+                self.audio_clips.store.edit(from_id, other, |clip| clip.scene = old_scene);
+            }
+            self.audio_clips.store.edit(from_id, id, |clip| clip.scene = scene);
+        } else {
+            if playing(self, from_id) == Some(id.0) {
+                stop.push(track);
+            }
+            if occupants.iter().any(|other| playing(self, to_id) == Some(other.0)) {
+                stop.push(to);
+            }
+            for other in occupants {
+                if let Some(mut clip) = self.audio_clips.store.delete(to_id, other) {
+                    clip.scene = old_scene;
+                    self.audio_clips.store.insert(from_id, clip);
+                }
+            }
+            if let Some(mut moved) = self.audio_clips.store.delete(from_id, id) {
+                moved.scene = scene;
+                self.audio_clips.store.insert(to_id, moved);
+            }
+            if self.audio_clips.selected.get(&from_id) == Some(&id) {
+                self.audio_clips.selected.remove(&from_id);
+            }
+        }
+        for track in stop {
+            let now = ClipLaunchOptions { quantize: Some(LaunchQuantize::Off), ..ClipLaunchOptions::default() };
+            self.audio_clip_launch(track, None, now)?;
+        }
+        self.audio_clips.selected.insert(to_id, id);
+        self.audio_clips.view_revision += 1;
+        Ok(())
+    }
+
     /// Show clip `id` in `track`'s Clip View without launching it.
     pub fn audio_clip_select(&mut self, track: usize, id: AudioClipId) -> Result<(), String> {
         let track_id = self.require_clip_track(track)?;

@@ -692,13 +692,24 @@
 (def launch-track-pattern (c)
   (activate-track-control)
   (set! selection.track c.track)
-  (launch-cell! c)
-  (set! c.selected true)
-  ;; An audio clip opens in the Clip View, as clicking a clip does in
-  ;; Ableton (docs/audio-session-clips-spec.md §7.1).
   (let ((t c.track))
-    (when (and t (= t.instrument-type "audio"))
-      (eseq.audio-clip/show-clip! c))))
+    (if (and t (= t.instrument-type "audio"))
+      (launch-audio-clip! t c)
+      (launch-cell! c)))
+  (set! c.selected true))
+
+;; Audio clip cell c of track t launches where it sits: unlike a pattern it
+;; never moves into the current scene's row (`launch-cell!` would put it
+;; there). A stopped transport starts with it and the clip opens in the Clip
+;; View, as clicking a clip's launch button does in Ableton
+;; (docs/audio-session-clips-spec.md §7.1).
+(def launch-audio-clip! (t c)
+  (let ((tr eseq.kinds/transport))
+    (let ((q tr.launch-quantize))
+      (host-command "launch-track-pattern"
+        (dict :track t.index :pattern-id c.pid :quantize (if (or (= q nil) (= q "")) "1/16" q))))
+    (unless tr.playing (set! tr.playing true))
+    (eseq.audio-clip/show-clip! c)))
 
 ;; Cells of `t` in the viewed scene bank (spec 10.1). A bank holds at most
 ;; 24 scenes, so at most 24 referenced clips per track — the grid's 6x4
@@ -997,10 +1008,15 @@
 ;; clip's slot is a launch square and its name in the clip's colour; an
 ;; empty slot is a plain cell (the stop button lives under the list). A
 ;; sample dropped on a slot becomes a clip in that scene, replacing the
-;; slot's clip; dropped below the last slot, it adds a scene for it
+;; slot's clip; dropped below the last slot, a clip in no scene (scenes are
+;; added only from the scene strip). A clip's name drags it to another slot
+;; of any audio track, swapping with the clip there
 ;; (docs/audio-session-clips-spec.md §7.2).
 
 (def audio-slot-height 1.05)
+;; What a slot takes: a browser sample, or a clip dragged by its name.
+(def audio-clip-drag-type "audio-clip")
+(def audio-slot-drop-types (list "sample" audio-clip-drag-type))
 
 ;; Track t's session clips (maps from t.audio-session), and the clip the
 ;; Clip View shows (nil: none).
@@ -1035,22 +1051,20 @@
                 (audio-clip-create t.index path :name name)
                 (audio-clip-create t.index path :name name :scene row))))))))
 
-;; A sample dropped below the bank's last slot: a new scene at the bank's
-;; end (the scene strip's +), the clip in it. The create resolves its
-;; scene after the clone, both queued in order.
-(def drop-sample-in-new-scene (t event)
-  (clear-delete-target)
-  (let ((path (dropped-sample-path event))
-        (bank (scene-viewed-bank)))
-    (cond
-      ((not (string? path)) (status "Drop a sample file, not a folder"))
-      ((or (not bank) (>= (len bank.scenes) 24))
-       (status "This scene bank is full (24 scenes maximum)"))
-      (else
-        (let ((row (reduce |n b| (if (<= b.index bank.index) (+ n (len b.scenes)) n) 0 (eseq.kinds/banks))))
-          (host-command "clone-pattern" (dict :bank-id bank.bid))
-          (audio-clip-select! t.index
-            (audio-clip-create t.index path :name (dropped-sample-name event.payload path) :scene row)))))))
+;; A clip dragged by its name (payload :track, :id) onto slot `row` of
+;; audio track t (nil: below the slots, no scene).
+(def move-dropped-clip (t row event)
+  (let ((p event.payload))
+    (when (and (map? p) (number? (get p :track)) (number? (get p :id)))
+      (host-command "audio-clip-move"
+        (dict :track (get p :track) :id (get p :id) :to-track t.index :scene row)))))
+
+;; What lands on slot `row` of track t: a dragged clip moves there, a sample
+;; becomes a clip there (replacing `old`, the slot's clip or nil).
+(def drop-in-clip-slot (t row old event)
+  (if (= event.drag-type audio-clip-drag-type)
+    (do (clear-delete-target) (move-dropped-clip t row event))
+    (drop-sample-in-clip-slot t row old event)))
 
 (def audio-slot-rgba (t level a)
   (let ((c (clip-pad-rgb t.color level 0.2)))
@@ -1059,11 +1073,11 @@
 (def audio-slot-key (t row clip)
   (str "audio-clip-slot-" t.index "-" (if (= row nil) (str "x" clip.id) row)))
 
-(def audio-slot-drop-props (t row clip)
-  (list :drop-types (list "sample")
-        :drop-hover-background-color '(rgba 1 1 1 0.22)
+(def audio-slot-drop-props (t row clip &optional (hover 0.22))
+  (list :drop-types audio-slot-drop-types
+        :drop-hover-background-color (list 'rgba 1 1 1 hover)
         :drop-hover-border-color :fg
-        :on-drop (lambda (event) (drop-sample-in-clip-slot t row clip event))))
+        :on-drop (lambda (event) (drop-in-clip-slot t row clip event))))
 
 (def audio-empty-slot (t row k)
   (apply box
@@ -1080,19 +1094,24 @@
         (queued (and cell cell.queued))
         (shown (= (audio-session-shown t) clip.id))
         (h (* audio-slot-height k))
-        (title (if (and (string? clip.name) (> (len clip.name) 0)) clip.name clip.source)))
+        (title (if (and (string? clip.name) (> (len clip.name) 0)) clip.name clip.source))
+        (key (audio-slot-key t row clip))
+        (colour (audio-slot-rgba t 1 1)))
     (apply h-stack
       (append
-        (list :key (audio-slot-key t row clip)
+        (list :key key
           :width :fill :height h :gap 0
           :border-width (if shown 1 0) :border-color '(rgba 1 1 1 0.9)
           :on-right-click (lambda (event) (when cell (open-clip-pad-menu event cell nil))))
         (audio-slot-drop-props t row clip)
         (list
-          ;; The launch square: ▶ green while playing, pale while queued.
-          (box :key (str (audio-slot-key t row clip) "-launch")
+          ;; The launch square: the clip's colour, black with a green ▶
+          ;; while it plays (half black, pale ▶ while queued).
+          (box :key (str key "-launch")
             :width (* 2.3 k) :height h
-            :background-color (audio-slot-rgba t 0.55 1)
+            :background-color (cond (playing '(rgba 0 0 0 1))
+                                    (queued '(rgba 0 0 0 0.5))
+                                    (else colour))
             :style mixer-slot-style
             :on-click (lambda (event) (when cell (launch-track-pattern cell)))
             (label "▶" :width :fill :height :fill :h-align :center :v-align :center
@@ -1100,14 +1119,17 @@
               :color (cond (playing '(rgba 0.45 1 0.35 1))
                            (queued '(rgba 0.45 1 0.35 0.55))
                            (else '(rgba 0 0 0 0.75)))))
-          ;; The name: click selects it into the Clip View, as in Ableton.
-          (box :key (str (audio-slot-key t row clip) "-name")
+          ;; The name: click selects it into the Clip View, as in Ableton;
+          ;; dragging it moves the clip to another slot.
+          (box :key (str key "-name")
             :width 0 :flex 1 :height h
-            :background-color (audio-slot-rgba t 1 1)
+            :drag-type audio-clip-drag-type :drag-modifier :none
+            :drag-payload (dict :track t.index :id clip.id :label title)
+            :background-color colour
             :style mixer-slot-style
             :on-click (lambda (event)
               (activate-track-control)
-              (set! selection.track t.index)
+              (set! selection.track t)
               (when cell (eseq.audio-clip/show-clip! cell)))
             (h-stack :width :fill :height :fill :gap 0 :align :center
               ;; Air between the launch square and the name.
@@ -1138,13 +1160,12 @@
             (let ((clip (first (filter |c| (= (get c :scene) row) clips))))
               (if clip (audio-clip-slot t row clip k) (audio-empty-slot t row k))))
           (each loose |c| (audio-clip-slot t nil c k))
-          ;; Below the last slot: a drop there adds a scene for the sample.
-          (box :key (str "audio-clip-new-scene-" t.index)
-            :width :fill :height :fill :min-height (* audio-slot-height k)
-            :drop-types (list "sample")
-            :drop-hover-background-color '(rgba 1 1 1 0.1)
-            :drop-hover-border-color :fg
-            :on-drop (lambda (event) (drop-sample-in-new-scene t event))))))))
+          ;; Below the last slot: a drop there is a clip in no scene.
+          (apply box
+            (append
+              (list :key (str "audio-clip-list-end-" t.index)
+                :width :fill :height :fill :min-height (* audio-slot-height k))
+              (audio-slot-drop-props t nil nil 0.1))))))))
 
 (def pattern-cell-grid (t height)
   (let ((cells (viewed-bank-track-pattern-cells t))

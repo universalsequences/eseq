@@ -15,6 +15,9 @@
 //! - `(audio-clip-delete! track clip)`, `(audio-clips track)` (each
 //!   clip's stored settings; an `audio-clip-set!` reads back at once)
 //! - `(audio-clip-select! track clip)`: show it in the Clip View
+//! - host command `audio-clip-move {:track :id :to-track :scene n|nil}`:
+//!   move a clip to a scene row of a (maybe other) audio track, swapping
+//!   with the clip there
 //! - `(audio-clip-launch track clip :quantize q :start f :loop (start end)
 //!   :anchor f :sample-bpm b :legato b :from-beat b)` -> launch token
 //! - `(audio-clip-stop track :quantize q)` -> launch token
@@ -43,6 +46,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "audio-clip-launch",
     "audio-clip-preload",
     "audio-clip-select",
+    "audio-clip-move",
 ];
 
 /// The `audio-clip-set!` keys a playing voice hears: an edit with any of
@@ -214,6 +218,15 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
             edited
         }
         "audio-clip-select" => app.audio_clip_select(track, clip.ok_or("expected a clip id")?),
+        "audio-clip-move" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let to = map_usize(map, "to-track").unwrap_or(track);
+            let scene = match map_usize(map, "scene") {
+                Some(index) => Some(scene_id(app, index).ok_or_else(|| format!("no scene {index}"))?),
+                None => None,
+            };
+            app.audio_clip_move(track, clip, to, scene)
+        }
         "audio-clip-delete" => app.audio_clip_delete(track, clip.ok_or("expected a clip id")?),
         "audio-clip-launch" => {
             let quantize = map_string(map, "quantize").and_then(|q| parse_quantize(&q));
