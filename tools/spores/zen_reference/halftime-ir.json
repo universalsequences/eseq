@@ -1,0 +1,9449 @@
+{
+ "ctl": {
+  "44df64d2-ef9c-4c87-a75a-03e989f4c8f2": {
+   "text": "* 60"
+  }
+ },
+ "msgs": {
+  "0378853d-42bf-413e-8861-cdee23575cbe": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/grain-function/pitch",
+   "value": 2
+  },
+  "0522a262-3370-43b7-a959-56c7e37b8f83": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay",
+   "value": 0.6963235799658382
+  },
+  "08895b09-5309-4831-9853-8d3ecabc735e": {
+   "name": "repeats",
+   "param": true,
+   "path": "granulator-delay/grain-function/delay",
+   "value": 4
+  },
+  "11420ca8-b487-4a1b-9872-7821c9759e48": {
+   "name": "window.phase",
+   "param": true,
+   "path": "granulator-delay/grain-function",
+   "value": 0.47443829428482925
+  },
+  "14235853-2fd5-4bda-928e-51d30aa8351f": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/writer/zen.clock",
+   "value": 0
+  },
+  "16b49871-7f23-4c37-8437-e23fb1eeaf79": {
+   "name": null,
+   "param": false,
+   "path": "granulator-delay",
+   "value": 0.11363636363636354
+  },
+  "181d2840-adb6-4dce-a5bc-b92e82c4e812": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay",
+   "value": 0
+  },
+  "1a0dcc10-fb5a-48f4-9946-c4f480f9c5b0": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/grain-function",
+   "value": 1
+  },
+  "1a39979d-df73-4300-b2d8-6a4cc5f4813e": {
+   "name": "window.sinusoid",
+   "param": true,
+   "path": "granulator-delay/grain-function",
+   "value": 0.5946611010863118
+  },
+  "1b1624e6-0a74-4dea-b66c-6a8c5747f75d": {
+   "name": "width",
+   "param": true,
+   "path": "granulator-delay/grain-function",
+   "value": 0.4196810479134968
+  },
+  "1e62c37e-0385-4186-a4e2-a69cdeb13b6d": {
+   "name": null,
+   "param": false,
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "value": 0.012480772600712632
+  },
+  "1e77f98e-35f1-441b-adc2-0e813099ae08": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/4-channel-mixer",
+   "value": 0.33
+  },
+  "20e4a7dc-a322-472b-95b5-6789c0b53552": {
+   "name": null,
+   "param": false,
+   "path": "granulator-delay/writer/buffer-writer",
+   "value": 1
+  },
+  "221c2232-79b8-4e7e-8820-66181674bdb9": {
+   "name": "coeff",
+   "param": true,
+   "path": "granulator-delay/allpass",
+   "value": 0.8615431566766657
+  },
+  "2546ac88-7e0b-4722-a78b-1e20c27e9930": {
+   "name": "delay-time",
+   "param": true,
+   "path": "granulator-delay/grain-function/delay",
+   "value": 0.1
+  },
+  "26bc21b5-4d49-4b81-ad8c-4400d3c4b665": {
+   "name": "window.trapezoid",
+   "param": true,
+   "path": "granulator-delay/grain-function",
+   "value": 0.19424893748456226
+  },
+  "289a7326-79c3-40b4-b56d-08a3d44352b5": {
+   "name": "clock.mult",
+   "param": true,
+   "path": "granulator-delay/writer/zen.clock",
+   "value": 1
+  },
+  "31da1fe8-f2c6-49d4-b4f1-3487523784e7": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/grain-function/pitch",
+   "value": 0.5
+  },
+  "34314209-b1eb-4c6f-bbeb-b9c7ea8c80f3": {
+   "name": null,
+   "param": false,
+   "path": "granulator-delay/writer/buffer-writer",
+   "value": 1
+  },
+  "35180612-1242-47a0-bbd9-11f70125ac68": {
+   "name": "coeff",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "value": 0.7792909876129062
+  },
+  "3b14af33-0779-4537-9e76-dabbc209c809": {
+   "name": "coeff",
+   "param": true,
+   "path": "granulator-delay/allpass",
+   "value": 0.8615431566766657
+  },
+  "3c4a276f-207d-48cd-8413-088794ebf897": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/grain-function",
+   "value": 1.736842105263158
+  },
+  "3e0a9f5e-d789-4acc-a784-fad13349a0f4": {
+   "name": "coeff",
+   "param": true,
+   "path": "granulator-delay/allpass",
+   "value": 0.8615431566766657
+  },
+  "3ef456a6-e199-4ade-ba15-5b14dfd9285f": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/reverb/reverb",
+   "value": 1
+  },
+  "3fe49aca-2216-4f50-b9b0-34c6fa8f7041": {
+   "name": "fb",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "value": 0.97392884878566
+  },
+  "436d30a4-3a5d-4c18-aeaf-38857af6aa6b": {
+   "name": "delaytime",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "value": 1601
+  },
+  "462d9405-ef57-4e59-a07a-5cb4c75ef8eb": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/grain-function",
+   "value": 0
+  },
+  "487d43c1-151a-4b7d-8c90-00801381efc9": {
+   "name": "delay-rate",
+   "param": true,
+   "path": "granulator-delay/reverb",
+   "value": 0.8047703655844507
+  },
+  "4f293dc9-d428-40e2-80a4-ace9270bf2d2": {
+   "name": "delatyTime",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb",
+   "value": 0.054
+  },
+  "4fe097a1-ab95-4267-b737-06cbc23673d2": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "value": 1
+  },
+  "500c04a8-5a48-4aa2-84e8-154a62457400": {
+   "name": "reader-phase",
+   "param": true,
+   "path": "granulator-delay/writer",
+   "value": 0
+  },
+  "5110c5f5-ce97-433b-a5de-a67104e0244c": {
+   "name": "size",
+   "param": true,
+   "path": "granulator-delay/allpass",
+   "value": 235
+  },
+  "52fd2abf-3147-4b1b-aadb-ea247ecbf11d": {
+   "name": "dampening",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "value": 1
+  },
+  "53618215-3499-4c0d-9f9a-20c5864eaaa0": {
+   "name": "wet",
+   "param": true,
+   "path": "granulator-delay",
+   "value": 0
+  },
+  "5525ce83-a615-410f-8d6a-c775d6910151": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/writer",
+   "value": 0.005
+  },
+  "560758ed-b4d4-4dad-90c0-6b7c3c47d81e": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/writer",
+   "value": 1500
+  },
+  "57318b6c-aea5-462f-87ab-0cba7c65d373": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/grain-function",
+   "value": 0
+  },
+  "5ad2ab4f-c6f5-420d-a289-4acce89330f2": {
+   "name": "read-wrap",
+   "param": true,
+   "path": "granulator-delay/writer",
+   "value": 0.5
+  },
+  "6125ad60-e54f-43b8-84e0-241ee963b3cd": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/grain-function/pitch",
+   "value": 0
+  },
+  "62fa35b8-0c05-4aa3-b0ba-696f6accdd09": {
+   "name": "predelay",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb",
+   "value": 197.74798943970217
+  },
+  "64178900-73a0-463d-8bea-b1fe7fde49e4": {
+   "name": null,
+   "param": false,
+   "path": "granulator-delay/writer/buffer-writer",
+   "value": 0
+  },
+  "67618d62-14ab-4e29-9718-9fca11c4dd01": {
+   "name": "fb",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "value": 0.997589421843211
+  },
+  "69fddbf6-4d9f-419b-8a0c-a41406c0708f": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay",
+   "value": 0
+  },
+  "6d388bbc-fc68-49ca-b399-82cd58721457": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/writer/zen.clock",
+   "value": 0
+  },
+  "719d2e99-4f6d-4dd4-a5c2-bf1db02ff636": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/reverb/reverb",
+   "value": 1
+  },
+  "74155cf6-a4be-460f-89fe-8a660be43e43": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/4-channel-mixer",
+   "value": 0.3
+  },
+  "7a0f3c8d-fccf-4b6a-bf4e-e4b174ca24ce": {
+   "name": "allpass-size",
+   "param": true,
+   "path": "granulator-delay/reverb",
+   "value": 0.5312499999999998
+  },
+  "7f59922d-3bcc-46af-a894-57954c1a7c8d": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/grain-function/grain-panning-spray",
+   "value": 0
+  },
+  "829407a4-165a-4d74-82c0-640fcb4bcbc0": {
+   "name": null,
+   "param": false,
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "value": 0.012480772600712632
+  },
+  "84af2a35-3e04-42e0-9d6f-0484ddb19973": {
+   "name": "size",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "value": 336.76588628762545
+  },
+  "868e53b6-b8d5-4ba2-98ac-c80dddb6b3b7": {
+   "name": "dampening",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "value": 1
+  },
+  "87714cfc-9937-4d33-9a02-a9bccc7df2a7": {
+   "name": null,
+   "param": false,
+   "path": "granulator-delay/writer/zen.clock",
+   "value": 4
+  },
+  "8804b26a-5d92-4e4d-8299-764c3853cc7d": {
+   "name": "hi-cut",
+   "param": true,
+   "path": "granulator-delay/reverb",
+   "value": 157.65470708285085
+  },
+  "8a34e874-bf44-4452-b221-8fe97a50592c": {
+   "name": "hitcut",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb",
+   "value": 250
+  },
+  "8c6998d1-8b6d-43ba-b024-345a970b2c83": {
+   "name": "fb",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "value": 0.989895807663518
+  },
+  "95ccbb0b-13bb-4a19-9dd6-f10913bac95a": {
+   "name": "coeff",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "value": 0.5423775230891266
+  },
+  "9787163b-7094-49dc-b333-36f14fe458b0": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay",
+   "value": 0.4
+  },
+  "97b35710-60be-454b-96e8-f8a963bcaf91": {
+   "name": "size",
+   "param": true,
+   "path": "granulator-delay/allpass",
+   "value": 152
+  },
+  "9d22923e-0c68-4fb2-95b4-abacc35023d9": {
+   "name": "size",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "value": 105.03722212902069
+  },
+  "9d749e05-daa5-4312-b903-38e7e507e448": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay",
+   "value": 0
+  },
+  "9ddbd307-19ec-49a2-a371-747389021522": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/writer",
+   "value": 0
+  },
+  "a608836c-fee0-42f9-a1ac-97853cb953f1": {
+   "name": "size",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "value": 1051
+  },
+  "a734e7ca-263a-44d5-ada3-9b3ca8384625": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/4-channel-mixer",
+   "value": 0.32
+  },
+  "a9a48f3d-07fa-4d67-8821-b2264fbcff36": {
+   "name": null,
+   "param": false,
+   "path": "granulator-delay/writer/gate.trigger",
+   "value": 1
+  },
+  "ad42ef95-bce1-4bfb-862e-6ffe7c50bd4b": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/grain-function",
+   "value": 8
+  },
+  "af5b0642-15df-486f-9154-3ef96a2299b5": {
+   "name": null,
+   "param": false,
+   "path": "granulator-delay",
+   "value": 0.7767175381034088
+  },
+  "b506a31e-535e-4aae-bb25-9c0f8823c1fe": {
+   "name": "delaytime",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "value": 2053
+  },
+  "b596fce3-06c0-4a70-b880-e7b0ee196ebe": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "value": 1
+  },
+  "b789d0a5-6671-456c-8b25-cf7d07656562": {
+   "name": "grain-spacing",
+   "param": true,
+   "path": "granulator-delay/grain-function/delay",
+   "value": 0.25
+  },
+  "b7ba2adb-7ed3-41bd-b744-63a20993c7d3": {
+   "name": "dampening",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "value": 1
+  },
+  "bd914fc8-31c4-45ba-b877-b0c0edaf1adb": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/grain-function",
+   "value": 0
+  },
+  "be782637-462e-4709-8e4e-0939b9c0c35a": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "value": 1
+  },
+  "be863ae5-9e55-4c68-8ecd-a9029bfeaa31": {
+   "name": "fb",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "value": 0.9982101402496141
+  },
+  "bffe0018-0880-4106-b9f4-c0c40a8e4478": {
+   "name": null,
+   "param": false,
+   "path": "granulator-delay/writer/buffer-writer",
+   "value": 0
+  },
+  "c2d6ea99-887f-49ec-8f31-0faf6dea2573": {
+   "name": "size",
+   "param": true,
+   "path": "granulator-delay/allpass",
+   "value": 235
+  },
+  "c9fe25be-26e8-4548-888a-dbb5f3cd1834": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay",
+   "value": 114.20731707317073
+  },
+  "cae07f14-374c-4f75-bfe9-2158abeea811": {
+   "name": null,
+   "param": false,
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "value": 0.012480772600712632
+  },
+  "d04d7520-a2fc-4aa1-b7d1-f2067887ccb9": {
+   "name": "delaytime",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "value": 1687
+  },
+  "d3ecf86f-bbb0-469c-abae-37691fdfab19": {
+   "name": "clock.div",
+   "param": true,
+   "path": "granulator-delay/writer/zen.clock",
+   "value": 8
+  },
+  "d44e6847-2098-4580-b11b-8638a9a88214": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay",
+   "value": 130.9278350515464
+  },
+  "d494dbe5-c4d4-4649-ba6b-65e877d207d4": {
+   "name": "wet",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb",
+   "value": 0
+  },
+  "daa7bb10-e87f-4e94-bfb3-23f84591a190": {
+   "name": "coeff",
+   "param": true,
+   "path": "granulator-delay/allpass",
+   "value": 0.8615431566766657
+  },
+  "db4a8a2c-bcb9-42c3-864b-cea20a379379": {
+   "name": "delaytime",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "value": 2251
+  },
+  "ddf5903e-7151-464b-9d98-6d5cc103f34d": {
+   "name": "dampening",
+   "param": true,
+   "path": "granulator-delay/reverb",
+   "value": 0.22654983819895225
+  },
+  "df2463fe-ebbf-4cb3-9482-201174a888e1": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/writer/zen.clock",
+   "value": 16
+  },
+  "e9e6b351-ac1a-4ad5-9513-51f27c716622": {
+   "name": "dampening",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "value": 1
+  },
+  "ec9675cd-f693-4f01-8886-dbdbdd3dbad0": {
+   "name": "coeff",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "value": 0.6009999580491412
+  },
+  "eca74c35-bac9-402b-9c3f-a2cd205a6c7a": {
+   "name": "feedback",
+   "param": true,
+   "path": "granulator-delay/reverb",
+   "value": 0.7
+  },
+  "f06ee356-362a-479f-8c0e-590318783455": {
+   "name": "allpass.size",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb",
+   "value": 0.8091214883990276
+  },
+  "f1642f4a-f515-4d3a-b95b-7fb08dd082a6": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/reverb/reverb/4-channel-mixer",
+   "value": 0.3
+  },
+  "f31b2bd5-ad0d-444e-955c-ec37e6ce13af": {
+   "name": null,
+   "param": true,
+   "path": "granulator-delay/grain-function",
+   "value": 0.25
+  },
+  "f4e707fe-c25f-44a3-b77f-e03ccbf2545f": {
+   "name": "size",
+   "param": true,
+   "path": "granulator-delay/allpass",
+   "value": 152
+  },
+  "fb59428b-02a1-40e4-b44f-1976452760f0": {
+   "name": "allpass.coeff",
+   "param": true,
+   "path": "granulator-delay/reverb/reverb",
+   "value": 0.7513152350708764
+  }
+ },
+ "nodes": {
+  "001a4e2a-0e2b-4cc6-8280-05e074e193e6": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c1b6e967-95f5-49ba-bc3d-bfd7f696d6ba",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "2bd7c579-273c-4e95-a0f9-3f66d1e6fafa",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.+"
+  },
+  "0147bf74-b899-4161-9e82-94d5bbc9832a": {
+   "args": [
+    "5000"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "43c8226c-4114-4774-902f-3e86fb4c8685",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "a9f60b90-2075-4f34-92b7-465c03d9f903",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function/delay",
+   "text": "zen.* 5000"
+  },
+  "02aad367-d8da-44c1-ad7b-e5680b3d9feb": {
+   "args": [
+    "0",
+    "0",
+    "100000"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6a7bb242-9016-45b4-ab55-ab29669db7ef",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ca2ab582-65d8-4d33-9b2b-251ab8ce5cf0",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.accum",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.accum 0 0 100000"
+  },
+  "0305c29d-b347-41ad-a343-910821695c43": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f06ee356-362a-479f-8c0e-590318783455",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "6c25cf12-1e68-4c83-8fc7-18d38b4d5db2",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb",
+   "text": "zen.* 1"
+  },
+  "0357ed2c-dda1-4b5d-8661-d32674ee8636": {
+   "args": [
+    "-1",
+    "1.0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "181d2840-adb6-4dce-a5bc-b92e82c4e812",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.switch -1 1.0"
+  },
+  "036216ce-1363-4099-9a48-b5847bcb2d3d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "d6b692ca-9a09-4efa-9d2c-963459f56fb1",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1e68ce42-d076-437f-a8d4-b825aad757cc",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "14235853-2fd5-4bda-928e-51d30aa8351f",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay/writer/zen.clock",
+   "text": "zen.mix"
+  },
+  "039eb623-3320-4c5a-b0fe-ffde7e266b93": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "dff24e54-f960-4b1e-89bf-ecaebef34a2a",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "41c38dac-39f8-47bb-b216-18211b20590d",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "1a39979d-df73-4300-b2d8-6a4cc5f4813e",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay/grain-function/grain.window",
+   "text": "zen.mix"
+  },
+  "04646a20-6033-4a97-80fe-a15ec840ccdb": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "74155cf6-a4be-460f-89fe-8a660be43e43",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "54a9007d-b67f-4abe-97c6-8baab7a0dca8",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/4-channel-mixer",
+   "text": "zen.* 1"
+  },
+  "050b2782-bedb-43b7-a6ae-c11cc149dbc0": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3448c352-9884-4f41-84e3-80b144237e31",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "efe43cd9-75f9-4fe3-aa26-9032fcfb1f56",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.wrap",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.wrap 0 "
+  },
+  "06f8a895-5308-4c8b-8a82-97982320a36a": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1fe7a2fc-d792-45b9-a977-9009e0fca71f",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.unpack",
+   "path": "granulator-delay",
+   "text": "zen.unpack 0 0"
+  },
+  "09382fa3-6bcb-411e-84d9-42c0598592e6": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c4e8011b-b382-4e01-9e7e-bee186ad2a19",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "eefd00dc-3e82-433a-a347-24ca1fcbc132",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "e9fdd87c-ed4b-443f-b2b7-4964c155363c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.mix"
+  },
+  "09842619-b84e-4918-adec-5c6891d454a4": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "0147bf74-b899-4161-9e82-94d5bbc9832a",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ca2ab582-65d8-4d33-9b2b-251ab8ce5cf0",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.latch",
+   "path": "granulator-delay/grain-function/delay",
+   "text": "zen.latch"
+  },
+  "099f0314-39a1-4934-a984-a34b3279c46e": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a8565157-1490-476d-962e-4cd06fc4719a",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "d77874d2-1fc0-4ac9-b870-2940ac3830dc",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.*"
+  },
+  "0af25f6f-91ad-4a95-bcb2-bbdaaf1322c1": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6e03519f-c635-4b14-9721-ec5de54fa7ad",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.rampToTrig",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.rampToTrig"
+  },
+  "0b068da5-85ac-4448-af8e-7b97083e0f10": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3ab5d0a8-f4de-44e1-9205-75e40b3a67ff",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function/delay",
+   "text": "zen.* 1"
+  },
+  "0bbee7d4-d5b1-44a1-9782-08cf8df7e488": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ee782ae8-d948-4273-bbae-ec7ad7a08eb4",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "09842619-b84e-4918-adec-5c6891d454a4",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.-"
+  },
+  "0bf12eb8-07b2-47e6-9217-74e672ad4202": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "76c2f805-4600-4322-bd58-d73ccd767caf",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/allpass",
+   "text": "zen.history"
+  },
+  "0c5be296-a9d4-46a8-b6eb-9d3270b2c792": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "daa7bb10-e87f-4e94-bfb3-23f84591a190",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "af5b0642-15df-486f-9154-3ef96a2299b5",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.*"
+  },
+  "0c8a983d-5e7d-4d51-b562-a3f07577c6aa": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "fc2bc587-165e-4a15-accf-e19306b7cbb2",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1549c4cc-beac-41be-ad57-835c3fda2a50",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.latchsync",
+   "text": "zen.switch 0 0"
+  },
+  "0ceecc52-19d1-4350-8851-00e5a3ed8768": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6e03519f-c635-4b14-9721-ec5de54fa7ad",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1fef55b9-a416-476d-bbb9-a6c6d84eb873",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.*"
+  },
+  "0d5d993c-8a0f-4dea-8cb5-978f95a7452b": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6be736a7-1bff-4d3d-a776-6e97ffd9d603",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay",
+   "text": "zen.history"
+  },
+  "0d708600-5ac0-47e5-ac79-0531ecd30e37": {
+   "args": [
+    "3"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f6c6b647-6f73-4911-acba-2d1985f298f1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.=",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.= 3"
+  },
+  "0e15cb8d-1092-4300-af77-79d5904681c0": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f6c6b647-6f73-4911-acba-2d1985f298f1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.+ 1"
+  },
+  "0f331a0f-9e52-4fa6-acfd-0ad468b99d31": {
+   "args": [
+    ".4"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "703cdc67-ca2e-491f-aa2e-d7b89f2c5e7e",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "8f22f7ab-5a45-40f4-a33e-f5353a92119e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay",
+   "text": "zen.* .4"
+  },
+  "0f4a7e9a-963a-4029-9250-e6085e309d08": {
+   "args": [
+    ".25"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "efe43cd9-75f9-4fe3-aa26-9032fcfb1f56",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "f31b2bd5-ad0d-444e-955c-ec37e6ce13af",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.* .25"
+  },
+  "0f4dc26a-7bdd-432a-9e87-4249f8f19697": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "da724d45-16b3-4ca8-b69f-9a3b4c292fe6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.!/",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen.!/ 1"
+  },
+  "0ff21b5c-ff88-4983-8feb-af115f720a1c": {
+   "args": [
+    "grainret"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.onMessage",
+   "path": "granulator-delay",
+   "text": "zen.onMessage grainret"
+  },
+  "10937358-aad5-49e3-b5bd-4292b8c6a5ca": {
+   "args": [
+    "-1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "b1148c8b-46f8-4461-9a97-ee5cfee3a1df",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.* -1"
+  },
+  "11728ec4-0d1a-40e6-a563-825f5a910cf5": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "d6b692ca-9a09-4efa-9d2c-963459f56fb1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.rampToTrig",
+   "path": "granulator-delay/writer/zen.clock",
+   "text": "zen.rampToTrig"
+  },
+  "11de1bf6-7dee-4f24-88c2-79be654936e3": {
+   "args": [
+    "0",
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1b47f730-fbce-463c-9624-49c40c4dcec0",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1dcf2212-37cf-40da-8f38-d804cbbd8b08",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "efe43cd9-75f9-4fe3-aa26-9032fcfb1f56",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.peek",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.peek 0 1"
+  },
+  "12180a91-ca43-4b0e-aa41-528bfca3f3a6": {
+   "args": [
+    "reverb",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "2": [
+     [
+      "f58d783c-7325-4a6a-a20b-cdfd3bc27078",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.defun",
+   "path": "granulator-delay/reverb",
+   "text": "zen.defun reverb 0"
+  },
+  "12e50b81-3b70-4caf-aa44-8f9bb83968ff": {
+   "args": [
+    ".990"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "53618215-3499-4c0d-9f9a-20c5864eaaa0",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay",
+   "text": "zen.filter.onepole .990"
+  },
+  "12e9e744-f091-4205-b5d6-a0032d0bc9a4": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e239c0cf-b827-4ec1-bedd-f71243cf4f7c",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "68a11d9c-3179-427d-a7fd-abd7da70ed07",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/grain-function/grain.window/go.unit.trapezoid",
+   "text": "zen.+"
+  },
+  "137654c7-27cf-4e97-a4f1-ff75312314d4": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "7267c560-b073-40a5-a592-7e32a8103152",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "9e7fbb94-caf8-43f8-a07a-84ded25a444c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.-"
+  },
+  "13c4acee-36ff-4acd-b5e4-432d57ca4ff1": {
+   "args": [
+    "0.01"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "27c42e1f-268f-4f97-8f94-38ba7ded90bc",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1e62c37e-0385-4186-a4e2-a69cdeb13b6d",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.>",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.> 0.01"
+  },
+  "13f9c8cf-1f5c-44b1-ba23-5cd5052f69f9": {
+   "args": [
+    ".005"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e8f40d62-9ce9-4ec0-8241-9907f5d2d19c",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "f9fa7114-d505-45c4-a766-6fe694a19204",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.<",
+   "path": "granulator-delay/writer",
+   "text": "zen.< .005"
+  },
+  "14a33aeb-9664-42e6-b76f-8a1bfd9f1e9f": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e73968b6-bfdc-4799-9817-8a2a06ad05c4",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "a2c12263-89d2-45d9-b5f0-773aaa3a2d8f",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.latchsync",
+   "text": "zen.switch 0"
+  },
+  "1549c4cc-beac-41be-ad57-835c3fda2a50": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "37138117-99d9-4658-8e86-cf8c3223c967",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "37138117-99d9-4658-8e86-cf8c3223c967",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "bb12f5cb-3738-436c-9f58-ba3a2b24caa9",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.latchsync",
+   "text": "zen.switch"
+  },
+  "1891781b-3fbf-46b0-9263-b25d4b7a61de": {
+   "args": [],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.elapsed",
+   "path": "granulator-delay/writer",
+   "text": "zen.elapsed"
+  },
+  "19e6223f-5ce3-4b36-868e-0a7f7b2a0478": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3388d39e-b597-4197-b349-636efe3ae9f5",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "97b8242e-78a8-4ea7-843f-138af60cbd55",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.+"
+  },
+  "1a83eb02-c864-46ac-85f9-28c098c78edd": {
+   "args": [
+    ".999"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "0305c29d-b347-41ad-a343-910821695c43",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay/reverb/reverb",
+   "text": "zen.filter.onepole .999"
+  },
+  "1b1f39ed-6486-4148-9dc1-8b74ce2eb4d7": {
+   "args": [
+    "-1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "71bbbba9-a28e-4da4-92b3-f994bfe5c059",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.* -1"
+  },
+  "1b47f730-fbce-463c-9624-49c40c4dcec0": {
+   "args": [
+    "2820000",
+    "2",
+    "@interpolation",
+    "linear"
+   ],
+   "attrs": {
+    "interpolation": "linear"
+   },
+   "inputs": {},
+   "op": "zen.data",
+   "path": "granulator-delay",
+   "text": "zen.data 2820000 2 @interpolation linear"
+  },
+  "1c53599d-a4c9-4714-b226-b113910677ba": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c279066c-cacb-432e-8b86-8e7b6b873033",
+      "start click"
+     ]
+    ],
+    "2": [
+     [
+      "ac9ffb93-e721-4913-a325-72d732989d0e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.switch 0"
+  },
+  "1d641982-c8d4-4597-bd23-2cc5eea6f0f3": {
+   "args": [
+    "0.7"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "dd2d45a6-3762-49ec-b36a-da567b8b97d4",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "0c5be296-a9d4-46a8-b6eb-9d3270b2c792",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.* 0.7"
+  },
+  "1da1ab7a-d3c5-482f-81b3-ce74428f8ece": {
+   "args": [
+    "0",
+    "0.5"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6abc55bd-b0f9-44b6-b8db-0e0bb4a9d9a4",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "5ad2ab4f-c6f5-420d-a289-4acce89330f2",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.wrap",
+   "path": "granulator-delay/writer",
+   "text": "zen.wrap 0 0.5"
+  },
+  "1dcf2212-37cf-40da-8f38-d804cbbd8b08": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a2974a19-c941-4127-9270-ce562d665b67",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "efe43cd9-75f9-4fe3-aa26-9032fcfb1f56",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.wrap",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.wrap 0"
+  },
+  "1e283917-4879-460b-8662-95ed0f214543": {
+   "args": [
+    "450"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "0bf12eb8-07b2-47e6-9217-74e672ad4202",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "dabb4b8c-fd11-48b7-83ad-be6989629489",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delay",
+   "path": "granulator-delay/allpass",
+   "text": "zen.delay 450"
+  },
+  "1e52a05c-6cd0-44f8-bbf3-dfe712f0a237": {
+   "args": [
+    "10000"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1891781b-3fbf-46b0-9263-b25d4b7a61de",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.<",
+   "path": "granulator-delay/writer",
+   "text": "zen.< 10000"
+  },
+  "1e68ce42-d076-437f-a8d4-b825aad757cc": {
+   "args": [
+    "0",
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "5aaf0b0f-8159-410b-99b9-e7b02f713e60",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.wrap",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.wrap 0 1"
+  },
+  "1f42cdca-983b-4e25-a735-07b226b8c8ce": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8ee9bff8-0919-4c6e-aa9d-d06449ee4f32",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "a29a366d-f173-4bcf-8bd0-4ce97ae5065c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.*"
+  },
+  "1fe7a2fc-d792-45b9-a977-9009e0fca71f": {
+   "args": [
+    "2",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ef81391b-a650-47f2-863a-c42376a6b28f",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "24d3465b-8585-4d38-b11b-23442f917471",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "4a1f7010-7b9e-4bc9-9f9b-be50abfe4a2e",
+      "Output 1"
+     ]
+    ],
+    "4": [
+     [
+      "97a76676-840b-4142-9c38-cc48dfa3a353",
+      "Output 1"
+     ]
+    ],
+    "5": [
+     [
+      "6d4772d9-2815-444a-bb12-e8e5c33e6922",
+      "Output 1"
+     ]
+    ],
+    "6": [
+     [
+      "67d20632-2bba-47c7-a508-709ece909e3d",
+      "Output 1"
+     ]
+    ],
+    "7": [
+     [
+      "c279066c-cacb-432e-8b86-8e7b6b873033",
+      "start click"
+     ]
+    ],
+    "8": [
+     [
+      "6823ff2a-7163-48e6-9680-14b7ae892f13",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.call",
+   "path": "granulator-delay",
+   "text": "zen.call 2 0 0 0 0  0 0 0"
+  },
+  "1fef55b9-a416-476d-bbb9-a6c6d84eb873": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "440dc31b-41cb-415c-abf4-af0bc5756e8e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.!/",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.!/"
+  },
+  "20184b93-6015-43a7-b30b-d282311f780a": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f6f0547d-9b37-4b0b-aeda-00ba85d4f3e7",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "55b9b43a-75f6-461b-89b9-ef1d00a09227",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*  1"
+  },
+  "20a11108-07e9-4677-85d8-8c38857aeef3": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "9119481c-eb2d-46d3-86e9-ae3a6e06d66e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.history"
+  },
+  "213c46fa-fef7-44f7-a5ff-118b72d71bbf": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "49e88196-f5b1-49a8-8af8-7df6bc28f5f7",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "a324e9ec-64f8-4523-a55a-049e917e0eea",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "06f8a895-5308-4c8b-8a82-97982320a36a",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "c79d6d6e-d453-4dc4-836d-88a1b8cb711f",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay",
+   "text": "zen.+   0 0"
+  },
+  "22220b04-113b-433b-b2ed-de5ef2615407": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "dca1fb68-4c8c-4e1b-b394-247720004f63",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "b111579c-4d44-461a-a43e-e3fa6b3be1b1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen./",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen./"
+  },
+  "229adbba-217b-48d6-8ccc-d9742cc79c10": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "746b2e7a-a61e-45e6-90aa-ce21090c3106",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.+ 0"
+  },
+  "22f52a39-a49b-453f-a119-23dbf84e0a67": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "71d205f2-316c-4d63-9e80-02dcea621170",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.abs",
+   "path": "granulator-delay/writer",
+   "text": "zen.abs"
+  },
+  "22f7a712-581f-4377-8bed-aceff233afaa": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ac4ce070-0210-4f96-9cfd-2ab2060df20e",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "a783870b-b026-4847-b2ba-83a5179bce37",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/allpass",
+   "text": "zen.+"
+  },
+  "2342eabb-30ae-4a58-afd1-f4d546a4f171": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "9d047f91-598a-4473-9314-e94014207e82",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "229adbba-217b-48d6-8ccc-d9742cc79c10",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delay",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.delay"
+  },
+  "2414756d-c5cf-4b51-8a77-d0c4b0bca9b9": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1e68ce42-d076-437f-a8d4-b825aad757cc",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.history"
+  },
+  "24d3465b-8585-4d38-b11b-23442f917471": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "4a1f7010-7b9e-4bc9-9f9b-be50abfe4a2e",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1da1ab7a-d3c5-482f-81b3-ce74428f8ece",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer",
+   "text": "zen.*"
+  },
+  "259bb1ef-3774-44e7-b407-1f86cc29f8da": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "0af25f6f-91ad-4a95-bcb2-bbdaaf1322c1",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "3bcbd156-e660-46ea-9cf3-0c4f5c40c37e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.latchsync",
+   "text": "zen.switch 0 0"
+  },
+  "26b96bba-0745-445a-80d7-8f657cbfc7ec": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "68eadb39-36c6-49ed-9b47-971da7fa4ca8",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "2ad75ec2-9231-4a7e-b049-8b9e4644a582",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delay",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.delay"
+  },
+  "26c1c6de-df6c-4f2f-82f0-48657762bcb3": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ac3afcae-0f0a-4d0f-9f34-fbe6eed72f93",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "bca5c416-5050-4333-bc51-c60bf8644027",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "c13245f3-a4a1-410c-86e7-b5d81434a99e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.switch"
+  },
+  "26ecc584-abe5-4183-a044-c7095f9a2d63": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "650a3d19-66c1-42ba-b253-505129bea472",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "2ea4fcaf-eae3-4b6a-9170-3ea38c4987e6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.filter.onepole"
+  },
+  "27243444-b008-4018-a864-88a23abde999": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "864ce28d-e3eb-41de-81e4-2624994f3623",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "46150893-469f-4fa6-b6d0-0abacb57604b",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.seq",
+   "path": "granulator-delay/writer",
+   "text": "zen.seq"
+  },
+  "2796c889-4755-4929-837f-983bc7030151": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "df2463fe-ebbf-4cb3-9482-201174a888e1",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.history"
+  },
+  "27c42e1f-268f-4f97-8f94-38ba7ded90bc": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3a2e9616-79c8-4bab-b72e-1988ec732f36",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.abs",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.abs"
+  },
+  "27cdfe8b-1148-4846-9218-545691136cd7": {
+   "args": [
+    ".5"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f0e35555-098b-4a18-b9ea-b38f8ffb21d9",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function/grain-panning-spray",
+   "text": "zen.* .5"
+  },
+  "28a69e54-e81e-4054-a1b6-46f63df71d60": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.input",
+   "path": "halftime",
+   "text": "zen.input 0"
+  },
+  "28b3343d-1b7a-42f6-b321-372b5a40a775": {
+   "args": [
+    "2"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "d1dc94b8-b25f-4100-8d6c-6091ab91559b",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer",
+   "text": "zen.* 2"
+  },
+  "2973a644-5fdd-41f6-b7c5-db3971df78d4": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "93f854c8-8e75-47ef-9645-7f1a50748da1",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "dcf6bc1b-b81f-4fab-a0bf-b9f6318c15ca",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.=",
+   "path": "granulator-delay/writer/gate.trigger",
+   "text": "zen.="
+  },
+  "2a2a6e92-8e41-4076-9262-54063bb9cd83": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a608836c-fee0-42f9-a1ac-97853cb953f1",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "1a83eb02-c864-46ac-85f9-28c098c78edd",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.* 1"
+  },
+  "2ad75ec2-9231-4a7e-b049-8b9e4644a582": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f1862002-ba22-4ea5-af32-2a21b3c754c5",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.+ 0"
+  },
+  "2bd7c579-273c-4e95-a0f9-3f66d1e6fafa": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6f7396cc-9e50-43e9-af90-9ae89ecab9fe",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "fd6e8984-5d23-4901-8156-13c413b6854a",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.*"
+  },
+  "2c94f9f5-9a54-43f6-bfa0-c80a7525d4f9": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "fd426ebc-e857-4c0f-a0d5-29357d149ba2",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "f779f747-d7f8-409f-8980-0c2d77dd335d",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.seq",
+   "path": "granulator-delay/writer",
+   "text": "zen.seq"
+  },
+  "2d4fa405-9c0f-4850-a46e-451ae91306da": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e8bba5a9-edee-4ba8-8cfe-5fb25127cf8c",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "4fe097a1-ab95-4267-b737-06cbc23673d2",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.and",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.and"
+  },
+  "2e5db0ac-f595-4340-9cb7-41c230414eb6": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c65d08f2-4059-4736-995a-f20994b06034",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "f27efd08-ddf7-4f08-b912-9f32c4894d8c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.latch",
+   "path": "granulator-delay/grain-function/grain.window",
+   "text": "zen.latch"
+  },
+  "2ea4fcaf-eae3-4b6a-9170-3ea38c4987e6": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "52fd2abf-3147-4b1b-aadb-ea247ecbf11d",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "b04e1c93-de69-4657-89dd-16581ff690b4",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*"
+  },
+  "2ec70793-23af-4ced-a69c-e7004745b282": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "35cfcad3-8d84-4fce-bf84-a56b43f56747",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "6d90f113-6ed0-4219-9f58-8fd13ff0981d",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.+"
+  },
+  "2ef0cce0-5348-4c94-878c-6e1b26427bfd": {
+   "args": [
+    ".4"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "84ea384f-95f2-4d92-a65d-0cac56a38ef5",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "8f22f7ab-5a45-40f4-a33e-f5353a92119e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay",
+   "text": "zen.* .4"
+  },
+  "2ef56d95-44aa-4c8d-9e7e-01e4bcc4ec67": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8a34e874-bf44-4452-b221-8fe97a50592c",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "9caed7e9-0dec-4564-9d2f-39f1a047f484",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb",
+   "text": "zen.+ 0"
+  },
+  "316a3346-0b6f-4012-a647-a1e49fd84e3d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6e03519f-c635-4b14-9721-ec5de54fa7ad",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.rampToTrig",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.rampToTrig"
+  },
+  "32b9c99c-ee90-4ef2-aab8-faf166588d42": {
+   "args": [
+    "2820000",
+    "2",
+    "@interpolation",
+    "linear"
+   ],
+   "attrs": {
+    "interpolation": "linear"
+   },
+   "inputs": {},
+   "op": "zen.data",
+   "path": "granulator-delay",
+   "text": "zen.data 2820000 2 @interpolation linear"
+  },
+  "3388d39e-b597-4197-b349-636efe3ae9f5": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "9ba3162a-1442-469c-ad5d-75cb2b326152",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ca2ab582-65d8-4d33-9b2b-251ab8ce5cf0",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.latch",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.latch"
+  },
+  "3448c352-9884-4f41-84e3-80b144237e31": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "0bbee7d4-d5b1-44a1-9782-08cf8df7e488",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "0357ed2c-dda1-4b5d-8661-d32674ee8636",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.-"
+  },
+  "35b46696-7237-41a1-bca3-ef41b662346f": {
+   "args": [
+    "200"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "500c04a8-5a48-4aa2-84e8-154a62457400",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen./",
+   "path": "granulator-delay/writer",
+   "text": "zen./ 200"
+  },
+  "35cfcad3-8d84-4fce-bf84-a56b43f56747": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "582420b1-38d1-4a79-ab9a-cd3e5cfe1efd",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "4f7f0e31-f700-4036-bc86-c8dc2673d283",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.phasor",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.phasor"
+  },
+  "36cdd6fc-845a-40fc-ab57-f61314a971a8": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "57e1158c-a19f-4551-9f41-dc0c8c133529",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "46f44c81-8894-4e86-aa49-92263101cb79",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*  1"
+  },
+  "36fb0086-ab52-4ed8-a089-fd1ac0969546": {
+   "args": [
+    "-1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "fa719806-2f69-4117-9b4b-a8313b360752",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.* -1"
+  },
+  "37138117-99d9-4658-8e86-cf8c3223c967": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "13c4acee-36ff-4acd-b5e4-432d57ca4ff1",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "b596fce3-06c0-4a70-b880-e7b0ee196ebe",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.and",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.and"
+  },
+  "37e207bb-94bd-44e6-bcca-7ae33ef7e261": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "cf195cb0-db65-4889-aa9f-942a270b7990",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "96e5797e-39c6-4799-9f10-2355e118bb81",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "a82f3e0f-dced-495c-bce1-cc7d6d7394a6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.switch"
+  },
+  "387cb640-b8aa-4a71-bd45-f948e37d8cab": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3b14af33-0779-4537-9e76-dabbc209c809",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "af5b0642-15df-486f-9154-3ef96a2299b5",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.*"
+  },
+  "3a2e9616-79c8-4bab-b72e-1988ec732f36": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f44a8bba-ede9-499e-a99c-ce417e525b2e",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "fdfe59c3-b348-48e9-b09b-4d9ad63cd50d",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen./",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen./"
+  },
+  "3ab5d0a8-f4de-44e1-9205-75e40b3a67ff": {
+   "args": [
+    ".999"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "2546ac88-7e0b-4722-a78b-1e20c27e9930",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay/grain-function/delay",
+   "text": "zen.filter.onepole .999"
+  },
+  "3b73ec65-1bed-4291-bf35-dec67d222bde": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "b594cc3d-91cc-43b6-b462-c9d3e52a148d",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "7f59922d-3bcc-46af-a894-57954c1a7c8d",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function/grain-panning-spray",
+   "text": "zen.*"
+  },
+  "3ba3d720-f20a-4f46-83ff-0597f620e2db": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6e03519f-c635-4b14-9721-ec5de54fa7ad",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ac3b64b6-91bf-4e3a-89eb-efb3fd11c4b6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.*"
+  },
+  "3bb84331-6fee-4410-8790-2108397710f1": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "b9b40dbe-bed3-46dc-be98-bc0eca20f3d6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.+ 0"
+  },
+  "3bc4615f-88d9-4309-8763-2459bff415fa": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "28a69e54-e81e-4054-a1b6-46f63df71d60",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "a65b3c7f-f0fa-4a52-9ae3-e9dd0580bc68",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay",
+   "text": "zen.+"
+  },
+  "3bcbd156-e660-46ea-9cf3-0c4f5c40c37e": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "2d4fa405-9c0f-4850-a46e-451ae91306da",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "2d4fa405-9c0f-4850-a46e-451ae91306da",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "4c202230-6e63-4da1-b844-c38d64743c49",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.latchsync",
+   "text": "zen.switch"
+  },
+  "3bd7fa8e-cdd3-4acc-8991-004192fbb0af": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "27243444-b008-4018-a864-88a23abde999",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "213c46fa-fef7-44f7-a5ff-118b72d71bbf",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.seq",
+   "path": "granulator-delay",
+   "text": "zen.seq "
+  },
+  "3c232ab6-94aa-46ec-8efa-518d959403fc": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "440dc31b-41cb-415c-abf4-af0bc5756e8e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.history"
+  },
+  "3d9d8846-0042-4f4d-a7c4-0148f08c1cdd": {
+   "args": [
+    "3",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ef81391b-a650-47f2-863a-c42376a6b28f",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "24d3465b-8585-4d38-b11b-23442f917471",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "4a1f7010-7b9e-4bc9-9f9b-be50abfe4a2e",
+      "Output 1"
+     ]
+    ],
+    "4": [
+     [
+      "97a76676-840b-4142-9c38-cc48dfa3a353",
+      "Output 1"
+     ]
+    ],
+    "5": [
+     [
+      "6d4772d9-2815-444a-bb12-e8e5c33e6922",
+      "Output 1"
+     ]
+    ],
+    "6": [
+     [
+      "67d20632-2bba-47c7-a508-709ece909e3d",
+      "Output 1"
+     ]
+    ],
+    "7": [
+     [
+      "c279066c-cacb-432e-8b86-8e7b6b873033",
+      "start click"
+     ]
+    ],
+    "8": [
+     [
+      "6823ff2a-7163-48e6-9680-14b7ae892f13",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.call",
+   "path": "granulator-delay",
+   "text": "zen.call 3 0 0 0 0  0 0 0"
+  },
+  "3df6e3d9-c4f8-49e3-a2d2-49ca9249d854": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a0295472-def6-434d-b2b6-b2ce3fe64301",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "d77874d2-1fc0-4ac9-b870-2940ac3830dc",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.*"
+  },
+  "3f04e96a-87fb-4c8a-9bdf-354969736ea1": {
+   "args": [
+    ".5"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e5869198-12fa-412c-ad83-cbb6402660ca",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function/grain-panning-spray",
+   "text": "zen.* .5"
+  },
+  "3f1377c8-08fb-47e1-bfcc-d49e45ebe1a8": {
+   "args": [
+    "1.2"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c3ee570f-b59e-40e1-a374-16c7794403a1",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "80c652ac-aabd-4ea2-8f80-af900f251ed6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.* 1.2"
+  },
+  "3f59e13b-b2f8-4544-ab9d-ace07107e5d9": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c2d6ea99-887f-49ec-8f31-0faf6dea2573",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "0522a262-3370-43b7-a959-56c7e37b8f83",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.* 1"
+  },
+  "412edc31-b9d7-41ee-ac3a-1d328ccf10e0": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8ed5cabb-1c89-4e0e-9880-6592750da009",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "fe7f0527-d640-4d4a-9016-c16b3152afea",
+      "start click"
+     ]
+    ]
+   },
+   "op": "zen.phasor",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen.phasor"
+  },
+  "41c38dac-39f8-47bb-b216-18211b20590d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "dff24e54-f960-4b1e-89bf-ecaebef34a2a",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.sine",
+   "path": "granulator-delay/grain-function/grain.window",
+   "text": "zen.sine"
+  },
+  "42fae8b5-c264-4d5e-a3da-27817953a52a": {
+   "args": [
+    "1000"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "7115528e-dfd4-4f12-95c5-9606ca6bd7ea",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen./",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen./ 1000"
+  },
+  "438a03e2-e57c-4a20-a025-4ad9865089ee": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "fe7f0527-d640-4d4a-9016-c16b3152afea",
+      "bpm rate"
+     ]
+    ],
+    "1": [
+     [
+      "8eedca70-3dc5-4f40-b5bd-e6d986bbf153",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay/writer",
+   "text": "zen.filter.onepole "
+  },
+  "43c8226c-4114-4774-902f-3e86fb4c8685": {
+   "args": [
+    "0.0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "7b9ba803-910f-488e-9641-e93f01b5f082",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "f6c6b647-6f73-4911-acba-2d1985f298f1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/grain-function/delay",
+   "text": "zen.switch 0.0"
+  },
+  "440dc31b-41cb-415c-abf4-af0bc5756e8e": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a6228e56-e2c9-4536-9992-ced5d28a920b",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "f0b39c3c-5e5c-4208-847c-daaaea991f12",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen./",
+   "path": "granulator-delay/writer/zen.clock",
+   "text": "zen./ "
+  },
+  "441309ff-a044-4b28-baa0-d0b849e53794": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3f1377c8-08fb-47e1-bfcc-d49e45ebe1a8",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "039eb623-3320-4c5a-b0fe-ffde7e266b93",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.*"
+  },
+  "445b5bda-1420-45f5-882b-76f3ab5816e1": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6af5402b-7eb7-426a-badb-6265057c7df9",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "3bb84331-6fee-4410-8790-2108397710f1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delay",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.delay"
+  },
+  "46139c2d-0d77-497d-ac68-9e3077265729": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "da351a06-426c-4402-9279-86b7aa5d0555",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "68a11d9c-3179-427d-a7fd-abd7da70ed07",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/grain-function/grain.window/go.unit.trapezoid",
+   "text": "zen.-"
+  },
+  "46150893-469f-4fa6-b6d0-0abacb57604b": {
+   "args": [
+    "writerB",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "66ba2ec9-c2b6-4ff5-8f38-ddac8bbbaa1b",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.message",
+   "path": "granulator-delay/writer",
+   "text": "zen.message writerB 0"
+  },
+  "46f0123d-6e08-42c5-bb90-30978dad9a0c": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8cf8d4de-fdaa-4dac-8b7d-cf037cdd7ed4",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.!/",
+   "path": "granulator-delay/writer",
+   "text": "zen.!/"
+  },
+  "46f44c81-8894-4e86-aa49-92263101cb79": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8c6998d1-8b6d-43ba-b024-345a970b2c83",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "57dce8dd-ac22-4b07-9518-cc74abefc606",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.* 1"
+  },
+  "4848c7d7-a694-4de9-979e-547667222a3b": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "4f434b17-2ede-4018-9caa-7d92bbc4fdb7",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.floor",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen.floor"
+  },
+  "49db078f-f4d2-4f60-a322-a0c4d3eee5d9": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "66a45b85-d231-49ea-9038-a51b00161513",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen.* 1"
+  },
+  "49e88196-f5b1-49a8-8af8-7df6bc28f5f7": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "fbaf6afe-b3c3-446a-99ae-97c2f021d420",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.unpack",
+   "path": "granulator-delay",
+   "text": "zen.unpack 0 0 "
+  },
+  "4a1f7010-7b9e-4bc9-9f9b-be50abfe4a2e": {
+   "args": [
+    "bufferLength",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "b5d64786-bdbf-4a8a-a3a2-c20338b0e595",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.message",
+   "path": "granulator-delay/writer",
+   "text": "zen.message bufferLength 0"
+  },
+  "4a901707-57b8-455d-886a-376d786243c1": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "32b9c99c-ee90-4ef2-aab8-faf166588d42",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "cf61da1d-cb7f-4921-a88f-82a893443362",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "fec1e76c-ff9f-48c8-aa70-38f562c6b609",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.peek",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.peek 0 0"
+  },
+  "4c12a517-8bd3-4f54-a9e2-fb8c2bb13969": {
+   "args": [
+    ".99"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "d494dbe5-c4d4-4649-ba6b-65e877d207d4",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay/reverb/reverb",
+   "text": "zen.filter.onepole .99"
+  },
+  "4c144842-983b-4197-8338-42cdc358182f": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "b87fb220-4472-42b7-b491-3c3a904f4887",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "0378853d-42bf-413e-8861-cdee23575cbe",
+      "Output"
+     ]
+    ],
+    "2": [
+     [
+      "31da1fe8-f2c6-49d4-b4f1-3487523784e7",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.switch"
+  },
+  "4c1b327e-82c2-49a6-82cb-89b85c0c0851": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "4c144842-983b-4197-8338-42cdc358182f",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "bddd23b4-f779-4f25-a041-0f7f23f3552c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.+"
+  },
+  "4c202230-6e63-4da1-b844-c38d64743c49": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "fce65dbe-273c-4d3c-9080-26177649946a",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.latchsync",
+   "text": "zen.history"
+  },
+  "4cccc381-2977-48a1-9f21-10ecadd23892": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e5973d9c-9506-4186-9f90-234be2e4fd55",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "6a7ba07b-ba4f-4314-ae99-019277fb7f16",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.*"
+  },
+  "4d3c78dd-49c0-4feb-ab32-69f5b24edf7b": {
+   "args": [
+    "0.75"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6125ad60-e54f-43b8-84e0-241ee963b3cd",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.>",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.> 0.75"
+  },
+  "4d45aad2-2f2d-46d8-9a1b-8ee3ae024d5f": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a82f3e0f-dced-495c-bce1-cc7d6d7394a6",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "3ba3d720-f20a-4f46-83ff-0597f620e2db",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.-"
+  },
+  "4f434b17-2ede-4018-9caa-7d92bbc4fdb7": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "726c9b64-5a36-495a-8309-f031c8000db3",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "6d4772d9-2815-444a-bb12-e8e5c33e6922",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen.*"
+  },
+  "4f7f0e31-f700-4036-bc86-c8dc2673d283": {
+   "args": [
+    "7",
+    "reset"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.argument 7 reset"
+  },
+  "51ac6549-7380-4667-915f-d97a3dd05ac8": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f1642f4a-f515-4d3a-b95b-7fb08dd082a6",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "9d047f91-598a-4473-9314-e94014207e82",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/4-channel-mixer",
+   "text": "zen.* 1"
+  },
+  "546650f3-a83c-44c8-b12e-66f10ec104d0": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "80db7bec-c6c9-4f3a-b921-d813162a6890",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "be782637-462e-4709-8e4e-0939b9c0c35a",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.and",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.and"
+  },
+  "54a9007d-b67f-4abe-97c6-8baab7a0dca8": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "65823487-968d-4d69-b356-52b8a5059e7c",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "d10d32fa-ae05-4ca8-9f52-f4b5b884854c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.+"
+  },
+  "5503b503-e290-45ea-bf22-1753606af204": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c7714803-bed1-46f7-9277-c62c2ed4a17f",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ac3b64b6-91bf-4e3a-89eb-efb3fd11c4b6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.*"
+  },
+  "5547cf35-9903-49a3-afa9-c6d7811c91b6": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "aef1025a-ad0a-485f-86dc-daeb3cc61f22",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "c490a0c1-a58d-410b-8dbd-79c2f4d9fac9",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.filter.onepole"
+  },
+  "55b9b43a-75f6-461b-89b9-ef1d00a09227": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "be863ae5-9e55-4c68-8ecd-a9029bfeaa31",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "57dce8dd-ac22-4b07-9518-cc74abefc606",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*"
+  },
+  "564c6e23-1fd4-462d-9b7c-54785d74488c": {
+   "args": [
+    ".200"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "57318b6c-aea5-462f-87ab-0cba7c65d373",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.* .200"
+  },
+  "566d1ddd-257b-42ca-a9f5-af5d465e4e54": {
+   "args": [
+    "2"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6125ad60-e54f-43b8-84e0-241ee963b3cd",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.pow",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.pow 2"
+  },
+  "57dce8dd-ac22-4b07-9518-cc74abefc606": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8ba2d12f-2170-40a7-a183-a6cbe8d0a23a",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb",
+   "text": "zen.+ 0"
+  },
+  "57e1158c-a19f-4551-9f41-dc0c8c133529": {
+   "args": [
+    "-1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "5547cf35-9903-49a3-afa9-c6d7811c91b6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.* -1"
+  },
+  "57fe5781-ebad-4d0d-9613-cdf809782d93": {
+   "args": [
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "12180a91-ca43-4b0e-aa41-528bfca3f3a6",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "a4f2609e-5867-415c-af6a-365824afcd62",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "487d43c1-151a-4b7d-8c90-00801381efc9",
+      "Output"
+     ]
+    ],
+    "3": [
+     [
+      "a2d71207-c825-4f78-bb92-60dcd995c2d6",
+      "Output 1"
+     ]
+    ],
+    "4": [
+     [
+      "8804b26a-5d92-4e4d-8299-764c3853cc7d",
+      "Output"
+     ]
+    ],
+    "5": [
+     [
+      "eca74c35-bac9-402b-9c3f-a2cd205a6c7a",
+      "Output"
+     ]
+    ],
+    "6": [
+     [
+      "ddf5903e-7151-464b-9d98-6d5cc103f34d",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.call",
+   "path": "granulator-delay/reverb",
+   "text": "zen.call 0 0 0 0 0 0"
+  },
+  "582420b1-38d1-4a79-ab9a-cd3e5cfe1efd": {
+   "args": [
+    "8"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "5b902631-b54c-4fb6-8092-da79dcb92067",
+      "bpm rate"
+     ]
+    ],
+    "1": [
+     [
+      "ad42ef95-bce1-4bfb-862e-6ffe7c50bd4b",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.* 8"
+  },
+  "5a3fd70c-9dd0-49b4-ae8f-edacb41d2f02": {
+   "args": [
+    ".999"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "62fa35b8-0c05-4aa3-b0ba-696f6accdd09",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay/reverb/reverb",
+   "text": "zen.filter.onepole .999"
+  },
+  "5aaf0b0f-8159-410b-99b9-e7b02f713e60": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "b4e0728b-2dad-45c9-8382-2d67f7c02ce4",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "af90732f-3647-4dd6-bc40-453728c142da",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "7267c560-b073-40a5-a592-7e32a8103152",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.switch"
+  },
+  "5b902631-b54c-4fb6-8092-da79dcb92067": {
+   "args": [],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.bpmToRate",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.bpmToRate"
+  },
+  "5bb6e8f5-4440-44af-8628-300817235f1a": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1d641982-c8d4-4597-bd23-2cc5eea6f0f3",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "b1148c8b-46f8-4461-9a97-ee5cfee3a1df",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/allpass",
+   "text": "zen.+"
+  },
+  "5d0e8166-e839-4fcc-bfa6-224ace4a6017": {
+   "args": [
+    "-.5",
+    ".5"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "7a4e3a71-bf94-48d2-8f74-9a47a81fea3d",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.wrap",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.ramp2slope",
+   "text": "zen.wrap -.5 .5"
+  },
+  "5f3d7d93-e46f-4bb5-865f-806e3b9fce95": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "99229fd7-665e-46f4-ae3c-95f86abfdb91",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "a29a366d-f173-4bcf-8bd0-4ce97ae5065c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.*"
+  },
+  "5fca203a-6775-4e94-a897-c80be949dc32": {
+   "args": [
+    "4000",
+    "1",
+    "1",
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e36f44bb-aeb0-42ee-9600-6fdd1326d895",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "c9fe25be-26e8-4548-888a-dbb5f3cd1834",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.filter.biquad",
+   "path": "granulator-delay",
+   "text": "zen.filter.biquad 4000 1 1 1"
+  },
+  "613e8d37-d798-46ae-9d4c-c6c8ea9a98ca": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "697438c8-77a9-43e7-a0a5-ff72df381d80",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ca2ab582-65d8-4d33-9b2b-251ab8ce5cf0",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.latch",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.latch"
+  },
+  "615471ac-82eb-481d-8b0e-e844d3fb9c61": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c9e160d6-8211-4b02-b472-8593c2d6b88d",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.sin",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.sin"
+  },
+  "61af5125-2b31-42cb-93d9-8031cc9dffcf": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "566d1ddd-257b-42ca-a9f5-af5d465e4e54",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.* 1"
+  },
+  "6231a35b-8d9a-4d60-836b-034921bae964": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "49db078f-f4d2-4f60-a322-a0c4d3eee5d9",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer",
+   "text": "zen.* 1"
+  },
+  "650a3d19-66c1-42ba-b253-505129bea472": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "2342eabb-30ae-4a58-afd1-f4d546a4f171",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.history"
+  },
+  "652a3806-99d6-4029-8c9e-4bf9ee6bc1f9": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c279066c-cacb-432e-8b86-8e7b6b873033",
+      "start click"
+     ]
+    ],
+    "2": [
+     [
+      "2414756d-c5cf-4b51-8a77-d0c4b0bca9b9",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.switch 0"
+  },
+  "65502421-e6f6-4a89-937d-1dcbdeaf777b": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a1c4ae63-0917-4759-814f-6197fdae3ea5",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1fef55b9-a416-476d-bbb9-a6c6d84eb873",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.*"
+  },
+  "65823487-968d-4d69-b356-52b8a5059e7c": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "d1f0ae7a-8200-42f2-987c-e0668d447085",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "5a3fd70c-9dd0-49b4-ae8f-edacb41d2f02",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delay",
+   "path": "granulator-delay/reverb/reverb",
+   "text": "zen.delay "
+  },
+  "66a45b85-d231-49ea-9038-a51b00161513": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "dc6c1f08-7d91-4e9c-af2a-ace51f1c8bec",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.floor",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen.floor"
+  },
+  "66ba2ec9-c2b6-4ff5-8f38-ddac8bbbaa1b": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "4848c7d7-a694-4de9-979e-547667222a3b",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen.* 1"
+  },
+  "677ec8fe-da7f-40be-bc20-7afe69feefbb": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "412edc31-b9d7-41ee-ac3a-1d328ccf10e0",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1da1ab7a-d3c5-482f-81b3-ce74428f8ece",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/writer",
+   "text": "zen.-"
+  },
+  "67b27704-8c2f-4c92-bd98-700307003500": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3bc4615f-88d9-4309-8763-2459bff415fa",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb",
+   "text": "zen.+"
+  },
+  "67d20632-2bba-47c7-a508-709ece909e3d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "b5093b56-f237-40a9-b158-12c0dc3dd7f2",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1da1ab7a-d3c5-482f-81b3-ce74428f8ece",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer",
+   "text": "zen.*"
+  },
+  "6823ff2a-7163-48e6-9680-14b7ae892f13": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1e52a05c-6cd0-44f8-bbf3-dfe712f0a237",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "f8915097-41f8-41b4-96e1-7e7cb7f895c1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer",
+   "text": "zen.switch 0"
+  },
+  "6878e1cf-1a75-4b4f-9d63-4ecdadf62831": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6ee39519-75ac-4b81-b379-47be4e274c50",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ac3f0d4b-7169-4ccf-aaea-30650037cfff",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "9ddbd307-19ec-49a2-a371-747389021522",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay/writer",
+   "text": "zen.mix"
+  },
+  "68a11d9c-3179-427d-a7fd-abd7da70ed07": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a41a3ae3-3ad2-4dde-b62f-428c5a4db5eb",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.!-",
+   "path": "granulator-delay/grain-function/grain.window/go.unit.trapezoid",
+   "text": "zen.!-"
+  },
+  "68d7bdbb-f20f-454b-83bc-739ac166e8ca": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "7d3f16af-9d0f-45bc-892c-88d1a4d1b0ce",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.dcblock",
+   "path": "granulator-delay",
+   "text": "zen.dcblock"
+  },
+  "68eadb39-36c6-49ed-9b47-971da7fa4ca8": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "65823487-968d-4d69-b356-52b8a5059e7c",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "36cdd6fc-845a-40fc-ab57-f61314a971a8",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.+"
+  },
+  "694b7859-6db7-4ab2-b553-36a5d04b985b": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "be93a827-01e3-440c-b343-d8892e08c4da",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.!/",
+   "path": "granulator-delay/grain-function/grain.window/go.unit.trapezoid",
+   "text": "zen.!/"
+  },
+  "697438c8-77a9-43e7-a0a5-ff72df381d80": {
+   "args": [
+    "6",
+    "crossReaderPoint"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.argument 6 crossReaderPoint"
+  },
+  "6a7ba07b-ba4f-4314-ae99-019277fb7f16": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "95ccbb0b-13bb-4a19-9dd6-f10913bac95a",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "fb59428b-02a1-40e4-b44f-1976452760f0",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.*"
+  },
+  "6a7bb242-9016-45b4-ab55-ab29669db7ef": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "4c1b327e-82c2-49a6-82cb-89b85c0c0851",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ca2ab582-65d8-4d33-9b2b-251ab8ce5cf0",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.latch",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.latch"
+  },
+  "6abc55bd-b0f9-44b6-b8db-0e0bb4a9d9a4": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6878e1cf-1a75-4b4f-9d63-4ecdadf62831",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "35b46696-7237-41a1-bca3-ef41b662346f",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/writer",
+   "text": "zen.+ "
+  },
+  "6ae14576-d103-40e3-bf0b-65fe407065a4": {
+   "args": [
+    "readsample",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "24d3465b-8585-4d38-b11b-23442f917471",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.message",
+   "path": "granulator-delay",
+   "text": "zen.message readsample 0"
+  },
+  "6af5402b-7eb7-426a-badb-6265057c7df9": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "65823487-968d-4d69-b356-52b8a5059e7c",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "f117632f-4da9-439d-b889-27bb17b61f94",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.+"
+  },
+  "6be736a7-1bff-4d3d-a776-6e97ffd9d603": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a9c30111-5f09-4587-b51e-b7e0cf05b316",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "5bb6e8f5-4440-44af-8628-300817235f1a",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "9d749e05-daa5-4312-b903-38e7e507e448",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay",
+   "text": "zen.mix"
+  },
+  "6c25cf12-1e68-4c83-8fc7-18d38b4d5db2": {
+   "args": [
+    "3",
+    "allpass"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/reverb",
+   "text": "zen.argument 3 allpass"
+  },
+  "6d4772d9-2815-444a-bb12-e8e5c33e6922": {
+   "args": [
+    "crossLength",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "b5093b56-f237-40a9-b158-12c0dc3dd7f2",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.message",
+   "path": "granulator-delay/writer",
+   "text": "zen.message crossLength 0"
+  },
+  "6d90f113-6ed0-4219-9f58-8fd13ff0981d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "43c8226c-4114-4774-902f-3e86fb4c8685",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "9707e10e-b70c-49b7-8a97-b30cad3acbfc",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function/delay",
+   "text": "zen.* "
+  },
+  "6e03519f-c635-4b14-9721-ec5de54fa7ad": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c279066c-cacb-432e-8b86-8e7b6b873033",
+      "bpm rate"
+     ]
+    ],
+    "1": [
+     [
+      "c279066c-cacb-432e-8b86-8e7b6b873033",
+      "start click"
+     ]
+    ]
+   },
+   "op": "zen.phasor",
+   "path": "granulator-delay/writer/zen.clock",
+   "text": "zen.phasor"
+  },
+  "6e76c9ba-abcc-4c34-9a14-12fb350c8ff6": {
+   "args": [
+    "4",
+    "isCrossFading"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.argument 4 isCrossFading"
+  },
+  "6ee39519-75ac-4b81-b379-47be4e274c50": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "036216ce-1363-4099-9a48-b5847bcb2d3d",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ee126fea-a7b2-4699-8f41-be6876746897",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "6d388bbc-fc68-49ca-b399-82cd58721457",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay/writer/zen.clock",
+   "text": "zen.mix"
+  },
+  "6efbef44-5ff9-490c-8992-837becbb9ab7": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a752d342-6c2e-46fb-9ed2-30dbfbac360f",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/allpass",
+   "text": "zen.history"
+  },
+  "6f6ee0f7-72d8-478d-8584-5af4afaf8121": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e22b9194-ef56-498e-a77f-75dfe1631690",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "0f331a0f-9e52-4fa6-acfd-0ad468b99d31",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay",
+   "text": "zen.+"
+  },
+  "6f7396cc-9e50-43e9-af90-9ae89ecab9fe": {
+   "args": [
+    "450"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c3f96af5-9b90-4f4d-9e3f-ac5131bd02d6",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "2a2a6e92-8e41-4076-9262-54063bb9cd83",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delay",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.delay 450"
+  },
+  "70121dc9-4471-43b6-9cab-2f497f21534e": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "96e14e44-f079-4a6f-88c0-46fb703f926a",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.abs",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.abs"
+  },
+  "703cdc67-ca2e-491f-aa2e-d7b89f2c5e7e": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8c699c98-6561-43e6-ac76-f38d8653ab7b",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.nth",
+   "path": "granulator-delay/reverb",
+   "text": "zen.nth 0"
+  },
+  "7115528e-dfd4-4f12-95c5-9606ca6bd7ea": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "4a1f7010-7b9e-4bc9-9f9b-be50abfe4a2e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.sampstoms",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen.sampstoms"
+  },
+  "71bbbba9-a28e-4da4-92b3-f994bfe5c059": {
+   "args": [
+    "450"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6efbef44-5ff9-490c-8992-837becbb9ab7",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "8785f0b7-3310-400f-aacd-6cbe4b9c5479",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delay",
+   "path": "granulator-delay/allpass",
+   "text": "zen.delay 450"
+  },
+  "71d205f2-316c-4d63-9e80-02dcea621170": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "fe7f0527-d640-4d4a-9016-c16b3152afea",
+      "bpm rate"
+     ]
+    ]
+   },
+   "op": "zen.delta",
+   "path": "granulator-delay/writer",
+   "text": "zen.delta"
+  },
+  "7267c560-b073-40a5-a592-7e32a8103152": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "88ed901b-5357-47f3-b427-c236288e4dfb",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "652a3806-99d6-4029-8c9e-4bf9ee6bc1f9",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.+"
+  },
+  "726c9b64-5a36-495a-8309-f031c8000db3": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "0f4dc26a-7bdd-432a-9e87-4249f8f19697",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "fe7f0527-d640-4d4a-9016-c16b3152afea",
+      "start click"
+     ]
+    ]
+   },
+   "op": "zen.phasor",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen.phasor"
+  },
+  "72793b0e-aeca-4bfd-8b80-b62a20ef6467": {
+   "args": [
+    "-1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a783870b-b026-4847-b2ba-83a5179bce37",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.* -1"
+  },
+  "7433b593-fe49-4e3d-81d9-599f2df3241d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1b47f730-fbce-463c-9624-49c40c4dcec0",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "46150893-469f-4fa6-b6d0-0abacb57604b",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "64178900-73a0-463d-8bea-b1fe7fde49e4",
+      "Output"
+     ]
+    ],
+    "3": [
+     [
+      "84ea384f-95f2-4d92-a65d-0cac56a38ef5",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.poke",
+   "path": "granulator-delay/writer/buffer-writer",
+   "text": "zen.poke "
+  },
+  "746b2e7a-a61e-45e6-90aa-ce21090c3106": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "436d30a4-3a5d-4c18-aeaf-38857af6aa6b",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "ade2b12e-30e1-48f9-a140-549cefc5afbd",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*"
+  },
+  "74b5260c-2a64-4350-a068-257700c77d99": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1b47f730-fbce-463c-9624-49c40c4dcec0",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "050b2782-bedb-43b7-a6ae-c11cc149dbc0",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "efe43cd9-75f9-4fe3-aa26-9032fcfb1f56",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.peek",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.peek 0 0"
+  },
+  "74b8b1b1-aa7d-4463-adea-8c03d5f3e624": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "87714cfc-9937-4d33-9a02-a9bccc7df2a7",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.!/",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.!/"
+  },
+  "76c2f805-4600-4322-bd58-d73ccd767caf": {
+   "args": [
+    "0.7"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "bd294f6a-c772-48df-9a2a-2b570b8d64f8",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "b761b41e-2131-4bfd-b659-7f7651eff415",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.* 0.7"
+  },
+  "772dd16b-a832-4af2-87ed-bad988665720": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "9db8860d-603e-4a44-b592-bb7599f27c8d",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ca2ab582-65d8-4d33-9b2b-251ab8ce5cf0",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.latch",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.latch"
+  },
+  "79b136ba-f4eb-4c66-8fbf-33522d8e9cbe": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1d641982-c8d4-4597-bd23-2cc5eea6f0f3",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/allpass",
+   "text": "zen.history"
+  },
+  "7a4e3a71-bf94-48d2-8f74-9a47a81fea3d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6e03519f-c635-4b14-9721-ec5de54fa7ad",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delta",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.ramp2slope",
+   "text": "zen.delta"
+  },
+  "7b649677-7d4a-4000-a46e-f56f0888813c": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c13245f3-a4a1-410c-86e7-b5d81434a99e",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "0ceecc52-19d1-4350-8851-00e5a3ed8768",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.-"
+  },
+  "7b933bd0-3b87-4996-b7b3-15127889ecdf": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "137654c7-27cf-4e97-a4f1-ff75312314d4",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "74b8b1b1-aa7d-4463-adea-8c03d5f3e624",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.round",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.round"
+  },
+  "7b9ba803-910f-488e-9641-e93f01b5f082": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f6c6b647-6f73-4911-acba-2d1985f298f1",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "08895b09-5309-4831-9853-8d3ecabc735e",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.>",
+   "path": "granulator-delay/grain-function/delay",
+   "text": "zen.> "
+  },
+  "7bbf2f2e-2fc6-46e6-b6e4-b430da602ff8": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c279066c-cacb-432e-8b86-8e7b6b873033",
+      "start click"
+     ]
+    ],
+    "2": [
+     [
+      "b418acb4-d5c3-41f3-a8ea-2b6d114c0089",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.switch 0"
+  },
+  "7c11b2a6-b759-427c-91e6-c752f413c697": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f6d5c798-eb2e-4e45-9ec7-ee948eae6a1a",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.+ 0"
+  },
+  "7d3f16af-9d0f-45bc-892c-88d1a4d1b0ce": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e22b9194-ef56-498e-a77f-75dfe1631690",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay",
+   "text": "zen.history"
+  },
+  "7d823302-fbdb-4b35-ae09-492985871597": {
+   "args": [
+    "0",
+    "1.00"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "2ec70793-23af-4ced-a69c-e7004745b282",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.wrap",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.wrap 0 1.00"
+  },
+  "7f3918b7-ef35-4e32-95e6-39d44d89d953": {
+   "args": [
+    "-1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1e283917-4879-460b-8662-95ed0f214543",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.* -1"
+  },
+  "80c652ac-aabd-4ea2-8f80-af900f251ed6": {
+   "args": [
+    "1.5"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c039f2e9-6ac3-437b-b3ce-bcdaede68719",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.* 1.5"
+  },
+  "80db7bec-c6c9-4f3a-b921-d813162a6890": {
+   "args": [
+    "0.01"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "70121dc9-4471-43b6-9cab-2f497f21534e",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "829407a4-165a-4d74-82c0-640fcb4bcbc0",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.>",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.> 0.01"
+  },
+  "8231424e-b5e8-46f9-8d1e-917ad23d24f4": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "67d20632-2bba-47c7-a508-709ece909e3d",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "438a03e2-e57c-4a20-a025-4ad9865089ee",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.seq",
+   "path": "granulator-delay/writer",
+   "text": "zen.seq"
+  },
+  "82b93f06-d639-43f3-ba01-164937e8ea71": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6e03519f-c635-4b14-9721-ec5de54fa7ad",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delta",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.ramp2slope",
+   "text": "zen.delta"
+  },
+  "84ea384f-95f2-4d92-a65d-0cac56a38ef5": {
+   "args": [
+    "reverbSound",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "fb70fbb4-632e-4492-81a0-5eab10064d63",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.message",
+   "path": "granulator-delay/reverb",
+   "text": "zen.message reverbSound 0"
+  },
+  "854d55cb-e5dd-4b26-b59e-c7fa07cbe58f": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "87714cfc-9937-4d33-9a02-a9bccc7df2a7",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.history"
+  },
+  "85a642ed-ef9e-40a7-a3b0-d6547b8828dd": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "dc2d51ff-ec39-4cf9-a5e5-13da4cc011b4",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "039eb623-3320-4c5a-b0fe-ffde7e266b93",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.*"
+  },
+  "864ce28d-e3eb-41de-81e4-2624994f3623": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "2c94f9f5-9a54-43f6-bfa0-c80a7525d4f9",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "9e69f43b-efde-4251-82dd-d3922337bc2d",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.seq",
+   "path": "granulator-delay/writer",
+   "text": "zen.seq"
+  },
+  "8672b46b-b5cc-47ec-a76e-8a110f23d09b": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c1f6a0b4-c00a-48d6-868f-3db010f48a2c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.=",
+   "path": "granulator-delay/writer",
+   "text": "zen.= 0"
+  },
+  "867f6998-bc8f-43b0-8e93-bd1c4ea49106": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6e03519f-c635-4b14-9721-ec5de54fa7ad",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delta",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.ramp2slope",
+   "text": "zen.delta"
+  },
+  "8785f0b7-3310-400f-aacd-6cbe4b9c5479": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "97b35710-60be-454b-96e8-f8a963bcaf91",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "0522a262-3370-43b7-a959-56c7e37b8f83",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.* 1"
+  },
+  "8808bec8-baed-412b-9c87-80ffaf004736": {
+   "args": [
+    "2",
+    "delayTime"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/reverb",
+   "text": "zen.argument 2 delayTime"
+  },
+  "88ed901b-5357-47f3-b427-c236288e4dfb": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "5d0e8166-e839-4fcc-bfa6-224ace4a6017",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "74b8b1b1-aa7d-4463-adea-8c03d5f3e624",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.*"
+  },
+  "8918fdc3-b565-420c-820c-6ed0e8e45449": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a752d342-6c2e-46fb-9ed2-30dbfbac360f",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "71bbbba9-a28e-4da4-92b3-f994bfe5c059",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/allpass",
+   "text": "zen.+"
+  },
+  "89664d32-2c21-4960-99fc-875a000de5ae": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6be736a7-1bff-4d3d-a776-6e97ffd9d603",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "2ef0cce0-5348-4c94-878c-6e1b26427bfd",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay",
+   "text": "zen.+"
+  },
+  "8a0d6b82-036a-4d4a-9423-5600d8c247e7": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ac4ce070-0210-4f96-9cfd-2ab2060df20e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/allpass",
+   "text": "zen.history"
+  },
+  "8a8399b5-08b6-435b-8780-045bd1e4c064": {
+   "args": [
+    "60"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "438a03e2-e57c-4a20-a025-4ad9865089ee",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer",
+   "text": "zen.* 60"
+  },
+  "8a8a669f-1901-4afd-a958-578d3176e362": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "5fca203a-6775-4e94-a897-c80be949dc32",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "72793b0e-aeca-4bfd-8b80-b62a20ef6467",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/allpass",
+   "text": "zen.+"
+  },
+  "8ba2d12f-2170-40a7-a183-a6cbe8d0a23a": {
+   "args": [
+    "5",
+    "fbk"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/reverb",
+   "text": "zen.argument 5 fbk"
+  },
+  "8c699c98-6561-43e6-ac76-f38d8653ab7b": {
+   "args": [
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "12180a91-ca43-4b0e-aa41-528bfca3f3a6",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "67b27704-8c2f-4c92-bd98-700307003500",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "b6d9488c-3d85-4016-a886-b006359bc861",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "a2d71207-c825-4f78-bb92-60dcd995c2d6",
+      "Output 1"
+     ]
+    ],
+    "4": [
+     [
+      "8804b26a-5d92-4e4d-8299-764c3853cc7d",
+      "Output"
+     ]
+    ],
+    "5": [
+     [
+      "eca74c35-bac9-402b-9c3f-a2cd205a6c7a",
+      "Output"
+     ]
+    ],
+    "6": [
+     [
+      "ddf5903e-7151-464b-9d98-6d5cc103f34d",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.call",
+   "path": "granulator-delay/reverb",
+   "text": "zen.call 0 0 0 0 0 0"
+  },
+  "8cf8d4de-fdaa-4dac-8b7d-cf037cdd7ed4": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8a8399b5-08b6-435b-8780-045bd1e4c064",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.max",
+   "path": "granulator-delay/writer",
+   "text": "zen.max 1"
+  },
+  "8ed5cabb-1c89-4e0e-9880-6592750da009": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "42fae8b5-c264-4d5e-a3da-27817953a52a",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.!/",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen.!/ 1"
+  },
+  "8ee9bff8-0919-4c6e-aa9d-d06449ee4f32": {
+   "args": [
+    "450"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "b2663de9-9823-47c7-b22b-08f93b99738a",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "c5884484-7b87-43cf-877c-bf08e7746b16",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delay",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.delay 450"
+  },
+  "8eedca70-3dc5-4f40-b5bd-e6d986bbf153": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "d1dc94b8-b25f-4100-8d6c-6091ab91559b",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.t60",
+   "path": "granulator-delay/writer",
+   "text": "zen.t60"
+  },
+  "8f22f7ab-5a45-40f4-a33e-f5353a92119e": {
+   "args": [
+    ".9990"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "9787163b-7094-49dc-b333-36f14fe458b0",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay",
+   "text": "zen.filter.onepole .9990"
+  },
+  "8f95001f-e4ab-4923-99c2-1920c4f4cff6": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e33ecd33-2f6d-43bc-8f03-fd2a881b18f7",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ca2ab582-65d8-4d33-9b2b-251ab8ce5cf0",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.latch",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.latch"
+  },
+  "9119481c-eb2d-46d3-86e9-ae3a6e06d66e": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e5973d9c-9506-4186-9f90-234be2e4fd55",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "9a38c93f-dee3-4088-8aa0-a901e7ed4d61",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.+"
+  },
+  "91e34254-9307-448e-87dd-dec521427d0b": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "cb7b3df1-2b2a-4b44-a68d-384db74152fa",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.history"
+  },
+  "93e62947-a723-4437-884c-b0988c121cfd": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c6160bdb-e68d-492d-a1da-159307128a89",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "0357ed2c-dda1-4b5d-8661-d32674ee8636",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.-"
+  },
+  "93f854c8-8e75-47ef-9645-7f1a50748da1": {
+   "args": [
+    "0",
+    "0",
+    "10000000000"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a9a48f3d-07fa-4d67-8821-b2264fbcff36",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "db9a00f6-d4c2-41c6-b77e-76acc583eac5",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.accum",
+   "path": "granulator-delay/writer/gate.trigger",
+   "text": "zen.accum 0 0 10000000000"
+  },
+  "94786bf7-d832-4fc8-86ed-e6841af8b4a1": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "445b5bda-1420-45f5-882b-76f3ab5816e1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.history"
+  },
+  "948618ac-8181-4b7e-b3be-d3f5fcb13128": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "14a33aeb-9664-42e6-b76f-8a1bfd9f1e9f",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.latchsync",
+   "text": "zen.history"
+  },
+  "94d1f0f9-8808-48b8-9bbf-bfbc9aef20af": {
+   "args": [
+    ".99"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "bd914fc8-31c4-45ba-b877-b0c0edaf1adb",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.filter.onepole .99"
+  },
+  "95ab0e1e-6010-4470-8f56-68247e703097": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3e0a9f5e-d789-4acc-a784-fad13349a0f4",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "af5b0642-15df-486f-9154-3ef96a2299b5",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.*"
+  },
+  "96e14e44-f079-4a6f-88c0-46fb703f926a": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "bbda0017-5470-4b7a-8e9d-d962f45a0bc7",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "98c9d5a4-6677-470d-b602-dd6cd88d7673",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen./",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen./"
+  },
+  "96e5797e-39c6-4799-9f10-2355e118bb81": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c2b35be9-70f5-418f-afbd-af18f4b636ea",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "3ba3d720-f20a-4f46-83ff-0597f620e2db",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.+"
+  },
+  "9707e10e-b70c-49b7-8a97-b30cad3acbfc": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "b789d0a5-6671-456c-8b25-cf7d07656562",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "a963fc5b-8c51-42f4-80ac-e389e2bb1582",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.latch",
+   "path": "granulator-delay/grain-function/delay",
+   "text": "zen.latch"
+  },
+  "97a76676-840b-4142-9c38-cc48dfa3a353": {
+   "args": [
+    "crossfading",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f97c22bb-bd76-46a2-b8db-77eea06b33b1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.message",
+   "path": "granulator-delay/writer",
+   "text": "zen.message crossfading 0"
+  },
+  "97b8242e-78a8-4ea7-843f-138af60cbd55": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "02aad367-d8da-44c1-ad7b-e5680b3d9feb",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1a0dcc10-fb5a-48f4-9946-c4f480f9c5b0",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.*"
+  },
+  "98c9d5a4-6677-470d-b602-dd6cd88d7673": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "854d55cb-e5dd-4b26-b59e-c7fa07cbe58f",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "87714cfc-9937-4d33-9a02-a9bccc7df2a7",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.+"
+  },
+  "98debb76-46d3-445d-b956-6fcfe3390cff": {
+   "args": [
+    "grainret",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a324e9ec-64f8-4523-a55a-049e917e0eea",
+      "Output 2"
+     ]
+    ]
+   },
+   "op": "zen.message",
+   "path": "granulator-delay",
+   "text": "zen.message grainret 0"
+  },
+  "99229fd7-665e-46f4-ae3c-95f86abfdb91": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6f7396cc-9e50-43e9-af90-9ae89ecab9fe",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "cc73d1eb-7c63-41f7-8b13-de2958db4250",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.-"
+  },
+  "9a2a878e-8f6b-40b2-b234-38c9577c853f": {
+   "args": [
+    "0",
+    "3",
+    "1.2",
+    ".8000"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f6c6b647-6f73-4911-acba-2d1985f298f1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.scale",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.scale 0 3 1.2 .8000"
+  },
+  "9a38c93f-dee3-4088-8aa0-a901e7ed4d61": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ab5e1d6f-b412-443a-b9ab-50ebc65e7b47",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "6a7ba07b-ba4f-4314-ae99-019277fb7f16",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.*"
+  },
+  "9ab25ccc-9e30-4637-a4bc-e2dc2804625c": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "dbd4ef09-1cd3-463a-9484-f69a26bc34e8",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "8f95001f-e4ab-4923-99c2-1920c4f4cff6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.+"
+  },
+  "9ba3162a-1442-469c-ad5d-75cb2b326152": {
+   "args": [
+    "2",
+    "readerPoint"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.argument 2 readerPoint"
+  },
+  "9caed7e9-0dec-4564-9d2f-39f1a047f484": {
+   "args": [
+    "4",
+    "hicut"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/reverb",
+   "text": "zen.argument 4 hicut"
+  },
+  "9d047f91-598a-4473-9314-e94014207e82": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "65823487-968d-4d69-b356-52b8a5059e7c",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "20184b93-6015-43a7-b30b-d282311f780a",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.+"
+  },
+  "9db8860d-603e-4a44-b592-bb7599f27c8d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.noise",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.noise"
+  },
+  "9e69f43b-efde-4251-82dd-d3922337bc2d": {
+   "args": [
+    "writerA",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "49db078f-f4d2-4f60-a322-a0c4d3eee5d9",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.message",
+   "path": "granulator-delay/writer",
+   "text": "zen.message writerA 0"
+  },
+  "9e7fbb94-caf8-43f8-a07a-84ded25a444c": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6e03519f-c635-4b14-9721-ec5de54fa7ad",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "74b8b1b1-aa7d-4463-adea-8c03d5f3e624",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.*"
+  },
+  "9e9aaae7-ed4d-4fe9-9c74-bfc0039cd068": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "32b9c99c-ee90-4ef2-aab8-faf166588d42",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "6231a35b-8d9a-4d60-836b-034921bae964",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "20e4a7dc-a322-472b-95b5-6789c0b53552",
+      "Output"
+     ]
+    ],
+    "3": [
+     [
+      "703cdc67-ca2e-491f-aa2e-d7b89f2c5e7e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.poke",
+   "path": "granulator-delay/writer/buffer-writer",
+   "text": "zen.poke "
+  },
+  "a0295472-def6-434d-b2b6-b2ce3fe64301": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "85a642ed-ef9e-40a7-a3b0-d6547b8828dd",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "27cdfe8b-1148-4846-9218-545691136cd7",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function/grain-panning-spray",
+   "text": "zen.*"
+  },
+  "a11c31f8-1514-4556-9fa8-a3ac6308ac6e": {
+   "args": [
+    "1",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ef81391b-a650-47f2-863a-c42376a6b28f",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "24d3465b-8585-4d38-b11b-23442f917471",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "4a1f7010-7b9e-4bc9-9f9b-be50abfe4a2e",
+      "Output 1"
+     ]
+    ],
+    "4": [
+     [
+      "97a76676-840b-4142-9c38-cc48dfa3a353",
+      "Output 1"
+     ]
+    ],
+    "5": [
+     [
+      "6d4772d9-2815-444a-bb12-e8e5c33e6922",
+      "Output 1"
+     ]
+    ],
+    "6": [
+     [
+      "67d20632-2bba-47c7-a508-709ece909e3d",
+      "Output 1"
+     ]
+    ],
+    "7": [
+     [
+      "c279066c-cacb-432e-8b86-8e7b6b873033",
+      "start click"
+     ]
+    ],
+    "8": [
+     [
+      "6823ff2a-7163-48e6-9680-14b7ae892f13",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.call",
+   "path": "granulator-delay",
+   "text": "zen.call 1 0 0 0 0  0 0 0"
+  },
+  "a1c4ae63-0917-4759-814f-6197fdae3ea5": {
+   "args": [
+    "-.5",
+    ".5"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "82b93f06-d639-43f3-ba01-164937e8ea71",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.wrap",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.ramp2slope",
+   "text": "zen.wrap -.5 .5"
+  },
+  "a2974a19-c941-4127-9270-ce562d665b67": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "050b2782-bedb-43b7-a6ae-c11cc149dbc0",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "0f4a7e9a-963a-4029-9250-e6085e309d08",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.-"
+  },
+  "a29a366d-f173-4bcf-8bd0-4ce97ae5065c": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ec9675cd-f693-4f01-8886-dbdbdd3dbad0",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "fb59428b-02a1-40e4-b44f-1976452760f0",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.*"
+  },
+  "a2c12263-89d2-45d9-b5f0-773aaa3a2d8f": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "546650f3-a83c-44c8-b12e-66f10ec104d0",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "546650f3-a83c-44c8-b12e-66f10ec104d0",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "948618ac-8181-4b7e-b3be-d3f5fcb13128",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.latchsync",
+   "text": "zen.switch"
+  },
+  "a2d71207-c825-4f78-bb92-60dcd995c2d6": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "7a0f3c8d-fccf-4b6a-bf4e-e4b174ca24ce",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "16b49871-7f23-4c37-8437-e23fb1eeaf79",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb",
+   "text": "zen.+ 0"
+  },
+  "a324e9ec-64f8-4523-a55a-049e917e0eea": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a11c31f8-1514-4556-9fa8-a3ac6308ac6e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.unpack",
+   "path": "granulator-delay",
+   "text": "zen.unpack 0 0"
+  },
+  "a41a3ae3-3ad2-4dde-b62f-428c5a4db5eb": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "9ab25ccc-9e30-4637-a4bc-e2dc2804625c",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "57318b6c-aea5-462f-87ab-0cba7c65d373",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.-"
+  },
+  "a4f2609e-5867-415c-af6a-365824afcd62": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e98876fa-1e72-451c-baa5-7e23495ed79d",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb",
+   "text": "zen.+"
+  },
+  "a5eb657d-1963-4382-b404-af0bea23648a": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f4e707fe-c25f-44a3-b77f-e03ccbf2545f",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "0522a262-3370-43b7-a959-56c7e37b8f83",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.* 1"
+  },
+  "a6228e56-e2c9-4536-9992-ced5d28a920b": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "d3ecf86f-bbb0-469c-abae-37691fdfab19",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer/zen.clock",
+   "text": "zen.* 1"
+  },
+  "a65b3c7f-f0fa-4a52-9ae3-e9dd0580bc68": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ed523dfc-11e1-494f-8abc-81d71cb8d2a2",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "69fddbf6-4d9f-419b-8a0c-a41406c0708f",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay",
+   "text": "zen.*"
+  },
+  "a6aa4631-7e10-4f32-b327-aa83a4f02167": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "93f854c8-8e75-47ef-9645-7f1a50748da1",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "28b3343d-1b7a-42f6-b321-372b5a40a775",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.<=",
+   "path": "granulator-delay/writer/gate.trigger",
+   "text": "zen.<="
+  },
+  "a71d2b20-56b0-403c-9990-0aa9f4a634aa": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "46139c2d-0d77-497d-ac68-9e3077265729",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.>",
+   "path": "granulator-delay/grain-function/grain.window/go.unit.trapezoid",
+   "text": "zen.> 0"
+  },
+  "a752d342-6c2e-46fb-9ed2-30dbfbac360f": {
+   "args": [
+    "0.7"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e47a6346-4f0d-42a6-a917-18187c4af1a1",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "95ab0e1e-6010-4470-8f56-68247e703097",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.* 0.7"
+  },
+  "a783870b-b026-4847-b2ba-83a5179bce37": {
+   "args": [
+    "450"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8a0d6b82-036a-4d4a-9423-5600d8c247e7",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "a5eb657d-1963-4382-b404-af0bea23648a",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delay",
+   "path": "granulator-delay/allpass",
+   "text": "zen.delay 450"
+  },
+  "a82f3e0f-dced-495c-bce1-cc7d6d7394a6": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "5503b503-e290-45ea-bf22-1753606af204",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "7bbf2f2e-2fc6-46e6-b6e4-b430da602ff8",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.+"
+  },
+  "a8565157-1490-476d-962e-4cd06fc4719a": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "441309ff-a044-4b28-baa0-d0b849e53794",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "3f04e96a-87fb-4c8a-9bdf-354969736ea1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function/grain-panning-spray",
+   "text": "zen.*"
+  },
+  "a963fc5b-8c51-42f4-80ac-e389e2bb1582": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "35cfcad3-8d84-4fce-bf84-a56b43f56747",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.rampToTrig",
+   "path": "granulator-delay/grain-function/delay",
+   "text": "zen.rampToTrig"
+  },
+  "a9c30111-5f09-4587-b51e-b7e0cf05b316": {
+   "args": [
+    "200",
+    "2",
+    "1",
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3bd7fa8e-cdd3-4acc-8991-004192fbb0af",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "d44e6847-2098-4580-b11b-8638a9a88214",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.filter.biquad",
+   "path": "granulator-delay",
+   "text": "zen.filter.biquad 200 2 1 1"
+  },
+  "a9f60b90-2075-4f34-92b7-465c03d9f903": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "0b068da5-85ac-4448-af8e-7b97083e0f10",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "a963fc5b-8c51-42f4-80ac-e389e2bb1582",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.latch",
+   "path": "granulator-delay/grain-function/delay",
+   "text": "zen.latch"
+  },
+  "ab5e1d6f-b412-443a-b9ab-50ebc65e7b47": {
+   "args": [
+    "450"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "20a11108-07e9-4677-85d8-8c38857aeef3",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "edf66f56-9fc7-4c47-b7e9-d329dc1e1c1d",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delay",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.delay 450"
+  },
+  "abe5d5f8-eb1e-45ff-8ac3-4dab30134fe1": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "68d7bdbb-f20f-454b-83bc-739ac166e8ca",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "69fddbf6-4d9f-419b-8a0c-a41406c0708f",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay",
+   "text": "zen.*"
+  },
+  "ac3afcae-0f0a-4d0f-9f34-fbe6eed72f93": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "259bb1ef-3774-44e7-b407-1f86cc29f8da",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "c279066c-cacb-432e-8b86-8e7b6b873033",
+      "start click"
+     ]
+    ]
+   },
+   "op": "zen.or",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.or 0"
+  },
+  "ac3b64b6-91bf-4e3a-89eb-efb3fd11c4b6": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "df2463fe-ebbf-4cb3-9482-201174a888e1",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.!/",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.!/"
+  },
+  "ac3f0d4b-7169-4ccf-aaea-30650037cfff": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6ee39519-75ac-4b81-b379-47be4e274c50",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.!-",
+   "path": "granulator-delay/writer",
+   "text": "zen.!-"
+  },
+  "ac4ce070-0210-4f96-9cfd-2ab2060df20e": {
+   "args": [
+    "0.7"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8a8a669f-1901-4afd-a958-578d3176e362",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "387cb640-b8aa-4a71-bd45-f948e37d8cab",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.* 0.7"
+  },
+  "ac9ffb93-e721-4913-a325-72d732989d0e": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "d6b692ca-9a09-4efa-9d2c-963459f56fb1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.history"
+  },
+  "ad4a080e-f9db-46f3-b113-1adc867ee607": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "22220b04-113b-433b-b2ed-de5ef2615407",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.abs",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.abs"
+  },
+  "ad516137-a6d3-4c17-8679-333c72f647a0": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "b7ba2adb-7ed3-41bd-b744-63a20993c7d3",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "b04e1c93-de69-4657-89dd-16581ff690b4",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*"
+  },
+  "ade2b12e-30e1-48f9-a140-549cefc5afbd": {
+   "args": [
+    ".999"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "eba6278f-df11-4a5c-be74-4ad976d436cd",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay/reverb/reverb",
+   "text": "zen.filter.onepole .999"
+  },
+  "aef1025a-ad0a-485f-86dc-daeb3cc61f22": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "26b96bba-0745-445a-80d7-8f657cbfc7ec",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.history"
+  },
+  "af7fd32f-ddf5-4ce8-a740-d7f55d554421": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "68eadb39-36c6-49ed-9b47-971da7fa4ca8",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1e77f98e-35f1-441b-adc2-0e813099ae08",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/4-channel-mixer",
+   "text": "zen.* 1"
+  },
+  "af90732f-3647-4dd6-bc40-453728c142da": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "7b933bd0-3b87-4996-b7b3-15127889ecdf",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "9e7fbb94-caf8-43f8-a07a-84ded25a444c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.+"
+  },
+  "af9b0902-9871-4ea7-8f10-564df3f91d0a": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.*",
+   "path": "granulator-delay/reverb",
+   "text": "zen.* 1"
+  },
+  "b04e1c93-de69-4657-89dd-16581ff690b4": {
+   "args": [
+    "6",
+    "damp"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/reverb",
+   "text": "zen.argument 6 damp"
+  },
+  "b111579c-4d44-461a-a43e-e3fa6b3be1b1": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3c232ab6-94aa-46ec-8efa-518d959403fc",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "440dc31b-41cb-415c-abf4-af0bc5756e8e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.+"
+  },
+  "b1148c8b-46f8-4461-9a97-ee5cfee3a1df": {
+   "args": [
+    "450"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "79b136ba-f4eb-4c66-8fbf-33522d8e9cbe",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "3f59e13b-b2f8-4544-ab9d-ace07107e5d9",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delay",
+   "path": "granulator-delay/allpass",
+   "text": "zen.delay 450"
+  },
+  "b2663de9-9823-47c7-b22b-08f93b99738a": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "bc46d962-8d70-4cb5-9a19-b4ae874d223d",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.history"
+  },
+  "b418acb4-d5c3-41f3-a8ea-2b6d114c0089": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ee126fea-a7b2-4699-8f41-be6876746897",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.history"
+  },
+  "b4e0728b-2dad-45c9-8382-2d67f7c02ce4": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e73968b6-bfdc-4799-9817-8a2a06ad05c4",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "c279066c-cacb-432e-8b86-8e7b6b873033",
+      "start click"
+     ]
+    ]
+   },
+   "op": "zen.or",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.or 0"
+  },
+  "b5093b56-f237-40a9-b158-12c0dc3dd7f2": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8672b46b-b5cc-47ec-a76e-8a110f23d09b",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "4a1f7010-7b9e-4bc9-9f9b-be50abfe4a2e",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "c1f6a0b4-c00a-48d6-868f-3db010f48a2c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer",
+   "text": "zen.switch"
+  },
+  "b594cc3d-91cc-43b6-b462-c9d3e52a148d": {
+   "args": [
+    "0",
+    "1",
+    "-1",
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "772dd16b-a832-4af2-87ed-bad988665720",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.scale",
+   "path": "granulator-delay/grain-function/grain-panning-spray",
+   "text": "zen.scale 0 1 -1 1"
+  },
+  "b5d64786-bdbf-4a8a-a3a2-c20338b0e595": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e014244d-ae10-406b-b87e-534ca8d86fbe",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.floor",
+   "path": "granulator-delay/writer",
+   "text": "zen.floor"
+  },
+  "b6107755-7a0a-4293-b4d7-45911946cfaf": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "d83bef11-b64a-42db-b220-b30088a99bc4",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "9e9aaae7-ed4d-4fe9-9c74-bfc0039cd068",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.seq",
+   "path": "granulator-delay/writer/buffer-writer",
+   "text": "zen.seq"
+  },
+  "b6d9488c-3d85-4016-a886-b006359bc861": {
+   "args": [
+    "0.027"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "487d43c1-151a-4b7d-8c90-00801381efc9",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb",
+   "text": "zen.+ 0.027"
+  },
+  "b761b41e-2131-4bfd-b659-7f7651eff415": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "221c2232-79b8-4e7e-8820-66181674bdb9",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "af5b0642-15df-486f-9154-3ef96a2299b5",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.*"
+  },
+  "b87fb220-4472-42b7-b491-3c3a904f4887": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "0d708600-5ac0-47e5-ac79-0531ecd30e37",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "4d3c78dd-49c0-4feb-ab32-69f5b24edf7b",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.and",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.and"
+  },
+  "b8f201b8-c336-413e-b3c6-8cfe8a585634": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e13cb624-6824-4f83-93a7-35acad6899c6",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "6f6ee0f7-72d8-478d-8584-5af4afaf8121",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "12e50b81-3b70-4caf-aa44-8f9bb83968ff",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay",
+   "text": "zen.mix"
+  },
+  "b9b40dbe-bed3-46dc-be98-bc0eca20f3d6": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "db4a8a2c-bcb9-42c3-864b-cea20a379379",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "ade2b12e-30e1-48f9-a140-549cefc5afbd",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*"
+  },
+  "ba6d0373-f51a-450c-b6c8-33c9938ed3c2": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "f115f54d-b216-49d2-8511-42efc6572c10",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "b8f201b8-c336-413e-b3c6-8cfe8a585634",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.outputs",
+   "path": "halftime",
+   "text": "zen.outputs 0 0  "
+  },
+  "bb023350-c1f7-4ed1-ac27-0772c185d9a9": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "67618d62-14ab-4e29-9718-9fca11c4dd01",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "57dce8dd-ac22-4b07-9518-cc74abefc606",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*"
+  },
+  "bb12f5cb-3738-436c-9f58-ba3a2b24caa9": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "fea99dee-e445-4007-87c8-80fc1cd8923e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.latchsync",
+   "text": "zen.history"
+  },
+  "bbda0017-5470-4b7a-8e9d-d962f45a0bc7": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "854d55cb-e5dd-4b26-b59e-c7fa07cbe58f",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "87714cfc-9937-4d33-9a02-a9bccc7df2a7",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.-"
+  },
+  "bc46d962-8d70-4cb5-9a19-b4ae874d223d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "99229fd7-665e-46f4-ae3c-95f86abfdb91",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1f42cdca-983b-4e25-a735-07b226b8c8ce",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.+"
+  },
+  "bca5c416-5050-4333-bc51-c60bf8644027": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e7e460cd-1b26-4f58-82b9-19036aac9755",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "0ceecc52-19d1-4350-8851-00e5a3ed8768",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.+"
+  },
+  "bd294f6a-c772-48df-9a2a-2b570b8d64f8": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "22f7a712-581f-4377-8bed-aceff233afaa",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "7f3918b7-ef35-4e32-95e6-39d44d89d953",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/allpass",
+   "text": "zen.+"
+  },
+  "bddd23b4-f779-4f25-a041-0f7f23f3552c": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e557c0c2-4735-419a-858d-3b3162dc48ed",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "61af5125-2b31-42cb-93d9-8031cc9dffcf",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.*"
+  },
+  "be93a827-01e3-440c-b343-d8892e08c4da": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "cbd68156-f118-409a-b916-0fbb4c4eb592",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.!-",
+   "path": "granulator-delay/grain-function/grain.window/go.unit.trapezoid",
+   "text": "zen.!-"
+  },
+  "c039f2e9-6ac3-437b-b3ce-bcdaede68719": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "9a2a878e-8f6b-40b2-b234-38c9577c853f",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "3c4a276f-207d-48cd-8413-088794ebf897",
+      "Output"
+     ]
+    ],
+    "2": [
+     [
+      "94d1f0f9-8808-48b8-9bbf-bfbc9aef20af",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.mix"
+  },
+  "c127ff7b-b2de-4fc5-8996-b85d52eddd7b": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "91e34254-9307-448e-87dd-dec521427d0b",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "d2694655-fd13-4688-840f-67b32743ea8a",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.filter.onepole"
+  },
+  "c13245f3-a4a1-410c-86e7-b5d81434a99e": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "65502421-e6f6-4a89-937d-1dcbdeaf777b",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1c53599d-a4c9-4714-b226-b113910677ba",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.+"
+  },
+  "c18c0682-a563-4a78-afb8-a8a76b740d1b": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a734e7ca-263a-44d5-ada3-9b3ca8384625",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "6af5402b-7eb7-426a-badb-6265057c7df9",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/4-channel-mixer",
+   "text": "zen.* 1"
+  },
+  "c1b6e967-95f5-49ba-bc3d-bfd7f696d6ba": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "af7fd32f-ddf5-4ce8-a740-d7f55d554421",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "51ac6549-7380-4667-915f-d97a3dd05ac8",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "04646a20-6033-4a97-80fe-a15ec840ccdb",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "c18c0682-a563-4a78-afb8-a8a76b740d1b",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb/4-channel-mixer",
+   "text": "zen.+ 0 0 "
+  },
+  "c1f6a0b4-c00a-48d6-868f-3db010f48a2c": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "b5d64786-bdbf-4a8a-a3a2-c20338b0e595",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "2973a644-5fdd-41f6-b7c5-db3971df78d4",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.latch",
+   "path": "granulator-delay/writer",
+   "text": "zen.latch"
+  },
+  "c279066c-cacb-432e-8b86-8e7b6b873033": {
+   "args": [],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.bpmToRate",
+   "path": "granulator-delay/writer/zen.clock",
+   "text": "zen.bpmToRate"
+  },
+  "c2b35be9-70f5-418f-afbd-af18f4b636ea": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "4d45aad2-2f2d-46d8-9a1b-8ee3ae024d5f",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ac3b64b6-91bf-4e3a-89eb-efb3fd11c4b6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.round",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.round"
+  },
+  "c3ee570f-b59e-40e1-a374-16c7794403a1": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c7082d10-4797-45d1-a0cf-744dba57011d",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "11de1bf6-7dee-4f24-88c2-79be654936e3",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "e9fdd87c-ed4b-443f-b2b7-4964c155363c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.mix"
+  },
+  "c3f96af5-9b90-4f4d-9e3f-ac5131bd02d6": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "001a4e2a-0e2b-4cc6-8280-05e074e193e6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.history",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.history"
+  },
+  "c47ef571-aac4-4261-bf04-d85bb08416d9": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "cb542a49-6124-442a-8603-3340abfbc60f",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "efd839ef-3b96-47b6-aadf-706d56837fc0",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "4c12a517-8bd3-4f54-a9e2-fb8c2bb13969",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay/reverb/reverb",
+   "text": "zen.mix"
+  },
+  "c490a0c1-a58d-410b-8dbd-79c2f4d9fac9": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e9e6b351-ac1a-4ad5-9513-51f27c716622",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "b04e1c93-de69-4657-89dd-16581ff690b4",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*"
+  },
+  "c4e8011b-b382-4e01-9e7e-bee186ad2a19": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "4a901707-57b8-455d-886a-376d786243c1",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "74b5260c-2a64-4350-a068-257700c77d99",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "6e76c9ba-abcc-4c34-9a14-12fb350c8ff6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.mix"
+  },
+  "c5884484-7b87-43cf-877c-bf08e7746b16": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "84af2a35-3e04-42e0-9d6f-0484ddb19973",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "1a83eb02-c864-46ac-85f9-28c098c78edd",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.* 1"
+  },
+  "c6160bdb-e68d-492d-a1da-159307128a89": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "19e6223f-5ce3-4b36-868e-0a7f7b2a0478",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "09842619-b84e-4918-adec-5c6891d454a4",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.- "
+  },
+  "c65d08f2-4059-4736-995a-f20994b06034": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "11420ca8-b487-4a1b-9872-7821c9759e48",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "564c6e23-1fd4-462d-9b7c-54785d74488c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.-"
+  },
+  "c7082d10-4797-45d1-a0cf-744dba57011d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "dddc0212-0218-4eac-98b6-0b560bf5b4ea",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "db579b55-c1e4-4683-9ce9-4bc149663cf7",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "6e76c9ba-abcc-4c34-9a14-12fb350c8ff6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.mix"
+  },
+  "c75513ca-f176-4463-aa9f-63a5a78f431e": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "fffaf15b-cf3d-4cca-bbed-ac1851ff316c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.sin",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.sin"
+  },
+  "c7714803-bed1-46f7-9277-c62c2ed4a17f": {
+   "args": [
+    "-.5",
+    ".5"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "867f6998-bc8f-43b0-8e93-bd1c4ea49106",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.wrap",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.ramp2slope",
+   "text": "zen.wrap -.5 .5"
+  },
+  "c79d6d6e-d453-4dc4-836d-88a1b8cb711f": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3d9d8846-0042-4f4d-a7c4-0148f08c1cdd",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.unpack",
+   "path": "granulator-delay",
+   "text": "zen.unpack 0 0"
+  },
+  "c9e160d6-8211-4b02-b472-8593c2d6b88d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e312acd4-3d85-40f3-86c1-f44a5c870801",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "0e15cb8d-1092-4300-af77-79d5904681c0",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.*"
+  },
+  "ca2ab582-65d8-4d33-9b2b-251ab8ce5cf0": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "7d823302-fbdb-4b35-ae09-492985871597",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.rampToTrig",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.rampToTrig"
+  },
+  "ca585d54-1b2c-4744-86bb-68767bd96101": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "76c2f805-4600-4322-bd58-d73ccd767caf",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1e283917-4879-460b-8662-95ed0f214543",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/allpass",
+   "text": "zen.+"
+  },
+  "cb542a49-6124-442a-8603-3340abfbc60f": {
+   "args": [
+    "1",
+    "audio"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/reverb",
+   "text": "zen.argument 1 audio"
+  },
+  "cb7b3df1-2b2a-4b44-a68d-384db74152fa": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "54a9007d-b67f-4abe-97c6-8baab7a0dca8",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "7c11b2a6-b759-427c-91e6-c752f413c697",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.delay",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.delay"
+  },
+  "cbd68156-f118-409a-b916-0fbb4c4eb592": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "26bc21b5-4d49-4b81-ad8c-4400d3c4b665",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "564c6e23-1fd4-462d-9b7c-54785d74488c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.+"
+  },
+  "cc73d1eb-7c63-41f7-8b13-de2958db4250": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c1b6e967-95f5-49ba-bc3d-bfd7f696d6ba",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "fd6e8984-5d23-4901-8156-13c413b6854a",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.*"
+  },
+  "cdbb8372-66ed-4a25-90c5-386034b8389c": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "cbd68156-f118-409a-b916-0fbb4c4eb592",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.=",
+   "path": "granulator-delay/grain-function/grain.window/go.unit.trapezoid",
+   "text": "zen.= 1"
+  },
+  "cf0a0941-7c6e-4886-91a2-2fcb8f904959": {
+   "args": [
+    "halftime"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ba6d0373-f51a-450c-b6c8-33c9938ed3c2",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.compile",
+   "path": "halftime",
+   "text": "zen.compile halftime"
+  },
+  "cf195cb0-db65-4889-aa9f-942a270b7990": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "0c8a983d-5e7d-4d51-b562-a3f07577c6aa",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "c279066c-cacb-432e-8b86-8e7b6b873033",
+      "start click"
+     ]
+    ]
+   },
+   "op": "zen.or",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.or 0"
+  },
+  "cf61da1d-cb7f-4921-a88f-82a893443362": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "93e62947-a723-4437-884c-b0988c121cfd",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "fec1e76c-ff9f-48c8-aa70-38f562c6b609",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.wrap",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.wrap 0"
+  },
+  "d000d6e9-a472-4700-9914-35c114b20518": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6d4772d9-2815-444a-bb12-e8e5c33e6922",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.sampstoms",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen.sampstoms"
+  },
+  "d10d32fa-ae05-4ca8-9f52-f4b5b884854c": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "df6b21ce-8422-4477-9b5a-7ab2bd5aa805",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "d823e9ad-be82-49ae-ba3a-059f800018e0",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*  1"
+  },
+  "d1dc94b8-b25f-4100-8d6c-6091ab91559b": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "560758ed-b4d4-4dad-90c0-6b7c3c47d81e",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.mstosamps",
+   "path": "granulator-delay/writer",
+   "text": "zen.mstosamps"
+  },
+  "d1f0ae7a-8200-42f2-987c-e0668d447085": {
+   "args": [
+    "300",
+    "1",
+    "4",
+    "4"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "cb542a49-6124-442a-8603-3340abfbc60f",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "2ef56d95-44aa-4c8d-9e7e-01e4bcc4ec67",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "3ef456a6-e199-4ade-ba15-5b14dfd9285f",
+      "Output"
+     ]
+    ],
+    "4": [
+     [
+      "719d2e99-4f6d-4dd4-a5c2-bf1db02ff636",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.filter.biquad",
+   "path": "granulator-delay/reverb/reverb",
+   "text": "zen.filter.biquad 300 1 4 4"
+  },
+  "d2694655-fd13-4688-840f-67b32743ea8a": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "868e53b6-b8d5-4ba2-98ac-c80dddb6b3b7",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "b04e1c93-de69-4657-89dd-16581ff690b4",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*"
+  },
+  "d6b692ca-9a09-4efa-9d2c-963459f56fb1": {
+   "args": [
+    "0",
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "26c1c6de-df6c-4f2f-82f0-48657762bcb3",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.wrap",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.wrap 0 1"
+  },
+  "d77874d2-1fc0-4ac9-b870-2940ac3830dc": {
+   "args": [
+    ".8",
+    "1.0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "0d708600-5ac0-47e5-ac79-0531ecd30e37",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.switch .8 1.0"
+  },
+  "d823e9ad-be82-49ae-ba3a-059f800018e0": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3fe49aca-2216-4f50-b9b0-34c6fa8f7041",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "57dce8dd-ac22-4b07-9518-cc74abefc606",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*"
+  },
+  "d83bef11-b64a-42db-b220-b30088a99bc4": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "32b9c99c-ee90-4ef2-aab8-faf166588d42",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "6231a35b-8d9a-4d60-836b-034921bae964",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "bffe0018-0880-4106-b9f4-c0c40a8e4478",
+      "Output"
+     ]
+    ],
+    "3": [
+     [
+      "84ea384f-95f2-4d92-a65d-0cac56a38ef5",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.poke",
+   "path": "granulator-delay/writer/buffer-writer",
+   "text": "zen.poke "
+  },
+  "da351a06-426c-4402-9279-86b7aa5d0555": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "7d823302-fbdb-4b35-ae09-492985871597",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "2e5db0ac-f595-4340-9cb7-41c230414eb6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.triangle",
+   "path": "granulator-delay/grain-function/grain.window",
+   "text": "zen.triangle"
+  },
+  "da724d45-16b3-4ca8-b69f-9a3b4c292fe6": {
+   "args": [
+    "1000"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "d000d6e9-a472-4700-9914-35c114b20518",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen./",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen./ 1000"
+  },
+  "dabb4b8c-fd11-48b7-83ad-be6989629489": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "5110c5f5-ce97-433b-a5de-a67104e0244c",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "0522a262-3370-43b7-a959-56c7e37b8f83",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/allpass",
+   "text": "zen.* 1"
+  },
+  "db579b55-c1e4-4683-9ce9-4bc149663cf7": {
+   "args": [
+    "0",
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1b47f730-fbce-463c-9624-49c40c4dcec0",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "050b2782-bedb-43b7-a6ae-c11cc149dbc0",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "efe43cd9-75f9-4fe3-aa26-9032fcfb1f56",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.peek",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.peek 0 1"
+  },
+  "db9a00f6-d4c2-41c6-b77e-76acc583eac5": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "22f52a39-a49b-453f-a119-23dbf84e0a67",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.>",
+   "path": "granulator-delay/writer",
+   "text": "zen.> 0"
+  },
+  "dbd4ef09-1cd3-463a-9484-f69a26bc34e8": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1b1624e6-0a74-4dea-b66c-6a8c5747f75d",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "462d9405-ef57-4e59-a07a-5cb4c75ef8eb",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.+"
+  },
+  "dc2d51ff-ec39-4cf9-a5e5-13da4cc011b4": {
+   "args": [
+    "1.2"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "09382fa3-6bcb-411e-84d9-42c0598592e6",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "80c652ac-aabd-4ea2-8f80-af900f251ed6",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.* 1.2"
+  },
+  "dc6c1f08-7d91-4e9c-af2a-ace51f1c8bec": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "412edc31-b9d7-41ee-ac3a-1d328ccf10e0",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "4a1f7010-7b9e-4bc9-9f9b-be50abfe4a2e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer/writer-phase",
+   "text": "zen.*"
+  },
+  "dc9bd4c5-4162-4184-8d9a-4efd0df8e1bb": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1b47f730-fbce-463c-9624-49c40c4dcec0",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "46150893-469f-4fa6-b6d0-0abacb57604b",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "34314209-b1eb-4c6f-bbeb-b9c7ea8c80f3",
+      "Output"
+     ]
+    ],
+    "3": [
+     [
+      "703cdc67-ca2e-491f-aa2e-d7b89f2c5e7e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.poke",
+   "path": "granulator-delay/writer/buffer-writer",
+   "text": "zen.poke "
+  },
+  "dca1fb68-4c8c-4e1b-b394-247720004f63": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3c232ab6-94aa-46ec-8efa-518d959403fc",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "440dc31b-41cb-415c-abf4-af0bc5756e8e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.-"
+  },
+  "dcf6bc1b-b81f-4fab-a0bf-b9f6318c15ca": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "28b3343d-1b7a-42f6-b321-372b5a40a775",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.floor",
+   "path": "granulator-delay/writer/gate.trigger",
+   "text": "zen.floor"
+  },
+  "dd2d45a6-3762-49ec-b36a-da567b8b97d4": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8918fdc3-b565-420c-820c-6ed0e8e45449",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "10937358-aad5-49e3-b5bd-4292b8c6a5ca",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/allpass",
+   "text": "zen.+"
+  },
+  "dddc0212-0218-4eac-98b6-0b560bf5b4ea": {
+   "args": [
+    "0",
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "32b9c99c-ee90-4ef2-aab8-faf166588d42",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "cf61da1d-cb7f-4921-a88f-82a893443362",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "fec1e76c-ff9f-48c8-aa70-38f562c6b609",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.peek",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.peek 0 1"
+  },
+  "df6b21ce-8422-4477-9b5a-7ab2bd5aa805": {
+   "args": [
+    "-1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c127ff7b-b2de-4fc5-8996-b85d52eddd7b",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.* -1"
+  },
+  "dff24e54-f960-4b1e-89bf-ecaebef34a2a": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "cdbb8372-66ed-4a25-90c5-386034b8389c",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "a71d2b20-56b0-403c-9990-0aa9f4a634aa",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "ec58a5d0-f913-4d75-8028-8ffd184f8cca",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/grain-function/grain.window/go.unit.trapezoid",
+   "text": "zen.switch"
+  },
+  "e014244d-ae10-406b-b87e-534ca8d86fbe": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "44df64d2-ef9c-4c87-a75a-03e989f4c8f2",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "46f0123d-6e08-42c5-bb90-30978dad9a0c",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer",
+   "text": "zen.*"
+  },
+  "e13cb624-6824-4f83-93a7-35acad6899c6": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.input",
+   "path": "halftime",
+   "text": "zen.input 1"
+  },
+  "e22b9194-ef56-498e-a77f-75dfe1631690": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "5fca203a-6775-4e94-a897-c80be949dc32",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ca585d54-1b2c-4744-86bb-68767bd96101",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "9d749e05-daa5-4312-b903-38e7e507e448",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay",
+   "text": "zen.mix"
+  },
+  "e239c0cf-b827-4ec1-bedd-f71243cf4f7c": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "46139c2d-0d77-497d-ac68-9e3077265729",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "694b7859-6db7-4ab2-b553-36a5d04b985b",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function/grain.window/go.unit.trapezoid",
+   "text": "zen.*"
+  },
+  "e312acd4-3d85-40f3-86c1-f44a5c870801": {
+   "args": [],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.noise",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.noise"
+  },
+  "e33ecd33-2f6d-43bc-8f03-fd2a881b18f7": {
+   "args": [
+    ".3"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c75513ca-f176-4463-aa9f-63a5a78f431e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.* .3"
+  },
+  "e36f44bb-aeb0-42ee-9600-6fdd1326d895": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "49e88196-f5b1-49a8-8af8-7df6bc28f5f7",
+      "Output 2"
+     ]
+    ],
+    "1": [
+     [
+      "98debb76-46d3-445d-b956-6fcfe3390cff",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "06f8a895-5308-4c8b-8a82-97982320a36a",
+      "Output 2"
+     ]
+    ],
+    "3": [
+     [
+      "c79d6d6e-d453-4dc4-836d-88a1b8cb711f",
+      "Output 2"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay",
+   "text": "zen.+  0 0  "
+  },
+  "e47a6346-4f0d-42a6-a917-18187c4af1a1": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a9c30111-5f09-4587-b51e-b7e0cf05b316",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1b1f39ed-6486-4148-9dc1-8b74ce2eb4d7",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/allpass",
+   "text": "zen.+"
+  },
+  "e557c0c2-4735-419a-858d-3b3162dc48ed": {
+   "args": [
+    ".024200"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "615471ac-82eb-481d-8b0e-e844d3fb9c61",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function/pitch",
+   "text": "zen.* .024200"
+  },
+  "e5869198-12fa-412c-ad83-cbb6402660ca": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3b73ec65-1bed-4291-bf35-dec67d222bde",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/grain-function/grain-panning-spray",
+   "text": "zen.+ 1"
+  },
+  "e5973d9c-9506-4186-9f90-234be2e4fd55": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8ee9bff8-0919-4c6e-aa9d-d06449ee4f32",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "5f3d7d93-e46f-4bb5-865f-806e3b9fce95",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.-"
+  },
+  "e73968b6-bfdc-4799-9817-8a2a06ad05c4": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "316a3346-0b6f-4012-a647-a1e49fd84e3d",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "a2c12263-89d2-45d9-b5f0-773aaa3a2d8f",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.latchsync",
+   "text": "zen.switch 0 0"
+  },
+  "e795d56d-744a-4199-8e27-ae23a20337db": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "0357ed2c-dda1-4b5d-8661-d32674ee8636",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.*"
+  },
+  "e7e460cd-1b26-4f58-82b9-19036aac9755": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "7b649677-7d4a-4000-a46e-f56f0888813c",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1fef55b9-a416-476d-bbb9-a6c6d84eb873",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.round",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.round"
+  },
+  "e8bba5a9-edee-4ba8-8cfe-5fb25127cf8c": {
+   "args": [
+    "0.01"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ad4a080e-f9db-46f3-b113-1adc867ee607",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "cae07f14-374c-4f75-bfe9-2158abeea811",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.>",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.> 0.01"
+  },
+  "e8f40d62-9ce9-4ec0-8241-9907f5d2d19c": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "677ec8fe-da7f-40be-bc20-7afe69feefbb",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.abs",
+   "path": "granulator-delay/writer",
+   "text": "zen.abs"
+  },
+  "e98876fa-1e72-451c-baa5-7e23495ed79d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "e13cb624-6824-4f83-93a7-35acad6899c6",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "abe5d5f8-eb1e-45ff-8ac3-4dab30134fe1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay",
+   "text": "zen.+"
+  },
+  "e9fdd87c-ed4b-443f-b2b7-4964c155363c": {
+   "args": [
+    "8",
+    "safeXFade"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.argument 8 safeXFade"
+  },
+  "eba6278f-df11-4a5c-be74-4ad976d436cd": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "4f293dc9-d428-40e2-80a4-ace9270bf2d2",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "8808bec8-baed-412b-9c87-80ffaf004736",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/reverb/reverb",
+   "text": "zen.+ 0"
+  },
+  "ec58a5d0-f913-4d75-8028-8ffd184f8cca": {
+   "args": [
+    "0",
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "12e9e744-f091-4205-b5d6-a0032d0bc9a4",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.clamp",
+   "path": "granulator-delay/grain-function/grain.window/go.unit.trapezoid",
+   "text": "zen.clamp 0 1"
+  },
+  "ed523dfc-11e1-494f-8abc-81d71cb8d2a2": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "0d5d993c-8a0f-4dea-8cb5-978f95a7452b",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.dcblock",
+   "path": "granulator-delay",
+   "text": "zen.dcblock"
+  },
+  "edf66f56-9fc7-4c47-b7e9-d329dc1e1c1d": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "9d22923e-0c68-4fb2-95b4-abacc35023d9",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "1a83eb02-c864-46ac-85f9-28c098c78edd",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.* 1"
+  },
+  "ee126fea-a7b2-4699-8f41-be6876746897": {
+   "args": [
+    "0",
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "37e207bb-94bd-44e6-bcca-7ae33ef7e261",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.wrap",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.wrap 0 1"
+  },
+  "ee782ae8-d948-4273-bbae-ec7ad7a08eb4": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "613e8d37-d798-46ae-9d4c-c6c8ea9a98ca",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "97b8242e-78a8-4ea7-843f-138af60cbd55",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.+"
+  },
+  "eefd00dc-3e82-433a-a347-24ca1fcbc132": {
+   "args": [
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "1b47f730-fbce-463c-9624-49c40c4dcec0",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "1dcf2212-37cf-40da-8f38-d804cbbd8b08",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "efe43cd9-75f9-4fe3-aa26-9032fcfb1f56",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.peek",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.peek 0 0"
+  },
+  "ef81391b-a650-47f2-863a-c42376a6b28f": {
+   "args": [
+    "grain",
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "2": [
+     [
+      "3df6e3d9-c4f8-49e3-a2d2-49ca9249d854",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "099f0314-39a1-4934-a984-a34b3279c46e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.defun",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.defun grain 0 0 "
+  },
+  "efd839ef-3b96-47b6-aadf-706d56837fc0": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ab5e1d6f-b412-443a-b9ab-50ebc65e7b47",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "4cccc381-2977-48a1-9f21-10ecadd23892",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.-"
+  },
+  "efe43cd9-75f9-4fe3-aa26-9032fcfb1f56": {
+   "args": [
+    "5",
+    "crossBuffLength"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.argument 5 crossBuffLength"
+  },
+  "f0b39c3c-5e5c-4208-847c-daaaea991f12": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "289a7326-79c3-40b4-b56d-08a3d44352b5",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/writer/zen.clock",
+   "text": "zen.* 1"
+  },
+  "f0e35555-098b-4a18-b9ea-b38f8ffb21d9": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "3b73ec65-1bed-4291-bf35-dec67d222bde",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.!-",
+   "path": "granulator-delay/grain-function/grain-panning-spray",
+   "text": "zen.!-"
+  },
+  "f115f54d-b216-49d2-8511-42efc6572c10": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "28a69e54-e81e-4054-a1b6-46f63df71d60",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "89664d32-2c21-4960-99fc-875a000de5ae",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "12e50b81-3b70-4caf-aa44-8f9bb83968ff",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.mix",
+   "path": "granulator-delay",
+   "text": "zen.mix"
+  },
+  "f117632f-4da9-439d-b889-27bb17b61f94": {
+   "args": [
+    "1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "36fb0086-ab52-4ed8-a089-fd1ac0969546",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "bb023350-c1f7-4ed1-ac27-0772c185d9a9",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*  1"
+  },
+  "f1862002-ba22-4ea5-af32-2a21b3c754c5": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "d04d7520-a2fc-4aa1-b7d1-f2067887ccb9",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "ade2b12e-30e1-48f9-a140-549cefc5afbd",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.*"
+  },
+  "f27efd08-ddf7-4f08-b912-9f32c4894d8c": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "7d823302-fbdb-4b35-ae09-492985871597",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.rampToTrig",
+   "path": "granulator-delay/grain-function/grain.window",
+   "text": "zen.rampToTrig"
+  },
+  "f44a8bba-ede9-499e-a99c-ce417e525b2e": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "2796c889-4755-4929-837f-983bc7030151",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "df2463fe-ebbf-4cb3-9482-201174a888e1",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.-",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.-"
+  },
+  "f58d783c-7325-4a6a-a20b-cdfd3bc27078": {
+   "args": [
+    ".5"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "c47ef571-aac4-4261-bf04-d85bb08416d9",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb",
+   "text": "zen.* .5"
+  },
+  "f6c6b647-6f73-4911-acba-2d1985f298f1": {
+   "args": [
+    "1",
+    "i"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/grain-function/delay",
+   "text": "zen.argument 1 i"
+  },
+  "f6d5c798-eb2e-4e45-9ec7-ee948eae6a1a": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "b506a31e-535e-4aae-bb25-9c0f8823c1fe",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "ade2b12e-30e1-48f9-a140-549cefc5afbd",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.* "
+  },
+  "f6f0547d-9b37-4b0b-aeda-00ba85d4f3e7": {
+   "args": [
+    "-1"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "26ecc584-abe5-4183-a044-c7095f9a2d63",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.* -1"
+  },
+  "f779f747-d7f8-409f-8980-0c2d77dd335d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "7433b593-fe49-4e3d-81d9-599f2df3241d",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "dc9bd4c5-4162-4184-8d9a-4efd0df8e1bb",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.seq",
+   "path": "granulator-delay/writer/buffer-writer",
+   "text": "zen.seq"
+  },
+  "f8915097-41f8-41b4-96e1-7e7cb7f895c1": {
+   "args": [
+    "30",
+    "100"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "13f9c8cf-1f5c-44b1-ba23-5cd5052f69f9",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.filter.vactrol",
+   "path": "granulator-delay/writer",
+   "text": "zen.filter.vactrol 30 100"
+  },
+  "f97c22bb-bd76-46a2-b8db-77eea06b33b1": {
+   "args": [
+    "100",
+    "500"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "a6aa4631-7e10-4f32-b327-aa83a4f02167",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.filter.vactrol",
+   "path": "granulator-delay/writer",
+   "text": "zen.filter.vactrol 100 500"
+  },
+  "f9fa7114-d505-45c4-a766-6fe694a19204": {
+   "args": [
+    ".99"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "5525ce83-a615-410f-8d6a-c775d6910151",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay/writer",
+   "text": "zen.filter.onepole .99"
+  },
+  "fa719806-2f69-4117-9b4b-a8313b360752": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "94786bf7-d832-4fc8-86ed-e6841af8b4a1",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "ad516137-a6d3-4c17-8679-333c72f647a0",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.filter.onepole",
+   "path": "granulator-delay/reverb/reverb/fbcf",
+   "text": "zen.filter.onepole"
+  },
+  "fb70fbb4-632e-4492-81a0-5eab10064d63": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "57fe5781-ebad-4d0d-9613-cdf809782d93",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.nth",
+   "path": "granulator-delay/reverb",
+   "text": "zen.nth 0"
+  },
+  "fbaf6afe-b3c3-446a-99ae-97c2f021d420": {
+   "args": [
+    "0",
+    "1",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "ef81391b-a650-47f2-863a-c42376a6b28f",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "6ae14576-d103-40e3-bf0b-65fe407065a4",
+      "Output 1"
+     ]
+    ],
+    "3": [
+     [
+      "4a1f7010-7b9e-4bc9-9f9b-be50abfe4a2e",
+      "Output 1"
+     ]
+    ],
+    "4": [
+     [
+      "97a76676-840b-4142-9c38-cc48dfa3a353",
+      "Output 1"
+     ]
+    ],
+    "5": [
+     [
+      "6d4772d9-2815-444a-bb12-e8e5c33e6922",
+      "Output 1"
+     ]
+    ],
+    "6": [
+     [
+      "67d20632-2bba-47c7-a508-709ece909e3d",
+      "Output 1"
+     ]
+    ],
+    "7": [
+     [
+      "c279066c-cacb-432e-8b86-8e7b6b873033",
+      "start click"
+     ]
+    ],
+    "8": [
+     [
+      "6823ff2a-7163-48e6-9680-14b7ae892f13",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.call",
+   "path": "granulator-delay",
+   "text": "zen.call 0 1 0 0 0  0 0 0"
+  },
+  "fc2bc587-165e-4a15-accf-e19306b7cbb2": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "6e03519f-c635-4b14-9721-ec5de54fa7ad",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.rampToTrig",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.rampToTrig"
+  },
+  "fce65dbe-273c-4d3c-9080-26177649946a": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "259bb1ef-3774-44e7-b407-1f86cc29f8da",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "3bcbd156-e660-46ea-9cf3-0c4f5c40c37e",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.latchsync",
+   "text": "zen.switch 0"
+  },
+  "fd426ebc-e857-4c0f-a0d5-29357d149ba2": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "8231424e-b5e8-46f9-8d1e-917ad23d24f4",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "b6107755-7a0a-4293-b4d7-45911946cfaf",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.seq",
+   "path": "granulator-delay/writer",
+   "text": "zen.seq"
+  },
+  "fd6e8984-5d23-4901-8156-13c413b6854a": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "35180612-1242-47a0-bbd9-11f70125ac68",
+      "Output"
+     ]
+    ],
+    "1": [
+     [
+      "fb59428b-02a1-40e4-b44f-1976452760f0",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/reverb/reverb/allpasses/allpass",
+   "text": "zen.*"
+  },
+  "fdfe59c3-b348-48e9-b09b-4d9ad63cd50d": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "2796c889-4755-4929-837f-983bc7030151",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "df2463fe-ebbf-4cb3-9482-201174a888e1",
+      "Output"
+     ]
+    ]
+   },
+   "op": "zen.+",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div",
+   "text": "zen.+"
+  },
+  "fe7f0527-d640-4d4a-9016-c16b3152afea": {
+   "args": [],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.bpmToRate",
+   "path": "granulator-delay/writer",
+   "text": "zen.bpmToRate"
+  },
+  "fea99dee-e445-4007-87c8-80fc1cd8923e": {
+   "args": [
+    "0"
+   ],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "0c8a983d-5e7d-4d51-b562-a3f07577c6aa",
+      "Output 1"
+     ]
+    ],
+    "2": [
+     [
+      "1549c4cc-beac-41be-ad57-835c3fda2a50",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.switch",
+   "path": "granulator-delay/writer/zen.clock/go.ramp.div/go.latchsync",
+   "text": "zen.switch 0"
+  },
+  "fec1e76c-ff9f-48c8-aa70-38f562c6b609": {
+   "args": [
+    "3",
+    "len"
+   ],
+   "attrs": {},
+   "inputs": {},
+   "op": "zen.argument",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.argument 3 len"
+  },
+  "fffaf15b-cf3d-4cca-bbed-ac1851ff316c": {
+   "args": [],
+   "attrs": {},
+   "inputs": {
+    "0": [
+     [
+      "9db8860d-603e-4a44-b592-bb7599f27c8d",
+      "Output 1"
+     ]
+    ],
+    "1": [
+     [
+      "f6c6b647-6f73-4911-acba-2d1985f298f1",
+      "Output 1"
+     ]
+    ]
+   },
+   "op": "zen.*",
+   "path": "granulator-delay/grain-function",
+   "text": "zen.*"
+  }
+ },
+ "source": "QmRpHtqrpJEjuZXG57iayfHYkpkCYP6HgKGPcUHXiPW265"
+}
