@@ -309,17 +309,17 @@
 (def option-chip (self c i)
   (let ((o (if (< i (len c.options)) (nth c.options i) nil))
         (song (if o (play/song-of self o.song) nil))
-        (on (if (= i 0) (= c.active :base) (and (= c.active :alt) (= c.alt i)))))
+        (on (and o (if (= i 0) (= c.active :base) (and (= c.active :alt) (= c.alt i))))))
     (box :key (str "spores-chip-" c.card "-" i)
       :debug-name (str "spores-chip-" (ss/card-label c.card) "-" i)
-      :width :fill :height 1.55 :corner-radius 5 :padding 0.15
+      :width :fill :height 1.2 :corner-radius 5 :padding 0.1
       :background-color (if on (card-tint c.card 0.28) (rgba 1 1 1 0.035))
       :border-width (if on 1 0) :border-color (card-color c.card)
       :on-click |x y r| (play/choose-option! self c.card i)
       (if o
         (h-stack :gap 0.25 :align :center :width :fill
-          (box :width 2.6 :height 1.1 :corner-radius 3 :background-color (rgba 0 0 0 0.35)
-            (card-wave self c 1.1 :thumb true :hash (first o.stems)))
+          (box :width 2.6 :height 0.95 :corner-radius 3 :background-color (rgba 0 0 0 0.35)
+            (card-wave self c 0.95 :thumb true :hash (first o.stems)))
           (text (substring (ss/song-label song) 0 (min 11 (len (ss/song-label song)))) 7.2
                 (if on ink ink-dim) :width 6.6)
           (when (= o.borrowed true) (text "↺" 7 ink-faint :width 1)))
@@ -368,24 +368,24 @@
         (pressed (= self.pressed-card card)))
     (box :key (str "spores-card-" card)
       :debug-name (str "spores-card-" (ss/card-label card))
-      :width 25 :height 15.5 :padding 0.5 :corner-radius 12
+      :width 25 :height 12.6 :padding 0.45 :corner-radius 12
       :background-color panel
       :border-width (if (or open pressed) 1 0)
       :border-color (if (or open pressed) (card-color card) :transparent)
       (v-stack :gap 0.35 :width :fill :height :fill
         (card-title-row self c)
-        (box :width :fill :height 3.4 :corner-radius 6 :background-color (rgba 0 0 0 0.35) :padding 0.1
-          (card-wave self c 3.2))
+        (box :width :fill :height 2.6 :corner-radius 6 :background-color (rgba 0 0 0 0.35) :padding 0.1
+          (card-wave self c 2.4))
         (h-stack :gap 0.3 :align :center :width :fill
           (warp-pills self c)
           (box :flex 1)
           (text (section-text self c) 7.5 (card-color card) :width 6.5))
         (h-stack :gap 0.4 :width :fill :flex 1
-          (v-stack :gap 0.22 :flex 1 :width :fill
+          (v-stack :gap 0.15 :flex 1 :width :fill
             (text (song-title-of self c) 8 ink :width 16)
             (option-chip self c 0) (option-chip self c 1)
             (option-chip self c 2) (option-chip self c 3))
-          (fader self c 7.4))))))
+          (fader self c 5.8))))))
 
 ;; ── The expanded card ─────────────────────────────────────────────────────
 
@@ -393,7 +393,7 @@
   (let ((secs (play/slot-sections self c c.active))
         (cur (shown-section self c)))
     (h-stack :gap 0.2 :width :fill
-      (each secs (str "spores-secs-" c.card)
+      (each secs
         |s| (pill (str (+ s.n 1) " " s.label) (and cur (= cur.n s.n)) (card-color c.card)
                   |e| (play/set-section! self c.card s.n) :width 6.2
                   :debug (str "spores-section-" s.n))))))
@@ -439,7 +439,7 @@
 
 (def quadrant-label (self n name)
   (let ((a (ss/curved-amount n (nth (ss/quadrant-amounts self.orb-x self.orb-y) (- n 1)))))
-    (v-stack :gap 0.05 :width 9
+    (v-stack :gap 0.05 :width 9 :height 2
       (text name 8.5 (if (> a 0.01) orb-green ink-faint) :width 9)
       (text (if (> a 0.01) (str (round (* 100 a)) "%") "") 7.5 ink-dim :width 6))))
 
@@ -452,22 +452,27 @@
     ((= self.pin 1) "locked · release Shift to unlock")
     (else "drag the orb · Shift locks a quadrant")))
 
+(def quadrant-column (self top top-name bottom bottom-name)
+  (v-stack :width 9 :padding 0.4
+    (quadrant-label self top top-name)
+    (box :height 5)
+    (quadrant-label self bottom bottom-name)))
+
 (def orb-stage (self)
-  (box :key "spores-orb-stage" :width :fill :flex 1 :height :fill :overlay true
-    (alez.spore.orb/spore-orb :key (str "spores-orb-" self.id) :debug-name "spores-orb"
-      :width :fill :height :fill
-      :orb-x #'self.orb-x :orb-y #'self.orb-y
-      :press-x #'self.press-x :press-y #'self.press-y :press #'self.press
-      :pin-x #'self.pin-x :pin-y #'self.pin-y :pin #'self.pin
-      :on-pointer |p| (spore/spore-pointer self p))
-    (v-stack :width :fill :height :fill :padding 0.8
-      (h-stack :width :fill
-        (quadrant-label self 4 "Gate") (box :flex 1) (quadrant-label self 1 "Throw"))
+  (v-stack :key "spores-orb-stage" :width :fill :flex 1 :gap 0.1
+    (h-stack :width :fill :flex 1 :v-align :center :align :center
+      (quadrant-column self 4 "Gate" 3 "Halftime")
+      (alez.spore.orb/spore-orb :key (str "spores-orb-" self.id) :debug-name "spores-orb"
+        :width :fill :height 8 :flex 1
+        :orb-x #'self.orb-x :orb-y #'self.orb-y
+        :press-x #'self.press-x :press-y #'self.press-y :press #'self.press
+        :pin-x #'self.pin-x :pin-y #'self.pin-y :pin #'self.pin
+        :on-pointer |p| (spore/spore-pointer self p))
+      (quadrant-column self 1 "Throw" 2 "Filter"))
+    (h-stack :width :fill :height 1.1
       (box :flex 1)
-      (h-stack :width :fill
-        (quadrant-label self 3 "Halftime") (box :flex 1) (quadrant-label self 2 "Filter")))
-    (box :width :fill :height :fill :h-align :center :v-align :end :padding 0.4
-      (text (mode-hint self) 8.5 ink-dim :width 34 :key "spores-hint"))))
+      (text (mode-hint self) 8.5 ink-dim :width 34)
+      (box :flex 1))))
 
 ;; ── Header ────────────────────────────────────────────────────────────────
 
@@ -480,6 +485,12 @@
       (text "Spores" 11 ink :width 5)
       (text (if base (ss/song-label base) "add songs from the sidebar") 8.5 ink-dim :width 22)
       (box :flex 1)
+      (when base
+        (h-stack :gap 0.3 :align :center
+          (text "tape" 7.5 ink-faint :width 2.6)
+          (hslider :debug-name "spores-tape-speed" :width 9 :height 1
+            :value (- 1 (play/tape-of self)) :min 0 :max 1 :fill orb-green
+            :on-change |v| (play/set-tape-speed! self (- 1 v)))))
       (when base (text (str transport.bpm " BPM") 8.5 ink :width 6))
       (when base (text (ss/key-label base.key) 8.5 ink-dim :width 4))
       (when (not (rig/rig-ready? self))
@@ -499,7 +510,7 @@
       (v-stack :gap 0.6 :width :fill :height :fill
         (header self)
         (orb-stage self)
-        (h-stack :gap 0.8 :width :fill :h-align :center :height 15.5 :shrink 0
+        (h-stack :gap 0.8 :width :fill :h-align :center :height 12.6 :shrink 0
           (box :flex 1)
           (stem-card self :rhythm) (stem-card self :vocals) (stem-card self :synths)
           (box :flex 1))
@@ -563,11 +574,11 @@
         (if (empty? songs)
           (text "double-click a song to start" 7.5 ink-faint :width 16)
           (v-stack :gap 0.1 :width :fill
-            (each (range (len songs)) "spores-session-rows" |i| (session-row self i (nth songs i)))))
+            (each (range (len songs)) |i| (session-row self i (nth songs i)))))
         (when (not (empty? jobs))
           (v-stack :gap 0.1 :width :fill
             (text "Splitting" 8 ink-dim :width 8)
-            (each jobs "spores-jobs" |j| (job-row j))))
+            (each jobs |j| (job-row j))))
         (h-stack :gap 0.3 :align :center :width :fill
           (text "Songs" 9 ink :width 5)
           (box :flex 1)
@@ -580,7 +591,7 @@
             :on-change |v| (set! self.query v)))
         (scroll :width :fill :flex 1
           (v-stack :gap 0.2 :width :fill
-            (each (library self) "spores-lib-rows" |s| (song-row self s))))))))
+            (each (library self) |s| (song-row self s))))))))
 
 ;; ── Tab icon: three cards under an orb ────────────────────────────────────
 

@@ -194,10 +194,112 @@ fn the_keymap_presses_cards_and_the_orb_drives_the_quadrant_macros_with_their_cu
         h.app.macro_engine.macros().iter().find(|m| m.key.as_deref() == Some(key.as_str())).unwrap().value
     };
     let (x, y) = (-0.2 * 0.4706, -0.2 * 0.4706);
-    let k = 3.24 / 0.29;
+    let k = 2f64.sqrt() / 0.26;
     let expected = ((x * k * y * k) as f32).abs().min(1.0).sqrt();
     assert!((value(&h, 3) - expected).abs() < 1e-3, "fx-3 {} vs {expected}", value(&h, 3));
     assert_eq!(value(&h, 1), 0.0);
     assert_eq!(value(&h, 2), 0.0);
     assert_eq!(value(&h, 4), 0.0);
+}
+
+/// Two analysed songs stand in for the library: "aaa" (120 BPM, C major)
+/// and "bbb" (60 BPM, D major: folds to 120, two semitones down to match).
+/// Every retarget is recorded instead of reaching the audio thread.
+fn stub_library(h: &mut Harness) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+    let doc = |key: &str| {
+        format!(
+            "(dict :bpm {{bpm}} :key (dict :value \"{key}\") :sample-rate 1000 :duration-frames 40000
+                   :downbeats (list 0 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30 32 34 36 38)
+                   :segments (list (dict :start 0 :end 10 :label \"intro\") (dict :start 10 :end 20 :label \"verse\")
+                                   (dict :start 20 :end 30 :label \"chorus\") (dict :start 30 :end 40 :label \"outro\"))
+                   :loudness (dict :vocals (list -30 -20 -8 -25) :drums (list -12 -10 -9 -11)
+                                   :bass (list -14 -12 -10 -13) :other (list -16 -15 -12 -18)))"
+        )
+    };
+    let a = h.eval(&doc("C major").replace("{bpm}", "120"));
+    let b = h.eval(&doc("D major").replace("{bpm}", "60"));
+    let stems = |song: &str| {
+        format!("(list (list \"vocals\" \"{song}-v\") (list \"drums\" \"{song}-d\") (list \"bass\" \"{song}-b\") (list \"other\" \"{song}-o\"))")
+    };
+    let stems_a = h.eval(&stems("aaa"));
+    let stems_b = h.eval(&stems("bbb"));
+    let runtime = h.editor.runtime_mut();
+    runtime.register_native("song-analysis", move |args, _ctx| {
+        Ok(match args.first() {
+            Some(Value::String(s)) if s == "aaa" => a.clone(),
+            Some(Value::String(s)) if s == "bbb" => b.clone(),
+            _ => Value::Nil,
+        })
+    });
+    runtime.register_native("song-stems", move |args, _ctx| {
+        Ok(match args.first() {
+            Some(Value::String(s)) if s == "aaa" => stems_a.clone(),
+            Some(Value::String(s)) if s == "bbb" => stems_b.clone(),
+            _ => Value::List(vec![]),
+        })
+    });
+    runtime.register_native("seq-sample-waveform", |_args, _ctx| Ok(Value::Bool(false)));
+    let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = calls.clone();
+    runtime.register_native("sampler-retarget", move |args, _ctx| {
+        log.borrow_mut().push(format!("{args:?}"));
+        Ok(Value::Number(1.0))
+    });
+    calls
+}
+
+fn gain_db(h: &Harness, id: u64, k: usize) -> f32 {
+    let key = format!("spores/{id}/gain-{k}");
+    let m = h.app.macro_engine.macros().iter().find(|m| m.key.as_deref() == Some(key.as_str())).unwrap();
+    m.value * 70.0 - 70.0
+}
+
+#[test]
+fn songs_give_cards_options_and_a_swap_crossfades_to_the_matched_alt_stem() {
+    let mut h = distro();
+    let (id, _buffer) = create_spores(&mut h);
+    run_until(&mut h, 240, |h| stage(h, id) == 5.0);
+    let calls = stub_library(&mut h);
+
+    h.eval(&format!(
+        "(let ((s (instance-ref {id}))) (do (alez.spores.play/add-song! s \"aaa\" \"Song A\") (alez.spores.play/add-song! s \"bbb\" \"Song B\")))"
+    ));
+    render(&mut h);
+    let options = eval_str(
+        &mut h,
+        &format!("(let ((s (instance-ref {id})) (c (alez.spores.play/card-of s :vocals))) (str (map |o| (list o.song o.stems) c.options) \" bpm \" (map |x| x.bpm (get s.session :songs))))"),
+    );
+    assert_eq!(options, "((0 (\"aaa-v\")) (1 (\"bbb-v\"))) bpm (120 120)");
+    assert_eq!(eval_str(&mut h, "(let ((tr eseq.kinds/transport)) (str tr.bpm))"), "120", "the base song sets the tempo");
+
+    // Start: every slot retargets from its section.
+    h.eval("(seq-set-playing true)");
+    render(&mut h);
+    calls.borrow_mut().clear();
+    run_until(&mut h, 3, |_| false);
+    let started = calls.borrow().clone();
+    assert!(started.iter().any(|c| c.contains("aaa-v")), "{started:?}");
+    assert!(!started.iter().any(|c| c.contains("bbb")), "no alt chosen yet: {started:?}");
+
+    // Option 2 on the vocals card: the alt slot (Vocals B) takes Song B's
+    // vocals at its loudest section (chorus, 20 s → downbeat 20) on the bar.
+    calls.borrow_mut().clear();
+    h.eval(&format!("(alez.spores.play/choose-option! (instance-ref {id}) :vocals 1)"));
+    render(&mut h);
+    let swap = calls.borrow().clone();
+    let alt = swap.iter().find(|c| c.contains("bbb-v")).unwrap_or_else(|| panic!("{swap:?}"));
+    assert!(alt.contains(":start, 20000,"), "starts at the chorus downbeat: {alt}");
+    assert!(alt.contains(":quantize, :bar"), "quantized to the bar: {alt}");
+    // Vocals A (track 4) silent, Vocals B (5) at 1.02 × the LUFS trim
+    // (base -8 vs chorus -8: unity, ×0.9 for vocals).
+    assert!(gain_db(&h, id, 4) <= -69.9, "{}", gain_db(&h, id, 4));
+    let expected = 20.0 * (1.02f32 * 0.9).log10();
+    assert!((gain_db(&h, id, 5) - expected).abs() < 0.05, "{} vs {expected}", gain_db(&h, id, 5));
+
+    // Song B is two semitones above C: its stems play two semitones down.
+    let speed = eval_str(
+        &mut h,
+        &format!("(let ((t (alez.spores.rig/rig-track (instance-ref {id}) 5)) (d (first t.devices)) (p (eseq.kinds/device-param d \"speed\"))) (str p.base))"),
+    );
+    assert!(speed.starts_with("0.89"), "{speed}");
 }

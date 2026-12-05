@@ -300,10 +300,11 @@
 
 ;; Orb position (spore units, ±0.26) to the four quadrant amounts, ordered
 ;; Q1 up-right (throw), Q2 down-right (filter / reverse), Q3 down-left
-;; (halftime), Q4 up-left (gate / stutter): |x|·|y| of the position scaled
-;; by 3.24/0.29 so full reach on the diagonal is ≈0.88 as in the original,
-;; only the occupied quadrant non-zero.
-(def orb-scale (/ 3.24 0.29))
+;; (halftime), Q4 up-left (gate / stutter): |x|·|y| of the position, only
+;; the occupied quadrant non-zero. The original (×3.24 on a ±0.29 orb)
+;; topped out at 0.44 on the diagonal; here each axis is scaled so full
+;; reach on the diagonal is 1, since the macros map onto whole ranges.
+(def orb-scale (/ (sqrt 2) 0.26))
 
 (def quadrant-amounts (x y)
   (let ((ax (* (abs x) orb-scale)) (ay (* (abs y) orb-scale))

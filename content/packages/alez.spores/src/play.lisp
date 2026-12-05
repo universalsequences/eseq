@@ -30,7 +30,7 @@
 (export empty-session song-of card-of card-index slot-song slot-option slot-sections
         slot-section slot-trim song-doc
         add-song! remove-song! set-base! choose-option! shuffle! set-section! step-section!
-        toggle-loop! set-loop! set-warp! set-transpose! set-fader! set-xfade! set-quantize! toggle-mute!
+        set-tape-speed! tape-of toggle-loop! set-loop! set-warp! set-transpose! set-fader! set-xfade! set-quantize! toggle-mute!
         start-all! apply-gains! on-play-edge! slot-position playing-section tick-sections!
         analysis-cache load-song)
 
@@ -150,7 +150,7 @@
         (start-s (cond (lp (nth lp 0)) (sec sec.downbeat) (else (nth span 0))))
         (loop-start (if lp (nth lp 0) (nth span 0)))
         (loop-len (if lp (nth lp 1) (- (nth span 1) (nth span 0))))
-        (bpm (* song.bpm (ss/warp-ratio c.warp)))
+        (bpm (if song (* song.bpm (ss/warp-ratio c.warp)) 120))
         (quant (if q q (if c.quantize :bar :beat))))
     (when (and o song transport.playing (> loop-len 0))
       (for-each |k| (let ((ti (rig/slot-track c.card slot k))
@@ -173,8 +173,12 @@
         (auto (if (and song base (not (= song.hash base.hash))) (ss/transpose-diff base.key song.key) 0)))
     (+ c.transpose auto)))
 
+(def tape-of (self) (let ((t (get (session-of self) :tape))) (if (number? t) t 0)))
+
 (def apply-pitch! (self c)
-  (for-each |slot| (let ((speed (pow 2 (/ (slot-semitones self c slot) 12))))
+  (for-each |slot| (let ((speed (pow 2 (/ (+ (slot-semitones self c slot)
+                                             (/ (ss/tape-speed-detune (tape-of self)) 100))
+                                          12))))
                      (for-each |k| (let ((t (rig/rig-track self (rig/slot-track c.card slot k))))
                                      (when t (rig/set-param! (first t.devices) "speed" speed)))
                                (if (= c.card :rhythm) (list 0 1) (list 0))))
@@ -404,6 +408,17 @@
         (refresh-card! self (merge c2 :alt-sec (default-sec self c2 :alt -1) :xfade v :active active) nil))
       (let ((c2 (merge c :xfade v :active active)))
         (do (put-card! self c2) (apply-gains! self c2))))))
+
+;; Tape speed s (0 normal … 1 full slow-down, spec §1.3): the project
+;; tempo drops to bpm/3 + (2/3)·bpm·(1−s) and every stem detunes −2000·s
+;; cents, like a tape machine winding down. The tempo is whole BPM, so it
+;; moves in steps; the detune is continuous.
+(def set-tape-speed! (self s)
+  (let ((v (clamp s 0 1))
+        (base (song-of self (get (session-of self) :base))))
+    (do (set! self.session (merge (session-of self) :tape v))
+        (when base (set-project-bpm! (ss/tape-speed-bpm base.native-bpm v)))
+        (for-each |card| (apply-pitch! self (card-of self card)) ss/cards))))
 
 (def set-quantize! (self card on)
   (put-card! self (merge (card-of self card) :quantize on)))
