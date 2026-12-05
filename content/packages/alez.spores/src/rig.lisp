@@ -385,9 +385,13 @@
     (cond
       ((= stage 5) false)
       ;; A reopened project: the rig is there once the host publishes it.
+      ;; Its macro ranges are brought up to the current spec (a range the
+      ;; package has since changed), sending only what differs.
       ((= stage 0)
        (if (tracks-ready? self)
-         (do (set! self.rig-stage 5) false)
+         (do (when (all-mapped? self) (set-ranges! self))
+             (set! self.rig-stage 5)
+             false)
          (do (set! self.rig-wait (+ self.rig-wait 1)) (< self.rig-wait 120))))
       ((and (= stage 1) (tracks-ready? self) (macros-ready? self))
        (do (group-and-insert! self) (set! self.rig-stage 2) (set! self.rig-wait 0) true))
