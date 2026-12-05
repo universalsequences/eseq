@@ -620,7 +620,21 @@
         (button "÷2" :key "audio-clip-warp-half" :width 4.6 :height 1.05 :font-size 10
           :on-click (lambda (e) (set-clip-bpm! c (* c.sample-bpm 0.5))))
         (button "×2" :key "audio-clip-warp-double" :width 4.6 :height 1.05 :font-size 10
-          :on-click (lambda (e) (set-clip-bpm! c (* c.sample-bpm 2.0))))))))
+          :on-click (lambda (e) (set-clip-bpm! c (* c.sample-bpm 2.0)))))
+      ;; Beats mode's grain (1/32 … 1 bar, transients), segment fill and
+      ;; transient decay, as an arrangement region's.
+      (when (and (= c.warp-mode "beats") (number? c.warp-preserve))
+        (h-stack :width :fill :gap 0.35
+          (button (warp-preserve-label c.warp-preserve) :key "audio-clip-warp-preserve"
+            :width 9.6 :height 1.05 :font-size 10
+            :on-click (lambda (e) (audio-clip-set! c.track c.id :preserve (next-warp-preserve c.warp-preserve))))
+          (button (warp-fill-label (if (number? c.warp-fill) c.warp-fill 0)) :key "audio-clip-warp-fill"
+            :width 8.8 :height 1.05 :font-size 10
+            :on-click (lambda (e) (audio-clip-set! c.track c.id :fill (next-warp-fill c.warp-fill))))
+          (number-picker :key "audio-clip-warp-decay"
+            :width 7.8 :height 1.05 :font-size 10
+            :value (* (if (number? c.warp-decay) c.warp-decay 0) 100.0) :min 0 :max 100 :decimals 0 :unit "%"
+            :on-change (lambda (v) (audio-clip-set! c.track c.id :decay (/ v 100.0)))))))))
 
 (def session-audio-section (c)
   (v-stack :key "audio-clip-audio" :width 12.8 :gap 0.3
@@ -674,7 +688,7 @@
           :view-start (clip-view-start c)
           :view-duration (clip-view-duration c)
           :cursor-time (if (= audio-clip.view-clip c.id) audio-clip.cursor 0)
-          :playhead-time (if c.playing #'t.session-position nil)
+          :playhead-time (if c.playing t.session-position nil)
           :slices (if c.looping
                     (list (if audio-clip.start-pending audio-clip.start-pending c.start))
                     (list))

@@ -10,7 +10,7 @@
 //! - `(audio-clip-ensure track source :name s)` -> the track's clip of
 //!   `source`, created when it has none
 //! - `(audio-clip-set! track clip :start f :loop (start end) :looping b
-//!   :sample-bpm b :warp :beats|:repitch|:off :anchor f :transpose st
+//!   :sample-bpm b :warp :beats|:repitch|:off :preserve n :fill n :decay f :anchor f :transpose st
 //!   :gain-db db :name s :scene n|nil)`
 //! - `(audio-clip-delete! track clip)`, `(audio-clips track)` (each
 //!   clip's stored settings; an `audio-clip-set!` reads back at once)
@@ -47,7 +47,9 @@ pub(super) const COMMANDS: &[&str] = &[
 
 /// The `audio-clip-set!` keys a playing voice hears: an edit with any of
 /// them relaunches the clip in place when it plays.
-const SOUND_KEYS: &[&str] = &["start", "loop", "looping", "sample-bpm", "anchor", "warp", "transpose", "gain-db"];
+const SOUND_KEYS: &[&str] = &[
+    "start", "loop", "looping", "sample-bpm", "anchor", "warp", "preserve", "fill", "decay", "transpose", "gain-db",
+];
 
 type Map = HashMap<String, Rc<RefCell<Value>>>;
 
@@ -124,6 +126,18 @@ fn edit_fields(map: &Map, edit: &mut AudioClip) {
         Some("repitch" | "re-pitch") => (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::Repitch),
         _ => {}
     }
+    // Beats mode's grain (the warp grid: 1/32 … 1 bar, transients), how a
+    // segment fills its gap (off, loop, ping-pong) and its transient decay,
+    // as an audio region's.
+    if let Some(preserve) = map_number(map, "preserve") {
+        edit.warp.preserve = (preserve.round() as i32).clamp(0, sequencer::instruments::warp_grid::PRESERVE_TRANSIENTS);
+    }
+    if let Some(fill) = map_number(map, "fill") {
+        edit.warp.fill = (fill.round() as i32).clamp(0, sequencer::instruments::beats_warp::FILL_PINGPONG);
+    }
+    if let Some(decay) = map_number(map, "decay") {
+        edit.warp.decay = decay.clamp(0.0, 1.0) as f32;
+    }
     if let Some(transpose) = map_number(map, "transpose") {
         edit.transpose = transpose.clamp(-48.0, 48.0) as f32;
     }
@@ -146,6 +160,9 @@ fn clip_value(clip: &AudioClip) -> Value {
     map.insert("sample-bpm".into(), cell(bpm.map_or(Value::Nil, |bpm| Value::Number(f64::from(bpm)))));
     let warp = if clip.warp.enabled { clip.warp.mode.name() } else { "off" };
     map.insert("warp".into(), cell(Value::String(warp.into())));
+    map.insert("preserve".into(), num(f64::from(clip.warp.preserve)));
+    map.insert("fill".into(), num(f64::from(clip.warp.fill)));
+    map.insert("decay".into(), num(f64::from(clip.warp.decay)));
     map.insert("transpose".into(), num(f64::from(clip.transpose)));
     map.insert("gain-db".into(), num(f64::from(clip.gain_db)));
     map.insert("start".into(), num(clip.start_frame as f64));

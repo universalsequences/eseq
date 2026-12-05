@@ -18,7 +18,7 @@
         warp-ladder warp-for-y warp-label warp-ratio
         xfade-gains tape-speed-bpm tape-speed-detune
         quadrant-amounts fx-curves curved-amount
-        song-label key-label list-max num-or)
+        song-label role-label key-label list-max num-or)
 
 ;; ── Cards ─────────────────────────────────────────────────────────────────
 

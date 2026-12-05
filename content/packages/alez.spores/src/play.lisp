@@ -193,6 +193,9 @@
                           (hash (if (< k (len o.stems)) (nth o.stems k) nil)))
                       (when (and t hash)
                         (let ((clip (audio-clip-ensure t.index hash))
+                              (named (name-clip! t.index clip
+                                       (str (ss/song-label song) " · "
+                                            (ss/role-label (if (< k (len o.roles)) (nth o.roles k) o.type)))))
                               (bpm (stem-bpm! t.index clip song.bpm))
                               (start (round (* start-s sr)))
                               (lo (round (* loop-start sr)))
@@ -436,6 +439,13 @@
   (let ((hit (first (filter |x| (= x.id clip) (audio-clips ti))))
         (b (if hit (get hit :sample-bpm) nil)))
     (if (number? b) b nil)))
+
+;; A stem's clip is named after its song and role ("Accordion · Vocals"),
+;; for the Clip View and the mixer, when it has no name yet.
+(def name-clip! (ti clip name)
+  (let ((hit (first (filter |x| (= x.id clip) (audio-clips ti)))))
+    (when (and hit (or (= (get hit :name) nil) (= (get hit :name) "")))
+      (audio-clip-set! ti clip :name name))))
 
 ;; The clip's sample BPM, storing `default` on it first when it has none.
 (def stem-bpm! (ti clip default)

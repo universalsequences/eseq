@@ -128,3 +128,69 @@ fn the_clip_view_shows_and_edits_an_audio_tracks_session_clip() {
     let clip = h.app.audio_clip_store().get(stable, AudioClipId(second as u64)).unwrap().clone();
     assert_eq!((clip.loop_start, clip.loop_end, clip.looping), (4_800, 14_400, true));
 }
+
+/// Playing, the Clip View keeps drawing its clip's waveform, with the
+/// playhead bound to the track's session position.
+#[test]
+fn the_clip_view_keeps_its_waveform_while_the_clip_plays() {
+    use sequencer::audio::HeadlessPump;
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let wav = write_wav(dir.path(), "loop.wav", 96_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    h.show_all();
+    num(h.eval(&format!(r#"(let ((id (audio-clip-ensure {t} "{wav}" :name "Loop"))) (audio-clip-launch {t} id) id)"#)));
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (track {t}))"));
+    h.eval(&format!("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track {t})"));
+    h.clip_view_settle(&wav);
+    assert!(h.clip_view_has("audio-clip-waveform"), "stopped: the waveform draws");
+
+    let sr = 48_000.0;
+    let mut pump = HeadlessPump::new(
+        h.app.graph.lg,
+        h.shared.state.clone(),
+        sr as u32,
+        h.app.master_recorder.clone(),
+        h.app.graph.bus_effect_runtime.clone(),
+    );
+    h.eval("(seq-set-playing true)");
+    let block = pump.block_frames();
+    let mut out = vec![0.0f32; block * 2];
+    let t0 = std::time::Instant::now();
+    let mut rendered = 0usize;
+    for frame in 1..=60usize {
+        let now = t0 + std::time::Duration::from_secs_f64(frame as f64 / 60.0);
+        h.editor.runtime_mut().run_instance_ticks(now);
+        h.drain();
+        h.tick();
+        h.show_all();
+        h.drain();
+        while rendered < (frame as f64 * sr / 60.0) as usize {
+            pump.render(&mut out);
+            rendered += block;
+        }
+    }
+    let playing = h.eval(&format!("(get (eseq.audio-clip/session-clip (eseq.kinds/track {t})) :playing)"));
+    let keys: Vec<_> = h.clip_view_widgets().iter().filter_map(|w| w.get("key").cloned()).collect();
+    eprintln!("CLIPVIEW playing {playing:?} position {:?} keys {keys:?}", h.eval(&format!("(let ((x (eseq.kinds/track {t}))) x.session-position)")));
+    assert_eq!(playing, Value::Bool(true), "the clip plays");
+    assert!(h.clip_view_has("audio-clip-waveform"), "playing: the waveform still draws");
+
+    // Beats' grain, fill and decay are the clip's: set, read back, shown.
+    let clip = num(h.eval(&format!("(get (eseq.audio-clip/session-clip (eseq.kinds/track {t})) :id)")));
+    h.eval(&format!("(audio-clip-set! {t} {clip} :preserve 4 :fill 1 :decay 0.3)"));
+    assert_eq!(
+        h.eval(&format!("(let ((x (first (audio-clips {t})))) (list x.preserve x.fill x.decay))")),
+        h.eval("(list 4 1 0.30000001192092896)")
+    );
+    h.clip_view_settle(&wav);
+    let preserve = h
+        .clip_view_widgets()
+        .into_iter()
+        .find(|w| w.get("key") == Some(&Value::String("audio-clip-warp-preserve".into())))
+        .expect("the Beats grain control");
+    eprintln!("CLIPVIEW preserve widget {preserve:?}");
+    assert!(format!("{preserve:?}").contains("1/16"), "the grain shows 1/16");
+}
