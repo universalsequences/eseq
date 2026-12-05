@@ -292,6 +292,8 @@ fn spores_live_audio_plays_real_stems_in_time_through_the_rig() {
 
     // Adding the songs launched every base slot (stopped: current for Play).
     // Play starts them all from the top on Play's first frame.
+    // Launches follow the transport's launch quantize: a bar here.
+    live.eval("(host-command \"set-scene-launch-quantize\" \"1 bar\")");
     live.eval("(seq-set-playing true)");
     let applied = live.run_until(20.0, |l| [0usize, 1, 4, 6].iter().all(|&k| {
         let t = l.num(&format!("(let ((t (rig/rig-track s {k}))) t.index)")) as usize;
@@ -389,6 +391,17 @@ fn spores_live_audio_plays_real_stems_in_time_through_the_rig() {
     eprintln!("synths section 3 of {n_secs}: landed {sa_beat:.4} (bar {}), from {sdown:.2}s: lag {lag} corr {c:.3}", sa_beat / 4.0);
     assert!(on_bar(sa_beat), "a section jump lands on a bar");
     assert!(lag.abs() <= 2 && c > 0.95, "the section plays from its downbeat");
+
+    // Launch quantize off: a section pick switches at once, and the card
+    // shows the picked section before the playhead gets there.
+    live.eval("(host-command \"set-scene-launch-quantize\" \"off\")"); live.run(0.05);
+    let sa = live.status(t_sa).0;
+    live.eval("(play/set-section! s :synths 4)");
+    assert_eq!(live.num("(let ((sec (alez.spores.kind/shown-section s (play/card-of s :synths)))) sec.n)"), 4.0,
+        "the picked section shows at once");
+    assert!(live.run_until(0.3, |l| l.status(t_sa).0 != sa), "an unquantized section jump waited (a bar is ~2.6 s here)");
+    eprintln!("synths section 5 with launch quantize off: landed at beat {:.3}", live.status(t_sa).1);
+    live.eval("(host-command \"set-scene-launch-quantize\" \"1 bar\")"); live.run(0.05);
 
     // ── Crossfade the vocals halfway: both slots sound.
     live.eval("(play/set-xfade! s :vocals 0.5)");

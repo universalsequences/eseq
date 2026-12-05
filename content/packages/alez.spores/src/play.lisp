@@ -156,8 +156,14 @@
 (def remember-launch! (ti args token)
   (set! launched (cons (list ti args token) (filter |p| (not (= (first p) ti)) launched))))
 
+;; The transport's launch quantize (the same one scene and clip launches
+;; use): "off" switches at once.
+(def launch-quantize ()
+  (let ((lq transport.launch-quantize)) (if (and (string? lq) (not (= lq ""))) lq "1/16")))
+
 ;; Launch the slot's tracks' clips of its option at its section (or loop).
-;; Quantize: the card's (bar) unless `q` overrides. Stopped, the launch is
+;; Quantize: the transport's launch quantize (the card's Quantize off: at
+;; once) unless `q` overrides. Stopped, the launch is
 ;; current for the next Play, which starts it from the top.
 (def play-slot! (self c slot q)
   (let ((o (slot-option c slot))
@@ -171,7 +177,7 @@
         (loop-start (if lp (nth lp 0) (nth span 0)))
         (loop-len (if lp (nth lp 1) (- (nth span 1) (nth span 0))))
         (bpm (if song (* song.bpm (ss/warp-ratio c.warp)) 120))
-        (quant (cond (q q) (c.quantize :bar) (else :beat))))
+        (quant (cond (q q) (c.quantize (launch-quantize)) (else :now))))
     (when (and o song (> loop-len 0))
       (for-each |k| (let ((ti (rig/slot-track c.card slot k))
                           (t (rig/rig-track self ti))

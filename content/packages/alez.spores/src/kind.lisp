@@ -37,7 +37,7 @@
 (import alez.spores.play :as play)
 
 (export spores-view spores-sidebar spores-tick spores-create spores-key drop-song!
-        card-color active-spores)
+        card-color active-spores shown-section)
 
 ;; ── Palette ───────────────────────────────────────────────────────────────
 
@@ -282,9 +282,10 @@
 (def transpose-text (n)
   (cond ((> n 0) (str "+" n)) ((< n 0) (str n)) (else "±0")))
 
-;; The section a card shows: what plays, else what will.
+;; The section a card shows: the one picked (it shows at once, before its
+;; launch lands), else the one the playhead is in.
 (def shown-section (self c)
-  (play/playing-section self c c.active))
+  (or (play/slot-section self c c.active) (play/playing-section self c c.active)))
 
 (def card-wave (self c height &key (thumb false) (hash nil))
   (let ((o (play/slot-option c c.active))
