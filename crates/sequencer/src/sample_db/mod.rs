@@ -10,6 +10,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Result};
 use serde::{Deserialize, Serialize};
 
 mod provenance;
+pub mod store;
 
 pub use provenance::legacy::{LegacyConversion, LegacyConversionOptions};
 pub use provenance::read::{SampleSources, SourceListing, SourceSort};
@@ -341,7 +342,7 @@ pub struct SampleDb {
     /// A file of its own (not journal facts) so builds that predate packs
     /// still read the journal, and so tools can read a pack without SQLite.
     packs_path: Option<PathBuf>,
-    /// Cached set of `.wav` hash stems present in `store_path`, invalidated
+    /// Cached set of store entry hashes (`.wav` or `.flac`) present in `store_path`, invalidated
     /// whenever the store directory's mtime moves (or falls within a 1s
     /// racy-mtime window). Avoids thousands of per-file `stat()` calls per
     /// browser query on large sample libraries.
@@ -1384,7 +1385,7 @@ impl SampleDb {
         provenance::refresh_effective(&tx)?;
         tx.commit()?;
         for hash in removed_hashes {
-            let _ = fs::remove_file(sample_dir.join(format!("{hash}.wav")));
+            store::remove_stored_sample(sample_dir, &hash);
         }
         Ok(())
     }
@@ -1471,22 +1472,9 @@ impl SampleDb {
     fn rebuild_store_rows(&mut self, store_path: &Path) -> Result<()> {
         if let Ok(entries) = fs::read_dir(store_path) {
             for entry in entries.flatten() {
-                let path = entry.path();
-                if path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
-                {
-                    if let Some(hash) = path
-                        .file_stem()
-                        .and_then(|stem| stem.to_str())
-                        .filter(|hash| !hash.is_empty())
-                    {
-                        self.conn.execute(
-                            "INSERT OR IGNORE INTO samples(hash) VALUES (?)",
-                            params![hash],
-                        )?;
-                    }
+                let name = entry.file_name();
+                if let Some(hash) = name.to_str().and_then(store::store_entry_hash) {
+                    self.conn.execute("INSERT OR IGNORE INTO samples(hash) VALUES (?)", params![hash])?;
                 }
             }
         }
@@ -1685,7 +1673,7 @@ impl SampleDb {
     fn sample_available(&self, hash: &str) -> bool {
         self.store_path
             .as_ref()
-            .is_some_and(|store| store.join(format!("{hash}.wav")).is_file())
+            .is_some_and(|store| store::stored_sample_path(store, hash).is_some())
     }
 
     fn check_samples_available(&self, hashes: &[&str]) -> Vec<bool> {
@@ -1695,7 +1683,7 @@ impl SampleDb {
         if hashes.len() <= 32 {
             return hashes
                 .iter()
-                .map(|hash| store.join(format!("{hash}.wav")).is_file())
+                .map(|hash| store::stored_sample_path(store, hash).is_some())
                 .collect();
         }
         let current_mtime = fs::metadata(store).and_then(|meta| meta.modified()).ok();
@@ -1717,7 +1705,7 @@ impl SampleDb {
                     let Some(name) = file_name.to_str() else {
                         continue;
                     };
-                    let Some(stem) = name.strip_suffix(".wav") else {
+                    let Some(stem) = store::store_entry_hash(name) else {
                         continue;
                     };
                     let is_file = match entry.file_type() {
@@ -1964,8 +1952,7 @@ pub fn unique_sample_path_for_title(title: &str) -> Option<std::path::PathBuf> {
     let [hash] = hashes.as_slice() else {
         return None;
     };
-    let path = paths.samples_dir().join(format!("{hash}.wav"));
-    path.is_file().then_some(path)
+    store::stored_sample_path(&paths.samples_dir(), hash)
 }
 
 pub(crate) fn sqlite_like_contains_pattern(text: &str) -> String {

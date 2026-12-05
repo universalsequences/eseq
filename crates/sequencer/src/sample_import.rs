@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
+use crate::sample_db::store::{self, StoreFormat};
 use crate::sample_db::SampleDb;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,7 +227,8 @@ fn path_derived_tags(path: &Path, roots: &[PathBuf]) -> Vec<String> {
 
 /// A clip rendered inside the app (a resample) that lands in the library.
 pub struct ImportedPcm {
-    /// `<sample_dir>/<hash>.wav`, the file tracks should reference.
+    /// `<sample_dir>/<hash>.wav` (or `.flac` past the store's length
+    /// threshold), the file tracks should reference.
     pub path: PathBuf,
     pub hash: String,
     /// False when identical audio was already in the library; its existing
@@ -269,18 +271,37 @@ fn store_pcm(
         std::process::id(),
         STORE_TEMP_ID.fetch_add(1, Ordering::Relaxed),
     ));
-    write_wav(&tmp, &DecodedAudio { sample_rate, channels, samples })?;
+    let audio = DecodedAudio { sample_rate, channels, samples };
+    write_wav(&tmp, &audio)?;
+    let samples = audio.samples;
     let bytes = fs::read(&tmp).map_err(|error| {
         let _ = fs::remove_file(&tmp);
         format!("failed to read {}: {error}", tmp.display())
     })?;
     let hash = hex_sha256(&bytes);
-    let path = sample_dir.join(format!("{hash}.wav"));
-    let moved = if path.is_file() { fs::remove_file(&tmp) } else { fs::rename(&tmp, &path) };
-    moved.map_err(|error| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed to store {}: {error}", path.display())
-    })?;
+    let path = match store::stored_sample_path(sample_dir, &hash) {
+        Some(path) => {
+            let _ = fs::remove_file(&tmp);
+            path
+        }
+        None => {
+            let frames = samples.len() / usize::from(channels);
+            let (ext, bits) = StoreFormat::Auto.resolve(frames, sample_rate);
+            let path = sample_dir.join(format!("{hash}.{ext}"));
+            let moved = if ext == "wav" {
+                fs::rename(&tmp, &path).map_err(|error| error.to_string())
+            } else {
+                let written = store::write_flac(&path, sample_rate, channels, &samples, bits);
+                let _ = fs::remove_file(&tmp);
+                written
+            };
+            moved.map_err(|error| {
+                let _ = fs::remove_file(&tmp);
+                format!("failed to store {}: {error}", path.display())
+            })?;
+            path
+        }
+    };
     let inserted = insert(&hash).map_err(|error| format!("failed to insert sample row: {error}"))?;
     Ok(ImportedPcm { path, hash, inserted })
 }
@@ -330,19 +351,40 @@ pub fn import_region_sample(
 }
 
 pub fn transcode_to_store(source: &Path, hash: &str, sample_dir: &Path) -> Result<PathBuf, String> {
+    transcode_to_store_as(source, hash, sample_dir, StoreFormat::Auto)
+}
+
+/// [`transcode_to_store`] in an explicit format: stems are always FLAC
+/// (spores-spec §3.6). An entry already stored under `hash`, in any format,
+/// is kept.
+pub fn transcode_to_store_as(
+    source: &Path,
+    hash: &str,
+    sample_dir: &Path,
+    format: StoreFormat,
+) -> Result<PathBuf, String> {
     fs::create_dir_all(sample_dir)
         .map_err(|error| format!("failed to create {}: {error}", sample_dir.display()))?;
-    let dest = sample_dir.join(format!("{hash}.wav"));
-    if dest.is_file() {
-        return Ok(dest);
+    if let Some(existing) = store::stored_sample_path(sample_dir, hash) {
+        return Ok(existing);
     }
     let decoded = decode_audio_file(source)?;
+    let frames = decoded.samples.len() / usize::from(decoded.channels.max(1));
+    let (ext, bits) = format.resolve(frames, decoded.sample_rate);
+    let dest = sample_dir.join(format!("{hash}.{ext}"));
     let tmp = sample_dir.join(format!(
-        "{hash}.wav.tmp-{}-{}",
+        "{hash}.{ext}.tmp-{}-{}",
         std::process::id(),
         STORE_TEMP_ID.fetch_add(1, Ordering::Relaxed),
     ));
-    write_wav(&tmp, &decoded)?;
+    if ext == "wav" {
+        write_wav(&tmp, &decoded)?;
+    } else {
+        store::write_flac(&tmp, decoded.sample_rate, decoded.channels, &decoded.samples, bits)
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&tmp);
+            })?;
+    }
     fs::rename(&tmp, &dest).map_err(|error| {
         let _ = fs::remove_file(&tmp);
         format!(

@@ -201,13 +201,59 @@ impl WaveformMipLevel {
     }
 }
 
+/// Decode the audio file at `path`: a WAV, or a FLAC (the sample store keeps
+/// stems and long samples as FLAC, spores-spec §3.6). The format is read from
+/// the bytes, not the extension.
 pub fn load_wav_file(path: &Path) -> Result<DecodedWav, String> {
     let bytes =
         fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     decode_wav_bytes(&bytes).map_err(|err| format!("failed to decode {}: {err}", path.display()))
 }
 
+/// The magic number every FLAC stream starts with.
+const FLAC_MAGIC: &[u8; 4] = b"fLaC";
+
+fn is_flac_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && &bytes[..4] == FLAC_MAGIC
+}
+
+/// Decode a FLAC stream to interleaved f32 in [-1, 1).
+pub fn decode_flac_bytes(bytes: &[u8]) -> Result<DecodedWav, String> {
+    let mut reader = claxon::FlacReader::new(std::io::Cursor::new(bytes))
+        .map_err(|err| format!("invalid FLAC: {err}"))?;
+    let info = reader.streaminfo();
+    let channels = info.channels.max(1) as usize;
+    let scale = 1.0 / (1u64 << info.bits_per_sample.clamp(1, 32).saturating_sub(1)) as f32;
+    let mut samples = Vec::with_capacity(info.samples.unwrap_or(0) as usize * channels);
+    let mut blocks = reader.blocks();
+    let mut buffer = Vec::new();
+    while let Some(block) =
+        blocks.read_next_or_eof(buffer).map_err(|err| format!("invalid FLAC frame: {err}"))?
+    {
+        for frame in 0..block.duration() {
+            for channel in 0..block.channels() {
+                samples.push(block.sample(channel, frame) as f32 * scale);
+            }
+        }
+        buffer = block.into_buffer();
+    }
+    let frames = samples.len() / channels;
+    if frames == 0 {
+        return Err("flac file contains no audio frames".to_string());
+    }
+    Ok(DecodedWav {
+        sample_rate: info.sample_rate,
+        channels: channels as u16,
+        frames,
+        samples,
+        warnings: Vec::new(),
+    })
+}
+
 pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, String> {
+    if is_flac_bytes(bytes) {
+        return decode_flac_bytes(bytes);
+    }
     let (format, data, mut warnings) = parse_wav_bytes(bytes)?;
     let frame_stride = format.block_align as usize;
     let full_data_len = data.len() / frame_stride * frame_stride;
@@ -255,6 +301,16 @@ pub fn wav_info(path: &Path) -> Result<WavInfo, String> {
     let file_len = file.metadata().map_err(|err| err.to_string())?.len();
     let mut header = [0u8; 12];
     file.read_exact(&mut header).map_err(|_| "not a RIFF/WAVE file".to_string())?;
+    if is_flac_bytes(&header) {
+        let reader = claxon::FlacReader::open(path)
+            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        let info = reader.streaminfo();
+        return Ok(WavInfo {
+            sample_rate: info.sample_rate,
+            channels: info.channels as u16,
+            frames: info.samples.unwrap_or(0) as usize,
+        });
+    }
     if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
         return Err("not a RIFF/WAVE file".to_string());
     }
@@ -304,6 +360,17 @@ pub fn decode_wav_progressively(
 ) -> Result<bool, String> {
     const PIECE_FRAMES: usize = 1 << 16;
     let bytes = fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    if is_flac_bytes(&bytes) {
+        // FLAC decodes in one piece: no partial looks, same final call.
+        if !keep_going() {
+            return Ok(false);
+        }
+        let decoded = decode_flac_bytes(&bytes)?;
+        let info =
+            WavInfo { sample_rate: decoded.sample_rate, channels: decoded.channels, frames: decoded.frames };
+        progress(&decoded.samples, info);
+        return Ok(true);
+    }
     let (format, data, _warnings) = parse_wav_bytes(&bytes)?;
     let stride = format.block_align as usize;
     let frames = data.len() / stride;

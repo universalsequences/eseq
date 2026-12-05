@@ -669,7 +669,15 @@ impl AppPaths {
     /// location that was actually expected. Absolute and other relative paths
     /// remain available for imported files and fixtures.
     pub fn resolve_sample_ref(&self, path: &Path) -> PathBuf {
+        // A store entry may be `<hash>.flac` behind a `<hash>.wav` reference
+        // (spores-spec §3.6); `resolve_store_entry` finds whichever is there.
         if path.is_absolute() {
+            let store = self.samples_dir();
+            if let (Some(name), Some(parent)) = (path.file_name(), path.parent()) {
+                if parent == store && !path.is_file() {
+                    return crate::sample_db::store::resolve_store_entry(&store, name);
+                }
+            }
             return path.to_path_buf();
         }
 
@@ -678,7 +686,7 @@ impl AppPaths {
             if let (Some(std::path::Component::Normal(name)), None) =
                 (components.next(), components.next())
             {
-                return self.samples_dir().join(name);
+                return crate::sample_db::store::resolve_store_entry(&self.samples_dir(), name);
             }
         }
 

@@ -18,6 +18,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 similar = "2"
+# Decodes FLAC entries of the sample store (spores-spec §3.6).
+claxon = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 etagere = "0.2"
 bytemuck = { version = "1", features = ["derive"], optional = true }
