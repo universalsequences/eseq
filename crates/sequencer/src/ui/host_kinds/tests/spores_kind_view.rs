@@ -302,4 +302,15 @@ fn songs_give_cards_options_and_a_swap_crossfades_to_the_matched_alt_stem() {
         &format!("(let ((t (alez.spores.rig/rig-track (instance-ref {id}) 5)) (d (first t.devices)) (p (eseq.kinds/device-param d \"speed\"))) (str p.base))"),
     );
     assert!(speed.starts_with("0.89"), "{speed}");
+
+    // A song dropped on the synths card cuts that card to it.
+    h.eval(&format!(
+        "(alez.spores.kind/drop-song! (instance-ref {id}) :synths (dict :payload (dict :hash \"bbb\" :title \"Song B\")))"
+    ));
+    render(&mut h);
+    let synths = eval_str(
+        &mut h,
+        &format!("(let ((c (alez.spores.play/card-of (instance-ref {id}) :synths))) (str c.alt \" \" c.active))"),
+    );
+    assert_eq!(synths, "1 :alt");
 }

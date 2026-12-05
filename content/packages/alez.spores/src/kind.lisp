@@ -36,7 +36,7 @@
 (import alez.spores.rig :as rig)
 (import alez.spores.play :as play)
 
-(export spores-view spores-sidebar spores-tick spores-create spores-key
+(export spores-view spores-sidebar spores-tick spores-create spores-key drop-song!
         card-color active-spores)
 
 ;; ── Palette ───────────────────────────────────────────────────────────────
@@ -362,6 +362,20 @@
         (lp (get c (if (= c.active :base) :base-loop :alt-loop))))
     (str (if sec sec.label "—") (if lp " · loop" ""))))
 
+;; A song dropped on a card (from the sidebar or the browser): it joins the
+;; session and, unless it is the first, the card cuts to its option.
+(def drop-song! (self card event)
+  (let ((payload (get event :payload))
+        (hash (if (map? payload) (or (get payload :hash) (get payload :path)) nil))
+        (title (if (map? payload) (get payload :title) nil)))
+    (when (string? hash)
+      (do (play/add-song! self hash (if (string? title) title ""))
+          (let ((c (play/card-of self card))
+                (i (first (filter |k| (let ((o (nth c.options k)) (song (play/song-of self o.song)))
+                                        (and song (= song.hash hash)))
+                                  (range (len c.options))))))
+            (when (and i (> i 0)) (play/choose-option! self card i)))))))
+
 (def stem-card (self card)
   (let ((c (play/card-of self card))
         (open (= self.expanded card))
@@ -372,6 +386,9 @@
       :background-color panel
       :border-width (if (or open pressed) 1 0)
       :border-color (if (or open pressed) (card-color card) :transparent)
+      :drop-types (list "sample")
+      :drop-hover-border-color (card-color card)
+      :on-drop |event| (drop-song! self card event)
       (v-stack :gap 0.35 :width :fill :height :fill
         (card-title-row self c)
         (box :width :fill :height 2.6 :corner-radius 6 :background-color (rgba 0 0 0 0.35) :padding 0.1
@@ -532,7 +549,7 @@
     (box :key (str "spores-lib-" s.hash) :debug-name "spores-lib-song"
       :width :fill :height 2.2 :corner-radius 6 :padding 0.25
       :background-color (if here (rgba 0.30 0.95 0.50 0.10) (rgba 1 1 1 0.03))
-      :drag-type "sample" :drag-payload s.path
+      :drag-type "sample" :drag-payload (dict :path s.path :hash s.hash :title s.title)
       :on-double-click |e| (play/add-song! self s.hash s.title)
       (h-stack :gap 0.3 :align :center :width :fill
         (v-stack :gap 0.05 :flex 1 :width :fill
