@@ -29,7 +29,7 @@
 
 (export empty-session song-of card-of card-index slot-song slot-option slot-sections
         slot-section slot-trim song-doc
-        add-song! remove-song! set-base! choose-option! shuffle! set-section! step-section!
+        add-song! remove-song! set-base! choose-option! shuffle! set-section! section-at-time! step-section!
         set-tape-speed! tape-of toggle-loop! set-loop! set-warp! set-transpose! set-fader! set-xfade! set-quantize! toggle-mute!
         start-all! apply-gains! on-play-edge! slot-position playing-section tick-sections!
         analysis-cache load-song)
@@ -336,6 +336,13 @@
       (if (and (= n (get c (slot-sec-key slot))) (= (get c (slot-loop-key slot)) nil))
         (toggle-loop! self card)
         (refresh-slot! self (merge c (slot-sec-key slot) n (slot-loop-key slot) nil) slot)))))
+
+;; A click on the card's waveform at `t` seconds of the slot's audio jumps to
+;; the section under it (the same rules as set-section!).
+(def section-at-time! (self card t)
+  (let ((c (card-of self card))
+        (hit (ss/section-at (slot-sections self c c.active) t)))
+    (when hit (set-section! self card hit.n))))
 
 (def refresh-slot! (self c slot)
   (do (put-card! self c)

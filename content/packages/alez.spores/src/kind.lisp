@@ -306,6 +306,9 @@
           :selection-start (if sec sec.start 0)
           :selection-end (if sec sec.end (if thumb dur 0))
           :playhead-time (if thumb -1 pos)
+          ;; A click picks the section under it; thumbs leave clicks to their chip.
+          :on-action (if thumb nil
+                       |e| (when (= e.type :set-cursor) (play/section-at-time! self c.card e.time)))
           :buffer buf))
       (box :width :fill :height height :corner-radius 4 :background-color (rgba 1 1 1 0.03)
         :h-align :center :v-align :center
