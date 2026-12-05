@@ -9,7 +9,10 @@ use fs2::FileExt;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Result};
 use serde::{Deserialize, Serialize};
 
+pub mod analysis_doc;
+pub mod attrs;
 mod provenance;
+pub mod stems;
 pub mod store;
 
 pub use provenance::legacy::{LegacyConversion, LegacyConversionOptions};
@@ -474,12 +477,42 @@ enum UserFact {
         scheme: String,
         value: String,
     },
-    /// The sample was made from another one whose identity is not known (a
-    /// freeze or resample from before parents were recorded). A region
-    /// states its parent on the `sample` fact instead.
+    /// The sample was made from another one: a stem names its parent,
+    /// role and recipe (spores-spec §3.3); a freeze or resample from before
+    /// parents were recorded names none. A region states its parent on the
+    /// `sample` fact instead. Older builds ignore the optional fields.
     Derivation {
         hash: String,
         method: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipe: Option<String>,
+    },
+    /// The user's value of an attribute; both null clears it (spec §5.1).
+    SetAttr {
+        hash: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        num: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    /// A correction to a song's analysis document (spores-spec §3.5).
+    AnalysisPatch(analysis_doc::AnalysisPatch),
+    /// The user's chosen stem set of a song; a null recipe takes the newest.
+    StemSet {
+        song: String,
+        recipe: Option<String>,
+    },
+    /// The user took these samples out of the library (Delete song and
+    /// stems); a package's contribution of one stays.
+    Forget {
+        hashes: Vec<String>,
     },
     /// A fact written by a newer build; replay skips it.
     #[serde(other)]
@@ -522,8 +555,18 @@ impl SampleDb {
         } else {
             db.rebuild_store_rows(&store_path)?;
         }
+        // Detected attributes are not journaled: project the analysis
+        // documents again when the index has none (a rebuilt index).
+        let unprojected: bool = db.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sample_attrs WHERE origin LIKE 'detect:%')",
+            [],
+            |row| row.get(0),
+        )?;
         db.replay_user_facts(&journal_path)?;
         db.load_packs()?;
+        if unprojected {
+            db.reproject_all_analysis()?;
+        }
         Ok(db)
     }
 
@@ -735,6 +778,7 @@ impl SampleDb {
         let mut values = Vec::new();
         append_browser_sample_filter(&mut sql, &mut values, include_tags, text);
         append_origin_filter(&mut sql, &mut values, origins);
+        append_stem_visibility(&mut sql, origins);
         sql.push_str(sort.order_by());
         sql.push_str(" LIMIT ");
         sql.push_str(&max_samples.to_string());
@@ -1652,8 +1696,28 @@ impl SampleDb {
             UserFact::Alias { hash, scheme, value } => {
                 provenance::insert_alias(&self.conn, &hash, &scheme, &value)?;
             }
-            UserFact::Derivation { hash, method } => {
-                provenance::insert_unparented_derivation(&self.conn, &hash, &method)?;
+            UserFact::Derivation { hash, method, parent, parent_title, role, recipe } => {
+                stems::apply_derivation(
+                    &self.conn,
+                    &hash,
+                    &method,
+                    parent.as_deref(),
+                    parent_title.as_deref(),
+                    role.as_deref(),
+                    recipe.as_deref(),
+                )?;
+            }
+            UserFact::SetAttr { hash, name, num, text } => {
+                attrs::apply_set_attr(&self.conn, &hash, &name, num, text.as_deref())?;
+            }
+            UserFact::AnalysisPatch(patch) => {
+                analysis_doc::apply_patch_fact(self, &patch)?;
+            }
+            UserFact::StemSet { song, recipe } => {
+                stems::apply_stem_set(&self.conn, &song, recipe.as_deref())?;
+            }
+            UserFact::Forget { hashes } => {
+                stems::apply_forget(&self.conn, &hashes)?;
             }
             UserFact::Unknown => {}
         }
@@ -1783,7 +1847,10 @@ pub fn initialize_connection(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     provenance::retire_legacy_tables(conn)?;
     conn.execute_batch(SCHEMA_SQL)?;
+    conn.execute_batch(attrs::ATTRS_SQL)?;
+    conn.execute_batch(analysis_doc::PATCHES_SQL)?;
     provenance::migrate_from_legacy(conn)?;
+    stems::migrate_stem_columns(conn)?;
     Ok(())
 }
 
@@ -1896,6 +1963,21 @@ pub(crate) fn append_origin_filter(sql: &mut String, values: &mut Vec<String>, o
             sql.push_str(" AND EXISTS (SELECT 1 FROM sample_provenance sp_filter WHERE sp_filter.sample_id = s.id AND sp_filter.origin = ?)");
         }
         values.push(origin.to_string());
+    }
+}
+
+/// The flat list hides stems (they nest under their song) unless the
+/// `made/stem` filter asks for them or a filter names one sample
+/// (spores-spec §3.7).
+pub(crate) fn append_stem_visibility(sql: &mut String, origins: &[&str]) {
+    let shown = origins.iter().map(|origin| origin.trim()).any(|origin| {
+        origin.strip_prefix(MADE_FILTER_PREFIX) == Some(stems::STEM_METHOD) || origin.starts_with(SAMPLE_FILTER_PREFIX)
+    });
+    if !shown {
+        sql.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM sample_derivations sd_stem WHERE sd_stem.sample_id = s.id \
+             AND sd_stem.method = 'stem')",
+        );
     }
 }
 

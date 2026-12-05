@@ -239,7 +239,14 @@ impl SampleDb {
             } else {
                 report.resampled += 1;
             }
-            facts.push(UserFact::Derivation { hash, method: if frozen { "freeze" } else { "resample" }.to_string() });
+            facts.push(UserFact::Derivation {
+                hash,
+                method: if frozen { "freeze" } else { "resample" }.to_string(),
+                parent: None,
+                parent_title: None,
+                role: None,
+                recipe: None,
+            });
         }
 
         if options.dry_run {

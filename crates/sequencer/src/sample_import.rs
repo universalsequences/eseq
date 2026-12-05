@@ -421,7 +421,7 @@ pub fn default_title_for_path(path: &Path) -> String {
         .unwrap_or_else(|| "Untitled sample".to_string())
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
+pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -436,13 +436,20 @@ pub(crate) fn decode_audio_file(path: &Path) -> Result<DecodedAudio, String> {
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if ext == "wav" {
-        let decoded = eseqlisp::audio::sample::load_wav_file(path)?;
-        return Ok(DecodedAudio {
-            sample_rate: decoded.sample_rate,
-            channels: decoded.channels,
-            samples: decoded.samples,
-        });
+    // WAV, and FLAC (the store's own and the stem tool's), decode in
+    // eseqlisp's loader; FLAC falls back to symphonia if that refuses it.
+    if ext == "wav" || ext == "flac" {
+        match eseqlisp::audio::sample::load_wav_file(path) {
+            Ok(decoded) => {
+                return Ok(DecodedAudio {
+                    sample_rate: decoded.sample_rate,
+                    channels: decoded.channels,
+                    samples: decoded.samples,
+                })
+            }
+            Err(error) if ext == "wav" => return Err(error),
+            Err(_) => {}
+        }
     }
     decode_with_symphonia(path)
 }

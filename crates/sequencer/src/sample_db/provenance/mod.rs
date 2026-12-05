@@ -38,10 +38,10 @@ const INTEGER_FIELDS: [&str; 2] = ["year", "original_year"];
 
 /// Orders layers best first: the user, then packages, then providers and
 /// detectors, then what an import read from a file, then the legacy import.
-const ORIGIN_RANK_SQL: &str = "CASE WHEN origin = 'user' THEN 0 WHEN origin LIKE 'pkg:%' THEN 1 \
+pub(super) const ORIGIN_RANK_SQL: &str = "CASE WHEN origin = 'user' THEN 0 WHEN origin LIKE 'pkg:%' THEN 1 \
      WHEN origin = 'file' THEN 3 WHEN origin = 'legacy' THEN 4 ELSE 2 END";
 
-fn origin_rank(origin: &str) -> u8 {
+pub(super) fn origin_rank(origin: &str) -> u8 {
     match origin {
         "user" => 0,
         "file" => 3,
