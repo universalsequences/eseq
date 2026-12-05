@@ -250,4 +250,15 @@ fn a_sample_dropped_on_an_audio_tracks_clip_slot_becomes_a_session_clip() {
         .find(|w| w.get("key") == Some(&Value::String(slot.clone())))
         .expect("the slot");
     assert!(format!("{slot_widget:?}").contains("\"Again\""), "the slot names its clip");
+
+    // Dropped below the last slot, the sample gets a new scene of its own.
+    let scenes = h.app.state.scene_count();
+    h.eval(&format!(
+        r#"(eseq.mixer/drop-sample-in-new-scene (eseq.kinds/track {t}) (dict :payload (dict :path "{wav}" :label "Fresh")))"#
+    ));
+    h.clip_view_settle(&wav);
+    assert_eq!(h.app.state.scene_count(), scenes + 1, "a scene was added");
+    let last = h.app.state.with_project_scenes(|scenes| scenes.scenes.last().unwrap().id);
+    let fresh = h.app.audio_clip_store().clips(stable).iter().find(|c| c.name == "Fresh").cloned().expect("the clip");
+    assert_eq!(fresh.scene, Some(last), "the clip sits in the new scene's slot");
 }
