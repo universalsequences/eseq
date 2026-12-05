@@ -27,6 +27,9 @@
 # DGenLisp compiler distributions: not tracked; scripts/fetch_dgenlisp.sh at the
 # repo root installs the release pinned in the committed content/dgenlisp.lock.
 /tools/DGenLisp-*
+# eseq-stems environment + model weights (~3.5 GB): scripts/fetch_stem_tools.sh at the
+# repo root installs what the committed content/stem-tools.lock pins.
+/tools/stem-tools/
 
 # Diagnostics and accidental temporary output
 /sequencer-crash.log
