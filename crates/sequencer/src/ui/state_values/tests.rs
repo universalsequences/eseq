@@ -2208,6 +2208,13 @@ use panel_kinds_seed::*;
         editor
             .runtime_mut()
             .register_native("seq-collection-samples", |_args, _ctx| Ok(test_list(vec![])));
+        // Stems (sample_import_ui::stems): no songs have stems, no jobs run.
+        editor
+            .runtime_mut()
+            .register_native("stem-song-index", |_args, _ctx| Ok(Value::Map(Default::default())));
+        for name in ["stem-jobs", "stem-split", "stem-choose-set", "stem-delete-song", "sample-parent"] {
+            editor.runtime_mut().register_native(name, |_args, _ctx| Ok(Value::Nil));
+        }
         editor
             .runtime_mut()
             .register_native("seq-audio-effect-tree", |_args, _ctx| Ok(test_list(vec![])));

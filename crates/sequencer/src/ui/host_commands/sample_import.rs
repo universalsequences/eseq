@@ -33,6 +33,21 @@ pub(super) fn handle(
                     if linked.linked > 0 {
                         message.push_str(&format!("; {} linked to their source", linked.linked));
                     }
+                    // "Split stems & analyse": one job per sample now in the
+                    // library; idempotent, so re-importing costs nothing.
+                    if draft.split_stems() {
+                        let mut queued = 0;
+                        for (hash, title) in draft.stem_candidates() {
+                            match crate::sample_import_ui::stems::enqueue_stem_job(&hash, Some(&title), false) {
+                                Ok(true) => queued += 1,
+                                Ok(false) => {}
+                                Err(error) => eprintln!("stem job for {hash}: {error}"),
+                            }
+                        }
+                        if queued > 0 {
+                            message.push_str(&format!("; splitting {queued} into stems"));
+                        }
+                    }
                     editor.show_transient_message(message);
                     let _ = refresh_sample_browser_buffer(editor);
                 }

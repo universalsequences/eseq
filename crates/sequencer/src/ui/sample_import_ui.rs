@@ -30,6 +30,8 @@ use sequencer::sample_import::{
 
 use super::values::build_string_list;
 
+pub(crate) mod stems;
+
 const MAX_SUGGESTIONS: usize = 8;
 
 #[derive(Debug, Clone)]
@@ -58,6 +60,9 @@ pub(crate) struct SampleImportDraft {
     /// Gather each recognized session's samples in a pack. On by default: a
     /// digging session is already a list.
     packs: bool,
+    /// "Split stems & analyse (local)": queue a stem job per imported
+    /// sample after the commit. Starts from the remembered preference.
+    stems: bool,
 }
 
 thread_local! {
@@ -116,6 +121,7 @@ impl SampleImportDraft {
             suggested_tags,
             plan: ImportPlan::default(),
             packs: true,
+            stems: stems::split_stems_preference(),
         };
         draft.add_tag_candidates(&tag_candidates);
         draft
@@ -159,6 +165,28 @@ impl SampleImportDraft {
             !matches!(sample.status, StagedSampleStatus::Error(_))
                 && self.plan.files.contains_key(&sample.source_path)
         })
+    }
+
+    /// Whether the commit should queue stem jobs.
+    pub(crate) fn split_stems(&self) -> bool {
+        self.stems
+    }
+
+    /// `(hash, title)` of every staged sample the commit leaves in the
+    /// library (imported now or already there), for the stem jobs.
+    pub(crate) fn stem_candidates(&self) -> Vec<(String, String)> {
+        self.staged
+            .iter()
+            .filter(|sample| matches!(sample.status, StagedSampleStatus::Ready | StagedSampleStatus::Duplicate))
+            .filter_map(|sample| Some((sample.hash.clone()?, sample.title.clone())))
+            .collect()
+    }
+
+    fn set_stems(&mut self, stems: bool) -> bool {
+        let changed = self.stems != stems;
+        self.stems = stems;
+        stems::save_split_stems_preference(stems);
+        changed
     }
 
     fn set_packs(&mut self, packs: bool) -> bool {
@@ -405,6 +433,7 @@ impl SampleImportDraft {
                 ),
             ),
             ("packs-on", Value::Bool(self.packs)),
+            ("stems-on", Value::Bool(self.stems)),
             ("batch-tags", build_string_list(&self.batch_tags)),
             (
                 "suggested-tags",
@@ -784,6 +813,11 @@ pub(crate) fn register_sample_import_natives(runtime: &mut Runtime) {
             with_draft_mut(|draft| draft.set_packs(on)).unwrap_or(false),
         ))
     });
+    runtime.register_native("seq-sample-import-set-stems", |args, _ctx| {
+        let on = matches!(args.first(), Some(Value::Bool(true)));
+        Ok(Value::Bool(with_draft_mut(|draft| draft.set_stems(on)).unwrap_or(false)))
+    });
+    stems::register_stem_natives(runtime);
     runtime.register_native("seq-sample-import-remove-batch-tag", |args, _ctx| {
         let tag = arg_string(&args, 0);
         with_draft_mut(|draft| draft.remove_batch_tag(&tag));

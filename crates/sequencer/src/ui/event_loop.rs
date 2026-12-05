@@ -2251,6 +2251,7 @@ pub(crate) fn run_event_loop(
             &mut editor,
         );
         crate::explorer::poll_explorer_job(&app, &mut sessions, &shared, &mut editor);
+        crate::sample_import_ui::stems::poll_stem_jobs(&mut editor);
         // Jev ghost-cable suggestions (eseq-c049): the patcher render pass
         // queues one request per newly selected node. Hold each until the
         // selection has settled on it (clicking through nodes sends one call,

@@ -30,6 +30,7 @@
 (import eseq.scene-banks :refer (scene-viewed-bank scene-viewed-bank-id))
 (import eseq.effects.pad-variants :as pv)
 (import eseq.project-browser :refer (peek-mode? peek-project! peek-open? peek-mode-button peek-panel))
+(import eseq.file-dialogs :refer (open-confirm))
 
 (export browser-view
         rail-tab-column
@@ -110,6 +111,8 @@
         browser-loaded-preset
         build-widgets
         refresh-buffer
+        stem-jobs-changed
+        nest-song-stems
         sample-browser-here
         ;; Packages tab rows (instance-kinds spec §8.3); exported for the
         ;; host-command tests in src/ui/state_values/tests.rs.
@@ -1091,10 +1094,111 @@
             (menu-item "Add to Sample Pack…" :key "sample-menu-add-to-pack" :icon :folder
               :on-select (lambda (event) (open-add-to-sample-pack)))
             (menu-separator :key "sample-menu-pack-sep"))
+          (stem-menu-items item)
           (collection-menu-items "sample-collection"
             (sample-collection (get item :path))
             set-menu-sample-collection))
         (list)))))
+
+;; ── Songs and stems (spores-spec §3.7) ──
+;; The flat list leaves stems out (the "made/stem" filter shows them); a song
+;; with stems carries a "stems" tag and opens to its roles, each a sample
+;; that drags anywhere. Rows of songs being split say how far along they are.
+
+;; Moved by the host (`poll_stem_jobs`) whenever a stem job moves.
+(defstate stem-jobs-epoch 0)
+
+(def stem-jobs-changed ()
+  (set! stem-jobs-epoch (+ stem-jobs-epoch 1)))
+
+(def stem-job-for (jobs path)
+  (find |job| (= (get job :path) path) jobs))
+
+(def stem-job-text (job)
+  (let ((status (get job :status)))
+    (if (= status :running)
+      (str "splitting " (round (* 100 (get job :progress))) "%")
+      (if (= status :queued) "queued for stems"
+        (if (= status :failed) "stems failed" nil)))))
+
+;; `items` (the flat list's rows) with each song's stems nested under it and
+;; its job's progress as the row's detail.
+(def nest-song-stems (items)
+  stem-jobs-epoch
+  (let ((index (stem-song-index))
+        (jobs (stem-jobs)))
+    (map |item|
+      (let ((path (get item :path)))
+        (let ((song (if path (get index path) nil))
+              (job (if path (stem-job-for jobs path) nil)))
+          (let ((nested (if song
+                          (merge item :children (get song :stems) :activate-parent true
+                            :auto-expand false :tags (list "stems"))
+                          item)))
+            (if (and job (stem-job-text job))
+              (merge nested :detail (stem-job-text job))
+              nested))))
+      items)))
+
+(def split-menu-sample (force)
+  (let ((path (get sample-menu.item :path)))
+    (set! sample-menu.open false)
+    (if (stem-split path force)
+      (do (stem-jobs-changed) (status "Queued for stem splitting and analysis"))
+      (status "Already split (Re-analyse to run it again)"))))
+
+(def choose-menu-stem-set (recipe)
+  (let ((path (get sample-menu.item :path)))
+    (set! sample-menu.open false)
+    (stem-choose-set path recipe)
+    (stem-jobs-changed)
+    (status (str "Stem set: " recipe))))
+
+(def delete-menu-song (path title)
+  (open-confirm
+    (str "Delete “" title "” and all its stems from the library? Projects that use them will lose them.")
+    (lambda ()
+      (let ((removed (stem-delete-song path)))
+        (stem-jobs-changed)
+        (refresh-buffer)
+        (status (str "Deleted " removed " sample" (if (= removed 1) "" "s")))))))
+
+(def stem-menu-items (item)
+  stem-jobs-epoch
+  (let ((path (get item :path))
+        (recipes (song-recipes (get item :path))))
+    (if (> (len recipes) 0)
+      (append
+        (list
+          (menu-item "Re-analyse" :key "sample-menu-reanalyse" :icon :waveform
+            :on-select (lambda (event) (split-menu-sample true))))
+        (if (> (len recipes) 1)
+          (list
+            (apply menu-item
+              (append (list "Choose Stem Set" :key "sample-menu-stem-set")
+                (each recipes |recipe|
+                  (menu-item recipe :key (str "sample-menu-stem-set-" recipe)
+                    :checked (= recipe (nth recipes 0))
+                    :on-select (lambda (event) (choose-menu-stem-set recipe)))))))
+          (list))
+        (list
+          (menu-item "Delete Song and Stems…" :key "sample-menu-delete-song"
+            :on-select (lambda (event)
+                         (set! sample-menu.open false)
+                         (delete-menu-song path (or (get item :label) "this song"))))
+          (menu-separator :key "sample-menu-stems-sep")))
+      (if (sample-parent path)
+        (list)
+        (list
+          (menu-item "Split Stems & Analyse" :key "sample-menu-split" :icon :waveform
+            :on-select (lambda (event) (split-menu-sample false)))
+          (menu-separator :key "sample-menu-stems-sep"))))))
+
+;; The stem recipes of the song at `path`, current first; empty for a sample
+;; that is not a split song.
+(def song-recipes (path)
+  (let ((song (get (stem-song-index) path)))
+    (if song (get song :recipes) (list))))
 
 (def origin-chip (origin)
   (let ((name (get origin :name))
@@ -1399,9 +1503,9 @@
     instrument-pick.favorites-epoch
     ;; Bumped by the host when an instrument/effect folder changes on disk, so
     ;; a folder a coding agent just wrote lists without a restart.
-    browser.library-epoch
     (seq-saved-instrument-tree browser-view.search browser.engines
-      instrument-pick.origin instrument-pick.favorites-only)))
+      instrument-pick.origin instrument-pick.favorites-only
+      browser.library-epoch browser-view.revision)))
 
 (def toggle-instrument-favorite (item)
   (let ((now (seq-toggle-favorite-instrument (get item :favorite-id))))
@@ -1485,7 +1589,10 @@
 ;; tier-qualified, versioned engine ids): one also listed in a folder under
 ;; the same name keeps only that row.
 (def palette-instrument-choices ()
-  (let ((entries (palette-tree-entries (seq-saved-instrument-tree "" browser.engines "" false) nil
+  (let ((entries (palette-tree-entries
+                   (seq-saved-instrument-tree "" browser.engines "" false
+                     browser.library-epoch browser-view.revision)
+                   nil
                    (list "instrument" "builtin-instrument"))))
     (filter
       |e| (or (get e :detail)
@@ -2394,7 +2501,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
     (let ((tags (get listing :tags))
         (origins (get listing :origins))
         (packs (if (get listing :packs) (get listing :packs) (list)))
-        (items (get listing :items))
+        (items (nest-song-stems (get listing :items)))
         (loading (if (get listing :loading) true false)))
       ;; :shrink lets the tab column take the search header's height back:
       ;; the panel measures against the column's full height, so without it

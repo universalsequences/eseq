@@ -105,6 +105,7 @@ pub mod import_plan;
 pub mod sample_db;
 pub mod sample_import;
 pub mod sample_manifest;
+pub mod stem_jobs;
 pub mod scale;
 mod scheduler;
 pub use scheduler::scheduled_event;

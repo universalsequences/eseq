@@ -276,6 +276,29 @@
         (label (str "from " (or (get origin :title) (medium-name (get origin :medium))))
           :key "file-origin" :font-size 9 :color :dim :bg :transparent :width :fill :wrap true)))))
 
+;; ── Split stems & analyse (spores-spec §3.8) ──
+;; One checkbox, remembered across sessions. It is the consent to run the
+;; local stem tools: after the commit each imported sample is queued for
+;; separation and analysis, and the browser shows each song's progress.
+
+(def toggle-stems (summary)
+  (seq-sample-import-set-stems (not (get summary :stems-on)))
+  (bump))
+
+(def stems-section (summary)
+  (let ((on (get summary :stems-on)))
+    (box :key "stems-section" :width :fill :padding 0.4 :corner-radius 8
+      :background-color (section-bg)
+      (v-stack :width :fill :gap 0.3
+        (h-stack :key "stems-row" :width :fill :gap 0.4 :align :center
+          (toggle :key "stems-toggle" :value on
+            :on-change (lambda (v) (toggle-stems summary)))
+          (label "Split stems & analyse (local)"
+            :key "stems-label" :font-size 11 :color (if on :white :dim) :bg :transparent
+            :on-click (lambda (event) (toggle-stems summary))))
+        (section-hint "stems-hint"
+          "Separates vocals, drums, bass and other on this Mac and finds tempo, beats, sections and key. Takes minutes per song; runs in the background.")))))
+
 ;; ── Batch tags (every import) ──
 
 (def add-batch-tag (tag)
@@ -515,6 +538,7 @@
             (scroll :key "side-scroll" :flex 1
               (v-stack :width :fill :gap 0.45
                 (origins-section summary)
+                (stems-section summary)
                 (batch-section summary)
                 (selection-section selection)))))))))
 
