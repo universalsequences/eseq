@@ -501,4 +501,22 @@ fn spores_live_audio_plays_real_stems_in_time_through_the_rig() {
     }
     let master = mono(&live.master);
     eprintln!("master last 5 s rms {:.1} dB", db(rms(&master[master.len() - 5 * SR as usize..])));
+
+    // A click on a card's waveform picks the section under it.
+    let picked = live.num(
+        "(let ((c (play/card-of s :vocals)) (secs (play/slot-sections s c c.active)) (sec (nth secs 2))) \
+           (do (play/section-at-time! s :vocals (/ (+ sec.start sec.end) 2)) \
+               (let ((c2 (play/card-of s :vocals))) (if (= c2.active :base) c2.base-sec c2.alt-sec))))",
+    );
+    assert_eq!(picked, 2.0, "a waveform click jumps to the section under it");
+
+    // Stop silences every stem: a retarget's note is held with no note-off
+    // of its own, so the stop has to release it.
+    live.run(1.0);
+    live.eval("(seq-set-playing false)");
+    live.run(2.0);
+    let master = mono(&live.master);
+    let after_stop = db(rms(&master[master.len() - SR as usize..]));
+    eprintln!("master 1-2 s after Stop: {after_stop:.1} dB");
+    assert!(after_stop < -70.0, "stems keep playing after Stop: {after_stop:.1} dB");
 }

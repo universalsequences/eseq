@@ -101,6 +101,7 @@ pub(super) fn new_audio_callback_data(
         transport_beats: 0.0,
         transport_was_playing: false,
         armed_sampler_retargets: vec![None; MAX_TRACKS],
+        sampler_retarget_voices: vec![None; MAX_TRACKS],
         metronome: MetronomeState::default(),
         preview: preview::PreviewVoice::default(),
     })

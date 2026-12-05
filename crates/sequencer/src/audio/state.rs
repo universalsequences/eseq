@@ -310,6 +310,9 @@ pub(super) struct AudioCallbackData {
     /// (spores-spec §5.3; see `sampler_retarget`).
     pub(super) armed_sampler_retargets:
         Vec<Option<crate::instruments::sampler_retarget::ArmedRetarget>>,
+    /// The voice each track's last fired retarget holds: a held note with no
+    /// note-off of its own, released when the transport stops.
+    pub(super) sampler_retarget_voices: Vec<Option<ActiveKeyboardVoice>>,
     pub(super) metronome: MetronomeState,
     pub(super) preview: preview::PreviewVoice,
 }

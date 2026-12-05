@@ -30,6 +30,12 @@ pub(super) fn dispatch_sampler_retargets(
             mailbox.mark_dropped(request.track, request.token);
             continue;
         };
+        // Made during a Play that has since stopped (its sample was still
+        // loading): stopped, it would fire at once and start the music again.
+        if !playing && request.issued_beats.is_some() {
+            mailbox.mark_dropped(request.track, request.token);
+            continue;
+        }
         // A newer retarget for the same track replaces a pending one.
         *slot = Some(arm(request, data.transport_beats, playing));
         mailbox.mark_armed(request.track, request.token);
@@ -63,6 +69,33 @@ pub(super) fn dispatch_sampler_retargets(
             continue;
         }
         mailbox.mark_applied(track, request.token, beat);
+    }
+}
+
+/// Transport stop: a retarget's note is held with no note-off of its own
+/// (a stem plays on through its song, looping), so stopping releases each
+/// one, and drops retargets still waiting for a boundary (stopped, they
+/// would fire at once and start the music again).
+pub(super) fn release_sampler_retargets_on_stop(data: &mut AudioCallbackData, block_end_sample: u64) {
+    for track in 0..data.armed_sampler_retargets.len() {
+        if let Some(armed) = data.armed_sampler_retargets[track].take() {
+            data.state.sampler_retargets.mark_dropped(track, armed.request.token);
+        }
+    }
+    for track in 0..data.sampler_retarget_voices.len() {
+        let Some(voice) = data.sampler_retarget_voices[track].take() else {
+            continue;
+        };
+        // Only while the slot still holds the retarget's note (note 0): a
+        // sequenced note or a live key may have taken it since.
+        let still_ours = data.voice_pools.get(track).is_some_and(|pool| {
+            pool.voices[..pool.num_voices]
+                .iter()
+                .any(|v| v.logical_id == voice.logical_id && v.active && v.note == 0.0)
+        });
+        if still_ours {
+            release_active_keyboard_voice(data, voice, 0, block_end_sample);
+        }
     }
 }
 
@@ -173,5 +206,12 @@ fn fire_sampler_retarget(
         dispatch_sampler_extra_params_to_voice(data.lg.0, voice_lid, &instrument_params);
     }
     data.state.transport.trigger_flash[track].store(255, Ordering::Relaxed);
+    if let Some(held) = data.sampler_retarget_voices.get_mut(track) {
+        *held = Some(ActiveKeyboardVoice {
+            logical_id: voice_lid,
+            gatepitch_id,
+            target: ActiveKeyboardVoiceTarget::Sampler { pool_id: track },
+        });
+    }
     true
 }

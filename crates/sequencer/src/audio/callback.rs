@@ -172,6 +172,9 @@ pub(super) fn render_audio_block(
         data.transport_beats = 0.0;
         data.metronome = MetronomeState::default();
     }
+    if !transport_playing && data.transport_was_playing {
+        super::sampler_retarget::release_sampler_retargets_on_stop(data, block_end_sample);
+    }
     data.transport_was_playing = transport_playing;
     #[cfg(feature = "audio-experiments")]
     let snapshot_refresh_us = super::experiment::phase_elapsed(&mut phase_clock.clone());
