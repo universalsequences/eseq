@@ -21,12 +21,16 @@
 // randomness switched off (the eseq port exposes the same switch as
 // `random` = 0).
 //
-// Divergences from zequencer, all inaudible or outside the audio path:
-// zen.message (telemetry) is the identity; the transport start click is
-// `elapsed == 0`; params are constants for the whole render; each history
-// write lands once per sample in its own scope (function-local histories in
-// their function body), which is the semantics zequencer's history checker
-// aims for.
+// Divergences from zequencer. Two change the audio, each behind a flag that
+// restores the original: the BPM glide starts at the tempo instead of 0
+// (--tempo-glide), and the buffer write heads round to the frame instead of
+// the double phase's occasional skipped frame (--raw-writer). The rest are
+// outside the audio path: zen.message (telemetry) is the identity; the
+// transport start click is `elapsed == 0`; params are constants for the
+// whole render; each history write lands once per sample in its own scope
+// (function-local histories in their function body), which is the semantics
+// zequencer's history checker aims for. --probe A,B renders two internal
+// nodes (IR id prefixes) instead of the outputs.
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -41,7 +45,7 @@ const ZEN_NODE_MODULES = process.env.ZEN_NODE_MODULES || path.join(os.homedir(),
 const CACHE = process.env.SPORES_ZEN_CACHE || path.join(os.homedir(), ".cache/eseq-spores-zen");
 
 function parseArgs(argv) {
-  const a = { sr: 44100, bpm: 120, ht: 0, gd: 0, rv: 0, rvw: 0, fl: 0, div: 2, seed: 1, noise: true,
+  const a = { settledTempo: true, exactWriter: true, sr: 44100, bpm: 120, ht: 0, gd: 0, rv: 0, rvw: 0, fl: 0, div: 2, seed: 1, noise: true,
               ir: path.join(HERE, "halftime-ir.json") };
   for (let i = 2; i < argv.length; i++) {
     const k = argv[i];
@@ -51,7 +55,10 @@ function parseArgs(argv) {
       case "--out": a.out = v(); break;
       case "--ir": a.ir = v(); break;
       case "--emit-c": a.emitC = v(); break;
+      case "--probe": a.probe = v(); break;
       case "--no-noise": a.noise = false; break;
+      case "--tempo-glide": a.settledTempo = false; break;
+      case "--raw-writer": a.exactWriter = false; break;
       case "--div": a.div = Number(v()) === 3 ? 3 : 2; break;
       default:
         if (k.startsWith("--") && ["sr", "bpm", "ht", "gd", "rv", "rvw", "fl", "seed"].includes(k.slice(2))) {
@@ -218,6 +225,21 @@ function buildGraph(Z, ir, opts) {
       const ins = inlets(id, maxInlet(id) + 1).filter((x) => x !== undefined);
       return Z[nary[op]](...ins);
     }
+    if (op === "zen.floor" && opts.exactWriter) {
+      // Buffer write heads are floor(phasor * length). The phasor sums
+      // 1/length in double, so phase * length lands just under the frame
+      // count now and then and the head writes a frame twice and skips the
+      // next one. Rounding to the frame (the head's intent; the eseq port
+      // counts frames) removes that; --raw-writer restores it.
+      const [src] = n.inputs["0"] || [];
+      const m = src && nodes[src[0]];
+      const ph = m && m.op === "zen.*" && Object.values(m.inputs).flat()
+        .find(([sid]) => nodes[sid]?.op === "zen.phasor");
+      if (ph) {
+        const lenIn = Object.entries(m.inputs).find(([, v]) => v[0][0] !== ph[0])[0];
+        return Z.wrap(Z.floor(Z.add(inlet(id, 0), 0.5)), 0, inlet(src[0], Number(lenIn)));
+      }
+    }
     if (unary[op]) return Z[unary[op]](inlet(id, 0));
     switch (op) {
       case "zen.!-": return Z.not_sub(inlet(id, 0), inlet(id, 1));
@@ -232,7 +254,14 @@ function buildGraph(Z, ir, opts) {
       case "zen.elapsed": return Z.elapsed();
       case "zen.input": return Z.input(num(n.args[0]));
       case "zen.message": return inlet(id, 0);
-      case "zen.filter.onepole": return Z.onepole(...inlets(id, 2));
+      case "zen.filter.onepole": {
+        // The BPM glide (onepole of bpmToRate, T60 1.5 s) starts from 0 in
+        // zen, so the bar length runs off to millions of samples for the
+        // first seconds. Settled tempo (the default) starts it at the tempo.
+        const [src] = n.inputs["0"] || [];
+        if (opts.settledTempo && src && nodes[src[0]]?.op === "zen.bpmToRate") return inlet(id, 0);
+        return Z.onepole(...inlets(id, 2));
+      }
       case "zen.filter.vactrol": return Z.vactrol(...inlets(id, 3));
       case "zen.filter.biquad": return Z.biquad(...inlets(id, 5));
       case "zen.phasor": return Z.phasor(inlet(id, 0), inlet(id, 1, 0));
@@ -300,7 +329,15 @@ function buildGraph(Z, ir, opts) {
   }
 
   const outputsId = Object.keys(nodes).find((id) => nodes[id].op === "zen.outputs");
-  const outs = [Z.output(inlet(outputsId, 0), 0), Z.output(inlet(outputsId, 1), 1)];
+  // --probe A,B: render two internal nodes (id prefixes) instead of L/R.
+  const probe = (prefix) => {
+    const id = Object.keys(nodes).find((k) => k.startsWith(prefix));
+    if (!id) throw new Error(`no node ${prefix}`);
+    return source(id, "Output 1");
+  };
+  const outs = opts.probe
+    ? opts.probe.split(",").map((p, k) => Z.output(Z.s(inlet(outputsId, 0), inlet(outputsId, 1), probe(p)), k))
+    : [Z.output(inlet(outputsId, 0), 0), Z.output(inlet(outputsId, 1), 1)];
   const mainDeps = allHistories.filter((h) => !claimed.has(h)).map((h) => hist(h)(writeSource(h)));
   return { root: Z.s(...mainDeps, Z.s(...outs)), mainHistories: allHistories.length - claimed.size, claimed: claimed.size };
 }

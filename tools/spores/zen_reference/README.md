@@ -23,7 +23,15 @@ compiler.
 - `make_reference.py`: renders every signal x config at 120 BPM, 44.1 kHz to
   `~/.cache/eseq-spores-zen/ref/<signal>/` as `.f32` and `.wav`.
 - `compare.py`: renders the eseq port over the same inputs with the pinned
-  DGenLisp (through `tools/audition`) and reports error metrics.
+  DGenLisp (through `tools/audition`), driving `host_bpm` / `host_beat` as
+  the audio callback does, and reports error metrics against the noise-free
+  renders. Without granular delay the port must match sample for sample
+  (<= -40 dB); granular delay feeds back with enough gain to amplify
+  rounding without bound (zen's graph compiled in float32 is already ~0 dB
+  off its double render within 20 ms), so it is held to the first 250 ms
+  (<= -30 dB) and the 50 ms RMS envelope (<= 1.5 dB). Last run: halftime
+  -55 dB, half -60 dB, reverse + flanger -46 dB, granular -38 dB early /
+  0.18 dB envelope.
 
 ## Noise
 
@@ -39,3 +47,13 @@ against the port with its `random` param at 0, which zeroes the same terms
 first sample, params are constant for a render, and each history is written
 once per sample in its own scope (the reverb's comb/allpass histories inside
 the reverb function). None of these touch the audio path's arithmetic.
+
+Two do, deliberately, and each has a flag restoring the original:
+
+- The BPM glide (a 1.5 s one-pole on the tempo) starts at the tempo, not
+  at 0 (`--tempo-glide`). From 0 the bar length runs to millions of samples
+  for the first seconds, which the port does not reproduce.
+- The buffer write heads round `phase * length` to the frame
+  (`--raw-writer`). The phasor sums 1/length in double, so now and then the
+  product lands just under the frame count and the head writes one frame
+  twice and skips the next.
