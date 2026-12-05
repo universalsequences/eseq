@@ -37,15 +37,13 @@ def write_float_wav(path: Path, x: np.ndarray, sample_rate: int = SAMPLE_RATE) -
     sf.write(str(path), x, sample_rate, subtype="FLOAT")
 
 
-def write_flac24(path: Path, x: np.ndarray, sample_rate: int = SAMPLE_RATE) -> int:
-    """Write 24-bit FLAC, clipping to [-1, 1]. Returns the number of clipped samples."""
+def write_flac24(path: Path, x: np.ndarray, sample_rate: int = SAMPLE_RATE) -> None:
+    """Write 24-bit FLAC (clipping to [-1, 1]) atomically."""
     import soundfile as sf
 
-    clipped = int(np.count_nonzero(np.abs(x) > 1.0))
     tmp = path.with_name(path.name + ".partial")
     sf.write(str(tmp), np.clip(x, -1.0, 1.0), sample_rate, subtype="PCM_24", format="FLAC")
     tmp.replace(path)
-    return clipped
 
 
 def resample(x: np.ndarray, sr_in: int, sr_out: int) -> np.ndarray:

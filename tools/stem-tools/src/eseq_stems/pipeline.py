@@ -105,8 +105,11 @@ def _run_separator(model: str, input_wav: Path, out_dir: Path, on_fraction) -> d
     sep.load_model(model_filename=model)
     with TqdmHook(on_fraction, modules=(mdxc_separator,)):
         files = sep.separate(str(input_wav))
-    if sep.failed_files:
-        raise RuntimeError(f"separation with {model} failed: {sep.failed_files[0][1]}")
+    failed = list(sep.failed_files)
+    del sep
+    _release()
+    if failed:
+        raise RuntimeError(f"separation with {model} failed: {failed[0][1]}")
     out: dict[str, Path] = {}
     for f in files:
         p = Path(f)
@@ -117,6 +120,16 @@ def _run_separator(model: str, input_wav: Path, out_dir: Path, on_fraction) -> d
         if roles:
             out[roles[-1]] = p
     return out
+
+
+def _release() -> None:
+    """Collect dropped model objects and empty MLX's buffer cache (peak memory)."""
+    import gc
+
+    import mlx.core as mx
+
+    gc.collect()
+    mx.clear_cache()
 
 
 def separate(recipe: Recipe, mix: np.ndarray, work: Path) -> dict[str, np.ndarray]:
@@ -184,6 +197,7 @@ def structure(mix_wav: Path, stems_dir: Path, work: Path):
         )
     if isinstance(result, list):
         result = result[0]
+    _release()
     progress("structure", 1.0)
     return result
 
@@ -247,10 +261,14 @@ def key(notes: dict[str, list[list[float]]], mix: np.ndarray) -> dict:
     heur_value = keyheur.key_name(*heur) if heur else None
 
     progress("key", 0.3, "skey")
-    sk = skey.detect(mix.mean(axis=1), audio.SAMPLE_RATE, models_dir() / "skey" / "skey.pt")
+    try:
+        sk = skey.detect(mix.mean(axis=1), audio.SAMPLE_RATE, models_dir() / "skey" / "skey.pt")
+    except Exception as exc:  # e.g. audio shorter than S-KEY's receptive field
+        sk = {"value": None, "probs": {}, "error": f"{type(exc).__name__}: {exc}"}
 
-    use_heur = heur_value is not None and len(merged) >= MIN_HEURISTIC_NOTES
+    use_heur = heur_value is not None and (len(merged) >= MIN_HEURISTIC_NOTES or sk["value"] is None)
     progress("key", 1.0)
+    sk.pop("label", None)
     return {
         "value": heur_value if use_heur else sk["value"],
         "source": keyheur.RECIPE if use_heur else f"skey@{SKEY_REV}",
@@ -259,7 +277,7 @@ def key(notes: dict[str, list[list[float]]], mix: np.ndarray) -> dict:
         "note_count": len(merged),
         "pitch_class_counts": {n: counts.get(n, 0) for n in keyheur.NOTES},
         "heuristic": heur_value,
-        "skey": {"value": sk["value"], "probs": sk["probs"]},
+        "skey": sk,
         "agree": heur_value == sk["value"],
     }
 
@@ -322,11 +340,15 @@ def run(request: dict) -> dict:
         t = lap("key", t)
 
         progress("write", 0.0)
+        # A stem of a loud master can peak above full scale (the mix itself
+        # clips, its parts need not). Rather than clip them, scale all four
+        # stems by one factor so they stay summable; `stem_gain` records it.
+        peak = max(float(np.max(np.abs(stems[r]))) for r in ROLES)
+        stem_gain = 1.0 if peak <= 1.0 else 1.0 / peak
         stem_files = {}
-        clipped = {}
         for role in ROLES:
             name = f"{role}.flac"
-            clipped[role] = audio.write_flac24(out_dir / name, stems[role])
+            audio.write_flac24(out_dir / name, stems[role] * stem_gain)
             stem_files[role] = name
         notes_doc = {
             "schema": 1,
@@ -344,6 +366,7 @@ def run(request: dict) -> dict:
             "stem_recipe": stem_recipe(recipe),
             "stems": None,
             "stem_files": stem_files,
+            "stem_gain": round(stem_gain, 6),
             "sample_rate": audio.SAMPLE_RATE,
             "duration_frames": int(mix.shape[0]),
             "bpm": float(st.bpm),
@@ -369,7 +392,7 @@ def run(request: dict) -> dict:
             "bpm": doc["bpm"],
             "key": k["value"],
             "segments": len(segments),
-            "clipped_samples": clipped,
+            "stem_gain": round(stem_gain, 6),
             "timings_s": {**timings, "total": round(time.monotonic() - t0, 1)},
         }
     finally:

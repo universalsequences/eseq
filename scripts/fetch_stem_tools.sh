@@ -17,8 +17,8 @@
 #   models/   weights (separator/, allin1/, skey/) and .stamps/
 #   bin/eseq-stems   launcher: sets ESEQ_STEM_MODELS + offline flags, execs venv
 #
-# Requires: uv (https://docs.astral.sh/uv/), curl, shasum. Size: ~2 GB models
-# (+ ~1.3 GB transient during conversion) and ~1.5 GB environment.
+# Requires: uv (https://docs.astral.sh/uv/), curl, shasum. Size: ~1.3 GB models
+# (+ ~1.3 GB transient during conversion) and ~1.4 GB environment + Python.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
