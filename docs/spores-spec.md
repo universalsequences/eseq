@@ -649,3 +649,22 @@ swap by quadrant on the bar, halftime under Q3.
 6. **Spores as a separate document type?** A Spores session could be a normal
    eseq project with the kind docked in Main (eseq-3lw2), which is this spec's
    assumption, or a dedicated mode with its own window chrome.
+
+### 8.1 UI decisions (2026-12-04)
+
+- The rig is ordinary tracks, visible and editable on the Main tab, grouped
+  like the zequencer buses (Rhythm, Vocals, Instrumental). Each track carries
+  a **Utility** insert (new builtin): `gain` is the crossfade macro's target,
+  `trim` holds the LUFS match, so the track fader stays the user's.
+- Spores gets its own tab as a kind instance, **singleton** per project
+  (`def-kind … :singleton true`).
+- `def-kind` gains **`:sidebar`**, a function of the instance like `:view`.
+  The host makes a per-instance sidebar buffer and the instance's view
+  carries it, so the rail column shows it in place of the browser while the
+  tab is up — the same mechanism the patch tab already uses via
+  `add-view :sidebar`, now open to package kinds. A rail toggle returns to
+  the normal browser.
+- Spores `:view`: orb centred, three cards below, expanded card editor along
+  the bottom, overlays over the orb. `:sidebar`: songs library (album/crate
+  groups, search, analysis progress, drag to slot/card/quadrant), session
+  readouts (base song, BPM, key), live FX meters.
