@@ -116,7 +116,7 @@
 (def fx-quadrants
   (list
     (list (list :vocals "Space Echo" "echo volume" 0 0.85 "linear")
-          (list :vocals "Space Echo" "intensity" 10 68 "linear")
+          (list :vocals "Space Echo" "intensity" 10 60 "linear")
           (list :synths "Spore Halftime" "granular" 0 0.7 "log"))
     (list (list :synths "Filter" "cutoff" 20000 300 "log-domain")
           (list :vocals "Filter" "cutoff" 49 826 "log-domain")

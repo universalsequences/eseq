@@ -347,6 +347,27 @@ fn songs_give_cards_options_and_a_swap_crossfades_to_the_matched_alt_stem() {
         &format!("(let ((c (alez.spores.play/card-of (instance-ref {id}) :synths))) (str c.alt \" \" c.active))"),
     );
     assert_eq!(synths, "1 :alt");
+
+    // ÷2 on the vocals card's alt stem is that stem's clip's tempo: stored on
+    // the clip (2× the folded song tempo), kept when the card goes to
+    // another option and comes back, while the base stem stays 1x.
+    let s = format!("(instance-ref {id})");
+    let warp = |h: &mut Harness| eval_str(h, &format!("(let ((c (alez.spores.play/card-of {s} :vocals))) (str (alez.spores.play/slot-warp {s} c c.active)))"));
+    let clip_bpm = |h: &mut Harness| eval_str(h, &format!(
+        "(let ((c (alez.spores.play/card-of {s} :vocals)) (p (first (alez.spores.play/slot-clips {s} c c.active)))) \
+           (str (get (first (filter |x| (= x.id (nth p 1)) (audio-clips (nth p 0)))) :sample-bpm)))"));
+    assert_eq!(warp(&mut h), "2");
+    h.eval(&format!("(alez.spores.play/set-warp! {s} :vocals 4)"));
+    render(&mut h);
+    let song_bpm = eval_str(&mut h, &format!("(let ((c (alez.spores.play/card-of {s} :vocals))) (str (get (alez.spores.play/slot-song {s} c c.active) :bpm)))"));
+    assert_eq!(warp(&mut h), "4");
+    assert_eq!(clip_bpm(&mut h).parse::<f64>().unwrap(), 2.0 * song_bpm.parse::<f64>().unwrap(), "the clip holds the stem's tempo");
+    h.eval(&format!("(alez.spores.play/choose-option! {s} :vocals 0)"));
+    render(&mut h);
+    assert_eq!(warp(&mut h), "2", "the base stem keeps its own 1x");
+    h.eval(&format!("(alez.spores.play/choose-option! {s} :vocals 1)"));
+    render(&mut h);
+    assert_eq!(warp(&mut h), "4", "the alt stem's ÷2 came back with it");
 }
 
 #[test]

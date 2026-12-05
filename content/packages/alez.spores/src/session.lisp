@@ -104,22 +104,22 @@
                        (else 0))))
         (fold12 (+ d rel))))))
 
-;; A secondary song's tempo folded toward the base's (useSporeLoader.ts:
-;; 196-223): double or halve until it sits in [base/1.5, base*1.75], then
-;; halve above 180 or double below 65.
+;; A secondary song's tempo folded toward the base's: halved or doubled
+;; until it is the nearest such fold to the base (within a factor √2 of
+;; it), so a stem is stretched as little as it can be. (The original's
+;; [base/1.5, base·1.75] window kept a 100 BPM song at 100 under a 140
+;; base, a 1.4× stretch, where ×2 is 0.7×: as far off, the other way, but
+;; this picks whichever is nearer.)
 (def fold-bpm (bpm base)
   (if (or (not (number? bpm)) (<= bpm 0) (not (number? base)) (<= base 0))
     bpm
-    (let ((b (fold-bpm-down (fold-bpm-up bpm base) base)))
-      (cond ((> b 180) (/ b 2))
-            ((< b 65) (* b 2))
-            (else b)))))
+    (fold-bpm-down (fold-bpm-up bpm base) base)))
 
 (def fold-bpm-up (b base)
-  (if (< (* b 1.5) base) (fold-bpm-up (* b 2) base) b))
+  (if (< (* b (sqrt 2)) base) (fold-bpm-up (* b 2) base) b))
 
 (def fold-bpm-down (b base)
-  (if (> b (* 1.75 base)) (fold-bpm-down (/ b 2) base) b))
+  (if (> b (* (sqrt 2) base)) (fold-bpm-down (/ b 2) base) b))
 
 ;; ── Loudness ──────────────────────────────────────────────────────────────
 

@@ -145,8 +145,7 @@
 
 (def steer-warp! (self card)
   (let ((w (ss/warp-for-y (orb-ny self))))
-    (when (not (= w (get (play/card-of self card) :warp)))
-      (play/set-warp! self card w))
+    (play/set-warp! self card w)
     (overlay! self (str (ss/card-label card) " warp " (ss/warp-label w)))))
 
 ;; The orb's FX: each quadrant's |x|·|y| amount through its curve while the
@@ -352,12 +351,37 @@
     :on-change |v| (play/set-fader! self c.card (* 4 v v v))))
 
 (def warp-pills (self c)
+  (let ((w (play/slot-warp self c c.active)))
   (h-stack :gap 0.2
-    (pill "1x" (= c.warp 2) (card-color c.card) |e| (play/set-warp! self c.card 2) :width 2.4
+    (pill "1x" (= w 2) (card-color c.card) |e| (play/set-warp! self c.card 2) :width 2.4
           :debug (str "spores-warp-1x-" (ss/card-label c.card)))
     ;; Warp is inverse (spec §1.3): 4 is half speed, 1 double.
-    (pill "÷2" (= c.warp 4) (card-color c.card) |e| (play/set-warp! self c.card 4) :width 2.4)
-    (pill "×2" (= c.warp 1) (card-color c.card) |e| (play/set-warp! self c.card 1) :width 2.4)))
+    (pill "÷2" (= w 4) (card-color c.card) |e| (play/set-warp! self c.card 4) :width 2.4
+          :debug (str "spores-warp-half-" (ss/card-label c.card)))
+    (pill "×2" (= w 1) (card-color c.card) |e| (play/set-warp! self c.card 1) :width 2.4
+          :debug (str "spores-warp-double-" (ss/card-label c.card))))))
+
+;; What the card's selected slot plays at, in semitones: its transpose plus
+;; the key match to the base song. Drag or type it; the octave buttons
+;; move it by 12 (a stem that came in an octave off).
+(def transpose-control (self c)
+  (let ((st (play/slot-semitones self c c.active))
+        (auto (- st c.transpose))
+        (set-to |v| (play/set-transpose! self c.card (- v auto))))
+    (h-stack :gap 0.1 :align :center
+      (button "−12" :debug-name (str "spores-octave-down-" (ss/card-label c.card))
+        :width 1.6 :height 1.1 :font-size 7 :corner-radius 4
+        :background-color panel-hi :border-color :transparent :color ink-dim
+        :on-click |e| (set-to (- st 12)))
+      (number-picker :key (str "spores-transpose-" c.card)
+        :debug-name (str "spores-transpose-" (ss/card-label c.card))
+        :width 3 :height 1.1 :font-size 8.2
+        :value st :min -48 :max 48 :decimals 0 :step 1
+        :on-change |v| (set-to (round v)))
+      (button "+12" :debug-name (str "spores-octave-up-" (ss/card-label c.card))
+        :width 1.6 :height 1.1 :font-size 7 :corner-radius 4
+        :background-color panel-hi :border-color :transparent :color ink-dim
+        :on-click |e| (set-to (+ st 12))))))
 
 (def card-title-row (self c)
   (let ((pressed (= self.pressed-card c.card)))
@@ -365,7 +389,7 @@
       (box :width 0.55 :height 0.55 :corner-radius 3 :background-color (card-color c.card))
       (text (ss/card-label c.card) 9 (if pressed (card-color c.card) ink) :width 6)
       (box :flex 1)
-      (text (transpose-text (+ c.transpose 0)) 8.2 ink-dim :width 2.2)
+      (transpose-control self c)
       (button "…" :debug-name (str "spores-card-menu-" (ss/card-label c.card))
         :width 1.8 :height 1.15 :font-size 9 :corner-radius 5
         :background-color :transparent :border-color :transparent :color ink-dim
@@ -474,7 +498,7 @@
                   |e| (play/toggle-loop! self card) :width 3.6 :debug "spores-loop")
             (pill "Mute" c.mute (rgba 0.6 0.6 0.6 1) |e| (play/toggle-mute! self card) :width 3.6)
             (box :flex 1)
-            (text (str (if song (round (/ transport.bpm (ss/warp-ratio c.warp))) "—") " BPM") 8.5 ink-dim :width 7)
+            (text (str (if song (round (/ transport.bpm (ss/warp-ratio (play/slot-warp self c c.active)))) "—") " BPM") 8.5 ink-dim :width 7)
             (text (str (len secs) " sections") 8 ink-faint :width 7)))
         (v-stack :gap 0.22 :width 15
           (text "Options" 8 ink-dim :width 8)

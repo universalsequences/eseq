@@ -21,7 +21,8 @@
 ;; A card in the session map:
 ;;   (dict :card :rhythm :options (…) :alt -1 :active :base :xfade 0
 ;;         :base-sec n :alt-sec n :base-loop nil :alt-loop nil
-;;         :warp 2 :transpose 0 :gain 1 :quantize true :mute false)
+;;         :transpose 0 :gain 1 :quantize true :mute false)
+;; (Each stem's tempo is its clip's, not the card's: see set-warp!.)
 ;; :alt is the option the alt slot plays (-1: none); a loop is (start len)
 ;; in seconds of the slot's song.
 
@@ -35,7 +36,7 @@
         slot-section slot-trim song-doc
         add-song! remove-song! set-base! choose-option! shuffle! set-section! section-at-time! step-section!
         set-tape-speed! tape-of toggle-loop! set-loop! set-warp! set-transpose! set-fader! set-xfade! set-quantize! toggle-mute!
-        start-all! apply-gains! on-play-edge! slot-position playing-section shown-section tick-sections!
+        start-all! apply-gains! on-play-edge! slot-position playing-section shown-section tick-sections! slot-semitones slot-warp slot-clips
         analysis-cache load-song)
 
 ;; ── Library reads ─────────────────────────────────────────────────────────
@@ -70,7 +71,7 @@
 (def new-card (card)
   (dict :card card :options (list) :alt -1 :active :base :xfade 0
         :base-sec -1 :alt-sec -1 :base-loop nil :alt-loop nil
-        :warp 2 :transpose 0 :gain 1 :quantize true :mute false))
+        :transpose 0 :gain 1 :quantize true :mute false))
 
 (def empty-session ()
   (dict :songs (list) :base 0 :cards (map new-card ss/cards)))
@@ -184,7 +185,6 @@
         (start-s (cond (lp (nth lp 0)) (sec sec.downbeat) (else (nth span 0))))
         (loop-start (if lp (nth lp 0) (nth span 0)))
         (loop-len (if lp (nth lp 1) (- (nth span 1) (nth span 0))))
-        (bpm (if song (* song.bpm (ss/warp-ratio c.warp)) 120))
         (quant (cond (q q) (else :bar)))
         (in-phase (and (= q nil) (not (waits-for-bar? c)))))
     (when (and o song (> loop-len 0))
@@ -193,6 +193,7 @@
                           (hash (if (< k (len o.stems)) (nth o.stems k) nil)))
                       (when (and t hash)
                         (let ((clip (audio-clip-ensure t.index hash))
+                              (bpm (stem-bpm! t.index clip song.bpm))
                               (start (round (* start-s sr)))
                               (lo (round (* loop-start sr)))
                               (hi (round (* (+ loop-start loop-len) sr)))
@@ -201,7 +202,7 @@
                           (when (not (launch-current? t.index args))
                             (remember-launch! t.index args
                               (audio-clip-launch t.index clip :start start :loop (list lo hi)
-                                :anchor anchor :sample-bpm bpm :quantize quant :in-phase in-phase))))))
+                                :anchor anchor :quantize quant :in-phase in-phase))))))
                 (if (= c.card :rhythm) (list 0 1) (list 0))))))
 
 ;; The speed (pitch) each slot's tracks play at: the card's transpose plus,
@@ -421,12 +422,60 @@
   (let ((c (card-of self card)) (slot c.active))
     (refresh-slot! self (merge c (slot-loop-key slot) (list start (max 0.25 len))) slot)))
 
-;; 1x / ÷2 / ×2 and the ¼x … 4x ladder: a new sample BPM, so both slots
-;; re-land on their section (on the bar).
+;; ── Each stem's tempo lives on its clip ───────────────────────────────────
+;;
+;; A stem's sample BPM is its clip's (audio-clip-set! :sample-bpm), as a
+;; clip's warp is in a DAW: ÷2 / ×2 picked for one stem stays with it,
+;; whatever card or option plays it next. A clip that has none yet takes its
+;; song's tempo folded toward the base (ss/fold-bpm). Launches carry no
+;; :sample-bpm of their own (a launch's override would win over the clip's),
+;; and an edit to a playing clip relaunches it legato, so a change is heard
+;; at once.
+
+(def clip-sample-bpm (ti clip)
+  (let ((hit (first (filter |x| (= x.id clip) (audio-clips ti))))
+        (b (if hit (get hit :sample-bpm) nil)))
+    (if (number? b) b nil)))
+
+;; The clip's sample BPM, storing `default` on it first when it has none.
+(def stem-bpm! (ti clip default)
+  (let ((b (clip-sample-bpm ti clip)))
+    (if b
+      b
+      (do (audio-clip-set! ti clip :sample-bpm default) default))))
+
+;; The tracks (index clip) slot plays its option's stems on.
+(def slot-clips (self c slot)
+  (let ((o (slot-option c slot)))
+    (if (= o nil)
+      (list)
+      (filter |p| (not (= p nil))
+        (map |k| (let ((t (rig/rig-track self (rig/slot-track c.card slot k)))
+                       (hash (if (< k (len o.stems)) (nth o.stems k) nil)))
+                   (if (and t hash) (list t.index (audio-clip-ensure t.index hash)) nil))
+             (if (= c.card :rhythm) (list 0 1) (list 0)))))))
+
+;; The slot's warp step (spec §1.3, inverse: 2 is 1x, 4 half speed, 1
+;; double): its first stem's clip BPM against the song's folded tempo.
+(def slot-warp (self c slot)
+  (let ((song (slot-song self c slot))
+        (p (first (slot-clips self c slot)))
+        (b (if p (clip-sample-bpm (nth p 0) (nth p 1)) nil)))
+    (if (and song b (> song.bpm 0))
+      (/ (round (* 200 (/ b song.bpm))) 100)
+      2)))
+
+;; 1x / ÷2 / ×2 and the ¼x … 4x ladder on the selected slot's stems: each
+;; clip's sample BPM becomes the song's folded tempo × the step, taking
+;; effect on the playing clip at once.
 (def set-warp! (self card w)
-  (let ((c (card-of self card)))
-    (when (not (= c.warp w))
-      (refresh-card! self (merge c :warp w) nil))))
+  (let ((c (card-of self card)) (slot c.active) (song (slot-song self c slot)))
+    (when (and song (not (= (slot-warp self c slot) w)))
+      (do (for-each |p| (audio-clip-set! (nth p 0) (nth p 1) :sample-bpm (* song.bpm (ss/warp-ratio w)))
+                    (slot-clips self c slot))
+          ;; The clips are not reactive state: a new card revision redraws
+          ;; the card's pills and BPM.
+          (put-card! self (merge c :warp-rev (+ 1 (ss/num-or (get c :warp-rev) 0))))))))
 
 (def set-transpose! (self card st)
   (let ((c (card-of self card)) (v (max -48 (min 48 (round st)))))
