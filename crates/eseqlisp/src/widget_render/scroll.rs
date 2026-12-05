@@ -190,6 +190,67 @@ thread_local! {
     static RELAYOUT_SCROLL_KEYS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
+thread_local! {
+    // `:scroll-group`: each grouped scroll's state key, its group's name, and
+    // each group's member keys. Scrolls of one group share their offset, as
+    // Ableton's session clip columns scroll together.
+    static SCROLL_GROUP_OF: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
+    static SCROLL_GROUP_MEMBERS: RefCell<HashMap<String, Vec<u64>>> = RefCell::new(HashMap::new());
+}
+
+fn group_name(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(name) | Value::Keyword(name)) if !name.is_empty() => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// Record (or forget) scroll `key`'s `:scroll-group`. Joining a group, it
+/// answers the offset the group's other members are at, for `key` to take.
+fn register_scroll_group(key: u64, group: Option<String>) -> Option<f32> {
+    let previous = SCROLL_GROUP_OF.with(|of| {
+        let mut of = of.borrow_mut();
+        match &group {
+            Some(name) if of.get(&key) == Some(name) => None,
+            Some(name) => Some(of.insert(key, name.clone())),
+            None => of.remove(&key).map(Some),
+        }
+    });
+    let previous = previous?;
+    SCROLL_GROUP_MEMBERS.with(|members| {
+        let mut members = members.borrow_mut();
+        if let Some(old) = previous.and_then(|name| members.get_mut(&name)) {
+            old.retain(|member| *member != key);
+        }
+        let name = group?;
+        let list = members.entry(name).or_default();
+        let joined_at = list.iter().find(|member| **member != key).map(|member| scroll_offset_y(*member));
+        if !list.contains(&key) {
+            list.push(key);
+        }
+        joined_at
+    })
+}
+
+/// The other scrolls of `key`'s group follow its offset, each clamped to
+/// its own content (and marked dirty to repaint).
+fn follow_scroll_group(key: u64, offset_y: f32) {
+    let Some(group) = SCROLL_GROUP_OF.with(|of| of.borrow().get(&key).cloned()) else {
+        return;
+    };
+    let others: Vec<u64> = SCROLL_GROUP_MEMBERS
+        .with(|members| members.borrow().get(&group).cloned().unwrap_or_default())
+        .into_iter()
+        .filter(|member| *member != key)
+        .collect();
+    for member in others {
+        let mut state = get_scroll_state(member);
+        state.offset_y = offset_y;
+        clamp_offset(&mut state);
+        set_scroll_state(member, state);
+    }
+}
+
 pub fn take_relayout_scroll_keys() -> HashSet<u64> {
     RELAYOUT_SCROLL_KEYS.with(|keys| std::mem::take(&mut *keys.borrow_mut()))
 }
@@ -320,7 +381,11 @@ pub(crate) fn sync_node_state(node: &LayoutNode) -> ScrollState {
     let viewport_height = node.rect.height;
 
     let key = scroll_state_key(node);
+    let joined_at = register_scroll_group(key, group_name(node.props.get("scroll-group")));
     let mut state = get_scroll_state(key);
+    if let Some(offset_y) = joined_at {
+        state.offset_y = offset_y;
+    }
     let old_content_height = state.content_height;
     let old_max_scroll = (state.content_height - state.viewport_height).max(0.0);
     let was_at_bottom = state.offset_y >= old_max_scroll - 0.001;
@@ -348,7 +413,14 @@ fn sync_layout_state(node: &Value, content_height: f32, viewport_height: f32) ->
         };
     };
 
+    let joined_at = register_scroll_group(
+        key,
+        group_name(crate::layout::get_map(node).and_then(|props| props.get("scroll-group").cloned()).as_ref()),
+    );
     let mut state = get_scroll_state(key);
+    if let Some(offset_y) = joined_at {
+        state.offset_y = offset_y;
+    }
     let old_content_height = state.content_height;
     let old_max_scroll = (state.content_height - state.viewport_height).max(0.0);
     let was_at_bottom = state.offset_y >= old_max_scroll - 0.001;
@@ -392,6 +464,8 @@ row is scrolled into view automatically. A child with :height :fill gets at leas
 the viewport height. Content fades out toward an edge that has more scrolled past \
 it, into :edge-fade-color (default: the :background-color of the scroll or of what \
 it holds, else the buffer's); :edge-fade false turns that off. Give the scroll a :key so its position survives rebuilds. \
+Scrolls sharing a :scroll-group name scroll together: one scrolled moves the others to \
+the same offset (each clamped to its own content), and one joining takes theirs. \
 Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stack \
 (each lines |l i| (label l :key (str \"line-\" i)))))"
     }
@@ -406,6 +480,7 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
             "center-span",
             "edge-fade",
             "edge-fade-color",
+            "scroll-group",
         ]
     }
 
@@ -566,7 +641,10 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
         state.offset_y -= delta_y * scroll_speed;
         clamp_offset(&mut state);
 
+        register_scroll_group(key, group_name(node.props.get("scroll-group")));
+        let offset_y = state.offset_y;
         set_scroll_state(key, state);
+        follow_scroll_group(key, offset_y);
 
         // Return Custom(Nil) to trigger a redraw without invoking a Lisp callback
         Some(WidgetEvent::Custom(Value::Nil))
@@ -841,6 +919,56 @@ mod center_row_tests {
             viewport_height: viewport,
             ..ScrollState::default()
         }
+    }
+
+    #[test]
+    fn scrolls_of_one_scroll_group_scroll_together() {
+        use super::WidgetDefinition;
+        let layout_scroll = |id: u64, group: &str, content: f64| {
+            let tree = crate::widgets::build_widget(
+                "scroll",
+                vec![
+                    Value::Keyword("__stable-widget-id".to_string()),
+                    Value::Number(id as f64),
+                    Value::Keyword("scroll-group".to_string()),
+                    Value::String(group.to_string()),
+                    Value::Keyword("width".to_string()),
+                    Value::Number(30.0),
+                    Value::Keyword("height".to_string()),
+                    Value::Number(20.0),
+                    crate::widgets::build_widget(
+                        "box",
+                        vec![
+                            Value::Keyword("width".to_string()),
+                            Value::Number(30.0),
+                            Value::Keyword("height".to_string()),
+                            Value::Number(content),
+                        ],
+                    ),
+                ],
+            );
+            let node = crate::layout::LayoutEngine::new(80, 30, 1.0).layout(&tree).expect("scroll layout");
+            sync_node_state(&node);
+            node
+        };
+        let a = layout_scroll(97101, "clips", 60.0);
+        let b = layout_scroll(97102, "clips", 60.0);
+        let short = layout_scroll(97103, "clips", 26.0);
+        let other = layout_scroll(97104, "elsewhere", 60.0);
+        take_dirty_scroll_keys();
+
+        // Scrolling one moves its group, each clamped to its own content.
+        ScrollWidget.scroll_gesture_event(&a, 0.0, 0.0, 0.0, -200.0).expect("scrolled");
+        assert_eq!(scroll_offset_y(scroll_state_key(&a)), 10.0);
+        assert_eq!(scroll_offset_y(scroll_state_key(&b)), 10.0, "the group follows");
+        assert_eq!(scroll_offset_y(scroll_state_key(&short)), 6.0, "clamped to its own content");
+        assert_eq!(scroll_offset_y(scroll_state_key(&other)), 0.0, "another group stays");
+        let dirty = take_dirty_scroll_keys();
+        assert!(dirty.contains(&97102) && dirty.contains(&97103), "followers repaint: {dirty:?}");
+
+        // One joining the group takes its offset.
+        let late = layout_scroll(97105, "clips", 60.0);
+        assert_eq!(scroll_offset_y(scroll_state_key(&late)), 10.0);
     }
 
     #[test]
