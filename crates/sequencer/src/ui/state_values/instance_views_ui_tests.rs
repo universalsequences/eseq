@@ -212,3 +212,60 @@ fn an_instance_view_without_a_keymap_still_binds_the_command_palette() {
         Some("eseq.sequencer-keys/open-command-palette"),
     );
 }
+
+/// `def-kind :sidebar` (spores-spec §8.1): each instance gets a second,
+/// host-bound buffer rendering `(sidebar self)`; the views module learns it
+/// so the instance's view carries it into the rail column; the rail toggle
+/// swaps back to the browser; deleting the instance drops the buffer.
+#[test]
+fn a_kind_sidebar_gets_its_own_buffer_that_the_instance_view_carries() {
+    sequencer::lisp_host::clear_kind_registry();
+    let mut editor = full_grid_editor_for_scroll_tests();
+    sequencer::lisp_host::register_def_kind_native(editor.runtime_mut());
+    eval(
+        &mut editor,
+        r#"
+(def side-view (s) (label "main" :key "main"))
+(def side-bar (s) (label (str "songs " s.n) :key "songs"))
+(def-kind probe :state ((n 3)) :view side-view :sidebar side-bar :singleton true)
+"#,
+    );
+    let mut instances = ProjectInstances::default();
+    instances.list.push(instance(1, "Spores"));
+    sync(&mut editor, &instances, false);
+
+    let sidebar = "*probe · Spores sidebar*";
+    assert!(has_buffer(&editor, sidebar), "sidebar buffer created");
+    assert!(buffer_keys(&editor, sidebar).contains(&"instance:1:sidebar::songs".to_string()));
+    assert_eq!(
+        eval(&mut editor, "(eseq.views/instance-sidebar 1)"),
+        Some(Value::String(sidebar.to_string()))
+    );
+    if eval(&mut editor, "eseq.seq-layout/views-rail") == Some(Value::Bool(true)) {
+        let view = "\"instance:1\"";
+        eval(&mut editor, &format!("(eseq.views/show-view {view})"));
+        assert_eq!(
+            eval(&mut editor, &format!("(eseq.views/view-sidebar {view})")),
+            Some(Value::String(sidebar.to_string()))
+        );
+        eval(&mut editor, "(eseq.views/toggle-view-sidebar)");
+        assert_eq!(eval(&mut editor, &format!("(eseq.views/view-sidebar {view})")), Some(Value::Nil));
+        eval(&mut editor, "(eseq.views/toggle-view-sidebar)");
+        assert_eq!(
+            eval(&mut editor, &format!("(eseq.views/view-sidebar {view})")),
+            Some(Value::String(sidebar.to_string()))
+        );
+    }
+
+    // Singleton: the project already holds one, so a create opens it.
+    assert_eq!(
+        sequencer::lisp_host::singleton_instance(editor.runtime(), &instances, "scratch:probe"),
+        Some(1)
+    );
+
+    instances.list.clear();
+    sync(&mut editor, &instances, false);
+    assert!(!has_buffer(&editor, sidebar), "sidebar buffer dropped with the instance");
+    assert_eq!(eval(&mut editor, "(eseq.views/instance-sidebar 1)"), Some(Value::Nil));
+    sequencer::lisp_host::clear_kind_registry();
+}

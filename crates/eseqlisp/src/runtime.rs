@@ -1349,8 +1349,21 @@ pub struct PaletteChoice {
 #[derive(Clone, Default)]
 pub(crate) struct RuntimeBridgeState {
     /// The module of the chunk executing the current native call (None =
+/// Per-frame `:on-tick` bookkeeping (spores-spec §5.5): which instances
+/// sleep, when the last tick ran, and a cache of whether any registered kind
+/// declares `:on-tick` at all, keyed by the schema generation, so a project
+/// without tick kinds pays one integer compare per frame.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InstanceTickState {
+    asleep: HashSet<crate::vm::InstanceId>,
+    last: Option<Instant>,
+    tick_kinds: Option<(u64, bool)>,
+    active: bool,
+}
+
     /// implicit eseq.vanilla). Stamped by `register_native_impl` before
     /// each dispatch so registration natives (`bind-key`, `define-mode`,
+    pub(crate) instance_ticks: InstanceTickState,
     /// …) can qualify late-bound handler-name strings (spec §5).
     pub current_native_module: Option<String>,
     pub current_buffer_id: Option<BufferId>,
@@ -1468,6 +1481,13 @@ impl NativeContext {
     /// (`def-kind`, instance-kinds spec §3). A schema the VM rejects turns
     /// the call into an error status.
     pub fn register_instance_kind(&mut self, schema: crate::vm::InstanceKindSchema) {
+    /// Wake an instance's `:on-tick` (it ticks again from the next frame).
+    pub fn wake_instance_tick(&mut self, id: crate::vm::InstanceId) {
+        let mut shared = self.shared.borrow_mut();
+        shared.instance_ticks.asleep.remove(&id);
+        shared.instance_ticks.active = true;
+    }
+
         self.instance_kinds.push(schema);
     }
 
@@ -3670,6 +3690,111 @@ impl Runtime {
     pub fn retarget_view_buffer(&mut self, old: &str, new: &str) -> bool {
         let moved = self.vm.retarget_view_buffer(old, new);
         if moved && old != new {
+    /// Whether some instance's `:on-tick` wants the next frame. The host
+    /// keeps rendering frames while this holds (an animation), and only
+    /// then.
+    pub fn instance_ticks_active(&self) -> bool {
+        self.shared.borrow().instance_ticks.active
+    }
+
+    /// Run every awake instance's `:on-tick` once with the seconds since the
+    /// previous tick (a nominal 1/60 s after a pause). Returns whether any
+    /// hook ran; the host then runs its reactive cycle. A hook returning
+    /// nil/false/0 sleeps until `(instance-tick-wake self)`; a hook error
+    /// is reported once and sleeps the instance. Writes nothing and bumps
+    /// no epoch itself: only the hooks' own `set!`s dirty readers.
+    pub fn run_instance_ticks(&mut self, now: Instant) -> bool {
+        const NOMINAL_DT: f64 = 1.0 / 60.0;
+        let generation = self.vm.instance_kind_schema_generation();
+        let cached = self.shared.borrow().instance_ticks.tick_kinds;
+        let any_tick_kind = match cached {
+            Some((cached_generation, any)) if cached_generation == generation => any,
+            _ => {
+                let any = self
+                    .vm
+                    .instance_kind_ids()
+                    .iter()
+                    .any(|kind| self.vm.instance_kind_schema(kind).is_some_and(|s| s.on_tick.is_some()));
+                self.shared.borrow_mut().instance_ticks.tick_kinds = Some((generation, any));
+                any
+            }
+        };
+        if !any_tick_kind {
+            let mut shared = self.shared.borrow_mut();
+            shared.instance_ticks.active = false;
+            shared.instance_ticks.last = None;
+            return false;
+        }
+        let mut hooks = Vec::new();
+        {
+            let shared = self.shared.borrow();
+            for id in self.vm.live_instances() {
+                if shared.instance_ticks.asleep.contains(&id) {
+                    continue;
+                }
+                let hook = self
+                    .vm
+                    .instance_kind(id)
+                    .and_then(|kind| self.vm.instance_kind_schema(kind))
+                    .and_then(|schema| schema.on_tick.clone());
+                if let Some(hook) = hook {
+                    hooks.push((id, hook));
+                }
+            }
+        }
+        let dt = {
+            let mut shared = self.shared.borrow_mut();
+            let live: HashSet<_> = self.vm.live_instances().into_iter().collect();
+            shared.instance_ticks.asleep.retain(|id| live.contains(id));
+            let dt = shared
+                .instance_ticks
+                .last
+                .map(|last| now.saturating_duration_since(last).as_secs_f64())
+                .filter(|dt| *dt > 0.0 && *dt < 0.25)
+                .unwrap_or(NOMINAL_DT);
+            shared.instance_ticks.last = (!hooks.is_empty()).then_some(now);
+            dt
+        };
+        let ran = !hooks.is_empty();
+        let mut awake = false;
+        for (id, hook) in hooks {
+            let keep = match self.invoke(hook, vec![Value::Instance(id), Value::Number(dt)]) {
+                Ok(result) => !matches!(
+                    result,
+                    None | Some(Value::Nil) | Some(Value::Bool(false))
+                ) && result != Some(Value::Number(0.0)),
+                Err(error) => {
+                    eprintln!("eseqlisp: :on-tick of instance {id}: {error:?}");
+                    false
+                }
+            };
+            if keep {
+                awake = true;
+            } else {
+                self.shared.borrow_mut().instance_ticks.asleep.insert(id);
+            }
+        }
+        let mut shared = self.shared.borrow_mut();
+        // A hook may have woken an instance (its own or another's).
+        shared.instance_ticks.active = awake
+            || self
+                .vm
+                .live_instances()
+                .into_iter()
+                .any(|id| {
+                    !shared.instance_ticks.asleep.contains(&id)
+                        && self
+                            .vm
+                            .instance_kind(id)
+                            .and_then(|kind| self.vm.instance_kind_schema(kind))
+                            .is_some_and(|schema| schema.on_tick.is_some())
+                });
+        if !shared.instance_ticks.active {
+            shared.instance_ticks.last = None;
+        }
+        ran
+    }
+
             self.drop_queued_trees_for_target(old);
         }
         moved

@@ -24,6 +24,10 @@ const PALETTE_WARM_INPUT_QUIET: Duration = Duration::from_millis(300);
 
 fn host_animation_active(editor: &Editor, backend: &AppBackend, gesture: &GestureState) -> bool {
     editor.visible_widgets_animating() || editor.toast_animating() || gesture.scroll_inertia.fling_active()
+        // Kind `:on-tick` hooks and sample decodes for a retarget need frames
+        // only while they run (spores-spec §5.3/§5.5).
+        || editor.runtime().instance_ticks_active()
+        || host_commands::sampler_retarget::loading()
         || (!editor.visible_widget_layouts().is_empty()
             && eseqlisp::widget_render::sdf_widget::sdf_visual_animations_active(backend.time_seconds()))
 }
@@ -1469,6 +1473,15 @@ pub(crate) fn run_event_loop(
                 HostCommand::Custom { name, payload } => {
                     if name == "native-menu-activate" {
                         if let Value::String(id) = &payload {
+        // Kind `:on-tick` hooks (spores-spec §5.5), before the drain so the
+        // commands they queue land this frame. No epoch bump: only the
+        // hooks' own writes dirty their readers.
+        if editor.runtime_mut().run_instance_ticks(Instant::now()) {
+            editor.runtime_mut().run_reactive_cycle();
+            editor.refresh_runtime_side_effects();
+            editor.mark_needs_redraw();
+        }
+
                             application_menu::activate(&menu_state, &mut editor, id);
                         }
                         continue;

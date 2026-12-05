@@ -6,7 +6,13 @@ use crate::*;
 ///
 /// - `instance-create` `{:kind "alez/neural:neural" [:group-id gid] [:label s]}`
 ///   (a `:group-id` makes the rack the owner)
-/// - `instance-delete` `{:id n}`
+/// - `instance-delete` `{:id n}` (also deletes the tracks and buses the
+///   instance owns, in the same undo step)
+/// - `instance-own` `{:id n [:track index] [:bus bus-id]}`: the instance
+///   owns an existing track / bus (spores-spec §5.5)
+/// - `instance-add-owned-track` `{:id n [:type "sampler"|"empty"] [:count c]}`
+///   and `instance-add-owned-bus` `{:id n [:name s]}`: create tracks / a bus
+///   the instance owns, one undo step each
 /// - `instance-duplicate` `{:id n}`
 /// - `instance-rename` `{:id n :label s}` (also what `(set! self.label v)`
 ///   queues)
@@ -42,6 +48,9 @@ pub(super) const COMMANDS: &[&str] = &[
     "set-instance-parked",
     "instance-activate",
     "instance-purge-unused",
+    "instance-own",
+    "instance-add-owned-track",
+    "instance-add-owned-bus",
 ];
 
 pub(super) fn handle(
@@ -49,9 +58,14 @@ pub(super) fn handle(
     payload: Value,
     app: &mut app::App,
     editor: &mut Editor,
-    _ctx: &mut LoopCtx<'_>,
+    ctx: &mut LoopCtx<'_>,
 ) {
+    let tracks_before = (app.tracks.len(), app.buses.len());
     apply_on_editor(name, payload, app, editor);
+    // Owned tracks / buses came or went: republish track and bus topology.
+    if (app.tracks.len(), app.buses.len()) != tracks_before {
+        super::drum_rack_v2::sync_after_rack_structure_change(app, editor, ctx, None);
+    }
 }
 
 /// [`handle`] without the event loop: apply one instance command, mirror
@@ -72,6 +86,20 @@ pub(crate) fn apply_on_editor(name: &str, payload: Value, app: &mut app::App, ed
     if name == "instance-purge-unused" && !extract_bool_from_payload(&payload, "confirmed") {
         ask_to_purge_unused(app, editor);
         return;
+    }
+    // A `:singleton` kind the project already holds opens that instance
+    // instead of creating a second (spores-spec §8.1).
+    if name == "instance-create" {
+        let existing = extract_string_from_payload(&payload, "kind").and_then(|kind| {
+            sequencer::lisp_host::singleton_instance(editor.runtime(), &app.instances, kind.trim())
+        });
+        if let Some(id) = existing {
+            sync_instances_to_editor(app, editor);
+            if let Err(error) = open_instance_view(editor, id) {
+                editor.handle_host_event(HostEvent::Status(error));
+            }
+            return;
+        }
     }
     let before = instance_ids(app);
     match apply_instance_command(name, &payload, app) {
@@ -151,8 +179,42 @@ pub(crate) fn apply_instance_command(
         }
         "instance-delete" => {
             let id = payload_id(payload, name)?;
-            let removed = app.delete_instance_recorded(id)?;
+            let removed = app.delete_instance_with_owned_recorded(id)?;
             Ok(format!("Deleted {}", removed.label))
+        }
+        "instance-own" => {
+            let id = payload_id(payload, name)?;
+            if let Some(track) = extract_usize_from_payload(payload, "track") {
+                let track_id = app
+                    .track_registry
+                    .id_at(track)
+                    .ok_or_else(|| format!("Track {} does not exist", track + 1))?;
+                app.instance_own_recorded(id, app::OwnedResource::Track(track_id))?;
+            }
+            if let Some(bus) = extract_usize_from_payload(payload, "bus") {
+                app.instance_own_recorded(
+                    id,
+                    app::OwnedResource::Bus(sequencer::sequencer::BusId(bus as u64)),
+                )?;
+            }
+            Ok(String::new())
+        }
+        "instance-add-owned-track" => {
+            let id = payload_id(payload, name)?;
+            let sampler = extract_string_from_payload(payload, "type").as_deref() != Some("empty");
+            let count = extract_usize_from_payload(payload, "count").unwrap_or(1).max(1);
+            for _ in 0..count {
+                app.add_owned_track_recorded(id, sampler)?;
+            }
+            Ok(format!("Added {count} track(s) for {}", instance_label(app, id)))
+        }
+        "instance-add-owned-bus" => {
+            let id = payload_id(payload, name)?;
+            let bus_name = extract_string_from_payload(payload, "name")
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| instance_label(app, id));
+            app.add_owned_bus_recorded(id, bus_name)?;
+            Ok(format!("Added a bus for {}", instance_label(app, id)))
         }
         "instance-duplicate" => {
             let id = payload_id(payload, name)?;
@@ -524,6 +586,20 @@ pub(crate) fn sync_instance_views(
                     ),
                 );
             }
+            InstanceViewChange::SidebarAdded { id, buffer } => {
+                editor.ensure_view_buffer(buffer, None);
+                eval_step_tabs(
+                    editor,
+                    &format!(
+                        "(eseq.views/set-instance-sidebar {id} \"{}\")",
+                        crate::edit_sessions::escape_lisp_string(buffer),
+                    ),
+                );
+            }
+            InstanceViewChange::SidebarRemoved { id, buffer } => {
+                eval_step_tabs(editor, &format!("(eseq.views/set-instance-sidebar {id} nil)"));
+                removed.push(buffer.clone());
+            }
             InstanceViewChange::Added(view) => {
                 editor.ensure_view_buffer(&view.buffer, None);
                 eval_step_tabs(
@@ -551,7 +627,10 @@ pub(crate) fn sync_instance_views(
         // factory grid; apply it before the buffers go away.
         editor.refresh_runtime_side_effects();
         for buffer in removed {
-            if !views.iter().any(|view| view.buffer == buffer) {
+            if !views
+                .iter()
+                .any(|view| view.buffer == buffer || view.sidebar.as_deref() == Some(buffer.as_str()))
+            {
                 editor.remove_buffer_by_name(&buffer);
             }
         }

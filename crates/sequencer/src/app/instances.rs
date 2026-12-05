@@ -2464,3 +2464,4 @@ mod tests {
         assert_eq!(legacy.list[0].label, "");
     }
 }
+            owned: Default::default(),

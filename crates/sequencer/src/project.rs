@@ -1892,11 +1892,31 @@ pub struct ProjectInstances {
     /// (spec §2: view state is not saved in v1).
     #[serde(skip)]
     pub generation: u64,
+    /// Engine resources an instance owns beyond its `:sequencer` slot
+    /// (spores-spec §5.5): tracks and buses deleting the instance removes
+    /// with it, in the same undo step. Keyed by instance id; saved.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owned: BTreeMap<u64, ProjectInstanceResources>,
+}
+
+/// Tracks (stable `TrackId`s) and buses (`BusId`s) one instance owns.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInstanceResources {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buses: Vec<u64>,
+}
+
+impl ProjectInstanceResources {
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty() && self.buses.is_empty()
+    }
 }
 
 impl PartialEq for ProjectInstances {
     fn eq(&self, other: &Self) -> bool {
-        self.list == other.list && self.next_id == other.next_id
+        self.list == other.list && self.next_id == other.next_id && self.owned == other.owned
     }
 }
 
@@ -1909,7 +1929,7 @@ impl ProjectInstances {
     /// was, `next_id` is saved even with an empty list, so a reload never
     /// hands a deleted instance's id out again.
     pub fn is_unused(&self) -> bool {
-        self.list.is_empty() && self.next_id <= 1
+        self.list.is_empty() && self.next_id <= 1 && self.owned.is_empty()
     }
 
     pub fn get(&self, id: u64) -> Option<&ProjectInstance> {

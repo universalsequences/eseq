@@ -780,6 +780,19 @@ pub struct InstanceKindSchema {
     /// for document defaults the `:sequencer` body cannot express, such as
     /// a weight pattern computed from `from`/`to` (spec §11).
     pub on_create: Option<Value>,
+    /// The kind's optional `:on-tick`, `(f self dt)`: the host calls it once
+    /// per UI frame (dt in seconds) for every awake instance of the kind
+    /// (spores-spec §5.5). A falsy return puts the instance to sleep until
+    /// `(instance-tick-wake self)`; a new instance starts awake. Opt-in: a
+    /// kind without it costs nothing per frame.
+    pub on_tick: Option<Value>,
+    /// The kind's optional `:sidebar`, a function of the instance like
+    /// `:view`: the host renders it into a second per-instance buffer the
+    /// rail column shows while the instance's view is up (spores-spec §8.1).
+    pub sidebar: Option<Value>,
+    /// `:singleton true`: a project holds at most one instance of the kind;
+    /// creating another opens the existing one instead.
+    pub singleton: bool,
 }
 
 impl InstanceKindSchema {
@@ -795,6 +808,9 @@ impl InstanceKindSchema {
             icon: None,
             icon_fill: None,
             on_create: None,
+            on_tick: None,
+            sidebar: None,
+            singleton: false,
         }
     }
 
@@ -829,6 +845,24 @@ impl InstanceKindSchema {
             && self.icon_fill == other.icon_fill
             && self.view.is_some() == other.view.is_some()
             && self.on_create.is_some() == other.on_create.is_some()
+            && self.on_tick.is_some() == other.on_tick.is_some()
+            && self.sidebar.is_some() == other.sidebar.is_some()
+            && self.singleton == other.singleton
+    }
+
+    pub fn with_sidebar(mut self, sidebar: Option<Value>) -> Self {
+        self.sidebar = sidebar;
+        self
+    }
+
+    pub fn with_singleton(mut self, singleton: bool) -> Self {
+        self.singleton = singleton;
+        self
+    }
+
+    pub fn with_on_tick(mut self, on_tick: Option<Value>) -> Self {
+        self.on_tick = on_tick;
+        self
     }
 
     pub fn with_on_create(mut self, on_create: Option<Value>) -> Self {
@@ -1269,6 +1303,12 @@ impl InstanceStore {
                     }
                     if let Some(on_create) = &mut schema.on_create {
                         *on_create = clone_value_for_snapshot(on_create);
+                    }
+                    if let Some(on_tick) = &mut schema.on_tick {
+                        *on_tick = clone_value_for_snapshot(on_tick);
+                    }
+                    if let Some(sidebar) = &mut schema.sidebar {
+                        *sidebar = clone_value_for_snapshot(sidebar);
                     }
                     (name.clone(), schema)
                 })
@@ -2284,6 +2324,15 @@ impl VM {
         if schema.on_create.is_some() {
             extras.push(":on-create".to_string());
         }
+        if schema.on_tick.is_some() {
+            extras.push(":on-tick".to_string());
+        }
+        if schema.sidebar.is_some() {
+            extras.push(":sidebar".to_string());
+        }
+        if schema.singleton {
+            extras.push(":singleton".to_string());
+        }
         if !extras.is_empty() {
             lines.push(format!("  {}", extras.join(" ")));
         }
@@ -2728,6 +2777,13 @@ impl VM {
                 record.kind
             ))),
         }
+    }
+
+    /// The `:sidebar` of instance `id`'s kind; `None` when the record is
+    /// gone or the kind has none.
+    pub(super) fn instance_sidebar_callable(&self, id: InstanceId) -> Option<Value> {
+        let record = self.instances.live.get(&id)?;
+        self.instances.kinds.get(&record.kind)?.sidebar.clone()
     }
 
     /// Live instance ids of `kind`, sorted.

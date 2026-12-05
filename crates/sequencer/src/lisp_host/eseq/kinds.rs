@@ -25,8 +25,8 @@ use crate::graph::GraphManifest;
 use eseqlisp::vm::KindField;
 pub use eseqlisp::vm::{SCRATCH_KIND_PACKAGE, kind_id, kind_name_of};
 
-pub const DEF_KIND_SIGNATURE: &str = "(def-kind name :sequencer (graph-body ...) | :generator (:resolution r :requires (m ...) :tick body :trigger track-expr) :document ((field default) | (field type :default d) ...) :state ((field default) | (field type :default d) ...) :view f :keymap mode :icon widget :icon-fill color :on-create f :tags (\"tag\" ...)) | (def-kind name :key () | (index) | (parent index) :host ((field type :set f :range (lo hi) :doc \"...\") ...) :state (...))";
-pub const DEF_KIND_DOCS: &str = "Define an instance kind. The host owns instances of it: each one publishes the :sequencer graph body (or the :generator tick body, in which `self` reads the instance's document) under its own id, carries its own :document (per pattern, saved, undoable) and :state cells, and renders (view instance) in its own buffer and step tab (whose keymap is the optional :keymap mode; the optional :icon names a defwidget the tab draws in a chip beside the label, and the optional :icon-fill is that chip's color, e.g. '(0.56 0.36 0.96)). A :generator's optional :trigger (e.g. self.trig-source) names a track whose played steps open the instance's gate on their own boundaries, with their length, note offset and velocity; the tick reads it with (gen-gate) (a rack-owned instance names a member of its rack; negative is none). The optional :routes lists where the document stores track routes, as paths from a :document field through map keys and * (every list item), e.g. ((rows * route)): the host shifts those numbers when a track (or, rack-owned, a member) is removed, turning the removed one's to -1. The optional :on-create function runs once with a freshly created instance (not a duplicate, kit load or reopened project) to write document defaults the :sequencer body cannot express. The optional :tags lists string tags for filtering in the Packages browser (e.g. '(\"sequencer\" \"p-lock\")). Returns the kind id \"<package>:<name>\". A field's type is inferred from its default or declared as (field type :default d): :number :int :bool :rgb :point :string :any, a kind name, or (list-of type); writes of another type are errors. With :key () the kind is a singleton: def-kind creates its one instance and binds the kind's name to it. With :key (index) the host registers the instances by key and the kind's name is bound to the constructor (name i), which answers the instance under key i or nil; with :key (parent index) they are reached through the parent. Kinds with a :key take only :host fields (typed, pushed by the host; (set! x.field v) calls the field's :set function, and without one the field is read-only) and :state fields, and are never project instances.";
+pub const DEF_KIND_SIGNATURE: &str = "(def-kind name :sequencer (graph-body ...) | :generator (:resolution r :requires (m ...) :tick body :trigger track-expr) :document ((field default) | (field type :default d) ...) :state ((field default) | (field type :default d) ...) :view f :keymap mode :icon widget :icon-fill color :on-create f :on-tick f :sidebar f :singleton bool :tags (\"tag\" ...)) | (def-kind name :key () | (index) | (parent index) :host ((field type :set f :range (lo hi) :doc \"...\") ...) :state (...))";
+pub const DEF_KIND_DOCS: &str = "Define an instance kind. The host owns instances of it: each one publishes the :sequencer graph body (or the :generator tick body, in which `self` reads the instance's document) under its own id, carries its own :document (per pattern, saved, undoable) and :state cells, and renders (view instance) in its own buffer and step tab (whose keymap is the optional :keymap mode; the optional :icon names a defwidget the tab draws in a chip beside the label, and the optional :icon-fill is that chip's color, e.g. '(0.56 0.36 0.96)). A :generator's optional :trigger (e.g. self.trig-source) names a track whose played steps open the instance's gate on their own boundaries, with their length, note offset and velocity; the tick reads it with (gen-gate) (a rack-owned instance names a member of its rack; negative is none). The optional :routes lists where the document stores track routes, as paths from a :document field through map keys and * (every list item), e.g. ((rows * route)): the host shifts those numbers when a track (or, rack-owned, a member) is removed, turning the removed one's to -1. The optional :on-create function runs once with a freshly created instance (not a duplicate, kit load or reopened project) to write document defaults the :sequencer body cannot express. The optional :on-tick function runs as (f instance dt) once per UI frame (dt in seconds) for each awake instance, for animation such as a spring release; returning nil/false sleeps the instance until (instance-tick-wake instance), and a new instance starts awake. The optional :sidebar function, like :view, renders the instance into a second buffer that the rail column shows in place of the browser while the instance's tab is up (the rail's sidebar toggle brings the browser back). :singleton true allows one instance per project: creating another opens the existing one. The optional :tags lists string tags for filtering in the Packages browser (e.g. '(\"sequencer\" \"p-lock\")). Returns the kind id \"<package>:<name>\". A field's type is inferred from its default or declared as (field type :default d): :number :int :bool :rgb :point :string :any, a kind name, or (list-of type); writes of another type are errors. With :key () the kind is a singleton: def-kind creates its one instance and binds the kind's name to it. With :key (index) the host registers the instances by key and the kind's name is bound to the constructor (name i), which answers the instance under key i or nil; with :key (parent index) they are reached through the parent. Kinds with a :key take only :host fields (typed, pushed by the host; (set! x.field v) calls the field's :set function, and without one the field is read-only) and :state fields, and are never project instances.";
 pub const DEF_KIND_KEYWORDS: &[&str] = &[
     "key",
     "host",
@@ -39,6 +39,9 @@ pub const DEF_KIND_KEYWORDS: &[&str] = &[
     "icon",
     "icon-fill",
     "on-create",
+    "on-tick",
+    "sidebar",
+    "singleton",
     "routes",
     "tags",
 ];
@@ -522,6 +525,9 @@ pub fn parse_def_kind(
     let mut icon = None;
     let mut icon_fill = None;
     let mut on_create = None;
+    let mut on_tick = None;
+    let mut sidebar = None;
+    let mut singleton = false;
     let mut routes: Vec<Vec<String>> = Vec::new();
     let mut tags: Vec<String> = Vec::new();
     let mut idx = 1;
@@ -602,6 +608,15 @@ pub fn parse_def_kind(
             }
             "on-create" => {
                 on_create = (!matches!(value, EValue::Nil)).then(|| value.clone());
+            }
+            "on-tick" => {
+                on_tick = (!matches!(value, EValue::Nil)).then(|| value.clone());
+            }
+            "sidebar" => {
+                sidebar = (!matches!(value, EValue::Nil)).then(|| value.clone());
+            }
+            "singleton" => {
+                singleton = !matches!(value, EValue::Nil | EValue::Bool(false));
             }
             "routes" => {
                 for path in def_kind_list(value).unwrap_or_default() {
@@ -713,7 +728,10 @@ pub fn parse_def_kind(
             .with_keymap(keymap)
             .with_icon(icon)
             .with_icon_fill(icon_fill)
-            .with_on_create(on_create),
+            .with_on_create(on_create)
+            .with_on_tick(on_tick)
+            .with_sidebar(sidebar)
+            .with_singleton(singleton),
     ))
 }
 
@@ -736,6 +754,19 @@ pub fn register_def_kind_native(runtime: &mut Runtime) {
             register_kind(definition);
             ctx.register_instance_kind(schema);
             Ok(EValue::String(id))
+        },
+    );
+    runtime.register_native_with_docs(
+        "instance-tick-wake",
+        "(instance-tick-wake instance)",
+        "Wake an instance whose kind declares :on-tick: its hook runs again \
+         every UI frame until it returns nil/false (spores-spec §5.5).",
+        |args, ctx| match args.first() {
+            Some(EValue::Instance(id)) => {
+                ctx.wake_instance_tick(*id);
+                Ok(EValue::Bool(true))
+            }
+            _ => Err("instance-tick-wake: expected an instance".into()),
         },
     );
 }
@@ -857,6 +888,31 @@ pub struct InstanceView {
     pub label: String,
     /// The kind's `:keymap` mode, if any.
     pub keymap: Option<String>,
+    /// The buffer the kind's `:sidebar` renders into, if it has one
+    /// (spores-spec §8.1): the view buffer's name plus ` sidebar`.
+    pub sidebar: Option<String>,
+}
+
+/// The sidebar buffer of the instance whose view buffer is `view_buffer`.
+pub fn instance_sidebar_buffer_name(view_buffer: &str) -> String {
+    format!("{} sidebar*", view_buffer.trim_end_matches('*'))
+}
+
+/// The key scope of instance `id`'s sidebar buffer: its own, so its keyed
+/// widgets never collide with the view's.
+pub fn instance_sidebar_key_scope(id: u64) -> String {
+    format!("instance:{id}:sidebar")
+}
+
+/// The existing project instance a create of `kind` should open instead,
+/// when the kind is `:singleton` and the project already holds one.
+pub fn singleton_instance(
+    runtime: &Runtime,
+    instances: &crate::project::ProjectInstances,
+    kind: &str,
+) -> Option<u64> {
+    runtime.instance_kind_schema(kind).filter(|schema| schema.singleton)?;
+    instances.list.iter().find(|instance| instance.kind == kind).map(|instance| instance.id)
 }
 
 /// What [`sync_instance_view_buffers`] changed; the UI mirrors these into
@@ -870,6 +926,10 @@ pub enum InstanceViewChange {
     Renamed { old: String, view: InstanceView },
     /// The instance is gone (or lost its record / `:view`).
     Removed { id: u64, buffer: String },
+    /// The instance's `:sidebar` buffer was bound (create its buffer).
+    SidebarAdded { id: u64, buffer: String },
+    /// The instance's `:sidebar` buffer was unbound (drop its buffer).
+    SidebarRemoved { id: u64, buffer: String },
 }
 
 /// The view buffers every instance should have: each live record in this
@@ -892,6 +952,7 @@ pub fn desired_instance_views(
                 buffer: instance_view_buffer_name(kind_name_of(&instance.kind), &instance.label),
                 label: instance.label.clone(),
                 keymap: schema.keymap.clone(),
+                sidebar: schema.sidebar.is_some().then(String::new),
             })
         })
         .collect();
@@ -903,6 +964,9 @@ pub fn desired_instance_views(
         if counts.get(&view.buffer).copied().unwrap_or(0) > 1 {
             let base = view.buffer.trim_end_matches('*').to_string();
             view.buffer = format!("{base} #{}*", view.id);
+        }
+        if view.sidebar.is_some() {
+            view.sidebar = Some(instance_sidebar_buffer_name(&view.buffer));
         }
     }
     views
@@ -971,11 +1035,133 @@ pub fn sync_instance_view_buffers(
         );
         changes.push(InstanceViewChange::Added(view.clone()));
     }
+    sync_instance_sidebar_buffers(runtime, &desired, reset, &mut changes);
     (changes, desired)
+}
+
+/// [`sync_instance_view_buffers`] for `:sidebar` buffers: bind one per
+/// desired view with a sidebar, unbind those no longer wanted (or renamed:
+/// a sidebar has no tab, so a rename is an unbind and a fresh bind).
+fn sync_instance_sidebar_buffers(
+    runtime: &mut Runtime,
+    desired: &[InstanceView],
+    reset: bool,
+    changes: &mut Vec<InstanceViewChange>,
+) {
+    let mut bound: BTreeMap<u64, String> = BTreeMap::new();
+    for (target, view) in runtime.bound_view_buffers() {
+        if let eseqlisp::vm::BoundView::InstanceSidebar(id) = view {
+            bound.insert(id, target);
+        }
+    }
+    let wanted: HashMap<u64, &str> = desired
+        .iter()
+        .filter_map(|view| Some((view.id, view.sidebar.as_deref()?)))
+        .collect();
+    for (id, target) in &bound {
+        if reset || wanted.get(id) != Some(&target.as_str()) {
+            runtime.unbind_view_buffer(target);
+            changes.push(InstanceViewChange::SidebarRemoved { id: *id, buffer: target.clone() });
+        }
+    }
+    for view in desired {
+        let Some(buffer) = view.sidebar.as_deref() else {
+            continue;
+        };
+        if !reset && bound.get(&view.id).map(String::as_str) == Some(buffer) {
+            continue;
+        }
+        runtime.bind_view_buffer(
+            buffer,
+            eseqlisp::vm::BoundView::InstanceSidebar(view.id),
+            Some(instance_sidebar_key_scope(view.id)),
+        );
+        changes.push(InstanceViewChange::SidebarAdded { id: view.id, buffer: buffer.to_string() });
+    }
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// `:singleton` (spores-spec §8.1): a create of a singleton kind the
+    /// project already holds resolves to that instance; other kinds never do.
+    #[test]
+    fn singleton_kinds_resolve_to_their_existing_instance() {
+        clear_kind_registry();
+        let mut runtime = Runtime::new();
+        register_def_kind_native(&mut runtime);
+        runtime
+            .eval_str("(def-kind solo :state ((x 0)) :singleton true)\n(def-kind many :state ((x 0)))")
+            .expect("kinds");
+        let mut instances = crate::project::ProjectInstances::default();
+        assert_eq!(singleton_instance(&runtime, &instances, "scratch:solo"), None);
+        for (id, kind) in [(3, "scratch:solo"), (4, "scratch:many")] {
+            instances.list.push(crate::project::ProjectInstance {
+                id,
+                kind: kind.to_string(),
+                owner: crate::project::ProjectInstanceOwner::Project,
+                label: String::new(),
+            });
+        }
+        assert_eq!(singleton_instance(&runtime, &instances, "scratch:solo"), Some(3));
+        assert_eq!(singleton_instance(&runtime, &instances, "scratch:many"), None);
+        let schema = runtime.instance_kind_schema("scratch:solo").expect("schema");
+        assert!(schema.singleton && schema.sidebar.is_none());
+        clear_kind_registry();
+    }
+
+    /// `:on-tick` (spores-spec §5.5): an awake instance ticks once per frame
+    /// with dt, a falsy return sleeps it, `instance-tick-wake` wakes it, and
+    /// a runtime without tick kinds runs nothing.
+    #[test]
+    fn on_tick_runs_per_frame_until_it_sleeps_and_wakes_on_demand() {
+        use std::time::{Duration, Instant};
+        clear_kind_registry();
+        let mut runtime = Runtime::new();
+        register_def_kind_native(&mut runtime);
+        let t0 = Instant::now();
+        assert!(!runtime.run_instance_ticks(t0), "no tick kinds: nothing runs");
+        assert!(!runtime.instance_ticks_active());
+        runtime
+            .eval_str(
+                "(def spring-tick (self dt)\n\
+                   (let ((nx (* self.x 0.5)))\n\
+                     (set! self.ticks (+ self.ticks 1))\n\
+                     (set! self.dt dt)\n\
+                     (set! self.x nx)\n\
+                     (> nx 0.2)))\n\
+                 (def-kind spring :state ((x 1.0) (ticks 0) (dt 0))\n\
+                   :on-tick spring-tick)",
+            )
+            .expect("def-kind with :on-tick");
+        runtime.create_instance(7, "scratch:spring").expect("instance");
+        let field = |runtime: &Runtime, name: &str| match runtime.instance_field(7, name) {
+            Ok(EValue::Number(n)) => n,
+            other => panic!("{name}: {other:?}"),
+        };
+        // x: 1 -> 0.5 (awake) -> 0.25 (awake) -> 0.125 (sleeps).
+        assert!(runtime.run_instance_ticks(t0));
+        assert!(runtime.instance_ticks_active());
+        assert!((field(&runtime, "dt") - 1.0 / 60.0).abs() < 1e-9, "first tick is nominal");
+        assert!(runtime.run_instance_ticks(t0 + Duration::from_millis(20)));
+        assert!((field(&runtime, "dt") - 0.020).abs() < 1e-6);
+        assert!(runtime.run_instance_ticks(t0 + Duration::from_millis(40)));
+        assert_eq!(field(&runtime, "ticks"), 3.0);
+        assert!(!runtime.instance_ticks_active(), "falsy return sleeps");
+        assert!(!runtime.run_instance_ticks(t0 + Duration::from_millis(60)));
+        assert_eq!(field(&runtime, "ticks"), 3.0);
+        // Wake it: it ticks again.
+        let wake = runtime
+            .eval_str("(lambda (i) (instance-tick-wake i))")
+            .expect("wake fn")
+            .expect("lambda");
+        runtime.invoke(wake, vec![EValue::Instance(7)]).expect("wake");
+        assert!(runtime.instance_ticks_active());
+        assert!(runtime.run_instance_ticks(t0 + Duration::from_secs(5)));
+        assert_eq!(field(&runtime, "ticks"), 4.0);
+        assert!((field(&runtime, "dt") - 1.0 / 60.0).abs() < 1e-9, "dt after a pause is nominal");
+        clear_kind_registry();
+    }
 
     /// A view-only kind (no `:sequencer`, no `:generator`) cannot play; one
     /// with a tick or graph may; a kind the source does not define (here

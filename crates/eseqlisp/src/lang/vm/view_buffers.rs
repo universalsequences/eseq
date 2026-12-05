@@ -33,6 +33,9 @@ pub enum BoundView {
     /// `(view instance)`, with `view` resolved from the instance's kind at
     /// every render.
     Instance(InstanceId),
+    /// `(sidebar instance)`, with the kind's `:sidebar` resolved at every
+    /// render (spores-spec §8.1).
+    InstanceSidebar(InstanceId),
     /// `(callable args...)`.
     Call { callable: Value, args: Vec<Value> },
 }
@@ -41,6 +44,7 @@ impl BoundView {
     fn snapshot(&self) -> Self {
         match self {
             Self::Instance(id) => Self::Instance(*id),
+            Self::InstanceSidebar(id) => Self::InstanceSidebar(*id),
             Self::Call { callable, args } => Self::Call {
                 callable: clone_value_for_snapshot(callable),
                 args: args.iter().map(clone_value_for_snapshot).collect(),
@@ -299,6 +303,13 @@ impl VM {
                     _ => (view, vec![Value::Instance(id)]),
                 }
             }
+            BoundView::InstanceSidebar(id) => {
+                let id = *id;
+                let Some(sidebar) = self.instance_sidebar_callable(id) else {
+                    return Ok(Value::Nil);
+                };
+                (sidebar, vec![Value::Instance(id)])
+            }
             BoundView::Call { callable, args } => (callable.clone(), args.clone()),
         };
         Ok(self.invoke(callable, args)?.unwrap_or(Value::Nil))
@@ -377,7 +388,9 @@ impl VM {
             .view_buffers
             .by_node
             .iter()
-            .filter(|(_, bound)| matches!(bound.view, BoundView::Instance(id) if ids.contains(&id)))
+            .filter(|(_, bound)| {
+                matches!(bound.view, BoundView::Instance(id) | BoundView::InstanceSidebar(id) if ids.contains(&id))
+            })
             .map(|(node_id, _)| *node_id)
             .collect();
         for node_id in nodes {

@@ -53,7 +53,11 @@
         next-view
         previous-view
         views
-        current-view-name)
+        current-view-name
+        instance-sidebar
+        set-instance-sidebar
+        view-sidebar
+        toggle-view-sidebar)
 
 ;; The views made here, in rail order (kind instances come from the tab
 ;; registry instead, see `all-views`). :name is the host view name, :label
@@ -251,7 +255,8 @@
     (map (lambda (tab)
            (let ((id (tabs/seq-step-tab-instance-id tab)))
              (dict :name (str "instance:" id) :label (nth tab 0) :icon nil
-                   :body (tabs/seq-step-tab-buffer tab) :instance id)))
+                   :body (tabs/seq-step-tab-buffer tab) :instance id
+                   :sidebar (instance-sidebar id))))
          (filter tabs/seq-instance-step-tab? tabs/seq-registered-step-tabs))
     (list)))
 
@@ -443,6 +448,43 @@
 ;; global (no repaint hangs on it). A view without one is built from its
 ;; body; one built the other way round is rebuilt.
 (def built-views (list))
+
+;; Kind instances' sidebar buffers (def-kind :sidebar, spores-spec §8.1),
+;; as (id buffer) pairs the host keeps current. An instance view carries
+;; its sidebar, so the rail column shows it in place of the browser.
+(defstate instance-sidebars (list))
+
+(def instance-sidebar (id)
+  (let ((hit (first (filter (lambda (p) (= (first p) id)) instance-sidebars))))
+    (if hit (nth hit 1) nil)))
+
+(def set-instance-sidebar (id buffer)
+  (let ((others (filter (lambda (p) (not (= (first p) id))) instance-sidebars)))
+    (do
+      (set! instance-sidebars (if buffer (cons (list id buffer) others) others))
+      ;; A built tree holds the old rail column: rebuild on next show.
+      (set! built-views (filter (lambda (b) (not (= (first b) (str "instance:" id)))) built-views))
+      (set! rail-revision (+ rail-revision 1)))))
+
+;; Views whose rail shows the browser although they have a sidebar of
+;; their own (the rail's sidebar toggle), by name.
+(defstate sidebar-browser-views (list))
+
+;; Swap the showing view's rail column between its own sidebar and the
+;; browser. A view without a sidebar is left alone.
+(def toggle-view-sidebar ()
+  :doc "Swap the rail between this tab's own sidebar and the browser."
+  :command "Toggle Tab Sidebar" :group "View"
+  (let ((name current-view-name)
+        (v (find-view current-view-name)))
+    (when (and v (get v :sidebar))
+      (do
+        (set! sidebar-browser-views
+          (if (named? sidebar-browser-views name)
+            (filter (lambda (n) (not (= n name))) sidebar-browser-views)
+            (cons name sidebar-browser-views)))
+        (set! built-views (filter (lambda (b) (not (= (first b) name))) built-views))
+        (show-view name)))))
 
 ;; `body` with `buffer` added: a fixed-height panel docks under it, anything
 ;; else splits beside it.
@@ -801,10 +843,12 @@
       spec)))
 
 ;; A view's own sidebar: the buffer its rail column shows in place of the
-;; browser (a view's :sidebar, e.g. the patch tab's macros), or nil.
+;; browser (a view's :sidebar, e.g. the patch tab's macros, or a kind
+;; instance's :sidebar), or nil, also while the rail toggle shows the
+;; browser instead.
 (def view-sidebar (name)
-  (let ((v (first (filter (lambda (w) (= w.name name)) views))))
-    (if v (get v :sidebar) nil)))
+  (let ((v (find-view name)))
+    (if (and v (not (named? sidebar-browser-views name))) (get v :sidebar) nil)))
 
 ;; The tree for the showing view's body, with the rail when it is showing.
 (def view-tree (body)
@@ -824,7 +868,8 @@
 ;; (one of them, or the two stacked).
 (def rail-buffer? (b)
   (or (= b "*views*") (= b "*samples*")
-      (> (len (filter (lambda (v) (= (get v :sidebar) b)) views)) 0)))
+      (> (len (filter (lambda (v) (= (get v :sidebar) b)) views)) 0)
+      (> (len (filter (lambda (p) (= (nth p 1) b)) instance-sidebars)) 0)))
 
 (def rail-pane? (pane)
   (let ((buffers (spec-buffers pane)))

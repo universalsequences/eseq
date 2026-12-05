@@ -1899,3 +1899,22 @@ fn row_history_builds_only_new_rows() {
     history.update(|_| ());
     assert_eq!(history.value(), list_value(std::iter::empty()));
 }
+
+/// `def-kind :singleton true` (spores-spec §8.1): a second `instance-create`
+/// of the kind opens the one the project holds instead of adding another.
+#[test]
+fn a_singleton_kind_opens_its_instance_instead_of_adding_a_second() {
+    let mut h = Harness::new();
+    h.eval("(def-kind solo :state ((x 0)) :singleton true)");
+    let first = h.create_instance("scratch:solo");
+    h.command("instance-create", map_value([("kind", s("scratch:solo"))]));
+    let ids: Vec<u64> = h
+        .app
+        .instances
+        .list
+        .iter()
+        .filter(|instance| instance.kind == "scratch:solo")
+        .map(|instance| instance.id)
+        .collect();
+    assert_eq!(ids, vec![first]);
+}

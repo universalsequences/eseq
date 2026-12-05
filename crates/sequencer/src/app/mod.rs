@@ -59,6 +59,8 @@ mod break_kits;
 mod rack_clips;
 mod kit_parking;
 mod instance_parking;
+mod instance_resources;
+pub use instance_resources::OwnedResource;
 pub mod project_import;
 #[cfg(test)]
 mod launch_benchmark;
