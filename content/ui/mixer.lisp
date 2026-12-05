@@ -1096,13 +1096,13 @@
             :style mixer-slot-style
             :on-click (lambda (event) (when cell (launch-track-pattern cell)))
             (label "▶" :width :fill :height :fill :h-align :center :v-align :center
-              :font-size (* 9 k) :bg :transparent
+              :font-size (* 10.8 k) :bg :transparent
               :color (cond (playing '(rgba 0.45 1 0.35 1))
                            (queued '(rgba 0.45 1 0.35 0.55))
                            (else '(rgba 0 0 0 0.75)))))
           ;; The name: click selects it into the Clip View, as in Ableton.
           (box :key (str (audio-slot-key t row clip) "-name")
-            :width :fill :height h
+            :width 0 :flex 1 :height h
             :background-color (audio-slot-rgba t 1 1)
             :style mixer-slot-style
             :on-click (lambda (event)
@@ -1112,9 +1112,12 @@
             (h-stack :width :fill :height :fill :gap 0 :align :center
               ;; Air between the launch square and the name.
               (box :width (* 0.8 k) :height :fill)
-              (label title :truncate true :width :fill :height :fill :v-align :center
-                :padding-right 0.9 :font-size (* 10.5 k) :bg :transparent
-                :color '(rgba 0 0 0 0.88)))))))))
+              ;; :width 0 :flex 1: the label takes the room left and fades
+              ;; out at its edge rather than being clipped by the cell.
+              (label title :truncate true :width 0 :flex 1 :height :fill :v-align :center
+                :font-size (* 10.5 k) :bg :transparent
+                :color '(rgba 0 0 0 0.88))
+              (box :width (* 0.4 k) :height :fill))))))))
 
 (def mixer-slot-style
   (ui/style :hover (dict :brightness 1.18 :transition (dict :brightness 0.06 :ease :smoothstep))))
@@ -1129,7 +1132,7 @@
       ;; One scroll group: the audio tracks' slot lists scroll together, a
       ;; row per scene across the mixer, as Ableton's session columns do.
       (scroll :key (str "audio-clip-slots-" t.index) :scroll-group "mixer-audio-clip-slots"
-        :edge-fade false :scrollbar :auto
+        :width :fill :height :fill :edge-fade false :scrollbar :auto
         (v-stack :gap (* 0.07 k) :width :fill :height :fill
           (each rows |row|
             (let ((clip (first (filter |c| (= (get c :scene) row) clips))))
