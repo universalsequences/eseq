@@ -462,13 +462,14 @@
   (let ((others (filter (lambda (p) (not (= (first p) id))) instance-sidebars)))
     (do
       (set! instance-sidebars (if buffer (cons (list id buffer) others) others))
-      ;; A built tree holds the old rail column: rebuild on next show.
-      (set! built-views (filter (lambda (b) (not (= (first b) (str "instance:" id)))) built-views))
+      ;; Built trees hold the old rail column (the instance's own view, or
+      ;; any view holding its buffer): rebuild on next show.
+      (set! built-views (list))
       (set! rail-revision (+ rail-revision 1))
       ;; The host binds the sidebar after the instance's tab, often with the
       ;; tab already up (a create opens it): rebuild it in place, or it keeps
       ;; the browser until the tab is left and re-entered.
-      (when (= current-view-name (str "instance:" id))
+      (when (not (= current-view-name "main"))
         (show-view current-view-name)))))
 
 ;; Views whose rail shows the browser although they have a sidebar of
@@ -853,7 +854,17 @@
 ;; browser instead.
 (def view-sidebar (name)
   (let ((v (find-view name)))
-    (if (and v (not (named? sidebar-browser-views name))) (get v :sidebar) nil)))
+    (if (and v (not (named? sidebar-browser-views name)))
+      (or (get v :sidebar) (held-instance-sidebar (view-body v)))
+      nil)))
+
+;; The sidebar of a kind instance whose buffer `body` holds, or nil: a view
+;; made for an instance (a create opens one; a module dragged to a new tab
+;; makes one) carries its sidebar as the instance's own view does.
+(def held-instance-sidebar (body)
+  (let ((held (spec-buffers body))
+        (hit (first (filter (lambda (v) (and v.sidebar (named? held v.body))) (all-instance-views)))))
+    (if hit hit.sidebar nil)))
 
 ;; The tree for the showing view's body, with the rail when it is showing.
 (def view-tree (body)
@@ -1610,14 +1621,10 @@
       (do
         (set! opened-seen (nth opened 3))
         (let ((buffer (nth opened 2))
-              ;; A kind instance's own view first: it carries the
-              ;; instance's sidebar (def-kind :sidebar), a new view would not.
-              (own (first (filter (lambda (v) (= v.body buffer)) (all-instance-views))))
               (holder (first (filter (lambda (v) (spec-has? (view-body v) buffer)) (rest views)))))
-          (cond
-            (holder (show-view holder.name))
-            (own (show-view own.name))
-            (else (new-view-titled buffer (nth opened 1)))))))))
+          (if holder
+            (show-view holder.name)
+            (new-view-titled buffer (nth opened 1))))))))
 
 ;; A tab's width while there are few (240px on the screen it was measured
 ;; on), and how many tabs it takes before they share the row instead.

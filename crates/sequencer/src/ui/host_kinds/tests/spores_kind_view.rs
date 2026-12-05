@@ -387,21 +387,28 @@ fn the_spores_tab_rail_shows_its_song_library_sidebar() {
     for _ in 0..10 {
         render(&mut h);
     }
-    let probe = |h: &mut Harness| {
-        eval_str(
-            h,
-            &format!(
-                "(str \"view \" eseq.views/current-view-name \" sidebar \" (eseq.views/instance-sidebar {id}) \
-                  \" view-sidebar \" (eseq.views/view-sidebar eseq.views/current-view-name) \
-                  \" showing \" (eseq.seq-layout/views-rail-showing?) \
-                  \" views \" (map (lambda (v) (list v.name (get v :sidebar))) (eseq.views/all-instance-views)))"
-            ),
-        )
-    };
-    eprintln!("RAIL {}", probe(&mut h));
-    // Creating it opens its own tab (not a new view of its buffer, which
-    // would show the browser), and that tab's rail column is the library.
-    assert_eq!(eval_str(&mut h, "(str eseq.views/current-view-name)"), format!("instance:{id}"));
-    let sidebar = eval_str(&mut h, "(str (eseq.views/view-sidebar eseq.views/current-view-name))");
-    assert!(sidebar.contains("sidebar"), "the tab carries its sidebar: {sidebar}");
+    // Creating it opens a tab (a view of its buffer, which stays in the
+    // rail), and that tab's rail column is the library.
+    let tab = eval_str(&mut h, "(str eseq.views/current-view-name)");
+    let sidebar = format!("*spores · spores 1 sidebar*");
+    let rail_of = |h: &mut Harness, view: &str| eval_str(h, &format!("(str (eseq.views/view-sidebar \"{view}\"))"));
+    assert_eq!(rail_of(&mut h, &tab), sidebar, "the opened tab carries its sidebar");
+    // Main and back: the tab is still there, still with the library.
+    h.eval("(eseq.views/show-view \"main\")");
+    render(&mut h);
+    assert!(eval_str(&mut h, "(str (map (lambda (v) v.name) eseq.views/views))").contains(&tab), "the tab stays in the rail");
+    h.eval(&format!("(eseq.views/show-view \"{tab}\")"));
+    render(&mut h);
+    assert_eq!(rail_of(&mut h, &tab), sidebar);
+    assert!(
+        eval_str(&mut h, &format!("(str (eseq.views/built-rail \"{tab}\") (eseq.views/view-tree (list :buf \"x\")))")).contains(&sidebar),
+        "the shown tree's rail column is the library"
+    );
+    // The module dragged into a new tab: that view carries it too.
+    let buffer = eval_str(&mut h, &format!("(str (eseq.views/instance-buffer {id}))"));
+    h.eval(&format!("(eseq.views/new-view-with \"{buffer}\")"));
+    render(&mut h);
+    let dragged = eval_str(&mut h, "(str eseq.views/current-view-name)");
+    assert_ne!(dragged, tab);
+    assert_eq!(rail_of(&mut h, &dragged), sidebar, "a dragged-out tab carries the sidebar");
 }
