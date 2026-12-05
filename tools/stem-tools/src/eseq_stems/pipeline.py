@@ -400,7 +400,23 @@ def run(request: dict) -> dict:
             shutil.rmtree(work, ignore_errors=True)
 
 
+def _finite(obj, silence: float | None = None):
+    """Replace NaN/inf (JSON can't carry them) with `silence`, recursively.
+
+    Loudness lists use the documented -70.0 silence floor; every other
+    non-finite number (e.g. an undetectable bpm on a short excerpt) becomes
+    null, which the eseq reader already accepts."""
+    if isinstance(obj, float):
+        return obj if obj == obj and abs(obj) != float("inf") else silence
+    if isinstance(obj, dict):
+        return {k: _finite(v, -70.0 if k == "loudness" or silence == -70.0 else None)
+                for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_finite(v, silence) for v in obj]
+    return obj
+
+
 def _write_json(path: Path, obj) -> None:
     tmp = path.with_name(path.name + ".partial")
-    tmp.write_text(json.dumps(obj, indent=1, allow_nan=False))
+    tmp.write_text(json.dumps(_finite(obj), indent=1, allow_nan=False))
     tmp.replace(path)
