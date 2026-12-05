@@ -80,6 +80,16 @@ operator; these are the idioms that come up most:
 - `(latch value trigger)` samples `value` when `trigger` is non-zero and holds
   it; `(gswitch cond a b)` picks `a` when `cond` is non-zero, else `b`.
 - Numeric remainder is `(% x y)`; wrapping into a range is `(wrap x lo hi)`.
+  With a non-constant `hi`, `(wrap x 0 hi)` does not wrap negative `x`; use
+  `(- x (* n (floor (/ x n))))` when `x` can go below 0.
+- Tempo-synced effects: declare `(param host_bpm @default 120 @min 20 @max 999)`
+  and/or `(param host_beat @default -1 @min -1 @max 8)`. These names are
+  reserved: the host writes them and they get no control. `host_bpm` is the
+  project tempo (written when the effect loads and when the tempo changes).
+  `host_beat` is the transport position in beats modulo 8, written at the
+  start of every audio block, and -1 while the transport is stopped. Between
+  writes, advance your own beat position by `(/ host_bpm 60 samplerate)` per
+  sample and re-lock it when `host_beat` changes.
 
 - If no factory effect is close to the request, the recipes above are a
   better starting point than a factory folder that breaks the rules below.

@@ -210,7 +210,22 @@ impl ParamKind {
 #[derive(Clone, Debug)]
 pub enum HostControl {
     FxSidechain { input_channel: usize },
+    /// Written by the host with the project tempo (BPM) on install and on
+    /// every tempo change. DGenLisp effects opt in by declaring a param named
+    /// [`DGEN_HOST_BPM_PARAM`].
+    TransportBpm,
+    /// Written by the host at the start of every audio block with the
+    /// transport position in beats modulo 8 ([`dj_mixer::transport_beat_phase`]),
+    /// or [`dj_mixer::TRANSPORT_STOPPED_PHASE`] (-1) while stopped. DGenLisp
+    /// effects opt in by declaring a param named [`DGEN_HOST_BEAT_PARAM`].
+    TransportBeatPhase,
 }
+
+/// Reserved DGenLisp effect param name: the host keeps it at the project BPM.
+pub const DGEN_HOST_BPM_PARAM: &str = "host_bpm";
+/// Reserved DGenLisp effect param name: the host writes the transport beat
+/// phase (beats mod 8, -1 when stopped) at each block start.
+pub const DGEN_HOST_BEAT_PARAM: &str = "host_beat";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParamUiMetadata {
@@ -2059,6 +2074,46 @@ mod tests {
     }
 
     #[test]
+    fn lisp_manifest_reserved_transport_params_are_host_written() {
+        let param = |name: &str, cell_id: usize| crate::lisp_host::DGenParam {
+            name: name.to_string(),
+            display_name: name.to_string(),
+            cell_id,
+            cell_span: 1,
+            default: 0.0,
+            min: -1.0,
+            max: 999.0,
+            unit: None,
+            hidden: false,
+            group: None,
+            env: None,
+            role: None,
+            options: None,
+        };
+        let desc = EffectDescriptor::from_lisp_manifest(
+            "Spore Test",
+            &[
+                param("mix", 3),
+                param(super::DGEN_HOST_BPM_PARAM, 7),
+                param(super::DGEN_HOST_BEAT_PARAM, 9),
+            ],
+            2,
+            2,
+            None,
+        );
+        let header = crate::lisp_host::HEADER_SLOTS;
+        assert_eq!(desc.bpm_param_idx(), Some((header + 7) as u64));
+        assert_eq!(desc.transport_phase_param_idx(), Some((header + 9) as u32));
+        assert!(desc.params[0].host_control.is_none());
+        assert!(matches!(desc.params[1].host_control, Some(HostControl::TransportBpm)));
+        assert!(matches!(desc.params[2].host_control, Some(HostControl::TransportBeatPhase)));
+
+        let plain = EffectDescriptor::from_lisp_manifest("Plain", &[param("mix", 3)], 2, 2, None);
+        assert_eq!(plain.bpm_param_idx(), None);
+        assert_eq!(plain.transport_phase_param_idx(), None);
+    }
+
+    #[test]
     fn lisp_manifest_params_preserve_visible_ui_metadata_only() {
         let desc = EffectDescriptor::from_lisp_manifest(
             "custom",
@@ -3607,6 +3662,10 @@ impl EffectDescriptor {
 
     /// Hidden tempo input for native effects, shared by track, bus and rack chains.
     pub fn bpm_param_idx(&self) -> Option<u64> {
+        let host_bpm = self.host_control_param(|c| matches!(c, HostControl::TransportBpm));
+        if let Some(param) = host_bpm {
+            return Some(param.node_param_idx as u64);
+        }
         Some(match self.name.as_str() {
             "Delay" => delay::DELAY_PARAM_BPM,
             "Str8 Delay" => str8_delay::STR8_DELAY_PARAM_BPM,
@@ -3622,7 +3681,20 @@ impl EffectDescriptor {
         })
     }
 
+    fn host_control_param(
+        &self,
+        pred: impl Fn(&HostControl) -> bool,
+    ) -> Option<&ParamDescriptor> {
+        self.params
+            .iter()
+            .find(|param| param.host_control.as_ref().is_some_and(&pred))
+    }
+
     pub fn transport_phase_param_idx(&self) -> Option<u32> {
+        let host_beat = self.host_control_param(|c| matches!(c, HostControl::TransportBeatPhase));
+        if let Some(param) = host_beat {
+            return Some(param.node_param_idx);
+        }
         match self.name.as_str() {
             "DJ Mixer" => Some(crate::effects::dj_mixer::DJ_MIXER_PARAM_TRANSPORT_BEAT_PHASE as u32),
             "Slowdown" => Some(slowdown::PARAM_TRANSPORT_BEAT_PHASE as u32),
@@ -9717,7 +9789,12 @@ impl EffectDescriptor {
                     p.min,
                     p.max,
                 ),
-                host_control: None,
+                // Reserved names: values the host owns (tempo, beat phase).
+                host_control: match p.name.as_str() {
+                    DGEN_HOST_BPM_PARAM => Some(HostControl::TransportBpm),
+                    DGEN_HOST_BEAT_PARAM => Some(HostControl::TransportBeatPhase),
+                    _ => None,
+                },
                 ui_metadata: {
                     let mut metadata = crate::effects::ParamUiMetadata::new(
                         p.group.clone(),
