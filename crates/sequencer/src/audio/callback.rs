@@ -844,6 +844,18 @@ pub(super) fn render_audio_block(
         AudioOutputPurpose::Export { source_end_sample } => Some(source_end_sample),
     };
     dispatch_block_events_until(data, block_start_sample, source_end);
+    // The render timeline the audio tracks' session clips launch against
+    // (docs/audio-session-clips-spec.md §6): playback only, so an export
+    // renders the arrangement alone.
+    {
+        let bpm = data.state.transport.bpm.load(Ordering::Relaxed).max(1) as f64;
+        data.state.audio_player_slots().clock.publish(
+            block_start_sample,
+            data.transport_beats,
+            bpm / (data.sample_rate * 60.0),
+            transport_playing && purpose == AudioOutputPurpose::Playback,
+        );
+    }
     // After the scheduled params, so a region lock wins over a stamp.
     unsafe {
         crate::audio_track::apply_region_locks(

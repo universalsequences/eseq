@@ -1,0 +1,543 @@
+//! Session clips in the region player (docs/audio-session-clips-spec.md
+//! §5-§6).
+//!
+//! The control thread publishes an [`AudioSessionPlayback`] per track: the
+//! track's latest launch and the decoded sources of its clips. The node arms
+//! a new launch against the render timeline the callback publishes per block
+//! ([`SessionClock`]: beats since Play, the metronome's clock) and fires it
+//! on the frame its boundary falls on, once its source is resident.
+//!
+//! A playing voice is a launch plus an anchor beat: the source position at
+//! beat `b` is `start + (b - anchor) · frames_per_beat`, wrapped into the
+//! loop. A launch whose source decoded after its boundary therefore fires
+//! with its anchor still on the boundary and plays where it would have been
+//! (catch-up); a legato launch takes the outgoing voice's anchor; a Play
+//! edge arms the current launch at beat 0, so every track starts on Play's
+//! first frame. Swaps crossfade; starts and stops ramp; while a session
+//! voice sounds the track's arrangement regions are ducked out.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use super::{read_looped_stereo_at, BeatsVoiceSlot, SourcePcm, DECLICK_FRAMES};
+use crate::instruments::beats_warp::{one_pole_coeff, BeatsBlock, BeatsFrame, RATIO_SMOOTH_SECONDS};
+use crate::instruments::{sample_core, warp_grid};
+use crate::quantized_launch::{launch_deadline, LaunchQuantize};
+
+/// Host frames of the equal-power crossfade between an outgoing and an
+/// incoming clip (about 5.8 ms at 44.1 kHz).
+pub const SWAP_XFADE_FRAMES: f32 = 256.0;
+
+/// The render timeline, published by the audio callback before the graph
+/// renders each block. Shared by every slot (in the `AudioSlotRegistry`).
+#[derive(Default)]
+pub struct SessionClock {
+    block_sample: AtomicU64,
+    block_beat_bits: AtomicU64,
+    beats_per_frame_bits: AtomicU64,
+    playing: AtomicBool,
+    play_serial: AtomicU64,
+}
+
+impl SessionClock {
+    /// The block starting at rendered sample `block_sample` begins at
+    /// render-timeline beat `block_beat` (0 on Play's first frame). Callback
+    /// thread only.
+    pub fn publish(&self, block_sample: u64, block_beat: f64, beats_per_frame: f64, playing: bool) {
+        if playing && !self.playing.load(Ordering::Relaxed) {
+            self.play_serial.fetch_add(1, Ordering::Relaxed);
+        }
+        self.block_sample.store(block_sample, Ordering::Relaxed);
+        self.block_beat_bits.store(block_beat.to_bits(), Ordering::Relaxed);
+        self.beats_per_frame_bits.store(beats_per_frame.to_bits(), Ordering::Relaxed);
+        self.playing.store(playing, Ordering::Release);
+    }
+
+    pub fn read(&self) -> ClockReading {
+        let playing = self.playing.load(Ordering::Acquire);
+        ClockReading {
+            block_sample: self.block_sample.load(Ordering::Relaxed),
+            block_beat: f64::from_bits(self.block_beat_bits.load(Ordering::Relaxed)),
+            beats_per_frame: f64::from_bits(self.beats_per_frame_bits.load(Ordering::Relaxed)),
+            playing,
+            play_serial: self.play_serial.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// One read of the [`SessionClock`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClockReading {
+    pub block_sample: u64,
+    pub block_beat: f64,
+    pub beats_per_frame: f64,
+    pub playing: bool,
+    /// Counts Play edges: a change is a fresh Play.
+    pub play_serial: u64,
+}
+
+impl ClockReading {
+    /// The render-timeline beat of rendered sample `sample`.
+    pub fn beat_at(&self, sample: u64) -> f64 {
+        self.block_beat + (sample as i64 - self.block_sample as i64) as f64 * self.beats_per_frame
+    }
+}
+
+/// How a launch maps beats to source frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SessionWarp {
+    /// The source's own rate (times pitch), whatever the tempo.
+    Off,
+    /// Pitch-independent time stretch ([`crate::instruments::beats_warp`]).
+    #[default]
+    Beats,
+    /// Tempo-locked varispeed: pitch follows tempo.
+    Repitch,
+}
+
+/// A launch as the audio thread plays it: everything resolved to numbers,
+/// so clip edits made after it never change a voice already playing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SessionLaunch {
+    /// A new token is a new launch.
+    pub token: u64,
+    /// The clip to play; 0 stops the track.
+    pub clip: u64,
+    pub quantize: LaunchQuantize,
+    /// Keep the outgoing clip's position (its anchor) instead of starting.
+    pub legato: bool,
+    /// Render-timeline beat the boundary counts from (clamped to the beat
+    /// the node sees the launch at); `None` counts from then.
+    pub issued_beat: Option<f64>,
+    /// Source frame the launch plays from.
+    pub start_frame: f64,
+    /// Loop region `[start, end)` in source frames (end 0 or past the
+    /// source: its end). Not looping, its end ends the clip.
+    pub loop_window: (f64, f64),
+    pub looping: bool,
+    /// Tempo the source was played at (Beats / Re-Pitch).
+    pub sample_bpm: f64,
+    /// The beat grid's anchor (a downbeat) in source frames.
+    pub anchor_frame: f64,
+    pub warp: SessionWarp,
+    pub preserve: i32,
+    pub fill: i32,
+    pub decay: f32,
+    pub transpose: f32,
+    /// Linear clip gain.
+    pub gain: f32,
+}
+
+impl Default for SessionLaunch {
+    fn default() -> Self {
+        Self {
+            token: 0,
+            clip: 0,
+            quantize: LaunchQuantize::Off,
+            legato: false,
+            issued_beat: None,
+            start_frame: 0.0,
+            loop_window: (0.0, 0.0),
+            looping: true,
+            sample_bpm: 120.0,
+            anchor_frame: 0.0,
+            warp: SessionWarp::Beats,
+            preserve: warp_grid::PRESERVE_TRANSIENTS,
+            fill: crate::instruments::beats_warp::FILL_LOOP,
+            decay: 0.0,
+            transpose: 0.0,
+            gain: 1.0,
+        }
+    }
+}
+
+/// A clip's decoded source.
+#[derive(Clone)]
+pub struct SessionSource {
+    pub clip: u64,
+    pub pcm: Arc<SourcePcm>,
+}
+
+/// What one track's session voice plays: the latest launch (kept across
+/// transport stops: the next Play starts it) and the resident sources.
+#[derive(Clone, Default)]
+pub struct AudioSessionPlayback {
+    pub launch: Option<SessionLaunch>,
+    pub sources: Vec<SessionSource>,
+}
+
+impl AudioSessionPlayback {
+    fn source(&self, clip: u64) -> Option<&SourcePcm> {
+        self.sources.iter().find(|source| source.clip == clip).map(|source| &*source.pcm)
+    }
+}
+
+/// The node's report to the control thread (node writes, any thread reads).
+#[derive(Default)]
+pub struct SessionStatusCell {
+    applied: AtomicU64,
+    armed: AtomicU64,
+    playing_clip: AtomicU64,
+    boundary_bits: AtomicU64,
+    anchor_bits: AtomicU64,
+    position_bits: AtomicU64,
+    source_rate: AtomicU32,
+}
+
+/// What a track's session voice is doing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SessionStatus {
+    /// The newest launch token that has fired (a stop included).
+    pub applied: u64,
+    /// The launch token waiting for its boundary (0: none).
+    pub armed: u64,
+    /// The clip sounding (0: none).
+    pub playing_clip: u64,
+    /// Render-timeline beat the applied launch fired on.
+    pub boundary_beat: f64,
+    /// Beat its source position counts from (the boundary, or the outgoing
+    /// clip's anchor for a legato launch).
+    pub anchor_beat: f64,
+    /// Source frame the playing clip had reached at the end of the last block.
+    pub position_frame: f64,
+    pub source_rate: u32,
+}
+
+impl SessionStatusCell {
+    pub fn read(&self) -> SessionStatus {
+        SessionStatus {
+            applied: self.applied.load(Ordering::Acquire),
+            armed: self.armed.load(Ordering::Relaxed),
+            playing_clip: self.playing_clip.load(Ordering::Relaxed),
+            boundary_beat: f64::from_bits(self.boundary_bits.load(Ordering::Relaxed)),
+            anchor_beat: f64::from_bits(self.anchor_bits.load(Ordering::Relaxed)),
+            position_frame: f64::from_bits(self.position_bits.load(Ordering::Relaxed)),
+            source_rate: self.source_rate.load(Ordering::Relaxed),
+        }
+    }
+
+    fn write(&self, status: &SessionStatus) {
+        self.armed.store(status.armed, Ordering::Relaxed);
+        self.playing_clip.store(status.playing_clip, Ordering::Relaxed);
+        self.boundary_bits.store(status.boundary_beat.to_bits(), Ordering::Relaxed);
+        self.anchor_bits.store(status.anchor_beat.to_bits(), Ordering::Relaxed);
+        self.position_bits.store(status.position_frame.to_bits(), Ordering::Relaxed);
+        self.source_rate.store(status.source_rate, Ordering::Relaxed);
+        self.applied.store(status.applied, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SessionVoice {
+    active: bool,
+    launch: SessionLaunch,
+    anchor_beat: f64,
+    beats: BeatsVoiceSlot,
+}
+
+impl Default for SessionVoice {
+    fn default() -> Self {
+        Self { active: false, launch: SessionLaunch::default(), anchor_beat: 0.0, beats: BeatsVoiceSlot::default() }
+    }
+}
+
+/// The session half of the region player's node state (inline, `Copy`).
+#[derive(Clone, Copy, Default)]
+pub(super) struct SessionState {
+    seen_token: u64,
+    seen_serial: u64,
+    armed: Option<(SessionLaunch, f64)>,
+    voice: SessionVoice,
+    /// The outgoing voice under the crossfade.
+    fading: SessionVoice,
+    /// Crossfade progress 0..1 (1: none running) and its step per frame.
+    xfade: f32,
+    xfade_step: f32,
+    /// The arrangement's level under the session (1: no session voice).
+    duck: f32,
+    applied: u64,
+    boundary_beat: f64,
+    last_beat: f64,
+    last_beats_per_frame: f64,
+}
+
+impl SessionState {
+    pub(super) fn new() -> Self {
+        Self { xfade: 1.0, duck: 1.0, ..Self::default() }
+    }
+
+    fn sounding(&self) -> bool {
+        self.voice.active || self.fading.active
+    }
+
+    /// Start a crossfade of `frames` from the fading voice to the voice.
+    fn start_xfade(&mut self, frames: f32) {
+        self.xfade = 0.0;
+        self.xfade_step = 1.0 / frames.max(1.0);
+    }
+
+    /// The voice moves out under a crossfade of `frames`.
+    fn fade_out_voice(&mut self, frames: f32) {
+        if self.voice.active {
+            self.fading = self.voice;
+            self.voice.active = false;
+            self.start_xfade(frames);
+        }
+    }
+
+    fn fire(&mut self, launch: SessionLaunch, deadline: f64) {
+        self.applied = launch.token;
+        self.boundary_beat = deadline;
+        let outgoing = self.voice.active;
+        let anchor = if launch.legato && outgoing { self.voice.anchor_beat } else { deadline };
+        self.fade_out_voice(SWAP_XFADE_FRAMES);
+        if launch.clip != 0 {
+            self.voice = SessionVoice { active: true, launch, anchor_beat: anchor, beats: BeatsVoiceSlot::default() };
+            if !outgoing {
+                // From silence: the declick ramp every edge gets.
+                self.fading.active = false;
+                self.start_xfade(DECLICK_FRAMES as f32);
+            }
+        }
+    }
+}
+
+/// The loop window clamped to a source of `total` frames.
+fn window(launch: &SessionLaunch, total: f64) -> (f64, f64) {
+    let (start, end) = launch.loop_window;
+    let end = if end <= 0.0 || end > total { total } else { end };
+    let start = start.clamp(0.0, (end - 1.0).max(0.0));
+    (start, end)
+}
+
+/// Where the voice reads at `beat`, before any warp engine: `None` once a
+/// clip that does not loop has run past its end.
+fn expected_position(
+    voice: &SessionVoice,
+    beat: f64,
+    beats_per_frame: f64,
+    src_rate: f64,
+    host_rate: f64,
+    speed: f64,
+    total: f64,
+) -> Option<f64> {
+    let launch = &voice.launch;
+    let (ls, le) = window(launch, total);
+    let elapsed_beats = (beat - voice.anchor_beat).max(0.0);
+    let elapsed = match launch.warp {
+        SessionWarp::Off => elapsed_beats / beats_per_frame.max(1e-12) * (src_rate / host_rate) * speed,
+        SessionWarp::Beats | SessionWarp::Repitch => {
+            elapsed_beats * 60.0 / launch.sample_bpm.clamp(20.0, 400.0) * src_rate
+        }
+    };
+    if launch.looping && le - ls >= 1.0 {
+        let start = launch.start_frame.clamp(ls, le - 1.0);
+        Some(ls + (start - ls + elapsed).rem_euclid(le - ls))
+    } else {
+        let position = launch.start_frame.clamp(0.0, total) + elapsed;
+        (position < le).then_some(position)
+    }
+}
+
+/// One frame of `voice` at `beat`: `None` when it has ended.
+fn voice_frame(
+    voice: &mut SessionVoice,
+    pcm: &SourcePcm,
+    beat: f64,
+    beats_per_frame: f64,
+    host_rate: f32,
+    pitch: f32,
+) -> Option<(f32, f32)> {
+    let total = pcm.frames() as f64;
+    if total < 2.0 {
+        return None;
+    }
+    let launch = voice.launch;
+    let src_rate = pcm.sample_rate.max(1) as f64;
+    let host = host_rate.max(1.0) as f64;
+    let speed = 2f64.powf(f64::from(launch.transpose + pitch) / 12.0);
+    let position = expected_position(voice, beat, beats_per_frame, src_rate, host, speed, total)?;
+    let (ls, le) = window(&launch, total);
+    let looping = launch.looping && le - ls >= 1.0;
+    let read = |pos: f64| {
+        if looping {
+            read_looped_stereo_at(&pcm.samples, pos, ls, le, false)
+        } else {
+            sample_core::read_stereo_at(&pcm.samples, pos)
+        }
+    };
+    let (left, right) = match launch.warp {
+        SessionWarp::Off | SessionWarp::Repitch => read(position),
+        SessionWarp::Beats => {
+            let sample_bpm = launch.sample_bpm.clamp(20.0, 400.0);
+            let live_bpm = (beats_per_frame * host * 60.0).clamp(1.0, 999.0);
+            let target_ratio = (live_bpm / sample_bpm).clamp(0.05, 16.0) as f32;
+            let src_per_host = src_rate / host;
+            let block = BeatsBlock {
+                start: if looping { ls } else { 0.0 },
+                end: le,
+                host_sample_rate: host_rate.max(1.0),
+                src_per_host: src_per_host as f32,
+                target_ratio,
+                ratio_coeff: one_pole_coeff(host_rate.max(1.0), RATIO_SMOOTH_SECONDS),
+                fill: launch.fill,
+                decay: launch.decay,
+                region_loop: looping,
+            };
+            let next_boundary = |after: f64| {
+                warp_grid::next_segment_boundary(after, launch.anchor_frame, sample_bpm, src_rate, launch.preserve, &[])
+            };
+            let slot = &mut voice.beats;
+            let jumped = (beat - slot.last_beat).abs() > 2.5 * beats_per_frame.max(1e-12);
+            if !slot.active || jumped || slot.warp.is_stale(&block) {
+                slot.warp.reset(position, target_ratio, next_boundary);
+                slot.active = true;
+            } else {
+                slot.warp.refresh_grid(next_boundary);
+                // Lock the warp's timeline to the beat (no drift); near a
+                // loop wrap the warp wraps itself a frame later.
+                if (position - slot.warp.timeline).abs() < 0.25 * (le - ls) {
+                    slot.warp.timeline = position;
+                }
+            }
+            slot.last_beat = beat;
+            let frame = BeatsFrame { read_step: (src_per_host * speed) as f32, timeline_mul: 1.0, scrub_frames: 0.0 };
+            let out = slot.warp.tick(&block, &frame, &next_boundary, &read);
+            (out.left, out.right)
+        }
+    };
+    Some((left * launch.gain, right * launch.gain))
+}
+
+/// Mix the track's session voice into a block the arrangement already
+/// rendered into `left`/`right` (ducking it while a clip sounds), and
+/// report to `status`. `block_start` is the block's first rendered sample.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_session(
+    state: &mut SessionState,
+    playback: Option<&AudioSessionPlayback>,
+    clock: ClockReading,
+    block_start: u64,
+    host_rate: f32,
+    pitch: f32,
+    status: Option<&SessionStatusCell>,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    let launch = playback.and_then(|playback| playback.launch);
+    let playing = clock.playing && clock.beats_per_frame > 0.0;
+    let now = clock.beat_at(block_start);
+    if playing {
+        if clock.play_serial != state.seen_serial {
+            // A fresh Play: the current launch starts on its first frame.
+            state.seen_serial = clock.play_serial;
+            state.voice.active = false;
+            state.fading.active = false;
+            state.armed = launch
+                .filter(|launch| launch.clip != 0)
+                .map(|launch| (SessionLaunch { legato: false, ..launch }, now));
+            state.seen_token = launch.map_or(state.seen_token, |launch| launch.token);
+        } else if let Some(launch) = launch.filter(|launch| launch.token != state.seen_token) {
+            state.seen_token = launch.token;
+            let from = launch.issued_beat.map_or(now, |issued| issued.clamp(0.0, now.max(0.0)));
+            let deadline = launch_deadline(from, true, launch.quantize).max(from);
+            state.armed = Some((launch, deadline));
+        }
+    } else {
+        // Stopped: what was armed never fires; what plays ramps out. A
+        // launch made now is current for the next Play.
+        state.armed = None;
+        state.fade_out_voice(DECLICK_FRAMES as f32);
+        if let Some(launch) = launch {
+            state.seen_token = launch.token;
+        }
+    }
+    let source = |clip: u64| playback.and_then(|playback| playback.source(clip));
+    for (offset, (left, right)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+        let (beat, beats_per_frame) = if playing {
+            (now + offset as f64 * clock.beats_per_frame, clock.beats_per_frame)
+        } else {
+            (state.last_beat + state.last_beats_per_frame, state.last_beats_per_frame)
+        };
+        if let Some((launch, deadline)) = state.armed {
+            let due = beat >= deadline - 1e-6 * beats_per_frame;
+            if due && (launch.clip == 0 || source(launch.clip).is_some()) {
+                state.armed = None;
+                state.fire(launch, deadline);
+            }
+        }
+        let (mut out_l, mut out_r) = (0.0, 0.0);
+        if state.sounding() && beats_per_frame > 0.0 {
+            let t = state.xfade.min(1.0);
+            let (gain_in, gain_out) = if t < 1.0 {
+                let angle = t * std::f32::consts::FRAC_PI_2;
+                (angle.sin(), angle.cos())
+            } else {
+                (1.0, 0.0)
+            };
+            if state.voice.active {
+                match source(state.voice.launch.clip)
+                    .and_then(|pcm| voice_frame(&mut state.voice, pcm, beat, beats_per_frame, host_rate, pitch))
+                {
+                    Some((l, r)) => {
+                        out_l += l * gain_in;
+                        out_r += r * gain_in;
+                    }
+                    None => state.voice.active = false,
+                }
+            }
+            if state.fading.active {
+                if t >= 1.0 {
+                    state.fading.active = false;
+                } else if let Some((l, r)) = source(state.fading.launch.clip)
+                    .and_then(|pcm| voice_frame(&mut state.fading, pcm, beat, beats_per_frame, host_rate, pitch))
+                {
+                    out_l += l * gain_out;
+                    out_r += r * gain_out;
+                }
+            }
+            state.xfade = (state.xfade + state.xfade_step).min(1.0);
+        }
+        // The arrangement steps aside while a clip sounds, and comes back
+        // when it stops, under the declick ramp.
+        let target = if state.voice.active || state.fading.active { 0.0 } else { 1.0 };
+        let step = (1.0 / DECLICK_FRAMES) as f32;
+        state.duck = if state.duck < target { (state.duck + step).min(target) } else { (state.duck - step).max(target) };
+        *left = *left * state.duck + out_l;
+        *right = *right * state.duck + out_r;
+        state.last_beat = beat;
+        state.last_beats_per_frame = beats_per_frame;
+    }
+    if let Some(status) = status {
+        let voice = &state.voice;
+        let (position_frame, source_rate) = match source(voice.launch.clip).filter(|_| voice.active) {
+            Some(pcm) => {
+                let host = host_rate.max(1.0) as f64;
+                let speed = 2f64.powf(f64::from(voice.launch.transpose + pitch) / 12.0);
+                let position = expected_position(
+                    voice,
+                    state.last_beat,
+                    state.last_beats_per_frame,
+                    pcm.sample_rate.max(1) as f64,
+                    host,
+                    speed,
+                    pcm.frames() as f64,
+                );
+                (position.unwrap_or(0.0), pcm.sample_rate)
+            }
+            None => (0.0, 0),
+        };
+        status.write(&SessionStatus {
+            applied: state.applied,
+            armed: state.armed.map_or(0, |(launch, _)| launch.token),
+            playing_clip: if voice.active { voice.launch.clip } else { 0 },
+            boundary_beat: state.boundary_beat,
+            anchor_beat: voice.anchor_beat,
+            position_frame,
+            source_rate,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

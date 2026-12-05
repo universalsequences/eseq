@@ -24,6 +24,11 @@
 //! names an [`InputRing`], the node follows it a safe margin behind the
 //! device and adds the chosen channels to its output, so a monitored input
 //! runs through the track's fx chain and mixer like its regions do.
+//!
+//! And it is the track's session clip player
+//! (docs/audio-session-clips-spec.md, [`session`]): a second published
+//! pointer carries the track's latest clip launch, which the node arms and
+//! fires against the render timeline, ducking the regions while it plays.
 
 use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
@@ -37,6 +42,12 @@ use crate::instruments::beats_warp::{
 };
 use crate::instruments::{sample_core, warp_grid};
 use crate::sequencer::{crossfade_gains, fade_shape, ChannelMode, SongPositionShared, SongRenderMapping};
+
+pub mod session;
+pub use session::{
+    AudioSessionPlayback, ClockReading, SessionClock, SessionLaunch, SessionSource, SessionStatus, SessionWarp,
+};
+use session::{SessionState, SessionStatusCell};
 
 /// Shortest fade at every region edge and on transport start/stop, so no
 /// edge ever clicks (about 1.5 ms at 44.1 kHz).
@@ -256,6 +267,7 @@ impl AudioTrackPlayback {
             monitor_cursor: 0,
             monitor_ramp: 0.0,
             beats_voices: [BeatsVoiceSlot::default(); 2],
+            session: SessionState::new(),
         };
         let mut rendered = 0usize;
         while rendered < total_frames {
@@ -544,6 +556,15 @@ pub struct AudioTrackSlot {
     monitor_ring: AtomicPtr<InputRing>,
     /// The monitored channels: left in the low 16 bits, right above.
     monitor_channels: AtomicU32,
+    /// The track's session clips: its latest launch and their sources.
+    session: AtomicPtr<AudioSessionPlayback>,
+    /// The track's live pitch offset in semitones (f32 bits), added to a
+    /// clip's transpose.
+    session_pitch: AtomicU32,
+    /// What the session voice reports.
+    session_status: SessionStatusCell,
+    /// The render timeline (`AudioSlotRegistry::clock`).
+    clock: *const SessionClock,
     song: *const SongPositionShared,
     /// `SequencerState::audio_rendered_sample`: while the graph renders a
     /// block it still holds that block's first sample.
@@ -577,6 +598,8 @@ struct RegionPlayerState {
     monitor_ramp: f32,
     /// Two inline Beats-mode warp voices (active region + crossfade partner).
     beats_voices: [BeatsVoiceSlot; 2],
+    /// The session clip voice.
+    session: SessionState,
 }
 
 const STATE_SIZE: usize = std::mem::size_of::<RegionPlayerState>();
@@ -604,6 +627,7 @@ unsafe extern "C" fn region_player_init(
             monitor_cursor: 0,
             monitor_ramp: 0.0,
             beats_voices: [BeatsVoiceSlot::default(); 2],
+            session: SessionState::new(),
         },
     );
 }
@@ -631,6 +655,21 @@ unsafe extern "C" fn region_player_process(
     let block_start = (*slot.rendered).load(Ordering::Acquire);
     let mapping = (*slot.song).render_mapping(block_start);
     render_block(&mut player, playback, mapping, block_start, left, right);
+    let session = slot.session.load(Ordering::Acquire).as_ref();
+    let clock = slot.clock.as_ref().map(SessionClock::read).unwrap_or_default();
+    let pitch = f32::from_bits(slot.session_pitch.load(Ordering::Relaxed));
+    let host_rate = player.host_rate;
+    session::render_session(
+        &mut player.session,
+        session,
+        clock,
+        block_start,
+        host_rate,
+        pitch,
+        Some(&slot.session_status),
+        left,
+        right,
+    );
     let ring = slot.monitor_ring.load(Ordering::Acquire) as *const InputRing;
     let channels = slot.monitor_channels.load(Ordering::Relaxed);
     mix_monitor(&mut player, ring, channels, left, right);
@@ -779,6 +818,8 @@ pub struct AudioTrackPlayers {
     slots: Vec<Box<AudioTrackSlot>>,
     /// Swapped-out snapshots with the rendered sample seen at the swap.
     retired: Vec<(*mut AudioTrackPlayback, u64)>,
+    /// Swapped-out session snapshots, likewise.
+    retired_sessions: Vec<(*mut AudioSessionPlayback, u64)>,
     rendered: Option<*const AtomicU64>,
     /// The last [`AudioTrackPlayback::generation`] handed out.
     generation: u64,
@@ -813,6 +854,10 @@ impl AudioTrackPlayers {
             applied_region: AtomicI64::new(-1),
             monitor_ring: AtomicPtr::new(std::ptr::null_mut()),
             monitor_channels: AtomicU32::new(0),
+            session: AtomicPtr::new(std::ptr::null_mut()),
+            session_pitch: AtomicU32::new(0),
+            session_status: SessionStatusCell::default(),
+            clock: &registry.clock as *const SessionClock,
             song: song as *const SongPositionShared,
             rendered: rendered as *const AtomicU64,
         });
@@ -856,6 +901,32 @@ impl AudioTrackPlayers {
         self.reclaim();
     }
 
+    /// Publish `slot`'s session clips, retiring what they replace.
+    pub fn publish_session(&mut self, slot: usize, session: AudioSessionPlayback) {
+        let Some(slot) = self.slots.get(slot) else {
+            return;
+        };
+        let fresh = Box::into_raw(Box::new(session));
+        let old = slot.session.swap(fresh, Ordering::AcqRel);
+        if !old.is_null() {
+            let stamp = self.rendered_now();
+            self.retired_sessions.push((old, stamp));
+        }
+        self.reclaim();
+    }
+
+    /// `slot`'s live pitch offset in semitones.
+    pub fn set_session_pitch(&self, slot: usize, semitones: f32) {
+        if let Some(slot) = self.slots.get(slot) {
+            slot.session_pitch.store(semitones.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// What `slot`'s session voice last reported.
+    pub fn session_status(&self, slot: usize) -> SessionStatus {
+        self.slots.get(slot).map(|slot| slot.session_status.read()).unwrap_or_default()
+    }
+
     /// What `slot`'s track monitors: `ring`'s channels `left` and `right`
     /// (the same channel twice for a mono input), or nothing.
     pub fn set_monitor(&mut self, slot: usize, monitor: Option<(&Arc<InputRing>, u16, u16)>) {
@@ -881,9 +952,13 @@ impl AudioTrackPlayers {
         };
         slot.monitor_ring.store(std::ptr::null_mut(), Ordering::Release);
         let old = slot.playback.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        let stamp = self.rendered_now();
         if !old.is_null() {
-            let stamp = self.rendered_now();
             self.retired.push((old, stamp));
+        }
+        let old = slot.session.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !old.is_null() {
+            self.retired_sessions.push((old, stamp));
         }
     }
 
@@ -906,11 +981,25 @@ impl AudioTrackPlayers {
                 true
             }
         });
+        self.retired_sessions.retain(|&(snapshot, stamp)| {
+            if now > stamp {
+                drop(unsafe { Box::from_raw(snapshot) });
+                false
+            } else {
+                true
+            }
+        });
     }
 
     #[cfg(test)]
     pub fn retired_len(&self) -> usize {
         self.retired.len()
+    }
+
+    /// The session snapshot `slot` currently plays (tests).
+    #[cfg(test)]
+    pub fn published_session(&self, slot: usize) -> Option<&AudioSessionPlayback> {
+        unsafe { self.slots.get(slot)?.session.load(Ordering::Acquire).as_ref() }
     }
 
     /// The snapshot `slot` currently plays (tests).
@@ -925,6 +1014,8 @@ impl AudioTrackPlayers {
 pub struct AudioSlotRegistry {
     slots: [AtomicPtr<AudioTrackSlot>; MAX_AUDIO_SLOTS],
     len: AtomicUsize,
+    /// The render timeline every slot's session voice reads.
+    pub clock: SessionClock,
 }
 
 /// More than `MAX_TRACKS`: a deleted track's slot is not reused.
@@ -935,6 +1026,7 @@ impl Default for AudioSlotRegistry {
         Self {
             slots: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
             len: AtomicUsize::new(0),
+            clock: SessionClock::default(),
         }
     }
 }
@@ -1028,6 +1120,7 @@ impl Drop for AudioTrackPlayers {
         // by a block that started before its swap. Release them with the
         // process rather than racing the audio thread here.
         self.retired.clear();
+        self.retired_sessions.clear();
         for slot in self.slots.drain(..) {
             std::mem::forget(slot);
         }

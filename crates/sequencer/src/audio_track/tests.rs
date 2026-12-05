@@ -29,6 +29,7 @@ fn player() -> RegionPlayerState {
         monitor_cursor: 0,
         monitor_ramp: 0.0,
         beats_voices: [BeatsVoiceSlot::default(); 2],
+        session: SessionState::new(),
     }
 }
 
@@ -216,6 +217,10 @@ fn retired_snapshots_wait_for_the_audio_thread_to_finish_a_block() {
         applied_region: std::sync::atomic::AtomicI64::new(-1),
         monitor_ring: AtomicPtr::new(std::ptr::null_mut()),
         monitor_channels: std::sync::atomic::AtomicU32::new(0),
+        session: AtomicPtr::new(std::ptr::null_mut()),
+        session_pitch: std::sync::atomic::AtomicU32::new(0),
+        session_status: SessionStatusCell::default(),
+        clock: std::ptr::null(),
         rendered: rendered as *const AtomicU64,
     }));
     players.publish(0, AudioTrackPlayback::default());
@@ -225,6 +230,14 @@ fn retired_snapshots_wait_for_the_audio_thread_to_finish_a_block() {
     rendered.store(1_024, Ordering::SeqCst);
     players.reclaim();
     assert_eq!(players.retired_len(), 0);
+    // Session snapshots retire the same way.
+    players.publish_session(0, AudioSessionPlayback::default());
+    players.publish_session(0, AudioSessionPlayback::default());
+    assert_eq!(players.retired_sessions.len(), 1);
+    rendered.store(2_048, Ordering::SeqCst);
+    players.reclaim();
+    assert!(players.retired_sessions.is_empty());
+    assert!(players.published_session(0).is_some());
 }
 
 #[test]
@@ -249,6 +262,10 @@ fn lock_slot() -> AudioTrackSlot {
         applied_region: std::sync::atomic::AtomicI64::new(-1),
         monitor_ring: AtomicPtr::new(std::ptr::null_mut()),
         monitor_channels: std::sync::atomic::AtomicU32::new(0),
+        session: AtomicPtr::new(std::ptr::null_mut()),
+        session_pitch: std::sync::atomic::AtomicU32::new(0),
+        session_status: SessionStatusCell::default(),
+        clock: std::ptr::null(),
         song: song as *const SongPositionShared,
         rendered: rendered as *const AtomicU64,
     }

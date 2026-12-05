@@ -1,0 +1,311 @@
+use super::*;
+
+const HOST: f32 = 48_000.0;
+/// 120 BPM at 48 kHz.
+const BPF: f64 = 1.0 / 24_000.0;
+const BLOCK: usize = 64;
+
+/// Left = frame index, right = minus it: a read says where it came from.
+fn ramp_pcm(frames: usize) -> Arc<SourcePcm> {
+    let samples = (0..frames).flat_map(|n| [n as f32, -(n as f32)]).collect();
+    Arc::new(SourcePcm { samples, sample_rate: 48_000 })
+}
+
+fn sine_pcm(frames: usize, hz: f64, phase: f64) -> Arc<SourcePcm> {
+    let samples = (0..frames)
+        .flat_map(|n| {
+            let v = (std::f64::consts::TAU * hz * n as f64 / 48_000.0 + phase).sin() as f32 * 0.5;
+            [v, v]
+        })
+        .collect();
+    Arc::new(SourcePcm { samples, sample_rate: 48_000 })
+}
+
+fn noise_pcm(frames: usize) -> Arc<SourcePcm> {
+    let mut x: u32 = 12_345;
+    let samples = (0..frames)
+        .flat_map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = (x >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+            [v, v]
+        })
+        .collect();
+    Arc::new(SourcePcm { samples, sample_rate: 48_000 })
+}
+
+fn launch(token: u64, clip: u64) -> SessionLaunch {
+    SessionLaunch { token, clip, warp: SessionWarp::Repitch, ..SessionLaunch::default() }
+}
+
+/// A node's session half driven block by block, with the callback's clock.
+struct Rig {
+    state: SessionState,
+    playback: AudioSessionPlayback,
+    status: SessionStatusCell,
+    rendered: u64,
+    beat: f64,
+    bpf: f64,
+    playing: bool,
+    serial: u64,
+    /// What the arrangement renders under the session (a constant).
+    arrangement: f32,
+    out: Vec<f32>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self {
+            state: SessionState::new(),
+            playback: AudioSessionPlayback::default(),
+            status: SessionStatusCell::default(),
+            rendered: 0,
+            beat: 0.0,
+            bpf: BPF,
+            playing: false,
+            serial: 0,
+            arrangement: 0.0,
+            out: Vec::new(),
+        }
+    }
+
+    fn source(&mut self, clip: u64, pcm: Arc<SourcePcm>) {
+        self.playback.sources.push(SessionSource { clip, pcm });
+    }
+
+    fn play(&mut self, at_beat: f64) {
+        self.playing = true;
+        self.serial += 1;
+        self.beat = at_beat;
+    }
+
+    fn block(&mut self) {
+        let clock = ClockReading {
+            block_sample: self.rendered,
+            block_beat: self.beat,
+            beats_per_frame: self.bpf,
+            playing: self.playing,
+            play_serial: self.serial,
+        };
+        let mut left = vec![self.arrangement; BLOCK];
+        let mut right = vec![self.arrangement; BLOCK];
+        render_session(
+            &mut self.state,
+            Some(&self.playback),
+            clock,
+            self.rendered,
+            HOST,
+            0.0,
+            Some(&self.status),
+            &mut left,
+            &mut right,
+        );
+        self.out.extend_from_slice(&left);
+        self.rendered += BLOCK as u64;
+        if self.playing {
+            self.beat += BLOCK as f64 * self.bpf;
+        }
+    }
+
+    fn run_until_beat(&mut self, beat: f64) {
+        while self.beat < beat {
+            self.block();
+        }
+    }
+
+    fn frames(&mut self, frames: usize) {
+        for _ in 0..frames.div_ceil(BLOCK) {
+            self.block();
+        }
+    }
+
+    /// Output index of the frame at render-timeline `beat` (Play at 0).
+    fn index_at(&self, beat: f64, play_index: usize) -> usize {
+        play_index + (beat / self.bpf).round() as usize
+    }
+}
+
+#[test]
+fn a_bar_quantized_launch_fires_on_the_bars_exact_frame() {
+    let mut rig = Rig::new();
+    rig.source(1, ramp_pcm(400_000));
+    rig.play(0.0);
+    rig.run_until_beat(5.3);
+    rig.playback.launch = Some(SessionLaunch { quantize: LaunchQuantize::Bar, start_frame: 1000.0, ..launch(7, 1) });
+    rig.run_until_beat(9.0);
+    let status = rig.status.read();
+    assert_eq!((status.applied, status.boundary_beat, status.anchor_beat, status.playing_clip), (7, 8.0, 8.0, 1));
+    let bar = rig.index_at(8.0, 0);
+    assert!(rig.out[..bar].iter().all(|v| *v == 0.0), "silent before the bar");
+    assert!(rig.out[bar + 1] > 0.0, "sounding from the bar's frame");
+    // Past the declick ramp it reads the start frame plus one per frame
+    // (sample BPM 120 at 120 BPM, same rate).
+    assert!((rig.out[bar + 200] - 1200.0).abs() < 1e-2, "{}", rig.out[bar + 200]);
+    // The status reports where it is.
+    let expected = 1000.0 + (rig.beat - 8.0) / BPF;
+    assert!((status.position_frame - expected).abs() < 1.5, "{} vs {expected}", status.position_frame);
+}
+
+#[test]
+fn a_launch_whose_source_arrives_late_catches_up_to_its_boundary() {
+    let mut rig = Rig::new();
+    rig.play(0.0);
+    rig.run_until_beat(3.5);
+    // Issued at 3.5 for the next bar; the source is still decoding.
+    rig.playback.launch =
+        Some(SessionLaunch { quantize: LaunchQuantize::Bar, issued_beat: Some(3.5), start_frame: 500.0, ..launch(2, 4) });
+    rig.run_until_beat(5.25);
+    assert_eq!(rig.status.read().armed, 2, "armed, waiting for its source");
+    assert!(rig.out.iter().all(|v| *v == 0.0));
+    let arrived = rig.out.len();
+    rig.source(4, ramp_pcm(400_000));
+    rig.frames(512);
+    let status = rig.status.read();
+    assert_eq!((status.applied, status.boundary_beat, status.anchor_beat), (2, 4.0, 4.0));
+    // It plays where it would have been had it started on beat 4.
+    let i = arrived + 300;
+    let expected = 500.0 + (i as f64 * BPF - 4.0) / BPF;
+    assert!((rig.out[i] as f64 - expected).abs() < 1e-1, "{} vs {expected}", rig.out[i]);
+}
+
+#[test]
+fn stems_launched_together_start_on_one_frame_whatever_their_decode_order() {
+    // Two tracks, one launch each with the same issued beat; one source
+    // lands before the boundary, the other two beats after it.
+    let mut a = Rig::new();
+    let mut b = Rig::new();
+    for rig in [&mut a, &mut b] {
+        rig.play(0.0);
+        rig.run_until_beat(1.2);
+        rig.playback.launch =
+            Some(SessionLaunch { quantize: LaunchQuantize::Bar, issued_beat: Some(1.2), start_frame: 2000.0, ..launch(9, 3) });
+    }
+    a.source(3, ramp_pcm(400_000));
+    a.run_until_beat(6.0);
+    b.run_until_beat(6.0);
+    b.source(3, ramp_pcm(400_000));
+    a.run_until_beat(8.0);
+    b.run_until_beat(8.0);
+    let (sa, sb) = (a.status.read(), b.status.read());
+    assert_eq!((sa.boundary_beat, sb.boundary_beat), (4.0, 4.0));
+    let end = a.out.len() - 1;
+    assert!((a.out[end] - b.out[end]).abs() < 1e-3, "{} vs {}", a.out[end], b.out[end]);
+    assert!((sa.position_frame - sb.position_frame).abs() < 1e-6);
+}
+
+#[test]
+fn a_legato_launch_keeps_the_outgoing_clips_position() {
+    let mut rig = Rig::new();
+    rig.source(1, ramp_pcm(400_000));
+    rig.source(2, ramp_pcm(400_000));
+    rig.playback.launch = Some(launch(1, 1));
+    rig.play(0.0);
+    rig.run_until_beat(3.1);
+    rig.playback.launch =
+        Some(SessionLaunch { quantize: LaunchQuantize::Bar, legato: true, start_frame: 10_000.0, ..launch(2, 2) });
+    rig.run_until_beat(5.0);
+    let status = rig.status.read();
+    assert_eq!((status.playing_clip, status.boundary_beat, status.anchor_beat), (2, 4.0, 0.0));
+    let i = rig.index_at(4.5, 0);
+    assert!((rig.out[i] as f64 - (10_000.0 + 4.5 / BPF)).abs() < 1e-1, "{}", rig.out[i]);
+}
+
+#[test]
+fn play_starts_the_current_clip_from_its_start_and_stop_silences_it() {
+    let mut rig = Rig::new();
+    rig.source(1, ramp_pcm(400_000));
+    // Launched while stopped: current for the next Play.
+    rig.playback.launch = Some(SessionLaunch { start_frame: 300.0, ..launch(1, 1) });
+    rig.frames(256);
+    assert!(rig.out.iter().all(|v| *v == 0.0));
+    let start = rig.out.len();
+    rig.play(0.0);
+    rig.run_until_beat(1.0);
+    assert_eq!(rig.status.read().boundary_beat, 0.0);
+    assert!((rig.out[start + 100] - 400.0).abs() < 1e-2, "{}", rig.out[start + 100]);
+    // Stop: silent within the declick ramp.
+    rig.playing = false;
+    let stopped = rig.out.len();
+    rig.frames(256);
+    assert!(rig.out[stopped + DECLICK_FRAMES as usize + 1..].iter().all(|v| *v == 0.0));
+    assert_eq!(rig.status.read().playing_clip, 0);
+    // Play again: from the start again, at the new Play's first frame.
+    let again = rig.out.len();
+    rig.play(0.0);
+    rig.run_until_beat(0.5);
+    assert!((rig.out[again + 100] - 400.0).abs() < 1e-2, "{}", rig.out[again + 100]);
+}
+
+#[test]
+fn a_session_clip_ducks_the_arrangement_and_a_stop_hands_it_back() {
+    let mut rig = Rig::new();
+    rig.arrangement = 0.25;
+    rig.source(1, Arc::new(SourcePcm { samples: vec![0.5; 2 * 400_000].into(), sample_rate: 48_000 }));
+    rig.play(0.0);
+    rig.run_until_beat(0.5);
+    assert!(rig.out.iter().all(|v| *v == 0.25), "the arrangement plays alone");
+    rig.playback.launch = Some(SessionLaunch { quantize: LaunchQuantize::Bar, ..launch(1, 1) });
+    rig.run_until_beat(5.0);
+    let i = rig.index_at(4.5, 0);
+    assert!((rig.out[i] - 0.5).abs() < 1e-4, "the clip alone: {}", rig.out[i]);
+    rig.playback.launch = Some(SessionLaunch { quantize: LaunchQuantize::Bar, ..launch(2, 0) });
+    rig.run_until_beat(9.0);
+    let status = rig.status.read();
+    assert_eq!((status.applied, status.playing_clip), (2, 0));
+    let i = rig.index_at(8.5, 0);
+    assert!((rig.out[i] - 0.25).abs() < 1e-4, "the arrangement is back: {}", rig.out[i]);
+    let worst = rig.out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+    assert!(worst < 0.03, "no step at either edge: {worst}");
+}
+
+#[test]
+fn a_swap_crossfades_without_a_click() {
+    let mut rig = Rig::new();
+    rig.source(1, sine_pcm(400_000, 220.0, 0.0));
+    rig.source(2, sine_pcm(400_000, 220.0, 2.5));
+    rig.playback.launch = Some(launch(1, 1));
+    rig.play(0.0);
+    rig.run_until_beat(1.5);
+    rig.playback.launch = Some(SessionLaunch { quantize: LaunchQuantize::Quarter, ..launch(2, 2) });
+    rig.run_until_beat(3.0);
+    let swap = rig.index_at(2.0, 0);
+    let worst = |a: usize, b: usize| rig.out[a..b].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+    let steady = worst(swap - 4000, swap - 100);
+    let around = worst(swap - 10, swap + 600);
+    // Equal power: two correlated sines sum to at most √2 of one.
+    assert!(around < 1.5 * steady, "swap step {around} vs steady {steady}");
+}
+
+#[test]
+fn beats_warp_holds_the_source_in_time_over_a_long_play() {
+    let mut rig = Rig::new();
+    let pcm = noise_pcm(48_000 * 40);
+    rig.source(1, Arc::clone(&pcm));
+    rig.playback.launch = Some(SessionLaunch {
+        warp: SessionWarp::Beats,
+        sample_bpm: 120.0,
+        preserve: 4,
+        loop_window: (0.0, 0.0),
+        ..launch(1, 1)
+    });
+    rig.play(0.0);
+    rig.run_until_beat(64.0); // 32 s
+    let n = 4096;
+    let a = rig.out.len() - n - 10;
+    let src = |i: usize| pcm.samples[2 * (i % pcm.frames())];
+    let dot: f64 = (0..n).map(|k| rig.out[a + k] as f64 * src(a + k) as f64).sum();
+    let e1: f64 = (0..n).map(|k| (rig.out[a + k] as f64).powi(2)).sum();
+    let e2: f64 = (0..n).map(|k| (src(a + k) as f64).powi(2)).sum();
+    let corr = dot / (e1 * e2).sqrt();
+    assert!(corr > 0.99, "drifted: corr {corr}");
+}
+
+#[test]
+fn a_clip_that_does_not_loop_ends() {
+    let mut rig = Rig::new();
+    rig.source(1, ramp_pcm(48_000));
+    rig.playback.launch = Some(SessionLaunch { looping: false, ..launch(1, 1) });
+    rig.play(0.0);
+    rig.run_until_beat(3.0);
+    assert_eq!(rig.status.read().playing_clip, 0, "one second of audio is two beats");
+    assert_eq!(*rig.out.last().unwrap(), 0.0);
+}
