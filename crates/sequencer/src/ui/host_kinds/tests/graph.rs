@@ -1918,3 +1918,32 @@ fn a_singleton_kind_opens_its_instance_instead_of_adding_a_second() {
         .collect();
     assert_eq!(ids, vec![first]);
 }
+
+/// `def-kind :sidebar` (spores-spec §8.1) on the full UI: the instance gets
+/// a second buffer rendering `(sidebar self)`, eseq.views learns it as the
+/// instance view's sidebar, and deleting the instance drops it.
+#[test]
+fn a_kind_sidebar_renders_into_its_own_buffer_and_goes_with_the_instance() {
+    let mut h = super::views::distro();
+    h.eval(
+        "(def side-view (s) (label \"main\" :key \"main\"))
+         (def side-bar (s) (label (str \"songs \" s.n) :key \"songs\" :debug-name \"side-songs\"))
+         (def-kind sided :state ((n 3)) :view side-view :sidebar side-bar)",
+    );
+    let id = h.create_instance("scratch:sided");
+    h.drain();
+    h.sync();
+    let sidebar = sequencer::lisp_host::instance_sidebar_buffer_name(
+        &sequencer::lisp_host::instance_view_buffer_name("sided", "sided 1"),
+    );
+    assert!(h.editor.buffers.iter().any(|b| b.name == sidebar), "{sidebar} exists");
+    assert_eq!(
+        h.eval(&format!("(eseq.views/instance-sidebar {id})")),
+        Value::String(sidebar.clone())
+    );
+    h.command("instance-delete", map_value([("id", number(id as f64))]));
+    h.drain();
+    h.sync();
+    assert!(!h.editor.buffers.iter().any(|b| b.name == sidebar), "{sidebar} dropped");
+    assert_eq!(h.eval(&format!("(eseq.views/instance-sidebar {id})")), Value::Nil);
+}
