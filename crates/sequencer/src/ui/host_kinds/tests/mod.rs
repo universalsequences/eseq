@@ -601,6 +601,7 @@ mod sequencer_view;
 mod settings;
 mod spore_kind_view;
 mod spores_kind_view;
+mod spores_live_audio;
 mod steps;
 mod table_editor;
 mod tracker_view;

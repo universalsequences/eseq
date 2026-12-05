@@ -64,10 +64,12 @@ mod rtkit;
 mod state;
 mod session;
 pub(crate) mod offline;
+mod pump;
 mod stream;
 mod voices;
 pub mod worker_prefs;
 
+pub use pump::HeadlessPump;
 pub use voices::{DEFAULT_RACK_SLOT_MAX_POLYPHONY, MAX_VOICES};
 
 // Flat namespace across the audio submodules: every file starts with

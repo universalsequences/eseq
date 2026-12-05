@@ -58,7 +58,7 @@ pub mod stereo_panner;
 pub(crate) mod str8_delay;
 pub(crate) mod tail_sleep;
 pub(crate) mod output_lanes;
-pub(crate) mod silence;
+pub mod silence;
 #[allow(dead_code)]
 pub(crate) mod tape;
 pub(crate) mod utility;

@@ -1313,6 +1313,10 @@ fn test_sample_library_root(workspace_root: &Path) -> Option<PathBuf> {
     if !cfg!(test) && std::env::var_os("NEXTEST").is_none() {
         return None;
     }
+    // A test that brings its own library (a copy of real songs, say).
+    if let Some(root) = std::env::var_os("ESEQ_TEST_SAMPLE_LIBRARY").filter(|r| !r.is_empty()) {
+        return Some(PathBuf::from(root));
+    }
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_root.join("target"));
