@@ -1,15 +1,180 @@
 //! Session audio clips on the control thread
 //! (docs/audio-session-clips-spec.md): the clip store, saving and loading
-//! it with the project.
+//! it with the project, each track's latest launch, the background decode
+//! of clip sources, and publishing both to the track's region player.
 
-use crate::sequencer::{AudioClipStore, ProjectAudioClip, TrackId};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+
+use crate::audio_track::{AudioSessionPlayback, ClipIndexEntry, SessionLaunch, SessionSource, SessionWarp, SourcePcm};
+use crate::quantized_launch::LaunchQuantize;
+use crate::sequencer::{AudioClip, AudioClipId, AudioClipStore, ProjectAudioClip, SceneId, TrackId, WarpMode};
 
 use super::App;
 
+/// Decodes in flight across every App (the UI keeps drawing frames while
+/// any runs, so the poll that lands them keeps coming).
+static DECODES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a clip source is still decoding.
+pub fn decoding() -> bool {
+    DECODES_IN_FLIGHT.load(Ordering::Relaxed) > 0
+}
+
+struct Decoded {
+    /// The clip source string it was asked for.
+    source: String,
+    result: Result<SourcePcm, String>,
+}
+
+/// How a launch overrides its clip (spec §7): all optional.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClipLaunchOptions {
+    /// The board token (0: the App takes one).
+    pub token: u64,
+    pub quantize: Option<LaunchQuantize>,
+    pub legato: bool,
+    /// Render-timeline beat the boundary counts from.
+    pub issued_beat: Option<f64>,
+    pub start_frame: Option<f64>,
+    /// `(start, end)` source frames; looping.
+    pub loop_window: Option<(f64, f64)>,
+    pub sample_bpm: Option<f64>,
+    /// The beat grid's downbeat anchor, source frames.
+    pub anchor_frame: Option<f64>,
+}
+
+/// A track's published session snapshot, by what it was built from.
+#[derive(Clone, PartialEq)]
+struct PublishedSession {
+    launch: Option<SessionLaunch>,
+    sources: Vec<u64>,
+}
+
 /// Everything the App keeps for session audio clips.
-#[derive(Default)]
 pub struct AudioClipRuntime {
     pub(crate) store: AudioClipStore,
+    /// Each track's latest launch (a stop included), kept across Stop: the
+    /// next Play starts it.
+    launches: HashMap<TrackId, SessionLaunch>,
+    /// Decoded sources by source string (so the per-frame sync never
+    /// resolves a path); kept while a clip names them (spec §8).
+    pcm: HashMap<String, Arc<SourcePcm>>,
+    decoding: HashSet<String>,
+    failed: Vec<String>,
+    tx: Sender<Decoded>,
+    rx: Receiver<Decoded>,
+    /// Region-player slot -> what it was last given.
+    published: HashMap<usize, PublishedSession>,
+    /// Track indices whose status the board shows.
+    boarded: Vec<usize>,
+    /// (store revision, track generation) the board's index was built at.
+    indexed: Option<(u64, u64)>,
+}
+
+impl Default for AudioClipRuntime {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            store: AudioClipStore::default(),
+            launches: HashMap::new(),
+            pcm: HashMap::new(),
+            decoding: HashSet::new(),
+            failed: Vec::new(),
+            tx,
+            rx,
+            published: HashMap::new(),
+            boarded: Vec::new(),
+            indexed: None,
+        }
+    }
+}
+
+/// A sample hash (`[0-9a-f]{16,}`) names `samples/<hash>.wav` in the store
+/// (which resolves to a FLAC entry too); anything else is a ref or path.
+pub fn clip_source_path(source: &str) -> PathBuf {
+    let source = source.trim();
+    let is_hash = source.len() >= 16 && source.chars().all(|c| c.is_ascii_hexdigit());
+    let reference = if is_hash { PathBuf::from(format!("samples/{source}.wav")) } else { PathBuf::from(source) };
+    crate::app_paths::resolve_sample_ref(&reference)
+}
+
+fn decode(path: &Path) -> Result<SourcePcm, String> {
+    // Untrimmed: analysis frames index the file as stored, and the stems of
+    // one song stay sample-aligned.
+    let decoded = crate::instruments::sample_core::decode_stereo(path)?;
+    Ok(SourcePcm { samples: decoded.samples.into_boxed_slice(), sample_rate: decoded.sample_rate.max(1) })
+}
+
+impl AudioClipRuntime {
+    fn resident(&self, source: &str) -> Option<&Arc<SourcePcm>> {
+        self.pcm.get(source)
+    }
+
+    /// Start decoding `source` unless it is resident or decoding.
+    fn request_decode(&mut self, source: &str) {
+        if self.pcm.contains_key(source) || !self.decoding.insert(source.to_string()) {
+            return;
+        }
+        DECODES_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+        let tx = self.tx.clone();
+        let source = source.to_string();
+        let spawned = std::thread::Builder::new().name("audio-clip-decode".into()).spawn(move || {
+            let path = clip_source_path(&source);
+            let result = decode(&path).map_err(|error| format!("cannot load {}: {error}", path.display()));
+            let _ = tx.send(Decoded { source, result });
+        });
+        if spawned.is_err() {
+            DECODES_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn land(&mut self, decoded: Decoded) {
+        DECODES_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+        self.decoding.remove(&decoded.source);
+        match decoded.result {
+            Ok(pcm) => {
+                self.pcm.insert(decoded.source, Arc::new(pcm));
+            }
+            Err(error) => self.failed.push(error),
+        }
+    }
+
+    /// Land finished decodes.
+    fn drain_decodes(&mut self) {
+        while let Ok(decoded) = self.rx.try_recv() {
+            self.land(decoded);
+        }
+    }
+
+    fn source_loading(&self, source: &str) -> bool {
+        self.decoding.contains(source)
+    }
+
+    /// Block until no decode is in flight (tests).
+    #[cfg(test)]
+    pub(crate) fn wait_for_decodes(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !self.decoding.is_empty() && std::time::Instant::now() < deadline {
+            if let Ok(decoded) = self.rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                self.land(decoded);
+            }
+        }
+    }
+}
+
+impl Drop for AudioClipRuntime {
+    fn drop(&mut self) {
+        // Decodes still running will never be drained by this runtime.
+        DECODES_IN_FLIGHT.fetch_sub(self.decoding.len().min(DECODES_IN_FLIGHT.load(Ordering::Relaxed)), Ordering::Relaxed);
+    }
+}
+
+fn gain_from_db(db: f32) -> f32 {
+    10f32.powf(db.clamp(-96.0, 24.0) / 20.0)
 }
 
 impl App {
@@ -18,8 +183,208 @@ impl App {
     }
 
     /// `track`'s stable id, when it is an audio track.
-    pub(crate) fn audio_clip_track_id(&self, track: usize) -> Option<TrackId> {
+    pub fn audio_clip_track_id(&self, track: usize) -> Option<TrackId> {
         self.is_audio_track(track).then(|| self.track_registry.id_at(track)).flatten()
+    }
+
+    fn require_clip_track(&self, track: usize) -> Result<TrackId, String> {
+        self.audio_clip_track_id(track).ok_or_else(|| format!("track {track} is not an audio track"))
+    }
+
+    fn board(&self) -> &crate::audio_track::AudioClipBoard {
+        &self.state.audio_player_slots().board
+    }
+
+    /// Add a clip of `source` to audio track `track` (with id `id` when a
+    /// native already allocated it), returning its id.
+    pub fn audio_clip_create(
+        &mut self,
+        track: usize,
+        source: &str,
+        name: &str,
+        scene: Option<SceneId>,
+        id: Option<u64>,
+    ) -> Result<AudioClipId, String> {
+        let track_id = self.require_clip_track(track)?;
+        if source.trim().is_empty() {
+            return Err("audio clip: empty source".into());
+        }
+        let id = AudioClipId(id.unwrap_or_else(|| self.board().next_clip_id()));
+        let mut clip = AudioClip::new(id, source.trim());
+        clip.name = name.to_string();
+        clip.scene = scene;
+        self.audio_clips.store.insert(track_id, clip);
+        Ok(id)
+    }
+
+    /// Edit clip `id` of `track`.
+    pub fn audio_clip_edit<R>(
+        &mut self,
+        track: usize,
+        id: AudioClipId,
+        edit: impl FnOnce(&mut AudioClip) -> R,
+    ) -> Result<R, String> {
+        let track_id = self.require_clip_track(track)?;
+        self.audio_clips.store.edit(track_id, id, edit).ok_or_else(|| format!("no audio clip {} on track {track}", id.0))
+    }
+
+    pub fn audio_clip_delete(&mut self, track: usize, id: AudioClipId) -> Result<(), String> {
+        let track_id = self.require_clip_track(track)?;
+        self.audio_clips.store.delete(track_id, id).ok_or_else(|| format!("no audio clip {} on track {track}", id.0))?;
+        // Deleting the playing clip stops it.
+        if self.audio_clips.launches.get(&track_id).is_some_and(|launch| launch.clip == id.0) {
+            self.audio_clip_launch(track, None, ClipLaunchOptions::default())?;
+        }
+        Ok(())
+    }
+
+    /// Launch clip `clip` on `track` (`None`: stop the track) at its
+    /// quantize boundary. The launch resolves the clip now, so later clip
+    /// edits leave it alone; its source starts decoding if it is not
+    /// resident. Returns the launch token.
+    pub fn audio_clip_launch(
+        &mut self,
+        track: usize,
+        clip: Option<AudioClipId>,
+        options: ClipLaunchOptions,
+    ) -> Result<u64, String> {
+        let token = if options.token != 0 { options.token } else { self.board().next_token() };
+        self.board().note_requested(track, token);
+        let track_id = match self.require_clip_track(track) {
+            Ok(id) => id,
+            Err(error) => {
+                // Settled: nobody waits on a launch that cannot sound.
+                self.board().mark_dropped(track, token);
+                return Err(error);
+            }
+        };
+        let quantize = options.quantize.unwrap_or(LaunchQuantize::Bar);
+        let mut launch = SessionLaunch {
+            token,
+            clip: 0,
+            quantize,
+            legato: options.legato,
+            issued_beat: options.issued_beat,
+            ..SessionLaunch::default()
+        };
+        if let Some(id) = clip {
+            let Some(found) = self.audio_clips.store.get(track_id, id).cloned() else {
+                self.board().mark_dropped(track, token);
+                return Err(format!("no audio clip {} on track {track}", id.0));
+            };
+            let project_bpm = f64::from(self.state.transport.bpm.load(Ordering::Relaxed).max(1));
+            let (loop_window, looping) = match options.loop_window {
+                Some((start, end)) => ((start.max(0.0), end.max(0.0)), true),
+                None => ((found.loop_start as f64, found.loop_end as f64), found.looping),
+            };
+            launch = SessionLaunch {
+                clip: id.0,
+                start_frame: options.start_frame.unwrap_or(found.start_frame as f64).max(0.0),
+                loop_window,
+                looping,
+                sample_bpm: options
+                    .sample_bpm
+                    .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
+                    .unwrap_or_else(|| found.warp.effective_sample_bpm(project_bpm))
+                    .clamp(20.0, 400.0),
+                anchor_frame: options.anchor_frame.unwrap_or(found.warp.anchor_frame as f64).max(0.0),
+                warp: match (found.warp.enabled, found.warp.mode) {
+                    (false, _) => SessionWarp::Off,
+                    (true, WarpMode::Beats) => SessionWarp::Beats,
+                    (true, _) => SessionWarp::Repitch,
+                },
+                preserve: found.warp.preserve,
+                fill: found.warp.fill,
+                decay: found.warp.decay,
+                transpose: found.transpose,
+                gain: gain_from_db(found.gain_db),
+                ..launch
+            };
+            self.audio_clips.request_decode(&found.source);
+        }
+        self.audio_clips.launches.insert(track_id, launch);
+        Ok(token)
+    }
+
+    /// Decode `source` in the background so a launch of it is instant.
+    pub fn audio_clip_preload(&mut self, source: &str) {
+        self.audio_clips.request_decode(source);
+    }
+
+    /// `track`'s latest launch.
+    pub fn audio_clip_current_launch(&self, track: usize) -> Option<SessionLaunch> {
+        self.audio_clip_track_id(track).and_then(|id| self.audio_clips.launches.get(&id).copied())
+    }
+
+    /// Clip load failures since the last call.
+    pub fn take_audio_clip_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.audio_clips.failed)
+    }
+
+    /// Land decodes, publish each audio track's launch and resident
+    /// sources to its region player, and copy the players' status and the
+    /// clip index to the natives' board. Every frame; cheap when idle.
+    pub fn sync_audio_clips(&mut self) {
+        self.audio_clips.drain_decodes();
+        let players: Vec<(usize, usize, TrackId)> = self
+            .graph
+            .track_node_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(track, nodes)| {
+                let slot = nodes.audio_player?.slot;
+                Some((track, slot, self.track_registry.id_at(track)?))
+            })
+            .collect();
+        self.audio_clips.published.retain(|slot, _| players.iter().any(|&(_, live, _)| live == *slot));
+        let board = &self.state.audio_player_slots().board;
+        for &(track, slot, track_id) in &players {
+            let runtime = &self.audio_clips;
+            let launch = runtime.launches.get(&track_id).copied();
+            let sources: Vec<SessionSource> = runtime
+                .store
+                .clips(track_id)
+                .iter()
+                .filter_map(|clip| Some(SessionSource { clip: clip.id.0, pcm: Arc::clone(runtime.resident(&clip.source)?) }))
+                .collect();
+            let key = PublishedSession { launch, sources: sources.iter().map(|source| source.clip).collect() };
+            if runtime.published.get(&slot) != Some(&key) {
+                self.audio_players.publish_session(slot, AudioSessionPlayback { launch, sources });
+                self.audio_clips.published.insert(slot, key);
+            }
+            self.audio_players.set_session_pitch(slot, board.pitch(track));
+            let status = self.audio_players.session_status(slot);
+            let launch_clip = |token: u64| launch.filter(|launch| launch.token == token).map_or(0, |launch| launch.clip);
+            let loading = launch
+                .filter(|launch| launch.clip != 0 && launch.token > status.applied)
+                .and_then(|launch| self.audio_clips.store.get(track_id, AudioClipId(launch.clip)))
+                .is_some_and(|clip| self.audio_clips.source_loading(&clip.source));
+            board.publish(track, &status, launch_clip(status.armed), loading);
+        }
+        let live: Vec<usize> = players.iter().map(|&(track, ..)| track).collect();
+        for track in std::mem::take(&mut self.audio_clips.boarded) {
+            if !live.contains(&track) {
+                board.reset_track(track);
+            }
+        }
+        self.audio_clips.boarded = live;
+        let index_key = (self.audio_clips.store.revision(), self.track_registry.generation());
+        if self.audio_clips.indexed != Some(index_key) {
+            self.audio_clips.indexed = Some(index_key);
+            let entries = (0..self.tracks.len())
+                .filter_map(|track| Some((track, self.audio_clip_track_id(track)?)))
+                .flat_map(|(track, id)| {
+                    self.audio_clips.store.clips(id).iter().map(move |clip| ClipIndexEntry {
+                        track,
+                        id: clip.id.0,
+                        source: clip.source.clone(),
+                        name: clip.name.clone(),
+                        pending: false,
+                    })
+                })
+                .collect();
+            board.replace_index(entries);
+        }
     }
 
     /// The clips of the tracks that exist, for the project file.
@@ -33,11 +398,31 @@ impl App {
     }
 
     /// Replace the clips with a loaded project's (after its scenes exist).
+    /// Launches of the old project are forgotten.
     pub(crate) fn load_audio_clips(&mut self, saved: Vec<ProjectAudioClip>) {
         let store = self.state.with_project_scenes(|scenes| {
             AudioClipStore::from_project(saved, |index| scenes.scenes.get(index).map(|scene| scene.id))
         });
+        if let Some(max) = store.max_id() {
+            self.board().reserve_clip_ids_through(max.0);
+        }
+        // Decoded audio no loaded clip names is let go.
+        let named: HashSet<&str> = (0..self.tracks.len())
+            .filter_map(|track| self.track_registry.id_at(track))
+            .flat_map(|id| store.clips(id).iter().map(|clip| clip.source.as_str()))
+            .collect();
+        self.audio_clips.pcm.retain(|source, _| named.contains(source.as_str()));
+        // Each track's launch is gone: a fresh request per track tells
+        // whoever remembers a launch (Spores' memo) that it no longer plays.
+        let board = &self.state.audio_player_slots().board;
+        for track in 0..self.tracks.len() {
+            let token = board.next_token();
+            board.note_requested(track, token);
+            board.mark_dropped(track, token);
+        }
         self.audio_clips.store = store;
+        self.audio_clips.launches.clear();
+        self.audio_clips.indexed = None;
     }
 }
 

@@ -61,6 +61,7 @@ mod rack_clips;
 mod kit_parking;
 mod instance_parking;
 mod instance_resources;
+pub use instance_resources::OwnedTrackKind;
 pub use instance_resources::OwnedResource;
 pub mod project_import;
 #[cfg(test)]

@@ -29,6 +29,7 @@ pub(crate) fn sync_reactive_tick(
     host_commands::audio_tracks::poll_consolidates(app, editor, ctx);
     host_commands::audio_tracks::poll_bounce_to_audio(app, editor, ctx);
     host_commands::sampler_retarget::poll(editor, ctx);
+    host_commands::audio_clips::poll(app, editor);
     // Rack-slot instrument params resolve by name in the scheduler
     // (`seq-emit :params`), which needs the registry's descriptors.
     let registry = &app.editor.engine_registry;

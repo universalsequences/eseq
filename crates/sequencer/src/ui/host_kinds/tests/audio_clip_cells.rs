@@ -1,0 +1,95 @@
+//! Session audio clips from Lisp and in the mixer's cells
+//! (docs/audio-session-clips-spec.md §7, §9): the natives answer at call
+//! time, and an audio track's cells are its clips, launched and stopped by
+//! the same cell commands as a note track's.
+
+use super::*;
+
+const REFER: &str = "(import eseq.kinds :refer (track launch-cell! stop-track-cell!))";
+
+/// A 16-bit mono WAV of `frames` frames at 48 kHz.
+fn write_wav(dir: &std::path::Path, name: &str, frames: usize) -> String {
+    let path = dir.join(name);
+    let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+    for n in 0..frames {
+        writer.write_sample(((n % 480) as i16 - 240) * 50).unwrap();
+    }
+    writer.finalize().unwrap();
+    path.display().to_string()
+}
+
+impl Harness {
+    fn clips_eval(&mut self, code: &str) -> Value {
+        let source = format!("{REFER}\n{code}");
+        let value = self
+            .editor
+            .runtime_mut()
+            .eval_str(&source)
+            .unwrap_or_else(|error| panic!("{code}: {error:?}"))
+            .unwrap_or(Value::Nil);
+        self.drain();
+        self.app.sync_audio_track_playback();
+        self.sync();
+        value
+    }
+
+    fn launch_now(&self, track: usize) -> Option<(u64, u64)> {
+        self.app.audio_clip_current_launch(track).map(|launch| (launch.token, launch.clip))
+    }
+}
+
+fn num(value: Value) -> f64 {
+    match value {
+        Value::Number(n) => n,
+        other => panic!("not a number: {other:?}"),
+    }
+}
+
+#[test]
+fn audio_clips_launch_from_lisp_and_show_as_the_tracks_cells() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(dir.path(), "loop.wav", 48_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    // ensure creates once, answering at call time.
+    let id = num(h.clips_eval(&format!(r#"(audio-clip-ensure {t} "{wav}" :name "Loop")"#))) as u64;
+    assert_eq!(num(h.clips_eval(&format!(r#"(audio-clip-ensure {t} "{wav}")"#))) as u64, id);
+    let stable = h.app.audio_clip_track_id(t).unwrap();
+    assert_eq!(h.app.audio_clip_store().clips(stable).len(), 1);
+    assert_eq!(h.clips_eval(&format!("(get (first (audio-clips {t})) :name)")), Value::String("Loop".into()));
+    // The track's cells are its clips.
+    assert_eq!(num(h.clips_eval(&format!("(len (let ((x (track {t}))) x.cells))"))), 1.0);
+    assert_eq!(num(h.clips_eval(&format!("(let ((x (track {t})) (c (first x.cells))) c.pid)"))), id as f64);
+    // A launch with overrides; stopped, it is current for the next Play.
+    let token = num(h.clips_eval(&format!("(audio-clip-launch {t} {id} :quantize :bar :start 100 :loop (list 100 4100) :sample-bpm 94)"))) as u64;
+    assert_eq!(h.launch_now(t), Some((token, id)));
+    let launch = h.app.audio_clip_current_launch(t).unwrap();
+    assert_eq!((launch.start_frame, launch.loop_window, launch.sample_bpm), (100.0, (100.0, 4100.0), 94.0));
+    assert_eq!(h.clips_eval(&format!("(get (audio-clip-status {t}) :pending)")), Value::Bool(true));
+    // The mixer's stop is a stop launch; its launch is a clip launch that
+    // also puts the clip in the current scene row.
+    h.clips_eval(&format!("(stop-track-cell! (track {t}))"));
+    assert_eq!(h.launch_now(t).map(|(_, clip)| clip), Some(0));
+    h.clips_eval(&format!("(let ((x (track {t}))) (launch-cell! (first x.cells)))"));
+    assert_eq!(h.launch_now(t).map(|(_, clip)| clip), Some(id));
+    let scene = h.app.state.with_project_scenes(|scenes| scenes.scenes[scenes.current_scene].id);
+    assert_eq!(h.app.audio_clip_store().get(stable, sequencer::sequencer::AudioClipId(id)).unwrap().scene, Some(scene));
+    assert_eq!(h.clips_eval(&format!("(let ((x (track {t})) (c (first x.cells))) c.assigned)")), Value::Bool(true));
+    // A scene launch plays the row's clip: stop, then launch the scene.
+    h.clips_eval(&format!("(audio-clip-stop {t} :quantize :now)"));
+    let current = h.app.state.current_scene_index();
+    let mut payload = HashMap::new();
+    payload.insert("idx".to_string(), Rc::new(RefCell::new(Value::Number(current as f64))));
+    h.command("switch-pattern", Value::Map(payload));
+    assert_eq!(h.launch_now(t).map(|(_, clip)| clip), Some(id));
+    // Pitch is live and per track.
+    h.clips_eval(&format!("(audio-track-pitch! {t} -3)"));
+    assert_eq!(h.app.state.audio_player_slots().board.pitch(t), -3.0);
+    // Deleting the clip stops it and empties the cells.
+    h.clips_eval(&format!("(audio-clip-delete! {t} {id})"));
+    assert_eq!(h.launch_now(t).map(|(_, clip)| clip), Some(0));
+    assert_eq!(num(h.clips_eval(&format!("(len (let ((x (track {t}))) x.cells))"))), 0.0);
+    assert_eq!(h.clips_eval(&format!("(audio-clips {t})")), Value::List(Vec::new()));
+}

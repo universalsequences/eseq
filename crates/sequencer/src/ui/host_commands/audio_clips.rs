@@ -1,0 +1,575 @@
+//! Session audio clips from Lisp (docs/audio-session-clips-spec.md §7).
+//!
+//! The natives answer at call time from the board in the
+//! `AudioSlotRegistry` (clip ids and launch tokens are allocated there, a
+//! created clip is indexed there at once) and queue host commands the App
+//! applies in order on its next frame, so `(audio-clip-launch t
+//! (audio-clip-ensure t s))` works in one expression.
+//!
+//! - `(audio-clip-create track source :name s :scene n)` -> clip id
+//! - `(audio-clip-ensure track source :name s)` -> the track's clip of
+//!   `source`, created when it has none
+//! - `(audio-clip-set! track clip :start f :loop (start end) :looping b
+//!   :sample-bpm b :warp :beats|:repitch|:off :anchor f :transpose st
+//!   :gain-db db :name s :scene n|nil)`
+//! - `(audio-clip-delete! track clip)`, `(audio-clips track)`
+//! - `(audio-clip-launch track clip :quantize q :start f :loop (start end)
+//!   :anchor f :sample-bpm b :legato b :from-beat b)` -> launch token
+//! - `(audio-clip-stop track :quantize q)` -> launch token
+//! - `(audio-clip-status track)`, `(audio-track-pitch! track semitones)`,
+//!   `(audio-clip-preload source)`
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use eseqlisp::host::HostCommand;
+use eseqlisp::vm::Value;
+use eseqlisp::{Editor, HostEvent, NativeContext, Runtime};
+use sequencer::app::{self, audio_clips::ClipLaunchOptions};
+use sequencer::quantized_launch::LaunchQuantize;
+use sequencer::sequencer::{AudioClipId, SequencerState, WarpMode};
+
+use super::{map_number, map_string, map_usize};
+use crate::LoopCtx;
+
+pub(super) const COMMANDS: &[&str] =
+    &["audio-clip-create", "audio-clip-set", "audio-clip-delete", "audio-clip-launch", "audio-clip-preload"];
+
+type Map = HashMap<String, Rc<RefCell<Value>>>;
+
+fn cell(value: Value) -> Rc<RefCell<Value>> {
+    Rc::new(RefCell::new(value))
+}
+
+/// `:quantize` names: the transport's labels ("1 bar", "1/4", "off") and
+/// `:now`, `:off`, `:sixteenth`, `:eighth`, `:beat`, `:quarter`, `:half`,
+/// `:bar`.
+pub(crate) fn parse_quantize(name: &str) -> Option<LaunchQuantize> {
+    match name.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
+        "now" | "off" | "none" => Some(LaunchQuantize::Off),
+        "sixteenth" | "16th" => Some(LaunchQuantize::Sixteenth),
+        "eighth" | "8th" => Some(LaunchQuantize::Eighth),
+        "beat" | "quarter" => Some(LaunchQuantize::Quarter),
+        "half" => Some(LaunchQuantize::Half),
+        "bar" => Some(LaunchQuantize::Bar),
+        other => LaunchQuantize::from_transport_label(other),
+    }
+}
+
+fn map_pair(map: &Map, key: &str) -> Option<(f64, f64)> {
+    let value = map.get(key)?.borrow().clone();
+    let Value::List(items) = value else {
+        return None;
+    };
+    let num = |i: usize| match items.get(i).map(|v| v.borrow().clone()) {
+        Some(Value::Number(n)) => Some(n),
+        _ => None,
+    };
+    Some((num(0)?, num(1)?))
+}
+
+fn map_flag(map: &Map, key: &str) -> Option<bool> {
+    map.get(key).map(|cell| match &*cell.borrow() {
+        Value::Bool(value) => *value,
+        Value::Nil => false,
+        Value::Number(n) => *n != 0.0,
+        _ => true,
+    })
+}
+
+fn scene_id(app: &app::App, index: usize) -> Option<sequencer::sequencer::SceneId> {
+    app.state.with_project_scenes(|scenes| scenes.scene_id(index))
+}
+
+fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
+    let track = map_usize(map, "track").ok_or("expected a track index")?;
+    let clip = map_number(map, "id").map(|id| AudioClipId(id as u64));
+    match name {
+        "audio-clip-create" => {
+            let source = map_string(map, "source").ok_or("expected a source")?;
+            let scene = map_usize(map, "scene").and_then(|index| scene_id(app, index));
+            let name = map_string(map, "name").unwrap_or_default();
+            let id = clip.map(|clip| clip.0);
+            match app.audio_clip_create(track, &source, &name, scene, id) {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    if let Some(id) = id {
+                        app.state.audio_player_slots().board.remove(id);
+                    }
+                    Err(error)
+                }
+            }
+        }
+        "audio-clip-set" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let scene = match map.get("scene").map(|cell| cell.borrow().clone()) {
+                Some(Value::Number(index)) => Some(scene_id(app, index.max(0.0) as usize)),
+                Some(Value::Nil) => Some(None),
+                _ => None,
+            };
+            let warp = map_string(map, "warp");
+            app.audio_clip_edit(track, clip, |edit| {
+                if let Some(start) = map_number(map, "start") {
+                    edit.start_frame = start.max(0.0) as u64;
+                }
+                if let Some((start, end)) = map_pair(map, "loop") {
+                    edit.loop_start = start.max(0.0) as u64;
+                    edit.loop_end = end.max(0.0) as u64;
+                    edit.looping = true;
+                }
+                if let Some(looping) = map_flag(map, "looping") {
+                    edit.looping = looping;
+                }
+                if let Some(bpm) = map_number(map, "sample-bpm").filter(|bpm| *bpm > 0.0) {
+                    edit.warp.sample_bpm = Some(bpm.clamp(20.0, 400.0) as f32);
+                }
+                if let Some(anchor) = map_number(map, "anchor") {
+                    edit.warp.anchor_frame = anchor.max(0.0) as u64;
+                }
+                match warp.as_deref() {
+                    Some("off") => edit.warp.enabled = false,
+                    Some("beats") => (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::Beats),
+                    Some("repitch" | "re-pitch") => (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::Repitch),
+                    _ => {}
+                }
+                if let Some(transpose) = map_number(map, "transpose") {
+                    edit.transpose = transpose.clamp(-48.0, 48.0) as f32;
+                }
+                if let Some(gain) = map_number(map, "gain-db") {
+                    edit.gain_db = gain.clamp(-96.0, 24.0) as f32;
+                }
+                if let Some(name) = map_string(map, "name") {
+                    edit.name = name;
+                }
+                if let Some(scene) = scene {
+                    edit.scene = scene;
+                }
+            })
+        }
+        "audio-clip-delete" => app.audio_clip_delete(track, clip.ok_or("expected a clip id")?),
+        "audio-clip-launch" => {
+            let quantize = map_string(map, "quantize").and_then(|q| parse_quantize(&q));
+            let options = ClipLaunchOptions {
+                token: map_number(map, "token").unwrap_or(0.0) as u64,
+                quantize,
+                legato: map_flag(map, "legato").unwrap_or(false),
+                issued_beat: map_number(map, "issued-beat"),
+                start_frame: map_number(map, "start"),
+                loop_window: map_pair(map, "loop"),
+                sample_bpm: map_number(map, "sample-bpm"),
+                anchor_frame: map_number(map, "anchor"),
+            };
+            app.audio_clip_launch(track, clip, options).map(|_| ())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn handle(name: &str, payload: Value, app: &mut app::App, editor: &mut Editor, _ctx: &mut LoopCtx<'_>) {
+    let Value::Map(map) = &payload else {
+        return;
+    };
+    if name == "audio-clip-preload" {
+        if let Some(source) = map_string(map, "source") {
+            app.audio_clip_preload(&source);
+        }
+        return;
+    }
+    if let Err(error) = apply(name, map, app) {
+        editor.handle_host_event(HostEvent::Status(format!("{name}: {error}")));
+    }
+    // Publish now, so a launch is armed before the next audio block.
+    app.sync_audio_clips();
+}
+
+fn map_pattern_id(map: &Map) -> Option<u64> {
+    map_number(map, "pattern-id").or_else(|| map_number(map, "pattern_id")).filter(|id| *id >= 1.0).map(|id| id as u64)
+}
+
+/// The mixer's cell commands on an audio track address its session clips
+/// (spec §9): `set-scene-cell` / `launch-track-pattern` launch the clip
+/// (`set-scene-cell` also puts it in that scene row), `clear-scene-cell
+/// :stop` stops the track, `delete-track-pattern` deletes the clip. A
+/// scene launch (`switch-pattern`) launches each audio track's clip in
+/// that row (or stops a track whose clips sit in other rows) and returns
+/// false: the note tracks still launch. True when the command was an
+/// audio track's and is done. `payload` has its ids resolved.
+pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::App, editor: &mut Editor) -> bool {
+    let Value::Map(map) = payload else {
+        return false;
+    };
+    let playing = app.state.is_playing();
+    let quantize = || {
+        let quantize = map_string(map, "quantize").and_then(|q| parse_quantize(&q)).unwrap_or(LaunchQuantize::Off);
+        Some(if playing { quantize } else { LaunchQuantize::Off })
+    };
+    let options = || ClipLaunchOptions { quantize: quantize(), ..ClipLaunchOptions::default() };
+    if name == "switch-pattern" {
+        let Some(scene) = map_usize(map, "idx") else {
+            return false;
+        };
+        if app.manual_launch_rejection().is_some() {
+            return false;
+        }
+        let Some(scene_id) = scene_id(app, scene) else {
+            return false;
+        };
+        for track in 0..app.tracks.len() {
+            let Some(stable) = app.audio_clip_track_id(track) else {
+                continue;
+            };
+            let clips = app.audio_clip_store().clips(stable);
+            if clips.iter().all(|clip| clip.scene.is_none()) {
+                continue;
+            }
+            let clip = clips.iter().find(|clip| clip.scene == Some(scene_id)).map(|clip| clip.id);
+            if let Err(error) = app.audio_clip_launch(track, clip, options()) {
+                editor.handle_host_event(HostEvent::Status(format!("audio clip: {error}")));
+            }
+        }
+        app.sync_audio_clips();
+        return false;
+    }
+    let Some(track) = map_usize(map, "track").filter(|track| app.is_audio_track(*track)) else {
+        return false;
+    };
+    let result = match name {
+        "set-scene-cell" | "launch-track-pattern" => match map_pattern_id(map) {
+            Some(clip) => {
+                let clip = AudioClipId(clip);
+                let placed = match (name, map_usize(map, "scene").and_then(|scene| scene_id(app, scene))) {
+                    ("set-scene-cell", Some(scene)) => place_clip(app, track, clip, scene),
+                    _ => Ok(()),
+                };
+                placed.and_then(|()| app.audio_clip_launch(track, Some(clip), options()).map(|_| ()))
+            }
+            None => Err("missing clip id".to_string()),
+        },
+        "clear-scene-cell" if map_flag(map, "stop").unwrap_or(false) => {
+            app.audio_clip_launch(track, None, options()).map(|_| ())
+        }
+        "clear-scene-cell" => match map_usize(map, "scene").and_then(|scene| scene_id(app, scene)) {
+            // Clearing the cell takes the track's clip out of that row.
+            Some(scene) => unplace_row(app, track, scene),
+            None => Ok(()),
+        },
+        "delete-track-pattern" => match map_pattern_id(map) {
+            Some(clip) => app.audio_clip_delete(track, AudioClipId(clip)),
+            None => Err("missing clip id".to_string()),
+        },
+        _ => return false,
+    };
+    if let Err(error) = result {
+        editor.handle_host_event(HostEvent::Error(format!("{name}: {error}")));
+    }
+    app.sync_audio_clips();
+    true
+}
+
+/// Put `clip` in scene row `scene`, taking the track's other clip out of it.
+fn place_clip(
+    app: &mut app::App,
+    track: usize,
+    clip: AudioClipId,
+    scene: sequencer::sequencer::SceneId,
+) -> Result<(), String> {
+    unplace_row(app, track, scene)?;
+    app.audio_clip_edit(track, clip, |edit| edit.scene = Some(scene))
+}
+
+fn unplace_row(app: &mut app::App, track: usize, scene: sequencer::sequencer::SceneId) -> Result<(), String> {
+    let stable = app.audio_clip_track_id(track).ok_or("not an audio track")?;
+    let in_row: Vec<AudioClipId> =
+        app.audio_clip_store().clips(stable).iter().filter(|clip| clip.scene == Some(scene)).map(|clip| clip.id).collect();
+    for id in in_row {
+        app.audio_clip_edit(track, id, |edit| edit.scene = None)?;
+    }
+    Ok(())
+}
+
+/// Land clip decodes and publish; report load failures. Every frame.
+pub(crate) fn poll(app: &mut app::App, editor: &mut Editor) {
+    app.sync_audio_clips();
+    for error in app.take_audio_clip_errors() {
+        editor.handle_host_event(HostEvent::Status(format!("audio clip: {error}")));
+    }
+}
+
+/// Whether a clip source is decoding (the UI keeps drawing frames).
+pub(crate) fn loading() -> bool {
+    sequencer::app::audio_clips::decoding()
+}
+
+fn keyword_args(args: &[Value]) -> Map {
+    let mut out = HashMap::new();
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if let Value::Keyword(key) | Value::Symbol(key) = &args[i] {
+            out.insert(key.trim_start_matches(':').to_string(), cell(args[i + 1].clone()));
+        }
+        i += 2;
+    }
+    out
+}
+
+fn arg_track(name: &str, args: &[Value]) -> Result<usize, String> {
+    match args.first() {
+        Some(Value::Number(track)) if *track >= 0.0 => Ok(*track as usize),
+        _ => Err(format!("{name}: expected a track index")),
+    }
+}
+
+fn arg_string(name: &str, args: &[Value], index: usize, what: &str) -> Result<String, String> {
+    match args.get(index) {
+        Some(Value::String(s) | Value::Symbol(s)) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+        _ => Err(format!("{name}: expected {what}")),
+    }
+}
+
+fn arg_clip(name: &str, args: &[Value]) -> Result<u64, String> {
+    match args.get(1) {
+        Some(Value::Number(id)) if *id >= 1.0 => Ok(*id as u64),
+        _ => Err(format!("{name}: expected a clip id")),
+    }
+}
+
+fn enqueue(ctx: &mut NativeContext, name: &str, payload: Map) {
+    ctx.enqueue_command(HostCommand::Custom { name: name.to_string(), payload: Value::Map(payload) });
+}
+
+/// The beat a launch's boundary counts from: `:from-beat`, else where the
+/// next audio block starts; `None` while stopped.
+fn issued_beat(state: &SequencerState, kw: &Map) -> Option<f64> {
+    if !state.is_playing() {
+        return None;
+    }
+    let issued = map_number(kw, "from-beat")
+        .or_else(|| state.record_frontier_beats_at_instant(std::time::Instant::now()))
+        .unwrap_or(0.0);
+    Some(issued.max(0.0))
+}
+
+/// Queue a launch (`clip` 0: a stop) and return its token.
+fn launch(
+    state: &SequencerState,
+    ctx: &mut NativeContext,
+    track: usize,
+    clip: u64,
+    mut kw: Map,
+) -> Result<Value, String> {
+    if let Some(q) = map_string(&kw, "quantize") {
+        if parse_quantize(&q).is_none() {
+            return Err(format!("audio-clip-launch: unknown :quantize {q}"));
+        }
+    }
+    let board = &state.audio_player_slots().board;
+    let token = board.next_token();
+    board.note_requested(track, token);
+    if let Some(issued) = issued_beat(state, &kw) {
+        kw.insert("issued-beat".into(), cell(Value::Number(issued)));
+    }
+    kw.insert("track".into(), cell(Value::Number(track as f64)));
+    kw.insert("token".into(), cell(Value::Number(token as f64)));
+    if clip != 0 {
+        kw.insert("id".into(), cell(Value::Number(clip as f64)));
+    }
+    enqueue(ctx, "audio-clip-launch", kw);
+    Ok(Value::Number(token as f64))
+}
+
+/// Queue the creation of a clip of `source` on `track`, indexed at once.
+fn create(
+    state: &SequencerState,
+    ctx: &mut NativeContext,
+    track: usize,
+    source: String,
+    mut kw: Map,
+) -> u64 {
+    let board = &state.audio_player_slots().board;
+    let id = board.next_clip_id();
+    let name = map_string(&kw, "name").unwrap_or_default();
+    board.add_pending(track, id, &source, &name);
+    kw.insert("track".into(), cell(Value::Number(track as f64)));
+    kw.insert("id".into(), cell(Value::Number(id as f64)));
+    kw.insert("source".into(), cell(Value::String(source)));
+    enqueue(ctx, "audio-clip-create", kw);
+    id
+}
+
+fn status_map(state: &SequencerState, track: usize) -> Value {
+    let status = state.audio_player_slots().board.status(track);
+    let mut map = HashMap::new();
+    let num = |n: f64| cell(Value::Number(n));
+    let clip_or_nil = |id: u64| if id == 0 { cell(Value::Nil) } else { num(id as f64) };
+    map.insert("clip".into(), clip_or_nil(status.playing_clip));
+    map.insert("armed-clip".into(), clip_or_nil(status.armed_clip));
+    map.insert("requested".into(), num(status.requested as f64));
+    map.insert("applied".into(), num(status.applied as f64));
+    map.insert("armed".into(), num(status.armed as f64));
+    map.insert("pending".into(), cell(Value::Bool(status.pending())));
+    map.insert("loading".into(), cell(Value::Bool(status.loading)));
+    map.insert("applied-beat".into(), num(status.boundary_beat));
+    map.insert("anchor-beat".into(), num(status.anchor_beat));
+    map.insert("position".into(), num(status.position_frame));
+    map.insert("sample-rate".into(), num(f64::from(status.source_rate)));
+    Value::Map(map)
+}
+
+pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>) {
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "audio-clip-create",
+        "(audio-clip-create track source :name s :scene n)",
+        "Add a session clip of `source` (a sample hash, `samples/<hash>.wav` \
+         or a path) to audio track `track`, looping and Beats-warped; \
+         :scene puts it in that scene row. Returns its id.",
+        move |args, ctx| {
+            let track = arg_track("audio-clip-create", &args)?;
+            let source = arg_string("audio-clip-create", &args, 1, "a source")?;
+            Ok(Value::Number(create(&s, ctx, track, source, keyword_args(&args[2..])) as f64))
+        },
+    );
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "audio-clip-ensure",
+        "(audio-clip-ensure track source :name s)",
+        "The id of audio track `track`'s clip of `source`, creating one \
+         when it has none.",
+        move |args, ctx| {
+            let track = arg_track("audio-clip-ensure", &args)?;
+            let source = arg_string("audio-clip-ensure", &args, 1, "a source")?;
+            if let Some(id) = s.audio_player_slots().board.find(track, &source) {
+                return Ok(Value::Number(id as f64));
+            }
+            Ok(Value::Number(create(&s, ctx, track, source, keyword_args(&args[2..])) as f64))
+        },
+    );
+    runtime.register_native_with_docs(
+        "audio-clip-set!",
+        "(audio-clip-set! track clip :start f :loop (start end) :looping b :sample-bpm b :warp :beats|:repitch|:off :anchor f :transpose st :gain-db db :name s :scene n)",
+        "Edit an audio clip. Frames are source frames; a launch already \
+         made keeps what it resolved.",
+        move |args, ctx| {
+            let track = arg_track("audio-clip-set!", &args)?;
+            let clip = arg_clip("audio-clip-set!", &args)?;
+            let mut kw = keyword_args(&args[2..]);
+            kw.insert("track".into(), cell(Value::Number(track as f64)));
+            kw.insert("id".into(), cell(Value::Number(clip as f64)));
+            enqueue(ctx, "audio-clip-set", kw);
+            Ok(Value::Bool(true))
+        },
+    );
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "audio-clip-delete!",
+        "(audio-clip-delete! track clip)",
+        "Delete an audio clip (stopping it if it plays).",
+        move |args, ctx| {
+            let track = arg_track("audio-clip-delete!", &args)?;
+            let clip = arg_clip("audio-clip-delete!", &args)?;
+            s.audio_player_slots().board.remove(clip);
+            let mut kw = HashMap::new();
+            kw.insert("track".into(), cell(Value::Number(track as f64)));
+            kw.insert("id".into(), cell(Value::Number(clip as f64)));
+            enqueue(ctx, "audio-clip-delete", kw);
+            Ok(Value::Bool(true))
+        },
+    );
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "audio-clips",
+        "(audio-clips track)",
+        "Audio track `track`'s clips: a list of {:id :source :name}.",
+        move |args, _ctx| {
+            let track = arg_track("audio-clips", &args)?;
+            let clips = s
+                .audio_player_slots()
+                .board
+                .clips(track)
+                .into_iter()
+                .map(|entry| {
+                    let mut map = HashMap::new();
+                    map.insert("id".into(), cell(Value::Number(entry.id as f64)));
+                    map.insert("source".into(), cell(Value::String(entry.source)));
+                    map.insert("name".into(), cell(Value::String(entry.name)));
+                    cell(Value::Map(map))
+                })
+                .collect();
+            Ok(Value::List(clips))
+        },
+    );
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "audio-clip-launch",
+        "(audio-clip-launch track clip :quantize :bar|:half|:beat|:eighth|:sixteenth|:now :start f :loop (start end) :anchor f :sample-bpm b :legato b :from-beat b)",
+        "Play `clip` on audio track `track` from its next quantize boundary \
+         (default :bar), replacing what it plays with a short crossfade. \
+         :start, :loop, :anchor (the beat grid's downbeat frame) and \
+         :sample-bpm override the clip for this launch; \
+         :legato keeps the outgoing clip's position. Launches made together \
+         start together even if one source is still decoding: it joins \
+         where it would have been. Stopped, the launch waits for Play, \
+         which starts it from the top. Returns the launch token; see \
+         audio-clip-status.",
+        move |args, ctx| {
+            let track = arg_track("audio-clip-launch", &args)?;
+            let clip = arg_clip("audio-clip-launch", &args)?;
+            launch(&s, ctx, track, clip, keyword_args(&args[2..]))
+        },
+    );
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "audio-clip-stop",
+        "(audio-clip-stop track :quantize q)",
+        "Stop audio track `track`'s clip at the quantize boundary. Returns \
+         the launch token.",
+        move |args, ctx| {
+            let track = arg_track("audio-clip-stop", &args)?;
+            launch(&s, ctx, track, 0, keyword_args(&args[1..]))
+        },
+    );
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "audio-clip-status",
+        "(audio-clip-status track)",
+        "What audio track `track`'s clips are doing: {:clip id-or-nil \
+         :armed-clip :requested :applied :armed :pending :loading \
+         :applied-beat :anchor-beat :position :sample-rate}. :position is \
+         the playing clip's source frame; :pending is true from a launch \
+         until it sounds.",
+        move |args, _ctx| {
+            let track = arg_track("audio-clip-status", &args)?;
+            Ok(status_map(&s, track))
+        },
+    );
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "audio-track-pitch!",
+        "(audio-track-pitch! track semitones)",
+        "Transpose audio track `track`'s session clips live, independent of \
+         tempo in Beats warp.",
+        move |args, _ctx| {
+            let track = arg_track("audio-track-pitch!", &args)?;
+            let Some(Value::Number(semitones)) = args.get(1) else {
+                return Err("audio-track-pitch!: expected semitones".into());
+            };
+            s.audio_player_slots().board.set_pitch(track, semitones.clamp(-48.0, 48.0) as f32);
+            Ok(Value::Bool(true))
+        },
+    );
+    runtime.register_native_with_docs(
+        "audio-clip-preload",
+        "(audio-clip-preload source)",
+        "Decode `source` in the background so launching a clip of it is \
+         instant.",
+        move |args, ctx| {
+            let source = arg_string("audio-clip-preload", &args, 0, "a source")?;
+            let mut kw = HashMap::new();
+            kw.insert("source".into(), cell(Value::String(source)));
+            enqueue(ctx, "audio-clip-preload", kw);
+            Ok(Value::Bool(true))
+        },
+    );
+}

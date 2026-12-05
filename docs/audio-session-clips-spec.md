@@ -194,20 +194,26 @@ Natives (`ui/host_commands/audio_clips.rs`):
 
 | Call | Does |
 | --- | --- |
-| `(audio-clip-create track :sample s [:name n :scene i :start f :loop (a b) :looping b :sample-bpm b :anchor f :warp :beats\|:repitch\|:off :preserve n :fill n :transpose st :gain db])` | new clip; returns its id |
-| `(audio-clip-ensure track :sample s …)` | the track's clip of sample `s` (made if missing); returns its id |
-| `(audio-clip-set! track clip …same keys…)` | edit a clip (takes effect at its next launch) |
+| `(audio-clip-create track source [:name n :scene i])` | new clip (looping, Beats); returns its id |
+| `(audio-clip-ensure track source [:name n])` | the track's clip of `source` (made if missing); returns its id |
+| `(audio-clip-set! track clip [:start f :loop (a b) :looping b :sample-bpm b :anchor f :warp :beats\|:repitch\|:off :transpose st :gain-db db :name s :scene i\|nil])` | edit a clip (takes effect at its next launch) |
 | `(audio-clip-delete! track clip)` | delete; a playing clip stops |
 | `(audio-clips track)` | list of clip dicts |
-| `(audio-clip-launch track clip [:quantize q :start f :loop (a b) :sample-bpm b :legato b :from-beat b])` | launch; returns the token |
+| `(audio-clip-launch track clip [:quantize q :start f :loop (a b) :anchor f :sample-bpm b :legato b :from-beat b])` | launch; returns the token |
 | `(audio-clip-stop track [:quantize q])` | stop the track's clip |
 | `(audio-clip-status track)` | `{:clip :requested :applied :armed :pending :loading :applied-beat :anchor-beat :position :sample-rate}` |
 | `(audio-track-pitch! track semitones)` | live pitch offset |
 | `(audio-clip-preload s)` | decode a source ahead of time |
 
-`q` is `:now`, `:beat`, `:bar` or a transport label (`"1/16"` … `"1 bar"`);
+`q` is `:now`, `:sixteenth`, `:eighth`, `:beat`, `:half`, `:bar` or a
+transport label (`"1/16"` … `"1 bar"`); a native launch defaults to `:bar`,
 the mixer uses the transport's launch quantize. Stopped, every launch is
-immediate (it becomes current).
+immediate (it becomes current). *As built:* `source` is a sample hash (16+
+hex digits: `samples/<hash>.wav`), a `samples/…` ref or a path. Clip ids
+and launch tokens come from a board in the `AudioSlotRegistry`, so the
+natives answer at call time (`audio-clip-ensure` indexes a new clip before
+the App applies its create); `:pending` stays true while stopped (the
+launch waits for Play).
 
 Mixer and scenes:
 
@@ -216,9 +222,13 @@ Mixer and scenes:
   `active` = playing, `queued` = armed, `assigned` = in the current scene,
   `banks` = the bank holding its scene (an unplaced clip: every bank).
 - `set-scene-cell` / `launch-track-pattern` on an audio track launch the
-  clip; `clear-scene-cell :stop` stops it; `delete-track-pattern` deletes it.
+  clip (`set-scene-cell` also puts it in that scene row, taking the track's
+  other clip out of it); `clear-scene-cell :stop` stops it; a plain
+  `clear-scene-cell` takes the clip out of the row; `delete-track-pattern`
+  deletes it.
 - `switch-pattern` (scene launch) also launches each audio track's clip in
-  that scene (tracks with none keep playing).
+  that scene; a track whose clips sit in other rows stops, and a track
+  with only unplaced clips (Spores' rig) is left alone.
 - Pads draw the clip's waveform (`seq-sample-waveform`) and its playhead.
 
 ## 8. Spores port

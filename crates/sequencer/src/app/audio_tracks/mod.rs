@@ -1557,6 +1557,8 @@ impl App {
     /// gate comparison (song revision, tempo, sources, players).
     pub fn sync_audio_track_playback(&mut self) {
         self.audio_players.reclaim();
+        // Session clips publish on their own pointer, every frame.
+        self.sync_audio_clips();
         let bpm = self.bpm();
         let host_rate = self.graph.sample_rate as f32;
         let players: Vec<(usize, usize)> = self

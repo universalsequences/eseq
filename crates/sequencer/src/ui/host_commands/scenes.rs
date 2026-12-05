@@ -260,6 +260,20 @@ pub(super) fn handle(
         },
         _ => payload,
     };
+    // An audio track's cells are its session clips
+    // (docs/audio-session-clips-spec.md §9).
+    if matches!(
+        name,
+        "set-scene-cell" | "launch-track-pattern" | "clear-scene-cell" | "delete-track-pattern" | "switch-pattern"
+    ) {
+        let routed = match name {
+            "clear-scene-cell" => scene_cell_by_ids(app, payload.clone()).ok(),
+            _ => Some(payload.clone()),
+        };
+        if routed.is_some_and(|routed| super::audio_clips::route_scene_command(name, &routed, app, editor)) {
+            return;
+        }
+    }
     match name {
         "set-scene-launch-quantize" => {
             let Value::String(label) = payload else {

@@ -21,6 +21,14 @@ pub enum OwnedResource {
     Bus(crate::sequencer::BusId),
 }
 
+/// What [`App::add_owned_track_of`] creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedTrackKind {
+    Sampler,
+    Empty,
+    Audio,
+}
+
 impl App {
     /// What instance `id` owns, resolved to current track indices (tracks
     /// deleted since are left out) and bus ids.
@@ -73,14 +81,21 @@ impl App {
     /// Create a blank sampler (`sampler`) or empty track owned by instance
     /// `id`, as one undo step. Returns the new track index.
     pub fn add_owned_track_recorded(&mut self, id: u64, sampler: bool) -> Result<usize, String> {
+        self.add_owned_track_of(id, if sampler { OwnedTrackKind::Sampler } else { OwnedTrackKind::Empty })
+    }
+
+    /// Create a track of `kind` owned by instance `id`, as one undo step
+    /// (an audio track plays the instance's session clips, spec
+    /// docs/audio-session-clips-spec.md §10).
+    pub fn add_owned_track_of(&mut self, id: u64, kind: OwnedTrackKind) -> Result<usize, String> {
         if !self.instances.contains(id) {
             return Err(format!("Instance {id} does not exist"));
         }
         self.compose_recorded("Add owned track", |app| {
-            let track = if sampler {
-                app.graph_controller().add_blank_sampler_track()?
-            } else {
-                app.graph_controller().add_empty_track()?
+            let track = match kind {
+                OwnedTrackKind::Sampler => app.graph_controller().add_blank_sampler_track()?,
+                OwnedTrackKind::Empty => app.graph_controller().add_empty_track()?,
+                OwnedTrackKind::Audio => app.add_audio_track()?,
             };
             app.commit_created_track(track, "Add owned track")?;
             let track_id = app

@@ -1,0 +1,247 @@
+//! What Lisp natives read and write about session clips without the App
+//! (docs/audio-session-clips-spec.md §5, §7): token and clip-id allocation,
+//! each track's launch status (copied from its slot by the App every
+//! frame, `requested` written by the launching native at call time), its
+//! live pitch, and an index of the clips by track so `audio-clip-ensure`
+//! can answer synchronously. Lives in the `AudioSlotRegistry`.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use super::SessionStatus;
+use crate::sequencer::MAX_TRACKS;
+
+#[derive(Default)]
+struct TrackBoard {
+    requested: AtomicU64,
+    applied: AtomicU64,
+    armed: AtomicU64,
+    armed_clip: AtomicU64,
+    playing_clip: AtomicU64,
+    boundary_bits: AtomicU64,
+    anchor_bits: AtomicU64,
+    position_bits: AtomicU64,
+    source_rate: AtomicU32,
+    loading: AtomicBool,
+    pitch_bits: AtomicU32,
+}
+
+/// One clip as the natives see it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipIndexEntry {
+    /// Track index.
+    pub track: usize,
+    pub id: u64,
+    pub source: String,
+    pub name: String,
+    /// True from the native that made it until the App holds the clip.
+    pub pending: bool,
+}
+
+/// A track's launch status as `audio-clip-status` reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BoardStatus {
+    pub requested: u64,
+    pub applied: u64,
+    pub armed: u64,
+    pub armed_clip: u64,
+    pub playing_clip: u64,
+    pub boundary_beat: f64,
+    pub anchor_beat: f64,
+    pub position_frame: f64,
+    pub source_rate: u32,
+    pub loading: bool,
+}
+
+impl BoardStatus {
+    /// Asked for but not yet sounded (or dropped).
+    pub fn pending(&self) -> bool {
+        self.requested != 0 && self.requested > self.applied
+    }
+}
+
+pub struct AudioClipBoard {
+    next_token: AtomicU64,
+    next_clip: AtomicU64,
+    tracks: Box<[TrackBoard]>,
+    index: Mutex<Vec<ClipIndexEntry>>,
+}
+
+impl Default for AudioClipBoard {
+    fn default() -> Self {
+        Self {
+            next_token: AtomicU64::new(1),
+            next_clip: AtomicU64::new(1),
+            tracks: (0..MAX_TRACKS).map(|_| TrackBoard::default()).collect(),
+            index: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl AudioClipBoard {
+    /// A launch token, unique for the process and increasing.
+    pub fn next_token(&self) -> u64 {
+        self.next_token.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// A clip id for a clip a native is about to create.
+    pub fn next_clip_id(&self) -> u64 {
+        self.next_clip.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Clip ids from here on are above `id` (a loaded project's).
+    pub fn reserve_clip_ids_through(&self, id: u64) {
+        self.next_clip.fetch_max(id + 1, Ordering::Relaxed);
+    }
+
+    /// `token` is on its way for `track` (pending from now).
+    pub fn note_requested(&self, track: usize, token: u64) {
+        if let Some(board) = self.tracks.get(track) {
+            board.requested.fetch_max(token, Ordering::Relaxed);
+        }
+    }
+
+    /// A requested launch that will never sound (bad clip, not an audio
+    /// track): settled, so nobody waits on it.
+    pub fn mark_dropped(&self, track: usize, token: u64) {
+        if let Some(board) = self.tracks.get(track) {
+            board.applied.fetch_max(token, Ordering::Relaxed);
+        }
+    }
+
+    /// The App's per-frame copy of `track`'s slot status.
+    pub fn publish(&self, track: usize, status: &SessionStatus, armed_clip: u64, loading: bool) {
+        let Some(board) = self.tracks.get(track) else {
+            return;
+        };
+        board.applied.fetch_max(status.applied, Ordering::Relaxed);
+        board.armed.store(status.armed, Ordering::Relaxed);
+        board.armed_clip.store(armed_clip, Ordering::Relaxed);
+        board.playing_clip.store(status.playing_clip, Ordering::Relaxed);
+        board.boundary_bits.store(status.boundary_beat.to_bits(), Ordering::Relaxed);
+        board.anchor_bits.store(status.anchor_beat.to_bits(), Ordering::Relaxed);
+        board.position_bits.store(status.position_frame.to_bits(), Ordering::Relaxed);
+        board.source_rate.store(status.source_rate, Ordering::Relaxed);
+        board.loading.store(loading, Ordering::Relaxed);
+    }
+
+    /// Forget `track`'s status and pitch (its slot changed: a track
+    /// deleted, a project loaded).
+    pub fn reset_track(&self, track: usize) {
+        if let Some(board) = self.tracks.get(track) {
+            let requested = board.requested.load(Ordering::Relaxed);
+            board.applied.fetch_max(requested, Ordering::Relaxed);
+            board.pitch_bits.store(0, Ordering::Relaxed);
+            self.publish(track, &SessionStatus::default(), 0, false);
+        }
+    }
+
+    pub fn status(&self, track: usize) -> BoardStatus {
+        let Some(board) = self.tracks.get(track) else {
+            return BoardStatus::default();
+        };
+        BoardStatus {
+            requested: board.requested.load(Ordering::Relaxed),
+            applied: board.applied.load(Ordering::Relaxed),
+            armed: board.armed.load(Ordering::Relaxed),
+            armed_clip: board.armed_clip.load(Ordering::Relaxed),
+            playing_clip: board.playing_clip.load(Ordering::Relaxed),
+            boundary_beat: f64::from_bits(board.boundary_bits.load(Ordering::Relaxed)),
+            anchor_beat: f64::from_bits(board.anchor_bits.load(Ordering::Relaxed)),
+            position_frame: f64::from_bits(board.position_bits.load(Ordering::Relaxed)),
+            source_rate: board.source_rate.load(Ordering::Relaxed),
+            loading: board.loading.load(Ordering::Relaxed),
+        }
+    }
+
+    /// `track`'s live pitch offset, semitones.
+    pub fn pitch(&self, track: usize) -> f32 {
+        self.tracks.get(track).map_or(0.0, |board| f32::from_bits(board.pitch_bits.load(Ordering::Relaxed)))
+    }
+
+    pub fn set_pitch(&self, track: usize, semitones: f32) {
+        if let Some(board) = self.tracks.get(track) {
+            board.pitch_bits.store(semitones.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// `track`'s clips as the index knows them.
+    pub fn clips(&self, track: usize) -> Vec<ClipIndexEntry> {
+        self.index.lock().unwrap().iter().filter(|entry| entry.track == track).cloned().collect()
+    }
+
+    /// The first clip of `track` playing `source`.
+    pub fn find(&self, track: usize, source: &str) -> Option<u64> {
+        self.index
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|entry| entry.track == track && entry.source == source)
+            .map(|entry| entry.id)
+    }
+
+    /// A native made clip `id`: index it at once (pending).
+    pub fn add_pending(&self, track: usize, id: u64, source: &str, name: &str) {
+        self.index.lock().unwrap().push(ClipIndexEntry {
+            track,
+            id,
+            source: source.to_string(),
+            name: name.to_string(),
+            pending: true,
+        });
+    }
+
+    pub fn remove(&self, id: u64) {
+        self.index.lock().unwrap().retain(|entry| entry.id != id);
+    }
+
+    /// Replace the index with the App's clips, keeping natives' pending
+    /// clips the App has not made yet.
+    pub fn replace_index(&self, entries: Vec<ClipIndexEntry>) {
+        let mut index = self.index.lock().unwrap();
+        let pending: Vec<ClipIndexEntry> = index
+            .drain(..)
+            .filter(|entry| entry.pending && !entries.iter().any(|e| e.id == entry.id))
+            .collect();
+        index.extend(entries);
+        index.extend(pending);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_board_indexes_pending_clips_until_the_app_holds_them() {
+        let board = AudioClipBoard::default();
+        let id = board.next_clip_id();
+        board.add_pending(2, id, "samples/a.wav", "A");
+        assert_eq!(board.find(2, "samples/a.wav"), Some(id));
+        assert_eq!(board.find(3, "samples/a.wav"), None);
+        // An App rebuild that does not hold it yet keeps it.
+        board.replace_index(Vec::new());
+        assert_eq!(board.find(2, "samples/a.wav"), Some(id));
+        let held = ClipIndexEntry { track: 2, id, source: "samples/a.wav".into(), name: "A".into(), pending: false };
+        board.replace_index(vec![held.clone()]);
+        assert_eq!(board.clips(2), vec![held]);
+        board.reserve_clip_ids_through(40);
+        assert!(board.next_clip_id() > 40);
+    }
+
+    #[test]
+    fn a_launch_is_pending_from_the_request_until_its_status_applies_it() {
+        let board = AudioClipBoard::default();
+        let token = board.next_token();
+        board.note_requested(1, token);
+        assert!(board.status(1).pending());
+        board.publish(1, &SessionStatus { applied: token, playing_clip: 7, ..SessionStatus::default() }, 0, false);
+        let status = board.status(1);
+        assert!(!status.pending());
+        assert_eq!(status.playing_clip, 7);
+        let dropped = board.next_token();
+        board.note_requested(1, dropped);
+        board.mark_dropped(1, dropped);
+        assert!(!board.status(1).pending());
+    }
+}

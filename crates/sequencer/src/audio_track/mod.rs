@@ -45,7 +45,7 @@ use crate::sequencer::{crossfade_gains, fade_shape, ChannelMode, SongPositionSha
 
 pub mod session;
 pub use session::{
-    AudioSessionPlayback, ClockReading, SessionClock, SessionLaunch, SessionSource, SessionStatus, SessionWarp,
+    AudioClipBoard, BoardStatus, ClipIndexEntry, AudioSessionPlayback, ClockReading, SessionClock, SessionLaunch, SessionSource, SessionStatus, SessionWarp,
 };
 use session::{SessionState, SessionStatusCell};
 
@@ -1016,6 +1016,8 @@ pub struct AudioSlotRegistry {
     len: AtomicUsize,
     /// The render timeline every slot's session voice reads.
     pub clock: SessionClock,
+    /// Session clip tokens, statuses and index for the Lisp natives.
+    pub board: AudioClipBoard,
 }
 
 /// More than `MAX_TRACKS`: a deleted track's slot is not reused.
@@ -1027,6 +1029,7 @@ impl Default for AudioSlotRegistry {
             slots: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
             len: AtomicUsize::new(0),
             clock: SessionClock::default(),
+            board: AudioClipBoard::default(),
         }
     }
 }

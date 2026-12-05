@@ -58,6 +58,7 @@ mod routing;
 mod sample_import;
 mod samples;
 pub(crate) mod sampler_retarget;
+pub(crate) mod audio_clips;
 mod sampler_slices;
 mod scenes;
 pub(crate) use scenes::clear_scene_cell_command;

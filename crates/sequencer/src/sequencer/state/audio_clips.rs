@@ -137,6 +137,19 @@ impl AudioClipStore {
         id
     }
 
+    /// Add `clip` to `track` under the id it carries (allocated elsewhere:
+    /// the natives' board); ids from `create` stay above it.
+    pub fn insert(&mut self, track: TrackId, clip: AudioClip) {
+        self.next_id = self.next_id.max(clip.id.0 + 1);
+        self.clips.entry(track).or_default().push(clip);
+        self.revision += 1;
+    }
+
+    /// The highest clip id in the store.
+    pub fn max_id(&self) -> Option<AudioClipId> {
+        self.clips.values().flatten().map(|clip| clip.id).max()
+    }
+
     pub fn delete(&mut self, track: TrackId, id: AudioClipId) -> Option<AudioClip> {
         let lane = self.clips.get_mut(&track)?;
         let index = lane.iter().position(|clip| clip.id == id)?;

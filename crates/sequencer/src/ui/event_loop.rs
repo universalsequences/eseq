@@ -28,6 +28,7 @@ fn host_animation_active(editor: &Editor, backend: &AppBackend, gesture: &Gestur
         // only while they run (spores-spec §5.3/§5.5).
         || editor.runtime().instance_ticks_active()
         || host_commands::sampler_retarget::loading()
+        || host_commands::audio_clips::loading()
         || (!editor.visible_widget_layouts().is_empty()
             && eseqlisp::widget_render::sdf_widget::sdf_visual_animations_active(backend.time_seconds()))
 }

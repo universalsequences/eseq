@@ -559,6 +559,7 @@ mod mixer_kind_view;
 mod arrangement;
 mod arrangement_view;
 mod audio_lane_view;
+mod audio_clip_cells;
 mod browser;
 mod browser_view;
 mod chop_to_pads_view;

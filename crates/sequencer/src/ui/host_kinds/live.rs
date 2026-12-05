@@ -905,7 +905,12 @@ pub(super) fn live_value<S: KindStore>(
             }
             match key {
                 f::CELL_QUEUED => {
-                    Value::Bool(queued_track_clip(&sources.state, track) == Some(pattern))
+                    // An audio track's cells are its clips: queued = armed.
+                    let armed = sources.state.audio_player_slots().board.status(track).armed_clip;
+                    Value::Bool(
+                        queued_track_clip(&sources.state, track) == Some(pattern)
+                            || (armed != 0 && armed == pattern),
+                    )
                 }
                 f::CELL_SELECTED => {
                     let target = sources.active_delete_target.lock().unwrap();

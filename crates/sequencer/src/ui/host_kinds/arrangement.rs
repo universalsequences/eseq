@@ -198,6 +198,16 @@ struct CellKey {
     silenced: Vec<bool>,
     tracks: Vec<Option<InstanceId>>,
     banks: Vec<Option<InstanceId>>,
+    /// Audio tracks' session clips: the store revision and each track's
+    /// playing clip.
+    audio_clips: (u64, Vec<u64>),
+}
+
+/// Audio tracks' cells: the store's revision and the clip each plays.
+fn audio_cell_key(app: &app::App, count: usize) -> (u64, Vec<u64>) {
+    let board = &app.state.audio_player_slots().board;
+    let playing = (0..count).map(|track| if app.is_audio_track(track) { board.status(track).playing_clip } else { 0 });
+    (app.audio_clip_store().revision(), playing.collect())
 }
 
 impl CellKey {
@@ -217,6 +227,7 @@ impl CellKey {
                 .collect(),
             tracks: tracks.to_vec(),
             banks: banks.to_vec(),
+            audio_clips: audio_cell_key(app, tracks.len()),
         }
     }
 
@@ -236,6 +247,7 @@ impl CellKey {
             && self.take_lanes == state.song_take_lane_mask()
             && self.tracks == tracks
             && self.banks == banks
+            && self.audio_clips == audio_cell_key(app, tracks.len())
             && (0..tracks.len())
                 .map(|track| state.is_scene_silenced(track))
                 .eq(self.silenced.iter().copied())
@@ -575,6 +587,10 @@ impl HostKinds {
             let Some(track_id) = self.track_ids[track] else {
                 continue;
             };
+            if app.is_audio_track(track) {
+                self.push_audio_cells(pusher, app, track, track_id, &mut all);
+                continue;
+            }
             let wanted: Vec<u64> = cells.iter().map(|cell| cell.pattern_id.0).collect();
             let ids = pusher.reconcile_children(track_id, CELL, &wanted);
             let first = all.len();
@@ -602,6 +618,59 @@ impl HostKinds {
             self.song.cells_generation += 1;
         }
         self.song.cells_key = Some(key);
+    }
+
+    /// An audio track's cells are its session clips
+    /// (docs/audio-session-clips-spec.md §9): pid = clip id, active = it
+    /// plays, assigned = it sits in the current scene row; banks = its
+    /// scene's bank, or every bank for a clip in no row.
+    fn push_audio_cells(
+        &self,
+        pusher: &mut Pusher<'_>,
+        app: &app::App,
+        track: usize,
+        track_id: InstanceId,
+        all: &mut Vec<InstanceId>,
+    ) {
+        let Some(stable) = app.audio_clip_track_id(track) else {
+            return;
+        };
+        let clips = app.audio_clip_store().clips(stable);
+        let playing = app.state.audio_player_slots().board.status(track).playing_clip;
+        let (rows, current) = app.state.with_project_scenes(|scenes| {
+            let rows: Vec<Option<(usize, Option<usize>)>> = clips
+                .iter()
+                .map(|clip| {
+                    let scene = scenes.scene_index(clip.scene?)?;
+                    let bank = scenes.scene_bank_containing(scene).and_then(|bank| {
+                        scenes.scene_banks().iter().position(|candidate| candidate.id == bank)
+                    });
+                    Some((scene, bank))
+                })
+                .collect();
+            (rows, scenes.current_scene)
+        });
+        let wanted: Vec<u64> = clips.iter().map(|clip| clip.id.0).collect();
+        let ids = pusher.reconcile_children(track_id, CELL, &wanted);
+        let first = all.len();
+        for ((clip, row), id) in clips.iter().zip(&rows).zip(ids) {
+            let Some(id) = id else { continue };
+            pusher.push(id, f::CELL_TRACK, Value::Instance(track_id));
+            pusher.push(id, f::CELL_PID, number(clip.id.0 as f64));
+            pusher.push(id, f::CELL_ACTIVE, Value::Bool(clip.id.0 == playing));
+            let assigned = row.is_some_and(|(scene, _): (usize, Option<usize>)| scene == current);
+            pusher.push(id, f::CELL_ASSIGNED, Value::Bool(assigned));
+            pusher.push(id, f::CELL_OVERRIDE, Value::Bool(false));
+            let banks: Vec<InstanceId> = match row {
+                Some((_, Some(bank))) => self.bank_ids.get(*bank).copied().flatten().into_iter().collect(),
+                Some((_, None)) => Vec::new(),
+                None => self.bank_ids.iter().copied().flatten().collect(),
+            };
+            pusher.push(id, f::CELL_BANKS, instance_list(banks.into_iter()));
+            all.push(id);
+        }
+        pusher.push(track_id, f::TRACK_CELLS, instance_list(all[first..].iter().copied()));
+        pusher.push(track_id, f::TRACK_CLIP_PLAYING, Value::Bool(playing != 0));
     }
 
     /// The observed cell fields (`queued`, `selected`), from a list kept per

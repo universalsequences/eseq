@@ -28,6 +28,9 @@ use crate::quantized_launch::{launch_deadline, LaunchQuantize};
 /// incoming clip (about 5.8 ms at 44.1 kHz).
 pub const SWAP_XFADE_FRAMES: f32 = 256.0;
 
+mod board;
+pub use board::{AudioClipBoard, BoardStatus, ClipIndexEntry};
+
 /// The render timeline, published by the audio callback before the graph
 /// renders each block. Shared by every slot (in the `AudioSlotRegistry`).
 #[derive(Default)]

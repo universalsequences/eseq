@@ -10,7 +10,7 @@ use crate::*;
 ///   instance owns, in the same undo step)
 /// - `instance-own` `{:id n [:track index] [:bus bus-id]}`: the instance
 ///   owns an existing track / bus (spores-spec §5.5)
-/// - `instance-add-owned-track` `{:id n [:type "sampler"|"empty"] [:count c]}`
+/// - `instance-add-owned-track` `{:id n [:type "sampler"|"empty"|"audio"] [:count c]}`
 ///   and `instance-add-owned-bus` `{:id n [:name s]}`: create tracks / a bus
 ///   the instance owns, one undo step each
 /// - `instance-duplicate` `{:id n}`
@@ -201,10 +201,14 @@ pub(crate) fn apply_instance_command(
         }
         "instance-add-owned-track" => {
             let id = payload_id(payload, name)?;
-            let sampler = extract_string_from_payload(payload, "type").as_deref() != Some("empty");
+            let kind = match extract_string_from_payload(payload, "type").as_deref() {
+                Some("empty") => app::OwnedTrackKind::Empty,
+                Some("audio") => app::OwnedTrackKind::Audio,
+                _ => app::OwnedTrackKind::Sampler,
+            };
             let count = extract_usize_from_payload(payload, "count").unwrap_or(1).max(1);
             for _ in 0..count {
-                app.add_owned_track_recorded(id, sampler)?;
+                app.add_owned_track_of(id, kind)?;
             }
             Ok(format!("Added {count} track(s) for {}", instance_label(app, id)))
         }
