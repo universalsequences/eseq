@@ -175,6 +175,16 @@ fn param_edit(
         if current == value {
             return Ok(());
         }
+        // `:live true`: a track instrument's param as a performance value,
+        // no undo entry (a tape stop moves the stems' speed every frame).
+        if device == DeviceSlot::Instrument && crate::history_commands::map_bool(map, "live") {
+            app::edit::set_instrument_param_unrecorded(app, owner, param_idx, value)
+                .map_err(|error| format!("{error:?}"))?;
+            if let Some(invalidation) = device.invalidation(owner, param_idx, false) {
+                ctx.shared.ui_invalidations.push(invalidation);
+            }
+            return Ok(());
+        }
         let script = ScriptEdit::begin(app, ctx, true);
         let edit = (owner, device, param_idx);
         let changed = base_edit(app, editor, ctx, &script, edit, &pdesc, value);

@@ -138,7 +138,9 @@
       (list (first downs) (nth downs (- (len downs) 1))))))
 
 ;; Retarget the slot's tracks to its option at its section (or loop).
-;; Quantize: the card's (bar) unless `q` overrides.
+;; Quantize: the card's (bar) unless `q` overrides; :top lands at the top
+;; of this Play (beat 0), so slots started together play together however
+;; long their stems take to load.
 (def play-slot! (self c slot q)
   (let ((o (slot-option c slot))
         (song (slot-song self c slot))
@@ -151,7 +153,7 @@
         (loop-start (if lp (nth lp 0) (nth span 0)))
         (loop-len (if lp (nth lp 1) (- (nth span 1) (nth span 0))))
         (bpm (if song (* song.bpm (ss/warp-ratio c.warp)) 120))
-        (quant (if q q (if c.quantize :bar :beat))))
+        (quant (cond ((= q :top) :now) (q q) (c.quantize :bar) (else :beat))))
     (when (and o song transport.playing (> loop-len 0))
       (for-each |k| (let ((ti (rig/slot-track c.card slot k))
                           (t (rig/rig-track self ti))
@@ -162,7 +164,8 @@
                           :loop (list (round (* loop-start sr)) (round (* loop-len sr)))
                           :anchor (round (* (nth span 0) sr))
                           :sample-bpm bpm
-                          :quantize quant)))
+                          :quantize quant
+                          :from-beat (if (= q :top) 0 nil))))
                 (if (= c.card :rhythm) (list 0 1) (list 0))))))
 
 ;; The speed (pitch) each slot's tracks play at: the card's transpose plus,
@@ -180,7 +183,7 @@
                                              (/ (ss/tape-speed-detune (tape-of self)) 100))
                                           12))))
                      (for-each |k| (let ((t (rig/rig-track self (rig/slot-track c.card slot k))))
-                                     (when t (rig/set-param! (first t.devices) "speed" speed)))
+                                     (when t (rig/set-param-live! (first t.devices) "speed" speed)))
                                (if (= c.card :rhythm) (list 0 1) (list 0))))
             (list :base :alt)))
 
@@ -206,13 +209,13 @@
       (play-slot! self c :base q)
       (play-slot! self c :alt q)))
 
-;; Every slot from its section, now: the transport just started.
+;; Every slot from its section at the top: the transport just started.
 (def start-all! (self)
   (for-each |card| (let ((c (card-of self card)))
                      (do (apply-gains! self c)
                          (apply-pitch! self c)
-                         (play-slot! self c :base :now)
-                         (play-slot! self c :alt :now)))
+                         (play-slot! self c :base :top)
+                         (play-slot! self c :alt :top)))
             ss/cards))
 
 ;; ── Songs ─────────────────────────────────────────────────────────────────
@@ -411,13 +414,15 @@
 
 ;; Tape speed s (0 normal … 1 full slow-down, spec §1.3): the project
 ;; tempo drops to bpm/3 + (2/3)·bpm·(1−s) and every stem detunes −2000·s
-;; cents, like a tape machine winding down. The tempo is whole BPM, so it
+;; cents, like a tape machine winding down. The tempo is a performance
+;; value (set-live-bpm: no undo entry per slider step) in whole BPM, so it
 ;; moves in steps; the detune is continuous.
 (def set-tape-speed! (self s)
   (let ((v (clamp s 0 1))
         (base (song-of self (get (session-of self) :base))))
     (do (set! self.session (merge (session-of self) :tape v))
-        (when base (set-project-bpm! (ss/tape-speed-bpm base.native-bpm v)))
+        (when base
+          (host-command "set-live-bpm" (max 20 (min 300 (round (ss/tape-speed-bpm base.native-bpm v))))))
         (for-each |card| (apply-pitch! self (card-of self card)) ss/cards))))
 
 (def set-quantize! (self card on)

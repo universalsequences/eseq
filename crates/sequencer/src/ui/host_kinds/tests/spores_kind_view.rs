@@ -314,3 +314,33 @@ fn songs_give_cards_options_and_a_swap_crossfades_to_the_matched_alt_stem() {
     );
     assert_eq!(synths, "1 :alt");
 }
+
+#[test]
+fn tape_speed_moves_the_tempo_without_an_undo_entry_per_slider_step() {
+    let mut h = distro();
+    let (id, _buffer) = create_spores(&mut h);
+    run_until(&mut h, 240, |h| stage(h, id) == 5.0);
+    stub_library(&mut h);
+    h.eval(&format!("(alez.spores.play/add-song! (instance-ref {id}) \"aaa\" \"Song A\")"));
+    render(&mut h);
+    let undo = h.app.history.undo_len();
+    // A tape stop: the slider is dragged 0 → 1 over many frames.
+    h.gesture.pointer_down = true;
+    for step in 1..=20 {
+        h.eval(&format!("(alez.spores.play/set-tape-speed! (instance-ref {id}) {})", step as f64 / 20.0));
+        render(&mut h);
+    }
+    h.gesture.pointer_down = false;
+    // 120 BPM winds down to a third.
+    assert_eq!(eval_str(&mut h, "(let ((tr eseq.kinds/transport)) (str tr.bpm))"), "40");
+    // The tempo and the stems' detune are performance values.
+    assert_eq!(h.app.history.undo_len(), undo, "a tape stop is no edit");
+    let speed = eval_str(
+        &mut h,
+        &format!("(let ((t (alez.spores.rig/rig-track (instance-ref {id}) 0)) (p (eseq.kinds/device-param (first t.devices) \"speed\"))) (str p.base))"),
+    );
+    assert!(speed.starts_with("0.31"), "-2000 cents: {speed}");
+    h.eval(&format!("(alez.spores.play/set-tape-speed! (instance-ref {id}) 0)"));
+    render(&mut h);
+    assert_eq!(eval_str(&mut h, "(let ((tr eseq.kinds/transport)) (str tr.bpm))"), "120");
+}

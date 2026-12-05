@@ -36,7 +36,7 @@
         fx-quadrants quadrant-names gain-macro-key fx-macro-key
         rig-tracks rig-track rig-bus rig-ready? owned-row
         start! advance! stage-label gain-macro fx-macro set-gain! set-fx!
-        device-of bus-device set-param!)
+        device-of bus-device set-param! set-param-live!)
 
 ;; ── The tracks ────────────────────────────────────────────────────────────
 
@@ -206,6 +206,15 @@
   (let ((p (if d (device-param d name) nil)))
     (when (and p (> (abs (- p.base v)) 0.0001))
       (set! p.base v))))
+
+;; Param `name` of track device d to v as a performance value, when it
+;; differs: no undo entry, since the session (not the project's history)
+;; owns it, and a tape stop moves it every frame.
+(def set-param-live! (d name v)
+  (let ((p (if d (device-param d name) nil)))
+    (when (and p (> (abs (- p.base v)) 0.0001))
+      (host-command "set-device-param"
+        (dict :track-id d.track.tid :device d.did :param-idx p.index :value v :live true)))))
 
 ;; ── Building ──────────────────────────────────────────────────────────────
 ;;

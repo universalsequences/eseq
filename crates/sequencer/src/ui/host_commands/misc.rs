@@ -1,6 +1,7 @@
 use crate::*;
 
 pub(super) const COMMANDS: &[&str] = &[
+    "set-live-bpm",
     "set-record-quantize",
     "set-metronome",
     "set-roll-mode",
@@ -53,12 +54,21 @@ fn set_metronome(state: &SequencerState, editor: &mut Editor, on: bool) {
 pub(super) fn handle(
     name: &str,
     payload: Value,
-    _app: &mut app::App,
+    app: &mut app::App,
     editor: &mut Editor,
     ctx: &mut LoopCtx<'_>,
 ) {
     let state = ctx.shared.state.clone();
     match name {
+        // A performance tempo, no undo entry (Spores' tape speed):
+        //   (host-command "set-live-bpm" 63)
+        "set-live-bpm" => match payload {
+            Value::Number(bpm) if bpm.is_finite() => {
+                app.set_live_bpm(bpm.round().max(0.0) as u32);
+                editor.mark_needs_redraw();
+            }
+            _ => editor.handle_host_event(HostEvent::Error("set-live-bpm expects a BPM".to_string())),
+        },
         "set-record-quantize" => {
             let Value::String(label) = payload else {
                 editor.handle_host_event(HostEvent::Error(

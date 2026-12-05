@@ -8773,6 +8773,20 @@ pub fn restore_rack_pad_variant_checkpoint(
     Ok(())
 }
 
+/// A track instrument param moved as a performance value (Spores' tape
+/// detune, per frame): the recorded edit's write, without an undo entry.
+pub fn set_instrument_param_unrecorded(
+    app: &mut App,
+    track: usize,
+    param_idx: usize,
+    value: f32,
+) -> Result<(), EditError> {
+    apply_unrecorded_instrument_values_mutation(app, track, None, |app| {
+        super::command::execute_command(app, AppCommand::SetInstrumentParam { track, param_idx, value });
+        Ok(())
+    })
+}
+
 /// Writes instrument values the way a recorded load does, without an undo
 /// entry. Only for previews bracketed by a checkpoint.
 pub fn apply_unrecorded_instrument_values_mutation(

@@ -149,13 +149,19 @@
       (play/set-warp! self card w))
     (overlay! self (str (ss/card-label card) " warp " (ss/warp-label w)))))
 
-;; The orb's FX: each quadrant's |x|·|y| amount through its curve, the Shift
-;; pin holding its own quadrant on.
-(def drive-fx! (self)
-  (let ((now (ss/quadrant-amounts self.orb-x self.orb-y))
+;; The orb's FX: each quadrant's |x|·|y| amount through its curve while the
+;; orb is held, the Shift pin holding its own quadrant on. Let go, they are
+;; 0 at once, as a joystick springs back: the release spring's jiggle is
+;; only for the eye (through the steep curves its overshoot would flash the
+;; opposite quadrant, gate and roll at 90%).
+(def fx-amounts (self)
+  (let ((now (if (= self.press 1) (ss/quadrant-amounts self.orb-x self.orb-y) (list 0 0 0 0)))
         (pin (if (= self.pin 1) (ss/quadrant-amounts self.pin-x self.pin-y) (list 0 0 0 0))))
-    (for-each |n| (rig/set-fx! self n (ss/curved-amount n (max (nth now (- n 1)) (nth pin (- n 1)))))
-              (list 1 2 3 4))))
+    (map |n| (ss/curved-amount n (max (nth now (- n 1)) (nth pin (- n 1)))) (list 1 2 3 4))))
+
+(def drive-fx! (self)
+  (let ((amounts (fx-amounts self)))
+    (for-each |n| (rig/set-fx! self n (nth amounts (- n 1))) (list 1 2 3 4))))
 
 (def overlay! (self text)
   (do (when (not (= self.overlay text)) (set! self.overlay text))
@@ -455,7 +461,7 @@
 ;; ── The orb and its overlays ──────────────────────────────────────────────
 
 (def quadrant-label (self n name)
-  (let ((a (ss/curved-amount n (nth (ss/quadrant-amounts self.orb-x self.orb-y) (- n 1)))))
+  (let ((a (nth (fx-amounts self) (- n 1))))
     (v-stack :gap 0.05 :width 9 :height 2
       (text name 8.5 (if (> a 0.01) orb-green ink-faint) :width 9)
       (text (if (> a 0.01) (str (round (* 100 a)) "%") "") 7.5 ink-dim :width 6))))

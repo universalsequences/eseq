@@ -1402,6 +1402,17 @@ pub fn apply_command(app: &mut App, cmd: AppCommand) {
 }
 
 impl App {
+    /// A performance tempo (a tape stop's slow-down): the tempo moves now,
+    /// like a macro value, and is no undo entry. Whole BPM, 20..=999.
+    pub fn set_live_bpm(&mut self, bpm: u32) {
+        let bpm = bpm.clamp(20, 999);
+        if self.state.transport.bpm.load(Ordering::Relaxed) == bpm {
+            return;
+        }
+        execute_command(self, AppCommand::SetBpm { bpm });
+        self.state.publish_scheduler_snapshot();
+    }
+
     /// Write one live-recorded instrument p-lock without opening device-edit
     /// history or publishing a scheduler snapshot. `SlotPLockData` is atomic
     /// and audio-visible; the surrounding recording transaction owns undo.
