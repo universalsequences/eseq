@@ -56,6 +56,7 @@ mod pressure;
 mod pipewire;
 mod rack;
 mod render;
+mod sampler_retarget;
 #[cfg(feature = "audio-rtsan")]
 mod rt_audit;
 #[cfg(target_os = "linux")]

@@ -53,6 +53,7 @@ pub(crate) fn dispatch_custom_host_command(
         n if super::effects::COMMANDS.contains(&n) => super::effects::handle(name, payload, app, editor, ctx),
         n if super::routing::COMMANDS.contains(&n) => super::routing::handle(name, payload, app, editor, ctx),
         n if super::samples::COMMANDS.contains(&n) => super::samples::handle(name, payload, app, editor, ctx),
+        n if super::sampler_retarget::COMMANDS.contains(&n) => super::sampler_retarget::handle(name, payload, app, editor, ctx),
         n if super::resample::COMMANDS.contains(&n) => super::resample::handle(name, payload, app, editor, ctx),
         n if super::sample_region::COMMANDS.contains(&n) => super::sample_region::handle(name, payload, app, editor, ctx),
         n if super::chop_to_pads::COMMANDS.contains(&n) => super::chop_to_pads::handle(name, payload, app, editor, ctx),

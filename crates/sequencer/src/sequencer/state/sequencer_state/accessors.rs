@@ -378,6 +378,7 @@ impl SequencerState {
             scheduled_mixer_controls: crate::mixer_control::MixerControlMailbox::default(),
             song_playback: SongPlaybackMailbox::default(),
             note_audition: crate::scheduler::audition::AuditionMailbox::default(),
+            sampler_retargets: Default::default(),
             song_manual_latch: AtomicU64::new(0),
             audio_track_lanes: AtomicU64::new(0),
             song_scene_latch: AtomicBool::new(false),

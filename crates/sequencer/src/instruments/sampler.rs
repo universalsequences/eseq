@@ -132,7 +132,7 @@ const STATE_WARP_TIMELINE_FRAC: usize = 118; // fractional part of STATE_WARP_TI
 const STATE_RATE_SMOOTH: usize = 119; // speed × transpose, smoothed per sample
 const STATE_WARP_ENDING: usize = 120; // Beats region ended, last voice fading
 const STATE_WARP_FADE_BASE: usize = 121; // Beats fade voices, WARP_FADE_WIDTH each
-const WARP_FADE_WIDTH: usize = 5; // pos, dir, gain, remaining, total
+const WARP_FADE_WIDTH: usize = 6; // pos, dir, gain, remaining, total, prev
 const STATE_WARP_FADE_END: usize =
     STATE_WARP_FADE_BASE + crate::instruments::beats_warp::FADE_VOICES * WARP_FADE_WIDTH;
 // Source positions are `f64` while processing and live in the f32 state as
@@ -145,8 +145,25 @@ const STATE_LAST_READ_HEAD_LO: usize = STATE_PLAYHEAD_LO + 2;
 const STATE_WARP_SEG_START_LO: usize = STATE_PLAYHEAD_LO + 3;
 const STATE_WARP_NEXT_BOUNDARY_LO: usize = STATE_PLAYHEAD_LO + 4;
 const STATE_WARP_FADE_POS_LO_BASE: usize = STATE_PLAYHEAD_LO + 5; // one per fade voice
-const STATE_TIMELINE_COUNT: usize =
+// Retarget (spores-spec §5.3, `GBE_SAMPLER_RETARGET`): a region in whole
+// source frames that overrides the normalized start/end points until the
+// next plain note-on, the frame the voice starts from, the beat-grid anchor,
+// and the buffer outgoing audio still reads while it fades.
+const STATE_RT_BASE: usize =
     STATE_WARP_FADE_POS_LO_BASE + crate::instruments::beats_warp::FADE_VOICES;
+const STATE_RT_ARMED: usize = STATE_RT_BASE; // retarget event seen, next note-on adopts it
+const STATE_RT_ACTIVE: usize = STATE_RT_BASE + 1; // region override in effect
+const STATE_RT_TRIGGER: usize = STATE_RT_BASE + 2; // the pending trigger is a retarget
+const STATE_RT_START: usize = STATE_RT_BASE + 3;
+const STATE_RT_START_LO: usize = STATE_RT_BASE + 4;
+const STATE_RT_REGION_START: usize = STATE_RT_BASE + 5;
+const STATE_RT_REGION_START_LO: usize = STATE_RT_BASE + 6;
+const STATE_RT_REGION_END: usize = STATE_RT_BASE + 7;
+const STATE_RT_REGION_END_LO: usize = STATE_RT_BASE + 8;
+const STATE_RT_ANCHOR: usize = STATE_RT_BASE + 9;
+const STATE_RT_ANCHOR_LO: usize = STATE_RT_BASE + 10;
+const STATE_RT_PREV_BUFFER: usize = STATE_RT_BASE + 11; // -1 = none
+const STATE_TIMELINE_COUNT: usize = STATE_RT_BASE + 12;
 const STATE_TIMELINE_BASE: usize = STATE_TIMELINE_COUNT + 1;
 const TIMELINE_EVENT_WIDTH: usize = 3 + GBE_AUX_CAP;
 const TIMELINE_FRAME: usize = 0;
@@ -185,6 +202,66 @@ pub const SAMPLER_EVENT_AUX_WARP_SEG_LOOP_MODE: usize = 23;
 pub const SAMPLER_EVENT_AUX_WARP_SEG_ENVELOPE: usize = 24;
 const SAMPLER_EVENT_AUX_REQUIRED_NOTE_ON_COUNT: usize = SAMPLER_EVENT_AUX_SCRUB_OFFSET + 1;
 pub const SAMPLER_EVENT_AUX_NOTE_ON_COUNT: usize = 25;
+
+/// Node-interpreted block-event kind (graph_types.h: `kind` is opaque to the
+/// engine) for a sampler retarget (spores-spec §5.3). It swaps the voice's
+/// buffer and arms a frame-exact region / start / grid anchor that the
+/// NOTE_ON delivered right after it (same frame, next sequence) adopts.
+/// Outgoing audio keeps reading the old buffer through the Beats fade voices
+/// (or the retrigger tail, unwarped) until it has faded.
+/// Node-local kind (the C engine never interprets it); small because the
+/// sampler's timeline stores kinds as `f32`.
+pub const GBE_SAMPLER_RETARGET: u32 = 0x5301;
+/// Buffer id to play, or negative to keep the current one.
+pub const SAMPLER_RETARGET_AUX_BUFFER: usize = 0;
+pub const SAMPLER_RETARGET_AUX_SOURCE_SR: usize = 1;
+/// Frame pairs are `(hi, lo)` with `frames = hi * 65536 + lo` (see
+/// [`split_retarget_frames`]): exact for any integer frame a song reaches,
+/// where one f32 runs out of integers past ~6 minutes at 44.1 kHz.
+pub const SAMPLER_RETARGET_AUX_START: usize = 2;
+pub const SAMPLER_RETARGET_AUX_REGION_START: usize = 4;
+/// Region end; at or before the region start means "end of the buffer".
+pub const SAMPLER_RETARGET_AUX_REGION_END: usize = 6;
+pub const SAMPLER_RETARGET_AUX_ANCHOR: usize = 8;
+pub const SAMPLER_RETARGET_AUX_COUNT: usize = 10;
+const RETARGET_FRAME_RADIX: f64 = 65_536.0;
+
+/// Split a whole-frame position into the retarget event's `(hi, lo)` pair.
+pub fn split_retarget_frames(frames: f64) -> (f32, f32) {
+    let frames = frames.max(0.0).round();
+    let hi = (frames / RETARGET_FRAME_RADIX).floor();
+    (hi as f32, (frames - hi * RETARGET_FRAME_RADIX) as f32)
+}
+
+/// Inverse of [`split_retarget_frames`].
+pub fn join_retarget_frames(hi: f32, lo: f32) -> f64 {
+    hi.max(0.0) as f64 * RETARGET_FRAME_RADIX + lo.max(0.0) as f64
+}
+
+/// The aux payload of one `GBE_SAMPLER_RETARGET` event.
+pub fn sampler_retarget_aux(
+    buffer_id: i32,
+    source_sample_rate: f32,
+    start_frame: f64,
+    region: Option<(f64, f64)>,
+    anchor_frame: f64,
+) -> [f32; SAMPLER_RETARGET_AUX_COUNT] {
+    let mut aux = [0.0; SAMPLER_RETARGET_AUX_COUNT];
+    aux[SAMPLER_RETARGET_AUX_BUFFER] = buffer_id as f32;
+    aux[SAMPLER_RETARGET_AUX_SOURCE_SR] = source_sample_rate;
+    let (region_start, region_end) = region.unwrap_or((0.0, 0.0));
+    for (idx, frames) in [
+        (SAMPLER_RETARGET_AUX_START, start_frame),
+        (SAMPLER_RETARGET_AUX_REGION_START, region_start),
+        (SAMPLER_RETARGET_AUX_REGION_END, region_end),
+        (SAMPLER_RETARGET_AUX_ANCHOR, anchor_frame),
+    ] {
+        let (hi, lo) = split_retarget_frames(frames);
+        aux[idx] = hi;
+        aux[idx + 1] = lo;
+    }
+    aux
+}
 
 // Envelope phase constants
 const ENV_IDLE: f32 = 0.0;
@@ -339,6 +416,7 @@ unsafe fn load_beats_warp(s: *const f32) -> BeatsWarp {
             gain: *s.add(base + 2),
             remaining: *s.add(base + 3),
             total: *s.add(base + 4),
+            prev: *s.add(base + 5) > 0.5,
         };
     }
     BeatsWarp {
@@ -376,6 +454,7 @@ unsafe fn store_beats_warp(s: *mut f32, warp: &BeatsWarp) {
         *s.add(base + 2) = fade.gain;
         *s.add(base + 3) = fade.remaining;
         *s.add(base + 4) = fade.total;
+        *s.add(base + 5) = if fade.prev { 1.0 } else { 0.0 };
     }
 }
 
@@ -945,6 +1024,10 @@ unsafe extern "C" fn sampler_init(
     *s.add(STATE_SCRUB_CATCH_MS) = SCRUB_CATCH_MS_DEFAULT;
     *s.add(STATE_SCRUB_SETTLE_MS) = SCRUB_SETTLE_MS_DEFAULT;
     *s.add(STATE_TIMELINE_COUNT) = 0.0;
+    for idx in STATE_RT_BASE..STATE_RT_PREV_BUFFER {
+        *s.add(idx) = 0.0;
+    }
+    *s.add(STATE_RT_PREV_BUFFER) = -1.0;
     for (source_idx, depth_idx) in ALL_MOD_LANES {
         *s.add(source_idx) = 0.0;
         *s.add(depth_idx) = 0.0;
@@ -1068,6 +1151,42 @@ unsafe fn sampler_process_segment(
     // region of at least one frame.
     let start_sample = start_sample.min(sample_len.saturating_sub(1));
     let end_sample = end_sample.clamp(start_sample + 1, sample_len.max(1));
+    // A retargeted note plays a frame-exact region (spores-spec §5.3).
+    let rt_active = *s.add(STATE_RT_ACTIVE) > 0.5;
+    let (start_sample, end_sample) = if rt_active {
+        let region_start = load_frames(s, STATE_RT_REGION_START, STATE_RT_REGION_START_LO);
+        let region_end = load_frames(s, STATE_RT_REGION_END, STATE_RT_REGION_END_LO);
+        let start = (region_start as usize).min(sample_len.saturating_sub(1));
+        let end = if region_end > region_start {
+            region_end as usize
+        } else {
+            sample_len
+        };
+        (start, end.clamp(start + 1, sample_len.max(1)))
+    } else {
+        (start_sample, end_sample)
+    };
+    // Outgoing audio from before a buffer-swapping retarget reads the old
+    // buffer, clamped to that buffer, until it has faded.
+    let prev_buffer = *s.add(STATE_RT_PREV_BUFFER);
+    let (prev_data, prev_len, prev_channels) = if prev_buffer >= 0.0 {
+        let prev_desc = &*buf_desc.add(prev_buffer as usize);
+        if prev_desc.buffer.is_null() || prev_desc.size <= 0 {
+            (sample_data, sample_len, channel_count)
+        } else {
+            (
+                prev_desc.buffer,
+                prev_desc.size as usize,
+                prev_desc.channel_count.max(1) as usize,
+            )
+        }
+    } else {
+        (sample_data, sample_len, channel_count)
+    };
+    let read_prev = |pos: f64| {
+        let last = prev_len.saturating_sub(1) as f64;
+        read_interpolated(prev_data, prev_len, prev_channels, pos.clamp(0.0, last))
+    };
 
     let region_len = (end_sample.saturating_sub(start_sample)).max(1) as f32;
     // Beats runs off the uniform beat grid (bpm + anchor); the onset table is
@@ -1109,7 +1228,11 @@ unsafe fn sampler_process_segment(
     let repitch_ratio_coeff = one_pole_coeff(sample_rate, REPITCH_RATIO_SMOOTH_SECONDS);
     // The beat grid anchors at the region start: trimming the start point to
     // a downbeat is what aligns the grid (same contract as v0.1).
-    let warp_anchor = start_sample as f64;
+    let warp_anchor = if rt_active {
+        load_frames(s, STATE_RT_ANCHOR, STATE_RT_ANCHOR_LO)
+    } else {
+        start_sample as f64
+    };
     let warp_onsets: &[u32] = onset_table
         .map(|table| table.onsets_frames.as_slice())
         .unwrap_or(&[]);
@@ -1144,7 +1267,30 @@ unsafe fn sampler_process_segment(
 
     // ── Trigger detection ──
     // playhead==0 means params just reset it. Distinguish fresh vs retrigger:
+    let rt_trigger = playhead == 0.0 && *s.add(STATE_RT_TRIGGER) > 0.5;
     if playhead == 0.0 {
+        *s.add(STATE_RT_TRIGGER) = 0.0;
+    }
+    // A retarget onto a sounding Beats voice continues it: the old voice
+    // hands off to the fade voices (reading the old buffer when it was
+    // swapped) and musical time restarts at the new start, with no attack
+    // dip and no stolen-tail click (spores-spec §5.3).
+    let rt_continues = rt_trigger
+        && warp_active
+        && (env_phase == ENV_ATTACK || env_phase == ENV_SUSTAIN)
+        && env_level > 0.001
+        && beats.timeline.is_finite()
+        && beats.ratio > 0.0;
+    if rt_continues {
+        let start = load_frames(s, STATE_RT_START, STATE_RT_START_LO).clamp(start_f, last_f);
+        beats.retarget(start, &beats_block, next_seg_boundary, prev_buffer >= 0.0);
+        playhead = start;
+        rate_smooth = step_rate;
+        gate_counter = 0.0;
+        scrub_snap = true;
+        retrigger_fade_remaining = 0.0;
+        retrigger_amp = 0.0;
+    } else if playhead == 0.0 {
         let old_read_head = last_read_head;
         let old_play_direction = play_direction;
         let old_sr_phase = sr_phase;
@@ -1156,8 +1302,13 @@ unsafe fn sampler_process_segment(
         } else {
             start_f
         };
+        if rt_trigger {
+            playhead = load_frames(s, STATE_RT_START, STATE_RT_START_LO).clamp(start_f, last_f);
+        }
         if warp_active {
-            playhead = start_f;
+            if !rt_trigger {
+                playhead = start_f;
+            }
             beats.reset(playhead, warp_target_ratio, next_seg_boundary);
         }
         // A new note starts at its own pitch, not gliding from the last one.
@@ -1170,8 +1321,11 @@ unsafe fn sampler_process_segment(
             // short stolen tail while the new trigger starts its normal attack.
             retrigger_out_l = last_out_l;
             retrigger_out_r = last_out_r;
-            retrigger_playhead =
-                old_read_head.clamp(start_f, last_f);
+            retrigger_playhead = if prev_buffer >= 0.0 {
+                old_read_head.clamp(0.0, prev_len.saturating_sub(1) as f64)
+            } else {
+                old_read_head.clamp(start_f, last_f)
+            };
             retrigger_direction = old_play_direction;
             retrigger_amp = last_env_amp.max(0.0);
             retrigger_sr_phase = old_sr_phase;
@@ -1350,9 +1504,13 @@ unsafe fn sampler_process_segment(
                 timeline_mul: scrub_rate,
                 scrub_frames,
             };
-            let out = beats.tick(&beats_block, &frame, &next_seg_boundary, &|pos| {
-                read_interpolated(sample_data, sample_len, channel_count, pos)
-            });
+            let out = beats.tick_with_prev(
+                &beats_block,
+                &frame,
+                &next_seg_boundary,
+                &|pos| read_interpolated(sample_data, sample_len, channel_count, pos),
+                &read_prev,
+            );
             playhead = beats.pos;
             if out.finished {
                 *out0.add(i) = 0.0;
@@ -1412,9 +1570,17 @@ unsafe fn sampler_process_segment(
         let mut tail_l = 0.0;
         let mut tail_r = 0.0;
         if retrigger_fade_remaining > 0.0 && retrigger_amp > 0.0 {
-            let tail_in_region =
-                retrigger_playhead >= start_f && retrigger_playhead < end_f;
-            let (mut raw_tail_l, mut raw_tail_r) = if tail_in_region {
+            // A tail from before a buffer swap plays the old buffer whole.
+            let (tail_start, tail_end) = if prev_buffer >= 0.0 {
+                (0usize, prev_len.max(1))
+            } else {
+                (start_sample, end_sample)
+            };
+            let tail_in_region = retrigger_playhead >= tail_start as f64
+                && retrigger_playhead < tail_end as f64;
+            let (mut raw_tail_l, mut raw_tail_r) = if tail_in_region && prev_buffer >= 0.0 {
+                read_prev(retrigger_playhead)
+            } else if tail_in_region {
                 read_interpolated(sample_data, sample_len, channel_count, retrigger_playhead)
             } else {
                 (retrigger_out_l, retrigger_out_r)
@@ -1441,8 +1607,8 @@ unsafe fn sampler_process_segment(
                     retrigger_playhead,
                     retrigger_direction,
                     playback_step,
-                    start_sample,
-                    end_sample,
+                    tail_start,
+                    tail_end,
                     loop_mode,
                 );
                 retrigger_playhead = next_playhead;
@@ -1517,6 +1683,13 @@ unsafe fn sampler_process_segment(
     }
     scrub.store(s);
     store_frames(s, STATE_LAST_READ_HEAD, STATE_LAST_READ_HEAD_LO, last_read_head);
+    // The old buffer is released once nothing reads it any more.
+    if prev_buffer >= 0.0
+        && retrigger_fade_remaining <= 0.0
+        && !(warp_active && beats.reads_prev())
+    {
+        *s.add(STATE_RT_PREV_BUFFER) = -1.0;
+    }
 }
 
 unsafe extern "C" fn sampler_begin_event_slice(
@@ -1536,7 +1709,15 @@ unsafe extern "C" fn sampler_schedule_event(
         return false;
     }
     let event = &*event;
-    if event.kind != GBE_NOTE_ON && event.kind != GBE_GATE_OFF {
+    if event.kind != GBE_NOTE_ON
+        && event.kind != GBE_GATE_OFF
+        && event.kind != GBE_SAMPLER_RETARGET
+    {
+        return false;
+    }
+    if event.kind == GBE_SAMPLER_RETARGET
+        && event.aux_count < SAMPLER_RETARGET_AUX_COUNT as u32
+    {
         return false;
     }
     if event.kind == GBE_NOTE_ON
@@ -1567,9 +1748,19 @@ unsafe fn sampler_apply_timeline_event(state: *mut f32, base: usize) -> bool {
         *state.add(STATE_GATE_SAMPLES) = 0.0;
         return true;
     }
+    if kind == GBE_SAMPLER_RETARGET {
+        sampler_apply_retarget(state, base);
+        return true;
+    }
     if kind != GBE_NOTE_ON {
         return false;
     }
+    // A note-on right after a retarget event adopts its region; any other
+    // note-on plays the normalized start/end points again.
+    let retarget = *state.add(STATE_RT_ARMED) > 0.5;
+    *state.add(STATE_RT_ARMED) = 0.0;
+    *state.add(STATE_RT_ACTIVE) = if retarget { 1.0 } else { 0.0 };
+    *state.add(STATE_RT_TRIGGER) = if retarget { 1.0 } else { 0.0 };
 
     let aux_count = (*state.add(base + TIMELINE_AUX_COUNT)).max(0.0) as usize;
     if aux_count < SAMPLER_EVENT_AUX_REQUIRED_NOTE_ON_COUNT {
@@ -1629,6 +1820,50 @@ unsafe fn sampler_apply_timeline_event(state: *mut f32, base: usize) -> bool {
     *state.add(STATE_PLAYHEAD) = 0.0;
     *state.add(STATE_PLAYING) = 1.0;
     true
+}
+
+/// Apply a `GBE_SAMPLER_RETARGET` event: swap the buffer (keeping the old
+/// one readable for whatever is still sounding from it) and arm the region,
+/// start and grid anchor for the note-on that follows.
+unsafe fn sampler_apply_retarget(state: *mut f32, base: usize) {
+    let aux = |idx: usize| *state.add(base + TIMELINE_AUX_BASE + idx);
+    let frames = |idx: usize| join_retarget_frames(aux(idx), aux(idx + 1));
+    let new_buffer = aux(SAMPLER_RETARGET_AUX_BUFFER);
+    let old_buffer = *state.add(STATE_BUFFER_ID);
+    if new_buffer >= 0.0 && new_buffer.round() != old_buffer.round() {
+        let audible = *state.add(STATE_PLAYING) > 0.0
+            && (*state.add(STATE_ENV_LEVEL) > 0.0 || *state.add(STATE_LAST_ENV_AMP) > 0.0);
+        if audible {
+            // Every fade voice sounding now belongs to the old buffer.
+            for i in 0..crate::instruments::beats_warp::FADE_VOICES {
+                let fade = STATE_WARP_FADE_BASE + i * WARP_FADE_WIDTH;
+                if *state.add(fade + 3) > 0.0 {
+                    *state.add(fade + 5) = 1.0;
+                }
+            }
+            *state.add(STATE_RT_PREV_BUFFER) = old_buffer;
+        }
+        *state.add(STATE_BUFFER_ID) = new_buffer.round();
+        let source_sr = aux(SAMPLER_RETARGET_AUX_SOURCE_SR);
+        if source_sr > 0.0 {
+            *state.add(STATE_SOURCE_SAMPLE_RATE) = source_sr;
+        }
+    }
+    store_frames(state, STATE_RT_START, STATE_RT_START_LO, frames(SAMPLER_RETARGET_AUX_START));
+    store_frames(
+        state,
+        STATE_RT_REGION_START,
+        STATE_RT_REGION_START_LO,
+        frames(SAMPLER_RETARGET_AUX_REGION_START),
+    );
+    store_frames(
+        state,
+        STATE_RT_REGION_END,
+        STATE_RT_REGION_END_LO,
+        frames(SAMPLER_RETARGET_AUX_REGION_END),
+    );
+    store_frames(state, STATE_RT_ANCHOR, STATE_RT_ANCHOR_LO, frames(SAMPLER_RETARGET_AUX_ANCHOR));
+    *state.add(STATE_RT_ARMED) = 1.0;
 }
 
 unsafe fn sampler_process_segment_at(
@@ -3151,4 +3386,197 @@ mod warp_click_tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod retarget_tests {
+    //! Sampler-level retarget (spores-spec §5.3): the swap lands on the
+    //! event's exact frame, the outgoing voice crossfades out of the OLD
+    //! buffer, playback continues from the new start, and the looped region
+    //! never reads past its end.
+    use super::*;
+    use crate::audiograph::{GraphBlockEvent, GBE_AUX_CAP, GBE_NOTE_ON};
+    use std::ffi::c_void;
+
+    const RATE: i32 = 1_000;
+
+    fn warped_state() -> Vec<f32> {
+        let mut state = vec![0.0_f32; SAMPLER_STATE_SIZE];
+        let initial = [0.0_f32, RATE as f32];
+        unsafe {
+            sampler_init(state.as_mut_ptr().cast(), RATE, 256, initial.as_ptr().cast());
+        }
+        // Unity gain so the expected levels read straight off the buffers.
+        state[STATE_GAIN] = 1.0;
+        state
+    }
+
+    fn note_on(frame: u32, sequence: u32) -> GraphBlockEvent {
+        let mut aux = [0.0; GBE_AUX_CAP];
+        aux[SAMPLER_EVENT_AUX_ENABLED] = 1.0;
+        aux[SAMPLER_EVENT_AUX_VELOCITY] = 1.0;
+        aux[SAMPLER_EVENT_AUX_SPEED] = 1.0;
+        aux[SAMPLER_EVENT_AUX_GATE_SAMPLES] = f32::MAX;
+        aux[SAMPLER_EVENT_AUX_RELEASE_SAMPLES] = 64.0;
+        aux[SAMPLER_EVENT_AUX_GATE_MODE] = 1.0;
+        aux[SAMPLER_EVENT_AUX_END_POINT] = 1.0;
+        aux[SAMPLER_EVENT_AUX_LOOP_MODE] = 2.0;
+        aux[SAMPLER_EVENT_AUX_SR_HZ] = 44_100.0;
+        aux[SAMPLER_EVENT_AUX_WARP_ENABLED] = 1.0;
+        aux[SAMPLER_EVENT_AUX_WARP_MODE] = WARP_MODE_BEATS as f32;
+        aux[SAMPLER_EVENT_AUX_WARP_RATIO] = 1.0;
+        aux[SAMPLER_EVENT_AUX_WARP_SAMPLE_BPM] = 60.0;
+        aux[SAMPLER_EVENT_AUX_WARP_PROJECT_BPM] = 60.0;
+        aux[SAMPLER_EVENT_AUX_WARP_PRESERVE] = crate::instruments::warp_grid::PRESERVE_1_4 as f32;
+        aux[SAMPLER_EVENT_AUX_WARP_SEG_LOOP_MODE] = SEG_LOOP_FORWARD as f32;
+        GraphBlockEvent {
+            logical_id: 1,
+            frame_offset: frame,
+            sequence,
+            kind: GBE_NOTE_ON,
+            aux_count: SAMPLER_EVENT_AUX_NOTE_ON_COUNT as u32,
+            aux,
+        }
+    }
+
+    /// `region` is `(start, end)` source frames.
+    fn retarget(frame: u32, buffer: i32, start: f64, region: Option<(f64, f64)>) -> GraphBlockEvent {
+        let payload = sampler_retarget_aux(buffer, RATE as f32, start, region, region.map_or(0.0, |r| r.0));
+        let mut aux = [0.0; GBE_AUX_CAP];
+        aux[..SAMPLER_RETARGET_AUX_COUNT].copy_from_slice(&payload);
+        GraphBlockEvent {
+            logical_id: 1,
+            frame_offset: frame,
+            sequence: 0,
+            kind: GBE_SAMPLER_RETARGET,
+            aux_count: SAMPLER_RETARGET_AUX_COUNT as u32,
+            aux,
+        }
+    }
+
+    /// Render `frames` frames in blocks of 64, delivering `events` (absolute
+    /// frame, event) into the block they fall in.
+    fn render(
+        state: &mut [f32],
+        buffers: &mut [Vec<f32>],
+        frames: usize,
+        events: &[(usize, GraphBlockEvent)],
+    ) -> Vec<f32> {
+        let descs: Vec<BufferDesc> = buffers
+            .iter_mut()
+            .map(|b| BufferDesc {
+                buffer: b.as_mut_ptr(),
+                size: b.len() as std::os::raw::c_int,
+                channel_count: 1,
+            })
+            .collect();
+        let mut out = Vec::with_capacity(frames);
+        let mut left = [0.0_f32; 64];
+        let mut right = [0.0_f32; 64];
+        let inputs: [*mut f32; 0] = [];
+        let mut at = 0;
+        while at < frames {
+            let n = (frames - at).min(64);
+            unsafe {
+                sampler_begin_event_slice(state.as_mut_ptr().cast(), 0, 0, n as i32);
+                for (frame, event) in events {
+                    if *frame >= at && *frame < at + n {
+                        let mut event = *event;
+                        event.frame_offset = (*frame - at) as u32;
+                        assert!(sampler_schedule_event(state.as_mut_ptr().cast(), &event));
+                    }
+                }
+                let outputs = [left.as_mut_ptr(), right.as_mut_ptr()];
+                sampler_process(
+                    inputs.as_ptr(),
+                    outputs.as_ptr(),
+                    n as i32,
+                    state.as_mut_ptr() as *mut c_void,
+                    descs.as_ptr() as *mut c_void,
+                );
+            }
+            out.extend_from_slice(&left[..n]);
+            at += n;
+        }
+        out
+    }
+
+    #[test]
+    fn retarget_swaps_buffer_on_its_exact_frame_and_crossfades_the_old_one_out() {
+        // Buffer 0: constant 0.25. Buffer 1: a ramp, value = frame / 10000.
+        let mut buffers = vec![
+            vec![0.25_f32; 4_000],
+            (0..10_000).map(|i| i as f32 / 10_000.0).collect::<Vec<_>>(),
+        ];
+        let mut state = warped_state();
+        let swap = 300; // mid-block
+        let events = [
+            (0, note_on(0, 0)),
+            (swap, retarget(0, 1, 5_000.0, Some((5_000.0, 7_000.0)))),
+            (swap, note_on(0, 1)),
+        ];
+        let out = render(&mut state, &mut buffers, 600, &events);
+        // Old buffer right up to the swap frame.
+        for (i, v) in out[10..swap].iter().enumerate() {
+            assert!((v - 0.25).abs() < 1e-4, "frame {}: {v}", i + 10);
+        }
+        // The retarget crossfade: 10 ms = 10 frames at 1 kHz. The old voice
+        // reads the OLD buffer (0.25), never the new one at its old position
+        // (which would read ~0.03 from the ramp).
+        let xfade = (RATE as f32 * crate::instruments::beats_warp::RETARGET_XFADE_SECONDS) as usize;
+        for i in swap..swap + xfade {
+            let k = (i - swap) as f32;
+            let new = (5_000.0 + k) / 10_000.0;
+            let lo = 0.25_f32.min(new) - 1e-3;
+            let hi = 0.25_f32.max(new) + 1e-3;
+            assert!(out[i] >= lo && out[i] <= hi, "xfade frame {i}: {} not in [{lo}, {hi}]", out[i]);
+        }
+        // No click: consecutive frames never jump more than the two levels apart / xfade.
+        for i in swap - 2..swap + xfade + 2 {
+            assert!((out[i + 1] - out[i]).abs() < 0.1, "jump at {i}: {} -> {}", out[i], out[i + 1]);
+        }
+        // After it: the new buffer from the new start, in time (ratio 1).
+        for i in swap + xfade + 1..600 {
+            let expected = (5_000.0 + (i - swap) as f32) / 10_000.0;
+            assert!((out[i] - expected).abs() < 2e-3, "frame {i}: {} vs {expected}", out[i]);
+        }
+        assert!(state[STATE_RT_PREV_BUFFER] < 0.0, "old buffer released after the fade");
+        assert_eq!(state[STATE_BUFFER_ID], 1.0);
+    }
+
+    #[test]
+    fn retarget_loop_region_never_reads_past_its_end() {
+        // Region [1000, 1200) of a buffer whose content past 1200 is a
+        // loud marker; a looping note must never sound it.
+        let mut marked = vec![0.5_f32; 4_000];
+        for v in &mut marked[1_200..] {
+            *v = 9.0;
+        }
+        let mut buffers = vec![vec![0.25_f32; 4_000], marked];
+        let mut state = warped_state();
+        let events = [
+            (0, note_on(0, 0)),
+            (50, retarget(0, 1, 1_150.0, Some((1_000.0, 1_200.0)))),
+            (50, note_on(0, 1)),
+        ];
+        let out = render(&mut state, &mut buffers, 1_500, &events);
+        assert!(out.iter().all(|v| *v <= 0.5 + 1e-4), "read past the region end");
+        // It keeps playing (loops) rather than stopping.
+        assert!(out[1_400..].iter().all(|v| (*v - 0.5).abs() < 1e-3));
+    }
+
+    #[test]
+    fn plain_note_on_after_a_retarget_drops_the_region_override() {
+        let mut buffers = vec![(0..4_000).map(|i| i as f32 / 4_000.0).collect::<Vec<_>>()];
+        let mut state = warped_state();
+        let events = [
+            (0, retarget(0, -1, 2_000.0, None)),
+            (0, note_on(0, 1)),
+            (200, note_on(0, 2)),
+        ];
+        let out = render(&mut state, &mut buffers, 400, &events);
+        assert!((out[100] - 2_100.0 / 4_000.0).abs() < 2e-3, "retarget start: {}", out[100]);
+        assert!(out[399] < 0.1, "plain note restarts at the region start: {}", out[399]);
+    }
+
 }

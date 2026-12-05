@@ -100,6 +100,7 @@ pub(super) fn new_audio_callback_data(
         trace_silent_active_callbacks: 0,
         transport_beats: 0.0,
         transport_was_playing: false,
+        armed_sampler_retargets: vec![None; MAX_TRACKS],
         metronome: MetronomeState::default(),
         preview: preview::PreviewVoice::default(),
     })

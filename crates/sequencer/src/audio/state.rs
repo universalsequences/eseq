@@ -306,6 +306,10 @@ pub(super) struct AudioCallbackData {
     pub(super) trace_silent_active_callbacks: u32,
     pub(super) transport_beats: f64,
     pub(super) transport_was_playing: bool,
+    /// Sampler retargets waiting for their boundary, one per track
+    /// (spores-spec §5.3; see `sampler_retarget`).
+    pub(super) armed_sampler_retargets:
+        Vec<Option<crate::instruments::sampler_retarget::ArmedRetarget>>,
     pub(super) metronome: MetronomeState,
     pub(super) preview: preview::PreviewVoice,
 }

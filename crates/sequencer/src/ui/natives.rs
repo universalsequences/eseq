@@ -5509,6 +5509,7 @@ pub(crate) fn init_runtime(
     });
 
     register_transport_toggle_play_native(&mut runtime, state.clone());
+    super::host_commands::sampler_retarget::register_natives(&mut runtime, state.clone());
 
     let placement_state = state.clone();
     runtime.register_native("seq-arrangement-pattern", move |args, _ctx| {

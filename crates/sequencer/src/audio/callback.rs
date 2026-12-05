@@ -707,6 +707,7 @@ pub(super) fn render_audio_block(
     if processed_keyboard_trigger {
         sync_free_patch_transport_routes(data, num_tracks);
     }
+    super::sampler_retarget::dispatch_sampler_retargets(data, nframes, num_tracks, transport_playing);
 
     #[cfg(feature = "audio-experiments")]
     let live_input_us = super::experiment::phase_elapsed(&mut phase_clock);

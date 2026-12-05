@@ -31,6 +31,9 @@ pub const RATIO_SMOOTH_SECONDS: f32 = 0.005;
 /// Most boundaries crossed in one host frame before the voice just lands on
 /// the latest one (absurd ratios on tiny grids).
 const MAX_BOUNDARY_SKIPS: usize = 64;
+/// Crossfade for a retarget (spores-spec §5.3): new material replaces old,
+/// so both sides are unrelated audio and the longer fill blend hides it.
+pub const RETARGET_XFADE_SECONDS: f32 = FILL_XFADE_SECONDS;
 
 /// Overlapping hand-offs (a boundary landing inside a tail crossfade, fast
 /// ping-pong under modulation) each need their own fading voice; evicting
@@ -52,10 +55,14 @@ pub struct FadeVoice {
     pub gain: f32,
     pub remaining: f32,
     pub total: f32,
+    /// Reads the PREVIOUS buffer: the voice was handed off by a retarget
+    /// that swapped the sample (`BeatsWarp::retarget`), so it keeps playing
+    /// the old material through the caller's `read_prev` until it fades.
+    pub prev: bool,
 }
 
 impl FadeVoice {
-    fn active(&self) -> bool {
+    pub fn active(&self) -> bool {
         self.remaining > 0.0 && self.total > 0.0
     }
 
@@ -191,9 +198,10 @@ impl BeatsWarp {
     /// Hand the current voice to a fade slot and let a new one fade in over
     /// `frames` host frames. Gains stay continuous: the outgoing voice keeps
     /// exactly the gain it had.
-    fn hand_off(&mut self, frames: f32, decay: f32) {
+    fn hand_off(&mut self, frames: f32, decay: f32) -> Option<usize> {
         let frames = frames.max(1.0);
         let gain = self.current_gain(decay);
+        let mut used = None;
         if gain > 0.0 {
             // A free slot, else the quietest fade (all busy is rare: it
             // takes FADE_VOICES hand-offs inside one crossfade).
@@ -212,10 +220,58 @@ impl BeatsWarp {
                 gain,
                 remaining: frames,
                 total: frames,
+                prev: false,
             };
+            used = Some(slot);
         }
         self.fade_in_remaining = frames;
         self.fade_in_total = frames;
+        used
+    }
+
+    /// Retarget (spores-spec §5.3): restart musical time AND the voice at
+    /// `pos`, handing whatever is sounding to the fade voices so the swap is
+    /// a crossfade rather than a click. With `prev_source` the sample itself
+    /// was swapped: every fade still sounding (the outgoing voice included)
+    /// keeps reading the previous buffer through `read_prev`.
+    pub fn retarget(
+        &mut self,
+        pos: f64,
+        block: &BeatsBlock,
+        next_boundary: impl Fn(f64) -> f64,
+        prev_source: bool,
+    ) {
+        if prev_source {
+            for fade in &mut self.fades {
+                if fade.active() {
+                    fade.prev = true;
+                }
+            }
+        }
+        let sounding = !self.ending && self.dir != 0.0;
+        if sounding {
+            let frames = block.host_sample_rate * RETARGET_XFADE_SECONDS;
+            if let Some(slot) = self.hand_off(frames, block.decay) {
+                self.fades[slot].prev = prev_source;
+            }
+        } else {
+            self.fade_in_remaining = 0.0;
+            self.fade_in_total = 0.0;
+        }
+        if !(self.ratio > 0.0) {
+            self.ratio = block.target_ratio;
+        }
+        self.timeline = pos;
+        self.pos = pos;
+        self.dir = 1.0;
+        self.seg_start = pos;
+        self.next_boundary = next_boundary(pos);
+        self.ending = false;
+    }
+
+    /// Whether a fade voice still reads the previous (pre-retarget) buffer.
+    pub fn reads_prev(&self) -> bool {
+        self.fades.iter().any(|fade| fade.active() && fade.prev)
     }
 
     /// Start the segment holding `timeline`, at or after `from`.
@@ -293,6 +349,21 @@ impl BeatsWarp {
         next_boundary: &impl Fn(f64) -> f64,
         read: &impl Fn(f64) -> (f32, f32),
     ) -> BeatsOut {
+        self.tick_with_prev(block, frame, next_boundary, read, read)
+    }
+
+    /// [`Self::tick`] with a second reader for fade voices tagged `prev`
+    /// (a retarget swapped the buffer under them). `read_prev` gets the
+    /// unclamped source position (scrub included) and must clamp to ITS
+    /// buffer: the current region says nothing about the old sample.
+    pub fn tick_with_prev(
+        &mut self,
+        block: &BeatsBlock,
+        frame: &BeatsFrame,
+        next_boundary: &impl Fn(f64) -> f64,
+        read: &impl Fn(f64) -> (f32, f32),
+        read_prev: &impl Fn(f64) -> (f32, f32),
+    ) -> BeatsOut {
         self.ratio += (block.target_ratio - self.ratio) * block.ratio_coeff;
 
         // ── Events (before reading, so a hand-off is heard this frame) ──
@@ -331,7 +402,11 @@ impl BeatsWarp {
         for fade in &self.fades {
             let level = fade.level();
             if level > 0.0 {
-                let (l, r) = read(read_at(fade.pos));
+                let (l, r) = if fade.prev {
+                    read_prev(fade.pos + frame.scrub_frames as f64)
+                } else {
+                    read(read_at(fade.pos))
+                };
                 left += l * level;
                 right += r * level;
             }
@@ -445,5 +520,48 @@ mod tests {
         let before = warp.pos;
         warp.tick(&block(FILL_LOOP, 3.0), &frame(), &next, &read);
         assert!((warp.pos - (before + 1.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn retarget_hands_the_old_voice_to_a_prev_fade_and_restarts_time() {
+        let next = grid(250.0);
+        let b = block(FILL_LOOP, 1.0);
+        let mut warp = BeatsWarp::default();
+        warp.reset(0.0, 1.0, &next);
+        let silent = |_: f64| (0.0, 0.0);
+        let old = |_: f64| (1.0, 1.0);
+        for _ in 0..100 {
+            warp.tick_with_prev(&b, &frame(), &next, &silent, &old);
+        }
+        warp.retarget(5_000.0, &b, &next, true);
+        assert_eq!((warp.timeline, warp.pos, warp.next_boundary), (5_000.0, 5_000.0, 5_250.0));
+        assert!(warp.reads_prev());
+        // New buffer silent, old buffer at 1.0: the output is exactly the
+        // outgoing fade, falling monotonically to zero within the crossfade.
+        let xfade = (1_000.0 * RETARGET_XFADE_SECONDS) as usize;
+        let mut last = f32::MAX;
+        for i in 0..xfade + 5 {
+            let out = warp.tick_with_prev(&b, &frame(), &next, &silent, &old);
+            assert!(out.left <= last + 1e-6, "frame {i} rose: {}", out.left);
+            last = out.left;
+        }
+        assert!(last.abs() < 1e-6 && !warp.reads_prev());
+    }
+
+    #[test]
+    fn retarget_between_identical_material_is_seamless() {
+        let next = grid(250.0);
+        let b = block(FILL_LOOP, 1.0);
+        let mut warp = BeatsWarp::default();
+        warp.reset(0.0, 1.0, &next);
+        let flat = |_: f64| (0.5, 0.5);
+        for _ in 0..100 {
+            warp.tick(&b, &frame(), &next, &flat);
+        }
+        warp.retarget(3_000.0, &b, &next, true);
+        for i in 0..50 {
+            let out = warp.tick_with_prev(&b, &frame(), &next, &flat, &flat);
+            assert!((out.left - 0.5).abs() < 1e-4, "frame {i}: {}", out.left);
+        }
     }
 }

@@ -887,6 +887,8 @@ pub struct LiveLockEntry {
 pub struct SequencerState {
     pub(crate) live_instrument_params: crate::audio::live_params::LiveInstrumentParams,
     pub note_audition: crate::scheduler::audition::AuditionMailbox,
+    /// Quantized sampler retargets, main -> audio (spores-spec §5.3).
+    pub sampler_retargets: crate::instruments::sampler_retarget::SamplerRetargetMailbox,
     pub pattern: PatternState,
     pub transport: TransportState,
     /// Live step-param print override (bead eseq-jc9): scheduler-side
