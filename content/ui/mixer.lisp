@@ -532,6 +532,15 @@
     _ (status "Unsupported drop")))
 
 (def track-drop-types (t)
+  (cond
+    ;; An audio track's strip takes no sample: its clip slots do (as in
+    ;; Ableton, a sample dropped on the strip is refused until it is over a
+    ;; slot), and the arrangement's lanes take one as a region.
+    ((= t.instrument-type "audio")
+     (list "audio-effect" "midi-effect" "effect-instance"))
+    (else (track-drop-types-of t))))
+
+(def track-drop-types-of (t)
   (if (eseq.track-collapse/replaceable-type? t.instrument-type)
     (list "sample" "instrument" "instrument-preset" "sound" "audio-effect" "midi-effect"
       "effect-instance")
@@ -687,7 +696,9 @@
   (set! c.selected true)
   ;; An audio clip opens in the Clip View, as clicking a clip does in
   ;; Ableton (docs/audio-session-clips-spec.md §7.1).
-  (eseq.audio-clip/show-clip! c))
+  (let ((t c.track))
+    (when (and t (= t.instrument-type "audio"))
+      (eseq.audio-clip/show-clip! c))))
 
 ;; Cells of `t` in the viewed scene bank (spec 10.1). A bank holds at most
 ;; 24 scenes, so at most 24 referenced clips per track — the grid's 6x4
@@ -977,6 +988,84 @@
         (list)))))
 
 (def track-pattern-cell-grid (t &optional (height nil))
+  (if (= t.instrument-type "audio")
+    (audio-clip-slot-list t height)
+    (pattern-cell-grid t height)))
+
+;; ── Audio tracks: Ableton's clip slot list ──
+;; One slot per scene of the viewed bank (then any clip in no scene): a
+;; clip shows ▶ and its name, an empty slot ■ (click: stop the track). A
+;; sample dropped on a slot becomes a clip in that scene, replacing the
+;; slot's clip (docs/audio-session-clips-spec.md §7.2).
+
+;; Track t's session clips (maps from t.audio-session).
+(def audio-session-clips (t)
+  (let ((s t.audio-session)) (if (map? s) (or (get s :clips) (list)) (list))))
+
+;; A dropped browser item's name: its label, else its file name.
+(def dropped-sample-name (payload path)
+  (let ((label (or (get payload :label) (get payload :name))))
+    (if (and (string? label) (> (len label) 0))
+      label
+      (let ((parts (string-split path "/")))
+        (first (string-split (nth parts (- (len parts) 1)) "."))))))
+
+;; A sample dropped on slot `row` (a scene index, nil for no scene) of
+;; audio track t, whose clip there (or nil) it replaces.
+(def drop-sample-in-clip-slot (t row old event)
+  (clear-delete-target)
+  (let ((payload event.payload)
+        (path (if (map? payload) (get payload :path) nil)))
+    (if (not (string? path))
+      (status "Drop a sample file, not a folder")
+      (let ((name (dropped-sample-name payload path)))
+        (do (when old (audio-clip-delete! t.index old.id))
+            (audio-clip-select! t.index
+              (if (= row nil)
+                (audio-clip-create t.index path :name name)
+                (audio-clip-create t.index path :name name :scene row))))))))
+
+(def audio-clip-slot-rgba (t a)
+  (let ((c (clip-pad-rgb t.color 1.0 0.25)))
+    (rgba (nth c 0) (nth c 1) (nth c 2) a)))
+
+(def audio-clip-slot (t row clip k)
+  (let ((cell (if clip (first (filter |x| (= x.pid clip.id) t.cells)) nil))
+        (playing (and cell cell.active))
+        (queued (and cell cell.queued)))
+    (box :key (str "audio-clip-slot-" t.index "-" (if (= row nil) (str "x" clip.id) row))
+      :debug-name (str "audio-clip-slot-" t.index "-" (if (= row nil) (str "x" clip.id) row))
+      :width :fill :height (* 0.9 k) :corner-radius 2
+      :background-color (cond (playing (audio-clip-slot-rgba t 1))
+                              (clip (audio-clip-slot-rgba t 0.62))
+                              (else '(rgba 1 1 1 0.05)))
+      :border-width (if queued 1 0) :border-color :fg
+      :drop-types (list "sample")
+      :drop-hover-border-color :fg
+      :on-drop (lambda (event) (drop-sample-in-clip-slot t row clip event))
+      :on-click (lambda (event) (if cell (launch-track-pattern cell) (audio-clip-stop t.index)))
+      :on-right-click (lambda (event) (when cell (open-clip-pad-menu event cell nil)))
+      (h-stack :gap 0.25 :align :center :width :fill :height :fill :padding-left 0.25
+        (label (if clip "▶" "■") :font-size (* 7 k) :bg :transparent
+          :color (if clip (if playing :black '(rgba 0 0 0 0.7)) '(rgba 1 1 1 0.3)))
+        (when clip
+          (label (if (and (string? clip.name) (> (len clip.name) 0)) clip.name clip.source)
+            :truncate true :width :fill :font-size (* 7.5 k) :bg :transparent
+            :color (if playing :black '(rgba 0 0 0 0.85))))))))
+
+(def audio-clip-slot-list (t height)
+  (let ((clips (audio-session-clips t))
+        (bank (scene-viewed-bank))
+        (rows (if bank (map |s| s.index bank.scenes) (list)))
+        (loose (filter |c| (= (get c :scene) nil) clips))
+        (k (clip-cell-scale)))
+    (box :width :fill :height (if height height (clip-area-height)) :align :top
+      (scroll
+        (v-stack :gap (* 0.1 k) :width :fill :padding-left 0.2 :padding-right 0.2
+          (each rows |row| (audio-clip-slot t row (first (filter |c| (= (get c :scene) row) clips)) k))
+          (each loose |c| (audio-clip-slot t nil c k)))))))
+
+(def pattern-cell-grid (t height)
   (let ((cells (viewed-bank-track-pattern-cells t))
         (k (clip-cell-scale)))
     (box :width :fill :height (if height height (clip-area-height)) :align :top

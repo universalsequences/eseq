@@ -194,3 +194,60 @@ fn the_clip_view_keeps_its_waveform_while_the_clip_plays() {
     eprintln!("CLIPVIEW preserve widget {preserve:?}");
     assert!(format!("{preserve:?}").contains("1/16"), "the grain shows 1/16");
 }
+
+/// An audio track's clip area is Ableton's slot list: a slot per scene, and
+/// a sample dropped on a slot becomes a clip in that scene (named after the
+/// sample); the strip itself refuses samples.
+#[test]
+fn a_sample_dropped_on_an_audio_tracks_clip_slot_becomes_a_session_clip() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let wav = write_wav(dir.path(), "Wurli Piano.wav", 48_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.sync();
+    h.show_all();
+    let slot = format!("audio-clip-slot-{t}-0");
+    let keys = |h: &Harness| {
+        let mut keyed = Vec::new();
+        widgets_with_prop(&h.buffer_tree("*mixer*").0, "key", &mut keyed);
+        keyed.into_iter().filter_map(|w| match w.get("key") { Some(Value::String(k)) => Some(k.clone()), _ => None }).collect::<Vec<_>>()
+    };
+    assert!(keys(&h).contains(&slot), "an empty slot per scene");
+    assert_eq!(
+        h.eval(&format!("(str (eseq.mixer/track-drop-types (eseq.kinds/track {t})))")),
+        Value::String("(\"audio-effect\" \"midi-effect\" \"effect-instance\")".into()),
+        "the strip refuses samples"
+    );
+
+    h.eval(&format!(
+        r#"(eseq.mixer/drop-sample-in-clip-slot (eseq.kinds/track {t}) 0 nil (dict :payload (dict :path "{wav}" :label "Wurli Piano")))"#
+    ));
+    h.clip_view_settle(&wav);
+    let stable = h.app.audio_clip_track_id(t).unwrap();
+    let clips = h.app.audio_clip_store().clips(stable).to_vec();
+    assert_eq!(clips.len(), 1, "the drop made a clip");
+    let scene0 = h.app.state.with_project_scenes(|scenes| scenes.scenes[0].id);
+    assert_eq!((clips[0].name.as_str(), clips[0].scene), ("Wurli Piano", Some(scene0)));
+    assert!(h.app.audio_clip_store().clips(stable).iter().all(|c| c.source.ends_with("Wurli Piano.wav") || !c.source.is_empty()));
+    assert_eq!(h.eval(&format!("(get (first (get (let ((x (eseq.kinds/track {t}))) x.audio-session) :clips)) :scene)")), Value::Number(0.0));
+    h.show_all();
+    assert!(keys(&h).contains(&slot));
+    // Dropping again on the same slot replaces its clip.
+    h.eval(&format!(
+        r#"(let ((x (eseq.kinds/track {t}))) (eseq.mixer/drop-sample-in-clip-slot x 0 (first (eseq.mixer/audio-session-clips x)) (dict :payload (dict :path "{wav}" :label "Again"))))"#
+    ));
+    h.clip_view_settle(&wav);
+    let clips = h.app.audio_clip_store().clips(stable).to_vec();
+    assert_eq!((clips.len(), clips[0].name.as_str()), (1, "Again"));
+    // The slot shows the clip's name.
+    h.show_all();
+    let mut labelled = Vec::new();
+    widgets_with_prop(&h.buffer_tree("*mixer*").0, "key", &mut labelled);
+    let slot_widget = labelled
+        .into_iter()
+        .find(|w| w.get("key") == Some(&Value::String(slot.clone())))
+        .expect("the slot");
+    assert!(format!("{slot_widget:?}").contains("\"Again\""), "the slot names its clip");
+}

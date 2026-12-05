@@ -212,7 +212,7 @@ struct CellKey {
 /// the App's Clip View revision (decodes, selections), the tempo (the
 /// effective sample BPM of a clip with none), each track's shown and
 /// playing clip, and the track instances.
-type AudioSessionKey = (u64, u64, u32, Vec<(u64, u64)>, Vec<Option<InstanceId>>);
+type AudioSessionKey = (u64, u64, u32, Vec<(u64, u64)>, Vec<Option<InstanceId>>, u64);
 
 fn audio_session_key(app: &app::App, track_ids: &[Option<InstanceId>]) -> AudioSessionKey {
     let board = &app.state.audio_player_slots().board;
@@ -228,6 +228,8 @@ fn audio_session_key(app: &app::App, track_ids: &[Option<InstanceId>]) -> AudioS
         app.state.transport.bpm.load(Ordering::Relaxed),
         tracks,
         track_ids.to_vec(),
+        // A clip's scene row moves with the scenes.
+        app.state.project_scenes_revision(),
     )
 }
 
@@ -834,7 +836,16 @@ impl HostKinds {
                 let value = match app.audio_clip_track_id(track) {
                     Some(stable) => {
                         let (shown, playing) = key.3[track];
-                        let clips = app.audio_clip_store().clips(stable).iter().map(|clip| {
+                        // Each clip's scene row (nil: in no scene), for the
+                        // mixer's clip slot list.
+                        let scene_rows: Vec<Option<usize>> = app.state.with_project_scenes(|scenes| {
+                            app.audio_clip_store()
+                                .clips(stable)
+                                .iter()
+                                .map(|clip| clip.scene.and_then(|scene| scenes.scene_index(scene)))
+                                .collect()
+                        });
+                        let clips = app.audio_clip_store().clips(stable).iter().zip(scene_rows).map(|(clip, scene_row)| {
                             let info = app.audio_clip_source_info(&clip.source);
                             let rate = info.map_or(48_000.0, |(rate, _)| f64::from(rate.max(1)));
                             let duration = info.map_or(0.0, |(_, frames)| frames as f64 / rate);
@@ -863,6 +874,7 @@ impl HostKinds {
                                 ("transpose", number(f64::from(clip.transpose))),
                                 ("gain", number(f64::from(clip.gain_db))),
                                 ("playing", Value::Bool(clip.id.0 == playing)),
+                                ("scene", scene_row.map_or(Value::Nil, |row| number(row as f64))),
                             ])
                         });
                         crate::values::map_value([
