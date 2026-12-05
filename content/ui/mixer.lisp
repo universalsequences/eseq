@@ -1187,7 +1187,11 @@
   (let ((cells (viewed-bank-track-pattern-cells t))
         (k (clip-cell-scale)))
     (box :width :fill :height (if height height (clip-area-height)) :align :top
-      (scroll
+      ;; The pattern grids scroll together, like the audio tracks' slot
+      ;; lists (a grid row is no scene row, so a group of their own), with
+      ;; the scrollbar shown only while scrolling.
+      (scroll :key (str "pattern-cell-grid-" t.index) :scroll-group "mixer-pattern-cell-grids"
+        :width :fill :height :fill :scrollbar :auto
       (grid :cols 6 :col-width (* 2.0 k) :row-height (* 1.0 k) :align :center
         (each cells |cell|
           (apply box
