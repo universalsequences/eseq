@@ -1,7 +1,8 @@
 //! The Spore kind (`content/packages/alez.spore`): a joystick module owning one
 //! scene-scoped project macro per quadrant. Dragging the orb drives the
 //! quadrant it is in with its distance from the centre and the others with 0;
-//! letting go returns every quadrant to 0.
+//! letting go springs the orb home with a jiggle (the kind's `:on-tick`), the
+//! quadrants following it down to 0.
 
 use super::views::distro;
 use super::*;
@@ -52,6 +53,24 @@ fn pointer(h: &mut Harness, inst_id: u64, phase: &str, x: f64, y: f64) {
     render(h);
 }
 
+/// Run the UI frames after a release until the spore's `:on-tick` sleeps
+/// (at most `frames` frames of 1/60 s), rendering after each so the
+/// macro writes land. Returns each frame's quadrant values.
+fn settle(h: &mut Harness, inst_id: u64, frames: usize) -> Vec<Vec<f32>> {
+    let t0 = std::time::Instant::now();
+    let mut history = Vec::new();
+    for frame in 0..frames {
+        let now = t0 + std::time::Duration::from_secs_f64(frame as f64 / 60.0);
+        let ran = h.editor.runtime_mut().run_instance_ticks(now);
+        render(h);
+        history.push(quadrant_values(h, inst_id).into_iter().map(|(_, v)| v).collect());
+        if !ran && !h.editor.runtime().instance_ticks_active() {
+            break;
+        }
+    }
+    history
+}
+
 #[test]
 fn spore_kind_owns_one_scene_scoped_macro_per_quadrant_with_a_laid_out_panel() {
     let mut h = distro();
@@ -79,8 +98,37 @@ fn spore_kind_owns_one_scene_scoped_macro_per_quadrant_with_a_laid_out_panel() {
     }
 }
 
+/// The controls icon hides the knobs and the mapping toggle: the spore alone
+/// fills the panel, and the icon stays to bring them back.
 #[test]
-fn dragging_the_orb_drives_only_its_quadrant_and_release_zeroes_all() {
+fn hiding_the_controls_leaves_the_spore_filling_the_panel() {
+    let mut h = distro();
+    let (inst_id, buffer) = create_spore(&mut h);
+    h.eval(&format!("(set-layout (list :buf \"{buffer}\" :hide-status true))"));
+    h.editor.set_layout_viewport(140, 44);
+    let id = h.editor.buffers.iter().find(|b| b.name == buffer).expect("spore buffer").id;
+    h.editor.set_active_buffer(id);
+    render(&mut h);
+    let layout = h.editor.widget_layout().expect("layout");
+    let shown_height = find_debug(&layout, "spore-orb").expect("the orb").rect.height;
+    let icon = find_debug(&layout, "spore-toggle-controls").expect("the controls icon");
+    assert!(icon.props.contains_key("on-click"), "the icon toggles");
+
+    h.eval(&format!("(let ((s (instance-ref {inst_id}))) (set! s.hide-knobs true))"));
+    render(&mut h);
+    render(&mut h);
+    let layout = h.editor.widget_layout().expect("layout");
+    let orb = find_debug(&layout, "spore-orb").expect("the orb");
+    assert_laid_out(orb, "spore orb");
+    assert!(orb.rect.height > shown_height, "the spore fills the panel: {:?} vs {shown_height}", orb.rect);
+    assert_laid_out(find_debug(&layout, "spore-toggle-controls").expect("icon stays"), "controls icon");
+    for gone in ["spore-quadrant-1", "spore-quadrant-map-1", "spore-toggle-mappings"] {
+        assert!(find_debug(&layout, gone).is_none(), "{gone} hidden");
+    }
+}
+
+#[test]
+fn dragging_the_orb_drives_only_its_quadrant_and_release_springs_back_to_zero() {
     let mut h = distro();
     let (inst_id, _buffer) = create_spore(&mut h);
     let value = |h: &Harness, n: usize| quadrant_values(h, inst_id)[n - 1].1;
@@ -101,10 +149,17 @@ fn dragging_the_orb_drives_only_its_quadrant_and_release_zeroes_all() {
     assert!((value(&h, 3) - 0.5).abs() < 0.01, "{:?}", quadrant_values(&h, inst_id));
     assert_eq!(value(&h, 1), 0.0);
 
+    // Letting go: the orb springs home and overshoots (a jiggle), so the
+    // opposite quadrant (up right) lights on the way; then everything
+    // settles to 0 and the tick goes to sleep.
     pointer(&mut h, inst_id, "up", -half * 0.6, half * 0.8);
-    for n in 1..=4 {
-        assert_eq!(value(&h, n), 0.0, "{:?}", quadrant_values(&h, inst_id));
-    }
+    assert!((value(&h, 3) - 0.5).abs() < 0.01, "release starts where the orb is");
+    let history = settle(&mut h, inst_id, 240);
+    assert!(history.len() < 240, "the spring settles and the tick sleeps");
+    assert!(history.iter().any(|v| v[0] > 0.05), "overshoot jiggles into up right");
+    assert!(history[1][2] < 0.5, "down left falls as the orb returns");
+    assert_eq!(history.last().unwrap(), &vec![0.0; 4]);
+    assert!(!h.editor.runtime().instance_ticks_active());
 }
 
 #[test]
@@ -187,6 +242,7 @@ fn shift_pins_a_quadrant_while_the_orb_drives_another() {
     let v = values(&h);
     assert!((v[0] - 1.0).abs() < 1e-4 && (v[2] - 0.5).abs() < 0.01, "{v:?}");
     pointer(&mut h, inst_id, "up", 0.0, 0.0);
+    settle(&mut h, inst_id, 240);
     assert_eq!(values(&h), vec![0.0; 4]);
 }
 
