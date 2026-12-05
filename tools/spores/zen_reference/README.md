@@ -30,8 +30,8 @@ compiler.
   rounding without bound (zen's graph compiled in float32 is already ~0 dB
   off its double render within 20 ms), so it is held to the first 250 ms
   (<= -30 dB) and the 50 ms RMS envelope (<= 1.5 dB). Last run: halftime
-  -55 dB, half -60 dB, reverse + flanger -46 dB, granular -38 dB early /
-  0.18 dB envelope.
+  -55 dB, half -60 dB, reverse + flanger -46 dB, granular -36 dB early /
+  0.35 dB envelope.
 
 ## Noise
 

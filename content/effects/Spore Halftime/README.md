@@ -46,5 +46,5 @@ resets it to the bar like the original's start click.
 `random` = 0 against noise-free renders): halftime, half halftime and
 reverse + flanger match within -46 dB on impulses, noise bursts and a drum
 loop. Granular delay is chaotic (its feedback amplifies rounding), so it is
-checked over the first 250 ms (-38 dB) and by 50 ms envelope (within
-0.2 dB).
+checked over the first 250 ms (-36 dB or better) and by 50 ms envelope (within
+0.4 dB).

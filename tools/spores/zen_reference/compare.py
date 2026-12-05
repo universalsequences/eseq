@@ -7,6 +7,7 @@ written at every block start), renders the make_reference.py inputs and
 compares with the noise-free zen renders.
 
   compare.py [--ref DIR] [--signals ...] [--configs ...] [--block 128]
+  compare.py --verb       # content/effects/Spore Verb against the zen reverb
 
 Reports, per signal x config: RMS error relative to the reference RMS (dB),
 peak absolute error, correlation, the error over the first 250 ms, and the
@@ -39,6 +40,10 @@ os.environ.setdefault("ESEQ_DGEN_TOOLCHAIN_ROOT", os.path.join(
 import audition as A  # noqa: E402
 
 EFFECT = os.path.join(S.REPO, "content", "effects", "Spore Halftime")
+VERB = os.path.join(S.REPO, "content", "effects", "Spore Verb")
+# The left reverb call in the IR: its audio input (input + feedback) and its
+# output, which is 0.5 * mix(audio, reverb, revWet).
+VERB_IN, VERB_OUT = "67b277", "703cdc"
 DEFAULT_REF = os.path.expanduser("~/.cache/eseq-spores-zen/ref")
 
 
@@ -106,6 +111,39 @@ def metrics(y, ref, sr):
             "early": err_db(y[:early], ref[:early]), "env": env}
 
 
+def check_verb(a):
+    """Spore Verb is the halftime graph's reverb alone. Probe the left
+    reverb call's input and output in zen renders (granular delay on, so the
+    wet path is audible), run Spore Verb on that input with the matching
+    controls and compare with twice the output (Spores mixes it at half)."""
+    import math
+    import subprocess
+    import tempfile
+    fx = Effect(VERB, sample_rate=a.sr, max_frames=512)
+    x = S.SIGNALS["drums"](a.sr, a.bpm).astype(np.float32)
+    failed = []
+    with tempfile.TemporaryDirectory() as tmp:
+        inp = os.path.join(tmp, "in.f32")
+        x.tofile(inp)
+        for gd, fl in ((0.1, 0.5), (0.4, 0.0), (0.4, 1.0)):
+            probe = os.path.join(tmp, "probe.f32")
+            subprocess.run(["node", os.path.join(HERE, "render.mjs"), "--in", inp, "--out", probe,
+                            "--sr", str(a.sr), "--bpm", str(a.bpm), "--gd", str(gd), "--fl", str(fl),
+                            "--no-noise", "--probe", f"{VERB_IN},{VERB_OUT}"],
+                           check=True, stdout=subprocess.DEVNULL)
+            io = np.fromfile(probe, np.float32).reshape(-1, 2)
+            params = {"size": 0.8047703655844507, "flanger": fl, "feedback": 0.83 + 0.2 * gd,
+                      "damping": 0.22654983819895225, "mix": math.sqrt(1.25 * gd)}
+            y = fx.render_fx(np.stack([io[:, 0], io[:, 0]], 1), params, a.bpm, a.block)
+            db = err_db(y[:, 0].astype(np.float64), 2 * io[:, 1].astype(np.float64))
+            ok = db <= a.max_verb_db
+            failed += [] if ok else [f"gd={gd} fl={fl}"]
+            print(f"Spore Verb  feedback {params['feedback']:.2f} flanger {fl:.1f}  "
+                  f"err {db:6.1f} dB  {'ok' if ok else 'FAIL'}")
+    print("all pass" if not failed else "FAILED: " + " ".join(failed))
+    sys.exit(1 if failed else 0)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ref", default=DEFAULT_REF)
@@ -118,7 +156,11 @@ def main():
     ap.add_argument("--max-early-db", type=float, default=-30.0)
     ap.add_argument("--max-env-db", type=float, default=1.5)
     ap.add_argument("--save", action="store_true", help="write port renders next to the refs")
+    ap.add_argument("--verb", action="store_true", help="check Spore Verb instead")
+    ap.add_argument("--max-verb-db", type=float, default=-50.0)
     a = ap.parse_args()
+    if a.verb:
+        check_verb(a)
     fx = Effect(EFFECT, sample_rate=a.sr, max_frames=512)
     failed = []
     print(f"{'signal':9s} {'config':16s} {'err dB':>7s} {'peak':>8s} {'corr':>7s} "

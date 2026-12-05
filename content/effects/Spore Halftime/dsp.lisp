@@ -77,6 +77,20 @@
   (write-history h (+ (* (- 1 zc) zx) (* zc prev)))
   prev)
 
+; The same one-pole for slowly gliding delay lengths, run on the distance to
+; the target, e = x - y: e[n] = c * (e[n-1] + x[n] - x[n-1]). A float32 y
+; stalls short of a constant target once (1-c)(x-y) rounds away (197.73 for
+; 197.75, which detunes the delays); e decays all the way.
+(defmacro zglide (x c)
+  (def gx x)
+  (make-history hx)
+  (make-history he)
+  (def px (read-history hx))
+  (def pe (read-history he))
+  (write-history he (* c (+ pe (- gx px))))
+  (write-history hx gx)
+  (- px pe))
+
 ; zen.phasor / zen.accum: output before the increment; reset outputs `lo`.
 (defmacro zaccum (inc reset lo hi)
   (def zi inc)
@@ -298,15 +312,15 @@
 (defmacro spore-verb (audio dt)
   (def va audio)
   (def x (zhp va (+ 250 157.65470708285085) 1))
-  (def pre (zdelay x (* (zop 197.74798943970217 0.999) sr_scale)))
-  (def tt (* (zop (+ 0.054 dt) 0.999) sr_scale))
+  (def pre (zdelay x (* (zglide 197.74798943970217 0.999) sr_scale)))
+  (def tt (* (zglide (+ 0.054 dt) 0.999) sr_scale))
   (def damp 0.22654983819895225)
   (def c1 (comb pre (* 1687 tt) 0.989895807663518 damp rev_fbk))
   (def c2 (comb pre (* 2251 tt) 0.997589421843211 damp rev_fbk))
   (def c3 (comb pre (* 2053 tt) 0.97392884878566 damp rev_fbk))
   (def c4 (comb pre (* 1601 tt) 0.9982101402496141 damp rev_fbk))
   (def m (+ (* 0.33 c1) (* 0.3 c4) (* 0.3 c3) (* 0.32 c2)))
-  (def aps (* (zop (* 0.8091214883990276 (+ ap_size 0.11363636363636354)) 0.999) sr_scale))
+  (def aps (* (zglide (* 0.8091214883990276 (+ ap_size 0.11363636363636354)) 0.999) sr_scale))
   (def apc 0.7513152350708764)
   (def ap1 (allpass m (* 1051 aps) (* 0.7792909876129062 apc)))
   (def ap2 (allpass ap1 (* 336.76588628762545 aps) (* 0.6009999580491412 apc)))
@@ -328,7 +342,7 @@
 ; ======================================================================
 
 (def grain_period (/ samplerate (* bps grains_per_beat)))
-(def voice_delay (zop delay_time 0.999))
+(def voice_delay (zglide delay_time 0.999))
 (def voice_gain_blend (zop ht 0.99))
 
 (defmacro grain (i nz_win nz_rate)
