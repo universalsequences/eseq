@@ -310,6 +310,99 @@ mod tests {
         unsafe { engine.destroy(); }
     }
 
+    /// Stop releases only what a sampler retarget holds (Spores stems).
+    /// Ordinary ungated sampler notes play on through Stop, also when one
+    /// has since taken the slot a retarget's note used, and play while the
+    /// transport is stopped (regular music making).
+    #[test]
+    fn stop_releases_retarget_notes_but_ungated_sampler_notes_play_on() {
+        use super::super::sampler_retarget::release_sampler_retargets_on_stop;
+        use super::super::state::{ActiveKeyboardVoice, ActiveKeyboardVoiceTarget};
+        use crate::audiograph as graph;
+        use crate::instruments::sampler::*;
+        let engine = engine::init_headless_engine(48_000, 2).unwrap();
+        let lg = engine.lg_ptr.0;
+        let sample = vec![0.5_f32; 48_000];
+        let buffer = unsafe { graph::create_buffer(lg, 24_000, 2, sample.as_ptr()) };
+        assert!(buffer >= 0);
+        // Track 0: an ordinary ungated note (C4+7) in the slot a retarget
+        // used. Track 1: a retarget's held note (transpose 0, looping).
+        let regular = create_sampler_node(lg, buffer, 48_000, "regular").unwrap();
+        let retarget = create_sampler_node(lg, buffer, 48_000, "retarget").unwrap();
+        unsafe {
+            assert!(graph::graph_connect(lg, regular.node_id, 0, 0, 0));
+            assert!(graph::graph_connect(lg, retarget.node_id, 0, 0, 1));
+        }
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut data = new_audio_callback_data(
+            lg, Arc::clone(&engine.state), 48_000, 2, 512,
+            Arc::clone(&engine.master_recorder), rx,
+            Arc::clone(&engine.buses.bus_effect_runtime),
+            Arc::new(ScheduledEventQueue::new()), Arc::new(AtomicU64::new(0)),
+        );
+        let mut output = vec![0.0; 1024];
+        unsafe { graph::process_next_block(lg, output.as_mut_ptr(), 512); }
+        for (pool, node, note, loop_mode) in [(0, &regular, 7.0, 0.0), (1, &retarget, 0.0, 2.0)] {
+            data.voice_pools[pool].add_voice(node.logical_id, node.node_id);
+            data.voice_pools[pool].allocate_voice(note);
+            let mut aux = [0.0; graph::GBE_AUX_CAP];
+            aux[SAMPLER_EVENT_AUX_ENABLED] = 1.0;
+            aux[SAMPLER_EVENT_AUX_VELOCITY] = 1.0;
+            aux[SAMPLER_EVENT_AUX_SPEED] = 1.0;
+            aux[SAMPLER_EVENT_AUX_GATE_SAMPLES] = f32::INFINITY;
+            aux[SAMPLER_EVENT_AUX_GATE_MODE] = 0.0; // gate = false
+            aux[SAMPLER_EVENT_AUX_LOOP_MODE] = loop_mode;
+            aux[SAMPLER_EVENT_AUX_RELEASE_SAMPLES] = 128.0;
+            aux[SAMPLER_EVENT_AUX_END_POINT] = 1.0;
+            aux[SAMPLER_EVENT_AUX_SR_HZ] = 48_000.0;
+            let event = graph::GraphBlockEvent {
+                logical_id: node.logical_id, frame_offset: 0, sequence: pool as u32,
+                kind: graph::GBE_NOTE_ON, aux_count: SAMPLER_EVENT_AUX_NOTE_ON_COUNT as u32, aux,
+            };
+            assert!(unsafe { graph::push_block_event(lg, event) });
+            data.sampler_retarget_voices[pool] = Some(ActiveKeyboardVoice {
+                logical_id: node.logical_id,
+                gatepitch_id: 0,
+                target: ActiveKeyboardVoiceTarget::Sampler { pool_id: pool },
+            });
+        }
+        unsafe { graph::process_next_block(lg, output.as_mut_ptr(), 512); }
+        assert!(output[100 * 2] > 0.1 && output[100 * 2 + 1] > 0.1, "both notes sound");
+
+        // The stop edge.
+        release_sampler_retargets_on_stop(&mut data, 1024);
+        assert!(data.sampler_retarget_voices.iter().all(Option::is_none));
+        for _ in 0..4 {
+            unsafe { graph::process_next_block(lg, output.as_mut_ptr(), 512); }
+        }
+        for frame in 0..512 {
+            assert!(output[frame * 2] > 0.1, "the ungated note plays on through Stop, frame {frame}");
+            assert_eq!(output[frame * 2 + 1], 0.0, "the retarget's note is released, frame {frame}");
+        }
+        assert!(data.voice_pools[0].voices[0].active);
+        assert!(!data.voice_pools[1].voices[0].active);
+
+        // Stopped: a new ungated note on the released track plays.
+        let mut aux = [0.0; graph::GBE_AUX_CAP];
+        aux[SAMPLER_EVENT_AUX_ENABLED] = 1.0;
+        aux[SAMPLER_EVENT_AUX_VELOCITY] = 1.0;
+        aux[SAMPLER_EVENT_AUX_SPEED] = 1.0;
+        aux[SAMPLER_EVENT_AUX_GATE_SAMPLES] = f32::INFINITY;
+        aux[SAMPLER_EVENT_AUX_END_POINT] = 1.0;
+        aux[SAMPLER_EVENT_AUX_SR_HZ] = 48_000.0;
+        data.voice_pools[1].allocate_voice(5.0);
+        let event = graph::GraphBlockEvent {
+            logical_id: retarget.logical_id, frame_offset: 0, sequence: 9,
+            kind: graph::GBE_NOTE_ON, aux_count: SAMPLER_EVENT_AUX_NOTE_ON_COUNT as u32, aux,
+        };
+        assert!(unsafe { graph::push_block_event(lg, event) });
+        unsafe { graph::process_next_block(lg, output.as_mut_ptr(), 512); }
+        assert!(output[100 * 2 + 1] > 0.1, "a note played while stopped sounds");
+        assert_eq!(unsafe { graph::graph_block_event_delivery_failures(lg) }, 0);
+        drop(data);
+        unsafe { engine.destroy(); }
+    }
+
     #[test]
     fn retrospective_audition_cancel_releases_its_gate_and_preserves_live_sound_without_allocating() {
         use crate::audiograph as graph;
