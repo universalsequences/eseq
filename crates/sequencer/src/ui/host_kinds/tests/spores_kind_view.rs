@@ -319,15 +319,15 @@ fn songs_give_cards_options_and_a_swap_crossfades_to_the_matched_alt_stem() {
     assert!(calls.borrow().is_empty(), "identical launches are skipped: {:?}", calls.borrow());
 
     // Option 2 on the vocals card: the alt slot (Vocals B) takes Song B's
-    // vocals at its loudest section (chorus, 20 s → downbeat 20), on the
-    // transport's launch quantize (1/16 by default).
+    // vocals at its loudest section (chorus, 20 s → downbeat 20): the launch
+    // quantize (1/16 by default) is finer than a bar, so at once, in phase.
     calls.borrow_mut().clear();
     h.eval(&format!("(alez.spores.play/choose-option! (instance-ref {id}) :vocals 1)"));
     render(&mut h);
     let swap = calls.borrow().clone();
     let alt = swap.iter().find(|c| launched_source(&h, c) == "bbb-v").unwrap_or_else(|| panic!("{swap:?}"));
     assert!(alt.contains(":start, 20000,"), "starts at the chorus downbeat: {alt}");
-    assert!(alt.contains(":quantize, \"1/16\""), "on the transport's launch quantize: {alt}");
+    assert!(alt.contains(":quantize, :bar, :in-phase, true"), "at once, in the bar's phase: {alt}");
     // Vocals A (track 4) silent, Vocals B (5) at 1.02 × the LUFS trim
     // (base -8 vs chorus -8: unity, ×0.9 for vocals).
     assert!(gain_db(&h, id, 4) <= -69.9, "{}", gain_db(&h, id, 4));

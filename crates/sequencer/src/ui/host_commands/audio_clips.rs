@@ -340,7 +340,9 @@ fn enqueue(ctx: &mut NativeContext, name: &str, payload: Map) {
 }
 
 /// The beat a launch's boundary counts from: `:from-beat`, else where the
-/// next audio block starts; `None` while stopped.
+/// next audio block starts; `None` while stopped. `:in-phase` counts from
+/// one bar earlier, so a bar-quantized launch lands on the bar just gone:
+/// it fires at once, playing where it would be had it started on that bar.
 fn issued_beat(state: &SequencerState, kw: &Map) -> Option<f64> {
     if !state.is_playing() {
         return None;
@@ -348,7 +350,12 @@ fn issued_beat(state: &SequencerState, kw: &Map) -> Option<f64> {
     let issued = map_number(kw, "from-beat")
         .or_else(|| state.record_frontier_beats_at_instant(std::time::Instant::now()))
         .unwrap_or(0.0);
-    Some(issued.max(0.0))
+    let back = if map_flag(kw, "in-phase").unwrap_or(false) {
+        sequencer::quantized_launch::QUARTER_NOTES_PER_BAR
+    } else {
+        0.0
+    };
+    Some((issued - back).max(0.0))
 }
 
 /// Queue a launch (`clip` 0: a stop) and return its token.
@@ -503,12 +510,14 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
     let s = Arc::clone(&state);
     runtime.register_native_with_docs(
         "audio-clip-launch",
-        "(audio-clip-launch track clip :quantize :bar|:half|:beat|:eighth|:sixteenth|:now :start f :loop (start end) :anchor f :sample-bpm b :legato b :from-beat b)",
+        "(audio-clip-launch track clip :quantize :bar|:half|:beat|:eighth|:sixteenth|:now :start f :loop (start end) :anchor f :sample-bpm b :legato b :from-beat b :in-phase b)",
         "Play `clip` on audio track `track` from its next quantize boundary \
          (default :bar), replacing what it plays with a short crossfade. \
          :start, :loop, :anchor (the beat grid's downbeat frame) and \
          :sample-bpm override the clip for this launch; \
-         :legato keeps the outgoing clip's position. Launches made together \
+         :legato keeps the outgoing clip's position; :in-phase (with :bar) \
+         plays at once, where the clip would be had it launched on the \
+         last bar. Launches made together \
          start together even if one source is still decoding: it joins \
          where it would have been. Stopped, the launch waits for Play, \
          which starts it from the top. Returns the launch token; see \

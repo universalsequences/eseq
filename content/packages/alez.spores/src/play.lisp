@@ -161,10 +161,18 @@
 (def launch-quantize ()
   (let ((lq transport.launch-quantize)) (if (and (string? lq) (not (= lq ""))) lq "1/16")))
 
+;; Whether a launch waits for the bar: the transport's launch quantize is a
+;; bar (the card's Quantize on). Anything finer switches at once, in phase.
+(def waits-for-bar? (c)
+  (and c.quantize (= (launch-quantize) "1 bar")))
+
 ;; Launch the slot's tracks' clips of its option at its section (or loop).
-;; Quantize: the transport's launch quantize (the card's Quantize off: at
-;; once) unless `q` overrides. Stopped, the launch is
-;; current for the next Play, which starts it from the top.
+;; On the next bar when it waits for one (waits-for-bar?); otherwise at once
+;; and in phase, as a scene switch keeps its patterns' place: the section
+;; plays from where it would be had it started on the bar just gone, so
+;; when in the beat the click lands does not matter. `q` overrides.
+;; Stopped, the launch is current for the next Play, which starts it from
+;; the top.
 (def play-slot! (self c slot q)
   (let ((o (slot-option c slot))
         (song (slot-song self c slot))
@@ -177,7 +185,8 @@
         (loop-start (if lp (nth lp 0) (nth span 0)))
         (loop-len (if lp (nth lp 1) (- (nth span 1) (nth span 0))))
         (bpm (if song (* song.bpm (ss/warp-ratio c.warp)) 120))
-        (quant (cond (q q) (c.quantize (launch-quantize)) (else :now))))
+        (quant (cond (q q) (else :bar)))
+        (in-phase (and (= q nil) (not (waits-for-bar? c)))))
     (when (and o song (> loop-len 0))
       (for-each |k| (let ((ti (rig/slot-track c.card slot k))
                           (t (rig/rig-track self ti))
@@ -192,7 +201,7 @@
                           (when (not (launch-current? t.index args))
                             (remember-launch! t.index args
                               (audio-clip-launch t.index clip :start start :loop (list lo hi)
-                                :anchor anchor :sample-bpm bpm :quantize quant))))))
+                                :anchor anchor :sample-bpm bpm :quantize quant :in-phase in-phase))))))
                 (if (= c.card :rhythm) (list 0 1) (list 0))))))
 
 ;; The speed (pitch) each slot's tracks play at: the card's transpose plus,

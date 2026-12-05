@@ -416,11 +416,25 @@ fn spores_live_audio_plays_real_stems_in_time_through_the_rig() {
     // shows the picked section before the playhead gets there.
     live.eval("(host-command \"set-scene-launch-quantize\" \"off\")"); live.run(0.05);
     let sa = live.status(t_sa).0;
+    // Off the bar, partway into it: the click's place in the beat must not matter.
+    live.run(0.9);
     live.eval("(play/set-section! s :synths 4)");
     assert_eq!(live.num("(let ((sec (alez.spores.kind/shown-section s (play/card-of s :synths)))) sec.n)"), 4.0,
         "the picked section shows at once");
     assert!(live.run_until(0.3, |l| l.status(t_sa).0 != sa), "an unquantized section jump waited (a bar is ~2.6 s here)");
-    eprintln!("synths section 5 with launch quantize off: landed at beat {:.3}", live.status(t_sa).1);
+    let fired = live.rendered as usize;
+    let (_, bar_beat) = live.status(t_sa);
+    let s5 = live.num("(let ((c (play/card-of s :synths)) (sec (play/slot-section s c :base))) sec.downbeat)");
+    live.run(2.0);
+    // In phase: as if it had started on the bar just gone, so `x` after that
+    // bar it plays the section's downbeat + x (checked after it fired).
+    let x = fired - idx(bar_beat) + SR as usize / 2;
+    let out = mono(live.tap("synths A"));
+    let (lag, c) = best_lag(&out, idx(bar_beat) + x, &src, (s5 * SR) as usize + x, 8192, 4096);
+    eprintln!("synths section 5 with launch quantize off: phase bar {bar_beat:.3}, fired {:.3}s after it: lag {lag} corr {c:.3}", (fired - idx(bar_beat)) as f64 / SR);
+    assert!(on_bar(bar_beat), "an unquantized jump keeps the bar's phase");
+    assert!(fired > idx(bar_beat) + (SR as usize) / 4, "it fired mid-bar, not on it");
+    assert!(lag.abs() <= 2 && c > 0.95, "the section plays where it would be from the bar: lag {lag} corr {c}");
     live.eval("(host-command \"set-scene-launch-quantize\" \"1 bar\")"); live.run(0.05);
 
     // ── Crossfade the vocals halfway: both slots sound.
