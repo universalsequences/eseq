@@ -47,16 +47,21 @@ pub(super) fn dispatch_sampler_retargets(
             continue;
         };
         data.armed_sampler_retargets[track] = None;
-        let request = armed.request;
-        if track >= num_tracks || !fire_sampler_retarget(data, &request, frame) {
-            mailbox.mark_dropped(track, request.token);
-            continue;
-        }
         let beat = if playing {
             data.transport_beats + frame as f64 * beats_per_frame
         } else {
             data.transport_beats
         };
+        // Its boundary passed while the buffer loaded: start where it would be.
+        let request = if playing {
+            armed.request.caught_up(beat - armed.deadline_beats)
+        } else {
+            armed.request
+        };
+        if track >= num_tracks || !fire_sampler_retarget(data, &request, frame) {
+            mailbox.mark_dropped(track, request.token);
+            continue;
+        }
         mailbox.mark_applied(track, request.token, beat);
     }
 }

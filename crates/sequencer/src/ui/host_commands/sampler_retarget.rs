@@ -12,7 +12,8 @@
 //!
 //! Lisp:
 //! - `(sampler-retarget track :sample s :start f :loop (start len) :anchor f
-//!   :sample-bpm b :quantize :now|:beat|:bar)` returns the request token.
+//!   :sample-bpm b :quantize :now|:beat|:bar :from-beat b)` returns the
+//!   request token.
 //!   `s` is a sample hash (`samples/<hash>.wav` in the store) or a path.
 //! - `(sampler-preload s)` makes `s` resident ahead of time.
 //! - `(sampler-retarget-status track)` returns `{:requested :armed :applied
@@ -222,6 +223,7 @@ pub(super) fn handle(
             quantize: map_string(map, "quantize")
                 .and_then(|q| RetargetQuantize::from_name(&q))
                 .unwrap_or_default(),
+            issued_beats: map_number(map, "issued-beats"),
         }
     });
     LOADER.with(|loader| {
@@ -264,13 +266,17 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
     let retarget_state = Arc::clone(&state);
     runtime.register_native_with_docs(
         "sampler-retarget",
-        "(sampler-retarget track :sample hash-or-path :start frames :loop (start len) :anchor frames :sample-bpm bpm :quantize :now|:beat|:bar)",
+        "(sampler-retarget track :sample hash-or-path :start frames :loop (start len) :anchor frames :sample-bpm bpm :quantize :now|:beat|:bar :from-beat beat)",
         "Swap what sampler track `track` plays at the next quantize boundary \
          (default :bar; immediate while stopped): sample, start frame and loop \
          region change atomically on the audio thread and the note retriggers, \
          so Beats warp continues from :start in time with the transport while \
-         the old audio crossfades out. The sample loads untrimmed and stays \
-         resident. Returns the request token; see sampler-retarget-status.",
+         the old audio crossfades out. The boundary is the first one after \
+         the request (or after :from-beat, a beat of this Play, 0 its top); \
+         a sample still loading when it passes starts as far in as it would \
+         have played by then, so retargets made together stay together. The \
+         sample loads untrimmed and stays resident. Returns the request \
+         token; see sampler-retarget-status.",
         move |args, ctx| {
             let track = match args.first() {
                 Some(Value::Number(track)) if *track >= 0.0 => *track as usize,
@@ -284,6 +290,18 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
             let token = retarget_state.sampler_retargets.next_token();
             retarget_state.sampler_retargets.note_requested(track, token);
             let mut payload = HashMap::new();
+            // The boundary is counted from :from-beat (render-timeline beats,
+            // 0 = the top of this Play), else from where the next audio
+            // block starts, never from whenever the buffer finishes loading.
+            if retarget_state.is_playing() {
+                let issued = match kw.get("from-beat") {
+                    Some(Value::Number(beat)) => *beat,
+                    _ => retarget_state
+                        .record_frontier_beats_at_instant(std::time::Instant::now())
+                        .unwrap_or(0.0),
+                };
+                payload.insert("issued-beats".to_string(), cell(Value::Number(issued.max(0.0))));
+            }
             payload.insert("track".to_string(), cell(Value::Number(track as f64)));
             payload.insert("token".to_string(), cell(Value::Number(token as f64)));
             payload.insert("sample".to_string(), cell(Value::String(sample)));

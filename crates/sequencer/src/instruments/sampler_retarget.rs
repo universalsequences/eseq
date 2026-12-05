@@ -73,6 +73,13 @@ pub struct SamplerRetargetRequest {
     /// Sample BPM for Beats warp; `None` keeps the track's.
     pub sample_bpm: Option<f32>,
     pub quantize: RetargetQuantize,
+    /// Render-timeline beat the request was made at (playing only). The
+    /// buffer may take longer to load than the boundary is away: the
+    /// request still lands on the boundary it was meant for, by starting
+    /// that much further in (see [`SamplerRetargetRequest::caught_up`]), so
+    /// stems requested together play together however their loads finish.
+    /// `None` arms against the block the request reaches the audio thread in.
+    pub issued_beats: Option<f64>,
 }
 
 impl SamplerRetargetRequest {
@@ -81,6 +88,23 @@ impl SamplerRetargetRequest {
         self.loop_region
             .filter(|(_, len)| *len >= 1.0)
             .map(|(start, len)| (start.max(0.0), start.max(0.0) + len))
+    }
+
+    /// This request as if it had fired `late_beats` ago: the start moves on
+    /// by that many beats of source (at `sample_bpm`), wrapping in the loop
+    /// region. Unchanged without a sample BPM to measure beats by.
+    pub fn caught_up(&self, late_beats: f64) -> Self {
+        let bpm = self.sample_bpm.unwrap_or(0.0) as f64;
+        if late_beats <= 0.0 || bpm <= 0.0 || self.source_sample_rate <= 0.0 {
+            return *self;
+        }
+        let mut start = self.start_frame + late_beats * 60.0 / bpm * self.source_sample_rate as f64;
+        if let Some((lo, hi)) = self.region() {
+            if start >= hi {
+                start = lo + (start - lo).rem_euclid(hi - lo);
+            }
+        }
+        Self { start_frame: start, ..*self }
     }
 
     pub fn anchor(&self) -> f64 {
@@ -219,16 +243,17 @@ impl SamplerRetargetMailbox {
 }
 
 /// Arm `request` against the render timeline at `transport_beats` (the
-/// block-start beat): the deadline is the next `quantize` boundary while
-/// playing, else now.
+/// block-start beat): the deadline is the next `quantize` boundary after the
+/// beat it was issued at while playing (which may already have passed: it
+/// then fires at once, caught up), else now.
 pub fn arm(request: SamplerRetargetRequest, transport_beats: f64, playing: bool) -> ArmedRetarget {
+    let from = match request.issued_beats {
+        Some(issued) if playing => issued.clamp(0.0, transport_beats),
+        _ => transport_beats,
+    };
     ArmedRetarget {
         request,
-        deadline_beats: launch_deadline(
-            transport_beats,
-            playing,
-            request.quantize.launch_quantize(),
-        ),
+        deadline_beats: launch_deadline(from, playing, request.quantize.launch_quantize()),
     }
 }
 
@@ -268,6 +293,7 @@ mod tests {
             anchor_frame: None,
             sample_bpm: None,
             quantize,
+            issued_beats: None,
         }
     }
 
@@ -291,6 +317,28 @@ mod tests {
         assert_eq!(arm(request(RetargetQuantize::Bar), 5.3, false).deadline_beats, 5.3);
         assert_eq!(arm(request(RetargetQuantize::Now), 5.3, true).deadline_beats, 5.3);
         assert_eq!(deadline_frame(5.3, 5.3, 0.001, 512), Some(0));
+    }
+
+    #[test]
+    fn a_late_request_keeps_the_boundary_it_was_issued_for_and_catches_up() {
+        // Issued at beat 5.3 for the next bar; its buffer loaded by 9.5.
+        let late = SamplerRetargetRequest {
+            issued_beats: Some(5.3),
+            sample_bpm: Some(120.0),
+            ..request(RetargetQuantize::Bar)
+        };
+        let armed = arm(late, 9.5, true);
+        assert_eq!(armed.deadline_beats, 8.0);
+        assert_eq!(deadline_frame(armed.deadline_beats, 9.5, 0.001, 512), Some(0));
+        // 1.5 beats at 120 BPM of a 48 kHz source: 36000 frames further in.
+        assert_eq!(late.caught_up(1.5).start_frame, 132_000.0);
+        // Past the loop's end it wraps: region 96000..288000.
+        assert_eq!(late.caught_up(9.5).start_frame, 132_000.0);
+        // :now issued at the frontier lands at once, nothing to catch up.
+        let now = SamplerRetargetRequest { issued_beats: Some(9.5), ..request(RetargetQuantize::Now) };
+        assert_eq!(arm(now, 9.5, true).deadline_beats, 9.5);
+        // Stopped: the issue beat is meaningless.
+        assert_eq!(arm(late, 2.0, false).deadline_beats, 2.0);
     }
 
     #[test]
