@@ -1,0 +1,13 @@
+{
+  "name": "alez/spores",
+  "version": "0.1.0",
+  "deps": ["alez/spore"],
+  "entry": "alez.spores.kind",
+  "tags": ["performance", "stems", "remix"],
+  "kinds": [
+    {
+      "name": "spores",
+      "module": "alez.spores.kind"
+    }
+  ]
+}

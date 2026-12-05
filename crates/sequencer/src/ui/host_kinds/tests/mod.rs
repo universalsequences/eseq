@@ -600,6 +600,7 @@ mod sequencer_editor;
 mod sequencer_view;
 mod settings;
 mod spore_kind_view;
+mod spores_kind_view;
 mod steps;
 mod table_editor;
 mod tracker_view;

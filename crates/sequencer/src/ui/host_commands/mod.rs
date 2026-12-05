@@ -14,6 +14,7 @@ mod file_menu;
 mod focus_steps;
 pub(crate) mod graph_node_processes;
 mod graphs;
+pub(crate) mod held_keys;
 mod neural;
 pub(crate) use file_menu::intercept_unsaved_quit;
 #[cfg(test)]

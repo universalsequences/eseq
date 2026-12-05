@@ -1226,17 +1226,24 @@ pub(super) fn handle(
         "group-selected-tracks" => {
             // Fold the multi-selected tracks into a new group backed by
             // an auto-created bus. Reject if <2 tracks or any member is
-            // already grouped (one group per track).
+            // already grouped (one group per track). A script may name the
+            // members (`:tracks`), the group (`:name`) and an instance that
+            // owns the group's bus (`:owner`, spores-spec §5.5) instead.
+            let explicit = extract_track_indices(&payload);
             let members: Vec<usize> = {
                 let set = selected_tracks.lock().unwrap();
-                let mut v: Vec<usize> = set
-                    .iter()
-                    .copied()
+                let mut v: Vec<usize> = explicit
+                    .clone()
+                    .unwrap_or_else(|| set.iter().copied().collect())
+                    .into_iter()
                     .filter(|&t| t < app.tracks.len())
                     .collect();
                 v.sort_unstable();
+                v.dedup();
                 v
             };
+            let group_name = extract_string_from_payload(&payload, "name");
+            let owner = extract_usize_from_payload(&payload, "owner").map(|id| id as u64);
             // A selected rack member stands in for its whole rack: the rack
             // joins as one unit (docs/drum-rack-v2-spec.md, "Racks inside
             // track groups") instead of being torn apart track by track.
@@ -1272,12 +1279,24 @@ pub(super) fn handle(
                     ));
                     return;
                 };
+                if let Some(name) = group_name {
+                    if let Some(gid) = app.groups.iter().find(|g| g.bus_id == bus.0).map(|g| g.id) {
+                        let _ = app.rename_group_recorded(gid, name);
+                    }
+                }
+                if let Some(owner) = owner {
+                    if let Err(error) = app.instance_own_recorded(owner, app::OwnedResource::Bus(bus)) {
+                        editor.handle_host_event(HostEvent::Status(error));
+                    }
+                }
                 let selected_bus_index = app
                     .buses
                     .iter()
                     .position(|candidate| candidate.id == bus)
                     .expect("new group backing bus must be present in app buses");
-                selected_tracks.lock().unwrap().clear();
+                if explicit.is_none() {
+                    selected_tracks.lock().unwrap().clear();
+                }
                 if active_delete_target.lock().unwrap().take().is_some() {
                     active_delete_target_version.fetch_add(1, Ordering::Relaxed);
                 }

@@ -817,6 +817,9 @@ pub(crate) fn run_event_loop(
                     return Ok(HostLoopControl::WaitUntil(Instant::now()));
                 }
                 BackendEvent::Terminal(Event::Key(raw_key)) => {
+                    // Every press and release, before any routing consumes
+                    // it: `(keys-held)` (alez.spores holds z/x/c).
+                    super::host_commands::held_keys::note_key(&raw_key);
                     if raw_key.kind == crossterm::event::KeyEventKind::Press {
                         // A key press means the view under the momentum scroll
                         // may be acted on; stop moving it.

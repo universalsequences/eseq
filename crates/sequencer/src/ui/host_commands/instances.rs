@@ -330,8 +330,15 @@ pub(crate) fn move_instance_status(
 /// `:parked-banks` / `:mixed-banks` (the banks whose every / some scenes
 /// switch it off) and `:unused` (off in every scene: listed for purge). A
 /// rack-owned instance follows its kit and reads on everywhere.
+///
+/// `:owned-tracks` (current track indices, ascending creation order) and
+/// `:owned-buses` (bus ids): the resources the instance owns
+/// (`instance-own`, `instance-add-owned-track`, spores-spec §5.5), so a
+/// package can find the rig it built.
 struct InstanceRow {
     id: u64,
+    owned_tracks: Vec<usize>,
+    owned_buses: Vec<u64>,
     kind: String,
     label: String,
     owner_rack: Option<u64>,
@@ -358,8 +365,11 @@ fn instance_rows(app: &app::App) -> Vec<InstanceRow> {
         .zip(parking)
         .map(|(instance, parking)| {
             let owner_rack = instance.owner.rack();
+            let (owned_tracks, owned_buses) = app.instance_owned_resources(instance.id);
             InstanceRow {
                 id: instance.id,
+                owned_tracks,
+                owned_buses,
                 kind: instance.kind.clone(),
                 label: instance.label.clone(),
                 owner_rack,
@@ -390,6 +400,14 @@ fn instance_row_value(row: &InstanceRow, bank_ids: &[Option<eseqlisp::vm::Instan
         ("parked-banks", crate::host_kinds::bank_position_list(bank_ids, &row.parking.off_banks)),
         ("mixed-banks", crate::host_kinds::bank_position_list(bank_ids, &row.parking.mixed_banks)),
         ("unused", Value::Bool(row.parking.unused)),
+        (
+            "owned-tracks",
+            crate::values::list_value(row.owned_tracks.iter().map(|t| Value::Number(*t as f64))),
+        ),
+        (
+            "owned-buses",
+            crate::values::list_value(row.owned_buses.iter().map(|b| Value::Number(*b as f64))),
+        ),
     ])
 }
 
@@ -436,6 +454,7 @@ pub(crate) fn instances_value_if_changed(
             app.groups.iter().find(|group| group.id == group_id).map(|group| group.name.as_str())
         });
         (instance.id, &instance.kind, &instance.label, owner_rack, owner_name).hash(&mut hasher);
+        app.instance_owned_resources(instance.id).hash(&mut hasher);
     }
     app.instances.list.len().hash(&mut hasher);
     let fingerprint = hasher.finish();
