@@ -566,39 +566,126 @@
   (let ((name (get c :name)))
     (if (or (= name nil) (= name "")) (truncate-text (get c :source) 48) name)))
 
+;; ── Clip times: transport time when warped, seconds when not ────────────
+;; A warped clip plays to the transport's grid, so its start and loop read
+;; in bars, beats and sixteenths, Ableton's "1. 1. 1": a source second is a
+;; beat counted from the clip's downbeat anchor at its sample BPM, bar 1
+;; starting at the anchor and the bar before it -1, as the ruler counts.
+;; Unwarped, they are source seconds.
+
+(def warped? (c) (and c.warp (number? c.warp-anchor) (> c.sample-bpm 0)))
+
+;; Seconds in one of warped clip c's sixteenths; source second `sec` in
+;; sixteenths from its anchor, and back.
+(def sixteenth-seconds (c) (/ 15 c.sample-bpm))
+(def clip-sixteenths (c sec) (round (/ (- sec c.warp-anchor) (sixteenth-seconds c))))
+(def sixteenths-seconds (c n) (+ c.warp-anchor (* n (sixteenth-seconds c))))
+
+;; n's floor quotient and remainder by d (a negative n counts down).
+(def floor-div (n d) (floor (/ n d)))
+(def floor-rem (n d) (- n (* d (floor-div n d))))
+
+;; Sixteenths n as its three segments: a position (bar.beat.sixteenth from
+;; 1.1.1, with no bar 0: the bar before 1 is -1) or a length
+;; (bars.beats.sixteenths from 0.0.0).
+(def bbs-parts (n length?)
+  (let ((bar (floor-div n 16))
+        (beat (floor-div (floor-rem n 16) 4))
+        (six (floor-rem n 4)))
+    (if length?
+      (list bar beat six)
+      (list (if (>= bar 0) (+ bar 1) bar) (+ beat 1) (+ six 1)))))
+
+;; The sixteenths segments bar.beat.six name: bbs-parts' inverse.
+(def bbs-total (bar beat six length?)
+  (if length?
+    (+ (* bar 16) (* beat 4) six)
+    (+ (* (if (> bar 0) (- bar 1) bar) 16) (* (- beat 1) 4) (- six 1))))
+
+;; One segment: whole numbers in lo..hi, dragged or typed; (on-set v).
+(def bbs-segment (key value lo hi on-set)
+  (number-picker :key key :width 2.1 :height 1.05 :font-size 10 :noui true
+    :value value :min lo :max hi :decimals 0 :drag :relative :drag-step 1
+    :on-change on-set))
+
+;; A transport-time field: sixteenths `n` as three segments, each dragged
+;; or typed on its own; (on-change n') gets the new sixteenths. Beats and
+;; sixteenths stay in their bar (1-4, a length's 0-3); only the bar is
+;; open, and a position's skips 0.
+(def bbs-field (key n length? on-change)
+  (let ((parts (bbs-parts n length?))
+        (lo (if length? 0 1)))
+    (let ((bar (nth parts 0)) (beat (nth parts 1)) (six (nth parts 2))
+          (dot (lambda () (label "." :font-size 10 :color :dim :bg :transparent))))
+      (box :key key :width 6.4 :height 1.05 :corner-radius 4
+        :background-color '(rgba 0 0 0 0.35)
+        (h-stack :width :fill :height :fill :gap 0 :align :center
+          (bbs-segment (str key "-bar") bar (if length? 0 -999) 999
+            (lambda (v)
+              (let ((v (if (and (not length?) (= v 0)) (if (< bar 0) 1 -1) v)))
+                (on-change (bbs-total v beat six length?)))))
+          (dot)
+          (bbs-segment (str key "-beat") beat lo (+ lo 3)
+            (lambda (v) (on-change (bbs-total bar v six length?))))
+          (dot)
+          (bbs-segment (str key "-sixteenth") six lo (+ lo 3)
+            (lambda (v) (on-change (bbs-total bar beat v length?)))))))))
+
+;; Clip c's position field at source second `sec`: (on-set sec') gets the
+;; new source second, kept in lo..hi.
+(def clip-position-field (c key sec lo hi on-set)
+  (let ((set (lambda (s) (on-set (max lo (min hi s))))))
+    (if (warped? c)
+      (bbs-field key (clip-sixteenths c sec) false
+        (lambda (n) (set (sixteenths-seconds c n))))
+      (seconds-field key sec lo hi set))))
+
+;; Clip c's length field for `len` seconds, at most hi; (on-set len') gets
+;; seconds.
+(def clip-length-field (c key len hi on-set)
+  (if (warped? c)
+    (bbs-field key (round (/ len (sixteenth-seconds c))) true
+      (lambda (n) (on-set (min hi (* (max 1 n) (sixteenth-seconds c))))))
+    (seconds-field key len 0.001 hi on-set)))
+
+;; The Clip section, Ableton's: Start, then End (unlooped) or the loop's
+;; Position and Length. Moving the loop's Position keeps its length.
 (def session-clip-section (c)
-  (let ((start c.start)
-        (end c.loop-end)
-        (duration c.duration))
+  (let ((loop-start c.loop-start)
+        (loop-end c.loop-end)
+        (loop-len (- c.loop-end c.loop-start))
+        (field-col (lambda (key text field)
+                     (v-stack :gap 0.1 (section-label key text) field))))
     (v-stack :key "audio-clip-clip" :width 13.4 :gap 0.3
       (section-label "audio-clip-clip-label" "Clip")
       (h-stack :width :fill :gap 0.4
-        (v-stack :gap 0.1
-          (section-label "audio-clip-start-label" "Start")
-          (seconds-field "audio-clip-start" start 0 (max 0 (- duration 0.001))
-            (lambda (v) (set-clip-start! c v))))
-        (v-stack :gap 0.1
-          (section-label "audio-clip-end-label" (if c.looping "Loop end" "End"))
-          (seconds-field "audio-clip-end" end (+ (region-window-start c) 0.001) duration
-            (lambda (v) (set-clip-window! c (region-window-start c) v)))))
+        (field-col "audio-clip-start-label" "Start"
+          (clip-position-field c "audio-clip-start" c.start 0 (max 0 (- c.duration 0.001))
+            (lambda (sec) (set-clip-start! c sec))))
+        (unless c.looping
+          (field-col "audio-clip-end-label" "End"
+            (clip-position-field c "audio-clip-end" loop-end (+ c.start 0.001) c.duration
+              (lambda (sec) (set-clip-window! c c.start sec))))))
       (h-stack :width :fill :gap 0.4
         (button "Loop" :key "audio-clip-loop" :width 6.4 :height 1.05 :font-size 10
           :active c.looping
           :active-background-color '(rgba 0.95 0.62 0.25 1)
           :active-color :black
           :on-click (lambda (e) (set-clip-looping! c (not c.looping))))
-        (when c.looping
-          (v-stack :gap 0.1
-            (seconds-field "audio-clip-loop-start" c.loop-start 0 (max 0 (- end 0.001))
-              (lambda (v) (set-clip-window! c v end))))))
-      (h-stack :width :fill :gap 0.4
         (button "Warp" :key "audio-clip-warp" :width 6.4 :height 1.05 :font-size 10
           :active c.warp
           :active-background-color '(rgba 0.95 0.62 0.25 1)
           :active-color :black
-          :on-click (lambda (e) (set-clip-warp! c (if c.warp "off" c.warp-mode))))
-        (label (if c.playing "Playing" "") :key "audio-clip-playing" :font-size 10
-          :color :dim :bg :transparent)))))
+          :on-click (lambda (e) (set-clip-warp! c (if c.warp "off" c.warp-mode)))))
+      (when c.looping
+        (h-stack :width :fill :gap 0.4
+          (field-col "audio-clip-loop-start-label" "Position"
+            (clip-position-field c "audio-clip-loop-start" loop-start
+              0 (max 0 (- c.duration loop-len))
+              (lambda (sec) (set-clip-window! c sec (+ sec loop-len)))))
+          (field-col "audio-clip-loop-length-label" "Length"
+            (clip-length-field c "audio-clip-loop-length" loop-len (- c.duration loop-start)
+              (lambda (len) (set-clip-window! c loop-start (+ loop-start len))))))))))
 
 ;; Warp: the mode, the clip's sample BPM with ÷2 / ×2. Warp off plays the
 ;; source at its own rate, so only the toggle shows.
@@ -696,9 +783,13 @@
           :selection-end (window-end c)
           :range-start (when (and audio-clip.range (= audio-clip.view-clip c.id)) (get audio-clip.range :start))
           :range-end (when (and audio-clip.range (= audio-clip.view-clip c.id)) (get audio-clip.range :end))
+          ;; Warped, a finer grid that clicks and marker drags snap to;
+          ;; unwarped, free.
+          :grid-subdivide (if (warped? c) 2 1)
+          :snap-to-grid (warped? c)
           ;; Warped, the ruler counts the clip's own bars and beats from
           ;; its downbeat anchor (Ableton's warped clip view); unwarped, time.
-          :time-ruler (if (and c.warp (number? c.warp-anchor) (> c.sample-bpm 0))
+          :time-ruler (if (warped? c)
                         (dict :mode :tempo :bpm c.sample-bpm :origin c.warp-anchor)
                         (dict :mode :seconds))
           :on-focus-key focus-key

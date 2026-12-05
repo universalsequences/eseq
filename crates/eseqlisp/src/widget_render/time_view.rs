@@ -20,6 +20,19 @@ const TEMPO_GRID_SUBDIVISION: f64 = 4.0;
 const TEMPO_MIN_GRID_SPACING_CELLS: f64 = 3.0;
 const TEMPO_BEAT_LABEL_CELLS: f64 = 7.0;
 
+/// A tempo grid's finest step: a sixteenth of `beat` seconds.
+fn tempo_sixteenth(beat: f64) -> f64 {
+    beat.max(0.001) / TEMPO_GRID_SUBDIVISION
+}
+
+/// Where the grid's lines are counted from: a tempo ruler's bar 1, else 0.
+fn grid_origin(ruler: Option<&TimeRuler>) -> f64 {
+    match ruler.map(|r| &r.mode) {
+        Some(TimeRulerMode::Tempo { origin, .. }) => *origin,
+        _ => 0.0,
+    }
+}
+
 #[derive(Clone)]
 pub struct TimeRuler {
     pub mode: TimeRulerMode,
@@ -286,6 +299,16 @@ impl TimeViewport {
         self.grid_spec(ruler).0
     }
 
+    /// `time` on the nearest line of the grid this viewport draws.
+    pub fn snap_to_grid(&self, time: f64, ruler: Option<&TimeRuler>) -> f64 {
+        let step = self.grid_step(ruler);
+        if !(step.is_finite() && step > 0.0) {
+            return time;
+        }
+        let origin = grid_origin(ruler);
+        origin + ((time - origin) / step).round() * step
+    }
+
     fn grid_step_candidate(&self, ruler: Option<&TimeRuler>) -> f64 {
         let content = self.content_rect();
         match ruler.map(|r| &r.mode) {
@@ -325,7 +348,7 @@ impl TimeViewport {
                 };
                 step / self.grid_density.clamp(1.0, 8.0) / zoomed
             }
-            Some(TimeRulerMode::Tempo { beat, .. }) => beat.max(0.001) / TEMPO_GRID_SUBDIVISION,
+            Some(TimeRulerMode::Tempo { beat, .. }) => tempo_sixteenth(*beat),
             _ => {
                 let cells_per_second = content.width as f64 / self.view_duration.max(0.0001);
                 let step = if cells_per_second >= 200.0 {
@@ -376,6 +399,10 @@ impl TimeViewport {
             }
         }
         step /= self.grid_subdivide.clamp(1.0, 8.0);
+        // A tempo grid is never finer than sixteenths, subdivided or not.
+        if let Some(TimeRulerMode::Tempo { beat, .. }) = ruler.map(|r| &r.mode) {
+            step = step.max(tempo_sixteenth(*beat));
+        }
 
         let major_every = match ruler.map(|ruler| &ruler.mode) {
             Some(TimeRulerMode::BarsBeats { beats_per_bar }) => {
@@ -414,10 +441,7 @@ impl TimeViewport {
 
         // First mark at or after view_start: a mark before it would clamp to
         // the content's left edge and draw an invented grid line/label there.
-        let origin = match ruler.map(|r| &r.mode) {
-            Some(TimeRulerMode::Tempo { origin, .. }) => *origin,
-            _ => 0.0,
-        };
+        let origin = grid_origin(ruler);
         let start = ((self.view_start - origin) / step).ceil() as i64;
         let end = ((self.view_start + self.view_duration - origin) / step).ceil() as i64;
         let mut cols = Vec::new();

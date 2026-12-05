@@ -145,6 +145,12 @@ struct WaveformView {
     /// marker chosen by wherever the transport happened to be.
     selected_slice: Option<usize>,
     slice_select: bool,
+    /// `:grid-subdivide N`: draw the grid N times finer than the stock
+    /// ladder (a tempo grid stops at sixteenths).
+    grid_subdivide: f64,
+    /// `:snap-to-grid true`: marker, bar, slice, range and cursor drags
+    /// land on the drawn grid (a tempo ruler's counts from its origin).
+    snap_to_grid: bool,
     gain: f32,
     buffer: Option<WaveformBuffer>,
 }
@@ -191,7 +197,9 @@ whose :type is :set-cursor (:time), :set-selection (:start :end), :clear-selecti
 (:delta-time) or :zoom-view (:anchor-time :factor); the caller updates its state. \
 :header-height sets the ruler strip (0.5; 0 hides it), :time-ruler (dict :mode \
 :seconds), or a beat grid (dict :mode :tempo :bpm b :origin t) with bar 1 at \
-t seconds. Set :focusable true for keyboard zoom, scroll, Esc and Delete. \
+t seconds. :grid-subdivide N draws the grid N times finer (a tempo grid stops at \
+sixteenths), and :snap-to-grid true lands drags, clicks and marker moves on the drawn \
+grid. Set :focusable true for keyboard zoom, scroll, Esc and Delete. \
 Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
 :selection-start v.a :selection-end v.b :marker-selection true :height 5 \
 :on-action (lambda (event) (handle-wave-event event)))"
@@ -203,7 +211,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
             "zoom-max-duration", "selection-start", "selection-end", "marker-selection", "marker-style", "range-start",
             "range-end", "playhead-beat", "playhead-map",
             "active-marker", "playhead-time", "cursor-time", "slices", "slice-active",
-            "active-slice", "slice-select", "header-height", "sidebar-width", "time-ruler",
+            "active-slice", "slice-select", "grid-subdivide", "snap-to-grid", "header-height", "sidebar-width", "time-ruler",
             "ruler-font-size", "ruler-color", "ruler-bg", "grid-major-color",
             "grid-minor-color", "bg", "background-color", "waveform-color",
             "inactive-waveform-color", "marker-color", "active-marker-color",
@@ -1070,6 +1078,8 @@ impl WaveformView {
             active_slice,
             selected_slice,
             slice_select: get_bool(props, "slice-select", false),
+            grid_subdivide: get_num(props, "grid-subdivide", 1.0),
+            snap_to_grid: get_bool(props, "snap-to-grid", false),
             gain: (get_num(props, "gain", 1.0) as f32).max(0.0),
             buffer: props.get("buffer").and_then(parse_waveform_buffer),
         }
@@ -1084,11 +1094,35 @@ impl WaveformView {
             view_duration: self.view_duration,
             zoom_min_duration: self.zoom_min_duration,
             zoom_max_duration: self.zoom_max_duration,
-            // The waveform keeps the stock grid ladder.
+            // The waveform keeps the stock grid ladder, subdivided on request.
             grid_density: 1.0,
             fine_grid: false,
-            grid_subdivide: 1.0,
+            grid_subdivide: self.grid_subdivide,
         }
+    }
+
+    /// `time` on the drawn grid when `:snap-to-grid` is on, else as is.
+    fn snap(&self, time: f64) -> f64 {
+        if self.snap_to_grid {
+            self.time_viewport().snap_to_grid(time, self.time_ruler.as_ref())
+        } else {
+            time
+        }
+    }
+
+    /// The shortest start-to-end span a marker drag leaves: one grid step
+    /// when snapping, so a snapped end never lands on the start.
+    fn min_span(&self) -> f64 {
+        if self.snap_to_grid {
+            self.time_viewport().grid_step(self.time_ruler.as_ref())
+        } else {
+            0.0
+        }
+    }
+
+    /// The (snapped) time under column `local_col`.
+    fn snapped_time_at_col(&self, local_col: f32) -> f64 {
+        self.snap(self.time_at_col(local_col))
     }
 
     fn content_rect(&self) -> Rect {
@@ -1482,7 +1516,7 @@ impl WaveformView {
             {
                 Some(map_value(vec![
                     ("kind", keyword(":add-slice")),
-                    ("time", Value::Number(time)),
+                    ("time", Value::Number(self.snap(time))),
                 ]))
             }
             // In slice mode the body is a slice picker, not a range selector,
@@ -1507,7 +1541,7 @@ impl WaveformView {
             {
                 Some(action_map(vec![
                     ("type", keyword(":add-slice")),
-                    ("time", Value::Number(time)),
+                    ("time", Value::Number(self.snap(time))),
                 ]))
             }
             HitRegion::Content { time } if self.slice_select => self
@@ -1516,12 +1550,12 @@ impl WaveformView {
                 .or_else(|| {
                     Some(action_map(vec![
                         ("type", keyword(":set-cursor")),
-                        ("time", Value::Number(time)),
+                        ("time", Value::Number(self.snap(time))),
                     ]))
                 }),
             HitRegion::Header | HitRegion::Content { .. } => Some(action_map(vec![
                 ("type", keyword(":set-cursor")),
-                ("time", Value::Number(self.time_at_col(local_col))),
+                ("time", Value::Number(self.snapped_time_at_col(local_col))),
             ])),
             HitRegion::StartMarker => Some(action_map(vec![
                 ("type", keyword(":begin-marker-drag")),
@@ -1565,8 +1599,8 @@ impl WaveformView {
         let gesture = get_map(gesture?)?;
         match gesture.get("kind") {
             Some(Value::Keyword(kind)) if kind == "select-range" => {
-                let start = as_number(gesture.get("time")?)?;
-                let end = self.time_at_col(local_col);
+                let start = self.snap(as_number(gesture.get("time")?)?);
+                let end = self.snapped_time_at_col(local_col);
                 // Bar mode: the body selects a range; only the bar moves the
                 // markers.
                 let action = if self.bar_markers { ":set-range" } else { ":set-selection" };
@@ -1579,7 +1613,8 @@ impl WaveformView {
             Some(Value::Keyword(kind)) if kind == "drag-start-marker" => {
                 let (_, end) = self.selection_range()?;
                 let offset = gesture.get("offset").and_then(as_number).unwrap_or(0.0);
-                let start = (self.time_at_col(local_col) - offset).clamp(0.0, end);
+                let start = self.snap(self.time_at_col(local_col) - offset)
+                    .clamp(0.0, (end - self.min_span()).max(0.0));
                 Some(action_map(vec![
                     ("type", keyword(":set-selection")),
                     ("start", Value::Number(start)),
@@ -1589,7 +1624,7 @@ impl WaveformView {
             Some(Value::Keyword(kind)) if kind == "drag-end-marker" => {
                 let (start, _) = self.selection_range()?;
                 let offset = gesture.get("offset").and_then(as_number).unwrap_or(0.0);
-                let end = (self.time_at_col(local_col) - offset).max(start);
+                let end = self.snap(self.time_at_col(local_col) - offset).max(start + self.min_span());
                 Some(action_map(vec![
                     ("type", keyword(":set-selection")),
                     ("start", Value::Number(start)),
@@ -1605,7 +1640,7 @@ impl WaveformView {
                     .as_ref()
                     .map(|buffer| buffer.sample.duration_seconds)
                     .unwrap_or(f64::INFINITY);
-                let start = (self.time_at_col(local_col) - offset).clamp(0.0, (limit - length).max(0.0));
+                let start = self.snap(self.time_at_col(local_col) - offset).clamp(0.0, (limit - length).max(0.0));
                 Some(action_map(vec![
                     ("type", keyword(":set-selection")),
                     ("start", Value::Number(start)),
@@ -1614,7 +1649,7 @@ impl WaveformView {
             }
             Some(Value::Keyword(kind)) if kind == "scrub" => Some(action_map(vec![
                 ("type", keyword(":set-cursor")),
-                ("time", Value::Number(self.time_at_col(local_col))),
+                ("time", Value::Number(self.snapped_time_at_col(local_col))),
             ])),
             Some(Value::Keyword(kind)) if kind == "drag-slice" => {
                 let index = as_number(gesture.get("index")?)?;
@@ -1622,7 +1657,7 @@ impl WaveformView {
                 Some(action_map(vec![
                     ("type", keyword(":move-slice")),
                     ("index", Value::Number(index)),
-                    ("time", Value::Number((self.time_at_col(local_col) - offset).max(0.0))),
+                    ("time", Value::Number(self.snap(self.time_at_col(local_col) - offset).max(0.0))),
                 ]))
             }
             _ => None,
@@ -1638,8 +1673,8 @@ impl WaveformView {
         let gesture = get_map(gesture?)?;
         match gesture.get("kind") {
             Some(Value::Keyword(kind)) if kind == "select-range" && self.bar_markers => {
-                let start = as_number(gesture.get("time")?)?;
-                let end = self.time_at_col(local_col);
+                let start = self.snap(as_number(gesture.get("time")?)?);
+                let end = self.snapped_time_at_col(local_col);
                 Some(action_map(vec![
                     ("type", keyword(":end-range")),
                     ("start", Value::Number(start.min(end))),
@@ -2134,6 +2169,55 @@ mod tests {
             map.get("type").map(|value| value.borrow().clone()),
             Some(Value::Keyword("set-selection".to_string()))
         );
+    }
+
+    /// `:snap-to-grid` lands a range drag on the tempo grid, counted from
+    /// the ruler's origin; without it the drag stays where the pointer is.
+    #[test]
+    fn snap_to_grid_lands_drags_on_the_tempo_grid() {
+        let view = |snap: bool| {
+            let props = HashMap::from([
+                ("buffer".to_string(), sample_buffer_value()),
+                ("view-start".to_string(), number_value(0.0)),
+                ("view-duration".to_string(), number_value(0.5)),
+                ("snap-to-grid".to_string(), Value::Bool(snap)),
+                ("grid-subdivide".to_string(), number_value(2.0)),
+                (
+                    "time-ruler".to_string(),
+                    map_value_raw(vec![
+                        ("mode", keyword_value("tempo")),
+                        ("bpm", number_value(120.0)),
+                        ("origin", number_value(0.03)),
+                    ]),
+                ),
+            ]);
+            WaveformView::from_props(&props, Rect { row: 0.0, col: 0.0, width: 64.0, height: 8.0 })
+        };
+        let range = |view: &WaveformView| {
+            let gesture = view.begin_gesture(7.3, 2.0, KeyModifiers::NONE).expect("gesture");
+            let Value::Map(map) = view.handle_pointer_drag(41.7, 2.0, Some(&gesture)).expect("action")
+            else {
+                panic!("expected action map");
+            };
+            let num = |key: &str| match map.get(key).map(|v| v.borrow().clone()) {
+                Some(Value::Number(n)) => n,
+                other => panic!("{key}: {other:?}"),
+            };
+            (num("start"), num("end"))
+        };
+        let snapped = view(true);
+        let step = snapped.time_viewport().grid_step(snapped.time_ruler.as_ref());
+        // 64 cells over 0.5 s would draw 1/64ths subdivided; a tempo grid
+        // stops at sixteenths (0.125 s at 120 BPM).
+        assert!((step - 0.125).abs() < 1e-9, "never finer than sixteenths: {step}");
+        let (start, end) = range(&snapped);
+        for t in [start, end] {
+            let steps = (t - 0.03) / step;
+            assert!((steps - steps.round()).abs() < 1e-9, "{t} is off the grid {step}");
+        }
+        let (free_start, _) = range(&view(false));
+        let steps = (free_start - 0.03) / step;
+        assert!((steps - steps.round()).abs() > 1e-6, "unsnapped stays free");
     }
 
     /// A deactivated marker is still drawn and still editable, but the chop
