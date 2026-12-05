@@ -1129,7 +1129,7 @@
       ;; One scroll group: the audio tracks' slot lists scroll together, a
       ;; row per scene across the mixer, as Ableton's session columns do.
       (scroll :key (str "audio-clip-slots-" t.index) :scroll-group "mixer-audio-clip-slots"
-        :edge-fade false
+        :edge-fade false :scrollbar :auto
         (v-stack :gap (* 0.07 k) :width :fill :height :fill
           (each rows |row|
             (let ((clip (first (filter |c| (= (get c :scene) row) clips))))

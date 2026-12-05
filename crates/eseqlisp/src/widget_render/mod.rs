@@ -1819,6 +1819,12 @@ fn widget_primitive_cache_key(node: &LayoutNode, viewport: WidgetViewport) -> Op
             .to_bits()
             .hash(&mut hasher);
     }
+    if node.widget_type == "scroll" {
+        // An `:auto` scrollbar's fade, likewise.
+        scroll::scrollbar_paint_opacity(node, viewport.time_seconds)
+            .to_bits()
+            .hash(&mut hasher);
+    }
     theme::generation().hash(&mut hasher);
     // Any cacheable widget can paint with a defwidget defined or redefined
     // after its first paint: `knob-face`, `bezel-face`, a `:face` prop, an

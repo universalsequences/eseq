@@ -198,6 +198,55 @@ thread_local! {
     static SCROLL_GROUP_MEMBERS: RefCell<HashMap<String, Vec<u64>>> = RefCell::new(HashMap::new());
 }
 
+thread_local! {
+    // When each scroll (state key) last moved by a gesture, its group's
+    // included, on the SDF clock: `:scrollbar :auto` shows the bar until
+    // `:scrollbar-linger` seconds past it, then fades it out.
+    static LAST_SCROLLED_AT: RefCell<HashMap<u64, f32>> = RefCell::new(HashMap::new());
+}
+
+/// How long an `:auto` scrollbar takes to fade out once its linger is up.
+const SCROLLBAR_FADE_SECONDS: f32 = 0.3;
+const DEFAULT_SCROLLBAR_LINGER_SECONDS: f32 = 0.8;
+
+fn note_scrolled(key: u64) {
+    let now = super::sdf_widget::current_sdf_time_fallback_seconds();
+    LAST_SCROLLED_AT.with(|at| at.borrow_mut().insert(key, now));
+}
+
+fn scrollbar_autohides(node: &LayoutNode) -> bool {
+    matches!(node.props.get("scrollbar"), Some(Value::Keyword(mode) | Value::String(mode)) if mode == "auto")
+}
+
+fn scrollbar_linger(node: &LayoutNode) -> f32 {
+    match node.props.get("scrollbar-linger") {
+        Some(Value::Number(seconds)) => (*seconds as f32).max(0.0),
+        _ => DEFAULT_SCROLLBAR_LINGER_SECONDS,
+    }
+}
+
+/// The scrollbar's opacity at `now`: 1 unless `:scrollbar :auto`, which
+/// shows it only from a scroll until its linger is up, then fades it.
+fn scrollbar_opacity(node: &LayoutNode, now: f32) -> f32 {
+    if !scrollbar_autohides(node) {
+        return 1.0;
+    }
+    let Some(at) = LAST_SCROLLED_AT.with(|last| last.borrow().get(&scroll_state_key(node)).copied()) else {
+        return 0.0;
+    };
+    let past_linger = (now - at).max(0.0) - scrollbar_linger(node);
+    if past_linger <= 0.0 {
+        1.0
+    } else {
+        (1.0 - past_linger / SCROLLBAR_FADE_SECONDS).clamp(0.0, 1.0)
+    }
+}
+
+/// `scrollbar_opacity` for the primitive cache key.
+pub(crate) fn scrollbar_paint_opacity(node: &LayoutNode, now: f32) -> f32 {
+    scrollbar_opacity(node, now)
+}
+
 fn group_name(value: Option<&Value>) -> Option<String> {
     match value {
         Some(Value::String(name) | Value::Keyword(name)) if !name.is_empty() => Some(name.clone()),
@@ -244,6 +293,7 @@ fn follow_scroll_group(key: u64, offset_y: f32) {
         .filter(|member| *member != key)
         .collect();
     for member in others {
+        note_scrolled(member);
         let mut state = get_scroll_state(member);
         state.offset_y = offset_y;
         clamp_offset(&mut state);
@@ -466,6 +516,8 @@ it, into :edge-fade-color (default: the :background-color of the scroll or of wh
 it holds, else the buffer's); :edge-fade false turns that off. Give the scroll a :key so its position survives rebuilds. \
 Scrolls sharing a :scroll-group name scroll together: one scrolled moves the others to \
 the same offset (each clamped to its own content), and one joining takes theirs. \
+:scrollbar :auto hides the scrollbar until the scroll moves, then shows it for \
+:scrollbar-linger seconds (default 0.8) and fades it out. \
 Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stack \
 (each lines |l i| (label l :key (str \"line-\" i)))))"
     }
@@ -481,6 +533,8 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
             "edge-fade",
             "edge-fade-color",
             "scroll-group",
+            "scrollbar",
+            "scrollbar-linger",
         ]
     }
 
@@ -602,6 +656,19 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
         true
     }
 
+    /// An `:auto` scrollbar animates its fade-out after a scroll.
+    fn wants_animation_frames(&self, node: &LayoutNode) -> bool {
+        scrollbar_autohides(node) && {
+            let now = super::sdf_widget::current_sdf_time_fallback_seconds();
+            let opacity = scrollbar_opacity(node, now);
+            opacity > 0.0
+        }
+    }
+
+    fn animation_frame_policy(&self) -> super::AnimationFramePolicy {
+        super::AnimationFramePolicy::RuntimeState
+    }
+
     fn scroll_gesture_event(
         &self,
         node: &LayoutNode,
@@ -644,6 +711,7 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
         register_scroll_group(key, group_name(node.props.get("scroll-group")));
         let offset_y = state.offset_y;
         set_scroll_state(key, state);
+        note_scrolled(key);
         follow_scroll_group(key, offset_y);
 
         // Return Custom(Nil) to trigger a redraw without invoking a Lisp callback
@@ -690,6 +758,7 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
         let scroll_ratio = state.offset_y / max_scroll;
         let thumb_ratio = (viewport_height / content_height).clamp(0.05, 1.0);
 
+        let opacity = scrollbar_opacity(node, viewport.time_seconds);
         let mut primitives = Vec::new();
         if super::get_bool_prop(&node.props, "edge-fade", true) {
             let view = pixel_snapped_rows(Rect { height: viewport_height, ..node.rect }, viewport.cell_h);
@@ -701,6 +770,9 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
             if let Some(mesh) = mesh {
                 primitives.push(GpuPrimitive::ForegroundMesh(mesh));
             }
+        }
+        if opacity <= 0.0 {
+            return primitives;
         }
         primitives.push(GpuPrimitive::WidgetInstance {
             widget_type: widget_type.to_string(),
@@ -716,9 +788,9 @@ Example: (scroll :key \"log\" :width :fill :flex 1 :stick-to-bottom true (v-stac
                 uniform_c: [0.0; 4],
                 uniform_d: [0.0; 4],
                 // color_a = thumb color (semi-transparent white)
-                color_a: [1.0, 1.0, 1.0, 0.35],
+                color_a: [1.0, 1.0, 1.0, 0.35 * opacity],
                 // color_b = track color
-                color_b: [1.0, 1.0, 1.0, 0.06],
+                color_b: [1.0, 1.0, 1.0, 0.06 * opacity],
                 color_c: [0.0, 0.0, 1.0, 1.0], // full UV bounds
                 color_d: [0.0; 4],
                 corner_radius: 1.0,
@@ -853,6 +925,66 @@ mod edge_fade_tests {
             without_fade.iter().any(|p| matches!(p, GpuPrimitive::WidgetInstance { .. })),
             ":edge-fade false should still emit the scrollbar"
         );
+    }
+
+    #[test]
+    fn an_auto_scrollbar_shows_on_scroll_lingers_then_fades_out() {
+        use super::super::WidgetDefinition;
+        let tree = crate::widgets::build_widget(
+            "scroll",
+            vec![
+                Value::Keyword("__stable-widget-id".to_string()),
+                Value::Number(910_101.0),
+                Value::Keyword("scrollbar".to_string()),
+                Value::Keyword("auto".to_string()),
+                Value::Keyword("width".to_string()),
+                Value::Number(30.0),
+                Value::Keyword("height".to_string()),
+                Value::Number(20.0),
+                crate::widgets::build_widget(
+                    "box",
+                    vec![
+                        Value::Keyword("width".to_string()),
+                        Value::Number(30.0),
+                        Value::Keyword("height".to_string()),
+                        Value::Number(60.0),
+                    ],
+                ),
+            ],
+        );
+        let node = crate::layout::LayoutEngine::new(80, 30, 1.0).layout(&tree).expect("scroll layout");
+        sync_node_state(&node);
+        let at = |time_seconds: f32| WidgetViewport {
+            vp_w: 800.0,
+            vp_h: 600.0,
+            cell_w: 10.0,
+            cell_h: 20.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            overlay_viewport_bottom: 30.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            inherited_hover: false,
+            time_seconds,
+        };
+        let thumb_alpha = |time: f32| {
+            SCROLL_WIDGET.build_primitives("scroll", &node, at(time)).iter().find_map(|p| match p {
+                GpuPrimitive::WidgetInstance { instance, .. } => Some(instance.color_a[3]),
+                _ => None,
+            })
+        };
+        let now = super::super::sdf_widget::current_sdf_time_fallback_seconds();
+        assert_eq!(thumb_alpha(now), None, "hidden before any scroll");
+        assert!(!ScrollWidget.wants_animation_frames(&node));
+
+        ScrollWidget.scroll_gesture_event(&node, 0.0, 0.0, 0.0, -40.0).expect("scrolled");
+        let t0 = super::super::sdf_widget::current_sdf_time_fallback_seconds();
+        assert_eq!(thumb_alpha(t0), Some(0.35), "shown while scrolling");
+        assert!(ScrollWidget.wants_animation_frames(&node), "frames until it has faded");
+        assert_eq!(thumb_alpha(t0 + 0.7), Some(0.35), "it lingers");
+        let fading = thumb_alpha(t0 + 0.8 + 0.15).expect("fading");
+        assert!(fading > 0.1 && fading < 0.25, "half way through its fade: {fading}");
+        assert_eq!(thumb_alpha(t0 + 1.2), None, "gone after the fade");
     }
 }
 
