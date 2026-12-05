@@ -61,6 +61,7 @@ pub(crate) mod output_lanes;
 pub(crate) mod silence;
 #[allow(dead_code)]
 pub(crate) mod tape;
+pub(crate) mod utility;
 
 mod step_lock_rows;
 pub use step_lock_rows::StepLockRows;
@@ -2532,7 +2533,8 @@ mod tests {
                 "Slowdown",
                 "Space Echo",
                 "Str8 Delay",
-                "Tape"
+                "Tape",
+                "Utility"
             ]
         );
         // Retired built-ins are absent from every user-facing listing…
@@ -2557,7 +2559,8 @@ mod tests {
                 "Slowdown",
                 "Space Echo",
                 "Str8 Delay",
-                "Tape"
+                "Tape",
+                "Utility"
             ]
         );
         assert_eq!(
@@ -2583,7 +2586,8 @@ mod tests {
                 "Slowdown",
                 "Space Echo",
                 "Str8 Delay",
-                "Tape"
+                "Tape",
+                "Utility"
             ]
         );
         // …but still resolve and instantiate by name, so saved projects load.
@@ -3808,6 +3812,7 @@ impl EffectDescriptor {
             "Space Echo",
             "Str8 Delay",
             "Tape",
+            "Utility",
         ]
     }
 
@@ -3883,6 +3888,7 @@ impl EffectDescriptor {
             "Band Analyzer" => Some(Self::builtin_band_analyzer()),
             "Tape" => Some(Self::builtin_tape()),
             "Filterbank" => Some(Self::builtin_filterbank()),
+            "Utility" => Some(Self::builtin_utility()),
             _ => None,
         }
     }
@@ -9031,6 +9037,63 @@ impl EffectDescriptor {
                     ui_metadata: None,
                 },
                 Self::enabled_param(crate::effects::limiter::LIMITER_PARAM_ENABLED as u32, 1.0),
+            ],
+        })
+    }
+
+    /// Gain/trim/pan/width/phase/mute insert (spores-spec §8.1). `gain` is
+    /// the click-free macro target, `trim` the loudness match.
+    pub fn builtin_utility() -> Self {
+        use crate::effects::utility as u;
+        fn param(
+            name: &str,
+            min: f32,
+            max: f32,
+            default: f32,
+            kind: ParamKind,
+            node_param_idx: u64,
+            percent_ratio: bool,
+        ) -> ParamDescriptor {
+            ParamDescriptor {
+                name: name.to_string(),
+                min,
+                max,
+                default,
+                kind,
+                scaling: ParamScaling::Linear,
+                node_param_idx: node_param_idx as u32,
+                node_param_span: 1,
+                percent_ratio,
+                host_control: None,
+                ui_metadata: None,
+            }
+        }
+        let db = || ParamKind::Continuous { unit: Some("dB".to_string()) };
+        Self::new(EffectDescriptorData {
+            name: "Utility".to_string(),
+            input_channels: 2,
+            output_channels: 2,
+            instrument_modulators: Vec::new(),
+            declared_latency_samples: None,
+            instrument_modulation_targets: Vec::new(),
+            tensor_params: Vec::new(),
+            params: vec![
+                param("gain", u::GAIN_FLOOR_DB, u::GAIN_MAX_DB, 0.0, db(), u::UTILITY_PARAM_GAIN_DB, false),
+                param("trim", -u::TRIM_RANGE_DB, u::TRIM_RANGE_DB, 0.0, db(), u::UTILITY_PARAM_TRIM_DB, false),
+                param("pan", -1.0, 1.0, 0.0, ParamKind::Continuous { unit: None }, u::UTILITY_PARAM_PAN, false),
+                param(
+                    "width",
+                    0.0,
+                    u::WIDTH_MAX,
+                    1.0,
+                    ParamKind::Continuous { unit: Some("%".to_string()) },
+                    u::UTILITY_PARAM_WIDTH,
+                    true,
+                ),
+                param("invert L", 0.0, 1.0, 0.0, ParamKind::Boolean, u::UTILITY_PARAM_INVERT_L, false),
+                param("invert R", 0.0, 1.0, 0.0, ParamKind::Boolean, u::UTILITY_PARAM_INVERT_R, false),
+                param("mute", 0.0, 1.0, 0.0, ParamKind::Boolean, u::UTILITY_PARAM_MUTE, false),
+                Self::enabled_param(u::UTILITY_PARAM_ENABLED as u32, 1.0),
             ],
         })
     }

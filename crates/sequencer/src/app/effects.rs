@@ -1841,6 +1841,10 @@ impl App {
                 crate::effects::filterbank::filterbank_vtable(),
                 crate::effects::filterbank::FILTERBANK_STATE_SIZE * std::mem::size_of::<f32>(),
             ),
+            "Utility" => (
+                crate::effects::utility::utility_vtable(),
+                crate::effects::utility::UTILITY_STATE_SIZE * std::mem::size_of::<f32>(),
+            ),
             other => return Err(format!("Unknown built-in effect '{other}'")),
         };
         let name = CString::new(format!(
