@@ -425,8 +425,11 @@ draws only regions there.
 ### 9.3 Relation to rows, takes and scenes
 
 Audio lanes are **not** compiled into `ProjectSong` rows and have no
-`LaneSource`. Session playback ignores audio tracks in v1 (they play when
-the arrangement plays). Audio takes (phase 2) are a separate `AudioTakeId`
+`LaneSource`. Session playback ignores audio tracks' regions in v1 (they
+play when the arrangement plays). *Since 2026-12-05:* audio tracks have
+session **clips** of their own (docs/audio-session-clips-spec.md): the
+region player also plays the track's launched clip, ducking the regions
+while it sounds, and the mixer's cells on an audio track are its clips. Audio takes (phase 2) are a separate `AudioTakeId`
 space from note `TakeId`s.
 
 ### 9.4 Storage

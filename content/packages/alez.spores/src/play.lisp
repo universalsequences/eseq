@@ -8,11 +8,15 @@
 ;; which slot is selected, the base ↔ alt crossfade, each slot's section and
 ;; loop, warp, transpose, fader and quantize.
 ;;
-;; Playing is `sampler-retarget` (spec §5.3): a slot's tracks jump to a stem
-;; at a section's first downbeat and play on through the song, looping it,
-;; or loop just one section. The swap lands on the next bar (Quantize on) or
-;; the next beat. Gains go through the rig's gain macros, so the crossfade
-;; is a performance control rather than an undo entry.
+;; Playing is session audio clips (spec §5.3, docs/audio-session-clips-spec.md):
+;; each stem is a clip on its slot's audio track, and a slot's tracks launch
+;; it from a section's first downbeat, playing on through the song, looping
+;; it, or looping just one section. The launch lands on the next bar
+;; (Quantize on) or the next beat; stems launched together start on the same
+;; frame however long each takes to decode. A launch is the track's current
+;; clip across Stop: Play starts it from the top. Gains go through the rig's
+;; gain macros, so the crossfade is a performance control rather than an
+;; undo entry.
 ;;
 ;; A card in the session map:
 ;;   (dict :card :rhythm :options (…) :alt -1 :active :base :xfade 0
@@ -137,10 +141,24 @@
       (list 0 (if doc (/ (ss/num-or (get doc :duration-frames) 0) (sr-of doc)) 0))
       (list (first downs) (nth downs (- (len downs) 1))))))
 
-;; Retarget the slot's tracks to its option at its section (or loop).
-;; Quantize: the card's (bar) unless `q` overrides; :top lands at the top
-;; of this Play (beat 0), so slots started together play together however
-;; long their stems take to load.
+;; What each track was last launched with, ((track-index args token) …): a
+;; launch identical to the track's latest is skipped (a relaunch would
+;; restart it). Anything launched on the track since (a mixer stop, a
+;; deleted clip, a project load) moves its :requested token, so the memo
+;; only holds while its own launch is the track's latest.
+(def launched (list))
+
+(def launch-current? (ti args)
+  (let ((hit (first (filter |p| (= (first p) ti) launched)))
+        (st (audio-clip-status ti)))
+    (and hit (= (nth hit 1) args) (= (nth hit 2) st.requested))))
+
+(def remember-launch! (ti args token)
+  (set! launched (cons (list ti args token) (filter |p| (not (= (first p) ti)) launched))))
+
+;; Launch the slot's tracks' clips of its option at its section (or loop).
+;; Quantize: the card's (bar) unless `q` overrides. Stopped, the launch is
+;; current for the next Play, which starts it from the top.
 (def play-slot! (self c slot q)
   (let ((o (slot-option c slot))
         (song (slot-song self c slot))
@@ -153,19 +171,22 @@
         (loop-start (if lp (nth lp 0) (nth span 0)))
         (loop-len (if lp (nth lp 1) (- (nth span 1) (nth span 0))))
         (bpm (if song (* song.bpm (ss/warp-ratio c.warp)) 120))
-        (quant (cond ((= q :top) :now) (q q) (c.quantize :bar) (else :beat))))
-    (when (and o song transport.playing (> loop-len 0))
+        (quant (cond (q q) (c.quantize :bar) (else :beat))))
+    (when (and o song (> loop-len 0))
       (for-each |k| (let ((ti (rig/slot-track c.card slot k))
                           (t (rig/rig-track self ti))
                           (hash (if (< k (len o.stems)) (nth o.stems k) nil)))
                       (when (and t hash)
-                        (sampler-retarget t.index :sample hash
-                          :start (round (* start-s sr))
-                          :loop (list (round (* loop-start sr)) (round (* loop-len sr)))
-                          :anchor (round (* (nth span 0) sr))
-                          :sample-bpm bpm
-                          :quantize quant
-                          :from-beat (if (= q :top) 0 nil))))
+                        (let ((clip (audio-clip-ensure t.index hash))
+                              (start (round (* start-s sr)))
+                              (lo (round (* loop-start sr)))
+                              (hi (round (* (+ loop-start loop-len) sr)))
+                              (anchor (round (* (nth span 0) sr)))
+                              (args (list clip start lo hi anchor bpm)))
+                          (when (not (launch-current? t.index args))
+                            (remember-launch! t.index args
+                              (audio-clip-launch t.index clip :start start :loop (list lo hi)
+                                :anchor anchor :sample-bpm bpm :quantize quant))))))
                 (if (= c.card :rhythm) (list 0 1) (list 0))))))
 
 ;; The speed (pitch) each slot's tracks play at: the card's transpose plus,
@@ -179,11 +200,10 @@
 (def tape-of (self) (let ((t (get (session-of self) :tape))) (if (number? t) t 0)))
 
 (def apply-pitch! (self c)
-  (for-each |slot| (let ((speed (pow 2 (/ (+ (slot-semitones self c slot)
-                                             (/ (ss/tape-speed-detune (tape-of self)) 100))
-                                          12))))
+  (for-each |slot| (let ((st (+ (slot-semitones self c slot)
+                                (/ (ss/tape-speed-detune (tape-of self)) 100))))
                      (for-each |k| (let ((t (rig/rig-track self (rig/slot-track c.card slot k))))
-                                     (when t (rig/set-param-live! (first t.devices) "speed" speed)))
+                                     (when t (audio-track-pitch! t.index st)))
                                (if (= c.card :rhythm) (list 0 1) (list 0))))
             (list :base :alt)))
 
@@ -209,13 +229,14 @@
       (play-slot! self c :base q)
       (play-slot! self c :alt q)))
 
-;; Every slot from its section at the top: the transport just started.
+;; Every slot's gains, pitch and launch (an unchanged launch is kept: Play
+;; starts each track's current clip from the top by itself).
 (def start-all! (self)
   (for-each |card| (let ((c (card-of self card)))
                      (do (apply-gains! self c)
                          (apply-pitch! self c)
-                         (play-slot! self c :base :top)
-                         (play-slot! self c :alt :top)))
+                         (play-slot! self c :base nil)
+                         (play-slot! self c :alt nil)))
             ss/cards))
 
 ;; ── Songs ─────────────────────────────────────────────────────────────────
@@ -437,34 +458,27 @@
 
 ;; ── Where each slot is ────────────────────────────────────────────────────
 
-;; Seconds into the slot's song now, from the beat its last retarget
-;; sounded at (sampler-retarget-status) and the transport's position; nil
-;; when unknown. Display only: the audio thread owns the real position.
+;; Seconds into the slot's song now: the source frame its track's clip
+;; plays (audio-clip-status :position), nil while it plays nothing. Display
+;; only: the audio thread owns the real position.
 (def slot-position (self c slot)
   (let ((song (slot-song self c slot))
         (t (rig/rig-track self (rig/slot-track c.card slot 0)))
-        (st (if t (sampler-retarget-status t.index) nil))
-        (sec (slot-section self c slot))
-        (doc (if song (song-doc song.hash) nil))
-        (span (song-span doc))
-        (lp (get c (slot-loop-key slot))))
-    (if (or (= song nil) (= st nil) (not transport.playing) (<= st.applied 0))
+        (st (if t (audio-clip-status t.index) nil)))
+    (if (or (= song nil) (= st nil) (= st.clip nil) (<= st.sample-rate 0))
       nil
-      (let ((beats (- (/ transport.position 4) st.applied-beat))
-            (secs (* (max 0 beats) (/ 60 song.bpm) (/ 2 c.warp)))
-            (from (cond (lp (nth lp 0)) (sec sec.downbeat) (else (nth span 0))))
-            (lo (if lp (nth lp 0) (nth span 0)))
-            (len (if lp (nth lp 1) (- (nth span 1) (nth span 0)))))
-        (if (<= len 0)
-          from
-          (+ lo (mod (+ (- from lo) secs) len)))))))
+      (/ st.position st.sample-rate))))
 
 (def playing-section (self c slot)
   (let ((t (slot-position self c slot)))
     (if (= t nil) (slot-section self c slot) (ss/section-at (slot-sections self c slot) t))))
 
-;; Transport edges: Play starts every slot from its section, in time.
+;; Transport edges: Play starts every track's current clip from the top on
+;; its own; the edge only brings gains and pitch up to date.
 (def on-play-edge! (self playing)
-  (when playing (start-all! self)))
+  (when playing
+    (for-each |card| (let ((c (card-of self card)))
+                       (do (apply-gains! self c) (apply-pitch! self c)))
+              ss/cards)))
 
 (def tick-sections! (self) nil)

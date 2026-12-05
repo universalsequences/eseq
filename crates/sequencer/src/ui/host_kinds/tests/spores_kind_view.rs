@@ -1,5 +1,5 @@
 //! The Spores kind (`content/packages/alez.spores`, docs/spores-spec.md §8):
-//! creating the instance builds its rig (eight owned sampler tracks with a
+//! creating the instance builds its rig (eight owned audio tracks with a
 //! Utility insert each, grouped Rhythm / Vocals / Instrumental with their bus
 //! chains, four quadrant macros and eight gain macros, all mapped), and the
 //! singleton tab lays out the orb over three stem cards.
@@ -72,7 +72,8 @@ fn creating_spores_builds_its_rig_of_grouped_tracks_bus_chains_and_mapped_macros
     assert!(built, "rig never finished: {report}");
     assert_eq!(h.app.tracks.len(), tracks_before + 8, "{report}");
 
-    // Every rig track: sampler + Utility, named and grouped by card.
+    // Every rig track: an audio track with a Utility insert, named and
+    // grouped by card.
     let names = eval_str(
         &mut h,
         &format!(
@@ -204,7 +205,7 @@ fn the_keymap_presses_cards_and_the_orb_drives_the_quadrant_macros_with_their_cu
 
 /// Two analysed songs stand in for the library: "aaa" (120 BPM, C major)
 /// and "bbb" (60 BPM, D major: folds to 120, two semitones down to match).
-/// Every retarget is recorded instead of reaching the audio thread.
+/// Every clip launch is recorded instead of reaching the audio thread.
 fn stub_library(h: &mut Harness) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
     let doc = |key: &str| {
         format!(
@@ -223,6 +224,7 @@ fn stub_library(h: &mut Harness) -> std::rc::Rc<std::cell::RefCell<Vec<String>>>
     };
     let stems_a = h.eval(&stems("aaa"));
     let stems_b = h.eval(&stems("bbb"));
+    let state = h.shared.state.clone();
     let runtime = h.editor.runtime_mut();
     runtime.register_native("song-analysis", move |args, _ctx| {
         Ok(match args.first() {
@@ -241,11 +243,39 @@ fn stub_library(h: &mut Harness) -> std::rc::Rc<std::cell::RefCell<Vec<String>>>
     runtime.register_native("seq-sample-waveform", |_args, _ctx| Ok(Value::Bool(false)));
     let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let log = calls.clone();
-    runtime.register_native("sampler-retarget", move |args, _ctx| {
+    // A recorded launch is still requested on the board, as the real one is
+    // (Spores keeps a launch while it is the track's latest request).
+    runtime.register_native("audio-clip-launch", move |args, _ctx| {
         log.borrow_mut().push(format!("{args:?}"));
-        Ok(Value::Number(1.0))
+        let board = &state.audio_player_slots().board;
+        let token = board.next_token();
+        if let Some(Value::Number(track)) = args.first() {
+            board.note_requested(*track as usize, token);
+        }
+        Ok(Value::Number(token as f64))
     });
     calls
+}
+
+/// The clip source of the clip a recorded launch names (its second arg).
+fn launched_source(h: &Harness, call: &str) -> String {
+    let id: u64 = call
+        .split(", ")
+        .nth(1)
+        .and_then(|n| n.parse::<f64>().ok())
+        .unwrap_or_else(|| panic!("a clip id in {call}")) as u64;
+    let board = &h.app.state.audio_player_slots().board;
+    (0..h.app.tracks.len())
+        .flat_map(|t| board.clips(t))
+        .find(|entry| entry.id == id)
+        .map(|entry| entry.source)
+        .unwrap_or_default()
+}
+
+/// Track `k` of the rig's live pitch offset, semitones.
+fn rig_pitch(h: &mut Harness, id: u64, k: usize) -> f32 {
+    let index = eval_str(h, &format!("(let ((t (alez.spores.rig/rig-track (instance-ref {id}) {k}))) (str t.index))"));
+    h.app.state.audio_player_slots().board.pitch(index.parse().unwrap())
 }
 
 fn gain_db(h: &Harness, id: u64, k: usize) -> f32 {
@@ -272,14 +302,21 @@ fn songs_give_cards_options_and_a_swap_crossfades_to_the_matched_alt_stem() {
     assert_eq!(options, "((0 (\"aaa-v\")) (1 (\"bbb-v\"))) bpm (120 120)");
     assert_eq!(eval_str(&mut h, "(let ((tr eseq.kinds/transport)) (str tr.bpm))"), "120", "the base song sets the tempo");
 
-    // Start: every slot retargets from its section.
+    // Adding the songs launched every base slot's stems already (stopped,
+    // they wait for Play); no alt is chosen yet.
+    let added = calls.borrow().clone();
+    let sources: Vec<String> = added.iter().map(|c| launched_source(&h, c)).collect();
+    assert!(sources.iter().any(|s| s == "aaa-v"), "{sources:?} from {added:?}");
+    assert!(!sources.iter().any(|s| s.starts_with("bbb")), "no alt chosen yet: {sources:?}");
+    // Play starts those clips from the top on its own: no relaunch.
+    calls.borrow_mut().clear();
     h.eval("(seq-set-playing true)");
     render(&mut h);
-    calls.borrow_mut().clear();
     run_until(&mut h, 3, |_| false);
-    let started = calls.borrow().clone();
-    assert!(started.iter().any(|c| c.contains("aaa-v")), "{started:?}");
-    assert!(!started.iter().any(|c| c.contains("bbb")), "no alt chosen yet: {started:?}");
+    assert!(calls.borrow().is_empty(), "Play relaunches nothing: {:?}", calls.borrow());
+    // Nor does refreshing a card whose launches are unchanged.
+    h.eval(&format!("(alez.spores.play/start-all! (instance-ref {id}))"));
+    assert!(calls.borrow().is_empty(), "identical launches are skipped: {:?}", calls.borrow());
 
     // Option 2 on the vocals card: the alt slot (Vocals B) takes Song B's
     // vocals at its loudest section (chorus, 20 s → downbeat 20) on the bar.
@@ -287,7 +324,7 @@ fn songs_give_cards_options_and_a_swap_crossfades_to_the_matched_alt_stem() {
     h.eval(&format!("(alez.spores.play/choose-option! (instance-ref {id}) :vocals 1)"));
     render(&mut h);
     let swap = calls.borrow().clone();
-    let alt = swap.iter().find(|c| c.contains("bbb-v")).unwrap_or_else(|| panic!("{swap:?}"));
+    let alt = swap.iter().find(|c| launched_source(&h, c) == "bbb-v").unwrap_or_else(|| panic!("{swap:?}"));
     assert!(alt.contains(":start, 20000,"), "starts at the chorus downbeat: {alt}");
     assert!(alt.contains(":quantize, :bar"), "quantized to the bar: {alt}");
     // Vocals A (track 4) silent, Vocals B (5) at 1.02 × the LUFS trim
@@ -297,11 +334,7 @@ fn songs_give_cards_options_and_a_swap_crossfades_to_the_matched_alt_stem() {
     assert!((gain_db(&h, id, 5) - expected).abs() < 0.05, "{} vs {expected}", gain_db(&h, id, 5));
 
     // Song B is two semitones above C: its stems play two semitones down.
-    let speed = eval_str(
-        &mut h,
-        &format!("(let ((t (alez.spores.rig/rig-track (instance-ref {id}) 5)) (d (first t.devices)) (p (eseq.kinds/device-param d \"speed\"))) (str p.base))"),
-    );
-    assert!(speed.starts_with("0.89"), "{speed}");
+    assert_eq!(rig_pitch(&mut h, id, 5), -2.0);
 
     // A song dropped on the synths card cuts that card to it.
     h.eval(&format!(
@@ -335,11 +368,7 @@ fn tape_speed_moves_the_tempo_without_an_undo_entry_per_slider_step() {
     assert_eq!(eval_str(&mut h, "(let ((tr eseq.kinds/transport)) (str tr.bpm))"), "40");
     // The tempo and the stems' detune are performance values.
     assert_eq!(h.app.history.undo_len(), undo, "a tape stop is no edit");
-    let speed = eval_str(
-        &mut h,
-        &format!("(let ((t (alez.spores.rig/rig-track (instance-ref {id}) 0)) (p (eseq.kinds/device-param (first t.devices) \"speed\"))) (str p.base))"),
-    );
-    assert!(speed.starts_with("0.31"), "-2000 cents: {speed}");
+    assert_eq!(rig_pitch(&mut h, id, 0), -20.0, "-2000 cents");
     h.eval(&format!("(alez.spores.play/set-tape-speed! (instance-ref {id}) 0)"));
     render(&mut h);
     assert_eq!(eval_str(&mut h, "(let ((tr eseq.kinds/transport)) (str tr.bpm))"), "120");

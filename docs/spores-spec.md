@@ -424,24 +424,54 @@ Per Spores session (created by the `alez.spores` kind, ids stored in its
 
 | Card | Tracks | Bus |
 | --- | --- | --- |
-| Rhythm | base: drums + bass, alt: drums + bass (4 sampler tracks, switched in pairs) | Rhythm bus |
+| Rhythm | base: drums + bass, alt: drums + bass (4 audio tracks, switched in pairs) | Rhythm bus |
 | Vocals | base, alt (2) | Vocals bus |
 | Synths | base, alt (2) | Instrumental bus |
 
 Plus a master chain (compressor −3.6 dB 5.3:1), buses as §1.6 with eseq
 effects (§7.3), and the four quadrant macros mapped as §7.3.
 
+*As built (2026-12-05, eseq-asc.6):* the rig's tracks are **audio tracks**
+(`instance-add-owned-track :type "audio"`), each with a Utility insert, and
+every stem is a session audio clip on its track
+(docs/audio-session-clips-spec.md). Spores has no private audio engine.
+
 ### 5.2 Warp
 
-Sampler tracks in **Beats** mode, grid 1/16, fill = loop. This reproduces the
+Clips in **Beats** mode (the region player's Beats warp), fill = loop. This reproduces the
 old retrigger warp (§1.3) closely; Tones/Texture (eseq-y2cu.3) are not needed
 for parity and would be a deliberate sound change. `sample_bpm` comes from the
 analysis document. 1x/÷2/×2 and the ¼x…4x ladder multiply `sample_bpm`.
 Transpose is Beats-mode per-segment repitch, matching the old varispeed grains.
 
-### 5.3 Swaps, sections and loops — new core primitive
+### 5.3 Swaps, sections and loops
 
-The Beats timeline is integrated from note-on, so starting a stem at a section
+*As built (2026-12-05):* swaps, sections and loops are **session clip
+launches**, not `sampler-retarget`. A slot's track gets one clip per stem
+(`audio-clip-ensure`), launched with per-launch overrides:
+
+```
+(audio-clip-launch track clip :start <frames> :loop (<start> <end>)
+                   :anchor <frames> :sample-bpm <bpm> :quantize :bar)
+```
+
+The launch arms on the audio thread against the render timeline and fires on
+its bar's exact frame; a stem whose decode finishes after the bar joins where
+it would have been (its anchor stays on the bar), so the stems of one song
+launched together stay sample-locked. The swap crossfades (256 frames, equal
+power). A launch identical to the one playing is skipped (no restart,
+eseq-j4q6.39). A launch is the track's current clip across Stop: Play starts
+every current clip from the top on its own, so the play edge only refreshes
+gains and pitch; Stop ramps every clip out. Pitch is `audio-track-pitch!`
+(the card transpose + key match + tape detune, independent of tempo);
+playheads read `audio-clip-status :position`.
+
+`sampler-retarget` stays as a general tool for sampler tracks (it is
+documented and tested, and retargeting a sampler voice is still useful to
+instruments that play samples through the sampler's envelopes and
+modulation); Spores no longer uses it.
+
+*Original plan (superseded):* the Beats timeline is integrated from note-on, so starting a stem at a section
 is a retrigger with a start offset. Needed:
 
 ```

@@ -15,8 +15,8 @@
 ;;   Mix                 Compressor −3.6 dB 5.3:1 (zp-shield's master)
 ;;
 ;; "A" is a card's base slot (the base song's stem), "B" its alt slot (a stem
-;; from another song). Every track is a sampler in Beats warp with a Utility
-;; insert: Utility `gain` is driven by the track's own gain macro (the base ↔
+;; from another song). Every track is an audio track playing its stems as
+;; session clips (Beats warp) with a Utility insert: Utility `gain` is driven by the track's own gain macro (the base ↔
 ;; alt crossfade, which is a performance control and so never an undo
 ;; entry), `trim` holds the LUFS match, and the track fader stays the user's.
 ;;
@@ -105,12 +105,6 @@
 
 (def chain-of (card)
   (nth (first (filter |c| (= (first c) card) bus-chains)) 1))
-
-;; The sampler settings every rig track starts with: Beats warp on a 1/16
-;; grid, tails filled by looping (spec §5.2), the note looping its region.
-(def sampler-params
-  (list (list "warp" 1) (list "mode" 0) (list "preserve" 4) (list "fill" 1)
-        (list "loop" 2) (list "attack" 0) (list "release" 20)))
 
 ;; ── The quadrant macros (spec §1.4, §7.3) ─────────────────────────────────
 
@@ -236,7 +230,7 @@
 ;; :on-create: the tracks and the macros. Everything else waits for them.
 (def start! (self)
   (do
-    (host-command "instance-add-owned-track" (dict :id self.id :type "sampler" :count track-count))
+    (host-command "instance-add-owned-track" (dict :id self.id :type "audio" :count track-count))
     (for-each |n| (macro-ensure-owned (fx-macro-key self.id n) (str "Spores " (nth quadrant-names (- n 1)))
                                       self.id "")
               (list 1 2 3 4))
@@ -249,7 +243,7 @@
 (def tracks-ready? (self)
   (let ((ts (rig-tracks self)))
     (and (= (len ts) track-count)
-         (= (len (filter |t| (and t (> (len t.devices) 0)) ts)) track-count))))
+         (= (len (filter |t| t ts)) track-count))))
 
 (def grouped? (self)
   (and (rig-bus self :rhythm) (rig-bus self :vocals) (rig-bus self :synths)))
@@ -272,8 +266,7 @@
   (and (= (len (filter |n| (fx-macro self n) (list 1 2 3 4))) 4)
        (= (len (filter |k| (gain-macro self k) (range track-count))) track-count)))
 
-;; Stage 1 → 2: name the tracks, group each card, add the Utility inserts
-;; and set the samplers up.
+;; Stage 1 → 2: name the tracks, group each card, add the Utility inserts.
 (def group-and-insert! (self)
   (let ((ts (rig-tracks self)))
     (do
@@ -282,9 +275,7 @@
                             (host-command "rename-track" (dict :track t.index :name (nth r 3))))
                           (when (not (device-of t "Utility"))
                             (host-command "add-builtin-effect-to-track"
-                              (dict :track t.index :name "Utility")))
-                          (let ((s (first t.devices)))
-                            (for-each |p| (set-param! s (nth p 0) (nth p 1)) sampler-params))))
+                              (dict :track t.index :name "Utility")))))
                 (range track-count))
       (when (not (grouped? self))
         (for-each |card| (host-command "group-selected-tracks"

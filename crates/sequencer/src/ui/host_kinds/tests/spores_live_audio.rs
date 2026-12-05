@@ -1,8 +1,10 @@
 //! Spores with real stems through the real audio callback (eseq-j4q6.33).
 //!
-//! The kind tests stub the library and record retargets; this one plays a
-//! session: the production natives read a sample library of split songs,
-//! `sampler-retarget` decodes and lands real stems on the audio thread, and
+//! The kind tests stub the library and record clip launches; this one plays
+//! a session: the production natives read a sample library of split songs,
+//! each stem becomes a session audio clip on its rig track
+//! (docs/audio-session-clips-spec.md), decoded in the background and
+//! launched on the audio thread's bar boundaries, and
 //! a `HeadlessPump` runs the playback callback and the scheduler between UI
 //! frames, as the device stream would. Taps on the rig's tracks and group
 //! buses record what each one sends to the mix.
@@ -162,9 +164,9 @@ impl Live {
         &self.taps.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("tap {name}")).1.samples
     }
 
-    /// (applied, applied-beat) of track t's last retarget.
+    /// (applied, applied-beat) of track t's last clip launch.
     fn status(&mut self, track: usize) -> (f64, f64) {
-        let v = self.eval(&format!("(let ((st (sampler-retarget-status {track}))) (list st.applied st.applied-beat st.requested))"));
+        let v = self.eval(&format!("(let ((st (audio-clip-status {track}))) (list st.applied st.applied-beat st.requested))"));
         match v {
             Value::List(items) => {
                 let n = |i: usize| match &*items[i].borrow() { Value::Number(n) => *n, _ => -1.0 };
@@ -288,7 +290,8 @@ fn spores_live_audio_plays_real_stems_in_time_through_the_rig() {
     let session = live.eval_str("(str \"bpm \" (let ((tr eseq.kinds/transport)) tr.bpm) \" songs \" (map |x| (list x.title x.bpm x.key) (get s.session :songs)) \" options \" (map |c| (map |o| (list o.song o.stems) c.options) (get s.session :cards)))");
     eprintln!("session: {session}");
 
-    // Play: every base slot retargets from the top (first downbeat), now.
+    // Adding the songs launched every base slot (stopped: current for Play).
+    // Play starts them all from the top on Play's first frame.
     live.eval("(seq-set-playing true)");
     let applied = live.run_until(20.0, |l| [0usize, 1, 4, 6].iter().all(|&k| {
         let t = l.num(&format!("(let ((t (rig/rig-track s {k}))) t.index)")) as usize;
@@ -329,6 +332,10 @@ fn spores_live_audio_plays_real_stems_in_time_through_the_rig() {
         assert!(!mine.is_empty(), "{role} never audible");
         assert!(mine.iter().all(|l| l.3 > 0.95 && (l.2 - mine[0].2).abs() <= 2), "{role} drifts: {mine:?}");
     }
+    // And the stems play together: one lag across all of them (every rig
+    // track has the same chain), whichever decoded last.
+    assert!(lags.iter().all(|l| (l.2 - lags[0].2).abs() <= 2), "stems out of sync: {lags:?}");
+    assert!(land.iter().take(2).chain([&land[4], &land[6]]).all(|l| l.1 == 0.0), "all from Play's first beat: {land:?}");
     let bpm = live.num("(let ((tr eseq.kinds/transport)) tr.bpm)");
     let idx = |beat: f64| (beat * 60.0 / bpm * SR).round() as usize;
 
@@ -510,8 +517,8 @@ fn spores_live_audio_plays_real_stems_in_time_through_the_rig() {
     );
     assert_eq!(picked, 2.0, "a waveform click jumps to the section under it");
 
-    // Stop silences every stem: a retarget's note is held with no note-off
-    // of its own, so the stop has to release it.
+    // Stop silences every stem (each clip ramps out; it stays current for
+    // the next Play).
     live.run(1.0);
     live.eval("(seq-set-playing false)");
     live.run(2.0);
