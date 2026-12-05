@@ -1,6 +1,6 @@
 # Audio clips in session scenes — spec
 
-Status: rev 1 (2026-12-05). Epic `eseq-asc` (children `.1`-`.8`). Builds on
+Status: rev 1 (2026-12-05); §7.1 Clip View added (eseq-asc.10). Epic `eseq-asc` (children `.1`-`.8`). Builds on
 docs/audio-tracks-spec.md (region player, §9.2-§9.3) and
 docs/audio-tracks-daw-parity-spec.md (warp), and replaces Spores' private
 playback path (`sampler-retarget`, docs/spores-spec.md §5.3).
@@ -230,6 +230,55 @@ Mixer and scenes:
   that scene; a track whose clips sit in other rows stops, and a track
   with only unplaced clips (Spores' rig) is left alone.
 - Pads draw the clip's waveform (`seq-sample-waveform`) and its playhead.
+
+### 7.1 Clip View (eseq-asc.10)
+
+Ableton's Clip View for session clips lives in the audio region editor
+(`content/ui/audio-clip.lisp`, the lower panel's *piano-roll* buffer on an
+audio track). A bound arrangement region (double-click) still wins; with
+none bound the editor shows the track's **shown clip**:
+
+1. the last clip launched on the track (any launch: mixer, scene, Lisp,
+   Spores) or selected with `(audio-clip-select! track clip)` — kept across
+   stops, as Ableton's clip selection is;
+2. else the clip playing; else the clip in the current scene row; else the
+   track's first clip.
+
+Clicking a mixer clip cell of an audio track (`launch-track-pattern`)
+launches it as before and also shows it: the track's bound region lets go
+and the lower panel switches to the editor if it showed something else
+(Ableton: clicking a clip opens it).
+
+The host pushes `track.audio-session` = `{:clips :shown :playing}` (each
+clip's stored fields in seconds, its waveform key, and whether its source
+has decoded) and, per tick, `track.session-position` (the playing clip's
+source second, or nil), which the waveform's playhead binds live. The shown
+clip's source decodes on its own (the App requests it every frame until
+resident or failed); each decoded clip source registers a waveform whose
+finest level is 16 frames per bucket (a stem's peaks at one frame per
+bucket would cost more than the PCM).
+
+The editor shows the whole source; the marker bar is the loop brace while
+the clip loops, else start to end; a looping clip's start marker is a
+draggable slice. Warp on/off, Beats / Re-Pitch, sample BPM with ÷2 / ×2,
+transpose and gain write back with `audio-clip-set!`. What the editor shows
+is the clip, not a launch's overrides (Spores' per-launch `:start`/`:loop`/
+`:sample-bpm`): the playhead still shows where the voice is.
+
+Edits reach the sound at once where the engine allows: an `audio-clip-set!`
+of a sounding field (start, loop, looping, sample BPM, anchor, warp,
+transpose, gain) on the clip a track is playing relaunches it immediately,
+legato, with the overrides its launch was made with (so a Spores launch's
+own `:sample-bpm` still wins); on the clip that is the track's current
+launch while stopped it re-resolves that launch, so Play starts the edit.
+A launch still waiting for its boundary keeps what it resolved. Each such
+relaunch is a new launch token.
+
+`(audio-clips track)` lists each clip's stored settings (`:sample-bpm`, nil
+for the project tempo; `:warp` "beats"/"repitch"/"off"; `:transpose`
+`:gain-db` `:start` `:loop` `:looping` `:anchor`), and `audio-clip-set!`
+applies its edit to that index at call time, so it reads back in the same
+evaluation. `:sample-bpm nil` clears the clip's own tempo.
 
 ## 8. Spores port
 

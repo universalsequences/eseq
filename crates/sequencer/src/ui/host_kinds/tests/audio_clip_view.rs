@@ -1,0 +1,130 @@
+//! The Clip View of session audio clips (docs/audio-session-clips-spec.md
+//! §7.1): with no arrangement region bound, the lower panel's audio clip
+//! editor shows the audio track's session clip — the one launched or
+//! clicked last — with its whole source as a waveform, and its warp edits
+//! write back to the clip.
+
+use super::views::{distro, widgets_with_prop};
+use super::*;
+use sequencer::sequencer::{AudioClipId, WarpMode};
+
+/// A 16-bit mono WAV of `frames` frames at 48 kHz.
+fn write_wav(dir: &std::path::Path, name: &str, frames: usize) -> String {
+    let path = dir.join(name);
+    let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+    for n in 0..frames {
+        writer.write_sample(((n % 480) as i16 - 240) * 50).unwrap();
+    }
+    writer.finalize().unwrap();
+    path.display().to_string()
+}
+
+impl Harness {
+    fn clip_view_widgets(&self) -> Vec<HashMap<String, Value>> {
+        let mut keyed = Vec::new();
+        widgets_with_prop(&self.buffer_tree("*piano-roll*").0, "key", &mut keyed);
+        keyed
+    }
+
+    fn clip_view_has(&self, key: &str) -> bool {
+        self.clip_view_widgets().iter().any(|widget| widget.get("key") == Some(&Value::String(key.to_string())))
+    }
+
+    /// Apply what Lisp queued, land clip decodes and re-render, until
+    /// `source` is decoded (or a deadline passes).
+    fn clip_view_settle(&mut self, source: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            self.drain();
+            self.app.sync_audio_clips();
+            if self.app.audio_clip_source_info(source).is_some() || std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        self.app.sync_audio_track_playback();
+        self.sync();
+        self.show_all();
+        self.drain();
+        self.sync();
+        self.show_all();
+    }
+}
+
+fn num(value: Value) -> f64 {
+    match value {
+        Value::Number(n) => n,
+        other => panic!("not a number: {other:?}"),
+    }
+}
+
+#[test]
+fn the_clip_view_shows_and_edits_an_audio_tracks_session_clip() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let loop_wav = write_wav(dir.path(), "loop.wav", 96_000);
+    let hit_wav = write_wav(dir.path(), "hit.wav", 24_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    h.show_all();
+
+    // A clip launched from Lisp (as Spores does): the track's Clip View
+    // shows it once the lower panel edits the track.
+    let first = num(h.eval(&format!(r#"(let ((id (audio-clip-ensure {t} "{loop_wav}" :name "Loop"))) (audio-clip-launch {t} id) id)"#)));
+    // The user selects the audio track and opens the lower editor.
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (track {t}))"));
+    h.eval(&format!("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track {t})"));
+    h.clip_view_settle(&loop_wav);
+    assert!(!h.clip_view_has("audio-clip-empty"), "a track with a session clip shows it, not the placeholder");
+    assert!(h.clip_view_has("audio-clip-editor"), "the Clip View draws: {:?}", h.clip_view_widgets().iter().filter_map(|w| w.get("key").cloned()).collect::<Vec<_>>());
+    let wave = h
+        .clip_view_widgets()
+        .into_iter()
+        .find(|widget| widget.get("key") == Some(&Value::String("audio-clip-waveform".into())))
+        .expect("the clip's waveform");
+    let Some(Value::Map(buffer)) = wave.get("buffer") else { panic!("waveform buffer: {wave:?}") };
+    let Value::String(registry_key) = buffer["registry-key"].borrow().clone() else { panic!("registry key") };
+    let registered = eseqlisp::audio::sample::get_registered_sample(&registry_key).expect("the source's waveform is registered");
+    assert!((registered.duration_seconds - 2.0).abs() < 1e-3, "the whole source draws: {}", registered.duration_seconds);
+    // The loop brace is the whole two-second source.
+    assert_eq!((wave.get("selection-start"), wave.get("selection-end")), (Some(&Value::Number(0.0)), Some(&Value::Number(2.0))));
+    assert_eq!(num(h.eval(&format!("(get (eseq.audio-clip/session-clip (eseq.kinds/track {t})) :id)"))), first);
+
+    // Clicking a mixer clip cell shows that clip.
+    let second = num(h.eval(&format!(r#"(audio-clip-create {t} "{hit_wav}" :name "Hit")"#)));
+    h.clip_view_settle(&loop_wav);
+    // From another track, the click brings the editor to this track's clip.
+    h.eval("(eseq.sequencer/select-track-for-edit (track 0))");
+    h.clip_view_settle(&loop_wav);
+    h.eval(&format!(
+        "(eseq.mixer/launch-track-pattern (first (filter |c| (= c.pid {second}) (let ((x (eseq.kinds/track {t}))) x.cells))))"
+    ));
+    h.clip_view_settle(&hit_wav);
+    assert_eq!(num(h.eval(&format!("(get (eseq.audio-clip/session-clip (eseq.kinds/track {t})) :id)"))), second);
+    assert!(h.clip_view_has("audio-clip-waveform"));
+
+    // Warp edits in the Clip View write back to the clip, and (stopped) to
+    // the launch Play will start.
+    h.eval(&format!("(eseq.audio-clip/set-clip-bpm! (eseq.audio-clip/session-clip (eseq.kinds/track {t})) 90)"));
+    h.eval(&format!(r#"(eseq.audio-clip/set-clip-warp! (eseq.audio-clip/session-clip (eseq.kinds/track {t})) "repitch")"#));
+    h.clip_view_settle(&hit_wav);
+    let stable = h.app.audio_clip_track_id(t).unwrap();
+    let clip = h.app.audio_clip_store().get(stable, AudioClipId(second as u64)).unwrap().clone();
+    assert_eq!((clip.warp.sample_bpm, clip.warp.enabled, clip.warp.mode), (Some(90.0), true, WarpMode::Repitch));
+    let launch = h.app.audio_clip_current_launch(t).unwrap();
+    assert_eq!((launch.clip, launch.sample_bpm), (second as u64, 90.0));
+    assert_eq!(num(h.eval(&format!("(get (eseq.audio-clip/session-clip (eseq.kinds/track {t})) :sample-bpm)"))), 90.0);
+    assert!(h.clip_view_has("audio-clip-warp-mode"));
+    // Dragging the loop brace (a marker drag) writes the loop on release.
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :begin-marker-drag :marker :window))
+           (eseq.audio-clip/waveform-action c (dict :type :set-selection :start 0.1 :end 0.3))
+           (eseq.audio-clip/waveform-action c (dict :type :end-marker-drag)))"
+    ));
+    h.clip_view_settle(&hit_wav);
+    let clip = h.app.audio_clip_store().get(stable, AudioClipId(second as u64)).unwrap().clone();
+    assert_eq!((clip.loop_start, clip.loop_end, clip.looping), (4_800, 14_400, true));
+}

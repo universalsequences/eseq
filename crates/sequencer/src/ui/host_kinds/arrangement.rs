@@ -127,6 +127,11 @@ pub(super) struct SongState {
     audio_devices: Option<Vec<sequencer::audio_input::InputDeviceInfo>>,
     /// Each track's `input-peak` as last pushed.
     input_peaks: Vec<f32>,
+    /// What the tracks' `audio-session` was last pushed under
+    /// ([`audio_session_key`]).
+    audio_session_key: Option<AudioSessionKey>,
+    /// Each track's `session-position` as last pushed (`None`: nil).
+    session_positions: Vec<Option<f64>>,
     /// The tracks whose `audio-recording` is not nil.
     recording_tracks: Vec<usize>,
     /// The committed song revision `song.pushes` was last pushed under.
@@ -201,6 +206,29 @@ struct CellKey {
     /// Audio tracks' session clips: the store revision and each track's
     /// playing clip.
     audio_clips: (u64, Vec<u64>),
+}
+
+/// What the tracks' `audio-session` depends on: the clip store revision,
+/// the App's Clip View revision (decodes, selections), the tempo (the
+/// effective sample BPM of a clip with none), each track's shown and
+/// playing clip, and the track instances.
+type AudioSessionKey = (u64, u64, u32, Vec<(u64, u64)>, Vec<Option<InstanceId>>);
+
+fn audio_session_key(app: &app::App, track_ids: &[Option<InstanceId>]) -> AudioSessionKey {
+    let board = &app.state.audio_player_slots().board;
+    let tracks = (0..track_ids.len())
+        .map(|track| match app.is_audio_track(track) {
+            true => (app.audio_clip_shown(track).map_or(0, |id| id.0), board.status(track).playing_clip),
+            false => (0, 0),
+        })
+        .collect();
+    (
+        app.audio_clip_store().revision(),
+        app.audio_clip_view_revision(),
+        app.state.transport.bpm.load(Ordering::Relaxed),
+        tracks,
+        track_ids.to_vec(),
+    )
 }
 
 /// Audio tracks' cells: the store's revision and the clip each plays.
@@ -791,6 +819,79 @@ impl HostKinds {
             pusher.push(track_id, f::TRACK_AUDIO_REGIONS, list);
         }
         self.song.audio_key = Some(key);
+    }
+
+    /// Every audio track's `audio-session` (its session clips as the Clip
+    /// View edits them) when its key moved, then per tick its
+    /// `session-position`: the playing clip's source second, nil when none
+    /// plays.
+    pub(super) fn sync_audio_session(&mut self, pusher: &mut Pusher<'_>, app: &app::App) {
+        let key = audio_session_key(app, &self.track_ids);
+        if self.song.audio_session_key.as_ref() != Some(&key) {
+            let project_bpm = f64::from(key.2.max(1));
+            for (track, id) in self.track_ids.iter().enumerate() {
+                let Some(track_id) = *id else { continue };
+                let value = match app.audio_clip_track_id(track) {
+                    Some(stable) => {
+                        let (shown, playing) = key.3[track];
+                        let clips = app.audio_clip_store().clips(stable).iter().map(|clip| {
+                            let info = app.audio_clip_source_info(&clip.source);
+                            let rate = info.map_or(48_000.0, |(rate, _)| f64::from(rate.max(1)));
+                            let duration = info.map_or(0.0, |(_, frames)| frames as f64 / rate);
+                            let seconds = |frames: u64| frames as f64 / rate;
+                            let loop_end = if clip.loop_end == 0 { duration } else { seconds(clip.loop_end).min(duration) };
+                            crate::values::map_value([
+                                ("id", number(clip.id.0 as f64)),
+                                ("track", number(track as f64)),
+                                ("name", text(&clip.name)),
+                                ("source", text(&clip.source)),
+                                ("sample", text(&sequencer::app::audio_clips::clip_waveform_key(&clip.source))),
+                                ("loaded", Value::Bool(info.is_some())),
+                                ("loading", Value::Bool(app.audio_clip_source_loading(&clip.source))),
+                                ("sample-rate", number(rate)),
+                                ("duration", number(duration)),
+                                ("start", number(seconds(clip.start_frame))),
+                                ("loop-start", number(seconds(clip.loop_start))),
+                                ("loop-end", number(loop_end)),
+                                ("looping", Value::Bool(clip.looping)),
+                                ("warp", Value::Bool(clip.warp.enabled)),
+                                ("warp-mode", text(clip.warp.mode.name())),
+                                ("sample-bpm", number(clip.warp.effective_sample_bpm(project_bpm))),
+                                ("transpose", number(f64::from(clip.transpose))),
+                                ("gain", number(f64::from(clip.gain_db))),
+                                ("playing", Value::Bool(clip.id.0 == playing)),
+                            ])
+                        });
+                        crate::values::map_value([
+                            ("clips", crate::values::list_value(clips)),
+                            ("shown", if shown == 0 { Value::Nil } else { number(shown as f64) }),
+                            ("playing", if playing == 0 { Value::Nil } else { number(playing as f64) }),
+                        ])
+                    }
+                    None => Value::Nil,
+                };
+                pusher.push(track_id, f::TRACK_AUDIO_SESSION, value);
+            }
+            self.song.audio_session_key = Some(key);
+        }
+        // The playhead: per tick, only what moved.
+        let board = &app.state.audio_player_slots().board;
+        let transport = app.state.is_playing();
+        self.song.session_positions.resize(self.track_ids.len(), None);
+        for (track, id) in self.track_ids.iter().enumerate() {
+            let Some(track_id) = *id else { continue };
+            let position = if transport && app.is_audio_track(track) {
+                let status = board.status(track);
+                (status.playing_clip != 0 && status.source_rate > 0)
+                    .then(|| status.position_frame / f64::from(status.source_rate))
+            } else {
+                None
+            };
+            if self.song.session_positions[track] != position {
+                self.song.session_positions[track] = position;
+                pusher.push(track_id, f::TRACK_SESSION_POSITION, position.map_or(Value::Nil, number));
+            }
+        }
     }
 
     /// The input side of every audio track (docs/audio-tracks-spec.md §12):

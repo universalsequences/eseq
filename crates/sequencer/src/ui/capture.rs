@@ -1224,6 +1224,12 @@ fn apply_capture_host_commands(
             applied = true;
             continue;
         }
+        // Session audio clips (and their decodes), for the Clip View.
+        if let Some(result) = crate::host_commands::audio_clips::apply_capture_command(&name, &payload, app) {
+            result.map_err(|error| format!("capture setup {name} failed: {error}"))?;
+            applied = true;
+            continue;
+        }
         if let Some(result) = crate::host_commands::apply_song_edit_command(&name, &payload, app) {
             result.map_err(|error| format!("capture setup {name} failed: {error}"))?;
             applied = true;

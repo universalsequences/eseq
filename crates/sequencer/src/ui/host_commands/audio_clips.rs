@@ -338,6 +338,29 @@ fn unplace_row(app: &mut app::App, track: usize, scene: sequencer::sequencer::Sc
     Ok(())
 }
 
+/// Headless capture: apply a clip command (`None`: not one) and wait for
+/// the decodes it started, so the frame draws the clip's waveform.
+pub(crate) fn apply_capture_command(name: &str, payload: &Value, app: &mut app::App) -> Option<Result<(), String>> {
+    if !COMMANDS.contains(&name) {
+        return None;
+    }
+    let Value::Map(map) = payload else {
+        return Some(Err("expected a map".into()));
+    };
+    let result = if name == "audio-clip-preload" {
+        map_string(map, "source").map(|source| app.audio_clip_preload(&source)).ok_or_else(|| "expected a source".into())
+    } else {
+        apply(name, map, app)
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    app.sync_audio_clips();
+    while loading() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        app.sync_audio_clips();
+    }
+    Some(result)
+}
+
 /// Land clip decodes and publish; report load failures. Every frame.
 pub(crate) fn poll(app: &mut app::App, editor: &mut Editor) {
     app.sync_audio_clips();

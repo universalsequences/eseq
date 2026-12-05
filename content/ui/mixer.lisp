@@ -684,7 +684,10 @@
   (activate-track-control)
   (set! selection.track c.track)
   (launch-cell! c)
-  (set! c.selected true))
+  (set! c.selected true)
+  ;; An audio clip opens in the Clip View, as clicking a clip does in
+  ;; Ableton (docs/audio-session-clips-spec.md §7.1).
+  (eseq.audio-clip/show-clip! c))
 
 ;; Cells of `t` in the viewed scene bank (spec 10.1). A bank holds at most
 ;; 24 scenes, so at most 24 referenced clips per track — the grid's 6x4

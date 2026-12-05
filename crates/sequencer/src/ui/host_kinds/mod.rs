@@ -367,6 +367,11 @@ pub(crate) mod f {
     /// `:sample` (its waveform so far) and `:span` seconds.
     pub(crate) const TRACK_AUDIO_RECORDING: FieldKey = (TRACK, "audio-recording");
     pub(crate) const TRACK_CELLS: FieldKey = (TRACK, "cells");
+    /// An audio track's session clips as the Clip View edits them
+    /// (docs/audio-session-clips-spec.md §7.1), or nil.
+    pub(crate) const TRACK_AUDIO_SESSION: FieldKey = (TRACK, "audio-session");
+    /// The source second an audio track's playing session clip is at, or nil.
+    pub(crate) const TRACK_SESSION_POSITION: FieldKey = (TRACK, "session-position");
     /// Whether one of the track's cells plays (the mixer's clip stop).
     pub(crate) const TRACK_CLIP_PLAYING: FieldKey = (TRACK, "clip-playing");
     /// The banks with a scene that uses the track (docs/rig-spec.md §9).
@@ -1511,6 +1516,8 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::PAD_CHOKE, ":int", Model),
     (f::PAD_ROLE, ":string", Model),
     (f::PAD_ROLE_TAG, ":string", Model),
+    (f::TRACK_AUDIO_SESSION, ":any", Model),
+    (f::TRACK_SESSION_POSITION, ":any", Model),
     (f::PAD_ROLE_LABEL, ":string", Model),
     (f::PAD_STANDARD_ROLE, ":string", Model),
     (f::PAD_STANDARD_ROLE_LABEL, ":string", Model),
@@ -3254,6 +3261,7 @@ impl HostKinds {
         sync_phase("sync-group-live", || self.sync_group_live(&mut pusher));
         sync_phase("sync-cell-live", || self.sync_cell_live(&mut pusher));
         sync_phase("sync-rack-live", || self.sync_rack_live(&mut pusher));
+        sync_phase("sync-audio-session", || self.sync_audio_session(&mut pusher, app));
         sync_phase("sync-graph-live", || self.sync_graph_live(&mut pusher));
         sync_phase("sync-table-editor", || self.sync_table_editor(&mut pusher));
         sync_phase("sync-network-live", || self.sync_network_live(&mut pusher));

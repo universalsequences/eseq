@@ -1186,6 +1186,8 @@
          (audio-input :any :doc "An audio track's input, or nil: a map with :device :label (device and channels) :monitor (\"off\" \"auto\" \"in\") :status (\"opening\" \"open\" \"failed: …\") :monitoring (heard now)")
          (input-peak :number :doc "The level arriving at an audio track's input, 0..1")
          (audio-recording :any :doc "The take an audio track is recording, or nil: a map with :start :end (beats) :sample (the waveform so far, a registry key) :span (seconds)")
+         (audio-session :any :doc "An audio track's session clips for the Clip View, or nil: a map with :clips (maps with :id :track :name :source :sample (waveform key) :loaded :loading :sample-rate :duration :start :loop-start :loop-end (seconds) :looping :warp :warp-mode (\"beats\" \"repitch\") :sample-bpm :transpose (semitones) :gain (dB) :playing), :shown (the clip the Clip View shows: last launched or selected, else playing, else the scene row's, else the first) and :playing (ids or nil)")
+         (session-position :any :doc "The source second an audio track's playing session clip has reached, or nil")
          (cells     (list-of cell) :doc "The track's patterns (the mixer's clip grid), by pattern id")
          (clip-playing :bool :doc "One of the track's cells plays (a cell's `active`): what the mixer's clip stop stops")
          (used-banks (list-of bank) :doc "The banks with a scene that uses the track: one that gives it a pattern cell (steps or none); a kit's pad follows its kit (the kit's used-banks); empty when no scene does. Bank-scoped views hide a track the viewed bank does not use (docs/rig-spec.md §9, eseq.scene-banks/used-in-viewed-bank?)")
