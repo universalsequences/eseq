@@ -464,7 +464,12 @@
       (set! instance-sidebars (if buffer (cons (list id buffer) others) others))
       ;; A built tree holds the old rail column: rebuild on next show.
       (set! built-views (filter (lambda (b) (not (= (first b) (str "instance:" id)))) built-views))
-      (set! rail-revision (+ rail-revision 1)))))
+      (set! rail-revision (+ rail-revision 1))
+      ;; The host binds the sidebar after the instance's tab, often with the
+      ;; tab already up (a create opens it): rebuild it in place, or it keeps
+      ;; the browser until the tab is left and re-entered.
+      (when (= current-view-name (str "instance:" id))
+        (show-view current-view-name)))))
 
 ;; Views whose rail shows the browser although they have a sidebar of
 ;; their own (the rail's sidebar toggle), by name.

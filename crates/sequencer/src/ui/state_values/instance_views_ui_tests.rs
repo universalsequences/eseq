@@ -241,9 +241,22 @@ fn a_kind_sidebar_gets_its_own_buffer_that_the_instance_view_carries() {
         eval(&mut editor, "(eseq.views/instance-sidebar 1)"),
         Some(Value::String(sidebar.to_string()))
     );
-    if eval(&mut editor, "eseq.seq-layout/views-rail") == Some(Value::Bool(true)) {
+    // The rail is what the user runs with (~/.eseq.d/init.lisp); force it so
+    // the rail column is checked, not skipped.
+    eval(&mut editor, "(setopt eseq.seq-layout/views-rail true)");
+    {
         let view = "\"instance:1\"";
         eval(&mut editor, &format!("(eseq.views/show-view {view})"));
+        // The host binds the sidebar after the tab, often while the tab is
+        // already up: the showing tree must be rebuilt with it then, not on
+        // the next visit.
+        eval(&mut editor, &format!("(eseq.views/set-instance-sidebar 1 nil)"));
+        eval(&mut editor, &format!("(eseq.views/show-view {view})"));
+        eval(&mut editor, &format!("(eseq.views/set-instance-sidebar 1 \"{sidebar}\")"));
+        assert!(
+            matches!(eval(&mut editor, &format!("(eseq.views/built-rail {view})")), Some(Value::String(_))),
+            "the showing tab is rebuilt with its sidebar"
+        );
         assert_eq!(
             eval(&mut editor, &format!("(eseq.views/view-sidebar {view})")),
             Some(Value::String(sidebar.to_string()))
