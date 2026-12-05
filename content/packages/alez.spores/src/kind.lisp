@@ -326,8 +326,8 @@
         (h-stack :gap 0.25 :align :center :width :fill
           (box :width 2.6 :height 0.95 :corner-radius 3 :background-color (rgba 0 0 0 0.35)
             (card-wave self c 0.95 :thumb true :hash (first o.stems)))
-          (text (substring (ss/song-label song) 0 (min 11 (len (ss/song-label song)))) 7.2
-                (if on ink ink-dim) :width 6.6)
+          (text (let ((l (ss/song-label song))) (substring l 0 (min 22 (len l)))) 7.2
+                (if on ink ink-dim) :width 12)
           (when (= o.borrowed true) (text "↺" 7 ink-faint :width 1)))
         (text (str (+ i 1)) 7 ink-faint :width 2)))))
 
