@@ -1346,9 +1346,6 @@ pub struct PaletteChoice {
     pub swatch: Option<crate::backend::Color>,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct RuntimeBridgeState {
-    /// The module of the chunk executing the current native call (None =
 /// Per-frame `:on-tick` bookkeeping (spores-spec §5.5): which instances
 /// sleep, when the last tick ran, and a cache of whether any registered kind
 /// declares `:on-tick` at all, keyed by the schema generation, so a project
@@ -1361,9 +1358,12 @@ pub(crate) struct InstanceTickState {
     active: bool,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct RuntimeBridgeState {
+    pub(crate) instance_ticks: InstanceTickState,
+    /// The module of the chunk executing the current native call (None =
     /// implicit eseq.vanilla). Stamped by `register_native_impl` before
     /// each dispatch so registration natives (`bind-key`, `define-mode`,
-    pub(crate) instance_ticks: InstanceTickState,
     /// …) can qualify late-bound handler-name strings (spec §5).
     pub current_native_module: Option<String>,
     pub current_buffer_id: Option<BufferId>,
@@ -1476,11 +1476,6 @@ impl NativeContext {
         }
     }
 
-    /// Register (or re-register) an instance kind's `:state` schema and
-    /// `:view` in the calling VM once the native returns successfully
-    /// (`def-kind`, instance-kinds spec §3). A schema the VM rejects turns
-    /// the call into an error status.
-    pub fn register_instance_kind(&mut self, schema: crate::vm::InstanceKindSchema) {
     /// Wake an instance's `:on-tick` (it ticks again from the next frame).
     pub fn wake_instance_tick(&mut self, id: crate::vm::InstanceId) {
         let mut shared = self.shared.borrow_mut();
@@ -1488,6 +1483,11 @@ impl NativeContext {
         shared.instance_ticks.active = true;
     }
 
+    /// Register (or re-register) an instance kind's `:state` schema and
+    /// `:view` in the calling VM once the native returns successfully
+    /// (`def-kind`, instance-kinds spec §3). A schema the VM rejects turns
+    /// the call into an error status.
+    pub fn register_instance_kind(&mut self, schema: crate::vm::InstanceKindSchema) {
         self.instance_kinds.push(schema);
     }
 
@@ -3665,31 +3665,6 @@ impl Runtime {
         self.vm.instance_kind_schema(kind)
     }
 
-    // ---- host-bound view buffers (instance-kinds spec §7) ---------------
-
-    /// Bind buffer `target` to `view` (see [`crate::vm::VM::bind_view_buffer`]).
-    /// The next reactive cycle renders it; the editor creates the buffer on
-    /// the first tree like any named effect target.
-    pub fn bind_view_buffer(
-        &mut self,
-        target: &str,
-        view: crate::vm::BoundView,
-        key_scope: Option<String>,
-    ) {
-        self.vm.bind_view_buffer(target, view, key_scope);
-    }
-
-    /// Unbind `target` and drop every tree still queued for it.
-    pub fn unbind_view_buffer(&mut self, target: &str) -> bool {
-        let unbound = self.vm.unbind_view_buffer(target);
-        self.drop_queued_trees_for_target(target);
-        unbound
-    }
-
-    /// Move a binding to a new buffer name (an instance rename).
-    pub fn retarget_view_buffer(&mut self, old: &str, new: &str) -> bool {
-        let moved = self.vm.retarget_view_buffer(old, new);
-        if moved && old != new {
     /// Whether some instance's `:on-tick` wants the next frame. The host
     /// keeps rendering frames while this holds (an animation), and only
     /// then.
@@ -3795,6 +3770,31 @@ impl Runtime {
         ran
     }
 
+    // ---- host-bound view buffers (instance-kinds spec §7) ---------------
+
+    /// Bind buffer `target` to `view` (see [`crate::vm::VM::bind_view_buffer`]).
+    /// The next reactive cycle renders it; the editor creates the buffer on
+    /// the first tree like any named effect target.
+    pub fn bind_view_buffer(
+        &mut self,
+        target: &str,
+        view: crate::vm::BoundView,
+        key_scope: Option<String>,
+    ) {
+        self.vm.bind_view_buffer(target, view, key_scope);
+    }
+
+    /// Unbind `target` and drop every tree still queued for it.
+    pub fn unbind_view_buffer(&mut self, target: &str) -> bool {
+        let unbound = self.vm.unbind_view_buffer(target);
+        self.drop_queued_trees_for_target(target);
+        unbound
+    }
+
+    /// Move a binding to a new buffer name (an instance rename).
+    pub fn retarget_view_buffer(&mut self, old: &str, new: &str) -> bool {
+        let moved = self.vm.retarget_view_buffer(old, new);
+        if moved && old != new {
             self.drop_queued_trees_for_target(old);
         }
         moved
