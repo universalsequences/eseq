@@ -26,4 +26,5 @@
 (load "@/ui/effects/builtin/filterbank.lisp")
 (load "@/ui/effects/builtin/es-compressor.lisp")
 (load "@/ui/effects/builtin/mix-meters.lisp")
+(load "@/ui/effects/builtin/utility.lisp")
 (load "@/ui/effects/builtin/audio-fx.lisp")

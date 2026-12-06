@@ -30,7 +30,27 @@ const STATE_SMOOTH_SIGN_R: usize = 12;
 const STATE_SMOOTH_WIDTH: usize = 13;
 /// The targets the smoothers were last aiming at (same order as SMOOTHED).
 const STATE_LAST_TARGET: usize = 14;
-pub const UTILITY_STATE_SIZE: usize = STATE_LAST_TARGET + 5;
+/// Modulation depths: [`MOD_TARGETS`] x four modulator slots, target-major
+/// (gain's four slots, then trim's, …).
+const STATE_MOD_DEPTH: usize = STATE_LAST_TARGET + 5;
+pub const UTILITY_STATE_SIZE: usize = STATE_MOD_DEPTH + MOD_TARGETS * MOD_SLOTS;
+
+/// The modulatable params, in depth order: gain (dB), trim (dB), pan,
+/// width (ratio).
+pub const MOD_TARGETS: usize = 4;
+pub const MOD_SLOTS: usize = 4;
+/// Each target's depth range (a full-scale modulator moves it this far).
+pub const MOD_DEPTH_RANGE: [f32; MOD_TARGETS] = [
+    GAIN_MAX_DB - GAIN_FLOOR_DB,
+    2.0 * TRIM_RANGE_DB,
+    2.0,
+    WIDTH_MAX,
+];
+
+/// The node param of slot `slot` (0-based)'s depth on target `target`.
+pub const fn utility_param_mod_depth(target: usize, slot: usize) -> u64 {
+    (STATE_MOD_DEPTH + target * MOD_SLOTS + slot) as u64
+}
 
 pub const UTILITY_PARAM_ENABLED: u64 = STATE_ENABLED as u64;
 pub const UTILITY_PARAM_GAIN_DB: u64 = STATE_GAIN_DB as u64;
@@ -121,6 +141,9 @@ unsafe extern "C" fn utility_init(
     *s.add(STATE_INVERT_R) = 0.0;
     *s.add(STATE_MUTE) = 0.0;
     *s.add(STATE_SAMPLE_RATE) = sample_rate as f32;
+    for depth in 0..MOD_TARGETS * MOD_SLOTS {
+        *s.add(STATE_MOD_DEPTH + depth) = 0.0;
+    }
     // Start settled on the defaults: a freshly inserted Utility is unity.
     let t = targets(s);
     for (j, slot) in SMOOTHED.iter().enumerate() {
@@ -150,18 +173,96 @@ unsafe extern "C" fn utility_process(
     let sr = finite_or(*s.add(STATE_SAMPLE_RATE), 48_000.0).max(1.0);
     let k = 1.0 - (-1.0 / (SMOOTH_TAU_SEC * sr)).exp();
     let decay = 1.0 - k;
-    let target = targets(s);
-    // A target that moved since the last block widens the distance by the
-    // move, so the output continues from where it was.
+    let base = targets(s);
+
+    // Modulation (inputs 2.. are the four slots' signals, 0..1): only the
+    // depths set cost anything. A modulated target follows its signal
+    // sample by sample; the smoothers glide every jump between blocks.
+    let mut depths = [[0.0f32; MOD_SLOTS]; MOD_TARGETS];
+    let mut modulated = false;
+    for (target_idx, row) in depths.iter_mut().enumerate() {
+        for (slot, depth) in row.iter_mut().enumerate() {
+            *depth = finite_or(
+                *s.add(utility_param_mod_depth(target_idx, slot) as usize),
+                0.0,
+            );
+            modulated |= *depth != 0.0;
+        }
+    }
+    // The host wires the four inputs; read them only when a depth is set.
+    let mod_inputs: [*mut f32; MOD_SLOTS] = if modulated {
+        std::array::from_fn(|slot| *inp.add(2 + slot))
+    } else {
+        [std::ptr::null_mut(); MOD_SLOTS]
+    };
+    let modulated = modulated && nf > 0 && mod_inputs.iter().all(|input| !input.is_null());
+
+    // Only the modulated groups recompute: the level (gain and trim, one
+    // powf), the pan law (cos) and the width (an add). Gain at its floor
+    // (-inf) stays silent whatever modulates it.
+    let row_set = |row: usize| depths[row].iter().any(|depth| *depth != 0.0);
+    let (amp_mod, pan_mod, width_mod) = (row_set(0) || row_set(1), row_set(2), row_set(3));
+    let silent = *s.add(STATE_MUTE) > 0.5 || finite_or(*s.add(STATE_GAIN_DB), 0.0) <= GAIN_FLOOR_DB;
+    let (gain_db, trim_db, pan, width) = (
+        *s.add(STATE_GAIN_DB),
+        *s.add(STATE_TRIM_DB),
+        *s.add(STATE_PAN),
+        finite_or(*s.add(STATE_WIDTH), 1.0),
+    );
+    let base_amp = if silent {
+        0.0
+    } else {
+        gain_amp(gain_db, trim_db)
+    };
+    let base_pan = pan_gains(pan);
+    let target_at = |i: usize| -> [f32; 5] {
+        if !modulated {
+            return base;
+        }
+        let signals: [f32; MOD_SLOTS] =
+            std::array::from_fn(|slot| finite_or(*mod_inputs[slot].add(i), 0.0).clamp(0.0, 1.0));
+        let offset = |row: usize| {
+            depths[row]
+                .iter()
+                .zip(signals)
+                .map(|(depth, signal)| depth * signal)
+                .sum::<f32>()
+        };
+        let amp = if amp_mod && !silent {
+            gain_amp(gain_db + offset(0), trim_db + offset(1))
+        } else {
+            base_amp
+        };
+        let (pan_l, pan_r) = if pan_mod {
+            pan_gains(pan + offset(2))
+        } else {
+            base_pan
+        };
+        let width = if width_mod {
+            (width + offset(3)).clamp(0.0, WIDTH_MAX)
+        } else {
+            base[4]
+        };
+        [amp * pan_l, amp * pan_r, base[2], base[3], width]
+    };
+
+    // A target that moved since the last block (a param, or modulation
+    // switching on or off) widens the distance by the move, so the output
+    // continues from where it was. The last target kept is the last
+    // sample's effective one.
+    let first = target_at(0);
     let mut dist = [0.0f32; 5];
     for (j, slot) in SMOOTHED.iter().enumerate() {
-        let last = finite_or(*s.add(STATE_LAST_TARGET + j), target[j]);
-        dist[j] = finite_or(*s.add(*slot), 0.0) + (target[j] - last);
-        *s.add(STATE_LAST_TARGET + j) = target[j];
+        let last = finite_or(*s.add(STATE_LAST_TARGET + j), first[j]);
+        dist[j] = finite_or(*s.add(*slot), 0.0) + (first[j] - last);
     }
 
     let mut v = [0.0f32; 5];
+    let mut target = first;
     for i in 0..nf {
+        if modulated && i > 0 {
+            target = target_at(i);
+        }
         for j in 0..5 {
             dist[j] *= decay;
             if dist[j].abs() < 1.0e-12 {
@@ -179,6 +280,7 @@ unsafe extern "C" fn utility_process(
 
     for (j, slot) in SMOOTHED.iter().enumerate() {
         *s.add(*slot) = dist[j];
+        *s.add(STATE_LAST_TARGET + j) = target[j];
     }
 }
 
@@ -222,6 +324,106 @@ mod tests {
             );
         }
         (out_l, out_r)
+    }
+
+    /// `run` with the four modulation inputs held at `signals`.
+    fn run_modulated(
+        state: &mut [f32],
+        left: &[f32],
+        right: &[f32],
+        signals: [f32; MOD_SLOTS],
+    ) -> (Vec<f32>, Vec<f32>) {
+        let n = left.len();
+        let mut in_l = left.to_vec();
+        let mut in_r = right.to_vec();
+        let mut mods: Vec<Vec<f32>> = signals.iter().map(|value| vec![*value; n]).collect();
+        let mut out_l = vec![0.0f32; n];
+        let mut out_r = vec![0.0f32; n];
+        let mut inputs = vec![in_l.as_mut_ptr(), in_r.as_mut_ptr()];
+        inputs.extend(mods.iter_mut().map(|m| m.as_mut_ptr()));
+        let outputs = [out_l.as_mut_ptr(), out_r.as_mut_ptr()];
+        unsafe {
+            utility_process(
+                inputs.as_ptr(),
+                outputs.as_ptr(),
+                n as c_int,
+                state.as_mut_ptr().cast(),
+                std::ptr::null_mut(),
+            );
+        }
+        (out_l, out_r)
+    }
+
+    /// A slot's depth moves its param by depth x signal: -6 dB of gain on
+    /// slot 2 at full signal halves the level; pan on slot 1 fully right
+    /// silences the left; with no depth the inputs change nothing.
+    #[test]
+    fn modulation_slots_move_gain_and_pan() {
+        let ones = vec![1.0f32; 4096];
+        let level = |out: &[f32]| out[out.len() - 1];
+
+        let mut s = state();
+        let (l, _) = run_modulated(&mut s, &ones, &ones, [1.0; MOD_SLOTS]);
+        assert!(
+            (level(&l) - 1.0).abs() < 1e-4,
+            "no depth: unity, {}",
+            level(&l)
+        );
+
+        let mut s = state();
+        s[utility_param_mod_depth(0, 1) as usize] = -6.0206;
+        let (l, r) = run_modulated(&mut s, &ones, &ones, [0.0, 1.0, 0.0, 0.0]);
+        assert!(
+            (level(&l) - 0.5).abs() < 1e-3 && (level(&r) - 0.5).abs() < 1e-3,
+            "{} {}",
+            level(&l),
+            level(&r)
+        );
+        let (l, _) = run_modulated(&mut s, &ones, &ones, [0.0, 0.5, 0.0, 0.0]);
+        assert!(
+            (level(&l) - 10f32.powf(-3.0103 / 20.0)).abs() < 1e-3,
+            "half signal, half depth: {}",
+            level(&l)
+        );
+
+        let mut s = state();
+        s[utility_param_mod_depth(2, 0) as usize] = 1.0;
+        let (l, r) = run_modulated(&mut s, &ones, &ones, [1.0, 0.0, 0.0, 0.0]);
+        assert!(
+            level(&l).abs() < 1e-4 && (level(&r) - 1.0).abs() < 1e-4,
+            "{} {}",
+            level(&l),
+            level(&r)
+        );
+    }
+
+    /// Modulation switched off mid-stream glides back instead of jumping,
+    /// and gain at -inf stays silent however it is modulated.
+    #[test]
+    fn modulation_off_glides_and_minus_inf_stays_silent() {
+        let ones = vec![1.0f32; 4096];
+        let mut s = state();
+        s[utility_param_mod_depth(0, 0) as usize] = -12.0;
+        let (l, _) = run_modulated(&mut s, &ones, &ones, [1.0, 0.0, 0.0, 0.0]);
+        let held = l[l.len() - 1];
+        assert!((held - 10f32.powf(-12.0 / 20.0)).abs() < 1e-3, "{held}");
+        s[utility_param_mod_depth(0, 0) as usize] = 0.0;
+        let (l, _) = run(&mut s, &ones[..64], &ones[..64]);
+        assert!(
+            (l[0] - held).abs() < 0.02,
+            "first sample {} continues from {held}",
+            l[0]
+        );
+
+        let mut s = state();
+        s[STATE_GAIN_DB] = GAIN_FLOOR_DB;
+        s[utility_param_mod_depth(0, 0) as usize] = 40.0;
+        let (l, _) = run_modulated(&mut s, &ones, &ones, [1.0, 0.0, 0.0, 0.0]);
+        // (From unity it glides down first.)
+        assert!(
+            l[l.len() - 256..].iter().all(|x| x.abs() < 1e-6),
+            "-inf is silent"
+        );
     }
 
     fn noise(n: usize, seed: u32) -> Vec<f32> {

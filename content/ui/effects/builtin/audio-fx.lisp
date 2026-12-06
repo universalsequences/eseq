@@ -25,6 +25,7 @@
 (import eseq.effects.builtin.filterbank :as fb)
 (import eseq.effects.builtin.es-compressor :as esc)
 (import eseq.effects.builtin.mix-meters :as mm)
+(import eseq.effects.builtin.utility :as util)
 
 (export builtin-audio-fx-ui)
 
@@ -40,6 +41,8 @@
   (builtin-panel (with-param-owners fx)))
 
 (def builtin-panel (fx)
+  (if (= (get fx :name) "Utility")
+    (util/panel fx)
   (if (= (get fx :name) "Chorus")
     (chorus/panel fx)
   (if (= (get fx :name) "Filter")
@@ -91,4 +94,4 @@
                               (mm/loudness-meter-ui fx)
                               (if (= (get fx :name) "Band Analyzer")
                                 (mm/band-analyzer-ui fx)
-                                false))))))))))))))))))))))))))
+                                false)))))))))))))))))))))))))))

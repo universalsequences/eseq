@@ -9069,11 +9069,17 @@ impl EffectDescriptor {
             }
         }
         let db = || ParamKind::Continuous { unit: Some("dB".to_string()) };
-        Self::new(EffectDescriptorData {
+        let mut desc = Self::new(EffectDescriptorData {
             name: "Utility".to_string(),
-            input_channels: 2,
+            input_channels: 2 + crate::instruments::voice_modulator::NUM_OUTPUTS,
             output_channels: 2,
-            instrument_modulators: Vec::new(),
+            instrument_modulators: (1..=crate::instruments::voice_modulator::SLOT_COUNT)
+                .map(|slot| InstrumentModulatorDescriptor {
+                    slot,
+                    label: crate::instruments::voice_modulator::modulator_slot_label(slot, ""),
+                    ext: None,
+                })
+                .collect(),
             declared_latency_samples: None,
             instrument_modulation_targets: Vec::new(),
             tensor_params: Vec::new(),
@@ -9095,7 +9101,40 @@ impl EffectDescriptor {
                 param("mute", 0.0, 1.0, 0.0, ParamKind::Boolean, u::UTILITY_PARAM_MUTE, false),
                 Self::enabled_param(u::UTILITY_PARAM_ENABLED as u32, 1.0),
             ],
-        })
+        });
+        // Four modulator slots on gain, trim, pan and width (appended, so a
+        // saved Utility loads with its sources off and depths 0).
+        desc.params.extend(crate::instruments::voice_modulator::effect_param_descriptors());
+        for (target, (name, unit)) in
+            [("gain", Some("dB")), ("trim", Some("dB")), ("pan", None), ("width", Some("%"))].into_iter().enumerate()
+        {
+            let base_param_idx = desc.params.iter().position(|param| param.name == name).expect("utility param");
+            let range = u::MOD_DEPTH_RANGE[target];
+            for slot in 0..u::MOD_SLOTS {
+                let depth_param_idx = desc.params.len();
+                desc.params.push(param(
+                    &format!("mod {name} slot {} amt", slot + 1),
+                    -range,
+                    range,
+                    0.0,
+                    ParamKind::Continuous { unit: unit.map(str::to_string) },
+                    u::utility_param_mod_depth(target, slot),
+                    unit == Some("%"),
+                ));
+                desc.instrument_modulation_targets.push(InstrumentModulationTarget {
+                    base_param_idx,
+                    source_param_idx: None,
+                    modulator_slot: slot + 1,
+                    depth_param_idx,
+                    active_param_idx: None,
+                    depth_min: -range,
+                    depth_max: range,
+                    depth_unit: unit.map(str::to_string),
+                    mod_mode: ModulationMode::Additive,
+                });
+            }
+        }
+        desc
     }
 
     /// Analog tape emulation built on Jiles–Atherton hysteresis.
