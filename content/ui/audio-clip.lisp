@@ -90,10 +90,12 @@
 
 ;; The marker window — the part of the source the region plays, or its loop
 ;; while it loops: the drag preview while one is live, else the region's. A
-;; session clip's is its loop brace while it loops, else start to end.
+;; session clip's is its loop brace, looping or not (Ableton's loop bar,
+;; greyed while off); its start sits in the flag row under it, and a clip
+;; that does not loop ends at the brace's end.
 (def region-window-start (r)
   (if (session? r)
-    (if r.looping r.loop-start r.start)
+    r.loop-start
     (if r.loop r.loop-start r.offset)))
 
 (def region-window-end (r)
@@ -193,8 +195,8 @@
       :end-marker-drag
       (let ((p audio-clip.pending))
         (if p (commit-window r (get p :start) (get p :end)) nil))
-      ;; A looping session clip's start marker is the one slice: a drag
-      ;; previews it and the release writes it.
+      ;; The start flag drags as the one slice: a drag previews it and the
+      ;; release writes it.
       :move-slice
       (do
         (set! audio-clip.cursor nil)
@@ -202,7 +204,7 @@
       :end-slice-drag
       (let ((p audio-clip.start-pending))
         (set! audio-clip.start-pending nil)
-        (when (and p (session? r)) (set-clip-start! r p)))
+        (when (and (number? p) (session? r)) (set-clip-start! r p)))
       :add-warp-marker
       (do
         (set! audio-clip.cursor nil)
@@ -572,10 +574,12 @@
 ;; loop brace, else its start and end.
 (def set-clip-window! (c start end)
   (when (> end start)
-    (if c.looping
+    (if (or c.looping (< c.start end))
       (audio-clip-set! c.track c.id :loop (list (clip-frames c start) (clip-frames c end)))
+      ;; Not looping, the clip plays from its start to the brace's end: a
+      ;; brace pulled in past the start brings the start along.
       (audio-clip-set! c.track c.id :start (clip-frames c start)
-        :loop (list (clip-frames c c.loop-start) (clip-frames c end)) :looping false))))
+        :loop (list (clip-frames c start) (clip-frames c end))))))
 
 (def set-clip-start! (c sec)
   (audio-clip-set! c.track c.id :start (clip-frames c (min sec c.duration))))
@@ -874,7 +878,8 @@
         (unless c.looping
           (field-col "audio-clip-end-label" "End"
             (clip-position-field c "audio-clip-end" loop-end (+ c.start 0.001) c.duration
-              (lambda (sec) (set-clip-window! c c.start sec))))))
+              ;; The loop bar keeps its start unless the new end passes it.
+              (lambda (sec) (set-clip-window! c (if (< loop-start sec) loop-start c.start) sec))))))
       (h-stack :width :fill :gap 0.4
         (button "Loop" :key "audio-clip-loop" :width 6.4 :height 1.05 :font-size 10
           :active c.looping
@@ -957,8 +962,8 @@
         (session-audio-section c))
       (session-warp-section c))))
 
-;; The clip's whole source: the loop brace (or start to end) as the marker
-;; bar, a looping clip's start marker as the one slice, and the playhead
+;; The clip's whole source: the loop brace as the marker bar, the start (and,
+;; not looping, the end) as flags in the row under it, and the playhead
 ;; bound live to the track's session position while this clip plays.
 (def session-waveform-view (t)
   (subtree :key "audio-clip-session-waveform"
@@ -978,8 +983,20 @@
           :focusable true
           :marker-selection true
           :marker-style :bar
-          :marker-color '(rgba 0.62 0.82 0.93 1)
-          :active-marker-color :widget-knob-filled
+          ;; Ableton's four ruler rows: numbers (beat-shaded, like the
+          ;; body), the loop bar, the start/end flags, then the warp marker
+          ;; and onset strip in its own shade.
+          :marker-color (if c.looping :clip-loop-bar :clip-loop-bar-off)
+          :active-marker-color (if c.looping :clip-loop-bar :clip-loop-bar-off)
+          :beat-shade :clip-beat-shade
+          :strip-bg :clip-marker-strip-bg
+          :strip-border :clip-marker-strip-border
+          :flag-row true
+          :flag-color (if c.looping :clip-flag :clip-flag-unlooped)
+          ;; (number? …): a drag to 0 s is still a drag (0 is falsy).
+          :start-flag (if (number? audio-clip.start-pending) audio-clip.start-pending c.start)
+          ;; A clip that does not loop ends at the brace's end.
+          :end-flag (when (not c.looping) (window-end c))
           :waveform-color :fg
           :inactive-waveform-color '(rgba 0.32 0.32 0.32 1)
           :buffer (dict :registry-key c.sample)
@@ -991,9 +1008,6 @@
           :cursor-time (when (and (= audio-clip.view-clip c.id) (not c.playing)) audio-clip.cursor)
           :playhead-time (if c.playing t.session-position nil)
           :playhead-slice false
-          :slices (if c.looping
-                    (list (if audio-clip.start-pending audio-clip.start-pending c.start))
-                    (list))
           :selection-start (window-start c)
           :selection-end (window-end c)
           :range-start (when (and audio-clip.range (= audio-clip.view-clip c.id)) (get audio-clip.range :start))

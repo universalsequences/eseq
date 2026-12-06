@@ -36,6 +36,17 @@ const MARKER_BAR_HANDLE_WIDTH: f32 = 0.9;
 /// Height of the transient strip `:transients` reserves under the ruler (and
 /// the bar strip), where each onset is a small downward triangle.
 const TRANSIENT_STRIP_HEIGHT: f32 = 0.45;
+/// Height of the `:flag-row` (between the bar strip and the transient strip)
+/// holding the clip's start and end flags.
+const FLAG_ROW_HEIGHT: f32 = 0.6;
+/// How far either side of a start/end flag a click grabs it, in columns.
+const FLAG_REACH: f32 = 0.9;
+/// A ruler tick's height as a share of the ruler, from its bottom edge:
+/// tall at a labelled mark, short between (Ableton's clip view ruler).
+const RULER_TALL_TICK: f32 = 0.3;
+const RULER_SHORT_TICK: f32 = 0.1;
+/// The transient strip's `:strip-border` lines, in rows (about a pixel).
+const STRIP_BORDER_HEIGHT: f32 = 0.0625;
 /// The strip's height once it also holds warp marker handles.
 const WARP_STRIP_HEIGHT: f32 = 0.95;
 /// How far either side of a warp marker a click grabs it, in columns.
@@ -84,6 +95,14 @@ fn inactive_waveform_color(props: &HashMap<String, Value>) -> crate::backend::Co
         "inactive-waveform-color",
         crate::backend::Color::from_hex(0x72, 0x72, 0x78),
     )
+}
+
+/// Prop `key`'s colour, when it is given and not fully transparent.
+fn optional_color(props: &HashMap<String, Value>, key: &str) -> Option<crate::backend::Color> {
+    props
+        .get(key)
+        .and_then(theme::parse_color_value)
+        .filter(|color| color.a > 0.0)
 }
 
 fn marker_color(props: &HashMap<String, Value>) -> crate::backend::Color {
@@ -201,6 +220,12 @@ struct WaveformView {
     warp_handles: Option<Vec<f64>>,
     /// `:selected-warp-marker`: the handle Delete removes.
     selected_warp_marker: Option<usize>,
+    /// `:flag-row true`: a row under the bar strip for the clip's start
+    /// flag (`:start-flag`, seconds) and end flag (`:end-flag`), Ableton's
+    /// Start/End markers: a ▷ and a ◁ with a line down through the body.
+    flag_row: bool,
+    start_flag: Option<f64>,
+    end_flag: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -212,6 +237,10 @@ enum HitRegion {
     /// slides the whole selection.
     SelectionBar,
     SliceMarker { index: usize, time: f64 },
+    /// The start flag in the `:flag-row` (dragged like the one slice).
+    StartFlag {
+        time: f64,
+    },
     /// A warp marker's handle in the transient strip.
     WarpMarker { index: usize },
     /// The transient strip away from any handle (where a double-click adds
@@ -566,6 +595,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
                 HitRegion::StartMarker
                 | HitRegion::EndMarker
                 | HitRegion::SliceMarker { .. }
+                | HitRegion::StartFlag { .. }
                 | HitRegion::WarpMarker { .. },
             ) => {
                 super::WidgetCursor::EwResize
@@ -772,6 +802,32 @@ fn push_marker_bar(
     }
 }
 
+/// The `:flag-row`'s start ▷ and end ◁ (Ableton's Start/End markers) in
+/// `:flag-color`, each with a line from the row down through the body.
+fn push_start_end_flags(
+    mesh: &mut ShadedMesh,
+    viewport: WidgetViewport,
+    view: &WaveformView,
+    props: &HashMap<String, Value>,
+    strip: Rect,
+    body: Rect,
+) {
+    let color = super::resolve_named_color(props, "flag-color", marker_color(props));
+    let inset = strip.height * 0.18;
+    let (top, bottom) = (strip.row + inset, strip.row + strip.height - inset);
+    // Near equilateral on screen: rows are taller than columns are wide.
+    let depth = (bottom - top) * 0.85 * viewport.cell_h / viewport.cell_w.max(1.0);
+    for (time, toward) in [(view.start_flag, 1.0), (view.end_flag, -1.0)] {
+        let Some(time) = time.filter(|time| view.time_visible(*time)) else {
+            continue;
+        };
+        let x = view.x_for_time(time);
+        let tip = [x + depth * toward, (top + bottom) / 2.0];
+        mesh.push_convex_polygon(&[[x, top], tip, [x, bottom]], color, viewport);
+        push_marker_line(mesh, viewport, x, top, body.row + body.height, color);
+    }
+}
+
 /// `:transients`: a small downward triangle per visible onset, in a faded
 /// waveform color (Ableton's transient markers), thinned where they crowd.
 fn push_transient_ticks(
@@ -962,30 +1018,54 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
         color: bg_color,
     });
 
+    // `:beat-shade`: every other labelled interval tinted, in the ruler and
+    // the body only (Ableton's clip view; the strips between stay flat).
+    let beat_shade = optional_color(&node.props, "beat-shade");
+    let shade_bands = match beat_shade {
+        Some(_) => view.time_viewport().shade_bands(view.time_ruler.as_ref()),
+        None => Vec::new(),
+    };
+    let beat_shade = beat_shade.unwrap_or(crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0));
+    let header_height = view.header_height.min(rect.height);
     if view.header_height > 0.0 {
         primitives.push(GpuPrimitive::Rect(GpuRectPrimitive {
             rect: Rect {
                 row: rect.row,
                 col: rect.col,
                 width: rect.width,
-                height: view.header_height.min(rect.height),
+                height: header_height,
             },
             color: ruler_bg,
         }));
-        for (x, is_major) in view
-            .time_viewport()
-            .metal_grid_lines(view.time_ruler.as_ref())
-        {
+        for &(x0, x1) in &shade_bands {
+            primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                x: x0,
+                y: rect.row,
+                width: x1 - x0,
+                height: header_height,
+                color: beat_shade,
+            }));
+        }
+        // Ticks rise from the ruler's foot: tall at a labelled mark, short
+        // between, in the ruler's own (faded) ink.
+        let foot = rect.row + header_height;
+        let tick_color = |alpha: f32| crate::backend::Color {
+            a: ruler_fg.a * alpha,
+            ..ruler_fg
+        };
+        for (x, tall) in view.time_viewport().ruler_ticks(view.time_ruler.as_ref()) {
+            let height = header_height
+                * if tall {
+                    RULER_TALL_TICK
+                } else {
+                    RULER_SHORT_TICK
+                };
             primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
                 x: x - 0.0625,
-                y: rect.row,
+                y: foot - height,
                 width: 0.125,
-                height: view.header_height.min(rect.height),
-                color: if is_major {
-                    grid_major_color
-                } else {
-                    grid_minor_color
-                },
+                height,
+                color: tick_color(if tall { 0.55 } else { 0.35 }),
             }));
         }
         for (absolute_col, label) in view.time_ruler_labels() {
@@ -1007,15 +1087,55 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
         }
     }
 
+    let body_bottom = content.row + content.height;
+    for &(x0, x1) in &shade_bands {
+        primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+            x: x0,
+            y: waveform_rect.row,
+            width: x1 - x0,
+            height: (body_bottom - waveform_rect.row).max(0.0),
+            color: beat_shade,
+        }));
+    }
+    // `:strip-bg`: the transient / warp marker strip's own shade, with a
+    // `:strip-border` line along its top and bottom.
+    if let Some(strip) = view.transient_strip() {
+        if let Some(strip_bg) = optional_color(&node.props, "strip-bg") {
+            primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                x: strip.col,
+                y: strip.row,
+                width: strip.width,
+                height: strip.height,
+                color: strip_bg,
+            }));
+        }
+        if let Some(border) = optional_color(&node.props, "strip-border") {
+            for y in [strip.row, strip.row + strip.height - STRIP_BORDER_HEIGHT] {
+                primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                    x: strip.col,
+                    y,
+                    width: strip.width,
+                    height: STRIP_BORDER_HEIGHT,
+                    color: border,
+                }));
+            }
+        }
+    }
+
+    // The body's grid starts under the bar strip: the loop bar's row has
+    // none (Ableton).
+    let grid_top = view
+        .marker_bar_strip()
+        .map_or(content.row, |strip| strip.row + strip.height);
     for (x, is_major) in view
         .time_viewport()
         .metal_grid_lines(view.time_ruler.as_ref())
     {
         primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
             x: x - 0.0625,
-            y: content.row,
+            y: grid_top,
             width: 0.125,
-            height: content.height,
+            height: (body_bottom - grid_top).max(0.0),
             color: if is_major {
                 grid_major_color
             } else {
@@ -1145,6 +1265,16 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
             waveform_rect,
             start,
             end,
+        );
+    }
+    if let Some(strip) = view.flag_strip() {
+        push_start_end_flags(
+            &mut mesh,
+            viewport,
+            &view,
+            &node.props,
+            strip,
+            waveform_rect,
         );
     }
     if let Some(strip) = view.transient_strip() {
@@ -1357,6 +1487,9 @@ impl WaveformView {
                 .and_then(as_number)
                 .filter(|index| *index >= 0.0)
                 .map(|index| index.round() as usize),
+            flag_row: get_bool(props, "flag-row", false),
+            start_flag: props.get("start-flag").and_then(as_number),
+            end_flag: props.get("end-flag").and_then(as_number),
         };
         view.apply_warp(props);
         // Warped, source 0 can sit left of axis 0; the view may reach it.
@@ -1390,6 +1523,8 @@ impl WaveformView {
             &mut self.selection_end,
             &mut self.range_start,
             &mut self.range_end,
+            &mut self.start_flag,
+            &mut self.end_flag,
         ] {
             *time = time.map(|seconds| piecewise(&self.warp, seconds, false));
         }
@@ -1723,11 +1858,32 @@ impl WaveformView {
         })
     }
 
-    /// The `:transients` strip, under the bar strip (or the ruler).
+    /// The `:flag-row`, under the bar strip (or the ruler).
+    fn flag_strip(&self) -> Option<Rect> {
+        if !self.flag_row {
+            return None;
+        }
+        let content = self.content_rect();
+        let row = self
+            .marker_bar_strip()
+            .map_or(content.row, |strip| strip.row + strip.height);
+        Some(Rect {
+            row,
+            col: content.col,
+            width: content.width,
+            height: FLAG_ROW_HEIGHT.min((content.row + content.height - row).max(0.0)),
+        })
+    }
+
+    /// The `:transients` strip, under the flag row, the bar strip or the
+    /// ruler.
     fn transient_strip(&self) -> Option<Rect> {
         self.transients.as_ref()?;
         let content = self.content_rect();
-        let row = self.marker_bar_strip().map_or(content.row, |strip| strip.row + strip.height);
+        let row = self
+            .flag_strip()
+            .or_else(|| self.marker_bar_strip())
+            .map_or(content.row, |strip| strip.row + strip.height);
         Some(Rect {
             row,
             col: content.col,
@@ -1739,9 +1895,14 @@ impl WaveformView {
 
     fn waveform_body_rect(&self) -> Rect {
         let content = self.content_rect();
-        let top_inset = match (self.marker_bar_strip(), self.transient_strip()) {
+        // Under the lowest strip: the transient strip, else the flag row or
+        // the bar strip.
+        let top_inset = match (
+            self.flag_strip().or_else(|| self.marker_bar_strip()),
+            self.transient_strip(),
+        ) {
             (_, Some(transients)) => transients.row + transients.height - content.row + 0.1,
-            (Some(strip), None) => strip.height + 0.15,
+            (Some(lowest), None) => lowest.row + lowest.height - content.row + 0.15,
             (None, None) => WAVEFORM_BODY_TOP_INSET,
         }
         .min(content.height.max(0.0));
@@ -1769,10 +1930,18 @@ impl WaveformView {
         let waveform = self.waveform_body_rect();
         if let Some(strip) = self.marker_bar_strip()
             && local_row >= strip.row
-            // The bar strip ends where the transient strip starts.
-            && local_row < self.transient_strip().map_or(waveform.row, |transients| transients.row)
+            // The bar strip ends where the next strip starts.
+            && local_row < self.flag_strip().or_else(|| self.transient_strip()).map_or(waveform.row, |next| next.row)
         {
             return Some(self.marker_bar_hit(local_col).unwrap_or(HitRegion::Content {
+                time: self.time_at_col(local_col),
+            }));
+        }
+        if let Some(strip) = self.flag_strip()
+            && local_row >= strip.row
+            && local_row < strip.row + strip.height
+        {
+            return Some(self.flag_hit(local_col).unwrap_or(HitRegion::Content {
                 time: self.time_at_col(local_col),
             }));
         }
@@ -1816,6 +1985,20 @@ impl WaveformView {
         Some(HitRegion::Content {
             time: self.time_at_col(local_col),
         })
+    }
+
+    /// The start or end flag under column `local_col`: each grabs on the
+    /// side its triangle points to, the end flag as the bar's end marker.
+    fn flag_hit(&self, local_col: f32) -> Option<HitRegion> {
+        let near = |time: Option<f64>, toward: f32| {
+            let time = time.filter(|time| self.time_visible(*time))?;
+            let offset = (local_col - self.x_for_time(time)) * toward;
+            (-0.3..=FLAG_REACH).contains(&offset).then_some(time)
+        };
+        if let Some(time) = near(self.start_flag, 1.0) {
+            return Some(HitRegion::StartFlag { time });
+        }
+        near(self.end_flag, -1.0).map(|_| HitRegion::EndMarker)
     }
 
     fn slice_marker_hit_test(&self, local_col: f32) -> Option<(usize, f64)> {
@@ -1977,6 +2160,12 @@ impl WaveformView {
                 ("index", Value::Number(index as f64)),
                 ("offset", Value::Number(self.time_at_col(local_col) - time)),
             ])),
+            // The start flag drags as the one slice (`:move-slice` index 0).
+            HitRegion::StartFlag { time } => Some(map_value(vec![
+                ("kind", keyword(":drag-slice")),
+                ("index", Value::Number(0.0)),
+                ("offset", Value::Number(self.time_at_col(local_col) - time)),
+            ])),
             // Shift adds a marker only where markers exist. In classic mode a
             // shift-press is still a range selection, and the host drops an
             // `add` it never asked for — so gating this arm is what keeps
@@ -2023,6 +2212,7 @@ impl WaveformView {
                         ("time", Value::Number(self.snap(time))),
                     ]))
                 }),
+            HitRegion::StartFlag { .. } => None,
             HitRegion::Header | HitRegion::Content { .. } => Some(action_map(vec![
                 ("type", keyword(":set-cursor")),
                 ("time", Value::Number(self.snapped_time_at_col(local_col))),

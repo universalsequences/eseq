@@ -455,6 +455,20 @@ pub struct Theme {
     /// The envelope editor on generated param panels; follows
     /// `instrument_control_bg`.
     pub param_adsr_bg: Color,
+    /// The Clip View's loop bar while the clip loops.
+    pub clip_loop_bar: Color,
+    /// The Clip View's loop bar while it does not.
+    pub clip_loop_bar_off: Color,
+    /// The Clip View's start/end flags while the clip loops.
+    pub clip_flag: Color,
+    /// The start/end flags of a clip that does not loop.
+    pub clip_flag_unlooped: Color,
+    /// The warp marker / onset strip's shade.
+    pub clip_marker_strip_bg: Color,
+    /// The lines along that strip's top and bottom.
+    pub clip_marker_strip_border: Color,
+    /// The tint on every other beat of the ruler and body.
+    pub clip_beat_shade: Color,
     /// Theme slots that hold a widget instead of a color (see
     /// [`WidgetSlots`]): part of the theme value, so a `current()` snapshot
     /// and `set_current` carry them on every thread.
@@ -1580,6 +1594,13 @@ theme_slots!(
     (rack_cell_wash, RACK_CELL_WASH, Color::rgba(0.0, 0.0, 0.0, 0.0)),
     (rack_cell_fg, RACK_CELL_FG, Color::rgba(0.85, 0.85, 0.85, 1.0)),
     (param_adsr_bg, PARAM_ADSR_BG, Color::from_hex(0x17, 0x17, 0x18)),
+    (clip_loop_bar, CLIP_LOOP_BAR, Color::from_hex(0xc8, 0x9b, 0x3c)),
+    (clip_loop_bar_off, CLIP_LOOP_BAR_OFF, Color::from_hex(0x6a, 0x6a, 0x6e)),
+    (clip_flag, CLIP_FLAG, Color::from_hex(0x8c, 0x8c, 0x90)),
+    (clip_flag_unlooped, CLIP_FLAG_UNLOOPED, Color::from_hex(0xe0, 0xae, 0x3a)),
+    (clip_marker_strip_bg, CLIP_MARKER_STRIP_BG, Color::rgba(0.0, 0.0, 0.0, 0.22)),
+    (clip_marker_strip_border, CLIP_MARKER_STRIP_BORDER, Color::rgba(0.0, 0.0, 0.0, 0.55)),
+    (clip_beat_shade, CLIP_BEAT_SHADE, Color::rgba(1.0, 1.0, 1.0, 0.035)),
 );
 
 /// Slots that follow another slot: a theme map that sets the parent but not

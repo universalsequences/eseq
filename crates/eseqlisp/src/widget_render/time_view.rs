@@ -231,17 +231,79 @@ impl TimeViewport {
     }
 
     pub fn metal_grid_lines(&self, ruler: Option<&TimeRuler>) -> Vec<(f32, bool)> {
-        let mut lines = Vec::new();
+        self.drawn_marks(ruler)
+            .into_iter()
+            .map(|(_, x, is_major)| (x, is_major))
+            .collect()
+    }
+
+    /// The visible grid marks as `(time, x, is_major)`, one per distinct x.
+    fn drawn_marks(&self, ruler: Option<&TimeRuler>) -> Vec<(f64, f32, bool)> {
         let mut last_x: Option<f32> = None;
-        for (mark, _, is_major) in self.visible_grid_marks(ruler) {
-            let x = self.x_for_time(mark);
-            if last_x.is_some_and(|last| (x - last).abs() < 0.01) {
-                continue;
-            }
-            lines.push((x, is_major));
-            last_x = Some(x);
+        self.visible_grid_marks(ruler)
+            .into_iter()
+            .filter_map(|(mark, _, is_major)| {
+                let x = self.x_for_time(mark);
+                if last_x.is_some_and(|last| (x - last).abs() < 0.01) {
+                    return None;
+                }
+                last_x = Some(x);
+                Some((mark, x, is_major))
+            })
+            .collect()
+    }
+
+    /// The ruler's ticks: the readable grid's marks as `(x, labelled)`, a
+    /// labelled one being a mark the ruler names (Ableton draws those tall
+    /// and the rest as short ticks).
+    pub fn ruler_ticks(&self, ruler: Option<&TimeRuler>) -> Vec<(f32, bool)> {
+        let Some(named) = ruler else {
+            return Vec::new();
+        };
+        let minor_labels = self.minor_labels(named);
+        // x on this view's axis (the readable view's is the same).
+        self.readable()
+            .drawn_marks(ruler)
+            .into_iter()
+            .map(|(mark, x, is_major)| {
+                (
+                    x,
+                    (minor_labels || is_major) && named.label_for_mark(mark, is_major).is_some(),
+                )
+            })
+            .collect()
+    }
+
+    /// The x spans (start, end) of every other labelled interval in view,
+    /// for alternating background shades (Ableton's clip view shades every
+    /// other beat, or bar once beats go unlabelled). Parity counts from the
+    /// grid's origin, so a band keeps its shade as the view scrolls.
+    pub fn shade_bands(&self, ruler: Option<&TimeRuler>) -> Vec<(f32, f32)> {
+        let Some(ruler) = ruler else {
+            return Vec::new();
+        };
+        let readable = self.readable();
+        let (step, major_every) = readable.grid_spec(Some(ruler));
+        let band = if self.minor_labels(ruler) {
+            step
+        } else {
+            step * major_every as f64
+        };
+        if !(band.is_finite() && band > 0.0) {
+            return Vec::new();
         }
-        lines
+        let origin = grid_origin(Some(ruler));
+        let view_end = self.view_start + self.view_duration;
+        let first = ((self.view_start - origin) / band).floor() as i64;
+        let last = ((view_end - origin) / band).ceil() as i64;
+        (first..last)
+            .filter(|index| index.rem_euclid(2) == 1)
+            .filter_map(|index| {
+                let start = (origin + index as f64 * band).max(self.view_start);
+                let end = (origin + (index + 1) as f64 * band).min(view_end);
+                (end > start).then(|| (self.x_for_time(start), self.x_for_time(end)))
+            })
+            .collect()
     }
 
     /// Whether marks between the major lines may carry labels: a tempo

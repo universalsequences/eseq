@@ -376,6 +376,13 @@
       :transport-led-dim                    '(0.535 0.446 0.326)  ; follows :dimmer
       :rack-cell-fg                         '(0.941 0.784 0.541 1.0)  ; follows :clock-fg
       :param-adsr-bg                        '(0.078 0.059 0.031)  ; follows :instrument-control-bg
+      :clip-loop-bar                        '(0.784 0.608 0.235 1.0)
+      :clip-loop-bar-off                    '(0.416 0.416 0.431 1.0)
+      :clip-flag                            '(0.549 0.549 0.565 1.0)
+      :clip-flag-unlooped                   '(0.878 0.682 0.227 1.0)
+      :clip-marker-strip-bg                 '(0.0 0.0 0.0 0.22)
+      :clip-marker-strip-border             '(0.0 0.0 0.0 0.55)
+      :clip-beat-shade                      '(1.0 1.0 1.0 0.035)
       :instrument-control-contrast          '(0.910 0.910 0.918 1.0)
       :lego-header-bg                       '(0.000 0.000 0.000 0.0)
       :param-mod-bg                         '(0.030 0.200 0.350 0.940)
