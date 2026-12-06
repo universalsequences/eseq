@@ -9,3 +9,4 @@ pub mod seq_mod_lanes;
 pub mod track_modulator;
 pub mod voice_modulator;
 pub mod warp_grid;
+pub mod warp_map;

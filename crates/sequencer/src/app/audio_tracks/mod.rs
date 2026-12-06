@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 
 use crate::analysis::{AnalysisEntry, AnalysisJob, AnalysisResult};
-use crate::audio_track::{AudioTrackPlayback, BeatsWarpConfig, LockParam, PlaybackRegion, SourcePcm};
+use crate::instruments::warp_map::{markers_key, normalize_markers, WarpMarker};
+use crate::audio_track::{AudioTrackPlayback, BeatsWarpConfig, LockParam, PlaybackRegion, RegionWarpMap, SourcePcm};
 use crate::instruments::beats_warp::{
     one_pole_coeff, BeatsBlock, BeatsFrame, BeatsWarp, FILL_PINGPONG, RATIO_SMOOTH_SECONDS,
 };
@@ -112,6 +113,9 @@ pub struct AudioRegionPatch {
     pub warp_fill: Option<i32>,
     pub warp_decay: Option<f32>,
     pub warp_anchor_frame: Option<u64>,
+    /// Replace the warp markers (normalized on the way in); the region keeps
+    /// its beats, so its audio moves under them.
+    pub warp_markers: Option<Vec<WarpMarker>>,
 }
 
 /// Decoded sources and the last snapshot inputs each player was given.
@@ -620,8 +624,7 @@ impl App {
         if !start.is_finite() || !end.is_finite() || end <= start {
             return Err("The selected audio range has no length".to_string());
         }
-        let fpb = region.source_frames_per_beat(self.seconds_per_beat(), meta.sample_rate);
-        let len_beats = (end - start) * rate / fpb.max(1.0);
+        let len_beats = region.beats_between(start * rate, end * rate, self.seconds_per_beat(), meta.sample_rate);
         let slice = AudioRegion {
             start_beat: 0.0,
             end_beat: len_beats,
@@ -670,12 +673,11 @@ impl App {
             } else {
                 start_beat - region.start_beat
             };
-            let shift_frames = region.source_frame_delta(delta_beats, spb, meta.sample_rate);
-            let offset = region.source_offset as f64 + shift_frames;
-            if offset < 0.0 {
+            let from = region.source_offset as f64;
+            if region.source_frame_after(from, delta_beats, spb, meta.sample_rate) < 0.0 {
                 return Err("The region already starts at the beginning of its audio".to_string());
             }
-            let offset = region.fold_into_loop(offset).round() as u64;
+            let offset = region.played_frame_from(from, delta_beats, spb, meta.sample_rate).round() as u64;
             if offset >= meta.frames {
                 return Err("The region start is past the end of its audio".to_string());
             }
@@ -714,8 +716,21 @@ impl App {
             }
             let old_len = region.end_beat - region.start_beat;
             let new_len = (end_beat - region.start_beat).max(1.0 / 64.0);
+            let rate = arrangement.region_source(&region)?.sample_rate;
             let mut stretched = region;
-            if stretched.warp.enabled && !stretched.loop_enabled && old_len > 1e-6 {
+            let pivot = stretched.marker_map(spb, rate).map(|map| map.beat_at(stretched.source_offset as f64));
+            if let (Some(pivot), false, true) = (pivot, stretched.loop_enabled, old_len > 1e-6) {
+                // Markers: the same audio over more (or fewer) beats, so
+                // every marker's beat scales about the one playing at the
+                // start, and the tempo past the markers with them.
+                let scale = new_len / old_len;
+                for marker in &mut stretched.warp.markers {
+                    marker.beat = pivot + (marker.beat - pivot) * scale;
+                }
+                let bpm = stretched.warp.effective_sample_bpm(project_bpm) * scale;
+                stretched.warp.sample_bpm = Some(bpm.clamp(20.0, 400.0) as f32);
+                stretched.end_beat = stretched.start_beat + new_len;
+            } else if stretched.warp.enabled && !stretched.loop_enabled && old_len > 1e-6 {
                 let old_bpm = stretched.warp.effective_sample_bpm(project_bpm);
                 let new_bpm = (old_bpm * (new_len / old_len)).clamp(20.0, 400.0);
                 let actual_end = stretched.start_beat + old_len * (new_bpm / old_bpm);
@@ -751,18 +766,18 @@ impl App {
         self.edit_arrangement_keyed("Slip audio", merge_key, move |arrangement, _scenes| {
             let (_, region) = Self::locate_audio_region(arrangement, id)?;
             let meta = arrangement.region_source(&region)?;
-            let shift_frames = region.source_frame_delta(delta_beats, spb, meta.sample_rate);
             // Forward (or looping): moving waveform right (+delta_beats) shifts
-            // `source_offset` earlier (-shift_frames). Reversed non-looping:
-            // moving waveform right pulls higher source frames in (+shift_frames).
+            // `source_offset` earlier (through the warp markers, if any).
+            // Reversed non-looping: moving waveform right pulls higher source
+            // frames in.
+            let from = region.source_offset as f64;
             let raw_offset = if region.reversed && region.loop_window().is_none() {
-                region.source_offset as f64 + shift_frames
+                from + region.source_frame_delta(delta_beats, spb, meta.sample_rate)
             } else {
-                region.source_offset as f64 - shift_frames
+                region.source_frame_after(from, -delta_beats, spb, meta.sample_rate)
             };
-            let next_offset = if let Some((loop_start, loop_end)) = region.loop_window() {
-                let len = (loop_end - loop_start).max(1.0);
-                (loop_start + (raw_offset - loop_start).rem_euclid(len)).round() as u64
+            let next_offset = if region.loop_window().is_some() {
+                region.wrapped_frame_from(from, -delta_beats, spb, meta.sample_rate).round() as u64
             } else {
                 raw_offset.round().clamp(0.0, meta.frames.saturating_sub(1) as f64) as u64
             };
@@ -849,8 +864,9 @@ impl App {
                 arrangement.insert_audio_region_sorted(track, windowed);
                 return Ok(());
             }
-            let fpb = windowed.source_frames_per_beat(spb, meta.sample_rate);
-            windowed.end_beat = region.start_beat + (length_seconds * meta.sample_rate as f64) / fpb.max(1.0);
+            let from = windowed.source_offset as f64;
+            let length_frames = length_seconds * meta.sample_rate as f64;
+            windowed.end_beat = region.start_beat + windowed.beats_between(from, from + length_frames, spb, meta.sample_rate);
             arrangement.take_audio_region(id);
             arrangement.occlude_audio_span(track, windowed.start_beat, windowed.end_beat, spb)?;
             arrangement.end_beat = arrangement.end_beat.max(windowed.end_beat);
@@ -869,13 +885,14 @@ impl App {
             let mut looped = region.clone();
             looped.loop_enabled = enabled;
             if enabled {
-                let played = region.source_frame_delta(
+                let end = region.source_frame_after(
+                    region.source_offset as f64,
                     region.end_beat - region.start_beat,
                     spb,
                     meta.sample_rate,
                 );
                 looped.loop_start = region.source_offset;
-                looped.loop_end = (region.source_offset as f64 + played).round().min(meta.frames as f64) as u64;
+                looped.loop_end = end.round().min(meta.frames as f64) as u64;
                 if looped.loop_end <= looped.loop_start {
                     return Err("The region plays no audio to loop".to_string());
                 }
@@ -921,6 +938,7 @@ impl App {
             warp_fill,
             warp_decay,
             warp_anchor_frame,
+            warp_markers,
         } = patch;
         for value in [
             gain_db,
@@ -985,11 +1003,12 @@ impl App {
             for id in &ids {
                 let (track, existing) = Self::locate_audio_region(arrangement, *id)?;
                 let meta = arrangement.region_source(&existing)?.clone();
-                let old_span_frames = existing.source_frame_delta(
+                let old_span_frames = existing.source_frame_after(
+                    existing.source_offset as f64,
                     (existing.end_beat - existing.start_beat).max(0.0),
                     spb,
                     meta.sample_rate,
-                );
+                ) - existing.source_offset as f64;
                 let next_neighbor_start = arrangement
                     .audio_lane(track)
                     .iter()
@@ -1060,10 +1079,15 @@ impl App {
                 if let Some(anchor) = warp_anchor_frame {
                     region.warp.anchor_frame = anchor.min(meta.frames);
                 }
+                if let Some(markers) = &warp_markers {
+                    region.warp.markers = markers.clone();
+                    normalize_markers(&mut region.warp.markers);
+                }
                 if timing_changed && !region.loop_enabled && old_span_frames > 0.0 {
-                    let new_fpb = region.source_frames_per_beat(spb, meta.sample_rate);
-                    if new_fpb > 0.0 {
-                        let mut desired_end = region.start_beat + (old_span_frames / new_fpb).max(1.0 / 64.0);
+                    let from = region.source_offset as f64;
+                    let new_beats = region.beats_between(from, from + old_span_frames, spb, meta.sample_rate);
+                    if new_beats.is_finite() {
+                        let mut desired_end = region.start_beat + new_beats.max(1.0 / 64.0);
                         if let Some(limit) = next_neighbor_start {
                             desired_end = desired_end.min(limit);
                         }
@@ -1796,11 +1820,13 @@ impl App {
                                 })
                                 .unwrap_or(project_bpm as f32)
                                 .clamp(20.0, 400.0);
-                            let span_seconds = region.source_frame_delta(
+                            let span_seconds = (region.source_frame_after(
+                                region.source_offset as f64,
                                 (region.end_beat - region.start_beat).max(0.0),
                                 spb,
                                 meta.sample_rate,
-                            ) / rate;
+                            ) - region.source_offset as f64)
+                                / rate;
                             Some(AudioRegionView {
                                 id: region.id.0,
                                 start_beat: region.start_beat,
@@ -2461,10 +2487,12 @@ fn playback_region(
         } else {
             region.source_offset as f64
         };
+        // One marker moves the grid's line through it (spec §3).
+        let line_anchor = region.warp.map(project_bpm, pcm.sample_rate.max(1) as f64).line().map_or(0.0, |(anchor, _)| anchor);
         let anchor_frame = if region.reversed {
-            mirror_sum - region.warp.anchor_frame as f64
+            mirror_sum - line_anchor
         } else {
-            region.warp.anchor_frame as f64
+            line_anchor
         };
         let voice_step = (sample_core::playback_ratio(pcm.sample_rate, host_rate) * region.speed()) as f32;
         let virtual_onsets = if region.reversed
@@ -2496,8 +2524,16 @@ fn playback_region(
             bounds,
             mirror_sum,
             onsets: virtual_onsets,
-            config_tag: beats_config_tag(region.source_offset, region.reversed, loop_window, pcm.frames()),
+            config_tag: beats_config_tag(region.source_offset, region.reversed, loop_window, pcm.frames())
+                ^ markers_key(&region.warp.markers),
         }
+    });
+    let warp_map = region.marker_map(spb, pcm.sample_rate).map(|map| RegionWarpMap {
+        markers: Arc::from(region.warp.markers.as_slice()),
+        source_rate: pcm.sample_rate.max(1) as f64,
+        rate: region.map_beats_per_beat(),
+        start_beat: map.beat_at(region.source_offset as f64),
+        loop_beats: loop_window.map(|(start, end)| (map.beat_at(start), map.beat_at(end))),
     });
     PlaybackRegion {
         id: region.id.0,
@@ -2507,6 +2543,7 @@ fn playback_region(
         step: sample_core::playback_ratio(pcm.sample_rate, host_rate) * region.speed(),
         repitch_frames_per_beat,
         beats_warp,
+        warp_map,
         loop_window,
         reversed: region.reversed,
         reverse_anchor,

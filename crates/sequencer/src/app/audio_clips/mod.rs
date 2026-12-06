@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
 use crate::analysis::AnalysisEntry;
+use crate::instruments::warp_map::markers_key;
 use crate::audio_track::{AudioSessionPlayback, ClipIndexEntry, SessionLaunch, SessionSource, SessionWarp, SourcePcm};
 use crate::quantized_launch::LaunchQuantize;
 use crate::sequencer::{AudioClip, AudioClipId, AudioClipStore, ProjectAudioClip, TrackId, WarpMode};
@@ -53,9 +54,11 @@ pub struct ClipLaunchOptions {
 #[derive(Clone, PartialEq)]
 struct PublishedSession {
     launch: Option<SessionLaunch>,
-    /// Each resident source's clip and onset count (onsets land later).
-    sources: Vec<(u64, usize)>,
+    /// Each resident source's clip, onset count (onsets land later) and
+    /// warp markers ([`markers_key`]).
+    sources: Vec<(u64, usize, u64)>,
 }
+
 
 /// What analysis found in a clip source: its onsets (sorted source frames)
 /// and the tempo a clip of it is seeded with.
@@ -669,23 +672,28 @@ impl App {
         for &(track, slot, track_id) in &players {
             let runtime = &self.audio_clips;
             let launch = runtime.launches.get(&track_id).copied();
-            let sources: Vec<SessionSource> = runtime
-                .store
-                .clips(track_id)
-                .iter()
-                .filter_map(|clip| {
-                    Some(SessionSource {
-                        clip: clip.id.0,
-                        pcm: Arc::clone(runtime.resident(&clip.source)?),
-                        onsets: runtime.analyses.get(&clip.source).map_or_else(|| Arc::from([]), |a| Arc::clone(&a.onsets)),
-                    })
-                })
-                .collect();
+            let resident = || {
+                runtime.store.clips(track_id).iter().filter(|clip| runtime.resident(&clip.source).is_some())
+            };
+            let onsets = |clip: &AudioClip| runtime.analyses.get(&clip.source).map(|analysis| &analysis.onsets);
             let key = PublishedSession {
                 launch,
-                sources: sources.iter().map(|source| (source.clip, source.onsets.len())).collect(),
+                sources: resident()
+                    .map(|clip| (clip.id.0, onsets(clip).map_or(0, |onsets| onsets.len()), markers_key(&clip.warp.markers)))
+                    .collect(),
             };
             if runtime.published.get(&slot) != Some(&key) {
+                let sources = resident()
+                    .filter_map(|clip| {
+                        Some(SessionSource {
+                            clip: clip.id.0,
+                            pcm: Arc::clone(runtime.resident(&clip.source)?),
+                            onsets: onsets(clip).map_or_else(|| Arc::from([]), Arc::clone),
+                            markers: Arc::from(clip.warp.markers.as_slice()),
+                            markers_key: markers_key(&clip.warp.markers),
+                        })
+                    })
+                    .collect();
                 self.audio_players.publish_session(slot, AudioSessionPlayback { launch, sources });
                 self.audio_clips.published.insert(slot, key);
             }

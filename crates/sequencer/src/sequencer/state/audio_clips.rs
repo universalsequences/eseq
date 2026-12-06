@@ -263,7 +263,17 @@ mod tests {
             loop_end: 9000,
             transpose: -2.0,
             gain_db: -3.0,
-            warp: RegionWarp { enabled: true, sample_bpm: Some(94.0), anchor_frame: 900, preserve: 4, ..RegionWarp::default() },
+            warp: RegionWarp {
+                enabled: true,
+                sample_bpm: Some(94.0),
+                anchor_frame: 900,
+                preserve: 4,
+                markers: vec![
+                    crate::instruments::warp_map::WarpMarker { frame: 900.0, beat: 0.0 },
+                    crate::instruments::warp_map::WarpMarker { frame: 31_500.5, beat: 1.0 },
+                ],
+                ..RegionWarp::default()
+            },
             ..AudioClip::new(id, "samples/abc.wav")
         });
         let loose = store.create(track, |id| AudioClip::new(id, "/tmp/loop.wav"));
@@ -271,6 +281,14 @@ mod tests {
         let json = serde_json::to_string(&saved).unwrap();
         assert!(!json.contains("\"name\":\"\""), "empty names are skipped: {json}");
         assert!(json.contains("\"scene\":12"), "the row is saved under `scene`: {json}");
+        assert!(json.contains("\"markers\":[{\"frame\":900.0,\"beat\":0.0}"), "warp markers are saved: {json}");
+        assert_eq!(json.matches("\"markers\"").count(), 1, "an empty list is skipped: {json}");
+        // Saved markers load normalized: out of order sorts, a fold drops.
+        let warp: RegionWarp = serde_json::from_str(
+            r#"{"markers":[{"frame":500.0,"beat":2.0},{"frame":100.0,"beat":0.0},{"frame":50.0,"beat":3.0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(warp.markers.iter().map(|marker| marker.beat).collect::<Vec<_>>(), vec![0.0, 2.0]);
         let back: Vec<ProjectAudioClip> = serde_json::from_str(&json).unwrap();
         let restored = AudioClipStore::from_project(back);
         assert_eq!(restored.get(track, loose).unwrap().slot, None);

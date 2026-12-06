@@ -40,6 +40,7 @@ use crate::audiograph::NodeVTable;
 use crate::instruments::beats_warp::{
     one_pole_coeff, BeatsBlock, BeatsFrame, BeatsWarp, RATIO_SMOOTH_SECONDS,
 };
+use crate::instruments::warp_map::{fold_past_end, WarpMap, WarpMarker};
 use crate::instruments::{sample_core, warp_grid};
 use crate::sequencer::{crossfade_gains, fade_shape, ChannelMode, SongPositionShared, SongRenderMapping};
 
@@ -94,6 +95,34 @@ pub struct BeatsWarpConfig {
     pub config_tag: u64,
 }
 
+/// A warped region's warp markers as its player maps through them
+/// (docs/warp-markers-spec.md §3): beats and frames resolved off the audio
+/// thread, so a frame's work is a lookup in [`WarpMap`].
+#[derive(Clone)]
+pub struct RegionWarpMap {
+    /// Two or more, normalized.
+    pub markers: Arc<[WarpMarker]>,
+    pub source_rate: f64,
+    /// Map beats per timeline beat: 1 (Beats) or the pitch's speed (Re-Pitch).
+    pub rate: f64,
+    /// The map beat heard at the region's `start_beat`.
+    pub start_beat: f64,
+    /// The loop window in map beats.
+    pub loop_beats: Option<(f64, f64)>,
+}
+
+impl RegionWarpMap {
+    pub fn map(&self) -> WarpMap<'_> {
+        WarpMap::piecewise(&self.markers, self.source_rate)
+    }
+
+    /// The map beat `elapsed` timeline beats into the region, folded into
+    /// the loop once it reaches the loop's end.
+    pub fn beat_after(&self, elapsed: f64) -> f64 {
+        fold_past_end(self.start_beat + elapsed * self.rate, self.loop_beats)
+    }
+}
+
 /// One region as the audio thread plays it, precomputed so the per-frame
 /// work is a lookup, two multiplies and an interpolated read.
 #[derive(Clone)]
@@ -112,6 +141,9 @@ pub struct PlaybackRegion {
     pub repitch_frames_per_beat: Option<f64>,
     /// When `Some`, plays through [`BeatsWarp`] (pitch-independent time stretch).
     pub beats_warp: Option<BeatsWarpConfig>,
+    /// Warped (Beats or Re-Pitch) with two or more markers, forward: where
+    /// it reads comes from the markers instead of `sample_bpm`.
+    pub warp_map: Option<RegionWarpMap>,
     /// `[start, end)` source frames the region loops over, if it loops.
     pub loop_window: Option<(f64, f64)>,
     /// True when playback reads backwards from `reverse_anchor`.
@@ -378,14 +410,16 @@ impl PlaybackRegion {
             let slot = acquire_beats_voice(voices, self.id, avoid_partner);
             return self.voice_at_beats(cfg, beat, beats_per_sample, host_rate, slot);
         }
-        let elapsed = match self.repitch_frames_per_beat {
+        let elapsed = || match self.repitch_frames_per_beat {
             Some(fpb) => (beat - self.start_beat) * fpb,
             None => ((beat - self.start_beat) / beats_per_sample) * self.step,
         };
-        let position = if self.reversed {
-            self.reverse_anchor - elapsed
+        let position = if let Some(warp) = self.warp_map.as_ref() {
+            warp.map().frame_at(warp.beat_after(beat - self.start_beat))
+        } else if self.reversed {
+            self.reverse_anchor - elapsed()
         } else {
-            self.source_offset + elapsed
+            self.source_offset + elapsed()
         };
         let (left, right) = match self.loop_window {
             Some((start, end)) => read_looped_stereo_at(&self.pcm.samples, position, start, end, self.reversed),
@@ -414,9 +448,16 @@ impl PlaybackRegion {
             return (0.0, 0.0);
         }
         let src_rate = self.pcm.sample_rate.max(1) as f64;
-        let sample_bpm = cfg.sample_bpm.clamp(20.0, 400.0);
-        let elapsed = (beat - self.start_beat) * (60.0 / sample_bpm) * src_rate;
-        let raw_tl = cfg.start_pos + elapsed;
+        let map = self.warp_map.as_ref().map(|warp| (warp.map(), warp.beat_after(beat - self.start_beat)));
+        // With markers the tempo is the segment's the voice is in.
+        let sample_bpm = match &map {
+            Some((map, map_beat)) => map.bpm_at(*map_beat, src_rate),
+            None => cfg.sample_bpm.clamp(20.0, 400.0),
+        };
+        let raw_tl = match &map {
+            Some((map, map_beat)) => map.frame_at(*map_beat),
+            None => cfg.start_pos + (beat - self.start_beat) * (60.0 / sample_bpm) * src_rate,
+        };
         let expected_tl = if self.loop_window.is_some() {
             b_start + (raw_tl - b_start).rem_euclid(b_len)
         } else {
@@ -441,15 +482,16 @@ impl PlaybackRegion {
             decay: cfg.decay,
             region_loop: self.loop_window.is_some(),
         };
-        let next_boundary = |after: f64| {
-            warp_grid::next_segment_boundary(
+        let next_boundary = |after: f64| match &map {
+            Some((map, _)) => map.next_segment_boundary(after, src_rate, cfg.preserve, &cfg.onsets),
+            None => warp_grid::next_segment_boundary(
                 after,
                 cfg.anchor_frame,
                 sample_bpm,
                 src_rate,
                 cfg.preserve,
                 &cfg.onsets,
-            )
+            ),
         };
         let jumped = (beat - slot.last_beat).abs() > 2.5 * beats_per_sample.max(1e-9);
         let needs_reset = !slot.active
@@ -464,6 +506,12 @@ impl PlaybackRegion {
             slot.config_tag = cfg.config_tag;
         } else {
             slot.warp.refresh_grid(&next_boundary);
+            // Markers change the ratio at every segment, and its smoothing
+            // would drift the timeline off them: lock it to the beat (as the
+            // session player does); near a loop wrap the warp wraps itself.
+            if map.is_some() && (expected_tl - slot.warp.timeline).abs() < 0.25 * b_len {
+                slot.warp.timeline = expected_tl;
+            }
         }
         slot.last_beat = beat;
 

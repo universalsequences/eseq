@@ -320,6 +320,7 @@ fn run(name: &str, payload: &Value, app: &mut app::App) -> Result<String, String
                 warp_anchor_frame: map_number(map, "warp-anchor-frame")
                     .filter(|v| v.is_finite() && *v >= 0.0)
                     .map(|v| v.round() as u64),
+                warp_markers: None,
             };
             if patch != AudioRegionPatch::default() {
                 app.audio_regions_update(&ids, patch, map_bool(map, "live"))?;

@@ -9,6 +9,7 @@
 //! player reads them directly (`app::audio_tracks`).
 
 use super::*;
+use crate::instruments::warp_map::{fold_past_end, normalize_markers, WarpMap, WarpMarker};
 
 /// Identity of an immutable audio source owned by the project. Allocated
 /// from `ProjectArrangement::next_audio_source_id`, never reused.
@@ -150,6 +151,19 @@ pub struct RegionWarp {
     /// Beats-mode segment transient envelope decay (0.0..=1.0).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub decay: f32,
+    /// Warp markers (docs/warp-markers-spec.md §3), normalized: with two or
+    /// more the beat↔frame map is piecewise between them; with fewer it is
+    /// `sample_bpm` through `anchor_frame` (or the one marker).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "deserialize_markers")]
+    pub markers: Vec<WarpMarker>,
+}
+
+/// Markers as saved, normalized: a hand-edited or older file never hands
+/// the players a map that folds back.
+fn deserialize_markers<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<WarpMarker>, D::Error> {
+    let mut markers = Vec::<WarpMarker>::deserialize(deserializer)?;
+    normalize_markers(&mut markers);
+    Ok(markers)
 }
 
 impl Default for RegionWarp {
@@ -162,6 +176,7 @@ impl Default for RegionWarp {
             preserve: default_warp_preserve(),
             fill: default_warp_fill(),
             decay: 0.0,
+            markers: Vec::new(),
         }
     }
 }
@@ -169,6 +184,12 @@ impl Default for RegionWarp {
 impl RegionWarp {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The beat↔frame map at `project_bpm` (which a warp with no tempo
+    /// follows) for a source at `source_rate`.
+    pub fn map(&self, project_bpm: f64, source_rate: f64) -> WarpMap<'_> {
+        WarpMap::new(&self.markers, self.anchor_frame as f64, self.effective_sample_bpm(project_bpm), source_rate)
     }
 
     /// Effective native BPM of the sample, clamped to `[20, 400]`.
@@ -418,6 +439,75 @@ impl AudioRegion {
         delta_beats * self.source_frames_per_beat(seconds_per_beat, source_rate)
     }
 
+    /// The warp map, when its markers drive where it reads: warped, forward
+    /// and with two or more of them (the player's `RegionWarpMap`).
+    pub fn marker_map(&self, seconds_per_beat: f64, source_rate: u32) -> Option<WarpMap<'_>> {
+        (self.warp.enabled && self.warp.markers.len() >= 2 && !self.reversed)
+            .then(|| self.warp.map(60.0 / seconds_per_beat.max(1e-6), source_rate.max(1) as f64))
+    }
+
+    /// Map beats per timeline beat: Re-Pitch reads faster with its pitch.
+    pub fn map_beats_per_beat(&self) -> f64 {
+        if self.warp.mode == WarpMode::Repitch { self.speed() } else { 1.0 }
+    }
+
+    /// The source frame `delta_beats` of timeline after source frame `from`
+    /// (straight on, not folded into the loop): through the warp markers
+    /// when they drive it, else [`Self::source_frame_delta`] on.
+    pub fn source_frame_after(&self, from: f64, delta_beats: f64, seconds_per_beat: f64, source_rate: u32) -> f64 {
+        match self.marker_map(seconds_per_beat, source_rate) {
+            Some(map) => map.frame_at(map.beat_at(from) + delta_beats * self.map_beats_per_beat()),
+            None => from + self.source_frame_delta(delta_beats, seconds_per_beat, source_rate),
+        }
+    }
+
+    /// Timeline beats it plays from source frame `from` to `to`.
+    pub fn beats_between(&self, from: f64, to: f64, seconds_per_beat: f64, source_rate: u32) -> f64 {
+        match self.marker_map(seconds_per_beat, source_rate) {
+            Some(map) => (map.beat_at(to) - map.beat_at(from)) / self.map_beats_per_beat(),
+            None => (to - from) / self.source_frames_per_beat(seconds_per_beat, source_rate).max(1e-9),
+        }
+    }
+
+    /// The source frame a forward region plays `delta_beats` in, folded into
+    /// its loop the way its player folds it (in map beats, with markers).
+    pub fn played_frame(&self, delta_beats: f64, seconds_per_beat: f64, source_rate: u32) -> f64 {
+        self.played_frame_from(self.source_offset as f64, delta_beats, seconds_per_beat, source_rate)
+    }
+
+    /// [`Self::played_frame`] from source frame `from`.
+    pub fn played_frame_from(&self, from: f64, delta_beats: f64, seconds_per_beat: f64, source_rate: u32) -> f64 {
+        self.loop_frame_from(from, delta_beats, seconds_per_beat, source_rate, fold_past_end)
+    }
+
+    /// `delta_beats` (either way) from source frame `from`, wrapped into the
+    /// loop window from both sides (slip), in map beats with markers.
+    pub fn wrapped_frame_from(&self, from: f64, delta_beats: f64, seconds_per_beat: f64, source_rate: u32) -> f64 {
+        let wrap = |x: f64, window: Option<(f64, f64)>| match window {
+            Some((start, end)) if end > start => start + (x - start).rem_euclid(end - start),
+            _ => x,
+        };
+        self.loop_frame_from(from, delta_beats, seconds_per_beat, source_rate, wrap)
+    }
+
+    /// `delta_beats` from `from` folded into the loop by `fold`: in map beats
+    /// when markers drive the region, else in frames.
+    fn loop_frame_from(
+        &self,
+        from: f64,
+        delta_beats: f64,
+        seconds_per_beat: f64,
+        source_rate: u32,
+        fold: impl Fn(f64, Option<(f64, f64)>) -> f64,
+    ) -> f64 {
+        let Some(map) = self.marker_map(seconds_per_beat, source_rate) else {
+            let to = from + self.source_frame_delta(delta_beats, seconds_per_beat, source_rate);
+            return fold(to, self.loop_window());
+        };
+        let loop_beats = self.loop_window().map(|(start, end)| (map.beat_at(start), map.beat_at(end)));
+        map.frame_at(fold(map.beat_at(from) + delta_beats * self.map_beats_per_beat(), loop_beats))
+    }
+
     /// The loop window, when looping over a non-empty one.
     pub fn loop_window(&self) -> Option<(f64, f64)> {
         (self.loop_enabled && self.loop_end > self.loop_start)
@@ -427,10 +517,7 @@ impl AudioRegion {
     /// Where `position` source frames of straight playback land once the
     /// loop has folded them back into its window.
     pub fn fold_into_loop(&self, position: f64) -> f64 {
-        match self.loop_window() {
-            Some((start, end)) if position >= end => start + (position - end).rem_euclid(end - start),
-            _ => position,
-        }
+        fold_past_end(position, self.loop_window())
     }
 
     /// The part of this region up to `beat` (head of a split or right-trim):
@@ -456,8 +543,7 @@ impl AudioRegion {
         let source_offset = if self.reversed && self.loop_window().is_none() {
             self.source_offset
         } else {
-            let played = self.source_frame_delta((beat - self.start_beat).max(0.0), seconds_per_beat, source_rate);
-            self.fold_into_loop(self.source_offset as f64 + played).round() as u64
+            self.played_frame((beat - self.start_beat).max(0.0), seconds_per_beat, source_rate).round() as u64
         };
         // A cut has no fade-in or crossfade of its own: those belonged to
         // the region's start.
@@ -525,12 +611,12 @@ impl AudioRegion {
         if self.reversed {
             return self.source_offset as f64 / frames_per_sec;
         }
-        let end = self.source_offset as f64
-            + self.source_frame_delta(
-                (self.end_beat - self.start_beat).max(0.0),
-                seconds_per_beat,
-                meta.sample_rate,
-            );
+        let end = self.source_frame_after(
+            self.source_offset as f64,
+            (self.end_beat - self.start_beat).max(0.0),
+            seconds_per_beat,
+            meta.sample_rate,
+        );
         ((meta.frames as f64 - end) / frames_per_sec).max(0.0)
     }
 }
@@ -943,5 +1029,42 @@ mod loop_and_pitch_tests {
         // loop end, which folds to 12 000 + 12 000.
         assert_eq!(r.tail_at(2.0, 0.5, 48_000).source_offset, 24_000);
         assert_eq!(r.fold_into_loop(30_000.0), 30_000.0, "inside the loop nothing folds");
+    }
+
+    #[test]
+    fn warp_markers_move_where_edits_cut_the_audio() {
+        let mut r = AudioRegion::new(ClipId(1), AudioSourceId(1), 0.0, 12.0);
+        r.warp.enabled = true;
+        r.warp.sample_bpm = Some(120.0);
+        // Bar 2 stretched: 36 000 frames a beat between beats 4 and 8.
+        r.warp.markers = vec![
+            WarpMarker { frame: 0.0, beat: 0.0 },
+            WarpMarker { frame: 96_000.0, beat: 4.0 },
+            WarpMarker { frame: 240_000.0, beat: 8.0 },
+        ];
+        // A split at beat 6 starts the tail on the audio playing there.
+        assert_eq!(r.tail_at(6.0, 0.5, 48_000).source_offset, 168_000);
+        assert_eq!(r.source_frame_after(96_000.0, 2.0, 0.5, 48_000), 168_000.0);
+        assert_eq!(r.beats_between(96_000.0, 168_000.0, 0.5, 48_000), 2.0);
+        // Looping over bars 1-2, the cut folds in beats as playback does:
+        // beat 10 is the loop's beat 2.
+        r.loop_enabled = true;
+        r.loop_end = 240_000;
+        assert_eq!(r.tail_at(10.0, 0.5, 48_000).source_offset, 48_000);
+        // Slip wraps both ways in map beats too: from frame 200 000 (beat
+        // 6.89) three beats on is the loop's beat 1.89.
+        let slipped = r.wrapped_frame_from(200_000.0, 3.0, 0.5, 48_000);
+        assert!((slipped - 45_333.33).abs() < 0.01, "{slipped}");
+        assert!((r.wrapped_frame_from(24_000.0, -2.0, 0.5, 48_000) - 204_000.0).abs() < 1e-6, "beat 1 back 2 is beat 7");
+        // Re-Pitch an octave up reads two map beats per timeline beat.
+        r.loop_enabled = false;
+        r.warp.mode = WarpMode::Repitch;
+        r.transpose = 12.0;
+        assert_eq!(r.tail_at(3.0, 0.5, 48_000).source_offset, 168_000);
+        // Without two markers, the uniform rate as before.
+        r.warp.mode = WarpMode::Beats;
+        r.transpose = 0.0;
+        r.warp.markers.clear();
+        assert_eq!(r.tail_at(6.0, 0.5, 48_000).source_offset, 144_000);
     }
 }

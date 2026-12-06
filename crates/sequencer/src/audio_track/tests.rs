@@ -49,6 +49,7 @@ fn region(start: f64, end: f64, offset: f64, pcm: Arc<SourcePcm>) -> PlaybackReg
         step: sample_core::playback_ratio(pcm.sample_rate, HOST_RATE),
         repitch_frames_per_beat: None,
         beats_warp: None,
+        warp_map: None,
         loop_window: None,
         reversed: false,
         reverse_anchor: 0.0,
@@ -614,4 +615,49 @@ fn beats_warp_preserves_pitch_across_tempo_stretch_and_reverses_cleanly() {
             left[n]
         );
     }
+}
+
+/// Bar 1 at 120 BPM, bar 2 stretched to 80 (36 000 frames a beat).
+fn two_tempo_map(rate: f64, loop_beats: Option<(f64, f64)>) -> RegionWarpMap {
+    RegionWarpMap {
+        markers: Arc::from([
+            WarpMarker { frame: 0.0, beat: 0.0 },
+            WarpMarker { frame: 96_000.0, beat: 4.0 },
+            WarpMarker { frame: 240_000.0, beat: 8.0 },
+        ]),
+        source_rate: 48_000.0,
+        rate,
+        start_beat: 0.0,
+        loop_beats,
+    }
+}
+
+#[test]
+fn a_repitched_region_reads_where_its_warp_markers_put_each_beat() {
+    let pcm = ramp_pcm(400_000, 48_000);
+    let mut warped = region(0.0, 12.0, 0.0, pcm);
+    warped.repitch_frames_per_beat = Some(24_000.0);
+    warped.warp_map = Some(two_tempo_map(1.0, None));
+    let playback = AudioTrackPlayback { regions: vec![warped], ..Default::default() };
+    let mut player = player();
+    let (left, _) = render(&mut player, &playback, Some(mapping(6.0)), 0, 2);
+    // Beat 6 is frame 168 000, and bar 2 reads 1.5 source frames a frame.
+    assert!((left[0] - 168_000.0).abs() < 1e-1, "{}", left[0]);
+    assert!((left[1] - 168_001.5).abs() < 1e-1, "{}", left[1]);
+    let mut player = self::player();
+    let (left, _) = render(&mut player, &playback, Some(mapping(2.0)), 0, 1);
+    assert!((left[0] - 48_000.0).abs() < 1e-1, "bar 1 at 24 000 a beat: {}", left[0]);
+}
+
+#[test]
+fn a_looping_warped_region_wraps_in_map_beats() {
+    let pcm = ramp_pcm(400_000, 48_000);
+    let mut warped = region(0.0, 32.0, 0.0, pcm);
+    warped.repitch_frames_per_beat = Some(24_000.0);
+    warped.loop_window = Some((0.0, 240_000.0));
+    warped.warp_map = Some(two_tempo_map(1.0, Some((0.0, 8.0))));
+    let playback = AudioTrackPlayback { regions: vec![warped], ..Default::default() };
+    let mut player = player();
+    let (left, _) = render(&mut player, &playback, Some(mapping(14.0)), 0, 1);
+    assert!((left[0] - 168_000.0).abs() < 1e-1, "beat 14 is the loop's beat 6: {}", left[0]);
 }

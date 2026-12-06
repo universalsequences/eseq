@@ -1318,3 +1318,68 @@ fn commit_bounced_audio_track_places_member_inside_group_and_group_bounce_outsid
     assert_eq!(lane(app, new_group_track).len(), 1);
     assert_eq!(lane(app, new_group_track)[0].id, group_clip);
 }
+
+#[test]
+fn a_warped_region_with_markers_plays_through_their_map() {
+    use crate::instruments::warp_map::WarpMarker;
+    let pcm = Arc::new(SourcePcm { samples: vec![0.0; 2 * 400_000].into(), sample_rate: 48_000 });
+    let mut region = AudioRegion::new(ClipId(1), crate::sequencer::AudioSourceId(1), 4.0, 20.0);
+    region.warp.enabled = true;
+    region.warp.mode = WarpMode::Beats;
+    region.warp.sample_bpm = Some(120.0);
+    region.source_offset = 132_000; // beat 5 of the map below
+    region.loop_enabled = true;
+    region.loop_start = 0;
+    region.loop_end = 240_000;
+    let spb = 0.5;
+    // Fewer than two markers: the uniform path, untouched.
+    assert!(playback_region(&region, &pcm, Arc::from([]), spb, 48_000.0).warp_map.is_none());
+    // One marker: still the line, but through it (the Beats grid's anchor).
+    region.warp.markers = vec![WarpMarker { frame: 30_000.0, beat: 1.0 }];
+    let one = playback_region(&region, &pcm, Arc::from([]), spb, 48_000.0);
+    assert!(one.warp_map.is_none());
+    assert_eq!(one.beats_warp.expect("beats").anchor_frame, 6_000.0);
+    region.warp.markers = vec![
+        WarpMarker { frame: 0.0, beat: 0.0 },
+        WarpMarker { frame: 96_000.0, beat: 4.0 },
+        WarpMarker { frame: 240_000.0, beat: 8.0 },
+    ];
+    let warp = playback_region(&region, &pcm, Arc::from([]), spb, 48_000.0).warp_map.expect("a map");
+    assert_eq!((warp.start_beat, warp.loop_beats, warp.rate), (5.0, Some((0.0, 8.0)), 1.0));
+    // Reversed regions keep the uniform line (spec §3).
+    region.reversed = true;
+    assert!(playback_region(&region, &pcm, Arc::from([]), spb, 48_000.0).warp_map.is_none());
+}
+
+#[test]
+fn stretching_a_region_with_warp_markers_scales_their_beats() {
+    use crate::instruments::warp_map::WarpMarker;
+    let mut f = fixture();
+    // 4 seconds at 48 kHz: 8 beats at 120 BPM.
+    let wav = write_wav(f.dir.path(), "two-bars.wav", 192_000, 48_000);
+    let app = f.rig.app();
+    app.sample_analysis = crate::analysis::AnalysisService::synchronous();
+    let id = app.audio_regions_drop(f.track, 0.0, &[wav]).unwrap()[0];
+    // Bar 1 straight, the rest of the audio squeezed into bar 2 at 160.
+    let markers = vec![
+        WarpMarker { frame: 0.0, beat: 0.0 },
+        WarpMarker { frame: 96_000.0, beat: 4.0 },
+        WarpMarker { frame: 192_000.0, beat: 7.0 },
+    ];
+    let patch = AudioRegionPatch {
+        warp_enabled: Some(true),
+        sample_bpm: Some(120.0),
+        warp_markers: Some(markers),
+        ..Default::default()
+    };
+    app.audio_region_update(id, patch, false).unwrap();
+    app.audio_region_resize(id, 0.0, 7.0).unwrap();
+    let span = |app: &App| app.audio_region_views()[f.track][0].span_seconds;
+    assert!((span(app) - 4.0).abs() < 1e-3, "7 beats of markers play all 4 s: {}", span(app));
+    // Stretch to 14 beats: the same 4 s, every marker twice as far in.
+    app.audio_region_stretch(id, 14.0, false).unwrap();
+    let region = &lane(app, f.track)[0];
+    assert!((region.end_beat - 14.0).abs() < 1e-6);
+    assert_eq!(region.warp.markers.iter().map(|marker| marker.beat).collect::<Vec<_>>(), vec![0.0, 8.0, 14.0]);
+    assert!((span(app) - 4.0).abs() < 1e-3, "{}", span(app));
+}

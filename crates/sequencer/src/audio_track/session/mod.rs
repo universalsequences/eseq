@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use super::{read_looped_stereo_at, BeatsVoiceSlot, SourcePcm, DECLICK_FRAMES};
 use crate::instruments::beats_warp::{one_pole_coeff, BeatsBlock, BeatsFrame, RATIO_SMOOTH_SECONDS};
+use crate::instruments::warp_map::{WarpMap, WarpMarker};
 use crate::instruments::{sample_core, warp_grid};
 use crate::quantized_launch::{launch_deadline, LaunchQuantize};
 
@@ -162,6 +163,19 @@ pub struct SessionSource {
     /// The source's onsets (sorted source frames; empty until analysed):
     /// Beats warp's Transients mode cuts its segments at them.
     pub onsets: Arc<[u32]>,
+    /// The clip's warp markers (normalized; fewer than two: the launch's
+    /// `sample_bpm` and `anchor_frame` line). Live: a marker edit reaches
+    /// the playing voice without a relaunch.
+    pub markers: Arc<[WarpMarker]>,
+    /// [`crate::instruments::warp_map::markers_key`] of `markers`: a change resets the Beats voice onto them.
+    pub markers_key: u64,
+}
+
+impl SessionSource {
+    /// The beat↔frame map of `launch` playing this source.
+    fn map(&self, launch: &SessionLaunch) -> WarpMap<'_> {
+        WarpMap::new(&self.markers, launch.anchor_frame, launch.sample_bpm, self.pcm.sample_rate.max(1) as f64)
+    }
 }
 
 /// What one track's session voice plays: the latest launch (kept across
@@ -316,33 +330,45 @@ fn window(launch: &SessionLaunch, total: f64) -> (f64, f64) {
     (start, end)
 }
 
-/// Where the voice reads at `beat`, before any warp engine: `None` once a
-/// clip that does not loop has run past its end.
+/// Where the voice reads at `beat`, before any warp engine, and (warped)
+/// the beat of `map` it is at: `None` once a clip that does not loop has
+/// run past its end.
+#[allow(clippy::too_many_arguments)]
 fn expected_position(
     voice: &SessionVoice,
+    map: &WarpMap,
     beat: f64,
     beats_per_frame: f64,
     src_rate: f64,
     host_rate: f64,
     speed: f64,
     total: f64,
-) -> Option<f64> {
+) -> Option<(f64, f64)> {
     let launch = &voice.launch;
     let (ls, le) = window(launch, total);
     let elapsed_beats = (beat - voice.anchor_beat).max(0.0);
-    let elapsed = match launch.warp {
-        SessionWarp::Off => elapsed_beats / beats_per_frame.max(1e-12) * (src_rate / host_rate) * speed,
-        SessionWarp::Beats | SessionWarp::Repitch => {
-            elapsed_beats * 60.0 / launch.sample_bpm.clamp(20.0, 400.0) * src_rate
-        }
-    };
-    if launch.looping && le - ls >= 1.0 {
-        let start = launch.start_frame.clamp(ls, le - 1.0);
-        Some(ls + (start - ls + elapsed).rem_euclid(le - ls))
-    } else {
-        let position = launch.start_frame.clamp(0.0, total) + elapsed;
-        (position < le).then_some(position)
+    let looped = launch.looping && le - ls >= 1.0;
+    if launch.warp != SessionWarp::Off {
+        // Warped, the clip's beats advance with the transport's and the map
+        // turns them into frames; a loop wraps in beats.
+        let map_beat = if looped {
+            let (begin, end) = (map.beat_at(ls), map.beat_at(le));
+            let start = map.beat_at(launch.start_frame.clamp(ls, le - 1.0));
+            begin + (start - begin + elapsed_beats).rem_euclid(end - begin)
+        } else {
+            map.beat_at(launch.start_frame.clamp(0.0, total)) + elapsed_beats
+        };
+        let position = map.frame_at(map_beat);
+        return (looped || position < le).then_some((position, map_beat));
     }
+    let elapsed = elapsed_beats / beats_per_frame.max(1e-12) * (src_rate / host_rate) * speed;
+    let position = if looped {
+        let start = launch.start_frame.clamp(ls, le - 1.0);
+        ls + (start - ls + elapsed).rem_euclid(le - ls)
+    } else {
+        launch.start_frame.clamp(0.0, total) + elapsed
+    };
+    (looped || position < le).then_some((position, 0.0))
 }
 
 /// One frame of `voice` at `beat`: `None` when it has ended.
@@ -363,7 +389,8 @@ fn voice_frame(
     let src_rate = pcm.sample_rate.max(1) as f64;
     let host = host_rate.max(1.0) as f64;
     let speed = 2f64.powf(f64::from(launch.transpose + pitch) / 12.0);
-    let position = expected_position(voice, beat, beats_per_frame, src_rate, host, speed, total)?;
+    let map = source.map(&launch);
+    let (position, map_beat) = expected_position(voice, &map, beat, beats_per_frame, src_rate, host, speed, total)?;
     let (ls, le) = window(&launch, total);
     let looping = launch.looping && le - ls >= 1.0;
     let read = |pos: f64| {
@@ -376,7 +403,8 @@ fn voice_frame(
     let (left, right) = match launch.warp {
         SessionWarp::Off | SessionWarp::Repitch => read(position),
         SessionWarp::Beats => {
-            let sample_bpm = launch.sample_bpm.clamp(20.0, 400.0);
+            // The tempo of the audio where the voice is (a marker segment's).
+            let sample_bpm = map.bpm_at(map_beat, src_rate);
             let live_bpm = (beats_per_frame * host * 60.0).clamp(1.0, 999.0);
             let target_ratio = (live_bpm / sample_bpm).clamp(0.05, 16.0) as f32;
             let src_per_host = src_rate / host;
@@ -391,14 +419,13 @@ fn voice_frame(
                 decay: launch.decay,
                 region_loop: looping,
             };
-            let next_boundary = |after: f64| {
-                warp_grid::next_segment_boundary(after, launch.anchor_frame, sample_bpm, src_rate, launch.preserve, onsets)
-            };
+            let next_boundary = |after: f64| map.next_segment_boundary(after, src_rate, launch.preserve, onsets);
             let slot = &mut voice.beats;
             let jumped = (beat - slot.last_beat).abs() > 2.5 * beats_per_frame.max(1e-12);
-            if !slot.active || jumped || slot.warp.is_stale(&block) {
+            if !slot.active || jumped || slot.warp.is_stale(&block) || slot.config_tag != source.markers_key {
                 slot.warp.reset(position, target_ratio, next_boundary);
                 slot.active = true;
+                slot.config_tag = source.markers_key;
             } else {
                 slot.warp.refresh_grid(next_boundary);
                 // Lock the warp's timeline to the beat (no drift); near a
@@ -524,6 +551,7 @@ pub(super) fn render_session(
                 let speed = 2f64.powf(f64::from(voice.launch.transpose + pitch) / 12.0);
                 let position = expected_position(
                     voice,
+                    &source.map(&voice.launch),
                     state.last_beat,
                     state.last_beats_per_frame,
                     pcm.sample_rate.max(1) as f64,
@@ -531,7 +559,7 @@ pub(super) fn render_session(
                     speed,
                     pcm.frames() as f64,
                 );
-                (position.unwrap_or(0.0), pcm.sample_rate)
+                (position.map_or(0.0, |(position, _)| position), pcm.sample_rate)
             }
             None => (0.0, 0),
         };

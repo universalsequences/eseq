@@ -1,4 +1,5 @@
 use super::*;
+use crate::instruments::warp_map::markers_key;
 
 const HOST: f32 = 48_000.0;
 /// 120 BPM at 48 kHz.
@@ -69,7 +70,12 @@ impl Rig {
     }
 
     fn source(&mut self, clip: u64, pcm: Arc<SourcePcm>) {
-        self.playback.sources.push(SessionSource { clip, pcm, onsets: Arc::from([]) });
+        self.playback.sources.push(SessionSource { clip, pcm, onsets: Arc::from([]), markers: Arc::from([]), markers_key: markers_key(&[]) });
+    }
+
+    fn set_markers(&mut self, markers: Arc<[WarpMarker]>) {
+        self.playback.sources[0].markers_key = markers_key(&markers);
+        self.playback.sources[0].markers = markers;
     }
 
     fn play(&mut self, at_beat: f64) {
@@ -308,4 +314,80 @@ fn a_clip_that_does_not_loop_ends() {
     rig.run_until_beat(3.0);
     assert_eq!(rig.status.read().playing_clip, 0, "one second of audio is two beats");
     assert_eq!(*rig.out.last().unwrap(), 0.0);
+}
+
+/// Bar 1 at the source's 120 BPM, bar 2 stretched to 80 (36 000 frames a
+/// beat), then 120 again.
+fn two_tempo_markers() -> Arc<[WarpMarker]> {
+    Arc::from([
+        WarpMarker { frame: 0.0, beat: 0.0 },
+        WarpMarker { frame: 96_000.0, beat: 4.0 },
+        WarpMarker { frame: 240_000.0, beat: 8.0 },
+        WarpMarker { frame: 336_000.0, beat: 12.0 },
+    ])
+}
+
+#[test]
+fn repitch_reads_where_the_warp_markers_put_each_beat() {
+    let mut rig = Rig::new();
+    rig.source(1, ramp_pcm(400_000));
+    rig.set_markers(two_tempo_markers());
+    rig.playback.launch = Some(SessionLaunch { looping: false, ..launch(1, 1) });
+    rig.play(0.0);
+    rig.run_until_beat(11.0);
+    let at = |beat: f64| rig.out[rig.index_at(beat, 0)];
+    assert!((at(2.0) - 48_000.0).abs() < 2.0, "bar 1 at 24 000 a beat: {}", at(2.0));
+    assert!((at(6.0) - 168_000.0).abs() < 2.0, "bar 2 at 36 000 a beat: {}", at(6.0));
+    assert!((at(10.0) - 288_000.0).abs() < 2.0, "bar 3 back at 24 000: {}", at(10.0));
+    let status = rig.status.read();
+    let expected = 240_000.0 + (rig.beat - 8.0) * 24_000.0;
+    assert!((status.position_frame - expected).abs() < 2.0, "{} vs {expected}", status.position_frame);
+}
+
+#[test]
+fn a_looped_warped_clip_wraps_in_the_markers_beats() {
+    let mut rig = Rig::new();
+    rig.source(1, ramp_pcm(400_000));
+    rig.set_markers(two_tempo_markers());
+    // Loop bars 1-2 (frames 0..240 000 = beats 0..8).
+    rig.playback.launch = Some(SessionLaunch { loop_window: (0.0, 240_000.0), ..launch(1, 1) });
+    rig.play(0.0);
+    rig.run_until_beat(15.0);
+    let at = |beat: f64| rig.out[rig.index_at(beat, 0)];
+    assert!((at(10.0) - 48_000.0).abs() < 2.0, "beat 10 is the loop's beat 2: {}", at(10.0));
+    assert!((at(14.0) - 168_000.0).abs() < 2.0, "beat 14 is the loop's beat 6: {}", at(14.0));
+}
+
+#[test]
+fn beats_warp_follows_the_markers_tempo_changes_in_time() {
+    let mut rig = Rig::new();
+    let pcm = noise_pcm(400_000);
+    rig.source(1, Arc::clone(&pcm));
+    rig.set_markers(two_tempo_markers());
+    rig.playback.launch = Some(SessionLaunch {
+        warp: SessionWarp::Beats,
+        preserve: 4,
+        looping: false,
+        loop_window: (0.0, 0.0),
+        ..launch(1, 1)
+    });
+    rig.play(0.0);
+    rig.run_until_beat(11.0);
+    // Mid bar 2 the 120 BPM transport plays 80 BPM audio: each 1/16
+    // segment reads 9 000 source frames over 6 000 output frames. Where a
+    // segment starts, the output is the source at the map's frame (give or
+    // take the frame a segment hands off on).
+    let n = 2_000;
+    for (beat, frame) in [(6.0, 168_000usize), (9.0, 264_000)] {
+        let out = rig.index_at(beat, 0) + 10;
+        let corr = (frame + 7..=frame + 13)
+            .map(|src| {
+                let dot: f64 = (0..n).map(|k| rig.out[out + k] as f64 * pcm.samples[2 * (src + k)] as f64).sum();
+                let e1: f64 = (0..n).map(|k| (rig.out[out + k] as f64).powi(2)).sum();
+                let e2: f64 = (0..n).map(|k| (pcm.samples[2 * (src + k)] as f64).powi(2)).sum();
+                dot / (e1 * e2).sqrt()
+            })
+            .fold(0.0, f64::max);
+        assert!(corr > 0.95, "beat {beat} should read frame {frame}: corr {corr}");
+    }
 }

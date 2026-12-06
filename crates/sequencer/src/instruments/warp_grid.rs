@@ -94,17 +94,28 @@ pub fn next_segment_boundary(
 ) -> f64 {
     let div = division_src_frames(sample_bpm, source_sample_rate, preserve);
     let boundary = next_grid_boundary(after_src_frame, anchor_src_frame, div);
-    if preserve == PRESERVE_TRANSIENTS {
-        let tolerance = TRANSIENT_SNAP_MS / 1000.0 * source_sample_rate;
-        let snapped = snap_boundary_to_onset(boundary, onsets, tolerance);
-        // A snap can only move a boundary backwards past the read position if
-        // the onset predates `after`; keep the segment advancing far enough to
-        // survive the sampler's f32 state storage.
-        if snapped > after_src_frame + MIN_BOUNDARY_ADVANCE_FRAMES {
-            snapped
-        } else {
-            boundary
-        }
+    snap_to_onset_after(boundary, after_src_frame, source_sample_rate, preserve, onsets)
+}
+
+/// Grid boundary `boundary` (after `after_src_frame`) moved to an onset
+/// within [`TRANSIENT_SNAP_MS`] when preserve is Transients.
+pub fn snap_to_onset_after(
+    boundary: f64,
+    after_src_frame: f64,
+    source_sample_rate: f64,
+    preserve: i32,
+    onsets: &[u32],
+) -> f64 {
+    if preserve != PRESERVE_TRANSIENTS {
+        return boundary;
+    }
+    let tolerance = TRANSIENT_SNAP_MS / 1000.0 * source_sample_rate;
+    let snapped = snap_boundary_to_onset(boundary, onsets, tolerance);
+    // A snap can only move a boundary backwards past the read position if
+    // the onset predates `after`; keep the segment advancing far enough to
+    // survive the sampler's f32 state storage.
+    if snapped > after_src_frame + MIN_BOUNDARY_ADVANCE_FRAMES {
+        snapped
     } else {
         boundary
     }

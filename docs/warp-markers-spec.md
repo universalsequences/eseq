@@ -42,17 +42,23 @@ arrangement audio regions, which share the warp engine).
 
 ## 3. Step 2: the warp map
 
-A clip carries `markers: Vec<WarpMarker { frame: u64, beat: f64 }>`,
-sorted, strictly increasing in both. The map from beat to source frame:
+`RegionWarp` (a clip's and a region's warp) carries `markers:
+Vec<WarpMarker { frame: f64, beat: f64 }>`, sorted, strictly increasing
+in both (`warp_map::normalize_markers`). The map from beat to source
+frame:
 
 - 0 markers: today's line (`sample_bpm`, `anchor_frame`).
 - 1 marker: the line through it at `sample_bpm`.
 - 2+ markers: piecewise linear between neighbours; before the first and
   after the last, the neighbouring segment's slope extended (Ableton).
 
-`sample_bpm` stays the clip's nominal tempo (the BPM field) and the slope
-outside the markers; editing it with markers present rescales the beats of
-every marker after the first (Ableton's behaviour).
+`sample_bpm` stays the clip's nominal tempo (the BPM field). With two or
+more markers it no longer moves the audio (open: editing it should rescale
+every marker after the first, Ableton's behaviour); a session launch's
+`sample_bpm`/`anchor_frame` override likewise yields to the markers, and a
+dropped clip's tempo guess only matters until markers exist. Stretching a
+region (Shift-drag its edge) scales the marker beats about the one playing
+at its start, keeping the audio span.
 
 One shared module, `warp_map`, gives `beat_at(frame)`, `frame_at(beat)` and
 `segment_at(beat) -> (frame_per_beat, segment end beat)`. Users:
@@ -71,7 +77,26 @@ One shared module, `warp_map`, gives `beat_at(frame)`, `frame_at(beat)` and
   (files without it load as today).
 
 Loop and start stay in source frames, so moving a marker keeps them on the
-same audio (Ableton keeps them on the audio too).
+same audio (Ableton keeps them on the audio too). A loop wraps in map
+beats, so each pass replays the same beats.
+
+Arrangement regions: `PlaybackRegion.warp_map` (built only for a warped,
+forward region with two or more markers, so every other region plays as
+before) drives Beats and Re-Pitch; `AudioRegion::source_frame_after`,
+`beats_between`, `played_frame(_from)` and `wrapped_frame_from` route
+split, trim, slip, stretch, loop-set and retime through it, folding loops
+in map beats as the player does. Reversed regions keep the uniform line
+for now. Still uniform (approximate with markers): audition's range and
+ratio, and crossfade pre/post-roll seconds.
+
+`normalize_markers` (applied on load and on `AudioRegionPatch.warp_markers`)
+keeps markers at least a frame and 1/256 beat apart, so a segment never
+degenerates and a grid lookup is O(1) steps. A marker change resets the
+Beats voice onto the new map (`markers_key` in the region's config tag
+and on `SessionSource`).
+
+Built 2026-12-05: map, both players, project file, region edits. Open:
+ruler, snap, fields, Lisp API (§3 UI).
 
 ## 4. Step 3: editing markers
 
@@ -104,7 +129,8 @@ hash), so every clip of a sample shares them and Beats warp hears them.
 
 ## 6. Open questions
 
-- Arrangement regions: same map on `AudioRegion.warp`; the region editor
-  already shares the Clip View widget. Do it in step 2 or after?
+- Arrangement regions: decided 2026-12-05, in step 2. The map lives on
+  `RegionWarp`, so `AudioRegion.warp` carries markers the same way and
+  the arrangement player reads the same `warp_map`.
 - Auto-warp long stems (markers at detected downbeats) is out of scope
   until the marker editing feels right.
