@@ -803,6 +803,11 @@
 
 ;; Source second `sec` in sixteenths from 1.1.1, and back.
 (def clip-sixteenths (c sec) (round (* 4 (clip-beat c sec))))
+
+;; Exact sixteenths x fall between two (Ableton reddens the field's
+;; sixteenth then): more than 1/1000 of one off the nearest, well past a
+;; frame's rounding.
+(def off-sixteenth? (x) (> (abs (- x (round x))) 0.001))
 (def sixteenths-seconds (c n) (beat-seconds c (/ n 4)))
 
 ;; n's floor quotient and remainder by d (a negative n counts down).
@@ -827,16 +832,19 @@
     (+ (* (if (> bar 0) (- bar 1) bar) 16) (* (- beat 1) 4) (- six 1))))
 
 ;; One segment: whole numbers in lo..hi, dragged or typed; (on-set v).
-(def bbs-segment (key value lo hi on-set)
+;; red? colours it red.
+(def bbs-segment (key value lo hi on-set red?)
   (number-picker :key key :width 2.1 :height 1.05 :font-size 10 :noui true
     :value value :min lo :max hi :decimals 0 :drag :relative :drag-step 1
+    :text-color (if red? :red nil)
     :on-change on-set))
 
 ;; A transport-time field: sixteenths `n` as three segments, each dragged
 ;; or typed on its own; (on-change n') gets the new sixteenths. Beats and
 ;; sixteenths stay in their bar (1-4, a length's 0-3); only the bar is
-;; open, and a position's skips 0.
-(def bbs-field (key n length? on-change)
+;; open, and a position's skips 0. off? reddens the sixteenth: the true
+;; value is between sixteenths, which n rounds to.
+(def bbs-field (key n length? off? on-change)
   (let ((parts (bbs-parts n length?))
         (lo (if length? 0 1)))
     (let ((bar (nth parts 0)) (beat (nth parts 1)) (six (nth parts 2))
@@ -847,20 +855,23 @@
           (bbs-segment (str key "-bar") bar (if length? 0 -999) 999
             (lambda (v)
               (let ((v (if (and (not length?) (= v 0)) (if (< bar 0) 1 -1) v)))
-                (on-change (bbs-total v beat six length?)))))
+                (on-change (bbs-total v beat six length?))))
+            false)
           (dot)
           (bbs-segment (str key "-beat") beat lo (+ lo 3)
-            (lambda (v) (on-change (bbs-total bar v six length?))))
+            (lambda (v) (on-change (bbs-total bar v six length?)))
+            false)
           (dot)
           (bbs-segment (str key "-sixteenth") six lo (+ lo 3)
-            (lambda (v) (on-change (bbs-total bar beat v length?)))))))))
+            (lambda (v) (on-change (bbs-total bar beat v length?)))
+            off?))))))
 
 ;; Clip c's position field at source second `sec`: (on-set sec') gets the
 ;; new source second, kept in lo..hi.
 (def clip-position-field (c key sec lo hi on-set)
   (let ((set (lambda (s) (on-set (max lo (min hi s))))))
     (if (warped? c)
-      (bbs-field key (clip-sixteenths c sec) false
+      (bbs-field key (clip-sixteenths c sec) false (off-sixteenth? (* 4 (clip-beat c sec)))
         (lambda (n) (set (sixteenths-seconds c n))))
       (seconds-field key sec lo hi set))))
 
@@ -879,6 +890,7 @@
   (if (warped? c)
     (let ((n0 (clip-sixteenths c from)))
       (bbs-field key (- (clip-sixteenths c (+ from len)) n0) true
+        (off-sixteenth? (* 4 (- (clip-beat c (+ from len)) (clip-beat c from))))
         (lambda (n) (on-set (min hi (- (sixteenths-seconds c (+ n0 (max 1 n))) from))))))
     (seconds-field key len 0.001 hi on-set)))
 

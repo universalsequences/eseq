@@ -691,3 +691,34 @@ fn moving_a_warp_marker_keeps_the_loop_on_its_beats_and_the_view_still() {
     assert_eq!(markers, [(0.0, 0.0), (24_000.0, 1.0), (48_000.0, 2.8), (72_000.0, 3.0), (96_000.0, 4.0)]);
     assert_eq!((clip.loop_start, clip.loop_end), (0, 115_200), "the loop past E is untouched");
 }
+
+/// Ableton's red sixteenth: a warped loop whose length is between
+/// sixteenths shows the rounded sixteenth in red, and on one it doesn't.
+#[test]
+fn a_loop_length_between_sixteenths_reddens_its_sixteenth() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    // 4 s at 48 kHz: at 120 BPM a sixteenth is 6 000 frames.
+    let wav = write_wav(dir.path(), "two-bars.wav", 192_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    h.show_all();
+    let id = num(h.eval(&format!(r#"(audio-clip-create {t} "{wav}" :name "Loop")"#)));
+    h.eval(&format!("(audio-clip-select! {t} {id})"));
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (track {t}))"));
+    h.eval(&format!("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track {t})"));
+    h.clip_view_settle(&wav);
+    let sixteenth_color = |h: &mut Harness, loop_end: u64| {
+        h.eval(&format!("(audio-clip-set! {t} {id} :sample-bpm 120 :warp :beats :anchor 0 :loop '(0 {loop_end}))"));
+        h.clip_view_settle(&wav);
+        let field = h
+            .clip_view_widgets()
+            .into_iter()
+            .find(|widget| widget.get("key") == Some(&Value::String("audio-clip-loop-length-sixteenth".into())))
+            .expect("the length's sixteenth");
+        field.get("text-color").cloned()
+    };
+    assert_eq!(sixteenth_color(&mut h, 96_000), Some(Value::Nil), "a bar: on the grid");
+    assert_eq!(sixteenth_color(&mut h, 96_600), Some(Value::Keyword("red".into())), "a tenth of a sixteenth past it");
+}
