@@ -721,4 +721,66 @@ fn a_loop_length_between_sixteenths_reddens_its_sixteenth() {
     };
     assert_eq!(sixteenth_color(&mut h, 96_000), Some(Value::Nil), "a bar: on the grid");
     assert_eq!(sixteenth_color(&mut h, 96_600), Some(Value::Keyword("red".into())), "a tenth of a sixteenth past it");
+
+    // From a start half a sixteenth off the grid, typing the length's
+    // sixteenth makes the length whole sixteenths from that start, so it
+    // is no longer red (its end is off the grid with the start).
+    h.eval(&format!("(audio-clip-set! {t} {id} :loop '(3000 99600))"));
+    h.clip_view_settle(&wav);
+    let field = h
+        .clip_view_widgets()
+        .into_iter()
+        .find(|widget| widget.get("key") == Some(&Value::String("audio-clip-loop-length-sixteenth".into())))
+        .expect("the length's sixteenth");
+    assert_eq!(field.get("text-color"), Some(&Value::Keyword("red".into())));
+    let on_change = field.get("on-change").cloned().expect("on-change");
+    h.editor.runtime_mut().invoke(on_change, vec![Value::Number(0.0)]).expect("type 0");
+    h.clip_view_settle(&wav);
+    let stable = h.app.audio_clip_track_id(t).unwrap();
+    let clip = h.app.audio_clip_store().get(stable, AudioClipId(id as u64)).unwrap().clone();
+    assert_eq!((clip.loop_start, clip.loop_end), (3_000, 99_000), "a bar from the start");
+    let field = h
+        .clip_view_widgets()
+        .into_iter()
+        .find(|widget| widget.get("key") == Some(&Value::String("audio-clip-loop-length-sixteenth".into())))
+        .expect("the length's sixteenth");
+    assert_eq!(field.get("text-color"), Some(&Value::Nil), "whole sixteenths now");
+}
+
+/// The session panel's Clip and Warp sections fold like Ableton's: a click
+/// on the header hides the section's fields and keeps the header; another
+/// brings them back.
+#[test]
+fn the_clip_and_warp_sections_fold_from_their_headers() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let wav = write_wav(dir.path(), "two-bars.wav", 192_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    h.show_all();
+    let id = num(h.eval(&format!(r#"(audio-clip-create {t} "{wav}" :name "Loop")"#)));
+    h.eval(&format!("(audio-clip-set! {t} {id} :sample-bpm 120 :warp :beats :anchor 0)"));
+    h.eval(&format!("(audio-clip-select! {t} {id})"));
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (track {t}))"));
+    h.eval(&format!("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track {t})"));
+    h.clip_view_settle(&wav);
+    let click = |h: &mut Harness, key: &str| {
+        let header = h
+            .clip_view_widgets()
+            .into_iter()
+            .find(|widget| widget.get("key") == Some(&Value::String(key.into())))
+            .expect("the header");
+        let on_click = header.get("on-click").cloned().expect("on-click");
+        h.editor.runtime_mut().invoke(on_click, vec![Value::Nil, Value::Nil, Value::Nil]).expect("click");
+        h.clip_view_settle(&wav);
+    };
+    for (header, field) in [("audio-clip-clip-label", "audio-clip-start"), ("audio-clip-warp-label", "audio-clip-warp-mode")] {
+        assert!(h.clip_view_has(field), "{field} shows while open");
+        click(&mut h, header);
+        assert!(!h.clip_view_has(field), "{field} folds away");
+        assert!(h.clip_view_has(header), "{header} stays");
+        click(&mut h, header);
+        assert!(h.clip_view_has(field), "{field} opens again");
+    }
 }
