@@ -785,6 +785,9 @@
           :range-end (when (and audio-clip.range (= audio-clip.view-clip c.id)) (get audio-clip.range :end))
           ;; Warped, a finer grid that clicks and marker drags snap to;
           ;; unwarped, free.
+          ;; The source's onsets as ticks in the strip under the loop
+          ;; bar (always reserved, so the body never moves when they land).
+          :transients (or c.onsets (list))
           :grid-subdivide (if (warped? c) 2 1)
           :snap-to-grid (warped? c)
           ;; Warped, the ruler counts the clip's own bars and beats from

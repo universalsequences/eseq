@@ -69,7 +69,7 @@ impl Rig {
     }
 
     fn source(&mut self, clip: u64, pcm: Arc<SourcePcm>) {
-        self.playback.sources.push(SessionSource { clip, pcm });
+        self.playback.sources.push(SessionSource { clip, pcm, onsets: Arc::from([]) });
     }
 
     fn play(&mut self, at_beat: f64) {

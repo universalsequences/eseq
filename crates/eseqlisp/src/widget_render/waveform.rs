@@ -33,6 +33,12 @@ const MARKER_BAR_STRIP_HEIGHT: f32 = 0.7;
 /// Width of a bar's end handle, in cells: how far its triangle points into
 /// the bar, and the grab zone for one marker.
 const MARKER_BAR_HANDLE_WIDTH: f32 = 0.9;
+/// Height of the transient strip `:transients` reserves under the ruler (and
+/// the bar strip), where each onset is a small downward triangle.
+const TRANSIENT_STRIP_HEIGHT: f32 = 0.45;
+/// Transient ticks closer than this (cells) to the last one drawn are
+/// skipped, so a zoomed-out stem stays a row of ticks, not a smear.
+const TRANSIENT_MIN_SPACING: f32 = 0.4;
 /// A marker line's width in cells: constant at any widget size.
 const MARKER_LINE_WIDTH: f32 = 0.125;
 const WAVEFORM_BODY_BOTTOM_INSET: f32 = 0.25;
@@ -134,6 +140,9 @@ struct WaveformView {
     range_end: Option<f64>,
     active_marker: Option<String>,
     slices: Vec<f64>,
+    /// `:transients`: onset times (seconds) drawn as ticks in their own
+    /// strip; `None` reserves no strip.
+    transients: Option<Vec<f64>>,
     /// Parallel to `slices`: whether sensitivity keeps that marker as a real
     /// slice boundary. Inactive markers stay visible and editable, and playback
     /// runs straight through them.
@@ -187,7 +196,9 @@ sets :range-start/:range-end via :set-range then :end-range — :active-marker :
 :playhead-time and :cursor-time draw lines (or :playhead-beat bound to the song position \
 with :playhead-map {:start :end :offset :span [:loop-start :loop-end]} maps an \
 arrangement region's beats to source seconds; bind the playhead live, e.g. \
-#'browser.preview-position; -1 hides it). :slices is a list of slice times, \
+#'browser.preview-position; -1 hides it). :transients, a list of onset times, reserves \
+a strip under the ruler (and the bar strip) with a small tick per onset; an empty list \
+keeps the strip, so the body does not move when onsets arrive. :slices is a list of slice times, \
 :slice-active a parallel list of 0/1, :active-slice the selected index, and \
 :slice-select true turns clicks into slice picking (shift-click adds a slice, \
 alt-click deletes one). Every interaction calls :on-action with one map (event) \
@@ -211,7 +222,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
             "zoom-max-duration", "selection-start", "selection-end", "marker-selection", "marker-style", "range-start",
             "range-end", "playhead-beat", "playhead-map",
             "active-marker", "playhead-time", "cursor-time", "slices", "slice-active",
-            "active-slice", "slice-select", "grid-subdivide", "snap-to-grid", "header-height", "sidebar-width", "time-ruler",
+            "active-slice", "slice-select", "transients", "grid-subdivide", "snap-to-grid", "header-height", "sidebar-width", "time-ruler",
             "ruler-font-size", "ruler-color", "ruler-bg", "grid-major-color",
             "grid-minor-color", "bg", "background-color", "waveform-color",
             "inactive-waveform-color", "marker-color", "active-marker-color",
@@ -680,6 +691,38 @@ fn push_marker_bar(
     }
 }
 
+/// `:transients`: a small downward triangle per visible onset, in a faded
+/// waveform color (Ableton's transient markers), thinned where they crowd.
+fn push_transient_ticks(
+    primitives: &mut Vec<GpuPrimitive>,
+    view: &WaveformView,
+    props: &HashMap<String, Value>,
+    strip: Rect,
+) {
+    let Some(transients) = view.transients.as_ref() else {
+        return;
+    };
+    let mut color = waveform_color(props);
+    color.a *= 0.55;
+    let half = strip.height * 0.4;
+    let mut last_x = f32::NEG_INFINITY;
+    for &time in transients {
+        if !time.is_finite() || !view.time_visible(time) {
+            continue;
+        }
+        let x = view.x_for_time(time);
+        if x - last_x < TRANSIENT_MIN_SPACING {
+            continue;
+        }
+        last_x = x;
+        let top = strip.row + strip.height * 0.15;
+        primitives.push(GpuPrimitive::Triangle(GpuTrianglePrimitive {
+            points: [[x - half, top], [x + half, top], [x, top + strip.height * 0.7]],
+            color,
+        }));
+    }
+}
+
 /// Bar mode's range highlight, drawn under the waveform.
 fn push_bar_mode_range(
     primitives: &mut Vec<GpuPrimitive>,
@@ -888,6 +931,9 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
     if let (Some(strip), Some((start, end))) = (view.marker_bar_strip(), view.selection_range()) {
         push_marker_bar(&mut primitives, &view, &node.props, strip, waveform_rect, start, end);
     }
+    if let Some(strip) = view.transient_strip() {
+        push_transient_ticks(&mut primitives, &view, &node.props, strip);
+    }
     if view.bar_markers {
         push_bar_mode_lines(&mut primitives, &view, &node.props, waveform_rect);
     }
@@ -1068,6 +1114,7 @@ impl WaveformView {
             range_end: props.get("range-end").and_then(as_number),
             active_marker: props.get("active-marker").and_then(as_name),
             slices,
+            transients: props.get("transients").map(parse_number_list),
             slice_active: props
                 .get("slice-active")
                 .map(parse_number_list)
@@ -1319,11 +1366,25 @@ impl WaveformView {
         })
     }
 
+    /// The `:transients` strip, under the bar strip (or the ruler).
+    fn transient_strip(&self) -> Option<Rect> {
+        self.transients.as_ref()?;
+        let content = self.content_rect();
+        let row = self.marker_bar_strip().map_or(content.row, |strip| strip.row + strip.height);
+        Some(Rect {
+            row,
+            col: content.col,
+            width: content.width,
+            height: TRANSIENT_STRIP_HEIGHT.min((content.row + content.height - row).max(0.0)),
+        })
+    }
+
     fn waveform_body_rect(&self) -> Rect {
         let content = self.content_rect();
-        let top_inset = match self.marker_bar_strip() {
-            Some(strip) => strip.height + 0.15,
-            None => WAVEFORM_BODY_TOP_INSET,
+        let top_inset = match (self.marker_bar_strip(), self.transient_strip()) {
+            (_, Some(transients)) => transients.row + transients.height - content.row + 0.1,
+            (Some(strip), None) => strip.height + 0.15,
+            (None, None) => WAVEFORM_BODY_TOP_INSET,
         }
         .min(content.height.max(0.0));
         let bottom_inset = WAVEFORM_BODY_BOTTOM_INSET.min((content.height - top_inset).max(0.0));
@@ -1350,7 +1411,8 @@ impl WaveformView {
         let waveform = self.waveform_body_rect();
         if let Some(strip) = self.marker_bar_strip()
             && local_row >= strip.row
-            && local_row < waveform.row
+            // The bar strip ends where the transient strip starts.
+            && local_row < self.transient_strip().map_or(waveform.row, |transients| transients.row)
         {
             return Some(self.marker_bar_hit(local_col).unwrap_or(HitRegion::Content {
                 time: self.time_at_col(local_col),
@@ -1366,6 +1428,13 @@ impl WaveformView {
             && let Some((index, time)) = self.slice_marker_hit_test(local_col)
         {
             return Some(HitRegion::SliceMarker { index, time });
+        }
+        // The transient strip acts like the body (warp markers claim it later).
+        if let Some(strip) = self.transient_strip()
+            && local_row >= strip.row
+            && local_row < waveform.row
+        {
+            return Some(HitRegion::Content { time: self.time_at_col(local_col) });
         }
         if local_row < waveform.row || local_row >= waveform.row + waveform.height {
             return None;

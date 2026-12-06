@@ -194,6 +194,7 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
             let name = map_string(map, "name").unwrap_or_default();
             let id = clip.map(|clip| clip.0);
             match app.audio_clip_create(track, &source, &name, slot, id) {
+                Ok(created) if map_flag(map, "guess-tempo") == Some(true) => app.audio_clip_guess_tempo(track, created),
                 Ok(_) => Ok(()),
                 Err(error) => {
                     if let Some(id) = id {
@@ -388,7 +389,8 @@ pub(crate) fn apply_capture_command(name: &str, payload: &Value, app: &mut app::
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     app.sync_audio_clips();
-    while loading() && std::time::Instant::now() < deadline {
+    // ...and for their analyses, so the frame draws the transients too.
+    while (loading() || app.audio_clip_analyses_pending()) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
         app.sync_audio_clips();
     }
@@ -534,10 +536,12 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
     let s = Arc::clone(&state);
     runtime.register_native_with_docs(
         "audio-clip-create",
-        "(audio-clip-create track source :name s :scene n)",
+        "(audio-clip-create track source :name s :scene n :guess-tempo b)",
         "Add a session clip of `source` (a sample hash, `samples/<hash>.wav` \
          or a path) to audio track `track`, looping and Beats-warped; \
-         :scene puts it in that scene row. Returns its id.",
+         :scene puts it in that scene row; :guess-tempo true gives it the \
+         tempo analysis guesses once it lands (unless one is set first). \
+         Returns its id.",
         move |args, ctx| {
             let track = arg_track("audio-clip-create", &args)?;
             let source = arg_string("audio-clip-create", &args, 1, "a source")?;

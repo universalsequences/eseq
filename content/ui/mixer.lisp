@@ -1073,8 +1073,8 @@
         (do (when old (audio-clip-delete! t.index old.id))
             (audio-clip-select! t.index
               (if (= row nil)
-                (audio-clip-create t.index path :name name)
-                (audio-clip-create t.index path :name name :scene row))))))))
+                (audio-clip-create t.index path :name name :guess-tempo true)
+                (audio-clip-create t.index path :name name :scene row :guess-tempo true))))))))
 
 ;; A clip dragged by its name (payload :track, :id) onto slot `row` of
 ;; audio track t (nil: below the slots, no scene).

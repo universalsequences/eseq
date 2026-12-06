@@ -159,6 +159,9 @@ impl Default for SessionLaunch {
 pub struct SessionSource {
     pub clip: u64,
     pub pcm: Arc<SourcePcm>,
+    /// The source's onsets (sorted source frames; empty until analysed):
+    /// Beats warp's Transients mode cuts its segments at them.
+    pub onsets: Arc<[u32]>,
 }
 
 /// What one track's session voice plays: the latest launch (kept across
@@ -170,8 +173,8 @@ pub struct AudioSessionPlayback {
 }
 
 impl AudioSessionPlayback {
-    fn source(&self, clip: u64) -> Option<&SourcePcm> {
-        self.sources.iter().find(|source| source.clip == clip).map(|source| &*source.pcm)
+    fn source(&self, clip: u64) -> Option<&SessionSource> {
+        self.sources.iter().find(|source| source.clip == clip)
     }
 }
 
@@ -345,12 +348,13 @@ fn expected_position(
 /// One frame of `voice` at `beat`: `None` when it has ended.
 fn voice_frame(
     voice: &mut SessionVoice,
-    pcm: &SourcePcm,
+    source: &SessionSource,
     beat: f64,
     beats_per_frame: f64,
     host_rate: f32,
     pitch: f32,
 ) -> Option<(f32, f32)> {
+    let (pcm, onsets) = (&*source.pcm, &*source.onsets);
     let total = pcm.frames() as f64;
     if total < 2.0 {
         return None;
@@ -388,7 +392,7 @@ fn voice_frame(
                 region_loop: looping,
             };
             let next_boundary = |after: f64| {
-                warp_grid::next_segment_boundary(after, launch.anchor_frame, sample_bpm, src_rate, launch.preserve, &[])
+                warp_grid::next_segment_boundary(after, launch.anchor_frame, sample_bpm, src_rate, launch.preserve, onsets)
             };
             let slot = &mut voice.beats;
             let jumped = (beat - slot.last_beat).abs() > 2.5 * beats_per_frame.max(1e-12);
@@ -480,7 +484,7 @@ pub(super) fn render_session(
             };
             if state.voice.active {
                 match source(state.voice.launch.clip)
-                    .and_then(|pcm| voice_frame(&mut state.voice, pcm, beat, beats_per_frame, host_rate, pitch))
+                    .and_then(|source| voice_frame(&mut state.voice, source, beat, beats_per_frame, host_rate, pitch))
                 {
                     Some((l, r)) => {
                         out_l += l * gain_in;
@@ -493,7 +497,7 @@ pub(super) fn render_session(
                 if t >= 1.0 {
                     state.fading.active = false;
                 } else if let Some((l, r)) = source(state.fading.launch.clip)
-                    .and_then(|pcm| voice_frame(&mut state.fading, pcm, beat, beats_per_frame, host_rate, pitch))
+                    .and_then(|source| voice_frame(&mut state.fading, source, beat, beats_per_frame, host_rate, pitch))
                 {
                     out_l += l * gain_out;
                     out_r += r * gain_out;
@@ -514,7 +518,8 @@ pub(super) fn render_session(
     if let Some(status) = status {
         let voice = &state.voice;
         let (position_frame, source_rate) = match source(voice.launch.clip).filter(|_| voice.active) {
-            Some(pcm) => {
+            Some(source) => {
+                let pcm = &*source.pcm;
                 let host = host_rate.max(1.0) as f64;
                 let speed = 2f64.powf(f64::from(voice.launch.transpose + pitch) / 12.0);
                 let position = expected_position(

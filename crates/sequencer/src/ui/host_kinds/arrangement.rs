@@ -862,6 +862,21 @@ impl HostKinds {
                                 ("warp-fill", number(f64::from(clip.warp.fill))),
                                 ("warp-decay", number(f64::from(clip.warp.decay))),
                                 ("warp-anchor", number(seconds(clip.warp.anchor_frame))),
+                                // Its source's onsets (seconds; empty until
+                                // analysed): the Clip View's transients, so
+                                // only the shown clip carries them.
+                                (
+                                    "onsets",
+                                    if clip.id.0 == shown {
+                                        let (onsets, rate) = app.audio_clip_onsets(&clip.source).unwrap_or_default();
+                                        let rate = f64::from(rate.max(1));
+                                        crate::values::list_value(
+                                            onsets.iter().map(|&frame| number(f64::from(frame) / rate)),
+                                        )
+                                    } else {
+                                        Value::Nil
+                                    },
+                                ),
                                 ("transpose", number(f64::from(clip.transpose))),
                                 ("gain", number(f64::from(clip.gain_db))),
                                 ("playing", Value::Bool(clip.id.0 == playing)),

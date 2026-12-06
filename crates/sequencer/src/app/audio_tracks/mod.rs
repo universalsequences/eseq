@@ -347,29 +347,41 @@ impl App {
         Ok(meta)
     }
 
+    /// Queue `file`'s onset/tempo analysis (once per key).
     fn submit_audio_source_analysis(&mut self, file: &str, stereo: &[f32], sample_rate: u32) {
-        if self.audio_tracks.analysis_ids.contains_key(file) || stereo.is_empty() || sample_rate == 0 {
+        if self.audio_tracks.analysis_ids.contains_key(file) || stereo.is_empty() {
             return;
         }
-        let id = -(self.audio_tracks.analysis_ids.len() as i32 + 1);
+        self.submit_audio_source_mono(file, Arc::new(stereo_to_mono(stereo)), sample_rate);
+    }
+
+    /// [`Self::submit_audio_source_analysis`] with the mixdown already made
+    /// (session clips make theirs on the decode thread).
+    pub(crate) fn submit_audio_source_mono(&mut self, file: &str, mono: Arc<Vec<f32>>, sample_rate: u32) {
+        if self.audio_tracks.analysis_ids.contains_key(file) || mono.is_empty() || sample_rate == 0 {
+            return;
+        }
+        // Clear of -1, which `track_buffer_ids` holds for "no sample", so a
+        // sampler without one never reads an audio source's analysis.
+        let id = AUDIO_SOURCE_ANALYSIS_ID_BASE - self.audio_tracks.analysis_ids.len() as i32;
         self.audio_tracks.analysis_ids.insert(file.to_string(), id);
-        let mono: Vec<f32> = stereo
-            .chunks_exact(2)
-            .map(|frame| 0.5 * (frame[0] + frame[1]))
-            .collect();
-        self.sample_analysis
-            .submit(AnalysisJob::new(id, Arc::new(mono), sample_rate));
+        self.sample_analysis.submit(AnalysisJob::new(id, mono, sample_rate));
+    }
+
+    /// `file`'s analysis entry: `None` before it was queued.
+    pub(crate) fn audio_source_analysis_entry(&self, file: &str) -> Option<Arc<AnalysisEntry>> {
+        let &id = self.audio_tracks.analysis_ids.get(file)?;
+        self.sample_analysis.cache().get(id)
     }
 
     fn audio_source_analysis(&self, file: &str) -> Option<AnalysisResult> {
-        let &id = self.audio_tracks.analysis_ids.get(file)?;
-        match self.sample_analysis.cache().get(id)?.as_ref() {
+        match self.audio_source_analysis_entry(file)?.as_ref() {
             AnalysisEntry::Ready(result) => Some(result.clone()),
             _ => None,
         }
     }
 
-    fn audio_source_onsets(&mut self, file: &str) -> Arc<[u32]> {
+    pub(crate) fn audio_source_onsets(&mut self, file: &str) -> Arc<[u32]> {
         if let Some(cached) = self.audio_tracks.onsets.get(file) {
             return Arc::clone(cached);
         }
@@ -2514,3 +2526,11 @@ fn playback_region(
 
 #[cfg(test)]
 mod tests;
+
+/// Audio sources' analysis ids count down from here.
+const AUDIO_SOURCE_ANALYSIS_ID_BASE: i32 = -1_000_000;
+
+/// Interleaved stereo averaged to mono, for onset/tempo analysis.
+pub(crate) fn stereo_to_mono(stereo: &[f32]) -> Vec<f32> {
+    stereo.chunks_exact(2).map(|frame| 0.5 * (frame[0] + frame[1])).collect()
+}

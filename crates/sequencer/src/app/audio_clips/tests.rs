@@ -153,3 +153,67 @@ fn launching_a_missing_clip_or_on_a_note_track_is_an_error_that_settles() {
     assert!(app.audio_clip_launch(track, Some(crate::sequencer::AudioClipId(999)), Default::default()).is_err());
     assert!(!app.state.audio_player_slots().board.status(track).pending());
 }
+
+#[test]
+fn a_loop_is_given_the_whole_bar_tempo_nearest_the_detected_one() {
+    use super::clip_tempo_guess;
+    // 2 s: 1 bar at 120 or 2 bars at 240 (too fast): 120.
+    assert_eq!(clip_tempo_guess(2.0, 0.0), Some(120.0));
+    // 5.4545 s at a detected 88: 2 bars = 88 BPM.
+    let guess = clip_tempo_guess(4.0 * 2.0 * 60.0 / 88.0, 88.4).unwrap();
+    assert!((guess - 88.0).abs() < 0.01, "{guess}");
+    // A detection off by double still lands on whole bars nearest it.
+    let guess = clip_tempo_guess(4.0 * 2.0 * 60.0 / 88.0, 176.0).unwrap();
+    assert!((guess - 176.0).abs() < 0.01, "{guess}");
+    // Long audio keeps the detection, folded into 70..=180.
+    assert_eq!(clip_tempo_guess(200.0, 200.0), Some(100.0));
+    assert_eq!(clip_tempo_guess(200.0, 0.0), None);
+}
+
+/// A 48 kHz mono click every `every` frames, `frames` long.
+fn write_clicks(dir: &std::path::Path, frames: usize, every: usize) -> String {
+    let path = dir.join("clicks.wav");
+    let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+    for n in 0..frames {
+        writer.write_sample(if n % every < 200 { 20_000i16 } else { 0 }).unwrap();
+    }
+    writer.finalize().unwrap();
+    path.display().to_string()
+}
+
+#[test]
+fn a_clips_source_is_analysed_for_onsets_and_a_dropped_clip_takes_its_tempo() {
+    let (mut rig, track) = audio_rig();
+    let app = rig.app();
+    let dir = tempfile::tempdir().unwrap();
+    // 2 s of clicks every 0.5 s: one bar at 120.
+    let wav = write_clicks(dir.path(), 96_000, 24_000);
+    let seeded = app.audio_clip_create(track, &wav, "Loop", Some(0), None).unwrap();
+    let kept = app.audio_clip_create(track, &wav, "Set", Some(1), None).unwrap();
+    let unasked = app.audio_clip_create(track, &wav, "Follow", Some(2), None).unwrap();
+    app.audio_clip_guess_tempo(track, seeded).unwrap();
+    app.audio_clip_guess_tempo(track, kept).unwrap();
+    app.audio_clip_edit(track, kept, |clip| clip.warp.sample_bpm = Some(93.0)).unwrap();
+    app.audio_clip_preload(&wav);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while app.audio_clip_onsets(&wav).is_none() && std::time::Instant::now() < deadline {
+        app.audio_clips.wait_for_decodes();
+        app.sync_audio_clips();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (onsets, rate) = app.audio_clip_onsets(&wav).expect("analysed");
+    assert_eq!(rate, 48_000);
+    let onsets = onsets.to_vec();
+    assert!(onsets.len() >= 4, "a click every half second: {onsets:?}");
+    assert!(onsets.windows(2).all(|pair| pair[0] < pair[1]), "sorted");
+    let id = app.audio_clip_track_id(track).unwrap();
+    let bpm = |app: &crate::app::App, clip| app.audio_clip_store().get(id, clip).unwrap().warp.sample_bpm;
+    assert_eq!(bpm(app, seeded), Some(120.0), "a dropped clip with no tempo is seeded");
+    assert_eq!(bpm(app, kept), Some(93.0), "a tempo set before analysis is kept");
+    assert_eq!(bpm(app, unasked), None, "a clip that did not ask keeps following the project");
+    // A clip dropped once the source is analysed takes the guess at once.
+    let later = app.audio_clip_create(track, &wav, "Later", Some(3), None).unwrap();
+    app.audio_clip_guess_tempo(track, later).unwrap();
+    assert_eq!(bpm(app, later), Some(120.0));
+}

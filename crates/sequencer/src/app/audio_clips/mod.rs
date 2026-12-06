@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
+use crate::analysis::AnalysisEntry;
 use crate::audio_track::{AudioSessionPlayback, ClipIndexEntry, SessionLaunch, SessionSource, SessionWarp, SourcePcm};
 use crate::quantized_launch::LaunchQuantize;
 use crate::sequencer::{AudioClip, AudioClipId, AudioClipStore, ProjectAudioClip, TrackId, WarpMode};
@@ -27,7 +28,8 @@ pub fn decoding() -> bool {
 struct Decoded {
     /// The clip source string it was asked for.
     source: String,
-    result: Result<SourcePcm, String>,
+    /// The PCM and its mono mixdown for analysis.
+    result: Result<(SourcePcm, Vec<f32>), String>,
 }
 
 /// How a launch overrides its clip (spec §7): all optional.
@@ -51,7 +53,54 @@ pub struct ClipLaunchOptions {
 #[derive(Clone, PartialEq)]
 struct PublishedSession {
     launch: Option<SessionLaunch>,
-    sources: Vec<u64>,
+    /// Each resident source's clip and onset count (onsets land later).
+    sources: Vec<(u64, usize)>,
+}
+
+/// What analysis found in a clip source: its onsets (sorted source frames)
+/// and the tempo a clip of it is seeded with.
+#[derive(Clone, Default)]
+struct ClipAnalysis {
+    onsets: Arc<[u32]>,
+    /// The source's rate, which `onsets` count frames of.
+    sample_rate: u32,
+    bpm: Option<f32>,
+}
+
+/// A session clip source's key in the audio tracks' analysis queue.
+fn analysis_key(source: &str) -> String {
+    format!("clip:{source}")
+}
+
+/// Ableton-style tempo for a clip `seconds` long: a loop (30 s or less) is
+/// taken as a whole number of bars (1-16 of 4/4) at the tempo in 60..=200
+/// BPM nearest the detected one (120 when there is none); longer audio
+/// keeps the detection, halved or doubled into 70..=180.
+fn clip_tempo_guess(seconds: f64, detected: f32) -> Option<f32> {
+    let detected = f64::from(detected);
+    if !(seconds.is_finite() && seconds > 0.0) {
+        return None;
+    }
+    if seconds <= 30.0 {
+        let target = if (60.0..=200.0).contains(&detected) { detected } else { 120.0 };
+        return [1.0, 2.0, 4.0, 8.0, 16.0]
+            .iter()
+            .map(|bars| bars * 4.0 * 60.0 / seconds)
+            .filter(|bpm| (60.0..=200.0).contains(bpm))
+            .min_by(|a, b| (a - target).abs().total_cmp(&(b - target).abs()))
+            .map(|bpm| bpm as f32);
+    }
+    if !(detected.is_finite() && detected > 0.0) {
+        return None;
+    }
+    let mut bpm = detected;
+    while bpm < 70.0 {
+        bpm *= 2.0;
+    }
+    while bpm > 180.0 {
+        bpm /= 2.0;
+    }
+    Some(bpm as f32)
 }
 
 /// Everything the App keeps for session audio clips.
@@ -85,6 +134,15 @@ pub struct AudioClipRuntime {
     boarded: Vec<usize>,
     /// (store revision, track generation) the board's index was built at.
     indexed: Option<(u64, u64)>,
+    /// Freshly decoded sources' mixdowns, to queue for analysis; then the
+    /// sources queued, and what analysis found.
+    to_analyze: Vec<(String, Arc<Vec<f32>>, u32)>,
+    /// Queued sources with their rate and length in frames.
+    analyzing: HashMap<String, (u32, usize)>,
+    analyses: HashMap<String, ClipAnalysis>,
+    /// Clips dropped in by the user, to take the analysis' tempo guess
+    /// once it lands (unless their tempo is set by then).
+    awaiting_tempo: HashSet<(TrackId, AudioClipId)>,
     /// The clip Copy took (its settings, not a reference: it pastes after
     /// the original is gone, into any audio track, across projects).
     clipboard: Option<AudioClip>,
@@ -109,6 +167,10 @@ impl Default for AudioClipRuntime {
             boarded: Vec::new(),
             indexed: None,
             clipboard: None,
+            to_analyze: Vec::new(),
+            analyzing: HashMap::new(),
+            analyses: HashMap::new(),
+            awaiting_tempo: HashSet::new(),
         }
     }
 }
@@ -132,7 +194,7 @@ pub fn clip_waveform_key(source: &str) -> String {
 /// long, and the Clip View shows it whole far more than at sample zoom.
 const CLIP_WAVEFORM_FIRST_BUCKET: usize = 16;
 
-fn decode(path: &Path) -> Result<SourcePcm, String> {
+fn decode(path: &Path) -> Result<(SourcePcm, Vec<f32>), String> {
     // Untrimmed: analysis frames index the file as stored, and the stems of
     // one song stay sample-aligned.
     let decoded = crate::instruments::sample_core::decode_stereo(path)?;
@@ -146,7 +208,8 @@ fn decode(path: &Path) -> Result<SourcePcm, String> {
         &decoded.samples,
         CLIP_WAVEFORM_FIRST_BUCKET,
     );
-    Ok(SourcePcm { samples: decoded.samples.into_boxed_slice(), sample_rate })
+    let mono = super::audio_tracks::stereo_to_mono(&decoded.samples);
+    Ok((SourcePcm { samples: decoded.samples.into_boxed_slice(), sample_rate }, mono))
 }
 
 impl AudioClipRuntime {
@@ -177,7 +240,10 @@ impl AudioClipRuntime {
         self.decoding.remove(&decoded.source);
         self.view_revision += 1;
         match decoded.result {
-            Ok(pcm) => {
+            Ok((pcm, mono)) => {
+                if !self.analyses.contains_key(&decoded.source) {
+                    self.to_analyze.push((decoded.source.clone(), Arc::new(mono), pcm.sample_rate));
+                }
                 self.pcm.insert(decoded.source, Arc::new(pcm));
             }
             Err(error) => {
@@ -575,6 +641,7 @@ impl App {
     /// clip index to the natives' board. Every frame; cheap when idle.
     pub fn sync_audio_clips(&mut self) {
         self.audio_clips.drain_decodes();
+        self.sync_clip_analyses();
         let players: Vec<(usize, usize, TrackId)> = self
             .graph
             .track_node_ids
@@ -606,9 +673,18 @@ impl App {
                 .store
                 .clips(track_id)
                 .iter()
-                .filter_map(|clip| Some(SessionSource { clip: clip.id.0, pcm: Arc::clone(runtime.resident(&clip.source)?) }))
+                .filter_map(|clip| {
+                    Some(SessionSource {
+                        clip: clip.id.0,
+                        pcm: Arc::clone(runtime.resident(&clip.source)?),
+                        onsets: runtime.analyses.get(&clip.source).map_or_else(|| Arc::from([]), |a| Arc::clone(&a.onsets)),
+                    })
+                })
                 .collect();
-            let key = PublishedSession { launch, sources: sources.iter().map(|source| source.clip).collect() };
+            let key = PublishedSession {
+                launch,
+                sources: sources.iter().map(|source| (source.clip, source.onsets.len())).collect(),
+            };
             if runtime.published.get(&slot) != Some(&key) {
                 self.audio_players.publish_session(slot, AudioSessionPlayback { launch, sources });
                 self.audio_clips.published.insert(slot, key);
@@ -649,6 +725,94 @@ impl App {
         }
     }
 
+    /// Whether a clip source's analysis is still running.
+    pub fn audio_clip_analyses_pending(&self) -> bool {
+        !self.audio_clips.analyzing.is_empty()
+    }
+
+    /// `source`'s onsets (sorted source frames) and the rate they count,
+    /// once analysed.
+    pub fn audio_clip_onsets(&self, source: &str) -> Option<(&[u32], u32)> {
+        self.audio_clips.analyses.get(source).map(|analysis| (&*analysis.onsets, analysis.sample_rate))
+    }
+
+    /// Give clip `id` of `track` the tempo analysis guesses for its source
+    /// (Ableton's warp-on-drop), unless its tempo is set first. Only a clip
+    /// the user drops in asks: a project's or a package's tempo of `nil`
+    /// means "follow the project", and Spores sets its own.
+    pub fn audio_clip_guess_tempo(&mut self, track: usize, id: AudioClipId) -> Result<(), String> {
+        let track_id = self.require_clip_track(track)?;
+        self.audio_clips.awaiting_tempo.insert((track_id, id));
+        self.seed_clip_tempos();
+        Ok(())
+    }
+
+    /// Seed each awaiting clip whose source is analysed, relaunching it in
+    /// place when it plays, so what it sounds like follows its new tempo.
+    fn seed_clip_tempos(&mut self) {
+        let awaiting: Vec<(TrackId, AudioClipId)> = self.audio_clips.awaiting_tempo.iter().copied().collect();
+        for (track_id, id) in awaiting {
+            let Some(clip) = self.audio_clips.store.get(track_id, id) else {
+                self.audio_clips.awaiting_tempo.remove(&(track_id, id));
+                continue;
+            };
+            if clip.warp.sample_bpm.is_some() {
+                self.audio_clips.awaiting_tempo.remove(&(track_id, id));
+                continue;
+            }
+            let Some(analysis) = self.audio_clips.analyses.get(&clip.source) else {
+                continue;
+            };
+            self.audio_clips.awaiting_tempo.remove(&(track_id, id));
+            let Some(bpm) = analysis.bpm else {
+                continue;
+            };
+            self.audio_clips.store.edit(track_id, id, |clip| clip.warp.sample_bpm = Some(bpm));
+            if let Some(track) = self.track_registry.index_of(track_id) {
+                let _ = self.audio_clip_refresh_playing(track, id);
+            }
+            self.audio_clips.view_revision += 1;
+        }
+    }
+
+    /// Queue each newly resident clip source for onset/tempo analysis, and
+    /// take in what finished: its onsets (the Clip View's transients and
+    /// Beats warp's Transients cuts) and a tempo guess for clips that asked.
+    fn sync_clip_analyses(&mut self) {
+        for (source, mono, sample_rate) in std::mem::take(&mut self.audio_clips.to_analyze) {
+            let frames = mono.len();
+            self.submit_audio_source_mono(&analysis_key(&source), mono, sample_rate);
+            self.audio_clips.analyzing.insert(source, (sample_rate, frames));
+        }
+        if self.audio_clips.analyzing.is_empty() {
+            return;
+        }
+        let pending: Vec<(String, (u32, usize))> =
+            self.audio_clips.analyzing.iter().map(|(source, &shape)| (source.clone(), shape)).collect();
+        for (source, (sample_rate, frames)) in pending {
+            let entry = self.audio_source_analysis_entry(&analysis_key(&source));
+            let analysis = match entry.as_deref() {
+                Some(AnalysisEntry::Pending) => continue,
+                Some(AnalysisEntry::Ready(result)) => {
+                    let seconds = frames as f64 / f64::from(sample_rate.max(1));
+                    ClipAnalysis {
+                        // The audio tracks' onset cache: one Arc for both.
+                        onsets: self.audio_source_onsets(&analysis_key(&source)),
+                        sample_rate,
+                        bpm: clip_tempo_guess(seconds, result.bpm),
+                    }
+                }
+                Some(AnalysisEntry::Failed(_)) | None => ClipAnalysis { sample_rate, ..ClipAnalysis::default() },
+            };
+            self.audio_clips.analyzing.remove(&source);
+            self.audio_clips.analyses.insert(source, analysis);
+            self.audio_clips.view_revision += 1;
+        }
+        if !self.audio_clips.awaiting_tempo.is_empty() {
+            self.seed_clip_tempos();
+        }
+    }
+
     /// The clips of the tracks that exist, for the project file.
     pub(crate) fn saved_audio_clips(&self) -> Vec<ProjectAudioClip> {
         let live: Vec<TrackId> = (0..self.tracks.len()).filter_map(|t| self.audio_clip_track_id(t)).collect();
@@ -670,6 +834,10 @@ impl App {
             .flat_map(|id| store.clips(id).iter().map(|clip| clip.source.as_str()))
             .collect();
         self.audio_clips.pcm.retain(|source, _| named.contains(source.as_str()));
+        self.audio_clips.analyses.retain(|source, _| named.contains(source.as_str()));
+        self.audio_clips.analyzing.retain(|source, _| named.contains(source.as_str()));
+        self.audio_clips.to_analyze.retain(|(source, ..)| named.contains(source.as_str()));
+        self.audio_clips.awaiting_tempo.clear();
         // Each track's launch is gone: a fresh request per track tells
         // whoever remembers a launch (Spores' memo) that it no longer plays.
         let board = &self.state.audio_player_slots().board;
