@@ -43,6 +43,10 @@ const MAX_ARC_STEP_RADIANS: f32 = FRAC_PI_4;
 /// would have had to decide, narrow enough that the line still reads crisp.
 const FRINGE_PX: f32 = 0.9;
 
+/// A filled polygon's corner offsets reach at most `1 / this` times the
+/// fringe along the miter, so a sharp tip's fringe thins instead of spiking.
+const POLYGON_MITER_MIN_COS: f32 = 0.25;
+
 /// Segments around a disc. Small enough to keep the vertex count of a handle
 /// modest, large enough that the fringe hides the faceting at handle radii.
 const DISC_SEGMENTS: usize = 16;
@@ -199,6 +203,78 @@ impl ShadedMesh {
                 bottoms[index],
                 bottoms[index - 1],
                 [color; 4],
+            );
+        }
+    }
+
+    /// Anti-aliased fill of a convex polygon (`points` in cell units, either
+    /// winding). The fringe straddles each edge, half inside and half outside,
+    /// so the inked area matches the nominal shape. On a shape thinner than
+    /// the fringe the core is pulled in no further than its centre.
+    pub fn push_convex_polygon<const N: usize>(
+        &mut self,
+        points: &[[f32; 2]; N],
+        color: Color,
+        viewport: WidgetViewport,
+    ) {
+        let count = N;
+        if count < 3 || color.a <= 0.0 {
+            return;
+        }
+        let cell_w = viewport.cell_w.max(1.0);
+        let cell_h = viewport.cell_h.max(1.0);
+        let fringe_px = super::ui_design_px(FRINGE_PX).max(0.5);
+        let px = points.map(|p| [p[0] * cell_w, p[1] * cell_h]);
+        let centre = px
+            .iter()
+            .fold([0.0, 0.0], |sum, p| [sum[0] + p[0], sum[1] + p[1]]);
+        let centre = [centre[0] / count as f32, centre[1] / count as f32];
+        // Outward unit normal of edge i (from point i to point i + 1), and how
+        // far inside it the centre sits.
+        let mut inradius = f32::INFINITY;
+        let normals: [[f32; 2]; N] = std::array::from_fn(|i| {
+            let (a, b) = (px[i], px[(i + 1) % count]);
+            let d = normalize([b[0] - a[0], b[1] - a[1]]);
+            let mut n = [d[1], -d[0]];
+            let mut depth = (a[0] - centre[0]) * n[0] + (a[1] - centre[1]) * n[1];
+            if depth < 0.0 {
+                n = [-n[0], -n[1]];
+                depth = -depth;
+            }
+            inradius = inradius.min(depth);
+            n
+        });
+        let inset = (fringe_px * 0.5).min(inradius * 0.9);
+        let outset = fringe_px - inset;
+        let to_cell = |p: [f32; 2]| [p[0] / cell_w, p[1] / cell_h];
+        // Per vertex: the miter direction and the distance along it that sits
+        // `1` from both edges, capped so a sharp tip does not spike.
+        let miters: [([f32; 2], f32); N] = std::array::from_fn(|i| {
+            let (n0, n1) = (normals[(i + count - 1) % count], normals[i]);
+            let m = normalize([n0[0] + n1[0], n0[1] + n1[1]]);
+            (
+                m,
+                1.0 / (m[0] * n1[0] + m[1] * n1[1]).max(POLYGON_MITER_MIN_COS),
+            )
+        });
+        let offset = |i: usize, by: f32| {
+            let ((m, reach), p) = (miters[i], px[i]);
+            to_cell([p[0] + m[0] * reach * by, p[1] + m[1] * reach * by])
+        };
+        let inner: [[f32; 2]; N] = std::array::from_fn(|i| offset(i, -inset));
+        let outer: [[f32; 2]; N] = std::array::from_fn(|i| offset(i, outset));
+        for i in 1..count - 1 {
+            self.triangle([inner[0], inner[i], inner[i + 1]], [color; 3]);
+        }
+        let fade = transparent(color);
+        for i in 0..count {
+            let j = (i + 1) % count;
+            self.quad(
+                inner[i],
+                inner[j],
+                outer[j],
+                outer[i],
+                [color, color, fade, fade],
             );
         }
     }
@@ -435,7 +511,8 @@ impl ShadedMesh {
             return;
         }
         let outline_px = super::ui_design_px(outline_width);
-        let steps = ((TAU * (radius_px + outline_px) / 2.5).ceil() as usize).clamp(8, DISC_SEGMENTS);
+        let steps =
+            ((TAU * (radius_px + outline_px) / 2.5).ceil() as usize).clamp(8, DISC_SEGMENTS);
         self.disc_px_steps(center, radius_px + outline_px, steps, outline, viewport);
         self.disc_px_steps(center, radius_px, steps, fill, viewport);
     }
@@ -528,6 +605,45 @@ mod tests {
             scroll_top: 0.0,
             scroll_left: 0.0,
             inherited_hover: false,
+        }
+    }
+
+    /// A filled polygon is an opaque core inside the shape plus a fringe that
+    /// fades to 0 just outside it, for either winding; a sliver thinner than
+    /// the fringe keeps a core rather than turning inside out.
+    #[test]
+    fn convex_polygons_fill_with_a_fading_fringe() {
+        let white = Color::rgba(1.0, 1.0, 1.0, 1.0);
+        let square = [[1.0, 1.0], [3.0, 1.0], [3.0, 2.0], [1.0, 2.0]];
+        let mut reversed = square;
+        reversed.reverse();
+        for points in [&square, &reversed] {
+            let mut mesh = ShadedMesh::new();
+            mesh.push_convex_polygon(points, white, viewport());
+            // Two fan triangles, then one fringe quad per edge.
+            assert_eq!(mesh.vertices().len(), 2 * 3 + 4 * 6);
+            for vertex in mesh.vertices() {
+                let [x, y] = vertex.point;
+                let inside = (1.0..=3.0).contains(&x) && (1.0..=2.0).contains(&y);
+                if vertex.color.a > 0.0 {
+                    assert!(inside, "opaque vertex {x},{y} outside the square");
+                } else {
+                    assert!(!inside, "faded vertex {x},{y} inside the square");
+                }
+            }
+        }
+        let mut sliver = ShadedMesh::new();
+        sliver.push_convex_polygon(
+            &[[1.0, 0.0], [1.01, 0.0], [1.01, 4.0], [1.0, 4.0]],
+            white,
+            viewport(),
+        );
+        for vertex in sliver.vertices().iter().filter(|v| v.color.a > 0.0) {
+            assert!(
+                (1.0..=1.01).contains(&vertex.point[0]),
+                "core crossed over: {:?}",
+                vertex.point
+            );
         }
     }
 

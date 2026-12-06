@@ -12,7 +12,7 @@ use super::{
 };
 use super::{
     GpuPrimitive, GpuProportionalTextPrimitive, GpuQuadPrimitive, GpuRectPrimitive,
-    GpuTrianglePrimitive, GpuWaveformPrimitive,
+    GpuTrianglePrimitive, GpuWaveformPrimitive, WidgetViewport, stroke::ShadedMesh,
 };
 use crate::audio::sample::{
     MinMaxPair as WaveformBucket, SampleBuffer, WaveformMipLevel as WaveformLevel,
@@ -38,8 +38,11 @@ const MARKER_BAR_HANDLE_WIDTH: f32 = 0.9;
 const TRANSIENT_STRIP_HEIGHT: f32 = 0.45;
 /// The strip's height once it also holds warp marker handles.
 const WARP_STRIP_HEIGHT: f32 = 0.95;
-/// Half a warp marker handle's width, in columns (also its grab reach).
+/// How far either side of a warp marker a click grabs it, in columns.
 const WARP_HANDLE_HALF_WIDTH: f32 = 1.2;
+/// Half a warp marker handle's drawn width, in columns: narrower than its
+/// grab reach.
+const WARP_HANDLE_DRAWN_HALF_WIDTH: f32 = 0.72;
 /// Transient ticks closer than this (cells) to the last one drawn are
 /// skipped, so a zoomed-out stem stays a row of ticks, not a smear.
 const TRANSIENT_MIN_SPACING: f32 = 0.4;
@@ -691,9 +694,9 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
         &self,
         _widget_type: &str,
         node: &LayoutNode,
-        _viewport: super::WidgetViewport,
+        viewport: super::WidgetViewport,
     ) -> Vec<GpuPrimitive> {
-        build_primitives(node)
+        build_primitives(node, viewport)
     }
 }
 
@@ -703,6 +706,8 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
 #[allow(clippy::too_many_arguments)]
 fn push_marker_bar(
     primitives: &mut Vec<GpuPrimitive>,
+    mesh: &mut ShadedMesh,
+    viewport: WidgetViewport,
     view: &WaveformView,
     props: &HashMap<String, Value>,
     strip: Rect,
@@ -753,24 +758,25 @@ fn push_marker_bar(
             darker.b *= 0.35;
             darker
         };
-        primitives.push(GpuPrimitive::Triangle(GpuTrianglePrimitive {
-            points: [[x, top], [x, bottom], [tip_x, (top + bottom) / 2.0]],
+        mesh.push_convex_polygon(
+            &[[x, top], [x, bottom], [tip_x, (top + bottom) / 2.0]],
             color,
-        }));
-        primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-            x: x - MARKER_LINE_WIDTH / 2.0,
-            y: strip.row,
-            width: MARKER_LINE_WIDTH,
-            height: (body.row + body.height - strip.row).max(0.0),
-            color: if view.active_marker_is(marker) { active } else { bar_color },
-        }));
+            viewport,
+        );
+        let line = if view.active_marker_is(marker) {
+            active
+        } else {
+            bar_color
+        };
+        push_marker_line(mesh, viewport, x, strip.row, body.row + body.height, line);
     }
 }
 
 /// `:transients`: a small downward triangle per visible onset, in a faded
 /// waveform color (Ableton's transient markers), thinned where they crowd.
 fn push_transient_ticks(
-    primitives: &mut Vec<GpuPrimitive>,
+    mesh: &mut ShadedMesh,
+    viewport: WidgetViewport,
     view: &WaveformView,
     props: &HashMap<String, Value>,
     strip: Rect,
@@ -794,16 +800,23 @@ fn push_transient_ticks(
         }
         last_x = x;
         let top = strip.row + strip.height - tick * 0.85;
-        primitives.push(GpuPrimitive::Triangle(GpuTrianglePrimitive {
-            points: [[x - half, top], [x + half, top], [x, top + tick * 0.7]],
+        mesh.push_convex_polygon(
+            &[[x - half, top], [x + half, top], [x, top + tick * 0.7]],
             color,
-        }));
+            viewport,
+        );
     }
 }
 
 /// Warp marker handles: Ableton's yellow pentagons in the strip, with a
 /// thin line down through the body; the selected one lighter.
-fn push_warp_handles(primitives: &mut Vec<GpuPrimitive>, view: &WaveformView, strip: Rect, body: Rect) {
+fn push_warp_handles(
+    mesh: &mut ShadedMesh,
+    viewport: WidgetViewport,
+    view: &WaveformView,
+    strip: Rect,
+    body: Rect,
+) {
     let Some(handles) = view.warp_handles.as_ref() else {
         return;
     };
@@ -812,34 +825,54 @@ fn push_warp_handles(primitives: &mut Vec<GpuPrimitive>, view: &WaveformView, st
     let height = strip.height * 0.82;
     let top = strip.row + strip.height * 0.06;
     let shoulder = top + height * 0.62;
-    let half = WARP_HANDLE_HALF_WIDTH * 0.75;
+    let half = WARP_HANDLE_DRAWN_HALF_WIDTH;
     for (index, &axis) in handles.iter().enumerate() {
         if !view.time_visible(axis) {
             continue;
         }
         let x = view.x_for_time(axis);
         let color = if view.selected_warp_marker == Some(index) { selected } else { yellow };
-        primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-            x: x - half,
-            y: top,
-            width: half * 2.0,
-            height: shoulder - top,
-            color,
-        }));
-        primitives.push(GpuPrimitive::Triangle(GpuTrianglePrimitive {
-            points: [[x - half, shoulder], [x + half, shoulder], [x, top + height]],
-            color,
-        }));
+        // One convex pentagon, so the anti-aliased edge runs unbroken round it.
+        let pentagon = [
+            [x - half, top],
+            [x + half, top],
+            [x + half, shoulder],
+            [x, top + height],
+            [x - half, shoulder],
+        ];
+        mesh.push_convex_polygon(&pentagon, color, viewport);
         let mut line = color;
         line.a *= 0.55;
-        primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-            x: x - MARKER_LINE_WIDTH / 2.0,
-            y: top + height,
-            width: MARKER_LINE_WIDTH,
-            height: (body.row + body.height - top - height).max(0.0),
-            color: line,
-        }));
+        push_marker_line(
+            mesh,
+            viewport,
+            x,
+            top + height,
+            body.row + body.height,
+            line,
+        );
     }
+}
+
+/// A `MARKER_LINE_WIDTH` vertical line from `top` to `bottom` with
+/// anti-aliased sides, so it keeps one weight at any fractional x.
+fn push_marker_line(
+    mesh: &mut ShadedMesh,
+    viewport: WidgetViewport,
+    x: f32,
+    top: f32,
+    bottom: f32,
+    color: crate::backend::Color,
+) {
+    if bottom <= top {
+        return;
+    }
+    let (left, right) = (x - MARKER_LINE_WIDTH / 2.0, x + MARKER_LINE_WIDTH / 2.0);
+    mesh.push_convex_polygon(
+        &[[left, top], [right, top], [right, bottom], [left, bottom]],
+        color,
+        viewport,
+    );
 }
 
 /// Bar mode's range highlight, drawn under the waveform.
@@ -866,9 +899,10 @@ fn push_bar_mode_range(
     }
 }
 
-/// Bar mode's constant-width cursor and playhead.
+/// Bar mode's constant-width cursor and playhead, over the markers.
 fn push_bar_mode_lines(
-    primitives: &mut Vec<GpuPrimitive>,
+    mesh: &mut ShadedMesh,
+    viewport: WidgetViewport,
     view: &WaveformView,
     props: &HashMap<String, Value>,
     body: Rect,
@@ -880,17 +914,18 @@ fn push_bar_mode_lines(
         let Some(time) = time.filter(|time| view.time_visible(*time)) else {
             continue;
         };
-        primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-            x: view.x_for_time(time) - MARKER_LINE_WIDTH / 2.0,
-            y: body.row,
-            width: MARKER_LINE_WIDTH,
-            height: body.height,
+        push_marker_line(
+            mesh,
+            viewport,
+            view.x_for_time(time),
+            body.row,
+            body.row + body.height,
             color,
-        }));
+        );
     }
 }
 
-fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
+fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimitive> {
     if node.widget_type != "waveform" {
         return Vec::new();
     }
@@ -1096,15 +1131,28 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
         }
     }
 
+    // Markers, their lines and the transient ticks: one anti-aliased mesh,
+    // which draws in the late pass over the rest of the widget.
+    let mut mesh = ShadedMesh::new();
     if let (Some(strip), Some((start, end))) = (view.marker_bar_strip(), view.selection_range()) {
-        push_marker_bar(&mut primitives, &view, &node.props, strip, waveform_rect, start, end);
+        push_marker_bar(
+            &mut primitives,
+            &mut mesh,
+            viewport,
+            &view,
+            &node.props,
+            strip,
+            waveform_rect,
+            start,
+            end,
+        );
     }
     if let Some(strip) = view.transient_strip() {
-        push_transient_ticks(&mut primitives, &view, &node.props, strip);
-        push_warp_handles(&mut primitives, &view, strip, waveform_rect);
+        push_transient_ticks(&mut mesh, viewport, &view, &node.props, strip);
+        push_warp_handles(&mut mesh, viewport, &view, strip, waveform_rect);
     }
     if view.bar_markers {
-        push_bar_mode_lines(&mut primitives, &view, &node.props, waveform_rect);
+        push_bar_mode_lines(&mut mesh, viewport, &view, &node.props, waveform_rect);
     }
 
     let lod = view.slice_lod();
@@ -1192,6 +1240,7 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
         }
     }
 
+    mesh.push_into(&mut primitives);
     primitives
 }
 
@@ -2751,7 +2800,7 @@ mod tests {
                 focusable: false,
                 animation: Default::default(),
             };
-            build_primitives(&node)
+            build_primitives(&node, WidgetViewport::window(8.0, 16.0, 800.0, 600.0, 0.0))
                 .into_iter()
                 .filter_map(|p| match p {
                     GpuPrimitive::Waveform(w) => Some((w.sample_key, w.rect)),
