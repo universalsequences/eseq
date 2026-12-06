@@ -1,0 +1,365 @@
+//! Session clips printed into the arrangement while it records.
+//!
+//! An arrangement capture (`song_capture`) observes pattern launches at
+//! `App::apply_pattern_launch`; audio clips launch on their own path (the
+//! session board), so a capture also watches each audio track's board: every
+//! launch or stop that fires is stamped with the render-timeline beat it
+//! fired on. At Stop each stretch a clip played becomes an audio region on
+//! its track, playing what the clip played: from its start frame, looping
+//! its loop window, warped at its tempo, with its transpose and gain.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use crate::audio_track::SessionLaunch;
+use crate::sequencer::{AudioClipId, AudioRegion, AudioSourceId, AudioSourceMeta, ClipId, TrackId};
+
+use super::super::App;
+use super::clip_source_path;
+
+/// A launch (or stop: `clip` 0) that fired on a track during the capture.
+#[derive(Clone, Debug)]
+struct Fired {
+    track: TrackId,
+    /// Raw render-timeline beat (the capture adds its timeline start).
+    beat: f64,
+    clip: u64,
+    /// The launch's overrides; `None` for a stop.
+    launch: Option<SessionLaunch>,
+    /// Beat its source position counts from: `beat` itself, or the outgoing
+    /// clip's anchor for a legato launch.
+    anchor_beat: f64,
+    /// Source frame it was at when the capture saw it first (a clip already
+    /// playing when the capture began), else its launch's start frame.
+    from_frame: Option<f64>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ClipCapture {
+    timeline_start_beat: f64,
+    /// Each track's last fire seen: its token and boundary beat (Play
+    /// re-fires the current launch under its old token, on a new boundary).
+    applied: HashMap<TrackId, (u64, u64)>,
+    fired: Vec<Fired>,
+}
+
+impl App {
+    fn audio_clip_tracks(&self) -> Vec<(usize, TrackId)> {
+        (0..self.tracks.len())
+            .filter_map(|track| Some((track, self.audio_clip_track_id(track)?)))
+            .collect()
+    }
+
+    /// The capture pass begins: a clip already playing (a punch-in) is
+    /// printed from the render beat its position was read at. One merely
+    /// armed fires on Play and is seen then.
+    pub(crate) fn begin_clip_capture(&mut self, timeline_start_beat: f64) {
+        let mut capture = ClipCapture {
+            timeline_start_beat,
+            ..ClipCapture::default()
+        };
+        let playing = self.state.is_playing();
+        let now = self.state.scheduler_rendered_beats();
+        let board = &self.state.audio_player_slots().board;
+        for (track, track_id) in self.audio_clip_tracks() {
+            let status = board.status(track);
+            capture
+                .applied
+                .insert(track_id, (status.applied, status.boundary_beat.to_bits()));
+            if status.playing_clip != 0 && playing {
+                capture.fired.push(Fired {
+                    track: track_id,
+                    beat: now,
+                    clip: status.playing_clip,
+                    launch: self.audio_clip_current_launch(track),
+                    anchor_beat: now,
+                    from_frame: Some(status.position_frame),
+                });
+            }
+        }
+        self.audio_clips.capture = Some(capture);
+    }
+
+    pub(crate) fn discard_clip_capture(&mut self) {
+        self.audio_clips.capture = None;
+    }
+
+    /// Note every launch or stop that fired since the last look (each
+    /// frame, from `sync_audio_clips`).
+    pub(crate) fn observe_clip_capture(&mut self) {
+        if self.audio_clips.capture.is_none() {
+            return;
+        }
+        let tracks = self.audio_clip_tracks();
+        let board = &self.state.audio_player_slots().board;
+        let launches = &self.audio_clips.launches;
+        let Some(capture) = self.audio_clips.capture.as_mut() else {
+            return;
+        };
+        for (track, track_id) in tracks {
+            let status = board.status(track);
+            let fire = (status.applied, status.boundary_beat.to_bits());
+            let last = capture.applied.insert(track_id, fire);
+            if status.applied == 0 || last == Some(fire) {
+                continue;
+            }
+            capture.fired.push(Fired {
+                track: track_id,
+                beat: status.boundary_beat,
+                clip: status.playing_clip,
+                launch: launches
+                    .get(&track_id)
+                    .copied()
+                    .filter(|launch| launch.token == status.applied),
+                anchor_beat: status.anchor_beat,
+                from_frame: None,
+            });
+        }
+    }
+
+    /// The pass ends at raw beat `end_raw_beats`: what the clips played
+    /// becomes audio regions (one undo step). None when nothing played.
+    pub(crate) fn finish_clip_capture(
+        &mut self,
+        end_raw_beats: f64,
+    ) -> Result<Option<String>, String> {
+        self.observe_clip_capture();
+        let Some(capture) = self.audio_clips.capture.take() else {
+            return Ok(None);
+        };
+        let spans = played_spans(&capture.fired, end_raw_beats);
+        if spans.is_empty() {
+            return Ok(None);
+        }
+        let spb = self.seconds_per_beat();
+        // Each clip source imported once into the arrangement's store.
+        let mut metas: HashMap<String, AudioSourceMeta> = HashMap::new();
+        let mut planned: Vec<(usize, AudioRegion, AudioSourceMeta)> = Vec::new();
+        for (fired, end) in spans {
+            let Some(track) = self.track_registry.index_of(fired.track) else {
+                continue;
+            };
+            let Some(clip) = self
+                .audio_clips
+                .store
+                .get(fired.track, AudioClipId(fired.clip))
+                .cloned()
+            else {
+                continue;
+            };
+            let meta = match metas.get(&clip.source) {
+                Some(meta) => meta.clone(),
+                None => {
+                    let path: PathBuf = clip_source_path(&clip.source);
+                    let meta = self.import_audio_file(&path)?;
+                    metas.insert(clip.source.clone(), meta.clone());
+                    meta
+                }
+            };
+            let frames = meta.frames as f64;
+            let (start, looping, loop_window) = match fired.launch {
+                Some(launch) => (launch.start_frame, launch.looping, launch.loop_window),
+                None => (
+                    clip.start_frame as f64,
+                    clip.looping,
+                    (clip.loop_start as f64, clip.loop_end as f64),
+                ),
+            };
+            let loop_end = if loop_window.1 <= 0.0 || loop_window.1 > frames {
+                frames
+            } else {
+                loop_window.1
+            };
+            let loop_start = loop_window.0.clamp(0.0, (loop_end - 1.0).max(0.0));
+            let sample_bpm = fired
+                .launch
+                .map(|launch| launch.sample_bpm as f32)
+                .filter(|bpm| *bpm > 0.0)
+                .or(clip.warp.sample_bpm);
+            let start_beat = capture.timeline_start_beat + fired.beat.max(0.0);
+            let mut region = AudioRegion::new(
+                ClipId(0),
+                AudioSourceId(0),
+                start_beat,
+                capture.timeline_start_beat + end,
+            );
+            region.loop_enabled = looping;
+            region.loop_end = loop_end as u64;
+            region.loop_start = loop_start as u64;
+            region.warp = clip.warp.clone();
+            region.warp.sample_bpm = sample_bpm;
+            if let Some(launch) = fired.launch {
+                region.warp.anchor_frame = launch.anchor_frame.max(0.0) as u64;
+            }
+            region.transpose = clip.transpose;
+            // Where the voice was at the start: as read (a punch-in), else
+            // the launch's start, run on from a legato launch's anchor,
+            // wrapped into the loop as the session plays it.
+            let mut start_frame = match fired.from_frame {
+                Some(frame) => frame,
+                None => {
+                    let start = if looping {
+                        start.clamp(loop_start, (loop_end - 1.0).max(loop_start))
+                    } else {
+                        start
+                    };
+                    region.source_frame_after(
+                        start,
+                        (fired.beat - fired.anchor_beat).max(0.0),
+                        spb,
+                        meta.sample_rate,
+                    )
+                }
+            };
+            if looping && start_frame >= loop_end && loop_end > loop_start {
+                start_frame = loop_start + (start_frame - loop_start) % (loop_end - loop_start);
+            }
+            region.source_offset = start_frame.max(0.0) as u64;
+            region.gain_db = clip.gain_db;
+            region.name = (!clip.name.is_empty()).then(|| clip.name.clone());
+            if !looping {
+                // A one-shot ends at its end, as the region plays it.
+                let length = region
+                    .beats_between(start_frame, loop_end, spb, meta.sample_rate)
+                    .max(0.0);
+                region.end_beat = region.end_beat.min(start_beat + length);
+            }
+            if !(region.end_beat > region.start_beat) {
+                continue;
+            }
+            planned.push((track, region, meta));
+        }
+        if planned.is_empty() {
+            return Ok(None);
+        }
+        let count = planned.len();
+        self.edit_arrangement("Record clips", |arrangement, _scenes| {
+            for (track, mut region, meta) in planned {
+                region.source = arrangement.add_audio_source(meta)?;
+                region.id = arrangement.allocate_clip_id()?;
+                arrangement.occlude_audio_span(track, region.start_beat, region.end_beat, spb)?;
+                arrangement.end_beat = arrangement.end_beat.max(region.end_beat);
+                arrangement.insert_audio_region_sorted(track, region);
+            }
+            Ok(())
+        })?;
+        self.sync_audio_track_playback();
+        Ok(Some(format!(
+            "Recorded {count} clip{} into the arrangement",
+            if count == 1 { "" } else { "s" }
+        )))
+    }
+}
+
+/// Each clip launch with the raw beat its stretch ends (the track's next
+/// launch or stop, else the pass's end).
+fn played_spans(fired: &[Fired], end_raw_beats: f64) -> Vec<(Fired, f64)> {
+    let mut by_track: HashMap<TrackId, Vec<&Fired>> = HashMap::new();
+    for event in fired {
+        by_track.entry(event.track).or_default().push(event);
+    }
+    let mut spans = Vec::new();
+    for (_, mut events) in by_track {
+        events.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        for (i, event) in events.iter().enumerate() {
+            if event.clip == 0 {
+                continue;
+            }
+            let end = events.get(i + 1).map_or(end_raw_beats, |next| next.beat);
+            if end > event.beat {
+                spans.push(((*event).clone(), end));
+            }
+        }
+    }
+    spans.sort_by(|a, b| a.0.beat.total_cmp(&b.0.beat));
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::app::test_rig::Rig;
+
+    fn write_wav(dir: &std::path::Path, name: &str, frames: usize) -> String {
+        let path = dir.join(name);
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for n in 0..frames {
+            writer.write_sample(((n % 1000) as i16 - 500) * 20).unwrap();
+        }
+        writer.finalize().unwrap();
+        path.display().to_string()
+    }
+
+    /// A looping clip launched in the pass prints from its launch beat to
+    /// the track's stop, looping its window; a one-shot launched later
+    /// prints only as long as it plays; both land on the timeline offset
+    /// by the pass's start.
+    #[test]
+    fn clips_launched_while_recording_print_as_regions() {
+        let mut rig = Rig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let app = rig.app();
+        app.set_audio_store_dir(dir.path().join("store"));
+        app.state.transport.bpm.store(120, Ordering::Relaxed);
+        let track = app.add_audio_track().unwrap();
+        let track_id = app.audio_clip_track_id(track).unwrap();
+        let wav = write_wav(dir.path(), "one-second.wav", 48_000);
+        let looped = app
+            .audio_clip_create(track, &wav, "Loop", Some(0), None)
+            .unwrap();
+        let shot = app
+            .audio_clip_create(track, &wav, "Shot", Some(1), None)
+            .unwrap();
+        app.audio_clip_edit(track, shot, |clip| {
+            clip.looping = false;
+            clip.warp.enabled = false;
+        })
+        .unwrap();
+        app.audio_clip_edit(track, looped, |clip| clip.loop_end = 24_000)
+            .unwrap();
+
+        app.begin_clip_capture(8.0);
+        let fire = |beat: f64, clip: u64| Fired {
+            track: track_id,
+            beat,
+            clip,
+            launch: None,
+            anchor_beat: beat,
+            from_frame: None,
+        };
+        let capture = app.audio_clips.capture.as_mut().unwrap();
+        capture
+            .fired
+            .extend([fire(1.0, looped.0), fire(5.0, 0), fire(6.0, shot.0)]);
+        let message = app.finish_clip_capture(20.0).unwrap();
+        assert_eq!(
+            message.as_deref(),
+            Some("Recorded 2 clips into the arrangement")
+        );
+
+        let lane = app
+            .state
+            .with_committed_arrangement(|arr| arr.map(|arr| arr.audio_lane(track).to_vec()))
+            .unwrap();
+        let spans: Vec<_> = lane
+            .iter()
+            .map(|r| (r.start_beat, r.end_beat, r.loop_enabled, r.loop_end))
+            .collect();
+        // 9..13: the loop until the stop; 14..16: the one-second one-shot
+        // (two beats at 120 BPM), not the pass's end.
+        assert_eq!(
+            spans,
+            vec![(9.0, 13.0, true, 24_000), (14.0, 16.0, false, 48_000)]
+        );
+        assert_eq!(lane[0].name.as_deref(), Some("Loop"));
+        assert!(app.audio_clips.capture.is_none());
+    }
+}

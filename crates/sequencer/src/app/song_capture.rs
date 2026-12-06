@@ -343,6 +343,8 @@ impl App {
         // Armed audio tracks record their inputs over the same pass
         // (audio-tracks spec §12.7).
         self.begin_audio_takes();
+        // Session audio clips launched over the pass print as regions.
+        self.begin_clip_capture(timeline_start_beat);
         // A new take is new provisional content: a capture started in the
         // same tick another ended must not show the old one's.
         self.pending_revision = self.pending_revision.wrapping_add(1);
@@ -357,6 +359,7 @@ impl App {
         // Cancel): dropping it touches neither the pattern pool nor the song.
         self.take_recording = None;
         self.discard_audio_takes();
+        self.discard_clip_capture();
         self.pending_revision = self.pending_revision.wrapping_add(1);
     }
 
@@ -520,6 +523,14 @@ impl App {
         // and notes; their regions land as their own edit once written.
         self.finish_audio_takes();
         let result = self.try_finish_song_capture_take(end_raw_beats);
+        // What the session clips played lands as its own edit.
+        let printed = match self.finish_clip_capture(end_raw_beats) {
+            Ok(message) => message,
+            Err(error) => Some(format!("Clips were not recorded: {error}")),
+        };
+        if let Some(message) = printed {
+            self.set_status(message);
+        }
         self.state.take_rack_macro_override.clear();
         self.song_capture_take = None;
         if result.is_ok() {

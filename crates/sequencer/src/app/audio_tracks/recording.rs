@@ -158,7 +158,7 @@ pub(crate) fn resolve_take_start(
 }
 
 impl App {
-    fn set_status(&mut self, message: String) {
+    pub(crate) fn set_status(&mut self, message: String) {
         self.editor.status_message = Some((message, Instant::now()));
     }
 

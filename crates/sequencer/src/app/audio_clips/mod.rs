@@ -149,6 +149,8 @@ pub struct AudioClipRuntime {
     /// The clip Copy took (its settings, not a reference: it pastes after
     /// the original is gone, into any audio track, across projects).
     clipboard: Option<AudioClip>,
+    /// What the clips play while the arrangement records ([`capture`]).
+    capture: Option<capture::ClipCapture>,
 }
 
 impl Default for AudioClipRuntime {
@@ -170,6 +172,7 @@ impl Default for AudioClipRuntime {
             boarded: Vec::new(),
             indexed: None,
             clipboard: None,
+            capture: None,
             to_analyze: Vec::new(),
             analyzing: HashMap::new(),
             analyses: HashMap::new(),
@@ -801,6 +804,7 @@ impl App {
                 .collect();
             board.replace_index(entries);
         }
+        self.observe_clip_capture();
     }
 
     /// Whether a clip source's analysis is still running.
@@ -974,5 +978,6 @@ impl App {
     }
 }
 
+mod capture;
 #[cfg(test)]
 mod tests;
