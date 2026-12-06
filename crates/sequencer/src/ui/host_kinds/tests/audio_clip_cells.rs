@@ -74,17 +74,34 @@ fn audio_clips_launch_from_lisp_and_show_as_the_tracks_cells() {
     assert!(!h.app.state.is_playing());
     assert_eq!(h.clips_eval(&active), Value::Bool(true));
     // The mixer's stop is a stop launch; its launch is a clip launch that
-    // also puts the clip in the current scene row.
+    // ties the clip to the current scene (lit as assigned), leaving its row.
+    let assigned = format!("(let ((x (track {t})) (c (first x.cells))) c.assigned)");
     h.clips_eval(&format!("(stop-track-cell! (track {t}))"));
     assert_eq!(h.launch_now(t).map(|(_, clip)| clip), Some(0));
     assert_eq!(h.clips_eval(&active), Value::Bool(false));
-    h.clips_eval(&format!("(let ((x (track {t}))) (launch-cell! (first x.cells)))"));
+    assert_eq!(h.clips_eval(&assigned), Value::Bool(false));
+    let row = h
+        .app
+        .audio_clip_store()
+        .get(stable, sequencer::sequencer::AudioClipId(id))
+        .unwrap()
+        .slot;
+    h.clips_eval(&format!(
+        "(let ((x (track {t}))) (launch-cell! (first x.cells)))"
+    ));
     assert_eq!(h.launch_now(t).map(|(_, clip)| clip), Some(id));
-    let scene = h.app.state.with_project_scenes(|scenes| scenes.current_scene);
-    assert_eq!(h.app.audio_clip_store().get(stable, sequencer::sequencer::AudioClipId(id)).unwrap().slot, Some(scene));
-    assert_eq!(h.clips_eval(&format!("(let ((x (track {t})) (c (first x.cells))) c.assigned)")), Value::Bool(true));
-    // A scene launch plays the row's clip: stop, then launch the scene.
+    assert_eq!(
+        h.app
+            .audio_clip_store()
+            .get(stable, sequencer::sequencer::AudioClipId(id))
+            .unwrap()
+            .slot,
+        row
+    );
+    assert_eq!(h.clips_eval(&assigned), Value::Bool(true));
+    // A scene launch plays the clip tied to it: stop, then launch the scene.
     h.clips_eval(&format!("(audio-clip-stop {t} :quantize :now)"));
+    assert_eq!(h.launch_now(t).map(|(_, clip)| clip), Some(0));
     let current = h.app.state.current_scene_index();
     let mut payload = HashMap::new();
     payload.insert("idx".to_string(), Rc::new(RefCell::new(Value::Number(current as f64))));
@@ -152,11 +169,11 @@ fn the_step_grid_leaves_out_audio_tracks() {
     assert!(!keys.contains(&format!("track-step-grid-{t}")), "no row for the audio track");
 }
 
-/// A clip launched by hand is what the scene playing then plays on that
-/// track from now on, wherever the clip sits; other scenes keep their own
-/// rows' clips.
+/// A scene plays only the clips tied to it: a clip launched by hand ties
+/// it to the scene playing then, the mixer's stop unties it, and a scene
+/// tied to nothing stops the track. Rows have no part.
 #[test]
-fn a_clip_launched_in_a_scene_is_what_that_scene_plays_next_time() {
+fn a_scene_plays_the_clip_launched_in_it_and_nothing_once_stopped() {
     let mut h = Harness::new();
     let dir = tempfile::tempdir().unwrap();
     let wav = write_wav(dir.path(), "loop.wav", 48_000);
@@ -195,21 +212,33 @@ fn a_clip_launched_in_a_scene_is_what_that_scene_plays_next_time() {
     };
     let playing = |h: &Harness| h.launch_now(t).map(|(_, clip)| clip);
 
-    scene(&mut h, 0);
-    assert_eq!(h.app.state.current_scene_index(), 0);
-    assert_eq!(playing(&h), Some(a), "scene 1 plays its row's clip");
-    // B, launched by hand in scene 1, is scene 1's clip from now on.
-    launch(&mut h, b);
+    // No scene tied to anything on the track yet: scenes leave it alone.
     scene(&mut h, 2);
-    assert_eq!(playing(&h), Some(0), "scene 3 has no clip: the track stops");
-    scene(&mut h, 0);
-    assert_eq!(playing(&h), Some(b), "scene 1 remembers B");
-    scene(&mut h, 1);
-    assert_eq!(playing(&h), Some(b), "scene 2 still plays its own row's B");
-    // A launched in scene 2 ties scene 2 to A; scene 1 keeps B.
+    assert_eq!(playing(&h), None, "not the scenes' track yet");
     launch(&mut h, a);
     scene(&mut h, 0);
-    assert_eq!(playing(&h), Some(b));
+    assert_eq!(h.app.state.current_scene_index(), 0);
+    assert_eq!(
+        playing(&h),
+        Some(0),
+        "A's row does not make scene 1 play it"
+    );
+    // B, launched by hand in scene 1, is scene 1's clip from now on.
+    launch(&mut h, b);
     scene(&mut h, 1);
-    assert_eq!(playing(&h), Some(a));
+    assert_eq!(
+        playing(&h),
+        Some(0),
+        "scene 2 ties nothing, though B sits in its row"
+    );
+    scene(&mut h, 0);
+    assert_eq!(playing(&h), Some(b), "scene 1 remembers B");
+    scene(&mut h, 2);
+    assert_eq!(playing(&h), Some(a), "scene 3 remembers A");
+    // The mixer's stop unties: scene 3 plays nothing on the track now.
+    h.clips_eval(&format!("(stop-track-cell! (track {t}))"));
+    scene(&mut h, 0);
+    assert_eq!(playing(&h), Some(b));
+    scene(&mut h, 2);
+    assert_eq!(playing(&h), Some(0));
 }

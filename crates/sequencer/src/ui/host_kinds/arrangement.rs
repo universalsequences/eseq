@@ -709,7 +709,7 @@ impl HostKinds {
 
     /// An audio track's cells are its session clips
     /// (docs/audio-session-clips-spec.md §9): pid = clip id, active = it
-    /// plays (or, stopped, Play will start it), assigned = it sits in the current scene row; banks = its
+    /// plays (or, stopped, Play will start it), assigned = the current scene is tied to it; banks = its row's
     /// scene's bank, or every bank for a clip in no row or a row past the
     /// last scene.
     fn push_audio_cells(
@@ -725,7 +725,7 @@ impl HostKinds {
         };
         let clips = app.audio_clip_store().clips(stable);
         let playing = audio_lit_clip(app, track);
-        let (rows, current) = app.state.with_project_scenes(|scenes| {
+        let (rows, current_scene) = app.state.with_project_scenes(|scenes| {
             let rows: Vec<Option<(usize, Option<usize>)>> = clips
                 .iter()
                 .map(|clip| {
@@ -736,7 +736,7 @@ impl HostKinds {
                     Some((row, bank))
                 })
                 .collect();
-            (rows, scenes.current_scene)
+            (rows, scenes.scene_id(scenes.current_scene))
         });
         let wanted: Vec<u64> = clips.iter().map(|clip| clip.id.0).collect();
         let ids = pusher.reconcile_children(track_id, CELL, &wanted);
@@ -746,7 +746,8 @@ impl HostKinds {
             pusher.push(id, f::CELL_TRACK, Value::Instance(track_id));
             pusher.push(id, f::CELL_PID, number(clip.id.0 as f64));
             pusher.push(id, f::CELL_ACTIVE, Value::Bool(clip.id.0 == playing));
-            let assigned = row.is_some_and(|(scene, _): (usize, Option<usize>)| scene == current);
+            // Lit when the current scene plays it: tied, not by its row.
+            let assigned = current_scene.is_some_and(|scene| clip.scenes.contains(&scene));
             pusher.push(id, f::CELL_ASSIGNED, Value::Bool(assigned));
             pusher.push(id, f::CELL_OVERRIDE, Value::Bool(false));
             let banks: Vec<InstanceId> = match row {

@@ -921,42 +921,69 @@ impl App {
         let mut saved = store.to_project();
         self.state.with_project_scenes(|all| {
             for clip in &mut saved {
-                let Some(stored) = store.get(clip.track, clip.id).filter(|stored| !stored.scenes.is_empty()) else {
+                let Some(stored) = store.get(clip.track, clip.id) else {
                     continue;
                 };
-                clip.tied_scenes = stored.scenes.iter().filter_map(|scene| all.scene_index(*scene)).collect();
+                clip.tied_scenes = Some(stored.scenes.iter().filter_map(|scene| all.scene_index(*scene)).collect());
             }
         });
         saved
     }
 
-    /// Launching clip `id` on `track` ties it to the scene playing now, so
-    /// that scene plays it when launched again (docs/audio-session-clips-spec.md).
-    pub fn audio_clip_tie_to_current_scene(&mut self, track: usize, id: AudioClipId) -> Result<(), String> {
+    /// Launching clip `id` (`None`: stopping the track) by hand ties the
+    /// scene playing now to it, so that scene plays it (or nothing) when
+    /// launched again (docs/audio-session-clips-spec.md). Not while an
+    /// arrangement pass records: jamming over a performance leaves the
+    /// scenes as they were set up.
+    pub fn audio_clip_tie_to_current_scene(&mut self, track: usize, id: Option<AudioClipId>) -> Result<(), String> {
         let track_id = self.require_clip_track(track)?;
+        if self.audio_clips.capture.is_some() {
+            return Ok(());
+        }
         let Some(scene) = self.state.current_scene_id() else {
             return Ok(());
         };
-        if self.audio_clips.store.tie_to_scene(track_id, id, scene) {
-            self.audio_clips.view_revision += 1;
-        }
+        self.audio_clip_tie(track_id, scene, id);
         Ok(())
     }
 
-    /// The clip a launch of scene `row` plays on `track` (tied, else its
-    /// row's); `scene` is that row's id, resolved once per launch.
-    pub fn audio_clip_for_scene(&self, track: usize, row: usize, scene: Option<SceneId>) -> Option<AudioClipId> {
+    /// Scene `scene` plays `id` (`None`: nothing) on `track`.
+    pub fn audio_clip_tie(&mut self, track_id: TrackId, scene: SceneId, id: Option<AudioClipId>) {
+        let changed = match id {
+            Some(id) => self.audio_clips.store.tie_to_scene(track_id, id, scene),
+            None => self.audio_clips.store.untie_scene(track_id, scene),
+        };
+        if changed {
+            self.audio_clips.view_revision += 1;
+        }
+    }
+
+    /// The clip a launch of scene `scene` plays on `track`: the one tied to
+    /// it, else none (the track stops).
+    pub fn audio_clip_for_scene(&self, track: usize, scene: Option<SceneId>) -> Option<AudioClipId> {
         let track_id = self.audio_clip_track_id(track)?;
-        self.audio_clips.store.clip_for_scene(track_id, scene, row)
+        self.audio_clips.store.clip_for_scene(track_id, scene?)
     }
 
     /// Replace the clips with a loaded project's (none: a new project's).
     /// Launches of the old project are forgotten.
     pub(crate) fn load_audio_clips(&mut self, saved: Vec<ProjectAudioClip>) {
+        // An older file (some clip without `tied_scenes`) played scene N's
+        // tie, else the first clip in row N: those rows become ties.
+        let legacy = saved.iter().any(|clip| clip.tied_scenes.is_none());
+        let mut claimed: HashSet<(TrackId, usize)> = saved
+            .iter()
+            .flat_map(|clip| clip.tied_scenes.iter().flatten().map(|row| (clip.track, *row)))
+            .collect();
         let ties: Vec<(TrackId, AudioClipId, Vec<usize>)> = saved
             .iter()
-            .filter(|clip| !clip.tied_scenes.is_empty())
-            .map(|clip| (clip.track, clip.id, clip.tied_scenes.clone()))
+            .filter_map(|clip| {
+                let mut rows = clip.tied_scenes.clone().unwrap_or_default();
+                if let Some(row) = clip.scene.filter(|row| legacy && claimed.insert((clip.track, *row))) {
+                    rows.push(row);
+                }
+                (!rows.is_empty()).then(|| (clip.track, clip.id, rows))
+            })
             .collect();
         let mut store = AudioClipStore::from_project(saved);
         for (track, id, rows) in ties {

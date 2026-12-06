@@ -18,8 +18,8 @@
 //!   tracks), so the Clip View shows it; clip nil selects none
 //! - host command `audio-clip-move {:track :id :to-track :scene n|nil}`:
 //!   move a clip to a slot row of a (maybe other) audio track, swapping
-//!   with the clip there (row N is the one scene N launches; rows past the
-//!   last scene are slots too)
+//!   with the clip there (a row is only where it shows: scenes play the
+//!   clips tied to them; rows past the last scene are slots too)
 //! - host commands `audio-clip-duplicate {:track :id}` (into the slot
 //!   under it, moving the clips below down one), `audio-clip-copy {:track
 //!   :id}` and `audio-clip-paste {:track :scene n|nil}` (replacing the
@@ -314,11 +314,12 @@ fn map_pattern_id(map: &Map) -> Option<u64> {
 
 /// The mixer's cell commands on an audio track address its session clips
 /// (spec §9): `set-scene-cell` / `launch-track-pattern` launch the clip
-/// (`set-scene-cell` also puts it in that scene row), `clear-scene-cell
-/// :stop` stops the track, `delete-track-pattern` deletes the clip. A
-/// scene launch (`switch-pattern`) launches each audio track's clip in
-/// that row (or stops a track whose clips sit in other rows) and returns
-/// false: the note tracks still launch. True when the command was an
+/// and tie the current scene to it, `clear-scene-cell :stop` stops the
+/// track and unties the current scene, `delete-track-pattern` deletes the
+/// clip. A scene launch (`switch-pattern`) launches each audio track's
+/// clip tied to that scene (or stops a track with none) and returns false:
+/// the note tracks still launch. Ties are left alone while an arrangement
+/// pass records. True when the command was an
 /// audio track's and is done. `payload` has its ids resolved.
 pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::App, editor: &mut Editor) -> bool {
     let Value::Map(map) = payload else {
@@ -346,16 +347,18 @@ pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::Ap
             let Some(stable) = app.audio_clip_track_id(track) else {
                 continue;
             };
-            let clips = app.audio_clip_store().clips(stable);
-            // A track with nothing for this scene (no clip in a row, none
-            // tied to it) is left alone.
-            let tied =
-                |clip: &AudioClip| scene_id.is_some_and(|scene| clip.scenes.contains(&scene));
-            if clips.iter().all(|clip| clip.slot.is_none() && !tied(clip)) {
+            // A track no scene is tied to on (no clips, or clips only Lisp
+            // launches, as Spores' rig) is not the scenes' to stop.
+            if app
+                .audio_clip_store()
+                .clips(stable)
+                .iter()
+                .all(|clip| clip.scenes.is_empty())
+            {
                 continue;
             }
-            // The clip last launched in this scene, else the one in its row.
-            let clip = app.audio_clip_for_scene(track, scene, scene_id);
+            // The clip tied to this scene; with none, the track stops.
+            let clip = app.audio_clip_for_scene(track, scene_id);
             if let Err(error) = app.audio_clip_launch(track, clip, options()) {
                 editor.handle_host_event(HostEvent::Status(format!("audio clip: {error}")));
             }
@@ -368,33 +371,30 @@ pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::Ap
         return false;
     };
     let result = match name {
+        // A clip launched (or the track stopped) by hand is what the current
+        // scene plays on this track from now on; a clip's row has no part.
         "set-scene-cell" | "launch-track-pattern" => match map_pattern_id(map) {
             Some(clip) => {
                 let clip = AudioClipId(clip);
-                let placed = match (name, map_usize(map, "scene")) {
-                    ("set-scene-cell", Some(scene)) => place_clip(app, track, clip, scene),
-                    _ => Ok(()),
-                };
-                placed
-                    .and_then(|()| {
-                        app.audio_clip_launch(track, Some(clip), options())
-                            .map(|_| ())
-                    })
-                    // A clip launched by hand is what the current scene plays
-                    // on this track from now on.
-                    .and_then(|()| match name {
-                        "launch-track-pattern" => app.audio_clip_tie_to_current_scene(track, clip),
-                        _ => Ok(()),
-                    })
+                app.audio_clip_launch(track, Some(clip), options())
+                    .and_then(|_| app.audio_clip_tie_to_current_scene(track, Some(clip)))
             }
             None => Err("missing clip id".to_string()),
         },
-        "clear-scene-cell" if map_flag(map, "stop").unwrap_or(false) => {
-            app.audio_clip_launch(track, None, options()).map(|_| ())
-        }
+        "clear-scene-cell" if map_flag(map, "stop").unwrap_or(false) => app
+            .audio_clip_launch(track, None, options())
+            .and_then(|_| app.audio_clip_tie_to_current_scene(track, None)),
+        // Clearing scene N's cell: scene N plays nothing on the track.
         "clear-scene-cell" => match map_usize(map, "scene") {
-            // Clearing the cell takes the track's clip out of that row.
-            Some(scene) => unplace_row(app, track, scene),
+            Some(scene) => {
+                let scene = app
+                    .state
+                    .with_project_scenes(|scenes| scenes.scene_id(scene));
+                if let (Some(stable), Some(scene)) = (app.audio_clip_track_id(track), scene) {
+                    app.audio_clip_tie(stable, scene, None);
+                }
+                Ok(())
+            }
             None => Ok(()),
         },
         "delete-track-pattern" => match map_pattern_id(map) {
@@ -408,20 +408,6 @@ pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::Ap
     }
     app.sync_audio_clips();
     true
-}
-
-/// Put `clip` in slot row `slot`, taking the track's other clip out of it.
-fn place_clip(app: &mut app::App, track: usize, clip: AudioClipId, slot: usize) -> Result<(), String> {
-    unplace_row(app, track, slot)?;
-    app.audio_clip_edit(track, clip, |edit| edit.slot = Some(slot))
-}
-
-fn unplace_row(app: &mut app::App, track: usize, slot: usize) -> Result<(), String> {
-    let stable = app.audio_clip_track_id(track).ok_or("not an audio track")?;
-    for id in app.audio_clip_store().ids_in_slot(stable, slot) {
-        app.audio_clip_edit(track, id, |edit| edit.slot = None)?;
-    }
-    Ok(())
 }
 
 /// Headless capture: apply a clip command (`None`: not one) and wait for
@@ -590,7 +576,8 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
         "(audio-clip-create track source :name s :scene n :guess-tempo b)",
         "Add a session clip of `source` (a sample hash, `samples/<hash>.wav` \
          or a path) to audio track `track`, looping and Beats-warped; \
-         :scene puts it in that scene row; :guess-tempo true gives it the \
+         :scene puts it in that slot row (where it shows: no scene plays it \
+         until launched in one); :guess-tempo true gives it the \
          tempo analysis guesses once it lands (unless one is set first). \
          Returns its id.",
         move |args, ctx| {

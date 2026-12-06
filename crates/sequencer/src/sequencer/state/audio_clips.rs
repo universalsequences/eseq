@@ -78,8 +78,10 @@ pub struct ProjectAudioClip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<usize>,
     /// [`AudioClip::scenes`] as scene rows (scene ids are not saved).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tied_scenes: Vec<usize>,
+    /// Always written; `None` marks a file from before ties were the only
+    /// way a scene plays a clip, when scene N played row N's clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tied_scenes: Option<Vec<usize>>,
     #[serde(default)]
     pub start_frame: u64,
     #[serde(default)]
@@ -136,19 +138,30 @@ impl AudioClipStore {
         self.clips(track).iter().find(|clip| clip.source == source)
     }
 
-    /// The clip scene `scene` (in row `row`) plays on `track`: the clip
-    /// tied to it, else the first in its row.
-    pub fn clip_for_scene(
-        &self,
-        track: TrackId,
-        scene: Option<SceneId>,
-        row: usize,
-    ) -> Option<AudioClipId> {
-        let clips = self.clips(track);
-        scene
-            .and_then(|scene| clips.iter().find(|clip| clip.scenes.contains(&scene)))
-            .or_else(|| clips.iter().find(|clip| clip.slot == Some(row)))
+    /// The clip scene `scene` plays on `track`: the one tied to it. A
+    /// clip's slot row is only where it shows; it never ties it to a scene.
+    pub fn clip_for_scene(&self, track: TrackId, scene: SceneId) -> Option<AudioClipId> {
+        self.clips(track)
+            .iter()
+            .find(|clip| clip.scenes.contains(&scene))
             .map(|clip| clip.id)
+    }
+
+    /// Scene `scene` plays nothing on `track` from now on. False when it
+    /// already played nothing.
+    pub fn untie_scene(&mut self, track: TrackId, scene: SceneId) -> bool {
+        let Some(lane) = self.clips.get_mut(&track) else {
+            return false;
+        };
+        let mut changed = false;
+        for clip in lane.iter_mut().filter(|clip| clip.scenes.contains(&scene)) {
+            clip.scenes.retain(|s| *s != scene);
+            changed = true;
+        }
+        if changed {
+            self.revision += 1;
+        }
+        changed
     }
 
     /// Scene `scene` plays clip `id` on `track` from now on, wherever the
@@ -246,7 +259,7 @@ impl AudioClipStore {
                 name: clip.name.clone(),
                 source: clip.source.clone(),
                 scene: clip.slot,
-                tied_scenes: Vec::new(),
+                tied_scenes: Some(Vec::new()),
                 start_frame: clip.start_frame,
                 loop_start: clip.loop_start,
                 loop_end: clip.loop_end,

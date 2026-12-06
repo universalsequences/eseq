@@ -43,15 +43,17 @@ fn for_scene(
 ) -> Option<crate::sequencer::AudioClipId> {
     app.audio_clip_for_scene(
         track,
-        row,
         app.state.with_project_scenes(|scenes| scenes.scene_id(row)),
     )
 }
 
-/// A clip's scene ties save as scene rows and load back as ties, so the
-/// scene plays the same clip after a reload.
-#[test]
-fn scene_ties_survive_save_and_load() {
+/// Two scenes, a track with clip A in row 0 and B in row 1.
+fn two_scenes_two_clips() -> (
+    Rig,
+    usize,
+    crate::sequencer::AudioClipId,
+    crate::sequencer::AudioClipId,
+) {
     let (mut rig, track) = audio_rig();
     let app = rig.app();
     while app.state.scene_count() < 2 {
@@ -66,11 +68,26 @@ fn scene_ties_survive_save_and_load() {
         slot: Some(1),
         ..AudioClip::new(clip, "/tmp/b.wav")
     });
-    // Scene 1 (row 0) is current: B launched there is its clip now.
-    app.audio_clip_tie_to_current_scene(track, b).unwrap();
+    (rig, track, a, b)
+}
+
+/// A clip's row never ties it to a scene: only a launch does, and a stop
+/// unties. Ties save as scene rows (always written, empty included) and
+/// load back as ties.
+#[test]
+fn scenes_play_only_their_ties_and_ties_survive_save_and_load() {
+    let (mut rig, track, a, b) = two_scenes_two_clips();
+    let app = rig.app();
     assert_eq!(
         (for_scene(app, track, 0), for_scene(app, track, 1)),
-        (Some(b), Some(b))
+        (None, None),
+        "rows tie nothing"
+    );
+    // Scene 1 is current: B launched there is its clip now.
+    app.audio_clip_tie_to_current_scene(track, Some(b)).unwrap();
+    assert_eq!(
+        (for_scene(app, track, 0), for_scene(app, track, 1)),
+        (Some(b), None)
     );
     let project = app.capture_project("ties").unwrap();
     let tied = |clip| {
@@ -82,25 +99,58 @@ fn scene_ties_survive_save_and_load() {
             .tied_scenes
             .clone()
     };
-    assert_eq!((tied(a), tied(b)), (vec![], vec![0]));
+    assert_eq!((tied(a), tied(b)), (Some(vec![]), Some(vec![0])));
 
     rig.reload("ties", project);
     let app = rig.app();
     assert_eq!(
         (for_scene(app, track, 0), for_scene(app, track, 1)),
-        (Some(b), Some(b))
+        (Some(b), None),
+        "no legacy row ties"
     );
-    // Re-launching A in scene 1 takes the scene back for its own row's clip.
-    app.audio_clip_tie_to_current_scene(track, a).unwrap();
+    // Launching A in scene 1 moves the tie; stopping unties.
+    app.audio_clip_tie_to_current_scene(track, Some(a)).unwrap();
     assert_eq!(for_scene(app, track, 0), Some(a));
-    let id = app.audio_clip_track_id(track).unwrap();
-    let ties: Vec<usize> = app
-        .audio_clip_store()
-        .clips(id)
-        .iter()
-        .map(|c| c.scenes.len())
-        .collect();
-    assert_eq!(ties, vec![1, 0], "A holds the tie, B let go");
+    app.audio_clip_tie_to_current_scene(track, None).unwrap();
+    assert_eq!(for_scene(app, track, 0), None);
+}
+
+/// A file from before ties (no `tied_scenes`) keeps how it played: scene N
+/// plays the clip in row N.
+#[test]
+fn an_older_project_ties_each_scene_to_its_rows_clip() {
+    let (mut rig, track, a, b) = two_scenes_two_clips();
+    let app = rig.app();
+    let mut project = app.capture_project("old").unwrap();
+    for clip in &mut project.audio_clips {
+        clip.tied_scenes = None;
+    }
+    rig.reload("old", project);
+    let app = rig.app();
+    assert_eq!(
+        (for_scene(app, track, 0), for_scene(app, track, 1)),
+        (Some(a), Some(b))
+    );
+}
+
+/// Launches and stops while an arrangement pass records play but leave the
+/// scenes' ties as they were set up.
+#[test]
+fn launches_while_recording_leave_the_ties_alone() {
+    let (mut rig, track, a, b) = two_scenes_two_clips();
+    let app = rig.app();
+    app.audio_clip_tie_to_current_scene(track, Some(a)).unwrap();
+    app.begin_clip_capture(0.0);
+    app.audio_clip_tie_to_current_scene(track, Some(b)).unwrap();
+    app.audio_clip_tie_to_current_scene(track, None).unwrap();
+    assert_eq!(for_scene(app, track, 0), Some(a));
+    app.discard_clip_capture();
+    app.audio_clip_tie_to_current_scene(track, Some(b)).unwrap();
+    assert_eq!(
+        for_scene(app, track, 0),
+        Some(b),
+        "playing, not recording: launches tie again"
+    );
 }
 
 /// The slot rows of `track`'s clips, by clip name.
@@ -283,4 +333,25 @@ fn a_clips_source_is_analysed_for_onsets_and_a_dropped_clip_takes_its_tempo() {
     let later = app.audio_clip_create(track, &wav, "Later", Some(3), None).unwrap();
     app.audio_clip_guess_tempo(track, later).unwrap();
     assert_eq!(bpm(app, later), Some(120.0));
+}
+
+/// A file from the first tie format wrote `tied_scenes` only for tied
+/// clips; there a tie won and other scenes still played their row's clip.
+#[test]
+fn a_first_tie_format_project_keeps_its_ties_and_its_rows() {
+    let (mut rig, track, a, b) = two_scenes_two_clips();
+    let app = rig.app();
+    let mut project = app.capture_project("mixed").unwrap();
+    for clip in &mut project.audio_clips {
+        // A tied to scene 2 (row 1); B written without the field.
+        clip.tied_scenes = (clip.id == a).then(|| vec![1]);
+    }
+    rig.reload("mixed", project);
+    let app = rig.app();
+    assert_eq!(
+        (for_scene(app, track, 0), for_scene(app, track, 1)),
+        (Some(a), Some(a)),
+        "B's row was A's tie"
+    );
+    let _ = b;
 }

@@ -9,9 +9,10 @@ playback path (`sampler-retarget`, docs/spores-spec.md §5.3).
 
 Audio tracks get **clip slots** the way Ableton's Session View has them: an
 audio clip names a sample, where it starts, the region it loops and how it
-warps, and sits in a scene row. Clicking its pad in the mixer launches it on
-the transport's launch quantize; launching a scene launches every audio clip
-in that row; the clip-stop button stops the track. A launched clip plays
+warps, and sits in a slot row (only where its pad shows). Clicking its pad
+in the mixer launches it on the transport's launch quantize and ties it to
+the scene playing then; launching a scene launches every audio clip tied to
+it; the clip-stop button stops the track and unties the scene. A launched clip plays
 warped to the transport tempo (Beats by default), loops, and keeps playing
 until another clip, a stop or a transport Stop. While a track plays a session
 clip its arrangement regions are silent (Ableton's session-over-arrangement
@@ -219,16 +220,24 @@ Mixer and scenes:
 
 - `t.cells` of an audio track are its clips (pattern cells of audio tracks
   are not listed: they never played). A cell's `pid` is the clip id;
-  `active` = playing, `queued` = armed, `assigned` = in the current scene,
-  `banks` = the bank holding its scene (an unplaced clip: every bank).
-- `set-scene-cell` / `launch-track-pattern` on an audio track launch the
-  clip (`set-scene-cell` also puts it in that scene row, taking the track's
-  other clip out of it); `clear-scene-cell :stop` stops it; a plain
-  `clear-scene-cell` takes the clip out of the row; `delete-track-pattern`
-  deletes it.
-- `switch-pattern` (scene launch) also launches each audio track's clip in
-  that scene; a track whose clips sit in other rows stops, and a track
-  with only unplaced clips (Spores' rig) is left alone.
+  `active` = playing, `queued` = armed, `assigned` = tied to the current
+  scene, `banks` = the bank holding the scene of its row (an unplaced
+  clip: every bank).
+- **Scene ties.** A clip's row never ties it to a scene: a scene plays the
+  clip tied to it, one per track, and a clip may be tied to any number of
+  scenes. `set-scene-cell` / `launch-track-pattern` on an audio track launch
+  the clip and tie the current scene to it; `clear-scene-cell :stop` stops
+  the track and unties the current scene; a plain `clear-scene-cell :scene
+  n` unties scene n; `delete-track-pattern` deletes the clip. While an
+  arrangement pass records, launches and stops leave the ties alone, so
+  jamming over a performance keeps the scenes as set up. A tie goes to the
+  scene playing at the launch, even with a quantized scene switch pending. Ties save as scene
+  rows (`tied_scenes`, always written); a file without them (older) ties
+  each scene to the first clip in its row, as it played then.
+- `switch-pattern` (scene launch) also launches each audio track's clip
+  tied to that scene; a track with no clip tied to it stops, and a track no
+  scene is tied to at all (Spores' rig, which launches from Lisp) is left
+  alone.
 - Pads draw the clip's waveform (`seq-sample-waveform`) and its playhead.
 
 ### 7.1 Clip View (eseq-asc.10)
@@ -241,8 +250,7 @@ none bound the editor shows the track's **shown clip**:
 1. the last clip launched on the track (any launch: mixer, scene, Lisp,
    Spores) or selected with `(audio-clip-select! track clip)` — kept across
    stops, as Ableton's clip selection is;
-2. else the clip playing; else the clip in the current scene row; else the
-   track's first clip.
+2. else none (the Clip View shows nothing to edit).
 
 Clicking a mixer clip cell of an audio track (`launch-track-pattern`)
 launches it as before and also shows it: the track's bound region lets go
