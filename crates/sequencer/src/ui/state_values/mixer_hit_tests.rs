@@ -296,7 +296,7 @@ fn assert_lower_panel(editor: &mut Editor, buffer: &str) {
 }
 
 #[test]
-fn track_badge_double_click_toggles_panel_and_clears_delete_arm() {
+fn track_badge_double_click_shows_fx_and_clears_delete_arm() {
     let mut editor = full_grid_editor_for_scroll_tests();
     for collapsed in [false, true] {
         let track = kind_track(editor.runtime(), 0);
@@ -304,7 +304,12 @@ fn track_badge_double_click_toggles_panel_and_clears_delete_arm() {
         editor.runtime_mut().run_reactive_cycle();
         editor.refresh_runtime_side_effects();
         let key = if collapsed { "/track-collapsed-label-0" } else { "mixer-v2-strip-label-0" };
-        for (before, after) in [("*fx*", "*piano-roll*"), ("*piano-roll*", "*fx*")] {
+        // Always FX, whatever the lower pane showed (no toggle).
+        for (before, after) in [("*fx*", "*fx*"), ("*piano-roll*", "*fx*")] {
+            if before == "*piano-roll*" {
+                editor.runtime_mut().eval_str("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track 0)").unwrap();
+                editor.refresh_runtime_side_effects();
+            }
             assert_lower_panel(&mut editor, before);
             let at = first_badge_click(&mut editor, "*mixer*", key);
             assert_lower_panel(&mut editor, before);

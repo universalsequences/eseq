@@ -28620,7 +28620,7 @@ use panel_kinds_seed::*;
     }
 
     #[test]
-    fn metal_seq_mixer_track_badge_double_click_toggles_lower_piano_roll() {
+    fn metal_seq_mixer_track_badge_double_click_shows_fx_and_piano_roll_keeps_its_split() {
         fn remembered_split_ratio(node: &eseqlisp::tile::TileNode, key: &str) -> Option<f32> {
             match node {
                 eseqlisp::tile::TileNode::Leaf(_) => None,
@@ -28648,7 +28648,9 @@ use panel_kinds_seed::*;
 
         let track_badge = find_layout_node_by_stable_key(&layout, "mixer-v2-strip-label-0")
             .expect("mixer track badge hit target should exist");
-        let toggle_piano_roll = track_badge
+        // The badge's double-click always shows FX; the piano roll opens
+        // from the clip (here directly).
+        let show_fx = track_badge
             .props
             .get("on-double-click")
             .cloned()
@@ -28656,25 +28658,19 @@ use panel_kinds_seed::*;
 
         editor
             .runtime_mut()
-            .invoke(
-                toggle_piano_roll.clone(),
-                vec![map_value([(
-                    "phase",
-                    Value::String("double-click".to_string()),
-                )])],
-            )
-            .expect("invoke mixer track badge double-click");
+            .eval_str("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track 0)")
+            .expect("open the lower piano roll");
         editor.refresh_runtime_side_effects();
 
         assert_eq!(
             editor.runtime_mut().eval_str("eseq.seq-step-tabs/step-panel-buffer").unwrap(),
             Some(Value::String("*sequencer*".to_string())),
-            "mixer badge double-click should preserve the main sequencer panel"
+            "opening the piano roll should preserve the main sequencer panel"
         );
         assert_eq!(
             editor.runtime_mut().eval_str("eseq.seq-step-tabs/lower-panel-buffer").unwrap(),
             Some(Value::String("*piano-roll*".to_string())),
-            "mixer badge double-click should replace the FX lower pane with piano roll"
+            "the piano roll should replace the FX lower pane"
         );
 
         editor.update_tile_rects(140, 40);
@@ -28704,7 +28700,7 @@ use panel_kinds_seed::*;
         editor
             .runtime_mut()
             .invoke(
-                toggle_piano_roll.clone(),
+                show_fx,
                 vec![map_value([(
                     "phase",
                     Value::String("double-click".to_string()),
@@ -28716,20 +28712,14 @@ use panel_kinds_seed::*;
         assert_eq!(
             editor.runtime_mut().eval_str("eseq.seq-step-tabs/lower-panel-buffer").unwrap(),
             Some(Value::String("*fx*".to_string())),
-            "second mixer badge double-click should restore FX"
+            "a mixer badge double-click should show FX"
         );
         assert_eq!(*selected_track.borrow(), Some(Value::Number(0.0)),
             "FX must belong to the double-clicked track");
 
         editor
             .runtime_mut()
-            .invoke(
-                toggle_piano_roll,
-                vec![map_value([(
-                    "phase",
-                    Value::String("double-click".to_string()),
-                )])],
-            )
+            .eval_str("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track 0)")
             .expect("reopen piano roll after showing FX");
         editor.refresh_runtime_side_effects();
 
