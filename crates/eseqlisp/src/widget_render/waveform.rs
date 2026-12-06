@@ -993,17 +993,8 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
         // that has scrolled out of view greys everything out.
         let has_selection = view.selection_range().is_some();
         let playhead = view.normalized_playhead();
-        // Warped, the pieces share the level the most squeezed one needs,
-        // so detail never changes at a marker.
         let pieces = if view.warp.is_empty() { Vec::new() } else { view.waveform_pieces(buffer) };
-        let level = match pieces
-            .iter()
-            .map(|&(x0, x1, start, end)| (end - start) / (x1 - x0))
-            .max_by(f64::total_cmp)
-        {
-            Some(seconds_per_body) => view.best_level_for(buffer, seconds_per_body, waveform_rect.width),
-            None => view.best_level(buffer),
-        };
+        let level = view.best_level(buffer);
         let whole = GpuWaveformPrimitive {
             rect: waveform_rect,
             sample_key: buffer.sample.cache_key(),
@@ -1044,6 +1035,10 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
             let span = (x1 - x0) as f32;
             let local = |n: f32| (n - x0 as f32) / span;
             let holds = |n: f32| n >= x0 as f32 && n <= x1 as f32;
+            // Each piece reads the peaks its own stretch needs: one shared
+            // level would draw a stretched piece from a squeezed one's
+            // coarse buckets (blocky).
+            let level = view.best_level_for(buffer, source_end - source_start, waveform_rect.width * span);
             primitives.push(GpuPrimitive::Waveform(GpuWaveformPrimitive {
                 rect: Rect {
                     col: waveform_rect.col + waveform_rect.width * x0 as f32,
@@ -1052,6 +1047,8 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
                 },
                 sample_start: (source_start / duration) as f32,
                 sample_end: (source_end / duration) as f32,
+                samples_per_bucket: level.samples_per_bucket as u32,
+                bucket_count: level.buckets.len() as u32,
                 selection_start: local(whole.selection_start),
                 selection_end: local(whole.selection_end),
                 show_selection_start: whole.show_selection_start && holds(whole.selection_start),
