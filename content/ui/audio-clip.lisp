@@ -657,10 +657,22 @@
 ;; The least beat kept between neighbouring markers (the host keeps 1/256).
 (def marker-gap () (/ 1 128))
 
+;; c with markers ms, its start and loop kept on the beats they were on
+;; (Ableton: markers stretch the audio under a loop that stays at its bars).
+;; A loop running to the source's end keeps running to it.
+(def with-markers (c ms)
+  (let ((moved (merge c :warp-markers ms))
+        (keep (lambda (sec) (clip-beat c sec))))
+    (let ((place (lambda (sec)
+                   (if (>= sec (- c.duration 0.0001))
+                     sec
+                     (max 0 (min c.duration (beat-seconds moved (keep sec))))))))
+      (merge moved :start (place c.start) :loop-start (place c.loop-start) :loop-end (place c.loop-end)))))
+
 ;; c with the markers a drag is previewing, when it is the viewed clip.
 (def shown-markers (c)
   (if (and audio-clip.warp-pending (= audio-clip.view-clip c.id))
-    (merge c :warp-markers audio-clip.warp-pending)
+    (with-markers c audio-clip.warp-pending)
     c))
 
 ;; ms with marker m inserted in beat order.
@@ -673,10 +685,21 @@
 (def remove-nth (ms i)
   (map |j| (nth ms (if (< j i) j (+ j 1))) (range (- (len ms) 1))))
 
-;; Write markers ms to clip c (source frames on the wire).
+;; Write markers ms to clip c (source frames on the wire), keeping its
+;; start and loop on their beats and the view where it is (the clip's
+;; length in beats changes, and a whole-clip view would refit to it).
 (def write-markers! (c ms)
-  (audio-clip-set! c.track c.id
-    :warp-marker-frames (map |m| (list (clip-frames c (nth m 0)) (nth m 1)) ms)))
+  (let ((moved (with-markers c ms)))
+    (when (= audio-clip.view-clip c.id)
+      (let ((start (clip-view-start c))
+            (duration (clip-view-duration c)))
+        (set! audio-clip.view-start start)
+        (set! audio-clip.view-duration duration)))
+    (audio-clip-set! c.track c.id
+      :warp-marker-frames (map |m| (list (clip-frames c (nth m 0)) (nth m 1)) ms)
+      :start (clip-frames c moved.start)
+      :loop (list (clip-frames c moved.loop-start)
+                  (if (>= moved.loop-end (- c.duration 0.0001)) 0 (clip-frames c moved.loop-end))))))
 
 ;; A marker at source second `sec` and beat `beat` (where the warp puts
 ;; that second, so nothing moves). The first marker brings one at 1.1.1
@@ -952,7 +975,7 @@
           ;; The source's onsets as ticks in the strip under the loop
           ;; bar (always reserved, so the body never moves when they land).
           :transients (or c.onsets (list))
-          :grid-subdivide (if (warped? c) 2 1)
+          :grid-subdivide (if (warped? c) 4 1)
           :snap-to-grid (warped? c)
           ;; Warped, the ruler counts the clip's own bars and beats from
           ;; its downbeat anchor (Ableton's warped clip view); unwarped, time.

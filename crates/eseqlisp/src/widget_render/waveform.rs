@@ -39,7 +39,7 @@ const TRANSIENT_STRIP_HEIGHT: f32 = 0.45;
 /// The strip's height once it also holds warp marker handles.
 const WARP_STRIP_HEIGHT: f32 = 0.95;
 /// Half a warp marker handle's width, in columns (also its grab reach).
-const WARP_HANDLE_HALF_WIDTH: f32 = 0.6;
+const WARP_HANDLE_HALF_WIDTH: f32 = 1.2;
 /// Transient ticks closer than this (cells) to the last one drawn are
 /// skipped, so a zoomed-out stem stays a row of ticks, not a smear.
 const TRANSIENT_MIN_SPACING: f32 = 0.4;
@@ -159,7 +159,7 @@ struct WaveformView {
     selected_slice: Option<usize>,
     slice_select: bool,
     /// `:grid-subdivide N`: draw the grid N times finer than the stock
-    /// ladder (a tempo grid stops at sixteenths).
+    /// ladder (a tempo grid stops at sixteenths divided by N).
     grid_subdivide: f64,
     /// `:snap-to-grid true`: marker, bar, slice, range and cursor drags
     /// land on the drawn grid (a tempo ruler's counts from its origin).
@@ -229,7 +229,7 @@ whose :type is :set-cursor (:time), :set-selection (:start :end), :clear-selecti
 :header-height sets the ruler strip (0.5; 0 hides it), :time-ruler (dict :mode \
 :seconds), or a beat grid (dict :mode :tempo :bpm b :origin t) with bar 1 at \
 t seconds. :grid-subdivide N draws the grid N times finer (a tempo grid stops at \
-sixteenths), and :snap-to-grid true lands drags, clicks and marker moves on the drawn \
+sixteenths, or N times finer than them), and :snap-to-grid true lands drags, clicks and marker moves on the drawn \
 grid. :warp-markers ((seconds beat) ...) with a tempo ruler draws a yellow handle per \
 marker in the transient strip: a double-click there adds one (:add-warp-marker :time \
 :beat, on a nearby transient) or deletes one (:delete-warp-marker :index, also Alt-click \
@@ -2806,9 +2806,9 @@ mod tests {
         };
         let snapped = view(true);
         let step = snapped.time_viewport().grid_step(snapped.time_ruler.as_ref());
-        // 64 cells over 0.5 s would draw 1/64ths subdivided; a tempo grid
-        // stops at sixteenths (0.125 s at 120 BPM).
-        assert!((step - 0.125).abs() < 1e-9, "never finer than sixteenths: {step}");
+        // 64 cells over 0.5 s would draw finer still; a tempo grid
+        // subdivided twice stops at 32nds (0.0625 s at 120 BPM).
+        assert!((step - 0.0625).abs() < 1e-9, "never finer than 32nds: {step}");
         let (start, end) = range(&snapped);
         for t in [start, end] {
             let steps = (t - 0.03) / step;

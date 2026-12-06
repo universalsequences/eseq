@@ -20,7 +20,7 @@ const TEMPO_GRID_SUBDIVISION: f64 = 4.0;
 const TEMPO_MIN_GRID_SPACING_CELLS: f64 = 3.0;
 const TEMPO_BEAT_LABEL_CELLS: f64 = 7.0;
 
-/// A tempo grid's finest step: a sixteenth of `beat` seconds.
+/// A tempo grid's step at sixteenths: a quarter of `beat` seconds.
 fn tempo_sixteenth(beat: f64) -> f64 {
     beat.max(0.001) / TEMPO_GRID_SUBDIVISION
 }
@@ -398,10 +398,12 @@ impl TimeViewport {
                 step *= 2.0;
             }
         }
-        step /= self.grid_subdivide.clamp(1.0, 8.0);
-        // A tempo grid is never finer than sixteenths, subdivided or not.
+        let subdivide = self.grid_subdivide.clamp(1.0, 8.0);
+        step /= subdivide;
+        // A tempo grid stops at sixteenths, or `grid_subdivide` times finer
+        // when subdivided (4: 64th notes).
         if let Some(TimeRulerMode::Tempo { beat, .. }) = ruler.map(|r| &r.mode) {
-            step = step.max(tempo_sixteenth(*beat));
+            step = step.max(tempo_sixteenth(*beat) / subdivide);
         }
 
         let major_every = match ruler.map(|ruler| &ruler.mode) {
