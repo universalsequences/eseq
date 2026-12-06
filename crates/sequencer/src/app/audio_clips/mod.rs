@@ -50,6 +50,13 @@ pub struct ClipLaunchOptions {
     pub anchor_frame: Option<f64>,
 }
 
+impl ClipLaunchOptions {
+    /// A launch at once, with no quantize wait.
+    pub fn now() -> Self {
+        Self { quantize: Some(LaunchQuantize::Off), ..Self::default() }
+    }
+}
+
 /// A track's published session snapshot, by what it was built from.
 #[derive(Clone, PartialEq)]
 struct PublishedSession {
@@ -624,7 +631,7 @@ impl App {
             }
         }
         for track in stop {
-            let now = ClipLaunchOptions { quantize: Some(LaunchQuantize::Off), ..ClipLaunchOptions::default() };
+            let now = ClipLaunchOptions::now();
             self.audio_clip_launch(track, None, now)?;
         }
         self.audio_clips.selected = Some((to_id, id));
@@ -947,6 +954,30 @@ impl App {
         Ok(())
     }
 
+    /// Launch what scene `scene` ties on every audio track (Ableton's scene
+    /// launch): its clip, or a stop where the scene ties none. A track no
+    /// scene is tied to on (no clips, or clips only Lisp launches, as
+    /// Spores' rig) is not the scenes' to stop. A scene launch selects
+    /// nothing: the clip selected stays. Returns each track's error.
+    pub fn audio_clips_launch_scene(&mut self, scene: SceneId, options: impl Fn() -> ClipLaunchOptions) -> Vec<String> {
+        let selection = self.audio_clip_selection();
+        let mut errors = Vec::new();
+        for track in 0..self.tracks.len() {
+            let Some(stable) = self.audio_clip_track_id(track) else {
+                continue;
+            };
+            if self.audio_clips.store.clips(stable).iter().all(|clip| clip.scenes.is_empty()) {
+                continue;
+            }
+            let clip = self.audio_clips.store.clip_for_scene(stable, scene);
+            if let Err(error) = self.audio_clip_launch(track, clip, options()) {
+                errors.push(error);
+            }
+        }
+        self.audio_clip_set_selection(selection);
+        errors
+    }
+
     /// Scene `scene` plays `id` (`None`: nothing) on `track`.
     pub fn audio_clip_tie(&mut self, track_id: TrackId, scene: SceneId, id: Option<AudioClipId>) {
         let changed = match id {
@@ -956,13 +987,6 @@ impl App {
         if changed {
             self.audio_clips.view_revision += 1;
         }
-    }
-
-    /// The clip a launch of scene `scene` plays on `track`: the one tied to
-    /// it, else none (the track stops).
-    pub fn audio_clip_for_scene(&self, track: usize, scene: Option<SceneId>) -> Option<AudioClipId> {
-        let track_id = self.audio_clip_track_id(track)?;
-        self.audio_clips.store.clip_for_scene(track_id, scene?)
     }
 
     /// Replace the clips with a loaded project's (none: a new project's).

@@ -41,10 +41,8 @@ fn for_scene(
     track: usize,
     row: usize,
 ) -> Option<crate::sequencer::AudioClipId> {
-    app.audio_clip_for_scene(
-        track,
-        app.state.with_project_scenes(|scenes| scenes.scene_id(row)),
-    )
+    let scene = app.state.with_project_scenes(|scenes| scenes.scene_id(row))?;
+    app.audio_clip_store().clip_for_scene(app.audio_clip_track_id(track)?, scene)
 }
 
 /// Two scenes, a track with clip A in row 0 and B in row 1.
@@ -107,6 +105,16 @@ fn scenes_play_only_their_ties_and_ties_survive_save_and_load() {
         (Some(b), None),
         "no legacy row ties"
     );
+    assert_eq!(app.audio_clip_current_launch(track), None, "loading arms nothing");
+    // Play on the empty arrangement latches the scene saved current, and
+    // its tied clip plays with its patterns.
+    app.song_transport_play(false).unwrap();
+    assert_eq!(
+        app.audio_clip_current_launch(track).map(|launch| launch.clip),
+        Some(b.0),
+        "the scene it was saved on plays its tie at Play"
+    );
+    app.song_transport_stop().unwrap();
     // Launching A in scene 1 moves the tie; stopping unties.
     app.audio_clip_tie_to_current_scene(track, Some(a)).unwrap();
     assert_eq!(for_scene(app, track, 0), Some(a));

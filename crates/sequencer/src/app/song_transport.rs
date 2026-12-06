@@ -477,6 +477,13 @@ impl App {
             Some(0.0),
             false,
         );
+        // The scene's audio clips join its patterns, as a scene launch
+        // plays them.
+        if let Some(scene_id) = self.state.current_scene_id() {
+            for error in self.audio_clips_launch_scene(scene_id, super::audio_clips::ClipLaunchOptions::now) {
+                eprintln!("audio clip: {error}");
+            }
+        }
     }
 
     /// Prepare song playback at an arrangement-timeline beat: save the live

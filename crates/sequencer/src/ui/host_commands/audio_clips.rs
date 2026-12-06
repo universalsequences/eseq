@@ -338,32 +338,12 @@ pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::Ap
         if app.manual_launch_rejection().is_some() {
             return false;
         }
-        // A scene launch selects nothing (Ableton): the clip selected stays.
-        let selection = app.audio_clip_selection();
-        let scene_id = app
-            .state
-            .with_project_scenes(|scenes| scenes.scene_id(scene));
-        for track in 0..app.tracks.len() {
-            let Some(stable) = app.audio_clip_track_id(track) else {
-                continue;
-            };
-            // A track no scene is tied to on (no clips, or clips only Lisp
-            // launches, as Spores' rig) is not the scenes' to stop.
-            if app
-                .audio_clip_store()
-                .clips(stable)
-                .iter()
-                .all(|clip| clip.scenes.is_empty())
-            {
-                continue;
-            }
-            // The clip tied to this scene; with none, the track stops.
-            let clip = app.audio_clip_for_scene(track, scene_id);
-            if let Err(error) = app.audio_clip_launch(track, clip, options()) {
-                editor.handle_host_event(HostEvent::Status(format!("audio clip: {error}")));
-            }
+        let Some(scene_id) = app.state.with_project_scenes(|scenes| scenes.scene_id(scene)) else {
+            return false;
+        };
+        for error in app.audio_clips_launch_scene(scene_id, options) {
+            editor.handle_host_event(HostEvent::Status(format!("audio clip: {error}")));
         }
-        app.audio_clip_set_selection(selection);
         app.sync_audio_clips();
         return false;
     }
