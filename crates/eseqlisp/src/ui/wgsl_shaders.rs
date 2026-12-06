@@ -1269,7 +1269,12 @@ fn waveform_frag(input: WaveformVaryings) -> @location(0) vec4<f32> {
         alpha = max(alpha, playhead_mix);
     }
 
-    let border = min(min(content_uv.x, 1.0 - content_uv.x), min(content_uv.y, 1.0 - content_uv.y));
+    // border_color.a: bit 0 leaves the left side open, bit 1 the right
+    // (where another piece of a warped waveform continues).
+    let open_edges = u32(input.border_color.a + 0.5);
+    let border_x = min(select(content_uv.x, 1.0, (open_edges & 1u) != 0u),
+                       select(1.0 - content_uv.x, 1.0, (open_edges & 2u) != 0u));
+    let border = min(border_x, min(content_uv.y, 1.0 - content_uv.y));
     let border_mask = 1.0 - smoothstep(0.0, 0.004, border);
     rgb = mix(rgb, input.border_color.rgb, border_mask * 0.8);
     alpha = max(alpha, border_mask * 0.7);

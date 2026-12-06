@@ -543,15 +543,18 @@ fn warp_markers_set_from_lisp_bend_the_clip_views_ruler_and_fields() {
     let c = format!("(eseq.audio-clip/session-clip (eseq.kinds/track {t}))");
     // Published in seconds.
     assert_eq!(num(h.eval(&format!("(nth (nth (get {c} :warp-markers) 2) 0)"))), 3.5);
-    // The ruler carries them.
+    // The waveform stretches the audio through them onto an even grid.
     let wave = h
         .clip_view_widgets()
         .into_iter()
         .find(|widget| widget.get("key") == Some(&Value::String("audio-clip-waveform".into())))
         .expect("the waveform");
-    let Some(Value::Map(ruler)) = wave.get("time-ruler").cloned() else { panic!("time-ruler") };
-    let Value::List(markers) = ruler["markers"].borrow().clone() else { panic!("ruler markers") };
+    let Some(Value::List(markers)) = wave.get("warp-markers").cloned() else { panic!("waveform warp-markers") };
     assert_eq!(markers.len(), 3);
+    // The view spans the clip's beats: 8 beats to 3.5 s plus the half
+    // second after at 160 BPM (4/3 beat), at the ruler's 0.5 s a beat.
+    let total = num(h.eval(&format!("(eseq.audio-clip/clip-view-duration {c})")));
+    assert!((total - (8.0 + 4.0 / 3.0) * 0.5).abs() < 1e-9, "{total}");
     // The transport fields count through the markers: 2.75 s is bar 2
     // beat 3 (sixteenth 24), and bar 2 beat 3 is 2.75 s again.
     assert_eq!(num(h.eval(&format!("(eseq.audio-clip/clip-sixteenths {c} 2.75)"))), 24.0);

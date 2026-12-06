@@ -354,6 +354,7 @@ and :view-duration (all bindable via #' refs). Dragging horizontally scrubs \
                     active_selection_end: false,
                     selection_color: Color::rgba(0.0, 0.0, 0.0, 0.0),
                     gain: 1.0,
+                    open_edges: 0,
                 }));
             }
         } else {

@@ -931,7 +931,15 @@ pub struct GpuWaveformPrimitive {
     pub selection_color: Color,
     /// Visual amplitude multiplier (`1.0` = unity).
     pub gain: f32,
+    /// Sides drawn without the outline, where another piece of the same
+    /// waveform continues: [`WAVEFORM_OPEN_LEFT`] | [`WAVEFORM_OPEN_RIGHT`].
+    pub open_edges: u8,
 }
+
+/// [`GpuWaveformPrimitive::open_edges`]: no outline on the left side.
+pub const WAVEFORM_OPEN_LEFT: u8 = 1;
+/// [`GpuWaveformPrimitive::open_edges`]: no outline on the right side.
+pub const WAVEFORM_OPEN_RIGHT: u8 = 2;
 
 #[derive(Clone)]
 pub struct GpuWavetablePrimitive {

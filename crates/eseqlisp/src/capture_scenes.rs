@@ -497,7 +497,8 @@ pub fn waveform_instance() -> WaveformInstance {
         active_selection_end: 0,
         selection_color: [0.55, 0.70, 1.00, 1.0],
         bg_color: [0.05, 0.06, 0.09, 1.0],
-        border_color: [0.35, 0.40, 0.50, 1.0],
+        // The alpha is the open-edges bitfield (none open).
+        border_color: [0.35, 0.40, 0.50, 0.0],
         gain: 1.0,
     }
 }

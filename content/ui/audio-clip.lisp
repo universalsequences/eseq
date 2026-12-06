@@ -24,7 +24,8 @@
         audio-track? audition-toggle! toggle-reverse! toggle-warp! song-region-copy
         song-region-paste song-region-duplicate song-region-key region-copy-key
         region-paste-key region-duplicate-key focus-key
-        clip-beat beat-seconds clip-sixteenths sixteenths-seconds moved-loop-end)
+        clip-beat beat-seconds clip-sixteenths sixteenths-seconds moved-loop-end
+        clip-view-duration)
 
 ;; The bound region (track position and region id, -1 for none), the marker
 ;; window a drag is previewing (nil when none), the range a body drag selects
@@ -192,14 +193,15 @@
         (when (and p (session? r)) (set-clip-start! r p)))
       :scroll-view
       (set! audio-clip.view-start
-        (clamp-view-start (+ audio-clip.view-start event.delta-time) duration))
+        (clamp-view-start (+ audio-clip.view-start event.delta-time) (view-total r)))
       :zoom-view
-      (let ((current (visible-duration duration))
-            (anchor-ratio (/ (- event.anchor-time audio-clip.view-start) current))
-            (next (max 0.001 (min duration (/ current event.factor)))))
-        (set! audio-clip.view-duration next)
-        (set! audio-clip.view-start
-          (clamp-view-start (- event.anchor-time (* anchor-ratio next)) duration)))
+      (let ((total (view-total r)))
+        (let ((current (visible-duration total)))
+          (let ((anchor-ratio (/ (- event.anchor-time audio-clip.view-start) current))
+                (next (max 0.001 (min total (/ current event.factor)))))
+            (set! audio-clip.view-duration next)
+            (set! audio-clip.view-start
+              (clamp-view-start (- event.anchor-time (* anchor-ratio next)) total)))))
       _ nil)))
 
 ;; ── The clip panel (Ableton's Clip / Audio boxes) ──────────────────────────
@@ -533,10 +535,10 @@
 
 ;; The view's numbers for clip c: the whole source until the view is c's.
 (def clip-view-start (c)
-  (if (= audio-clip.view-clip c.id) (clamp-view-start audio-clip.view-start c.duration) 0))
+  (if (= audio-clip.view-clip c.id) (clamp-view-start audio-clip.view-start (view-total c)) 0))
 
 (def clip-view-duration (c)
-  (if (= audio-clip.view-clip c.id) (visible-duration c.duration) c.duration))
+  (if (= audio-clip.view-clip c.id) (visible-duration (view-total c)) (view-total c)))
 
 ;; The marker window [start, end) seconds written back: a looping clip's
 ;; loop brace, else its start and end.
@@ -579,7 +581,15 @@
 ;; Warped clip c's warp markers ((sec beat) ...) when there are enough
 ;; to bend its beats (two or more), else nil (docs/warp-markers-spec.md).
 (def clip-markers (c)
-  (when (and (list? c.warp-markers) (>= (len c.warp-markers) 2)) c.warp-markers))
+  (when (and (warped? c) (list? c.warp-markers) (>= (len c.warp-markers) 2)) c.warp-markers))
+
+;; How long the view's axis is for c: its source seconds, or warped by
+;; markers its beats (the waveform draws the audio stretched onto them).
+(def view-total (c)
+  (let ((ms (and (session? c) (clip-markers c))))
+    (if ms
+      (* (- (marker-lookup ms c.duration false) (marker-lookup ms 0 false)) (/ 60 c.sample-bpm))
+      c.duration)))
 
 ;; Piecewise lookup in markers ms: the beat at source second x, or (inv?)
 ;; the second at beat x; past the ends, the end segments' slopes.
@@ -830,9 +840,10 @@
           ;; Warped, the ruler counts the clip's own bars and beats from
           ;; its downbeat anchor (Ableton's warped clip view); unwarped, time.
           :time-ruler (if (warped? c)
-                        (dict :mode :tempo :bpm c.sample-bpm :origin c.warp-anchor
-                          :markers (or (clip-markers c) (list)))
+                        (dict :mode :tempo :bpm c.sample-bpm :origin c.warp-anchor)
                         (dict :mode :seconds))
+          ;; Markers stretch the audio onto the even beat grid.
+          :warp-markers (or (clip-markers c) (list))
           :on-focus-key focus-key
           :on-action |event| (waveform-action c event))))))
 

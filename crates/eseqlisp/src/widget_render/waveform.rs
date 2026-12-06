@@ -162,6 +162,12 @@ struct WaveformView {
     snap_to_grid: bool,
     gain: f32,
     buffer: Option<WaveformBuffer>,
+    /// `:warp-markers`, as `(source seconds, axis time)` points (two or
+    /// more, else empty): the axis is then the clip's beats, evenly spaced
+    /// like the ruler's grid, and the audio is drawn stretched between the
+    /// markers (Ableton's warped clip view). Every other time field here
+    /// is axis time; [`Self::source_action`] maps actions back.
+    warp: Vec<(f64, f64)>,
 }
 
 #[derive(Clone)]
@@ -210,7 +216,12 @@ whose :type is :set-cursor (:time), :set-selection (:start :end), :clear-selecti
 :seconds), or a beat grid (dict :mode :tempo :bpm b :origin t) with bar 1 at \
 t seconds. :grid-subdivide N draws the grid N times finer (a tempo grid stops at \
 sixteenths), and :snap-to-grid true lands drags, clicks and marker moves on the drawn \
-grid. Set :focusable true for keyboard zoom, scroll, Esc and Delete. \
+grid. :warp-markers ((seconds beat) ...), two or more with a tempo ruler, make the \
+axis the clip's beats (Ableton's warped clip view): the grid stays even and the audio \
+is drawn stretched between the markers. Then :view-start/:view-duration and the \
+:scroll-view/:zoom-view times are beat-axis seconds (source 0 at 0, a beat per ruler \
+beat; the ruler's :origin is replaced), while every other time in and out stays in \
+source seconds. Set :focusable true for keyboard zoom, scroll, Esc and Delete. \
 Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
 :selection-start v.a :selection-end v.b :marker-selection true :height 5 \
 :on-action (lambda (event) (handle-wave-event event)))"
@@ -222,7 +233,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
             "zoom-max-duration", "selection-start", "selection-end", "marker-selection", "marker-style", "range-start",
             "range-end", "playhead-beat", "playhead-map",
             "active-marker", "playhead-time", "cursor-time", "slices", "slice-active",
-            "active-slice", "slice-select", "transients", "grid-subdivide", "snap-to-grid", "header-height", "sidebar-width", "time-ruler",
+            "active-slice", "slice-select", "transients", "warp-markers", "grid-subdivide", "snap-to-grid", "header-height", "sidebar-width", "time-ruler",
             "ruler-font-size", "ruler-color", "ruler-bg", "grid-major-color",
             "grid-minor-color", "bg", "background-color", "waveform-color",
             "inactive-waveform-color", "marker-color", "active-marker-color",
@@ -526,37 +537,22 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
     ) -> MouseEventOutcome {
         let local_row = super::scroll::event_content_row(local_row);
         let view = WaveformView::from_props(&node.props, node.rect);
-        match mouse_kind {
-            MouseEventKind::Down(MouseButton::Left) => view
-                .handle_pointer_down(local_col, local_row, modifiers)
-                .map(WidgetEvent::Custom)
-                .map(MouseEventOutcome::Dispatch)
-                .unwrap_or(MouseEventOutcome::Consume),
-            MouseEventKind::Drag(MouseButton::Left) => view
-                .handle_pointer_drag(local_col, local_row, gesture)
-                .map(WidgetEvent::Custom)
-                .map(MouseEventOutcome::Dispatch)
-                .unwrap_or(MouseEventOutcome::Consume),
-            MouseEventKind::Up(MouseButton::Left) => view
-                .handle_pointer_up(local_col, local_row, gesture)
-                .map(WidgetEvent::Custom)
-                .map(MouseEventOutcome::Dispatch)
-                .unwrap_or(MouseEventOutcome::Consume),
-            MouseEventKind::Down(MouseButton::Right) => view
-                .handle_pointer_down(local_col, local_row, KeyModifiers::ALT)
-                .map(WidgetEvent::Custom)
-                .map(MouseEventOutcome::Dispatch)
-                .unwrap_or(MouseEventOutcome::Consume),
+        let action = match mouse_kind {
+            MouseEventKind::Down(MouseButton::Left) => view.handle_pointer_down(local_col, local_row, modifiers),
+            MouseEventKind::Drag(MouseButton::Left) => view.handle_pointer_drag(local_col, local_row, gesture),
+            MouseEventKind::Up(MouseButton::Left) => view.handle_pointer_up(local_col, local_row, gesture),
+            MouseEventKind::Down(MouseButton::Right) => {
+                view.handle_pointer_down(local_col, local_row, KeyModifiers::ALT)
+            }
             MouseEventKind::ScrollUp
             | MouseEventKind::ScrollDown
             | MouseEventKind::ScrollLeft
-            | MouseEventKind::ScrollRight => view
-                .handle_scroll(mouse_kind, local_col, local_row)
-                .map(WidgetEvent::Custom)
-                .map(MouseEventOutcome::Dispatch)
-                .unwrap_or(MouseEventOutcome::Consume),
-            _ => MouseEventOutcome::Consume,
-        }
+            | MouseEventKind::ScrollRight => view.handle_scroll(mouse_kind, local_col, local_row),
+            _ => None,
+        };
+        action
+            .map(|action| MouseEventOutcome::Dispatch(WidgetEvent::Custom(view.source_action(action))))
+            .unwrap_or(MouseEventOutcome::Consume)
     }
 
     fn captures_drag(&self) -> bool {
@@ -565,7 +561,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
 
     fn key_event(&self, node: &LayoutNode, key: WidgetKeyEvent) -> Option<WidgetEvent> {
         let view = WaveformView::from_props(&node.props, node.rect);
-        view.handle_key(key).map(WidgetEvent::Custom)
+        view.handle_key(key).map(|action| view.source_action(action)).map(WidgetEvent::Custom)
     }
 
     fn magnify_event(
@@ -578,6 +574,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
         let local_row = super::scroll::event_content_row(local_row);
         let view = WaveformView::from_props(&node.props, node.rect);
         view.handle_magnify(local_col, local_row, delta)
+            .map(|action| view.source_action(action))
             .map(WidgetEvent::Custom)
     }
 
@@ -592,6 +589,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
         let local_row = super::scroll::event_content_row(local_row);
         let view = WaveformView::from_props(&node.props, node.rect);
         view.handle_touchpad_scroll(local_col, local_row, delta_x, delta_y)
+            .map(|action| view.source_action(action))
             .map(WidgetEvent::Custom)
     }
 
@@ -897,8 +895,18 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
         // that has scrolled out of view greys everything out.
         let has_selection = view.selection_range().is_some();
         let playhead = view.normalized_playhead();
-        let level = view.best_level(buffer);
-        primitives.push(GpuPrimitive::Waveform(GpuWaveformPrimitive {
+        // Warped, the pieces share the level the most squeezed one needs,
+        // so detail never changes at a marker.
+        let pieces = if view.warp.is_empty() { Vec::new() } else { view.waveform_pieces(buffer) };
+        let level = match pieces
+            .iter()
+            .map(|&(x0, x1, start, end)| (end - start) / (x1 - x0))
+            .max_by(f64::total_cmp)
+        {
+            Some(seconds_per_body) => view.best_level_for(buffer, seconds_per_body, waveform_rect.width),
+            None => view.best_level(buffer),
+        };
+        let whole = GpuWaveformPrimitive {
             rect: waveform_rect,
             sample_key: buffer.sample.cache_key(),
             sample_start: (view.view_start / buffer.sample.duration_seconds).clamp(0.0, 1.0) as f32,
@@ -925,7 +933,40 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
             active_selection_end: view.active_marker_is("end"),
             selection_color: selection_color(&node.props),
             gain: view.gain,
-        }));
+            open_edges: 0,
+        };
+        // Warped, each marker segment is its own linear stretch of audio:
+        // one draw per piece, with the selection and playhead moved into
+        // the piece's own 0..1 (shown only by the piece that holds them).
+        let duration = buffer.sample.duration_seconds.max(1e-9);
+        let last = pieces.len().saturating_sub(1);
+        for (index, (x0, x1, source_start, source_end)) in pieces.into_iter().enumerate() {
+            let open_left = if index > 0 { super::WAVEFORM_OPEN_LEFT } else { 0 };
+            let open_right = if index < last { super::WAVEFORM_OPEN_RIGHT } else { 0 };
+            let span = (x1 - x0) as f32;
+            let local = |n: f32| (n - x0 as f32) / span;
+            let holds = |n: f32| n >= x0 as f32 && n <= x1 as f32;
+            primitives.push(GpuPrimitive::Waveform(GpuWaveformPrimitive {
+                rect: Rect {
+                    col: waveform_rect.col + waveform_rect.width * x0 as f32,
+                    width: waveform_rect.width * span,
+                    ..waveform_rect
+                },
+                sample_start: (source_start / duration) as f32,
+                sample_end: (source_end / duration) as f32,
+                selection_start: local(whole.selection_start),
+                selection_end: local(whole.selection_end),
+                show_selection_start: whole.show_selection_start && holds(whole.selection_start),
+                show_selection_end: whole.show_selection_end && holds(whole.selection_end),
+                playhead_position: local(whole.playhead_position),
+                show_playhead: whole.show_playhead && holds(whole.playhead_position),
+                open_edges: open_left | open_right,
+                ..whole.clone()
+            }));
+        }
+        if view.warp.is_empty() {
+            primitives.push(GpuPrimitive::Waveform(whole));
+        }
     }
 
     if let (Some(strip), Some((start, end))) = (view.marker_bar_strip(), view.selection_range()) {
@@ -958,7 +999,7 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
             let end = active_times
                 .peek()
                 .copied()
-                .or_else(|| view.buffer.as_ref().map(|buffer| buffer.sample.duration_seconds))
+                .or_else(|| view.buffer.as_ref().map(|buffer| view.axis_end(buffer)))
                 .unwrap_or(view_end);
             ordinal += 1;
             if ordinal % 2 == 1 || end <= view.view_start || start >= view_end {
@@ -1089,7 +1130,7 @@ impl WaveformView {
             let playhead = playhead_time?;
             slices.iter().rposition(|time| time.is_finite() && *time <= playhead)
         });
-        Self {
+        let mut view = Self {
             rect,
             header_height: get_num(props, "header-height", 0.5).max(0.0) as f32,
             sidebar_width: get_num(props, "sidebar-width", 0.0).max(0.0) as f32,
@@ -1103,7 +1144,6 @@ impl WaveformView {
                 .and_then(|map| TimeRuler::from_map(&map))
                 .or(Some(TimeRuler {
                     mode: TimeRulerMode::Seconds,
-                    markers: Vec::new(),
                 })),
             playhead_time,
             cursor_time: props.get("cursor-time").and_then(as_number),
@@ -1130,7 +1170,99 @@ impl WaveformView {
             snap_to_grid: get_bool(props, "snap-to-grid", false),
             gain: (get_num(props, "gain", 1.0) as f32).max(0.0),
             buffer: props.get("buffer").and_then(parse_waveform_buffer),
+            warp: Vec::new(),
+        };
+        view.apply_warp(props);
+        view
+    }
+
+    /// `:warp-markers ((seconds beat) ...)` on a tempo ruler: the axis
+    /// becomes the clip's beats at the ruler's beat length, with source
+    /// second 0 at axis 0 (the ruler's origin moves to beat 0's place),
+    /// and every source time the props gave moves onto it. Fewer than two
+    /// markers leave the axis in source seconds.
+    fn apply_warp(&mut self, props: &HashMap<String, Value>) {
+        let Some(TimeRuler { mode: TimeRulerMode::Tempo { origin, beat, .. } }) = self.time_ruler.as_mut() else {
+            return;
+        };
+        let markers = props.get("warp-markers").map(parse_rising_pairs).unwrap_or_default();
+        if markers.len() < 2 || *beat <= 0.0 {
+            return;
         }
+        let beat_len = *beat;
+        let first_beat = piecewise(&markers, 0.0, false);
+        *origin = -first_beat * beat_len;
+        self.warp = markers.iter().map(|&(seconds, beat)| (seconds, (beat - first_beat) * beat_len)).collect();
+        for time in [
+            &mut self.playhead_time,
+            &mut self.cursor_time,
+            &mut self.selection_start,
+            &mut self.selection_end,
+            &mut self.range_start,
+            &mut self.range_end,
+        ] {
+            *time = time.map(|seconds| piecewise(&self.warp, seconds, false));
+        }
+        for time in self.slices.iter_mut().chain(self.transients.iter_mut().flatten()) {
+            *time = piecewise(&self.warp, *time, false);
+        }
+    }
+
+    /// Source second `seconds` on the axis (the same unless warped).
+    fn to_axis(&self, seconds: f64) -> f64 {
+        if self.warp.is_empty() { seconds } else { piecewise(&self.warp, seconds, false) }
+    }
+
+    /// The source second at axis time `axis`.
+    fn to_source(&self, axis: f64) -> f64 {
+        if self.warp.is_empty() { axis } else { piecewise(&self.warp, axis, true) }
+    }
+
+    /// Where the sample ends on the axis.
+    fn axis_end(&self, buffer: &WaveformBuffer) -> f64 {
+        self.to_axis(buffer.sample.duration_seconds)
+    }
+
+    /// An action's times (`:start`, `:end`, `:time`) back in source seconds,
+    /// so callers never see the warped axis. View scroll/zoom stay axis time.
+    fn source_action(&self, action: Value) -> Value {
+        if let (false, Value::Map(map)) = (self.warp.is_empty(), &action) {
+            for key in ["start", "end", "time"] {
+                if let Some(cell) = map.get(key) {
+                    let axis = as_number(&cell.borrow());
+                    if let Some(axis) = axis {
+                        *cell.borrow_mut() = Value::Number(self.to_source(axis));
+                    }
+                }
+            }
+        }
+        action
+    }
+
+    /// A warped body as pieces the shader can draw with one linear map
+    /// each, one per marker segment in view, clipped to the sample:
+    /// `(start, end)` fractions of the body's width and the source seconds
+    /// at each.
+    fn waveform_pieces(&self, buffer: &WaveformBuffer) -> Vec<(f64, f64, f64, f64)> {
+        let view_end = self.view_start + self.view_duration;
+        let lo = self.view_start.max(self.to_axis(0.0));
+        let hi = view_end.min(self.axis_end(buffer));
+        // Segments narrower than a column merge into their neighbour (one
+        // linear map is off by under a column there), so the draws stay
+        // bounded by the width however many markers are in view.
+        let min_gap = self.view_duration / f64::from(self.waveform_body_rect().width.max(1.0));
+        let mut cuts = vec![lo];
+        for &(_, axis) in &self.warp {
+            if axis > lo && axis < hi - min_gap && axis - cuts[cuts.len() - 1] >= min_gap {
+                cuts.push(axis);
+            }
+        }
+        cuts.push(hi);
+        let fraction = |axis: f64| (axis - self.view_start) / self.view_duration;
+        cuts.windows(2)
+            .filter(|cut| cut[1] > cut[0])
+            .map(|cut| (fraction(cut[0]), fraction(cut[1]), self.to_source(cut[0]), self.to_source(cut[1])))
+            .collect()
     }
 
     fn time_viewport(&self) -> TimeViewport {
@@ -1158,31 +1290,13 @@ impl WaveformView {
         }
     }
 
-    /// `time` moved `delta` in grid time: through the ruler's warp markers
-    /// (a warped stretch of audio is more or fewer seconds a grid step).
-    fn grid_shift(&self, time: f64, delta: f64) -> f64 {
-        match self.time_ruler.as_ref() {
-            Some(ruler) => ruler.from_grid(ruler.to_grid(time) + delta),
-            None => time + delta,
-        }
-    }
-
-    /// The span in grid time from `start` to `end`.
-    fn grid_span(&self, start: f64, end: f64) -> f64 {
-        match self.time_ruler.as_ref() {
-            Some(ruler) => ruler.to_grid(end) - ruler.to_grid(start),
-            None => end - start,
-        }
-    }
-
-    /// Where a marker drag may come closest to the other marker at `anchor`
-    /// (`direction` -1 before it, +1 after): one grid step when snapping,
-    /// so a snapped end never lands on the start.
-    fn min_span_from(&self, anchor: f64, direction: f64) -> f64 {
+    /// The shortest start-to-end span a marker drag leaves: one grid step
+    /// when snapping, so a snapped end never lands on the start.
+    fn min_span(&self) -> f64 {
         if self.snap_to_grid {
-            self.grid_shift(anchor, direction * self.time_viewport().grid_step(self.time_ruler.as_ref()))
+            self.time_viewport().grid_step(self.time_ruler.as_ref())
         } else {
-            anchor
+            0.0
         }
     }
 
@@ -1225,8 +1339,13 @@ impl WaveformView {
     }
 
     fn best_level<'a>(&self, buffer: &'a WaveformBuffer) -> &'a WaveformLevel {
-        let content_width = self.content_rect().width.max(1.0) as f64;
-        let visible_frames = self.view_duration * buffer.sample.sample_rate as f64;
+        self.best_level_for(buffer, self.view_duration, self.content_rect().width)
+    }
+
+    /// The peak level for `seconds` of source drawn across `width` columns.
+    fn best_level_for<'a>(&self, buffer: &'a WaveformBuffer, seconds: f64, width: f32) -> &'a WaveformLevel {
+        let content_width = width.max(1.0) as f64;
+        let visible_frames = seconds * buffer.sample.sample_rate as f64;
         let target_samples_per_pixel = (visible_frames / content_width).max(1.0);
         let preferred_max_bucket = (target_samples_per_pixel * 0.5).max(1.0);
 
@@ -1366,7 +1485,7 @@ impl WaveformView {
             .filter(|(i, time)| self.slice_is_active(*i) && time.is_finite() && **time > start)
             .map(|(_, time)| *time)
             .next()
-            .or_else(|| self.buffer.as_ref().map(|buffer| buffer.sample.duration_seconds))
+            .or_else(|| self.buffer.as_ref().map(|buffer| self.axis_end(buffer)))
             .unwrap_or(self.view_start + self.view_duration);
         (start.is_finite() && end.is_finite() && end > start).then_some((start, end))
     }
@@ -1587,7 +1706,7 @@ impl WaveformView {
                 Some(map_value(vec![
                     ("kind", keyword(":drag-bar")),
                     ("offset", Value::Number(self.time_at_col(local_col) - start)),
-                    ("grid-span", Value::Number(self.grid_span(start, end))),
+                    ("length", Value::Number(end - start)),
                 ]))
             }
             HitRegion::SliceMarker { index, time } => Some(map_value(vec![
@@ -1702,7 +1821,7 @@ impl WaveformView {
                 let (_, end) = self.selection_range()?;
                 let offset = gesture.get("offset").and_then(as_number).unwrap_or(0.0);
                 let start = self.snap(self.time_at_col(local_col) - offset)
-                    .clamp(0.0, self.min_span_from(end, -1.0).max(0.0));
+                    .clamp(0.0, (end - self.min_span()).max(0.0));
                 Some(action_map(vec![
                     ("type", keyword(":set-selection")),
                     ("start", Value::Number(start)),
@@ -1712,7 +1831,7 @@ impl WaveformView {
             Some(Value::Keyword(kind)) if kind == "drag-end-marker" => {
                 let (start, _) = self.selection_range()?;
                 let offset = gesture.get("offset").and_then(as_number).unwrap_or(0.0);
-                let end = self.snap(self.time_at_col(local_col) - offset).max(self.min_span_from(start, 1.0));
+                let end = self.snap(self.time_at_col(local_col) - offset).max(start + self.min_span());
                 Some(action_map(vec![
                     ("type", keyword(":set-selection")),
                     ("start", Value::Number(start)),
@@ -1721,24 +1840,18 @@ impl WaveformView {
             }
             Some(Value::Keyword(kind)) if kind == "drag-bar" => {
                 let offset = gesture.get("offset").and_then(as_number).unwrap_or(0.0);
-                // The window keeps its length in grid time: warp markers can
-                // make the same bars other seconds where it lands.
-                let span = gesture.get("grid-span").and_then(as_number).unwrap_or(0.0);
+                let length = gesture.get("length").and_then(as_number).unwrap_or(0.0);
                 // Never slide the window off either end of the sample.
                 let limit = self
                     .buffer
                     .as_ref()
-                    .map(|buffer| buffer.sample.duration_seconds)
+                    .map(|buffer| self.axis_end(buffer))
                     .unwrap_or(f64::INFINITY);
-                let mut start = self.snap(self.time_at_col(local_col) - offset).max(0.0);
-                let mut end = self.grid_shift(start, span);
-                if end > limit {
-                    (start, end) = (self.grid_shift(limit, -span).max(0.0), limit);
-                }
+                let start = self.snap(self.time_at_col(local_col) - offset).clamp(0.0, (limit - length).max(0.0));
                 Some(action_map(vec![
                     ("type", keyword(":set-selection")),
                     ("start", Value::Number(start)),
-                    ("end", Value::Number(end)),
+                    ("end", Value::Number(start + length)),
                 ]))
             }
             Some(Value::Keyword(kind)) if kind == "scrub" => Some(action_map(vec![
@@ -1923,7 +2036,7 @@ impl WaveformView {
         let max_start = self
             .buffer
             .as_ref()
-            .map(|buffer| (buffer.sample.duration_seconds - self.view_duration).max(0.0))
+            .map(|buffer| (self.axis_end(buffer) - self.view_duration).max(0.0))
             .unwrap_or(f64::INFINITY);
         next_start.max(0.0).min(max_start)
     }
@@ -1940,7 +2053,7 @@ impl WaveformView {
         }
         let width = col_count.max(1) as f64;
         let col_center = (offset as f64 + 0.5) / width;
-        let sample_time = self.view_start + self.view_duration * col_center;
+        let sample_time = self.to_source(self.view_start + self.view_duration * col_center);
         if sample_time < 0.0 || sample_time > buffer.sample.duration_seconds {
             return None;
         }
@@ -2027,6 +2140,31 @@ fn as_name(value: &Value) -> Option<String> {
         Value::Keyword(s) => Some(s.trim_start_matches(':').to_string()),
         _ => None,
     }
+}
+
+/// `((x y) ...)` as pairs, keeping a run rising in both.
+fn parse_rising_pairs(value: &Value) -> Vec<(f64, f64)> {
+    let Value::List(items) = value else { return Vec::new() };
+    let mut pairs: Vec<(f64, f64)> = Vec::new();
+    for item in items {
+        let pair = parse_number_list(&item.borrow());
+        let [x, y] = pair[..] else { continue };
+        if x.is_finite() && y.is_finite() && pairs.last().is_none_or(|last| x > last.0 && y > last.1) {
+            pairs.push((x, y));
+        }
+    }
+    pairs
+}
+
+/// Piecewise-linear lookup in rising `(x, y)` points (two or more): y at
+/// `at`, or (`inverse`) x at y = `at`; past the ends, the end segments'
+/// slopes. The sequencer's `instruments::warp_map::WarpMap` plays what
+/// this draws.
+fn piecewise(points: &[(f64, f64)], at: f64, inverse: bool) -> f64 {
+    let flip = |&(x, y): &(f64, f64)| if inverse { (y, x) } else { (x, y) };
+    let i = points.partition_point(|point| flip(point).0 <= at).clamp(1, points.len() - 1);
+    let ((ax, ay), (bx, by)) = (flip(&points[i - 1]), flip(&points[i]));
+    ay + (at - ax) * (by - ay) / (bx - ax)
 }
 
 fn parse_number_list(value: &Value) -> Vec<f64> {
@@ -2263,6 +2401,51 @@ mod tests {
             map.get("type").map(|value| value.borrow().clone()),
             Some(Value::Keyword("set-selection".to_string()))
         );
+    }
+
+    /// `:warp-markers` make the axis the clip's beats: the grid stays even
+    /// and the audio stretches between the markers, so source times move
+    /// onto the axis and actions bring theirs back.
+    #[test]
+    fn warp_markers_stretch_the_audio_onto_an_even_beat_axis() {
+        let pair = |a: f64, b: f64| list_value_raw(vec![number_value(a), number_value(b)]);
+        let props = HashMap::from([
+            ("buffer".to_string(), sample_buffer_value()),
+            ("view-start".to_string(), number_value(0.0)),
+            ("view-duration".to_string(), number_value(1.5)),
+            ("selection-start".to_string(), number_value(0.5)),
+            ("selection-end".to_string(), number_value(1.0)),
+            ("transients".to_string(), list_value_raw(vec![number_value(0.75)])),
+            (
+                "time-ruler".to_string(),
+                map_value_raw(vec![
+                    ("mode", keyword_value("tempo")),
+                    ("bpm", number_value(120.0)),
+                    ("origin", number_value(0.0)),
+                ]),
+            ),
+            // The first half second plays two beats, the second one.
+            ("warp-markers".to_string(), list_value_raw(vec![pair(0.0, 0.0), pair(0.5, 2.0), pair(1.0, 3.0)])),
+        ]);
+        let view = WaveformView::from_props(&props, Rect { row: 0.0, col: 0.0, width: 64.0, height: 8.0 });
+        // At 0.5 s a beat: source 0.5 s is axis 1 s, 1 s is 1.5 s.
+        assert_eq!(view.selection_range(), Some((1.0, 1.5)));
+        assert_eq!(view.transients.as_deref(), Some(&[1.25][..]));
+        let buffer = view.buffer.as_ref().expect("buffer");
+        assert_eq!(view.axis_end(buffer), 1.5);
+        let pieces = view.waveform_pieces(buffer);
+        assert_eq!(pieces.len(), 2, "{pieces:?}");
+        assert!((pieces[0].1 - 2.0 / 3.0).abs() < 1e-12 && pieces[0].3 == 0.5 && pieces[1].3 == 1.0, "{pieces:?}");
+        // The grid is the plain beat grid.
+        assert_eq!(view.time_viewport().snap_to_grid(1.24, view.time_ruler.as_ref()), 1.25);
+        // An action's time comes back in source seconds.
+        let Value::Map(action) = view.source_action(action_map(vec![
+            ("type", keyword(":set-cursor")),
+            ("time", Value::Number(1.25)),
+        ])) else {
+            panic!("map")
+        };
+        assert_eq!(*action["time"].borrow(), Value::Number(0.75));
     }
 
     /// `:snap-to-grid` lands a range drag on the tempo grid, counted from

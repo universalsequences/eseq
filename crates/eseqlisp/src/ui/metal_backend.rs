@@ -1640,7 +1640,12 @@ fragment float4 waveform_frag(
         alpha = max(alpha, playhead_mix);
     }
 
-    float border = min(min(content_uv.x, 1.0 - content_uv.x), min(content_uv.y, 1.0 - content_uv.y));
+    // border_color.a: bit 0 leaves the left side open, bit 1 the right
+    // (where another piece of a warped waveform continues).
+    uint open_edges = uint(in.border_color.a + 0.5);
+    float border_x = min((open_edges & 1u) != 0u ? 1.0 : content_uv.x,
+                         (open_edges & 2u) != 0u ? 1.0 : 1.0 - content_uv.x);
+    float border = min(border_x, min(content_uv.y, 1.0 - content_uv.y));
     float border_mask = 1.0 - smoothstep(0.0, 0.004, border);
     rgb = mix(rgb, in.border_color.rgb, border_mask * 0.8);
     alpha = max(alpha, border_mask * 0.7);

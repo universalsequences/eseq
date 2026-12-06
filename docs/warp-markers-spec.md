@@ -98,16 +98,19 @@ and on `SessionSource`).
 Lisp API: `audio-clip-set! … :warp-marker-frames ((frame beat) ...)` and
 the region patch's `warp-marker-frames` write markers in source frames (an
 empty list clears them); clips and regions publish `:warp-markers` as
-`((seconds beat) ...)`, the Clip View's units. The tempo ruler takes them as
-`:time-ruler (dict … :markers …)`: grid marks are laid out in beats and
-drawn where the map puts them, snapping and marker/loop-bar drags work in
-beats (a dragged loop keeps its bars), and Start / Position / Length count
-through them (`clip-beat`, `beat-seconds` in `audio-clip.lisp`).
+`((seconds beat) ...)`, the Clip View's units. As in Ableton, the ruler
+and grid stay even (the clip's beats) and the audio stretches: the
+waveform takes `:warp-markers`, its axis becomes beat time (source 0 at
+0, a ruler beat per beat), it moves every source time it is given onto
+that axis and every action's back, and it draws one linear shader piece
+per marker segment in view (segments under a column merge; interior piece
+edges skip the outline). Start / Position / Length count through the
+markers (`clip-beat`, `beat-seconds` in `audio-clip.lisp`); zoom and
+scroll limits use the clip's length in beats (`view-total`).
 
 Built 2026-12-05: map, both players, project file, region edits, clip
-ruler/snap/fields/Lisp API. Still uniform: the grid's density and beat-label
-threshold (a squeezed segment's lines are only deduped per column), and
-the arrangement region's Clip View (seconds ruler, linear playhead).
+stretched waveform/fields/Lisp API. Still uniform: the arrangement
+region's Clip View (seconds ruler, linear playhead), eseq-asc.11.6.
 
 ## 4. Step 3: editing markers
 

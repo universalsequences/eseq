@@ -2902,6 +2902,7 @@ fn push_waveform_columns(
             active_selection_end: false,
             selection_color: transparent,
             gain,
+            open_edges: 0,
         }));
     }
 }

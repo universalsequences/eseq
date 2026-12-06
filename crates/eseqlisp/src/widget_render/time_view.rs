@@ -36,21 +36,22 @@ fn grid_origin(ruler: Option<&TimeRuler>) -> f64 {
 #[derive(Clone)]
 pub struct TimeRuler {
     pub mode: TimeRulerMode,
-    /// Tempo rulers: warp markers as `(seconds, beat)` (beat 0 the origin's
-    /// bar 1), sorted and strictly rising in both. With two or more, the
-    /// grid's beats sit where the markers put them, piecewise between them
-    /// and on the end segments' slopes past them.
-    pub markers: Vec<(f64, f64)>,
 }
 
 impl TimeRuler {
     /// A widget's `:time-ruler` map: `(dict :mode :seconds)`, `(dict :mode
     /// :bars-beats :beats-per-bar n)` or `(dict :mode :tempo :bpm b :origin
-    /// t :beats-per-bar n :markers ((seconds beat) ...))` (origin: bar 1's
-    /// time, seconds; markers, two or more, warp the grid between them).
+    /// t :beats-per-bar n)` (origin: bar 1's time, seconds).
     pub fn from_map(map: &std::collections::HashMap<String, crate::vm::Value>) -> Option<Self> {
         use crate::vm::Value;
-        let number = |key: &str| finite_number(map.get(key)?);
+        let number = |key: &str| {
+            match map.get(key)? {
+                Value::Number(n) => Some(*n),
+                Value::ReactiveRef { slot, .. } => Some(crate::reactive::read_float_slot(slot)),
+                _ => None,
+            }
+            .filter(|n| n.is_finite())
+        };
         let beats_per_bar = number("beats-per-bar").unwrap_or(4.0).max(1.0) as i64;
         let mode = match map.get("mode") {
             Some(Value::Keyword(mode) | Value::String(mode)) => mode.as_str(),
@@ -65,79 +66,8 @@ impl TimeRuler {
             }
             _ => return None,
         };
-        let markers = match (&mode, map.get("markers")) {
-            (TimeRulerMode::Tempo { .. }, Some(Value::List(items))) => parse_markers(items),
-            _ => Vec::new(),
-        };
-        Some(Self { mode, markers })
+        Some(Self { mode })
     }
-
-    /// The piecewise markers, when there are enough to warp the grid.
-    fn warp(&self) -> Option<&[(f64, f64)]> {
-        (matches!(self.mode, TimeRulerMode::Tempo { .. }) && self.markers.len() >= 2).then_some(&self.markers)
-    }
-
-    /// Axis seconds to grid time, the uniform tempo time the grid is laid
-    /// out in (`origin + beats * beat`): the same time unless warped.
-    pub fn to_grid(&self, time: f64) -> f64 {
-        match (self.warp(), &self.mode) {
-            (Some(markers), TimeRulerMode::Tempo { origin, beat, .. }) => origin + interpolate(markers, time, false) * beat,
-            _ => time,
-        }
-    }
-
-    /// Grid time back to axis seconds.
-    pub fn from_grid(&self, grid: f64) -> f64 {
-        match (self.warp(), &self.mode) {
-            (Some(markers), TimeRulerMode::Tempo { origin, beat, .. }) => {
-                interpolate(markers, (grid - origin) / beat.max(0.001), true)
-            }
-            _ => grid,
-        }
-    }
-}
-
-/// A finite number, read through a reactive slot.
-fn finite_number(value: &crate::vm::Value) -> Option<f64> {
-    use crate::vm::Value;
-    match value {
-        Value::Number(n) => Some(*n),
-        Value::ReactiveRef { slot, .. } => Some(crate::reactive::read_float_slot(slot)),
-        _ => None,
-    }
-    .filter(|n| n.is_finite())
-}
-
-/// `((seconds beat) ...)` as pairs, keeping only a strictly rising run.
-fn parse_markers(items: &[std::rc::Rc<std::cell::RefCell<crate::vm::Value>>]) -> Vec<(f64, f64)> {
-    use crate::vm::Value;
-    let number = finite_number;
-    let mut markers: Vec<(f64, f64)> = Vec::new();
-    for item in items {
-        let Value::List(pair) = &*item.borrow() else { continue };
-        let (Some(time), Some(beat)) = (
-            pair.first().and_then(|value| number(&value.borrow())),
-            pair.get(1).and_then(|value| number(&value.borrow())),
-        ) else {
-            continue;
-        };
-        if markers.last().is_none_or(|&(last_time, last_beat)| time > last_time && beat > last_beat) {
-            markers.push((time, beat));
-        }
-    }
-    markers
-}
-
-/// Piecewise-linear lookup in `(seconds, beat)` markers (two or more): a
-/// beat from seconds, or (`inverse`) seconds from a beat; past the ends,
-/// the end segments' slopes. Keep in step with the sequencer's
-/// `instruments::warp_map::WarpMap` (which plays what this draws).
-fn interpolate(markers: &[(f64, f64)], x: f64, inverse: bool) -> f64 {
-    let key = |marker: &(f64, f64)| if inverse { marker.1 } else { marker.0 };
-    let value = |marker: &(f64, f64)| if inverse { marker.0 } else { marker.1 };
-    let i = markers.partition_point(|marker| key(marker) <= x).clamp(1, markers.len() - 1);
-    let (a, b) = (&markers[i - 1], &markers[i]);
-    value(a) + (x - key(a)) * (value(b) - value(a)) / (key(b) - key(a))
 }
 
 #[derive(Clone)]
@@ -150,17 +80,6 @@ pub enum TimeRulerMode {
     /// a loop to free-played material, where the grid has to follow the
     /// chosen start and tempo to say anything.
     Tempo { origin: f64, beat: f64, beats_per_bar: i64 },
-}
-
-/// One visible grid line: its grid time (what its label reads), the axis
-/// time it is drawn at (the same unless warp markers bend the grid), its
-/// column, and whether it is a major line.
-#[derive(Clone, Copy)]
-struct GridMark {
-    mark: f64,
-    time: f64,
-    col: u16,
-    is_major: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -269,7 +188,10 @@ impl TimeViewport {
     }
 
     pub fn grid_columns(&self, ruler: Option<&TimeRuler>) -> Vec<(u16, bool)> {
-        self.visible_grid_marks(ruler).into_iter().map(|mark| (mark.col, mark.is_major)).collect()
+        self.visible_grid_marks(ruler)
+            .into_iter()
+            .map(|(_, col, is_major)| (col, is_major))
+            .collect()
     }
 
     pub fn time_ruler_labels(&self, ruler: Option<&TimeRuler>) -> Vec<(u16, String)> {
@@ -279,7 +201,7 @@ impl TimeViewport {
         let mut labels = Vec::new();
         let mut last_end = None;
         let minor_labels = self.minor_labels(ruler);
-        for GridMark { mark, col, is_major, .. } in self.readable().visible_grid_marks(Some(ruler)) {
+        for (mark, col, is_major) in self.readable().visible_grid_marks(Some(ruler)) {
             if !minor_labels && !is_major {
                 continue;
             }
@@ -306,8 +228,8 @@ impl TimeViewport {
     pub fn metal_grid_lines(&self, ruler: Option<&TimeRuler>) -> Vec<(f32, bool)> {
         let mut lines = Vec::new();
         let mut last_x: Option<f32> = None;
-        for GridMark { time, is_major, .. } in self.visible_grid_marks(ruler) {
-            let x = self.x_for_time(time);
+        for (mark, _, is_major) in self.visible_grid_marks(ruler) {
+            let x = self.x_for_time(mark);
             if last_x.is_some_and(|last| (x - last).abs() < 0.01) {
                 continue;
             }
@@ -338,14 +260,14 @@ impl TimeViewport {
         let content = self.content_rect();
         let max_x = self.rect.col + self.rect.width;
         let minor_labels = self.minor_labels(ruler);
-        for GridMark { mark, time, is_major, .. } in self.readable().visible_grid_marks(Some(ruler)) {
+        for (mark, _, is_major) in self.readable().visible_grid_marks(Some(ruler)) {
             if !minor_labels && !is_major {
                 continue;
             }
             let Some(label) = ruler.label_for_mark(mark, is_major) else {
                 continue;
             };
-            let x = self.x_for_time(time).max(content.col);
+            let x = self.x_for_time(mark).max(content.col);
             let label_width = label.chars().count() as f32 * 0.58 + 0.28;
             let end_x = x + label_width;
             if end_x > max_x {
@@ -384,9 +306,7 @@ impl TimeViewport {
             return time;
         }
         let origin = grid_origin(ruler);
-        let grid = ruler.map_or(time, |ruler| ruler.to_grid(time));
-        let snapped = origin + ((grid - origin) / step).round() * step;
-        ruler.map_or(snapped, |ruler| ruler.from_grid(snapped))
+        origin + ((time - origin) / step).round() * step
     }
 
     fn grid_step_candidate(&self, ruler: Option<&TimeRuler>) -> f64 {
@@ -505,7 +425,7 @@ impl TimeViewport {
         (step, major_every)
     }
 
-    fn visible_grid_marks(&self, ruler: Option<&TimeRuler>) -> Vec<GridMark> {
+    fn visible_grid_marks(&self, ruler: Option<&TimeRuler>) -> Vec<(f64, u16, bool)> {
         let content = self.content_rect();
         if content.width == 0.0 {
             return Vec::new();
@@ -521,29 +441,22 @@ impl TimeViewport {
 
         // First mark at or after view_start: a mark before it would clamp to
         // the content's left edge and draw an invented grid line/label there.
-        // Marks are laid out in grid time (warp markers bend it) and drawn
-        // at the axis time each maps to.
         let origin = grid_origin(ruler);
-        let to_grid = |time: f64| ruler.map_or(time, |ruler| ruler.to_grid(time));
-        let start = ((to_grid(self.view_start) - origin) / step).ceil() as i64;
-        let end = ((to_grid(self.view_start + self.view_duration) - origin) / step).ceil() as i64;
+        let start = ((self.view_start - origin) / step).ceil() as i64;
+        let end = ((self.view_start + self.view_duration - origin) / step).ceil() as i64;
         let mut cols = Vec::new();
         let mut last = None;
-        // A steep warp segment can put millions of grid steps on screen;
-        // at most a few per column can draw (the rest share a column).
-        let stride = ((end - start) as f64 / (4.0 * f64::from(content.width).max(1.0))).ceil().max(1.0) as i64;
 
-        for index in (start.div_euclid(stride) * stride..=end).step_by(stride as usize) {
+        for index in start..=end {
             let mark = origin + index as f64 * step;
-            let time = ruler.map_or(mark, |ruler| ruler.from_grid(mark));
-            if time < 0.0 {
+            if mark < 0.0 {
                 continue;
             }
-            let edge = self.edge_for_time(time);
+            let edge = self.edge_for_time(mark);
             let col = (content.col + edge.min((content.width - 1.0).max(0.0))).round() as u16;
             let is_major = index.rem_euclid(major_every) == 0;
             if last != Some(col) {
-                cols.push(GridMark { mark, time, col, is_major });
+                cols.push((mark, col, is_major));
                 last = Some(col);
             }
         }
@@ -624,7 +537,6 @@ mod tests {
         };
         let ruler = TimeRuler {
             mode: TimeRulerMode::BarsBeats { beats_per_bar: 4 },
-            markers: Vec::new(),
         };
         let labels: Vec<String> = viewport
             .time_ruler_labels(Some(&ruler))
@@ -640,7 +552,6 @@ mod tests {
     fn bars_beats_grid_gets_finer_when_zoomed_in() {
         let ruler = TimeRuler {
             mode: TimeRulerMode::BarsBeats { beats_per_bar: 4 },
-            markers: Vec::new(),
         };
         let wide = TimeViewport {
             rect: Rect {
@@ -691,7 +602,6 @@ mod tests {
         };
         let ruler = TimeRuler {
             mode: TimeRulerMode::BarsBeats { beats_per_bar: 4 },
-            markers: Vec::new(),
         };
 
         assert_eq!(
@@ -701,12 +611,12 @@ mod tests {
         );
         let marks = viewport.visible_grid_marks(Some(&ruler));
         assert_eq!(
-            marks[1].mark - marks[0].mark,
+            marks[1].0 - marks[0].0,
             32.0,
             "the rendered ruler promotes to one mark every eight bars"
         );
         assert!(
-            marks.iter().all(|mark| mark.is_major),
+            marks.iter().all(|(_, _, is_major)| *is_major),
             "at this scale every visible eight-bar mark is major"
         );
         let labels: Vec<String> = viewport
@@ -739,7 +649,6 @@ mod tests {
         };
         let ruler = TimeRuler {
             mode: TimeRulerMode::BarsBeats { beats_per_bar: 4 },
-            markers: Vec::new(),
         };
 
         assert_eq!(
@@ -749,7 +658,7 @@ mod tests {
         );
         let marks = viewport.visible_grid_marks(Some(&ruler));
         assert_eq!(
-            marks[1].mark - marks[0].mark,
+            marks[1].0 - marks[0].0,
             4.0,
             "the resolved grid renders one line per bar"
         );
@@ -780,7 +689,6 @@ mod tests {
         };
         let ruler = TimeRuler {
             mode: TimeRulerMode::BarsBeats { beats_per_bar: 4 },
-            markers: Vec::new(),
         };
 
         assert_eq!(coarse.grid_step(Some(&ruler)), 4.0);
@@ -806,7 +714,6 @@ mod tests {
     fn grid_subdivide_doubles_the_resolved_grid_at_every_zoom() {
         let ruler = TimeRuler {
             mode: TimeRulerMode::BarsBeats { beats_per_bar: 4 },
-            markers: Vec::new(),
         };
         for view_duration in [8.0, 16.0, 64.0, 256.0] {
             let readable = TimeViewport {
@@ -859,10 +766,9 @@ mod tests {
         // 125 BPM from 21.484 s: a beat is 0.48 s, a bar 1.92 s.
         let ruler = TimeRuler {
             mode: TimeRulerMode::Tempo { origin: 21.484, beat: 0.48, beats_per_bar: 4 },
-            markers: Vec::new(),
         };
         let marks = viewport.visible_grid_marks(Some(&ruler));
-        let majors: Vec<f64> = marks.iter().filter(|m| m.is_major).map(|m| m.mark).collect();
+        let majors: Vec<f64> = marks.iter().filter(|m| m.2).map(|m| m.0).collect();
         assert!(majors.iter().any(|m| (m - 21.484).abs() < 1e-9), "{majors:?}");
         assert!(majors.iter().any(|m| (m - 23.404).abs() < 1e-9), "{majors:?}");
         for pair in majors.windows(2) {
@@ -870,7 +776,7 @@ mod tests {
         }
         // 10 cells per second: beats (4.8 cells) fit, sixteenths do not.
         assert!((viewport.grid_step(Some(&ruler)) - 0.48).abs() < 1e-9);
-        assert!(marks.iter().all(|m| m.mark >= 20.0));
+        assert!(marks.iter().all(|m| m.0 >= 20.0));
         assert_eq!(ruler.label_for_mark(21.484, true).as_deref(), Some("1"));
         assert_eq!(ruler.label_for_mark(23.404, true).as_deref(), Some("2"));
         assert_eq!(ruler.label_for_mark(19.564, true).as_deref(), Some("-1"));
@@ -878,63 +784,6 @@ mod tests {
         assert_eq!(ruler.label_for_mark(22.084, false), None, "a sixteenth has no label");
         // 4.8 cells a beat is too narrow for beat labels: bars only.
         assert!(viewport.time_ruler_labels(Some(&ruler)).iter().all(|(_, label)| !label.contains('.')));
-    }
-
-    #[test]
-    fn warp_markers_bend_a_tempo_rulers_grid_and_snap() {
-        let viewport = TimeViewport {
-            rect: Rect { row: 0.0, col: 0.0, width: 120.0, height: 8.0 },
-            header_height: 1.0,
-            sidebar_width: 0.0,
-            view_start: 0.0,
-            view_duration: 6.0,
-            zoom_min_duration: 0.1,
-            zoom_max_duration: 30.0,
-            grid_density: 1.0,
-            fine_grid: false,
-            grid_subdivide: 1.0,
-        };
-        // 120 BPM; bar 1 at 0 s takes 2 s, bar 2 is stretched to 3 s.
-        let ruler = TimeRuler {
-            mode: TimeRulerMode::Tempo { origin: 0.0, beat: 0.5, beats_per_bar: 4 },
-            markers: vec![(0.0, 0.0), (2.0, 4.0), (5.0, 8.0)],
-        };
-        let marks = viewport.visible_grid_marks(Some(&ruler));
-        let bars: Vec<(f64, f64)> = marks.iter().filter(|m| m.is_major).map(|m| (m.mark, m.time)).collect();
-        // Bar lines read as bars 1, 2, 3 and sit at 0, 2 and 5 s.
-        assert_eq!(bars.iter().map(|bar| bar.1).collect::<Vec<_>>(), vec![0.0, 2.0, 5.0], "{bars:?}");
-        assert_eq!(ruler.label_for_mark(bars[2].0, true).as_deref(), Some("3"));
-        // Beat 6 (bar 2 beat 3) is at 3.5 s; a time near it snaps there.
-        let beat = viewport.grid_step(Some(&ruler));
-        assert!(beat <= 0.5, "{beat}");
-        assert!((viewport.snap_to_grid(3.45, Some(&ruler)) - 3.5).abs() < 1e-9);
-        assert!((viewport.snap_to_grid(0.97, Some(&ruler)) - 1.0).abs() < 1e-9, "bar 1 keeps 0.5 s beats");
-        // Past the last marker, the last segment's slope (0.75 s a beat).
-        assert!((ruler.from_grid(4.5) - 5.75).abs() < 1e-9);
-    }
-
-    #[test]
-    fn a_steep_warp_segment_draws_a_bounded_grid() {
-        let viewport = TimeViewport {
-            rect: Rect { row: 0.0, col: 0.0, width: 120.0, height: 8.0 },
-            header_height: 1.0,
-            sidebar_width: 0.0,
-            view_start: 0.0,
-            view_duration: 60.0,
-            zoom_min_duration: 0.1,
-            zoom_max_duration: 600.0,
-            grid_density: 1.0,
-            fine_grid: false,
-            grid_subdivide: 1.0,
-        };
-        // A thousand beats in a millisecond, extended past the end: billions
-        // of grid steps in view.
-        let ruler = TimeRuler {
-            mode: TimeRulerMode::Tempo { origin: 0.0, beat: 0.5, beats_per_bar: 4 },
-            markers: vec![(0.0, 0.0), (0.001, 1000.0)],
-        };
-        let marks = viewport.visible_grid_marks(Some(&ruler));
-        assert!(!marks.is_empty() && marks.len() <= 120, "{}", marks.len());
     }
 
     #[test]
@@ -958,7 +807,6 @@ mod tests {
         };
         let ruler = TimeRuler {
             mode: TimeRulerMode::Seconds,
-            markers: Vec::new(),
         };
         let labels: Vec<String> = viewport
             .time_ruler_labels(Some(&ruler))

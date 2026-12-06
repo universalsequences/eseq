@@ -332,7 +332,12 @@ impl WaveformInstance {
             active_selection_end: i32::from(primitive.active_selection_end),
             selection_color: primitive.selection_color.to_rgba(),
             bg_color: crate::ui::theme::BG().to_rgba(),
-            border_color: crate::ui::theme::BORDER_INACTIVE().to_rgba(),
+            // The shaders read only the border's rgb; its alpha carries the
+            // open sides (WGSL has no vertex attribute left for them).
+            border_color: {
+                let [r, g, b, _] = crate::ui::theme::BORDER_INACTIVE().to_rgba();
+                [r, g, b, f32::from(primitive.open_edges)]
+            },
             gain: primitive.gain.max(0.0),
         }
     }
