@@ -197,20 +197,46 @@ pub fn clip_waveform_key(source: &str) -> String {
 /// long, and the Clip View shows it whole far more than at sample zoom.
 const CLIP_WAVEFORM_FIRST_BUCKET: usize = 16;
 
+/// Frames per bucket of the waveform a clip's Clip View draws (its channel
+/// lanes, or a mono clip's mix): two, so zooming in draws the wave as a
+/// line (Ableton), for clips up to `CLIP_FINE_FRAMES` long (loops: about 8
+/// bytes a frame per channel, under 16 MiB for a stereo clip at the cap);
+/// longer stems keep the coarse grain.
+fn clip_channel_first_bucket(frames: usize) -> usize {
+    const CLIP_FINE_FRAMES: usize = 1 << 20;
+    if frames <= CLIP_FINE_FRAMES { 2 } else { CLIP_WAVEFORM_FIRST_BUCKET }
+}
+
 fn decode(path: &Path) -> Result<(SourcePcm, Vec<f32>), String> {
     // Untrimmed: analysis frames index the file as stored, and the stems of
     // one song stay sample-aligned.
     let decoded = crate::instruments::sample_core::decode_stereo(path)?;
     let sample_rate = decoded.sample_rate.max(1);
     // The waveform the Clip View and the pads draw, built here, off the UI
-    // thread.
+    // thread: a stereo source adds a waveform per channel, the Clip View's
+    // two lanes (which carry its sample zoom); a mono one draws the mix,
+    // so the mix carries it.
+    let stereo = decoded.source_channels >= 2;
+    // Drop what an earlier decode registered: a file replaced by a mono
+    // one must not keep the old one's channel lanes.
+    eseqlisp::audio::sample::SampleBuffer::unregister(&path.display().to_string());
+    let fine = clip_channel_first_bucket(decoded.samples.len() / 2);
     eseqlisp::audio::sample::SampleBuffer::register_coarse(
         path,
         sample_rate,
         2,
         &decoded.samples,
-        CLIP_WAVEFORM_FIRST_BUCKET,
+        if stereo { CLIP_WAVEFORM_FIRST_BUCKET } else { fine },
     );
+    if stereo {
+        eseqlisp::audio::sample::SampleBuffer::register_channels_from(
+            path,
+            sample_rate,
+            2,
+            &decoded.samples,
+            fine,
+        );
+    }
     let mono = super::audio_tracks::stereo_to_mono(&decoded.samples);
     Ok((SourcePcm { samples: decoded.samples.into_boxed_slice(), sample_rate }, mono))
 }

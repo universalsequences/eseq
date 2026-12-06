@@ -1213,19 +1213,19 @@ fn waveform_frag(input: WaveformVaryings) -> @location(0) vec4<f32> {
 
     let min_val = min(min_center, min(min_left, min_right));
     let max_val = max(max_center, max(max_left, max_right));
-    let amplitude = clamp(max(abs(min_val), abs(max_val)) * max(input.misc.z, 0.0), 0.0, 1.0);
-    var y_min = 0.5 - amplitude * 0.5;
-    var y_max = 0.5 + amplitude * 0.5;
+    // Signed, positive up (see the Metal shader).
+    let gain = max(input.misc.z, 0.0);
+    var y_min = 0.5 + clamp(min_val * gain, -1.0, 1.0) * 0.5;
+    var y_max = 0.5 + clamp(max_val * gain, -1.0, 1.0) * 0.5;
 
-    let min_thickness = 0.010;
+    // Antialias over one vertical pixel only (see the Metal shader).
+    let px_y = max(d_uv_y, 1e-5);
+    let min_thickness = px_y * 1.5;
     if (y_max - y_min < min_thickness) {
         let center = (y_min + y_max) * 0.5;
         y_min = center - min_thickness * 0.5;
         y_max = center + min_thickness * 0.5;
     }
-
-    // Antialias over one vertical pixel only (see the Metal shader).
-    let px_y = max(d_uv_y, 1e-5);
     let edge_aa = px_y * 0.5;
     let above_min = smoothstep(y_min - edge_aa, y_min + edge_aa, content_uv.y);
     let below_max = smoothstep(y_max + edge_aa, y_max - edge_aa, content_uv.y);

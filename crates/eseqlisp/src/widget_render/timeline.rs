@@ -5922,11 +5922,7 @@ fn parse_item_content(value: &Value) -> Option<TimelineItemContent> {
             (Some(start), Some(end)) if end > start => Some((start, end)),
             _ => None,
         };
-        let channel = |index: usize| {
-            crate::audio::sample::get_registered_sample(&crate::audio::sample::channel_key(&key, index))
-                .filter(|channel| !channel.peaks.is_empty())
-        };
-        let channels = channel(0).zip(channel(1)).map(|(left, right)| [left, right]);
+        let channels = crate::audio::sample::get_registered_channels(&key);
         return Some(TimelineItemContent::Waveform {
             sample,
             channels,

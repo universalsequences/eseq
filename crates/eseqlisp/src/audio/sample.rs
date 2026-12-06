@@ -179,6 +179,12 @@ impl SampleBuffer {
     /// mixed waveform's memory: only the deepest arrangement zoom (a few
     /// frames per pixel) shows the difference, as slightly blocky peaks.
     pub fn register_channels(path: &Path, sample_rate: u32, channels: u16, samples: &[f32]) {
+        Self::register_channels_from(path, sample_rate, channels, samples, CHANNEL_FIRST_BUCKET);
+    }
+
+    /// [`Self::register_channels`] with the finest level `first_bucket`
+    /// frames per bucket (a power of two; 1 draws single samples).
+    pub fn register_channels_from(path: &Path, sample_rate: u32, channels: u16, samples: &[f32], first_bucket: usize) {
         let channels = usize::from(channels.max(1));
         let frames = samples.len() / channels;
         for channel in 0..channels {
@@ -191,7 +197,7 @@ impl SampleBuffer {
                 channels: 1,
                 frames,
                 duration_seconds: frames as f64 / sample_rate.max(1) as f64,
-                peaks: build_peak_pyramid_from(&mono, CHANNEL_FIRST_BUCKET),
+                peaks: build_peak_pyramid_from(&mono, first_bucket),
             }
             .register();
         }
@@ -212,6 +218,13 @@ pub const CHANNEL_FIRST_BUCKET: usize = 8;
 /// under `key`, when [`SampleBuffer::register_channels`] registered it.
 pub fn channel_key(key: &str, channel: usize) -> String {
     format!("{key}#ch{channel}")
+}
+
+/// The left and right waveforms registered beside `key` by
+/// [`SampleBuffer::register_channels`], when both exist.
+pub fn get_registered_channels(key: &str) -> Option<[Arc<SampleBuffer>; 2]> {
+    let channel = |index| get_registered_sample(&channel_key(key, index)).filter(|c| !c.peaks.is_empty());
+    channel(0).zip(channel(1)).map(|(left, right)| [left, right])
 }
 
 impl WaveformMipLevel {

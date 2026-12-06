@@ -39,7 +39,8 @@
           (range :any :default nil)
           (view-start 0.0)
           (view-duration 0)
-          (cursor 0.0)
+          ;; The click cursor (source seconds; nil hides it).
+          (cursor :any :default nil)
           ;; The session clip the view state above belongs to (-1: a region
           ;; or none), and its start marker while a drag previews it.
           (view-clip -1)
@@ -53,7 +54,7 @@
   (unless (and (= audio-clip.track i) (= audio-clip.region cid))
     (set! audio-clip.view-start 0.0)
     (set! audio-clip.view-duration 0)
-    (set! audio-clip.cursor 0.0))
+    (set! audio-clip.cursor nil))
   (set! audio-clip.pending nil)
   (set! audio-clip.range nil)
   (set! audio-clip.view-clip -1)
@@ -180,7 +181,9 @@
          (set! audio-clip.range (dict :start (max 0 event.start) :end (min duration event.end))))
         (else (select-range! r (max 0 event.start) (min duration event.end))))
       :begin-marker-drag
-      (set! audio-clip.pending (dict :start (window-start r) :end (window-end r) :drag true))
+      (do
+        (set! audio-clip.cursor nil)
+        (set! audio-clip.pending (dict :start (window-start r) :end (window-end r) :drag true)))
       :set-selection
       (let ((start (max 0 event.start))
             (end (min duration event.end)))
@@ -193,13 +196,21 @@
       ;; A looping session clip's start marker is the one slice: a drag
       ;; previews it and the release writes it.
       :move-slice
-      (set! audio-clip.start-pending (max 0 (min event.time duration)))
+      (do
+        (set! audio-clip.cursor nil)
+        (set! audio-clip.start-pending (max 0 (min event.time duration))))
       :end-slice-drag
       (let ((p audio-clip.start-pending))
         (set! audio-clip.start-pending nil)
         (when (and p (session? r)) (set-clip-start! r p)))
-      :add-warp-marker (add-warp-marker! r event.time event.beat)
-      :select-warp-marker (set! audio-clip.warp-selected event.index)
+      :add-warp-marker
+      (do
+        (set! audio-clip.cursor nil)
+        (add-warp-marker! r event.time event.beat))
+      :select-warp-marker
+      (do
+        (set! audio-clip.cursor nil)
+        (set! audio-clip.warp-selected event.index))
       :move-warp-marker (move-warp-marker! r event.index (get event :beat) (get event :source))
       :end-warp-marker-drag (end-warp-marker-drag! r)
       :delete-warp-marker (delete-warp-marker! r event.index)
@@ -477,10 +488,13 @@
         :waveform-color :fg
         :inactive-waveform-color '(rgba 0.32 0.32 0.32 1)
         :buffer (dict :registry-key r.sample)
+        :stereo-lanes true
         :gain (pow 10 (/ r.gain 20))
         :view-start (clamp-view-start audio-clip.view-start r.duration)
         :view-duration (visible-duration r.duration)
-        :cursor-time audio-clip.cursor
+        ;; The click cursor, hidden while the song plays (the playhead
+        ;; is the line then).
+        :cursor-time (when (= song.mode "stopped") audio-clip.cursor)
         ;; The playhead follows the song: the widget maps the bound song
         ;; position through the region (and its loop) onto source seconds,
         ;; so this view never reruns per frame. It shows only while the song
@@ -520,7 +534,7 @@
   (set! audio-clip.view-clip c.id)
   (set! audio-clip.view-start 0.0)
   (set! audio-clip.view-duration 0)
-  (set! audio-clip.cursor 0.0)
+  (set! audio-clip.cursor nil)
   (set! audio-clip.range nil)
   (set! audio-clip.pending nil)
   (set! audio-clip.start-pending nil)
@@ -969,11 +983,14 @@
           :waveform-color :fg
           :inactive-waveform-color '(rgba 0.32 0.32 0.32 1)
           :buffer (dict :registry-key c.sample)
+          :stereo-lanes true
           :gain (pow 10 (/ c.gain 20))
           :view-start (clip-view-start committed)
           :view-duration (clip-view-duration committed)
-          :cursor-time (if (= audio-clip.view-clip c.id) audio-clip.cursor 0)
+          ;; The click cursor, hidden while the clip plays.
+          :cursor-time (when (and (= audio-clip.view-clip c.id) (not c.playing)) audio-clip.cursor)
           :playhead-time (if c.playing t.session-position nil)
+          :playhead-slice false
           :slices (if c.looping
                     (list (if audio-clip.start-pending audio-clip.start-pending c.start))
                     (list))

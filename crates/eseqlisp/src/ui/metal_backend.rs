@@ -1583,22 +1583,25 @@ fragment float4 waveform_frag(
 
     float min_val = min(min_center, min(min_left, min_right));
     float max_val = max(max_center, max(max_left, max_right));
-    float amplitude = max(abs(min_val), abs(max_val)) * max(in.gain, 0.0);
-    amplitude = clamp(amplitude, 0.0, 1.0);
-    float y_min = 0.5 - amplitude * 0.5;
-    float y_max = 0.5 + amplitude * 0.5;
-
-    float min_thickness = 0.010;
-    if (y_max - y_min < min_thickness) {
-        float center = (y_min + y_max) * 0.5;
-        y_min = center - min_thickness * 0.5;
-        y_max = center + min_thickness * 0.5;
-    }
+    // Signed, positive up (uv.y 1 is the top): zoomed in, a column's
+    // min..max is the wave's own stroke, so it reads as a line (Ableton)
+    // rather than an envelope mirrored about the centre.
+    float gain = max(in.gain, 0.0);
+    float y_min = 0.5 + clamp(min_val * gain, -1.0, 1.0) * 0.5;
+    float y_max = 0.5 + clamp(max_val * gain, -1.0, 1.0) * 0.5;
 
     // Antialias the envelope over one *vertical* pixel. Mixing in the
     // horizontal derivative made narrow rects (short clips, zoomed out)
     // smear their edges over dozens of pixels.
     float px_y = max(fwidth(content_uv.y), 1e-5);
+    // At least a pixel and a half: silence and a sample-zoom line stay
+    // visible.
+    float min_thickness = px_y * 1.5;
+    if (y_max - y_min < min_thickness) {
+        float center = (y_min + y_max) * 0.5;
+        y_min = center - min_thickness * 0.5;
+        y_max = center + min_thickness * 0.5;
+    }
     float edge_aa = px_y * 0.5;
     float above_min = smoothstep(y_min - edge_aa, y_min + edge_aa, content_uv.y);
     float below_max = smoothstep(y_max + edge_aa, y_max - edge_aa, content_uv.y);

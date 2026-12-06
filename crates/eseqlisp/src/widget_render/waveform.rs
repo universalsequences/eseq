@@ -120,6 +120,27 @@ struct WaveformBuffer {
     sample: Arc<SampleBuffer>,
 }
 
+impl WaveformBuffer {
+    fn from_key(key: &str) -> Option<Self> {
+        Some(Self { sample: get_registered_sample(key)? })
+    }
+
+    /// The buffers to draw, top to bottom: with `stereo`, the left and
+    /// right waveforms registered beside the sample
+    /// ([`crate::audio::sample::channel_key`]) as two lanes (Ableton's clip
+    /// view), else (or with none registered) the mix alone.
+    fn lanes(&self, stereo: bool) -> Vec<WaveformBuffer> {
+        let channels = stereo.then(|| crate::audio::sample::get_registered_channels(&self.sample.cache_key())).flatten();
+        match channels {
+            Some(channels) => channels.into_iter().map(|sample| WaveformBuffer { sample }).collect(),
+            None => vec![WaveformBuffer { sample: Arc::clone(&self.sample) }],
+        }
+    }
+}
+
+/// The gap between a stereo waveform's two lanes, in cells.
+const WAVEFORM_LANE_GAP: f32 = 0.15;
+
 #[derive(Clone)]
 struct WaveformView {
     rect: Rect,
@@ -219,7 +240,9 @@ arrangement region's beats to source seconds; bind the playhead live, e.g. \
 #'browser.preview-position; -1 hides it). :transients, a list of onset times, reserves \
 a strip under the ruler (and the bar strip) with a small tick per onset; an empty list \
 keeps the strip, so the body does not move when onsets arrive. :slices is a list of slice times, \
-:slice-active a parallel list of 0/1, :active-slice the selected index, and \
+:slice-active a parallel list of 0/1, :active-slice the selected index (the playhead's \
+chop when none, unless :playhead-slice false), and \
+:stereo-lanes true draws a stereo sample's registered channel waveforms as two lanes; \
 :slice-select true turns clicks into slice picking (shift-click adds a slice, \
 alt-click deletes one). Every interaction calls :on-action with one map (event) \
 whose :type is :set-cursor (:time), :set-selection (:start :end), :clear-selection, \
@@ -252,7 +275,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
             "buffer", "on-action", "view-start", "view-duration", "zoom-min-duration",
             "zoom-max-duration", "selection-start", "selection-end", "marker-selection", "marker-style", "range-start",
             "range-end", "playhead-beat", "playhead-map",
-            "active-marker", "playhead-time", "cursor-time", "slices", "slice-active",
+            "active-marker", "playhead-time", "cursor-time", "slices", "slice-active", "playhead-slice", "stereo-lanes",
             "active-slice", "slice-select", "transients", "warp-markers", "selected-warp-marker", "grid-subdivide", "snap-to-grid", "header-height", "sidebar-width", "time-ruler",
             "ruler-font-size", "ruler-color", "ruler-bg", "grid-major-color",
             "grid-minor-color", "bg", "background-color", "waveform-color",
@@ -986,13 +1009,22 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
         push_bar_mode_range(&mut primitives, &view, &node.props, waveform_rect);
     }
 
-    if let Some(buffer) = &view.buffer {
-        let selection = view.normalized_selection();
-        // No selection props at all (slice mode drops them) means nothing is
-        // excluded, so the whole sample is active. Only an existing selection
-        // that has scrolled out of view greys everything out.
-        let has_selection = view.selection_range().is_some();
-        let playhead = view.normalized_playhead();
+    let stereo = get_bool(&node.props, "stereo-lanes", false);
+    let lanes = view.buffer.as_ref().map(|buffer| buffer.lanes(stereo)).unwrap_or_default();
+    let selection = view.normalized_selection();
+    // No selection props at all (slice mode drops them) means nothing is
+    // excluded, so the whole sample is active. Only an existing selection
+    // that has scrolled out of view greys everything out.
+    let has_selection = view.selection_range().is_some();
+    let playhead = view.normalized_playhead();
+    let lane_count = lanes.len().max(1) as f32;
+    let lane_height = ((waveform_rect.height - WAVEFORM_LANE_GAP * (lane_count - 1.0)) / lane_count).max(0.0);
+    for (lane, buffer) in lanes.iter().enumerate() {
+        let waveform_rect = Rect {
+            row: waveform_rect.row + lane as f32 * (lane_height + WAVEFORM_LANE_GAP),
+            height: lane_height,
+            ..waveform_rect
+        };
         let pieces = if view.warp.is_empty() { Vec::new() } else { view.waveform_pieces(buffer) };
         let level = view.best_level(buffer);
         let whole = GpuWaveformPrimitive {
@@ -1222,8 +1254,11 @@ impl WaveformView {
             .and_then(as_number)
             .filter(|index| index.is_finite() && *index >= 0.0)
             .map(|index| index.round() as usize);
+        // `:playhead-slice false` keeps the playhead from lighting the
+        // chop it is in (a clip view's one start marker is not a chop).
+        let follow_playhead = get_bool(props, "playhead-slice", true);
         let active_slice = selected_slice.or_else(|| {
-            let playhead = playhead_time?;
+            let playhead = playhead_time.filter(|_| follow_playhead)?;
             slices.iter().rposition(|time| time.is_finite() && *time <= playhead)
         });
         let mut view = Self {
@@ -2417,14 +2452,14 @@ fn parse_number_list(value: &Value) -> Vec<f64> {
 
 fn parse_waveform_buffer(value: &Value) -> Option<WaveformBuffer> {
     if let Value::String(key) = value {
-        return get_registered_sample(key).map(|sample| WaveformBuffer { sample });
+        return WaveformBuffer::from_key(key);
     }
     let map = get_map(value)?;
     for key_name in ["registry-key", "path", "id"] {
         if let Some(Value::String(key)) = map.get(key_name)
-            && let Some(sample) = get_registered_sample(key)
+            && let Some(buffer) = WaveformBuffer::from_key(key)
         {
-            return Some(WaveformBuffer { sample });
+            return Some(buffer);
         }
     }
     let sample_rate = map.get("sample-rate").and_then(as_number)? as u32;
@@ -2684,6 +2719,60 @@ mod tests {
             panic!("map")
         };
         assert_eq!(*action["time"].borrow(), Value::Number(0.75));
+    }
+
+    /// A sample registered with its channel waveforms draws one lane per
+    /// channel, top half left and bottom half right (Ableton); a mono one
+    /// draws its mix across the body.
+    #[test]
+    fn a_stereo_sample_draws_a_lane_per_channel() {
+        let key = "waveform-test-stereo-lanes.wav";
+        let path = std::path::Path::new(key);
+        let stereo: Vec<f32> = (0..4_096).flat_map(|n| [(n as f32 * 0.01).sin(), 0.5 * (n as f32 * 0.02).sin()]).collect();
+        SampleBuffer::register_coarse(path, 48_000, 2, &stereo, 1);
+        SampleBuffer::register_channels_from(path, 48_000, 2, &stereo, 1);
+        let rect = Rect { row: 0.0, col: 0.0, width: 64.0, height: 8.0 };
+        let draws = |buffer: &str| {
+            let node = LayoutNode {
+                widget_id: 1,
+                stable_widget_id: None,
+                subtree_root_id: None,
+                parent_subtree_root_id: None,
+                stable_key: None,
+                widget_type: "waveform".to_string(),
+                rect,
+                props: HashMap::from([
+                    ("buffer".to_string(), Value::String(buffer.to_string())),
+                    ("view-start".to_string(), number_value(0.0)),
+                    ("view-duration".to_string(), number_value(4_096.0 / 48_000.0)),
+                    ("stereo-lanes".to_string(), Value::Bool(true)),
+                ]),
+                children: Vec::new(),
+                focusable: false,
+                animation: Default::default(),
+            };
+            build_primitives(&node)
+                .into_iter()
+                .filter_map(|p| match p {
+                    GpuPrimitive::Waveform(w) => Some((w.sample_key, w.rect)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let lanes = draws(key);
+        let keys: Vec<&str> = lanes.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, [crate::audio::sample::channel_key(key, 0), crate::audio::sample::channel_key(key, 1)]);
+        let (top, bottom) = (lanes[0].1, lanes[1].1);
+        assert!(top.height > 0.0 && (top.height - bottom.height).abs() < 1e-6, "{top:?} {bottom:?}");
+        assert!((bottom.row - (top.row + top.height) - WAVEFORM_LANE_GAP).abs() < 1e-5, "the lanes stack: {top:?} {bottom:?}");
+        SampleBuffer::unregister(key);
+
+        let mono = "waveform-test-mono-lane.wav";
+        SampleBuffer::register_coarse(std::path::Path::new(mono), 48_000, 1, &stereo[..4_096], 1);
+        let lane = draws(mono);
+        assert_eq!(lane.len(), 1);
+        assert!((lane[0].1.height - (top.height * 2.0 + WAVEFORM_LANE_GAP)).abs() < 1e-5, "the mix fills the body");
+        SampleBuffer::unregister(mono);
     }
 
     /// The strip edits warp markers: handles sit at their beats, a
