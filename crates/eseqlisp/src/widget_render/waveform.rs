@@ -1103,6 +1103,7 @@ impl WaveformView {
                 .and_then(|map| TimeRuler::from_map(&map))
                 .or(Some(TimeRuler {
                     mode: TimeRulerMode::Seconds,
+                    markers: Vec::new(),
                 })),
             playhead_time,
             cursor_time: props.get("cursor-time").and_then(as_number),
@@ -1157,13 +1158,31 @@ impl WaveformView {
         }
     }
 
-    /// The shortest start-to-end span a marker drag leaves: one grid step
-    /// when snapping, so a snapped end never lands on the start.
-    fn min_span(&self) -> f64 {
+    /// `time` moved `delta` in grid time: through the ruler's warp markers
+    /// (a warped stretch of audio is more or fewer seconds a grid step).
+    fn grid_shift(&self, time: f64, delta: f64) -> f64 {
+        match self.time_ruler.as_ref() {
+            Some(ruler) => ruler.from_grid(ruler.to_grid(time) + delta),
+            None => time + delta,
+        }
+    }
+
+    /// The span in grid time from `start` to `end`.
+    fn grid_span(&self, start: f64, end: f64) -> f64 {
+        match self.time_ruler.as_ref() {
+            Some(ruler) => ruler.to_grid(end) - ruler.to_grid(start),
+            None => end - start,
+        }
+    }
+
+    /// Where a marker drag may come closest to the other marker at `anchor`
+    /// (`direction` -1 before it, +1 after): one grid step when snapping,
+    /// so a snapped end never lands on the start.
+    fn min_span_from(&self, anchor: f64, direction: f64) -> f64 {
         if self.snap_to_grid {
-            self.time_viewport().grid_step(self.time_ruler.as_ref())
+            self.grid_shift(anchor, direction * self.time_viewport().grid_step(self.time_ruler.as_ref()))
         } else {
-            0.0
+            anchor
         }
     }
 
@@ -1568,7 +1587,7 @@ impl WaveformView {
                 Some(map_value(vec![
                     ("kind", keyword(":drag-bar")),
                     ("offset", Value::Number(self.time_at_col(local_col) - start)),
-                    ("length", Value::Number(end - start)),
+                    ("grid-span", Value::Number(self.grid_span(start, end))),
                 ]))
             }
             HitRegion::SliceMarker { index, time } => Some(map_value(vec![
@@ -1683,7 +1702,7 @@ impl WaveformView {
                 let (_, end) = self.selection_range()?;
                 let offset = gesture.get("offset").and_then(as_number).unwrap_or(0.0);
                 let start = self.snap(self.time_at_col(local_col) - offset)
-                    .clamp(0.0, (end - self.min_span()).max(0.0));
+                    .clamp(0.0, self.min_span_from(end, -1.0).max(0.0));
                 Some(action_map(vec![
                     ("type", keyword(":set-selection")),
                     ("start", Value::Number(start)),
@@ -1693,7 +1712,7 @@ impl WaveformView {
             Some(Value::Keyword(kind)) if kind == "drag-end-marker" => {
                 let (start, _) = self.selection_range()?;
                 let offset = gesture.get("offset").and_then(as_number).unwrap_or(0.0);
-                let end = self.snap(self.time_at_col(local_col) - offset).max(start + self.min_span());
+                let end = self.snap(self.time_at_col(local_col) - offset).max(self.min_span_from(start, 1.0));
                 Some(action_map(vec![
                     ("type", keyword(":set-selection")),
                     ("start", Value::Number(start)),
@@ -1702,18 +1721,24 @@ impl WaveformView {
             }
             Some(Value::Keyword(kind)) if kind == "drag-bar" => {
                 let offset = gesture.get("offset").and_then(as_number).unwrap_or(0.0);
-                let length = gesture.get("length").and_then(as_number).unwrap_or(0.0);
+                // The window keeps its length in grid time: warp markers can
+                // make the same bars other seconds where it lands.
+                let span = gesture.get("grid-span").and_then(as_number).unwrap_or(0.0);
                 // Never slide the window off either end of the sample.
                 let limit = self
                     .buffer
                     .as_ref()
                     .map(|buffer| buffer.sample.duration_seconds)
                     .unwrap_or(f64::INFINITY);
-                let start = self.snap(self.time_at_col(local_col) - offset).clamp(0.0, (limit - length).max(0.0));
+                let mut start = self.snap(self.time_at_col(local_col) - offset).max(0.0);
+                let mut end = self.grid_shift(start, span);
+                if end > limit {
+                    (start, end) = (self.grid_shift(limit, -span).max(0.0), limit);
+                }
                 Some(action_map(vec![
                     ("type", keyword(":set-selection")),
                     ("start", Value::Number(start)),
-                    ("end", Value::Number(start + length)),
+                    ("end", Value::Number(end)),
                 ]))
             }
             Some(Value::Keyword(kind)) if kind == "scrub" => Some(action_map(vec![

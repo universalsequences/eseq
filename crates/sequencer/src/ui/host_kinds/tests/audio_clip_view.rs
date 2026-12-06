@@ -513,3 +513,54 @@ fn audio_clip_slots_fill_the_list_and_their_menu_copies_pastes_and_duplicates() 
     act(&mut h, "delete-audio-clip");
     assert!(slots(&h, u).is_empty());
 }
+
+#[test]
+fn warp_markers_set_from_lisp_bend_the_clip_views_ruler_and_fields() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    // 4 s at 48 kHz.
+    let wav = write_wav(dir.path(), "two-bars.wav", 192_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    h.show_all();
+    let id = num(h.eval(&format!(r#"(audio-clip-create {t} "{wav}" :name "Loop")"#)));
+    h.eval(&format!("(audio-clip-select! {t} {id})"));
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (track {t}))"));
+    h.eval(&format!("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track {t})"));
+    h.clip_view_settle(&wav);
+    // 120 BPM; bar 1 plays the first 2 s, and bar 2's four beats squeeze
+    // the next 1.5 s (160 BPM).
+    h.eval(&format!(
+        "(audio-clip-set! {t} {id} :sample-bpm 120 :warp :beats :anchor 0
+           :warp-marker-frames '((0 0) (96000 4) (168000 8)))"
+    ));
+    h.clip_view_settle(&wav);
+    let stable = h.app.audio_clip_track_id(t).unwrap();
+    let clip = h.app.audio_clip_store().get(stable, AudioClipId(id as u64)).unwrap().clone();
+    assert_eq!(clip.warp.markers.len(), 3);
+    assert_eq!(clip.warp.markers[2].frame, 168_000.0);
+    let c = format!("(eseq.audio-clip/session-clip (eseq.kinds/track {t}))");
+    // Published in seconds.
+    assert_eq!(num(h.eval(&format!("(nth (nth (get {c} :warp-markers) 2) 0)"))), 3.5);
+    // The ruler carries them.
+    let wave = h
+        .clip_view_widgets()
+        .into_iter()
+        .find(|widget| widget.get("key") == Some(&Value::String("audio-clip-waveform".into())))
+        .expect("the waveform");
+    let Some(Value::Map(ruler)) = wave.get("time-ruler").cloned() else { panic!("time-ruler") };
+    let Value::List(markers) = ruler["markers"].borrow().clone() else { panic!("ruler markers") };
+    assert_eq!(markers.len(), 3);
+    // The transport fields count through the markers: 2.75 s is bar 2
+    // beat 3 (sixteenth 24), and bar 2 beat 3 is 2.75 s again.
+    assert_eq!(num(h.eval(&format!("(eseq.audio-clip/clip-sixteenths {c} 2.75)"))), 24.0);
+    assert_eq!(num(h.eval(&format!("(eseq.audio-clip/sixteenths-seconds {c} 24)"))), 2.75);
+    // Moving a loop of bar 1 to start at bar 2 keeps it a bar: 1.5 s there.
+    assert_eq!(num(h.eval(&format!("(eseq.audio-clip/moved-loop-end {c} 2 0 2)"))), 3.5);
+    // An empty list clears them.
+    h.eval(&format!("(audio-clip-set! {t} {id} :warp-marker-frames '())"));
+    h.clip_view_settle(&wav);
+    assert!(h.app.audio_clip_store().get(stable, AudioClipId(id as u64)).unwrap().warp.markers.is_empty());
+    assert_eq!(num(h.eval(&format!("(eseq.audio-clip/clip-sixteenths {c} 2.75)"))), 22.0, "back to 120 BPM");
+}

@@ -39,6 +39,7 @@ use eseqlisp::host::HostCommand;
 use eseqlisp::vm::Value;
 use eseqlisp::{Editor, HostEvent, NativeContext, Runtime};
 use sequencer::app::{self, audio_clips::ClipLaunchOptions};
+use sequencer::instruments::warp_map::{normalize_markers, WarpMarker};
 use sequencer::quantized_launch::LaunchQuantize;
 use sequencer::sequencer::{AudioClip, AudioClipId, SequencerState, WarpMode};
 
@@ -86,7 +87,11 @@ pub(crate) fn parse_quantize(name: &str) -> Option<LaunchQuantize> {
 }
 
 fn map_pair(map: &Map, key: &str) -> Option<(f64, f64)> {
-    let value = map.get(key)?.borrow().clone();
+    value_pair(&map.get(key)?.borrow())
+}
+
+/// A two-number list `(a b)`.
+fn value_pair(value: &Value) -> Option<(f64, f64)> {
     let Value::List(items) = value else {
         return None;
     };
@@ -95,6 +100,23 @@ fn map_pair(map: &Map, key: &str) -> Option<(f64, f64)> {
         _ => None,
     };
     Some((num(0)?, num(1)?))
+}
+
+/// `key` as warp markers, `((frame beat) ...)` in source frames and the
+/// clip's beats (0 = 1.1.1), normalized; `()` clears them.
+pub(super) fn map_warp_markers(map: &Map, key: &str) -> Option<Vec<WarpMarker>> {
+    let value = map.get(key)?.borrow().clone();
+    let items = match value {
+        Value::List(items) => items,
+        Value::Nil => Vec::new(),
+        _ => return None,
+    };
+    let mut markers: Vec<WarpMarker> = items
+        .iter()
+        .filter_map(|item| value_pair(&item.borrow()).map(|(frame, beat)| WarpMarker { frame, beat }))
+        .collect();
+    normalize_markers(&mut markers);
+    Some(markers)
 }
 
 fn map_flag(map: &Map, key: &str) -> Option<bool> {
@@ -128,6 +150,9 @@ fn edit_fields(map: &Map, edit: &mut AudioClip) {
     }
     if let Some(anchor) = map_number(map, "anchor") {
         edit.warp.anchor_frame = anchor.max(0.0) as u64;
+    }
+    if let Some(markers) = map_warp_markers(map, "warp-marker-frames") {
+        edit.warp.markers = markers;
     }
     match map_string(map, "warp").as_deref() {
         Some("off") => edit.warp.enabled = false,
@@ -181,6 +206,8 @@ fn clip_value(clip: &AudioClip) -> Value {
     );
     map.insert("looping".into(), cell(Value::Bool(clip.looping)));
     map.insert("anchor".into(), num(clip.warp.anchor_frame as f64));
+    let markers = clip.warp.markers.iter().map(|marker| cell(Value::List(vec![num(marker.frame), num(marker.beat)])));
+    map.insert("warp-marker-frames".into(), cell(Value::List(markers.collect())));
     Value::Map(map)
 }
 
@@ -566,11 +593,13 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
     let s = Arc::clone(&state);
     runtime.register_native_with_docs(
         "audio-clip-set!",
-        "(audio-clip-set! track clip :start f :loop (start end) :looping b :sample-bpm b|nil :warp :beats|:repitch|:off :anchor f :transpose st :gain-db db :name s :scene n)",
+        "(audio-clip-set! track clip :start f :loop (start end) :looping b :sample-bpm b|nil :warp :beats|:repitch|:off :anchor f :warp-marker-frames ((f beat) ...) :transpose st :gain-db db :name s :scene n)",
         "Edit an audio clip. Frames are source frames. A launch waiting for \
          its boundary keeps what it resolved; the clip a track plays (or, \
          stopped, the one Play will start) takes the edit at once, keeping \
-         its launch's overrides.",
+         its launch's overrides. :warp-marker-frames pins source frames to the \
+         clip's beats (0 = 1.1.1); two or more warp the audio between them \
+         (docs/warp-markers-spec.md), and a playing clip follows at once.",
         move |args, ctx| {
             let track = arg_track("audio-clip-set!", &args)?;
             let clip = arg_clip("audio-clip-set!", &args)?;

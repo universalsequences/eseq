@@ -811,6 +811,7 @@ impl HostKinds {
                     ("warp-mode", text(region.warp_mode.name())),
                     ("sample-bpm", number(region.sample_bpm)),
                     ("warp-anchor", number(region.warp_anchor_seconds)),
+                    ("warp-markers", markers_value(region.warp_markers_seconds.iter().copied())),
                     ("warp-preserve", number(region.warp_preserve as f64)),
                     ("warp-fill", number(region.warp_fill as f64)),
                     ("warp-decay", number(region.warp_decay)),
@@ -862,6 +863,10 @@ impl HostKinds {
                                 ("warp-fill", number(f64::from(clip.warp.fill))),
                                 ("warp-decay", number(f64::from(clip.warp.decay))),
                                 ("warp-anchor", number(seconds(clip.warp.anchor_frame))),
+                                (
+                                    "warp-markers",
+                                    markers_value(clip.warp.markers.iter().map(|marker| (marker.frame / rate, marker.beat))),
+                                ),
                                 // Its source's onsets (seconds; empty until
                                 // analysed): the Clip View's transients, so
                                 // only the shown clip carries them.
@@ -1509,4 +1514,12 @@ impl HostKinds {
         }
         self.song.governed = Some(key);
     }
+}
+
+/// Warp markers as Lisp `((seconds beat) ...)`: the Clip View's ruler and
+/// transport fields read them.
+fn markers_value(markers: impl Iterator<Item = (f64, f64)>) -> Value {
+    crate::values::list_value(
+        markers.map(|(seconds, beat)| crate::values::list_value([number(seconds), number(beat)])),
+    )
 }

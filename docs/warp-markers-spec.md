@@ -1,6 +1,6 @@
 # Warp markers and transients for audio clips
 
-Status: rev 1, 2026-12-05. Step 1 (transients) built; steps 2-4 open.
+Status: rev 1, 2026-12-05. Steps 1-2 built; steps 3-4 open.
 Parent: `docs/audio-session-clips-spec.md`.
 
 Ableton's clip view is usable because its markers are direct: transients
@@ -95,8 +95,19 @@ degenerates and a grid lookup is O(1) steps. A marker change resets the
 Beats voice onto the new map (`markers_key` in the region's config tag
 and on `SessionSource`).
 
-Built 2026-12-05: map, both players, project file, region edits. Open:
-ruler, snap, fields, Lisp API (§3 UI).
+Lisp API: `audio-clip-set! … :warp-marker-frames ((frame beat) ...)` and
+the region patch's `warp-marker-frames` write markers in source frames (an
+empty list clears them); clips and regions publish `:warp-markers` as
+`((seconds beat) ...)`, the Clip View's units. The tempo ruler takes them as
+`:time-ruler (dict … :markers …)`: grid marks are laid out in beats and
+drawn where the map puts them, snapping and marker/loop-bar drags work in
+beats (a dragged loop keeps its bars), and Start / Position / Length count
+through them (`clip-beat`, `beat-seconds` in `audio-clip.lisp`).
+
+Built 2026-12-05: map, both players, project file, region edits, clip
+ruler/snap/fields/Lisp API. Still uniform: the grid's density and beat-label
+threshold (a squeezed segment's lines are only deduped per column), and
+the arrangement region's Clip View (seconds ruler, linear playhead).
 
 ## 4. Step 3: editing markers
 

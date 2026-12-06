@@ -76,6 +76,8 @@ pub struct AudioRegionView {
     /// Effective sample BPM (region's override, else detected analysis BPM, else project BPM).
     pub sample_bpm: f32,
     pub warp_anchor_seconds: f64,
+    /// Warp markers as `(source seconds, beat)`.
+    pub warp_markers_seconds: Vec<(f64, f64)>,
     pub warp_preserve: i32,
     pub warp_fill: i32,
     pub warp_decay: f32,
@@ -1858,6 +1860,12 @@ impl App {
                                 warp_mode: region.warp.mode,
                                 sample_bpm: effective_sample_bpm,
                                 warp_anchor_seconds: region.warp.anchor_frame as f64 / rate,
+                                warp_markers_seconds: region
+                                    .warp
+                                    .markers
+                                    .iter()
+                                    .map(|marker| (marker.frame / rate, marker.beat))
+                                    .collect(),
                                 warp_preserve: region.warp.preserve,
                                 warp_fill: region.warp.fill,
                                 warp_decay: region.warp.decay,

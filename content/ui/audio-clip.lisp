@@ -23,7 +23,8 @@
         window-start window-end set-view-range!
         audio-track? audition-toggle! toggle-reverse! toggle-warp! song-region-copy
         song-region-paste song-region-duplicate song-region-key region-copy-key
-        region-paste-key region-duplicate-key focus-key)
+        region-paste-key region-duplicate-key focus-key
+        clip-beat beat-seconds clip-sixteenths sixteenths-seconds moved-loop-end)
 
 ;; The bound region (track position and region id, -1 for none), the marker
 ;; window a drag is previewing (nil when none), the range a body drag selects
@@ -575,11 +576,37 @@
 
 (def warped? (c) (and c.warp (number? c.warp-anchor) (> c.sample-bpm 0)))
 
-;; Seconds in one of warped clip c's sixteenths; source second `sec` in
-;; sixteenths from its anchor, and back.
-(def sixteenth-seconds (c) (/ 15 c.sample-bpm))
-(def clip-sixteenths (c sec) (round (/ (- sec c.warp-anchor) (sixteenth-seconds c))))
-(def sixteenths-seconds (c n) (+ c.warp-anchor (* n (sixteenth-seconds c))))
+;; Warped clip c's warp markers ((sec beat) ...) when there are enough
+;; to bend its beats (two or more), else nil (docs/warp-markers-spec.md).
+(def clip-markers (c)
+  (when (and (list? c.warp-markers) (>= (len c.warp-markers) 2)) c.warp-markers))
+
+;; Piecewise lookup in markers ms: the beat at source second x, or (inv?)
+;; the second at beat x; past the ends, the end segments' slopes.
+(def marker-lookup (ms x inv?)
+  (marker-segment ms x (if inv? 1 0) (if inv? 0 1) 0 (- (len ms) 2)))
+
+;; marker-lookup from segment i (markers i, i+1) on, reading key k and value
+;; v of each marker; segment `last` extends past the final marker.
+(def marker-segment (ms x k v i last)
+  (if (and (< i last) (<= (nth (nth ms (+ i 1)) k) x))
+    (marker-segment ms x k v (+ i 1) last)
+    (let ((a (nth ms i)) (b (nth ms (+ i 1))))
+      (+ (nth a v)
+         (* (- x (nth a k)) (/ (- (nth b v) (nth a v)) (- (nth b k) (nth a k))))))))
+
+;; Warped clip c's beat (0 = 1.1.1) at source second `sec`, and back:
+;; through its markers, else its sample BPM from its anchor.
+(def clip-beat (c sec)
+  (let ((ms (clip-markers c)))
+    (if ms (marker-lookup ms sec false) (/ (* (- sec c.warp-anchor) c.sample-bpm) 60))))
+(def beat-seconds (c beat)
+  (let ((ms (clip-markers c)))
+    (if ms (marker-lookup ms beat true) (+ c.warp-anchor (/ (* beat 60) c.sample-bpm)))))
+
+;; Source second `sec` in sixteenths from 1.1.1, and back.
+(def clip-sixteenths (c sec) (round (* 4 (clip-beat c sec))))
+(def sixteenths-seconds (c n) (beat-seconds c (/ n 4)))
 
 ;; n's floor quotient and remainder by d (a negative n counts down).
 (def floor-div (n d) (floor (/ n d)))
@@ -640,12 +667,22 @@
         (lambda (n) (set (sixteenths-seconds c n))))
       (seconds-field key sec lo hi set))))
 
-;; Clip c's length field for `len` seconds, at most hi; (on-set len') gets
-;; seconds.
-(def clip-length-field (c key len hi on-set)
+;; Where loop [start, end) of clip c ends once its start moves to `sec`:
+;; the same beats on when warped (markers can make them other seconds),
+;; else the same seconds.
+(def moved-loop-end (c sec start end)
   (if (warped? c)
-    (bbs-field key (round (/ len (sixteenth-seconds c))) true
-      (lambda (n) (on-set (min hi (* (max 1 n) (sixteenth-seconds c))))))
+    (beat-seconds c (+ (clip-beat c sec) (- (clip-beat c end) (clip-beat c start))))
+    (+ sec (- end start))))
+
+;; Clip c's length field for `len` seconds from source second `from`, at
+;; most hi; (on-set len') gets seconds. Warped, it counts the beats the
+;; span plays (the markers can make them uneven).
+(def clip-length-field (c key from len hi on-set)
+  (if (warped? c)
+    (let ((n0 (clip-sixteenths c from)))
+      (bbs-field key (- (clip-sixteenths c (+ from len)) n0) true
+        (lambda (n) (on-set (min hi (- (sixteenths-seconds c (+ n0 (max 1 n))) from))))))
     (seconds-field key len 0.001 hi on-set)))
 
 ;; The Clip section, Ableton's: Start, then End (unlooped) or the loop's
@@ -682,9 +719,9 @@
           (field-col "audio-clip-loop-start-label" "Position"
             (clip-position-field c "audio-clip-loop-start" loop-start
               0 (max 0 (- c.duration loop-len))
-              (lambda (sec) (set-clip-window! c sec (+ sec loop-len)))))
+              (lambda (sec) (set-clip-window! c sec (min c.duration (moved-loop-end c sec loop-start loop-end))))))
           (field-col "audio-clip-loop-length-label" "Length"
-            (clip-length-field c "audio-clip-loop-length" loop-len (- c.duration loop-start)
+            (clip-length-field c "audio-clip-loop-length" loop-start loop-len (- c.duration loop-start)
               (lambda (len) (set-clip-window! c loop-start (+ loop-start len))))))))))
 
 ;; Warp: the mode, the clip's sample BPM with ÷2 / ×2. Warp off plays the
@@ -793,7 +830,8 @@
           ;; Warped, the ruler counts the clip's own bars and beats from
           ;; its downbeat anchor (Ableton's warped clip view); unwarped, time.
           :time-ruler (if (warped? c)
-                        (dict :mode :tempo :bpm c.sample-bpm :origin c.warp-anchor)
+                        (dict :mode :tempo :bpm c.sample-bpm :origin c.warp-anchor
+                          :markers (or (clip-markers c) (list)))
                         (dict :mode :seconds))
           :on-focus-key focus-key
           :on-action |event| (waveform-action c event))))))
