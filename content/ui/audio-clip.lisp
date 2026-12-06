@@ -232,6 +232,10 @@
 ;; ── The clip panel (Ableton's Clip / Audio boxes) ──────────────────────────
 
 (def panel-width 29)
+;; A session clip's panel is one column (Ableton's), its sections scrolling
+;; under the clip's name.
+(def session-panel-width 15)
+(def session-column 13.4)
 
 (def section-label (key text)
   (label text :key key :font-size 10 :color :dim :bg :transparent))
@@ -902,7 +906,7 @@
         (loop-len (- c.loop-end c.loop-start))
         (field-col (lambda (key text field)
                      (v-stack :gap 0.1 (section-label key text) field))))
-    (v-stack :key "audio-clip-clip" :width 13.4 :gap 0.3
+    (v-stack :key "audio-clip-clip" :width session-column :gap 0.3
       (section-label "audio-clip-clip-label" "Clip")
       (h-stack :width :fill :gap 0.4
         (field-col "audio-clip-start-label" "Start"
@@ -938,37 +942,42 @@
 ;; source at its own rate, so only the toggle shows.
 (def session-warp-section (c)
   (when c.warp
-    (v-stack :key "audio-clip-warp-controls" :width :fill :gap 0.3
+    (v-stack :key "audio-clip-warp-controls" :width session-column :gap 0.3
       (section-label "audio-clip-warp-label" "Warp")
-      (h-stack :width :fill :gap 0.35
-        (warp-dropdown "audio-clip-warp-mode" "Mode" 7.4
-          (warp-mode-label c.warp-mode) warp-mode-options
-          (lambda (l) (set-clip-warp! c (warp-mode-for-label l))))
-        (number-picker :key "audio-clip-warp-bpm"
-          :width 10.2 :height 1.05 :font-size 10
-          :value c.sample-bpm :min 20 :max 400 :decimals 2 :unit " BPM"
-          :on-change (lambda (v) (set-clip-bpm! c v)))
-        (button "÷2" :key "audio-clip-warp-half" :width 4.6 :height 1.05 :font-size 10
-          :on-click (lambda (e) (set-clip-bpm! c (* c.sample-bpm 0.5))))
-        (button "×2" :key "audio-clip-warp-double" :width 4.6 :height 1.05 :font-size 10
-          :on-click (lambda (e) (set-clip-bpm! c (* c.sample-bpm 2.0)))))
+      (warp-dropdown "audio-clip-warp-mode" "Mode" session-column
+        (warp-mode-label c.warp-mode) warp-mode-options
+        (lambda (l) (set-clip-warp! c (warp-mode-for-label l))))
+      (v-stack :gap 0.1
+        (section-label "audio-clip-warp-bpm-label" "BPM")
+        (h-stack :width :fill :gap 0.3
+          (number-picker :key "audio-clip-warp-bpm"
+            :width 6.8 :height 1.05 :font-size 10
+            :value c.sample-bpm :min 20 :max 400 :decimals 2
+            :on-change (lambda (v) (set-clip-bpm! c v)))
+          (button "÷2" :key "audio-clip-warp-half" :width 3.0 :height 1.05 :font-size 10
+            :on-click (lambda (e) (set-clip-bpm! c (* c.sample-bpm 0.5))))
+          (button "×2" :key "audio-clip-warp-double" :width 3.0 :height 1.05 :font-size 10
+            :on-click (lambda (e) (set-clip-bpm! c (* c.sample-bpm 2.0))))))
       ;; Beats mode's grain (1/32 … 1 bar, transients), segment fill and
       ;; transient decay, as an arrangement region's.
       (when (and (= c.warp-mode "beats") (number? c.warp-preserve))
-        (h-stack :width :fill :gap 0.35
-          (warp-dropdown "audio-clip-warp-preserve" "Preserve" 9.6
+        (v-stack :width :fill :gap 0.3
+          (warp-dropdown "audio-clip-warp-preserve" "Preserve" session-column
             (warp-preserve-label c.warp-preserve) warp-preserve-options
             (lambda (l) (audio-clip-set! c.track c.id :preserve (warp-preserve-for-label l))))
-          (warp-dropdown "audio-clip-warp-fill" "Loop Mode" 8.8
-            (warp-fill-label (if (number? c.warp-fill) c.warp-fill 0)) warp-fill-options
-            (lambda (l) (audio-clip-set! c.track c.id :fill (warp-fill-for-label l))))
-          (number-picker :key "audio-clip-warp-decay"
-            :width 7.8 :height 1.05 :font-size 10
-            :value (* (if (number? c.warp-decay) c.warp-decay 0) 100.0) :min 0 :max 100 :decimals 0 :unit "%"
-            :on-change (lambda (v) (audio-clip-set! c.track c.id :decay (/ v 100.0)))))))))
+          (h-stack :width :fill :gap 0.3
+            (warp-dropdown "audio-clip-warp-fill" "Loop Mode" 8.6
+              (warp-fill-label (if (number? c.warp-fill) c.warp-fill 0)) warp-fill-options
+              (lambda (l) (audio-clip-set! c.track c.id :fill (warp-fill-for-label l))))
+            (v-stack :gap 0.1
+              (section-label "audio-clip-warp-decay-label" "Decay")
+              (number-picker :key "audio-clip-warp-decay"
+                :width 4.5 :height 1.05 :font-size 10
+                :value (* (if (number? c.warp-decay) c.warp-decay 0) 100.0) :min 0 :max 100 :decimals 0 :unit "%"
+                :on-change (lambda (v) (audio-clip-set! c.track c.id :decay (/ v 100.0)))))))))))
 
 (def session-audio-section (c)
-  (v-stack :key "audio-clip-audio" :width 12.8 :gap 0.3
+  (v-stack :key "audio-clip-audio" :width session-column :gap 0.3
     (section-label "audio-clip-audio-label" "Audio")
     (h-stack :width :fill :gap 0.4
       (knob-number :key "audio-clip-gain" :label "Gain" :unit "dB" :decimals 1
@@ -983,14 +992,15 @@
         :on-change (lambda (v) (audio-clip-set! c.track c.id :transpose (round v)))))))
 
 (def session-clip-panel (c)
-  (box :key "audio-clip-panel" :width panel-width :height :fill :padding 0.8
+  (box :key "audio-clip-panel" :width session-panel-width :height :fill :padding 0.8
     :background-color :mixer-strip-bg
-    (v-stack :width :fill :gap 0.45
+    (v-stack :width :fill :height :fill :gap 0.45
       (label (clip-label c) :truncate true :key "audio-clip-name" :font-size 11 :bg :transparent)
-      (h-stack :width :fill :gap 1.0
-        (session-clip-section c)
-        (session-audio-section c))
-      (session-warp-section c))))
+      (scroll :key "audio-clip-panel-scroll" :width :fill :flex 1 :edge-fade false :scrollbar :auto
+        (v-stack :width :fill :gap 0.7
+          (session-clip-section c)
+          (session-warp-section c)
+          (session-audio-section c))))))
 
 ;; The clip's whole source: the loop brace as the marker bar, the start (and,
 ;; not looping, the end) as flags in the row under it, and the playhead
