@@ -2668,12 +2668,20 @@ fn parse_rising_pairs(value: &Value) -> Vec<(f64, f64)> {
     pairs
 }
 
-/// Piecewise-linear lookup in rising `(x, y)` points (two or more): y at
-/// `at`, or (`inverse`) x at y = `at`; past the ends, the end segments'
-/// slopes. The sequencer's `instruments::warp_map::WarpMap` plays what
-/// this draws.
+/// Piecewise-linear lookup in rising `(source second, axis)` points (two
+/// or more): the axis at `at`, or (`inverse`) the second at axis `at`. Past
+/// the ends the slope is 1: the ruler's beat is a beat of the sample's own
+/// tempo, which the audio plays at again there. The sequencer's
+/// `instruments::warp_map::WarpMap` plays what this draws.
 fn piecewise(points: &[(f64, f64)], at: f64, inverse: bool) -> f64 {
     let flip = |&(x, y): &(f64, f64)| if inverse { (y, x) } else { (x, y) };
+    let (first, last) = (flip(&points[0]), flip(&points[points.len() - 1]));
+    if at < first.0 {
+        return first.1 + (at - first.0);
+    }
+    if at > last.0 {
+        return last.1 + (at - last.0);
+    }
     let i = points.partition_point(|point| flip(point).0 <= at).clamp(1, points.len() - 1);
     let ((ax, ay), (bx, by)) = (flip(&points[i - 1]), flip(&points[i]));
     ay + (at - ax) * (by - ay) / (bx - ax)

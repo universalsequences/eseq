@@ -2539,6 +2539,7 @@ fn playback_region(
     let warp_map = region.marker_map(spb, pcm.sample_rate).map(|map| RegionWarpMap {
         markers: Arc::from(region.warp.markers.as_slice()),
         source_rate: pcm.sample_rate.max(1) as f64,
+        sample_bpm: region.warp.effective_sample_bpm(project_bpm),
         rate: region.map_beats_per_beat(),
         start_beat: map.beat_at(region.source_offset as f64),
         loop_beats: loop_window.map(|(start, end)| (map.beat_at(start), map.beat_at(end))),

@@ -626,6 +626,7 @@ fn two_tempo_map(rate: f64, loop_beats: Option<(f64, f64)>) -> RegionWarpMap {
             WarpMarker { frame: 240_000.0, beat: 8.0 },
         ]),
         source_rate: 48_000.0,
+        sample_bpm: 120.0,
         rate,
         start_beat: 0.0,
         loop_beats,

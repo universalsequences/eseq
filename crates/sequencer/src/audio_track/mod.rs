@@ -103,6 +103,8 @@ pub struct RegionWarpMap {
     /// Two or more, normalized.
     pub markers: Arc<[WarpMarker]>,
     pub source_rate: f64,
+    /// The tempo past the end markers (the warp's `sample_bpm`).
+    pub sample_bpm: f64,
     /// Map beats per timeline beat: 1 (Beats) or the pitch's speed (Re-Pitch).
     pub rate: f64,
     /// The map beat heard at the region's `start_beat`.
@@ -113,7 +115,7 @@ pub struct RegionWarpMap {
 
 impl RegionWarpMap {
     pub fn map(&self) -> WarpMap<'_> {
-        WarpMap::piecewise(&self.markers, self.source_rate)
+        WarpMap::new(&self.markers, 0.0, self.sample_bpm, self.source_rate)
     }
 
     /// The map beat `elapsed` timeline beats into the region, folded into

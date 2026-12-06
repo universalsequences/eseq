@@ -50,13 +50,17 @@ frame:
 - 0 markers: today's line (`sample_bpm`, `anchor_frame`).
 - 1 marker: the line through it at `sample_bpm`.
 - 2+ markers: piecewise linear between neighbours; before the first and
-  after the last, the neighbouring segment's slope extended (Ableton).
+  after the last, `sample_bpm` again, so moving a marker re-stretches only
+  the two segments beside it (the end segments' slopes, extended, made an
+  inner marker's move speed up or slow down the whole tail).
 
 `sample_bpm` stays the clip's nominal tempo (the BPM field). With two or
-more markers it no longer moves the audio (open: editing it should rescale
-every marker after the first, Ableton's behaviour); a session launch's
-`sample_bpm`/`anchor_frame` override likewise yields to the markers, and a
-dropped clip's tempo guess only matters until markers exist. Stretching a
+more markers it only times the audio before the first and after the last
+(open: editing it should rescale every marker after the first, Ableton's
+behaviour); a session launch's `anchor_frame` override yields to the
+markers, its `sample_bpm` override times those ends. The clip view draws
+the same ends: `waveform.rs` `piecewise` (slope 1 on the sample-tempo
+ruler) and `audio-clip.lisp` `marker-lookup` copy this map. Stretching a
 region (Shift-drag its edge) scales the marker beats about the one playing
 at its start, keeping the audio span.
 

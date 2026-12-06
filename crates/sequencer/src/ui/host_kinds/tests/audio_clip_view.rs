@@ -557,9 +557,10 @@ fn warp_markers_set_from_lisp_bend_the_clip_views_ruler_and_fields() {
     let Some(Value::List(markers)) = wave.get("warp-markers").cloned() else { panic!("waveform warp-markers") };
     assert_eq!(markers.len(), 3);
     // The view spans the clip's beats: 8 beats to 3.5 s plus the half
-    // second after at 160 BPM (4/3 beat), at the ruler's 0.5 s a beat.
+    // second after at the sample's own 120 BPM (1 beat), at the ruler's
+    // 0.5 s a beat.
     let total = num(h.eval(&format!("(eseq.audio-clip/clip-view-duration {c})")));
-    assert!((total - (8.0 + 4.0 / 3.0) * 0.5).abs() < 1e-9, "{total}");
+    assert!((total - 9.0 * 0.5).abs() < 1e-9, "{total}");
     // The transport fields count through the markers: 2.75 s is bar 2
     // beat 3 (sixteenth 24), and bar 2 beat 3 is 2.75 s again.
     assert_eq!(num(h.eval(&format!("(eseq.audio-clip/clip-sixteenths {c} 2.75)"))), 24.0);
@@ -663,8 +664,8 @@ fn moving_a_warp_marker_keeps_the_loop_on_its_beats_and_the_view_still() {
         (num(h.eval(&format!("(eseq.audio-clip/clip-view-start {c})"))), num(h.eval(&format!("(eseq.audio-clip/clip-view-duration {c})"))))
     };
     let before = view(&mut h);
-    // The last marker to beat 5: after it, 2 s / 5 beats = 0.4 s a beat, so
-    // beat 6 (the loop's end) is at 2.4 s.
+    // The last marker to beat 5: after it the audio plays at its own 120
+    // BPM again, so beat 6 (the loop's end) is 0.5 s on, at 2.5 s.
     for event in ["(dict :type :move-warp-marker :index 1 :beat 5)", "(dict :type :end-warp-marker-drag)"] {
         h.eval(&format!("(eseq.audio-clip/waveform-action (eseq.audio-clip/shown-markers {c}) {event})"));
         h.clip_view_settle(&wav);
@@ -672,7 +673,7 @@ fn moving_a_warp_marker_keeps_the_loop_on_its_beats_and_the_view_still() {
     let stable = h.app.audio_clip_track_id(t).unwrap();
     let clip = h.app.audio_clip_store().get(stable, AudioClipId(id as u64)).unwrap().clone();
     assert_eq!(clip.warp.markers[1].beat, 5.0);
-    assert_eq!((clip.loop_start, clip.loop_end, clip.looping), (0, 115_200, true), "the loop keeps beats 0..6");
+    assert_eq!((clip.loop_start, clip.loop_end, clip.looping), (0, 120_000, true), "the loop keeps beats 0..6");
     assert_eq!(view(&mut h), before, "the view stays where it was");
 
     // A..E a beat apart: C dragged most of the way to D leaves D, E and

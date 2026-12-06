@@ -4,8 +4,9 @@
 //! With fewer than two markers the map is one line, the warp's uniform
 //! tempo: `sample_bpm` through `anchor_frame` (beat 0), or through the one
 //! marker. With two or more it is piecewise linear between neighbouring
-//! markers, and before the first and after the last the neighbouring
-//! segment's slope carries on (Ableton). Beats count from the clip's 1.1.1.
+//! markers, and before the first and after the last the audio plays at
+//! `sample_bpm` again, so moving a marker re-stretches only the two
+//! segments beside it. Beats count from the clip's 1.1.1.
 //!
 //! Everything here is allocation-free, so the audio thread maps through a
 //! borrowed [`WarpMap`] every frame.
@@ -67,13 +68,9 @@ pub struct WarpMap<'a> {
 }
 
 impl<'a> WarpMap<'a> {
-    /// `markers` must be normalized ([`normalize_markers`]).
-    /// The map of two or more markers (it needs no line).
-    pub fn piecewise(markers: &'a [WarpMarker], source_rate: f64) -> Self {
-        debug_assert!(markers.len() >= 2);
-        Self::new(markers, 0.0, 120.0, source_rate)
-    }
-
+    /// `markers` must be normalized ([`normalize_markers`]). With two or
+    /// more, `anchor_frame` is unused and `sample_bpm` is the tempo past
+    /// the end markers.
     pub fn new(markers: &'a [WarpMarker], anchor_frame: f64, sample_bpm: f64, source_rate: f64) -> Self {
         let bpm = sample_bpm.clamp(20.0, 400.0);
         let frames_per_beat = 60.0 / bpm * source_rate.max(1.0);
@@ -90,12 +87,19 @@ impl<'a> WarpMap<'a> {
         (self.markers.len() < 2).then_some((self.anchor, self.frames_per_beat))
     }
 
-    /// The segment (pair of markers) that holds `key`, where `key` reads a
-    /// marker's beat or frame; the end ones extend past the markers.
-    fn segment(&self, key: impl Fn(&WarpMarker) -> f64, at: f64) -> (WarpMarker, WarpMarker) {
-        let n = self.markers.len();
-        let i = self.markers.partition_point(|marker| key(marker) <= at).clamp(1, n - 1);
-        (self.markers[i - 1], self.markers[i])
+    /// Where `at` falls, where `key` reads a marker's beat or frame: past
+    /// an end marker (which the uniform tempo carries on from), or in the
+    /// segment between two markers.
+    fn locate(&self, key: impl Fn(&WarpMarker) -> f64, at: f64) -> Located {
+        let (first, last) = (self.markers[0], self.markers[self.markers.len() - 1]);
+        if at < key(&first) {
+            return Located::Outside(first);
+        }
+        if at > key(&last) {
+            return Located::Outside(last);
+        }
+        let i = self.markers.partition_point(|marker| key(marker) <= at).clamp(1, self.markers.len() - 1);
+        Located::Between(self.markers[i - 1], self.markers[i])
     }
 
     /// The source frame at `beat`.
@@ -103,8 +107,10 @@ impl<'a> WarpMap<'a> {
         if let Some((anchor, fpb)) = self.line() {
             return anchor + beat * fpb;
         }
-        let (a, b) = self.segment(|marker| marker.beat, beat);
-        a.frame + (beat - a.beat) * (b.frame - a.frame) / (b.beat - a.beat)
+        match self.locate(|marker| marker.beat, beat) {
+            Located::Outside(end) => end.frame + (beat - end.beat) * self.frames_per_beat,
+            Located::Between(a, b) => a.frame + (beat - a.beat) * (b.frame - a.frame) / (b.beat - a.beat),
+        }
     }
 
     /// The beat at source frame `frame`.
@@ -112,8 +118,10 @@ impl<'a> WarpMap<'a> {
         if let Some((anchor, fpb)) = self.line() {
             return (frame - anchor) / fpb;
         }
-        let (a, b) = self.segment(|marker| marker.frame, frame);
-        a.beat + (frame - a.frame) * (b.beat - a.beat) / (b.frame - a.frame)
+        match self.locate(|marker| marker.frame, frame) {
+            Located::Outside(end) => end.beat + (frame - end.frame) / self.frames_per_beat,
+            Located::Between(a, b) => a.beat + (frame - a.frame) * (b.beat - a.beat) / (b.frame - a.frame),
+        }
     }
 
     /// Source frames per beat at `beat` (the segment's slope).
@@ -121,8 +129,10 @@ impl<'a> WarpMap<'a> {
         if let Some((_, fpb)) = self.line() {
             return fpb;
         }
-        let (a, b) = self.segment(|marker| marker.beat, beat);
-        (b.frame - a.frame) / (b.beat - a.beat)
+        match self.locate(|marker| marker.beat, beat) {
+            Located::Outside(_) => self.frames_per_beat,
+            Located::Between(a, b) => (b.frame - a.frame) / (b.beat - a.beat),
+        }
     }
 
     /// The tempo the audio plays at around `beat`, in BPM of the source
@@ -154,6 +164,12 @@ impl<'a> WarpMap<'a> {
     }
 }
 
+/// Where a beat or frame falls on a map of two or more markers.
+enum Located {
+    Outside(WarpMarker),
+    Between(WarpMarker, WarpMarker),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn markers_map_piecewise_and_extend_their_end_slopes() {
+    fn markers_map_piecewise_and_return_to_the_warp_tempo_past_the_ends() {
         // Beat 0 at frame 0, beat 4 at 96 000 (120 BPM), beat 8 at
         // 240 000 (the second bar slower: 36 000 frames a beat).
         let markers = [marker(0.0, 0.0), marker(96_000.0, 4.0), marker(240_000.0, 8.0)];
@@ -187,10 +203,23 @@ mod tests {
         assert_eq!(map.beat_at(168_000.0), 6.0);
         assert_eq!(map.frames_per_beat_at(6.0), 36_000.0);
         assert!((map.bpm_at(6.0, 48_000.0) - 80.0).abs() < 1e-9);
-        // Past the ends, the end segments' slopes.
+        // Past the ends, the warp's own 120 BPM, not the end segments'.
         assert_eq!(map.frame_at(-1.0), -24_000.0);
-        assert_eq!(map.frame_at(9.0), 276_000.0);
-        assert_eq!(map.beat_at(276_000.0), 9.0);
+        assert_eq!(map.frame_at(9.0), 264_000.0);
+        assert_eq!(map.beat_at(264_000.0), 9.0);
+        assert_eq!(map.frames_per_beat_at(9.0), 24_000.0);
+        assert!((map.bpm_at(9.0, 48_000.0) - 120.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn moving_an_inner_marker_leaves_the_audio_past_the_last_alone() {
+        let before = [marker(0.0, 0.0), marker(48_000.0, 2.0), marker(96_000.0, 4.0)];
+        let after = [marker(0.0, 0.0), marker(48_000.0, 3.0), marker(96_000.0, 4.0)];
+        let (before, after) = (WarpMap::new(&before, 0.0, 120.0, 48_000.0), WarpMap::new(&after, 0.0, 120.0, 48_000.0));
+        assert_ne!(before.frame_at(3.5), after.frame_at(3.5), "the segments beside it re-stretch");
+        for beat in [-2.0, 4.0, 5.0, 12.0] {
+            assert_eq!(before.frame_at(beat), after.frame_at(beat), "beat {beat}");
+        }
     }
 
     #[test]

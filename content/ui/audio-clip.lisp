@@ -658,9 +658,18 @@
     (+ lo (clamp-view-start (- start lo) (view-total c)))))
 
 ;; Piecewise lookup in markers ms: the beat at source second x, or (inv?)
-;; the second at beat x; past the ends, the end segments' slopes.
-(def marker-lookup (ms x inv?)
-  (marker-segment ms x (if inv? 1 0) (if inv? 0 1) 0 (- (len ms) 2)))
+;; the second at beat x; past the ends, the sample BPM `bpm` again from the
+;; end marker (instruments/warp_map.rs plays the same map).
+(def marker-lookup (ms x inv? bpm)
+  (let ((k (if inv? 1 0)) (v (if inv? 0 1)) (first (nth ms 0)) (last (nth ms (- (len ms) 1))))
+    (cond
+      ((< x (nth first k)) (marker-past first x k v inv? bpm))
+      ((> x (nth last k)) (marker-past last x k v inv? bpm))
+      (true (marker-segment ms x k v 0 (- (len ms) 2))))))
+
+;; marker-lookup past end marker m, at the sample BPM.
+(def marker-past (m x k v inv? bpm)
+  (+ (nth m v) (* (- x (nth m k)) (if inv? (/ 60 bpm) (/ bpm 60)))))
 
 ;; marker-lookup from segment i (markers i, i+1) on, reading key k and value
 ;; v of each marker; segment `last` extends past the final marker.
@@ -675,10 +684,10 @@
 ;; through its markers, else its sample BPM from its anchor.
 (def clip-beat (c sec)
   (let ((ms (clip-markers c)))
-    (if ms (marker-lookup ms sec false) (/ (* (- sec (clip-origin c)) c.sample-bpm) 60))))
+    (if ms (marker-lookup ms sec false c.sample-bpm) (/ (* (- sec (clip-origin c)) c.sample-bpm) 60))))
 (def beat-seconds (c beat)
   (let ((ms (clip-markers c)))
-    (if ms (marker-lookup ms beat true) (+ (clip-origin c) (/ (* beat 60) c.sample-bpm)))))
+    (if ms (marker-lookup ms beat true c.sample-bpm) (+ (clip-origin c) (/ (* beat 60) c.sample-bpm)))))
 
 ;; ── Warp marker edits (the strip under the loop bar) ───────────────────
 ;; Markers are ((sec beat) ...) sorted by beat. A drag previews in
