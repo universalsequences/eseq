@@ -231,9 +231,8 @@ Mixer and scenes:
   n` unties scene n; `delete-track-pattern` deletes the clip. While an
   arrangement pass records, launches and stops leave the ties alone, so
   jamming over a performance keeps the scenes as set up. A tie goes to the
-  scene playing at the launch, even with a quantized scene switch pending. Ties save as scene
-  rows (`tied_scenes`, always written); a file without them (older) ties
-  each scene to the first clip in its row, as it played then.
+  scene playing at the launch, even with a quantized scene switch pending.
+  Ties save as scene rows (`tied_scenes`).
 - `switch-pattern` (scene launch) also launches each audio track's clip
   tied to that scene; a track with no clip tied to it stops, and a track no
   scene is tied to at all (Spores' rig, which launches from Lisp) is left

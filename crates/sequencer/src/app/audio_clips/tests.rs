@@ -72,8 +72,7 @@ fn two_scenes_two_clips() -> (
 }
 
 /// A clip's row never ties it to a scene: only a launch does, and a stop
-/// unties. Ties save as scene rows (always written, empty included) and
-/// load back as ties.
+/// unties. Ties save as scene rows and load back as ties.
 #[test]
 fn scenes_play_only_their_ties_and_ties_survive_save_and_load() {
     let (mut rig, track, a, b) = two_scenes_two_clips();
@@ -99,7 +98,7 @@ fn scenes_play_only_their_ties_and_ties_survive_save_and_load() {
             .tied_scenes
             .clone()
     };
-    assert_eq!((tied(a), tied(b)), (Some(vec![]), Some(vec![0])));
+    assert_eq!((tied(a), tied(b)), (vec![], vec![0]));
 
     rig.reload("ties", project);
     let app = rig.app();
@@ -113,24 +112,6 @@ fn scenes_play_only_their_ties_and_ties_survive_save_and_load() {
     assert_eq!(for_scene(app, track, 0), Some(a));
     app.audio_clip_tie_to_current_scene(track, None).unwrap();
     assert_eq!(for_scene(app, track, 0), None);
-}
-
-/// A file from before ties (no `tied_scenes`) keeps how it played: scene N
-/// plays the clip in row N.
-#[test]
-fn an_older_project_ties_each_scene_to_its_rows_clip() {
-    let (mut rig, track, a, b) = two_scenes_two_clips();
-    let app = rig.app();
-    let mut project = app.capture_project("old").unwrap();
-    for clip in &mut project.audio_clips {
-        clip.tied_scenes = None;
-    }
-    rig.reload("old", project);
-    let app = rig.app();
-    assert_eq!(
-        (for_scene(app, track, 0), for_scene(app, track, 1)),
-        (Some(a), Some(b))
-    );
 }
 
 /// Launches and stops while an arrangement pass records play but leave the
@@ -335,23 +316,3 @@ fn a_clips_source_is_analysed_for_onsets_and_a_dropped_clip_takes_its_tempo() {
     assert_eq!(bpm(app, later), Some(120.0));
 }
 
-/// A file from the first tie format wrote `tied_scenes` only for tied
-/// clips; there a tie won and other scenes still played their row's clip.
-#[test]
-fn a_first_tie_format_project_keeps_its_ties_and_its_rows() {
-    let (mut rig, track, a, b) = two_scenes_two_clips();
-    let app = rig.app();
-    let mut project = app.capture_project("mixed").unwrap();
-    for clip in &mut project.audio_clips {
-        // A tied to scene 2 (row 1); B written without the field.
-        clip.tied_scenes = (clip.id == a).then(|| vec![1]);
-    }
-    rig.reload("mixed", project);
-    let app = rig.app();
-    assert_eq!(
-        (for_scene(app, track, 0), for_scene(app, track, 1)),
-        (Some(a), Some(a)),
-        "B's row was A's tie"
-    );
-    let _ = b;
-}

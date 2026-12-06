@@ -924,7 +924,7 @@ impl App {
                 let Some(stored) = store.get(clip.track, clip.id) else {
                     continue;
                 };
-                clip.tied_scenes = Some(stored.scenes.iter().filter_map(|scene| all.scene_index(*scene)).collect());
+                clip.tied_scenes = stored.scenes.iter().filter_map(|scene| all.scene_index(*scene)).collect();
             }
         });
         saved
@@ -968,22 +968,10 @@ impl App {
     /// Replace the clips with a loaded project's (none: a new project's).
     /// Launches of the old project are forgotten.
     pub(crate) fn load_audio_clips(&mut self, saved: Vec<ProjectAudioClip>) {
-        // An older file (some clip without `tied_scenes`) played scene N's
-        // tie, else the first clip in row N: those rows become ties.
-        let legacy = saved.iter().any(|clip| clip.tied_scenes.is_none());
-        let mut claimed: HashSet<(TrackId, usize)> = saved
-            .iter()
-            .flat_map(|clip| clip.tied_scenes.iter().flatten().map(|row| (clip.track, *row)))
-            .collect();
         let ties: Vec<(TrackId, AudioClipId, Vec<usize>)> = saved
             .iter()
-            .filter_map(|clip| {
-                let mut rows = clip.tied_scenes.clone().unwrap_or_default();
-                if let Some(row) = clip.scene.filter(|row| legacy && claimed.insert((clip.track, *row))) {
-                    rows.push(row);
-                }
-                (!rows.is_empty()).then(|| (clip.track, clip.id, rows))
-            })
+            .filter(|clip| !clip.tied_scenes.is_empty())
+            .map(|clip| (clip.track, clip.id, clip.tied_scenes.clone()))
             .collect();
         let mut store = AudioClipStore::from_project(saved);
         for (track, id, rows) in ties {

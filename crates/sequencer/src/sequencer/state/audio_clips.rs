@@ -78,10 +78,8 @@ pub struct ProjectAudioClip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<usize>,
     /// [`AudioClip::scenes`] as scene rows (scene ids are not saved).
-    /// Always written; `None` marks a file from before ties were the only
-    /// way a scene plays a clip, when scene N played row N's clip.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tied_scenes: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tied_scenes: Vec<usize>,
     #[serde(default)]
     pub start_frame: u64,
     #[serde(default)]
@@ -259,7 +257,7 @@ impl AudioClipStore {
                 name: clip.name.clone(),
                 source: clip.source.clone(),
                 scene: clip.slot,
-                tied_scenes: Some(Vec::new()),
+                tied_scenes: Vec::new(),
                 start_frame: clip.start_frame,
                 loop_start: clip.loop_start,
                 loop_end: clip.loop_end,
