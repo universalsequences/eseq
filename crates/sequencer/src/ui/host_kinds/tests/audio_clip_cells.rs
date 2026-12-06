@@ -151,3 +151,65 @@ fn the_step_grid_leaves_out_audio_tracks() {
     assert!(keys.contains(&"track-step-grid-0".to_string()), "the note track's row");
     assert!(!keys.contains(&format!("track-step-grid-{t}")), "no row for the audio track");
 }
+
+/// A clip launched by hand is what the scene playing then plays on that
+/// track from now on, wherever the clip sits; other scenes keep their own
+/// rows' clips.
+#[test]
+fn a_clip_launched_in_a_scene_is_what_that_scene_plays_next_time() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(dir.path(), "loop.wav", 48_000);
+    let t = h.app.add_audio_track().unwrap();
+    while h.app.state.scene_count() < 3 {
+        h.app.state.with_scenes_mut(|scenes| scenes.new_scene());
+    }
+    h.sync();
+    let a = num(h.clips_eval(&format!(
+        r#"(audio-clip-create {t} "{wav}" :name "A" :scene 0)"#
+    ))) as u64;
+    let b = num(h.clips_eval(&format!(
+        r#"(audio-clip-create {t} "{wav}" :name "B" :scene 1)"#
+    ))) as u64;
+    let scene = |h: &mut Harness, idx: usize| {
+        let mut payload = HashMap::new();
+        payload.insert(
+            "idx".to_string(),
+            Rc::new(RefCell::new(Value::Number(idx as f64))),
+        );
+        h.command("switch-pattern", Value::Map(payload));
+        h.sync();
+    };
+    let launch = |h: &mut Harness, clip: u64| {
+        let mut payload = HashMap::new();
+        payload.insert(
+            "track".to_string(),
+            Rc::new(RefCell::new(Value::Number(t as f64))),
+        );
+        payload.insert(
+            "pattern-id".to_string(),
+            Rc::new(RefCell::new(Value::Number(clip as f64))),
+        );
+        h.command("launch-track-pattern", Value::Map(payload));
+        h.sync();
+    };
+    let playing = |h: &Harness| h.launch_now(t).map(|(_, clip)| clip);
+
+    scene(&mut h, 0);
+    assert_eq!(h.app.state.current_scene_index(), 0);
+    assert_eq!(playing(&h), Some(a), "scene 1 plays its row's clip");
+    // B, launched by hand in scene 1, is scene 1's clip from now on.
+    launch(&mut h, b);
+    scene(&mut h, 2);
+    assert_eq!(playing(&h), Some(0), "scene 3 has no clip: the track stops");
+    scene(&mut h, 0);
+    assert_eq!(playing(&h), Some(b), "scene 1 remembers B");
+    scene(&mut h, 1);
+    assert_eq!(playing(&h), Some(b), "scene 2 still plays its own row's B");
+    // A launched in scene 2 ties scene 2 to A; scene 1 keeps B.
+    launch(&mut h, a);
+    scene(&mut h, 0);
+    assert_eq!(playing(&h), Some(b));
+    scene(&mut h, 1);
+    assert_eq!(playing(&h), Some(a));
+}

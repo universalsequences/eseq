@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use super::{RegionWarp, TrackId, WarpMode};
+use super::{RegionWarp, SceneId, TrackId, WarpMode};
 
 /// A clip's identity, unique in the project and never reused.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -28,6 +28,10 @@ pub struct AudioClip {
     /// The slot row the clip sits in (a scene launch of scene N plays row
     /// N; rows past the last scene are slots too); `None`: unplaced.
     pub slot: Option<usize>,
+    /// Scenes that play this clip on its track though it sits in another
+    /// row: launching a clip ties it to the scene playing then. A scene
+    /// appears on at most one clip of a track.
+    pub scenes: Vec<SceneId>,
     /// Source frame a launch plays from.
     pub start_frame: u64,
     /// The loop region `[loop_start, loop_end)` in source frames; a
@@ -49,6 +53,7 @@ impl AudioClip {
             name: String::new(),
             source: source.into(),
             slot: None,
+            scenes: Vec::new(),
             start_frame: 0,
             loop_start: 0,
             loop_end: 0,
@@ -72,6 +77,9 @@ pub struct ProjectAudioClip {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<usize>,
+    /// [`AudioClip::scenes`] as scene rows (scene ids are not saved).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tied_scenes: Vec<usize>,
     #[serde(default)]
     pub start_frame: u64,
     #[serde(default)]
@@ -126,6 +134,51 @@ impl AudioClipStore {
     /// The first clip of `track` playing `source`.
     pub fn find_by_source(&self, track: TrackId, source: &str) -> Option<&AudioClip> {
         self.clips(track).iter().find(|clip| clip.source == source)
+    }
+
+    /// The clip scene `scene` (in row `row`) plays on `track`: the clip
+    /// tied to it, else the first in its row.
+    pub fn clip_for_scene(
+        &self,
+        track: TrackId,
+        scene: Option<SceneId>,
+        row: usize,
+    ) -> Option<AudioClipId> {
+        let clips = self.clips(track);
+        scene
+            .and_then(|scene| clips.iter().find(|clip| clip.scenes.contains(&scene)))
+            .or_else(|| clips.iter().find(|clip| clip.slot == Some(row)))
+            .map(|clip| clip.id)
+    }
+
+    /// Scene `scene` plays clip `id` on `track` from now on, wherever the
+    /// clip sits (its own row's clip included, so the tie survives the
+    /// scene moving): any other clip of the track lets go of it. False when
+    /// nothing changed.
+    pub fn tie_to_scene(&mut self, track: TrackId, id: AudioClipId, scene: SceneId) -> bool {
+        let Some(lane) = self.clips.get_mut(&track) else {
+            return false;
+        };
+        if !lane.iter().any(|clip| clip.id == id) {
+            return false;
+        }
+        let mut changed = false;
+        for clip in lane.iter_mut() {
+            let tied = clip.scenes.contains(&scene);
+            let wanted = clip.id == id;
+            if tied != wanted {
+                if wanted {
+                    clip.scenes.push(scene);
+                } else {
+                    clip.scenes.retain(|s| *s != scene);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision += 1;
+        }
+        changed
     }
 
     /// The ids of `track`'s clips in slot row `slot`.
@@ -193,6 +246,7 @@ impl AudioClipStore {
                 name: clip.name.clone(),
                 source: clip.source.clone(),
                 scene: clip.slot,
+                tied_scenes: Vec::new(),
                 start_frame: clip.start_frame,
                 loop_start: clip.loop_start,
                 loop_end: clip.loop_end,
@@ -214,6 +268,7 @@ impl AudioClipStore {
                 name: saved.name,
                 source: saved.source,
                 slot: saved.scene,
+                scenes: Vec::new(),
                 start_frame: saved.start_frame,
                 loop_start: saved.loop_start,
                 loop_end: saved.loop_end,

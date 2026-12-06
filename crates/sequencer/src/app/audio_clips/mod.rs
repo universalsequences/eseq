@@ -13,7 +13,7 @@ use crate::analysis::AnalysisEntry;
 use crate::instruments::warp_map::markers_key;
 use crate::audio_track::{AudioSessionPlayback, ClipIndexEntry, SessionLaunch, SessionSource, SessionWarp, SourcePcm};
 use crate::quantized_launch::LaunchQuantize;
-use crate::sequencer::{AudioClip, AudioClipId, AudioClipStore, ProjectAudioClip, RegionWarp, TrackId, WarpMode};
+use crate::sequencer::{AudioClip, AudioClipId, AudioClipStore, ProjectAudioClip, RegionWarp, SceneId, TrackId, WarpMode};
 
 use super::App;
 
@@ -473,7 +473,7 @@ impl App {
     /// `clip`'s settings as a new clip of `track_id` in `slot`, selected.
     fn insert_clip_copy(&mut self, track_id: TrackId, clip: AudioClip, slot: Option<usize>) -> Result<AudioClipId, String> {
         let id = AudioClipId(self.board().next_clip_id());
-        self.audio_clips.store.insert(track_id, AudioClip { id, slot, ..clip });
+        self.audio_clips.store.insert(track_id, AudioClip { id, slot, scenes: Vec::new(), ..clip });
         self.audio_clip_set_selection(Some((track_id, id)));
         self.audio_clips.view_revision += 1;
         Ok(id)
@@ -590,13 +590,16 @@ impl App {
                 stop.push(to);
             }
             for other in occupants {
+                // A clip changing track leaves its scene ties behind.
                 if let Some(mut clip) = self.audio_clips.store.delete(to_id, other) {
                     clip.slot = old_slot;
+                    clip.scenes.clear();
                     self.audio_clips.store.insert(from_id, clip);
                 }
             }
             if let Some(mut moved) = self.audio_clips.store.delete(from_id, id) {
                 moved.slot = slot;
+                moved.scenes.clear();
                 self.audio_clips.store.insert(to_id, moved);
             }
         }
@@ -888,18 +891,58 @@ impl App {
         }
     }
 
-    /// The clips of the tracks that exist, for the project file.
+    /// The clips of the tracks that exist, for the project file; scene ties
+    /// as scene rows.
     pub(crate) fn saved_audio_clips(&self) -> Vec<ProjectAudioClip> {
         let live: Vec<TrackId> = (0..self.tracks.len()).filter_map(|t| self.audio_clip_track_id(t)).collect();
         let mut store = self.audio_clips.store.clone();
         store.retain_tracks(|track| live.contains(&track));
-        store.to_project()
+        let mut saved = store.to_project();
+        self.state.with_project_scenes(|all| {
+            for clip in &mut saved {
+                let Some(stored) = store.get(clip.track, clip.id).filter(|stored| !stored.scenes.is_empty()) else {
+                    continue;
+                };
+                clip.tied_scenes = stored.scenes.iter().filter_map(|scene| all.scene_index(*scene)).collect();
+            }
+        });
+        saved
+    }
+
+    /// Launching clip `id` on `track` ties it to the scene playing now, so
+    /// that scene plays it when launched again (docs/audio-session-clips-spec.md).
+    pub fn audio_clip_tie_to_current_scene(&mut self, track: usize, id: AudioClipId) -> Result<(), String> {
+        let track_id = self.require_clip_track(track)?;
+        let Some(scene) = self.state.current_scene_id() else {
+            return Ok(());
+        };
+        if self.audio_clips.store.tie_to_scene(track_id, id, scene) {
+            self.audio_clips.view_revision += 1;
+        }
+        Ok(())
+    }
+
+    /// The clip a launch of scene `row` plays on `track` (tied, else its
+    /// row's); `scene` is that row's id, resolved once per launch.
+    pub fn audio_clip_for_scene(&self, track: usize, row: usize, scene: Option<SceneId>) -> Option<AudioClipId> {
+        let track_id = self.audio_clip_track_id(track)?;
+        self.audio_clips.store.clip_for_scene(track_id, scene, row)
     }
 
     /// Replace the clips with a loaded project's (none: a new project's).
     /// Launches of the old project are forgotten.
     pub(crate) fn load_audio_clips(&mut self, saved: Vec<ProjectAudioClip>) {
-        let store = AudioClipStore::from_project(saved);
+        let ties: Vec<(TrackId, AudioClipId, Vec<usize>)> = saved
+            .iter()
+            .filter(|clip| !clip.tied_scenes.is_empty())
+            .map(|clip| (clip.track, clip.id, clip.tied_scenes.clone()))
+            .collect();
+        let mut store = AudioClipStore::from_project(saved);
+        for (track, id, rows) in ties {
+            let scenes: Vec<_> =
+                self.state.with_project_scenes(|all| rows.into_iter().filter_map(|row| all.scene_id(row)).collect());
+            store.edit(track, id, |clip| clip.scenes = scenes);
+        }
         if let Some(max) = store.max_id() {
             self.board().reserve_clip_ids_through(max.0);
         }

@@ -36,6 +36,73 @@ fn audio_clips_survive_save_and_load_with_their_slot_row() {
     assert_eq!(store.get(id, loose).map(|c| c.slot), Some(None));
 }
 
+fn for_scene(
+    app: &crate::app::App,
+    track: usize,
+    row: usize,
+) -> Option<crate::sequencer::AudioClipId> {
+    app.audio_clip_for_scene(
+        track,
+        row,
+        app.state.with_project_scenes(|scenes| scenes.scene_id(row)),
+    )
+}
+
+/// A clip's scene ties save as scene rows and load back as ties, so the
+/// scene plays the same clip after a reload.
+#[test]
+fn scene_ties_survive_save_and_load() {
+    let (mut rig, track) = audio_rig();
+    let app = rig.app();
+    while app.state.scene_count() < 2 {
+        app.state.with_scenes_mut(|scenes| scenes.new_scene());
+    }
+    let id = app.audio_clip_track_id(track).unwrap();
+    let a = app.audio_clips.store.create(id, |clip| AudioClip {
+        slot: Some(0),
+        ..AudioClip::new(clip, "/tmp/a.wav")
+    });
+    let b = app.audio_clips.store.create(id, |clip| AudioClip {
+        slot: Some(1),
+        ..AudioClip::new(clip, "/tmp/b.wav")
+    });
+    // Scene 1 (row 0) is current: B launched there is its clip now.
+    app.audio_clip_tie_to_current_scene(track, b).unwrap();
+    assert_eq!(
+        (for_scene(app, track, 0), for_scene(app, track, 1)),
+        (Some(b), Some(b))
+    );
+    let project = app.capture_project("ties").unwrap();
+    let tied = |clip| {
+        project
+            .audio_clips
+            .iter()
+            .find(|c| c.id == clip)
+            .unwrap()
+            .tied_scenes
+            .clone()
+    };
+    assert_eq!((tied(a), tied(b)), (vec![], vec![0]));
+
+    rig.reload("ties", project);
+    let app = rig.app();
+    assert_eq!(
+        (for_scene(app, track, 0), for_scene(app, track, 1)),
+        (Some(b), Some(b))
+    );
+    // Re-launching A in scene 1 takes the scene back for its own row's clip.
+    app.audio_clip_tie_to_current_scene(track, a).unwrap();
+    assert_eq!(for_scene(app, track, 0), Some(a));
+    let id = app.audio_clip_track_id(track).unwrap();
+    let ties: Vec<usize> = app
+        .audio_clip_store()
+        .clips(id)
+        .iter()
+        .map(|c| c.scenes.len())
+        .collect();
+    assert_eq!(ties, vec![1, 0], "A holds the tie, B let go");
+}
+
 /// The slot rows of `track`'s clips, by clip name.
 fn rows(app: &crate::app::App, track: usize) -> Vec<(String, Option<usize>)> {
     let id = app.audio_clip_track_id(track).unwrap();

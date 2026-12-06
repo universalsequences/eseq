@@ -339,15 +339,23 @@ pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::Ap
         }
         // A scene launch selects nothing (Ableton): the clip selected stays.
         let selection = app.audio_clip_selection();
+        let scene_id = app
+            .state
+            .with_project_scenes(|scenes| scenes.scene_id(scene));
         for track in 0..app.tracks.len() {
             let Some(stable) = app.audio_clip_track_id(track) else {
                 continue;
             };
             let clips = app.audio_clip_store().clips(stable);
-            if clips.iter().all(|clip| clip.slot.is_none()) {
+            // A track with nothing for this scene (no clip in a row, none
+            // tied to it) is left alone.
+            let tied =
+                |clip: &AudioClip| scene_id.is_some_and(|scene| clip.scenes.contains(&scene));
+            if clips.iter().all(|clip| clip.slot.is_none() && !tied(clip)) {
                 continue;
             }
-            let clip = app.audio_clip_store().ids_in_slot(stable, scene).first().copied();
+            // The clip last launched in this scene, else the one in its row.
+            let clip = app.audio_clip_for_scene(track, scene, scene_id);
             if let Err(error) = app.audio_clip_launch(track, clip, options()) {
                 editor.handle_host_event(HostEvent::Status(format!("audio clip: {error}")));
             }
@@ -367,7 +375,17 @@ pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::Ap
                     ("set-scene-cell", Some(scene)) => place_clip(app, track, clip, scene),
                     _ => Ok(()),
                 };
-                placed.and_then(|()| app.audio_clip_launch(track, Some(clip), options()).map(|_| ()))
+                placed
+                    .and_then(|()| {
+                        app.audio_clip_launch(track, Some(clip), options())
+                            .map(|_| ())
+                    })
+                    // A clip launched by hand is what the current scene plays
+                    // on this track from now on.
+                    .and_then(|()| match name {
+                        "launch-track-pattern" => app.audio_clip_tie_to_current_scene(track, clip),
+                        _ => Ok(()),
+                    })
             }
             None => Err("missing clip id".to_string()),
         },
