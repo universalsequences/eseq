@@ -567,3 +567,65 @@ fn warp_markers_set_from_lisp_bend_the_clip_views_ruler_and_fields() {
     assert!(h.app.audio_clip_store().get(stable, AudioClipId(id as u64)).unwrap().warp.markers.is_empty());
     assert_eq!(num(h.eval(&format!("(eseq.audio-clip/clip-sixteenths {c} 2.75)"))), 22.0, "back to 120 BPM");
 }
+
+#[test]
+fn the_clip_views_strip_adds_drags_and_deletes_warp_markers() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    // 4 s at 48 kHz: two bars at 120 BPM.
+    let wav = write_wav(dir.path(), "two-bars.wav", 192_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    h.show_all();
+    let id = num(h.eval(&format!(r#"(audio-clip-create {t} "{wav}" :name "Loop")"#)));
+    h.eval(&format!("(audio-clip-set! {t} {id} :sample-bpm 120 :warp :beats :anchor 0)"));
+    h.eval(&format!("(audio-clip-select! {t} {id})"));
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (track {t}))"));
+    h.eval(&format!("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track {t})"));
+    h.clip_view_settle(&wav);
+    let stable = h.app.audio_clip_track_id(t).unwrap();
+    let markers = |h: &Harness| -> Vec<(f64, f64)> {
+        let clip = h.app.audio_clip_store().get(stable, AudioClipId(id as u64)).unwrap().clone();
+        clip.warp.markers.iter().map(|m| (m.frame, m.beat)).collect()
+    };
+    let act = |h: &mut Harness, event: &str| {
+        h.eval(&format!(
+            "(eseq.audio-clip/waveform-action (eseq.audio-clip/shown-markers (eseq.audio-clip/session-clip (eseq.kinds/track {t}))) {event})"
+        ));
+        h.clip_view_settle(&wav);
+    };
+    // The strip is the warp marker strip: the waveform gets the (empty)
+    // marker list.
+    let wave_prop = |h: &Harness, key: &str| {
+        h.clip_view_widgets()
+            .into_iter()
+            .find(|widget| widget.get("key") == Some(&Value::String("audio-clip-waveform".into())))
+            .expect("the waveform")
+            .get(key)
+            .cloned()
+    };
+    assert_eq!(wave_prop(&h, "warp-markers"), Some(Value::List(Vec::new())));
+    // The first marker (beat 4, at 2 s) brings one at 1.1.1 on the anchor.
+    act(&mut h, "(dict :type :add-warp-marker :time 2.0 :beat 4)");
+    assert_eq!(markers(&h), vec![(0.0, 0.0), (96_000.0, 4.0)]);
+    // A drag previews without writing, and the release writes once.
+    act(&mut h, "(dict :type :move-warp-marker :index 1 :beat 3)");
+    assert_eq!(markers(&h), vec![(0.0, 0.0), (96_000.0, 4.0)], "the drag only previews");
+    let Some(Value::List(shown)) = wave_prop(&h, "warp-markers") else { panic!("shown markers") };
+    let Value::List(moved) = shown[1].borrow().clone() else { panic!("marker") };
+    assert_eq!((moved[0].borrow().clone(), moved[1].borrow().clone()), (Value::Number(2.0), Value::Number(3.0)));
+    act(&mut h, "(dict :type :end-warp-marker-drag)");
+    assert_eq!(markers(&h), vec![(0.0, 0.0), (96_000.0, 3.0)]);
+    // A drag past a neighbour stops short of it.
+    act(&mut h, "(dict :type :move-warp-marker :index 1 :beat -2)");
+    act(&mut h, "(dict :type :end-warp-marker-drag)");
+    assert_eq!(markers(&h)[1].1, 1.0 / 128.0);
+    // Sliding moves the audio under a fixed beat.
+    act(&mut h, "(dict :type :move-warp-marker :index 1 :source 1.5)");
+    act(&mut h, "(dict :type :end-warp-marker-drag)");
+    assert_eq!(markers(&h)[1], (72_000.0, 1.0 / 128.0));
+    // Deleting leaves the 1.1.1 marker.
+    act(&mut h, "(dict :type :delete-warp-marker :index 1)");
+    assert_eq!(markers(&h), vec![(0.0, 0.0)]);
+}

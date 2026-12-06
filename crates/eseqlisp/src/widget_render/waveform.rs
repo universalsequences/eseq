@@ -36,6 +36,10 @@ const MARKER_BAR_HANDLE_WIDTH: f32 = 0.9;
 /// Height of the transient strip `:transients` reserves under the ruler (and
 /// the bar strip), where each onset is a small downward triangle.
 const TRANSIENT_STRIP_HEIGHT: f32 = 0.45;
+/// The strip's height once it also holds warp marker handles.
+const WARP_STRIP_HEIGHT: f32 = 0.95;
+/// Half a warp marker handle's width, in columns (also its grab reach).
+const WARP_HANDLE_HALF_WIDTH: f32 = 0.6;
 /// Transient ticks closer than this (cells) to the last one drawn are
 /// skipped, so a zoomed-out stem stays a row of ticks, not a smear.
 const TRANSIENT_MIN_SPACING: f32 = 0.4;
@@ -168,6 +172,11 @@ struct WaveformView {
     /// markers (Ableton's warped clip view). Every other time field here
     /// is axis time; [`Self::source_action`] maps actions back.
     warp: Vec<(f64, f64)>,
+    /// `:warp-markers` given at all (on a tempo ruler): the transient strip
+    /// grows and holds a handle per marker at these axis times, editable.
+    warp_handles: Option<Vec<f64>>,
+    /// `:selected-warp-marker`: the handle Delete removes.
+    selected_warp_marker: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -179,6 +188,11 @@ enum HitRegion {
     /// slides the whole selection.
     SelectionBar,
     SliceMarker { index: usize, time: f64 },
+    /// A warp marker's handle in the transient strip.
+    WarpMarker { index: usize },
+    /// The transient strip away from any handle (where a double-click adds
+    /// a warp marker).
+    WarpStrip { time: f64 },
     Content { time: f64 },
 }
 
@@ -216,7 +230,13 @@ whose :type is :set-cursor (:time), :set-selection (:start :end), :clear-selecti
 :seconds), or a beat grid (dict :mode :tempo :bpm b :origin t) with bar 1 at \
 t seconds. :grid-subdivide N draws the grid N times finer (a tempo grid stops at \
 sixteenths), and :snap-to-grid true lands drags, clicks and marker moves on the drawn \
-grid. :warp-markers ((seconds beat) ...), two or more with a tempo ruler, make the \
+grid. :warp-markers ((seconds beat) ...) with a tempo ruler draws a yellow handle per \
+marker in the transient strip: a double-click there adds one (:add-warp-marker :time \
+:beat, on a nearby transient) or deletes one (:delete-warp-marker :index, also Alt-click \
+or Delete with :selected-warp-marker), a click selects (:select-warp-marker), a drag \
+moves its beat (:move-warp-marker :index :beat, snapped unless Cmd; Shift slides the \
+audio instead with :source seconds) and the release sends :end-warp-marker-drag. Two or \
+more markers make the \
 axis the clip's beats (Ableton's warped clip view): the grid stays even and the audio \
 is drawn stretched between the markers. Then :view-start/:view-duration and the \
 :scroll-view/:zoom-view times are beat-axis seconds (source 0 at 0, a beat per ruler \
@@ -233,7 +253,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
             "zoom-max-duration", "selection-start", "selection-end", "marker-selection", "marker-style", "range-start",
             "range-end", "playhead-beat", "playhead-map",
             "active-marker", "playhead-time", "cursor-time", "slices", "slice-active",
-            "active-slice", "slice-select", "transients", "warp-markers", "grid-subdivide", "snap-to-grid", "header-height", "sidebar-width", "time-ruler",
+            "active-slice", "slice-select", "transients", "warp-markers", "selected-warp-marker", "grid-subdivide", "snap-to-grid", "header-height", "sidebar-width", "time-ruler",
             "ruler-font-size", "ruler-color", "ruler-bg", "grid-major-color",
             "grid-minor-color", "bg", "background-color", "waveform-color",
             "inactive-waveform-color", "marker-color", "active-marker-color",
@@ -516,7 +536,12 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
         let local_row = super::scroll::event_content_row(local_row);
         let view = WaveformView::from_props(&node.props, node.rect);
         match view.hit_test(local_col, local_row) {
-            Some(HitRegion::StartMarker | HitRegion::EndMarker | HitRegion::SliceMarker { .. }) => {
+            Some(
+                HitRegion::StartMarker
+                | HitRegion::EndMarker
+                | HitRegion::SliceMarker { .. }
+                | HitRegion::WarpMarker { .. },
+            ) => {
                 super::WidgetCursor::EwResize
             }
             _ => super::WidgetCursor::Default,
@@ -557,6 +582,36 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
 
     fn captures_drag(&self) -> bool {
         true
+    }
+
+    /// In the warp marker strip: a double-click adds a marker (on a nearby
+    /// transient, at the beat the warp puts it on, so nothing moves) or, on
+    /// a handle, deletes it (Ableton).
+    fn double_click_event(
+        &self,
+        node: &LayoutNode,
+        local_col: f32,
+        local_row: f32,
+        _modifiers: KeyModifiers,
+    ) -> Option<WidgetEvent> {
+        let local_row = super::scroll::event_content_row(local_row);
+        let view = WaveformView::from_props(&node.props, node.rect);
+        let action = match view.hit_test(local_col, local_row)? {
+            HitRegion::WarpMarker { index } => action_map(vec![
+                ("type", keyword(":delete-warp-marker")),
+                ("index", Value::Number(index as f64)),
+            ]),
+            HitRegion::WarpStrip { .. } => {
+                let axis = view.warp_insert_time(local_col);
+                action_map(vec![
+                    ("type", keyword(":add-warp-marker")),
+                    ("time", Value::Number(axis)),
+                    ("beat", Value::Number(view.beat_at_axis(axis)?)),
+                ])
+            }
+            _ => return None,
+        };
+        Some(WidgetEvent::Custom(view.source_action(action)))
     }
 
     fn key_event(&self, node: &LayoutNode, key: WidgetKeyEvent) -> Option<WidgetEvent> {
@@ -702,7 +757,9 @@ fn push_transient_ticks(
     };
     let mut color = waveform_color(props);
     color.a *= 0.55;
-    let half = strip.height * 0.4;
+    // A fixed size at the strip's foot, under any warp marker handles.
+    let tick = TRANSIENT_STRIP_HEIGHT.min(strip.height);
+    let half = tick * 0.4;
     let mut last_x = f32::NEG_INFINITY;
     for &time in transients {
         if !time.is_finite() || !view.time_visible(time) {
@@ -713,10 +770,51 @@ fn push_transient_ticks(
             continue;
         }
         last_x = x;
-        let top = strip.row + strip.height * 0.15;
+        let top = strip.row + strip.height - tick * 0.85;
         primitives.push(GpuPrimitive::Triangle(GpuTrianglePrimitive {
-            points: [[x - half, top], [x + half, top], [x, top + strip.height * 0.7]],
+            points: [[x - half, top], [x + half, top], [x, top + tick * 0.7]],
             color,
+        }));
+    }
+}
+
+/// Warp marker handles: Ableton's yellow pentagons in the strip, with a
+/// thin line down through the body; the selected one lighter.
+fn push_warp_handles(primitives: &mut Vec<GpuPrimitive>, view: &WaveformView, strip: Rect, body: Rect) {
+    let Some(handles) = view.warp_handles.as_ref() else {
+        return;
+    };
+    let yellow = crate::backend::Color::rgba(0.96, 0.70, 0.22, 1.0);
+    let selected = crate::backend::Color::rgba(1.0, 0.86, 0.52, 1.0);
+    let height = strip.height * 0.82;
+    let top = strip.row + strip.height * 0.06;
+    let shoulder = top + height * 0.62;
+    let half = WARP_HANDLE_HALF_WIDTH * 0.75;
+    for (index, &axis) in handles.iter().enumerate() {
+        if !view.time_visible(axis) {
+            continue;
+        }
+        let x = view.x_for_time(axis);
+        let color = if view.selected_warp_marker == Some(index) { selected } else { yellow };
+        primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+            x: x - half,
+            y: top,
+            width: half * 2.0,
+            height: shoulder - top,
+            color,
+        }));
+        primitives.push(GpuPrimitive::Triangle(GpuTrianglePrimitive {
+            points: [[x - half, shoulder], [x + half, shoulder], [x, top + height]],
+            color,
+        }));
+        let mut line = color;
+        line.a *= 0.55;
+        primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+            x: x - MARKER_LINE_WIDTH / 2.0,
+            y: top + height,
+            width: MARKER_LINE_WIDTH,
+            height: (body.row + body.height - top - height).max(0.0),
+            color: line,
         }));
     }
 }
@@ -974,6 +1072,7 @@ fn build_primitives(node: &LayoutNode) -> Vec<GpuPrimitive> {
     }
     if let Some(strip) = view.transient_strip() {
         push_transient_ticks(&mut primitives, &view, &node.props, strip);
+        push_warp_handles(&mut primitives, &view, strip, waveform_rect);
     }
     if view.bar_markers {
         push_bar_mode_lines(&mut primitives, &view, &node.props, waveform_rect);
@@ -1171,28 +1270,38 @@ impl WaveformView {
             gain: (get_num(props, "gain", 1.0) as f32).max(0.0),
             buffer: props.get("buffer").and_then(parse_waveform_buffer),
             warp: Vec::new(),
+            warp_handles: None,
+            selected_warp_marker: props
+                .get("selected-warp-marker")
+                .and_then(as_number)
+                .filter(|index| *index >= 0.0)
+                .map(|index| index.round() as usize),
         };
         view.apply_warp(props);
+        // Warped, source 0 can sit left of axis 0; the view may reach it.
+        view.view_start = get_num(props, "view-start", 0.0).max(view.to_axis(0.0).min(0.0));
         view
     }
 
-    /// `:warp-markers ((seconds beat) ...)` on a tempo ruler: the axis
-    /// becomes the clip's beats at the ruler's beat length, with source
-    /// second 0 at axis 0 (the ruler's origin moves to beat 0's place),
-    /// and every source time the props gave moves onto it. Fewer than two
-    /// markers leave the axis in source seconds.
+    /// `:warp-markers ((seconds beat) ...)` on a tempo ruler: handles for
+    /// each, and with two or more the axis becomes the clip's beats, beat b
+    /// at the ruler's `origin + b * beat` (so the grid stays put however the
+    /// markers move), with every source time the props gave moved onto it.
+    /// With fewer the axis stays source seconds (the caller's origin is then
+    /// already the line through the one marker).
     fn apply_warp(&mut self, props: &HashMap<String, Value>) {
-        let Some(TimeRuler { mode: TimeRulerMode::Tempo { origin, beat, .. } }) = self.time_ruler.as_mut() else {
+        let Some((origin, beat_len)) = self.beat_grid() else {
             return;
         };
-        let markers = props.get("warp-markers").map(parse_rising_pairs).unwrap_or_default();
-        if markers.len() < 2 || *beat <= 0.0 {
+        let Some(markers) = props.get("warp-markers").filter(|value| matches!(value, Value::List(_))) else {
+            return;
+        };
+        let markers = parse_rising_pairs(markers);
+        self.warp_handles = Some(markers.iter().map(|&(_, beat)| origin + beat * beat_len).collect());
+        if markers.len() < 2 {
             return;
         }
-        let beat_len = *beat;
-        let first_beat = piecewise(&markers, 0.0, false);
-        *origin = -first_beat * beat_len;
-        self.warp = markers.iter().map(|&(seconds, beat)| (seconds, (beat - first_beat) * beat_len)).collect();
+        self.warp = markers.iter().map(|&(seconds, beat)| (seconds, origin + beat * beat_len)).collect();
         for time in [
             &mut self.playhead_time,
             &mut self.cursor_time,
@@ -1206,6 +1315,35 @@ impl WaveformView {
         for time in self.slices.iter_mut().chain(self.transients.iter_mut().flatten()) {
             *time = piecewise(&self.warp, *time, false);
         }
+    }
+
+    /// A tempo ruler's beat 0 on the axis and its beat length.
+    fn beat_grid(&self) -> Option<(f64, f64)> {
+        match self.time_ruler.as_ref()?.mode {
+            TimeRulerMode::Tempo { origin, beat, .. } if beat > 0.0 => Some((origin, beat)),
+            _ => None,
+        }
+    }
+
+    /// The clip beat at axis time `axis` (a tempo ruler's).
+    fn beat_at_axis(&self, axis: f64) -> Option<f64> {
+        self.beat_grid().map(|(origin, beat)| (axis - origin) / beat)
+    }
+
+    /// The warp handle under column `local_col`, the nearest when two
+    /// overlap.
+    fn warp_handle_at(&self, local_col: f32) -> Option<usize> {
+        let handles = self.warp_handles.as_ref()?.iter().copied().enumerate();
+        let visible = handles.filter(|(_, axis)| self.time_visible(*axis));
+        self.nearest_time(visible, local_col, WARP_HANDLE_HALF_WIDTH).map(|(index, _)| index)
+    }
+
+    /// Where a double-click at column `local_col` puts a new warp marker:
+    /// on a transient within a handle's reach, else under the pointer.
+    fn warp_insert_time(&self, local_col: f32) -> f64 {
+        let transients = self.transients.iter().flatten().copied().enumerate();
+        self.nearest_time(transients, local_col, WARP_HANDLE_HALF_WIDTH)
+            .map_or_else(|| self.time_at_col(local_col), |(_, time)| time)
     }
 
     /// Source second `seconds` on the axis (the same unless warped).
@@ -1513,7 +1651,8 @@ impl WaveformView {
             row,
             col: content.col,
             width: content.width,
-            height: TRANSIENT_STRIP_HEIGHT.min((content.row + content.height - row).max(0.0)),
+            height: if self.warp_handles.is_some() { WARP_STRIP_HEIGHT } else { TRANSIENT_STRIP_HEIGHT }
+                .min((content.row + content.height - row).max(0.0)),
         })
     }
 
@@ -1567,12 +1706,20 @@ impl WaveformView {
         {
             return Some(HitRegion::SliceMarker { index, time });
         }
-        // The transient strip acts like the body (warp markers claim it later).
+        // With warp markers the transient strip is theirs; else it acts like
+        // the body.
         if let Some(strip) = self.transient_strip()
             && local_row >= strip.row
             && local_row < waveform.row
         {
-            return Some(HitRegion::Content { time: self.time_at_col(local_col) });
+            let time = self.time_at_col(local_col);
+            if self.warp_handles.is_none() {
+                return Some(HitRegion::Content { time });
+            }
+            return Some(match self.warp_handle_at(local_col) {
+                Some(index) => HitRegion::WarpMarker { index },
+                None => HitRegion::WarpStrip { time },
+            });
         }
         if local_row < waveform.row || local_row >= waveform.row + waveform.height {
             return None;
@@ -1592,10 +1739,21 @@ impl WaveformView {
 
     fn slice_marker_hit_test(&self, local_col: f32) -> Option<(usize, f64)> {
         let lod = self.slice_lod();
-        self.drawn_slices(&lod)
+        self.nearest_time(self.drawn_slices(&lod), local_col, MARKER_LINE_SLOP_PX)
+    }
+
+    /// Of `(index, axis time)` items, the one drawn nearest column
+    /// `local_col` within `reach` columns.
+    fn nearest_time(
+        &self,
+        times: impl Iterator<Item = (usize, f64)>,
+        local_col: f32,
+        reach: f32,
+    ) -> Option<(usize, f64)> {
+        times
             .filter_map(|(index, time)| {
                 let distance = (local_col - self.x_for_time(time)).abs();
-                (distance <= MARKER_LINE_SLOP_PX).then_some((index, time, distance))
+                (distance <= reach).then_some((index, time, distance))
             })
             .min_by(|a, b| a.2.total_cmp(&b.2))
             .map(|(index, time, _)| (index, time))
@@ -1709,6 +1867,30 @@ impl WaveformView {
                     ("length", Value::Number(end - start)),
                 ]))
             }
+            // A drag moves the marker's beat (snapped unless Cmd is held);
+            // Shift-drag slides the audio under it instead.
+            HitRegion::WarpMarker { index } if !modifiers.contains(KeyModifiers::ALT) => {
+                let axis = *self.warp_handles.as_ref()?.get(index)?;
+                let press = self.time_at_col(local_col);
+                let beat = self.beat_at_axis(axis)?;
+                // Source seconds per axis second around the marker at the
+                // press: a slide moves the audio by the pointer's travel.
+                let reach = self.view_duration * 1e-3;
+                let slope = (self.to_source(axis + reach) - self.to_source(axis - reach)) / (2.0 * reach);
+                Some(map_value(vec![
+                    ("kind", keyword(":drag-warp-marker")),
+                    ("index", Value::Number(index as f64)),
+                    ("press", Value::Number(press)),
+                    ("source", Value::Number(self.to_source(axis))),
+                    ("slope", Value::Number(slope)),
+                    ("beat", Value::Number(beat)),
+                    // Sliding needs a warped axis (two or more markers):
+                    // under a lone marker the axis is the audio itself.
+                    ("slide", Value::Bool(modifiers.contains(KeyModifiers::SHIFT) && !self.warp.is_empty())),
+                    ("free", Value::Bool(modifiers.contains(KeyModifiers::SUPER))),
+                ]))
+            }
+            HitRegion::WarpMarker { .. } | HitRegion::WarpStrip { .. } => None,
             HitRegion::SliceMarker { index, time } => Some(map_value(vec![
                 ("kind", keyword(":drag-slice")),
                 ("index", Value::Number(index as f64)),
@@ -1775,6 +1957,19 @@ impl WaveformView {
             HitRegion::SelectionBar => Some(action_map(vec![
                 ("type", keyword(":begin-marker-drag")),
                 ("marker", keyword(":window")),
+            ])),
+            // Alt-click (or right-click) deletes a marker; a click selects it.
+            HitRegion::WarpMarker { index } if modifiers.contains(KeyModifiers::ALT) => Some(action_map(vec![
+                ("type", keyword(":delete-warp-marker")),
+                ("index", Value::Number(index as f64)),
+            ])),
+            HitRegion::WarpMarker { index } => Some(action_map(vec![
+                ("type", keyword(":select-warp-marker")),
+                ("index", Value::Number(index as f64)),
+            ])),
+            HitRegion::WarpStrip { .. } => Some(action_map(vec![
+                ("type", keyword(":select-warp-marker")),
+                ("index", Value::Number(-1.0)),
             ])),
             HitRegion::SliceMarker { index, time } if modifiers.contains(KeyModifiers::ALT) => {
                 Some(action_map(vec![
@@ -1858,6 +2053,39 @@ impl WaveformView {
                 ("type", keyword(":set-cursor")),
                 ("time", Value::Number(self.snapped_time_at_col(local_col))),
             ])),
+            Some(Value::Keyword(kind)) if kind == "drag-warp-marker" => {
+                let index = as_number(gesture.get("index")?)?;
+                let press = as_number(gesture.get("press")?)?;
+                let travel = self.time_at_col(local_col) - press;
+                if matches!(gesture.get("slide"), Some(Value::Bool(true))) {
+                    // The audio slides under the marker with the pointer:
+                    // dragging right brings earlier audio to it. `:source`
+                    // is source seconds already (not an axis time).
+                    let source = as_number(gesture.get("source")?)?;
+                    let slope = gesture.get("slope").and_then(as_number).unwrap_or(1.0);
+                    return Some(action_map(vec![
+                        ("type", keyword(":move-warp-marker")),
+                        ("index", Value::Number(index)),
+                        ("source", Value::Number(source - travel * slope)),
+                    ]));
+                }
+                // In beats from the press (a lone marker's drag moves the
+                // grid's origin under the pointer), snapped to the grid's
+                // step in beats unless Cmd was held.
+                let (_, beat_len) = self.beat_grid()?;
+                let beat = as_number(gesture.get("beat")?)? + travel / beat_len;
+                let beat = if matches!(gesture.get("free"), Some(Value::Bool(true))) || !self.snap_to_grid {
+                    beat
+                } else {
+                    let step = self.time_viewport().grid_step(self.time_ruler.as_ref()) / beat_len;
+                    (beat / step).round() * step
+                };
+                Some(action_map(vec![
+                    ("type", keyword(":move-warp-marker")),
+                    ("index", Value::Number(index)),
+                    ("beat", Value::Number(beat)),
+                ]))
+            }
             Some(Value::Keyword(kind)) if kind == "drag-slice" => {
                 let index = as_number(gesture.get("index")?)?;
                 let offset = gesture.get("offset").and_then(as_number).unwrap_or(0.0);
@@ -1887,6 +2115,9 @@ impl WaveformView {
                     ("start", Value::Number(start.min(end))),
                     ("end", Value::Number(start.max(end))),
                 ]))
+            }
+            Some(Value::Keyword(kind)) if kind == "drag-warp-marker" => {
+                Some(action_map(vec![("type", keyword(":end-warp-marker-drag"))]))
             }
             Some(Value::Keyword(kind))
                 if kind == "drag-start-marker" || kind == "drag-end-marker" || kind == "drag-bar" =>
@@ -2007,6 +2238,16 @@ impl WaveformView {
             ])),
             KeyCode::Esc if self.selection_range().is_some() => {
                 Some(action_map(vec![("type", keyword(":clear-selection"))]))
+            }
+            KeyCode::Delete | KeyCode::Backspace
+                if self
+                    .selected_warp_marker
+                    .is_some_and(|index| self.warp_handles.as_ref().is_some_and(|handles| index < handles.len())) =>
+            {
+                Some(action_map(vec![
+                    ("type", keyword(":delete-warp-marker")),
+                    ("index", Value::Number(self.selected_warp_marker? as f64)),
+                ]))
             }
             KeyCode::Delete | KeyCode::Backspace => self.selected_slice.map(|index| {
                 action_map(vec![
@@ -2446,6 +2687,90 @@ mod tests {
             panic!("map")
         };
         assert_eq!(*action["time"].borrow(), Value::Number(0.75));
+    }
+
+    /// The strip edits warp markers: handles sit at their beats, a
+    /// double-click adds one where the warp puts it (on a nearby transient)
+    /// or deletes one, a handle drag moves its beat on the grid, a Shift
+    /// drag slides the audio under it, and Delete removes the selected one.
+    #[test]
+    fn the_strip_adds_moves_slides_and_deletes_warp_markers() {
+        let pair = |a: f64, b: f64| list_value_raw(vec![number_value(a), number_value(b)]);
+        let props = |selected: f64| {
+            HashMap::from([
+                ("buffer".to_string(), sample_buffer_value()),
+                ("view-start".to_string(), number_value(0.0)),
+                ("view-duration".to_string(), number_value(1.5)),
+                ("transients".to_string(), list_value_raw(vec![number_value(0.75)])),
+                ("snap-to-grid".to_string(), Value::Bool(true)),
+                (
+                    "time-ruler".to_string(),
+                    map_value_raw(vec![
+                        ("mode", keyword_value("tempo")),
+                        ("bpm", number_value(120.0)),
+                        ("origin", number_value(0.0)),
+                    ]),
+                ),
+                ("warp-markers".to_string(), list_value_raw(vec![pair(0.0, 0.0), pair(0.5, 2.0), pair(1.0, 3.0)])),
+                ("selected-warp-marker".to_string(), number_value(selected)),
+            ])
+        };
+        let rect = Rect { row: 0.0, col: 0.0, width: 64.0, height: 8.0 };
+        let view = WaveformView::from_props(&props(-1.0), rect);
+        let node = LayoutNode {
+            widget_id: 1,
+            stable_widget_id: None,
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: None,
+            widget_type: "waveform".to_string(),
+            rect,
+            props: props(-1.0),
+            children: Vec::new(),
+            focusable: true,
+            animation: Default::default(),
+        };
+        let strip = view.transient_strip().expect("strip");
+        let row = strip.row + strip.height * 0.3;
+        // Handles at beats 0, 2 and 3: axis 0, 1 and 1.5 s.
+        assert_eq!(view.warp_handles.as_deref(), Some(&[0.0, 1.0, 1.5][..]));
+        let x = |axis: f64| view.x_for_time(axis);
+        assert!(matches!(view.hit_test(x(1.0), row), Some(HitRegion::WarpMarker { index: 1 })));
+        let fields = |event: Option<WidgetEvent>| {
+            let Some(WidgetEvent::Custom(Value::Map(map))) = event else { panic!("custom event") };
+            map.iter().map(|(k, v)| (k.clone(), v.borrow().clone())).collect::<HashMap<_, _>>()
+        };
+        // A double-click near the transient at source 0.75 s (axis 1.25 s,
+        // beat 2.5) adds a marker there.
+        let add = fields(WaveformWidget.double_click_event(&node, x(1.25) + 0.3, row, KeyModifiers::NONE));
+        assert_eq!(add["type"], Value::Keyword("add-warp-marker".into()));
+        assert_eq!((add["time"].clone(), add["beat"].clone()), (Value::Number(0.75), Value::Number(2.5)));
+        // On a handle, it deletes it.
+        let delete = fields(WaveformWidget.double_click_event(&node, x(1.0), row, KeyModifiers::NONE));
+        assert_eq!((delete["type"].clone(), delete["index"].clone()), (Value::Keyword("delete-warp-marker".into()), Value::Number(1.0)));
+        // Dragging handle 1 lands its beat on the grid (sixteenths here).
+        let gesture = view.begin_gesture(x(1.0), row, KeyModifiers::NONE).expect("gesture");
+        let Value::Map(moved) = view.handle_pointer_drag(x(1.13), row, Some(&gesture)).expect("move") else { panic!() };
+        assert_eq!(*moved["beat"].borrow(), Value::Number(2.25));
+        // Shift slides the audio: dragging right brings earlier audio under
+        // it, at the stretch around it (0.5 and 1 s of source per axis
+        // second either side: 0.75 on average).
+        let gesture = view.begin_gesture(x(1.0) + 0.1, row, KeyModifiers::SHIFT).expect("gesture");
+        let Value::Map(slid) = view.handle_pointer_drag(x(1.0) + 0.1 + (x(1.2) - x(1.0)), row, Some(&gesture)).expect("slide")
+        else {
+            panic!()
+        };
+        let Value::Number(source) = *slid["source"].borrow() else { panic!() };
+        assert!((source - 0.35).abs() < 1e-3, "{source}");
+        // Delete removes the selected marker.
+        let selected = WaveformView::from_props(&props(2.0), rect);
+        let Value::Map(key) = selected
+            .handle_key(WidgetKeyEvent { code: KeyCode::Backspace, modifiers: KeyModifiers::NONE })
+            .expect("delete")
+        else {
+            panic!()
+        };
+        assert_eq!(*key["index"].borrow(), Value::Number(2.0));
     }
 
     /// `:snap-to-grid` lands a range drag on the tempo grid, counted from

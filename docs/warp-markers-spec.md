@@ -1,6 +1,6 @@
 # Warp markers and transients for audio clips
 
-Status: rev 1, 2026-12-05. Steps 1-2 built; steps 3-4 open.
+Status: rev 1, 2026-12-05. Steps 1-3 built; step 4 open.
 Parent: `docs/audio-session-clips-spec.md`.
 
 Ableton's clip view is usable because its markers are direct: transients
@@ -112,28 +112,38 @@ Built 2026-12-05: map, both players, project file, region edits, clip
 stretched waveform/fields/Lisp API. Still uniform: the arrangement
 region's Clip View (seconds ruler, linear playhead), eseq-asc.11.6.
 
-## 4. Step 3: editing markers
+## 4. Step 3: editing markers (built)
 
-In the Clip View's marker strip (the transient strip doubles as it):
+The Clip View's transient strip is the marker strip once a clip is warped
+(it grows to hold the handles; transients stay as small ticks at its foot):
 
-- Hovering a transient shows a ghost warp marker; double-click (or
-  double-click anywhere in the strip) adds a marker there at the beat the
-  map puts it.
-- Drag a marker: its beat moves, its frame stays; the audio between its
-  neighbours stretches. Snaps to the grid (warped clips) unless Cmd is
-  held.
-- Shift-drag: its frame moves under a fixed beat (the audio slides past
-  it).
-- Click selects; Backspace/Delete removes the selected marker.
-- Right-click the strip: Insert Warp Marker, Delete Warp Marker, Set 1.1.1
-  Here (moves `anchor`/the first marker's beat to 0), Warp From Here
-  (markers from here at every transient, straight at `sample_bpm`).
+- Each marker is a yellow handle with a thin line down through the audio.
+- Double-click the strip: a marker at the beat the warp puts that point on
+  (so nothing moves), on a transient within a handle's reach. The first
+  marker brings one at 1.1.1 on the anchor (or at the source's end when it
+  is itself at 1.1.1), so a lone marker never re-anchors the clip.
+- Drag a handle: its beat moves, its audio stays, the audio either side
+  stretches; snapped to the grid unless Cmd is held; kept 1/128 beat from
+  its neighbours. Shift-drag slides the audio under a fixed beat (the
+  pointer's travel at the stretch around the marker).
+- Click selects; Delete/Backspace, Alt-click, right-click or a double-click
+  on a handle deletes it.
+- The waveform keeps 1.1.1 at the clip's origin (`clip-origin`: the anchor,
+  or the line through a lone marker), so the grid stays put while markers
+  move; with two or more markers the view may reach left of 0 when they
+  put source 0 there. A lone marker's drag is counted in beats from the
+  press (its line, and so the grid's origin, moves with it) and slides
+  need two markers.
 
-Widget: the waveform gains `:warp-markers` (list of `(seconds beat)`)
-drawn as yellow handles in the strip with a line through the body, and
-actions `:add-warp-marker`, `:move-warp-marker (:index :beat | :time)`,
-`:delete-warp-marker`, `:select-warp-marker`. The host owns the clip edit
-(one undo step per gesture).
+Widget: `:warp-markers` (every marker, `(seconds beat)`),
+`:selected-warp-marker`, and actions `:add-warp-marker (:time :beat)`,
+`:select-warp-marker`, `:move-warp-marker (:index :beat | :source)`,
+`:end-warp-marker-drag`, `:delete-warp-marker`. `audio-clip.lisp` previews
+a drag in `warp-pending` and writes once on release through
+`audio-clip-set! :warp-marker-frames`.
+
+Open: undo (no audio clip edit is undoable yet, eseq-asc.11.8) and the
+strip's right-click menu (Set 1.1.1 Here, Warp From Here; eseq-asc.11.9).
 
 ## 5. Step 4: editing transients
 

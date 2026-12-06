@@ -43,7 +43,11 @@
           ;; The session clip the view state above belongs to (-1: a region
           ;; or none), and its start marker while a drag previews it.
           (view-clip -1)
-          (start-pending :any :default nil)))
+          (start-pending :any :default nil)
+          ;; Warp markers ((sec beat) ...) a handle drag is previewing (nil
+          ;; when none), and the selected marker's index (-1 for none).
+          (warp-pending :any :default nil)
+          (warp-selected -1)))
 
 (def bind! (i cid)
   (unless (and (= audio-clip.track i) (= audio-clip.region cid))
@@ -160,11 +164,14 @@
       :set-cursor
       (do
         (set! audio-clip.cursor event.time)
-        (set! audio-clip.range nil))
+        (set! audio-clip.range nil)
+        (set! audio-clip.warp-selected -1))
       ;; A body drag selects a range (never the markers: only the bar moves
       ;; those); the release mirrors it onto the timeline.
       :set-range
-      (set! audio-clip.range (dict :start (max 0 event.start) :end (min duration event.end)))
+      (do
+        (set! audio-clip.warp-selected -1)
+        (set! audio-clip.range (dict :start (max 0 event.start) :end (min duration event.end))))
       :end-range
       (cond
         ((not (> event.end event.start)) (set! audio-clip.range nil))
@@ -191,9 +198,14 @@
       (let ((p audio-clip.start-pending))
         (set! audio-clip.start-pending nil)
         (when (and p (session? r)) (set-clip-start! r p)))
+      :add-warp-marker (add-warp-marker! r event.time event.beat)
+      :select-warp-marker (set! audio-clip.warp-selected event.index)
+      :move-warp-marker (move-warp-marker! r event.index (get event :beat) (get event :source))
+      :end-warp-marker-drag (end-warp-marker-drag! r)
+      :delete-warp-marker (delete-warp-marker! r event.index)
       :scroll-view
       (set! audio-clip.view-start
-        (clamp-view-start (+ audio-clip.view-start event.delta-time) (view-total r)))
+        (clamp-clip-view-start r (+ audio-clip.view-start event.delta-time)))
       :zoom-view
       (let ((total (view-total r)))
         (let ((current (visible-duration total)))
@@ -201,7 +213,7 @@
                 (next (max 0.001 (min total (/ current event.factor)))))
             (set! audio-clip.view-duration next)
             (set! audio-clip.view-start
-              (clamp-view-start (- event.anchor-time (* anchor-ratio next)) total)))))
+              (clamp-clip-view-start r (- event.anchor-time (* anchor-ratio next)))))))
       _ nil)))
 
 ;; ── The clip panel (Ableton's Clip / Audio boxes) ──────────────────────────
@@ -511,7 +523,9 @@
   (set! audio-clip.cursor 0.0)
   (set! audio-clip.range nil)
   (set! audio-clip.pending nil)
-  (set! audio-clip.start-pending nil))
+  (set! audio-clip.start-pending nil)
+  (set! audio-clip.warp-pending nil)
+  (set! audio-clip.warp-selected -1))
 
 ;; Clip cell c (a mixer cell of an audio track) shows in the Clip View: any
 ;; bound region of its track lets go, and the lower panel shows the editor
@@ -535,7 +549,7 @@
 
 ;; The view's numbers for clip c: the whole source until the view is c's.
 (def clip-view-start (c)
-  (if (= audio-clip.view-clip c.id) (clamp-view-start audio-clip.view-start (view-total c)) 0))
+  (if (= audio-clip.view-clip c.id) (clamp-clip-view-start c audio-clip.view-start) (view-lo c)))
 
 (def clip-view-duration (c)
   (if (= audio-clip.view-clip c.id) (visible-duration (view-total c)) (view-total c)))
@@ -583,13 +597,35 @@
 (def clip-markers (c)
   (when (and (warped? c) (list? c.warp-markers) (>= (len c.warp-markers) 2)) c.warp-markers))
 
-;; How long the view's axis is for c: its source seconds, or warped by
-;; markers its beats (the waveform draws the audio stretched onto them).
+;; Warped clip c's markers, every one (nil unwarped): what the strip edits.
+(def all-markers (c)
+  (when (warped? c) (if (list? c.warp-markers) c.warp-markers (list))))
+
+;; Where c's beat 0 sits in source seconds on its straight line: the
+;; anchor, or with one marker the line through it (as the player has it).
+(def clip-origin (c)
+  (let ((ms (all-markers c)))
+    (if (and ms (= (len ms) 1))
+      (- (nth (nth ms 0) 0) (/ (* (nth (nth ms 0) 1) 60) c.sample-bpm))
+      c.warp-anchor)))
+
+;; Source second `sec` on the waveform's axis: itself, or warped by markers
+;; the beat the markers give it, a beat per sample-BPM beat from the origin
+;; (the grid never moves while markers do).
+(def clip-axis (c sec)
+  (if (clip-markers c) (+ (clip-origin c) (/ (* (clip-beat c sec) 60) c.sample-bpm)) sec))
+
+;; The view's axis for c: from source 0's place (0, or warped by markers
+;; possibly before 0) over the clip's length on it.
+(def view-lo (c)
+  (if (and (session? c) (clip-markers c)) (min 0 (clip-axis c 0)) 0))
 (def view-total (c)
-  (let ((ms (and (session? c) (clip-markers c))))
-    (if ms
-      (* (- (marker-lookup ms c.duration false) (marker-lookup ms 0 false)) (/ 60 c.sample-bpm))
-      c.duration)))
+  (if (and (session? c) (clip-markers c)) (- (clip-axis c c.duration) (view-lo c)) c.duration))
+
+;; A view start for c kept on its axis.
+(def clamp-clip-view-start (c start)
+  (let ((lo (view-lo c)))
+    (+ lo (clamp-view-start (- start lo) (view-total c)))))
 
 ;; Piecewise lookup in markers ms: the beat at source second x, or (inv?)
 ;; the second at beat x; past the ends, the end segments' slopes.
@@ -609,10 +645,88 @@
 ;; through its markers, else its sample BPM from its anchor.
 (def clip-beat (c sec)
   (let ((ms (clip-markers c)))
-    (if ms (marker-lookup ms sec false) (/ (* (- sec c.warp-anchor) c.sample-bpm) 60))))
+    (if ms (marker-lookup ms sec false) (/ (* (- sec (clip-origin c)) c.sample-bpm) 60))))
 (def beat-seconds (c beat)
   (let ((ms (clip-markers c)))
-    (if ms (marker-lookup ms beat true) (+ c.warp-anchor (/ (* beat 60) c.sample-bpm)))))
+    (if ms (marker-lookup ms beat true) (+ (clip-origin c) (/ (* beat 60) c.sample-bpm)))))
+
+;; ── Warp marker edits (the strip under the loop bar) ───────────────────
+;; Markers are ((sec beat) ...) sorted by beat. A drag previews in
+;; audio-clip.warp-pending and writes once on release.
+
+;; The least beat kept between neighbouring markers (the host keeps 1/256).
+(def marker-gap () (/ 1 128))
+
+;; c with the markers a drag is previewing, when it is the viewed clip.
+(def shown-markers (c)
+  (if (and audio-clip.warp-pending (= audio-clip.view-clip c.id))
+    (merge c :warp-markers audio-clip.warp-pending)
+    c))
+
+;; ms with marker m inserted in beat order.
+(def insert-marker (ms m)
+  (if (or (empty? ms) (< (nth m 1) (nth (first ms) 1)))
+    (cons m ms)
+    (cons (first ms) (insert-marker (rest ms) m))))
+
+;; ms without its i-th marker.
+(def remove-nth (ms i)
+  (map |j| (nth ms (if (< j i) j (+ j 1))) (range (- (len ms) 1))))
+
+;; Write markers ms to clip c (source frames on the wire).
+(def write-markers! (c ms)
+  (audio-clip-set! c.track c.id
+    :warp-marker-frames (map |m| (list (clip-frames c (nth m 0)) (nth m 1)) ms)))
+
+;; A marker at source second `sec` and beat `beat` (where the warp puts
+;; that second, so nothing moves). The first marker brings one at 1.1.1
+;; (on the anchor) with it, or at the source's end when it is itself at
+;; 1.1.1, so a lone marker never re-anchors the clip.
+(def add-warp-marker! (c sec beat)
+  (let ((ms (or (all-markers c) (list)))
+        (gap (marker-gap)))
+    (when (and (>= sec 0) (<= sec c.duration)
+               (empty? (filter |m| (< (abs (- (nth m 1) beat)) gap) ms)))
+      (let ((ms (if (> (len ms) 0)
+                  ms
+                  (if (< (abs beat) gap)
+                    (list (list c.duration (clip-beat c c.duration)))
+                    (list (list (clip-origin c) 0))))))
+        (write-markers! c (insert-marker ms (list sec beat)))
+        (set! audio-clip.warp-selected
+          (len (filter |m| (< (nth m 1) beat) ms)))))))
+
+;; Marker i of c's markers moved to `beat` (its audio stays), or with
+;; `sec` its audio slid under a fixed beat, kept between its neighbours.
+(def move-warp-marker! (c i beat sec)
+  (let ((ms (all-markers c))
+        (gap (marker-gap)))
+    (when (and ms (< i (len ms)))
+      (let ((m (nth ms i))
+            (prev (when (> i 0) (nth ms (- i 1))))
+            (next (when (< (+ i 1) (len ms)) (nth ms (+ i 1))))
+            (frame-gap (/ 2 c.sample-rate)))
+        (let ((b (if (number? beat)
+                   (max (if prev (+ (nth prev 1) gap) -9999) (min (if next (- (nth next 1) gap) 9999) beat))
+                   (nth m 1)))
+              (s (if (number? sec)
+                   (max (if prev (+ (nth prev 0) frame-gap) 0)
+                        (min (if next (- (nth next 0) frame-gap) c.duration) sec))
+                   (nth m 0))))
+          (set! audio-clip.warp-selected i)
+          (set! audio-clip.warp-pending (set-nth ms i (list s b))))))))
+
+(def end-warp-marker-drag! (c)
+  (let ((ms audio-clip.warp-pending))
+    (set! audio-clip.warp-pending nil)
+    (when ms (write-markers! c ms))))
+
+(def delete-warp-marker! (c i)
+  (let ((ms (all-markers c)))
+    (when (and ms (< i (len ms)))
+      (set! audio-clip.warp-pending nil)
+      (set! audio-clip.warp-selected -1)
+      (write-markers! c (remove-nth ms i)))))
 
 ;; Source second `sec` in sixteenths from 1.1.1, and back.
 (def clip-sixteenths (c sec) (round (* 4 (clip-beat c sec))))
@@ -800,7 +914,10 @@
 ;; bound live to the track's session position while this clip plays.
 (def session-waveform-view (t)
   (subtree :key "audio-clip-session-waveform"
-    (let ((c (session-clip t)))
+    ;; The view keeps the committed markers' axis, so a drag's preview never
+    ;; rezooms it under the pointer.
+    (let ((committed (session-clip t))
+          (c (shown-markers (session-clip t))))
       (box :flex 1 :width 0 :height :fill :padding 0.2
         (waveform
           :key "audio-clip-waveform"
@@ -819,8 +936,8 @@
           :inactive-waveform-color '(rgba 0.32 0.32 0.32 1)
           :buffer (dict :registry-key c.sample)
           :gain (pow 10 (/ c.gain 20))
-          :view-start (clip-view-start c)
-          :view-duration (clip-view-duration c)
+          :view-start (clip-view-start committed)
+          :view-duration (clip-view-duration committed)
           :cursor-time (if (= audio-clip.view-clip c.id) audio-clip.cursor 0)
           :playhead-time (if c.playing t.session-position nil)
           :slices (if c.looping
@@ -840,10 +957,12 @@
           ;; Warped, the ruler counts the clip's own bars and beats from
           ;; its downbeat anchor (Ableton's warped clip view); unwarped, time.
           :time-ruler (if (warped? c)
-                        (dict :mode :tempo :bpm c.sample-bpm :origin c.warp-anchor)
+                        (dict :mode :tempo :bpm c.sample-bpm :origin (clip-origin c))
                         (dict :mode :seconds))
-          ;; Markers stretch the audio onto the even beat grid.
-          :warp-markers (or (clip-markers c) (list))
+          ;; Warped, the strip edits warp markers; two or more stretch the
+          ;; audio onto the even beat grid.
+          :warp-markers (all-markers c)
+          :selected-warp-marker (if (= audio-clip.view-clip c.id) audio-clip.warp-selected -1)
           :on-focus-key focus-key
           :on-action |event| (waveform-action c event))))))
 
