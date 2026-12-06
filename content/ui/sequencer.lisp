@@ -4000,7 +4000,7 @@
 
 ;; Audio tracks have no steps: the step grid leaves them out (their clips
 ;; live in the mixer and the arrangement).
-(def step-track? (t) (not (eseq.audio-clip/audio-track? t)))
+(def step-track? (t) (or (= t nil) (not (= t.instrument-type "audio"))))
 
 (def step-grid-item? (item)
   (or (= (get item :kind) "group") (step-track? (get item :track))))
