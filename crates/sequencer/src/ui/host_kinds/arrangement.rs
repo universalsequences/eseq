@@ -212,7 +212,7 @@ struct CellKey {
 /// the App's Clip View revision (decodes, the selected clip), the tempo
 /// (the effective sample BPM of a clip with none), each track's playing
 /// clip, and the track instances.
-type AudioSessionKey = (u64, u64, u32, Vec<u64>, Vec<Option<InstanceId>>, u64);
+type AudioSessionKey = (u64, u64, u32, Vec<u64>, Vec<Option<InstanceId>>);
 
 fn audio_session_key(app: &app::App, track_ids: &[Option<InstanceId>]) -> AudioSessionKey {
     let board = &app.state.audio_player_slots().board;
@@ -228,8 +228,6 @@ fn audio_session_key(app: &app::App, track_ids: &[Option<InstanceId>]) -> AudioS
         app.state.transport.bpm.load(Ordering::Relaxed),
         tracks,
         track_ids.to_vec(),
-        // A clip's scene row moves with the scenes.
-        app.state.project_scenes_revision(),
     )
 }
 
@@ -653,7 +651,8 @@ impl HostKinds {
     /// An audio track's cells are its session clips
     /// (docs/audio-session-clips-spec.md §9): pid = clip id, active = it
     /// plays, assigned = it sits in the current scene row; banks = its
-    /// scene's bank, or every bank for a clip in no row.
+    /// scene's bank, or every bank for a clip in no row or a row past the
+    /// last scene.
     fn push_audio_cells(
         &self,
         pusher: &mut Pusher<'_>,
@@ -671,11 +670,11 @@ impl HostKinds {
             let rows: Vec<Option<(usize, Option<usize>)>> = clips
                 .iter()
                 .map(|clip| {
-                    let scene = scenes.scene_index(clip.scene?)?;
-                    let bank = scenes.scene_bank_containing(scene).and_then(|bank| {
+                    let row = clip.slot?;
+                    let bank = scenes.scene_bank_containing(row).and_then(|bank| {
                         scenes.scene_banks().iter().position(|candidate| candidate.id == bank)
                     });
-                    Some((scene, bank))
+                    Some((row, bank))
                 })
                 .collect();
             (rows, scenes.current_scene)
@@ -693,8 +692,7 @@ impl HostKinds {
             pusher.push(id, f::CELL_OVERRIDE, Value::Bool(false));
             let banks: Vec<InstanceId> = match row {
                 Some((_, Some(bank))) => self.bank_ids.get(*bank).copied().flatten().into_iter().collect(),
-                Some((_, None)) => Vec::new(),
-                None => self.bank_ids.iter().copied().flatten().collect(),
+                _ => self.bank_ids.iter().copied().flatten().collect(),
             };
             pusher.push(id, f::CELL_BANKS, instance_list(banks.into_iter()));
             all.push(id);
@@ -837,16 +835,7 @@ impl HostKinds {
                     Some(stable) => {
                         let shown = app.audio_clip_shown(track).map_or(0, |id| id.0);
                         let playing = key.3[track];
-                        // Each clip's scene row (nil: in no scene), for the
-                        // mixer's clip slot list.
-                        let scene_rows: Vec<Option<usize>> = app.state.with_project_scenes(|scenes| {
-                            app.audio_clip_store()
-                                .clips(stable)
-                                .iter()
-                                .map(|clip| clip.scene.and_then(|scene| scenes.scene_index(scene)))
-                                .collect()
-                        });
-                        let clips = app.audio_clip_store().clips(stable).iter().zip(scene_rows).map(|(clip, scene_row)| {
+                        let clips = app.audio_clip_store().clips(stable).iter().map(|clip| {
                             let info = app.audio_clip_source_info(&clip.source);
                             let rate = info.map_or(48_000.0, |(rate, _)| f64::from(rate.max(1)));
                             let duration = info.map_or(0.0, |(_, frames)| frames as f64 / rate);
@@ -876,7 +865,7 @@ impl HostKinds {
                                 ("transpose", number(f64::from(clip.transpose))),
                                 ("gain", number(f64::from(clip.gain_db))),
                                 ("playing", Value::Bool(clip.id.0 == playing)),
-                                ("scene", scene_row.map_or(Value::Nil, |row| number(row as f64))),
+                                ("scene", clip.slot.map_or(Value::Nil, |row| number(row as f64))),
                             ])
                         });
                         crate::values::map_value([

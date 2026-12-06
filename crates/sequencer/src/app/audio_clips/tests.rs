@@ -12,29 +12,87 @@ fn audio_rig() -> (Rig, usize) {
 }
 
 #[test]
-fn audio_clips_survive_save_and_load_with_their_scene_row() {
+fn audio_clips_survive_save_and_load_with_their_slot_row() {
     let (mut rig, track) = audio_rig();
     let app = rig.app();
     let id = app.audio_clip_track_id(track).expect("audio track id");
-    let scene = app.state.with_project_scenes(|scenes| scenes.scenes[0].id);
     let placed = app.audio_clips.store.create(id, |clip| AudioClip {
         name: "Stem".into(),
-        scene: Some(scene),
+        // Past the project's last scene: a slot all the same.
+        slot: Some(40),
         loop_end: 48_000,
         ..AudioClip::new(clip, "samples/abcdef0123456789.wav")
     });
     let loose = app.audio_clips.store.create(id, |clip| AudioClip::new(clip, "/tmp/x.wav"));
     let project = app.capture_project("clips").unwrap();
     assert_eq!(project.audio_clips.len(), 2);
-    assert_eq!(project.audio_clips[0].scene, Some(0));
+    assert_eq!(project.audio_clips[0].scene, Some(40));
 
     rig.reload("clips", project);
     let app = rig.app();
     let id = app.audio_clip_track_id(track).expect("audio track id survives");
-    let scene = app.state.with_project_scenes(|scenes| scenes.scenes[0].id);
     let store = app.audio_clip_store();
-    assert_eq!(store.get(id, placed).map(|c| (c.scene, c.loop_end, c.name.as_str())), Some((Some(scene), 48_000, "Stem")));
-    assert_eq!(store.get(id, loose).map(|c| c.scene), Some(None));
+    assert_eq!(store.get(id, placed).map(|c| (c.slot, c.loop_end, c.name.as_str())), Some((Some(40), 48_000, "Stem")));
+    assert_eq!(store.get(id, loose).map(|c| c.slot), Some(None));
+}
+
+/// The slot rows of `track`'s clips, by clip name.
+fn rows(app: &crate::app::App, track: usize) -> Vec<(String, Option<usize>)> {
+    let id = app.audio_clip_track_id(track).unwrap();
+    let mut rows: Vec<_> = app.audio_clip_store().clips(id).iter().map(|c| (c.name.clone(), c.slot)).collect();
+    rows.sort_by_key(|(_, slot)| *slot);
+    rows
+}
+
+#[test]
+fn duplicate_puts_the_copy_under_the_clip_and_moves_the_rest_down() {
+    let (mut rig, track) = audio_rig();
+    let app = rig.app();
+    let a = app.audio_clip_create(track, "/tmp/a.wav", "A", Some(0), None).unwrap();
+    app.audio_clip_create(track, "/tmp/b.wav", "B", Some(1), None).unwrap();
+    app.audio_clip_create(track, "/tmp/c.wav", "C", Some(3), None).unwrap();
+    app.audio_clip_edit(track, a, |clip| clip.gain_db = -6.0).unwrap();
+    let copy = app.audio_clip_duplicate(track, a).unwrap();
+    assert_eq!(
+        rows(app, track),
+        vec![("A".into(), Some(0)), ("A".into(), Some(1)), ("B".into(), Some(2)), ("C".into(), Some(4))]
+    );
+    let id = app.audio_clip_track_id(track).unwrap();
+    assert_eq!(app.audio_clip_store().get(id, copy).map(|c| c.gain_db), Some(-6.0), "the copy keeps the settings");
+    assert_eq!(app.audio_clip_selection(), Some((id, copy)), "the copy is selected");
+}
+
+#[test]
+fn a_copied_clip_pastes_into_any_audio_tracks_slot_replacing_its_clip() {
+    let (mut rig, track) = audio_rig();
+    let app = rig.app();
+    let other = app.add_audio_track().unwrap();
+    let a = app.audio_clip_create(track, "/tmp/a.wav", "A", Some(0), None).unwrap();
+    app.audio_clip_create(other, "/tmp/b.wav", "B", Some(2), None).unwrap();
+    assert!(app.audio_clip_paste(other, Some(2)).is_err(), "nothing copied yet");
+    app.audio_clip_copy(track, a).unwrap();
+    // The original may go: the clipboard holds its settings.
+    app.audio_clip_delete(track, a).unwrap();
+    let pasted = app.audio_clip_paste(other, Some(2)).unwrap();
+    assert_eq!(rows(app, other), vec![("A".into(), Some(2))], "B is replaced");
+    let second = app.audio_clip_paste(other, Some(7)).unwrap();
+    assert_eq!(rows(app, other), vec![("A".into(), Some(2)), ("A".into(), Some(7))]);
+    let id = app.audio_clip_track_id(other).unwrap();
+    assert_ne!(pasted, second);
+    assert_eq!(app.audio_clip_selection(), Some((id, second)), "the last paste is selected");
+}
+
+#[test]
+fn a_new_project_starts_with_no_clips() {
+    let (mut rig, track) = audio_rig();
+    let app = rig.app();
+    app.audio_clip_create(track, "/tmp/a.wav", "A", Some(0), None).unwrap();
+    app.start_new_project();
+    let fresh = app.add_audio_track().unwrap();
+    let id = app.audio_clip_track_id(fresh).unwrap();
+    assert!(app.audio_clip_store().clips(id).is_empty(), "the old project's clips are gone");
+    assert!(app.audio_clip_store().is_empty());
+    assert_eq!(app.audio_clip_selection(), None);
 }
 
 #[test]

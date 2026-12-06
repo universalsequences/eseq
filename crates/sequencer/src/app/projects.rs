@@ -1342,6 +1342,9 @@ impl App {
         self.replace_instances(crate::project::ProjectInstances::default());
         self.publish_rack_choke_runtime();
         self.clear_project_arrangement_state();
+        // The session clips go with the project: track ids restart, so a
+        // new project's first audio track would otherwise find them.
+        self.load_audio_clips(Vec::new());
 
         {
             let mut graph = self.graph_controller();

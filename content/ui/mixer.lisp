@@ -88,6 +88,16 @@
         track-context-menu
         clip-pad-context-menu
         clip-pad-menu
+        audio-clip-context-menu
+        audio-clip-menu
+        audio-clip-menu-action
+        audio-slot-rows
+        copy-audio-clip
+        paste-audio-clip
+        duplicate-audio-clip
+        delete-audio-clip
+        open-audio-clip-menu
+        rename-audio-clip
         clip-pad-menu-action
         delete-track-pattern-cell
         bus-meter
@@ -108,10 +118,12 @@
 ;; of the other strip kinds from it.
 ;; While the strips' divider is dragged, the height it previews (see
 ;; `strip-resize-divider`), else the knob's.
-(defstate clip-area-drag nil)
+(def-kind clip-area-view
+  :key ()
+  :state ((drag :number :default nil)))
 
 (def clip-area-height ()
-  (or clip-area-drag (eseq.seq-core-state/effective-clip-area-height)))
+  (or clip-area-view.drag (eseq.seq-core-state/effective-clip-area-height)))
 
 ;; The clip-stop bar under the clip area; 0 in compact mode.
 (def clip-stop-row-height ()
@@ -1010,14 +1022,15 @@
     (pattern-cell-grid t height)))
 
 ;; ── Audio tracks: Ableton's clip slot list ──
-;; One slot per scene of the viewed bank (then any clip in no scene). A
-;; clip's slot is a launch square and its name in the clip's colour; an
-;; empty slot is a plain cell (the stop button lives under the list). A
-;; sample dropped on a slot becomes a clip in that scene, replacing the
-;; slot's clip; dropped below the last slot, a clip in no scene (scenes are
-;; added only from the scene strip). A clip's name drags it to another slot
-;; of any audio track, swapping with the clip there
-;; (docs/audio-session-clips-spec.md §7.2).
+;; A column of slot rows filling the list's height and more: row N is the
+;; one scene N launches, but a row needs no scene (the viewed bank's scenes
+;; first; past the project's last scene the rows go on, always one past the
+;; last clip). A clip's slot is a launch square and its name in the clip's
+;; colour; an empty slot is a plain cell (the stop button lives under the
+;; list). A sample dropped on a slot becomes a clip there, replacing the
+;; slot's clip; a clip's name drags it to another slot of any audio track,
+;; swapping with the clip there. Right-click: rename, duplicate, copy,
+;; paste, delete (docs/audio-session-clips-spec.md §7.2).
 
 (def audio-slot-height 1.05)
 ;; What a slot takes: a browser sample, or a clip dragged by its name.
@@ -1098,7 +1111,8 @@
         :width :fill :height (* audio-slot-height k)
         :background-color '(rgba 1 1 1 0.07)
         :style mixer-slot-style
-        :on-click (lambda (event) (deselect-audio-clips! t)))
+        :on-click (lambda (event) (deselect-audio-clips! t))
+        :on-right-click (lambda (event) (open-audio-clip-menu event t row nil)))
       (audio-slot-drop-props t row nil))))
 
 (def audio-clip-slot (t row clip k)
@@ -1107,7 +1121,7 @@
         (queued (and cell cell.queued))
         (shown (audio-clip-selected? t clip.id))
         (h (* audio-slot-height k))
-        (title (if (and (string? clip.name) (> (len clip.name) 0)) clip.name clip.source))
+        (title (audio-clip-title clip))
         (key (audio-slot-key t row clip))
         (colour (audio-slot-rgba t 1 1)))
     ;; A clip's cells sit inside a thin frame (an h-stack draws no border):
@@ -1120,7 +1134,7 @@
           :width :fill :height h
           :padding 0.12
           :background-color (if shown :fx-panel-header-selected-bg (audio-slot-rgba t 0.45 1))
-          :on-right-click (lambda (event) (when cell (open-clip-pad-menu event cell nil))))
+          :on-right-click (lambda (event) (open-audio-clip-menu event t row clip)))
         (audio-slot-drop-props t row clip)
         (list
          (h-stack :width :fill :height :fill :gap 0
@@ -1165,29 +1179,129 @@
 (def mixer-slot-style
   (ui/style :hover (dict :brightness 1.18 :transition (dict :brightness 0.06 :ease :smoothstep))))
 
+(def audio-slot-gap 0.07)
+
+;; The audio tracks' slot rows (one list for all, so their shared scroll
+;; keeps row N level across the mixer): the viewed bank's scene rows, then
+;; (when the bank is the project's last) rows past the last scene, enough
+;; to fill `height` cells and to leave one empty row under every track's
+;; last clip.
+(def audio-slot-rows (height k)
+  (let ((bank (scene-viewed-bank))
+        (scene-total (len (eseq.kinds/scenes)))
+        (used (reduce |m t| (max m (audio-slots-used t)) 0
+                (filter |t| (= t.instrument-type "audio") (eseq.kinds/tracks)))))
+    (let ((bank-rows (if bank (map |s| s.index bank.scenes) (range 0 scene-total)))
+          (fill (ceil (/ height (* (+ audio-slot-height audio-slot-gap) k)))))
+      ;; A bank's rows are consecutive scenes: its last row ends it.
+      (let ((last-bank? (or (= (len bank-rows) 0)
+                            (= (+ (nth bank-rows (- (len bank-rows) 1)) 1) scene-total))))
+        (if last-bank?
+          (append bank-rows
+            (range scene-total (max scene-total
+                                    (+ scene-total (- fill (len bank-rows)))
+                                    (+ used 1))))
+          bank-rows)))))
+
+;; One past track t's highest occupied slot row (0: none).
+(def audio-slots-used (t)
+  (reduce |m c| (if (number? (get c :scene)) (max m (+ (get c :scene) 1)) m) 0
+    (audio-session-clips t)))
+
 (def audio-clip-slot-list (t height)
   (let ((clips (audio-session-clips t))
-        (bank (scene-viewed-bank))
-        (rows (if bank (map |s| s.index bank.scenes) (list)))
+        (h (if height height (clip-area-height)))
         (loose (filter |c| (= (get c :scene) nil) clips))
         (k (clip-cell-scale)))
-    (box :width :fill :height (if height height (clip-area-height)) :align :top
-      ;; One scroll group: the audio tracks' slot lists scroll together, a
-      ;; row per scene across the mixer, as Ableton's session columns do.
-      (scroll :key (str "audio-clip-slots-" t.index) :scroll-group "mixer-audio-clip-slots"
-        :width :fill :height :fill :edge-fade false :scrollbar :auto
-        (v-stack :gap (* 0.07 k) :width :fill :height :fill
-          (each rows |row|
-            (let ((clip (first (filter |c| (= (get c :scene) row) clips))))
-              (if clip (audio-clip-slot t row clip k) (audio-empty-slot t row k))))
-          (each loose |c| (audio-clip-slot t nil c k))
-          ;; Below the last slot: a drop there is a clip in no scene.
-          (apply box
-            (append
-              (list :key (str "audio-clip-list-end-" t.index)
-                :width :fill :height :fill :min-height (* audio-slot-height k)
-                :on-click (lambda (event) (deselect-audio-clips! t)))
-              (audio-slot-drop-props t nil nil 0.1))))))))
+    (let ((rows (audio-slot-rows h k)))
+      (box :width :fill :height h :align :top
+        ;; One scroll group: the audio tracks' slot lists scroll together, a
+        ;; row per slot across the mixer, as Ableton's session columns do.
+        (scroll :key (str "audio-clip-slots-" t.index) :scroll-group "mixer-audio-clip-slots"
+          :width :fill :height :fill :edge-fade false :scrollbar :auto
+          (v-stack :gap (* audio-slot-gap k) :width :fill
+            (each rows |row|
+              (let ((clip (first (filter |c| (= (get c :scene) row) clips))))
+                (if clip (audio-clip-slot t row clip k) (audio-empty-slot t row k))))
+            (each loose |c| (audio-clip-slot t nil c k))))))))
+
+;; ── The clip slots' right-click menu ──
+;; On a clip: Rename… (the command palette), Duplicate (into the slot under
+;; it, the clips below moving down one), Copy, Paste (over it) and Delete;
+;; on an empty slot, Paste. The host keeps the copied clip, so it pastes
+;; into any audio track, after the original is gone.
+
+(def-kind audio-clip-menu
+  :key ()
+  :state ((open false)
+          (at :point :default nil)
+          (track track :default nil)
+          (row :number :default nil)
+          (clip :any :default nil)))
+
+(def open-audio-clip-menu (event t row clip)
+  (set! audio-clip-menu.track t)
+  (set! audio-clip-menu.row row)
+  (set! audio-clip-menu.clip clip)
+  (open-menu! audio-clip-menu event))
+
+;; The menu's action on its track, row and clip (closing it first).
+(def audio-clip-menu-action (f)
+  (lambda (event)
+    (let ((t audio-clip-menu.track) (row audio-clip-menu.row) (clip audio-clip-menu.clip))
+      (set! audio-clip-menu.open false)
+      (when t (f t row clip)))))
+
+(def audio-clip-title (clip)
+  (if (and (string? clip.name) (> (len clip.name) 0)) clip.name clip.source))
+
+(def rename-audio-clip (t row clip)
+  (palette-prompt "Rename Clip"
+    :placeholder (audio-clip-title clip)
+    :submit-label "Rename"
+    :on-submit (lambda (text)
+      (when (not (= text ""))
+        (audio-clip-set! t.index clip.id :name text)))))
+
+(def audio-clip-command (name t clip)
+  (host-command name (dict :track t.index :id clip.id)))
+
+;; The menu's items, each on (t row clip):
+(def duplicate-audio-clip (t row clip) (audio-clip-command "audio-clip-duplicate" t clip))
+(def copy-audio-clip (t row clip) (audio-clip-command "audio-clip-copy" t clip))
+(def delete-audio-clip (t row clip) (audio-clip-delete! t.index clip.id))
+;; Paste into the slot, replacing its clip (an unplaced clip has no slot:
+;; it is deleted for the pasted one, which is unplaced too). The host says
+;; so when nothing was copied.
+(def paste-audio-clip (t row clip)
+  (do (when (and clip (= row nil)) (audio-clip-delete! t.index clip.id))
+      (host-command "audio-clip-paste" (dict :track t.index :scene row))))
+
+(def audio-clip-context-menu ()
+  (subtree :key "mixer-audio-clip-menu"
+    ;; menu-of's body, wider (menu-of takes no :width).
+    (context-menu :is-open audio-clip-menu.open
+      :anchor audio-clip-menu.at
+      :width 15
+      :on-close (lambda () (set! audio-clip-menu.open false))
+      (if (not audio-clip-menu.open)
+        (list)
+        (let ((item (lambda (label key f)
+                      (menu-item label :key (str "audio-clip-menu-" key)
+                        :on-select (audio-clip-menu-action f))))
+              (paste-item (lambda ()
+                            (menu-item "Paste" :key "audio-clip-menu-paste"
+                              :on-select (audio-clip-menu-action paste-audio-clip)))))
+          (if audio-clip-menu.clip
+            (list
+              (item "Rename…" "rename" rename-audio-clip)
+              (item "Duplicate" "duplicate" duplicate-audio-clip)
+              (menu-separator :key "audio-clip-menu-sep-1")
+              (item "Copy" "copy" copy-audio-clip)
+              (paste-item)
+              (menu-separator :key "audio-clip-menu-sep-2")
+              (item "Delete" "delete" delete-audio-clip))
+            (list (paste-item))))))))
 
 (def pattern-cell-grid (t height)
   (let ((cells (viewed-bank-track-pattern-cells t))
@@ -1552,11 +1666,11 @@
 (def preview-clip-area! (h)
   (let ((h (min clip-area-max (max clip-area-min (/ (round (* h 2)) 2)))))
     (unless (= h (clip-area-height))
-      (set! clip-area-drag h))))
+      (set! clip-area-view.drag h))))
 
 (def commit-clip-area! ()
-  (let ((h clip-area-drag))
-    (set! clip-area-drag nil)
+  (let ((h clip-area-view.drag))
+    (set! clip-area-view.drag nil)
     (when (and h (not (= h (eseq.seq-core-state/effective-clip-area-height))))
       (set! eseq.seq-core-state/mixer-project-clip-area-height h))))
 
@@ -2613,6 +2727,7 @@
             (bus-strip b))))
       (track-context-menu)
       (clip-pad-context-menu)
+      (audio-clip-context-menu)
       (subtree :key "mixer-param-plock-menu" (pc/param-plock-context-menu "mixer")))))
 
 (effect-buffer "*mixer*"

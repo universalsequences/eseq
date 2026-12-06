@@ -17,8 +17,13 @@
 //! - `(audio-clip-select! track clip)`: select it (one clip across the
 //!   tracks), so the Clip View shows it; clip nil selects none
 //! - host command `audio-clip-move {:track :id :to-track :scene n|nil}`:
-//!   move a clip to a scene row of a (maybe other) audio track, swapping
-//!   with the clip there
+//!   move a clip to a slot row of a (maybe other) audio track, swapping
+//!   with the clip there (row N is the one scene N launches; rows past the
+//!   last scene are slots too)
+//! - host commands `audio-clip-duplicate {:track :id}` (into the slot
+//!   under it, moving the clips below down one), `audio-clip-copy {:track
+//!   :id}` and `audio-clip-paste {:track :scene n|nil}` (replacing the
+//!   slot's clip; any audio track)
 //! - `(audio-clip-launch track clip :quantize q :start f :loop (start end)
 //!   :anchor f :sample-bpm b :legato b :from-beat b)` -> launch token
 //! - `(audio-clip-stop track :quantize q)` -> launch token
@@ -48,6 +53,9 @@ pub(super) const COMMANDS: &[&str] = &[
     "audio-clip-preload",
     "audio-clip-select",
     "audio-clip-move",
+    "audio-clip-duplicate",
+    "audio-clip-copy",
+    "audio-clip-paste",
 ];
 
 /// The `audio-clip-set!` keys a playing voice hears: an edit with any of
@@ -96,10 +104,6 @@ fn map_flag(map: &Map, key: &str) -> Option<bool> {
         Value::Number(n) => *n != 0.0,
         _ => true,
     })
-}
-
-fn scene_id(app: &app::App, index: usize) -> Option<sequencer::sequencer::SceneId> {
-    app.state.with_project_scenes(|scenes| scenes.scene_id(index))
 }
 
 /// `audio-clip-set!`'s fields but the scene, on `edit`: the App applies
@@ -186,10 +190,10 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
     match name {
         "audio-clip-create" => {
             let source = map_string(map, "source").ok_or("expected a source")?;
-            let scene = map_usize(map, "scene").and_then(|index| scene_id(app, index));
+            let slot = map_usize(map, "scene");
             let name = map_string(map, "name").unwrap_or_default();
             let id = clip.map(|clip| clip.0);
-            match app.audio_clip_create(track, &source, &name, scene, id) {
+            match app.audio_clip_create(track, &source, &name, slot, id) {
                 Ok(_) => Ok(()),
                 Err(error) => {
                     if let Some(id) = id {
@@ -201,16 +205,16 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
         }
         "audio-clip-set" => {
             let clip = clip.ok_or("expected a clip id")?;
-            let scene = match map.get("scene").map(|cell| cell.borrow().clone()) {
-                Some(Value::Number(index)) => Some(scene_id(app, index.max(0.0) as usize)),
+            let slot = match map.get("scene").map(|cell| cell.borrow().clone()) {
+                Some(Value::Number(index)) => Some(Some(index.max(0.0) as usize)),
                 Some(Value::Nil) => Some(None),
                 _ => None,
             };
             let sounding = SOUND_KEYS.iter().any(|key| map.contains_key(*key));
             let edited = app.audio_clip_edit(track, clip, |edit| {
                 edit_fields(map, edit);
-                if let Some(scene) = scene {
-                    edit.scene = scene;
+                if let Some(slot) = slot {
+                    edit.slot = slot;
                 }
             });
             if edited.is_ok() && sounding {
@@ -229,12 +233,11 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
         "audio-clip-move" => {
             let clip = clip.ok_or("expected a clip id")?;
             let to = map_usize(map, "to-track").unwrap_or(track);
-            let scene = match map_usize(map, "scene") {
-                Some(index) => Some(scene_id(app, index).ok_or_else(|| format!("no scene {index}"))?),
-                None => None,
-            };
-            app.audio_clip_move(track, clip, to, scene)
+            app.audio_clip_move(track, clip, to, map_usize(map, "scene"))
         }
+        "audio-clip-duplicate" => app.audio_clip_duplicate(track, clip.ok_or("expected a clip id")?).map(|_| ()),
+        "audio-clip-copy" => app.audio_clip_copy(track, clip.ok_or("expected a clip id")?),
+        "audio-clip-paste" => app.audio_clip_paste(track, map_usize(map, "scene")).map(|_| ()),
         "audio-clip-delete" => app.audio_clip_delete(track, clip.ok_or("expected a clip id")?),
         "audio-clip-launch" => {
             let quantize = map_string(map, "quantize").and_then(|q| parse_quantize(&q));
@@ -294,15 +297,12 @@ pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::Ap
     };
     let options = || ClipLaunchOptions { quantize: quantize(), ..ClipLaunchOptions::default() };
     if name == "switch-pattern" {
-        let Some(scene) = map_usize(map, "idx") else {
+        let Some(scene) = map_usize(map, "idx").filter(|scene| *scene < app.state.scene_count()) else {
             return false;
         };
         if app.manual_launch_rejection().is_some() {
             return false;
         }
-        let Some(scene_id) = scene_id(app, scene) else {
-            return false;
-        };
         // A scene launch selects nothing (Ableton): the clip selected stays.
         let selection = app.audio_clip_selection();
         for track in 0..app.tracks.len() {
@@ -310,10 +310,10 @@ pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::Ap
                 continue;
             };
             let clips = app.audio_clip_store().clips(stable);
-            if clips.iter().all(|clip| clip.scene.is_none()) {
+            if clips.iter().all(|clip| clip.slot.is_none()) {
                 continue;
             }
-            let clip = clips.iter().find(|clip| clip.scene == Some(scene_id)).map(|clip| clip.id);
+            let clip = app.audio_clip_store().ids_in_slot(stable, scene).first().copied();
             if let Err(error) = app.audio_clip_launch(track, clip, options()) {
                 editor.handle_host_event(HostEvent::Status(format!("audio clip: {error}")));
             }
@@ -329,7 +329,7 @@ pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::Ap
         "set-scene-cell" | "launch-track-pattern" => match map_pattern_id(map) {
             Some(clip) => {
                 let clip = AudioClipId(clip);
-                let placed = match (name, map_usize(map, "scene").and_then(|scene| scene_id(app, scene))) {
+                let placed = match (name, map_usize(map, "scene")) {
                     ("set-scene-cell", Some(scene)) => place_clip(app, track, clip, scene),
                     _ => Ok(()),
                 };
@@ -340,7 +340,7 @@ pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::Ap
         "clear-scene-cell" if map_flag(map, "stop").unwrap_or(false) => {
             app.audio_clip_launch(track, None, options()).map(|_| ())
         }
-        "clear-scene-cell" => match map_usize(map, "scene").and_then(|scene| scene_id(app, scene)) {
+        "clear-scene-cell" => match map_usize(map, "scene") {
             // Clearing the cell takes the track's clip out of that row.
             Some(scene) => unplace_row(app, track, scene),
             None => Ok(()),
@@ -358,23 +358,16 @@ pub(crate) fn route_scene_command(name: &str, payload: &Value, app: &mut app::Ap
     true
 }
 
-/// Put `clip` in scene row `scene`, taking the track's other clip out of it.
-fn place_clip(
-    app: &mut app::App,
-    track: usize,
-    clip: AudioClipId,
-    scene: sequencer::sequencer::SceneId,
-) -> Result<(), String> {
-    unplace_row(app, track, scene)?;
-    app.audio_clip_edit(track, clip, |edit| edit.scene = Some(scene))
+/// Put `clip` in slot row `slot`, taking the track's other clip out of it.
+fn place_clip(app: &mut app::App, track: usize, clip: AudioClipId, slot: usize) -> Result<(), String> {
+    unplace_row(app, track, slot)?;
+    app.audio_clip_edit(track, clip, |edit| edit.slot = Some(slot))
 }
 
-fn unplace_row(app: &mut app::App, track: usize, scene: sequencer::sequencer::SceneId) -> Result<(), String> {
+fn unplace_row(app: &mut app::App, track: usize, slot: usize) -> Result<(), String> {
     let stable = app.audio_clip_track_id(track).ok_or("not an audio track")?;
-    let in_row: Vec<AudioClipId> =
-        app.audio_clip_store().clips(stable).iter().filter(|clip| clip.scene == Some(scene)).map(|clip| clip.id).collect();
-    for id in in_row {
-        app.audio_clip_edit(track, id, |edit| edit.scene = None)?;
+    for id in app.audio_clip_store().ids_in_slot(stable, slot) {
+        app.audio_clip_edit(track, id, |edit| edit.slot = None)?;
     }
     Ok(())
 }

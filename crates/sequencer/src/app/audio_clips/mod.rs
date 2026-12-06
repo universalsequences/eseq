@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::audio_track::{AudioSessionPlayback, ClipIndexEntry, SessionLaunch, SessionSource, SessionWarp, SourcePcm};
 use crate::quantized_launch::LaunchQuantize;
-use crate::sequencer::{AudioClip, AudioClipId, AudioClipStore, ProjectAudioClip, SceneId, TrackId, WarpMode};
+use crate::sequencer::{AudioClip, AudioClipId, AudioClipStore, ProjectAudioClip, TrackId, WarpMode};
 
 use super::App;
 
@@ -85,6 +85,9 @@ pub struct AudioClipRuntime {
     boarded: Vec<usize>,
     /// (store revision, track generation) the board's index was built at.
     indexed: Option<(u64, u64)>,
+    /// The clip Copy took (its settings, not a reference: it pastes after
+    /// the original is gone, into any audio track, across projects).
+    clipboard: Option<AudioClip>,
 }
 
 impl Default for AudioClipRuntime {
@@ -105,6 +108,7 @@ impl Default for AudioClipRuntime {
             view_revision: 0,
             boarded: Vec::new(),
             indexed: None,
+            clipboard: None,
         }
     }
 }
@@ -242,7 +246,7 @@ impl App {
         track: usize,
         source: &str,
         name: &str,
-        scene: Option<SceneId>,
+        slot: Option<usize>,
         id: Option<u64>,
     ) -> Result<AudioClipId, String> {
         let track_id = self.require_clip_track(track)?;
@@ -252,7 +256,7 @@ impl App {
         let id = AudioClipId(id.unwrap_or_else(|| self.board().next_clip_id()));
         let mut clip = AudioClip::new(id, source.trim());
         clip.name = name.to_string();
-        clip.scene = scene;
+        clip.slot = slot;
         self.audio_clips.store.insert(track_id, clip);
         Ok(id)
     }
@@ -279,6 +283,64 @@ impl App {
             self.audio_clip_launch(track, None, ClipLaunchOptions::default())?;
         }
         Ok(())
+    }
+
+    /// Duplicate clip `id` of `track` into the slot under it, moving every
+    /// clip from that slot down one (Ableton's Duplicate); an unplaced
+    /// clip's copy is unplaced too. Selects the copy and returns its id.
+    pub fn audio_clip_duplicate(&mut self, track: usize, id: AudioClipId) -> Result<AudioClipId, String> {
+        let track_id = self.require_clip_track(track)?;
+        let original = self.clip_on(track_id, track, id)?.clone();
+        let below = original.slot.map(|slot| slot + 1);
+        if let Some(below) = below {
+            let shifted: Vec<AudioClipId> = self
+                .audio_clips
+                .store
+                .clips(track_id)
+                .iter()
+                .filter(|clip| clip.slot.is_some_and(|slot| slot >= below))
+                .map(|clip| clip.id)
+                .collect();
+            for other in shifted {
+                self.audio_clips.store.edit(track_id, other, |clip| clip.slot = clip.slot.map(|slot| slot + 1));
+            }
+        }
+        self.insert_clip_copy(track_id, original, below)
+    }
+
+    /// Copy clip `id` of `track` to the clip clipboard.
+    pub fn audio_clip_copy(&mut self, track: usize, id: AudioClipId) -> Result<(), String> {
+        let track_id = self.require_clip_track(track)?;
+        self.audio_clips.clipboard = Some(self.clip_on(track_id, track, id)?.clone());
+        Ok(())
+    }
+
+    /// Paste the copied clip into slot `slot` of audio track `track`
+    /// (`None`: unplaced), replacing the clip there. Selects the pasted
+    /// clip and returns its id.
+    pub fn audio_clip_paste(&mut self, track: usize, slot: Option<usize>) -> Result<AudioClipId, String> {
+        let track_id = self.require_clip_track(track)?;
+        let clip = self.audio_clips.clipboard.clone().ok_or("nothing copied")?;
+        if let Some(slot) = slot {
+            for other in self.audio_clips.store.ids_in_slot(track_id, slot) {
+                self.audio_clip_delete(track, other)?;
+            }
+        }
+        self.insert_clip_copy(track_id, clip, slot)
+    }
+
+    /// Clip `id` of `track` (index `track`, for the error).
+    fn clip_on(&self, track_id: TrackId, track: usize, id: AudioClipId) -> Result<&AudioClip, String> {
+        self.audio_clips.store.get(track_id, id).ok_or_else(|| format!("no audio clip {} on track {track}", id.0))
+    }
+
+    /// `clip`'s settings as a new clip of `track_id` in `slot`, selected.
+    fn insert_clip_copy(&mut self, track_id: TrackId, clip: AudioClip, slot: Option<usize>) -> Result<AudioClipId, String> {
+        let id = AudioClipId(self.board().next_clip_id());
+        self.audio_clips.store.insert(track_id, AudioClip { id, slot, ..clip });
+        self.audio_clip_set_selection(Some((track_id, id)));
+        self.audio_clips.view_revision += 1;
+        Ok(id)
     }
 
     /// Launch clip `clip` on `track` (`None`: stop the track) at its
@@ -353,7 +415,7 @@ impl App {
         Ok(token)
     }
 
-    /// Move clip `id` of `track` to scene row `scene` (`None`: no row) of
+    /// Move clip `id` of `track` to slot row `slot` (`None`: no row) of
     /// audio track `to` (Ableton's clip drag). The clips already in that
     /// row of `to` take the moved clip's old place, so nothing is lost. A
     /// clip leaving a track it plays on stops there at once; the moved clip
@@ -363,41 +425,27 @@ impl App {
         track: usize,
         id: AudioClipId,
         to: usize,
-        scene: Option<SceneId>,
+        slot: Option<usize>,
     ) -> Result<(), String> {
         let from_id = self.require_clip_track(track)?;
         let to_id = self.require_clip_track(to)?;
-        let old_scene = self
-            .audio_clips
-            .store
-            .get(from_id, id)
-            .ok_or_else(|| format!("no audio clip {} on track {track}", id.0))?
-            .scene;
-        if from_id == to_id && scene == old_scene {
+        let old_slot = self.clip_on(from_id, track, id)?.slot;
+        if from_id == to_id && slot == old_slot {
             // Dropped where it was: only selected.
             self.audio_clip_set_selection(Some((to_id, id)));
             return Ok(());
         }
-        let occupants: Vec<AudioClipId> = match scene {
-            Some(scene) => self
-                .audio_clips
-                .store
-                .clips(to_id)
-                .iter()
-                .filter(|clip| clip.scene == Some(scene) && clip.id != id)
-                .map(|clip| clip.id)
-                .collect(),
-            None => Vec::new(),
-        };
+        let mut occupants = slot.map_or_else(Vec::new, |slot| self.audio_clips.store.ids_in_slot(to_id, slot));
+        occupants.retain(|other| *other != id);
         // The store work cannot fail past this point: both tracks and the
         // clip were checked above.
         let playing = |app: &Self, track_id: TrackId| app.audio_clips.launches.get(&track_id).map(|launch| launch.clip);
         let mut stop = Vec::new();
         if from_id == to_id {
             for other in occupants {
-                self.audio_clips.store.edit(from_id, other, |clip| clip.scene = old_scene);
+                self.audio_clips.store.edit(from_id, other, |clip| clip.slot = old_slot);
             }
-            self.audio_clips.store.edit(from_id, id, |clip| clip.scene = scene);
+            self.audio_clips.store.edit(from_id, id, |clip| clip.slot = slot);
         } else {
             if playing(self, from_id) == Some(id.0) {
                 stop.push(track);
@@ -407,12 +455,12 @@ impl App {
             }
             for other in occupants {
                 if let Some(mut clip) = self.audio_clips.store.delete(to_id, other) {
-                    clip.scene = old_scene;
+                    clip.slot = old_slot;
                     self.audio_clips.store.insert(from_id, clip);
                 }
             }
             if let Some(mut moved) = self.audio_clips.store.delete(from_id, id) {
-                moved.scene = scene;
+                moved.slot = slot;
                 self.audio_clips.store.insert(to_id, moved);
             }
         }
@@ -606,17 +654,13 @@ impl App {
         let live: Vec<TrackId> = (0..self.tracks.len()).filter_map(|t| self.audio_clip_track_id(t)).collect();
         let mut store = self.audio_clips.store.clone();
         store.retain_tracks(|track| live.contains(&track));
-        self.state.with_project_scenes(|scenes| {
-            store.to_project(|id| scenes.scenes.iter().position(|scene| scene.id == id))
-        })
+        store.to_project()
     }
 
-    /// Replace the clips with a loaded project's (after its scenes exist).
+    /// Replace the clips with a loaded project's (none: a new project's).
     /// Launches of the old project are forgotten.
     pub(crate) fn load_audio_clips(&mut self, saved: Vec<ProjectAudioClip>) {
-        let store = self.state.with_project_scenes(|scenes| {
-            AudioClipStore::from_project(saved, |index| scenes.scenes.get(index).map(|scene| scene.id))
-        });
+        let store = AudioClipStore::from_project(saved);
         if let Some(max) = store.max_id() {
             self.board().reserve_clip_ids_through(max.0);
         }

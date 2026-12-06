@@ -1,7 +1,8 @@
 //! Audio clips in session scenes (docs/audio-session-clips-spec.md §4).
 //!
 //! An audio clip names a sample, where a launch plays it from, the region
-//! it loops and how it warps, and the scene row it sits in. Clips belong to
+//! it loops and how it warps, and the slot row it sits in (row N is the one
+//! scene N launches; a row needs no scene to exist). Clips belong to
 //! an audio track by its stable [`TrackId`], so track deletes and moves
 //! need no remapping; the App owns the [`AudioClipStore`] (it is not part
 //! of the scene pools, whose patterns carry step lanes and sound entities
@@ -10,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use super::{RegionWarp, SceneId, TrackId, WarpMode};
+use super::{RegionWarp, TrackId, WarpMode};
 
 /// A clip's identity, unique in the project and never reused.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -24,8 +25,9 @@ pub struct AudioClip {
     /// A sample reference: `samples/<hash>.wav` in the sample store (which
     /// resolves to a FLAC entry too) or a path.
     pub source: String,
-    /// The scene row the clip sits in; `None`: unplaced.
-    pub scene: Option<SceneId>,
+    /// The slot row the clip sits in (a scene launch of scene N plays row
+    /// N; rows past the last scene are slots too); `None`: unplaced.
+    pub slot: Option<usize>,
     /// Source frame a launch plays from.
     pub start_frame: u64,
     /// The loop region `[loop_start, loop_end)` in source frames; a
@@ -46,7 +48,7 @@ impl AudioClip {
             id,
             name: String::new(),
             source: source.into(),
-            scene: None,
+            slot: None,
             start_frame: 0,
             loop_start: 0,
             loop_end: 0,
@@ -59,7 +61,8 @@ impl AudioClip {
 }
 
 /// A clip as the project file stores it: its track by stable id and its
-/// scene by index (scene ids are not serialized).
+/// slot row as `scene` (the key older files wrote the scene row's index
+/// under, which is the same row).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectAudioClip {
     pub track: TrackId,
@@ -125,6 +128,11 @@ impl AudioClipStore {
         self.clips(track).iter().find(|clip| clip.source == source)
     }
 
+    /// The ids of `track`'s clips in slot row `slot`.
+    pub fn ids_in_slot(&self, track: TrackId, slot: usize) -> Vec<AudioClipId> {
+        self.clips(track).iter().filter(|clip| clip.slot == Some(slot)).map(|clip| clip.id).collect()
+    }
+
     /// Add a clip to `track` built by `make` from a fresh id.
     pub fn create(&mut self, track: TrackId, make: impl FnOnce(AudioClipId) -> AudioClip) -> AudioClipId {
         self.next_id = self.next_id.max(1);
@@ -174,8 +182,8 @@ impl AudioClipStore {
         self.clips.is_empty()
     }
 
-    /// For the project file: every clip, its scene as `scene_index` gives it.
-    pub fn to_project(&self, scene_index: impl Fn(SceneId) -> Option<usize>) -> Vec<ProjectAudioClip> {
+    /// For the project file: every clip.
+    pub fn to_project(&self) -> Vec<ProjectAudioClip> {
         self.clips
             .iter()
             .flat_map(|(track, clips)| clips.iter().map(move |clip| (*track, clip)))
@@ -184,7 +192,7 @@ impl AudioClipStore {
                 id: clip.id,
                 name: clip.name.clone(),
                 source: clip.source.clone(),
-                scene: clip.scene.and_then(&scene_index),
+                scene: clip.slot,
                 start_frame: clip.start_frame,
                 loop_start: clip.loop_start,
                 loop_end: clip.loop_end,
@@ -196,8 +204,8 @@ impl AudioClipStore {
             .collect()
     }
 
-    /// From the project file, scene indices resolved by `scene_id`.
-    pub fn from_project(saved: Vec<ProjectAudioClip>, scene_id: impl Fn(usize) -> Option<SceneId>) -> Self {
+    /// From the project file.
+    pub fn from_project(saved: Vec<ProjectAudioClip>) -> Self {
         let mut store = Self::default();
         for saved in saved {
             store.next_id = store.next_id.max(saved.id.0 + 1);
@@ -205,7 +213,7 @@ impl AudioClipStore {
                 id: saved.id,
                 name: saved.name,
                 source: saved.source,
-                scene: saved.scene.and_then(&scene_id),
+                slot: saved.scene,
                 start_frame: saved.start_frame,
                 loop_start: saved.loop_start,
                 loop_end: saved.loop_end,
@@ -244,12 +252,12 @@ mod tests {
     }
 
     #[test]
-    fn audio_clips_round_trip_through_the_project_file_with_scene_indices() {
+    fn audio_clips_round_trip_through_the_project_file_with_slot_rows() {
         let mut store = AudioClipStore::default();
         let track = TrackId(4);
         let placed = store.create(track, |id| AudioClip {
             name: "Drums".into(),
-            scene: Some(SceneId(12)),
+            slot: Some(12),
             start_frame: 1000,
             loop_start: 1000,
             loop_end: 9000,
@@ -259,16 +267,14 @@ mod tests {
             ..AudioClip::new(id, "samples/abc.wav")
         });
         let loose = store.create(track, |id| AudioClip::new(id, "/tmp/loop.wav"));
-        let saved = store.to_project(|scene| (scene == SceneId(12)).then_some(2));
+        let saved = store.to_project();
         let json = serde_json::to_string(&saved).unwrap();
         assert!(!json.contains("\"name\":\"\""), "empty names are skipped: {json}");
+        assert!(json.contains("\"scene\":12"), "the row is saved under `scene`: {json}");
         let back: Vec<ProjectAudioClip> = serde_json::from_str(&json).unwrap();
-        let restored = AudioClipStore::from_project(back, |index| (index == 2).then_some(SceneId(77)));
-        assert_eq!(restored.get(track, placed).unwrap().scene, Some(SceneId(77)));
-        assert_eq!(restored.get(track, loose).unwrap().scene, None);
-        let mut expected = store.get(track, placed).unwrap().clone();
-        expected.scene = Some(SceneId(77));
-        assert_eq!(restored.get(track, placed), Some(&expected));
+        let restored = AudioClipStore::from_project(back);
+        assert_eq!(restored.get(track, loose).unwrap().slot, None);
+        assert_eq!(restored.get(track, placed), store.get(track, placed));
         // Ids keep counting past the saved ones.
         let mut restored = restored;
         let next = restored.create(track, |id| AudioClip::new(id, "x"));

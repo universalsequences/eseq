@@ -74,8 +74,8 @@ fn audio_clips_launch_from_lisp_and_show_as_the_tracks_cells() {
     assert_eq!(h.launch_now(t).map(|(_, clip)| clip), Some(0));
     h.clips_eval(&format!("(let ((x (track {t}))) (launch-cell! (first x.cells)))"));
     assert_eq!(h.launch_now(t).map(|(_, clip)| clip), Some(id));
-    let scene = h.app.state.with_project_scenes(|scenes| scenes.scenes[scenes.current_scene].id);
-    assert_eq!(h.app.audio_clip_store().get(stable, sequencer::sequencer::AudioClipId(id)).unwrap().scene, Some(scene));
+    let scene = h.app.state.with_project_scenes(|scenes| scenes.current_scene);
+    assert_eq!(h.app.audio_clip_store().get(stable, sequencer::sequencer::AudioClipId(id)).unwrap().slot, Some(scene));
     assert_eq!(h.clips_eval(&format!("(let ((x (track {t})) (c (first x.cells))) c.assigned)")), Value::Bool(true));
     // A scene launch plays the row's clip: stop, then launch the scene.
     h.clips_eval(&format!("(audio-clip-stop {t} :quantize :now)"));

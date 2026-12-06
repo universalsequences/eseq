@@ -248,8 +248,7 @@ fn a_sample_dropped_on_an_audio_tracks_clip_slot_becomes_a_session_clip() {
     let stable = h.app.audio_clip_track_id(t).unwrap();
     let clips = h.app.audio_clip_store().clips(stable).to_vec();
     assert_eq!(clips.len(), 1, "the drop made a clip");
-    let scene0 = h.app.state.with_project_scenes(|scenes| scenes.scenes[0].id);
-    assert_eq!((clips[0].name.as_str(), clips[0].scene), ("Wurli Piano", Some(scene0)));
+    assert_eq!((clips[0].name.as_str(), clips[0].slot), ("Wurli Piano", Some(0)));
     assert!(h.app.audio_clip_store().clips(stable).iter().all(|c| c.source.ends_with("Wurli Piano.wav") || !c.source.is_empty()));
     assert_eq!(h.eval(&format!("(get (first (get (let ((x (eseq.kinds/track {t}))) x.audio-session) :clips)) :scene)")), Value::Number(0.0));
     h.show_all();
@@ -271,8 +270,8 @@ fn a_sample_dropped_on_an_audio_tracks_clip_slot_becomes_a_session_clip() {
         .expect("the slot");
     assert!(format!("{slot_widget:?}").contains("\"Again\""), "the slot names its clip");
 
-    // Dropped below the last slot, the sample is a clip in no scene: no
-    // scene is added.
+    // A drop with no row (a sample given no slot) is an unplaced clip,
+    // listed under the rows; no scene is added.
     let scenes = h.app.state.scene_count();
     h.eval(&format!(
         r#"(eseq.mixer/drop-in-clip-slot (eseq.kinds/track {t}) nil nil (dict :drag-type "sample" :payload (dict :path "{wav}" :label "Fresh")))"#
@@ -280,7 +279,7 @@ fn a_sample_dropped_on_an_audio_tracks_clip_slot_becomes_a_session_clip() {
     h.clip_view_settle(&wav);
     assert_eq!(h.app.state.scene_count(), scenes, "no scene was added");
     let fresh = h.app.audio_clip_store().clips(stable).iter().find(|c| c.name == "Fresh").cloned().expect("the clip");
-    assert_eq!(fresh.scene, None, "the clip sits below the scene rows");
+    assert_eq!(fresh.slot, None, "the clip is unplaced");
 }
 
 /// An audio clip slot's launch button plays the clip where it sits (it does
@@ -308,7 +307,6 @@ fn audio_clip_slots_launch_in_place_and_move_by_drag() {
     assert_eq!(h.app.audio_clip_shown(t), None);
     h.eval(&format!(r#"(audio-clip-preload "{wav}")"#));
     h.clip_view_settle(&wav);
-    let scene_ids: Vec<_> = h.app.state.with_project_scenes(|scenes| scenes.scenes.iter().map(|s| s.id).collect());
     let rows = |h: &Harness, track: usize| -> Vec<(u64, Option<usize>)> {
         let stable = h.app.audio_clip_track_id(track).unwrap();
         let mut rows: Vec<_> = h
@@ -316,7 +314,7 @@ fn audio_clip_slots_launch_in_place_and_move_by_drag() {
             .audio_clip_store()
             .clips(stable)
             .iter()
-            .map(|c| (c.id.0, c.scene.and_then(|id| scene_ids.iter().position(|s| *s == id))))
+            .map(|c| (c.id.0, c.slot))
             .collect();
         rows.sort();
         rows
@@ -441,4 +439,77 @@ fn dragging_the_mixer_divider_resizes_the_clip_area_and_saves_it() {
     h.eval("(set! eseq.views/opened-extras (list))");
     h.eval("(run-hook eseq.views/restore-extras-hook)");
     assert_eq!(height(&mut h), before);
+}
+
+/// An audio track's slot rows are not the project's scenes: with one scene
+/// they still fill the list, and go on past the last clip. The slots' menu
+/// copies a clip and pastes it into another audio track's empty slot (the
+/// row past the scenes), and duplicates a clip into the row under it.
+#[test]
+fn audio_clip_slots_fill_the_list_and_their_menu_copies_pastes_and_duplicates() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let wav = write_wav(dir.path(), "loop.wav", 48_000);
+    let t = h.app.add_audio_track().unwrap();
+    let u = h.app.add_audio_track().unwrap();
+    h.drain();
+    h.sync();
+    assert_eq!(h.app.state.scene_count(), 1);
+    let rows = |h: &mut Harness, height: f64| -> Vec<f64> {
+        let Value::List(rows) = h.eval(&format!("(eseq.mixer/audio-slot-rows {height} 1)")) else {
+            panic!("rows")
+        };
+        rows.iter().map(|row| num(row.borrow().clone())).collect()
+    };
+    // 10 cells of 1.12-cell slots: 9 rows, from the one scene's row 0.
+    assert_eq!(rows(&mut h, 10.0), (0..9).map(f64::from).collect::<Vec<_>>());
+    // A clip in u's row 12 makes room for it and one empty row under it,
+    // in every audio track's list (they scroll together).
+    let far = num(h.eval(&format!(r#"(audio-clip-create {u} "{wav}" :name "Far" :scene 12)"#))) as u64;
+    h.drain();
+    h.sync();
+    assert_eq!(rows(&mut h, 10.0).last().copied(), Some(13.0));
+    h.eval(&format!("(audio-clip-delete! {u} {far})"));
+    h.drain();
+    h.sync();
+
+    let a = num(h.eval(&format!(r#"(audio-clip-create {t} "{wav}" :name "A" :scene 0)"#))) as u64;
+    h.drain();
+    h.sync();
+    let clip = format!("(first (get (let ((x (eseq.kinds/track {t}))) x.audio-session) :clips))");
+    let menu = |h: &mut Harness, track: usize, row: usize, clip: &str| {
+        h.eval(&format!(
+            "(eseq.mixer/open-audio-clip-menu (dict :at nil) (eseq.kinds/track {track}) {row} {clip})"
+        ));
+        assert_eq!(h.eval("(let ((m eseq.mixer/audio-clip-menu)) m.open)"), Value::Bool(true));
+    };
+    // Run a menu item's own action (eseq.mixer/<name>) as its item does.
+    let act = |h: &mut Harness, name: &str| {
+        h.eval(&format!("((eseq.mixer/audio-clip-menu-action eseq.mixer/{name}) nil)"));
+        h.drain();
+        h.sync();
+    };
+    // Copy from t's clip, paste into u's row 5 (no scene there).
+    menu(&mut h, t, 0, &clip);
+    act(&mut h, "copy-audio-clip");
+    assert_eq!(h.eval("(let ((m eseq.mixer/audio-clip-menu)) m.open)"), Value::Bool(false));
+    menu(&mut h, u, 5, "nil");
+    act(&mut h, "paste-audio-clip");
+    let slots = |h: &Harness, track: usize| -> Vec<(String, Option<usize>)> {
+        let stable = h.app.audio_clip_track_id(track).unwrap();
+        h.app.audio_clip_store().clips(stable).iter().map(|c| (c.name.clone(), c.slot)).collect()
+    };
+    assert_eq!(slots(&h, u), vec![("A".to_string(), Some(5))]);
+    assert_eq!(h.app.state.scene_count(), 1, "no scene was added");
+    // Duplicate t's clip: the copy lands in row 1.
+    menu(&mut h, t, 0, &clip);
+    act(&mut h, "duplicate-audio-clip");
+    assert_eq!(slots(&h, t), vec![("A".to_string(), Some(0)), ("A".to_string(), Some(1))]);
+    assert_eq!(h.app.audio_clip_store().clips(h.app.audio_clip_track_id(t).unwrap())[0].id.0, a);
+    // Delete, from the menu on u's pasted clip.
+    let pasted = format!("(first (get (let ((x (eseq.kinds/track {u}))) x.audio-session) :clips))");
+    menu(&mut h, u, 5, &pasted);
+    act(&mut h, "delete-audio-clip");
+    assert!(slots(&h, u).is_empty());
 }
