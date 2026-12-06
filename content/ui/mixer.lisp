@@ -726,7 +726,8 @@
       (host-command "launch-track-pattern"
         (dict :track t.index :pattern-id c.pid :quantize (if (or (= q nil) (= q "")) "1/16" q))))
     (unless tr.playing (set! tr.playing true))
-    (eseq.audio-clip/show-clip! c)))
+    ;; Selected, not opened: a launch keeps the FX panel up.
+    (eseq.audio-clip/show-clip! c false)))
 
 ;; Cells of `t` in the viewed scene bank (spec 10.1). A bank holds at most
 ;; 24 scenes, so at most 24 referenced clips per track — the grid's 6x4
@@ -1133,11 +1134,16 @@
     (if (not (string? path))
       (status "Drop a sample file, not a folder")
       (let ((name (dropped-sample-name event.payload path)))
-        (do (when old (audio-clip-delete! t.index old.id))
-            (audio-clip-select! t.index
-              (if (= row nil)
-                (audio-clip-create t.index path :name name :guess-tempo true)
-                (audio-clip-create t.index path :name name :scene row :guess-tempo true))))))))
+        ;; Onto a clip: it takes the sample in place, so a playing (or
+        ;; armed) clip keeps playing, now the new sample.
+        (if old
+          (do (host-command "audio-clip-replace-source"
+                (dict :track t.index :id old.id :source path :name name))
+              (audio-clip-select! t.index old.id))
+          (audio-clip-select! t.index
+            (if (= row nil)
+              (audio-clip-create t.index path :name name :guess-tempo true)
+              (audio-clip-create t.index path :name name :scene row :guess-tempo true))))))))
 
 ;; A clip dragged by its name (payload :track, :id) onto slot `row` of
 ;; audio track t (nil: below the slots, no scene).
@@ -1217,8 +1223,9 @@
               :color (cond (playing '(rgba 0.45 1 0.35 1))
                            (queued '(rgba 0.45 1 0.35 0.55))
                            (else '(rgba 0 0 0 0.75)))))
-          ;; The name: click selects it into the Clip View, as in Ableton;
-          ;; dragging it moves the clip to another slot.
+          ;; The name: a click selects it (the Clip View shows it if it is
+          ;; up), a double-click opens it there; dragging it moves the clip
+          ;; to another slot.
           (box :key (str key "-name")
             :width 0 :flex 1 :height :fill
             :drag-type audio-clip-drag-type :drag-modifier :none
@@ -1228,7 +1235,11 @@
             :on-click (lambda (event)
               (activate-track-control)
               (set! selection.track t)
-              (when cell (eseq.audio-clip/show-clip! cell)))
+              (when cell (eseq.audio-clip/show-clip! cell false)))
+            ;; Its clicks already selected it: only open the panel.
+            :on-double-click (lambda (event)
+              (when (and cell (not (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")))
+                (eseq.seq-panels/seq-open-piano-roll-bottom-for-track t.index)))
             (h-stack :width :fill :height :fill :gap 0 :align :center
               ;; Air between the launch square and the name.
               (box :width (* 0.8 k) :height :fill)
@@ -2179,8 +2190,17 @@
             :muted-background-color (track-rgba t false 1.0)
             :selected-background-color :fx-panel-header-selected-bg
             :on-click (lambda (event) (track-click event t select-track-delete-target))
-            :on-double-click (lambda (event) (eseq.sequencer/open-piano-roll-for-track t)))
+            :on-double-click (lambda (event) (open-fx-for-track t)))
       body)))
+
+;; A mixer badge's double-click: the track's devices (its FX) in the lower
+;; panel, every time (the sequencer's track headers toggle FX <-> editor).
+(def open-fx-for-track (t)
+  (seq-clear-delete-target)
+  (eseq.sequencer/select-track-for-edit t)
+  (if (= t.instrument-type "empty")
+    (eseq.browser/open-device-picker)
+    (eseq.seq-panels/seq-show-fx-lower-panel)))
 
 ;; Renames rebuild the label; mute/solo and selection only repaint bindings.
 (def strip-label (t)
@@ -2308,6 +2328,7 @@
     :drop-meta (dict :kind "bus" :bus b.index)
     :on-drop (lambda (event) (drop-effect-on-bus event))
     :on-click (lambda (event) (select-bus b))
+    :on-double-click (lambda (event) (show-fx-for-bus b))
     (v-stack :gap 0.08 :width :fill :height :fill
       (bus-output-dropdown b)
       (if mx
@@ -2337,7 +2358,13 @@
         :background-color :mixer-label-bg
         :border-color :transparent
         :color :fg
-        :on-click (lambda (event) (select-bus b))))))
+        :on-click (lambda (event) (select-bus b))
+        :on-double-click (lambda (event) (show-fx-for-bus b))))))
+
+;; Bus b's devices in the lower panel (its FX), every time.
+(def show-fx-for-bus (b)
+  (select-bus b)
+  (eseq.seq-panels/seq-show-fx-lower-panel))
 
 ;; Mute and solo (and rack arm) as stacked squares beside the bus meter.
 (def bus-buttons-vertical (b g)
@@ -2474,6 +2501,11 @@
       :corner-radius (eseq.seq-core-state/radius 12)
       :padding 0.1
       :background-color :mixer-strip-bg
+      ;; A click anywhere off its controls selects the group and shows its
+      ;; devices (its bus FX), like its badge's double-click.
+      :selected (eseq.seq-core-state/group-selected-ref g)
+      :selected-background-color :mixer-strip-selected-bg
+      :on-click (lambda (event) (eseq.sequencer/show-fx-for-group g))
       :drop-hover-border-color :mixer-strip-selected-border
       :drop-types (if b
         (list "sample" "instrument" "instrument-preset" "audio-effect")

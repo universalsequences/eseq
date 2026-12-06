@@ -3,6 +3,7 @@
 //! time, and an audio track's cells are its clips, launched and stopped by
 //! the same cell commands as a note track's.
 
+use super::views::{distro, widgets_with_prop};
 use super::*;
 
 const REFER: &str = "(import eseq.kinds :refer (track launch-cell! stop-track-cell!))";
@@ -131,4 +132,22 @@ fn audio_clips_list_each_clips_stored_settings_read_back_at_once() {
     let cleared = format!(r#"(let ((c (first (audio-clips {t})))) (and (= c.sample-bpm nil) (= c.warp "off")))"#);
     assert_eq!(h.clips_eval(&cleared), yes);
     assert_eq!(h.app.audio_clip_store().get(stable, sequencer::sequencer::AudioClipId(id)).unwrap().warp.sample_bpm, None);
+}
+
+/// Audio tracks have no steps, so the step grid leaves them out; a note
+/// track beside one still shows.
+#[test]
+fn the_step_grid_leaves_out_audio_tracks() {
+    let mut h = distro();
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    h.show_all();
+    let mut keyed = Vec::new();
+    widgets_with_prop(&h.buffer_tree("*sequencer*").0, "key", &mut keyed);
+    let keys: Vec<String> = keyed
+        .into_iter()
+        .filter_map(|w| match w.get("key") { Some(Value::String(k)) => Some(k.clone()), _ => None })
+        .collect();
+    assert!(keys.contains(&"track-step-grid-0".to_string()), "the note track's row");
+    assert!(!keys.contains(&format!("track-step-grid-{t}")), "no row for the audio track");
 }

@@ -253,13 +253,17 @@ fn a_sample_dropped_on_an_audio_tracks_clip_slot_becomes_a_session_clip() {
     assert_eq!(h.eval(&format!("(get (first (get (let ((x (eseq.kinds/track {t}))) x.audio-session) :clips)) :scene)")), Value::Number(0.0));
     h.show_all();
     assert!(keys(&h).contains(&slot));
-    // Dropping again on the same slot replaces its clip.
+    // Dropping again on the same slot gives its clip the new sample in
+    // place: same clip, still the launch Play starts.
+    let first = clips[0].id;
+    h.app.audio_clip_launch(t, Some(first), Default::default()).unwrap();
     h.eval(&format!(
         r#"(let ((x (eseq.kinds/track {t}))) (eseq.mixer/drop-sample-in-clip-slot x 0 (first (eseq.mixer/audio-session-clips x)) (dict :payload (dict :path "{wav}" :label "Again"))))"#
     ));
     h.clip_view_settle(&wav);
     let clips = h.app.audio_clip_store().clips(stable).to_vec();
-    assert_eq!((clips.len(), clips[0].name.as_str()), (1, "Again"));
+    assert_eq!((clips.len(), clips[0].name.as_str(), clips[0].id), (1, "Again", first));
+    assert_eq!(h.app.audio_clip_current_launch(t).map(|l| l.clip), Some(first.0), "the launch stays armed");
     // The slot shows the clip's name.
     h.show_all();
     let mut labelled = Vec::new();

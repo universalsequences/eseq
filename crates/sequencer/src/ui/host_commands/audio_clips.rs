@@ -48,6 +48,7 @@ use crate::LoopCtx;
 
 pub(super) const COMMANDS: &[&str] = &[
     "audio-clip-create",
+    "audio-clip-replace-source",
     "audio-clip-set",
     "audio-clip-delete",
     "audio-clip-launch",
@@ -230,6 +231,11 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
                     Err(error)
                 }
             }
+        }
+        "audio-clip-replace-source" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let source = map_string(map, "source").ok_or("expected a source")?;
+            app.audio_clip_replace_source(track, clip, &source, &map_string(map, "name").unwrap_or_default())
         }
         "audio-clip-set" => {
             let clip = clip.ok_or("expected a clip id")?;

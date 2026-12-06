@@ -294,9 +294,6 @@
 (def warp-mode-label (mode)
   (if (= mode "repitch") "Re-Pitch" "Beats"))
 
-(def next-warp-mode (mode)
-  (if (= mode "repitch") "beats" "repitch"))
-
 (def warp-preserve-label (p)
   (match (round p)
     0 "1 Bar"
@@ -307,28 +304,44 @@
     5 "1/32"
     _ "Transients"))
 
-;; Cycle order puts Transients first, then 1 Bar down to 1/32.
-(def next-warp-preserve (p)
-  (match (round p)
-    6 0
-    0 1
-    1 2
-    2 3
-    3 4
-    4 5
-    _ 6))
-
 (def warp-fill-label (f)
   (match (round f)
     0 "Off"
     2 "Ping-Pong"
     _ "Loop"))
 
-(def next-warp-fill (f)
-  (match (round f)
-    0 1
-    1 2
-    _ 0))
+;; The warp controls' dropdowns: their options (labels) in menu order, and
+;; each label back to the value it stands for.
+(def warp-mode-options '("Beats" "Re-Pitch"))
+
+(def warp-mode-for-label (l)
+  (if (= l "Re-Pitch") "repitch" "beats"))
+
+;; Transients first, then 1 Bar down to 1/32 (values 6, 0 … 5).
+(def warp-preserve-values '(6 0 1 2 3 4 5))
+
+(def warp-preserve-options (map warp-preserve-label warp-preserve-values))
+
+(def warp-preserve-for-label (l)
+  (let ((hits (filter (lambda (v) (= (warp-preserve-label v) l)) warp-preserve-values)))
+    (if (empty? hits) 6 (first hits))))
+
+(def warp-fill-options '("Off" "Loop" "Ping-Pong"))
+
+(def warp-fill-for-label (l)
+  (match l
+    "Off" 0
+    "Ping-Pong" 2
+    _ 1))
+
+;; A labelled warp dropdown: `text` above it, `on-pick` called with the
+;; picked label.
+(def warp-dropdown (key text width value options on-pick)
+  (v-stack :gap 0.1
+    (section-label (str key "-label") text)
+    (dropdown :key key :width width :height 1.05 :font-size 10
+      :value value :options options
+      :on-change on-pick)))
 
 (def clip-section (r)
   (let ((start (region-window-start r))
@@ -378,14 +391,11 @@
     (v-stack :key "audio-clip-warp-controls" :width :fill :gap 0.3
       (section-label "audio-clip-warp-label" "Warp")
       (h-stack :width :fill :gap 0.35
-        (button (warp-mode-label r.warp-mode) :key "audio-clip-warp-mode"
-          :width 6.4 :height 1.05 :font-size 10
-          :active (= r.warp-mode "repitch")
-          :active-background-color '(rgba 0.45 0.72 0.92 1)
-          :active-color :black
-          :on-click (lambda (e)
+        (warp-dropdown "audio-clip-warp-mode" "Mode" 7.4
+          (warp-mode-label r.warp-mode) warp-mode-options
+          (lambda (l)
             (host-command "audio-region-set"
-              (dict :id r.cid :warp-mode (next-warp-mode r.warp-mode)))))
+              (dict :id r.cid :warp-mode (warp-mode-for-label l)))))
         (number-picker :key "audio-clip-warp-bpm"
           :width 10.2 :height 1.05 :font-size 10
           :value r.sample-bpm :min 20 :max 400 :decimals 2 :unit " BPM"
@@ -400,16 +410,16 @@
             (host-command "audio-region-set" (dict :id r.cid :warp-scale 2.0)))))
       (when (= r.warp-mode "beats")
         (h-stack :width :fill :gap 0.35
-          (button (warp-preserve-label r.warp-preserve) :key "audio-clip-warp-preserve"
-            :width 9.6 :height 1.05 :font-size 10
-            :on-click (lambda (e)
+          (warp-dropdown "audio-clip-warp-preserve" "Preserve" 9.6
+            (warp-preserve-label r.warp-preserve) warp-preserve-options
+            (lambda (l)
               (host-command "audio-region-set"
-                (dict :id r.cid :warp-preserve (next-warp-preserve r.warp-preserve)))))
-          (button (warp-fill-label r.warp-fill) :key "audio-clip-warp-fill"
-            :width 8.8 :height 1.05 :font-size 10
-            :on-click (lambda (e)
+                (dict :id r.cid :warp-preserve (warp-preserve-for-label l)))))
+          (warp-dropdown "audio-clip-warp-fill" "Loop Mode" 8.8
+            (warp-fill-label r.warp-fill) warp-fill-options
+            (lambda (l)
               (host-command "audio-region-set"
-                (dict :id r.cid :warp-fill (next-warp-fill r.warp-fill)))))
+                (dict :id r.cid :warp-fill (warp-fill-for-label l)))))
           (number-picker :key "audio-clip-warp-decay"
             :width 7.8 :height 1.05 :font-size 10
             :value (* r.warp-decay 100.0) :min 0 :max 100 :decimals 0 :unit "%"
@@ -544,11 +554,13 @@
   (set! audio-clip.warp-selected -1))
 
 ;; Clip cell c (a mixer cell of an audio track) shows in the Clip View: any
-;; bound region of its track lets go, and the lower panel shows the editor
-;; (Ableton: clicking a clip opens it). The host selects the clip itself
-;; when the click launches it; `audio-clip-select!` covers a cell that is
-;; only shown.
-(def show-clip! (c)
+;; bound region of its track lets go, and the lower panel shows the editor.
+;; With `open` false the clip is only selected (the Clip View shows it if it
+;; is what the lower panel shows): a launch or a single click never pulls
+;; the panel off the FX; a double-click opens it. The host selects the clip
+;; itself when the click launches it; `audio-clip-select!` covers a cell
+;; that is only shown.
+(def show-clip! (c &optional (open true))
   (let ((t c.track))
     (when (audio-track? t)
       (when (= audio-clip.track t.index)
@@ -556,7 +568,7 @@
         (set! audio-clip.pending nil)
         (set! audio-clip.range nil))
       (audio-clip-select! t.index c.pid)
-      (unless (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")
+      (unless (or (not open) (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*"))
         (eseq.seq-panels/seq-open-piano-roll-bottom-for-track t.index)))))
 
 ;; Source seconds of clip c as frames.
@@ -908,12 +920,9 @@
     (v-stack :key "audio-clip-warp-controls" :width :fill :gap 0.3
       (section-label "audio-clip-warp-label" "Warp")
       (h-stack :width :fill :gap 0.35
-        (button (warp-mode-label c.warp-mode) :key "audio-clip-warp-mode"
-          :width 6.4 :height 1.05 :font-size 10
-          :active (= c.warp-mode "repitch")
-          :active-background-color '(rgba 0.45 0.72 0.92 1)
-          :active-color :black
-          :on-click (lambda (e) (set-clip-warp! c (next-warp-mode c.warp-mode))))
+        (warp-dropdown "audio-clip-warp-mode" "Mode" 7.4
+          (warp-mode-label c.warp-mode) warp-mode-options
+          (lambda (l) (set-clip-warp! c (warp-mode-for-label l))))
         (number-picker :key "audio-clip-warp-bpm"
           :width 10.2 :height 1.05 :font-size 10
           :value c.sample-bpm :min 20 :max 400 :decimals 2 :unit " BPM"
@@ -926,12 +935,12 @@
       ;; transient decay, as an arrangement region's.
       (when (and (= c.warp-mode "beats") (number? c.warp-preserve))
         (h-stack :width :fill :gap 0.35
-          (button (warp-preserve-label c.warp-preserve) :key "audio-clip-warp-preserve"
-            :width 9.6 :height 1.05 :font-size 10
-            :on-click (lambda (e) (audio-clip-set! c.track c.id :preserve (next-warp-preserve c.warp-preserve))))
-          (button (warp-fill-label (if (number? c.warp-fill) c.warp-fill 0)) :key "audio-clip-warp-fill"
-            :width 8.8 :height 1.05 :font-size 10
-            :on-click (lambda (e) (audio-clip-set! c.track c.id :fill (next-warp-fill c.warp-fill))))
+          (warp-dropdown "audio-clip-warp-preserve" "Preserve" 9.6
+            (warp-preserve-label c.warp-preserve) warp-preserve-options
+            (lambda (l) (audio-clip-set! c.track c.id :preserve (warp-preserve-for-label l))))
+          (warp-dropdown "audio-clip-warp-fill" "Loop Mode" 8.8
+            (warp-fill-label (if (number? c.warp-fill) c.warp-fill 0)) warp-fill-options
+            (lambda (l) (audio-clip-set! c.track c.id :fill (warp-fill-for-label l))))
           (number-picker :key "audio-clip-warp-decay"
             :width 7.8 :height 1.05 :font-size 10
             :value (* (if (number? c.warp-decay) c.warp-decay 0) 100.0) :min 0 :max 100 :decimals 0 :unit "%"

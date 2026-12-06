@@ -13,7 +13,7 @@ use crate::analysis::AnalysisEntry;
 use crate::instruments::warp_map::markers_key;
 use crate::audio_track::{AudioSessionPlayback, ClipIndexEntry, SessionLaunch, SessionSource, SessionWarp, SourcePcm};
 use crate::quantized_launch::LaunchQuantize;
-use crate::sequencer::{AudioClip, AudioClipId, AudioClipStore, ProjectAudioClip, TrackId, WarpMode};
+use crate::sequencer::{AudioClip, AudioClipId, AudioClipStore, ProjectAudioClip, RegionWarp, TrackId, WarpMode};
 
 use super::App;
 
@@ -354,6 +354,47 @@ impl App {
         clip.slot = slot;
         self.audio_clips.store.insert(track_id, clip);
         Ok(id)
+    }
+
+    /// Clip `id` of `track` plays `source` instead (a sample dropped on a
+    /// clip that has one): it keeps its identity, slot, looping, warp mode,
+    /// transpose and gain, and a launch of it keeps going, so a playing clip
+    /// plays the new sample at once. Its window and tempo are the new
+    /// source's (a tempo guess is queued).
+    pub fn audio_clip_replace_source(
+        &mut self,
+        track: usize,
+        id: AudioClipId,
+        source: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        let track_id = self.require_clip_track(track)?;
+        if source.trim().is_empty() {
+            return Err("audio clip: empty source".into());
+        }
+        self.audio_clip_edit(track, id, |clip| {
+            let fresh = AudioClip::new(id, source.trim());
+            clip.source = fresh.source;
+            clip.name = name.to_string();
+            clip.start_frame = fresh.start_frame;
+            clip.loop_start = fresh.loop_start;
+            clip.loop_end = fresh.loop_end;
+            clip.warp = RegionWarp { enabled: clip.warp.enabled, mode: clip.warp.mode, ..fresh.warp };
+        })?;
+        // The launch's window/tempo overrides were the old sample's (only
+        // when the track's launch is this clip).
+        if self.audio_clips.launches.get(&track_id).is_some_and(|launch| launch.clip == id.0) {
+            if let Some(options) = self.audio_clips.launch_options.get_mut(&track_id) {
+                *options = ClipLaunchOptions { quantize: options.quantize, ..ClipLaunchOptions::default() };
+            }
+        }
+        self.audio_clip_guess_tempo(track, id)?;
+        // A tempo the seed found already relaunched it.
+        if self.audio_clips.store.get(track_id, id).is_some_and(|clip| clip.warp.sample_bpm.is_none()) {
+            self.audio_clip_refresh_playing(track, id)?;
+        }
+        self.audio_clips.view_revision += 1;
+        Ok(())
     }
 
     /// Edit clip `id` of `track`.

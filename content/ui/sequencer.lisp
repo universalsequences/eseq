@@ -3984,7 +3984,7 @@
         (if g.collapsed
           (nothing)
           (v-stack :width :fill :gap 0.0
-            (each (eseq.drum-rack-v2/shown-members g viewed) |m|
+            (each (filter step-track? (eseq.drum-rack-v2/shown-members g viewed)) |m|
               (subtree :key (str "sequencer-track-" m.tid)
                 (group-member-row g m)))
             (each (eseq.drum-rack-v2/grid-racks g viewed) |child|
@@ -3997,6 +3997,13 @@
 ;; "group" :group g)` for a top-level group; each carries the viewed bank it
 ;; was read under (`:viewed`).
 (def grid-items () (eseq.drum-rack-v2/render-items false))
+
+;; Audio tracks have no steps: the step grid leaves them out (their clips
+;; live in the mixer and the arrangement).
+(def step-track? (t) (not (eseq.audio-clip/audio-track? t)))
+
+(def step-grid-item? (item)
+  (or (= (get item :kind) "group") (step-track? (get item :track))))
 
 (def grid-render-item (item)
   (if (= (get item :kind) "group")
@@ -4480,7 +4487,7 @@
     (subtree :key "seq-rack-clip-rename"
       (rack-clip-rename-modal))
     (v-stack :key "sequencer-tracks" :width :fill :gap 0
-      (each (grid-items) |item|
+      (each (filter step-grid-item? (grid-items)) |item|
         (grid-render-item item)))
 
      (box :key "new-track-drop-zone"
