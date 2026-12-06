@@ -20,9 +20,14 @@ const TEMPO_GRID_SUBDIVISION: f64 = 4.0;
 const TEMPO_MIN_GRID_SPACING_CELLS: f64 = 3.0;
 const TEMPO_BEAT_LABEL_CELLS: f64 = 7.0;
 
-/// A tempo grid's step at sixteenths: a quarter of `beat` seconds.
-fn tempo_sixteenth(beat: f64) -> f64 {
-    beat.max(0.001) / TEMPO_GRID_SUBDIVISION
+/// How far past sixteenths a tempo grid keeps halving as it zooms in
+/// (to 1/1024 notes), so the lines keep up with the zoom.
+const TEMPO_ZOOM_HALVINGS: i32 = 6;
+
+/// A tempo grid's finest step (before `grid_subdivide`): sixteenths of
+/// `beat` seconds halved `TEMPO_ZOOM_HALVINGS` times.
+fn tempo_finest_step(beat: f64) -> f64 {
+    beat.max(0.001) / TEMPO_GRID_SUBDIVISION / 2f64.powi(TEMPO_ZOOM_HALVINGS)
 }
 
 /// Where the grid's lines are counted from: a tempo ruler's bar 1, else 0.
@@ -348,7 +353,9 @@ impl TimeViewport {
                 };
                 step / self.grid_density.clamp(1.0, 8.0) / zoomed
             }
-            Some(TimeRulerMode::Tempo { beat, .. }) => tempo_sixteenth(*beat),
+            // The finest step; the readability floor doubles it back up to
+            // what the zoom can show.
+            Some(TimeRulerMode::Tempo { beat, .. }) => tempo_finest_step(*beat),
             _ => {
                 let cells_per_second = content.width as f64 / self.view_duration.max(0.0001);
                 let step = if cells_per_second >= 200.0 {
@@ -400,11 +407,6 @@ impl TimeViewport {
         }
         let subdivide = self.grid_subdivide.clamp(1.0, 8.0);
         step /= subdivide;
-        // A tempo grid stops at sixteenths, or `grid_subdivide` times finer
-        // when subdivided (4: 64th notes).
-        if let Some(TimeRulerMode::Tempo { beat, .. }) = ruler.map(|r| &r.mode) {
-            step = step.max(tempo_sixteenth(*beat) / subdivide);
-        }
 
         let major_every = match ruler.map(|ruler| &ruler.mode) {
             Some(TimeRulerMode::BarsBeats { beats_per_bar }) => {

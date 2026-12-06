@@ -629,3 +629,59 @@ fn the_clip_views_strip_adds_drags_and_deletes_warp_markers() {
     act(&mut h, "(dict :type :delete-warp-marker :index 1)");
     assert_eq!(markers(&h), vec![(0.0, 0.0)]);
 }
+
+/// Ableton keeps a warped clip's loop on its bars while markers move: a
+/// marker edit moves the loop's source frames so its beats stay, and the
+/// view does not refit.
+#[test]
+fn moving_a_warp_marker_keeps_the_loop_on_its_beats_and_the_view_still() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let wav = write_wav(dir.path(), "two-bars.wav", 192_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    h.show_all();
+    let id = num(h.eval(&format!(r#"(audio-clip-create {t} "{wav}" :name "Loop")"#)));
+    // 120 BPM, a loop over the first 3 s (beats 0..6).
+    h.eval(&format!(
+        "(audio-clip-set! {t} {id} :sample-bpm 120 :warp :beats :anchor 0 :loop '(0 144000)
+           :warp-marker-frames '((0 0) (96000 4)))"
+    ));
+    h.eval(&format!("(audio-clip-select! {t} {id})"));
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (track {t}))"));
+    h.eval(&format!("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track {t})"));
+    h.clip_view_settle(&wav);
+    let c = format!("(eseq.audio-clip/session-clip (eseq.kinds/track {t}))");
+    h.eval(&format!("(eseq.audio-clip/adopt-clip-view! {c})"));
+    let view = |h: &mut Harness| {
+        (num(h.eval(&format!("(eseq.audio-clip/clip-view-start {c})"))), num(h.eval(&format!("(eseq.audio-clip/clip-view-duration {c})"))))
+    };
+    let before = view(&mut h);
+    // The last marker to beat 5: after it, 2 s / 5 beats = 0.4 s a beat, so
+    // beat 6 (the loop's end) is at 2.4 s.
+    for event in ["(dict :type :move-warp-marker :index 1 :beat 5)", "(dict :type :end-warp-marker-drag)"] {
+        h.eval(&format!("(eseq.audio-clip/waveform-action (eseq.audio-clip/shown-markers {c}) {event})"));
+        h.clip_view_settle(&wav);
+    }
+    let stable = h.app.audio_clip_track_id(t).unwrap();
+    let clip = h.app.audio_clip_store().get(stable, AudioClipId(id as u64)).unwrap().clone();
+    assert_eq!(clip.warp.markers[1].beat, 5.0);
+    assert_eq!((clip.loop_start, clip.loop_end, clip.looping), (0, 115_200, true), "the loop keeps beats 0..6");
+    assert_eq!(view(&mut h), before, "the view stays where it was");
+
+    // A..E a beat apart: C dragged most of the way to D leaves D, E and
+    // the loop's source frames alone.
+    h.eval(&format!(
+        "(audio-clip-set! {t} {id} :loop '(0 115200) :warp-marker-frames '((0 0) (24000 1) (48000 2) (72000 3) (96000 4)))"
+    ));
+    h.clip_view_settle(&wav);
+    for event in ["(dict :type :move-warp-marker :index 2 :beat 2.8)", "(dict :type :end-warp-marker-drag)"] {
+        h.eval(&format!("(eseq.audio-clip/waveform-action (eseq.audio-clip/shown-markers {c}) {event})"));
+        h.clip_view_settle(&wav);
+    }
+    let clip = h.app.audio_clip_store().get(stable, AudioClipId(id as u64)).unwrap().clone();
+    let markers: Vec<(f64, f64)> = clip.warp.markers.iter().map(|m| (m.frame, m.beat)).collect();
+    assert_eq!(markers, [(0.0, 0.0), (24_000.0, 1.0), (48_000.0, 2.8), (72_000.0, 3.0), (96_000.0, 4.0)]);
+    assert_eq!((clip.loop_start, clip.loop_end), (0, 115_200), "the loop past E is untouched");
+}

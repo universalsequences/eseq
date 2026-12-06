@@ -25,7 +25,7 @@
         song-region-paste song-region-duplicate song-region-key region-copy-key
         region-paste-key region-duplicate-key focus-key
         clip-beat beat-seconds clip-sixteenths sixteenths-seconds moved-loop-end
-        clip-view-duration)
+        clip-view-duration clip-view-start shown-markers adopt-clip-view!)
 
 ;; The bound region (track position and region id, -1 for none), the marker
 ;; window a drag is previewing (nil when none), the range a body drag selects
@@ -685,21 +685,29 @@
 (def remove-nth (ms i)
   (map |j| (nth ms (if (< j i) j (+ j 1))) (range (- (len ms) 1))))
 
+;; Pin the view to the numbers it shows for c, while c still has its
+;; committed markers: a marker edit changes the clip's length in beats, and
+;; a whole-clip view would refit to it (Ableton's never moves). A drag
+;; pins at its first move, before warp-pending is set.
+(def pin-view! (c)
+  (when (and (not audio-clip.warp-pending) (= audio-clip.view-clip c.id))
+    (let ((start (clip-view-start c))
+          (duration (clip-view-duration c)))
+      (set! audio-clip.view-start start)
+      (set! audio-clip.view-duration duration))))
+
 ;; Write markers ms to clip c (source frames on the wire), keeping its
-;; start and loop on their beats and the view where it is (the clip's
-;; length in beats changes, and a whole-clip view would refit to it).
+;; start and loop on their beats and the view where it is. A drag pinned
+;; the view at its first move (c then carries the preview).
 (def write-markers! (c ms)
   (let ((moved (with-markers c ms)))
-    (when (= audio-clip.view-clip c.id)
-      (let ((start (clip-view-start c))
-            (duration (clip-view-duration c)))
-        (set! audio-clip.view-start start)
-        (set! audio-clip.view-duration duration)))
+    (pin-view! c)
     (audio-clip-set! c.track c.id
       :warp-marker-frames (map |m| (list (clip-frames c (nth m 0)) (nth m 1)) ms)
       :start (clip-frames c moved.start)
       :loop (list (clip-frames c moved.loop-start)
-                  (if (>= moved.loop-end (- c.duration 0.0001)) 0 (clip-frames c moved.loop-end))))))
+                  (if (>= moved.loop-end (- c.duration 0.0001)) 0 (clip-frames c moved.loop-end)))
+      :looping c.looping)))
 
 ;; A marker at source second `sec` and beat `beat` (where the warp puts
 ;; that second, so nothing moves). The first marker brings one at 1.1.1
@@ -736,13 +744,16 @@
                    (max (if prev (+ (nth prev 0) frame-gap) 0)
                         (min (if next (- (nth next 0) frame-gap) c.duration) sec))
                    (nth m 0))))
+          (pin-view! c)
           (set! audio-clip.warp-selected i)
           (set! audio-clip.warp-pending (set-nth ms i (list s b))))))))
 
 (def end-warp-marker-drag! (c)
   (let ((ms audio-clip.warp-pending))
-    (set! audio-clip.warp-pending nil)
-    (when ms (write-markers! c ms))))
+    ;; Write before clearing: a set warp-pending tells write-markers! the
+    ;; drag already pinned the view.
+    (when ms (write-markers! c ms))
+    (set! audio-clip.warp-pending nil)))
 
 (def delete-warp-marker! (c i)
   (let ((ms (all-markers c)))

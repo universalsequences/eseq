@@ -391,3 +391,47 @@ fn beats_warp_follows_the_markers_tempo_changes_in_time() {
         assert!(corr > 0.95, "beat {beat} should read frame {frame}: corr {corr}");
     }
 }
+
+/// Moving a marker re-stretches only its two neighbouring segments: the
+/// audio between two markers it does not touch plays as before (past the
+/// crossfade out of the slice before them), in every mode.
+#[test]
+fn moving_a_marker_leaves_the_segments_it_does_not_touch_alone() {
+    // A..E a bar apart (in source and beats, 44.1 kHz audio on a 48 kHz
+    // host), then C moved most of the way to D.
+    let marker = |frame: f64, beat: f64| WarpMarker { frame, beat };
+    let even = [marker(0.0, 0.0), marker(88_200.0, 4.0), marker(176_400.0, 8.0), marker(264_600.0, 12.0), marker(352_800.0, 16.0)];
+    let mut moved = even;
+    moved[2].beat = 11.0;
+    let pcm = {
+        let p = noise_pcm(400_000);
+        Arc::new(SourcePcm { samples: p.samples.clone(), sample_rate: 44_100 })
+    };
+    for warp in [SessionWarp::Repitch, SessionWarp::Beats] {
+        for preserve in 0..=6 {
+            for fill in 0..=2 {
+                for looping in [false, true] {
+                    let render = |markers: &[WarpMarker]| {
+                        let mut rig = Rig::new();
+                        rig.source(1, Arc::clone(&pcm));
+                        rig.set_markers(Arc::from(markers));
+                        let loop_window = if looping { (0.0, 352_800.0) } else { (0.0, 0.0) };
+                        rig.playback.launch = Some(SessionLaunch { warp, preserve, fill, looping, loop_window, ..launch(1, 1) });
+                        rig.play(0.0);
+                        rig.run_until_beat(16.5);
+                        rig
+                    };
+                    let (a, b) = (render(&even), render(&moved));
+                    // D..E (beats 12..16), past the hand-off out of C..D.
+                    let (from, to) = (a.index_at(12.25, 0), a.index_at(16.0, 0) - 64);
+                    let (worst, at) = (from..to).map(|i| ((a.out[i] - b.out[i]).abs(), i)).fold((0.0f32, from), |m, x| if x.0 > m.0 { x } else { m });
+                    assert!(
+                        worst < 1e-3,
+                        "{warp:?} preserve {preserve} fill {fill} looping {looping}: D..E differs by {worst} at beat {}",
+                        at as f64 * BPF
+                    );
+                }
+            }
+        }
+    }
+}

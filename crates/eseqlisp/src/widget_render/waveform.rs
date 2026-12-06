@@ -2806,9 +2806,10 @@ mod tests {
         };
         let snapped = view(true);
         let step = snapped.time_viewport().grid_step(snapped.time_ruler.as_ref());
-        // 64 cells over 0.5 s would draw finer still; a tempo grid
-        // subdivided twice stops at 32nds (0.0625 s at 120 BPM).
-        assert!((step - 0.0625).abs() < 1e-9, "never finer than 32nds: {step}");
+        // 128 cells a second: a tempo grid keeps halving with the zoom, to
+        // the first power-of-two step at least 3 cells wide (1/64 note,
+        // 0.03125 s at 120 BPM), halved by grid-subdivide 2.
+        assert!((step - 0.015625).abs() < 1e-9, "the grid follows the zoom: {step}");
         let (start, end) = range(&snapped);
         for t in [start, end] {
             let steps = (t - 0.03) / step;
