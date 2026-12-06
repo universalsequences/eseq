@@ -435,3 +435,46 @@ fn moving_a_marker_leaves_the_segments_it_does_not_touch_alone() {
         }
     }
 }
+
+/// The status reports how far the clip has got: passes through a loop
+/// (counted from the loop's start, so a start inside it is part way
+/// through the first) and, not looping, the part of its run behind it.
+#[test]
+fn the_status_counts_loop_passes_and_a_one_shots_progress() {
+    let close = |a: f64, b: f64| (a - b).abs() < 0.02;
+    // Two seconds at 120 BPM: a four-beat loop, launched a beat in.
+    let mut rig = Rig::new();
+    rig.source(1, ramp_pcm(96_000));
+    rig.playback.launch = Some(SessionLaunch {
+        start_frame: 24_000.0,
+        ..launch(1, 1)
+    });
+    rig.play(0.0);
+    rig.run_until_beat(1.0);
+    let status = rig.status.read();
+    assert!(
+        close(status.progress.cycle_beats, 4.0) && status.progress.looping,
+        "{status:?}"
+    );
+    assert!(close(status.progress.cycles, 0.5), "{status:?}");
+    rig.run_until_beat(9.0);
+    assert!(
+        close(rig.status.read().progress.cycles, 2.5),
+        "{:?}",
+        rig.status.read()
+    );
+    // One second that does not loop: two beats, half done after one.
+    let mut rig = Rig::new();
+    rig.source(1, ramp_pcm(48_000));
+    rig.playback.launch = Some(SessionLaunch {
+        looping: false,
+        ..launch(1, 1)
+    });
+    rig.play(0.0);
+    rig.run_until_beat(1.0);
+    let status = rig.status.read();
+    assert!(
+        close(status.progress.cycle_beats, 2.0) && close(status.progress.cycles, 0.5),
+        "{status:?}"
+    );
+}

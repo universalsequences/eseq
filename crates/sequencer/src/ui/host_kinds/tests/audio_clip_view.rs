@@ -462,8 +462,9 @@ fn audio_clip_slots_fill_the_list_and_their_menu_copies_pastes_and_duplicates() 
         };
         rows.iter().map(|row| num(row.borrow().clone())).collect()
     };
-    // 10 cells of 1.12-cell slots: 9 rows, from the one scene's row 0.
-    assert_eq!(rows(&mut h, 10.0), (0..9).map(f64::from).collect::<Vec<_>>());
+    // 10 cells of 1.38-cell slots (a slot and its gap): 8 rows, from the
+    // one scene's row 0.
+    assert_eq!(rows(&mut h, 10.0), (0..8).map(f64::from).collect::<Vec<_>>());
     // A clip in u's row 12 makes room for it and one empty row under it,
     // in every audio track's list (they scroll together).
     let far = num(h.eval(&format!(r#"(audio-clip-create {u} "{wav}" :name "Far" :scene 12)"#))) as u64;

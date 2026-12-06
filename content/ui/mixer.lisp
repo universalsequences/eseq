@@ -898,24 +898,32 @@
 ;; `enabled` (a bool, or a binding such as #'t.clip-playing so a launch
 ;; repaints the glyph without re-rendering) dims the button while false;
 ;; `on-stop` checks the live state itself, so a dimmed button is inert.
-(def clip-stop-bar (key enabled on-stop &optional (rows nil))
+;; `status` (optional): a function of the row height drawing what sits
+;; beside the button (an audio track's clip progress); else the grid's
+;; empty columns.
+(def clip-stop-bar (key enabled on-stop &optional (rows nil) (status nil))
   (let ((k (clip-cell-scale))
         ;; `rows`: a styled strip's bar, shown whatever the factory mixer does.
         (bar (if rows rows (clip-stop-row-height)))
         (row (min (* 1.0 k) bar))
-        (h (* 0.95 row)))
+        (h (* 0.95 row))
+        (button (box :key key
+                  :debug-name "mixer-clip-stop"
+                  :width (* 1.90 k) :height h
+                  :corner-radius (eseq.seq-core-state/radius 4)
+                  :background-color :mixer-control-bg
+                  :on-click (lambda (event) (on-stop))
+                  (mixer-clip-stop-glyph :width (* 1.90 k) :height h :enabled enabled))))
     (box :width :fill :height bar :align :top
       :bg :transparent :background "mixer-clip-stop-bar-bg"
-      (grid :cols 6 :col-width (* 2.0 k) :row-height row :align :center
-        (box :key key
-          :debug-name "mixer-clip-stop"
-          :width (* 1.90 k) :height h
-          :corner-radius (eseq.seq-core-state/radius 4)
-          :background-color :mixer-control-bg
-          :on-click (lambda (event) (on-stop))
-          (mixer-clip-stop-glyph :width (* 1.90 k) :height h :enabled enabled))
-        (each (range 0 5) |i|
-          (box :key (str key "-pad-" i) :width (* 1.90 k) :height h))))))
+      (if status
+        (h-stack :width :fill :height row :gap (* 0.1 k) :align :center
+          button
+          (box :width 0 :flex 1 :height h (status h)))
+        (grid :cols 6 :col-width (* 2.0 k) :row-height row :align :center
+          button
+          (each (range 0 5) |i|
+            (box :key (str key "-pad-" i) :width (* 1.90 k) :height h)))))))
 
 ;; Stop track t: empty its cell in the current scene and silence it, at the
 ;; launch quantize boundary. Lit while the track plays a clip
@@ -929,7 +937,62 @@
       (when t.clip-playing
         (activate-track-control)
         (stop-track-cell! t)))
-    rows))
+    rows
+    (when (= t.instrument-type "audio")
+      (lambda (h)
+        ;; Its own subtree: t.session-progress (once a pass)
+        ;; re-renders it alone.
+        (subtree :key (str "mixer-clip-progress-" t.index)
+          (audio-clip-progress t h))))))
+
+;; ── An audio track's clip progress ──
+;; Ableton's track status in the clip-stop row while a clip plays: the
+;; passes through its loop so far (the one playing counted), a pie of this
+;; pass, and a pass's length in bars (bars.beats when it is not whole). A
+;; clip that does not loop shows the pie and its length only.
+(defwidget clip-progress-pie
+  :width 1 :height 1
+  :state (phase cr cg cb)
+  :shader
+  (let ((r (length (vec2 x y)))
+        (aa (max (fwidth r) 0.0015))
+        ;; Clockwise from 12 o'clock, 0..1.
+        (turn (/ (mod (+ (atan2 x (* -1.0 y)) 6.2831853) 6.2831853) 6.2831853))
+        (turn-aa (/ aa (max (* r 6.2831853) 0.01)))
+        (disc (smoothstep aa (* -1.0 aa) (- r 0.8)))
+        (wedge (* (if (> phase 0.0) 1.0 0.0)
+                  (- 1.0 (smoothstep (- phase turn-aa) (+ phase turn-aa) turn))))
+        (lit (rgba cr cg cb 1))
+        (dim (rgba (* cr 0.35) (* cg 0.35) (* cb 0.35) 1))
+        (colour (mix dim lit wedge)))
+    (mix (rgba 0 0 0 0) colour disc)))
+
+;; A pass of `beats` beats (rounded to whole beats, 4 a bar) as bars, or
+;; bars.beats when it is not whole.
+(def clip-progress-length (beats)
+  (let ((whole (round beats))
+        (bars (floor (/ whole 4)))
+        (rest (- whole (* bars 4))))
+    (if (= rest 0) (str bars) (str bars "." rest))))
+
+(def audio-clip-progress (t h)
+  (let ((p t.session-progress)
+        (k (clip-cell-scale))
+        (c (clip-pad-rgb t.color 1.0 0.2)))
+    (if p
+      (h-stack :width :fill :height h :gap (* 0.3 k) :align :center
+        (box :width 0 :flex 1 :height h)
+        (if p.looping
+          (label (str (+ p.passes 1)) :height h :v-align :center :font-size (* 10.5 k)
+            :bg :transparent :color :fg)
+          nil)
+        ;; Bound: the pie turns without re-rendering the row.
+        (clip-progress-pie :width (* 1.6 k) :height (* 0.8 h)
+          :phase #'t.session-phase :cr (nth c 0) :cg (nth c 1) :cb (nth c 2))
+        (label (clip-progress-length p.beats) :height h :v-align :center :font-size (* 10.5 k)
+          :bg :transparent :color :fg)
+        (box :width 0 :flex 1 :height h))
+      (box :width :fill :height h))))
 
 ;; ── Clip pads ──
 ;; A clip's launch pad, flat like the transport's scene pads: its colour
@@ -1032,7 +1095,7 @@
 ;; swapping with the clip there. Right-click: rename, duplicate, copy,
 ;; paste, delete (docs/audio-session-clips-spec.md §7.2).
 
-(def audio-slot-height 1.05)
+(def audio-slot-height 1.3125)
 ;; What a slot takes: a browser sample, or a clip dragged by its name.
 (def audio-clip-drag-type "audio-clip")
 (def audio-slot-drop-types (list "sample" audio-clip-drag-type))

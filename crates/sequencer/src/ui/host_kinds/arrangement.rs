@@ -132,6 +132,10 @@ pub(super) struct SongState {
     audio_session_key: Option<AudioSessionKey>,
     /// Each track's `session-position` as last pushed (`None`: nil).
     session_positions: Vec<Option<f64>>,
+    /// Each track's `session-progress` as last pushed (`None`: nil).
+    session_progress: Vec<Option<SessionProgress>>,
+    /// Each track's `session-phase` as last pushed, in `SESSION_PHASE_STEPS`.
+    session_phases: Vec<u16>,
     /// The tracks whose `audio-recording` is not nil.
     recording_tracks: Vec<usize>,
     /// The committed song revision `song.pushes` was last pushed under.
@@ -231,11 +235,66 @@ fn audio_session_key(app: &app::App, track_ids: &[Option<InstanceId>]) -> AudioS
     )
 }
 
-/// Audio tracks' cells: the store's revision and the clip each plays.
+/// Audio track `track`'s lit clip, or 0: the one sounding while the
+/// transport runs; while it is stopped, the one Play will start (its
+/// current launch), so a paused track shows what it is about to play.
+fn audio_lit_clip(app: &app::App, track: usize) -> u64 {
+    if app.state.is_playing() {
+        app.state
+            .audio_player_slots()
+            .board
+            .status(track)
+            .playing_clip
+    } else {
+        app.audio_clip_current_launch(track)
+            .map_or(0, |launch| launch.clip)
+    }
+}
+
+/// A track's `session-progress` (Ableton's track status: the pass count
+/// and a pass's length), which moves once a pass; the pie's phase within the
+/// pass is `session-phase`, bound straight to the shader.
+#[derive(Clone, Copy, PartialEq)]
+struct SessionProgress {
+    looping: bool,
+    /// Whole passes behind the playhead.
+    passes: u32,
+    /// One pass's length in timeline beats, in 1/64ths.
+    beats: u32,
+}
+
+/// `session-phase` steps: finer than the pie can show.
+const SESSION_PHASE_STEPS: f64 = 128.0;
+
+impl SessionProgress {
+    fn new(progress: sequencer::audio_track::ClipProgress) -> Self {
+        Self {
+            looping: progress.looping,
+            passes: progress.cycles.max(0.0).floor() as u32,
+            beats: (progress.cycle_beats * 64.0).round() as u32,
+        }
+    }
+
+    /// `{:looping :passes :beats}`.
+    fn value(self) -> Value {
+        crate::values::map_value([
+            ("looping", Value::Bool(self.looping)),
+            ("passes", number(f64::from(self.passes))),
+            ("beats", number(f64::from(self.beats) / 64.0)),
+        ])
+    }
+}
+
+/// Audio tracks' cells: the store's revision and the clip each lights.
 fn audio_cell_key(app: &app::App, count: usize) -> (u64, Vec<u64>) {
-    let board = &app.state.audio_player_slots().board;
-    let playing = (0..count).map(|track| if app.is_audio_track(track) { board.status(track).playing_clip } else { 0 });
-    (app.audio_clip_store().revision(), playing.collect())
+    let lit = (0..count).map(|track| {
+        if app.is_audio_track(track) {
+            audio_lit_clip(app, track)
+        } else {
+            0
+        }
+    });
+    (app.audio_clip_store().revision(), lit.collect())
 }
 
 impl CellKey {
@@ -650,7 +709,7 @@ impl HostKinds {
 
     /// An audio track's cells are its session clips
     /// (docs/audio-session-clips-spec.md §9): pid = clip id, active = it
-    /// plays, assigned = it sits in the current scene row; banks = its
+    /// plays (or, stopped, Play will start it), assigned = it sits in the current scene row; banks = its
     /// scene's bank, or every bank for a clip in no row or a row past the
     /// last scene.
     fn push_audio_cells(
@@ -665,7 +724,7 @@ impl HostKinds {
             return;
         };
         let clips = app.audio_clip_store().clips(stable);
-        let playing = app.state.audio_player_slots().board.status(track).playing_clip;
+        let playing = audio_lit_clip(app, track);
         let (rows, current) = app.state.with_project_scenes(|scenes| {
             let rows: Vec<Option<(usize, Option<usize>)>> = clips
                 .iter()
@@ -903,19 +962,46 @@ impl HostKinds {
         // The playhead: per tick, only what moved.
         let board = &app.state.audio_player_slots().board;
         let transport = app.state.is_playing();
-        self.song.session_positions.resize(self.track_ids.len(), None);
+        self.song
+            .session_positions
+            .resize(self.track_ids.len(), None);
+        self.song
+            .session_progress
+            .resize(self.track_ids.len(), None);
+        self.song.session_phases.resize(self.track_ids.len(), 0);
         for (track, id) in self.track_ids.iter().enumerate() {
             let Some(track_id) = *id else { continue };
-            let position = if transport && app.is_audio_track(track) {
-                let status = board.status(track);
-                (status.playing_clip != 0 && status.source_rate > 0)
-                    .then(|| status.position_frame / f64::from(status.source_rate))
-            } else {
-                None
-            };
+            let status = (transport && app.is_audio_track(track))
+                .then(|| board.status(track))
+                .filter(|status| status.playing_clip != 0 && status.source_rate > 0);
+            let position =
+                status.map(|status| status.position_frame / f64::from(status.source_rate));
             if self.song.session_positions[track] != position {
                 self.song.session_positions[track] = position;
                 pusher.push(track_id, f::TRACK_SESSION_POSITION, position.map_or(Value::Nil, number));
+            }
+            let progress = status
+                .map(|status| status.progress)
+                .filter(|progress| progress.cycle_beats > 0.0);
+            let phase = progress.map_or(0, |progress| {
+                (progress.cycles.max(0.0).fract() * SESSION_PHASE_STEPS) as u16
+            });
+            let progress = progress.map(SessionProgress::new);
+            if self.song.session_progress[track] != progress {
+                self.song.session_progress[track] = progress;
+                pusher.push(
+                    track_id,
+                    f::TRACK_SESSION_PROGRESS,
+                    progress.map_or(Value::Nil, SessionProgress::value),
+                );
+            }
+            if self.song.session_phases[track] != phase {
+                self.song.session_phases[track] = phase;
+                pusher.push(
+                    track_id,
+                    f::TRACK_SESSION_PHASE,
+                    number(f64::from(phase) / SESSION_PHASE_STEPS),
+                );
             }
         }
     }

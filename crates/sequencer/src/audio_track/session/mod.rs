@@ -202,6 +202,9 @@ pub struct SessionStatusCell {
     anchor_bits: AtomicU64,
     position_bits: AtomicU64,
     source_rate: AtomicU32,
+    cycles_bits: AtomicU64,
+    cycle_beats_bits: AtomicU64,
+    looping: AtomicBool,
 }
 
 /// What a track's session voice is doing.
@@ -221,6 +224,8 @@ pub struct SessionStatus {
     /// Source frame the playing clip had reached at the end of the last block.
     pub position_frame: f64,
     pub source_rate: u32,
+    /// How far the playing clip has got (default: none plays).
+    pub progress: ClipProgress,
 }
 
 impl SessionStatusCell {
@@ -233,6 +238,11 @@ impl SessionStatusCell {
             anchor_beat: f64::from_bits(self.anchor_bits.load(Ordering::Relaxed)),
             position_frame: f64::from_bits(self.position_bits.load(Ordering::Relaxed)),
             source_rate: self.source_rate.load(Ordering::Relaxed),
+            progress: ClipProgress {
+                cycles: f64::from_bits(self.cycles_bits.load(Ordering::Relaxed)),
+                cycle_beats: f64::from_bits(self.cycle_beats_bits.load(Ordering::Relaxed)),
+                looping: self.looping.load(Ordering::Relaxed),
+            },
         }
     }
 
@@ -243,6 +253,9 @@ impl SessionStatusCell {
         self.anchor_bits.store(status.anchor_beat.to_bits(), Ordering::Relaxed);
         self.position_bits.store(status.position_frame.to_bits(), Ordering::Relaxed);
         self.source_rate.store(status.source_rate, Ordering::Relaxed);
+        self.cycles_bits.store(status.progress.cycles.to_bits(), Ordering::Relaxed);
+        self.cycle_beats_bits.store(status.progress.cycle_beats.to_bits(), Ordering::Relaxed);
+        self.looping.store(status.progress.looping, Ordering::Relaxed);
         self.applied.store(status.applied, Ordering::Release);
     }
 }
@@ -328,6 +341,64 @@ fn window(launch: &SessionLaunch, total: f64) -> (f64, f64) {
     let end = if end <= 0.0 || end > total { total } else { end };
     let start = start.clamp(0.0, (end - 1.0).max(0.0));
     (start, end)
+}
+
+/// How far a playing clip has got, for the mixer's clip progress (Ableton's
+/// track status): a looping clip in loop passes, one that does not loop as
+/// the part of its start-to-end run behind it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClipProgress {
+    /// Looping: passes through the loop since the loop's start, fractional
+    /// (a start inside the loop counts from the loop's start, as the voice
+    /// plays it); not looping: 0..1 from start to end.
+    pub cycles: f64,
+    /// Timeline beats in one pass (the loop, or the start-to-end run).
+    pub cycle_beats: f64,
+    /// It loops (a window of at least a frame, with looping on).
+    pub looping: bool,
+}
+
+/// [`ClipProgress`] of `voice` at `beat`, on the same clock as
+/// [`expected_position`].
+#[allow(clippy::too_many_arguments)]
+fn clip_progress(
+    voice: &SessionVoice,
+    map: &WarpMap,
+    beat: f64,
+    beats_per_frame: f64,
+    src_rate: f64,
+    host_rate: f64,
+    speed: f64,
+    total: f64,
+) -> ClipProgress {
+    let launch = &voice.launch;
+    let (ls, le) = window(launch, total);
+    let elapsed = (beat - voice.anchor_beat).max(0.0);
+    let looped = launch.looping && le - ls >= 1.0;
+    // From where the pass is counted to where it ends, in timeline beats.
+    let (from, to, start) = if looped {
+        (ls, le, launch.start_frame.clamp(ls, le - 1.0))
+    } else {
+        let start = launch.start_frame.clamp(0.0, total);
+        (start, le, start)
+    };
+    // Timeline beats from `from` to a later frame.
+    let from_beat = (launch.warp != SessionWarp::Off).then(|| map.beat_at(from));
+    let beats_to = |frame: f64| match from_beat {
+        _ if frame == from => 0.0,
+        Some(from_beat) => map.beat_at(frame) - from_beat,
+        None => {
+            // Source frames per timeline beat.
+            let per_beat = (src_rate / host_rate) * speed / beats_per_frame.max(1e-12);
+            (frame - from) / per_beat.max(1e-12)
+        }
+    };
+    let cycle_beats = beats_to(to);
+    if !(cycle_beats > 1e-9) {
+        return ClipProgress::default();
+    }
+    let cycles = (beats_to(start) + elapsed) / cycle_beats;
+    ClipProgress { cycles: if looped { cycles } else { cycles.min(1.0) }, cycle_beats, looping: looped }
 }
 
 /// Where the voice reads at `beat`, before any warp engine, and (warped)
@@ -544,24 +615,19 @@ pub(super) fn render_session(
     }
     if let Some(status) = status {
         let voice = &state.voice;
-        let (position_frame, source_rate) = match source(voice.launch.clip).filter(|_| voice.active) {
+        let (position_frame, source_rate, progress) = match source(voice.launch.clip).filter(|_| voice.active) {
             Some(source) => {
                 let pcm = &*source.pcm;
                 let host = host_rate.max(1.0) as f64;
                 let speed = 2f64.powf(f64::from(voice.launch.transpose + pitch) / 12.0);
-                let position = expected_position(
-                    voice,
-                    &source.map(&voice.launch),
-                    state.last_beat,
-                    state.last_beats_per_frame,
-                    pcm.sample_rate.max(1) as f64,
-                    host,
-                    speed,
-                    pcm.frames() as f64,
-                );
-                (position.map_or(0.0, |(position, _)| position), pcm.sample_rate)
+                let map = source.map(&voice.launch);
+                let (beat, bpf) = (state.last_beat, state.last_beats_per_frame);
+                let (src, total) = (pcm.sample_rate.max(1) as f64, pcm.frames() as f64);
+                let position = expected_position(voice, &map, beat, bpf, src, host, speed, total);
+                let progress = clip_progress(voice, &map, beat, bpf, src, host, speed, total);
+                (position.map_or(0.0, |(position, _)| position), pcm.sample_rate, progress)
             }
-            None => (0.0, 0),
+            None => (0.0, 0, ClipProgress::default()),
         };
         status.write(&SessionStatus {
             applied: state.applied,
@@ -571,6 +637,7 @@ pub(super) fn render_session(
             anchor_beat: voice.anchor_beat,
             position_frame,
             source_rate,
+            progress,
         });
     }
 }

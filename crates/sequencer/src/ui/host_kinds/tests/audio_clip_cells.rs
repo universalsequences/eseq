@@ -68,10 +68,15 @@ fn audio_clips_launch_from_lisp_and_show_as_the_tracks_cells() {
     let launch = h.app.audio_clip_current_launch(t).unwrap();
     assert_eq!((launch.start_frame, launch.loop_window, launch.sample_bpm), (100.0, (100.0, 4100.0), 94.0));
     assert_eq!(h.clips_eval(&format!("(get (audio-clip-status {t}) :pending)")), Value::Bool(true));
+    // Stopped, the clip Play will start is lit as if it played.
+    let active = format!("(let ((x (track {t})) (c (first x.cells))) c.active)");
+    assert!(!h.app.state.is_playing());
+    assert_eq!(h.clips_eval(&active), Value::Bool(true));
     // The mixer's stop is a stop launch; its launch is a clip launch that
     // also puts the clip in the current scene row.
     h.clips_eval(&format!("(stop-track-cell! (track {t}))"));
     assert_eq!(h.launch_now(t).map(|(_, clip)| clip), Some(0));
+    assert_eq!(h.clips_eval(&active), Value::Bool(false));
     h.clips_eval(&format!("(let ((x (track {t}))) (launch-cell! (first x.cells)))"));
     assert_eq!(h.launch_now(t).map(|(_, clip)| clip), Some(id));
     let scene = h.app.state.with_project_scenes(|scenes| scenes.current_scene);

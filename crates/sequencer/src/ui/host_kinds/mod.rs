@@ -372,6 +372,8 @@ pub(crate) mod f {
     pub(crate) const TRACK_AUDIO_SESSION: FieldKey = (TRACK, "audio-session");
     /// The source second an audio track's playing session clip is at, or nil.
     pub(crate) const TRACK_SESSION_POSITION: FieldKey = (TRACK, "session-position");
+    pub(crate) const TRACK_SESSION_PROGRESS: FieldKey = (TRACK, "session-progress");
+    pub(crate) const TRACK_SESSION_PHASE: FieldKey = (TRACK, "session-phase");
     /// Whether one of the track's cells plays (the mixer's clip stop).
     pub(crate) const TRACK_CLIP_PLAYING: FieldKey = (TRACK, "clip-playing");
     /// The banks with a scene that uses the track (docs/rig-spec.md §9).
@@ -1518,6 +1520,8 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::PAD_ROLE_TAG, ":string", Model),
     (f::TRACK_AUDIO_SESSION, ":any", Model),
     (f::TRACK_SESSION_POSITION, ":any", Model),
+    (f::TRACK_SESSION_PROGRESS, ":any", Model),
+    (f::TRACK_SESSION_PHASE, ":number", Model),
     (f::PAD_ROLE_LABEL, ":string", Model),
     (f::PAD_STANDARD_ROLE, ":string", Model),
     (f::PAD_STANDARD_ROLE_LABEL, ":string", Model),

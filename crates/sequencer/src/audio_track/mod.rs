@@ -46,7 +46,7 @@ use crate::sequencer::{crossfade_gains, fade_shape, ChannelMode, SongPositionSha
 
 pub mod session;
 pub use session::{
-    AudioClipBoard, BoardStatus, ClipIndexEntry, AudioSessionPlayback, ClockReading, SessionClock, SessionLaunch, SessionSource, SessionStatus, SessionWarp,
+    AudioClipBoard, BoardStatus, ClipIndexEntry, ClipProgress, AudioSessionPlayback, ClockReading, SessionClock, SessionLaunch, SessionSource, SessionStatus, SessionWarp,
 };
 use session::{SessionState, SessionStatusCell};
 

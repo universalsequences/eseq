@@ -22,6 +22,9 @@ struct TrackBoard {
     anchor_bits: AtomicU64,
     position_bits: AtomicU64,
     source_rate: AtomicU32,
+    cycles_bits: AtomicU64,
+    cycle_beats_bits: AtomicU64,
+    clip_looping: AtomicBool,
     loading: AtomicBool,
     pitch_bits: AtomicU32,
 }
@@ -54,6 +57,8 @@ pub struct BoardStatus {
     pub anchor_beat: f64,
     pub position_frame: f64,
     pub source_rate: u32,
+    /// How far the playing clip has got (default: none plays).
+    pub progress: super::ClipProgress,
     pub loading: bool,
 }
 
@@ -126,6 +131,9 @@ impl AudioClipBoard {
         board.anchor_bits.store(status.anchor_beat.to_bits(), Ordering::Relaxed);
         board.position_bits.store(status.position_frame.to_bits(), Ordering::Relaxed);
         board.source_rate.store(status.source_rate, Ordering::Relaxed);
+        board.cycles_bits.store(status.progress.cycles.to_bits(), Ordering::Relaxed);
+        board.cycle_beats_bits.store(status.progress.cycle_beats.to_bits(), Ordering::Relaxed);
+        board.clip_looping.store(status.progress.looping, Ordering::Relaxed);
         board.loading.store(loading, Ordering::Relaxed);
     }
 
@@ -154,6 +162,11 @@ impl AudioClipBoard {
             anchor_beat: f64::from_bits(board.anchor_bits.load(Ordering::Relaxed)),
             position_frame: f64::from_bits(board.position_bits.load(Ordering::Relaxed)),
             source_rate: board.source_rate.load(Ordering::Relaxed),
+            progress: super::ClipProgress {
+                cycles: f64::from_bits(board.cycles_bits.load(Ordering::Relaxed)),
+                cycle_beats: f64::from_bits(board.cycle_beats_bits.load(Ordering::Relaxed)),
+                looping: board.clip_looping.load(Ordering::Relaxed),
+            },
             loading: board.loading.load(Ordering::Relaxed),
         }
     }
