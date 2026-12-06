@@ -31,6 +31,7 @@ impl App {
         });
         let mut file = self.capture_project(&name)?;
         file.tracks[track].name = Some(copy_name);
+        let checkpoint = self.history.undo_len();
         let source = ImportSource::from_file(&name, file)?;
         let request = ImportRequest {
             tracks: vec![track],
@@ -53,7 +54,44 @@ impl App {
             notes.extend(finish(app, summary));
             notes
         })?;
+        let copy = copy.ok_or_else(|| format!("'{name}' was not duplicated"))?;
+        // Clips and regions are not in the lanes. If they fail, the copy is
+        // still one undo step, and the status line says what it lacks.
+        let content = if self.is_audio_track(copy) {
+            self.copy_audio_track_content(track, copy)
+        } else {
+            Ok(())
+        };
+        crate::app::edit::squash_history_since(self, checkpoint, "Duplicate track");
+        if let Err(error) = content {
+            self.set_status(format!("Duplicated '{name}' without its clips: {error}"));
+        }
         self.history.relabel_last("Duplicate track".to_string());
-        copy.ok_or_else(|| format!("'{name}' was not duplicated"))
+        Ok(copy)
+    }
+
+    /// What an audio track holds outside its lanes, copied from `track` to
+    /// `copy`: its session clips (same slot rows and scene ties) and its
+    /// arrangement regions.
+    fn copy_audio_track_content(&mut self, track: usize, copy: usize) -> Result<(), String> {
+        self.audio_clips_copy_track(track, copy)?;
+        let regions = self
+            .state
+            .with_committed_arrangement(|arrangement| {
+                arrangement.map(|arrangement| arrangement.audio_lane(track).to_vec())
+            })
+            .unwrap_or_default();
+        if !regions.is_empty() {
+            self.edit_arrangement("Duplicate track", |arrangement, _scenes| {
+                for mut region in regions {
+                    region.id = arrangement.allocate_clip_id()?;
+                    arrangement.insert_audio_region_sorted(copy, region);
+                }
+                Ok(())
+            })?;
+        }
+        self.sync_audio_clips();
+        self.sync_audio_track_playback();
+        Ok(())
     }
 }

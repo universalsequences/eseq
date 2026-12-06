@@ -122,7 +122,27 @@ impl App {
         if state.node_id.load(Ordering::Relaxed) == 0 {
             return Err("Selected audio effect no longer exists".to_string());
         }
-        let name = self.graph.effect_descriptors[track][slot].name.trim().to_string();
+        let values = without_parameter_locks(EffectSlotSnapshot::capture_authoring_values(state));
+        let name = self.graph.effect_descriptors[track][slot]
+            .name
+            .trim()
+            .to_string();
+        let source = self.track_effect_source(track, slot)?;
+        self.effect_clipboard = Some(EffectClipboard::Audio { source, values });
+        Ok(name)
+    }
+
+    /// The device in `track`'s effect slot `slot`, retained so it can be
+    /// loaded again.
+    fn track_effect_source(
+        &mut self,
+        track: usize,
+        slot: usize,
+    ) -> Result<RetainedEffectSource, String> {
+        let name = self.graph.effect_descriptors[track][slot]
+            .name
+            .trim()
+            .to_string();
         let source = self
             .editor
             .effect_chain_leases
@@ -130,10 +150,82 @@ impl App {
             .cloned()
             .map(Ok)
             .unwrap_or_else(|| self.retained_effect_source_for_name(&name))?;
-        let values = without_parameter_locks(EffectSlotSnapshot::capture_authoring_values(state));
         self.retain_effect_source(FxChainLocator::Track(track), slot, source.clone())?;
-        self.effect_clipboard = Some(EffectClipboard::Audio { source, values });
-        Ok(name)
+        Ok(source)
+    }
+
+    /// `from`'s audio effects loaded into `to`'s same slots with their
+    /// values (p-locks included), unrecorded: for a track being built, as a
+    /// duplicate builds its copy before committing it.
+    pub(crate) fn clone_track_effects_unrecorded(
+        &mut self,
+        from: usize,
+        to: usize,
+    ) -> Result<(), String> {
+        let slots: Vec<usize> = (0..self.state.pattern.effect_chains[from].len())
+            .filter(|slot| {
+                self.state.pattern.effect_chains[from][*slot]
+                    .node_id
+                    .load(Ordering::Relaxed)
+                    != 0
+            })
+            .collect();
+        for slot in slots {
+            let source = self.track_effect_source(from, slot)?;
+            let values = EffectSlotSnapshot::capture_authoring_values(
+                &self.state.pattern.effect_chains[from][slot],
+            );
+            self.load_effect_into_track_slot(to, slot, &source, &values)?;
+        }
+        Ok(())
+    }
+
+    /// Load `source` into `track`'s effect slot `slot` with `values`.
+    fn load_effect_into_track_slot(
+        &mut self,
+        track: usize,
+        slot: usize,
+        source: &RetainedEffectSource,
+        values: &crate::effects::EffectSlotValuesSnapshot,
+    ) -> Result<(), String> {
+        match source {
+            RetainedEffectSource::NativeBuiltin { name } => {
+                self.load_builtin_effect_to_slot_sync(track, slot, name)?;
+            }
+            RetainedEffectSource::Compiled {
+                name,
+                source: code,
+                asset_base,
+                origin,
+            } => {
+                let result = self.editor.dylib_cache.acquire(
+                    lisp_host::DGenCompileKind::Effect,
+                    *origin,
+                    code,
+                    self.graph.sample_rate,
+                    asset_base.as_deref(),
+                )?;
+                self.apply_compiled_effect_to_slot_sync(result, name, slot, track)?;
+            }
+        }
+        self.retain_effect_source(FxChainLocator::Track(track), slot, source.clone())?;
+        EffectSlotSnapshot::restore_authoring_values(
+            &self.state.pattern.effect_chains[track][slot],
+            values,
+        )?;
+        self.state.save_current_track_effect_snapshot(track);
+        self.push_track_effect_slot_defaults(track, slot);
+        let node_id = self.state.pattern.effect_chains[track][slot]
+            .node_id
+            .load(Ordering::Relaxed) as i32;
+        if let (Some(reference), Some(ir)) = (&values.ir, &values.prepared_ir) {
+            self.restore_prepared_track_effect_ir(track, slot, reference, ir.clone())?;
+        }
+        if let (Some(reference), Some(table)) = (&values.table, &values.prepared_table) {
+            self.apply_restored_filter_table_to_node(node_id, reference, table.clone())?;
+        }
+        self.state.publish_scheduler_snapshot();
+        Ok(())
     }
 
     pub fn copy_bus_effect_to_clipboard(
@@ -242,46 +334,7 @@ impl App {
                 self.apply_recorded_track_effect_chain_mutation(
                     track,
                     "Paste audio effect",
-                    |app| {
-                        match &source {
-                            RetainedEffectSource::NativeBuiltin { name } => {
-                                app.load_builtin_effect_to_slot_sync(track, slot, name)?;
-                            }
-                            RetainedEffectSource::Compiled {
-                                name,
-                                source,
-                                asset_base,
-                                origin,
-                            } => {
-                                let result = app.editor.dylib_cache.acquire(
-                                    lisp_host::DGenCompileKind::Effect,
-                                    *origin,
-                                    source,
-                                    app.graph.sample_rate,
-                                    asset_base.as_deref(),
-                                )?;
-                                app.apply_compiled_effect_to_slot_sync(result, name, slot, track)?;
-                            }
-                        }
-                        app.retain_effect_source(FxChainLocator::Track(track), slot, source.clone())?;
-                        EffectSlotSnapshot::restore_authoring_values(
-                            &app.state.pattern.effect_chains[track][slot],
-                            &values,
-                        )?;
-                        app.state.save_current_track_effect_snapshot(track);
-                        app.push_track_effect_slot_defaults(track, slot);
-                        let node_id = app.state.pattern.effect_chains[track][slot]
-                            .node_id
-                            .load(Ordering::Relaxed) as i32;
-                        if let (Some(reference), Some(ir)) = (&values.ir, &values.prepared_ir) {
-                            app.restore_prepared_track_effect_ir(track, slot, reference, ir.clone())?;
-                        }
-                        if let (Some(reference), Some(table)) = (&values.table, &values.prepared_table) {
-                            app.apply_restored_filter_table_to_node(node_id, reference, table.clone())?;
-                        }
-                        app.state.publish_scheduler_snapshot();
-                        Ok(())
-                    },
+                    |app| app.load_effect_into_track_slot(track, slot, &source, &values),
                 )?;
                 Ok(format!("Pasted audio effect '{name}' to track {}", track + 1))
             }

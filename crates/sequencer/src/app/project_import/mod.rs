@@ -551,8 +551,11 @@ impl App {
             .collect();
         let mut sounds = HashMap::new();
         let mut plain = Vec::with_capacity(plan.tracks.len());
+        // Duplicating (a mirror of this very project) keeps each track's
+        // kind: no Sound round trip that would make it a rack.
+        let live = request.target == ImportTarget::Mirror;
         for track in &plan.tracks {
-            let (new, sound) = self.import_plain_track(source, *track, sound_scene[track])?;
+            let (new, sound) = self.import_plain_track(source, *track, sound_scene[track], live)?;
             ids.tracks.insert(*track, new);
             summary.tracks.push((*track, new));
             plain.push((*track, new));
@@ -701,20 +704,35 @@ impl App {
 
     /// Step 3: one plain track, rebuilt from its Sound at `scene` (a kit
     /// pad's route). Returns the new track and the Sound its lanes lift
-    /// onto (`None` for a modulator).
+    /// onto (`None` for a modulator, or a track made as its own kind).
+    /// `live`: the track is this project's own track (a duplicate): a
+    /// sampler, instrument or audio track is made as the same kind of
+    /// track, not rebuilt from a Sound.
     fn import_plain_track(
         &mut self,
         source: &ImportSource,
         track: usize,
         scene: usize,
+        live: bool,
     ) -> Result<(usize, Option<crate::project::ProjectSoundPreset>), String> {
         let name = source.track_name(track);
         let pattern = &source.file.patterns[scene];
         let kind = &source.file.tracks[track].kind;
         let (new, sound) = match kind {
+            // A duplicate (`live`) makes the track as its own kind, with the
+            // source's effects in their slots before its lanes are placed
+            // (each scene's lane then brings its values and p-locks, and
+            // sidechain selectors remap against the loaded devices).
+            ProjectTrackKind::Sampler { sample_path: Some(path) } if live => {
+                let new = self.graph_controller().add_track(std::path::Path::new(path))?;
+                (new, None)
+            }
+            ProjectTrackKind::Custom { instrument_name } if live => {
+                (self.add_saved_instrument_track_sync(instrument_name)?, None)
+            }
+            ProjectTrackKind::Audio if live => (self.add_audio_track()?, None),
             ProjectTrackKind::Modulator => {
                 let new = self.graph_controller().add_modulator_track()?;
-                self.tracks[new] = name.clone();
                 self.apply_kit_modulator_settings(
                     new,
                     &pattern.instrument_slots.get(track).cloned().unwrap_or_default(),
@@ -734,6 +752,13 @@ impl App {
                 (self.add_track_from_sound_preset(sound.clone(), &name)?, Some(sound))
             }
         };
+        self.tracks[new] = name.clone();
+        if live && sound.is_none() && !matches!(kind, ProjectTrackKind::Modulator) {
+            if let Err(error) = self.clone_track_effects_unrecorded(track, new) {
+                self.graph_controller().delete_track(new)?;
+                return Err(format!("'{name}' was not duplicated: its effects did not copy ({error})"));
+            }
+        }
         if let Some(authored) = self.track_name_user_authored.get_mut(new) {
             *authored = true;
         }

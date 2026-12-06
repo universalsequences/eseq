@@ -473,6 +473,23 @@ impl App {
         self.audio_clips.store.get(track_id, id).ok_or_else(|| format!("no audio clip {} on track {track}", id.0))
     }
 
+    /// Copy every clip of `from` onto `to` in the same slot rows and tied
+    /// to the same scenes (fresh ids): a duplicated audio track's clips.
+    pub(crate) fn audio_clips_copy_track(&mut self, from: usize, to: usize) -> Result<(), String> {
+        let from_id = self.require_clip_track(from)?;
+        let to_id = self.require_clip_track(to)?;
+        let selection = self.audio_clips.selected;
+        for clip in self.audio_clips.store.clips(from_id).to_vec() {
+            let (slot, scenes) = (clip.slot, clip.scenes.clone());
+            let id = self.insert_clip_copy(to_id, clip, slot)?;
+            for scene in scenes {
+                self.audio_clips.store.tie_to_scene(to_id, id, scene);
+            }
+        }
+        self.audio_clips.selected = selection;
+        Ok(())
+    }
+
     /// `clip`'s settings as a new clip of `track_id` in `slot`, selected.
     fn insert_clip_copy(&mut self, track_id: TrackId, clip: AudioClip, slot: Option<usize>) -> Result<AudioClipId, String> {
         let id = AudioClipId(self.board().next_clip_id());

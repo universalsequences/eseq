@@ -1383,3 +1383,46 @@ fn stretching_a_region_with_warp_markers_scales_their_beats() {
     assert_eq!(region.warp.markers.iter().map(|marker| marker.beat).collect::<Vec<_>>(), vec![0.0, 8.0, 14.0]);
     assert!((span(app) - 4.0).abs() < 1e-3, "{}", span(app));
 }
+
+/// Duplicating an audio track copies it as an audio track (no Sound round
+/// trip, which audio tracks cannot make): its effects with their values, its
+/// volume, its session clips in their rows and its arrangement regions, in
+/// one undo step.
+#[test]
+fn an_audio_track_duplicates_as_itself() {
+    let mut f = fixture();
+    let wav = write_wav(f.dir.path(), "a.wav", 48_000, 48_000);
+    let app = f.rig.app();
+    app.audio_regions_drop(f.track, 2.0, &[wav.clone()]).unwrap();
+    let clip = app.audio_clip_create(f.track, &wav.display().to_string(), "Loop", Some(1), None).unwrap();
+    let slot = app.add_builtin_effect_sync(f.track, "Utility").unwrap();
+    let gain = app.graph.effect_descriptors[f.track][slot].params.iter().position(|p| p.name == "gain").unwrap();
+    app.state.pattern.effect_chains[f.track][slot].defaults.set(gain, -6.0);
+    crate::app::try_apply_command(app, crate::app::AppCommand::SetTrackVolume { track: f.track, value: 0.4 }).unwrap();
+    let undo_before = app.history.undo_len();
+    let name = app.tracks[f.track].clone();
+
+    let copy = app.duplicate_track_then(f.track, |_, _| Vec::new()).expect("duplicate");
+
+    assert!(app.is_audio_track(copy));
+    assert_eq!(app.tracks[copy], format!("{name} copy"));
+    assert_eq!(app.history.undo_len(), undo_before + 1, "one undo step");
+    assert_eq!(app.graph.effect_descriptors[copy][slot].name, "Utility");
+    assert_eq!(app.state.pattern.effect_chains[copy][slot].defaults.get(gain), -6.0, "the effect's values");
+    assert_eq!(app.state.pattern.track_params[copy].get_volume(), 0.4);
+    let copied: Vec<_> = app
+        .audio_clip_store()
+        .clips(app.audio_clip_track_id(copy).unwrap())
+        .iter()
+        .map(|c| (c.name.clone(), c.slot))
+        .collect();
+    assert_eq!(copied, vec![("Loop".to_string(), Some(1))]);
+    assert_ne!(app.audio_clip_store().clips(app.audio_clip_track_id(copy).unwrap())[0].id, clip);
+    let spans = |t| lane(app, t).iter().map(|r| (r.start_beat, r.end_beat)).collect::<Vec<_>>();
+    assert_eq!(spans(copy), spans(f.track));
+    assert!(!spans(copy).is_empty());
+
+    let crate::app::history::HistoryReplay::Applied(step) = crate::app::edit::undo(app) else { panic!("undo") };
+    assert_eq!(step.label, "Duplicate track");
+    assert_eq!(app.tracks.len(), copy);
+}

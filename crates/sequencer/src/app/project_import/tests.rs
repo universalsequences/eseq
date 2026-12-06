@@ -1207,11 +1207,18 @@ fn a_duplicated_track_keeps_every_scenes_lane_its_links_and_its_group() {
         destination: BusId(crate::sequencer::DEFAULT_BUS_A_ID),
         amount: 0.5,
     }]);
+    let fx = app.add_builtin_effect_sync(track, "Utility").expect("effect");
     let tracks_before = app.tracks.len();
     let undo_before = app.history.undo_len();
     let name = app.tracks[track].clone();
 
     let copy = app.duplicate_track_then(track, |_, _| Vec::new()).expect("duplicate");
+
+    assert!(
+        !app.groups.iter().any(|group| group.is_rack() && group.members.contains(&copy)),
+        "a sampler track copies as a sampler track, not a rack"
+    );
+    assert_eq!(app.graph.effect_descriptors[copy][fx].name, "Utility", "its effects come along");
 
     assert_eq!(copy, tracks_before, "the copy is appended");
     assert_eq!(app.tracks[copy], format!("{name} copy"));
@@ -1236,9 +1243,15 @@ fn a_duplicated_track_keeps_every_scenes_lane_its_links_and_its_group() {
     let again = app.duplicate_track_then(track, |_, _| Vec::new()).expect("again");
     assert_eq!(app.tracks[again], format!("{name} copy 2"), "names never collide");
 
-    crate::app::edit::undo(app);
-    let crate::app::history::HistoryReplay::Applied(step) = crate::app::edit::undo(app) else {
-        panic!("undo");
+    match crate::app::edit::undo(app) {
+        crate::app::history::HistoryReplay::Applied(_) => {}
+        crate::app::history::HistoryReplay::Failed(error) => panic!("undo again: {error:?}"),
+        crate::app::history::HistoryReplay::Unavailable => panic!("undo again: unavailable"),
+    }
+    let step = match crate::app::edit::undo(app) {
+        crate::app::history::HistoryReplay::Applied(step) => step,
+        crate::app::history::HistoryReplay::Failed(error) => panic!("undo: {error:?}"),
+        crate::app::history::HistoryReplay::Unavailable => panic!("undo: unavailable"),
     };
     assert_eq!(step.label, "Duplicate track");
     assert_eq!(app.tracks.len(), tracks_before);
