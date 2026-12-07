@@ -342,12 +342,24 @@ fn editor_fields_follow_the_published_editor_state() {
     }
     // The macro sidebar: the patch's macros, then the library's, kept by
     // name.
-    let patch = patch_macro_sidebar(vec![
-        ("lfo".to_string(), vec!["rate".to_string()], vec![]),
-        ("env".to_string(), vec![], vec!["lfo".to_string()]),
-    ]);
+    let patch = patch_macro_sidebar(
+        vec![
+            ("lfo".to_string(), vec!["rate".to_string()], vec![]),
+            ("env".to_string(), vec![], vec!["lfo".to_string()]),
+        ],
+        &["env".to_string()],
+    );
     present_editor_sidebar(h.editor.runtime_mut(), |sidebar| {
         sidebar.patch_macros = patch;
+        sidebar.params = vec![crate::presented::EditorParam {
+            name: "cutoff".to_string(),
+            group: "filter".to_string(),
+            detail: "20..20000 hz".to_string(),
+            min: "20".to_string(),
+            max: "20000".to_string(),
+            unit: "hz".to_string(),
+            ..Default::default()
+        }];
         sidebar.assets = vec![EditorAsset {
             reference: "tables/saw".to_string(),
             tier: "factory".to_string(),
@@ -368,8 +380,15 @@ fn editor_fields_follow_the_published_editor_state() {
     assert_eq!(macros.len(), 2);
     assert_eq!(h.cell(macros[0], "name"), s("lfo"));
     assert_eq!(h.cell(macros[0], "library"), Value::Bool(false));
+    assert_eq!(h.cell(macros[0], "used-at-root"), Value::Bool(false));
+    assert_eq!(h.cell(macros[1], "used-at-root"), Value::Bool(true));
     assert_eq!(strings_of(h.cell(macros[0], "params")), vec!["rate"]);
     assert_eq!(strings_of(h.cell(macros[1], "calls")), vec!["lfo"]);
+    let params = h.instances(h.single(EDITOR, "params"));
+    assert_eq!(params.len(), 1);
+    assert_eq!(h.cell(params[0], "name"), s("cutoff"));
+    assert_eq!(h.cell(params[0], "group"), s("filter"));
+    assert_eq!(h.cell(params[0], "detail"), s("20..20000 hz"));
     let assets = h.instances(h.single(EDITOR, "assets"));
     assert_eq!(h.cell(assets[0], "reference"), s("tables/saw"));
     assert_eq!(h.cell(assets[0], "tier"), s("factory"));
@@ -381,7 +400,7 @@ fn editor_fields_follow_the_published_editor_state() {
     assert_eq!(h.cell(info, "wave-count"), Value::Number(4.0));
     // A reorder keeps each macro's instance; a removed one goes stale.
     let (lfo, env) = (macros[0], macros[1]);
-    let patch = patch_macro_sidebar(vec![("env".to_string(), vec![], vec![])]);
+    let patch = patch_macro_sidebar(vec![("env".to_string(), vec![], vec![])], &[]);
     present_editor_sidebar(h.editor.runtime_mut(), |sidebar| {
         sidebar.patch_macros = patch;
         sidebar.selected_asset = None;

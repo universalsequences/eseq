@@ -5,6 +5,7 @@
 
 (load "@/ui/macro-state.lisp")
 (load "@/ui/effects/state.lisp")
+(load "@/ui/effects/add-fx-menu.lisp")
 (load "@/ui/effects/panel-frame.lisp")
 (load "@/ui/effects/drag-drop.lisp")
 (load "@/ui/effects/track-panels.lisp")

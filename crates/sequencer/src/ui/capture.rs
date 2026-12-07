@@ -1927,9 +1927,15 @@ impl HeadlessSession {
 
     /// Lay the editor out for a `size` frame in `backend`'s cells: the
     /// columns, rows and cell size.
-    fn fit_viewport(&mut self, backend: &AppBackend, (width, height): (u32, u32)) -> (usize, usize, (f32, f32)) {
+    fn fit_viewport(&mut self, backend: &mut AppBackend, (width, height): (u32, u32)) -> (usize, usize, (f32, f32)) {
         application_menu::sync_context(&self.menu_state, &mut self.editor);
+        backend.sync_ui_zoom(self.editor.ui_zoom());
         let (cell_width, cell_height) = backend.cell_dimensions();
+        self.editor.set_layout_cell_dimensions(cell_width, cell_height);
+        if let Some((text_cell_w, text_cell_h)) = backend.sync_text_zoom(self.editor.text_zoom()) {
+            self.editor
+                .set_text_cell_dimensions(cell_width, cell_height, text_cell_w, text_cell_h);
+        }
         let columns = ((width as f32 / cell_width).floor() as usize).clamp(1, u16::MAX as usize);
         let rows = ((height as f32 / cell_height).floor() as usize).clamp(1, u16::MAX as usize);
         self.editor.set_layout_viewport(columns as u16, rows as u16);
@@ -2121,7 +2127,7 @@ pub(crate) fn run(args: CaptureArgs) -> Result<(), Box<dyn std::error::Error>> {
     session.settle_sample_browser()?;
     let mut backend = create_capture_backend(&mut session.editor, args.width, args.height)?;
     let size = (args.width, args.height);
-    let (columns, rows, (cell_width, cell_height)) = session.fit_viewport(&backend, size);
+    let (columns, rows, (cell_width, cell_height)) = session.fit_viewport(&mut backend, size);
     let mut frame = session.frame(columns, rows);
     if apply_capture_click_widgets(&mut session.editor, columns, rows)? {
         frame = build_render_frame(&mut session.editor, columns, rows);

@@ -1242,6 +1242,72 @@ mod tests {
         assert_eq!(selected_radius, 0.94);
         assert_eq!(unselected_radius, 0.956);
     }
+
+    #[test]
+    fn overlong_knob_labels_keep_requested_font_size_and_fade_at_the_edge() {
+        let viewport = WidgetViewport {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            ..test_viewport()
+        };
+        for value_align in [None, Some("center")] {
+            let mut label_runs = Vec::new();
+            for label in ["rate", "delay modulation"] {
+                let mut props = HashMap::from([
+                    ("label".to_string(), Value::String(label.to_string())),
+                    ("font-size".to_string(), Value::Number(9.5)),
+                    ("label-font-size".to_string(), Value::Number(9.0)),
+                    ("knob-size".to_string(), Value::Number(3.0)),
+                ]);
+                if let Some(align) = value_align {
+                    props.insert("value-align".to_string(), Value::Keyword(align.to_string()));
+                }
+                let mut node = test_knob_node(props);
+                node.rect.width = 7.0;
+                node.rect.height = 3.15;
+                set_state(node.widget_id, KnobNumberState::default());
+                let primitives = KNOB_NUMBER_WIDGET.build_primitives("knob-number", &node, viewport);
+                let label_run = primitives
+                    .into_iter()
+                    .find_map(|p| match p {
+                        GpuPrimitive::ProportionalText(t) if t.text == label => Some(t),
+                        _ => None,
+                    })
+                    .expect("label text primitive");
+                assert_eq!(label_run.font_size, 9.0, "label {label:?} must not shrink");
+                assert_eq!(label_run.fade_width, label_run.align_width);
+                assert!(label_run.fade_width > 0.0 && label_run.fade_width < node.rect.width);
+                label_runs.push(label_run);
+            }
+            // Short label fits without fading; long label triggers TextFade at the edge.
+            let short_px = label_runs[0].text.len() as f32 * 5.0;
+            let long_px = label_runs[1].text.len() as f32 * 5.0;
+            assert!(crate::ui::gpu_scene::TextFade::for_run(&label_runs[0], short_px, viewport.cell_w).is_none());
+            assert!(crate::ui::gpu_scene::TextFade::for_run(&label_runs[1], long_px, viewport.cell_w).is_some());
+        }
+    }
+
+    #[test]
+    fn short_label_height_does_not_shrink_label_font_size() {
+        let mut node = test_knob_node(HashMap::from([
+            ("label".to_string(), Value::String("delay modulation".to_string())),
+            ("font-size".to_string(), Value::Number(10.0)),
+            ("label-font-size".to_string(), Value::Number(9.5)),
+            ("label-height".to_string(), Value::Number(0.5)),
+            ("knob-size".to_string(), Value::Number(1.25)),
+        ]));
+        node.rect.width = 3.8;
+        node.rect.height = 1.8;
+        let layout = knob_number_component_layout(
+            &node,
+            test_viewport(),
+            "delay modulation",
+            "0.50",
+            true,
+            true,
+        );
+        assert_eq!(layout.label_font_size, 9.5);
+    }
 }
 
 fn quantized_value(props: &HashMap<String, Value>, value: f32) -> f32 {
@@ -1474,6 +1540,20 @@ fn mod_range_ring_radius(range_index: usize, selected: bool) -> f32 {
     preferred.min(1.0 - mod_range_ring_half_width(selected) - OUTER_EDGE_MARGIN)
 }
 
+fn cache_line_height(
+    font_size: f32,
+    measurer: &dyn crate::layout::TextMeasurer,
+    ctx: &MeasureCtx<'_>,
+) {
+    let height_key = (font_size.to_bits(), ctx.cell_h.to_bits());
+    LINE_HEIGHTS.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(height_key)
+            .or_insert_with(|| measurer.line_height_px(font_size) / ctx.cell_h.max(0.000_001));
+    });
+}
+
 fn cache_font_metrics(
     font_size: f32,
     chars: &str,
@@ -1491,13 +1571,8 @@ fn cache_font_metrics(
         }
     });
 
+    cache_line_height(font_size, measurer, ctx);
     let height_key = (font_size.to_bits(), ctx.cell_h.to_bits());
-    LINE_HEIGHTS.with(|cache| {
-        cache
-            .borrow_mut()
-            .entry(height_key)
-            .or_insert_with(|| measurer.line_height_px(font_size) / ctx.cell_h.max(0.000_001));
-    });
     READOUT_METRICS.with(|cache| {
         let mut cache = cache.borrow_mut();
         let cell_h = ctx.cell_h.max(0.000_001);
@@ -1864,16 +1939,8 @@ fn knob_number_component_layout(
     };
 
     let label_font_size = label_band
-        .map(|band| {
-            fit_font_size(
-                label,
-                requested_label_font,
-                band.width,
-                band.height,
-                natural_label_height,
-                viewport,
-            )
-        })
+        .filter(|band| band.width > 0.0 && band.height > 0.0)
+        .map(|_| requested_label_font)
         .unwrap_or(0.0);
     let value_font_size = value_band
         .map(|band| fit_font_size(value_text, font_size, band.width, band.height,
@@ -1974,7 +2041,7 @@ impl WidgetDefinition for KnobNumberWidget {
     fn doc(&self) -> &'static str {
         "The standard labelled parameter knob: a dial with a name above and its value \
 below, as on a synth panel. :value is a number in :min..:max (default 0..1); \
-:label is the name shown; :unit (e.g. \"Hz\", \"dB\", \"%\") follows the number, \
+:label is the name shown (cut and faded at the right edge when it does not fit); :unit (e.g. \"Hz\", \"dB\", \"%\") follows the number, \
 large values compact to k/M, :decimals caps the digits (default 2, fewer for wide \
 ranges) and :value-scale multiplies what is shown and typed (0..1 shown as 0..100 \
 with :value-scale 100). Drag up (or right, more slowly) to change it, relative to \
@@ -2022,14 +2089,13 @@ names are internal draw passes. Example: \
             let label_size = get_prop_num(node, "label-font-size")
                 .map(f64_to_f32)
                 .unwrap_or(font_size * 0.88);
-            let label = get_prop_str(node, "label");
             let unit = get_prop_str(node, "unit");
             let mut value_chars = String::from(NUMERIC_READOUT_CHARS);
             if let Some(unit) = unit {
                 value_chars.push_str(&unit);
             }
             cache_font_metrics(font_size, &value_chars, measurer, ctx);
-            cache_font_metrics(label_size, label.as_deref().unwrap_or(""), measurer, ctx);
+            cache_line_height(label_size, measurer, ctx);
         }
         Some(Size {
             width: get_prop_num(node, "width").map(f64_to_f32).unwrap_or(5.2),
@@ -2665,7 +2731,9 @@ names are internal draw passes. Example: \
                         a: 0.0,
                     },
                     face: crate::ui::glyph_atlas::TextFace::Regular,
-                    fade_width: 0.0,
+                    // A label wider than its knob fades out at the edge instead
+                    // of shrinking to a smaller font size than its neighbours.
+                    fade_width: component_layout.text_rect.width,
                 },
             ));
         }

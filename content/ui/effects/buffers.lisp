@@ -21,6 +21,7 @@
 (import eseq.effects.param-controls :as pc)
 (import eseq.effects.process-panel :as pp)
 (import eseq.effects.state :as st)
+(import eseq.effects.add-fx-menu :as afm)
 (import eseq.effects.track-panels :as tp)
 (import eseq.sound-palette)
 
@@ -73,61 +74,87 @@
     (pf/device-output-meter d.meter)))
 
 (def drop-placeholder-panel ()
-  (box :debug-name "fx-drop-placeholder-panel" :part "fx/drop-zone"
-       :omit-in-preview true
-       :background-color :buffer-bg
-       :corner-radius 10
-       :border-color :mixer-strip-border
-       :border-width 2
-       :drop-types (if (pw/has-selected-bus?)
-         (list "audio-effect" "effect-instance")
-         (list "audio-effect" "midi-effect" "effect-instance"))
-       :drop-meta (dict :kind "fx-append"
-                    :chain "append"
-                    :track (dv/current-track-index)
-                    :bus (if (pw/has-selected-bus?) eseq.seq-core-state/selected-bus -1)
-                    :slot -1)
-       :drop-hover-border-color :mixer-strip-selected-border
-       :drop-hover-background-color :mixer-control-bg
-       :on-drop (lambda (event) (dd/drop-on-effect event))
-       :height st/fx-fixed-panel-height
-       :width 34
-       :padding 0
-       :h-align :center
-       :v-align :center
-    (label "Drop Audio or Midi Effect Here"
-      :width 30
-      :font-size 12
-      :h-align :center
-      :color :dim
-      :bg :transparent)))
+  (let ((bus-selected (pw/has-selected-bus?))
+        (target (dict :chain (if bus-selected "bus" "track")
+                      :track (dv/current-track-index)
+                      :bus (if bus-selected eseq.seq-core-state/selected-bus -1)
+                      :rack-slot -1)))
+    (h-stack :debug-name "fx-drop-placeholder-group" :omit-in-preview true
+             :gap 0.35 :height st/fx-fixed-panel-height :align :stretch
+      (afm/add-fx-button
+        :key (if bus-selected "fx-add-bus-button" "fx-add-generic-button")
+        :debug-name (if bus-selected "fx-add-bus-button" "fx-add-generic-button")
+        :target target)
+      (box :debug-name "fx-drop-placeholder-panel" :part "fx/drop-zone"
+           :omit-in-preview true
+           :background-color :buffer-bg
+           :corner-radius 10
+           :border-color :mixer-strip-border
+           :border-width 2
+           :drop-types (if bus-selected
+             (list "audio-effect" "effect-instance")
+             (list "audio-effect" "midi-effect" "effect-instance"))
+           :drop-meta (dict :kind "fx-append"
+                        :chain "append"
+                        :track (dv/current-track-index)
+                        :bus (if bus-selected eseq.seq-core-state/selected-bus -1)
+                        :slot -1)
+           :drop-hover-border-color :mixer-strip-selected-border
+           :drop-hover-background-color :mixer-control-bg
+           :on-drop (lambda (event) (dd/drop-on-effect event))
+           :height st/fx-fixed-panel-height
+           :width 34
+           :padding 0
+           :h-align :center
+           :v-align :center
+        (label "Drop Audio or Midi Effect Here"
+          :width 30
+          :font-size 12
+          :h-align :center
+          :color :dim
+          :bg :transparent)))))
 
 (def track-drop-placeholder-panel ()
-  (box :debug-name "fx-track-drop-placeholder-panel" :part "fx/drop-zone"
-       :omit-in-preview true
-       :background-color :buffer-bg
-       :corner-radius 20
-       :border-color :mixer-strip-border
-       :border-width 2
-       :drop-types (list "audio-effect" "midi-effect" "effect-instance")
-       :drop-meta (dict :kind "fx-append"
-                    :chain "append"
-                    :track (dv/current-track-index)
-                    :bus -1
-                    :slot -1)
-       :drop-hover-border-color :mixer-strip-selected-border
-       :drop-hover-background-color :mixer-control-bg
-       :on-drop (lambda (event) (dd/drop-on-effect event))
-       :height st/fx-fixed-panel-height
-       :width 28
-       :padding 0
-       :h-align :center
-       :v-align :center
-    (v-stack :gap 0.35 :align :center
-      (label "Track FX" :font-size 9 :color :blue :bg :transparent)
-      (label "Drop Audio or MIDI Effect Here"
-        :width 30 :font-size 12 :h-align :center
-        :color :dim :bg :transparent))))
+  (let ((target (dict :chain "track"
+          :track (dv/current-track-index)
+          :bus -1
+          :rack-slot -1)))
+    (h-stack 
+      :width :fill
+      :flex 1
+      :min-width 19.55
+      :debug-name "fx-track-drop-placeholder-group" :omit-in-preview true
+      :gap 0.35 :height st/fx-fixed-panel-height :align :stretch
+      (afm/add-fx-button
+        :key "fx-add-track-button"
+        :debug-name "fx-add-track-button"
+        :target target)
+      (box :debug-name "fx-track-drop-placeholder-panel" :part "fx/drop-zone"
+        :omit-in-preview true
+        :corner-radius 20
+        :border-color :mixer-strip-border
+        :background-color :fx-panel-bg
+        :border-width 2
+        :drop-types (list "audio-effect" "midi-effect" "effect-instance")
+        :drop-meta (dict :kind "fx-append"
+          :chain "append"
+          :track (dv/current-track-index)
+          :bus -1
+          :slot -1)
+        :drop-hover-border-color :mixer-strip-selected-border
+        :drop-hover-background-color :mixer-control-bg
+        :on-drop (lambda (event) (dd/drop-on-effect event))
+        :height st/fx-fixed-panel-height
+        :flex 1
+        :min-width 17
+        :padding 1
+        :h-align :center
+        :v-align :center
+        (v-stack :gap 0.35 :align :center :width :fill
+          (label "Track FX" :font-size 9 :color :blue :bg :transparent)
+          (label "Drop Audio or MIDI Effect Here"
+            :wrap true :font-size 12 :h-align :center
+            :color :dim :bg :transparent))))))
 
 ;; ── Drum rack selection panel (docs/drum-rack-v2-spec.md) ──────────────
 ;; Selecting a rack selects its backing bus (ui/sequencer.lisp, select-rack),
@@ -268,8 +295,8 @@
 ;; UI establishes render-local scope while this tree is evaluated, so the FX
 ;; strip must remain inline at the effect-buffer callsite.
 (defmacro track-selection-panel ()
-  `(v-stack :padding 0.05 :gap 1
-    (h-stack :gap 0.5
+  `(v-stack :padding 0.05 :gap 1 :width :fill :flex 1
+    (h-stack :gap 0.5 :width :fill 
       ;; An effect's panel dict (eseq.effects.panel-data) is built inside
       ;; its own subtree, so a structural change re-renders that panel
       ;; alone. The instrument's is built inline: a custom instrument UI
@@ -362,35 +389,36 @@
 ;; rendered by the tile that owns the knobs — this buffer. Zero footprint when
 ;; closed; the wrapper boxes only set the shared menu state.
 (def fx-buffer-body ()
-  (h-stack :debug-name "fx-buffer-root" :gap 0 :width :fill :height :fill
-  (if (pw/has-selected-bus?)
-    (let ((g (eseq.drum-rack-v2/selected-bus-rack)))
-      (if g
-        (rack-selection-panel g)
-        (bus-selection-panel)))
-    (if (no-tracks?)
-    (empty-track-fallback)
-    ;; Mapping changes the wrapper structure of every compatible parameter.
-    ;; A distinct root forces those cached parameter subtrees to be rebuilt
-    ;; immediately when mapping is armed from this same panel.
-    (if (pc/plock-map-active?)
-      (box :debug-name "fx-plock-map-active-root" :padding 0
-        (subtree :key (pc/plock-map-structure-key)
-          (track-selection-panel)))
-    (if (pc/param-macro-mapping-active?)
-      (box :debug-name "fx-param-map-active-root" :padding 0
-        (subtree :key (pc/param-macro-structure-key)
-          (track-selection-panel)))
-    (if (pc/explorer-map-active?)
-      (box :debug-name "fx-explorer-map-active-root" :padding 0
-        (subtree :key (pc/explorer-map-structure-key)
-          (track-selection-panel)))
-    (if (pc/process-map-active?)
-      (box :debug-name "fx-param-map-active-root" :padding 0
-        (track-selection-panel))
-      (track-selection-panel)))))))
-  (subtree :key "fx-param-plock-menu" (pc/param-plock-context-menu "fx"))
-  (subtree :key "fx-polyphony-menu" (tp/polyphony-context-menu))))
+    (h-stack :debug-name "fx-buffer-root" :gap 0 :width :fill :height :fill
+      (if (pw/has-selected-bus?)
+        (let ((g (eseq.drum-rack-v2/selected-bus-rack)))
+          (if g
+            (rack-selection-panel g)
+            (bus-selection-panel)))
+        (if (no-tracks?)
+          (empty-track-fallback)
+          ;; Mapping changes the wrapper structure of every compatible parameter.
+          ;; A distinct root forces those cached parameter subtrees to be rebuilt
+          ;; immediately when mapping is armed from this same panel.
+          (if (pc/plock-map-active?)
+            (box :debug-name "fx-plock-map-active-root" :padding 0 :flex 1
+              (subtree :key (pc/plock-map-structure-key)
+                (track-selection-panel)))
+            (if (pc/param-macro-mapping-active?)
+              (box :debug-name "fx-param-map-active-root" :padding 0 :flex 1
+                (subtree :key (pc/param-macro-structure-key)
+                  (track-selection-panel)))
+              (if (pc/explorer-map-active?)
+                (box :debug-name "fx-explorer-map-active-root" :padding 0 :flex 1
+                  (subtree :key (pc/explorer-map-structure-key)
+                    (track-selection-panel)))
+                (if (pc/process-map-active?)
+                  (box :debug-name "fx-param-map-active-root" :padding 0 :flex 1
+                    (track-selection-panel))
+                  (track-selection-panel)))))))
+      (subtree :key "fx-param-plock-menu" (pc/param-plock-context-menu "fx"))
+      (subtree :key "fx-polyphony-menu" (tp/polyphony-context-menu))
+      (subtree :key "fx-insert-popover" (afm/fx-insert-popover))))
 
 (effect-buffer "*fx*"
   (fx-buffer-body))

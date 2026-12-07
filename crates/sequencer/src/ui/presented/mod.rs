@@ -406,6 +406,7 @@ pub(crate) fn editor_error(editor: &mut Editor, error: impl Into<String>) {
 pub(crate) struct EditorSidebar {
     pub(crate) patch_macros: Vec<EditorMacro>,
     pub(crate) library_macros: Vec<EditorMacro>,
+    pub(crate) params: Vec<EditorParam>,
     pub(crate) assets: Vec<EditorAsset>,
     pub(crate) selected_asset: Option<AssetInfo>,
 }
@@ -419,8 +420,27 @@ pub(crate) struct EditorMacro {
     pub(crate) calls: Vec<String>,
     pub(crate) outputs: Vec<String>,
     pub(crate) summary: String,
+    pub(crate) tags: Vec<String>,
     /// A library macro the patch imports.
     pub(crate) used: bool,
+    /// Called directly from the root patch body (outside `defmacro` bodies).
+    pub(crate) used_at_root: bool,
+}
+
+/// A `(param ...)` declaration in the patch being edited.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct EditorParam {
+    pub(crate) name: String,
+    pub(crate) group: String,
+    pub(crate) detail: String,
+    pub(crate) default: String,
+    pub(crate) min: String,
+    pub(crate) max: String,
+    pub(crate) unit: String,
+    pub(crate) env: String,
+    pub(crate) role: String,
+    pub(crate) macro_name: String,
+    pub(crate) modulatable: bool,
 }
 
 /// A file-backed tensor asset the patch can use.

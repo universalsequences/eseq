@@ -6960,12 +6960,20 @@ pub(crate) fn init_runtime(
             _ => "",
         };
         let favorites_only = matches!(args.get(3), Some(Value::Bool(true)));
-        build_instrument_tree_value_with_favorites(
+        let lisp_epoch = match (args.get(4), args.get(5)) {
+            (Some(Value::Number(lib)), Some(Value::Number(rev))) => {
+                Some((*lib as u64, *rev as u64))
+            }
+            (Some(Value::Number(lib)), _) => Some((*lib as u64, 0)),
+            _ => None,
+        };
+        build_instrument_tree_value_for_epoch(
             query,
             &project_engines,
             origin_filter,
             &super::instrument_favorites::favorite_instruments(),
             favorites_only,
+            lisp_epoch,
         )
     });
     runtime.register_native("seq-toggle-favorite-instrument", move |args, _ctx| {

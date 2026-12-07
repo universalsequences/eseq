@@ -33,13 +33,43 @@ fn host_animation_active(editor: &Editor, backend: &AppBackend, gesture: &Gestur
             && eseqlisp::widget_render::sdf_widget::sdf_visual_animations_active(backend.time_seconds()))
 }
 
+fn sync_backend_zoom_and_grid(
+    editor: &mut Editor,
+    backend: &mut AppBackend,
+    last_persisted_ui_zoom: &mut f32,
+) -> (usize, usize) {
+    let current_ui_zoom = editor.ui_zoom();
+    if (current_ui_zoom - *last_persisted_ui_zoom).abs() > 1e-4 {
+        *last_persisted_ui_zoom = current_ui_zoom;
+        ui_prefs::save_ui_zoom(current_ui_zoom);
+    }
+    let ui_zoom_changed = backend.sync_ui_zoom(current_ui_zoom);
+    let (cols, rows) = backend.viewport_size();
+    let (cell_w, cell_h) = backend.cell_dimensions();
+    editor.set_layout_cell_dimensions(cell_w, cell_h);
+    if let Some((text_cell_w, text_cell_h)) = backend.sync_text_zoom(editor.text_zoom()) {
+        editor.set_text_cell_dimensions(cell_w, cell_h, text_cell_w, text_cell_h);
+    }
+    if cell_w > 0.0 {
+        editor.set_layout_aspect(cell_h / cell_w);
+    }
+    editor.update_tile_rects(cols as u16, rows as u16);
+    if ui_zoom_changed {
+        editor.mark_needs_redraw();
+    }
+    (cols, rows)
+}
+
 fn render_live_resize(
     editor: &mut Editor,
     backend: &mut AppBackend,
     frame_pacer: &mut frame_pacer::FramePacer,
     ui_loop_stats: &mut UiLoopStats,
 ) {
+    backend.sync_ui_zoom(editor.ui_zoom());
     let (cols, rows) = backend.viewport_size();
+    let (cell_w, cell_h) = backend.cell_dimensions();
+    editor.set_layout_cell_dimensions(cell_w, cell_h);
     editor.update_tile_rects(cols as u16, rows as u16);
     let tiled_frame = eseqlisp::frame::build_tiled_render_frame_borderless(editor, cols, rows);
     match backend.render_tiled(&tiled_frame) {
@@ -487,6 +517,7 @@ pub(crate) fn run_event_loop(
 
     eprintln!("metal_seq: entering event loop");
     let mut ui_loop_stats = UiLoopStats::new();
+    let mut last_persisted_ui_zoom = editor.ui_zoom();
     let benchmark_server = match ui_benchmark::Server::start(backend.event_loop_waker()) {
         Ok(server) => Some(server),
         Err(error) => { eprintln!("UI benchmark endpoint unavailable: {error}"); None }
@@ -710,16 +741,7 @@ pub(crate) fn run_event_loop(
             editor.refresh_visible_layouts_for_buffer_named("*agent-artifacts*");
             editor.mark_needs_redraw();
         }
-        let (cols, rows) = backend.viewport_size();
-        let (cell_w, cell_h) = backend.cell_dimensions();
-        editor.set_layout_cell_dimensions(cell_w, cell_h);
-        if let Some((text_cell_w, text_cell_h)) = backend.sync_text_zoom(editor.text_zoom()) {
-            editor.set_text_cell_dimensions(cell_w, cell_h, text_cell_w, text_cell_h);
-        }
-        if cell_w > 0.0 {
-            editor.set_layout_aspect(cell_h / cell_w);
-        }
-        editor.update_tile_rects(cols as u16, rows as u16);
+        let (_cols, rows) = sync_backend_zoom_and_grid(&mut editor, backend, &mut last_persisted_ui_zoom);
         editor.sync_reactive_bindings_for_visible_layouts();
         if live_audio_analyzer.sync_visible(&editor, &app, &sessions) {
             editor.mark_needs_redraw();
@@ -821,6 +843,11 @@ pub(crate) fn run_event_loop(
                     // Every press and release, before any routing consumes
                     // it: `(keys-held)` (alez.spores holds z/x/c).
                     super::host_commands::held_keys::note_key(&raw_key);
+                    if let Some(zoom_shortcut) = ui_zoom_shortcut(&raw_key) {
+                        apply_ui_zoom_shortcut(&mut editor, zoom_shortcut);
+                        ui_loop_stats.note_event(event_started.elapsed(), editor.needs_redraw());
+                        return Ok(HostLoopControl::WaitUntil(Instant::now()));
+                    }
                     if raw_key.kind == crossterm::event::KeyEventKind::Press {
                         // A key press means the view under the momentum scroll
                         // may be acted on; stop moving it.
@@ -1190,6 +1217,10 @@ pub(crate) fn run_event_loop(
                         pointer_is_down = true;
                         gesture.pointer_down = true;
                         gesture.scroll_inertia.cancel();
+                        if soft_step_param_edit.is_active() {
+                            soft_step_param_edit.clear_with_editor(&mut editor);
+                            editor.mark_needs_redraw();
+                        }
                     }
                     let (precise_col, precise_row) = backend
                         .take_last_precise_mouse()
@@ -1446,6 +1477,15 @@ pub(crate) fn run_event_loop(
         #[cfg(target_os = "macos")]
         native_menu.drain(&mut editor);
 
+        // Kind `:on-tick` hooks (spores-spec §5.5), before the drain so the
+        // commands they queue land this frame. No epoch bump: only the
+        // hooks' own writes dirty their readers.
+        if editor.runtime_mut().run_instance_ticks(Instant::now()) {
+            editor.runtime_mut().run_reactive_cycle();
+            editor.refresh_runtime_side_effects();
+            editor.mark_needs_redraw();
+        }
+
         // 1b. Drain host commands (sample browser etc.)
         let host_commands_started = Instant::now();
         let drained_host_commands = editor.drain_host_commands();
@@ -1477,15 +1517,6 @@ pub(crate) fn run_event_loop(
                 HostCommand::Custom { name, payload } => {
                     if name == "native-menu-activate" {
                         if let Value::String(id) = &payload {
-        // Kind `:on-tick` hooks (spores-spec §5.5), before the drain so the
-        // commands they queue land this frame. No epoch bump: only the
-        // hooks' own writes dirty their readers.
-        if editor.runtime_mut().run_instance_ticks(Instant::now()) {
-            editor.runtime_mut().run_reactive_cycle();
-            editor.refresh_runtime_side_effects();
-            editor.mark_needs_redraw();
-        }
-
                             application_menu::activate(&menu_state, &mut editor, id);
                         }
                         continue;
@@ -2568,6 +2599,8 @@ pub(crate) fn run_event_loop(
             return Ok(HostLoopControl::WaitUntil(Instant::now() + frame_interval));
         }
 
+        let (cols, rows) =
+            sync_backend_zoom_and_grid(&mut editor, backend, &mut last_persisted_ui_zoom);
         match reactive_tick_and_render(
             &mut app,
             &mut editor,

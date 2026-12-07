@@ -22,6 +22,7 @@
         selected-bus-name
         seq-has-selected-bus?
         samples-sidebar-visible
+        sequencer-panel-visible
         mixer-panel-visible
         mixer-visible-before-arrangement
         lower-panel-visible
@@ -80,6 +81,7 @@
   (and (>= selected-bus 0) (< selected-bus (len (buses)))))
 
 (defstate samples-sidebar-visible true)
+(defstate sequencer-panel-visible true)
 (defstate mixer-panel-visible true)
 ;; The arrangement view hides the mixer strip by default (it is most of the
 ;; screen and the arrangement has its own track headers); this remembers the

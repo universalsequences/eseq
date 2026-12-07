@@ -653,6 +653,33 @@ pub fn navigate_patcher_view_for_path(path: impl AsRef<std::path::Path>, macro_n
     }
 }
 
+/// Navigate the patcher for `path` to the view owning `(param <param_name> ...)`
+/// (`None` / empty = root, `Some(m)` = macro `m`, preserving staged edits),
+/// select the param node, and center the canvas on it on the next render pass.
+pub fn focus_param_for_path(
+    path: impl AsRef<std::path::Path>,
+    param_name: &str,
+    macro_name: Option<&str>,
+) {
+    let target_macro = macro_name
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    for key in state::patcher_keys_for_path(path.as_ref()) {
+        let mut state = state::get_patcher_interaction_state(key);
+        if state.active_macro != target_macro {
+            state.active_macro = target_macro.clone();
+        }
+        state.selected_cable = None;
+        state.hovered_node = None;
+        state.hover_back_button = false;
+        state.drag = None;
+        state.text_edit = None;
+        state::set_patcher_interaction_state(key, state);
+        state::set_pending_param_focus_for_key(key, Some(param_name.to_string()));
+        super::bump_widget_state_revision(key);
+    }
+}
+
 /// Open a macro view for `path` without a rendered patcher widget, so hosts
 /// can test the queries that key off the open view (macro-action buttons, the
 /// sidebar's selected row).
@@ -3392,16 +3419,18 @@ fn defmacro_library_fingerprint(root: &Path) -> u64 {
     hasher.finish()
 }
 
-/// Library macro entries for the macro sidebar:
-/// (name, params, outputs, summary, imports). `imports` are the package's own
-/// `use-defmacro` dependencies, so the sidebar can nest library call chains.
-pub type MacroLibrarySidebarEntry = (
-    String,
-    Vec<String>,
-    Vec<String>,
-    Option<String>,
-    Vec<String>,
-);
+/// Library macro entry for the patch editor's sidebar. `imports` are the
+/// package's own `use-defmacro` dependencies so the sidebar can nest library
+/// call chains; `tags` come from `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroLibrarySidebarEntry {
+    pub name: String,
+    pub params: Vec<String>,
+    pub outputs: Vec<String>,
+    pub summary: Option<String>,
+    pub tags: Vec<String>,
+    pub imports: Vec<String>,
+}
 
 pub fn macro_library_sidebar_entries() -> Vec<MacroLibrarySidebarEntry> {
     let Some(root) = crate::defmacro_library::default_library_root() else {
@@ -3411,14 +3440,13 @@ pub fn macro_library_sidebar_entries() -> Vec<MacroLibrarySidebarEntry> {
     library
         .packages()
         .values()
-        .map(|package| {
-            (
-                package.name.clone(),
-                package.params.clone(),
-                package.outputs.clone(),
-                package.manifest.summary.clone(),
-                package.imports.clone(),
-            )
+        .map(|package| MacroLibrarySidebarEntry {
+            name: package.name.clone(),
+            params: package.params.clone(),
+            outputs: package.outputs.clone(),
+            summary: package.manifest.summary.clone(),
+            tags: package.manifest.tags.clone(),
+            imports: package.imports.clone(),
         })
         .collect()
 }

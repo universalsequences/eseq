@@ -339,31 +339,30 @@
 (def csc-hdr (text width)
   (label text :width width :height 1.0 :font-size 8 :h-align :center :color :dim :bg :transparent))
 
-(def csc-header ()
+(def csc-header (compact)
   (h-stack :gap 0.35 :align :center
     (label "" :width csc-route-bar-w :height 1.0 :font-size 1 :bg :transparent)
     (csc-hdr "#" csc-node-w)
     (csc-hdr "targets" csc-map-w)
     (csc-hdr "seed rt" csc-route-w)
-    (csc-hdr "seed" csc-toggle-w)
-    (csc-hdr "rst" csc-toggle-w)
+    (unless compact (csc-hdr "seed" csc-toggle-w))
+    (unless compact (csc-hdr "rst" csc-toggle-w))
     (csc-hdr "dly" csc-dly-w)
     (csc-hdr "acc Δ" csc-num-w)
-    (csc-hdr "bound" csc-bound-w)
-    (csc-hdr "dec ×" csc-num-w)
-    (csc-hdr "d-rst" csc-toggle-w)
-    (csc-hdr "damp" csc-num-w)
-    (csc-hdr "recov" csc-num-w)
-    (csc-hdr "res" csc-res-w)
-    (label "sending" :width csc-values-w :height 1.0 :font-size 8 :h-align :left :color :dim :bg :transparent)))
+    (unless compact (csc-hdr "bound" csc-bound-w))
+    (unless compact (csc-hdr "dec ×" csc-num-w))
+    (unless compact (csc-hdr "d-rst" csc-toggle-w))
+    (unless compact (csc-hdr "damp" csc-num-w))
+    (unless compact (csc-hdr "recov" csc-num-w))
+    (unless compact (csc-hdr "res" csc-res-w))
+    (unless compact
+      (label "sending" :width csc-values-w :height 1.0 :font-size 8 :h-align :left :color :dim :bg :transparent))))
 
-(def csc-row (self n route-menu palette-keys)
+(def csc-row (self n route-menu palette-keys compact)
   (let ((idx n.index)
         (ntargets (len (csc-node-targets self.targets idx)))
         (armed (pc/plock-map-armed-for? (csc-arm-owner self idx)))
-        (focused (= self.focused-node idx))
-        (mode-p (graph-param-named n "acc-mode"))
-        (mode-idx (csc-clamp (round mode-p.value) 0 (- (len csc-acc-modes) 1))))
+        (focused (= self.focused-node idx)))
     (box
       :key (str "csc-row-" idx)
       :height csc-row-height :padding 0
@@ -397,23 +396,29 @@
           :on-click (lambda (event) (csc-toggle-arm! self idx)))
         (csc-pick (str "csc-route-" idx) (node-route-label n) route-menu csc-route-w
           (lambda (label) (set-route-label! n label)))
-        (csc-toggle (str "csc-seed-" idx) csc-toggle-w #'n.seed-route
-          (lambda (on) (set! n.seed-route on)))
-        (csc-toggle (str "csc-rst-seed-" idx) csc-toggle-w (> n.seed-on-reset 0)
-          (lambda (on) (set! n.seed-on-reset (if on 1 0))))
+        (unless compact
+          (csc-toggle (str "csc-seed-" idx) csc-toggle-w #'n.seed-route
+            (lambda (on) (set! n.seed-route on))))
+        (unless compact
+          (csc-toggle (str "csc-rst-seed-" idx) csc-toggle-w (> n.seed-on-reset 0)
+            (lambda (on) (set! n.seed-on-reset (if on 1 0)))))
         (number-picker :key (str "csc-delay-" idx) :value #'n.delay :min 0 :max 16 :step 1 :decimals 0
           :width csc-dly-w :height csc-row-height :font-size 9
           :on-change (lambda (v) (set! n.delay v)))
         (csc-node-param n "acc-delta" -1 1 0.01 2)
-        (csc-pick (str "csc-acc-mode-" idx) (nth csc-acc-modes mode-idx) csc-acc-modes csc-bound-w
-          (lambda (v) (set! mode-p.value (index-of csc-acc-modes v))))
-        (csc-node-param n "dec-decay" 0 2 0.01 2)
-        (csc-node-switch n "dec-reset")
-        (csc-node-param n "dampening" 0 1 0.01 2)
-        (csc-node-param n "recovery" 0 1 0.01 2)
-        (csc-pick (str "csc-res-" idx) n.resolution res-options csc-res-w
-          (lambda (v) (set! n.resolution v)))
-        (csc-lock-values self n palette-keys)))))
+        (unless compact
+          (let ((mode-p (graph-param-named n "acc-mode"))
+                (mode-idx (csc-clamp (round mode-p.value) 0 (- (len csc-acc-modes) 1))))
+            (csc-pick (str "csc-acc-mode-" idx) (nth csc-acc-modes mode-idx) csc-acc-modes csc-bound-w
+              (lambda (v) (set! mode-p.value (index-of csc-acc-modes v))))))
+        (unless compact (csc-node-param n "dec-decay" 0 2 0.01 2))
+        (unless compact (csc-node-switch n "dec-reset"))
+        (unless compact (csc-node-param n "dampening" 0 1 0.01 2))
+        (unless compact (csc-node-param n "recovery" 0 1 0.01 2))
+        (unless compact
+          (csc-pick (str "csc-res-" idx) n.resolution res-options csc-res-w
+            (lambda (v) (set! n.resolution v))))
+        (unless compact (csc-lock-values self n palette-keys))))))
 
 ;; ── Inline mapping drawer ──────────────────────────────────────────────────
 
@@ -539,7 +544,8 @@
         (armed-idx (csc-armed-node self count))
         (total-mapped (csc-total-targets self count))
         (palette-keys (csc-palette-keys self.targets count))
-        (drawer-open (or self.show-mappings (number? armed-idx))))
+        (drawer-open (or self.show-mappings (number? armed-idx)))
+        (compact self.compact))
     (box :key (str "csc-panel-" self.id) :debug-name "cascade-panel" :padding 0.85 :gap 0.55
       (v-stack :gap 0.5
         ;; Global config + arm banner
@@ -558,6 +564,14 @@
               (csc-global-param g g.max-nodes "csc-threshold" "threshold" 0 4 0.01 2))
             (csc-config "hold x"
               (csc-global-param g count "csc-dur-factor" "dur-factor" 0.25 8 0.25 2))
+            (button "compact"
+              :key "csc-toggle-compact" :debug-name "cascade-toggle-compact"
+              :width 6.4 :height 1.0 :font-size 8.2 :corner-radius 4
+              :active (if compact 1 0)
+              :background-color :bg
+              :active-background-color (rgba 0.12 0.72 0.68 0.24)
+              :color :dim :active-color :foreground
+              :on-click (lambda (event) (set! self.compact (not self.compact))))
             (if (number? armed-idx)
               (h-stack :gap 0.4 :align :center
                 (box :padding 0.22 :corner-radius 4
@@ -582,11 +596,12 @@
 
         ;; Neuron table + triggers/energy + weight & dampening matrices
         (h-stack :gap 0.45
-          (box :padding csc-panel-padding :border-color :mixer-strip-border
+          (box :key "csc-table" :debug-name "cascade-table"
+               :padding csc-panel-padding :border-color :mixer-strip-border
                :background-color :mixer-strip-bg :corner-radius 14
             (v-stack :gap csc-row-gap
-              (csc-header)
-              (each g.nodes |n| (csc-row self n menu palette-keys))))
+              (csc-header compact)
+              (each g.nodes |n| (csc-row self n menu palette-keys compact))))
 
           (csc-col-matrix "csc-triggers" count 1.0 1 (lambda () g.triggers))
           (csc-col-matrix "csc-energy" count 1.8 4 (lambda () g.energy))
@@ -687,7 +702,7 @@
         (dampening :float 0 1 :default 0))))
   :document ((targets (csc-default-targets)))
   :routes '((targets * * track))
-  :state ((selected-node -1) (focused-node 0) (show-mappings false))
+  :state ((selected-node -1) (focused-node 0) (show-mappings false) (compact false))
   :view csc-panel
   :icon "csc-tab-icon"
   :icon-fill '(0.12 0.72 0.68)

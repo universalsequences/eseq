@@ -424,6 +424,29 @@
           (sdf/rounded-rect 0.1 0.04 0.04))
         (material :color (if filled :transparent panel-col))))))
 
+(defwidget seq-panel-icon
+  :width 3.5 :height 1.5
+  :paint-margin 0.5
+  :state (active bare)
+  :shader
+  ;; A 4x2 step-sequencer pad matrix: alternating lit and dim pads.
+  ;; `bare` (the thin titlebar row): no chip; the glyph is bright while
+  ;; the panel shows and dim while it is hidden.
+  (let ((panel-col (if (> bare 0) (if (= active 1) :fg :dimmer) :fg))
+        (soft-col (* panel-col (rgba 1 1 1 0.35))))
+    (sdf/layer
+      (sdf/fill
+        (sdf/rounded-rect (* 0.9 width) (* 0.9 height) (* 0.75 width))
+        (material :color (if (> bare 0) :transparent (if (= active 1) :gray :transparent))))
+      (sdf/fill (sdf/translate -0.45 -0.18 (sdf/rounded-rect 0.11 0.11 0.04)) (material :color panel-col))
+      (sdf/fill (sdf/translate -0.15 -0.18 (sdf/rounded-rect 0.11 0.11 0.04)) (material :color soft-col))
+      (sdf/fill (sdf/translate  0.15 -0.18 (sdf/rounded-rect 0.11 0.11 0.04)) (material :color panel-col))
+      (sdf/fill (sdf/translate  0.45 -0.18 (sdf/rounded-rect 0.11 0.11 0.04)) (material :color soft-col))
+      (sdf/fill (sdf/translate -0.45  0.18 (sdf/rounded-rect 0.11 0.11 0.04)) (material :color soft-col))
+      (sdf/fill (sdf/translate -0.15  0.18 (sdf/rounded-rect 0.11 0.11 0.04)) (material :color panel-col))
+      (sdf/fill (sdf/translate  0.15  0.18 (sdf/rounded-rect 0.11 0.11 0.04)) (material :color soft-col))
+      (sdf/fill (sdf/translate  0.45  0.18 (sdf/rounded-rect 0.11 0.11 0.04)) (material :color panel-col)))))
+
 (defwidget mix-panel-icon
   :width 3.5 :height 1.5
   :paint-margin 0.5
@@ -1207,6 +1230,165 @@
           (back-to-arrangement-icon :width 3.0 :height 2.0 :active #'song.manual-latch)))
       (box :width 0.5))))
 
+;; Hidden-drag takeover guard (as in step-param-grid): ignore a single large
+;; synthetic delta when the hidden cursor takes over.
+(def transport-drag-jump 2.5)
+
+;; Session loop length options: label and duration in beats (4/4: 1bar = 4 beats).
+(def session-loop-length-options
+  (list (dict :label "1/4"  :beats 1.0)
+        (dict :label "1/2"  :beats 2.0)
+        (dict :label "1bar" :beats 4.0)))
+
+;; Ephemeral loop-button state: chosen session loop length (default 1bar),
+;; Shift+click inline selector, and Shift+hold vertical scrub.
+(def-kind session-loop
+  :key ()
+  :state ((length-index 2)
+          (selector-open false)
+          (dragging false)
+          (dragged false)
+          (start-index 2)
+          (last-row 0.0)
+          (raw-index 2.0)))
+
+(def session-loop-option (idx)
+  (nth session-loop-length-options
+    (clamp (round idx) 0 (- (len session-loop-length-options) 1))))
+
+(def session-loop-beats ()
+  (get (session-loop-option session-loop.length-index) :beats))
+
+(def session-loop-label ()
+  (get (session-loop-option session-loop.length-index) :label))
+
+(def set-session-loop-length! (idx)
+  (let ((clamped (clamp (round idx) 0 (- (len session-loop-length-options) 1))))
+    (unless (= clamped session-loop.length-index)
+      (set! session-loop.length-index clamped)
+      (host-command "song-update-session-loop-length"
+        (dict :length-beats (get (session-loop-option clamped) :beats))))))
+
+(def transport-loop-toggle! ()
+  (host-command "song-toggle-loop" (dict :length-beats (session-loop-beats))))
+
+(def loop-button-down (event)
+  (if event.shift
+    (do
+      (set! session-loop.dragging true)
+      (set! session-loop.dragged false)
+      (set! session-loop.start-index session-loop.length-index)
+      (set! session-loop.raw-index session-loop.length-index)
+      (set! session-loop.last-row event.row)
+      (grab-pointer true))
+    (transport-loop-toggle!)))
+
+(def loop-button-drag (event)
+  (when session-loop.dragging
+    (let ((travel (- session-loop.last-row event.row)))
+      (set! session-loop.last-row event.row)
+      (when (<= (abs travel) transport-drag-jump)
+        (let ((raw (clamp (+ session-loop.raw-index (* travel 0.4))
+                          0.0 (- (len session-loop-length-options) 1))))
+          (set! session-loop.raw-index raw)
+          (let ((idx (round raw)))
+            (when (or (not (= idx session-loop.start-index))
+                      (>= (abs (- raw session-loop.start-index)) 0.25))
+              (set! session-loop.dragged true))
+            (set-session-loop-length! idx)))))))
+
+(def loop-button-up (event)
+  (when session-loop.dragging
+    (let ((was-dragged session-loop.dragged))
+      (set! session-loop.dragging false)
+      (set! session-loop.dragged false)
+      (unless was-dragged
+        (set! session-loop.selector-open true)))))
+
+(def loop-length-pick! (idx)
+  (set-session-loop-length! idx)
+  (set! session-loop.selector-open false))
+
+;; Ephemeral roll-button gesture state. `mode` is "roll" (Shift+hold momentary
+;; sequence roll + drag rate, restoring `start-index` on release), "rate" (plain
+;; drag on the rate readout, keeping the new rate), or "".
+(def-kind roll-hold
+  :key ()
+  :state ((mode "")
+          (last-row 0.0)
+          (raw-index 4.0)
+          (rate-index 4)
+          (start-index 4)))
+
+;; Where the roll rate sits in roll-rate-options (16ths when unknown).
+(def roll-rate-index ()
+  (let ((found (filter (lambda (i) (= (nth roll-rate-options i) transport.roll-rate))
+                 (range (len roll-rate-options)))))
+    (if (> (len found) 0) (first found) 4)))
+
+(def roll-rate-at-index (idx)
+  (nth roll-rate-options (clamp (round idx) 0 (- (len roll-rate-options) 1))))
+
+(def roll-rate-beats (label)
+  (cond
+    ((= label "4")   1.0)
+    ((= label "4T")  (/ 2.0 3.0))
+    ((= label "8")   0.5)
+    ((= label "8T")  (/ 1.0 3.0))
+    ((= label "16")  0.25)
+    ((= label "16T") (/ 1.0 6.0))
+    ((= label "32")  0.125)
+    ((= label "32T") (/ 1.0 12.0))
+    (true            0.25)))
+
+(def roll-displayed-rate ()
+  (roll-rate-at-index
+    (if (= roll-hold.mode "") (roll-rate-index) roll-hold.rate-index)))
+
+(def roll-drag-begin! (mode event)
+  (let ((idx (roll-rate-index)))
+    (set! roll-hold.mode mode)
+    (set! roll-hold.last-row event.row)
+    (set! roll-hold.raw-index idx)
+    (set! roll-hold.rate-index idx)
+    (set! roll-hold.start-index idx)
+    (grab-pointer true)
+    (when (= mode "roll")
+      (seq-sequence-roll "transport-roll-button" true))))
+
+(def roll-button-down (event)
+  (if event.shift
+    (roll-drag-begin! "roll" event)
+    (toggle! transport.roll-mode)))
+
+(def roll-rate-down (event)
+  (roll-drag-begin! (if event.shift "roll" "rate") event))
+
+(def roll-button-drag (event)
+  (when (not (= roll-hold.mode ""))
+    (let ((travel (- roll-hold.last-row event.row)))
+      (set! roll-hold.last-row event.row)
+      (when (<= (abs travel) transport-drag-jump)
+        (let ((raw (clamp (+ roll-hold.raw-index (* travel 0.45))
+                          0.0 (- (len roll-rate-options) 1))))
+          (set! roll-hold.raw-index raw)
+          (let ((idx (round raw)))
+            (unless (= idx roll-hold.rate-index)
+              (set! roll-hold.rate-index idx)
+              (set! transport.roll-rate (roll-rate-at-index idx)))))))))
+
+(def roll-button-up (event)
+  (let ((m roll-hold.mode)
+        (restore roll-hold.start-index)
+        (current roll-hold.rate-index))
+    (when (not (= m ""))
+      (set! roll-hold.mode "")
+      (when (= m "roll")
+        (seq-sequence-roll "transport-roll-button" false)
+        (unless (= current restore)
+          (set! roll-hold.rate-index restore)
+          (set! transport.roll-rate (roll-rate-at-index restore)))))))
+
 ;; The clock group on the LED's left half, two rows like a hardware LCD:
 ;; clock, BPM and scene transpose on top; launch/record quantize, MET and
 ;; ROLL beneath.
@@ -1279,29 +1461,57 @@
           (v-stack :align :center
             (pill-label "MET" #'transport.metronome))))
       ;; The arrangement's loop (Ableton's loop switch): playback wraps
-      ;; inside the ruler's loop brace while on.
+      ;; inside the ruler's loop brace while on. In session mode (not playing a
+      ;; song), enabling places a loop of the chosen length at the current
+      ;; transport position; Shift+click/drag selects 1/4, 1/2 or 1bar.
       (subtree :key "transport-loop-toggle"
-        (box :debug-name "transport-loop-toggle"
-          :width 3.6 :height 1.0
-          :v-align :center
-          :background "pattern-pill-bg"
-          :on-click |x y r| (toggle! song.loop)
-          (v-stack :align :center
-            (pill-label "LOOP" #'song.loop))))
+        (if session-loop.selector-open
+          (box :key "transport-loop-selector" :debug-name "transport-loop-selector"
+            :height 1.0 :v-align :center
+            :on-right-click (lambda (event) (set! session-loop.selector-open false))
+            (h-stack :gap 0.15 :align :center
+              (each (range (len session-loop-length-options)) |i|
+                (let ((opt (nth session-loop-length-options i))
+                      (selected (= i session-loop.length-index)))
+                  (box :key (str "transport-loop-len-" i)
+                    :debug-name (str "transport-loop-length-" (get opt :label))
+                    :width (if (= i 2) 3.1 2.4) :height 1.0 :corner-radius 5
+                    :background-color (if selected :mixer-strip-selected-bg :mixer-strip-bg)
+                    :on-click (lambda (event) (loop-length-pick! i))
+                    (label (get opt :label) :font-size 9 :width :fill :height :fill
+                      :h-align :center :v-align :center
+                      :color (if selected :clock-fg :transport-led-dim)
+                      :bg :transparent))))))
+          (box :key "transport-loop-toggle-box" :debug-name "transport-loop-toggle"
+            :width 3.6 :height 1.0
+            :v-align :center
+            :capture-pointer true
+            :background "pattern-pill-bg"
+            :active (if session-loop.dragging 1 #'song.loop)
+            :on-mouse-down (lambda (event) (loop-button-down event))
+            :on-drag (lambda (event) (loop-button-drag event))
+            :on-mouse-up (lambda (event) (loop-button-up event))
+            (v-stack :align :center
+              (if session-loop.dragging
+                (pill-label (session-loop-label) true)
+                (pill-label "LOOP" #'song.loop))))))
       ;; Roll mode (docs/rolling-core-spec.md 8): toggle + live rate
-      ;; display. Rate keys 1-8 switch the rate while roll mode is on.
+      ;; display. Shift+hold starts a momentary sequence roll and drags rate.
       (subtree :key "transport-roll-toggle"
-        (box :debug-name "transport-roll-toggle"
+        (box :key "transport-roll-toggle-box" :debug-name "transport-roll-toggle"
           :width 5.5 :height 1.0
           :v-align :center
+          :capture-pointer true
           :background-color (if transport.sequence-rolling
             '(rgba 0.72 0.10 0.12 1)
             "pattern-pill-bg")
-          :on-click |x y r| (toggle! transport.roll-mode)
+          :on-mouse-down (lambda (event) (roll-button-down event))
+          :on-drag (lambda (event) (roll-button-drag event))
+          :on-mouse-up (lambda (event) (roll-button-up event))
           (h-stack :align :baseline :gap 0.3
             (box :width 0.2)
-            (pill-label "ROLL" #'transport.roll-mode)
-            (label (if transport.roll-mode transport.roll-rate "")
+            (pill-label "ROLL" (if transport.sequence-rolling true #'transport.roll-mode))
+            (label (if (or transport.roll-mode transport.sequence-rolling) (roll-displayed-rate) "")
               :font-size 9
               :color '(rgba 0.63 0.88 0.41 1)
               :bg :transparent)))))))
@@ -1534,6 +1744,12 @@
         :on-click |x y r| (eseq.seq-panels/seq-toggle-samples-sidebar)
         :style transport-icon-style
         :active (if (eseq.seq-panels/seq-sidebar-toggle-on?) 1 0)))
+
+    (subtree :key "transport-sequencer-panel-button"
+      (seq-panel-icon
+        :on-click |x y r| (eseq.seq-panels/seq-toggle-sequencer-panel)
+        :style transport-icon-style
+        :active (if (eseq.seq-panels/seq-sequencer-toggle-on?) 1 0)))
     
     (subtree :key "transport-mixer-panel-button"
       (mix-panel-icon
@@ -1597,29 +1813,37 @@
           ;; With the views rail on, this is its button (Rex's sidebar
           ;; toggle); otherwise it shows and hides the browser.
           :on-click |x y r| (if eseq.seq-layout/views-rail
-                              (eseq.seq-layout/toggle-views-rail)
-                              (eseq.seq-panels/seq-toggle-samples-sidebar))
+            (eseq.seq-layout/toggle-views-rail)
+            (eseq.seq-panels/seq-toggle-samples-sidebar))
           :style transport-icon-style
           :active (if (if eseq.seq-layout/views-rail
-                        (eseq.seq-layout/views-rail-showing?)
-                        (eseq.seq-panels/seq-sidebar-toggle-on?))
-                    2 0)))
+              (eseq.seq-layout/views-rail-showing?)
+              (eseq.seq-panels/seq-sidebar-toggle-on?))
+            2 0)))
       ;; Beside it, Main's other two panels: the mixer and the device panel
       ;; (they belong to Main's layout, so a view of your own is unchanged).
       (if eseq.seq-layout/views-rail
         (list
+          (subtree :key "titlebar-sequencer-panel-button"
+            (seq-panel-icon
+              :on-click |x y r| (eseq.seq-panels/seq-toggle-sequencer-panel)
+              :style transport-icon-style
+              :bare 1
+              :active (if (eseq.seq-panels/seq-sequencer-toggle-on?) 1 0)))
           (subtree :key "titlebar-mixer-panel-button"
             (mix-panel-icon
               :on-click |x y r| (eseq.seq-panels/seq-toggle-mixer-panel)
               :style transport-icon-style
               :bare 1
               :active (if (eseq.seq-panels/seq-mixer-toggle-on?) 1 0)))
-          (subtree :key "titlebar-fx-panel-button"
-            (fx-panel-icon
-              :on-click |x y r| (eseq.seq-panels/seq-toggle-fx-panel)
-              :style transport-icon-style
-              :bare 1
-              :active (if (eseq.seq-panels/seq-lower-toggle-on?) 1 0))))
+          (box :width 2)
+          ;(subtree :key "titlebar-fx-panel-button"
+          ;  (fx-panel-icon
+          ;    :on-click |x y r| (eseq.seq-panels/seq-toggle-fx-panel)
+          ;    :style transport-icon-style
+          ;    :bare 1
+          ;    :active (if (eseq.seq-panels/seq-lower-toggle-on?) 1 0)))
+          )
         (nothing))
       ;; With the views rail the band spans the window and carries the
       ;; transport, on one row (`titlebar-transport`); without it, only
@@ -1859,16 +2083,47 @@
 
 ;; The arrangement's loop switch: the repeat glyph, two arrows chasing each
 ;; other. Drawn like the metronome: one shape, a neutral chip while on.
+;; While looping in session mode (`session` > 0), the pill's border visualizes
+;; live loop progress clockwise from 12 o'clock using pure `#'` bindings.
 (defwidget loop-icon
   :width 1 :height 1
   :paint-margin 0.3
-  :state (active)
+  :state (active session playing pos loop-start loop-end)
   :shader
-  (let ((col (if (> active 0) :icon-active-fg :icon-fg)))
+  (let ((col (if (> active 0) :icon-active-fg :icon-fg))
+        (pill-d (sdf/rounded-rect (* 1.25 height) (* 0.92 height) 0.5))
+        (border-d (- (abs (+ pill-d 0.065)) 0.065))
+        (show-border (* (if (> active 0.5) 1.0 0.0) (if (> session 0.5) 1.0 0.0)))
+        (span (- loop-end loop-start))
+        (in-loop (* (if (> playing 0.5) 1.0 0.0)
+                    (if (> span 0.0001) 1.0 0.0)
+                    (if (>= pos loop-start) 1.0 0.0)
+                    (if (<= pos (+ loop-end 0.01)) 1.0 0.0)))
+        (progress (clamp (/ (- pos loop-start) (max span 0.0001)) 0.0 1.0))
+        ;; Clockwise angle from 12 o'clock (0, -1), normalized 0..1 around the pill.
+        ;; Scaling x by pill height/width (0.92 / 1.25 = 0.736) keeps sweep speed
+        ;; visually uniform and places beats 1/2/3/4 at 12/3/6/9 o'clock.
+        (ang (mod (+ (atan2 (* x 0.736) (* -1.0 y)) 6.2831853) 6.2831853))
+        (t (/ ang 6.2831853))
+        (t-aa 0.008)
+        (filled (* (if (> progress 0.001) 1.0 0.0)
+                   (- 1.0 (smoothstep (- progress t-aa) (+ progress t-aa) t))))
+        (behind (- progress t))
+        (in-head (* (if (>= behind 0.0) 1.0 0.0) (if (<= behind 0.14) 1.0 0.0)))
+        (head-falloff (- 1.0 (/ (clamp behind 0.0 0.14) 0.14)))
+        (head-k (* in-head (* head-falloff head-falloff)))
+        (lit-col (mix :arrangement-loop (rgba 1 1 1 1) (* 0.38 head-k)))
+        (track-col (* :arrangement-loop (rgba 1 1 1 0.24)))
+        (armed-col (* :arrangement-loop (rgba 1 1 1 0.42)))
+        (border-col (if (> in-loop 0.5) (mix track-col lit-col filled) armed-col)))
     (sdf/layer
       (if (> active 0)
-        (sdf/fill (sdf/rounded-rect (* 1.25 height) (* 0.92 height) 0.5)
+        (sdf/fill pill-d
           (material :color :mixer-strip-selected-bg))
+        (rgba 0 0 0 0))
+      (if (> show-border 0.5)
+        (sdf/fill border-d
+          (material :color border-col))
         (rgba 0 0 0 0))
       (sdf/fill
         (- (sdf/union
@@ -1898,6 +2153,49 @@
              (sdf/union (sdf/line -0.16 0.39 0.16 -0.39) (sdf/line 0.16 0.39 0.47 -0.39)))
            0.07)
         (material :color col)))))
+
+;; Background + live border visualizer for the titlebar's roll control
+;; (matching `loop-icon`'s rounded pill and clockwise progress border). While a
+;; sequence roll runs (`rolling` > 0), the border races clockwise around the
+;; pill at `grid-beats` (the active roll rate) using pure `#'` bindings.
+(defwidget roll-control-bg
+  :width 1 :height 1
+  :paint-margin 0.3
+  :state (active rolling playing pos grid-beats)
+  :shader
+  (let ((pill-d (sdf/rounded-rect (* 0.96 width) (* 0.92 height) 0.5))
+        (border-d (- (abs (+ pill-d 0.065)) 0.065))
+        (lit-pill (if (> (+ active rolling) 0.5) 1.0 0.0))
+        (fill-col (if (> rolling 0.5)
+                    (mix :mixer-strip-selected-bg :red 0.28)
+                    :mixer-strip-selected-bg))
+        (grid (max grid-beats 0.001))
+        (in-roll (* (if (> rolling 0.5) 1.0 0.0)
+                    (if (> playing 0.5) 1.0 0.0)))
+        (progress (/ (mod (max pos 0.0) grid) grid))
+        (x-scale (/ height (max width 0.001)))
+        (ang (mod (+ (atan2 (* x x-scale) (* -1.0 y)) 6.2831853) 6.2831853))
+        (t (/ ang 6.2831853))
+        (t-aa 0.008)
+        (filled (* (if (> progress 0.001) 1.0 0.0)
+                   (- 1.0 (smoothstep (- progress t-aa) (+ progress t-aa) t))))
+        (behind (- progress t))
+        (in-head (* (if (>= behind 0.0) 1.0 0.0) (if (<= behind 0.14) 1.0 0.0)))
+        (head-falloff (- 1.0 (/ (clamp behind 0.0 0.14) 0.14)))
+        (head-k (* in-head (* head-falloff head-falloff)))
+        (lit-col (mix :red (rgba 1 0.92 0.88 1) (* 0.45 head-k)))
+        (track-col (* :red (rgba 1 1 1 0.26)))
+        (armed-col (* :red (rgba 1 1 1 0.55)))
+        (border-col (if (> in-roll 0.5) (mix track-col lit-col filled) armed-col)))
+    (sdf/layer
+      (if (> lit-pill 0.5)
+        (sdf/fill pill-d
+          (material :color fill-col))
+        (rgba 0 0 0 0))
+      (if (> rolling 0.5)
+        (sdf/fill border-d
+          (material :color border-col))
+        (rgba 0 0 0 0)))))
 
 ;; Square on screen (a cell is about twice as tall as it is wide), and
 ;; narrow enough that a full bank (24) fits the row.
@@ -2125,43 +2423,86 @@
       :on-change (lambda (v) (set! scene-transpose (round v)))
       :width 4.4 :height 1.2)))
 
-;; The arrangement's loop.
+;; Loop: in session mode (not playing a song) clicking places a loop of the
+;; chosen length (1bar by default) right where the transport sits; in
+;; arrangement mode or song playback it toggles the ruler's loop brace.
+;; Shift+click turns the button into an inline length selector (1/4, 1/2, 1bar);
+;; Shift+drag scrubs through those lengths live.
 (def rail-loop-toggle ()
   (subtree :key "rail-loop-toggle"
-    (box :debug-name "rail-loop-toggle" :width 3.2 :height 1.3
-      :on-click |x y r| (toggle! song.loop)
-      (loop-icon :width 3.2 :height 1.3 :active #'song.loop))))
+    (if session-loop.selector-open
+      (box :key "rail-loop-selector" :debug-name "rail-loop-selector"
+        :height 1.35
+        :on-right-click (lambda (event) (set! session-loop.selector-open false))
+        (h-stack :gap 0.1 :align :center :height :fill :padding-left 0.25 :padding-right 0.25
+          (each (range (len session-loop-length-options)) |i|
+            (let ((opt (nth session-loop-length-options i))
+                  (selected (= i session-loop.length-index)))
+              (box :key (str "rail-loop-len-" i)
+                :debug-name (str "rail-loop-length-" (get opt :label))
+                :width (if (= i 2) 3.6 2.7) :height 1.15 :corner-radius 5
+                :background-color (if selected :mixer-strip-selected-bg '(rgba 0 0 0 0))
+                :on-click (lambda (event) (loop-length-pick! i))
+                (label (get opt :label)
+                  :font-size 10 :width :fill :height :fill
+                  :h-align :center :v-align :center
+                  :color (if selected :fg :fg-muted)
+                  :bg :transparent))))))
+      (box :key "rail-loop-toggle-box" :debug-name "rail-loop-toggle"
+        :width 3.2 :height 1.3
+        :capture-pointer true
+        :background-color (if session-loop.dragging :mixer-strip-selected-bg '(rgba 0 0 0 0))
+        :on-mouse-down (lambda (event) (loop-button-down event))
+        :on-drag (lambda (event) (loop-button-drag event))
+        :on-mouse-up (lambda (event) (loop-button-up event))
+        (if session-loop.dragging
+          (label (session-loop-label)
+            :font-size 10 :width :fill :height :fill
+            :h-align :center :v-align :center
+            :color :fg :bg :transparent)
+          (loop-icon :width 3.2 :height 1.3
+            :active #'song.loop
+            :session (if (tabs/seq-arrangement-view?) 0 #'song.manual-latch)
+            :playing #'transport.playing
+            :pos #'song.position
+            :loop-start #'song.loop-start
+            :loop-end #'song.loop-end))))))
 
-;; Roll: the switch and its rate in one cell, lit while on and red while a
-;; roll runs. The rate is always shown, so switching roll on moves nothing.
+;; Roll: the switch and its rate in one cell, lit while on and with a live
+;; border sweeping at the roll subdivision while a roll runs. Plain click on
+;; the icon toggles roll mode; plain drag on the rate changes roll timing;
+;; Shift+hold on either runs a momentary sequence roll and drags the roll
+;; timing live until release (restoring the pre-click rate on release).
 (def rail-roll-control ()
   (subtree :key "rail-roll-toggle"
     (box :key "rail-roll-control" :height 1.35
-      :background-color (if transport.sequence-rolling
-                          :red
-                          (if transport.roll-mode :mixer-strip-selected-bg '(rgba 0 0 0 0)))
+      :background "roll-control-bg"
+      :active #'transport.roll-mode
+      :rolling #'transport.sequence-rolling
+      :playing #'transport.playing
+      :pos #'song.position
+      :grid-beats (roll-rate-beats (roll-displayed-rate))
       (h-stack :gap 0 :align :center
-        (box :debug-name "rail-roll-toggle" :width 2.8 :height 1.3
-          :on-click |x y r| (toggle! transport.roll-mode)
-          (roll-icon :width 2.8 :height 1.3 :active #'transport.roll-mode))
-        (number-picker
-          :key "rail-roll-rate-picker"
-          :debug-name "rail-roll-rate"
-          :value (roll-rate-index)
-          :min 0 :max (- (len roll-rate-options) 1) :step 1 :decimals 0
-          :value-labels (map (lambda (i) (list i (nth roll-rate-options i)))
-                          (range (len roll-rate-options)))
-          :noui true :font-size 12
-          :text-color (if transport.roll-mode :fg :fg-muted)
-          :on-change (lambda (v) (set! transport.roll-rate (nth roll-rate-options (round v))))
-          :width 3.2 :height 1.2)
+        (box :key "rail-roll-toggle-box" :debug-name "rail-roll-toggle"
+          :width 2.8 :height 1.3
+          :capture-pointer true
+          :on-mouse-down (lambda (event) (roll-button-down event))
+          :on-drag (lambda (event) (roll-button-drag event))
+          :on-mouse-up (lambda (event) (roll-button-up event))
+          (roll-icon :width 2.8 :height 1.3
+            :active (if transport.sequence-rolling 1 #'transport.roll-mode)))
+        (box :key "rail-roll-rate-box" :debug-name "rail-roll-rate"
+          :width 3.2 :height 1.2
+          :capture-pointer true
+          :on-mouse-down (lambda (event) (roll-rate-down event))
+          :on-drag (lambda (event) (roll-button-drag event))
+          :on-mouse-up (lambda (event) (roll-button-up event))
+          (label (roll-displayed-rate)
+            :font-size 12 :width :fill :height :fill
+            :h-align :center :v-align :center
+            :color (if (or transport.roll-mode transport.sequence-rolling) :fg :fg-muted)
+            :bg :transparent))
         (box :width 0.3)))))
-
-;; Where the roll rate sits in roll-rate-options (16ths when unknown).
-(def roll-rate-index ()
-  (let ((found (filter (lambda (i) (= (nth roll-rate-options i) transport.roll-rate))
-                 (range (len roll-rate-options)))))
-    (if (> (len found) 0) (first found) 4)))
 
 (def rail-clock ()
   (subtree :key "rail-clock"

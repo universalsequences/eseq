@@ -1,74 +1,93 @@
-;; ui/patch-macros.lisp — Macro sidebar for the patch editor.
-;; Renders to *patch-macros* buffer: defmacros defined in the current patch
-;; ("In Patch", nested by call structure) plus the saved defmacro library
-;; ("Library"; macros imported by the patch get the :sliders icon), and file-
-;; backed tensor assets from the draft, user, and factory tiers. Macro rows drag
-;; as "dgen-macro"; asset rows override that with "dgen-asset". The blue
-;; selected row always mirrors the macro view open in the patcher
-;; (editor.open-macro); single-click an "In Patch" row to open that macro's
-;; view. Library rows only open on double-click, so click-dragging one into
-;; the patch does not navigate.
+;; ui/patch-macros.lisp — Sidebar for the patch editor (*patch-macros*).
 ;;
-;; The macros, assets and the selected asset are the host's `editor` kind
-;; (kind-bindings spec §14.2i): `editor-macro`, `editor-asset` and
-;; `asset-info` instances.
+;; Four focused list tabs on the left icon rail plus Settings at the foot:
+;;   - "patch"   (default): macros inside the root patch (local defmacros +
+;;               imported library macros called from root), nested by call
+;;               structure. Single-click opens that macro view; blue highlight
+;;               mirrors editor.open-macro.
+;;   - "params": the patch's (param ...) declarations grouped by @group.
+;;               Single-click selects and centers that param box on the canvas
+;;               so its attributes open in the bottom node inspector.
+;;   - "library": saved defmacro packages with trailing tag pills in the tree,
+;;               a tag filter bar, and a text preview card on click. Drag to
+;;               insert onto the canvas; double-click or click Open to view.
+;;   - "assets": file-backed tensor assets across Draft / User / Factory tiers.
+;;               Single-click inspects the asset's metadata in asset-inspector;
+;;               drag as "dgen-asset" to insert onto the canvas.
+;;   - "settings" (with views-rail): patch run mode, surface, releases, Save as….
 ;;
 ;; MODULE NOTE (spec §10, S3b): this file is a RENDER ROOT — it registers the
 ;; *patch-macros* effect-buffer at top level. `import` EVALUATES its target, so
 ;; NEVER import this module from a library file; that would drag a UI root into
-;; every VM that loads the importer. `patch-macros-items` and `macro-sidebar`
-;; are exported for the Rust tests, which reach them by qualified name.
+;; every VM that loads the importer.
 (module eseq.patch-macros)
 (import eseq.kinds :refer (editor))
 (import eseq.view-kit :refer (listed? hairline))
 
 (export macro-sidebar
-        patch-macros-items)
+        patch-tab-items
+        params-tab-items
+        library-tab-items
+        assets-tab-items
+        tab-items)
 
-;; The search box's text.
 (def-kind macro-sidebar
   :key ()
   :state ((filter "")
-          ;; Which tab shows: "macros", "assets", or with the views rail
-          ;; "settings" (the patch's run mode, surface, releases, Save as…).
-          (tab "macros")))
+          ;; Active tab: "patch", "params", "library", "assets", or "settings".
+          (tab "patch")
+          ;; Active tag filter on the Library tab ("" = all tags).
+          (tag-filter "")
+          ;; Show every tag chip in the Library filter bar (else top 8).
+          (tags-expanded false)
+          ;; Selected library macro name for the Library preview card.
+          (selected-library-macro "")
+          ;; Selected parameter name on the Parameters tab.
+          (selected-param "")))
 
-(def match? (name)
+(def match? (text)
   (or (= macro-sidebar.filter "")
-      (str-contains? name macro-sidebar.filter)))
+      (str-contains? text macro-sidebar.filter)))
+
+(def any-tag-matches? (tags)
+  (not (empty? (filter (lambda (t) (match? t)) tags))))
 
 (def find-macro (name ms)
   (first (filter (lambda (m) (= m.name name)) ms)))
 
-(def lib-icon (m)
-  (if m.used :sliders :dial))
+(def unique-in-order (xs)
+  (reduce (lambda (acc x)
+            (if (or (= x "") (listed? x acc)) acc (append acc (list x))))
+    (list) xs))
 
-;; :click-opens marks rows that jump to their macro view on a single click.
-;; Only rows under "In Patch" set it — "Library" rows are primarily drag
-;; sources, and opening a view mid-drag-start feels like a misfire.
-(def macro-row (m kind icon click-opens kids)
-  (let ((row (dict :label m.name
-                   :name m.name
-                   :kind kind
-                   :icon icon
-                   :click-opens click-opens
-                   :drop-target false)))
-    (if (empty? kids) row (merge row :children kids))))
+(def take-n (n xs)
+  (let ((count (if (< n (len xs)) n (len xs))))
+    (map (lambda (i) (nth xs i)) (range 0 count))))
 
-;; Library macros can import other library macros; nest those too. Only
-;; reachable from the "In Patch" call tree, so these rows open on click.
-(def lib-item (m depth)
-  (macro-row m "library-macro" (lib-icon m) true (child-items m.calls depth)))
+;; ── Patch tab: macros inside the root patch (nested by call graph) ──────────
 
-;; ── Nested "In Patch" items: children = macros this macro's body calls. ──
+(def macro-row (m kind icon detail click-opens kids)
+  (let ((base (dict :label m.name
+                    :name m.name
+                    :kind kind
+                    :icon icon
+                    :click-opens click-opens
+                    :drop-target false))
+        (with-detail (if (= detail "") base (merge base :detail detail))))
+    (if (empty? kids) with-detail (merge with-detail :children kids))))
+
+;; Library macros inside the Patch tree can import other library macros; nest
+;; those too. Rows in the Patch tab open on single click.
+(def patch-lib-item (m depth)
+  (macro-row m "library-macro" :package "lib" true (child-items m.calls depth)))
+
 ;; Depth-capped so a (malformed) cyclic call graph cannot recurse forever.
-
 (def call-item (c depth)
   (let ((local (find-macro c editor.patch-macros)))
     (if local
-      (local-item local depth)
+      (patch-local-item local depth)
       (let ((lib (find-macro c editor.library-macros)))
-        (when lib (lib-item lib depth))))))
+        (when lib (patch-lib-item lib depth))))))
 
 (def child-items (calls depth)
   (if (> depth 4)
@@ -76,45 +95,139 @@
     (filter (lambda (x) (not (= x nil)))
       (map (lambda (c) (call-item c (+ depth 1))) calls))))
 
-(def local-item (m depth)
-  (macro-row m "patch-macro" :dial true (child-items m.calls depth)))
+(def patch-local-item (m depth)
+  (macro-row m "patch-macro" :dial "" true (child-items m.calls depth)))
 
-;; Every name a local macro calls (built once per render).
-(def called-names ()
+;; Every name called by any local defmacro in the patch.
+(def called-by-locals ()
   (reduce (lambda (all m) (append all m.calls)) (list) editor.patch-macros))
 
-(def header-row (label)
-  (dict :label label :kind "header" :draggable false :drop-target false))
+;; Top-level macros inside root:
+;;   1. Local defmacros not called by another local defmacro (so uncalled
+;;      helpers remain reachable alongside active roots).
+;;   2. Imported library macros called directly from the root patch body, or
+;;      imported by the patch and not already nested under a local defmacro.
+(def patch-tab-items ()
+  (if (= macro-sidebar.filter "")
+    (let ((called (called-by-locals))
+          (local-roots
+            (map (lambda (m) (patch-local-item m 0))
+                 (filter (lambda (m) (not (listed? m.name called)))
+                         editor.patch-macros)))
+          (lib-roots
+            (map (lambda (m) (patch-lib-item m 0))
+                 (filter (lambda (m)
+                           (or m.used-at-root
+                               (and m.used (not (listed? m.name called)))))
+                         editor.library-macros))))
+      (append local-roots lib-roots))
+    (append
+      (map (lambda (m) (macro-row m "patch-macro" :dial "" true (list)))
+           (filter (lambda (m) (match? m.name)) editor.patch-macros))
+      (map (lambda (m) (macro-row m "library-macro" :package "lib" true (list)))
+           (filter (lambda (m) (and (or m.used m.used-at-root) (match? m.name)))
+                   editor.library-macros)))))
 
-;; A section: its header over its rows, or nothing without rows.
-(def section (title rows)
-  (if (empty? rows)
-    (list)
-    (append (list (header-row title)) rows)))
+;; ── Parameters tab: patch (param ...) forms grouped by @group ───────────────
 
-;; Macros not called by another local macro are roots; called ones appear
-;; nested under each caller.
-(def nested-patch-section ()
-  (let ((called (called-names)))
-    (section "In Patch"
-      (map (lambda (m) (local-item m 0))
-           (filter (lambda (m) (not (listed? m.name called))) editor.patch-macros)))))
+(def param-row (p)
+  (let ((row (dict :label p.name
+                   :name p.name
+                   :macro-name p.macro-name
+                   :kind "patch-param"
+                   :icon (if (= p.env "") :knob :lane)
+                   :draggable false
+                   :drop-target false)))
+    (if (= p.detail "") row (merge row :detail p.detail))))
 
-;; Search active: flatten the patch's macros to the matching rows.
-(def flat-patch-section ()
-  (section "In Patch"
-    (map (lambda (m) (macro-row m "patch-macro" :dial true (list)))
-         (filter (lambda (m) (match? m.name)) editor.patch-macros))))
+(def param-group-row (group-name params)
+  (dict :label group-name
+        :name (str "group:" group-name)
+        :kind "param-group"
+        :draggable false
+        :drop-target false
+        :children (map param-row params)))
 
-(def lib-section ()
-  (section "Library"
-    (map (lambda (m) (macro-row m "library-macro" (lib-icon m) false (list)))
-         (filter (lambda (m) (match? m.name)) editor.library-macros))))
+(def params-tab-items ()
+  (let ((matching (filter (lambda (p) (or (match? p.name) (match? p.group)))
+                          editor.params))
+        (groups (unique-in-order (map (lambda (p) p.group) matching)))
+        (ungrouped (filter (lambda (p) (= p.group "")) matching)))
+    (if (empty? groups)
+      (map param-row matching)
+      (let ((group-rows
+              (map (lambda (g)
+                     (param-group-row g (filter (lambda (p) (= p.group g)) matching)))
+                   groups)))
+        (if (empty? ungrouped)
+          group-rows
+          (append group-rows (list (param-group-row "Ungrouped" ungrouped))))))))
+
+;; ── Library tab: saved defmacro library with tag pills + tag filter ─────────
+
+(def library-macro-row (m)
+  (let ((base (dict :label m.name
+                    :name m.name
+                    :kind "library-macro"
+                    :icon :dial
+                    :click-opens false
+                    :drop-target false))
+        (with-tags (if (empty? m.tags) base (merge base :tags m.tags))))
+    (if m.used (merge with-tags :status-icon :check) with-tags)))
+
+(def library-macro-matches? (m)
+  (and (or (= macro-sidebar.tag-filter "")
+           (listed? macro-sidebar.tag-filter m.tags))
+       (or (match? m.name)
+           (match? m.summary)
+           (any-tag-matches? m.tags))))
+
+(def library-tab-items ()
+  (map library-macro-row (filter library-macro-matches? editor.library-macros)))
+
+;; Count how many library macros carry `tag`.
+(def tag-count (tag)
+  (len (filter (lambda (m) (listed? tag m.tags)) editor.library-macros)))
+
+;; Insert `tag` into `sorted` ordered by descending macro count.
+(def insert-tag-by-freq (sorted tag count)
+  (if (empty? sorted)
+    (list (list tag count))
+    (let ((head (first sorted)))
+      (if (> count (nth head 1))
+        (append (list (list tag count)) sorted)
+        (append (list head) (insert-tag-by-freq (rest sorted) tag count))))))
+
+(def all-library-tags ()
+  (let ((unique (unique-in-order
+                  (reduce (lambda (all m) (append all m.tags))
+                    (list) editor.library-macros)))
+        (ranked (reduce (lambda (acc t) (insert-tag-by-freq acc t (tag-count t)))
+                  (list) unique)))
+    (map (lambda (pair) (nth pair 0)) ranked)))
+
+;; ── Assets tab: file-backed tensor assets ───────────────────────────────────
+
+(def strip-json-ext (name)
+  (let ((n (len name)))
+    (if (and (> n 5) (= (substring name (- n 5) n) ".json"))
+      (substring name 0 (- n 5))
+      name)))
+
+(def asset-dir (reference)
+  (let ((parts (string-split reference "/")))
+    (if (> (len parts) 1) (nth parts 0) "")))
+
+(def asset-label (reference)
+  (let ((parts (string-split reference "/")))
+    (strip-json-ext (nth parts (- (len parts) 1)))))
 
 (def asset-row (a)
-  (dict :label a.reference
+  (dict :label (asset-label a.reference)
         :name a.reference
+        :path a.reference
         :kind "patcher-asset"
+        :icon :waveform
         :detail a.tier
         :tier a.tier
         :file a.reference
@@ -123,41 +236,79 @@
         :draggable true
         :drop-target false))
 
-(def asset-section ()
-  (section "Assets"
-    (map asset-row (filter (lambda (a) (match? a.reference)) editor.assets))))
+(def asset-group-row (dir assets)
+  (dict :label dir
+        :name (str "asset-dir:" dir)
+        :kind "asset-group"
+        :draggable false
+        :drop-target false
+        :children (map asset-row assets)))
 
-(def patch-macros-items ()
-  (append
-    (if (= macro-sidebar.filter "") (nested-patch-section) (flat-patch-section))
-    (lib-section)
-    (asset-section)))
+(def assets-tab-items ()
+  (let ((matching (filter (lambda (a) (or (match? a.reference) (match? a.tier)))
+                          editor.assets))
+        (dirs (unique-in-order (map (lambda (a) (asset-dir a.reference)) matching)))
+        (root-assets (filter (lambda (a) (= (asset-dir a.reference) "")) matching)))
+    (if (empty? dirs)
+      (map asset-row matching)
+      (let ((dir-rows
+              (map (lambda (d)
+                     (asset-group-row d
+                       (filter (lambda (a) (= (asset-dir a.reference) d)) matching)))
+                   dirs)))
+        (append (map asset-row root-assets) dir-rows)))))
 
-;; What the showing tab lists: the patch's and the library's macros, or the
-;; tensor assets (under their own tab they need no "Assets" header).
+;; ── Active tab items & row interaction ──────────────────────────────────────
+
 (def tab-items ()
-  (if (= macro-sidebar.tab "assets")
-    (map asset-row (filter (lambda (a) (match? a.reference)) editor.assets))
-    (append
-      (if (= macro-sidebar.filter "") (nested-patch-section) (flat-patch-section))
-      (lib-section))))
+  (if (= macro-sidebar.tab "params")
+    (params-tab-items)
+    (if (= macro-sidebar.tab "library")
+      (library-tab-items)
+      (if (= macro-sidebar.tab "assets")
+        (assets-tab-items)
+        (patch-tab-items)))))
+
+(def open-macro! (name)
+  (host-command "open-editor-macro-view" (dict :name name)))
+
+(def focus-param! (item)
+  (do
+    (set! macro-sidebar.selected-param (get item :name))
+    (host-command "focus-editor-param"
+      (dict :name (get item :name)
+            :macro (get item :macro-name)))))
 
 (def activate (item)
-  (if (or (= (get item :kind) "patch-macro")
-          (= (get item :kind) "library-macro"))
-    (host-command "open-editor-macro-view" (dict :name (get item :name)))
-    nil))
+  (let ((kind (get item :kind)))
+    (if (or (= kind "patch-macro") (= kind "library-macro"))
+      (open-macro! (get item :name))
+      (if (= kind "patch-param")
+        (focus-param! item)
+        (if (= kind "patcher-asset")
+          (host-command "inspect-editor-asset" (dict :reference (get item :name)))
+          nil)))))
 
-;; Single-click path: only "In Patch" rows navigate. Library rows stay inert
-;; so a click-and-drag out of the sidebar never yanks the view away.
+;; Single-click path per item kind:
+;;   - Patch tab macros (:click-opens true): open macro view.
+;;   - Library tab macros (:click-opens false): select & preview without leaving
+;;     the canvas (drag inserts; double-click/Enter or Open button opens view).
+;;   - Parameters: select and center that param box on the canvas.
+;;   - Assets: inspect metadata in asset-inspector.
 (def click (item)
-  (if (= (get item :click-opens) true)
-    (activate item)
-    nil))
+  (let ((kind (get item :kind)))
+    (if (= (get item :click-opens) true)
+      (open-macro! (get item :name))
+      (if (= kind "library-macro")
+        (set! macro-sidebar.selected-library-macro (get item :name))
+        (if (= kind "patch-param")
+          (focus-param! item)
+          (if (= kind "patcher-asset")
+            (host-command "inspect-editor-asset" (dict :reference (get item :name)))
+            nil))))))
 
-;; Widget :key props auto-qualify against this module (hazard a), so the
-;; hand-rolled "patch-macros-" prefix is redundant and dropped; no Rust
-;; assertion looks these keys up.
+;; ── Search box ──────────────────────────────────────────────────────────────
+
 ;; The browser's magnifier (ui/browser.lisp `mag-glass`); that file is a
 ;; render root, so the sidebar keeps its own copy.
 (defwidget macro-search-glass
@@ -181,36 +332,111 @@
         (material
           :color :search-icon)))))
 
+(def search-placeholder ()
+  (if (= macro-sidebar.tab "params")
+    "Search parameters..."
+    (if (= macro-sidebar.tab "library")
+      "Search macro library..."
+      (if (= macro-sidebar.tab "assets")
+        "Search assets..."
+        "Search patch macros..."))))
+
 (def search-row ()
   (box :width :fill :padding 0.15
     (text-input
       :key "search"
       :width :fill
       :value macro-sidebar.filter
-      :placeholder (if (= macro-sidebar.tab "assets") "Search assets..." "Search macros...")
+      :placeholder (search-placeholder)
       :clearable true
-      ;; Typing from the settings tab goes to the macros it filters.
+      ;; Typing from the settings tab goes back to the default patch tab.
       :on-change (lambda (v)
                    (do
                      (set! macro-sidebar.filter v)
-                     (when (= macro-sidebar.tab "settings") (set! macro-sidebar.tab "macros"))))
+                     (when (= macro-sidebar.tab "settings")
+                       (set! macro-sidebar.tab "patch"))))
       :height 1.5
       :font-size 11
       (macro-search-glass))))
 
+(def empty-label ()
+  (if (= macro-sidebar.tab "params")
+    "No parameters yet"
+    (if (= macro-sidebar.tab "library")
+      "No matching library macros"
+      (if (= macro-sidebar.tab "assets")
+        "No assets yet"
+        "No macros in patch"))))
+
 (def empty-message ()
   (box :width :fill :padding 0.5 :align :center
-    (label (if (= macro-sidebar.tab "assets") "No assets yet" "No macros yet")
+    (label (empty-label)
       :font-size 9.5
       :color :gray
       :bg :transparent)))
 
-;; ── Asset inspector ─────────────────────────────────────────────────────
-;; When exactly one file-backed tensor node is selected in the patcher, the
-;; host shows its reference + asset metadata as editor.selected-asset (nil
-;; otherwise); a compact panel below the tree shows the high-level shape so
-;; the index math (set * waves-per-set + wave) is patchable at a glance. An
-;; undeclared label reads empty (a count 0).
+;; ── Library tag filter bar ──────────────────────────────────────────────────
+
+(def toggle-tag-filter! (tag)
+  (set! macro-sidebar.tag-filter
+    (if (= macro-sidebar.tag-filter tag) "" tag)))
+
+(def library-tag-chip (tag)
+  (let ((selected (= macro-sidebar.tag-filter tag)))
+    (button tag
+      :key (str "tag-chip-" tag)
+      :variant :ghost
+      :background-color (if selected :mixer-strip-selected-bg :mixer-control-bg)
+      :color (if selected :fg :dim)
+      :border-width 0.5
+      :border-color (if selected :dim :border-inactive)
+      :height 0.92
+      :padding 0.42
+      :font-size 8.5
+      :corner-radius 5
+      :on-click |x y r| (toggle-tag-filter! tag))))
+
+(def library-tag-filter-bar ()
+  (let ((all-tags (all-library-tags)))
+    (when (not (empty? all-tags))
+      (let ((limit 8)
+            (expanded macro-sidebar.tags-expanded)
+            (active macro-sidebar.tag-filter)
+            (base (if (or expanded (<= (len all-tags) limit))
+                    all-tags
+                    (take-n limit all-tags)))
+            (shown (if (and (not (= active "")) (not (listed? active base)))
+                     (append base (list active))
+                     base))
+            (hidden (- (len all-tags) (len shown))))
+        (box :width :fill :padding 0.25
+          (wrap :width :fill :gap 0.2 :row-gap 0.16 :align :center
+            (each (range 0 (len shown)) |i|
+              (library-tag-chip (nth shown i)))
+            (when (> hidden 0)
+              (button (str "+" hidden)
+                :key "tag-chip-more"
+                :variant :ghost
+                :background-color :transparent
+                :color :dim
+                :height 1.05
+                :padding 0.4
+                :font-size 9.0
+                :corner-radius 6
+                :on-click |x y r| (set! macro-sidebar.tags-expanded true)))
+            (when (and expanded (> (len all-tags) limit))
+              (button "less"
+                :key "tag-chip-less"
+                :variant :ghost
+                :background-color :transparent
+                :color :dim
+                :height 1.05
+                :padding 0.4
+                :font-size 9.0
+                :corner-radius 6
+                :on-click |x y r| (set! macro-sidebar.tags-expanded false)))))))))
+
+;; ── Text preview cards (Library macro & Asset inspector) ────────────────────
 
 (def join-names (names)
   (reduce |acc n| (if (= acc "") n (str acc ", " n)) "" names))
@@ -219,12 +445,58 @@
   (reduce |acc d| (if (= acc "") (str d) (str acc " x " d)) "" shape))
 
 (def inspector-row (text color size)
-  (label text :font-size size :color color :bg :transparent :width :fill))
+  (label text :font-size size :color color :bg :transparent :width :fill :wrap true))
+
+(def preview-pill (text)
+  (box :padding 0.16 :padding-h 0.42 :corner-radius 5
+    :background-color :mixer-control-bg
+    :border-width 0.5 :border-color :border-inactive
+    (label text :font-size 8.5 :color :fg :bg :transparent)))
+
+(def library-macro-preview (m)
+  (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0.45
+    (v-stack :width :fill :gap 0.22
+      (h-stack :width :fill :gap 0.3 :align :center
+        (label m.name :font-size 9.5 :color :white :bg :transparent :width 0 :flex 1 :truncate true)
+        (button "Open"
+          :key "library-preview-open"
+          :variant :secondary
+          :height 1.1
+          :font-size 9
+          :color :fg
+          :on-click |x y r| (open-macro! m.name))
+        (button "×"
+          :key "library-preview-close"
+          :variant :ghost
+          :height 1.1
+          :width 1.4
+          :font-size 10
+          :color :dim
+          :on-click |x y r| (set! macro-sidebar.selected-library-macro "")))
+      (when (not (empty? m.tags))
+        (wrap :width :fill :gap 0.2 :row-gap 0.14 :align :center
+          (each (range 0 (len m.tags)) |i|
+            (preview-pill (nth m.tags i)))))
+      (unless (= m.summary "")
+        (inspector-row m.summary :gray 9))
+      (unless (empty? m.params)
+        (inspector-row (str "in: " (join-names m.params)) :dim 8.5))
+      (unless (empty? m.outputs)
+        (inspector-row (str "out: " (join-names m.outputs)) :dim 8.5)))))
 
 (def asset-inspector (a)
   (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0.45
     (v-stack :width :fill :gap 0.18
-      (inspector-row a.reference :white 9.5)
+      (h-stack :width :fill :gap 0.3 :align :center
+        (label a.reference :font-size 9.5 :color :white :bg :transparent :width 0 :flex 1 :truncate true)
+        (button "×"
+          :key "asset-inspector-close"
+          :variant :ghost
+          :height 1.1
+          :width 1.4
+          :font-size 10
+          :color :dim
+          :on-click |x y r| (host-command "inspect-editor-asset" (dict :reference ""))))
       (unless (empty? a.shape)
         (inspector-row
           (if (= a.tensor-kind "")
@@ -244,10 +516,9 @@
       (unless (= a.source "")
         (inspector-row a.source :dim 8)))))
 
-;; ── Tabs ──
-;; A column of icon tabs down the left edge, as the browser sidebar has
-;; (ui/browser.lisp `rail-tab-column`; that file is a render root, so these
-;; are the sidebar's own copies of its look).
+;; ── Tabs ────────────────────────────────────────────────────────────────────
+;; A column of icon tabs down the left edge, matching the browser sidebar.
+
 (def tab-button (name icon)
   (button ""
     :key (str "tab-" name)
@@ -270,57 +541,76 @@
 (def settings-tab? ()
   (and eseq.seq-layout/views-rail (= macro-sidebar.tab "settings")))
 
-;; The lists on top; the patch's settings at the foot of the column, apart
-;; from them (with the views rail, where this sidebar carries the toolbar).
+;; Lists on top (Patch macros, Parameters, Macro Library, Assets); patch
+;; settings at the foot of the column (with the views rail).
 (def tab-column ()
   (box :key "icon-tabs" :width 3.8 :height :fill :padding 0
     (v-stack :key "icon-tabs-column" :width 3.0 :height :fill :gap 0.42
       (box :height 0.2)
-      (box :width 3 (tab-button "macros" :dial))
+      (box :width 3 (tab-button "patch" :list))
+      (box :width 3 (tab-button "params" :knob))
+      (box :width 3 (tab-button "library" :package))
       (box :width 3 (tab-button "assets" :waveform))
       (box :width 0 :height 0 :flex 1)
       (when eseq.seq-layout/views-rail
         (box :width 3 (tab-button "settings" :sliders)))
       (box :height 0.3))))
 
+(def selected-label-for-tab ()
+  (if (= macro-sidebar.tab "params")
+    (if (= macro-sidebar.selected-param "") nil macro-sidebar.selected-param)
+    (if (= macro-sidebar.tab "library")
+      (if (= macro-sidebar.selected-library-macro "") nil macro-sidebar.selected-library-macro)
+      (if (= macro-sidebar.tab "assets")
+        nil
+        (if (= editor.open-macro "") nil editor.open-macro)))))
+
+(def selected-path-for-tab ()
+  (if (= macro-sidebar.tab "assets")
+    (if editor.selected-asset editor.selected-asset.reference nil)
+    nil))
+
 ;; The showing tab's rows.
 (def tab-list (items)
-  (if (empty? items)
-    (empty-message)
-    (scroll :key "scroll" :width :fill :flex 1
-      (tree
-        :key "tree"
-        :width :fill
-        :background-color :buffer-bg
-        :items items
-        :expand-all true
-        :focusable true
-        :drag-type "dgen-macro"
-        :selected-label (if (= editor.open-macro "") nil editor.open-macro)
-        :selection-follows-external true
-        :activate-parents true
-        ;; Single click opens the macro view for "In Patch" rows: leaf
-        ;; rows dispatch `select`, parent rows dispatch `toggle` (they
-        ;; also expand or collapse). `activate` stays wired for
-        ;; double-click / Enter, which works on Library rows too.
-        :on-select (lambda (item) (click item))
-        :on-toggle (lambda (item) (click item))
-        :on-activate (lambda (item) (activate item))
-        :on-modified-activate (lambda (item) (activate item))))))
+  (let ((tab macro-sidebar.tab))
+    (if (empty? items)
+      (empty-message)
+      (scroll :key (str "scroll-" tab) :width :fill :flex 1
+        (tree
+          :key (str "tree-" tab)
+          :width :fill
+          :background-color :buffer-bg
+          :row-height 1.25
+          :font-size 12
+          :row-bg-alt '(rgba 0 0 0 0)
+          :file-color :widget-label-fg
+          :items items
+          :expand-all true
+          :focusable true
+          :drag-type "dgen-macro"
+          :selected-label (selected-label-for-tab)
+          :selected-path (selected-path-for-tab)
+          :selection-follows-external true
+          :activate-parents (= tab "patch")
+          ;; Single click behavior varies by tab (see `click`). In the Patch
+          ;; tab, parent macro rows dispatch `toggle` so clicking them still
+          ;; opens the macro view; in the Parameters tab, group folders toggle
+          ;; collapse without firing focus.
+          :on-select (lambda (item) (click item))
+          :on-toggle (lambda (item) (click item))
+          :on-activate (lambda (item) (activate item))
+          :on-modified-activate (lambda (item) (activate item)))))))
 
-;; The sidebar, top to bottom: the editor's one-line header (with the views
-;; rail, where this buffer is the patch tab's sidebar and no toolbar row sits
-;; over the canvas; ui/patch-toolbar.lisp `sidebar-header`, which ends in its
-;; own hairline), the search field, a hairline, then the column of tabs
-;; beside the showing tab's list, or the patch's settings. The layout under the toolbar is the browser
-;; sidebar's.
 ;; The buffer root must stay keyless: a keyed root is annotated as an
 ;; explicit subtree root and EmitTree then routes the update as a subtree
 ;; replacement, which is dropped when the buffer has no tree yet.
 ;; Widget-only buffer: take the shared sequencer keymap (was an implicit host default).
 (set-buffer-mode-for "*patch-macros*" "eseq.sequencer-keys/sequencer-keys")
 (effect-buffer "*patch-macros*"
-  (let ((selected-asset editor.selected-asset))
+  (let ((selected-asset editor.selected-asset)
+        (selected-lib (if (= macro-sidebar.tab "library")
+                        (find-macro macro-sidebar.selected-library-macro editor.library-macros)
+                        nil)))
     (v-stack :width :fill :height :fill :gap 0 :flex 1
       ;; A subtree of its own: the header follows the compile state, which
       ;; flips on every edit, and must not rebuild the lists with it.
@@ -341,11 +631,15 @@
         (tab-column)
         (box :width 0 :flex 1 :height :fill :padding 0
           (v-stack :width :fill :height :fill :gap 0.3
+            (when (= macro-sidebar.tab "library")
+              (library-tag-filter-bar))
             (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
               (if (settings-tab?)
                 (eseq.patch-toolbar/settings-panel)
                 (tab-list (tab-items))))
-            (when selected-asset
+            (when selected-lib
+              (library-macro-preview selected-lib))
+            (when (and selected-asset (not (settings-tab?)) (not (= macro-sidebar.tab "library")))
               (asset-inspector selected-asset)))))
       ;; The selected box or cable, at the foot (ui/patch-inspector.lisp):
       ;; nothing selected, nothing here, and the lists run to the bottom.

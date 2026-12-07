@@ -21,7 +21,7 @@ use super::comment::{
     COMMENT_FONT_SIZE, COMMENT_LINE_H, COMMENT_PAD_X, comment_caret_line_offset,
     comment_drawn_text, comment_line_origin, comment_lines_in_rect,
 };
-use super::display::{build_node_header_label, node_font_size, preview};
+use super::display::{build_node_header_label, node_font_size, node_size_for_ports, preview};
 use super::geometry::{
     connection_cable_edit_points, connection_endpoints_at, node_resize_handle_centers,
     patch_content_size, patch_input_indices, patch_input_slot_counts, patch_node_rects,
@@ -39,7 +39,8 @@ use super::metrics::{
     AGENTIC_SEND_ROW_H, AGENTIC_SPINNER_DIAMETER_PX, AGENTIC_SPINNER_GAP,
     CABLE_FEEDBACK_RADIUS_PX, CABLE_FORWARD_RADIUS_PX, CABLE_HANDLE_RADIUS_PX,
     NODE_BORDER_WIDTH_PX, NODE_CORNER_RADIUS_PX, NODE_RESIZE_HANDLE_SIZE_CELLS,
-    NODE_HEIGHT, NODE_TEXT_COL_OFFSET, PORT_INNER_DIAMETER_PX, PORT_OUTER_DIAMETER_PX,
+    NODE_HEIGHT, NODE_TEXT_COL_OFFSET, PATCH_ORIGIN_COL_OFFSET, PATCH_ORIGIN_ROW_OFFSET,
+    PORT_INNER_DIAMETER_PX, PORT_OUTER_DIAMETER_PX,
     SEGMENTED_CABLE_CORNER_RADIUS_CELLS,
 };
 use super::model::{
@@ -62,7 +63,7 @@ use super::state::{
     ordered_patch_nodes, patcher_breadcrumb, patcher_state_key,
     breadcrumb_overlay_enabled, record_rendered_patcher,
     set_patcher_pan_state, set_selected_asset_for_key, source_connection_id,
-    sync_patcher_z_order,
+    sync_patcher_z_order, take_pending_param_focus_for_key,
 };
 use super::text::{
     autocomplete_symbols_for_patch, patcher_autocomplete_ghost_text,
@@ -206,6 +207,36 @@ pub(super) fn build_primitives_for_patcher(
                     );
                 }
             }
+            let mut pending_focus_center: Option<(f32, f32)> = None;
+            if let Some(param_name) = take_pending_param_focus_for_key(key) {
+                if let Some(target_node) = patch.nodes.iter().find(|n| {
+                    n.kind == NodeKind::Param
+                        && n.param
+                            .as_ref()
+                            .map(|p| p.name.as_str() == param_name.as_str())
+                            .unwrap_or(false)
+                }) {
+                    interaction_state.selected_nodes.clear();
+                    interaction_state.selected_nodes.insert(target_node.id.clone());
+                    interaction_state.selected_cable = None;
+                    super::state::set_patcher_interaction_state_without_history(
+                        key,
+                        interaction_state.clone(),
+                    );
+                    let input_indices = patch_input_indices(&patch);
+                    let input_slots = patch_input_slot_counts(&patch, &input_indices);
+                    let output_counts = patch_output_counts(&patch);
+                    let (w, h) = node_size_for_ports(
+                        target_node,
+                        input_slots.get(&target_node.id).copied().unwrap_or(0),
+                        output_counts.get(&target_node.id).copied().unwrap_or(0),
+                    );
+                    pending_focus_center = Some((
+                        target_node.position.0 + w * 0.5,
+                        target_node.position.1 + h * 0.5,
+                    ));
+                }
+            }
             // Mirror selection and file-backed tensor into the sidebar only
             // when no drag is in progress (matching `jev::sync_for_render`) so
             // grabbing/dragging a node never triggers a reactive sidebar
@@ -226,6 +257,10 @@ pub(super) fn build_primitives_for_patcher(
             let zoom = patcher_zoom(&pan_state);
             pan_state.content_width = (content_size.0 * zoom).max(node.rect.width);
             pan_state.content_height = (content_size.1 * zoom).max(node.rect.height);
+            if let Some((cx, cy)) = pending_focus_center {
+                pan_state.offset_x = PATCH_ORIGIN_COL_OFFSET + cx * zoom - node.rect.width * 0.5;
+                pan_state.offset_y = PATCH_ORIGIN_ROW_OFFSET + cy * zoom - node.rect.height * 0.5;
+            }
             set_patcher_pan_state(key, pan_state.clone());
             pan_state = get_patcher_pan_state(key);
             draw_patch_with_view_key(

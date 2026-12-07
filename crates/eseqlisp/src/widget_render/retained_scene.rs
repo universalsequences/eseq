@@ -90,6 +90,10 @@ struct PaintContext {
     focused: bool,
     focused_branch: bool,
     inherited_hover: bool,
+    /// Set only for widgets whose painter culls rows to `visible`
+    /// (`WidgetDefinition::culls_to_visible_rows`), so scrolling repaints
+    /// newly exposed rows without invalidating non-virtualizing widgets.
+    cull_band: Option<[u32; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -410,6 +414,10 @@ impl RetainedScene {
         // Synchronize scroll state even on a paint-cache hit. Follow/centering
         // may change at render time; it is presentation state, not child paint.
         let scroll_state = (layout.widget_type == "scroll").then(|| scroll::sync_node_state(layout));
+        let culls_rows = widget_definition(&layout.widget_type)
+            .is_some_and(|definition| definition.culls_to_visible_rows());
+        let cull_band_f32 = (culls_rows && finite_bounds(visible))
+            .then_some((visible.row, visible.row + visible.height));
         let context = PaintContext {
             epoch: self.epoch, state_revision: widget_state_revision(layout.widget_id)
                 .wrapping_add(layout.stable_widget_id.filter(|id| *id != layout.widget_id)
@@ -419,6 +427,7 @@ impl RetainedScene {
                     .map(widget_state_revision).unwrap_or(0)),
             focused, focused_branch: viewport.focused_branch,
             inherited_hover: viewport.inherited_hover,
+            cull_band: cull_band_f32.map(|(top, bottom)| [top.to_bits(), bottom.to_bits()]),
         };
         let unchanged_literal = node.dirty && node.inputs.as_ref().is_some_and(|inputs| inputs.matches_literal(layout));
         let mut inputs = (node.dirty && !unchanged_literal).then(|| PaintInputs::capture(layout)).flatten();
@@ -437,7 +446,10 @@ impl RetainedScene {
                 old.focused != context.focused || old.focused_branch != context.focused_branch
                     || old.inherited_hover != context.inherited_hover));
             reasons.overlay += usize::from(overlay_owner);
-            reasons.scroll += usize::from(node.scroll_state != scroll_state);
+            reasons.scroll += usize::from(
+                node.scroll_state != scroll_state
+                    || node.context.is_some_and(|old| old.cull_band != context.cull_band),
+            );
             reasons.resource += usize::from(node.resources.changed());
             if !node.dirty || unchanged_literal { inputs = PaintInputs::capture(layout); }
             let frozen = inputs.as_ref().and_then(|inputs| inputs.frozen_layout(layout));
@@ -458,6 +470,7 @@ impl RetainedScene {
                 tail.extend(paint);
                 self.nodes[index].resources = resources;
             } else {
+                let _cull_guard = ScrollCullBandGuard::push(cull_band_f32);
                 let (paint, resources) = PaintDependencies::capture(|| build_widget_primitives_for_node(paint_layout, viewport));
                 head.extend(paint);
                 self.nodes[index].resources = resources;

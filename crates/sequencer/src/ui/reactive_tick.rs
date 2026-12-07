@@ -990,8 +990,10 @@ pub(super) fn present_editor_macro_sidebar(
     };
     let assets = eseqlisp::widget_render::patcher::asset_sidebar_entries(path);
     present_editor_sidebar(editor.runtime_mut(), |sidebar| {
-        sidebar.patch_macros = patch_macro_sidebar(scan.locals);
-        sidebar.library_macros = library_macro_sidebar(library_macros, &scan.imports);
+        sidebar.patch_macros = patch_macro_sidebar(scan.locals, &scan.root_calls);
+        sidebar.library_macros =
+            library_macro_sidebar(library_macros, &scan.imports, &scan.root_calls);
+        sidebar.params = scan.params;
         sidebar.assets = asset_sidebar(assets);
     });
 }

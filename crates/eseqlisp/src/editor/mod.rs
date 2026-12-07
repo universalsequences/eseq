@@ -408,6 +408,32 @@ pub const DEFAULT_TEXT_ZOOM: f32 = 0.85;
 pub const MIN_TEXT_ZOOM: f32 = 0.5;
 pub const MAX_TEXT_ZOOM: f32 = 2.0;
 
+pub const DEFAULT_UI_ZOOM: f32 = 1.0;
+pub const MIN_UI_ZOOM: f32 = 0.5;
+pub const MAX_UI_ZOOM: f32 = 2.0;
+pub const UI_ZOOM_STEP: f32 = 0.1;
+
+/// Step a UI zoom factor cleanly onto 10% increments without floating-point drift.
+pub fn step_ui_zoom_factor(current: f32, steps: i32) -> f32 {
+    let base = if current.is_finite() && current > 0.0 {
+        current
+    } else {
+        DEFAULT_UI_ZOOM
+    };
+    if steps == 0 {
+        return base.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM);
+    }
+    let min_index = (MIN_UI_ZOOM / UI_ZOOM_STEP).round() as i32;
+    let max_index = (MAX_UI_ZOOM / UI_ZOOM_STEP).round() as i32;
+    let scaled = base / UI_ZOOM_STEP;
+    let next_index = if steps > 0 {
+        ((scaled + 1e-4).floor() as i32).saturating_add(steps)
+    } else {
+        ((scaled - 1e-4).ceil() as i32).saturating_add(steps)
+    };
+    (next_index.clamp(min_index, max_index) as f32) * UI_ZOOM_STEP
+}
+
 #[derive(Debug)]
 pub enum EditorError {
     Io(std::io::Error),
@@ -752,6 +778,9 @@ pub struct Editor {
     last_mouse_precise: Option<(f32, f32)>,
     last_pointer_screen: Option<(f32, f32)>,
     active_tile_resize_drag: Option<TileResizeDrag>,
+    active_tile_expand_drag: Option<crate::tile::ExpandEdgeHit>,
+    tile_resize_initial_ratio: Option<f32>,
+    tile_resize_collapse_armed: bool,
     eval_flash: Option<SExpFlash>,
     mark: Option<Mark>,
     jump_stack: Vec<Mark>,
@@ -843,6 +872,7 @@ pub struct Editor {
     /// applied when that buffer's tile next gets a layout that carries the key.
     pending_widget_reveal: Option<(String, String, u8)>,
     text_zoom: f32,
+    ui_zoom: f32,
     text_cell_width_scale: f32,
     text_cell_height_scale: f32,
     /// `global-display-line-numbers-mode`: the default for buffers that have
@@ -996,6 +1026,9 @@ impl Editor {
             last_mouse_precise: None,
             last_pointer_screen: None,
             active_tile_resize_drag: None,
+            active_tile_expand_drag: None,
+            tile_resize_initial_ratio: None,
+            tile_resize_collapse_armed: true,
             eval_flash: None,
             mark: None,
             jump_stack: vec![],
@@ -1050,6 +1083,7 @@ impl Editor {
             pending_inline_writeback: None,
             pending_widget_reveal: None,
             text_zoom: DEFAULT_TEXT_ZOOM,
+            ui_zoom: DEFAULT_UI_ZOOM,
             text_cell_width_scale: DEFAULT_TEXT_ZOOM,
             text_cell_height_scale: DEFAULT_TEXT_ZOOM,
             line_numbers_global: true,
@@ -1085,6 +1119,36 @@ impl Editor {
 
     pub fn text_zoom(&self) -> f32 {
         self.text_zoom
+    }
+
+    pub fn ui_zoom(&self) -> f32 {
+        self.ui_zoom
+    }
+
+    pub fn set_ui_zoom(&mut self, zoom: f32) -> Result<f32, String> {
+        if !zoom.is_finite() {
+            return Err("UI zoom must be finite".to_string());
+        }
+        if !(MIN_UI_ZOOM..=MAX_UI_ZOOM).contains(&zoom) {
+            return Err(format!(
+                "UI zoom must be between {MIN_UI_ZOOM:.2} and {MAX_UI_ZOOM:.2}"
+            ));
+        }
+        if (self.ui_zoom - zoom).abs() > f32::EPSILON {
+            self.ui_zoom = zoom;
+            self.runtime.shared.borrow_mut().current_ui_zoom = zoom as f64;
+            self.mark_needs_redraw();
+        }
+        Ok(self.ui_zoom)
+    }
+
+    pub fn step_ui_zoom(&mut self, steps: i32) -> f32 {
+        let next = step_ui_zoom_factor(self.ui_zoom, steps);
+        self.set_ui_zoom(next).unwrap_or(self.ui_zoom)
+    }
+
+    pub fn reset_ui_zoom(&mut self) -> f32 {
+        self.set_ui_zoom(DEFAULT_UI_ZOOM).unwrap_or(self.ui_zoom)
     }
 
     pub fn set_text_zoom(&mut self, zoom: f32) -> Result<f32, String> {
@@ -1452,8 +1516,8 @@ impl Editor {
             height: (bottom - top).max(0.0),
         };
         let mounted_footer_buffers = self.sync_tile_footers();
-        // Enforce min-size constraints before computing rects
-        Self::enforce_min_sizes_node(&mut self.tile_root, area, cell_w, cell_h);
+        // `compute_rects` clamps split ratios non-destructively for `area` so
+        // transient small viewports never corrupt stored target ratios.
         let old_rects = std::mem::take(&mut self.cached_tile_rects);
         self.cached_tile_rects = self.tile_root.compute_rects(
             area,
@@ -2222,6 +2286,9 @@ impl Editor {
                     max_height,
                     collapse_threshold,
                     on_collapse,
+                    expand_edge,
+                    expand_threshold,
+                    on_expand,
                 } => {
                     let buf_idx = buffer_idx_by_name(bufs, &name)
                         .ok_or_else(|| format!("layout references missing buffer '{name}'"))?;
@@ -2288,6 +2355,9 @@ impl Editor {
                     leaf.max_height = max_height;
                     leaf.collapse_threshold = collapse_threshold;
                     leaf.on_collapse = on_collapse;
+                    leaf.expand_edge = expand_edge;
+                    leaf.expand_threshold = expand_threshold;
+                    leaf.on_expand = on_expand;
                     if let Some(buffer) = bufs.get(leaf.buffer_idx)
                         && let Some(retained) =
                             retained_tile_layouts.get(&buffer.id).and_then(|retained| {
@@ -2438,8 +2508,6 @@ impl Editor {
         // Tiles shown beside the pane are not carried onto the new layout.
         self.settle_beside_tiles();
         self.prune_retained_tile_layouts();
-        // Enforce min-size constraints on initial ratios
-        self.enforce_min_sizes_recursive();
         self.settle_after_root_change(None, previous_active_buffer_id);
     }
 
@@ -4311,19 +4379,31 @@ impl Editor {
         precise_row: f32,
         border_inset: u16,
     ) -> bool {
-        let Some(hit) = self.tile_resize_hit_at_screen(precise_col, precise_row, border_inset)
-        else {
-            return false;
-        };
-        self.active_tile_resize_drag = Some(TileResizeDrag {
-            split_id: hit.split_id,
-            dir: hit.dir,
-            area: hit.area,
-        });
-        self.widget_cursor = tile_resize_cursor(hit.dir);
-        let _ =
-            self.update_tile_split_ratio(hit.split_id, hit.dir, hit.area, precise_col, precise_row);
-        true
+        if let Some(hit) = self.tile_resize_hit_at_screen(precise_col, precise_row, border_inset) {
+            let initial_ratio = self.tile_root.find_split_mut(hit.split_id).map(|s| s.ratio);
+            self.active_tile_expand_drag = None;
+            self.active_tile_resize_drag = Some(TileResizeDrag {
+                split_id: hit.split_id,
+                dir: hit.dir,
+                area: hit.area,
+            });
+            self.tile_resize_initial_ratio = initial_ratio;
+            self.tile_resize_collapse_armed = true;
+            self.widget_cursor = tile_resize_cursor(hit.dir);
+            let _ =
+                self.update_tile_split_ratio(hit.split_id, hit.dir, hit.area, precise_col, precise_row);
+            return true;
+        }
+        if let Some(expand) = self.tile_expand_hit_at_screen(precise_col, precise_row, border_inset)
+        {
+            self.active_tile_resize_drag = None;
+            self.tile_resize_initial_ratio = None;
+            self.tile_resize_collapse_armed = false;
+            self.widget_cursor = tile_resize_cursor(expand.dir);
+            self.active_tile_expand_drag = Some(expand);
+            return true;
+        }
+        false
     }
 
     fn handle_tile_resize_drag(
@@ -4332,6 +4412,70 @@ impl Editor {
         precise_col: f32,
         precise_row: f32,
     ) -> bool {
+        if let Some(expand) = self.active_tile_expand_drag.clone() {
+            match mouse.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    self.widget_cursor = tile_resize_cursor(expand.dir);
+                    let inward = match expand.edge {
+                        crate::tile::TileDropEdge::Top => precise_row - expand.rect.row,
+                        crate::tile::TileDropEdge::Bottom => {
+                            (expand.rect.row + expand.rect.height) - precise_row
+                        }
+                        crate::tile::TileDropEdge::Left => precise_col - expand.rect.col,
+                        crate::tile::TileDropEdge::Right => {
+                            (expand.rect.col + expand.rect.width) - precise_col
+                        }
+                    };
+                    if inward >= expand.threshold {
+                        self.active_tile_expand_drag = None;
+                        self.apply_widget_output(Some(crate::widget_render::EventOutput {
+                            callback: expand.on_expand,
+                            args: Vec::new(),
+                        }));
+                        let root_area = self.tile_root_rect();
+                        let (cell_w, cell_h) = self.runtime.layout_cell_dims();
+                        let gap_px = crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT);
+                        if let Some(hit) = root_area.and_then(|root| {
+                            self.tile_root.find_parent_split_for_buffer(
+                                root,
+                                expand.buffer_idx,
+                                expand.dir,
+                                gap_px,
+                                cell_w,
+                                cell_h,
+                            )
+                        }) {
+                            self.active_tile_resize_drag = Some(TileResizeDrag {
+                                split_id: hit.split_id,
+                                dir: hit.dir,
+                                area: hit.area,
+                            });
+                            self.tile_resize_initial_ratio = None;
+                            self.tile_resize_collapse_armed = false;
+                            let _ = self.update_tile_split_ratio(
+                                hit.split_id,
+                                hit.dir,
+                                hit.area,
+                                precise_col,
+                                precise_row,
+                            );
+                        } else {
+                            self.widget_cursor = WidgetCursor::Default;
+                            self.suppress_mouse_until_left_up = true;
+                        }
+                    }
+                    return true;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.active_tile_expand_drag = None;
+                    self.last_mouse_precise = None;
+                    self.widget_cursor = WidgetCursor::Default;
+                    return true;
+                }
+                _ => return true,
+            }
+        }
+
         let Some(drag) = self.active_tile_resize_drag else {
             return false;
         };
@@ -4348,6 +4492,8 @@ impl Editor {
                 );
                 if let Some(collapse) = collapse_callback {
                     self.active_tile_resize_drag = None;
+                    self.tile_resize_initial_ratio = None;
+                    self.tile_resize_collapse_armed = true;
                     self.last_mouse_precise = None;
                     self.widget_cursor = WidgetCursor::Default;
                     self.suppress_mouse_until_left_up = true;
@@ -4364,6 +4510,8 @@ impl Editor {
                     precise_row,
                 );
                 self.active_tile_resize_drag = None;
+                self.tile_resize_initial_ratio = None;
+                self.tile_resize_collapse_armed = true;
                 self.last_mouse_precise = None;
                 self.widget_cursor = WidgetCursor::Default;
                 if let Some(collapse) = collapse_callback {
@@ -4395,12 +4543,16 @@ impl Editor {
         precise_row: f32,
         border_inset: u16,
     ) -> bool {
-        let Some(hit) = self.tile_resize_hit_at_screen(precise_col, precise_row, border_inset)
-        else {
-            return false;
-        };
-        self.widget_cursor = tile_resize_cursor(hit.dir);
-        true
+        if let Some(hit) = self.tile_resize_hit_at_screen(precise_col, precise_row, border_inset) {
+            self.widget_cursor = tile_resize_cursor(hit.dir);
+            return true;
+        }
+        if let Some(expand) = self.tile_expand_hit_at_screen(precise_col, precise_row, border_inset)
+        {
+            self.widget_cursor = tile_resize_cursor(expand.dir);
+            return true;
+        }
+        false
     }
 
     fn tile_resize_hit_at_screen(
@@ -4423,6 +4575,26 @@ impl Editor {
         )
     }
 
+    fn tile_expand_hit_at_screen(
+        &self,
+        precise_col: f32,
+        precise_row: f32,
+        border_inset: u16,
+    ) -> Option<crate::tile::ExpandEdgeHit> {
+        let root_area = self.tile_root_rect()?;
+        let tolerance = if border_inset == 0 { 0.5 } else { 1.0 };
+        let (cell_w, cell_h) = self.runtime.layout_cell_dims();
+        self.tile_root.hit_test_expand_edge(
+            root_area,
+            precise_col,
+            precise_row,
+            tolerance,
+            crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT),
+            cell_w,
+            cell_h,
+        )
+    }
+
     fn update_tile_split_ratio(
         &mut self,
         split_id: TileId,
@@ -4431,23 +4603,14 @@ impl Editor {
         precise_col: f32,
         precise_row: f32,
     ) -> Option<TileCollapse> {
-        let side_pane = self.inspect_source_tile_id;
-        let (cell_w, cell_h) = self.runtime.layout_cell_dims();
-        let gap_px = crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT);
-        if let Some(split) = self.tile_root.find_split_mut(split_id) {
-            let mut ratio = split_ratio_for_point(area, dir, precise_col, precise_row);
-            // Enforce minimum sizes from layout spec
-            let total = match dir {
-                SplitDir::Vertical => area.width,
-                SplitDir::Horizontal => area.height,
-            };
-            let gap = crate::tile::gap_to_cells(dir, split.gap, gap_px, cell_w, cell_h);
-            let content = (total - gap.min(total.max(0.0))).max(0.0);
-            let collapse_callback = if content > 0.0 {
-                let collapse_for = |node: &TileNode, attempted_size: f32| {
-                    let TileNode::Leaf(leaf) = node else {
-                        return None;
-                    };
+        fn collapse_for(
+            node: &TileNode,
+            dir: SplitDir,
+            attempted_size: f32,
+            side_pane: Option<TileId>,
+        ) -> Option<TileCollapse> {
+            match node {
+                TileNode::Leaf(leaf) => {
                     let threshold = leaf.collapse_threshold?;
                     let minimum = match dir {
                         SplitDir::Vertical => leaf.min_width?,
@@ -4458,14 +4621,91 @@ impl Editor {
                     }
                     match &leaf.on_collapse {
                         Some(callback) => Some(TileCollapse::Callback(callback.clone())),
-                        None => (side_pane == Some(leaf.id)).then_some(TileCollapse::CloseSidePane(leaf.id)),
+                        None => (side_pane == Some(leaf.id))
+                            .then_some(TileCollapse::CloseSidePane(leaf.id)),
                     }
-                };
-                collapse_for(&split.a, content * ratio)
-                    .or_else(|| collapse_for(&split.b, content * (1.0 - ratio)))
+                }
+                TileNode::Split(sub) if sub.dir != dir => {
+                    collapse_for(&sub.a, dir, attempted_size, side_pane)
+                        .or_else(|| collapse_for(&sub.b, dir, attempted_size, side_pane))
+                }
+                TileNode::Split(_) => None,
+            }
+        }
+
+        fn past_min_for_collapsible(node: &TileNode, dir: SplitDir, attempted_size: f32) -> bool {
+            match node {
+                TileNode::Leaf(leaf) => {
+                    if leaf.collapse_threshold.is_none() {
+                        return true;
+                    }
+                    let Some(minimum) = (match dir {
+                        SplitDir::Vertical => leaf.min_width,
+                        SplitDir::Horizontal => leaf.min_height,
+                    }) else {
+                        return true;
+                    };
+                    attempted_size >= minimum
+                }
+                TileNode::Split(sub) if sub.dir != dir => {
+                    past_min_for_collapsible(&sub.a, dir, attempted_size)
+                        && past_min_for_collapsible(&sub.b, dir, attempted_size)
+                }
+                TileNode::Split(_) => true,
+            }
+        }
+
+        let side_pane = self.inspect_source_tile_id;
+        let (cell_w, cell_h) = self.runtime.layout_cell_dims();
+        let gap_px = crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT);
+        if let Some(split) = self.tile_root.find_split_mut(split_id) {
+            let raw_ratio = match dir {
+                SplitDir::Horizontal => {
+                    ((precise_row - area.row) / area.height.max(1.0)).clamp(0.0, 1.0)
+                }
+                SplitDir::Vertical => {
+                    ((precise_col - area.col) / area.width.max(1.0)).clamp(0.0, 1.0)
+                }
+            };
+            let mut ratio = split_ratio_for_point(area, dir, precise_col, precise_row);
+            // Enforce minimum sizes from layout spec
+            let total = match dir {
+                SplitDir::Vertical => area.width,
+                SplitDir::Horizontal => area.height,
+            };
+            let gap = crate::tile::gap_to_cells(dir, split.gap, gap_px, cell_w, cell_h);
+            let content = (total - gap.min(total.max(0.0))).max(0.0);
+            // Measure attempted sizes against the unclamped pointer position so
+            // dragging all the way to the edge can always cross a pane's
+            // collapse threshold regardless of window size.
+            let a_attempted = content * raw_ratio;
+            let b_attempted = content * (1.0 - raw_ratio);
+            if !self.tile_resize_collapse_armed
+                && content > 0.0
+                && past_min_for_collapsible(&split.a, dir, a_attempted)
+                && past_min_for_collapsible(&split.b, dir, b_attempted)
+            {
+                self.tile_resize_collapse_armed = true;
+            }
+            let collapse_callback = if content > 0.0 && self.tile_resize_collapse_armed {
+                collapse_for(&split.a, dir, a_attempted, side_pane)
+                    .or_else(|| collapse_for(&split.b, dir, b_attempted, side_pane))
             } else {
                 None
             };
+            // When explicit min/max bounds exist on the split's children, let
+            // `clamp_ratio` govern the floor/ceiling rather than clipping at
+            // `split_ratio_for_point`'s generic 0.1..0.9 guardrail.
+            if content > 0.0 {
+                let a_min = split.a.min_extent(dir, gap_px, cell_w, cell_h);
+                let b_min = split.b.min_extent(dir, gap_px, cell_w, cell_h);
+                if a_min > 0.0 && raw_ratio < ratio {
+                    ratio = raw_ratio;
+                }
+                if b_min > 0.0 && raw_ratio > ratio {
+                    ratio = raw_ratio;
+                }
+            }
             ratio = split.clamp_ratio(ratio, area, gap_px, cell_w, cell_h);
             split.ratio = ratio;
             let remembered = split
@@ -4473,7 +4713,13 @@ impl Editor {
                 .clone()
                 .map(|remember_key| (remember_key, ratio));
             if let Some((remember_key, ratio)) = remembered {
-                self.remembered_split_ratios.insert(remember_key, ratio);
+                if collapse_callback.is_some()
+                    && let Some(initial) = self.tile_resize_initial_ratio
+                {
+                    self.remembered_split_ratios.insert(remember_key, initial);
+                } else {
+                    self.remembered_split_ratios.insert(remember_key, ratio);
+                }
             }
             // Recompute layouts for all inactive tiles with their new dimensions
             let mut buf_indices: Vec<usize> = Vec::new();
@@ -5975,6 +6221,9 @@ impl Editor {
             return;
         }
         self.runtime.set_layout_cell_dimensions(cell_w, cell_h);
+        self.retained_tile_layouts.clear();
+        self.invalidate_text_frame_caches();
+        self.offscreen_surfaces.invalidate_all();
         self.sync_layout_to_active_leaf();
         self.refresh_all_inactive_tile_layouts();
     }
@@ -8651,6 +8900,7 @@ impl Editor {
                                 precise_row,
                             )
                         {
+                            self.apply_pointer_grab_request();
                             return;
                         }
                     }
@@ -8706,6 +8956,7 @@ impl Editor {
                         precise_col,
                         precise_row,
                     ) {
+                        self.apply_pointer_grab_request();
                         self.remember_widget_click(
                             content_col,
                             content_row,
@@ -8714,6 +8965,7 @@ impl Editor {
                         );
                         return;
                     }
+                    let _ = crate::widget_render::take_pointer_grab_request();
                     if self
                         .widget_node_at_screen(precise_col, precise_row, content_col, content_row)
                         .is_some()
@@ -11358,6 +11610,17 @@ impl Editor {
         if let Some(zoom) = self.runtime.take_pending_set_text_zoom() {
             match self.set_text_zoom(zoom as f32) {
                 Ok(applied) => self.show_transient_message(format!("Text zoom: {applied:.2}")),
+                Err(message) => self.show_transient_message(message),
+            }
+        }
+
+        if let Some(zoom) = self.runtime.take_pending_set_ui_zoom() {
+            match self.set_ui_zoom(zoom as f32) {
+                Ok(applied) => {
+                    let message = format!("Zoom: {:.0}%", applied * 100.0);
+                    self.show_transient_message(message.clone());
+                    self.show_toast(message, ToastKind::Success);
+                }
                 Err(message) => self.show_transient_message(message),
             }
         }

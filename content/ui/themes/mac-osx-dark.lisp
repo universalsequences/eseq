@@ -186,7 +186,7 @@
       ;; Buffer/panel surfaces
       :buffer-bg        '(0.12 0.12 0.145 1.0)  ; Main rounded buffer surface
       :buffer-tab-bar-bg '(0.14 0.14 0.15)
-      :buffer-tab-selected-bg '(0.206 0.206 0.253 1.0)
+      :buffer-tab-selected-bg '(0.298 0.298 0.337 1.0)
       :buffer-tab-selected-border '(0.757 0.757 0.81 1.0)
       :buffer-tab-fg '(0.52 0.52 0.55)
       :buffer-tab-selected-fg '(0.92 0.92 0.94)
@@ -228,15 +228,15 @@
       :tree-row-alt-bg '(0.145 0.15 0.179 1.0)   ; Subtle tree zebra stripe
       
       ;; Sequencer panels
-      :fx-panel-bg       '(0.118 0.118 0.125 1.0)
-      :fx-inner-panel-bg '(0.165 0.165 0.18 1.0)
+      :fx-panel-bg       '(0.204 0.204 0.214 1.0)
+      :fx-inner-panel-bg '(0.176 0.176 0.176 1.0)
       :fx-panel-selected-bg '(0.17 0.17 0.17)
-      :fx-panel-header-bg '(0.156 0.156 0.164 1.0)
-      :fx-panel-header-selected-bg '(0.32 0.32 0.63)
+      :fx-panel-header-bg '(0.228 0.228 0.236 1.0)
+      :fx-panel-header-selected-bg '(0.77 1.0 0.972 1.0)
       :fx-panel-border   '(0.26 0.26 0.27)
-      :instrument-panel-bg '(0.118 0.118 0.127 1.0)
+      :instrument-panel-bg '(0.195 0.195 0.206 1.0)
       :instrument-control-bg '(0.04 0.04 0.045)
-      :instrument-group-bg '(0.165 0.165 0.18 1.0)
+      :instrument-group-bg '(0.155 0.155 0.155 1.0)
       :instrument-group-selected-bg '(0.11 0.115 0.11)
       :mixer-strip-bg    '(0.184 0.184 0.206 1.0)
       :mixer-strip-selected-bg '(0.271 0.271 0.29 1.0)
@@ -250,7 +250,7 @@
       :button-primary-fg '(0.96 0.96 0.98)
       :button-secondary-bg '(0.22 0.23 0.25)
       :button-secondary-fg '(0.94 0.94 0.96)
-      :button-ghost-bg   '(0.16 0.165 0.18)
+      :button-ghost-bg   '(0.16 0.165 0.18 1.0)
       :button-ghost-fg   '(0.94 0.94 0.96)
       :button-danger-bg  '(1.00 0.23 0.19)
       :button-danger-fg  '(0.96 0.96 0.98)
@@ -357,7 +357,7 @@
       :patcher-back-button-hover-border '(0.00 0.48 0.95)
       :patcher-back-button-text '(0.62 0.63 0.66)
       :patcher-back-button-hover-text '(0.88 0.93 1.00)
-      :sampler-grid                   '(0.212 0.212 0.212 1.0)
+      :sampler-grid                   '(0.181 0.181 0.181 1.0)
       :timeline-ruler-bg              '(0.098 0.098 0.107 1.0)
       )))
 

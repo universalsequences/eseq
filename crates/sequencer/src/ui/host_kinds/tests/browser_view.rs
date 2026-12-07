@@ -524,3 +524,101 @@ fn activating_sample_in_browser_replaces_selected_instrument_rack_sampler_slot()
     let _ = std::fs::remove_file(sample_a);
     let _ = std::fs::remove_file(sample_b);
 }
+
+#[test]
+#[ignore]
+fn bench_instrument_tab_search_typing() {
+    let mut h = distro();
+    // Wait for startup preset index thread so steady-state typing is measured.
+    let wait_start = Instant::now();
+    while sequencer::lisp_host::preset_name_index_building() && wait_start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!(
+        "preset_name_index ready after {:.1} ms",
+        wait_start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    let (cols, rows) = (200usize, 60usize);
+    let viewport = eseqlisp::widget_render::WidgetViewport::window(10.0, 20.0, 2000.0, 1200.0, 0.0);
+
+    h.editor.set_layout_viewport(cols as u16, rows as u16);
+    h.editor.update_tile_rects(cols as u16, rows as u16);
+    h.eval_browser("(eseq.browser/select-tab \"instruments\")");
+    for _ in 0..3 {
+        h.drain();
+        h.sync();
+        h.show_all();
+        h.editor.update_tile_rects(cols as u16, rows as u16);
+        let _ = eseqlisp::ui::frame::build_tiled_render_frame_borderless(&mut h.editor, cols, rows);
+    }
+
+    let queries = ["f", "fa", "fas", "fast", "", "a", "b", "ba", "bas", "bass", ""];
+    let favorites = crate::instrument_favorites::favorite_instruments();
+    let engines = crate::browser::project_instrument_engine_names(&h.app);
+
+    eprintln!("\n=== Isolated build_instrument_tree_value_with_favorites ===");
+    let mut iso_total = 0.0f64;
+    for q in queries {
+        let t0 = Instant::now();
+        let val = crate::browser::build_instrument_tree_value_with_favorites(q, &engines, "", &favorites, false)
+            .expect("build tree");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        iso_total += ms;
+        let top_len = match &val { Value::List(l) => l.len(), _ => 0 };
+        eprintln!("  query={q:?} -> {ms:6.2} ms (top_items={top_len})");
+    }
+    eprintln!("  isolated avg={:.2} ms, total={:.2} ms", iso_total / queries.len() as f64, iso_total);
+
+    eprintln!("\n=== End-to-end keystroke -> reactive -> frame -> GPU primitives ===");
+    let mut e2e_total = 0.0f64;
+    let mut reactive_sum = 0.0f64;
+    let mut frame_sum = 0.0f64;
+    let mut prim_sum = 0.0f64;
+    for q in queries {
+        let t0 = Instant::now();
+        h.eval_browser(&format!("(eseq.browser/set-search-filter {q:?})"));
+        let set_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        h.show_all();
+        let reactive_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = Instant::now();
+        let tiled = eseqlisp::ui::frame::build_tiled_render_frame_borderless(&mut h.editor, cols, rows);
+        let frame_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let t3 = Instant::now();
+        let mut prim_count = 0usize;
+        for tile in &tiled.tiles {
+            if let Some(layout) = &tile.frame.widget_layout {
+                let (prims, overlay) = eseqlisp::widget_render::collect_gpu_primitives(
+                    layout,
+                    viewport,
+                    tile.frame.widget_scroll_top,
+                    tile.rect.height as u16,
+                );
+                prim_count += prims.len() + overlay.len();
+            }
+        }
+        let prim_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+        let tot = t0.elapsed().as_secs_f64() * 1000.0;
+        e2e_total += tot;
+        reactive_sum += reactive_ms;
+        frame_sum += frame_ms;
+        prim_sum += prim_ms;
+        eprintln!(
+            "  query={q:?}: total={tot:6.2} ms (set={set_ms:4.2}, reactive={reactive_ms:6.2}, frame={frame_ms:6.2}, prims={prim_ms:6.2}, n_prims={prim_count})"
+        );
+    }
+    let n = queries.len() as f64;
+    eprintln!(
+        "  e2e avg={:.2} ms (reactive={:.2}, frame={:.2}, prims={:.2}), total={:.2} ms",
+        e2e_total / n,
+        reactive_sum / n,
+        frame_sum / n,
+        prim_sum / n,
+        e2e_total
+    );
+}

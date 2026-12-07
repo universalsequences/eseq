@@ -395,7 +395,20 @@ impl DefmacroPackage {
                 path: source_path.clone(),
                 message: error.to_string(),
             })?;
-        Self::from_source(package_dir, &package_name, &source)
+        let mut package = Self::from_source(package_dir, &package_name, &source)?;
+        if let Ok(manifest_text) = fs::read_to_string(&package.manifest_path)
+            && let Ok(disk_manifest) = serde_json::from_str::<DefmacroManifest>(&manifest_text)
+        {
+            package.manifest.summary = disk_manifest.summary;
+            package.manifest.tags = disk_manifest.tags;
+            if !disk_manifest.outputs.is_empty()
+                && disk_manifest.outputs.len() == package.outputs.len()
+            {
+                package.outputs = disk_manifest.outputs.clone();
+                package.manifest.outputs = disk_manifest.outputs;
+            }
+        }
+        Ok(package)
     }
 
     pub fn from_source(
@@ -1325,5 +1338,32 @@ mod tests {
             );
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn load_package_reads_manifest_summary_tags_and_outputs() {
+        let root = std::env::temp_dir().join(format!(
+            "eseq-defmacro-manifest-test-{}",
+            std::process::id()
+        ));
+        let pkg_dir = root.join("demo-mac");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join(MACRO_SOURCE_FILE),
+            "(defmacro demo-mac (x) (tuple (* x 2) (+ x 1)))\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join(MACRO_MANIFEST_FILE),
+            r#"{"version":1,"name":"demo-mac","params":["x"],"outputs":["doubled","plus_one"],"summary":"Demo helper","tags":["modal","utility"]}"#,
+        )
+        .unwrap();
+
+        let loaded = DefmacroPackage::load(&pkg_dir).expect("load package");
+        assert_eq!(loaded.manifest.summary.as_deref(), Some("Demo helper"));
+        assert_eq!(loaded.manifest.tags, vec!["modal".to_string(), "utility".to_string()]);
+        assert_eq!(loaded.outputs, vec!["doubled".to_string(), "plus_one".to_string()]);
+        let _ = fs::remove_dir_all(&root);
     }
 }

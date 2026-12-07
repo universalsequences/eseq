@@ -16230,6 +16230,67 @@
         });
     }
 
+    /// A latched (session-mode) track stays phase-locked to `song_beat` across
+    /// a song loop wrap: looping `[4, 8)` (Bar 2), `[6, 8)` (1/2 bar), or
+    /// `[7, 8)` (1/4 bar) on a 32-step (2-bar) pattern replays that exact slice
+    /// instead of jumping back to beat 0 (step 0).
+    #[test]
+    fn latched_track_loop_wrap_replays_loop_slice_instead_of_beat_zero() {
+        run_with_scheduler_stack(|| {
+            for (loop_start, loop_end, expected_after_wrap) in [
+                (4.0, 8.0, vec![4.0, 5.0, 6.0, 7.0]),
+                (6.0, 8.0, vec![6.0, 7.0, 6.0, 7.0]),
+                (7.0, 8.0, vec![7.0, 7.0, 7.0, 7.0]),
+            ] {
+                let (state, _) = song_mode_fixture();
+                // 32-step (8-beat = 2-bar) live pattern with a unique pitch on
+                // every beat: step 4*b has transpose b (0.0..=7.0).
+                let mut live = state.with_scenes_mut(|scenes| {
+                    scenes.track_pools[0]
+                        .get(crate::sequencer::PatternId(1))
+                        .expect("pool pattern")
+                        .clone()
+                });
+                live.track_params.num_steps = 32;
+                live.track_params.timebase = crate::sequencer::Timebase::Sixteenth;
+                live.track_bits = [0; 4];
+                for beat in 0..8usize {
+                    let step = beat * 4;
+                    live.track_bits[step / 64] |= 1 << (step % 64);
+                    live.step_data[step][crate::sequencer::StepParam::Transpose.index()] =
+                        beat as f32;
+                }
+                let mut live_snapshot = crate::sequencer::PatternSnapshot::new_default(2, &[]);
+                live_snapshot.set_track_pattern_data(0, live);
+                assert!(live_snapshot.restore_track(&state, 0));
+
+                state.set_committed_song(Some(crate::sequencer::ProjectSong {
+                    rows: vec![song_mode_row(0, 0.0, 0, Vec::new())],
+                    end_beat: 16.0,
+                    loop_enabled: true,
+                    loop_range: Some((loop_start, loop_end)),
+                    next_row_id: 1,
+                }));
+                let runtime = state.preflight_runtime_song().expect("preflight");
+                state.latch_song_manual_override([0]);
+
+                // 120 BPM => 24_000 samples/beat. Drive 12 beats: beats 0..8
+                // reach `loop_end`, then 4 more beats wrap inside `[loop_start, loop_end)`.
+                let (events, _) =
+                    drive_song_lookahead(&state, Arc::clone(&runtime), 12_000, 12 * 24_000);
+                let post_wrap: Vec<f32> = events
+                    .iter()
+                    .filter(|event| event.track == 0 && event.sample_time >= 8 * 24_000)
+                    .map(|event| event.transpose)
+                    .collect();
+                assert_eq!(
+                    post_wrap, expected_after_wrap,
+                    "loop [{loop_start}, {loop_end}) must replay its own slice on latched track 0"
+                );
+            }
+        });
+    }
+
     /// A track added while the song plays is invisible to the preflighted
     /// row snapshots (frozen at Play). The lookahead merge must append the
     /// live lane so the clock steps it: without that, the new track neither

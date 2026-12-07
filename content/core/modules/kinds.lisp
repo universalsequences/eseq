@@ -1671,13 +1671,32 @@
 ;; saved library's. Positional; the instance follows its name.
 (def-kind editor-macro
   :key (index)
-  :host ((name    :string)
-         (library :bool   :doc "A saved library macro (else the patch's own)")
-         (params  (list-of :string))
-         (calls   (list-of :string) :doc "The macros its body calls (a library macro's imports)")
-         (outputs (list-of :string) :doc "A library macro's outputs")
-         (summary :string :doc "A library macro's summary")
-         (used    :bool   :doc "A library macro the patch imports")))
+  :host ((name         :string)
+         (library      :bool   :doc "A saved library macro (else the patch's own)")
+         (params       (list-of :string))
+         (calls        (list-of :string) :doc "The macros its body calls (a library macro's imports)")
+         (outputs      (list-of :string) :doc "A library macro's outputs")
+         (summary      :string :doc "A library macro's summary")
+         (tags         (list-of :string) :doc "A library macro's manifest tags")
+         (used         :bool   :doc "A library macro the patch imports")
+         (used-at-root :bool   :doc "Called directly from the root patch body")))
+
+;; A (param ...) declaration of the patch being edited. Positional; the
+;; instance follows its name.
+(def-kind editor-param
+  :key (index)
+  :host ((index       :int    :doc "Position in editor.params, from 0")
+         (name        :string)
+         (group       :string :doc "Its @group name; empty when ungrouped")
+         (detail      :string :doc "Compact summary of range/unit/role for list display")
+         (default     :string :doc "Authored @default literal, or empty")
+         (min         :string :doc "Authored @min literal, or empty")
+         (max         :string :doc "Authored @max literal, or empty")
+         (unit        :string :doc "Authored @unit label, or empty")
+         (env         :string :doc "Authored @env group, or empty")
+         (role        :string :doc "Authored @role inside @env, or empty")
+         (macro-name  :string :doc "Enclosing defmacro name, or empty when declared at root")
+         (modulatable :bool   :doc "True when @mod true is set")))
 
 ;; A file-backed tensor asset the patch can use. The instance follows its
 ;; reference.
@@ -1725,6 +1744,7 @@
          (release-tracks (list-of :int) :doc "How many tracks of the open project play each release, index-aligned with releases")
          (patch-macros (list-of editor-macro) :doc "The patch's own defmacros")
          (library-macros (list-of editor-macro) :doc "The saved defmacro library")
+         (params    (list-of editor-param) :doc "The patch's (param ...) declarations")
          (assets    (list-of editor-asset))
          (selected-asset asset-info :doc "The selected file-backed tensor node's asset, or nil")))
 

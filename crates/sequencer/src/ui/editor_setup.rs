@@ -26,6 +26,10 @@ pub(crate) fn create_editor_and_backend(
 ) -> Result<(Editor, AppBackend), Box<dyn std::error::Error>> {
     let mut editor =
         create_editor_with_root(runtime, app, sequencer::paths::user_init_path(), root)?;
+    if (editor.ui_zoom() - eseqlisp::editor::DEFAULT_UI_ZOOM).abs() < f32::EPSILON {
+        let saved_zoom = super::ui_prefs::load_ui_zoom();
+        let _ = editor.set_ui_zoom(saved_zoom);
+    }
     let mut backend =
         AppBackend::new_with_size_and_font_size(1250, 850, METAL_SEQ_TEXT_FONT_SIZE_PT)
             .map_err(|_| "render backend creation failed")?;
@@ -173,6 +177,7 @@ fn configure_application_font(
 }
 
 fn configure_editor_for_backend(editor: &mut Editor, backend: &mut AppBackend) {
+    backend.sync_ui_zoom(editor.ui_zoom());
     let (cell_w, cell_h) = backend.cell_dimensions();
     if let Some((text_cell_w, text_cell_h)) = backend.sync_text_zoom(editor.text_zoom()) {
         editor.set_text_cell_dimensions(cell_w, cell_h, text_cell_w, text_cell_h);

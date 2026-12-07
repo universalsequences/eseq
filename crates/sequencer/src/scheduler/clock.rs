@@ -322,21 +322,38 @@ impl SnapshotSequencerClock {
         self.queued_step_hits.clear();
     }
 
-    /// Install the active song row's per-lane phase anchors (takes spec
-    /// 7.3): every track's clip starts at `anchor_beat` (the row start in
-    /// this clock's beat domain) with its lane's stored step offset. Called
-    /// once per planned song chunk; cleared by `reset` and
-    /// `clear_track_anchors` so session-mode playback keeps free-running.
+    #[cfg(test)]
     pub(super) fn set_song_row_anchors(&mut self, anchor_beat: f64, lane_offsets: &[f64]) {
+        self.set_song_row_anchors_with_latch(anchor_beat, lane_offsets, 0, 0.0);
+    }
+
+    /// Install the active song row's per-lane phase anchors (takes spec
+    /// 7.3): unlatched tracks anchor at `anchor_beat` with their lane's stored
+    /// step offset; latched tracks (bits set in `latch_mask`) anchor at
+    /// `song_zero_anchor` (`-clock_beat_offset`) with zero offset so they stay
+    /// phase-locked to the song transport across loop wraps without flipping
+    /// anchors mid-chunk.
+    pub(super) fn set_song_row_anchors_with_latch(
+        &mut self,
+        anchor_beat: f64,
+        lane_offsets: &[f64],
+        latch_mask: u64,
+        song_zero_anchor: f64,
+    ) {
         for (track, clock) in self.track_clocks.iter_mut().enumerate() {
-            let offset_steps = lane_offsets.get(track).copied().unwrap_or(0.0);
-            if clock.anchor_beat != anchor_beat || clock.offset_steps != offset_steps {
+            let latched = track < 64 && (latch_mask >> track) & 1 == 1;
+            let (target_anchor, target_offset) = if latched {
+                (song_zero_anchor, 0.0)
+            } else {
+                (anchor_beat, lane_offsets.get(track).copied().unwrap_or(0.0))
+            };
+            if clock.anchor_beat != target_anchor || clock.offset_steps != target_offset {
                 // A new clip anchor restarts the lane's phase; a length
                 // override re-phased against the old anchor would be wrong.
                 Self::clear_track_length(clock);
             }
-            clock.anchor_beat = anchor_beat;
-            clock.offset_steps = offset_steps;
+            clock.anchor_beat = target_anchor;
+            clock.offset_steps = target_offset;
         }
     }
 
@@ -376,15 +393,15 @@ impl SnapshotSequencerClock {
         clock.last_read_position = f64::NAN;
     }
 
-    /// Clear one track's anchor (manual-override latch, takes spec 10): the
-    /// latched track free-runs against the clock like session playback while
-    /// every other lane keeps its song-row anchor.
-    pub(super) fn clear_track_anchor(&mut self, track: usize) {
+    /// Set one track's anchor to `anchor_beat` with zero step offset (used for
+    /// latched tracks added after song preflight so they stay phase-locked to
+    /// the song transport across loop wraps).
+    pub(super) fn set_track_anchor(&mut self, track: usize, anchor_beat: f64) {
         if let Some(clock) = self.track_clocks.get_mut(track) {
-            if clock.anchor_beat != 0.0 || clock.offset_steps != 0.0 {
+            if clock.anchor_beat != anchor_beat || clock.offset_steps != 0.0 {
                 Self::clear_track_length(clock);
             }
-            clock.anchor_beat = 0.0;
+            clock.anchor_beat = anchor_beat;
             clock.offset_steps = 0.0;
         }
     }

@@ -2349,6 +2349,10 @@ impl Editor {
             .active_widget_gesture
             .as_ref()
             .is_some_and(|gesture| gesture.hidden_drag)
+            || self
+                .tile_root
+                .docked_leaves()
+                .any(|leaf| leaf.active_widget_gesture.as_ref().is_some_and(|g| g.hidden_drag))
     }
 
     pub(super) fn active_widget_drag_gesture(&self) -> Option<WidgetGesture> {

@@ -33,6 +33,7 @@ pub mod mesh_widget;
 pub(crate) mod menu_style;
 pub mod mixer_meter;
 pub mod modal;
+pub mod popover;
 pub mod modulator_curve;
 pub mod multiband_meter;
 pub mod number_label;
@@ -1410,6 +1411,13 @@ pub trait WidgetDefinition: Sync {
     fn focus_decoration(&self, _node: &LayoutNode) -> FocusDecoration {
         FocusDecoration::None
     }
+    /// True when `build_primitives` reads `current_scroll_cull_band()` to skip
+    /// off-screen rows. `RetainedScene` keys paint context on the visible band
+    /// for these widgets so scrolling repaints newly revealed rows while
+    /// non-virtualizing widgets keep zero-repaint scroll translation.
+    fn culls_to_visible_rows(&self) -> bool {
+        false
+    }
     fn build_primitives(
         &self,
         _widget_type: &str,
@@ -1444,6 +1452,7 @@ static WIDGET_DEFINITIONS: &[&dyn WidgetDefinition] = &[
     &knob_number::KNOB_NUMBER_WIDGET,
     &mixer_meter::MIXER_METER_WIDGET,
     &modal::MODAL_WIDGET,
+    &popover::POPOVER_WIDGET,
     &context_menu::CONTEXT_MENU_WIDGET,
     &context_menu::MENU_ITEM_WIDGET,
     &context_menu::MENU_SEPARATOR_WIDGET,
@@ -1579,7 +1588,7 @@ pub fn proportional_text_baseline_offset_face(
 /// Widgets that render as frame-anchored overlay panels (subtree diverted to
 /// the overlay pass, focus/dismissal handled by the modal-family intercepts).
 pub fn is_overlay_panel_widget(widget_type: &str) -> bool {
-    matches!(widget_type, "modal" | "context-menu")
+    matches!(widget_type, "modal" | "popover" | "context-menu")
 }
 
 pub fn node_handles_pointer_events(node: &LayoutNode) -> bool {
@@ -1841,6 +1850,7 @@ fn widget_primitive_cache_key(node: &LayoutNode, viewport: WidgetViewport) -> Op
     sdf_widget::sdf_widget_registry_generation().hash(&mut hasher);
     viewport.cell_w.to_bits().hash(&mut hasher);
     viewport.cell_h.to_bits().hash(&mut hasher);
+    ui_px_scale().to_bits().hash(&mut hasher);
     viewport.vp_w.to_bits().hash(&mut hasher);
     viewport.vp_h.to_bits().hash(&mut hasher);
     viewport.focused_widget_id.hash(&mut hasher);
@@ -2227,7 +2237,7 @@ pub fn collect_gpu_primitives(
     max_rows: u16,
 ) -> (Vec<GpuPrimitive>, Vec<GpuPrimitive>) {
     let mut primitives = Vec::new();
-    collect_gpu_primitives_recursive(node, viewport, scroll_top, max_rows, &mut primitives);
+    collect_gpu_primitives_recursive(node, viewport, scroll_top, max_rows, None, &mut primitives);
     // Overlay content (dropdown menus, etc.) returned separately so the
     // renderer can draw it in its own pass on top of everything.
     let overlay = drain_overlay_primitives();
@@ -2239,6 +2249,30 @@ pub fn collect_gpu_primitives(
 /// scroll clip. `None` means unclipped. Nodes fully outside the band are
 /// culled: everything they would emit is discarded by the scroll clip anyway.
 type ScrollCullBand = Option<(f32, f32)>;
+
+thread_local! {
+    static CURRENT_SCROLL_CULL_BAND: std::cell::Cell<ScrollCullBand> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn current_scroll_cull_band() -> Option<(f32, f32)> {
+    CURRENT_SCROLL_CULL_BAND.with(std::cell::Cell::get)
+}
+
+pub(super) struct ScrollCullBandGuard(ScrollCullBand);
+
+impl ScrollCullBandGuard {
+    pub(super) fn push(band: ScrollCullBand) -> Self {
+        let prev = CURRENT_SCROLL_CULL_BAND.with(|cell| cell.replace(band));
+        Self(prev)
+    }
+}
+
+impl Drop for ScrollCullBandGuard {
+    fn drop(&mut self) {
+        CURRENT_SCROLL_CULL_BAND.with(|cell| cell.set(self.0));
+    }
+}
 
 fn scroll_cull_band_excludes(node: &LayoutNode, band: ScrollCullBand) -> bool {
     let Some((top, bottom)) = band else {
@@ -2642,18 +2676,24 @@ fn collect_modal_overlay(
     let mark = overlay_primitives_mark();
     let mut subtree = Vec::new();
     for child in &node.children {
-        collect_gpu_primitives_recursive(child, viewport, scroll_top, max_rows, &mut subtree);
+        collect_gpu_primitives_recursive(child, viewport, scroll_top, max_rows, None, &mut subtree);
     }
     let nested_overlay = split_off_overlay_primitives(mark);
 
     // The scrim gets its own clip segment so background batching cannot
-    // paint it over the panel.
-    push_overlay_primitive(GpuPrimitive::PushClipRect(screen_frame));
-    modal::emit_modal_scrim(&node.props, screen_frame, viewport);
-    push_overlay_primitive(GpuPrimitive::PopClipRect);
-    modal::emit_modal_panel_chrome(&node.props, screen_modal, viewport);
+    // paint it over the panel. Popovers float without a scrim.
+    if node.widget_type == "popover" {
+        popover::emit_popover_chrome(&node.props, screen_modal, viewport);
+    } else {
+        push_overlay_primitive(GpuPrimitive::PushClipRect(screen_frame));
+        modal::emit_modal_scrim(&node.props, screen_frame, viewport);
+        push_overlay_primitive(GpuPrimitive::PopClipRect);
+        modal::emit_modal_panel_chrome(&node.props, screen_modal, viewport);
+    }
     push_overlay_primitive(GpuPrimitive::PushClipRect(screen_modal));
-    modal::emit_modal_title(&node.props, screen_modal, viewport);
+    if node.widget_type != "popover" {
+        modal::emit_modal_title(&node.props, screen_modal, viewport);
+    }
     for mut prim in subtree {
         offset_primitive_x_mut(&mut prim, dx, viewport);
         offset_primitive_y_mut(&mut prim, dy, viewport);
@@ -2676,8 +2716,13 @@ fn collect_gpu_primitives_recursive(
     viewport: WidgetViewport,
     _scroll_top: f32,
     _max_rows: u16,
+    cull_band: ScrollCullBand,
     primitives: &mut Vec<GpuPrimitive>,
 ) {
+    if scroll_cull_band_excludes(node, cull_band) {
+        return;
+    }
+    let _cull_guard = ScrollCullBandGuard::push(cull_band);
     let node_is_focused = node.focusable && viewport.focused_widget_id == Some(node.widget_id);
     let focused_branch = viewport.focused_branch || node_is_focused;
 
@@ -2712,6 +2757,7 @@ fn collect_gpu_primitives_recursive(
 
         primitives.push(GpuPrimitive::PushClipRect(node.rect));
 
+        let child_cull_band = scroll_child_cull_band(node, offset_y, cull_band);
         for child in &node.children {
             let start = primitives.len();
             collect_gpu_primitives_recursive(
@@ -2719,6 +2765,7 @@ fn collect_gpu_primitives_recursive(
                 node_viewport,
                 _scroll_top,
                 _max_rows,
+                child_cull_band,
                 primitives,
             );
             // Offset child primitives in-place by negative scroll offset
@@ -2749,6 +2796,7 @@ fn collect_gpu_primitives_recursive(
                 child_viewport,
                 _scroll_top,
                 _max_rows,
+                cull_band,
                 primitives,
             );
         }
@@ -2764,6 +2812,7 @@ fn collect_gpu_primitives_recursive(
             node_viewport,
             _scroll_top,
             _max_rows,
+            cull_band,
             primitives,
         );
     }
@@ -2783,6 +2832,7 @@ fn collect_gpu_primitive_runs_recursive(
     if scroll_cull_band_excludes(node, cull_band) {
         return;
     }
+    let _cull_guard = ScrollCullBandGuard::push(cull_band);
     let node_is_focused = node.focusable && viewport.focused_widget_id == Some(node.widget_id);
     let focused_branch = viewport.focused_branch || node_is_focused;
     let suppresses_default_focus = suppresses_default_focus(node);
@@ -2961,6 +3011,7 @@ fn collect_gpu_primitive_runs_retained_recursive(
     if scroll_cull_band_excludes(node, cull_band) {
         return;
     }
+    let _cull_guard = ScrollCullBandGuard::push(cull_band);
     let node_is_dirty = dirty_widget_ids.contains(&node.widget_id);
     let subtree_dirty = dirty_ancestor || node_is_dirty;
     let node_is_focused = node.focusable && viewport.focused_widget_id == Some(node.widget_id);
@@ -3188,6 +3239,7 @@ fn refresh_gpu_primitive_runs_retained_in_place_recursive(
     if scroll_cull_band_excludes(node, cull_band) {
         return;
     }
+    let _cull_guard = ScrollCullBandGuard::push(cull_band);
     if !dirty_ancestor
         && relevant_widget_ids.is_some_and(|relevant| !relevant.contains(&node.widget_id))
     {
@@ -3545,6 +3597,8 @@ pub(crate) fn pointer_event_info(
     // `scroll::event_content_row`, since they measure against the rect.
     info.insert("col".to_string(), num(local_col));
     info.insert("row".to_string(), num(local_row));
+    info.insert("width".to_string(), num(node.rect.width));
+    info.insert("height".to_string(), num(node.rect.height));
     info.insert("sx".to_string(), num(sx));
     info.insert("sy".to_string(), num(sy));
     info.insert("u".to_string(), num((sx + 1.0) * 0.5));

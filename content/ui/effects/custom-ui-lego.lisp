@@ -178,7 +178,7 @@
 (def ui-lego-surface-s (title height accent section surface body)
   (box :width (ui-lego-col-w) :height height
        :background-color (if (= surface :instrument-group-bg) (eseq.effects.custom-ui-sections/ui-panel-bg section) surface)
-       :corner-radius 24
+       :corner-radius 10
        :border-width 1
        :padding 0.24
        :on-click (eseq.effects.custom-ui-sections/ui-section-select-callback section)

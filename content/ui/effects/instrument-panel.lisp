@@ -7,6 +7,7 @@
 (import eseq.view-kit :refer (listed? open-menu! menu-of))
 (import eseq.scene-banks :refer (scene-viewed-bank scene-viewed-bank-id scene-viewed-bank-label))
 (import eseq.effects.state :as st :refer (effect-mods instrument-view))
+(import eseq.effects.add-fx-menu :as afm)
 (import eseq.effects.param-controls :as pc)
 (import eseq.effects.drag-drop :as dd)
 (import eseq.effects.effect-panels :as ep)
@@ -81,22 +82,22 @@
     :variant :ghost
     :icon icon
     :active active
-    :width 2.25
-    :height 1.12
+    :width 2.85
+    :height 1.42
     :font-size 11
     :background-color '(rgba 1 1 1 0.0)
     :active-background-color :buffer-tab-selected-bg
     :border-color '(rgba 1 1 1 0.0)
     :highlight-color '(rgba 1 1 1 0.0)
     :shadow-color '(rgba 0 0 0 0.0)
-    :corner-radius 6
+    :corner-radius 12
     :color :fg-muted
     :active-color :fg
     :on-click on-click))
 
 (def rack-panel-view-toolbar (inst)
   (box :debug-name "rack-view-toolbar"
-    :width 2.65 :height 9.9
+    :width 3.05 :height 9.9
     :padding 0.16 :h-align :center :v-align :start
     (v-stack :width 2.25 :height :fill :gap 0.26 :align :center
       (box :width 2.25 :height 0.16)
@@ -713,30 +714,40 @@
   (let ((slot-idx (get inst :selected-slot)))
     (if (< slot-idx 0)
       (box :width 0 :height 0)
-      (let ((slot (nth (get inst :slots) slot-idx)))
-        (box :debug-name "rack-slot-fx-drop-panel" :part "fx/drop-zone"
-             :background-color :buffer-bg
-             :corner-radius 10
-             :border-color :mixer-strip-border
-             :border-width 2
-             :drop-types (list "audio-effect" "effect-instance")
-             :drop-meta (dict :kind "rack-slot-fx"
-                              :chain "append"
-                              :track (get inst :track)
-                              :rack-slot (get slot :idx))
-             :drop-hover-border-color :mixer-strip-selected-border
-             :drop-hover-background-color :mixer-control-bg
-             :on-drop (lambda (event) (rack-slot-drop-fx slot event))
-             :height st/fx-fixed-panel-height
-             :width 24
-             :padding 0
-             :h-align :center
-             :v-align :center
-          (v-stack :gap 0.35 :align :center
-            (label "Slot FX" :font-size 9 :color :blue :bg :transparent)
-            (label "Drop Audio Effect Here"
-              :width 30 :font-size 12 :h-align :center
-              :color :dim :bg :transparent)))))))
+      (let ((slot (nth (get inst :slots) slot-idx))
+            (target (dict :chain "rack"
+                          :track (get inst :track)
+                          :bus -1
+                          :rack-slot (get slot :idx))))
+        (h-stack :debug-name "rack-slot-fx-drop-group" :omit-in-preview true
+                 :gap 0.35 :height st/fx-fixed-panel-height :align :stretch
+          (afm/add-fx-button
+            :key (str "fx-add-rack-slot-button-" (get slot :idx))
+            :debug-name "fx-add-rack-slot-button"
+            :target target)
+          (box :debug-name "rack-slot-fx-drop-panel" :part "fx/drop-zone"
+               :background-color :buffer-bg
+               :corner-radius 10
+               :border-color :mixer-strip-border
+               :border-width 2
+               :drop-types (list "audio-effect" "effect-instance")
+               :drop-meta (dict :kind "rack-slot-fx"
+                                :chain "append"
+                                :track (get inst :track)
+                                :rack-slot (get slot :idx))
+               :drop-hover-border-color :mixer-strip-selected-border
+               :drop-hover-background-color :mixer-control-bg
+               :on-drop (lambda (event) (rack-slot-drop-fx slot event))
+               :height st/fx-fixed-panel-height
+               :width 24
+               :padding 0
+               :h-align :center
+               :v-align :center
+            (v-stack :gap 0.35 :align :center
+              (label "Slot FX" :font-size 9 :color :blue :bg :transparent)
+              (label "Drop Audio Effect Here"
+                :width 30 :font-size 12 :h-align :center
+                :color :dim :bg :transparent))))))))
 
 (def rack-slot-track-fx-divider ()
   (v-stack :debug-name "rack-slot-track-fx-divider"

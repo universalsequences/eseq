@@ -271,12 +271,20 @@
 
 (def seq-main-step-tile-layout-spec ()
   (let ((buffer (seq-visible-step-panel-buffer))
-        (tabs (seq-main-step-tabs)))
+        (tabs (seq-main-step-tabs))
+        (collapse-props
+          (list :min-height 6
+                :collapse-threshold 0.35
+                :on-collapse (lambda () (eseq.seq-panels/seq-hide-sequencer-panel)))))
     (if (and (> (len tabs) 1) (seq-main-step-tab-buffer? buffer))
-      (list :buf buffer
-        :tabs tabs
-        :hide-status true :border-radius (eseq.seq-core-state/radius 12) :border-width seq-tile-border-width :background-color :buffer-bg :min-width 25)
-      (list :buf buffer :hide-status true :border-radius (eseq.seq-core-state/radius 12) :border-width seq-tile-border-width :background-color :buffer-bg :min-width 25))))
+      (append
+        (list :buf buffer
+          :tabs tabs
+          :hide-status true :border-radius (eseq.seq-core-state/radius 12) :border-width seq-tile-border-width :background-color :buffer-bg :min-width 25)
+        collapse-props)
+      (append
+        (list :buf buffer :hide-status true :border-radius (eseq.seq-core-state/radius 12) :border-width seq-tile-border-width :background-color :buffer-bg :min-width 25)
+        collapse-props))))
 
 ;; The step strip (*step-strip*, ui/effects/step-buffer.lisp) is the footer
 ;; of every step view in the main tile: *sequencer* and each registered

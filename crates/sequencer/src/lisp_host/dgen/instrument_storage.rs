@@ -1540,6 +1540,18 @@ fn preset_index_key(name: &str) -> &str {
     name.trim_end_matches('/')
 }
 
+/// Strip any tier qualifier (`factory:`, `user:`, `pkg:...`) and trailing slash
+/// so invalidating a bank under one spelling drops every indexed alias for that
+/// logical instrument path.
+fn preset_index_bare(name: &str) -> &str {
+    let trimmed = preset_index_key(name);
+    InstrumentTier::parse_id(trimmed)
+        .ok()
+        .flatten()
+        .map(|(_, path)| path)
+        .unwrap_or(trimmed)
+}
+
 /// An instrument's preset names (its factory and user presets, merged) from
 /// the index, without touching the disk once the index has it. A name the
 /// index has not seen is loaded now and kept.
@@ -1563,12 +1575,67 @@ pub fn indexed_instrument_preset_names(name: &str) -> std::sync::Arc<Vec<String>
     names
 }
 
+/// Batch version of [`indexed_instrument_preset_names`]: checks the index under
+/// one lock and resolves any misses inside a single [`with_leaf_walk_snapshot`]
+/// pass so a cold browser catalog build never pays an O(N) leaf walk per
+/// bank-less instrument.
+pub fn indexed_instrument_preset_names_batch(
+    names: &[&str],
+) -> Vec<std::sync::Arc<Vec<String>>> {
+    let keys: Vec<&str> = names.iter().map(|name| preset_index_key(name)).collect();
+    let mut results: Vec<Option<std::sync::Arc<Vec<String>>>> = vec![None; keys.len()];
+    let mut missing: Vec<(usize, &str)> = Vec::new();
+    {
+        let index = preset_name_index().lock().unwrap();
+        for (i, key) in keys.iter().enumerate() {
+            if let Some(found) = index.names.get(*key) {
+                results[i] = Some(found.clone());
+            } else {
+                missing.push((i, *key));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let loaded: Vec<(usize, String, std::sync::Arc<Vec<String>>)> =
+            with_leaf_walk_snapshot(|| {
+                missing
+                    .into_iter()
+                    .map(|(i, key)| {
+                        let presets = std::sync::Arc::new(
+                            load_instrument_preset_names(key).unwrap_or_default(),
+                        );
+                        (i, key.to_string(), presets)
+                    })
+                    .collect()
+            });
+        let mut index = preset_name_index().lock().unwrap();
+        for (i, key, presets) in loaded {
+            if !index.building {
+                index.names.insert(key, presets.clone());
+            }
+            results[i] = Some(presets);
+        }
+    }
+    results
+        .into_iter()
+        .map(|entry| entry.unwrap_or_else(|| std::sync::Arc::new(Vec::new())))
+        .collect()
+}
+
 /// Drops instruments from the index after their bank changed; each reloads
-/// on its next lookup.
+/// on its next lookup. Drops both the exact key and any tier-qualified / bare
+/// spelling sharing the same logical path so an empty cached entry for
+/// `user:<path>` is never left stale when `<path>` saves its first preset.
 fn forget_indexed_preset_names(instruments: &[String]) {
     let mut index = preset_name_index().lock().unwrap();
-    for instrument in instruments {
-        index.names.remove(preset_index_key(instrument));
+    if !instruments.is_empty() {
+        let exact: std::collections::HashSet<&str> =
+            instruments.iter().map(|name| preset_index_key(name)).collect();
+        let bare: std::collections::HashSet<&str> =
+            instruments.iter().map(|name| preset_index_bare(name)).collect();
+        index
+            .names
+            .retain(|key, _| !exact.contains(key.as_str()) && !bare.contains(preset_index_bare(key)));
     }
     PRESET_NAME_INDEX_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1601,15 +1668,21 @@ pub fn refresh_preset_name_index() {
         // One pass resolves every instrument's bank; without the snapshot
         // each leaf-name fallback re-walks its whole root, which made this
         // thread the largest source of filesystem syscalls at startup.
+        // Index both tier-qualified ids (used by the sidebar's Instruments
+        // tree) and bare names (used by the command palette, factory-first).
         let names: std::collections::HashMap<_, _> = with_leaf_walk_snapshot(|| {
-            list_saved_instruments()
-                .into_iter()
-                .map(|instrument| {
-                    let key = preset_index_key(&instrument).to_string();
-                    let presets = load_instrument_preset_names(&key).unwrap_or_default();
-                    (key, std::sync::Arc::new(presets))
-                })
-                .collect()
+            let mut map = std::collections::HashMap::new();
+            for root in crate::app_paths::app_paths().instrument_roots() {
+                for instrument in list_saved_instruments_in(vec![root.path]) {
+                    let bare = preset_index_key(&instrument).to_string();
+                    let qualified = root.tier.qualify(&bare);
+                    let presets =
+                        std::sync::Arc::new(load_instrument_preset_names(&qualified).unwrap_or_default());
+                    map.insert(qualified, presets.clone());
+                    map.entry(bare).or_insert(presets);
+                }
+            }
+            map
         });
         let mut index = preset_name_index().lock().unwrap();
         // Replace rather than merge: instruments that went away drop out.

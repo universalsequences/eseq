@@ -519,3 +519,106 @@ fn group_menu_color_row_opens_its_submenu_on_first_hover() {
         "hovering Color opens the palette submenu",
     );
 }
+
+#[test]
+fn mixer_height_grows_meters_anchors_sends_and_collapses_or_restores_sequencer() {
+    let mut editor = full_grid_editor_for_scroll_tests();
+    set_full_grid_track_count(&mut editor, 3, 16);
+    editor.runtime_mut().eval_str("(eseq.seq-layout/apply-fx-layout)").unwrap();
+    editor.refresh_runtime_side_effects();
+
+    // Compact startup: *mixer* starts at its minimum height, with *sequencer* above it.
+    let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    let seq_tile = frame.tiles.iter().find(|t| t.frame.buffer_name == "*sequencer*").expect("sequencer tile");
+    let mix_tile = frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mixer tile");
+    let compact_mix_h = mix_tile.rect.height;
+    assert!((compact_mix_h - 10.5).abs() < 0.75, "starts at minimum mixer height: {compact_mix_h}");
+    let compact_layout = mix_tile.frame.widget_layout.as_deref().expect("mixer layout");
+    let compact_meter = find_layout_node_by_stable_key(compact_layout, "mixer-v2-track-meter-0")
+        .expect("compact track meter")
+        .rect;
+    let compact_pan = find_layout_node_by_stable_key_suffix(compact_layout, "/track-pan-0")
+        .expect("compact track pan knob")
+        .rect;
+
+    // Drag the sequencer/mixer divider upward to grow *mixer* significantly.
+    let divider_x = mix_tile.rect.col + mix_tile.rect.width * 0.5;
+    let divider_y = (seq_tile.rect.row + seq_tile.rect.height + mix_tile.rect.row) * 0.5;
+    let target_y = seq_tile.rect.row + 12.0;
+    pointer_at(&mut editor, MouseEventKind::Down(MouseButton::Left), (divider_x, divider_y));
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (divider_x, target_y));
+    pointer_at(&mut editor, MouseEventKind::Up(MouseButton::Left), (divider_x, target_y));
+    editor.refresh_runtime_side_effects();
+
+    let tall_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    let tall_mix = tall_frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("tall mixer tile");
+    assert!(
+        tall_mix.rect.height > compact_mix_h + 15.0,
+        "dragging divider up should grow mixer: compact={compact_mix_h}, tall={}",
+        tall_mix.rect.height
+    );
+    let tall_layout = tall_mix.frame.widget_layout.as_deref().expect("tall mixer layout");
+    let tall_meter = find_layout_node_by_stable_key(tall_layout, "mixer-v2-track-meter-0")
+        .expect("tall track meter")
+        .rect;
+    let tall_pan = find_layout_node_by_stable_key_suffix(tall_layout, "/track-pan-0")
+        .expect("tall track pan knob")
+        .rect;
+    let tall_buttons = find_layout_node_by_stable_key(tall_layout, "mixer-v2-strip-buttons-0")
+        .expect("tall track buttons")
+        .rect;
+    assert!(
+        tall_meter.height > compact_meter.height + 14.0,
+        "meter height should grow with the mixer: compact={}, tall={}",
+        compact_meter.height,
+        tall_meter.height
+    );
+    assert!(
+        (tall_buttons.row + tall_buttons.height - (tall_meter.row + tall_meter.height)).abs() < 0.5,
+        "vertical mute/solo/arm buttons should stay anchored to the bottom of the meter section: buttons={tall_buttons:?}, meter={tall_meter:?}"
+    );
+    assert!(
+        tall_pan.row > compact_pan.row + 10.0 && tall_pan.row + tall_pan.height <= tall_buttons.row + 0.3,
+        "pan knob should stay anchored above the bottom buttons as the strip grows: compact_pan={compact_pan:?}, tall_pan={tall_pan:?}, buttons={tall_buttons:?}"
+    );
+
+    // Drag the divider all the way up past *sequencer*'s collapse threshold -> full mix mode.
+    let tall_seq = tall_frame.tiles.iter().find(|t| t.frame.buffer_name == "*sequencer*").expect("tall seq");
+    let divider_y = (tall_seq.rect.row + tall_seq.rect.height + tall_mix.rect.row) * 0.5;
+    let collapse_y = tall_seq.rect.row + 1.5;
+    pointer_at(&mut editor, MouseEventKind::Down(MouseButton::Left), (divider_x, divider_y));
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (divider_x, collapse_y));
+    pointer_at(&mut editor, MouseEventKind::Up(MouseButton::Left), (divider_x, collapse_y));
+    editor.refresh_runtime_side_effects();
+
+    assert_eq!(
+        editor.runtime_mut().eval_str("eseq.seq-core-state/sequencer-panel-visible").unwrap(),
+        Some(Value::Bool(false)),
+        "dragging mixer up until sequencer is unseen should toggle sequencer off"
+    );
+    let full_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    assert!(
+        full_frame.tiles.iter().all(|t| t.frame.buffer_name != "*sequencer*"),
+        "sequencer tile should be hidden in full mix mode"
+    );
+    let full_mix = full_frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("full mixer tile");
+
+    // Dragging downward from *mixer*'s top edge should bring *sequencer* back.
+    let top_edge_y = full_mix.rect.row + 0.1;
+    pointer_at(&mut editor, MouseEventKind::Down(MouseButton::Left), (divider_x, top_edge_y));
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (divider_x, top_edge_y + 2.5));
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (divider_x, top_edge_y + 16.0));
+    pointer_at(&mut editor, MouseEventKind::Up(MouseButton::Left), (divider_x, top_edge_y + 16.0));
+    editor.refresh_runtime_side_effects();
+
+    assert_eq!(
+        editor.runtime_mut().eval_str("eseq.seq-core-state/sequencer-panel-visible").unwrap(),
+        Some(Value::Bool(true)),
+        "shrinking mixer from its top edge should bring the sequencer back"
+    );
+    let restored_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    assert!(
+        restored_frame.tiles.iter().any(|t| t.frame.buffer_name == "*sequencer*"),
+        "sequencer tile should be visible again after pulling mixer down"
+    );
+}

@@ -21,6 +21,8 @@ pub(super) const COMMANDS: &[&str] = &[
     "toggle-instrument-patcher-source",
     "show-editor-generated-code",
     "open-editor-macro-view",
+    "focus-editor-param",
+    "inspect-editor-asset",
     "enter-new-effect-editor",
     "save-new-effect",
     "enter-edit-effect",
@@ -2162,6 +2164,77 @@ pub(super) fn handle(
                 macro_name.as_deref(),
             );
             editor.refresh_visible_layouts_for_buffer_named(&buffer_name);
+        }
+        // Parameters sidebar navigation: switch to root view if needed, select
+        // the `(param <name> ...)` node, and center the canvas on it.
+        "focus-editor-param" => {
+            let (path, buffer_name) =
+                if let Some(session) = ctx.sessions.instrument_edit_session.as_ref() {
+                    (session.path.clone(), session.buffer_name.clone())
+                } else if let Some(session) = ctx.sessions.effect_edit_session.as_ref() {
+                    (session.path.clone(), session.buffer_name.clone())
+                } else {
+                    editor.handle_host_event(HostEvent::Status(
+                        "No patch edit session is active".to_string(),
+                    ));
+                    return;
+                };
+            let (param_name, macro_name) = match &payload {
+                Value::Map(map) => (
+                    map.get("name").and_then(|cell| match &*cell.borrow() {
+                        Value::String(name) if !name.is_empty() => Some(name.clone()),
+                        _ => None,
+                    }),
+                    map.get("macro").and_then(|cell| match &*cell.borrow() {
+                        Value::String(name) if !name.is_empty() => Some(name.clone()),
+                        _ => None,
+                    }),
+                ),
+                _ => (None, None),
+            };
+            let Some(param_name) = param_name else {
+                return;
+            };
+            eseqlisp::widget_render::patcher::focus_param_for_path(
+                &path,
+                &param_name,
+                macro_name.as_deref(),
+            );
+            editor.refresh_visible_layouts_for_buffer_named(&buffer_name);
+        }
+        // Assets sidebar selection: inspect a clicked asset reference (empty
+        // clears) using the active patch's draft root + shared asset roots.
+        "inspect-editor-asset" => {
+            let reference = match &payload {
+                Value::Map(map) => map
+                    .get("reference")
+                    .and_then(|cell| match &*cell.borrow() {
+                        Value::String(reference) if !reference.is_empty() => {
+                            Some(reference.clone())
+                        }
+                        _ => None,
+                    }),
+                _ => None,
+            };
+            let draft_root = ctx
+                .sessions
+                .instrument_edit_session
+                .as_ref()
+                .map(|s| s.path.as_path())
+                .or_else(|| {
+                    ctx.sessions
+                        .effect_edit_session
+                        .as_ref()
+                        .map(|s| s.path.as_path())
+                })
+                .and_then(std::path::Path::parent);
+            let info = reference.map(|reference| crate::presented::AssetInfo {
+                metadata: eseqlisp::editor::asset_metadata(&reference, draft_root),
+                reference,
+            });
+            present_editor_sidebar(editor.runtime_mut(), |sidebar| {
+                sidebar.selected_asset = info;
+            });
         }
         "toggle-instrument-patcher-source" => {
             let (buffer_name, path, last_valid_source) =

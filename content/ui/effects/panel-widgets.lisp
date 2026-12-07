@@ -61,12 +61,11 @@
   ;; enable dot and fold button in it).
   :state (selected header-r header-g header-b selected-header-r selected-header-g selected-header-b tall-header)
   :shader
-  (let ((panel-radius (min (* 3 (fwidth y)) (* 0.5 (min width height))))
+  (let ((panel-radius (min (* 5 design-px) (* 0.5 (min width height))))
       (panel (sdf/rounded-rect (* 1 width) (* 1 height) (* 2 panel-radius)))
-      ;; Use derivatives to convert a real pixel height into the shader's
-      ;; normalized/SDF y-space. This keeps the header bar visually constant
-      ;; as panels get taller/shorter.
-      (header-h (* (if (> tall-header 0.5) 70 35) (fwidth y)))
+      ;; Size the header bar in design pixels so it stays constant as panels get
+      ;; taller/shorter and scales cleanly with global UI zoom and DPI.
+      (header-h (* (if (> tall-header 0.5) 70 35) design-px))
       (header-bottom (+ (- height) header-h))
       (header-shape (max panel (- y header-bottom))))
     (sdf/layer

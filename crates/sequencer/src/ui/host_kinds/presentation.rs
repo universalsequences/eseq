@@ -76,6 +76,7 @@ pub(crate) struct PresentedState {
     palette_track: Option<InstanceId>,
     palette_tint: Option<ThemeTint>,
     macros: KeyedRows,
+    editor_params: KeyedRows,
     assets: KeyedRows,
     plan_params: HashMap<u64, InstanceId>,
     epoch_params: HashMap<u64, InstanceId>,
@@ -133,6 +134,7 @@ impl PresentedState {
             &self.slots,
             &self.presets,
             &self.macros,
+            &self.editor_params,
             &self.assets,
             &self.midi_devices,
         ];
@@ -567,11 +569,33 @@ impl PresentedState {
             pusher.push(id, f::EDITOR_MACRO_CALLS, strings(&m.calls));
             pusher.push(id, f::EDITOR_MACRO_OUTPUTS, strings(&m.outputs));
             pusher.push(id, f::EDITOR_MACRO_SUMMARY, text(&m.summary));
+            pusher.push(id, f::EDITOR_MACRO_TAGS, strings(&m.tags));
             pusher.push(id, f::EDITOR_MACRO_USED, Value::Bool(m.used));
+            pusher.push(id, f::EDITOR_MACRO_USED_AT_ROOT, Value::Bool(m.used_at_root));
         }
         let (patch, library) = ids.split_at(sidebar.patch_macros.len());
         pusher.push(editor, f::EDITOR_PATCH_MACROS, listed_instances(patch));
         pusher.push(editor, f::EDITOR_LIBRARY_MACROS, listed_instances(library));
+        let keys: Vec<&str> = (sidebar.params.iter())
+            .map(|param| param.name.as_str())
+            .collect();
+        let ids = self.editor_params.reconcile(pusher, EDITOR_PARAM, &keys);
+        for (index, (param, id)) in sidebar.params.iter().zip(&ids).enumerate() {
+            let Some(id) = *id else { continue };
+            pusher.push(id, f::EDITOR_PARAM_INDEX, number(index as f64));
+            pusher.push(id, f::EDITOR_PARAM_NAME, text(&param.name));
+            pusher.push(id, f::EDITOR_PARAM_GROUP, text(&param.group));
+            pusher.push(id, f::EDITOR_PARAM_DETAIL, text(&param.detail));
+            pusher.push(id, f::EDITOR_PARAM_DEFAULT, text(&param.default));
+            pusher.push(id, f::EDITOR_PARAM_MIN, text(&param.min));
+            pusher.push(id, f::EDITOR_PARAM_MAX, text(&param.max));
+            pusher.push(id, f::EDITOR_PARAM_UNIT, text(&param.unit));
+            pusher.push(id, f::EDITOR_PARAM_ENV, text(&param.env));
+            pusher.push(id, f::EDITOR_PARAM_ROLE, text(&param.role));
+            pusher.push(id, f::EDITOR_PARAM_MACRO_NAME, text(&param.macro_name));
+            pusher.push(id, f::EDITOR_PARAM_MODULATABLE, Value::Bool(param.modulatable));
+        }
+        pusher.push(editor, f::EDITOR_PARAMS, listed_instances(&ids));
         let keys: Vec<&str> = (sidebar.assets.iter())
             .map(|asset| asset.reference.as_str())
             .collect();

@@ -65,7 +65,7 @@
     :h-align :start))
 
 (def fx-panel-header-leading-spacer ()
-  (box :width 0.4 :height 0))
+  (box :width 0.0 :height 0))
 
 (def fx-effect-chain-kind (fx)
   (if (get fx :rack-fx)
@@ -343,5 +343,5 @@
 (def device-output-meter (source)
   (device-meter :source source
     :debug-name "device-output-meter"
-    :width 0.7 :height st/fx-fixed-panel-height
-    :inset 0.3 :bar-gap 0.1))
+    :width 0.7 :height 3
+    :inset 2.3 :bar-gap 0.1))

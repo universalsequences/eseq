@@ -832,13 +832,21 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                     // schedules with the governing row's clip anchors, so
                     // each track's step position is projected from its own
                     // clip (`start_beat` + offset) instead of the shared
-                    // free-running clock. Installed after any wrap reset so
-                    // the anchors survive it.
+                    // free-running clock. Latched tracks anchor at song beat
+                    // zero (`-clock_beat_offset`) so they follow `song_beat`
+                    // seamlessly across loop wraps. Installed after any wrap
+                    // reset so the anchors survive it.
+                    let latch = state.song_manual_latch_mask();
                     let (anchor_beat, lane_offsets) = song.row_clock_anchor(row);
-                    clock.set_song_row_anchors(anchor_beat, lane_offsets);
+                    let song_zero_anchor = song.song_zero_clock_anchor();
+                    clock.set_song_row_anchors_with_latch(
+                        anchor_beat,
+                        lane_offsets,
+                        latch,
+                        song_zero_anchor,
+                    );
                     if row_changed && !wrapped {
                         let (previous, current) = song.transition_rows(prev_row, row);
-                        let latch = state.song_manual_latch_mask();
                         for track in 0..current.scheduler_snapshot.tracks.len().min(MAX_TRACKS).min(64) {
                             if latch >> track & 1 == 0
                                 && previous.resolved_sources.get(track) != current.resolved_sources.get(track)
@@ -849,10 +857,9 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                     }
                     // Manual-override latch (takes spec 10): latched tracks
                     // suspend the song's launch authority — they schedule
-                    // from the LIVE session snapshot, free-running (anchor
-                    // cleared), and row boundaries neither swap their
-                    // content nor reset their accumulators.
-                    let latch = state.song_manual_latch_mask();
+                    // from the LIVE session snapshot, anchored to song beat 0,
+                    // and row boundaries neither swap their content nor reset
+                    // their accumulators.
                     let row_track_count = song_row_snapshot
                         .as_deref()
                         .map(|snapshot| snapshot.tracks.len())
@@ -870,7 +877,6 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                             if latch >> track & 1 == 1 {
                                 merged.tracks[track] =
                                     Arc::clone(&base_snapshot.tracks[track]);
-                                clock.clear_track_anchor(track);
                                 if !wrapped {
                                     pending_accum_reset[track] = false;
                                 }
@@ -883,10 +889,10 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                         // until the next Play. They are latched at creation
                         // (`latch_new_track_if_session_held`), so
                         // schedule them from the live session lanes,
-                        // free-running like any latched lane.
+                        // anchored to song beat 0 like any latched lane.
                         for track in merged.tracks.len()..live_track_count {
                             merged.tracks.push(Arc::clone(&base_snapshot.tracks[track]));
-                            clock.clear_track_anchor(track);
+                            clock.set_track_anchor(track, song_zero_anchor);
                             if !wrapped {
                                 pending_accum_reset[track] = false;
                             }

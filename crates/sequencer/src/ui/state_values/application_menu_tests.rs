@@ -372,3 +372,30 @@ fn edit_selected_effect_opens_the_armed_custom_effect() {
         Some(Value::Bool(false))
     );
 }
+
+#[test]
+fn view_menu_zoom_entries_step_and_reset_global_ui_zoom() {
+    let mut editor = full_grid_editor_for_scroll_tests();
+    let run_view_item = |editor: &mut Editor, id: &str| {
+        let cb = editor
+            .runtime_mut()
+            .eval_str(&format!(
+                r#"(let ((m (first (filter (lambda (x) (= (get x :id) "View")) (eseq.menus/definition)))))
+                     (get (first (filter (lambda (i) (and i (= (get i :id) "{id}"))) (get m :items))) :on-select))"#
+            ))
+            .expect("lookup View item")
+            .expect("View item callback");
+        editor.runtime_mut().invoke(cb, vec![]).expect("invoke View item");
+        editor.refresh_runtime_side_effects();
+    };
+
+    assert!((editor.ui_zoom() - 1.0).abs() < 1e-6);
+    run_view_item(&mut editor, "view-zoom-in");
+    assert!((editor.ui_zoom() - 1.1).abs() < 1e-4);
+    run_view_item(&mut editor, "view-zoom-out");
+    assert!((editor.ui_zoom() - 1.0).abs() < 1e-6);
+    run_view_item(&mut editor, "view-zoom-out");
+    assert!((editor.ui_zoom() - 0.9).abs() < 1e-4);
+    run_view_item(&mut editor, "view-zoom-reset");
+    assert!((editor.ui_zoom() - 1.0).abs() < 1e-6);
+}

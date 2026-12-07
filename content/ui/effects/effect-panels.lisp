@@ -174,14 +174,14 @@
 (def instrument-header-tab-button (text active width click)
   (v-stack :height 0.9 :gap 0
     (button text
-      :width (* 1.5 width)
+      :width (* 1.2 width)
       :height 0.9
       :padding 0.55
       :font-size 11
       :shape :tab
       :active (if active 1 0)
-      :background-color :transparent
-      :active-background-color :instrument-control-bg
+      :background-color :mixer-strip-bg
+      :active-background-color :mixer-strip-selected-bg
       :color :dim
       :active-color :fg
       :border-color :transparent

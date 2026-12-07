@@ -1324,6 +1324,27 @@ fn build_instrument_tree_nodes(
 /// except those `keep` names (favorites), and the folders and categories
 /// left empty by that. Runs after category grouping, so a deprecated name a
 /// `.categories.json` still lists validates and then leaves its group.
+#[cfg(test)]
+fn instrument_tier_nodes(
+    root: &std::path::Path,
+    movable: bool,
+    tier: &sequencer::app_paths::ContentTier,
+    qualify: Option<&sequencer::app_paths::ContentTier>,
+    favorites: &std::collections::BTreeSet<String>,
+) -> Result<Vec<InstrumentTreeNode>, String> {
+    let mut nodes = build_instrument_tree_nodes(root, root, !movable)?;
+    if !movable {
+        clear_instrument_folder_ids(&mut nodes);
+    }
+    if let Some(tier) = qualify {
+        qualify_instrument_tree_names(&mut nodes, tier);
+    }
+    Ok(prune_deprecated_instrument_nodes(nodes, &|name| {
+        favorites.contains(&super::instrument_favorites::canonical_instrument_id(Some(tier), name))
+    }))
+}
+
+#[cfg(test)]
 fn prune_deprecated_instrument_nodes(
     items: Vec<InstrumentTreeNode>,
     keep: &dyn Fn(&str) -> bool,
@@ -1341,6 +1362,7 @@ fn prune_deprecated_instrument_nodes(
         .collect()
 }
 
+#[cfg(test)]
 fn instrument_tree_nodes_to_value(items: &[InstrumentTreeNode]) -> Value {
     Value::List(
         items
@@ -1481,6 +1503,7 @@ fn append_tree_section_owned(items: &mut Vec<Value>, label: String, mut children
     items.append(&mut children);
 }
 
+#[cfg(test)]
 fn filter_instrument_tree_nodes(
     items: &[InstrumentTreeNode],
     query_lower: &str,
@@ -1490,6 +1513,7 @@ fn filter_instrument_tree_nodes(
 
 /// [`filter_instrument_tree_nodes`], also keeping an instrument when
 /// `extra_match` accepts its name (one of its presets matches the search).
+#[cfg(test)]
 fn filter_instrument_tree_nodes_matching(
     items: &[InstrumentTreeNode],
     query_lower: &str,
@@ -1586,6 +1610,7 @@ pub(crate) fn build_instrument_tree_value(
 /// Keep only favorited instrument leaves, plus the folders that still hold
 /// one, so the favorites filter shows each favorite in its usual place.
 /// `section_tier` qualifies bare names (see `canonical_instrument_id`).
+#[cfg(test)]
 fn retain_favorite_instrument_nodes(
     items: &[InstrumentTreeNode],
     favorites: &std::collections::BTreeSet<String>,
@@ -1608,150 +1633,450 @@ fn retain_favorite_instrument_nodes(
         .collect()
 }
 
-/// Give every instrument row its canonical `:favorite-id` (what the
-/// right-click menu toggles) and put the trailing heart (`:status-icon
-/// :heart`) on the favorited ones, at any depth.
-fn mark_favorite_instrument_values(
-    items: &mut [Value],
-    favorites: &std::collections::BTreeSet<String>,
-    section_tier: Option<&sequencer::app_paths::ContentTier>,
-) {
-    for item in items {
-        mark_favorite_instrument_value(item, favorites, section_tier);
-    }
+#[derive(Clone)]
+struct CatalogPreset {
+    name: String,
+    name_lower: String,
 }
 
-fn mark_favorite_instrument_value(
-    item: &mut Value,
-    favorites: &std::collections::BTreeSet<String>,
-    section_tier: Option<&sequencer::app_paths::ContentTier>,
-) {
-    let Value::Map(map) = item else {
-        return;
-    };
-    let field = |key: &str| match map.get(key).map(|v| v.borrow().clone()) {
-        Some(Value::String(text)) => Some(text),
-        _ => None,
-    };
-    if field("kind").as_deref() == Some("instrument") {
-        if let Some(name) = field("name") {
-            let id = super::instrument_favorites::canonical_instrument_id(section_tier, &name);
-            if favorites.contains(&id) {
-                map.insert(
-                    "status-icon".to_string(),
-                    Rc::new(RefCell::new(Value::Keyword("heart".to_string()))),
-                );
-            }
-            // The same canonical id marks the row the current track plays
-            // (`track.instrument-id`).
-            map.insert("instrument-id".to_string(), Rc::new(RefCell::new(Value::String(id.clone()))));
-            map.insert("favorite-id".to_string(), Rc::new(RefCell::new(Value::String(id))));
-        }
-    }
-    if let Some(children) = map.get("children") {
-        if let Value::List(children) = &*children.borrow() {
-            for child in children {
-                mark_favorite_instrument_value(&mut child.borrow_mut(), favorites, section_tier);
-            }
-        }
-    }
+#[derive(Clone)]
+struct CatalogInstrumentNode {
+    label: String,
+    label_lower: String,
+    /// Raw row `:name` (bare for Factory/Library, qualified for Packages).
+    name: Option<String>,
+    name_lower: String,
+    /// Pre-computed canonical id (`factory:...`, `user:...`, `pkg:...`).
+    canonical_id: Option<String>,
+    folder: Option<String>,
+    deprecated: bool,
+    /// Dense index into the thread-local preset row cache for this catalog
+    /// generation, assigned to instrument leaves with at least one preset.
+    preset_slot: Option<usize>,
+    presets: Vec<CatalogPreset>,
+    children: Vec<CatalogInstrumentNode>,
 }
 
-/// Whether any of the instrument's presets matches a (lowercased) search.
-fn instrument_presets_match(instrument_id: &str, query_lower: &str) -> bool {
-    !query_lower.is_empty()
-        && sequencer::lisp_host::load_instrument_preset_names(instrument_id)
-            .is_ok_and(|names| names.iter().any(|name| name.to_lowercase().contains(query_lower)))
+#[derive(Clone, PartialEq, Eq)]
+struct InstrumentCatalogKey {
+    factory_dir: std::path::PathBuf,
+    user_dir: std::path::PathBuf,
+    package_roots: Vec<(String, std::path::PathBuf)>,
+    content_library_epoch: u64,
+    lisp_library_epoch: Option<(u64, u64)>,
+    resolution_generation: u64,
+    preset_index_generation: u64,
 }
 
-/// Nest each instrument row's presets under it, Ableton-style: the row
-/// stays an item (`:activate-parent`, so double-click loads it with no
-/// preset) and opens on its chevron onto `instrument-preset` rows that load
-/// it with that preset. Under a search, an instrument found by its own name
-/// lists every preset but stays closed (`:auto-expand false`); one found
-/// through its presets lists only the matching ones, open.
-fn attach_instrument_preset_values(items: &mut [Value], query_lower: &str) {
-    for item in items {
-        attach_instrument_preset_value(item, query_lower);
-    }
+struct InstrumentCatalog {
+    generation: u64,
+    preset_slot_count: usize,
+    factory: Vec<CatalogInstrumentNode>,
+    library: Vec<CatalogInstrumentNode>,
+    packages: Vec<(String, Vec<CatalogInstrumentNode>)>,
 }
 
-fn attach_instrument_preset_value(item: &mut Value, query_lower: &str) {
-    let Value::Map(map) = item else {
-        return;
-    };
-    let field = |key: &str| match map.get(key).map(|v| v.borrow().clone()) {
-        Some(Value::String(text)) => Some(text),
-        _ => None,
-    };
-    if field("kind").as_deref() != Some("instrument") {
-        if let Some(children) = map.get("children") {
-            if let Value::List(children) = &*children.borrow() {
-                for child in children {
-                    attach_instrument_preset_value(&mut child.borrow_mut(), query_lower);
-                }
-            }
-        }
-        return;
-    }
-    let (Some(name), Some(id)) = (field("name"), field("instrument-id")) else {
-        return;
-    };
-    let mut presets = sequencer::lisp_host::load_instrument_preset_names(&id).unwrap_or_default();
-    presets.sort_by_key(|preset| preset.to_lowercase());
-    let found_by_name = query_lower.is_empty()
-        || field("label").is_some_and(|label| label.to_lowercase().contains(query_lower))
-        || name.to_lowercase().contains(query_lower);
-    if !found_by_name {
-        presets.retain(|preset| preset.to_lowercase().contains(query_lower));
-    }
-    if presets.is_empty() {
-        return;
-    }
+struct CachedInstrumentCatalog {
+    key: InstrumentCatalogKey,
+    catalog: Arc<InstrumentCatalog>,
+}
+
+fn instrument_catalog_cache() -> &'static Mutex<Option<CachedInstrumentCatalog>> {
+    static CACHE: std::sync::OnceLock<Mutex<Option<CachedInstrumentCatalog>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+static NEXT_CATALOG_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+struct CachedPresetRows {
+    rows: Vec<Rc<RefCell<Value>>>,
+    all_list: Rc<RefCell<Value>>,
+}
+
+struct ThreadPresetRowCache {
+    generation: u64,
+    slots: Vec<Option<CachedPresetRows>>,
+}
+
+thread_local! {
+    static PRESET_ROW_CACHE: RefCell<ThreadPresetRowCache> = RefCell::new(ThreadPresetRowCache {
+        generation: 0,
+        slots: Vec::new(),
+    });
+}
+
+fn build_preset_row_value(name: &str, canonical_id: &str, preset: &str) -> Rc<RefCell<Value>> {
     let cell = |value: Value| Rc::new(RefCell::new(value));
     let text = |value: &str| cell(Value::String(value.to_string()));
-    let children = presets
-        .iter()
-        .map(|preset| {
-            let mut row = HashMap::new();
-            row.insert("label".to_string(), text(preset));
-            row.insert("kind".to_string(), text("instrument-preset"));
-            row.insert("name".to_string(), text(&name));
-            row.insert("instrument".to_string(), text(&id));
-            row.insert("preset".to_string(), text(preset));
-            // Identity for the tree's open/selection state, apart from the
-            // instrument row's `:name`.
-            row.insert("path".to_string(), text(&format!("preset:{id}/{preset}")));
-            row.insert("drag-type".to_string(), text("instrument-preset"));
-            cell(Value::Map(row))
+    let mut row = HashMap::with_capacity(7);
+    row.insert("label".to_string(), text(preset));
+    row.insert("kind".to_string(), text("instrument-preset"));
+    row.insert("name".to_string(), text(name));
+    row.insert("instrument".to_string(), text(canonical_id));
+    row.insert("preset".to_string(), text(preset));
+    // Identity for the tree's open/selection state, apart from the
+    // instrument row's `:name`.
+    row.insert(
+        "path".to_string(),
+        text(&format!("preset:{canonical_id}/{preset}")),
+    );
+    row.insert("drag-type".to_string(), text("instrument-preset"));
+    cell(Value::Map(row))
+}
+
+fn cached_preset_children_value(
+    catalog: &InstrumentCatalog,
+    node: &CatalogInstrumentNode,
+    query_lower: &str,
+    found_by_name: bool,
+) -> Option<Rc<RefCell<Value>>> {
+    let slot = node.preset_slot?;
+    let name = node.name.as_deref()?;
+    let canonical_id = node.canonical_id.as_deref()?;
+    PRESET_ROW_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.generation != catalog.generation {
+            cache.generation = catalog.generation;
+            cache.slots = (0..catalog.preset_slot_count).map(|_| None).collect();
+        }
+        let entry = cache.slots[slot].get_or_insert_with(|| {
+            let rows: Vec<Rc<RefCell<Value>>> = node
+                .presets
+                .iter()
+                .map(|preset| build_preset_row_value(name, canonical_id, &preset.name))
+                .collect();
+            let all_list = Rc::new(RefCell::new(Value::List(rows.clone())));
+            CachedPresetRows { rows, all_list }
+        });
+        if found_by_name {
+            Some(Rc::clone(&entry.all_list))
+        } else {
+            let matching: Vec<Rc<RefCell<Value>>> = node
+                .presets
+                .iter()
+                .enumerate()
+                .filter(|(_, preset)| preset.name_lower.contains(query_lower))
+                .map(|(i, _)| Rc::clone(&entry.rows[i]))
+                .collect();
+            (!matching.is_empty()).then(|| Rc::new(RefCell::new(Value::List(matching))))
+        }
+    })
+}
+
+fn convert_tree_nodes_to_catalog(
+    nodes: Vec<InstrumentTreeNode>,
+    tier: &sequencer::app_paths::ContentTier,
+    canonical_ids: &mut Vec<String>,
+) -> Vec<CatalogInstrumentNode> {
+    nodes
+        .into_iter()
+        .map(|item| {
+            let label_lower = item.label.to_lowercase();
+            let (name_lower, canonical_id) = match &item.name {
+                Some(name) => {
+                    let id = super::instrument_favorites::canonical_instrument_id(Some(tier), name);
+                    canonical_ids.push(id.clone());
+                    (name.to_lowercase(), Some(id))
+                }
+                None => (String::new(), None),
+            };
+            let children = convert_tree_nodes_to_catalog(item.children, tier, canonical_ids);
+            CatalogInstrumentNode {
+                label: item.label,
+                label_lower,
+                name: item.name,
+                name_lower,
+                canonical_id,
+                folder: item.folder,
+                deprecated: item.deprecated,
+                preset_slot: None,
+                presets: Vec::new(),
+                children,
+            }
         })
-        .collect();
-    map.insert("children".to_string(), cell(Value::List(children)));
-    map.insert("activate-parent".to_string(), cell(Value::Bool(true)));
-    if found_by_name {
-        map.insert("auto-expand".to_string(), cell(Value::Bool(false)));
+        .collect()
+}
+
+fn populate_catalog_presets(
+    nodes: &mut [CatalogInstrumentNode],
+    preset_lists: &[Arc<Vec<String>>],
+    cursor: &mut usize,
+    next_slot: &mut usize,
+) {
+    for node in nodes {
+        if node.canonical_id.is_some() {
+            let raw = &preset_lists[*cursor];
+            *cursor += 1;
+            if !raw.is_empty() {
+                let mut presets: Vec<CatalogPreset> = raw
+                    .iter()
+                    .map(|name| CatalogPreset {
+                        name: name.clone(),
+                        name_lower: name.to_lowercase(),
+                    })
+                    .collect();
+                presets.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
+                node.preset_slot = Some(*next_slot);
+                *next_slot += 1;
+                node.presets = presets;
+            }
+        }
+        populate_catalog_presets(&mut node.children, preset_lists, cursor, next_slot);
     }
 }
 
-/// One tier's saved-instrument nodes: categorized unless `movable` (the user
-/// tier), package names qualified, deprecated rows pruned unless favorited.
-fn instrument_tier_nodes(
-    root: &std::path::Path,
-    movable: bool,
-    tier: &sequencer::app_paths::ContentTier,
-    qualify: Option<&sequencer::app_paths::ContentTier>,
+fn load_or_build_instrument_catalog(
+    lisp_library_epoch: Option<(u64, u64)>,
+) -> Result<Arc<InstrumentCatalog>, String> {
+    let paths = sequencer::app_paths::app_paths();
+    let factory_dir = paths.instruments_dir();
+    let user_dir = paths.user_instruments_dir();
+    let mut package_roots_tiered: Vec<(sequencer::app_paths::ContentTier, std::path::PathBuf)> =
+        Vec::new();
+    let mut package_roots_key: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for root in paths.instrument_roots() {
+        if root.tier.is_package() {
+            package_roots_key.push((root.tier.label(), root.path.clone()));
+            package_roots_tiered.push((root.tier, root.path));
+        }
+    }
+    let key = InstrumentCatalogKey {
+        factory_dir: factory_dir.clone(),
+        user_dir: user_dir.clone(),
+        package_roots: package_roots_key,
+        content_library_epoch: crate::content_library_epoch(),
+        lisp_library_epoch,
+        resolution_generation: sequencer::lisp_host::instrument_resolution_generation(),
+        preset_index_generation: sequencer::lisp_host::preset_name_index_generation(),
+    };
+    {
+        let guard = instrument_catalog_cache().lock().unwrap();
+        if let Some(cached) = guard.as_ref() {
+            if cached.key == key {
+                return Ok(Arc::clone(&cached.catalog));
+            }
+        }
+    }
+
+    let build_tier = |root: &std::path::Path,
+                      movable: bool,
+                      tier: &sequencer::app_paths::ContentTier,
+                      qualify: Option<&sequencer::app_paths::ContentTier>,
+                      canonical_ids: &mut Vec<String>|
+     -> Result<Vec<CatalogInstrumentNode>, String> {
+        let mut nodes = build_instrument_tree_nodes(root, root, !movable)?;
+        if !movable {
+            clear_instrument_folder_ids(&mut nodes);
+        }
+        if let Some(tier) = qualify {
+            qualify_instrument_tree_names(&mut nodes, tier);
+        }
+        Ok(convert_tree_nodes_to_catalog(nodes, tier, canonical_ids))
+    };
+
+    let mut canonical_ids = Vec::new();
+    let mut factory = build_tier(
+        &factory_dir,
+        false,
+        &sequencer::app_paths::ContentTier::Factory,
+        None,
+        &mut canonical_ids,
+    )?;
+    let mut library = build_tier(
+        &user_dir,
+        true,
+        &sequencer::app_paths::ContentTier::User,
+        None,
+        &mut canonical_ids,
+    )?;
+    let mut packages = Vec::with_capacity(package_roots_tiered.len());
+    for (tier, root) in &package_roots_tiered {
+        let nodes = build_tier(root, false, tier, Some(tier), &mut canonical_ids)?;
+        packages.push((tier.label(), nodes));
+    }
+
+    let id_refs: Vec<&str> = canonical_ids.iter().map(String::as_str).collect();
+    let preset_lists = sequencer::lisp_host::indexed_instrument_preset_names_batch(&id_refs);
+    let mut cursor = 0usize;
+    let mut next_slot = 0usize;
+    populate_catalog_presets(&mut factory, &preset_lists, &mut cursor, &mut next_slot);
+    populate_catalog_presets(&mut library, &preset_lists, &mut cursor, &mut next_slot);
+    for (_, nodes) in &mut packages {
+        populate_catalog_presets(nodes, &preset_lists, &mut cursor, &mut next_slot);
+    }
+
+    let generation = NEXT_CATALOG_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let catalog = Arc::new(InstrumentCatalog {
+        generation,
+        preset_slot_count: next_slot,
+        factory,
+        library,
+        packages,
+    });
+    let mut guard = instrument_catalog_cache().lock().unwrap();
+    *guard = Some(CachedInstrumentCatalog {
+        key,
+        catalog: Arc::clone(&catalog),
+    });
+    Ok(catalog)
+}
+
+fn filter_catalog_nodes_to_values(
+    catalog: &InstrumentCatalog,
+    nodes: &[CatalogInstrumentNode],
+    query_lower: &str,
+    ancestor_matched: bool,
     favorites: &std::collections::BTreeSet<String>,
-) -> Result<Vec<InstrumentTreeNode>, String> {
-    let mut nodes = build_instrument_tree_nodes(root, root, !movable)?;
-    if !movable {
-        clear_instrument_folder_ids(&mut nodes);
+    favorites_only: bool,
+) -> Vec<Value> {
+    let cell = |value: Value| Rc::new(RefCell::new(value));
+    let mut out = Vec::new();
+    for node in nodes {
+        if let (Some(name), Some(canonical_id)) = (&node.name, &node.canonical_id) {
+            let is_fav = favorites.contains(canonical_id);
+            if (node.deprecated && !is_fav) || (favorites_only && !is_fav) {
+                continue;
+            }
+            let label_matches = !query_lower.is_empty() && node.label_lower.contains(query_lower);
+            let name_matches = !query_lower.is_empty() && node.name_lower.contains(query_lower);
+            let found_by_name = query_lower.is_empty() || label_matches || name_matches;
+            let preset_children = if found_by_name {
+                cached_preset_children_value(catalog, node, query_lower, true)
+            } else {
+                cached_preset_children_value(catalog, node, query_lower, false)
+            };
+            if !ancestor_matched && !found_by_name && preset_children.is_none() {
+                continue;
+            }
+            let label = if node.deprecated {
+                format!("{} (deprecated)", node.label)
+            } else {
+                node.label.clone()
+            };
+            let mut map = HashMap::with_capacity(10);
+            map.insert("label".to_string(), cell(Value::String(label)));
+            map.insert("name".to_string(), cell(Value::String(name.clone())));
+            map.insert("kind".to_string(), cell(Value::String("instrument".to_string())));
+            map.insert("icon".to_string(), cell(Value::Keyword("piano".to_string())));
+            if is_fav {
+                map.insert("status-icon".to_string(), cell(Value::Keyword("heart".to_string())));
+            }
+            map.insert("instrument-id".to_string(), cell(Value::String(canonical_id.clone())));
+            map.insert("favorite-id".to_string(), cell(Value::String(canonical_id.clone())));
+            if let Some(children) = preset_children {
+                map.insert("children".to_string(), children);
+                map.insert("activate-parent".to_string(), cell(Value::Bool(true)));
+                if found_by_name {
+                    map.insert("auto-expand".to_string(), cell(Value::Bool(false)));
+                }
+            }
+            out.push(Value::Map(map));
+        } else if node.folder.is_some() || !node.children.is_empty() {
+            let folder_matches = !query_lower.is_empty() && node.label_lower.contains(query_lower);
+            let children = filter_catalog_nodes_to_values(
+                catalog,
+                &node.children,
+                query_lower,
+                ancestor_matched || folder_matches,
+                favorites,
+                favorites_only,
+            );
+            if !node.children.is_empty() && children.is_empty() {
+                continue;
+            }
+            let mut map = HashMap::with_capacity(5);
+            map.insert("label".to_string(), cell(Value::String(node.label.clone())));
+            match &node.folder {
+                Some(folder) => {
+                    map.insert("folder".to_string(), cell(Value::String(folder.clone())));
+                }
+                None => {
+                    map.insert("drop-target".to_string(), cell(Value::Bool(false)));
+                }
+            }
+            map.insert("kind".to_string(), cell(Value::String("folder".to_string())));
+            map.insert("icon".to_string(), cell(Value::Keyword("folder".to_string())));
+            if !children.is_empty() {
+                map.insert("children".to_string(), cell(list_value(children)));
+            }
+            out.push(Value::Map(map));
+        }
     }
-    if let Some(tier) = qualify {
-        qualify_instrument_tree_names(&mut nodes, tier);
+    out
+}
+
+fn build_project_engine_values(
+    project_engines: &[String],
+    query_lower: &str,
+    favorites: &std::collections::BTreeSet<String>,
+    favorites_only: bool,
+) -> Vec<Value> {
+    if project_engines.is_empty() {
+        return Vec::new();
     }
-    Ok(prune_deprecated_instrument_nodes(nodes, &|name| {
-        favorites.contains(&super::instrument_favorites::canonical_instrument_id(Some(tier), name))
-    }))
+    let nodes = project_engine_nodes(project_engines);
+    let mut entries: Vec<(String, String, String, bool)> = Vec::new();
+    let mut id_strings: Vec<String> = Vec::new();
+    for node in nodes {
+        let Some(name) = node.name else { continue };
+        let id = super::instrument_favorites::canonical_instrument_id(None, &name);
+        let is_fav = favorites.contains(&id);
+        if favorites_only && !is_fav {
+            continue;
+        }
+        id_strings.push(id.clone());
+        entries.push((node.label, name, id, is_fav));
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let id_refs: Vec<&str> = id_strings.iter().map(String::as_str).collect();
+    let preset_lists = sequencer::lisp_host::indexed_instrument_preset_names_batch(&id_refs);
+    let cell = |value: Value| Rc::new(RefCell::new(value));
+    let mut out = Vec::new();
+    for ((label, name, id, is_fav), raw_presets) in entries.into_iter().zip(preset_lists) {
+        let found_by_name = query_lower.is_empty()
+            || label.to_lowercase().contains(query_lower)
+            || name.to_lowercase().contains(query_lower);
+        let mut presets: Vec<String> = if found_by_name {
+            raw_presets.as_ref().clone()
+        } else {
+            raw_presets
+                .iter()
+                .filter(|preset| preset.to_lowercase().contains(query_lower))
+                .cloned()
+                .collect()
+        };
+        if !found_by_name && presets.is_empty() {
+            continue;
+        }
+        presets.sort_by_key(|preset| preset.to_lowercase());
+        let mut map = HashMap::with_capacity(10);
+        map.insert("label".to_string(), cell(Value::String(label)));
+        map.insert("name".to_string(), cell(Value::String(name.clone())));
+        map.insert("kind".to_string(), cell(Value::String("instrument".to_string())));
+        map.insert("icon".to_string(), cell(Value::Keyword("piano".to_string())));
+        if is_fav {
+            map.insert("status-icon".to_string(), cell(Value::Keyword("heart".to_string())));
+        }
+        map.insert("instrument-id".to_string(), cell(Value::String(id.clone())));
+        map.insert("favorite-id".to_string(), cell(Value::String(id.clone())));
+        if !presets.is_empty() {
+            let children: Vec<Rc<RefCell<Value>>> = presets
+                .iter()
+                .map(|preset| build_preset_row_value(&name, &id, preset))
+                .collect();
+            map.insert("children".to_string(), cell(Value::List(children)));
+            map.insert("activate-parent".to_string(), cell(Value::Bool(true)));
+            if found_by_name {
+                map.insert("auto-expand".to_string(), cell(Value::Bool(false)));
+            }
+        }
+        out.push(Value::Map(map));
+    }
+    out
 }
 
 /// The Instruments tab tree. `favorites` puts a heart on those rows;
@@ -1764,57 +2089,63 @@ pub(crate) fn build_instrument_tree_value_with_favorites(
     favorites: &std::collections::BTreeSet<String>,
     favorites_only: bool,
 ) -> Result<Value, String> {
+    build_instrument_tree_value_for_epoch(
+        query,
+        project_engines,
+        origin_filter,
+        favorites,
+        favorites_only,
+        None,
+    )
+}
+
+pub(crate) fn build_instrument_tree_value_for_epoch(
+    query: &str,
+    project_engines: &[String],
+    origin_filter: &str,
+    favorites: &std::collections::BTreeSet<String>,
+    favorites_only: bool,
+    lisp_library_epoch: Option<(u64, u64)>,
+) -> Result<Value, String> {
     let query_lower = query.trim().to_lowercase();
-    let narrow = |nodes: Vec<InstrumentTreeNode>, tier: Option<&sequencer::app_paths::ContentTier>| {
-        if favorites_only {
-            retain_favorite_instrument_nodes(&nodes, favorites, tier)
-        } else {
-            nodes
-        }
-    };
-    let paths = sequencer::app_paths::app_paths();
-    // `tier` is the section's tier for favorite ids; `qualify` is set only
-    // for packages, whose row names carry their qualifier.
-    let tier_items = |root: std::path::PathBuf,
-                      movable: bool,
-                      tier: &sequencer::app_paths::ContentTier,
-                      qualify: Option<&sequencer::app_paths::ContentTier>| {
-        let nodes = instrument_tier_nodes(&root, movable, tier, qualify, favorites)?;
-        let preset_match = |name: &str| {
-            instrument_presets_match(
-                &super::instrument_favorites::canonical_instrument_id(Some(tier), name),
-                &query_lower,
-            )
-        };
-        let mut values = list_items(instrument_tree_nodes_to_value(&filter_instrument_tree_nodes_matching(
-            &narrow(nodes, Some(tier)),
-            &query_lower,
-            &preset_match,
-        )));
-        mark_favorite_instrument_values(&mut values, favorites, Some(tier));
-        attach_instrument_preset_values(&mut values, &query_lower);
-        Ok::<_, String>(values)
-    };
+    let catalog = load_or_build_instrument_catalog(lisp_library_epoch)?;
+
     let factory = if instrument_origin_visible(origin_filter, "factory") {
-        tier_items(paths.instruments_dir(), false, &sequencer::app_paths::ContentTier::Factory, None)?
+        filter_catalog_nodes_to_values(
+            &catalog,
+            &catalog.factory,
+            &query_lower,
+            false,
+            favorites,
+            favorites_only,
+        )
     } else {
         Vec::new()
     };
     let library = if instrument_origin_visible(origin_filter, "user") {
-        tier_items(paths.user_instruments_dir(), true, &sequencer::app_paths::ContentTier::User, None)?
+        filter_catalog_nodes_to_values(
+            &catalog,
+            &catalog.library,
+            &query_lower,
+            false,
+            favorites,
+            favorites_only,
+        )
     } else {
         Vec::new()
     };
-    // One section per installed package that ships instruments, headed by
-    // the package identity: that header is the provenance badge.
     let mut packages: Vec<(String, Vec<Value>)> = Vec::new();
     if instrument_origin_visible(origin_filter, "pkg") {
-        for root in paths.instrument_roots() {
-            if !root.tier.is_package() {
-                continue;
-            }
-            let items = tier_items(root.path.clone(), false, &root.tier, Some(&root.tier))?;
-            packages.push((root.tier.label(), items));
+        for (label, nodes) in &catalog.packages {
+            let items = filter_catalog_nodes_to_values(
+                &catalog,
+                nodes,
+                &query_lower,
+                false,
+                favorites,
+                favorites_only,
+            );
+            packages.push((label.clone(), items));
         }
     }
     let builtin = if favorites_only {
@@ -1822,19 +2153,7 @@ pub(crate) fn build_instrument_tree_value_with_favorites(
     } else {
         builtin_instrument_values(&query_lower)
     };
-    let engine_preset_match = |name: &str| {
-        instrument_presets_match(
-            &super::instrument_favorites::canonical_instrument_id(None, name),
-            &query_lower,
-        )
-    };
-    let mut engines = list_items(instrument_tree_nodes_to_value(&filter_instrument_tree_nodes_matching(
-        &narrow(project_engine_nodes(project_engines), None),
-        &query_lower,
-        &engine_preset_match,
-    )));
-    mark_favorite_instrument_values(&mut engines, favorites, None);
-    attach_instrument_preset_values(&mut engines, &query_lower);
+    let engines = build_project_engine_values(project_engines, &query_lower, favorites, favorites_only);
 
     let mut items = Vec::new();
     if query_lower.is_empty() {

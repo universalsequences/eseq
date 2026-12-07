@@ -14,7 +14,9 @@ use crate::runtime::{LayoutTabSpec, Runtime};
 use crate::theme;
 use crate::vm::{Value, format_lisp_value};
 
-use super::{MAX_TEXT_ZOOM, MIN_TEXT_ZOOM};
+use super::{
+    DEFAULT_UI_ZOOM, MAX_TEXT_ZOOM, MAX_UI_ZOOM, MIN_TEXT_ZOOM, MIN_UI_ZOOM, step_ui_zoom_factor,
+};
 
 #[derive(Clone, Debug, Deserialize)]
 struct TensorAssetHeader {
@@ -2385,7 +2387,7 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
     runtime.register_native_with_docs(
         "grab-pointer",
         "(grab-pointer &optional hide)",
-        "From a box's :on-drag (or its :on-mouse-down, taking effect at the first drag): keep the press-drag-release in progress on the box it started on, so every further drag reaches that box's :on-drag wherever the pointer goes (as :capture-pointer does from the press). With `hide` true the pointer also disappears and moves without limit until release, then returns to where it was pressed (as :hidden-drag does). For a gesture that only learns what it is after it starts, e.g. a drag that turns into a value dial.",
+        "From a box's :on-mouse-down or :on-drag: keep the press-drag-release in progress on the box it started on, so every further drag reaches that box's :on-drag wherever the pointer goes (as :capture-pointer does). With `hide` true the pointer also disappears immediately and moves without limit until release, then returns to where it was pressed (as :hidden-drag does). Useful when a gesture chooses at press or drag time whether to capture and hide the pointer (e.g. a plain press dials a step value while Shift/Cmd drags select across steps).",
         |args, _ctx| {
             let hide = !matches!(args.first(), None | Some(Value::Nil | Value::Bool(false)));
             crate::widget_render::request_pointer_grab(hide);
@@ -2457,6 +2459,67 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
         "(text-zoom)",
         "Return the current editor text zoom.",
         |_args, ctx| Ok(Value::Number(ctx.text_zoom())),
+    );
+
+    runtime.register_native_with_docs(
+        "set-ui-zoom",
+        "(set-ui-zoom factor)",
+        "Set the global UI zoom factor scaling the entire application (0.50 to 2.00; 1.0 is default).",
+        |args, ctx| {
+            let Some(Value::Number(zoom)) = args.first() else {
+                return Err("set-ui-zoom expects a number".to_string());
+            };
+            if !zoom.is_finite() {
+                return Err("set-ui-zoom expects a finite number".to_string());
+            }
+            if !((MIN_UI_ZOOM as f64)..=(MAX_UI_ZOOM as f64)).contains(zoom) {
+                return Err(format!(
+                    "set-ui-zoom expects a number between {MIN_UI_ZOOM:.2} and {MAX_UI_ZOOM:.2}"
+                ));
+            }
+            ctx.set_ui_zoom(*zoom);
+            Ok(Value::Number(*zoom))
+        },
+    );
+
+    runtime.register_native_with_docs(
+        "ui-zoom",
+        "(ui-zoom)",
+        "Return the current global UI zoom factor.",
+        |_args, ctx| Ok(Value::Number(ctx.ui_zoom())),
+    );
+
+    runtime.register_native_with_docs(
+        "ui-zoom-in",
+        "(ui-zoom-in)",
+        "Increase the global UI zoom by one step.",
+        |_args, ctx| {
+            let next = step_ui_zoom_factor(ctx.ui_zoom() as f32, 1) as f64;
+            ctx.set_ui_zoom(next);
+            Ok(Value::Number(next))
+        },
+    );
+
+    runtime.register_native_with_docs(
+        "ui-zoom-out",
+        "(ui-zoom-out)",
+        "Decrease the global UI zoom by one step.",
+        |_args, ctx| {
+            let next = step_ui_zoom_factor(ctx.ui_zoom() as f32, -1) as f64;
+            ctx.set_ui_zoom(next);
+            Ok(Value::Number(next))
+        },
+    );
+
+    runtime.register_native_with_docs(
+        "ui-zoom-reset",
+        "(ui-zoom-reset)",
+        "Reset the global UI zoom to 1.0 (100%).",
+        |_args, ctx| {
+            let next = DEFAULT_UI_ZOOM as f64;
+            ctx.set_ui_zoom(next);
+            Ok(Value::Number(next))
+        },
     );
 
     runtime.register_native_with_docs(
@@ -3255,6 +3318,9 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
             max_height: None,
             collapse_threshold: None,
             on_collapse: None,
+            expand_edge: None,
+            expand_threshold: None,
+            on_expand: None,
         }),
         Value::List(items)
             if !items.is_empty()
@@ -3281,6 +3347,9 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
             let mut max_height: Option<f32> = None;
             let mut collapse_threshold: Option<f32> = None;
             let mut on_collapse = None;
+            let mut expand_edge: Option<crate::tile::TileDropEdge> = None;
+            let mut expand_threshold: Option<f32> = None;
+            let mut on_expand = None;
             let mut tabs: Vec<LayoutTabSpec> = Vec::new();
             let mut i = 2;
             while i < items.len() {
@@ -3364,6 +3433,39 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
                                 }
                             }
                             "on-collapse" => on_collapse = Some((*v).clone()),
+                            "expand-edge" => match &*v {
+                                Value::Keyword(edge) | Value::String(edge) => {
+                                    expand_edge = match edge.as_str() {
+                                        "top" => Some(crate::tile::TileDropEdge::Top),
+                                        "bottom" => Some(crate::tile::TileDropEdge::Bottom),
+                                        "left" => Some(crate::tile::TileDropEdge::Left),
+                                        "right" => Some(crate::tile::TileDropEdge::Right),
+                                        _ => {
+                                            return Err(
+                                                ":expand-edge must be :top, :bottom, :left, or :right"
+                                                    .into(),
+                                            );
+                                        }
+                                    };
+                                }
+                                _ => {
+                                    return Err(
+                                        ":expand-edge expects :top, :bottom, :left, or :right"
+                                            .into(),
+                                    );
+                                }
+                            },
+                            "expand-threshold" => {
+                                if let Value::Number(n) = &*v {
+                                    if *n <= 0.0 {
+                                        return Err(":expand-threshold must be > 0".into());
+                                    }
+                                    expand_threshold = Some(*n as f32);
+                                } else {
+                                    return Err(":expand-threshold expects a number".into());
+                                }
+                            }
+                            "on-expand" => on_expand = Some((*v).clone()),
                             "tabs" => {
                                 tabs = parse_layout_tabs(&v, &name)?;
                             }
@@ -3376,6 +3478,15 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
             if collapse_threshold.is_some() != on_collapse.is_some() {
                 return Err(
                     ":collapse-threshold and :on-collapse must be provided together"
+                        .into(),
+                );
+            }
+            let expand_count = usize::from(expand_edge.is_some())
+                + usize::from(expand_threshold.is_some())
+                + usize::from(on_expand.is_some());
+            if expand_count != 0 && expand_count != 3 {
+                return Err(
+                    ":expand-edge, :expand-threshold, and :on-expand must be provided together"
                         .into(),
                 );
             }
@@ -3395,6 +3506,9 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
                 max_height,
                 collapse_threshold,
                 on_collapse,
+                expand_edge,
+                expand_threshold,
+                on_expand,
             })
         }
         Value::List(items) => {

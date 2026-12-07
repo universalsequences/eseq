@@ -33,6 +33,22 @@ fn note_source(message: &Value) -> Option<(SequenceRollSource, bool)> {
 pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>) {
     let roll_state = state.clone();
     runtime.register_native_with_docs(
+        "seq-sequence-roll",
+        "(seq-sequence-roll source on)",
+        "Hold or release a named momentary sequence roll; independent of keyboard Roll mode.",
+        move |args, _ctx| {
+            let Some(Value::String(name)) = args.first() else {
+                return Err("seq-sequence-roll expects a source name string".into());
+            };
+            let Some(Value::Bool(on)) = args.get(1) else {
+                return Err("seq-sequence-roll expects a boolean second argument".into());
+            };
+            roll_state.set_sequence_roll_held(SequenceRollSource::Named(name.clone()), *on);
+            Ok(Value::Bool(true))
+        },
+    );
+    let roll_state = state.clone();
+    runtime.register_native_with_docs(
         "seq-midi-sequence-roll",
         "(seq-midi-sequence-roll message)",
         "Hold/release a sequence roll from a MIDI note message; independent of keyboard Roll mode.",

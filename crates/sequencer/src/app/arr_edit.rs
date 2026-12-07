@@ -1378,6 +1378,94 @@ impl App {
             Ok(())
         })
     }
+
+    /// Whether the user is in session mode rather than playing an authored
+    /// arrangement: Session view is active, and either manual/scene latching
+    /// overrides the arrangement or (while stopped) the arrangement is empty.
+    pub fn in_session_without_song(&self) -> bool {
+        if self.arrangement_view_visible {
+            return false;
+        }
+        // Audio tracks a session clip plays on count, as `song.manual-latch`
+        // (which the loop icon's session look binds) counts them.
+        let latched = self.state.arrangement_override_mask() != 0 || self.state.song_scene_latch();
+        if self.state.is_playing() {
+            latched
+        } else {
+            latched
+                || self
+                    .state
+                    .with_committed_arrangement(|arr| arr.is_none_or(ProjectArrangement::is_empty))
+        }
+    }
+
+    /// Snap a `length_beats`-long loop brace around the current song transport
+    /// position (using the scheduler lookahead frontier while playing so the
+    /// loop end is always strictly ahead of already-scheduled audio) and apply
+    /// it to the arrangement.
+    pub fn arr_loop_at_playhead(
+        &mut self,
+        length_beats: f64,
+        enabled: Option<bool>,
+    ) -> Result<(f64, f64), String> {
+        if !length_beats.is_finite() || length_beats <= 0.0 {
+            return Err(format!("Loop length {length_beats} must be a positive finite beat count"));
+        }
+        let beat = if self.state.is_playing() {
+            let rendered = self.state.audio_rendered_sample();
+            let frontier = rendered.saturating_add(self.state.scheduler_lookahead_samples());
+            self.state
+                .song_playback()
+                .shared()
+                .position_beats(frontier)
+                .or_else(|| self.state.song_position_beats())
+                .unwrap_or(self.arrangement_cursor_beat)
+        } else {
+            self.arrangement_cursor_beat
+        };
+        let start = (beat.max(0.0) / length_beats).floor() * length_beats;
+        let end = start + length_beats;
+        self.arr_set_loop_range(start, end, enabled)?;
+        Ok((start, end))
+    }
+
+    /// Toggle the transport loop button: turning loop off always leaves the
+    /// brace alone; turning it on in session mode (not playing a song) places
+    /// a `session_length_beats` loop right where the transport currently sits,
+    /// while arrangement mode / song playback keeps the authored loop brace.
+    pub fn arr_toggle_transport_loop(&mut self, session_length_beats: f64) -> Result<String, String> {
+        let currently_looping = self
+            .state
+            .with_committed_arrangement(|arr| arr.is_some_and(|arr| arr.loop_enabled));
+        if currently_looping {
+            self.arr_set_loop(false)?;
+            return Ok("Song loop disabled".to_string());
+        }
+        if self.in_session_without_song() {
+            let (start, end) = self.arr_loop_at_playhead(session_length_beats, Some(true))?;
+            Ok(format!("Loop from beat {start} to {end}"))
+        } else {
+            self.arr_set_loop(true)?;
+            Ok("Song loop enabled".to_string())
+        }
+    }
+
+    /// While session looping is already engaged, resize the live loop brace
+    /// around the current transport position when the loop length selector
+    /// changes. A no-op when not looping in session mode.
+    pub fn arr_update_session_loop_length(
+        &mut self,
+        length_beats: f64,
+    ) -> Result<Option<String>, String> {
+        let currently_looping = self
+            .state
+            .with_committed_arrangement(|arr| arr.is_some_and(|arr| arr.loop_enabled));
+        if !currently_looping || !self.in_session_without_song() {
+            return Ok(None);
+        }
+        let (start, end) = self.arr_loop_at_playhead(length_beats, None)?;
+        Ok(Some(format!("Loop from beat {start} to {end}")))
+    }
 }
 
 impl App {
@@ -2852,6 +2940,75 @@ mod tests {
         let depth = app.history.undo_len();
         app.arr_set_loop(true).expect("already on");
         assert_eq!(app.history.undo_len(), depth, "a no-op commits nothing");
+    }
+
+    #[test]
+    fn transport_loop_places_session_loop_at_playhead_and_preserves_song_brace() {
+        // 1. Session mode on an empty arrangement: stopped at cursor beat 6.5,
+        // enabling loop snaps a 1-bar brace [4, 8) around the cursor.
+        let mut app = test_app();
+        app.arrangement_view_visible = false;
+        app.arrangement_cursor_beat = 6.5;
+        assert!(app.in_session_without_song());
+        app.arr_toggle_transport_loop(4.0).expect("enable session loop");
+        let arr = app.state.committed_arrangement().expect("arrangement");
+        assert!(arr.loop_enabled);
+        assert_eq!(arr.loop_window(), (4.0, 8.0));
+
+        // Resizing length while looping in session mode updates the brace live.
+        app.arr_update_session_loop_length(2.0).expect("resize to 1/2");
+        let arr = app.state.committed_arrangement().expect("arrangement");
+        assert!(arr.loop_enabled);
+        assert_eq!(arr.loop_window(), (6.0, 8.0));
+
+        // Clicking loop again disables it without clobbering.
+        app.arr_toggle_transport_loop(2.0).expect("disable session loop");
+        let arr = app.state.committed_arrangement().expect("arrangement");
+        assert!(!arr.loop_enabled);
+
+        // 2. While playing in session mode (auto-latched), loop uses the
+        // live transport frontier so the loop end is strictly ahead of audio.
+        app.arrangement_cursor_beat = 0.0;
+        app.song_transport_play(false).expect("play session");
+        assert!(app.in_session_without_song());
+        // Simulate scheduler publishing beat 0 at sample 0 (24_000 spq = 120 BPM)
+        // and audio advancing to beat 13.7 (328_800 samples).
+        let song = app.active_runtime_song.clone().expect("runtime song");
+        let mut rt = crate::sequencer::SongPlaybackRuntime::new(song, 0.0, 24_000.0).expect("rt");
+        rt.set_open_ended(true);
+        let _ = rt.next_chunk(0, 0.0, 512, app.state.song_playback());
+        app.state.set_audio_rendered_sample((13.7 * 24_000.0) as u64);
+        app.state.set_scheduler_lookahead_samples(0);
+        app.arr_toggle_transport_loop(4.0).expect("loop 1 bar at 13.7");
+        let arr = app.state.committed_arrangement().expect("arrangement");
+        assert!(arr.loop_enabled);
+        assert_eq!(arr.loop_window(), (12.0, 16.0));
+        // Tightening to 1/4 while playing at 13.7 snaps to [13, 14).
+        app.arr_update_session_loop_length(1.0).expect("resize to 1/4");
+        let arr = app.state.committed_arrangement().expect("arrangement");
+        assert_eq!(arr.loop_window(), (13.0, 14.0));
+        app.song_transport_stop().expect("stop");
+
+        // 3. Authored song playing unlatched: toggling loop preserves the
+        // authored loop brace both in Session view and in Arrangement view.
+        let mut song_app = app_with_clips();
+        song_app.arr_set_loop_range(2.0, 10.0, Some(false)).expect("set authored brace");
+        song_app.arrangement_view_visible = false;
+        assert!(!song_app.in_session_without_song());
+        song_app.arr_toggle_transport_loop(4.0).expect("enable song loop");
+        let arr = song_app.state.committed_arrangement().expect("arrangement");
+        assert!(arr.loop_enabled);
+        assert_eq!(arr.loop_window(), (2.0, 10.0), "authored song loop brace must not move");
+
+        // Arrangement view also preserves the brace even if latched.
+        song_app.arr_set_loop(false).expect("loop off");
+        song_app.state.latch_song_manual_override([0]);
+        song_app.arrangement_view_visible = true;
+        assert!(!song_app.in_session_without_song());
+        song_app.arr_toggle_transport_loop(4.0).expect("enable arrangement loop");
+        let arr = song_app.state.committed_arrangement().expect("arrangement");
+        assert!(arr.loop_enabled);
+        assert_eq!(arr.loop_window(), (2.0, 10.0));
     }
 
     /// Every new primitive is refused while a transport mode locks song

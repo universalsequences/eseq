@@ -773,6 +773,29 @@ thread_local! {
     /// would otherwise fold a derived value into undo transitions.
     static PATCHER_SELECTED_ASSETS: RefCell<HashMap<u64, String>> =
         RefCell::new(HashMap::new());
+    /// Pending sidebar-triggered `(param <name> ...)` focus requests per
+    /// patcher key. Consumed on the next render pass once the patch graph and
+    /// viewport are known, so selection and pan centering use exact geometry.
+    static PATCHER_PENDING_PARAM_FOCUS: RefCell<HashMap<u64, String>> =
+        RefCell::new(HashMap::new());
+}
+
+pub(super) fn set_pending_param_focus_for_key(key: u64, param_name: Option<String>) {
+    PATCHER_PENDING_PARAM_FOCUS.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        match param_name {
+            Some(name) if !name.is_empty() => {
+                pending.insert(key, name);
+            }
+            _ => {
+                pending.remove(&key);
+            }
+        }
+    });
+}
+
+pub(super) fn take_pending_param_focus_for_key(key: u64) -> Option<String> {
+    PATCHER_PENDING_PARAM_FOCUS.with(|pending| pending.borrow_mut().remove(&key))
 }
 
 pub(super) fn set_selected_asset_for_key(key: u64, reference: Option<String>) {

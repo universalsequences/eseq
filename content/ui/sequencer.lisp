@@ -488,7 +488,12 @@
 
 (def current-param-mode ()
   (let ((t selection.track))
-    (if t (track-param-mode t) 0)))
+    (if t
+      (if t.expanded
+        (track-param-mode t)
+        (let ((locked (pg/locked-mode)))
+          (if (>= locked 0) locked (track-param-mode t))))
+      0)))
 
 ;; Returns a widget stable key for Rust to look up verbatim
 ;; (`current_step_param_number_picker_key`, src/ui/input.rs:762, feeds
@@ -498,7 +503,14 @@
 ;; the value, not just of the def.
 (def current-number-picker-key ()
   (let ((t selection.track))
-    (if t (str "eseq.sequencer/expanded-param-number-picker-" t.tid) "")))
+    (if t
+      (if t.expanded
+        (str "eseq.sequencer/expanded-param-number-picker-" t.tid)
+        (let ((locked (pg/locked-mode)))
+          (if (>= locked 0)
+            (pg/strip-picker-key locked)
+            "")))
+      "")))
 
 (def select-current-param-mode (mode)
   (let ((t selection.track))
@@ -1414,7 +1426,7 @@
                     (h-stack :gap 0.0
                       (each steps |s|
                         (if (>= param-mode 0)
-                          (pg/param-step-cell t s param-mode step-cell-width step-cell-height)
+                          (pg/param-step-cell t s param-mode step-cell-width step-cell-height #'grid-cursor.step)
                           (step-cell t s)))
                       (each (range (len steps) row-width) |col|
                         (box :width step-cell-width :height step-cell-height)))))
@@ -3415,9 +3427,9 @@
         :muted-background-color :buffer-bg
         :border-width 2
         :corner-radius (eseq.seq-core-state/radius 10)
-        :border-color :mixer-strip-border
+        :border-color :transparent ;:mixer-strip-border
         :selected-border-color :mixer-strip-selected-border
-        :muted-border-color :mixer-strip-border
+        :muted-border-color :transparent ;:mixer-strip-border
         :drop-hover-border-color :mixer-strip-selected-border
         :drop-types (eseq.drum-rack-v2/with-reorder-drop-types
                       (eseq.drum-rack-v2/track-kit-drop-types t (sound-drop-types t)))

@@ -37,12 +37,13 @@ pub(crate) struct TextInputState {
     pub(crate) selecting: bool,
 }
 
-/// Bounded per-character cell-width table for one `(font_size, cell_w)`.
+/// Bounded per-character cell-width table for one `(font_size, cell_w, ui_scale)`.
 /// Storing advances per character rather than per full string keeps cache size
 /// O(alphabet) instead of leaking O(N²) string snapshots across keystrokes.
 #[derive(Clone, Debug)]
 struct CharWidthTable {
     cell_w: f32,
+    ui_scale_bits: u32,
     ascii: [f32; 128],
     other: HashMap<char, f32>,
 }
@@ -51,9 +52,15 @@ impl CharWidthTable {
     fn new(cell_w: f32) -> Self {
         Self {
             cell_w,
+            ui_scale_bits: super::ui_px_scale().to_bits(),
             ascii: [f32::NAN; 128],
             other: HashMap::new(),
         }
+    }
+
+    fn matches(&self, cell_w: f32) -> bool {
+        (cell_w <= 0.0 || self.cell_w.to_bits() == cell_w.max(1.0).to_bits())
+            && self.ui_scale_bits == super::ui_px_scale().to_bits()
     }
 
     fn get(&self, ch: char) -> Option<f32> {
@@ -77,6 +84,19 @@ thread_local! {
     static STATES: RefCell<HashMap<u64, TextInputState>> = RefCell::new(HashMap::new());
     /// Per-character cell widths keyed by `font_size.to_bits()`.
     static CHAR_WIDTH_CACHE: RefCell<HashMap<u32, CharWidthTable>> = RefCell::new(HashMap::new());
+    /// Most recent viewport `cell_w` observed during measure or render, used by
+    /// keyboard vertical navigation in `textbox` where `key_event` has no viewport.
+    static LAST_RENDER_CELL_W: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+fn note_render_cell_w(cell_w: f32) {
+    if cell_w.is_finite() && cell_w > 0.0 {
+        LAST_RENDER_CELL_W.with(|c| c.set(cell_w));
+    }
+}
+
+fn last_render_cell_w() -> f32 {
+    LAST_RENDER_CELL_W.with(std::cell::Cell::get)
 }
 
 fn get_state(widget_id: u64) -> TextInputState {
@@ -88,13 +108,14 @@ pub(crate) fn cache_char_widths(text: String, font_size: f32, ctx: &MeasureCtx<'
         return;
     };
     let cell_w = ctx.cell_w.max(1.0);
+    note_render_cell_w(cell_w);
     let font_bits = font_size.to_bits();
     CHAR_WIDTH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let table = cache
             .entry(font_bits)
             .or_insert_with(|| CharWidthTable::new(cell_w));
-        if table.cell_w.to_bits() != cell_w.to_bits() {
+        if !table.matches(cell_w) {
             *table = CharWidthTable::new(cell_w);
         }
         for ch in text.chars() {
@@ -113,7 +134,10 @@ pub(crate) fn text_width_from_char_cache(
 ) -> f32 {
     CHAR_WIDTH_CACHE.with(|c| {
         let cache = c.borrow();
-        let Some(table) = cache.get(&font_size.to_bits()) else {
+        let Some(table) = cache
+            .get(&font_size.to_bits())
+            .filter(|table| table.matches(0.0))
+        else {
             return text.chars().count() as f32 * fallback_char_width_cells;
         };
         text.chars()
@@ -445,12 +469,13 @@ pub(crate) struct WrappedLine {
 }
 
 fn char_widths_for_text(text: &str, font_size: f32, cell_w: f32) -> Vec<f32> {
+    ensure_char_widths_cached_at_render(text, font_size, cell_w);
     let fallback = font_size * TEXTBOX_APPROX_CHAR_WIDTH / cell_w.max(1.0);
     CHAR_WIDTH_CACHE.with(|cache| {
         let cache = cache.borrow();
         let table = cache
             .get(&font_size.to_bits())
-            .filter(|table| cell_w <= 0.0 || table.cell_w.to_bits() == cell_w.max(1.0).to_bits());
+            .filter(|table| table.matches(cell_w));
         text.chars()
             .map(|ch| table.and_then(|t| t.get(ch)).unwrap_or(fallback))
             .collect()
@@ -582,24 +607,25 @@ fn move_cursor_vertically(text: &str, cursor_pos: usize, max_chars: usize, delta
     (target_start + col).min(next_start)
 }
 
-/// Populate CHAR_WIDTH_CACHE for `text` at render time if the measure pass
-/// skipped it. In-place subtree layout reuse can re-render a text-input with a
-/// new value without re-measuring it (its :width-driven size is unchanged), so
-/// the caret/selection metrics cannot rely on measure()-side caching alone.
-/// Only render paths call this — they pass the real viewport cell width, which
-/// keeps cached widths consistent with measure-pass entries.
+/// Populate CHAR_WIDTH_CACHE for `text` at render or pointer hit-test time if
+/// the measure pass skipped it or if `cell_w` / UI zoom scale changed since the
+/// last measurement.
 fn ensure_char_widths_cached_at_render(text: &str, font_size: f32, cell_w: f32) {
-    if text.is_empty() || cell_w <= 0.0 {
+    if cell_w <= 0.0 {
         return;
     }
     let cell_w = cell_w.max(1.0);
+    note_render_cell_w(cell_w);
+    if text.is_empty() {
+        return;
+    }
     let font_bits = font_size.to_bits();
     let needs_measure = CHAR_WIDTH_CACHE.with(|c| {
         let cache = c.borrow();
         let Some(table) = cache.get(&font_bits) else {
             return true;
         };
-        if table.cell_w.to_bits() != cell_w.to_bits() {
+        if !table.matches(cell_w) {
             return true;
         }
         text.chars().any(|ch| table.get(ch).is_none())
@@ -613,7 +639,7 @@ fn ensure_char_widths_cached_at_render(text: &str, font_size: f32, cell_w: f32) 
             let table = cache
                 .entry(font_bits)
                 .or_insert_with(|| CharWidthTable::new(cell_w));
-            if table.cell_w.to_bits() != cell_w.to_bits() {
+            if !table.matches(cell_w) {
                 *table = CharWidthTable::new(cell_w);
             }
             for ch in text.chars() {
@@ -639,7 +665,7 @@ pub(crate) fn cursor_x_from_char_cache(
         let cache = c.borrow();
         let Some(table) = cache
             .get(&font_size.to_bits())
-            .filter(|table| cell_w <= 0.0 || table.cell_w.to_bits() == cell_w.max(1.0).to_bits())
+            .filter(|table| table.matches(cell_w))
         else {
             return cursor_pos as f32 * fallback;
         };
@@ -663,7 +689,7 @@ fn text_range_width_from_char_cache(
         let cache = c.borrow();
         let Some(table) = cache
             .get(&font_size.to_bits())
-            .filter(|table| cell_w <= 0.0 || table.cell_w.to_bits() == cell_w.max(1.0).to_bits())
+            .filter(|table| table.matches(cell_w))
         else {
             return end.saturating_sub(start) as f32 * fallback;
         };
@@ -681,10 +707,14 @@ pub(crate) fn closest_char_index_for_x(
     target_x: f32,
     cell_w: f32,
 ) -> usize {
+    ensure_char_widths_cached_at_render(text, font_size, cell_w);
     let fallback = (font_size * 0.55 / cell_w.max(1.0)).max(0.25);
     CHAR_WIDTH_CACHE.with(|cache| {
         let cache = cache.borrow();
-        let Some(table) = cache.get(&font_size.to_bits()) else {
+        let Some(table) = cache
+            .get(&font_size.to_bits())
+            .filter(|table| table.matches(cell_w))
+        else {
             return (target_x / fallback).round().max(0.0) as usize;
         };
         let mut x = 0.0f32;
@@ -701,7 +731,6 @@ pub(crate) fn closest_char_index_for_x(
     })
 }
 
-#[cfg(target_os = "macos")]
 fn closest_char_index_in_range_for_x(
     text: &str,
     font_size: f32,
@@ -710,11 +739,15 @@ fn closest_char_index_in_range_for_x(
     target_x: f32,
     cell_w: f32,
 ) -> usize {
+    ensure_char_widths_cached_at_render(text, font_size, cell_w);
     let fallback = (font_size * TEXTBOX_APPROX_CHAR_WIDTH / cell_w.max(1.0)).max(0.25);
     CHAR_WIDTH_CACHE.with(|cache| {
         let cache = cache.borrow();
-        let Some(table) = cache.get(&font_size.to_bits()) else {
-            return start + (target_x / fallback).round().max(0.0) as usize;
+        let Some(table) = cache
+            .get(&font_size.to_bits())
+            .filter(|table| table.matches(cell_w))
+        else {
+            return (start + (target_x / fallback).round().max(0.0) as usize).min(end);
         };
         let mut x = 0.0f32;
         for (offset, ch) in text
@@ -746,21 +779,10 @@ fn closest_char_index_for_text_input(
         0.0
     };
     let target_x = local_col - node.rect.col - TEXT_PADDING_H - icon_width;
-    #[cfg(target_os = "macos")]
-    {
-        closest_char_index_for_x(&text, font_size, target_x.max(0.0), cell_w)
-            .min(text.chars().count())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        // Clamp exactly as the measured branch does: an unclamped column lands
-        // past the end of a short (or empty) value and the caret then indexes
-        // outside the string.
-        ((target_x.max(0.0) / 0.6).round() as usize).min(text.chars().count())
-    }
+    closest_char_index_for_x(&text, font_size, target_x.max(0.0), cell_w)
+        .min(text.chars().count())
 }
 
-#[cfg(target_os = "macos")]
 fn closest_char_index_for_textbox(
     node: &LayoutNode,
     local_col: f32,
@@ -937,7 +959,7 @@ widget (e.g. an icon label) is drawn as a leading icon. Colours: :text-color, \
             return MouseEventOutcome::Consume;
         }
         let font_size = get_f32_prop(&node.props, "font-size", DEFAULT_FONT_SIZE);
-        let cursor_pos = closest_char_index_for_text_input(node, local_col, font_size, 10.0);
+        let cursor_pos = closest_char_index_for_text_input(node, local_col, font_size, cell_w);
         match mouse_kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let mut state = get_state(node.widget_id);
@@ -1174,6 +1196,7 @@ widget (e.g. an icon label) is drawn as a leading icon. Colours: :text-color, \
         } else {
             (text.clone(), text_color)
         };
+        ensure_char_widths_cached_at_render(&display_text, font_size, viewport.cell_w);
 
         if !text.is_empty()
             && let Some((sel_start, sel_end)) = selection_range(&state)
@@ -1334,27 +1357,14 @@ when unconstrained). Example: \
         _drag_start: Option<(f32, f32)>,
         _gesture: Option<&Value>,
         _modifiers: KeyModifiers,
-        _cell_w: f32,
+        cell_w: f32,
         _cell_h: f32,
     ) -> MouseEventOutcome {
         let local_row = super::scroll::event_content_row(local_row);
         let font_size = get_f32_prop(&node.props, "font-size", DEFAULT_FONT_SIZE);
-        #[cfg(target_os = "macos")]
         let cursor_pos =
-            closest_char_index_for_textbox(node, local_col, local_row, font_size, 10.0)
+            closest_char_index_for_textbox(node, local_col, local_row, font_size, cell_w)
                 .min(get_text(&node.props).chars().count());
-        #[cfg(not(target_os = "macos"))]
-        let cursor_pos = {
-            let text = get_text(&node.props);
-            let max_chars = max_line_chars(node.rect.width, font_size, 10.0, TEXT_PADDING_H);
-            let row = ((local_row - node.rect.row - TEXT_PADDING_V) / TEXTBOX_LINE_HEIGHT)
-                .floor()
-                .max(0.0) as usize;
-            let col = ((local_col - node.rect.col - TEXT_PADDING_H) / 0.6)
-                .round()
-                .max(0.0) as usize;
-            (row * max_chars + col).min(text.chars().count())
-        };
         match mouse_kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let mut state = get_state(node.widget_id);
@@ -1388,7 +1398,47 @@ when unconstrained). Example: \
 
     fn key_event(&self, node: &LayoutNode, key: WidgetKeyEvent) -> Option<WidgetEvent> {
         let font_size = get_f32_prop(&node.props, "font-size", DEFAULT_FONT_SIZE);
-        let max_chars = max_line_chars(node.rect.width, font_size, 10.0, TEXT_PADDING_H);
+        let cell_w = last_render_cell_w();
+        if matches!(key.code, KeyCode::Up | KeyCode::Down) && cell_w > 0.0 {
+            let text = get_text(&node.props);
+            let mut state = get_state(node.widget_id);
+            let delta = if key.code == KeyCode::Up { -1 } else { 1 };
+            let content_width = (node.rect.width - TEXT_PADDING_H * 2.0).max(1.0);
+            let lines = wrap_text_to_measured_lines(&text, content_width, font_size, cell_w);
+            if !lines.is_empty() {
+                let char_count = text.chars().count();
+                let cur_pos = state.cursor_pos.min(char_count);
+                let cur_line = measured_cursor_line(&lines, cur_pos);
+                let target_line =
+                    (cur_line as isize + delta).clamp(0, lines.len() as isize - 1) as usize;
+                let target_x = text_range_width_from_char_cache(
+                    &text,
+                    font_size,
+                    lines[cur_line].start,
+                    cur_pos,
+                    cell_w,
+                );
+                let line = &lines[target_line];
+                state.cursor_pos = closest_char_index_in_range_for_x(
+                    &text,
+                    font_size,
+                    line.start,
+                    line.end,
+                    target_x,
+                    cell_w,
+                )
+                .min(char_count);
+                clear_selection(&mut state);
+                set_state(node.widget_id, state);
+                return Some(WidgetEvent::Custom(Value::Nil));
+            }
+        }
+        let max_chars = max_line_chars(
+            node.rect.width,
+            font_size,
+            if cell_w > 0.0 { cell_w } else { 10.0 },
+            TEXT_PADDING_H,
+        );
         text_entry_key_event(node, key, true, Some(max_chars))
     }
 
@@ -1880,5 +1930,169 @@ mod tests {
             layout_gen_before,
             "caret move must not invalidate layout or cross-tile scenes"
         );
+    }
+
+    #[test]
+    fn textbox_and_text_input_clicks_use_live_cell_width_and_scale_after_zoom_change() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct ZoomableMeasurer {
+            scale_bits: Arc<AtomicU32>,
+        }
+        impl crate::layout::TextMeasurer for ZoomableMeasurer {
+            fn measure_text_px(&self, text: &str, font_size: f32) -> f32 {
+                text.chars()
+                    .map(|ch| self.char_advance_px(ch, font_size))
+                    .sum()
+            }
+            fn char_advance_face_px(
+                &self,
+                ch: char,
+                font_size: f32,
+                _face: crate::ui::glyph_atlas::TextFace,
+            ) -> f32 {
+                let scale = f32::from_bits(self.scale_bits.load(Ordering::Relaxed));
+                let factor = match ch {
+                    'i' | 'l' | ' ' => 0.30,
+                    'm' | 'w' => 0.95,
+                    _ => 0.55,
+                };
+                font_size * factor * scale
+            }
+            fn line_height_px(&self, font_size: f32) -> f32 {
+                let scale = f32::from_bits(self.scale_bits.load(Ordering::Relaxed));
+                font_size * scale
+            }
+        }
+
+        let scale_bits = Arc::new(AtomicU32::new(3.0f32.to_bits()));
+        crate::widget_render::set_ui_scale_factor(3.0);
+        crate::widget_render::set_render_text_measurer(std::rc::Rc::new(ZoomableMeasurer {
+            scale_bits: Arc::clone(&scale_bits),
+        }));
+
+        // Populate cache at initial "saved zoom" (1.5x on 2x Retina -> scale=3.0, cell_w=24.0).
+        let font_size = 12.0;
+        let text = "iiiiii mmmmmm iiiiii mmmmmm";
+        let initial_cell_w = 24.0;
+        ensure_char_widths_cached_at_render(text, font_size, initial_cell_w);
+
+        // Simulate changing zoom (e.g. down to 1.0x -> scale=2.0, cell_w=16.0) without
+        // having re-measured the widget first, then clicking on both lines of a wrapped
+        // textbox and inside a single-line text-input.
+        let new_scale = 2.0f32;
+        let new_cell_w = 16.0f32;
+        scale_bits.store(new_scale.to_bits(), Ordering::Relaxed);
+        crate::widget_render::set_ui_scale_factor(new_scale);
+
+        let textbox = LayoutNode {
+            widget_id: 0x5445_5854_0010,
+            stable_widget_id: None,
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: None,
+            widget_type: "textbox".to_string(),
+            rect: Rect { row: 2.0, col: 4.0, width: 14.0, height: 4.0 },
+            props: HashMap::from([
+                ("value".to_string(), Value::String(text.to_string())),
+                ("font-size".to_string(), Value::Number(font_size as f64)),
+            ]),
+            children: Vec::new(),
+            focusable: true,
+            animation: Default::default(),
+        };
+        let content_width = textbox.rect.width - TEXT_PADDING_H * 2.0;
+        let wrapped = wrap_text_to_measured_lines(text, content_width, font_size, new_cell_w);
+        assert!(wrapped.len() >= 2, "expected wrapped lines at width {content_width}: {wrapped:?}");
+
+        // Click near the end of line 0 and in the middle of line 1 using exact rendered X.
+        for (line_idx, line) in wrapped.iter().enumerate() {
+            let line_len = line.end - line.start;
+            let target_offset = line_len.saturating_sub(2);
+            let target_char = line.start + target_offset;
+            let x_cells = text_range_width_from_char_cache(
+                text,
+                font_size,
+                line.start,
+                target_char,
+                new_cell_w,
+            );
+            let click_col = textbox.rect.col + TEXT_PADDING_H + x_cells + 0.01;
+            let click_row = textbox.rect.row + TEXT_PADDING_V + (line_idx as f32 + 0.5) * TEXTBOX_LINE_HEIGHT;
+            TEXTBOX_WIDGET.mouse_event(
+                &textbox,
+                MouseEventKind::Down(MouseButton::Left),
+                click_col,
+                click_row,
+                None,
+                None,
+                KeyModifiers::NONE,
+                new_cell_w,
+                32.0,
+            );
+            assert_eq!(
+                get_state(textbox.widget_id).cursor_pos,
+                target_char,
+                "textbox click on line {line_idx} must land on exact rendered char {target_char}"
+            );
+        }
+
+        // Now change scale again WITHOUT calling any render/measure helper first, and click
+        // an unfocused text-input where a stale cache from the prior scale is still sitting
+        // in CHAR_WIDTH_CACHE.
+        let zoom2_scale = 3.6f32;
+        let zoom2_cell_w = 29.0f32;
+        scale_bits.store(zoom2_scale.to_bits(), Ordering::Relaxed);
+        crate::widget_render::set_ui_scale_factor(zoom2_scale);
+
+        let input_text = "illicit mammoth";
+        let input = LayoutNode {
+            widget_id: 0x5445_5854_0011,
+            stable_widget_id: None,
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: None,
+            widget_type: "text-input".to_string(),
+            rect: Rect { row: 0.0, col: 1.0, width: 30.0, height: 1.5 },
+            props: HashMap::from([
+                ("value".to_string(), Value::String(input_text.to_string())),
+                ("font-size".to_string(), Value::Number(font_size as f64)),
+            ]),
+            children: Vec::new(),
+            focusable: true,
+            animation: Default::default(),
+        };
+        let target_char = 10usize;
+        let expected_x: f32 = input_text
+            .chars()
+            .take(target_char)
+            .map(|ch| {
+                let factor = match ch {
+                    'i' | 'l' | ' ' => 0.30,
+                    'm' | 'w' => 0.95,
+                    _ => 0.55,
+                };
+                font_size * factor * zoom2_scale / zoom2_cell_w
+            })
+            .sum();
+        TEXT_INPUT_WIDGET.mouse_event(
+            &input,
+            MouseEventKind::Down(MouseButton::Left),
+            input.rect.col + TEXT_PADDING_H + expected_x + 0.01,
+            input.rect.row + 0.5,
+            None,
+            None,
+            KeyModifiers::NONE,
+            zoom2_cell_w,
+            58.0,
+        );
+        assert_eq!(
+            get_state(input.widget_id).cursor_pos,
+            target_char,
+            "text-input click after zoom change must land on exact char {target_char}"
+        );
+
+        crate::widget_render::set_ui_scale_factor(crate::widget_render::UI_DESIGN_REFERENCE_SCALE);
     }
 }

@@ -566,9 +566,8 @@ pub enum NumberPickerEditOutcome {
 
 thread_local! {
     static STATES: RefCell<HashMap<u64, NumberPickerEditState>> = RefCell::new(HashMap::new());
-    /// Per-character cell widths for digits, '.', '-' at a given font size.
-    /// Key: font_size_bits → HashMap<char, cell_width>.
-    static CHAR_WIDTHS: RefCell<HashMap<u32, HashMap<char, f32>>> =
+    /// Per-character cell widths for digits, '.', '-' at a given `(font_size, cell_w, ui_scale)`.
+    static CHAR_WIDTHS: RefCell<HashMap<(u32, u32, u32), HashMap<char, f32>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -804,7 +803,28 @@ pub fn handle_number_picker_edit_key_for_widget(
 
 /// Compute text X offset in cells by summing cached per-character widths.
 fn cursor_x_from_cache(text: &str, cursor_pos: usize, font_size: f32, cell_w: f32) -> f32 {
-    let key = font_size.to_bits();
+    let cell_w = cell_w.max(1.0);
+    let key = (
+        font_size.to_bits(),
+        cell_w.to_bits(),
+        super::ui_px_scale().to_bits(),
+    );
+    let has_key = CHAR_WIDTHS.with(|cw| cw.borrow().contains_key(&key));
+    if !has_key {
+        super::with_render_text_measurer(|measurer| {
+            let mut widths = HashMap::new();
+            for ch in "0123456789.- %abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".chars() {
+                widths.insert(ch, measurer.char_advance_px(ch, font_size) / cell_w);
+            }
+            CHAR_WIDTHS.with(|cw| {
+                let mut cache = cw.borrow_mut();
+                if cache.len() > 64 {
+                    cache.clear();
+                }
+                cache.insert(key, widths);
+            });
+        });
+    }
     CHAR_WIDTHS.with(|cw| {
         let cache = cw.borrow();
         if let Some(widths) = cache.get(&key) {
@@ -985,16 +1005,24 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
             let font_size = get_prop_num(node, "font-size")
                 .map(f64_to_f32)
                 .unwrap_or(ctx.inherited_font_size);
-            let key = font_size.to_bits();
+            let cell_w = ctx.cell_w.max(1.0);
+            let key = (
+                font_size.to_bits(),
+                cell_w.to_bits(),
+                super::ui_px_scale().to_bits(),
+            );
             CHAR_WIDTHS.with(|cw| {
                 let mut cache = cw.borrow_mut();
                 if !cache.contains_key(&key) {
+                    if cache.len() > 64 {
+                        cache.clear();
+                    }
                     let mut widths = HashMap::new();
                     for ch in
                         "0123456789.- %abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".chars()
                     {
-                        let px = measurer.measure_text_px(&ch.to_string(), font_size);
-                        widths.insert(ch, px / ctx.cell_w);
+                        let px = measurer.char_advance_px(ch, font_size);
+                        widths.insert(ch, px / cell_w);
                     }
                     cache.insert(key, widths);
                 }

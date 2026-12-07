@@ -361,7 +361,7 @@
       :dropdown-border                      '(1.0 1.0 1.0 0.11)  ; hairline around a dropdown trigger
       :dropdown-badge-border                '(1.0 1.0 1.0 0.16)
       :sampler-control-bg                   '(0.016 0.048 0.096)  ; follows :instrument-control-bg
-      :sampler-grid                         '(0.301 0.518 0.791)  ; follows :dim
+      :sampler-grid                         '(0.076 0.147 0.237 1.0)  ; follows :dim
       :mod-panel-bg                         '(0.016 0.048 0.096)  ; follows :black
       :modal-bg                             '(0.041 0.073 0.114)  ; follows :dropdown-menu-bg
       :filterbank-heading                   '(0.304 0.612 0.991 1.000)  ; follows :filterbank-control-on

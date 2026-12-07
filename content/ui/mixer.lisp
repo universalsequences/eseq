@@ -1780,9 +1780,37 @@
         )
       (box :height 0.98 :width :fill))))
 
+;; Height of a mixer strip's bottom color band in design pixels: spans the
+;; 0.88-cell label row plus its bottom padding so the icon and name sit
+;; centered in the band with a clean horizontal split below the mod ports.
+(def mixer-strip-footer-height 36)
+
+;; Bottom color band for a mixer strip (tracks, groups, and buses), clipped by
+;; `box_widget.rs` (`box_mask`) to the strip's own inner rounded-rect so it
+;; meets the border and corners flush at any corner-radius or strip height.
+;; Above the split line it is transparent, leaving the strip's themed
+;; background untouched.
+(defwidget mixer-strip-footer
+  :width 1 :height 1
+  :state (footer-audible footer-selected
+          footer-r footer-g footer-b
+          footer-muted-r footer-muted-g footer-muted-b
+          band-h)
+  :shader
+  (let ((band-top (- height (* band-h design-px)))
+        (aa (max (* 0.5 (fwidth y)) 0.0005))
+        (band (smoothstep (- band-top aa) (+ band-top aa) y))
+        (colour (if (> footer-selected 0.5)
+                  :fx-panel-header-selected-bg
+                  (if (> footer-audible 0.5)
+                    (rgba footer-r footer-g footer-b 1.0)
+                    (rgba footer-muted-r footer-muted-g footer-muted-b 1.0)))))
+    (mix (rgba 0 0 0 0) colour band)))
+
 ;; A track's strip frame, `width` by `height`: lit while the track is in
-;; the selection, in the silenced look while it is not heard. `props` are
-;; more props (a list), `body` the content.
+;; the selection, in the silenced look while it is not heard, with the bottom
+;; band colored in the track's color (dimmed while silent, or the delete
+;; target color while armed). `props` are more props (a list), `body` the content.
 (def track-frame (t width height border radius props &rest body)
   (apply box
     (append
@@ -1792,6 +1820,12 @@
             :background-color :mixer-strip-muted-bg
             :selected-background-color :mixer-strip-selected-bg
             :muted-background-color :mixer-strip-bg
+            :background "mixer-strip-footer"
+            :footer-audible #'t.audible
+            :footer-selected #'t.delete-target
+            :footer (track-rgba t false 1.0)
+            :footer-muted (track-rgba t true 1.0)
+            :band-h mixer-strip-footer-height
             :border-width border
             :corner-radius (eseq.seq-core-state/radius radius)
             :border-color :mixer-strip-border
@@ -2289,22 +2323,18 @@
         :color :dim
         :muted-color :black
         :active #'t.delete-target
-        :active-color :white)
+        :active-color :black)
       bare-text)))
 
-;; The label box: the track color, dimmed while silent, the delete target's
-;; color while it is one.
+;; The label hit box sits transparently over the strip frame's colored bottom
+;; band (`mixer-strip-footer`), owning clicks, double-clicks and drag gestures.
 (def track-label-box (t key width &rest body)
   (apply box
     (append
       (list :key key
             :width width :height 0.88
             :padding 0
-            :selected #'t.delete-target
-            :muted #'t.audible
-            :background-color (track-rgba t true 1.0)
-            :muted-background-color (track-rgba t false 1.0)
-            :selected-background-color :fx-panel-header-selected-bg
+            :background-color :transparent
             :on-click (lambda (event) (track-click event t select-track-delete-target))
             :on-double-click (lambda (event) (open-fx-for-track t)))
       body)))
@@ -2321,7 +2351,6 @@
 ;; Renames rebuild the label; mute/solo and selection only repaint bindings.
 (def strip-label (t)
   (track-label-box t (str "track-label-" t.index) :fill
-    :corner-radius (eseq.seq-core-state/radius 30)
     :drag-type "track-badge"
     :drag-payload (dict :track t.index)
     (if (= strip-rename.track t)
@@ -2435,6 +2464,12 @@
     :background-color :mixer-strip-bg
     :selected-background-color :mixer-strip-selected-bg
     :muted-background-color :mixer-strip-muted-bg
+    :background "mixer-strip-footer"
+    :footer-audible 1
+    :footer-selected 0
+    :footer :mixer-label-bg
+    :footer-muted :mixer-label-bg
+    :band-h mixer-strip-footer-height
     :border-width 2
     :corner-radius (eseq.seq-core-state/radius 16)
     :border-color :mixer-strip-border
@@ -2472,8 +2507,10 @@
       (button (bus-label b)
         :part "mixer/bus-name" :bus b
         :width :fill :height 0.88 :padding 0 :font-size 10
-        :background-color :mixer-label-bg
+        :background-color :transparent
         :border-color :transparent
+        :highlight-color :transparent
+        :shadow-color :transparent
         :color :fg
         :on-click (lambda (event) (select-bus b))
         :on-double-click (lambda (event) (show-fx-for-bus b))))))
@@ -2615,13 +2652,10 @@
       (show-clips (and (if mx (mx-clips? mx) (not (compact?))) (has-clips? g))))
     (box :key (str "group-bus-strip-" bus-idx)
       :width 10.2 :height (strip-height-in mx (group-bus-strip-height))
-      :corner-radius (eseq.seq-core-state/radius 12)
-      :padding 0.1
-      :background-color :mixer-strip-bg
+      :padding 0
+      :background-color :transparent
       ;; A click anywhere off its controls selects the group and shows its
       ;; devices (its bus FX), like its badge's double-click.
-      :selected (eseq.seq-core-state/group-selected-ref g)
-      :selected-background-color :mixer-strip-selected-bg
       :on-click (lambda (event) (eseq.sequencer/show-fx-for-group g))
       :drop-hover-border-color :mixer-strip-selected-border
       :drop-types (if b
@@ -2660,18 +2694,17 @@
               (bus-meter-control b true mx)))
           (box :width :fill :flex 1 :shrink 1 :min-height 3.2))
         (if b (bus-mod-port-row b) (box :height 0.68))
-        (box :corner-radius (eseq.seq-core-state/radius 34) :background-color g.color :width 9.5 :padding 0.1
+        (box :width :fill :height 0.88 :padding 0
+          :background-color :transparent
           :key (str "group-badge-" g.gid)
           ;; Drag a top-level group's badge to move its block (eseq-ssd6).
           :drag-type (eseq.drum-rack-v2/group-drag-type g)
           :drag-payload (dict :gid g.gid)
-          :selected #'g.delete-target
-          :selected-background-color :fx-panel-header-selected-bg
           :on-click (lambda (event) (select-group-delete-target g))
           :on-double-click (lambda (event) (eseq.sequencer/show-fx-for-group g))
           :on-right-click (lambda (event) (open-strip-menu event nil g))
           (h-stack :gap 0.2 :align :center
-            (box :width 0.05)
+            (box :width 0.15)
             (box :background "disclosure-button"
               :width 1.4 :height 0.7
               :collapsed g.collapsed
@@ -2770,13 +2803,19 @@
   (let ((c g.color))
     (box
       :height :fill
-      :corner-radius (eseq.seq-core-state/radius 16)
+      :corner-radius (eseq.seq-core-state/radius 8)
       :padding 0.22
       ;; Selection is a bound state, not a computed color (eseq-4jv): the
       ;; selected look keeps a constant border width so it never relayouts.
       :selected (eseq.seq-core-state/group-selected-ref g)
       :background-color :mixer-strip-bg
       :selected-background-color :mixer-strip-selected-bg
+      :background "mixer-strip-footer"
+      :footer-audible 1
+      :footer-selected #'g.delete-target
+      :footer c
+      :footer-muted c
+      :band-h mixer-strip-footer-height
       :border-width 2
       :border-color :mixer-strip-border
       :selected-border-color :mixer-strip-selected-border
@@ -2804,18 +2843,9 @@
               (each (eseq.drum-rack-v2/bank-racks g viewed) |child|
                 (subtree :key (str "mixer-v2-group-" child.gid)
                   (group-container child viewed mx))))
-            ;; A line in the group's color under its strips, at the
-            ;; container's bottom: what marks them as the group's, the
-            ;; container staying neutral. Inset from the sides, with a
-            ;; little room above and below it; it sits in the room the header slot
-            ;; leaves under the shorter member strips, so nothing grows.
-            (box :width :fill :height 0.3 :v-align :center :bg :transparent
-              (h-stack :width :fill :gap 0 :align :center
-                (box :width 0.8 :height 0.12)
-                (box :debug-name "mixer-group-line"
-                  :flex 1 :height 0.12 :corner-radius 2
-                  :background-color (color-rgba c 0.85))
-                (box :width 0.8 :height 0.12)))))))))
+            ;; Breathing room between member strips and the container's
+            ;; colored floor bar (`mixer-group-footer`).
+            (box :width :fill :height 0.16 :bg :transparent)))))))
 
 (def render-item (item &optional (mx nil))
   (let ((g (get item :group))

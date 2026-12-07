@@ -326,7 +326,9 @@
 ;; which lights a row, re-runs only the rows' highlight boxes (gvr-row),
 ;; which reuse these. `jakis` (gvr-jakis) and the route menu `menu`
 ;; (gvr-route-menu over them) are built once per panel and passed down.
-(def gvr-row-controls (self n jakis menu)
+;; When `compact` is true, only the key columns (node, route, pad, grp,
+;; delay, transpose) render so the table sits comfortably beside both matrices.
+(def gvr-row-controls (self n jakis menu compact)
   (subtree :key (str "graph-variable-reset-row-controls-" n.index)
     (h-stack :gap 0.4 :align :center
       (gvr-route-bar n)
@@ -338,30 +340,34 @@
       (gvr-pick-sized (str "graph-variable-reset-group-" n.index)
         (nth gvr-group-options n.group) gvr-group-options gvr-group-width
         (lambda (v) (set! n.group (index-of gvr-group-options v))))
-      (gvr-toggle-sized (str "graph-variable-reset-seed-route-" n.index) gvr-seed-control-width
-        #'n.seed-route
-        (lambda (on) (set! n.seed-route on)))
-      (gvr-toggle-sized (str "graph-variable-reset-reset-seed-" n.index) gvr-seed-control-width
-        (> n.seed-on-reset 0)
-        (lambda (on) (set! n.seed-on-reset (if on 1 0))))
+      (unless compact
+        (gvr-toggle-sized (str "graph-variable-reset-seed-route-" n.index) gvr-seed-control-width
+          #'n.seed-route
+          (lambda (on) (set! n.seed-route on))))
+      (unless compact
+        (gvr-toggle-sized (str "graph-variable-reset-reset-seed-" n.index) gvr-seed-control-width
+          (> n.seed-on-reset 0)
+          (lambda (on) (set! n.seed-on-reset (if on 1 0)))))
       (gvr-num-or-target self n "delay" (str "graph-variable-reset-delay-" n.index)
         #'n.delay 0 16 1 0
         (lambda (v) (set! n.delay v)))
       (gvr-param-or-target self n "transpose" "transpose" -48 48 1 0)
-      (gvr-switch n "transpose-reset")
-      (gvr-param-or-target self n "velocity" "vel-decay" 0 2 0.01 2)
-      (gvr-switch n "vel-reset")
-      (gvr-param n "dampening" 0 1 0.01 2)
-      (gvr-param n "recovery" 0 1 0.01 2)
-      (gvr-pick (str "graph-variable-reset-resolution-" n.index) n.resolution res-options
-        (lambda (v) (set! n.resolution v)))
-      (gvr-pick (str "graph-variable-reset-quantize-" n.index) n.quantize graph-quantize-options
-        (lambda (v) (set! n.quantize v)))
-      (gvr-expand-button self n)
-      (gvr-sounding n))))
+      (unless compact (gvr-switch n "transpose-reset"))
+      (unless compact (gvr-param-or-target self n "velocity" "vel-decay" 0 2 0.01 2))
+      (unless compact (gvr-switch n "vel-reset"))
+      (unless compact (gvr-param n "dampening" 0 1 0.01 2))
+      (unless compact (gvr-param n "recovery" 0 1 0.01 2))
+      (unless compact
+        (gvr-pick (str "graph-variable-reset-resolution-" n.index) n.resolution res-options
+          (lambda (v) (set! n.resolution v))))
+      (unless compact
+        (gvr-pick (str "graph-variable-reset-quantize-" n.index) n.quantize graph-quantize-options
+          (lambda (v) (set! n.quantize v))))
+      (unless compact (gvr-expand-button self n))
+      (unless compact (gvr-sounding n)))))
 
 ;; Node n's row, lit while its weight column is pressed.
-(def gvr-row (self n jakis menu)
+(def gvr-row (self n jakis menu compact)
   (subtree :key (str "graph-variable-reset-row-" n.index)
     (box
       :key (str "graph-variable-reset-row-" n.index)
@@ -371,7 +377,7 @@
       :background-color :transparent
       :selected-background-color :mixer-strip-selected-bg
       :corner-radius 4
-      (gvr-row-controls self n jakis menu))))
+      (gvr-row-controls self n jakis menu compact))))
 
 ;; What the node is sounding right now: one chip per open gate, so overlapping
 ;; notes on a poly route all show, each as opaque as its velocity. Its own
@@ -400,26 +406,27 @@
 (def gvr-header-label (text width)
   (label text :width width :height 1.0 :font-size 8 :h-align :center :color :dim :bg :transparent))
 
-(def gvr-header ()
+(def gvr-header (compact)
   (h-stack :gap 0.4 :align :center
     (label "" :width gvr-route-bar-width :height 1.0 :font-size 1 :bg :transparent)
     (gvr-header-label "node" gvr-node-width)
     (gvr-header-label "route" gvr-route-control-width)
     (gvr-header-label "pad" gvr-route-pads-width)
     (gvr-header-label "grp" gvr-group-width)
-    (gvr-header-label "seed rt" gvr-seed-control-width)
-    (gvr-header-label "rst seed" gvr-seed-control-width)
+    (unless compact (gvr-header-label "seed rt" gvr-seed-control-width))
+    (unless compact (gvr-header-label "rst seed" gvr-seed-control-width))
     (gvr-header-label "delay" gvr-control-width)
     (gvr-header-label "transpose" gvr-control-width)
-    (gvr-header-label "trn reset" gvr-control-width)
-    (gvr-header-label "velocity" gvr-control-width)
-    (gvr-header-label "vel reset" gvr-control-width)
-    (gvr-header-label "dampen" gvr-control-width)
-    (gvr-header-label "recover" gvr-control-width)
-    (gvr-header-label "delay resolution" gvr-route-control-width)
-    (gvr-header-label "quantization" gvr-route-control-width)
-    (gvr-header-label "proc" gvr-expand-width)
-    (label "playing" :width gvr-sounding-width :height 1.0 :font-size 8 :h-align :left :color :dim :bg :transparent)))
+    (unless compact (gvr-header-label "trn reset" gvr-control-width))
+    (unless compact (gvr-header-label "velocity" gvr-control-width))
+    (unless compact (gvr-header-label "vel reset" gvr-control-width))
+    (unless compact (gvr-header-label "dampen" gvr-control-width))
+    (unless compact (gvr-header-label "recover" gvr-control-width))
+    (unless compact (gvr-header-label "delay resolution" gvr-route-control-width))
+    (unless compact (gvr-header-label "quantization" gvr-route-control-width))
+    (unless compact (gvr-header-label "proc" gvr-expand-width))
+    (unless compact
+      (label "playing" :width gvr-sounding-width :height 1.0 :font-size 8 :h-align :left :color :dim :bg :transparent))))
 
 
 ;; ── Expanded neuron editor ─────────────────────────────────────────────────
@@ -857,8 +864,8 @@
             :background-color :transparent :border-color :dim :color :dim
             :on-click (lambda (event) (gvr-expand-node self (min (- count 1) (+ n.index 1))))))
         (v-stack :gap gvr-row-gap
-          (gvr-header)
-          (gvr-row self n jakis menu))
+          (gvr-header false)
+          (gvr-row self n jakis menu false))
         ;; The strips read every weight: a subtree of their own, so a cell
         ;; drag re-runs them and not the patch below.
         (subtree :key "graph-variable-reset-edge-strips"
@@ -973,7 +980,8 @@
 (def gvr-graph-panel (self g)
   (let ((active-count (len g.nodes))
       (expanded self.expanded-node)
-      (editing (when (>= expanded 0) (nth g.nodes expanded))))
+      (editing (when (>= expanded 0) (nth g.nodes expanded)))
+      (compact self.compact))
     (box
       :padding 0.85
       :gap 0.6
@@ -1004,6 +1012,17 @@
               (gvr-global-param g active-count "graph-variable-reset-global-transpose" "global-transpose" -48 48 1 0))
             (gvr-config "dur x"
               (gvr-global-param g active-count "graph-variable-reset-dur-factor" "dur-factor" 0 8 0.25 2))
+            (unless editing
+              (button "compact"
+                :key "graph-variable-reset-compact-toggle"
+                :debug-name "graph-variable-reset-compact-toggle"
+                :width 6.4 :height 1.0 :font-size 8.2 :corner-radius 4
+                :active (if compact 1 0)
+                :background-color :bg
+                :active-background-color (rgba 0.18 0.42 0.92 0.32)
+                :color :dim
+                :active-color :foreground
+                :on-click (lambda (event) (set! self.compact (not self.compact)))))
             (gvr-owner-rack-badge g)))
 
         (h-stack
@@ -1012,13 +1031,15 @@
             (if editing
               (gvr-expanded-editor self g editing jakis menu)
               (box
+                :key "graph-variable-reset-table"
+                :debug-name "graph-variable-reset-table"
                 :padding gvr-row-panel-padding
                 :border-color :mixer-strip-border
                 :background-color :mixer-strip-bg :corner-radius 16
                 (v-stack :gap 0.5
                   (v-stack :gap gvr-row-gap
-                    (gvr-header)
-                    (each g.nodes |n| (gvr-row self n jakis menu)))))))
+                    (gvr-header compact)
+                    (each g.nodes |n| (gvr-row self n jakis menu compact)))))))
           
           (gvr-column-matrix "graph-variable-reset-trigger-matrix" active-count 1 1 (lambda () g.triggers))
           (gvr-column-matrix "graph-variable-reset-energy-matrix" active-count 2 4 (lambda () g.energy))
@@ -1163,7 +1184,8 @@
       :params ((weight :float -1 1 :default 0.0)
         (dampening :float 0 1 :default 0))))
   :state ((expanded-node -1) (selected-neuron -1)
-          (map-slot -1) (map-port "") (piano-depth 0.6))
+          (map-slot -1) (map-port "") (piano-depth 0.6)
+          (compact false))
   :view gvr-panel
   :icon "gvr-tab-icon"
   :icon-fill '(0.56 0.36 0.96)

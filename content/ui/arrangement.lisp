@@ -572,7 +572,7 @@
 ;; Fixed width for the composed seqv-track-header column so every lane's time
 ;; axis starts at the same x; the scene lane leads with a spacer of the same
 ;; width (spec 4.2: the per-track sidebar role is played by the header).
-(def header-width 34.0)
+(def header-width 36.0)
 
 ;; Back to Arrangement above the tracks' per-track return buttons (the
 ;; header's right edge, Ableton's place for it): lit while any track does

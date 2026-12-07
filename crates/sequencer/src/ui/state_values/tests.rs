@@ -2238,7 +2238,21 @@ use panel_kinds_seed::*;
                         .collect::<Vec<_>>(),
                     _ => Vec::new(),
                 };
-                build_instrument_tree_value(query, &project_engines, "")
+                let lisp_epoch = match (args.get(4), args.get(5)) {
+                    (Some(Value::Number(lib)), Some(Value::Number(rev))) => {
+                        Some((*lib as u64, *rev as u64))
+                    }
+                    (Some(Value::Number(lib)), _) => Some((*lib as u64, 0)),
+                    _ => None,
+                };
+                build_instrument_tree_value_for_epoch(
+                    query,
+                    &project_engines,
+                    "",
+                    &std::collections::BTreeSet::new(),
+                    false,
+                    lisp_epoch,
+                )
             });
         // selected-bus and seq-has-selected-bus? used to be stubbed flat here;
         // browser.lisp now imports eseq.seq-core-state, whose compile-time
@@ -3562,15 +3576,16 @@ use panel_kinds_seed::*;
             .eval_str("(setopt eseq.seq-layout/views-rail true)")
             .expect("views rail");
         let width = 28.0_f32;
-        let states: [(&str, Vec<(&str, Value)>, &str); 4] = [
+        let states: [(&str, Vec<(&str, Value)>, &str); 7] = [
             (
                 "a draft",
                 vec![
                     ("mode", Value::String("new-instrument".into())),
                     ("buffer", Value::String("*instrument-patcher:new-instrument*".into())),
                     ("dirty", Value::Bool(true)),
+                    ("error", Value::String(String::new())),
                 ],
-                "macros",
+                "patch",
             ),
             (
                 "a long saved name",
@@ -3578,8 +3593,17 @@ use panel_kinds_seed::*;
                     ("mode", Value::String("edit-instrument".into())),
                     ("title", Value::String("a very long instrument name that cannot fit".into())),
                     ("dirty", Value::Bool(true)),
+                    ("error", Value::String(String::new())),
                 ],
-                "macros",
+                "patch",
+            ),
+            (
+                "a macro view without error",
+                vec![
+                    ("open-macro", Value::String("bow-contact".into())),
+                    ("error", Value::String(String::new())),
+                ],
+                "patch",
             ),
             (
                 "a macro view with an error",
@@ -3587,10 +3611,13 @@ use panel_kinds_seed::*;
                     ("open-macro", Value::String("heat-pitch-envelope-with-a-long-name".into())),
                     ("error", Value::String("unbound symbol: something-quite-long-that-must-wrap".into())),
                 ],
-                "macros",
+                "patch",
             ),
-            ("the settings tab", vec![("open-macro", Value::String(String::new()))], "settings"),
+            ("the params tab", vec![("open-macro", Value::String(String::new())), ("error", Value::String(String::new()))], "params"),
+            ("the library tab", vec![("open-macro", Value::String(String::new())), ("error", Value::String(String::new()))], "library"),
+            ("the settings tab", vec![("open-macro", Value::String(String::new())), ("error", Value::String(String::new()))], "settings"),
         ];
+        let mut root_search_row: Option<f32> = None;
         for (what, fields, tab) in states {
             for (field, value) in fields {
                 set_kind_field(&mut editor, "editor", field, value);
@@ -3630,11 +3657,22 @@ use panel_kinds_seed::*;
             let mut widest = (0.0_f32, String::new());
             widest_layout_node(&layout, &mut widest);
             // The header is a line or two, whatever it says: the search field
-            // stays at the top (a wrapping error once took the whole height).
-            let search = find_layout_node_by_text(&layout, "Search macros...")
-                .or_else(|| find_layout_node_by_text(&layout, "Search assets..."));
+            // stays at the top (a wrapping error once took the whole height),
+            // and root vs error-free macro views must keep the exact same
+            // search row so entering a macro causes zero vertical layout shift.
+            let search = find_layout_node_by_widget_type(&layout, "text-input");
             if let Some(search) = search {
                 assert!(search.rect.row < 8.0, "{what}: the search field sits at row {}", search.rect.row);
+                if what == "a draft" {
+                    root_search_row = Some(search.rect.row);
+                } else if what == "a macro view without error" {
+                    let expected = root_search_row.expect("root search row recorded");
+                    assert!(
+                        (search.rect.row - expected).abs() < 0.001,
+                        "entering a macro shifted the search row from {expected} to {}",
+                        search.rect.row
+                    );
+                }
             }
             assert!(
                 widest.0 <= width + 0.01,
@@ -18981,6 +19019,337 @@ use panel_kinds_seed::*;
         assert!(!toggle.props.contains_key("on-double-click"));
     }
 
+    /// In step-param-grid mode (e.g. Transpose), plain mouse-down on a step
+    /// immediately focuses it and hides the pointer so dialing starts with no
+    /// hold-to-select delay; double-click toggles an active step off; Shift
+    /// and Cmd drags still bulk-select across steps without hiding the pointer.
+    #[test]
+    fn metal_seq_step_param_grid_mouse_down_focuses_hides_dials_double_click_and_bulk_selects() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        set_full_grid_track_count(&mut editor, 2, 16);
+
+        let active_steps = Arc::new(Mutex::new(std::collections::HashSet::<(usize, usize)>::from([
+            (0, 1),
+            (0, 2),
+            (0, 3),
+        ])));
+        let selected_steps = Arc::new(Mutex::new(std::collections::HashSet::<usize>::new()));
+        let param_writes = Arc::new(Mutex::new(Vec::<(usize, usize, String, f64)>::new()));
+
+        {
+            let active = Arc::clone(&active_steps);
+            editor
+                .runtime_mut()
+                .register_native("seq-track-step-active?", move |args, _ctx| {
+                    let (Some(Value::Number(t)), Some(Value::Number(s))) =
+                        (args.first(), args.get(1))
+                    else {
+                        return Ok(Value::Bool(false));
+                    };
+                    Ok(Value::Bool(
+                        active.lock().unwrap().contains(&(*t as usize, *s as usize)),
+                    ))
+                });
+        }
+        {
+            let active = Arc::clone(&active_steps);
+            editor
+                .runtime_mut()
+                .register_native("seq-set-track-step", move |args, _ctx| {
+                    let (Some(Value::Number(t)), Some(Value::Number(s)), Some(Value::Bool(on))) =
+                        (args.first(), args.get(1), args.get(2))
+                    else {
+                        return Ok(Value::Nil);
+                    };
+                    let mut guard = active.lock().unwrap();
+                    if *on {
+                        guard.insert((*t as usize, *s as usize));
+                    } else {
+                        guard.remove(&(*t as usize, *s as usize));
+                    }
+                    Ok(Value::Bool(*on))
+                });
+        }
+        {
+            let active = Arc::clone(&active_steps);
+            editor
+                .runtime_mut()
+                .register_native("seq-toggle-step", move |args, _ctx| {
+                    let Some(Value::Number(s)) = args.first() else {
+                        return Ok(Value::Nil);
+                    };
+                    let mut guard = active.lock().unwrap();
+                    let key = (0usize, *s as usize);
+                    let next = !guard.remove(&key);
+                    if next {
+                        guard.insert(key);
+                    }
+                    Ok(Value::Bool(next))
+                });
+        }
+        {
+            let sel = Arc::clone(&selected_steps);
+            editor
+                .runtime_mut()
+                .register_native("seq-has-selection?", move |_args, _ctx| {
+                    Ok(Value::Bool(!sel.lock().unwrap().is_empty()))
+                });
+        }
+        {
+            let sel = Arc::clone(&selected_steps);
+            editor
+                .runtime_mut()
+                .register_native("seq-clear-selection", move |_args, _ctx| {
+                    sel.lock().unwrap().clear();
+                    Ok(Value::Nil)
+                });
+        }
+        {
+            let sel = Arc::clone(&selected_steps);
+            editor
+                .runtime_mut()
+                .register_native("seq-step-selected?", move |args, _ctx| {
+                    let Some(Value::Number(s)) = args.first() else {
+                        return Ok(Value::Bool(false));
+                    };
+                    Ok(Value::Bool(sel.lock().unwrap().contains(&(*s as usize))))
+                });
+        }
+        {
+            let sel = Arc::clone(&selected_steps);
+            editor
+                .runtime_mut()
+                .register_native("seq-select-step", move |args, _ctx| {
+                    let Some(Value::Number(s)) = args.first() else {
+                        return Ok(Value::Bool(false));
+                    };
+                    let mut guard = sel.lock().unwrap();
+                    let s = *s as usize;
+                    let added = guard.insert(s);
+                    if !added {
+                        guard.remove(&s);
+                    }
+                    Ok(Value::Bool(added))
+                });
+        }
+        {
+            let sel = Arc::clone(&selected_steps);
+            editor
+                .runtime_mut()
+                .register_native("seq-select-step-range", move |args, _ctx| {
+                    let (Some(Value::Number(a)), Some(Value::Number(b))) =
+                        (args.first(), args.get(1))
+                    else {
+                        return Ok(Value::Nil);
+                    };
+                    let (lo, hi) = ((*a as usize).min(*b as usize), (*a as usize).max(*b as usize));
+                    let mut guard = sel.lock().unwrap();
+                    guard.clear();
+                    for step in lo..=hi {
+                        guard.insert(step);
+                    }
+                    Ok(Value::Number((hi - lo + 1) as f64))
+                });
+        }
+        {
+            let writes = Arc::clone(&param_writes);
+            editor
+                .runtime_mut()
+                .register_native("seq-set-track-step-param", move |args, _ctx| {
+                    let (
+                        Some(Value::Number(t)),
+                        Some(Value::Number(s)),
+                        Some(Value::Keyword(p)),
+                        Some(Value::Number(v)),
+                    ) = (args.first(), args.get(1), args.get(2), args.get(3))
+                    else {
+                        return Ok(Value::Nil);
+                    };
+                    writes.lock().unwrap().push((*t as usize, *s as usize, p.clone(), *v));
+                    Ok(Value::Bool(true))
+                });
+        }
+
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        assert!(editor.switch_active_tile_to_buffer_named("*sequencer*"));
+        editor
+            .runtime_mut()
+            .eval_str("(eseq.step-param-grid/toggle-mode! 3)")
+            .expect("lock transpose mode");
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 90);
+        let tile = frame
+            .tiles
+            .iter()
+            .find(|t| t.frame.buffer_name == "*sequencer*")
+            .expect("sequencer tile");
+        let layout = tile.frame.widget_layout.as_deref().expect("sequencer layout");
+
+        // Verify the focus cursor overlay node exists with finite nonzero geometry
+        // and reactive cursor binding.
+        let cursor_node = find_layout_node_by_stable_key_suffix(layout, "/param-step-cursor-0-1")
+            .expect("param-step-cursor overlay");
+        assert_finite_nonzero_rect(cursor_node, "param-step-cursor");
+        assert_eq!(
+            cursor_node.props.get("background"),
+            Some(&Value::String("seqv-param-step-cursor".to_string()))
+        );
+        assert!(
+            matches!(cursor_node.props.get("cursor"), Some(Value::ReactiveRef { field, .. }) if field == "step"),
+            "param-step-cursor binds grid-cursor.step: {:?}",
+            cursor_node.props.get("cursor")
+        );
+
+        let cell_center = |step: usize| -> (f32, f32) {
+            let suffix = format!("/param-step-0-{step}");
+            let cell = find_layout_node_by_stable_key_suffix(layout, &suffix)
+                .unwrap_or_else(|| panic!("missing {suffix}"));
+            (
+                tile.rect.col + cell.rect.col + cell.rect.width * 0.5
+                    - tile.frame.widget_layout_scroll_left,
+                tile.rect.row + tile.header_rows + cell.rect.row + cell.rect.height * 0.5
+                    - tile.frame.widget_scroll_top,
+            )
+        };
+        let send = |editor: &mut eseqlisp::Editor,
+                    kind: crossterm::event::MouseEventKind,
+                    pos: (f32, f32),
+                    modifiers: crossterm::event::KeyModifiers| {
+            editor.handle_tiled_mouse_precise(
+                crossterm::event::MouseEvent {
+                    kind,
+                    column: pos.0 as u16,
+                    row: pos.1 as u16,
+                    modifiers,
+                },
+                pos.0,
+                pos.1,
+                0,
+            );
+            editor.refresh_runtime_side_effects();
+        };
+
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+        let s1 = cell_center(1);
+        let s3 = cell_center(3);
+        let s4 = cell_center(4);
+
+        // 1. Plain mouse-down on active step 1 immediately focuses it and hides the pointer.
+        assert!(!editor.hidden_drag_gesture_active());
+        send(&mut editor, MouseEventKind::Down(MouseButton::Left), s1, KeyModifiers::NONE);
+        assert!(
+            editor.hidden_drag_gesture_active(),
+            "mouse-down on a param step must immediately hide the pointer"
+        );
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(let ((c eseq.sequencer/grid-cursor)) c.step)")
+                .unwrap(),
+            Some(Value::Number(1.0)),
+            "mouse-down must immediately focus step 1"
+        );
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(eseq.sequencer/current-param-mode)")
+                .unwrap(),
+            Some(Value::Number(3.0)),
+            "current-param-mode must reflect locked transpose mode for soft typing"
+        );
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(eseq.sequencer/current-number-picker-key)")
+                .unwrap(),
+            Some(Value::String(
+                "eseq.effects.track-panels/strip-param-transpose".to_string()
+            )),
+            "current-number-picker-key must point to the strip transpose picker"
+        );
+
+        // Vertical drag immediately dials transpose (1 row up = +3 semitones) with no threshold.
+        send(
+            &mut editor,
+            MouseEventKind::Drag(MouseButton::Left),
+            (s1.0, s1.1 - 1.0),
+            KeyModifiers::NONE,
+        );
+        assert_eq!(
+            param_writes.lock().unwrap().last().cloned(),
+            Some((0, 1, "transpose".to_string(), 3.0)),
+            "vertical drag should immediately write transpose"
+        );
+        send(
+            &mut editor,
+            MouseEventKind::Up(MouseButton::Left),
+            (s1.0, s1.1 - 1.0),
+            KeyModifiers::NONE,
+        );
+        assert!(!editor.hidden_drag_gesture_active(), "mouse-up restores pointer");
+
+        // 2. Double-clicking active step 2 toggles it off without arming a hidden drag.
+        let s2 = cell_center(2);
+        send(&mut editor, MouseEventKind::Down(MouseButton::Left), s2, KeyModifiers::NONE);
+        send(&mut editor, MouseEventKind::Up(MouseButton::Left), s2, KeyModifiers::NONE);
+        assert!(active_steps.lock().unwrap().contains(&(0, 2)));
+        send(&mut editor, MouseEventKind::Down(MouseButton::Left), s2, KeyModifiers::NONE);
+        assert!(
+            !active_steps.lock().unwrap().contains(&(0, 2)),
+            "double-clicking an active param step must toggle it off"
+        );
+        assert!(!editor.hidden_drag_gesture_active());
+        send(&mut editor, MouseEventKind::Up(MouseButton::Left), s2, KeyModifiers::NONE);
+
+        // 3. Plain mouse-down on inactive step 4 turns it on, focuses it, and hides pointer.
+        assert!(!active_steps.lock().unwrap().contains(&(0, 4)));
+        send(&mut editor, MouseEventKind::Down(MouseButton::Left), s4, KeyModifiers::NONE);
+        assert!(active_steps.lock().unwrap().contains(&(0, 4)));
+        assert!(editor.hidden_drag_gesture_active());
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(let ((c eseq.sequencer/grid-cursor)) c.step)")
+                .unwrap(),
+            Some(Value::Number(4.0))
+        );
+        send(&mut editor, MouseEventKind::Up(MouseButton::Left), s4, KeyModifiers::NONE);
+
+        // 4. Shift-drag bulk-selects range 1..=3 without hiding the pointer.
+        send(&mut editor, MouseEventKind::Down(MouseButton::Left), s1, KeyModifiers::SHIFT);
+        assert!(
+            !editor.hidden_drag_gesture_active(),
+            "Shift-press must not hide the pointer"
+        );
+        send(&mut editor, MouseEventKind::Drag(MouseButton::Left), s3, KeyModifiers::SHIFT);
+        send(&mut editor, MouseEventKind::Up(MouseButton::Left), s3, KeyModifiers::SHIFT);
+        assert_eq!(
+            *selected_steps.lock().unwrap(),
+            std::collections::HashSet::from([1, 2, 3]),
+            "Shift-drag must bulk-select steps 1..=3"
+        );
+
+        // 5. Cmd-drag (SUPER / additive-selection) bulk-selects without hiding the pointer.
+        let s5 = cell_center(5);
+        let s7 = cell_center(7);
+        selected_steps.lock().unwrap().clear();
+        send(&mut editor, MouseEventKind::Down(MouseButton::Left), s5, KeyModifiers::SUPER);
+        assert!(
+            !editor.hidden_drag_gesture_active(),
+            "Cmd-press must not hide the pointer"
+        );
+        send(&mut editor, MouseEventKind::Drag(MouseButton::Left), s7, KeyModifiers::SUPER);
+        send(&mut editor, MouseEventKind::Up(MouseButton::Left), s7, KeyModifiers::SUPER);
+        assert!(
+            selected_steps.lock().unwrap().contains(&5)
+                && selected_steps.lock().unwrap().contains(&7),
+            "Cmd-drag must add dragged steps to selection: {:?}",
+            selected_steps.lock().unwrap()
+        );
+    }
+
     /// The step params sit in *step-strip*, the footer of the *sequencer*
     /// tile: inside its rect, at its bottom, and not a tile of the layout.
     #[test]
@@ -21070,12 +21439,16 @@ use panel_kinds_seed::*;
     fn scan_patch_macro_source_collects_calls_and_imports() {
         let scan = crate::edit_sessions::scan_patch_macro_source(
             "(use-defmacro dcblock)\n\
+             (use-defmacro heat-drive)\n\
              (defmacro comb (x) (dcblock (* x 0.5)))\n\
              (defmacro reverb (in) (+ (comb in) (comb (* in 2))))\n\
+             (param cutoff @group filter @default 800 @min 20 @max 20000 @unit hz @mod true)\n\
+             (def drive_p (param drive @group filter @default 0.5 @min 0 @max 1))\n\
+             (param gain @default 0.8 @min 0 @max 1)\n\
              (def input (in 1))\n\
-             (out (reverb input) 1)",
+             (out (heat-drive (reverb input) drive_p) 1)",
         );
-        assert_eq!(scan.imports, vec!["dcblock".to_string()]);
+        assert_eq!(scan.imports, vec!["dcblock".to_string(), "heat-drive".to_string()]);
         let names: Vec<&str> = scan
             .locals
             .iter()
@@ -21097,39 +21470,77 @@ use panel_kinds_seed::*;
             1,
             "calls should be deduped"
         );
+        assert!(
+            scan.root_calls.contains(&"heat-drive".to_string())
+                && scan.root_calls.contains(&"reverb".to_string()),
+            "root_calls should include top-level macro calls: {:?}",
+            scan.root_calls
+        );
+        let param_summary: Vec<(&str, &str, &str, bool)> = scan
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.group.as_str(), p.detail.as_str(), p.modulatable))
+            .collect();
+        assert_eq!(
+            param_summary,
+            vec![
+                ("cutoff", "filter", "20..20000 hz", true),
+                ("drive", "filter", "0..1", false),
+                ("gain", "", "0..1", false),
+            ]
+        );
     }
 
     #[test]
     fn metal_seq_patch_macros_sidebar_nests_call_structure() {
         let mut editor = full_grid_editor_for_scroll_tests();
-        let named = |name: &str, calls: &[&str], used| crate::presented::EditorMacro {
+        let named = |name: &str, calls: &[&str], used, used_at_root| crate::presented::EditorMacro {
             name: name.to_string(),
             calls: calls.iter().map(|call| call.to_string()).collect(),
             used,
+            used_at_root,
             ..Default::default()
         };
         present_editor_sidebar_kinds(&mut editor, |sidebar| {
             sidebar.patch_macros = vec![
-                named("reverb", &["comb"], false),
-                named("comb", &["dcblock"], false),
+                named("reverb", &["comb"], false, true),
+                named("comb", &["dcblock"], false, false),
             ];
-            sidebar.library_macros = vec![named("dcblock", &[], true)];
+            sidebar.library_macros = vec![
+                named("dcblock", &[], true, false),
+                named("heat-drive", &[], true, true),
+            ];
         });
 
-        // In Patch shows only the root (reverb); comb is nested beneath it,
-        // and the library macro dcblock nests beneath comb.
+        // Default tab is "patch": shows local roots (reverb -> comb -> dcblock)
+        // plus library macros called directly at root (heat-drive), with no
+        // root patch wrapper node.
         assert_eq!(
             editor
                 .runtime_mut()
-                .eval_str("(get (nth (eseq.patch-macros/patch-macros-items) 1) :name)")
+                .eval_str("(let ((m eseq.patch-macros/macro-sidebar)) m.tab)")
                 .unwrap(),
-            Some(Value::String("reverb".to_string())),
-            "reverb should be the only In Patch root"
+            Some(Value::String("patch".to_string()))
         );
         assert_eq!(
             editor
                 .runtime_mut()
-                .eval_str("(get (nth (get (nth (eseq.patch-macros/patch-macros-items) 1) :children) 0) :name)")
+                .eval_str("(len (eseq.patch-macros/patch-tab-items))")
+                .unwrap(),
+            Some(Value::Number(2.0)),
+            "reverb and root-called heat-drive should be top-level items in Patch tab"
+        );
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(get (nth (eseq.patch-macros/patch-tab-items) 0) :name)")
+                .unwrap(),
+            Some(Value::String("reverb".to_string())),
+        );
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(get (nth (get (nth (eseq.patch-macros/patch-tab-items) 0) :children) 0) :name)")
                 .unwrap(),
             Some(Value::String("comb".to_string())),
         );
@@ -21137,62 +21548,170 @@ use panel_kinds_seed::*;
             editor
                 .runtime_mut()
                 .eval_str(
-                    "(get (nth (get (nth (get (nth (eseq.patch-macros/patch-macros-items) 1) :children) 0) :children) 0) :name)"
+                    "(get (nth (get (nth (get (nth (eseq.patch-macros/patch-tab-items) 0) :children) 0) :children) 0) :name)"
                 )
                 .unwrap(),
             Some(Value::String("dcblock".to_string())),
         );
-        // Used library macros get the distinct icon.
         assert_eq!(
             editor
                 .runtime_mut()
-                .eval_str("(get (nth (eseq.patch-macros/patch-macros-items) 3) :icon)")
+                .eval_str("(get (nth (eseq.patch-macros/patch-tab-items) 1) :name)")
                 .unwrap(),
-            Some(Value::Keyword("sliders".to_string())),
-            "library section row for a used macro should use the :sliders icon"
+            Some(Value::String("heat-drive".to_string())),
+        );
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(get (nth (eseq.patch-macros/patch-tab-items) 1) :detail)")
+                .unwrap(),
+            Some(Value::String("lib".to_string())),
         );
     }
 
     #[test]
     fn metal_seq_patch_macros_sidebar_items_and_filtering() {
         let mut editor = full_grid_editor_for_scroll_tests();
-        let named = |name: &str| crate::presented::EditorMacro {
-            name: name.to_string(),
-            ..Default::default()
-        };
         present_editor_sidebar_kinds(&mut editor, |sidebar| {
-            sidebar.patch_macros = vec![named("wobble")];
-            sidebar.library_macros = vec![named("gain2"), named("simposc")];
+            sidebar.patch_macros = vec![crate::presented::EditorMacro {
+                name: "wobble".to_string(),
+                ..Default::default()
+            }];
+            sidebar.library_macros = vec![
+                crate::presented::EditorMacro {
+                    name: "gain2".to_string(),
+                    tags: vec!["utility".to_string(), "gain".to_string()],
+                    summary: "Stereo gain stage".to_string(),
+                    used: true,
+                    ..Default::default()
+                },
+                crate::presented::EditorMacro {
+                    name: "bow-contact".to_string(),
+                    tags: vec!["modal".to_string(), "physical".to_string()],
+                    summary: "Modalys bow friction".to_string(),
+                    ..Default::default()
+                },
+            ];
+            sidebar.params = vec![
+                crate::presented::EditorParam {
+                    name: "cutoff".to_string(),
+                    group: "filter".to_string(),
+                    detail: "20..20000 hz".to_string(),
+                    ..Default::default()
+                },
+                crate::presented::EditorParam {
+                    name: "res".to_string(),
+                    group: "filter".to_string(),
+                    detail: "0..1".to_string(),
+                    ..Default::default()
+                },
+                crate::presented::EditorParam {
+                    name: "level".to_string(),
+                    group: String::new(),
+                    detail: "0..1".to_string(),
+                    ..Default::default()
+                },
+            ];
         });
 
+        // Library tab carries :tags pills and :status-icon :check on used macros.
         assert_eq!(
             editor
                 .runtime_mut()
-                .eval_str("(len (eseq.patch-macros/patch-macros-items))")
+                .eval_str("(len (eseq.patch-macros/library-tab-items))")
                 .unwrap(),
-            Some(Value::Number(5.0)),
-            "two section headers plus three macro rows"
+            Some(Value::Number(2.0)),
+        );
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(get (nth (eseq.patch-macros/library-tab-items) 0) :status-icon)")
+                .unwrap(),
+            Some(Value::Keyword("check".to_string())),
+        );
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(len (get (nth (eseq.patch-macros/library-tab-items) 1) :tags))")
+                .unwrap(),
+            Some(Value::Number(2.0)),
         );
 
+        // Tag filter narrows Library items to matching tag.
         editor
             .runtime_mut()
-            .eval_str(r#"(let ((s eseq.patch-macros/macro-sidebar)) (set! s.filter "GAIN"))"#)
+            .eval_str(r#"(let ((s eseq.patch-macros/macro-sidebar)) (set! s.tag-filter "modal"))"#)
+            .expect("set tag filter");
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(len (eseq.patch-macros/library-tab-items))")
+                .unwrap(),
+            Some(Value::Number(1.0)),
+        );
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(get (nth (eseq.patch-macros/library-tab-items) 0) :name)")
+                .unwrap(),
+            Some(Value::String("bow-contact".to_string())),
+        );
+
+        // Clearing tag filter and searching case-insensitively matches name/tag/summary.
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(let ((s eseq.patch-macros/macro-sidebar)) (set! s.tag-filter "") (set! s.filter "GAIN"))"#,
+            )
             .expect("set filter");
         assert_eq!(
             editor
                 .runtime_mut()
-                .eval_str("(len (eseq.patch-macros/patch-macros-items))")
+                .eval_str("(len (eseq.patch-macros/library-tab-items))")
                 .unwrap(),
-            Some(Value::Number(2.0)),
-            "case-insensitive filter should keep only the Library header and gain2"
+            Some(Value::Number(1.0)),
         );
         assert_eq!(
             editor
                 .runtime_mut()
-                .eval_str("(get (nth (eseq.patch-macros/patch-macros-items) 1) :name)")
+                .eval_str("(get (nth (eseq.patch-macros/library-tab-items) 0) :name)")
                 .unwrap(),
             Some(Value::String("gain2".to_string())),
-            "macro rows should carry the drag payload name"
+        );
+
+        // Parameters tab groups by @group with an Ungrouped folder for ungrouped params.
+        editor
+            .runtime_mut()
+            .eval_str(r#"(let ((s eseq.patch-macros/macro-sidebar)) (set! s.filter ""))"#)
+            .expect("clear filter");
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(len (eseq.patch-macros/params-tab-items))")
+                .unwrap(),
+            Some(Value::Number(2.0)),
+            "filter group + Ungrouped group"
+        );
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(get (nth (eseq.patch-macros/params-tab-items) 0) :label)")
+                .unwrap(),
+            Some(Value::String("filter".to_string())),
+        );
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(len (get (nth (eseq.patch-macros/params-tab-items) 0) :children))")
+                .unwrap(),
+            Some(Value::Number(2.0)),
+        );
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(get (nth (eseq.patch-macros/params-tab-items) 1) :label)")
+                .unwrap(),
+            Some(Value::String("Ungrouped".to_string())),
         );
     }
 
@@ -21212,31 +21731,50 @@ use panel_kinds_seed::*;
                 tier: "Factory".to_string(),
                 source_path: "/factory/wavetables/basic-shapes.json".to_string(),
             }];
+            sidebar.selected_asset = Some(crate::presented::AssetInfo {
+                reference: "wavetables/basic-shapes.json".to_string(),
+                metadata: Some(eseqlisp::editor::AssetMetadata {
+                    kind: Some("wavetable".to_string()),
+                    shape: vec![4, 256],
+                    wave_count: 4,
+                    set_count: 1,
+                    wave_names: Some(vec!["sine".to_string(), "saw".to_string()]),
+                    ..Default::default()
+                }),
+            });
         });
 
         assert_eq!(
             editor
                 .runtime_mut()
-                .eval_str("(get (nth (eseq.patch-macros/patch-macros-items) 0) :label)")
+                .eval_str("(get (nth (eseq.patch-macros/assets-tab-items) 0) :label)")
                 .unwrap(),
-            Some(Value::String("Assets".to_string()))
+            Some(Value::String("wavetables".to_string()))
         );
         assert_eq!(
             editor
                 .runtime_mut()
-                .eval_str("(get (nth (eseq.patch-macros/patch-macros-items) 1) :detail)")
+                .eval_str("(get (nth (get (nth (eseq.patch-macros/assets-tab-items) 0) :children) 0) :label)")
+                .unwrap(),
+            Some(Value::String("basic-shapes".to_string()))
+        );
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(get (nth (get (nth (eseq.patch-macros/assets-tab-items) 0) :children) 0) :detail)")
                 .unwrap(),
             Some(Value::String("Factory".to_string()))
         );
         assert_eq!(
             editor
                 .runtime_mut()
-                .eval_str("(get (nth (eseq.patch-macros/patch-macros-items) 1) :drag-type)")
+                .eval_str("(get (nth (get (nth (eseq.patch-macros/assets-tab-items) 0) :children) 0) :drag-type)")
                 .unwrap(),
             Some(Value::String("dgen-asset".to_string()))
         );
 
-        // Assets are listed under the sidebar's Assets tab.
+        // Assets tab renders both the asset list and the text asset-inspector
+        // when an asset is selected.
         editor
             .runtime_mut()
             .eval_str(r#"(let ((m eseq.patch-macros/macro-sidebar)) (set! m.tab "assets"))"#)
@@ -21252,6 +21790,10 @@ use panel_kinds_seed::*;
         assert!(
             value_contains_string(widget_tree, "wavetables/basic-shapes.json"),
             "published asset must be present in the rendered sidebar tree"
+        );
+        assert!(
+            value_contains_string(widget_tree, "wavetable  4 x 256"),
+            "asset inspector should show text metadata for the selected asset"
         );
         let layout = eseqlisp::layout::LayoutEngine::new(32, 24, 1.0)
             .layout(widget_tree)
@@ -34004,6 +34546,301 @@ use panel_kinds_seed::*;
     }
 
     #[test]
+    fn metal_seq_fx_add_menu_button_and_popover_insert_effects() {
+        let src = read_ui_source("effects.lisp").expect("read fx lisp");
+        let mut editor = eseqlisp::Editor::new(Runtime::new(), eseqlisp::EditorConfig::default());
+        let panel_seed = PanelSeed {
+            instrument_panel: test_list(vec![Value::Map(test_instrument_map())]),
+            effects: test_list(vec![]),
+            midi_effects: test_list(vec![]),
+            bus_effects: test_list(vec![test_list(vec![])]),
+        };
+        seed_values(vec![]);
+        let host_commands: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let host_commands_ref = host_commands.clone();
+        editor
+            .runtime_mut()
+            .register_native("host-command", move |args, _ctx| {
+                let name = match args.first() {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let payload = args.get(1).cloned().unwrap_or(Value::Nil);
+                host_commands_ref.lock().unwrap().push((name, payload));
+                Ok(Value::Bool(true))
+            });
+        editor
+            .runtime_mut()
+            .register_native("seq-audio-effect-tree", |args, _ctx| {
+                let query = match args.first() {
+                    Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+                    _ => String::new(),
+                };
+                let make = |label: &str, kind: &str| {
+                    let mut m = HashMap::new();
+                    m.insert("label".to_string(), Rc::new(RefCell::new(Value::String(label.to_string()))));
+                    m.insert("name".to_string(), Rc::new(RefCell::new(Value::String(label.to_string()))));
+                    m.insert("kind".to_string(), Rc::new(RefCell::new(Value::String(kind.to_string()))));
+                    Value::Map(m)
+                };
+                let mut rows = Vec::new();
+                if query.is_empty() {
+                    rows.push(make("Built-in", "header"));
+                }
+                for name in ["Chorus", "Reverb"] {
+                    if query.is_empty() || name.to_ascii_lowercase().contains(&query) {
+                        rows.push(make(name, "builtin-audio-effect"));
+                    }
+                }
+                if query.is_empty() {
+                    rows.push(make("Factory", "header"));
+                }
+                if query.is_empty() || "beads".contains(&query) {
+                    rows.push(make("Beads", "custom-audio-effect"));
+                }
+                Ok(test_list(rows))
+            });
+        editor
+            .runtime_mut()
+            .register_native("seq-midi-effect-tree", |args, _ctx| {
+                let query = match args.first() {
+                    Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+                    _ => String::new(),
+                };
+                let mut rows = Vec::new();
+                if query.is_empty() || "arp".contains(&query) {
+                    let mut m = HashMap::new();
+                    m.insert("label".to_string(), Rc::new(RefCell::new(Value::String("arp".to_string()))));
+                    m.insert("name".to_string(), Rc::new(RefCell::new(Value::String("arp".to_string()))));
+                    m.insert("kind".to_string(), Rc::new(RefCell::new(Value::String("midi-effect".to_string()))));
+                    rows.push(Value::Map(m));
+                }
+                Ok(test_list(rows))
+            });
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"
+                (def eseq.seq-core-state/selected-bus-name () "Mix")
+                (def seq-has-selection? () false)
+                (def eseq.browser/clear-editor-name! () nil)
+                (defmacro eseq.materials/slider-material () `(material :color (rgba 0.15 0.15 0.88 1.0)))
+                (def custom-instrument-synth-ui (inst) false)
+                (def custom-midi-fx-ui (fx) false)
+                (def custom-audio-fx-ui (fx) false)
+                (defstate eseq.seq-core-state/selected-bus -1)
+                "#,
+            )
+            .expect("install fx test helpers");
+        register_test_delete_target_natives(&mut editor, 1);
+        editor.runtime_mut().eval_str(&src).expect("load fx lisp");
+        seed_panel_kinds(&mut editor, &panel_seed);
+        editor.refresh_runtime_side_effects();
+
+        let fx_id = editor
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == "*fx*")
+            .expect("*fx* buffer")
+            .id;
+        editor.set_active_buffer(fx_id);
+        editor.set_layout_viewport(120, 36);
+
+        let closed_layout = editor.widget_layout().expect("closed fx layout");
+        let add_btn = find_layout_node_by_debug_name(&closed_layout, "fx-add-track-button")
+            .expect("tall + button beside track drop zone");
+        let drop_zone = find_layout_node_by_debug_name(&closed_layout, "fx-track-drop-placeholder-panel")
+            .expect("track drop zone");
+        assert!(
+            add_btn.rect.width > 1.0 && add_btn.rect.height > 8.0,
+            "tall + button must have finite nonzero geometry: {:?}",
+            add_btn.rect
+        );
+        assert!(
+            add_btn.rect.col + add_btn.rect.width <= drop_zone.rect.col + 0.01,
+            "tall + button should sit to the left of the drop zone: add={:?} drop={:?}",
+            add_btn.rect,
+            drop_zone.rect
+        );
+        assert!(
+            find_layout_node_by_debug_name(&closed_layout, "fx-picker-search").is_none(),
+            "popover body must not lay out while closed"
+        );
+
+        // Open the track FX popover and verify its controls have finite nonzero rects.
+        editor
+            .runtime_mut()
+            .eval_str(r#"(eseq.effects.add-fx-menu/open-for! (dict :chain "track" :track 0 :bus -1 :rack-slot -1) (dict :col 40 :row 2 :x 0 :y 0))"#)
+            .expect("open track fx popover");
+        editor.refresh_runtime_side_effects();
+        let open_layout = editor.widget_layout().expect("open fx popover layout");
+        for name in ["fx-picker-search", "fx-picker-filters", "fx-picker-tree"] {
+            let node = find_layout_node_by_debug_name(&open_layout, name)
+                .unwrap_or_else(|| panic!("expected {name} inside open popover"));
+            assert!(
+                node.rect.width.is_finite()
+                    && node.rect.height.is_finite()
+                    && node.rect.width > 0.0
+                    && node.rect.height > 0.0,
+                "{name} must have finite nonzero geometry, got {:?}",
+                node.rect
+            );
+        }
+
+        // Insert a builtin audio effect on track 0 -> closes popover and records recent.
+        editor
+            .runtime_mut()
+            .eval_str(r#"(eseq.effects.add-fx-menu/insert-item! (dict :kind "builtin-audio-effect" :name "Reverb" :label "Reverb"))"#)
+            .expect("insert builtin audio fx");
+        editor.refresh_runtime_side_effects();
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(let ((p eseq.effects.add-fx-menu/fx-picker)) p.open)")
+                .expect("read open after insert"),
+            Some(Value::Bool(false))
+        );
+
+        // Insert a MIDI FX on track 0, a custom audio FX on bus 0, and a builtin on rack slot 2.
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"
+                (eseq.effects.add-fx-menu/open-for! (dict :chain "track" :track 0 :bus -1 :rack-slot -1))
+                (eseq.effects.add-fx-menu/insert-item! (dict :kind "midi-effect" :name "arp" :label "arp"))
+                (eseq.effects.add-fx-menu/open-for! (dict :chain "bus" :track -1 :bus 0 :rack-slot -1))
+                (eseq.effects.add-fx-menu/insert-item! (dict :kind "custom-audio-effect" :name "Beads" :label "Beads"))
+                (eseq.effects.add-fx-menu/open-for! (dict :chain "rack" :track 0 :bus -1 :rack-slot 2))
+                (eseq.effects.add-fx-menu/insert-item! (dict :kind "builtin-audio-effect" :name "Chorus" :label "Chorus"))
+                "#,
+            )
+            .expect("insert midi, bus, and rack slot effects");
+
+        let commands = host_commands.lock().unwrap();
+        let names: Vec<&str> = commands.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "add-builtin-effect-to-track",
+                "add-midi-fx-to-track",
+                "add-bus-effect",
+                "add-rack-slot-effect",
+            ]
+        );
+    }
+
+    #[test]
+    fn metal_seq_track_fx_drop_zone_fills_roomy_viewport_and_holds_min_width_when_tight() {
+        let src = read_ui_source("effects.lisp").expect("read fx lisp");
+        let mut editor = eseqlisp::Editor::new(Runtime::new(), eseqlisp::EditorConfig::default());
+        let panel_seed = PanelSeed {
+            instrument_panel: test_list(vec![Value::Map(test_instrument_map())]),
+            effects: test_list(vec![Value::Map(test_fx_map(
+                "Filter",
+                0,
+                test_filter_params(),
+            ))]),
+            midi_effects: test_list(vec![]),
+            bus_effects: test_list(vec![test_list(vec![])]),
+        };
+        seed_values(vec![]);
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"
+                (def custom-instrument-ui (inst) false)
+                (def custom-midi-fx-ui (fx) false)
+                (def custom-audio-fx-ui (fx) false)
+                (defstate eseq.seq-core-state/selected-bus -1)
+                "#,
+            )
+            .expect("install fx test helpers");
+        register_test_delete_target_natives(&mut editor, 1);
+        editor.runtime_mut().eval_str(&src).expect("load fx lisp");
+        seed_panel_kinds(&mut editor, &panel_seed);
+        editor.refresh_runtime_side_effects();
+
+        let fx_id = editor
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == "*fx*")
+            .expect("*fx* buffer")
+            .id;
+        editor.set_active_buffer(fx_id);
+
+        let assert_children_within_drop_zone = |drop_zone: &eseqlisp::layout::LayoutNode| {
+            fn walk(
+                node: &eseqlisp::layout::LayoutNode,
+                min_col: f32,
+                max_right: f32,
+            ) {
+                for child in &node.children {
+                    assert!(
+                        child.rect.col >= min_col - 0.01
+                            && child.rect.col + child.rect.width <= max_right + 0.01,
+                        "drop zone child {:?} escaped drop zone [{min_col}, {max_right}]: {:?}",
+                        child.widget_type,
+                        child.rect
+                    );
+                    walk(child, min_col, max_right);
+                }
+            }
+            walk(
+                drop_zone,
+                drop_zone.rect.col,
+                drop_zone.rect.col + drop_zone.rect.width,
+            );
+        };
+
+        // Roomy viewport: drop zone expands to fill the rest of the row.
+        editor.set_layout_viewport(200, 36);
+        let roomy = editor.widget_layout().expect("roomy fx layout");
+        let roomy_drop =
+            find_layout_node_by_debug_name(&roomy, "fx-track-drop-placeholder-panel")
+                .expect("roomy track drop zone");
+        assert!(
+            roomy_drop.rect.width > 50.0,
+            "roomy drop zone should flex past min-width, got {:?}",
+            roomy_drop.rect
+        );
+        assert!(
+            (roomy_drop.rect.col + roomy_drop.rect.width - 200.0).abs() < 0.5,
+            "roomy drop zone should reach right edge of 200-col viewport, got {:?}",
+            roomy_drop.rect
+        );
+        assert_children_within_drop_zone(roomy_drop);
+
+        // Tight / overflowing viewport: drop zone holds its >= 17 min-width floor,
+        // wraps its prompt across multiple lines, and keeps children inside its bounds.
+        editor.set_layout_viewport(60, 36);
+        let tight = editor.widget_layout().expect("tight fx layout");
+        let tight_drop =
+            find_layout_node_by_debug_name(&tight, "fx-track-drop-placeholder-panel")
+                .expect("tight track drop zone");
+        assert!(
+            tight_drop.rect.width >= 16.9 && tight_drop.rect.width <= 17.5,
+            "tight drop zone must hold its 17-cell min-width floor, got {:?}",
+            tight_drop.rect
+        );
+        assert!(
+            tight_drop.rect.col + tight_drop.rect.width > 60.0,
+            "tight drop zone should extend past viewport for horizontal scroll, got {:?}",
+            tight_drop.rect
+        );
+        assert_children_within_drop_zone(tight_drop);
+        let wrapped_label = tight_drop
+            .children
+            .first()
+            .and_then(|vstack| vstack.children.get(1))
+            .expect("wrapped drop prompt label");
+        assert!(
+            wrapped_label.rect.height > 1.5,
+            "prompt label should wrap across multiple lines at min-width, got {:?}",
+            wrapped_label.rect
+        );
+    }
+
+    #[test]
     fn metal_seq_fx_filter_layout_contains_response_curve_editor() {
         let src = read_ui_source("effects.lisp").expect("read fx lisp");
         let mut editor = eseqlisp::Editor::new(Runtime::new(), eseqlisp::EditorConfig::default());
@@ -46737,17 +47574,18 @@ use panel_kinds_seed::*;
             "clicking the group badge should arm the whole group for deletion"
         );
         // The host kinds push the group's delete target on the next tick;
-        // the badge binds it.
+        // the group strip's footer shader binds it.
         set_field(editor.runtime_mut(), group7, "delete-target", Value::Bool(true));
         editor.runtime_mut().run_reactive_cycle();
         editor.refresh_runtime_side_effects();
         let armed_layout = editor.widget_layout().expect("armed group mixer layout");
-        let armed_group_badge = find_node_by_stable_key_suffix(&armed_layout, "/group-badge-7")
-            .expect("armed group badge");
+        let armed_group_container =
+            find_node_by_stable_key(&armed_layout, "mixer-v2-group-7")
+                .expect("armed group container");
         assert_eq!(
-            layout_prop_bool(armed_group_badge, "selected"),
+            layout_prop_bool(armed_group_container, "footer-selected"),
             Some(true),
-            "the armed group badge should render its delete-target selection"
+            "the armed group container footer should render its delete-target selection"
         );
         editor
             .runtime_mut()

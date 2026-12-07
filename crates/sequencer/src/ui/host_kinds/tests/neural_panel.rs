@@ -2758,3 +2758,121 @@ fn a_jaki_tab_takes_the_step_and_track_column() {
     p.eval("(setopt eseq.seq-step-tabs/full-width-instance-tabs true)");
     p.assert_no_column("knob on");
 }
+
+/// The compact toggle shrinks the neuron table to the key columns (node,
+/// route, pad, grp, delay, transpose) so both matrices sit beside it without
+/// shifting row alignment; single-node edit still shows every column.
+#[test]
+fn the_neural_panel_compact_toggle_shrinks_table_to_key_columns_beside_matrices() {
+    let mut p = Panel::new();
+    let bay = p.bay.clone();
+    let full = p.layout_of(&bay);
+
+    let full_table = measured(&full, "graph-variable-reset-table").rect;
+    let full_weights = measured(&full, "graph-variable-reset-weight-matrix").rect;
+    let full_dampening = measured(&full, "graph-variable-reset-dampening-matrix").rect;
+    let full_row0 = measured(&full, "graph-variable-reset-row-0").rect;
+    measured(&full, "graph-variable-reset-compact-toggle");
+
+    p.click_in(&bay, "graph-variable-reset-compact-toggle");
+    let compact = p.layout_of(&bay);
+
+    let compact_table = measured(&compact, "graph-variable-reset-table").rect;
+    let compact_weights = measured(&compact, "graph-variable-reset-weight-matrix").rect;
+    let compact_dampening = measured(&compact, "graph-variable-reset-dampening-matrix").rect;
+    let compact_row0 = measured(&compact, "graph-variable-reset-row-0").rect;
+
+    assert!(
+        compact_table.width < full_table.width,
+        "compact table should shrink: compact={} full={}",
+        compact_table.width,
+        full_table.width
+    );
+    assert!(
+        compact_weights.col < full_weights.col,
+        "weight matrix should shift left beside compact table: compact={} full={}",
+        compact_weights.col,
+        full_weights.col
+    );
+    assert!(
+        compact_dampening.col < full_dampening.col,
+        "dampening matrix should shift left beside compact table: compact={} full={}",
+        compact_dampening.col,
+        full_dampening.col
+    );
+    assert!(
+        (compact_row0.row - full_row0.row).abs() < 0.01,
+        "compact mode must keep row vertical alignment with matrices: compact={} full={}",
+        compact_row0.row,
+        full_row0.row
+    );
+
+    for kept in [
+        "graph-variable-reset-route-color-0",
+        "graph-variable-reset-route-0",
+        "graph-variable-reset-route-pads-0",
+        "graph-variable-reset-group-0",
+        "graph-variable-reset-delay-0",
+        "graph-variable-reset-transpose-0",
+        "graph-variable-reset-trigger-matrix",
+        "graph-variable-reset-energy-matrix",
+        "graph-variable-reset-weight-matrix",
+        "graph-variable-reset-dampening-matrix",
+    ] {
+        measured(&compact, kept);
+    }
+
+    for hidden in [
+        "graph-variable-reset-seed-route-0",
+        "graph-variable-reset-reset-seed-0",
+        "graph-variable-reset-transpose-reset-0",
+        "graph-variable-reset-vel-decay-0",
+        "graph-variable-reset-vel-reset-0",
+        "graph-variable-reset-dampening-0",
+        "graph-variable-reset-recovery-0",
+        "graph-variable-reset-resolution-0",
+        "graph-variable-reset-quantize-0",
+        "graph-variable-reset-expand-0",
+        "graph-variable-reset-sounding-0",
+    ] {
+        assert!(
+            keyed(&compact, hidden).is_none(),
+            "compact mode should hide {hidden}"
+        );
+    }
+
+    // Single-node expanded editor still exposes all row controls while compact is set.
+    p.expand(1);
+    let expanded_node = p.layout_of(&bay);
+    measured(&expanded_node, "graph-variable-reset-vel-decay-1");
+    measured(&expanded_node, "graph-variable-reset-expand-1");
+    assert!(
+        keyed(&expanded_node, "graph-variable-reset-compact-toggle").is_none(),
+        "compact toggle hides while editing a single expanded node"
+    );
+
+    // Closing single-node edit returns to the compact table; clicking toggle restores full.
+    p.expand(-1);
+    let compact_again = p.layout_of(&bay);
+    assert!(keyed(&compact_again, "graph-variable-reset-vel-decay-0").is_none());
+
+    p.click_in(&bay, "graph-variable-reset-compact-toggle");
+    let restored = p.layout_of(&bay);
+    let restored_table = measured(&restored, "graph-variable-reset-table").rect;
+    assert!(
+        (restored_table.width - full_table.width).abs() < 0.01,
+        "expanding should restore full table width: restored={} full={}",
+        restored_table.width,
+        full_table.width
+    );
+    for restored_key in [
+        "graph-variable-reset-seed-route-0",
+        "graph-variable-reset-vel-decay-0",
+        "graph-variable-reset-resolution-0",
+        "graph-variable-reset-quantize-0",
+        "graph-variable-reset-expand-0",
+        "graph-variable-reset-sounding-0",
+    ] {
+        measured(&restored, restored_key);
+    }
+}

@@ -56,17 +56,21 @@
 (import eseq.kinds :refer (editor))
 
 (export seq-hide-samples-sidebar
+        seq-hide-sequencer-panel
+        seq-show-sequencer-panel
         seq-hide-mixer-panel
         seq-hide-fx-panel
         seq-hide-patcher-mixer-panel
         seq-hide-patcher-lower-panel
         seq-patcher-layout?
         seq-sidebar-toggle-on?
+        seq-sequencer-toggle-on?
         seq-mixer-toggle-on?
         seq-lower-toggle-on?
         seq-hide-patch-macros-panel
         seq-toggle-patch-macros-panel
         seq-toggle-samples-sidebar
+        seq-toggle-sequencer-panel
         seq-toggle-mixer-panel
         seq-toggle-fx-panel
         seq-restore-instrument-patcher-layout
@@ -108,11 +112,34 @@
       (eseq.seq-layout/refresh-current-layout))
     nil))
 
+(def seq-hide-sequencer-panel ()
+  (if (and eseq.seq-core-state/sequencer-panel-visible
+           (not (eseq.seq-step-tabs/seq-arrangement-view?)))
+    (do
+      (sync-step-panel-buffer-from-current-window)
+      (set! eseq.seq-core-state/sequencer-panel-visible false)
+      ;; Going to full mix mode ensures the mixer is visible so the main area
+      ;; is never left completely empty.
+      (set! eseq.seq-core-state/mixer-panel-visible true)
+      (eseq.seq-layout/refresh-current-layout))
+    nil))
+
+(def seq-show-sequencer-panel ()
+  (if (not eseq.seq-core-state/sequencer-panel-visible)
+    (do
+      (set! eseq.seq-core-state/sequencer-panel-visible true)
+      (eseq.seq-layout/refresh-current-layout))
+    nil))
+
 (def seq-hide-mixer-panel ()
   (if eseq.seq-core-state/mixer-panel-visible
     (do
       (sync-step-panel-buffer-from-current-window)
       (set! eseq.seq-core-state/mixer-panel-visible false)
+      ;; Never hide both main panels at once in session view.
+      (when (and (not (eseq.seq-step-tabs/seq-arrangement-view?))
+                 (not eseq.seq-core-state/sequencer-panel-visible))
+        (set! eseq.seq-core-state/sequencer-panel-visible true))
       (eseq.seq-layout/refresh-current-layout))
     nil))
 
@@ -170,6 +197,12 @@
     eseq.seq-core-state/patch-macros-panel-visible
     eseq.seq-core-state/samples-sidebar-visible))
 
+(def seq-sequencer-toggle-on? ()
+  (if (seq-patcher-layout?)
+    true
+    (or (eseq.seq-step-tabs/seq-arrangement-view?)
+        eseq.seq-core-state/sequencer-panel-visible)))
+
 (def seq-mixer-toggle-on? ()
   (if (seq-patcher-layout?)
     eseq.seq-core-state/patcher-mixer-visible
@@ -187,6 +220,15 @@
       (set! eseq.seq-core-state/samples-sidebar-visible (not eseq.seq-core-state/samples-sidebar-visible))
       (eseq.seq-layout/refresh-current-layout))))
 
+(def seq-toggle-sequencer-panel ()
+  (if (seq-patcher-layout?)
+    nil
+    (if (eseq.seq-step-tabs/seq-arrangement-view?)
+      (seq-show-sequencer-main)
+      (if eseq.seq-core-state/sequencer-panel-visible
+        (seq-hide-sequencer-panel)
+        (seq-show-sequencer-panel)))))
+
 (def seq-toggle-mixer-panel ()
   (if (seq-patcher-layout?)
     (do
@@ -194,7 +236,12 @@
       (eseq.seq-layout/refresh-patcher-layout))
     (do
       (sync-step-panel-buffer-from-current-window)
-      (set! eseq.seq-core-state/mixer-panel-visible (not eseq.seq-core-state/mixer-panel-visible))
+      (let ((next (not eseq.seq-core-state/mixer-panel-visible)))
+        (set! eseq.seq-core-state/mixer-panel-visible next)
+        (when (and (not next)
+                   (not (eseq.seq-step-tabs/seq-arrangement-view?))
+                   (not eseq.seq-core-state/sequencer-panel-visible))
+          (set! eseq.seq-core-state/sequencer-panel-visible true)))
       (eseq.seq-layout/refresh-current-layout))))
 
 (def seq-toggle-fx-panel ()
@@ -298,12 +345,16 @@
     (eseq.piano-roll/set-arrangement-mode! false)
     (set! eseq.seq-step-tabs/remembered-step-panel-buffer "*sequencer*")
     (set! eseq.seq-step-tabs/step-panel-buffer "*sequencer*")
-    ;; Leaving the arrangement restores whatever mixer state the session view
-    ;; had before the arrangement hid it (see seq-open-arrangement).
-    (if (eseq.seq-step-tabs/seq-arrangement-view?)
-      (set! eseq.seq-core-state/mixer-panel-visible eseq.seq-core-state/mixer-visible-before-arrangement)
-      nil)
-    (switch-main-view :session)))
+    (let ((was-hidden (not eseq.seq-core-state/sequencer-panel-visible)))
+      (set! eseq.seq-core-state/sequencer-panel-visible true)
+      ;; Leaving the arrangement restores whatever mixer state the session view
+      ;; had before the arrangement hid it (see seq-open-arrangement).
+      (if (eseq.seq-step-tabs/seq-arrangement-view?)
+        (set! eseq.seq-core-state/mixer-panel-visible eseq.seq-core-state/mixer-visible-before-arrangement)
+        nil)
+      (switch-main-view :session)
+      (when was-hidden
+        (eseq.seq-layout/refresh-current-layout)))))
 
 ;; Arrangement is an app view, not a sequencer tile tab. It owns a wider main
 ;; layout without the step and track context panes. Entering it hides the

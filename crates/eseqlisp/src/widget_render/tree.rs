@@ -86,6 +86,12 @@ fn tree_state_key_from_value(node: &Value) -> Option<u64> {
 
 // ── Flattened row ────────────────────────────────────────────────────────────
 
+#[derive(Clone, Debug, PartialEq)]
+struct TreeTag {
+    label: String,
+    color: Option<Color>,
+}
+
 #[derive(Clone, Debug)]
 struct TreeRow {
     depth: usize,
@@ -102,6 +108,10 @@ struct TreeRow {
     /// number at the row's right edge, after the status glyph. Zero or
     /// absent draws nothing.
     badge: Option<u32>,
+    /// Trailing tag pills (`:tags`, a list of strings/keywords or maps with
+    /// `:label` and optional `:color`) drawn right-aligned before the status
+    /// glyph and count badge.
+    tags: Vec<TreeTag>,
     /// `:compact true`: the GPU renderer draws the label at the detail's
     /// smaller size (and budgets its width to match), so a dense secondary
     /// row such as a groove instance's `<rack> · T100 V40 R0` fits a narrow
@@ -117,8 +127,217 @@ struct TreeRow {
     item_value: Value,
 }
 
+/// Exact observation of only the visible portion of `:items` that
+/// `flatten_items` reads. Collapsed `:children` lists record only their cell
+/// identity and non-empty flag so thousands of hidden descendants (e.g.
+/// instrument presets under collapsed rows) are never walked or cloned.
+enum TreeChildrenSnapshot {
+    None,
+    Collapsed {
+        identity: usize,
+        non_empty: bool,
+    },
+    Expanded {
+        identity: usize,
+        list: TreeListSnapshot,
+    },
+}
+
+enum TreeItemSnapshot {
+    Map {
+        identity: usize,
+        fields: HashMap<String, ValueSnapshot>,
+        children: TreeChildrenSnapshot,
+    },
+    Other(ValueSnapshot),
+}
+
+struct TreeListSnapshot {
+    items: Vec<TreeItemSnapshot>,
+}
+
+impl TreeListSnapshot {
+    fn capture(
+        items: &Value,
+        parent_id_path: &[String],
+        expanded: &HashSet<NodeIdPath>,
+        expand_all: bool,
+        ctx: &mut SnapshotContext,
+    ) -> Option<Self> {
+        let Value::List(list) = items else {
+            return None;
+        };
+        let mut snapped = Vec::with_capacity(list.len());
+        for item_rc in list {
+            let identity = Rc::as_ptr(item_rc) as usize;
+            let item = item_rc.try_borrow().ok()?;
+            match &*item {
+                Value::Map(map) => {
+                    let mut fields = HashMap::with_capacity(map.len());
+                    let mut children_cell: Option<&Rc<RefCell<Value>>> = None;
+                    for (key, cell) in map {
+                        if key == "children" {
+                            children_cell = Some(cell);
+                        } else {
+                            fields.insert(key.clone(), ValueSnapshot::capture_cell(cell, ctx)?);
+                        }
+                    }
+                    let children = match children_cell {
+                        None => TreeChildrenSnapshot::None,
+                        Some(cell) => {
+                            let child_identity = Rc::as_ptr(cell) as usize;
+                            let child_val = cell.try_borrow().ok()?;
+                            let non_empty =
+                                matches!(&*child_val, Value::List(children) if !children.is_empty());
+                            let is_expanded = if non_empty {
+                                let label = match get_item_field(&item, "label") {
+                                    Some(Value::String(s)) => Some(s),
+                                    Some(other) => Some(crate::vm::format_lisp_value(&other)),
+                                    None => None,
+                                };
+                                match label {
+                                    Some(label) => {
+                                        let auto_expand =
+                                            expand_all && item_bool_field(&item, "auto-expand", true);
+                                        if auto_expand {
+                                            true
+                                        } else {
+                                            let mut id_path = parent_id_path.to_vec();
+                                            id_path.push(item_identity(&item, &label));
+                                            expanded.contains(&id_path)
+                                        }
+                                    }
+                                    None => false,
+                                }
+                            } else {
+                                false
+                            };
+                            if is_expanded {
+                                let label = match get_item_field(&item, "label") {
+                                    Some(Value::String(s)) => s,
+                                    Some(other) => crate::vm::format_lisp_value(&other),
+                                    None => String::new(),
+                                };
+                                let mut id_path = parent_id_path.to_vec();
+                                id_path.push(item_identity(&item, &label));
+                                TreeChildrenSnapshot::Expanded {
+                                    identity: child_identity,
+                                    list: Self::capture(&child_val, &id_path, expanded, expand_all, ctx)?,
+                                }
+                            } else {
+                                TreeChildrenSnapshot::Collapsed {
+                                    identity: child_identity,
+                                    non_empty,
+                                }
+                            }
+                        }
+                    };
+                    snapped.push(TreeItemSnapshot::Map {
+                        identity,
+                        fields,
+                        children,
+                    });
+                }
+                _ => {
+                    drop(item);
+                    snapped.push(TreeItemSnapshot::Other(ValueSnapshot::capture_cell(item_rc, ctx)?));
+                }
+            }
+        }
+        Some(Self { items: snapped })
+    }
+
+    fn matches(&self, items: &Value) -> bool {
+        let Value::List(list) = items else {
+            return false;
+        };
+        if self.items.len() != list.len() {
+            return false;
+        }
+        for (old, cell) in self.items.iter().zip(list) {
+            match old {
+                TreeItemSnapshot::Map {
+                    identity,
+                    fields,
+                    children,
+                } => {
+                    if *identity != Rc::as_ptr(cell) as usize {
+                        return false;
+                    }
+                    let Ok(item) = cell.try_borrow() else {
+                        return false;
+                    };
+                    let Value::Map(map) = &*item else {
+                        return false;
+                    };
+                    let expected_len = fields.len()
+                        + usize::from(!matches!(children, TreeChildrenSnapshot::None));
+                    if map.len() != expected_len {
+                        return false;
+                    }
+                    if !fields.iter().all(|(key, old_val)| {
+                        map.get(key)
+                            .is_some_and(|new_cell| old_val.matches_cell(new_cell))
+                    }) {
+                        return false;
+                    }
+                    match children {
+                        TreeChildrenSnapshot::None => {
+                            if map.contains_key("children") {
+                                return false;
+                            }
+                        }
+                        TreeChildrenSnapshot::Collapsed {
+                            identity: child_id,
+                            non_empty,
+                        } => {
+                            let Some(child_cell) = map.get("children") else {
+                                return false;
+                            };
+                            if *child_id != Rc::as_ptr(child_cell) as usize {
+                                return false;
+                            }
+                            let Ok(child_val) = child_cell.try_borrow() else {
+                                return false;
+                            };
+                            let now_non_empty =
+                                matches!(&*child_val, Value::List(l) if !l.is_empty());
+                            if *non_empty != now_non_empty {
+                                return false;
+                            }
+                        }
+                        TreeChildrenSnapshot::Expanded {
+                            identity: child_id,
+                            list: child_snap,
+                        } => {
+                            let Some(child_cell) = map.get("children") else {
+                                return false;
+                            };
+                            if *child_id != Rc::as_ptr(child_cell) as usize {
+                                return false;
+                            }
+                            let Ok(child_val) = child_cell.try_borrow() else {
+                                return false;
+                            };
+                            if !child_snap.matches(&child_val) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                TreeItemSnapshot::Other(snap) => {
+                    if !snap.matches_cell(cell) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 struct RowCache {
-    items: ValueSnapshot,
+    items: TreeListSnapshot,
     expanded: HashSet<NodeIdPath>,
     expand_all: bool,
     rows: Rc<Vec<TreeRow>>,
@@ -141,7 +360,7 @@ fn cached_rows(widget_key: u64, items: &Value, expanded: &HashSet<NodeIdPath>, e
         let rows = Rc::new(rows);
         let mut snapshot = SnapshotContext::default();
         snapshot.compare_cell_identity = true;
-        if let Some(items) = ValueSnapshot::capture(items, &mut snapshot) {
+        if let Some(items) = TreeListSnapshot::capture(items, &[], expanded, expand_all, &mut snapshot) {
             // This is a derived-data cache, never the owner of interaction
             // state. Bound storage even when generated widget IDs churn.
             if cache.len() >= 256 { cache.clear(); }
@@ -238,6 +457,35 @@ fn item_badge_value(item: &Value) -> Option<u32> {
         Some(Value::Number(count)) if count.is_finite() && count >= 1.0 => Some(count as u32),
         _ => None,
     }
+}
+
+fn item_tags_value(item: &Value) -> Vec<TreeTag> {
+    let Some(Value::List(entries)) = get_item_field(item, "tags") else {
+        return Vec::new();
+    };
+    let mut tags = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let entry = entry.borrow();
+        match &*entry {
+            Value::String(label) | Value::Keyword(label) if !label.is_empty() => {
+                tags.push(TreeTag {
+                    label: label.clone(),
+                    color: None,
+                });
+            }
+            Value::Map(_) | Value::List(_) => {
+                if let Some(label) = item_string_field(&entry, "label")
+                    && !label.is_empty()
+                {
+                    let color =
+                        get_item_field(&entry, "color").and_then(|v| theme::parse_color_value(&v));
+                    tags.push(TreeTag { label, color });
+                }
+            }
+            _ => {}
+        }
+    }
+    tags
 }
 
 fn item_is_header(item: &Value) -> bool {
@@ -368,8 +616,8 @@ fn flatten_items_inner(
                 _ => continue,
             },
         };
-        let children = get_item_field(&item, "children");
-        let has_children = matches!(&children, Some(Value::List(l)) if !l.is_empty());
+        let children_cell = item_non_empty_children_cell(&item);
+        let has_children = children_cell.is_some();
         let is_header = item_is_header(&item);
         let detail = match get_item_field(&item, "detail") {
             Some(Value::String(s)) if !s.is_empty() => Some(s),
@@ -397,6 +645,7 @@ fn flatten_items_inner(
             swatch: get_item_field(&item, "swatch").and_then(|value| theme::parse_color_value(&value)),
             status_icon: item_status_icon_value(&item),
             badge: item_badge_value(&item),
+            tags: item_tags_value(&item),
             compact: item_bool_field(&item, "compact", false),
             has_children,
             expanded: is_expanded,
@@ -409,9 +658,9 @@ fn flatten_items_inner(
         });
 
         if is_expanded {
-            if let Some(ref children_val) = children {
+            if let Some(ref cell) = children_cell {
                 flatten_items_inner(
-                    children_val,
+                    &cell.borrow(),
                     depth + 1,
                     &path,
                     &id_path,
@@ -712,20 +961,23 @@ fn sync_state_with_external_selection(
     expand_all: bool,
     state: &mut TreeState,
 ) {
-    let original_state = state.clone();
-    let items_hash = tree_items_hash(items);
     let Some((selection_key, field, needle)) = external_selection_key(props) else {
-        state.external_selected_row = None;
-        if state.synced_selection.is_some() {
-            state.cursor_view_active = false;
-        }
-        state.synced_selection = None;
-        state.synced_items_hash = Some(items_hash);
-        if *state != original_state {
+        if state.external_selected_row.is_some()
+            || state.synced_selection.is_some()
+            || state.synced_items_hash.is_some()
+        {
+            state.external_selected_row = None;
+            if state.synced_selection.is_some() {
+                state.cursor_view_active = false;
+            }
+            state.synced_selection = None;
+            state.synced_items_hash = None;
             set_tree_state(widget_id, state.clone());
         }
         return;
     };
+    let original_state = state.clone();
+    let items_hash = tree_items_hash(items);
     if state.synced_selection.as_deref() == Some(selection_key.as_str())
         && state.synced_items_hash == Some(items_hash)
     {
@@ -969,8 +1221,192 @@ const INDENT_CELLS: f32 = 1.5;
 /// Width of a row's disclosure chevron hit zone, from its indent.
 const CHEVRON_HIT_CELLS: f32 = 2.0;
 const LABEL_APPROX_CHAR_WIDTH: f32 = 0.62;
-const DETAIL_APPROX_CHAR_WIDTH: f32 = 0.52;
+const DETAIL_APPROX_CHAR_WIDTH: f32 = 0.56;
 const LABEL_DETAIL_GAP: f32 = 1.2;
+const TAG_FALLBACK_CHAR_WIDTH: f32 = 0.56;
+const TAG_PAD_X: f32 = 1.2;
+const TAG_MIN_WIDTH: f32 = 2.0;
+const TAG_GAP: f32 = 0.4;
+const TAG_MIN_LABEL_CELLS: f32 = 10.0;
+const TAG_CORNER_RADIUS_PX: f32 = 4.5;
+const TAG_BORDER_WIDTH_PX: f32 = 0.75;
+
+#[derive(Clone, Debug)]
+struct TreeAsciiAdvances {
+    cell_w_bits: u32,
+    ui_scale_bits: u32,
+    /// Advances in layout cells for ASCII 32..=126.
+    advances: [f32; 95],
+}
+
+thread_local! {
+    /// Cached proportional character advances (in layout cells) per font size
+    /// so tree badges and detail text size cleanly to their real rendered
+    /// width without per-row measurement during layout.
+    static TREE_TEXT_ADVANCES: RefCell<HashMap<u32, TreeAsciiAdvances>> =
+        RefCell::new(HashMap::new());
+}
+
+fn tag_pill_font_size(tree_font_size: f32) -> f32 {
+    (tree_font_size * 0.72).clamp(8.0, 9.5)
+}
+
+fn cache_tree_font_advances(font_size: f32, ctx: &MeasureCtx<'_>) {
+    let Some(measurer) = ctx.text_measurer else {
+        return;
+    };
+    let cell_w = ctx.cell_w.max(1.0);
+    let cell_w_bits = cell_w.to_bits();
+    let ui_scale_bits = super::ui_px_scale().to_bits();
+    let font_bits = font_size.to_bits();
+    TREE_TEXT_ADVANCES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(existing) = cache.get(&font_bits)
+            && existing.cell_w_bits == cell_w_bits
+            && existing.ui_scale_bits == ui_scale_bits
+        {
+            return;
+        }
+        let mut advances = [0.0; 95];
+        for (idx, slot) in advances.iter_mut().enumerate() {
+            let ch = (idx as u8 + 32) as char;
+            *slot = measurer.char_advance_px(ch, font_size) / cell_w;
+        }
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(
+            font_bits,
+            TreeAsciiAdvances {
+                cell_w_bits,
+                ui_scale_bits,
+                advances,
+            },
+        );
+    });
+}
+
+fn measured_tree_text_cells(
+    text: &str,
+    font_size: f32,
+    cell_w: f32,
+    fallback_char_w: f32,
+) -> f32 {
+    let cell_w_bits = cell_w.max(1.0).to_bits();
+    let ui_scale_bits = super::ui_px_scale().to_bits();
+    let font_bits = font_size.to_bits();
+    TREE_TEXT_ADVANCES.with(|cache| {
+        let cache = cache.borrow();
+        if let Some(table) = cache.get(&font_bits)
+            && table.cell_w_bits == cell_w_bits
+            && table.ui_scale_bits == ui_scale_bits
+        {
+            return text
+                .chars()
+                .map(|ch| {
+                    let code = ch as u32;
+                    if (32..=126).contains(&code) {
+                        table.advances[(code - 32) as usize]
+                    } else {
+                        fallback_char_w
+                    }
+                })
+                .sum();
+        }
+        text.chars().count() as f32 * fallback_char_w
+    })
+}
+
+fn normalized_badge_radius(rect: Rect, viewport: WidgetViewport, radius_px: f32) -> f32 {
+    if radius_px <= 0.0 {
+        return 0.001;
+    }
+    let radius_px = super::ui_design_px(radius_px);
+    let px_h = (rect.height * viewport.cell_h).max(1.0);
+    ((radius_px * 2.0) / px_h).clamp(0.001, 0.5)
+}
+
+struct LaidOutTag {
+    label: String,
+    color: Option<Color>,
+    col: f32,
+    width: f32,
+}
+
+fn tag_pill_width(label: &str, pill_font_size: f32, cell_w: f32) -> f32 {
+    let text_w = measured_tree_text_cells(label, pill_font_size, cell_w, TAG_FALLBACK_CHAR_WIDTH);
+    (text_w + TAG_PAD_X).max(TAG_MIN_WIDTH)
+}
+
+/// Lay out trailing tag badges right-aligned against `right_edge` within
+/// `available_width`. When not every tag fits, keeps as many leading tags as
+/// fit alongside a `+N` overflow badge (or just `+N` if only that fits).
+/// Returns the placed badges in left-to-right order and the total width they
+/// occupy (including leading separation when non-empty).
+fn layout_row_tags(
+    tags: &[TreeTag],
+    right_edge: f32,
+    available_width: f32,
+    pill_font_size: f32,
+    cell_w: f32,
+) -> (Vec<LaidOutTag>, f32) {
+    if tags.is_empty() || available_width <= 0.0 {
+        return (Vec::new(), 0.0);
+    }
+
+    let widths: Vec<f32> = tags
+        .iter()
+        .map(|t| tag_pill_width(&t.label, pill_font_size, cell_w))
+        .collect();
+    let total_all: f32 = widths.iter().sum::<f32>() + TAG_GAP * (tags.len().saturating_sub(1) as f32);
+
+    let (chosen_count, overflow_label): (usize, Option<String>) = if total_all <= available_width {
+        (tags.len(), None)
+    } else {
+        let mut best = None;
+        for keep in (0..tags.len()).rev() {
+            let overflow = format!("+{}", tags.len() - keep);
+            let overflow_w = tag_pill_width(&overflow, pill_font_size, cell_w);
+            let prefix_w: f32 = widths[..keep].iter().sum();
+            let gaps = TAG_GAP * (keep as f32);
+            if prefix_w + gaps + overflow_w <= available_width {
+                best = Some((keep, Some(overflow)));
+                break;
+            }
+        }
+        match best {
+            Some(found) => found,
+            None => return (Vec::new(), 0.0),
+        }
+    };
+
+    let mut items: Vec<(String, Option<Color>, f32)> = Vec::with_capacity(
+        chosen_count + usize::from(overflow_label.is_some()),
+    );
+    for i in 0..chosen_count {
+        items.push((tags[i].label.clone(), tags[i].color, widths[i]));
+    }
+    if let Some(overflow) = overflow_label {
+        let w = tag_pill_width(&overflow, pill_font_size, cell_w);
+        items.push((overflow, None, w));
+    }
+
+    let total_width: f32 =
+        items.iter().map(|(_, _, w)| *w).sum::<f32>() + TAG_GAP * (items.len().saturating_sub(1) as f32);
+    let mut col = right_edge - total_width;
+    let mut placed = Vec::with_capacity(items.len());
+    for (label, color, width) in items {
+        placed.push(LaidOutTag {
+            label,
+            color,
+            col,
+            width,
+        });
+        col += width + TAG_GAP;
+    }
+
+    (placed, total_width + 0.5)
+}
 /// Label size of a `:compact true` row, relative to the tree's font: the
 /// detail's size.
 const COMPACT_LABEL_SCALE: f32 = 0.82;
@@ -1030,7 +1466,8 @@ impl WidgetDefinition for TreeWidget {
         "A collapsible, keyboard-navigable list built from data, not children: a browser, a \
 file list, a preset library. :items is a list of items, each a map or plist with \
 :label and optionally :children (a list of items, which makes it a folder), :detail \
-(secondary text after the label), :icon, :status-icon, :badge (a count), :swatch (a \
+(secondary text after the label), :icon, :status-icon, :badge (a count), :tags (a list \
+of tag strings or {:label :color} maps rendered as trailing pills), :swatch (a \
 colour chip) or :kind \"header\" (a section label that cannot be clicked); a bare \
 string is a label. Rows are :row-height tall (default 1.25, at least 1). The tree \
 keeps folder open state itself, keyed by each item's :path, :folder, :name or label; \
@@ -1089,6 +1526,8 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
             "file-color",
             "chevron-color",
             "detail-color",
+            "tag-bg",
+            "tag-color",
         ]
     }
 
@@ -1143,6 +1582,11 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
         let row_count = count_flattened_items(&items, &[], &expanded, expand_all);
 
         let rh = row_height_from_value(node);
+        let font_size = get_prop_num(node, "font-size")
+            .map(f64_to_f32)
+            .unwrap_or(DEFAULT_FONT_SIZE);
+        cache_tree_font_advances(tag_pill_font_size(font_size), _ctx);
+        cache_tree_font_advances(font_size * 0.82, _ctx);
 
         let width = get_prop_num(node, "width")
             .map(f64_to_f32)
@@ -1563,6 +2007,10 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
         })
     }
 
+    fn culls_to_visible_rows(&self) -> bool {
+        true
+    }
+
     fn build_primitives(
         &self,
         _widget_type: &str,
@@ -1614,10 +2062,25 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
         let triangle_fg = resolve_named_color(&node.props, "chevron-color", default_chevron);
         let detail_fg = resolve_named_color(&node.props, "detail-color", theme::STATUS_ACCENT());
         let detail_yields = matches!(node.props.get("detail-yields"), Some(Value::Bool(true)));
+        let custom_tag_bg = node
+            .props
+            .contains_key("tag-bg")
+            .then(|| resolve_named_color(&node.props, "tag-bg", theme::FG_MUTED()));
+        let tag_tint_default = resolve_named_color(&node.props, "tag-color", theme::FG_MUTED());
+        let pill_font_size = tag_pill_font_size(font_size);
+        let detail_font_size = font_size * 0.82;
 
         let mut prims = Vec::new();
+        let (start_idx, end_idx) = match super::current_scroll_cull_band() {
+            Some((band_top, band_bottom)) if rh > 0.0 => {
+                let first = ((band_top - node.rect.row) / rh).floor().max(0.0) as usize;
+                let last = ((band_bottom - node.rect.row) / rh).ceil().max(0.0) as usize;
+                (first.min(rows.len()), last.min(rows.len()))
+            }
+            _ => (0, rows.len()),
+        };
 
-        for (i, row) in rows.iter().enumerate() {
+        for (i, row) in rows.iter().enumerate().take(end_idx).skip(start_idx) {
             let y = node.rect.row + i as f32 * rh;
 
             // Row background — only draw the alternate stripe. The other rows
@@ -1958,14 +2421,119 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
             } else {
                 (1.0, LABEL_APPROX_CHAR_WIDTH)
             };
+            let tags_right_edge = node.rect.col + node.rect.width - 0.8 - status_width;
+            let reserved_label_w =
+                (row.label.chars().count() as f32 * label_char_width).min(TAG_MIN_LABEL_CELLS);
+            let tags_available =
+                (tags_right_edge - label_x - LABEL_DETAIL_GAP - reserved_label_w).max(0.0);
+            let (placed_tags, tags_width) = layout_row_tags(
+                &row.tags,
+                tags_right_edge,
+                tags_available,
+                pill_font_size,
+                _viewport.cell_w,
+            );
+            if !placed_tags.is_empty() {
+                let pill_h = (rh * 0.72).min(0.88);
+                let bw_px = super::ui_design_px(TAG_BORDER_WIDTH_PX);
+                let inset_x = bw_px / _viewport.cell_w.max(1.0);
+                let inset_y = bw_px / _viewport.cell_h.max(1.0);
+                let inner_radius_px = (TAG_CORNER_RADIUS_PX - TAG_BORDER_WIDTH_PX).max(0.0);
+                let push_badge_rect = |prims: &mut Vec<GpuPrimitive>,
+                                       rect: Rect,
+                                       color_a: [f32; 4],
+                                       radius_px: f32| {
+                    let (ndc_min, ndc_max) = ndc_bounds(rect, _viewport);
+                    let px_w = rect.width * _viewport.cell_w;
+                    let px_h = rect.height * _viewport.cell_h;
+                    prims.push(GpuPrimitive::WidgetInstance {
+                        widget_type: "box".to_string(),
+                        instance: WidgetInstance {
+                            ndc_min,
+                            ndc_max,
+                            value_t: 0.0,
+                            orientation: 0.0,
+                            itime: _viewport.time_seconds,
+                            uniform_a: [0.0; 4],
+                            uniform_b: [0.0; 4],
+                            uniform_c: [0.0; 4],
+                            uniform_d: [0.0; 4],
+                            color_a,
+                            color_b: [0.0; 4],
+                            color_c: [0.0; 4],
+                            color_d: [0.0; 4],
+                            corner_radius: normalized_badge_radius(rect, _viewport, radius_px),
+                            pixel_aspect: if px_h > 0.0 { px_w / px_h } else { 1.0 },
+                        },
+                        is_background: false,
+                    });
+                };
+                for tag in &placed_tags {
+                    let pill_rect = Rect {
+                        row: y + (rh - pill_h) * 0.5,
+                        col: tag.col,
+                        width: tag.width,
+                        height: pill_h,
+                    };
+                    let inner_rect = Rect {
+                        row: pill_rect.row + inset_y,
+                        col: pill_rect.col + inset_x,
+                        width: (pill_rect.width - inset_x * 2.0).max(0.0),
+                        height: (pill_rect.height - inset_y * 2.0).max(0.0),
+                    };
+                    let tint = tag.color.unwrap_or(tag_tint_default);
+                    let border_rgba = match tag.color {
+                        Some(c) => [c.r, c.g, c.b, if is_selected { 0.48 } else { 0.34 }],
+                        None if is_selected => [1.0, 1.0, 1.0, 0.36],
+                        None => [tint.r, tint.g, tint.b, 0.30],
+                    };
+                    let fill_rgba = match tag.color {
+                        Some(c) => [c.r, c.g, c.b, if is_selected { 0.22 } else { 0.14 }],
+                        None if is_selected => [1.0, 1.0, 1.0, 0.14],
+                        None => match custom_tag_bg {
+                            Some(bg) => [bg.r, bg.g, bg.b, bg.a],
+                            None => [tint.r, tint.g, tint.b, 0.14],
+                        },
+                    };
+                    let text_color = match tag.color {
+                        Some(c) => theme::list_row_fg(is_selected, Color { a: 0.96, ..c }),
+                        None => theme::list_row_fg(is_selected, Color { a: 0.86, ..fg }),
+                    };
+                    // Match `sound-pill` (effect-panels.lisp): crisp rounded
+                    // hairline border with subtle dark-tinted interior fill.
+                    push_badge_rect(&mut prims, pill_rect, border_rgba, TAG_CORNER_RADIUS_PX);
+                    push_badge_rect(&mut prims, inner_rect, fill_rgba, inner_radius_px);
+                    prims.push(GpuPrimitive::ProportionalText(
+                        GpuProportionalTextPrimitive {
+                            row: text_y,
+                            col: pill_rect.col,
+                            align_width: pill_rect.width,
+                            h_align: 0.5,
+                            text: tag.label.clone(),
+                            font_size: pill_font_size,
+                            scale: 1.0,
+                            fg: text_color,
+                            bg: transparent,
+                            face: crate::ui::glyph_atlas::TextFace::Regular,
+                            fade_width: 0.0,
+                        },
+                    ));
+                }
+            }
+            let trailing_width = status_width + tags_width;
             let detail_layout = row
                 .detail
                 .as_ref()
                 .map(|detail| {
-                    let detail_width =
-                        (detail.chars().count() as f32 * DETAIL_APPROX_CHAR_WIDTH).max(1.0);
+                    let detail_width = measured_tree_text_cells(
+                        detail,
+                        detail_font_size,
+                        _viewport.cell_w,
+                        DETAIL_APPROX_CHAR_WIDTH,
+                    )
+                    .max(1.0);
                     let detail_col =
-                        node.rect.col + node.rect.width - detail_width - 0.9 - status_width;
+                        node.rect.col + node.rect.width - detail_width - 0.9 - trailing_width;
                     (detail, detail_width, detail_col)
                 })
                 // `:detail-yields true`: the label wins a narrow row, the
@@ -1978,7 +2546,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
             let label_available_width = detail_layout
                 .as_ref()
                 .map(|(_, _, detail_col)| detail_col - label_x - LABEL_DETAIL_GAP)
-                .unwrap_or(node.rect.col + node.rect.width - label_x - 0.9 - status_width)
+                .unwrap_or(node.rect.col + node.rect.width - label_x - 0.9 - trailing_width)
                 .max(0.0);
             prims.push(GpuPrimitive::ProportionalText(
                 GpuProportionalTextPrimitive {
@@ -2479,5 +3047,88 @@ mod expansion_identity_tests {
         let empty = HashSet::new();
         assert_eq!(count_flattened_items(&flat, &[], &empty, true), 2000);
         assert_eq!(count_flattened_items(&flat, &[], &empty, false), 2000);
+    }
+
+    #[test]
+    fn row_tag_pills_render_and_overflow_cleanly_on_narrow_rows() {
+        let cell = |v: Value| Rc::new(RefCell::new(v));
+        let mut row_map = HashMap::new();
+        row_map.insert("label".to_string(), cell(Value::String("bow-contact".to_string())));
+        row_map.insert("name".to_string(), cell(Value::String("bow-contact".to_string())));
+        row_map.insert(
+            "tags".to_string(),
+            cell(list(vec![
+                Value::String("modal".to_string()),
+                Value::String("physical".to_string()),
+                Value::String("synth".to_string()),
+            ])),
+        );
+        let items = list(vec![Value::Map(row_map)]);
+        let viewport = WidgetViewport {
+            vp_w: 640.0,
+            vp_h: 384.0,
+            cell_w: 8.0,
+            cell_h: 16.0,
+            scroll_top: 0.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            overlay_viewport_bottom: 24.0,
+            inherited_hover: false,
+            time_seconds: 0.0,
+            scroll_left: 0.0,
+        };
+        let make_node = |width: f32| LayoutNode {
+            widget_id: 9001,
+            stable_widget_id: Some(9001),
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: None,
+            widget_type: "tree".to_string(),
+            rect: Rect {
+                row: 0.0,
+                col: 0.0,
+                width,
+                height: 4.0,
+            },
+            props: HashMap::from([("items".to_string(), items.clone())]),
+            children: vec![],
+            focusable: false,
+            animation: Default::default(),
+        };
+
+        // Wide row fits all three tags as bordered badges (outer border + inset fill + text each).
+        let wide_prims = TREE_WIDGET.build_primitives("tree", &make_node(48.0), viewport);
+        let wide_pills: Vec<&str> = wide_prims
+            .iter()
+            .filter_map(|p| match p {
+                GpuPrimitive::ProportionalText(t) if t.h_align == 0.5 => Some(t.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(wide_pills, vec!["modal", "physical", "synth"]);
+        let wide_boxes = wide_prims
+            .iter()
+            .filter(|p| matches!(p, GpuPrimitive::WidgetInstance { widget_type, .. } if widget_type == "box"))
+            .count();
+        assert_eq!(wide_boxes, 6);
+
+        // Narrow row keeps leading tag(s) and collapses the remainder into +N.
+        let narrow_prims = TREE_WIDGET.build_primitives("tree", &make_node(20.0), viewport);
+        let narrow_pills: Vec<&str> = narrow_prims
+            .iter()
+            .filter_map(|p| match p {
+                GpuPrimitive::ProportionalText(t) if t.h_align == 0.5 => Some(t.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(narrow_pills, vec!["modal", "+2"]);
+
+        // Very narrow row drops tag pills altogether so the label keeps room.
+        let tiny_prims = TREE_WIDGET.build_primitives("tree", &make_node(11.0), viewport);
+        let tiny_pills = tiny_prims
+            .iter()
+            .filter(|p| matches!(p, GpuPrimitive::ProportionalText(t) if t.h_align == 0.5))
+            .count();
+        assert_eq!(tiny_pills, 0);
     }
 }

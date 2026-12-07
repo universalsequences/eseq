@@ -1276,6 +1276,60 @@ fn scratch_with_import(source: &str, module: &str) -> Option<String> {
     Some(text)
 }
 
+/// Pre-package modules whose sequencer now ships as a package kind:
+/// `(old module, package module, old def-sequencer name)`. The old modules
+/// were user-local copies (`~/.eseq.d/packages/local/demos/`) of a demo that
+/// the package superseded; their legacy `def-sequencer` no longer loads, so
+/// [`migrate_legacy_kind_sources`] rewrites their imports to the package
+/// module before migrating. The old name keeps the project-import id
+/// (`graph_instance_id(old name, None)`) matching the saved overrides.
+const SUPERSEDED_SEQUENCER_MODULES: &[(&str, &str, &str)] = &[(
+    "demos.graph-variable-reset",
+    "alez.neural.variable-reset",
+    "neural-variable-reset-demo",
+)];
+
+fn superseded_sequencer_module(module: &str) -> Option<(&'static str, &'static str)> {
+    SUPERSEDED_SEQUENCER_MODULES
+        .iter()
+        .find(|(old, _, _)| *old == module)
+        .map(|(_, new, legacy)| (*new, *legacy))
+}
+
+/// Rewrite each `(import old)` line of a superseded module in `source` to
+/// import its package module instead (dropping the line when the source
+/// already imports that). Records the old sequencer name per new module.
+fn replace_superseded_imports(
+    source: &str,
+    legacy_names: &mut HashMap<String, String>,
+) -> Option<String> {
+    let mut imported: HashSet<String> = source.lines().filter_map(legacy_import_module).collect();
+    let mut changed = false;
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let replacement = legacy_import_module(line)
+            .and_then(|module| superseded_sequencer_module(&module));
+        match replacement {
+            Some((new, legacy)) => {
+                changed = true;
+                legacy_names.insert(new.to_string(), legacy.to_string());
+                if imported.insert(new.to_string()) {
+                    out.push(format!("(import {new})"));
+                }
+            }
+            None => out.push(line.to_string()),
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut text = out.join("\n");
+    if source.ends_with('\n') {
+        text.push('\n');
+    }
+    Some(text)
+}
+
 /// Legacy module-sourced sequencers -> instances (instance-kinds spec §10).
 /// Runs on the project file before it is applied; `declared` lists the kinds
 /// a module's package manifest declares for it (no code is evaluated).
@@ -1306,6 +1360,31 @@ pub fn migrate_legacy_kind_sources(
     let mut notes = Vec::new();
     let mut rack_modules: HashSet<String> = HashSet::new();
     let mut attach: Vec<String> = Vec::new();
+
+    // Superseded local modules -> their package module, in the scratch and
+    // in rack records, before anything looks the module up.
+    let mut legacy_names: HashMap<String, String> = HashMap::new();
+    if let Some(updated) = replace_superseded_imports(&scratch.buffer, &mut legacy_names) {
+        scratch.buffer = updated;
+    }
+    if let Some(evaluated) = scratch.evaluated_buffer.as_mut() {
+        if let Some(updated) = replace_superseded_imports(evaluated, &mut legacy_names) {
+            *evaluated = updated;
+        }
+    }
+    for rack in groups.iter_mut().filter_map(|group| group.rack.as_mut()) {
+        for record in &mut rack.sequencers {
+            if let Some(updated) = replace_superseded_imports(&record.source, &mut legacy_names) {
+                record.source = updated.trim().to_string();
+            }
+        }
+    }
+    let mut renamed: Vec<_> = legacy_names.keys().cloned().collect();
+    renamed.sort();
+    for module in renamed {
+        notes.push(format!("replaced a superseded local module with {module}"));
+    }
+
     for group in groups.iter_mut() {
         let group_id = group.id;
         let group_name = group.name.clone();
@@ -1371,9 +1450,10 @@ pub fn migrate_legacy_kind_sources(
             match kinds.as_slice() {
                 [] => {}
                 [kind] => {
-                    let name = kind
-                        .legacy_sequencer
-                        .clone()
+                    let name = legacy_names
+                        .get(&module)
+                        .cloned()
+                        .or_else(|| kind.legacy_sequencer.clone())
                         .unwrap_or_else(|| crate::lisp_host::kind_name_of(&kind.id).to_string());
                     let id = crate::lisp_host::graph_instance_id(&name, None);
                     if !instances.contains(id) {
@@ -1455,7 +1535,13 @@ pub fn rekey_reserved_instance_ids(project: &mut crate::project::ProjectFile) ->
     };
     let rekey_overrides = |overrides: &mut Vec<ProjectGraphOverrides>| {
         for entry in overrides {
-            if let Some(id) = remap.get(&entry.sequencer_id) {
+            // Files from before sequencer ids were cut to f64's 53-bit
+            // integer range saved the full-width hash; the migrated id is
+            // the 53-bit one, so match that form too.
+            let id = remap
+                .get(&entry.sequencer_id)
+                .or_else(|| remap.get(&(entry.sequencer_id & ((1u64 << 53) - 1))));
+            if let Some(id) = id {
                 entry.sequencer_id = *id;
             }
             for node in &mut entry.node_intrinsics {
@@ -2427,6 +2513,68 @@ mod tests {
     }
 
     #[test]
+    fn superseded_local_demo_module_migrates_to_the_neural_kind() {
+        let kind = "alez/neural:neural";
+        // Rack-owned (coolneuronexperiment, markovic): the record keeps its id.
+        let rack_id = 1987612654121973;
+        let mut groups: Vec<crate::project::ProjectTrackGroup> =
+            serde_json::from_value(serde_json::json!([{
+                "id": 1, "name": "Test Kit", "members": [3, 4], "bus_id": 3,
+                "rack": {"pads": [], "sequencers": [
+                    {"sequencer_id": rack_id, "sequencer_name": "neural-variable-reset-demo",
+                     "source": "(import demos.graph-variable-reset)"}
+                ]}
+            }]))
+            .unwrap();
+        let mut scratch = crate::project::ProjectScratchState {
+            buffer: "(import demos.graph-variable-reset)\n\n(import autechre.mixer)\n".to_string(),
+            evaluated_buffer: Some("(import demos.graph-variable-reset)\n\n(import autechre.mixer)\n".to_string()),
+            cursor_row: 0,
+            cursor_col: 0,
+        };
+        let mut instances = ProjectInstances::default();
+        let notes = migrate_legacy_kind_sources(
+            13,
+            &mut groups,
+            &mut scratch,
+            &mut instances,
+            crate::lisp_host::declared_kinds_for_module,
+        );
+        assert_eq!(
+            instances.list.iter().map(|i| (i.id, i.kind.as_str(), i.owner)).collect::<Vec<_>>(),
+            vec![(rack_id, kind, ProjectInstanceOwner::Rack(1))],
+            "{notes:?}"
+        );
+        assert!(groups[0].rack.as_ref().unwrap().sequencers.is_empty());
+        for source in [&scratch.buffer, scratch.evaluated_buffer.as_ref().unwrap()] {
+            assert_eq!(source, "(import alez.neural.variable-reset)\n\n(import autechre.mixer)\n");
+        }
+
+        // Scratch-only (graph-test2, mow): a project instance under the id the
+        // old def-sequencer published, so its saved overrides still match.
+        let mut scratch = crate::project::ProjectScratchState {
+            buffer: "(import demos.graph-variable-reset)\n".to_string(),
+            evaluated_buffer: None,
+            cursor_row: 0,
+            cursor_col: 0,
+        };
+        let mut instances = ProjectInstances::default();
+        migrate_legacy_kind_sources(
+            9,
+            &mut Vec::new(),
+            &mut scratch,
+            &mut instances,
+            crate::lisp_host::declared_kinds_for_module,
+        );
+        assert_eq!(
+            instances.list.iter().map(|i| (i.id, i.kind.as_str(), i.owner)).collect::<Vec<_>>(),
+            vec![(14857982558528451061 & ((1u64 << 53) - 1), kind, ProjectInstanceOwner::Project)],
+            "the 53-bit form of the id the old def-sequencer saved"
+        );
+        assert_eq!(scratch.buffer, "(import alez.neural.variable-reset)\n");
+    }
+
+    #[test]
     fn legacy_import_module_reads_only_single_import_forms() {
         assert_eq!(legacy_import_module(" (import alez.neural.variable-reset) ").as_deref(), Some("alez.neural.variable-reset"));
         assert_eq!(legacy_import_module("(import a.b :only (x))").as_deref(), Some("a.b"));
@@ -2447,6 +2595,7 @@ mod tests {
             next_id: 5,
             revision: 0,
             generation: 0,
+            owned: Default::default(),
         };
         let json = serde_json::to_value(&instances).unwrap();
         assert_eq!(
@@ -2464,4 +2613,3 @@ mod tests {
         assert_eq!(legacy.list[0].label, "");
     }
 }
-            owned: Default::default(),

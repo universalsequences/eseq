@@ -1857,7 +1857,11 @@ fn push_rounded_instance_cells_rgba(
         color_b: rgba,
         color_c: rgba,
         color_d: rgba,
-        corner_radius: normalized_overlay_radius(height, cell_h, 7.0),
+        corner_radius: normalized_overlay_radius(
+            height,
+            cell_h,
+            widget_render::ui_design_px(7.0),
+        ),
         pixel_aspect: if height > 0.0 {
             (width * cell_w) / (height * cell_h)
         } else {

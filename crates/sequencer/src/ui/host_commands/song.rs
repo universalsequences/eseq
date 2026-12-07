@@ -43,6 +43,8 @@ pub(super) const COMMANDS: &[&str] = &[
     "song-set-end",
     "song-set-loop",
     "song-set-loop-range",
+    "song-toggle-loop",
+    "song-update-session-loop-length",
     // Row path: the declarative/capture commit surface only (lane spec 9 —
     // capture still stages rows).
     "song-replace",
@@ -687,6 +689,16 @@ fn run(name: &str, payload: &Value, app: &mut app::App) -> Result<String, String
             app.arr_set_loop_range(start, end, enabled)?;
             Ok(format!("Loop from beat {start} to {end}"))
         }
+        "song-toggle-loop" => {
+            let map = payload_map(payload)?;
+            let length_beats = require_number(map, "length-beats")?;
+            app.arr_toggle_transport_loop(length_beats)
+        }
+        "song-update-session-loop-length" => {
+            let map = payload_map(payload)?;
+            let length_beats = require_number(map, "length-beats")?;
+            Ok(app.arr_update_session_loop_length(length_beats)?.unwrap_or_default())
+        }
         // `seq-song-replace` / `seq-song-clear` keep their names (spec 5,
         // non-goal: renaming the natives) but lower to the arrangement like
         // every other authoring path.
@@ -1103,7 +1115,7 @@ pub(super) fn handle(
         }
         return;
     }
-    let result = run(name, &payload, app).map(Some);
+    let result = run(name, &payload, app).map(|status| (!status.is_empty()).then_some(status));
     song_edit_landed(app, editor, ctx, name, result);
 }
 

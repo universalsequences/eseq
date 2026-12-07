@@ -55,7 +55,7 @@ impl ValueSnapshot {
         })
     }
 
-    fn capture_cell(cell: &Rc<RefCell<Value>>, capture: &mut SnapshotContext) -> Option<Self> {
+    pub(super) fn capture_cell(cell: &Rc<RefCell<Value>>, capture: &mut SnapshotContext) -> Option<Self> {
         let identity = Rc::as_ptr(cell);
         if capture.ancestors.contains(&identity) { return None; }
         let value = cell.try_borrow().ok()?;
@@ -103,7 +103,7 @@ impl ValueSnapshot {
         }
     }
 
-    fn matches_cell(&self, cell: &Rc<RefCell<Value>>) -> bool {
+    pub(super) fn matches_cell(&self, cell: &Rc<RefCell<Value>>) -> bool {
         let observed = match self {
             Self::Cell { identity, value } => {
                 if *identity != Rc::as_ptr(cell) as usize { return false; }

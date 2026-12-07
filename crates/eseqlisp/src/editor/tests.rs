@@ -10702,6 +10702,113 @@ fn fixed_pane_collapses_only_after_dragging_through_its_threshold() {
     );
 }
 
+#[test]
+fn tile_expand_edge_pulls_collapsed_pane_back_and_hands_off_drag() {
+    let runtime = Runtime::new();
+    let mut editor = Editor::new(runtime, EditorConfig::default());
+    editor
+        .runtime_mut()
+        .eval_str(
+            r#"
+            (def top-visible true)
+            (effect-buffer "*top*" (label "top"))
+            (effect-buffer "*bottom*" (label "bottom"))
+            (def apply-test-split ()
+              (if top-visible
+                (set-layout
+                  (list :rows :remember "test-top-bottom-split"
+                    0.5 (list :buf "*top*"
+                          :min-height 6
+                          :collapse-threshold 0.35
+                          :on-collapse (lambda () (do (set! top-visible false) (apply-test-split))))
+                    0.5 (list :buf "*bottom*" :min-height 10)))
+                (set-layout
+                  (list :buf "*bottom*"
+                    :min-height 10
+                    :expand-edge :top
+                    :expand-threshold 1.0
+                    :on-expand (lambda () (do (set! top-visible true) (apply-test-split)))))))
+            (apply-test-split)
+            "#,
+        )
+        .unwrap();
+    editor.refresh_runtime_side_effects();
+    editor.update_tile_rects(100, 40);
+
+    // Drag the divider upward past *top*'s collapse threshold (6 * 0.65 = 3.9).
+    let divider_row = 20.0;
+    assert!(editor.begin_tile_resize_drag(50.0, divider_row, 0));
+    editor.handle_tile_resize_drag(
+        mouse_event(MouseEventKind::Drag(MouseButton::Left), 50, 3),
+        50.0,
+        3.0,
+    );
+    assert_eq!(
+        editor.runtime_mut().eval_str("top-visible").unwrap(),
+        Some(Value::Bool(false)),
+        "dragging past the top pane's collapse threshold should hide it"
+    );
+    assert!(
+        (editor
+            .remembered_split_ratios
+            .get("test-top-bottom-split")
+            .copied()
+            .unwrap_or(0.0)
+            - 0.5)
+            .abs()
+            < 0.05,
+        "collapsing via drag should preserve the pre-drag ratio so a toggle restores a usable height"
+    );
+    editor.suppress_mouse_until_left_up = false;
+
+    // Hovering *bottom*'s top edge should expose the vertical resize cursor.
+    assert!(editor.update_tile_resize_hover_cursor(50.0, 0.1, 0));
+    assert_eq!(editor.widget_cursor, crate::widget_render::WidgetCursor::NsResize);
+
+    // Drag downward from *bottom*'s top edge past the 1.0-cell threshold:
+    // *top* re-appears and the active drag hands off seamlessly to the new split.
+    assert!(editor.begin_tile_resize_drag(50.0, 0.1, 0));
+    editor.handle_tile_resize_drag(
+        mouse_event(MouseEventKind::Drag(MouseButton::Left), 50, 2),
+        50.0,
+        2.0,
+    );
+    assert_eq!(
+        editor.runtime_mut().eval_str("top-visible").unwrap(),
+        Some(Value::Bool(true)),
+        "dragging down from the expanded pane's top edge should bring the collapsed pane back"
+    );
+    assert!(
+        editor.active_tile_resize_drag.is_some(),
+        "the drag should seamlessly hand off to the newly created split without re-collapsing"
+    );
+
+    // Continuing the same drag downward to row 16 should size *top* to ~16 rows.
+    editor.handle_tile_resize_drag(
+        mouse_event(MouseEventKind::Drag(MouseButton::Left), 50, 16),
+        50.0,
+        16.0,
+    );
+    editor.handle_tile_resize_drag(
+        mouse_event(MouseEventKind::Up(MouseButton::Left), 50, 16),
+        50.0,
+        16.0,
+    );
+    assert_eq!(
+        editor.runtime_mut().eval_str("top-visible").unwrap(),
+        Some(Value::Bool(true)),
+    );
+    let restored_ratio = editor
+        .remembered_split_ratios
+        .get("test-top-bottom-split")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        (restored_ratio - 0.4).abs() < 0.05,
+        "continuing the drag should position the restored split under the pointer: {restored_ratio}"
+    );
+}
+
 fn editor_with_tabbed_buffers() -> Editor {
     let runtime = Runtime::new();
     let mut editor = Editor::new(runtime, EditorConfig::default());
@@ -18528,6 +18635,72 @@ fn hidden_drag_box_is_one_focusable_relative_drag_region() {
     assert!(!editor.hidden_drag_gesture_active());
 }
 
+#[test]
+fn grab_pointer_in_mouse_down_hides_immediately_and_preserves_double_click() {
+    let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+    editor.set_layout_viewport(40, 10);
+    editor
+        .runtime
+        .eval_str(
+            r#"
+                (def dragged (state 0))
+                (def dbl-count (state 0))
+                (effect
+                  (box :key "step" :width 4 :height 4
+                    :on-mouse-down (lambda (e) (unless e.shift (grab-pointer true)))
+                    :on-drag (lambda (e) (set! dragged (+ dragged 1)))
+                    :on-mouse-up (lambda (e) nil)
+                    :on-double-click (lambda (e) (set! dbl-count (+ dbl-count 1)))
+                    (label "0")))
+                "#,
+        )
+        .unwrap();
+    editor.set_layout_viewport(40, 10);
+    editor.update_tile_rects(40, 10);
+
+    assert!(!editor.hidden_drag_gesture_active());
+    editor.handle_tiled_mouse_precise(
+        mouse_event(MouseEventKind::Down(MouseButton::Left), 1, 1),
+        1.5,
+        1.5,
+        0,
+    );
+    assert!(
+        editor.hidden_drag_gesture_active(),
+        "(grab-pointer true) in :on-mouse-down should hide the pointer immediately on press"
+    );
+
+    // Drag far outside the box: capture-pointer keeps delivering to this box.
+    editor.handle_tiled_mouse_precise(
+        mouse_event(MouseEventKind::Drag(MouseButton::Left), 30, 30),
+        30.5,
+        30.5,
+        0,
+    );
+    assert_eq!(numeric_state(&mut editor, "dragged"), 1.0);
+
+    editor.handle_tiled_mouse_precise(
+        mouse_event(MouseEventKind::Up(MouseButton::Left), 1, 1),
+        1.5,
+        1.5,
+        0,
+    );
+    assert!(!editor.hidden_drag_gesture_active());
+
+    // Rapid second click at the same spot triggers :on-double-click without re-hiding.
+    editor.handle_tiled_mouse_precise(
+        mouse_event(MouseEventKind::Down(MouseButton::Left), 1, 1),
+        1.5,
+        1.5,
+        0,
+    );
+    assert_eq!(numeric_state(&mut editor, "dbl-count"), 1.0);
+    assert!(
+        !editor.hidden_drag_gesture_active(),
+        "double-click should not start a hidden drag gesture"
+    );
+}
+
 /// A number picker's default travel is "distance to the content-area top",
 /// which a virtual pointer has no notion of. Under a hidden drag it uses the
 /// fixed `HIDDEN_DRAG_ROWS` travel instead, and keeps responding past the
@@ -19533,5 +19706,53 @@ fn horizontal_scroll_keeps_the_cursor_clear_of_the_line_number_gutter() {
     editor.sync_text_horizontal_scroll(20);
 
     assert!(editor.active_leaf().widget_scroll_left > 0.0);
+}
+
+#[test]
+fn ui_zoom_natives_and_stepping_clamp_without_float_drift() {
+    let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+    assert!((editor.ui_zoom() - super::DEFAULT_UI_ZOOM).abs() < 1e-6);
+
+    assert_eq!(
+        editor.runtime_mut().eval_str("(ui-zoom)").unwrap(),
+        Some(Value::Number(1.0))
+    );
+    editor.runtime_mut().eval_str("(ui-zoom-in)").unwrap();
+    editor.refresh_runtime_side_effects();
+    assert!((editor.ui_zoom() - 1.1).abs() < 1e-4);
+
+    editor.runtime_mut().eval_str("(ui-zoom-in)").unwrap();
+    editor.refresh_runtime_side_effects();
+    assert!((editor.ui_zoom() - 1.2).abs() < 1e-4);
+
+    editor.runtime_mut().eval_str("(ui-zoom-out)").unwrap();
+    editor.refresh_runtime_side_effects();
+    assert!((editor.ui_zoom() - 1.1).abs() < 1e-4);
+
+    editor.runtime_mut().eval_str("(ui-zoom-out)").unwrap();
+    editor.refresh_runtime_side_effects();
+    assert!((editor.ui_zoom() - 1.0).abs() < 1e-6);
+
+    editor.runtime_mut().eval_str("(set-ui-zoom 1.5)").unwrap();
+    editor.refresh_runtime_side_effects();
+    assert!((editor.ui_zoom() - 1.5).abs() < 1e-4);
+
+    editor.runtime_mut().eval_str("(ui-zoom-reset)").unwrap();
+    editor.refresh_runtime_side_effects();
+    assert!((editor.ui_zoom() - 1.0).abs() < 1e-6);
+
+    assert_eq!(
+        editor.runtime_mut().eval_str("(set-ui-zoom 5.0)").unwrap(),
+        Some(Value::Bool(false))
+    );
+    assert_eq!(
+        editor.runtime_mut().eval_str("(set-ui-zoom 0.1)").unwrap(),
+        Some(Value::Bool(false))
+    );
+    assert!((editor.ui_zoom() - 1.0).abs() < 1e-6);
+    assert!(editor.set_ui_zoom(5.0).is_err());
+    assert!(editor.set_ui_zoom(0.1).is_err());
+    assert!((super::step_ui_zoom_factor(super::MAX_UI_ZOOM, 1) - super::MAX_UI_ZOOM).abs() < 1e-6);
+    assert!((super::step_ui_zoom_factor(super::MIN_UI_ZOOM, -1) - super::MIN_UI_ZOOM).abs() < 1e-6);
 }
 

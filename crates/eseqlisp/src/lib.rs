@@ -211,6 +211,7 @@ pub fn run_metal() -> Result<(), backend::BackendError> {
 
     // Set up proportional text measurement for widget layout.
     {
+        backend.sync_ui_zoom(editor.ui_zoom());
         let (cell_w, cell_h) = backend.cell_dimensions();
         if let Some((text_cell_w, text_cell_h)) = backend.sync_text_zoom(editor.text_zoom()) {
             editor.set_text_cell_dimensions(cell_w, cell_h, text_cell_w, text_cell_h);
@@ -234,6 +235,7 @@ pub fn run_metal() -> Result<(), backend::BackendError> {
 
     loop {
         editor.update_timers();
+        let ui_zoom_changed = backend.sync_ui_zoom(editor.ui_zoom());
         let (cols, rows) = backend.viewport_size();
         // Set aspect ratio for uniform spacing (cell_h / cell_w)
         let (cell_w, cell_h) = backend.cell_dimensions();
@@ -246,6 +248,9 @@ pub fn run_metal() -> Result<(), backend::BackendError> {
         }
         // Update tile rects once per iteration (not per-event)
         editor.update_tile_rects(cols as u16, rows as u16);
+        if ui_zoom_changed {
+            editor.mark_needs_redraw();
+        }
         let now_seconds = backend.time_seconds();
         let sdf_animation_active =
             crate::widget_render::sdf_widget::sdf_visual_animations_active(now_seconds);
@@ -4276,6 +4281,115 @@ mod modal_layout_tests {
             !tile_text.iter().any(|text| text == "modal body"),
             "modal subtree leaked into the tile scene: {tile_text:?}"
         );
+        clear_overlay();
+    }
+
+    #[test]
+    fn popover_has_zero_parent_footprint_and_opens_above_anchor_with_reactive_props() {
+        use crate::widget_render::{
+            OverlayKind, WidgetViewport, clear_overlay, collect_gpu_primitives, topmost_overlay,
+        };
+
+        let mut rt = crate::Runtime::new();
+        let tree_src = r#"
+            (def pop-open (state 0))
+            (def pop-col (state 20))
+            (def pop-row (state 2))
+            (v-stack
+              (label "underlay")
+              (popover
+                :is-open pop-open
+                :anchor-col pop-col
+                :anchor-row pop-row
+                :placement :above
+                :width 24
+                :height 14
+                :on-close (lambda () (set! pop-open 0))
+                (v-stack
+                  (label "popover body"))))
+        "#;
+        let closed_tree = rt.eval_str(tree_src).expect("eval closed popover").expect("tree");
+        let mut engine = LayoutEngine::new(60, 12, 1.0);
+        engine.frame_viewport = Some(Rect {
+            row: -24.0,
+            col: 0.0,
+            width: 80.0,
+            height: 36.0,
+        });
+        let closed = engine.layout(&closed_tree).expect("closed layout");
+        let closed_pop = find_widget(&closed, "popover").expect("closed popover");
+        assert_eq!(closed_pop.rect.width, 0.0);
+        assert_eq!(closed_pop.rect.height, 0.0);
+        assert!(closed_pop.children.is_empty());
+
+        rt.eval_str("(set! pop-open 1)").expect("open popover");
+        let open_tree = rt
+            .eval_str(
+                r#"
+                (v-stack
+                  (label "underlay")
+                  (popover
+                    :is-open pop-open
+                    :anchor-col pop-col
+                    :anchor-row pop-row
+                    :placement :above
+                    :width 24
+                    :height 14
+                    :on-close (lambda () (set! pop-open 0))
+                    (v-stack
+                      (label "popover body"))))
+                "#,
+            )
+            .expect("eval open popover")
+            .expect("tree");
+        let open = engine.layout(&open_tree).expect("open layout");
+        assert_eq!(closed.rect, open.rect, "root rect must not shift");
+        assert_eq!(
+            closed.children[0].rect, open.children[0].rect,
+            "sibling must not shift when popover opens"
+        );
+        let open_pop = find_widget(&open, "popover").expect("open popover");
+        assert_eq!(open_pop.rect.width, 0.0);
+        assert_eq!(open_pop.rect.height, 0.0);
+        assert_eq!(open_pop.children.len(), 1);
+        let child = &open_pop.children[0];
+        // Opens upward above anchor-row 2 -> panel row = -12, col = 20, inset by default padding.
+        assert!((child.rect.col - 20.5).abs() < 0.05, "col {}", child.rect.col);
+        assert!((child.rect.row - (-11.65)).abs() < 0.05, "row {}", child.rect.row);
+
+        clear_overlay();
+        let viewport = WidgetViewport {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            vp_w: 800.0,
+            vp_h: 720.0,
+            time_seconds: 0.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            overlay_viewport_bottom: 12.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            inherited_hover: false,
+        };
+        let (tile_prims, overlay_prims) = collect_gpu_primitives(&open, viewport, 0.0, 12);
+        let entry = topmost_overlay().expect("open popover registers overlay entry");
+        assert_eq!(entry.kind, OverlayKind::Modal);
+        assert!(entry.rect.row < 0.0, "popover should extend above tile into frame");
+        assert!(
+            !overlay_prims.iter().any(|prim| matches!(
+                prim,
+                crate::widget_render::GpuPrimitive::Rect(r) if r.rect.width >= 79.0 && r.rect.height >= 35.0
+            )),
+            "popover must not emit a full-frame modal scrim"
+        );
+        let tile_text: Vec<String> = tile_prims
+            .iter()
+            .filter_map(|prim| match prim {
+                crate::widget_render::GpuPrimitive::ProportionalText(t) => Some(t.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!tile_text.iter().any(|text| text == "popover body"));
         clear_overlay();
     }
 }

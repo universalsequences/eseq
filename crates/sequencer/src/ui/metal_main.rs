@@ -36,6 +36,7 @@ mod sample_import_ui;
 mod sampler_monitor;
 mod state_values;
 mod ui_invalidation;
+mod ui_prefs;
 mod values;
 
 use browser::*;

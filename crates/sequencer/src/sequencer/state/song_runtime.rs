@@ -748,6 +748,15 @@ impl SongPlaybackRuntime {
         )
     }
 
+    /// Song beat zero expressed in the scheduler clock's beat domain:
+    /// `-self.clock_beat_offset`. Anchoring a latched (session) track here makes
+    /// its clip-local position equal `song_beat = clock_beat_offset + clock_beats`,
+    /// so a loop wrap to `[loop_start, loop_end)` replays that exact slice of
+    /// the pattern instead of jumping back to beat zero.
+    pub fn song_zero_clock_anchor(&self) -> f64 {
+        -self.clock_beat_offset
+    }
+
     /// Rows on either side of the most recent boundary. A deferred Rebuild
     /// crosses between two immutable songs, so the prior row cannot be
     /// recovered by indexing the newly installed layout.

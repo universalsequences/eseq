@@ -127,6 +127,7 @@ impl Editor {
                 active.view_mode.label().clone_into(&mut shared.current_view_mode);
             }
             shared.current_text_zoom = self.text_zoom as f64;
+            shared.current_ui_zoom = self.ui_zoom as f64;
         }
         self.sync_visible_effect_buffers();
     }

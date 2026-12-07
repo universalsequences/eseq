@@ -300,7 +300,8 @@ name) (label detail :color :dim)))"
     fn completion_props(&self) -> &'static [&'static str] {
         &[
             "background", "background-color", "border-color", "border-width", "corner-radius",
-            "padding", "width", "height", "aspect", "align", "h-align", "v-align", "flex",
+            "padding", "width", "height", "min-width", "min-height", "aspect", "align",
+            "h-align", "v-align", "flex",
             "overlay", "selected", "selected-background-color", "selected-border-color", "muted",
             "muted-background-color", "muted-border-color", "drop-hover-background-color",
             "drop-hover-border-color", "drag-type", "drag-payload", "drag-modifier",

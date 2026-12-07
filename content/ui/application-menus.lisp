@@ -105,6 +105,7 @@
   (if eseq.seq-layout/views-rail
     (eseq.seq-layout/views-rail-showing?)
     eseq.seq-core-state/samples-sidebar-visible))
+(def sequencer-visible? () eseq.seq-core-state/sequencer-panel-visible)
 (def mixer-visible? () eseq.seq-core-state/mixer-panel-visible)
 (def track-fx-visible? () eseq.seq-core-state/lower-panel-visible)
 (def patch-macros-visible? () eseq.seq-core-state/patch-macros-panel-visible)
@@ -113,6 +114,9 @@
   (if eseq.seq-layout/views-rail
     (eseq.seq-layout/toggle-views-rail)
     (eseq.seq-panels/seq-toggle-samples-sidebar)))
+(def toggle-sequencer () :doc "Show or hide the step sequencer." :command "Show Sequencer" :group "View"
+  :current sequencer-visible? :pinned true
+  (eseq.seq-panels/seq-toggle-sequencer-panel))
 (def toggle-mixer () :doc "Show or hide the mixer." :command "Show Mixer" :group "View"
   :current mixer-visible? :pinned true
   (eseq.seq-panels/seq-toggle-mixer-panel))
@@ -131,6 +135,15 @@
 (def collapse-all-tracks () :doc "Fold every track row to its header." :command "Collapse All Tracks"
   :group "View"
   (eseq.sequencer/collapse-all-tracks))
+(def zoom-in () :doc "Make the entire interface larger." :command "Zoom In" :group "View"
+  :shortcut "S-s-="
+  (ui-zoom-in))
+(def zoom-out () :doc "Make the entire interface smaller." :command "Zoom Out" :group "View"
+  :shortcut "S-s--"
+  (ui-zoom-out))
+(def reset-zoom () :doc "Reset the interface zoom to 100%." :command "Actual Size" :group "View"
+  :shortcut "S-s-0"
+  (ui-zoom-reset))
 
 (def request-new-project () :doc "Start a new, empty project, asking to save first." :command "New Project" :pinned true :icon :project :shortcut "s-n"
   :group "File"
@@ -198,7 +211,7 @@
 (def add-scene-bank () :doc "Add a scene bank." :command "Add Scene Bank" :group "Create"
   (eseq.transport/select-scene-bank "New bank"))
 
-(def double-pattern-length () :doc "Double the track pattern's length, repeating its steps." :command "Double Pattern Length" :shortcut "s-+" :group "Pattern"
+(def double-pattern-length () :doc "Double the track pattern's length, repeating its steps." :command "Double Pattern Length" :shortcut "s-=" :group "Pattern"
   (host-command "menu-pattern-double" (dict)))
 (def half-pattern-length () :doc "Halve the track pattern's length." :command "Half Pattern Length" :shortcut "s--" :group "Pattern"
   (host-command "menu-pattern-half" (dict)))
@@ -270,7 +283,7 @@
         (application-menu-entry "create-menu-scene-bank" "Scene Bank" "" (lambda () (add-scene-bank))))
       (if (= name "Pattern")
         (list
-          (application-menu-entry "pattern-menu-double" "Double Pattern Length" "+" (lambda () (double-pattern-length)))
+          (application-menu-entry "pattern-menu-double" "Double Pattern Length" "=" (lambda () (double-pattern-length)))
           (application-menu-entry "pattern-menu-half" "Half Pattern Length" "-" (lambda () (half-pattern-length)))
           nil
           (application-menu-entry "pattern-menu-clone" "Clone Track Pattern" "" (lambda () (clone-track-pattern)))
@@ -320,6 +333,7 @@
   :command "Restore Default Layout"
   :group "View"
   (set! eseq.seq-core-state/samples-sidebar-visible true)
+  (set! eseq.seq-core-state/sequencer-panel-visible true)
   (set! eseq.seq-core-state/mixer-panel-visible true)
   (set! eseq.seq-core-state/lower-panel-visible true)
   (set! eseq.seq-core-state/patch-macros-panel-visible true)
@@ -413,6 +427,8 @@
     nil
     (dict :id "view-browser" :label "Show Browser" :checked-when (lambda () (browser-visible?))
       :on-select (lambda () (toggle-browser)))
+    (dict :id "view-sequencer-panel" :label "Show Sequencer" :checked-when (lambda () (sequencer-visible?))
+      :on-select (lambda () (toggle-sequencer)))
     (dict :id "view-mixer" :label "Show Mixer" :checked-when (lambda () (mixer-visible?))
       :on-select (lambda () (toggle-mixer)))
     (dict :id "view-fx" :label "Show Track FX" :checked-when (lambda () (track-fx-visible?))
@@ -423,7 +439,17 @@
     (dict :id "view-all-tracks" :label "Show All Tracks" :checked-when (lambda () (all-tracks-shown?))
       :on-select (lambda () (toggle-show-all-tracks)))
     (application-menu-entry "view-collapse" "Collapse All Tracks" "" (lambda () (collapse-all-tracks)))
-    (application-menu-entry "view-reset" "Restore Default Layout" "" (lambda () (restore-default-layout))))))
+    (application-menu-entry "view-reset" "Restore Default Layout" "" (lambda () (restore-default-layout)))
+    nil
+    (dict :id "view-zoom-in" :label "Zoom In"
+      :shortcut (dict :key "=" :modifiers (list :primary :shift))
+      :on-select (lambda () (zoom-in)))
+    (dict :id "view-zoom-out" :label "Zoom Out"
+      :shortcut (dict :key "-" :modifiers (list :primary :shift))
+      :on-select (lambda () (zoom-out)))
+    (dict :id "view-zoom-reset" :label "Actual Size"
+      :shortcut (dict :key "0" :modifiers (list :primary :shift))
+      :on-select (lambda () (reset-zoom))))))
 (menus/register-menu (dict :id "Help" :label "Help" :enabled-when commands-enabled?
   :items (list
     (application-menu-entry "help-search" "Search Commands…" "" (lambda () (host-command "menu-search-commands" (dict))))

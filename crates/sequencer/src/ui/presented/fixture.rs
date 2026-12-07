@@ -233,7 +233,11 @@ fn editor_field(
         Ok(EditorMacro {
             name: text(name, &entry(row, "name")?)?,
             calls: rows(name, &entry(row, "calls")?, text)?,
+            summary: optional(row, "summary").map_or(Ok(String::new()), |s| text(name, &s))?,
+            tags: optional(row, "tags").map_or(Ok(Vec::new()), |t| rows(name, &t, text))?,
             used: optional(row, "used").map_or(Ok(false), |used| flag(name, &used))?,
+            used_at_root: optional(row, "used-at-root")
+                .map_or(Ok(false), |used| flag(name, &used))?,
             ..EditorMacro::default()
         })
     };
@@ -254,6 +258,26 @@ fn editor_field(
         "selected-cable" => view.selected_cable = rows(name, value, text)?,
         "patch-macros" => sidebar.patch_macros = rows(name, value, editor_macro)?,
         "library-macros" => sidebar.library_macros = rows(name, value, editor_macro)?,
+        "params" => {
+            sidebar.params = rows(name, value, |name, row| {
+                Ok(EditorParam {
+                    name: text(name, &entry(row, "name")?)?,
+                    group: optional(row, "group").map_or(Ok(String::new()), |v| text(name, &v))?,
+                    detail: optional(row, "detail").map_or(Ok(String::new()), |v| text(name, &v))?,
+                    default: optional(row, "default")
+                        .map_or(Ok(String::new()), |v| text(name, &v))?,
+                    min: optional(row, "min").map_or(Ok(String::new()), |v| text(name, &v))?,
+                    max: optional(row, "max").map_or(Ok(String::new()), |v| text(name, &v))?,
+                    unit: optional(row, "unit").map_or(Ok(String::new()), |v| text(name, &v))?,
+                    env: optional(row, "env").map_or(Ok(String::new()), |v| text(name, &v))?,
+                    role: optional(row, "role").map_or(Ok(String::new()), |v| text(name, &v))?,
+                    macro_name: optional(row, "macro-name")
+                        .map_or(Ok(String::new()), |v| text(name, &v))?,
+                    modulatable: optional(row, "modulatable")
+                        .map_or(Ok(false), |v| flag(name, &v))?,
+                })
+            })?;
+        }
         "assets" => {
             sidebar.assets = rows(name, value, |name, row| {
                 Ok(EditorAsset {

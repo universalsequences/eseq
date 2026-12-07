@@ -2,12 +2,13 @@ use crate::layout::MeasureCtx;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-/// Bounded per-character advance table in layout cells for one `(font_size, cell_w)`.
+/// Bounded per-character advance table in layout cells for one `(font_size, cell_w, ui_scale)`.
 /// Measuring per character rather than per full string avoids O(N²) memory growth
 /// and eliminates redundant re-measurement of every node label on each layout pass.
 #[derive(Clone, Debug)]
 struct CharAdvanceTable {
     cell_w: f32,
+    ui_scale_bits: u32,
     ascii: [f32; 128],
     other: HashMap<char, f32>,
     /// Running sample totals across characters seen by `cache_text_widths`, used
@@ -20,11 +21,17 @@ impl CharAdvanceTable {
     fn new(cell_w: f32) -> Self {
         Self {
             cell_w,
+            ui_scale_bits: super::super::ui_px_scale().to_bits(),
             ascii: [f32::NAN; 128],
             other: HashMap::new(),
             sample_sum_cells: 0.0,
             sample_chars: 0,
         }
+    }
+
+    fn matches(&self, cell_w: f32) -> bool {
+        (cell_w <= 0.0 || self.cell_w.to_bits() == cell_w.max(1.0).to_bits())
+            && self.ui_scale_bits == super::super::ui_px_scale().to_bits()
     }
 
     fn get(&self, ch: char) -> Option<f32> {
@@ -112,7 +119,7 @@ pub(super) fn cache_text_widths_str(text: &str, font_size: f32, ctx: &MeasureCtx
         let table = cache
             .entry(font_bits)
             .or_insert_with(|| CharAdvanceTable::new(cell_w));
-        if table.cell_w.to_bits() != cell_w.to_bits() {
+        if !table.matches(cell_w) {
             *table = CharAdvanceTable::new(cell_w);
         }
         for ch in text.chars() {
@@ -137,24 +144,30 @@ fn ensure_table_mut(
     font_size: f32,
 ) -> Option<&mut CharAdvanceTable> {
     let font_bits = font_size.to_bits();
-    if cache.contains_key(&font_bits) {
+    let cell_w = LAST_RENDER_CELL_W.with(std::cell::Cell::get);
+    if cache
+        .get(&font_bits)
+        .is_some_and(|table| table.matches(cell_w))
+    {
         return cache.get_mut(&font_bits);
     }
-    let cell_w = LAST_RENDER_CELL_W.with(std::cell::Cell::get);
     if !(cell_w.is_finite() && cell_w > 0.0) {
         return None;
     }
-    // Only lazily initialize a font-size table when a live render text measurer
-    // is registered; headless tests without a measurer keep returning `None`.
+    // Only lazily initialize or rebuild a font-size table when a live render
+    // text measurer is registered; headless tests without a measurer keep
+    // returning `None`.
     let has_measurer = super::super::with_render_text_measurer(|_| ()).is_some();
     if !has_measurer {
         return None;
     }
-    Some(
-        cache
-            .entry(font_bits)
-            .or_insert_with(|| CharAdvanceTable::new(cell_w.max(1.0))),
-    )
+    let table = cache
+        .entry(font_bits)
+        .or_insert_with(|| CharAdvanceTable::new(cell_w.max(1.0)));
+    if !table.matches(cell_w) {
+        *table = CharAdvanceTable::new(cell_w.max(1.0));
+    }
+    Some(table)
 }
 
 fn char_width_in_table(table: &mut CharAdvanceTable, ch: char, font_size: f32) -> Option<f32> {

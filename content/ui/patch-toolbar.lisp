@@ -354,16 +354,20 @@
 
 (def in-macro? () (not (= editor.open-macro "")))
 
+;; Fixed row height shared by root (name + Save/Done) and macro (back button +
+;; breadcrumb) header modes so entering or leaving a macro never shifts the
+;; search bar or tree vertically.
+(def sidebar-header-row-height 1.4)
+
 ;; Back out of a macro view to the patch (the breadcrumb's first segment).
-;; Large: inside a macro it is the header's main control.
 (def header-back-button ()
   (button "‹"
     :background-color :mixer-control-bg
     :border-width 0
     :corner-radius 8
-    :width 2.6
-    :height 1.5
-    :font-size 18
+    :width 2.4
+    :height 1.25
+    :font-size 16
     :on-click |x y r| (patcher-breadcrumb-pop! 0)
     :color :fg))
 
@@ -372,12 +376,12 @@
 ;; segment is left out: the back button is that.
 (def header-breadcrumb ()
   (let ((segs (patcher-breadcrumb)))
-    (h-stack :width 0 :flex 1 :gap 0.2 :align :center
+    (h-stack :width 0 :flex 1 :height sidebar-header-row-height :gap 0.2 :align :center
       (when (> (len segs) 2)
         (button (nth segs 1)
           :background-color :transparent
           :border-width 0
-          :height 1.4
+          :height 1.25
           :font-size 10
           :color :dim
           :on-click |x y r| (patcher-breadcrumb-pop! 1)))
@@ -386,7 +390,7 @@
       (label editor.open-macro
         :width 0 :flex 1 :truncate true
         :font-size 11.5 :color :fg :bg :transparent
-        :height 1.4 :v-align :center))))
+        :height sidebar-header-row-height :v-align :center))))
 
 (def header-name ()
   (if (draft?)
@@ -425,11 +429,11 @@
       (h-stack :width :fill :gap 0
         (box :width 1.1 :height 0)
         (v-stack :width 0 :flex 1 :gap 0.45
-          (h-stack :width :fill :gap 0.6 :align :center
+          (h-stack :width :fill :height sidebar-header-row-height :gap 0.6 :align :center
             ;; Inside a macro view the patch's name and its Save / Done
-            ;; give way to a large back button and the breadcrumb: a
-            ;; macro's own actions (save to the library, fork) are the
-            ;; patcher's context menu's (ui/patcher.lisp).
+            ;; give way to a back button and the breadcrumb: a macro's own
+            ;; actions (save to the library, fork) are the patcher's context
+            ;; menu's (ui/patcher.lisp).
             (when (in-macro?) (header-back-button))
             (when (in-macro?) (header-breadcrumb))
             ;; The state leads the name (an editor tab's unsaved dot), so
@@ -441,7 +445,7 @@
               (label (header-name)
                 :width 0 :flex 1 :truncate true
                 :font-size 11.5 :color (if (draft?) :dim :fg) :bg :transparent
-                :height 1.4 :v-align :center))
+                :height sidebar-header-row-height :v-align :center))
             (when (and (not (in-macro?)) (not (busy?)))
               (header-button "Save" :primary |x y r| (save!)))
             (when (and (not (in-macro?)) (not (busy?)))

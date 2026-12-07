@@ -599,6 +599,11 @@ instances.
   its rack record stays a legacy script. Migration notes are appended to the
   open status.
 - Kits migrate on load (§9 "Built"), with fresh ids.
+- Superseded local modules (`SUPERSEDED_SEQUENCER_MODULES`: the user-local
+  `demos.graph-variable-reset` copy of the neural demo) have their scratch
+  and rack-record imports rewritten to the package module first, carrying the
+  old `def-sequencer` name for the project-import id. Re-keying also matches
+  the full-width (pre-53-bit) form of a saved override id.
 
 ## 11. Open questions
 

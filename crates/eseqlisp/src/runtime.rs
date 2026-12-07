@@ -1216,6 +1216,9 @@ pub enum LayoutSpec {
         max_height: Option<f32>,
         collapse_threshold: Option<f32>,
         on_collapse: Option<Value>,
+        expand_edge: Option<crate::tile::TileDropEdge>,
+        expand_threshold: Option<f32>,
+        on_expand: Option<Value>,
     },
     Rows {
         gap: f32,
@@ -1440,9 +1443,11 @@ pub(crate) struct RuntimeBridgeState {
     pub pending_set_view_mode: Option<String>,
     pub current_view_mode: String,
     pub pending_set_text_zoom: Option<f64>,
+    pub pending_set_ui_zoom: Option<f64>,
     /// (message, kind, progress); progress only applies to loading toasts.
     pub pending_toasts: Vec<(String, crate::host::ToastKind, Option<f32>)>,
     pub current_text_zoom: f64,
+    pub current_ui_zoom: f64,
     // Tiling operations — processed in order enqueued
     pub pending_tile_ops: Vec<TileOp>,
     pub pending_window_hide_status: bool,
@@ -2000,6 +2005,21 @@ impl NativeContext {
 
     pub fn set_text_zoom(&mut self, zoom: f64) {
         self.shared.borrow_mut().pending_set_text_zoom = Some(zoom);
+    }
+
+    pub fn set_ui_zoom(&mut self, zoom: f64) {
+        let mut shared = self.shared.borrow_mut();
+        shared.pending_set_ui_zoom = Some(zoom);
+        shared.current_ui_zoom = zoom;
+    }
+
+    pub fn ui_zoom(&self) -> f64 {
+        let zoom = self.shared.borrow().current_ui_zoom;
+        if zoom.is_finite() && zoom > 0.0 {
+            zoom
+        } else {
+            1.0
+        }
     }
 
     pub fn show_toast(&mut self, message: String, kind: crate::host::ToastKind) {
@@ -2820,6 +2840,11 @@ impl Runtime {
                 "context-menu",
                 "(context-menu :is-open bool :anchor-col cells :anchor-row cells :on-close callback child ...)",
                 "Pointer-anchored action-menu overlay: opens at the anchor, flips/clamps to stay on screen, closes on Escape, outside click, or item selection.",
+            ),
+            (
+                "popover",
+                "(popover :is-open bool :anchor point :anchor-col cells :anchor-row cells :placement :above|:below :width cells :height cells :width-px px :height-px px :padding cells :on-close callback child)",
+                "Anchored floating panel overlay with arbitrary widget children and no scrim: opens at the anchor, flips/clamps to stay on screen, traps focus, and closes on Escape or outside click.",
             ),
             (
                 "menu-item",
@@ -5353,6 +5378,10 @@ impl Runtime {
 
     pub(crate) fn take_pending_set_text_zoom(&mut self) -> Option<f64> {
         self.shared.borrow_mut().pending_set_text_zoom.take()
+    }
+
+    pub(crate) fn take_pending_set_ui_zoom(&mut self) -> Option<f64> {
+        self.shared.borrow_mut().pending_set_ui_zoom.take()
     }
 
     pub(crate) fn take_pending_theme_pick(&mut self) -> Option<Value> {

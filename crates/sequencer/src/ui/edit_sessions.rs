@@ -1204,13 +1204,17 @@ pub(super) struct PendingAgenticBubble {
     >,
 }
 
-/// Macro sidebar facts scanned from a patch source: top-level
+/// Sidebar facts scanned from a patch source: top-level
 /// `(defmacro name (params...) body...)` forms (with the head symbols each
-/// body calls, for nesting) and `(use-defmacro name)` library imports.
+/// body calls, for nesting), `(use-defmacro name)` library imports, head
+/// symbols called directly in the root patch body, and `(param ...)`
+/// declarations in the root patch body.
 pub(super) struct PatchMacroScan {
     /// (name, params, called head symbols in definition order, deduped)
     pub(super) locals: Vec<(String, Vec<String>, Vec<String>)>,
     pub(super) imports: Vec<String>,
+    pub(super) root_calls: Vec<String>,
+    pub(super) params: Vec<crate::presented::EditorParam>,
 }
 
 fn collect_call_head_symbols(expr: &Expression, seen: &mut Vec<String>) {
@@ -1227,10 +1231,114 @@ fn collect_call_head_symbols(expr: &Expression, seen: &mut Vec<String>) {
     }
 }
 
+fn format_param_attr_value(expr: &Expression) -> Option<String> {
+    match expr {
+        Expression::Number(n) => {
+            if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e9 {
+                Some(format!("{}", *n as i64))
+            } else {
+                Some(format!("{n}"))
+            }
+        }
+        Expression::Symbol(s) | Expression::String(s) | Expression::Keyword(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn format_param_detail(param: &crate::presented::EditorParam) -> String {
+    let range = match (param.min.is_empty(), param.max.is_empty()) {
+        (false, false) => format!("{}..{}", param.min, param.max),
+        _ if !param.default.is_empty() => param.default.clone(),
+        _ => String::new(),
+    };
+    if !range.is_empty() {
+        if param.unit.is_empty() {
+            range
+        } else {
+            format!("{range} {}", param.unit)
+        }
+    } else if !param.unit.is_empty() {
+        param.unit.clone()
+    } else if !param.role.is_empty() && param.role != param.name {
+        param.role.clone()
+    } else {
+        String::new()
+    }
+}
+
+fn parse_param_form(
+    items: &[Expression],
+    macro_name: &str,
+) -> Option<crate::presented::EditorParam> {
+    let [Expression::Symbol(head), Expression::Symbol(name), rest @ ..] = items else {
+        return None;
+    };
+    if head != "param" {
+        return None;
+    }
+    let mut param = crate::presented::EditorParam {
+        name: name.clone(),
+        macro_name: macro_name.to_string(),
+        ..Default::default()
+    };
+    let mut i = 0;
+    while i < rest.len() {
+        if let Expression::Symbol(attr) = &rest[i] {
+            if attr.starts_with('@') {
+                if let Some(val_expr) = rest.get(i + 1) {
+                    if !matches!(val_expr, Expression::Symbol(next) if next.starts_with('@')) {
+                        if let Some(val) = format_param_attr_value(val_expr) {
+                            match attr.as_str() {
+                                "@group" => param.group = val,
+                                "@default" => param.default = val,
+                                "@min" => param.min = val,
+                                "@max" => param.max = val,
+                                "@unit" => param.unit = val,
+                                "@env" => param.env = val,
+                                "@role" => param.role = val,
+                                "@mod" => param.modulatable = val == "true" || val == "1",
+                                _ => {}
+                            }
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    param.detail = format_param_detail(&param);
+    Some(param)
+}
+
+fn collect_params_in_expr(
+    expr: &Expression,
+    macro_name: &str,
+    seen: &mut Vec<String>,
+    out: &mut Vec<crate::presented::EditorParam>,
+) {
+    let Expression::List(items) = expr else {
+        return;
+    };
+    if let Some(param) = parse_param_form(items, macro_name) {
+        if !seen.contains(&param.name) {
+            seen.push(param.name.clone());
+            out.push(param);
+        }
+        return;
+    }
+    for item in items {
+        collect_params_in_expr(item, macro_name, seen, out);
+    }
+}
+
 pub(super) fn scan_patch_macro_source(source: &str) -> PatchMacroScan {
     let mut scan = PatchMacroScan {
         locals: Vec::new(),
         imports: Vec::new(),
+        root_calls: Vec::new(),
+        params: Vec::new(),
     };
     let Ok(tokens) = Parser::new(source.to_string()).parse() else {
         return scan;
@@ -1238,6 +1346,7 @@ pub(super) fn scan_patch_macro_source(source: &str) -> PatchMacroScan {
     let Ok(exprs) = ASTParser::new(tokens).parse() else {
         return scan;
     };
+    let mut seen_params = Vec::new();
     for expr in &exprs {
         let Expression::List(items) = expr else {
             continue;
@@ -1259,6 +1368,7 @@ pub(super) fn scan_patch_macro_source(source: &str) -> PatchMacroScan {
                 let mut calls = Vec::new();
                 for expr in body {
                     collect_call_head_symbols(expr, &mut calls);
+                    collect_params_in_expr(expr, name, &mut seen_params, &mut scan.params);
                 }
                 calls.retain(|call| call != name);
                 scan.locals.push((name.clone(), params, calls));
@@ -1266,7 +1376,10 @@ pub(super) fn scan_patch_macro_source(source: &str) -> PatchMacroScan {
             [Expression::Symbol(head), Expression::Symbol(name)] if head == "use-defmacro" => {
                 scan.imports.push(name.clone());
             }
-            _ => {}
+            _ => {
+                collect_call_head_symbols(expr, &mut scan.root_calls);
+                collect_params_in_expr(expr, "", &mut seen_params, &mut scan.params);
+            }
         }
     }
     scan
@@ -1275,9 +1388,11 @@ pub(super) fn scan_patch_macro_source(source: &str) -> PatchMacroScan {
 /// The patch's own defmacros (name, params, calls), for the macro sidebar.
 pub(super) fn patch_macro_sidebar(
     entries: Vec<(String, Vec<String>, Vec<String>)>,
+    root_calls: &[String],
 ) -> Vec<crate::presented::EditorMacro> {
     (entries.into_iter())
         .map(|(name, params, calls)| crate::presented::EditorMacro {
+            used_at_root: root_calls.contains(&name),
             name,
             params,
             calls,
@@ -1286,22 +1401,24 @@ pub(super) fn patch_macro_sidebar(
         .collect()
 }
 
-/// The saved defmacro library, each marked used when the patch imports it.
+/// The saved defmacro library, each marked used when the patch imports it
+/// and `used_at_root` when called directly from the root patch body.
 pub(super) fn library_macro_sidebar(
     entries: Vec<eseqlisp::widget_render::patcher::MacroLibrarySidebarEntry>,
     used: &[String],
+    root_calls: &[String],
 ) -> Vec<crate::presented::EditorMacro> {
     (entries.into_iter())
-        .map(
-            |(name, params, outputs, summary, imports)| crate::presented::EditorMacro {
-                used: used.contains(&name),
-                name,
-                params,
-                calls: imports,
-                outputs,
-                summary: summary.unwrap_or_default(),
-            },
-        )
+        .map(|entry| crate::presented::EditorMacro {
+            used: used.contains(&entry.name),
+            used_at_root: root_calls.contains(&entry.name),
+            name: entry.name,
+            params: entry.params,
+            calls: entry.imports,
+            outputs: entry.outputs,
+            summary: entry.summary.unwrap_or_default(),
+            tags: entry.tags,
+        })
         .collect()
 }
 

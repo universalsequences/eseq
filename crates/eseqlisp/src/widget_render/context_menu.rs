@@ -219,7 +219,7 @@ pub(crate) fn emit_panels(node: &LayoutNode, viewport: WidgetViewport, scroll_to
         let mut row = child.clone();
         row.children.clear();
         let mut primitives = Vec::new();
-        super::collect_gpu_primitives_recursive(&row, viewport, scroll_top, max_rows, &mut primitives);
+        super::collect_gpu_primitives_recursive(&row, viewport, scroll_top, max_rows, None, &mut primitives);
         for mut primitive in primitives {
             super::offset_primitive_x_mut(&mut primitive, -viewport.scroll_left, viewport);
             super::offset_primitive_y_mut(&mut primitive, -viewport.scroll_top, viewport);

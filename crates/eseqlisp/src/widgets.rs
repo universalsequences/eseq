@@ -47,6 +47,7 @@ pub const BUILTIN_WIDGET_NAMES: &[&str] = &[
     "virtual-v-stack",
     "box",
     "modal",
+    "popover",
     "context-menu",
     "menu-item",
     "menu-separator",

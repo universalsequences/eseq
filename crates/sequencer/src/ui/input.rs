@@ -3,7 +3,7 @@ use eseqlisp::ui::platform::{
     clipboard_shortcut_modifier_for, has_primary_shortcut_modifier,
     has_primary_shortcut_modifier_for, has_sequencer_shortcut_modifier,
     is_exact_primary_shortcut_modifier, is_exact_primary_shortcut_modifier_for,
-    ShortcutPlatform, CURRENT_SHORTCUT_PLATFORM,
+    primary_shortcut_modifier_for, ShortcutPlatform, CURRENT_SHORTCUT_PLATFORM,
 };
 use eseqlisp::widget_render::number_picker::{
     clear_number_picker_edit_state, handle_number_picker_edit_key_for_widget,
@@ -406,6 +406,51 @@ fn is_toggle_mods_view_shortcut(key: &crossterm::event::KeyEvent) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UiZoomShortcut {
+    ZoomIn,
+    ZoomOut,
+    Reset,
+}
+
+pub(crate) fn ui_zoom_shortcut(key: &crossterm::event::KeyEvent) -> Option<UiZoomShortcut> {
+    ui_zoom_shortcut_for(key, CURRENT_SHORTCUT_PLATFORM)
+}
+
+pub(crate) fn ui_zoom_shortcut_for(
+    key: &crossterm::event::KeyEvent,
+    platform: ShortcutPlatform,
+) -> Option<UiZoomShortcut> {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+
+    if !matches!(key.kind, KeyEventKind::Press) {
+        return None;
+    }
+    let expected = primary_shortcut_modifier_for(platform) | KeyModifiers::SHIFT;
+    if key.modifiers != expected {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('=') | KeyCode::Char('+') => Some(UiZoomShortcut::ZoomIn),
+        KeyCode::Char('-') | KeyCode::Char('_') => Some(UiZoomShortcut::ZoomOut),
+        KeyCode::Char('0') | KeyCode::Char(')') => Some(UiZoomShortcut::Reset),
+        _ => None,
+    }
+}
+
+pub(crate) fn apply_ui_zoom_shortcut(editor: &mut Editor, shortcut: UiZoomShortcut) -> bool {
+    let applied = match shortcut {
+        UiZoomShortcut::ZoomIn => editor.step_ui_zoom(1),
+        UiZoomShortcut::ZoomOut => editor.step_ui_zoom(-1),
+        UiZoomShortcut::Reset => editor.reset_ui_zoom(),
+    };
+    let message = format!("Zoom: {:.0}%", applied * 100.0);
+    editor.show_transient_message(message.clone());
+    editor.show_toast(message, eseqlisp::host::ToastKind::Success);
+    editor.mark_needs_redraw();
+    true
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PatternLengthShortcut {
     Double,
     Halve,
@@ -447,7 +492,9 @@ fn pattern_length_shortcut(key: &crossterm::event::KeyEvent) -> Option<PatternLe
     }
 
     match key.code {
-        KeyCode::Char('+') | KeyCode::Char('=') => Some(PatternLengthShortcut::Double),
+        KeyCode::Char('+') | KeyCode::Char('=') if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+            Some(PatternLengthShortcut::Double)
+        }
         KeyCode::Char('-') if !key.modifiers.contains(KeyModifiers::SHIFT) => {
             Some(PatternLengthShortcut::Halve)
         }
@@ -797,7 +844,7 @@ pub(crate) struct SoftStepParamEdit {
 }
 
 impl SoftStepParamEdit {
-    fn is_active(&self) -> bool {
+    pub(crate) fn is_active(&self) -> bool {
         self.target.is_some() && self.widget_id.is_some() && self.editing
     }
 
@@ -808,6 +855,47 @@ impl SoftStepParamEdit {
         self.target = None;
         self.widget_id = None;
         self.editing = false;
+    }
+
+    pub(crate) fn clear_with_editor(&mut self, editor: &mut Editor) {
+        let was_active = self.is_active();
+        self.clear();
+        if was_active {
+            sync_step_param_grid_typing_readout(editor, None, "");
+        }
+    }
+}
+
+fn sync_step_param_grid_typing_readout(
+    editor: &mut Editor,
+    target: Option<&SoftStepParamEditTarget>,
+    text: &str,
+) {
+    let Some(callable) = editor
+        .runtime_mut()
+        .global_value("eseq.step-param-grid/set-typing-readout!")
+    else {
+        return;
+    };
+    let (track, step, text_val) = match target {
+        Some(target) if !text.is_empty() => (
+            Value::Number(target.track as f64),
+            Value::Number(target.step as f64),
+            Value::String(text.to_string()),
+        ),
+        _ => (
+            Value::Number(0.0),
+            Value::Number(0.0),
+            Value::String(String::new()),
+        ),
+    };
+    if editor
+        .runtime_mut()
+        .invoke(callable, vec![track, step, text_val])
+        .is_ok()
+    {
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
     }
 }
 
@@ -820,7 +908,10 @@ fn soft_step_param_edit_spec(
             value: state.pattern.step_data[target.track].get(target.step, *param),
             min: param.min(),
             max: param.max(),
-            decimals: if *param == StepParam::Transpose { 0 } else { 2 },
+            decimals: match *param {
+                StepParam::Transpose | StepParam::Retrig | StepParam::RetrigRate => 0,
+                _ => 2,
+            },
         }),
         SoftStepParamEditKind::ProcessLane {
             instance_id,
@@ -859,6 +950,14 @@ fn commit_soft_step_param_edit(
     steps.sort_unstable();
     match &target.kind {
         SoftStepParamEditKind::StepParam(param) => {
+            let value = if matches!(
+                param,
+                StepParam::Transpose | StepParam::Retrig | StepParam::RetrigRate
+            ) {
+                value.round()
+            } else {
+                value
+            };
             if app::edit::apply_recorded_step_mutation(
                 app, target.track, &steps, "Set step parameter", |app| {
                     for step in &steps {
@@ -937,9 +1036,22 @@ fn current_step_param_number_picker_key(editor: &mut Editor) -> Option<String> {
 
 fn current_step_param_number_picker_id(editor: &mut Editor) -> Option<u64> {
     let key = current_step_param_number_picker_key(editor)?;
-    let layout = editor.widget_layout()?;
-    layout_node_by_stable_key(&layout, key.as_str(), Some("number-picker"))
-        .map(|node| node.widget_id)
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(layout) = editor.widget_layout() {
+        if let Some(node) =
+            layout_node_by_stable_key(&layout, key.as_str(), Some("number-picker"))
+        {
+            return Some(node.widget_id);
+        }
+    }
+    editor
+        .layout_for_buffer_named("*step-strip*")
+        .and_then(|layout| {
+            layout_node_by_stable_key(&layout, key.as_str(), Some("number-picker"))
+                .map(|node| node.widget_id)
+        })
 }
 
 fn current_step_param_number_picker_is_editing(editor: &mut Editor) -> bool {
@@ -1034,7 +1146,7 @@ pub(crate) fn handle_metal_soft_step_param_key(
 
         if !pending_edit_key || !edit.is_active() {
             if edit.is_active() {
-                edit.clear();
+                edit.clear_with_editor(editor);
                 editor.mark_needs_redraw();
             }
             return false;
@@ -1052,7 +1164,7 @@ pub(crate) fn handle_metal_soft_step_param_key(
             return false;
         };
         if edit.target.as_ref() != Some(&target) || edit.widget_id != Some(widget_id) {
-            edit.clear();
+            edit.clear_with_editor(editor);
             edit.target = Some(target);
             edit.widget_id = Some(widget_id);
             edit.editing = false;
@@ -1066,7 +1178,7 @@ pub(crate) fn handle_metal_soft_step_param_key(
         return false;
     };
     let Some(spec) = soft_step_param_edit_spec(&app.state, &target) else {
-        edit.clear();
+        edit.clear_with_editor(editor);
         editor.mark_needs_redraw();
         return true;
     };
@@ -1084,9 +1196,13 @@ pub(crate) fn handle_metal_soft_step_param_key(
 
     match outcome {
         Some(NumberPickerEditOutcome::StateChanged) => {
-            edit.editing = number_picker_edit_state(widget_id).editing;
-            if !edit.editing {
+            let picker_state = number_picker_edit_state(widget_id);
+            edit.editing = picker_state.editing;
+            if edit.editing {
+                sync_step_param_grid_typing_readout(editor, Some(&target), &picker_state.edit_text);
+            } else {
                 edit.clear();
+                sync_step_param_grid_typing_readout(editor, None, "");
             }
             editor.mark_needs_redraw();
             true
@@ -1099,18 +1215,19 @@ pub(crate) fn handle_metal_soft_step_param_key(
                 &target,
                 value,
             ) {
-                edit.clear();
+                edit.clear_with_editor(editor);
                 editor.mark_needs_redraw();
                 return true;
             }
+            edit.clear();
+            sync_step_param_grid_typing_readout(editor, None, "");
             editor.runtime_mut().run_reactive_cycle();
             editor.refresh_runtime_side_effects();
-            edit.clear();
             editor.mark_needs_redraw();
             true
         }
         None if edit.is_active() => {
-            edit.clear();
+            edit.clear_with_editor(editor);
             editor.mark_needs_redraw();
             true
         }
@@ -4979,7 +5096,8 @@ mod live_keyboard_tests {
             .runtime_mut()
             .eval_str(r#"(set! pattern-length-action "")"#)
             .expect("reset action");
-        assert!(handle_metal_command_shortcut(
+        // Shift+primary+= is reserved for global UI zoom, not pattern length.
+        assert!(!handle_metal_command_shortcut(
             &mut editor,
             &KeyEvent::new(
                 KeyCode::Char('='),
@@ -4995,7 +5113,7 @@ mod live_keyboard_tests {
                 .runtime_mut()
                 .eval_str("pattern-length-action")
                 .unwrap(),
-            Some(Value::String("double".to_string()))
+            Some(Value::String(String::new()))
         );
 
         assert!(handle_metal_command_shortcut(
@@ -5013,6 +5131,75 @@ mod live_keyboard_tests {
                 .unwrap(),
             Some(Value::String("halve".to_string()))
         );
+    }
+
+    #[test]
+    fn ui_zoom_shortcut_matches_primary_shift_equals_minus_and_zero() {
+        use super::{UiZoomShortcut, apply_ui_zoom_shortcut, ui_zoom_shortcut_for};
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+        use eseqlisp::ui::platform::primary_shortcut_modifier_for;
+
+        let mac_mods = KeyModifiers::SUPER | KeyModifiers::SHIFT;
+        let other_mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+
+        for (platform, mods) in [
+            (ShortcutPlatform::MacOS, mac_mods),
+            (ShortcutPlatform::Other, other_mods),
+        ] {
+            assert_eq!(
+                ui_zoom_shortcut_for(&KeyEvent::new(KeyCode::Char('='), mods), platform),
+                Some(UiZoomShortcut::ZoomIn)
+            );
+            assert_eq!(
+                ui_zoom_shortcut_for(&KeyEvent::new(KeyCode::Char('+'), mods), platform),
+                Some(UiZoomShortcut::ZoomIn)
+            );
+            assert_eq!(
+                ui_zoom_shortcut_for(&KeyEvent::new(KeyCode::Char('-'), mods), platform),
+                Some(UiZoomShortcut::ZoomOut)
+            );
+            assert_eq!(
+                ui_zoom_shortcut_for(&KeyEvent::new(KeyCode::Char('_'), mods), platform),
+                Some(UiZoomShortcut::ZoomOut)
+            );
+            assert_eq!(
+                ui_zoom_shortcut_for(&KeyEvent::new(KeyCode::Char('0'), mods), platform),
+                Some(UiZoomShortcut::Reset)
+            );
+            assert_eq!(
+                ui_zoom_shortcut_for(&KeyEvent::new(KeyCode::Char(')'), mods), platform),
+                Some(UiZoomShortcut::Reset)
+            );
+            // Unshifted primary+= / primary+- stay with pattern length.
+            let unshifted = primary_shortcut_modifier_for(platform);
+            assert_eq!(
+                ui_zoom_shortcut_for(&KeyEvent::new(KeyCode::Char('='), unshifted), platform),
+                None
+            );
+            assert_eq!(
+                ui_zoom_shortcut_for(&KeyEvent::new(KeyCode::Char('-'), unshifted), platform),
+                None
+            );
+            // Key releases never zoom.
+            let release = KeyEvent {
+                code: KeyCode::Char('='),
+                modifiers: mods,
+                kind: KeyEventKind::Release,
+                state: KeyEventState::NONE,
+            };
+            assert_eq!(ui_zoom_shortcut_for(&release, platform), None);
+        }
+
+        let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+        assert!((editor.ui_zoom() - 1.0).abs() < 1e-6);
+        assert!(apply_ui_zoom_shortcut(&mut editor, UiZoomShortcut::ZoomIn));
+        assert!((editor.ui_zoom() - 1.1).abs() < 1e-4);
+        assert!(apply_ui_zoom_shortcut(&mut editor, UiZoomShortcut::ZoomIn));
+        assert!((editor.ui_zoom() - 1.2).abs() < 1e-4);
+        assert!(apply_ui_zoom_shortcut(&mut editor, UiZoomShortcut::ZoomOut));
+        assert!((editor.ui_zoom() - 1.1).abs() < 1e-4);
+        assert!(apply_ui_zoom_shortcut(&mut editor, UiZoomShortcut::Reset));
+        assert!((editor.ui_zoom() - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -5661,6 +5848,134 @@ mod live_keyboard_tests {
             state.pattern.step_data[0].get(2, StepParam::Velocity),
             0.25,
             "Enter should commit the pending number-picker edit through the soft step path"
+        );
+    }
+
+    #[test]
+    fn sequencer_soft_number_entry_edits_locked_step_param_grid_via_step_strip() {
+        let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+        editor.set_layout_viewport(80, 20);
+        editor.open_scratch_buffer_with_mode("*step-strip*", "", BufferMode::ESeqLisp);
+        let strip_tree = editor
+            .runtime_mut()
+            .eval_str(
+                r#"(number-picker :key "eseq.effects.track-panels/strip-param-transpose"
+                    :value 0 :min -48 :max 48 :decimals 0
+                    :width 4 :height 1.1 :font-size 10)"#,
+            )
+            .expect("build strip transpose picker")
+            .expect("strip picker should produce a widget tree");
+        editor
+            .active_buffer_mut()
+            .set_widget_tree(Some(strip_tree.clone()), None);
+        editor.runtime_mut().set_widget_tree(strip_tree);
+        editor.active_buffer_mut().view_mode = ViewMode::UiOnly;
+        editor
+            .widget_layout()
+            .expect("strip transpose picker should lay out");
+
+        editor.open_scratch_buffer_with_mode("*sequencer*", "", BufferMode::ESeqLisp);
+        editor.active_buffer_mut().view_mode = ViewMode::UiOnly;
+        let seq_tree = editor
+            .runtime_mut()
+            .eval_str(r#"(box :key "seq-root" :width 20 :height 4)"#)
+            .expect("build sequencer root")
+            .expect("sequencer root widget");
+        editor
+            .active_buffer_mut()
+            .set_widget_tree(Some(seq_tree.clone()), None);
+        editor.runtime_mut().set_widget_tree(seq_tree);
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"
+                (set-buffer-footer "*sequencer*" "*step-strip*" :rows :auto :min-rows 1.78 :max-rows 8)
+                (def eseq.seq-core-state/seq-has-selected-bus? () false)
+                (def eseq.sequencer/current-selected-step () 4)
+                (def eseq.sequencer/current-param-mode () 3)
+                (def eseq.sequencer/current-number-picker-key () "eseq.effects.track-panels/strip-param-transpose")
+                (defstate readout-log "")
+                (def eseq.step-param-grid/set-typing-readout! (tr st txt)
+                  (set! readout-log (str tr ":" st ":" txt)))
+                "#,
+            )
+            .expect("install locked param-grid soft edit fixture");
+        editor.refresh_runtime_side_effects();
+        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 80, 20);
+
+        let state = Arc::new(SequencerState::new(1, vec![]));
+        let mut app = soft_edit_test_app(Arc::clone(&state));
+        let current_track = Arc::new(AtomicUsize::new(0));
+        let selected_steps = Arc::new(Mutex::new(HashSet::new()));
+        let mut edit = SoftStepParamEdit::default();
+
+        for key in [
+            KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        ] {
+            assert!(
+                handle_metal_soft_step_param_key(
+                    &mut editor,
+                    &key,
+                    &mut app,
+                    &current_track,
+                    &selected_steps,
+                    &mut edit,
+                ),
+                "param-grid soft edit should consume {key:?}"
+            );
+        }
+        assert!(edit.is_active());
+        assert_eq!(
+            editor.runtime_mut().eval_str("readout-log").unwrap(),
+            Some(Value::String("0:4:-12".to_string())),
+            "typing should mirror the live buffer onto the focused step cell readout"
+        );
+
+        assert!(handle_metal_soft_step_param_key(
+            &mut editor,
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut app,
+            &current_track,
+            &selected_steps,
+            &mut edit,
+        ));
+        assert!(!edit.is_active());
+        assert_eq!(
+            state.pattern.step_data[0].get(4, StepParam::Transpose),
+            -12.0,
+            "Enter should commit negative transpose to the focused step"
+        );
+        assert_eq!(
+            editor.runtime_mut().eval_str("readout-log").unwrap(),
+            Some(Value::String("0:0:".to_string())),
+            "committing should clear the step cell typing readout"
+        );
+
+        // Esc cancels without mutating the step.
+        assert!(handle_metal_soft_step_param_key(
+            &mut editor,
+            &KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE),
+            &mut app,
+            &current_track,
+            &selected_steps,
+            &mut edit,
+        ));
+        assert!(edit.is_active());
+        assert!(handle_metal_soft_step_param_key(
+            &mut editor,
+            &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut app,
+            &current_track,
+            &selected_steps,
+            &mut edit,
+        ));
+        assert!(!edit.is_active());
+        assert_eq!(
+            state.pattern.step_data[0].get(4, StepParam::Transpose),
+            -12.0,
+            "Esc should leave the step value unchanged"
         );
     }
 }

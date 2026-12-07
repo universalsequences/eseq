@@ -224,6 +224,7 @@ pub(crate) const SOUND: &str = "eseq.kinds:sound";
 pub(crate) const SOUND_PALETTE: &str = "eseq.kinds:sound-palette";
 pub(crate) const EDITOR: &str = "eseq.kinds:editor";
 pub(crate) const EDITOR_MACRO: &str = "eseq.kinds:editor-macro";
+pub(crate) const EDITOR_PARAM: &str = "eseq.kinds:editor-param";
 pub(crate) const EDITOR_ASSET: &str = "eseq.kinds:editor-asset";
 pub(crate) const ASSET_INFO: &str = "eseq.kinds:asset-info";
 pub(crate) const LEARN: &str = "eseq.kinds:learn";
@@ -366,7 +367,6 @@ pub(crate) mod f {
     /// The take an audio track is recording, or nil: `{:start :end}` beats,
     /// `:sample` (its waveform so far) and `:span` seconds.
     pub(crate) const TRACK_AUDIO_RECORDING: FieldKey = (TRACK, "audio-recording");
-    pub(crate) const TRACK_CELLS: FieldKey = (TRACK, "cells");
     /// An audio track's session clips as the Clip View edits them
     /// (docs/audio-session-clips-spec.md §7.1), or nil.
     pub(crate) const TRACK_AUDIO_SESSION: FieldKey = (TRACK, "audio-session");
@@ -374,6 +374,7 @@ pub(crate) mod f {
     pub(crate) const TRACK_SESSION_POSITION: FieldKey = (TRACK, "session-position");
     pub(crate) const TRACK_SESSION_PROGRESS: FieldKey = (TRACK, "session-progress");
     pub(crate) const TRACK_SESSION_PHASE: FieldKey = (TRACK, "session-phase");
+    pub(crate) const TRACK_CELLS: FieldKey = (TRACK, "cells");
     /// Whether one of the track's cells plays (the mixer's clip stop).
     pub(crate) const TRACK_CLIP_PLAYING: FieldKey = (TRACK, "clip-playing");
     /// The banks with a scene that uses the track (docs/rig-spec.md §9).
@@ -567,6 +568,7 @@ pub(crate) mod f {
     pub(crate) const EDITOR_RELEASE_TRACKS: FieldKey = (EDITOR, "release-tracks");
     pub(crate) const EDITOR_PATCH_MACROS: FieldKey = (EDITOR, "patch-macros");
     pub(crate) const EDITOR_LIBRARY_MACROS: FieldKey = (EDITOR, "library-macros");
+    pub(crate) const EDITOR_PARAMS: FieldKey = (EDITOR, "params");
     pub(crate) const EDITOR_ASSETS: FieldKey = (EDITOR, "assets");
     pub(crate) const EDITOR_SELECTED_ASSET: FieldKey = (EDITOR, "selected-asset");
 
@@ -576,7 +578,22 @@ pub(crate) mod f {
     pub(crate) const EDITOR_MACRO_CALLS: FieldKey = (EDITOR_MACRO, "calls");
     pub(crate) const EDITOR_MACRO_OUTPUTS: FieldKey = (EDITOR_MACRO, "outputs");
     pub(crate) const EDITOR_MACRO_SUMMARY: FieldKey = (EDITOR_MACRO, "summary");
+    pub(crate) const EDITOR_MACRO_TAGS: FieldKey = (EDITOR_MACRO, "tags");
     pub(crate) const EDITOR_MACRO_USED: FieldKey = (EDITOR_MACRO, "used");
+    pub(crate) const EDITOR_MACRO_USED_AT_ROOT: FieldKey = (EDITOR_MACRO, "used-at-root");
+
+    pub(crate) const EDITOR_PARAM_INDEX: FieldKey = (EDITOR_PARAM, "index");
+    pub(crate) const EDITOR_PARAM_NAME: FieldKey = (EDITOR_PARAM, "name");
+    pub(crate) const EDITOR_PARAM_GROUP: FieldKey = (EDITOR_PARAM, "group");
+    pub(crate) const EDITOR_PARAM_DETAIL: FieldKey = (EDITOR_PARAM, "detail");
+    pub(crate) const EDITOR_PARAM_DEFAULT: FieldKey = (EDITOR_PARAM, "default");
+    pub(crate) const EDITOR_PARAM_MIN: FieldKey = (EDITOR_PARAM, "min");
+    pub(crate) const EDITOR_PARAM_MAX: FieldKey = (EDITOR_PARAM, "max");
+    pub(crate) const EDITOR_PARAM_UNIT: FieldKey = (EDITOR_PARAM, "unit");
+    pub(crate) const EDITOR_PARAM_ENV: FieldKey = (EDITOR_PARAM, "env");
+    pub(crate) const EDITOR_PARAM_ROLE: FieldKey = (EDITOR_PARAM, "role");
+    pub(crate) const EDITOR_PARAM_MACRO_NAME: FieldKey = (EDITOR_PARAM, "macro-name");
+    pub(crate) const EDITOR_PARAM_MODULATABLE: FieldKey = (EDITOR_PARAM, "modulatable");
 
     pub(crate) const EDITOR_ASSET_INDEX: FieldKey = (EDITOR_ASSET, "index");
     pub(crate) const EDITOR_ASSET_REFERENCE: FieldKey = (EDITOR_ASSET, "reference");
@@ -1503,6 +1520,10 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRACK_AUDIO_INPUT, ":any", Model),
     (f::TRACK_INPUT_PEAK, ":number", Model),
     (f::TRACK_AUDIO_RECORDING, ":any", Model),
+    (f::TRACK_AUDIO_SESSION, ":any", Model),
+    (f::TRACK_SESSION_POSITION, ":any", Model),
+    (f::TRACK_SESSION_PROGRESS, ":any", Model),
+    (f::TRACK_SESSION_PHASE, ":number", Model),
     (f::TRACK_CELLS, "(list-of cell)", Model),
     (f::TRACK_CLIP_PLAYING, ":bool", Model),
     // Bank-scoped display (`bank_usage`), when the scenes moved.
@@ -1520,10 +1541,6 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::PAD_CHOKE, ":int", Model),
     (f::PAD_ROLE, ":string", Model),
     (f::PAD_ROLE_TAG, ":string", Model),
-    (f::TRACK_AUDIO_SESSION, ":any", Model),
-    (f::TRACK_SESSION_POSITION, ":any", Model),
-    (f::TRACK_SESSION_PROGRESS, ":any", Model),
-    (f::TRACK_SESSION_PHASE, ":number", Model),
     (f::PAD_ROLE_LABEL, ":string", Model),
     (f::PAD_STANDARD_ROLE, ":string", Model),
     (f::PAD_STANDARD_ROLE_LABEL, ":string", Model),
@@ -2262,6 +2279,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::EDITOR_RELEASE_TRACKS, "(list-of :int)", Model),
     (f::EDITOR_PATCH_MACROS, "(list-of editor-macro)", Model),
     (f::EDITOR_LIBRARY_MACROS, "(list-of editor-macro)", Model),
+    (f::EDITOR_PARAMS, "(list-of editor-param)", Model),
     (f::EDITOR_ASSETS, "(list-of editor-asset)", Model),
     (f::EDITOR_SELECTED_ASSET, "asset-info", Model),
     (f::EDITOR_MACRO_NAME, ":string", Model),
@@ -2270,7 +2288,21 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::EDITOR_MACRO_CALLS, "(list-of :string)", Model),
     (f::EDITOR_MACRO_OUTPUTS, "(list-of :string)", Model),
     (f::EDITOR_MACRO_SUMMARY, ":string", Model),
+    (f::EDITOR_MACRO_TAGS, "(list-of :string)", Model),
     (f::EDITOR_MACRO_USED, ":bool", Model),
+    (f::EDITOR_MACRO_USED_AT_ROOT, ":bool", Model),
+    (f::EDITOR_PARAM_INDEX, ":int", Model),
+    (f::EDITOR_PARAM_NAME, ":string", Model),
+    (f::EDITOR_PARAM_GROUP, ":string", Model),
+    (f::EDITOR_PARAM_DETAIL, ":string", Model),
+    (f::EDITOR_PARAM_DEFAULT, ":string", Model),
+    (f::EDITOR_PARAM_MIN, ":string", Model),
+    (f::EDITOR_PARAM_MAX, ":string", Model),
+    (f::EDITOR_PARAM_UNIT, ":string", Model),
+    (f::EDITOR_PARAM_ENV, ":string", Model),
+    (f::EDITOR_PARAM_ROLE, ":string", Model),
+    (f::EDITOR_PARAM_MACRO_NAME, ":string", Model),
+    (f::EDITOR_PARAM_MODULATABLE, ":bool", Model),
     (f::EDITOR_ASSET_INDEX, ":int", Model),
     (f::EDITOR_ASSET_REFERENCE, ":string", Model),
     (f::EDITOR_ASSET_TIER, ":string", Model),
@@ -3236,6 +3268,7 @@ impl HostKinds {
         sync_phase("sync-song-model", || self.sync_song_model(&mut pusher, app));
         sync_phase("sync-audio-regions", || self.sync_audio_regions(&mut pusher, app));
         sync_phase("sync-audio-inputs", || self.sync_audio_inputs(&mut pusher, app));
+        sync_phase("sync-audio-session", || self.sync_audio_session(&mut pusher, app));
         sync_phase("sync-push-lane", || self.sync_push_lane(&mut pusher, app));
         sync_phase("sync-rack-lanes", || self.sync_rack_lanes(&mut pusher, app));
         sync_phase("sync-song-pushed", || self.sync_song_pushed(&mut pusher, app));
@@ -3268,7 +3301,6 @@ impl HostKinds {
         sync_phase("sync-group-live", || self.sync_group_live(&mut pusher));
         sync_phase("sync-cell-live", || self.sync_cell_live(&mut pusher));
         sync_phase("sync-rack-live", || self.sync_rack_live(&mut pusher));
-        sync_phase("sync-audio-session", || self.sync_audio_session(&mut pusher, app));
         sync_phase("sync-graph-live", || self.sync_graph_live(&mut pusher));
         sync_phase("sync-table-editor", || self.sync_table_editor(&mut pusher));
         sync_phase("sync-network-live", || self.sync_network_live(&mut pusher));

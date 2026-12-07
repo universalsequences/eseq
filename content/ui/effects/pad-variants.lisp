@@ -181,8 +181,8 @@
     (str (if (= p.name "") (str "v" p.variant) (substring p.name 0 5)) " " p.label)
     p.label))
 
-(def pad-cell-width 3.55)
-(def pad-cell-height 1.5)
+(def pad-cell-width 4.2)
+(def pad-cell-height 1.7)
 
 (def pad-cell (t g note)
   (let ((p (pad-at g note))
@@ -262,7 +262,7 @@
       (let ((plain t.pad) (g t.pad.group))
         (let ((page (grid-page plain))
             (focused (member-pad-at pad-variant-view.note)))
-          (box :width 16.4 :background-color :black :corner-radius 16 :padding 1
+          (box :width 20.0 :background-color :black :corner-radius 16 :padding 0
             (v-stack :debug-name "pad-variant-control-panel" :width 15.4 :gap 0.1 :padding 0.3
               (box :background-color :mixer-strip-bg :corner-radius 10 :padding 0.2
               (h-stack :key "pad-variant-header" :gap 0.35 :height 1.2 :align :center :width :fill

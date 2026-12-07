@@ -464,3 +464,161 @@ fn command_palette_cascade_lays_out_on_first_frame_with_views_rail() {
         "cascade-mapping-drawer",
     );
 }
+
+fn keyed<'a>(
+    layout: &'a eseqlisp::layout::LayoutNode,
+    suffix: &str,
+) -> Option<&'a eseqlisp::layout::LayoutNode> {
+    if layout
+        .stable_key
+        .as_deref()
+        .is_some_and(|key| key.ends_with(suffix))
+    {
+        return Some(layout);
+    }
+    layout
+        .children
+        .iter()
+        .find_map(|child| keyed(child, suffix))
+}
+
+fn measured<'a>(
+    layout: &'a eseqlisp::layout::LayoutNode,
+    suffix: &str,
+) -> &'a eseqlisp::layout::LayoutNode {
+    let node = keyed(layout, suffix).unwrap_or_else(|| panic!("{suffix} shows"));
+    assert_laid_out(node, suffix);
+    node
+}
+
+#[test]
+fn cascade_compact_toggle_shrinks_table_to_key_columns_beside_matrices() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let mut h = distro();
+    h.eval("(import alez.neural.cascade)");
+    let (_csc_id, csc_buf) = create_instance(&mut h, "alez/neural:cascade", "cascade");
+
+    let click_key = |h: &mut Harness, key: &str| {
+        let layout = layout_of(h, &csc_buf);
+        let node = measured(&layout, key).clone();
+        let (col, row) = (
+            node.rect.col + node.rect.width * 0.5,
+            node.rect.row + node.rect.height * 0.5,
+        );
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            h.editor.handle_mouse_precise(
+                MouseEvent {
+                    kind,
+                    column: col.floor() as u16,
+                    row: row.floor() as u16,
+                    modifiers: KeyModifiers::NONE,
+                },
+                0,
+                0,
+                160,
+                48,
+                col,
+                row,
+            );
+        }
+        for _ in 0..2 {
+            h.editor.runtime_mut().run_reactive_cycle();
+            h.editor.refresh_runtime_side_effects();
+            render(h);
+        }
+    };
+
+    let full = layout_of(&mut h, &csc_buf);
+    let full_table = measured(&full, "csc-table").rect;
+    let full_weights = measured(&full, "csc-weights").rect;
+    let full_dampening = measured(&full, "csc-dampening").rect;
+    let full_row0 = measured(&full, "csc-row-0").rect;
+    measured(&full, "csc-toggle-compact");
+
+    click_key(&mut h, "csc-toggle-compact");
+    let compact = layout_of(&mut h, &csc_buf);
+    let compact_table = measured(&compact, "csc-table").rect;
+    let compact_weights = measured(&compact, "csc-weights").rect;
+    let compact_dampening = measured(&compact, "csc-dampening").rect;
+    let compact_row0 = measured(&compact, "csc-row-0").rect;
+
+    assert!(
+        compact_table.width < full_table.width,
+        "compact cascade table should shrink: compact={} full={}",
+        compact_table.width,
+        full_table.width
+    );
+    assert!(
+        compact_weights.col < full_weights.col,
+        "cascade weight matrix should shift left: compact={} full={}",
+        compact_weights.col,
+        full_weights.col
+    );
+    assert!(
+        compact_dampening.col < full_dampening.col,
+        "cascade dampening matrix should shift left: compact={} full={}",
+        compact_dampening.col,
+        full_dampening.col
+    );
+    assert!(
+        (compact_row0.row - full_row0.row).abs() < 0.01,
+        "compact cascade mode must keep row alignment with matrices: compact={} full={}",
+        compact_row0.row,
+        full_row0.row
+    );
+
+    for kept in [
+        "csc-route-color-0",
+        "csc-idx-0",
+        "csc-map-0",
+        "csc-route-0",
+        "csc-delay-0",
+        "csc-acc-delta-0",
+        "csc-triggers",
+        "csc-energy",
+        "csc-weights",
+        "csc-dampening",
+    ] {
+        measured(&compact, kept);
+    }
+
+    for hidden in [
+        "csc-seed-0",
+        "csc-rst-seed-0",
+        "csc-acc-mode-0",
+        "csc-dec-decay-0",
+        "csc-dec-reset-0",
+        "csc-dampening-0",
+        "csc-recovery-0",
+        "csc-res-0",
+        "csc-lock-values-0",
+    ] {
+        assert!(
+            keyed(&compact, hidden).is_none(),
+            "compact cascade mode should hide {hidden}"
+        );
+    }
+
+    click_key(&mut h, "csc-toggle-compact");
+    let restored = layout_of(&mut h, &csc_buf);
+    let restored_table = measured(&restored, "csc-table").rect;
+    assert!(
+        (restored_table.width - full_table.width).abs() < 0.01,
+        "expanding cascade should restore full width: restored={} full={}",
+        restored_table.width,
+        full_table.width
+    );
+    for restored_key in [
+        "csc-seed-0",
+        "csc-acc-mode-0",
+        "csc-dec-decay-0",
+        "csc-res-0",
+        "csc-lock-values-0",
+    ] {
+        measured(&restored, restored_key);
+    }
+}

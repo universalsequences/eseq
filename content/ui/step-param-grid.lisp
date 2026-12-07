@@ -10,19 +10,19 @@
 ;; track-grid draws the cells.
 ;;
 ;; A cell: gray while its step is off, the track's color while on, filled to
-;; the param's value (from the bottom; transpose and pan from the middle,
-;; up or down). Pointer: the factory grid's gestures
-;; (eseq.step-grid-interactions), plus alez.lanes' dial: drag a step UP or
-;; DOWN to set the param. The first motion decides (sideways out of the step
-;; is the factory gesture); a dial hides the pointer and holds it on the
-;; step until release. Dialing a selected step writes the whole selection.
+;; the param's value (from the bottom; transpose and pan as a center origin
+;; dot, vertical stem, and larger value dot). Pointer: a plain press on a step
+;; immediately focuses it (turning an off step on), hides the pointer, and
+;; dials directly on vertical drag; double-click toggles an active step off;
+;; Shift/Cmd click-and-drag bulk-selects across steps. Dialing a selected step
+;; writes the whole selection.
 
 (module eseq.step-param-grid)
 
 (import eseq.seq-core-state)
 (import eseq.step-grid-interactions :as sgi)
 (import eseq.seqv-track-params :as tp)
-(import eseq.kinds :refer (selection transport take-governed))
+(import eseq.kinds :refer (selection transport take-governed track))
 
 (export step-param-view
         locked-mode
@@ -31,6 +31,9 @@
         toggle-mode!
         hold!
         release!
+        strip-picker-key
+        set-typing-readout!
+        clear-typing-readout!
         param-step-cell)
 
 ;; ── view state ──────────────────────────────────────────────────────────────
@@ -54,6 +57,7 @@
 
 ;; Lock `mode` in; locking the param that is already in lets it out again.
 (def toggle-mode! (mode)
+  (clear-typing-readout!)
   (set! step-param-view.mode (if (mode-active? mode) -1 mode)))
 
 ;; `mode`'s value in the strip is pressed / let go.
@@ -78,6 +82,36 @@
   (let ((r (readout-of s)))
     (set! r.text text)
     (set! r.editing (if (= text "") 0 1))))
+
+;; Live numeric typing readout on the focused step cell while soft-editing
+;; from the keyboard (cleared on commit, Esc, mode change, or mouse down).
+(def typing-step nil)
+
+(def clear-typing-readout! ()
+  (when typing-step
+    (set-readout! typing-step "")
+    (set! typing-step nil)))
+
+(def set-typing-readout! (track-idx step-idx text)
+  (clear-typing-readout!)
+  (when (and (not (= text "")) (>= (locked-mode) 0))
+    (let ((t (track track-idx)))
+      (when (and t (>= step-idx 0) (< step-idx (len t.steps)))
+        (let ((s (nth t.steps step-idx)))
+          (when s
+            (set! typing-step s)
+            (set-readout! s text)))))))
+
+;; The stable key of the *step-strip* number picker for locked param `mode`.
+(def strip-picker-key (mode)
+  (match mode
+    0 "eseq.effects.track-panels/strip-param-velocity"
+    1 "eseq.effects.track-panels/strip-param-duration"
+    3 "eseq.effects.track-panels/strip-param-transpose"
+    4 "eseq.effects.track-panels/strip-param-pan"
+    7 "eseq.effects.track-panels/strip-param-retrig"
+    8 "eseq.effects.track-panels/strip-param-retrig-rate"
+    _ ""))
 
 ;; ── the params ──────────────────────────────────────────────────────────────
 
@@ -129,41 +163,10 @@
 (def governed? (t) (= t.governed take-governed))
 
 ;; The press in progress: its track, the pressed step and where (`press`),
-;; and whether it turned into a dial.
+;; and whether it is a direct dial (plain press) or a selection drag (Shift/Cmd).
 (def gesture-track nil)
 (def press nil)
 (def dialing false)
-
-;; Vertical travel (cells) inside the pressed step that makes a press a dial.
-(def dial-threshold 0.28)
-
-(def cell-down (s evt)
-  (let ((t s.track))
-    (unless (governed? t)
-      ;; Read before selecting: a selection applies on the current track only.
-      (let ((use-selection t.selected)
-            (in-selection (if (and t.selected s.selected) true false)))
-        ;; A press on a step ends any hold a lost release left behind.
-        (release!)
-        (set! eseq.seq-core-state/selected-bus -1)
-        (set! selection.track t)
-        (set! gesture-track t)
-        (set! dialing false)
-        (set! press (dict :step s :row evt.row :col evt.col :selected in-selection))
-        (sgi/step-pointer-down-for-track t.index s.index evt use-selection)))))
-
-(def dial-travel? (evt)
-  (let ((dr (abs (- evt.row (get press :row))))
-        (dc (abs (- evt.col (get press :col)))))
-    (and (> dr dial-threshold) (> (* 2 dr) dc))))
-
-(def dial-start? (s evt)
-  (and press
-       (= s (get press :step))
-       (not (sgi/selection-click? evt))
-       (not eseq.vanilla/step-hold-select)
-       (not eseq.vanilla/step-drag-progressed)
-       (dial-travel? evt)))
 
 ;; `raw` snapped to the param's quantum and range.
 (def dial-value (p raw)
@@ -194,27 +197,48 @@
       (set! press (merge press :row evt.row :raw raw))
       (dial-write mode (dial-value p raw)))))
 
-;; The press turns into a dial: no longer a click, a move or a paint.
-(def begin-dial (mode evt)
-  (let ((s (get press :step)))
-    (sgi/step-clear-drag-state)
-    (when (and (not (get press :selected)) (seq-has-selection?))
-      (seq-clear-selection))
-    (eseq.seq-core-state/cool-off-follow)
-    (set! press (merge press :mode mode :raw (step-value s mode) :last nil))
-    (set! dialing true)
-    (grab-pointer true)
-    (dial-to evt)))
+(def cell-down (s mode evt)
+  (let ((t s.track))
+    (unless (governed? t)
+      ;; Read before selecting: a selection applies on the current track only.
+      (let ((in-selection (if (and t.selected s.selected) true false)))
+        ;; A press on a step ends any hold a lost release left behind, and
+        ;; clears any in-progress keyboard typing readout.
+        (release!)
+        (clear-typing-readout!)
+        (set! eseq.seq-core-state/selected-bus -1)
+        (set! selection.track t)
+        (set! gesture-track t)
+        (if (sgi/selection-click? evt)
+          ;; Shift / Cmd drag: bulk-select steps across the row.
+          (do
+            (set! dialing false)
+            (set! press nil)
+            (sgi/step-select-drag-start-for-track t.index s.index evt))
+          ;; Plain press: immediately focus the step (turning an off step on),
+          ;; hide the pointer, and dial directly with no hold/drag threshold.
+          (let ((p (dial-spec mode))
+                (cur (step-value s mode)))
+            (sgi/step-clear-drag-state)
+            (eseq.seq-core-state/cool-off-follow)
+            (when (and (not in-selection) (seq-has-selection?))
+              (seq-clear-selection))
+            (sgi/set-cursor-step-for-track t.index s.index)
+            (unless (seq-track-step-active? t.index s.index)
+              (seq-set-track-step t.index s.index true))
+            (set! press (dict :step s :row evt.row :col evt.col
+                              :selected in-selection :mode mode
+                              :raw cur :last (dial-value p cur)))
+            (set! dialing true)
+            (grab-pointer true)))))))
 
 (def cell-drag (s mode evt)
   (if dialing
     (dial-to evt)
     (let ((t s.track))
       (when (and (= gesture-track t) (not (governed? t)))
-        (if (dial-start? s evt)
-          (begin-dial mode evt)
-          (do (set! selection.track t)
-              (sgi/step-select-drag-over-for-track t.index s.index evt)))))))
+        (set! selection.track t)
+        (sgi/step-select-drag-over-for-track t.index s.index evt)))))
 
 (def end-gesture ()
   (when press (set-readout! (get press :step) ""))
@@ -235,18 +259,21 @@
 (def cell-double-click (s evt)
   (let ((t s.track))
     (unless (governed? t)
+      (clear-typing-readout!)
       (set! selection.track t)
       (sgi/step-double-click-for-track t.index s.index evt))))
 
 ;; ── the cell ────────────────────────────────────────────────────────────────
 
 ;; One step as a param cell. Off: the theme's off-step fill (`off-fill-*`,
-;; alternating by beat as the plain steps do), lighter under the playhead. On: the track's color, dark, with a bright fill for
-;; `value` (the param `mode`'s field): from the bottom for velocity (0..1),
-;; duration (a step and a half fills it), retrig (eight fill it) and rate;
-;; from the middle, up or down, for transpose (two octaves either way) and
-;; pan. `selected` pales the fill and rims the cell. A p-locked step carries
-;; a tick at its top in its variant's color (gray for sequencer-only locks).
+;; alternating by beat as the plain steps do), lighter under the playhead. On:
+;; the track's color, dark, with a bright indicator for `value` (the param
+;; `mode`'s field): filled from the bottom for velocity (0..1), duration (a
+;; step and a half fills it), retrig (eight fill it) and rate; a small center
+;; origin dot, vertical connecting line, and larger value dot for bipolar
+;; params — transpose (two octaves either way) and pan (-1..1). `selected`
+;; pales the fill and rims the cell. A p-locked step carries a tick at its
+;; bottom in its variant's color (gray for sequencer-only locks).
 ;; A shader's state holds sixteen floats and this one uses them all, so the
 ;; step's index and the param share one, `slot` (`cell-slot`).
 (defwidget seqv-param-step
@@ -272,25 +299,50 @@
                 (if (= mode 1) (clamp (/ value 1.5) 0.0 1.0)
                   (if (= mode 7) (clamp (/ value 8.0) 0.0 1.0)
                     (clamp (pow (/ (max value 1.0) 64.0) 0.5) 0.0 1.0)))))
-        ;; -1..1 for the two that fill from the middle
+        ;; -1..1 for bipolar params (transpose: +/-24 st, pan: -1..1).
+        ;; Small dot at center origin (0, 0), vertical line connecting to a
+        ;; larger dot at the actual value.
         (signed (if (= mode 3) (clamp (/ value 24.0) -1.0 1.0) (clamp value -1.0 1.0)))
         (bipolar (if (= mode 3) 1.0 (if (= mode 4) 1.0 0.0)))
         (level (- h (* 2.0 h unit)))
-        (reach (* -1.0 h signed))
-        (band-lo (- (min 0.0 reach) (* 0.06 h)))
-        (band-hi (+ (max 0.0 reach) (* 0.06 h)))
-        (fill (if (> bipolar 0.5)
-                (max body (max (- band-lo y) (- y band-hi)))
-                (max body (- level y))))
+        (unipolar-fill (max body (- level y)))
+        (dot-y (* -1.0 (* h 0.68) signed))
+        (origin-dot (sdf/circle (* h 0.12)))
+        (stem (- (length (vec2 x (- y (clamp y (min 0.0 dot-y) (max 0.0 dot-y)))))
+                 (* h 0.055)))
+        (value-dot (sdf/translate 0.0 dot-y (sdf/circle (* h 0.24))))
+        (bipolar-stem (min origin-dot stem))
+        (stem-col (rgba (mix lit (vec3 1 1 1) 0.15) 0.95))
+        (dot-col (rgba (mix lit (vec3 1 1 1) 0.4) 1.0))
         (lock step.lock-kind)
         (lock-col (if (= lock 2) (rgba step.variant-color 1.0) (rgba 0.545 0.545 0.588 1.0)))
         (tick (sdf/translate 0.0 (* 1.04 h) (sdf/rounded-rect (* w 0.23) (* h 0.12) 0.03))))
     (sdf/layer
       (sdf/fill body (rgba (mix off top on) 1.0))
-      (sdf/fill fill (if (= on 1.0) (rgba lit 1.0) none))
+      (sdf/fill unipolar-fill (if (> (* on (- 1.0 bipolar)) 0.5) (rgba lit 1.0) none))
+      (sdf/fill bipolar-stem (if (> (* on bipolar) 0.5) stem-col none))
+      (sdf/fill value-dot (if (> (* on bipolar) 0.5) dot-col none))
       (sdf/fill tick (if (> lock 0.5) lock-col none))
       (sdf/stroke body 0.07
         (if (= selected 1) (rgba 1 1 1 0.95) none)))))
+
+;; Crisp focus cursor frame hugging the param step cell when it holds the
+;; sequencer step cursor (separate shader so `seqv-param-step` stays within
+;; its 16-float uniform budget).
+(defwidget seqv-param-step-cursor
+  :width 3 :height 1
+  :paint-margin 0.1
+  :state (index track cursor)
+  :shader
+  (let ((n (max 1.0 track.num-steps))
+        (at (- cursor (* n (floor (/ cursor n)))))
+        (focused (* (if (= index at) 1.0 0.0) track.in-selection))
+        (w (* width 0.93))
+        (h (* height 0.9))
+        (body (sdf/rounded-rect w h 0.09)))
+    (sdf/layer
+      (sdf/stroke body 0.065
+        (rgba 0.85 0.90 1.0 (* 0.95 focused))))))
 
 ;; While a strip drag prints (transport playing and recording), the host
 ;; shows the held value on the edit step's own fields, so that the picker
@@ -320,9 +372,9 @@
 
 ;; Step s of track t as a param cell `width` by `height` (the plain step's
 ;; own size, so pressing a param in never moves the layout), showing param
-;; `mode`. The readout (what a dial is writing) sits over the cell, in its
-;; own subtree.
-(def param-step-cell (t s mode width height)
+;; `mode`. The focus cursor ring and live readout (drag or keyboard typing)
+;; sit over the cell, the readout in its own subtree.
+(def param-step-cell (t s mode width height cursor)
   (box
     :key (str "param-step-" t.index "-" s.index)
     :width width :height height
@@ -337,11 +389,19 @@
                 :sequencer-step-off-fill-alt
                 :sequencer-step-off-fill)
     :h-align :center :v-align :center
-    :on-mouse-down (lambda (evt) (cell-down s evt))
+    :on-mouse-down (lambda (evt) (cell-down s mode evt))
     :on-drag (lambda (evt) (cell-drag s mode evt))
     :on-mouse-up (lambda (evt) (cell-up s evt))
     :on-double-click (lambda (evt) (cell-double-click s evt))
-    (subtree :key (str "param-step-readout-" t.tid "-" s.index)
-      (label (let ((r (readout-of s))) r.text)
-        :font-size 9 :color '(rgba 1 1 1 1) :bg :transparent
-        :h-align :center))))
+    (box
+      :key (str "param-step-cursor-" t.index "-" s.index)
+      :width width :height height
+      :background "seqv-param-step-cursor"
+      :index s.index
+      :track t
+      :cursor cursor
+      :h-align :center :v-align :center
+      (subtree :key (str "param-step-readout-" t.tid "-" s.index)
+        (label (let ((r (readout-of s))) r.text)
+          :font-size 9 :color '(rgba 1 1 1 1) :bg :transparent
+          :h-align :center)))))

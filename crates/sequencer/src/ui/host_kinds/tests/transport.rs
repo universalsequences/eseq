@@ -323,3 +323,190 @@ fn scene_launch_quantize_round_trips_through_the_host_kinds_field() {
         "a new project keeps the UI setting"
     );
 }
+
+#[test]
+fn titlebar_loop_and_roll_buttons_support_session_loop_selector_and_shift_hold_roll() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let mut h = distro();
+    // Enable the titlebar transport layout (views-rail + titlebar-corner).
+    h.eval("(set! eseq.seq-layout/titlebar-corner true)");
+    h.eval("(set! eseq.seq-layout/views-rail true)");
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+
+    // Render *titlebar* into a real layout so we can hit-test and verify
+    // finite nonzero geometry for both controls.
+    h.eval("(set-layout (list :buf \"*titlebar*\" :hide-status true))");
+    h.editor.set_layout_viewport(160, 2);
+    let titlebar_id = h
+        .editor
+        .buffers
+        .iter()
+        .find(|item| item.name == "*titlebar*")
+        .expect("*titlebar* buffer")
+        .id;
+    h.editor.set_active_buffer(titlebar_id);
+
+    let layout_titlebar = |h: &mut Harness| {
+        h.sync();
+        h.show_all();
+        h.editor.refresh_runtime_side_effects();
+        h.editor.refresh_visible_layouts_for_buffer_named("*titlebar*");
+        h.editor.widget_layout().expect("*titlebar* layout")
+    };
+    fn find_node<'a>(
+        node: &'a eseqlisp::layout::LayoutNode,
+        name: &str,
+    ) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        if node.props.get("debug-name") == Some(&Value::String(name.to_string())) {
+            return Some(node);
+        }
+        for child in &node.children {
+            if let Some(found) = find_node(child, name) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let mouse = |h: &mut Harness, kind: MouseEventKind, col: f32, row: f32, mods: KeyModifiers| {
+        h.editor.handle_mouse_precise(
+            MouseEvent { kind, column: col as u16, row: row as u16, modifiers: mods },
+            0, 0, 160, 2, col, row,
+        );
+        h.drain();
+    };
+
+    let layout = layout_titlebar(&mut h);
+    let loop_rect = find_node(&layout, "rail-loop-toggle").expect("rail-loop-toggle").rect;
+    let roll_rect = find_node(&layout, "rail-roll-toggle").expect("rail-roll-toggle").rect;
+    let rate_rect = find_node(&layout, "rail-roll-rate").expect("rail-roll-rate").rect;
+    for (name, r) in [("loop", loop_rect), ("roll", roll_rect), ("rate", rate_rect)] {
+        assert!(r.width.is_finite() && r.width > 0.0, "{name} width: {r:?}");
+        assert!(r.height.is_finite() && r.height > 0.0, "{name} height: {r:?}");
+    }
+    // Loop-icon binds live loop progress via `#'` refs so playback only repaints *titlebar*.
+    let (tb_tree, tb_rev) = h.buffer_tree("*titlebar*");
+    let (mut tb_bound, mut tb_legacy) = (Vec::new(), Vec::new());
+    instance_bindings(&tb_tree, &mut tb_bound, &mut tb_legacy);
+    assert!(tb_legacy.is_empty(), "no legacy bindings in *titlebar*: {tb_legacy:?}");
+    let (song_id, tr_id) = (h.singleton(SONG), h.singleton(TRANSPORT));
+    for (id, field) in [
+        (song_id, "loop"),
+        (song_id, "manual-latch"),
+        (song_id, "position"),
+        (song_id, "loop-start"),
+        (song_id, "loop-end"),
+        (tr_id, "playing"),
+    ] {
+        assert!(
+            tb_bound.contains(&(id, field.to_string())),
+            "loop-icon must reactively bind {field}: {tb_bound:?}"
+        );
+    }
+    h.shared.state.transport.playing.store(true, Ordering::Relaxed);
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    assert_eq!(h.buffer_tree("*titlebar*").1, tb_rev, "playback only repaints *titlebar*");
+    h.shared.state.transport.playing.store(false, Ordering::Relaxed);
+    h.sync();
+
+    // 1. Plain click on Loop in session mode places a 1-bar loop at cursor (beat 6 -> [4, 8)).
+    h.app.set_arrangement_view_visible(false);
+    h.app.arrangement_cursor_beat = 6.0;
+    let (lx, ly) = (loop_rect.col + loop_rect.width * 0.5, loop_rect.row + loop_rect.height * 0.5);
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Left), lx, ly, KeyModifiers::NONE);
+    mouse(&mut h, MouseEventKind::Up(MouseButton::Left), lx, ly, KeyModifiers::NONE);
+    let arr = h.app.state.committed_arrangement().expect("arrangement");
+    assert!(arr.loop_enabled, "plain click enables loop");
+    assert_eq!(arr.loop_window(), (4.0, 8.0), "default session loop is 1bar around cursor");
+
+    // 2. Shift+click (tap without drag) turns the loop button into the inline
+    // 1/4, 1/2, 1bar length selector; clicking 1/2 updates the active loop live.
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Left), lx, ly, KeyModifiers::SHIFT);
+    mouse(&mut h, MouseEventKind::Up(MouseButton::Left), lx, ly, KeyModifiers::SHIFT);
+    let layout = layout_titlebar(&mut h);
+    let half_rect = find_node(&layout, "rail-loop-length-1/2").expect("1/2 option").rect;
+    assert!(find_node(&layout, "rail-loop-length-1/4").is_some(), "1/4 option rendered");
+    assert!(find_node(&layout, "rail-loop-length-1bar").is_some(), "1bar option rendered");
+    assert!(half_rect.width > 0.0 && half_rect.height > 0.0);
+    let (hx, hy) = (half_rect.col + half_rect.width * 0.5, half_rect.row + half_rect.height * 0.5);
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Left), hx, hy, KeyModifiers::NONE);
+    mouse(&mut h, MouseEventKind::Up(MouseButton::Left), hx, hy, KeyModifiers::NONE);
+    let arr = h.app.state.committed_arrangement().expect("arrangement");
+    assert_eq!(arr.loop_window(), (6.0, 8.0), "picking 1/2 updates active session loop to 2 beats");
+    let layout = layout_titlebar(&mut h);
+    assert!(find_node(&layout, "rail-loop-toggle").is_some(), "selector closes back to loop icon");
+
+    // 3. Shift+hold + drag on Loop scrubs length (1/2 -> 1/4) live and closes on release.
+    let loop_rect = find_node(&layout, "rail-loop-toggle").expect("loop icon").rect;
+    let (lx, ly) = (loop_rect.col + loop_rect.width * 0.5, loop_rect.row + loop_rect.height * 0.5);
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Left), lx, ly, KeyModifiers::SHIFT);
+    // Drag down ~3 rows (below the 2.5 jump guard per step) to move 1/2 -> 1/4.
+    mouse(&mut h, MouseEventKind::Drag(MouseButton::Left), lx, ly + 1.5, KeyModifiers::SHIFT);
+    mouse(&mut h, MouseEventKind::Drag(MouseButton::Left), lx, ly + 3.0, KeyModifiers::SHIFT);
+    mouse(&mut h, MouseEventKind::Up(MouseButton::Left), lx, ly + 3.0, KeyModifiers::SHIFT);
+    let arr = h.app.state.committed_arrangement().expect("arrangement");
+    assert_eq!(arr.loop_window(), (6.0, 7.0), "Shift+drag to 1/4 updates session loop to 1 beat");
+    let layout = layout_titlebar(&mut h);
+    assert!(find_node(&layout, "rail-loop-toggle").is_some(), "drag release returns to loop icon");
+
+    // 4. Shift+hold on Roll button starts momentary sequence roll (independent
+    // of roll-mode), dragging changes roll rate live, and release stops it.
+    let roll_rect = find_node(&layout, "rail-roll-toggle").expect("rail-roll-toggle").rect;
+    let (rx, ry) = (roll_rect.col + roll_rect.width * 0.5, roll_rect.row + roll_rect.height * 0.5);
+    assert!(!h.shared.state.transport.roll_mode.load(Ordering::Relaxed));
+    assert!(!h.shared.state.transport.sequence_rolling.load(Ordering::Relaxed));
+    h.shared.state.set_roll_rate(sequencer::sequencer::Timebase::EighthTriplet);
+    h.sync();
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Left), rx, ry, KeyModifiers::SHIFT);
+    assert!(
+        h.shared.state.transport.sequence_rolling.load(Ordering::Acquire),
+        "Shift+down starts sequence roll"
+    );
+    assert!(
+        !h.shared.state.transport.roll_mode.load(Ordering::Acquire),
+        "Shift+hold sequence roll does not toggle roll-mode"
+    );
+    // Drag up ~2.5 rows in two increments to advance 8T (index 3) -> 16 (index 4).
+    mouse(&mut h, MouseEventKind::Drag(MouseButton::Left), rx, ry - 1.2, KeyModifiers::SHIFT);
+    mouse(&mut h, MouseEventKind::Drag(MouseButton::Left), rx, ry - 2.4, KeyModifiers::SHIFT);
+    assert_eq!(
+        h.shared.state.transport.roll_rate.load(Ordering::Acquire),
+        sequencer::sequencer::Timebase::Sixteenth as u32,
+        "dragging during Shift+hold roll changes roll timing live"
+    );
+    assert!(h.shared.state.transport.sequence_rolling.load(Ordering::Acquire));
+    mouse(&mut h, MouseEventKind::Up(MouseButton::Left), rx, ry - 2.4, KeyModifiers::NONE);
+    assert!(
+        !h.shared.state.transport.sequence_rolling.load(Ordering::Acquire),
+        "mouse-up releases sequence roll even if Shift was released first"
+    );
+    assert_eq!(
+        h.shared.state.transport.roll_rate.load(Ordering::Acquire),
+        sequencer::sequencer::Timebase::EighthTriplet as u32,
+        "releasing momentary roll restores the pre-click roll resolution"
+    );
+
+    // 5. Plain drag on the rate readout changes roll rate and keeps it on release.
+    let rate_rect = find_node(&layout, "rail-roll-rate").expect("rail-roll-rate").rect;
+    let (tx, ty) = (rate_rect.col + rate_rect.width * 0.5, rate_rect.row + rate_rect.height * 0.5);
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Left), tx, ty, KeyModifiers::NONE);
+    mouse(&mut h, MouseEventKind::Drag(MouseButton::Left), tx, ty - 1.2, KeyModifiers::NONE);
+    mouse(&mut h, MouseEventKind::Drag(MouseButton::Left), tx, ty - 2.4, KeyModifiers::NONE);
+    mouse(&mut h, MouseEventKind::Up(MouseButton::Left), tx, ty - 2.4, KeyModifiers::NONE);
+    assert!(!h.shared.state.transport.sequence_rolling.load(Ordering::Acquire));
+    assert_eq!(
+        h.shared.state.transport.roll_rate.load(Ordering::Acquire),
+        sequencer::sequencer::Timebase::Sixteenth as u32,
+        "plain rate drag persists on release"
+    );
+
+    // 6. Plain click on Roll toggles roll-mode without starting sequence roll.
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Left), rx, ry, KeyModifiers::NONE);
+    mouse(&mut h, MouseEventKind::Up(MouseButton::Left), rx, ry, KeyModifiers::NONE);
+    assert!(h.shared.state.transport.roll_mode.load(Ordering::Acquire));
+    assert!(!h.shared.state.transport.sequence_rolling.load(Ordering::Acquire));
+}

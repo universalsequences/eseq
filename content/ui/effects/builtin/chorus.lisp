@@ -48,7 +48,7 @@
             :plock-color-r (pc/param-plock-color-r) :plock-color-g (pc/param-plock-color-g) :plock-color-b (pc/param-plock-color-b)
             :text-color :dim :label-color :dim
             :color :blue :font-size 9.5 :label-font-size 9
-            :width 7.0 :height 3.15 :knob-size 2.0
+            :width 7.0 :height 3.15 :knob-size 3.0
             :on-change |v| (pc/param-set-control-value fx p v)))))))
 
 (def band (p id type)

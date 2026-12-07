@@ -150,6 +150,11 @@ pub struct TileLeaf {
     /// before this pane collapses on pointer release.
     pub collapse_threshold: Option<f32>,
     pub on_collapse: Option<Value>,
+    /// Edge of this tile that, when dragged inward past `expand_threshold` cells,
+    /// invokes `on_expand` (used to pull a collapsed sibling pane back open).
+    pub expand_edge: Option<TileDropEdge>,
+    pub expand_threshold: Option<f32>,
+    pub on_expand: Option<Value>,
     // Per-tile interaction state (moved from Editor)
     pub focused_widget_id: Option<u64>,
     pub focused_widget_node: Option<LayoutNode>,
@@ -459,6 +464,9 @@ impl TileLeaf {
             max_height: None,
             collapse_threshold: None,
             on_collapse: None,
+            expand_edge: None,
+            expand_threshold: None,
+            on_expand: None,
             focused_widget_id: None,
             focused_widget_node: None,
             consumed_auto_focus: None,
@@ -921,6 +929,17 @@ mod tests {
 
 // ── Tree operations ──────────────────────────────────────────────────────
 
+#[derive(Debug, Clone)]
+pub struct ExpandEdgeHit {
+    pub tile_id: TileId,
+    pub buffer_idx: usize,
+    pub edge: TileDropEdge,
+    pub dir: SplitDir,
+    pub rect: Rect,
+    pub threshold: f32,
+    pub on_expand: Value,
+}
+
 impl TileNode {
     /// Compute the screen rect for each leaf tile given the total available area.
     pub fn compute_rects(
@@ -933,12 +952,7 @@ impl TileNode {
         match self {
             TileNode::Leaf(leaf) => vec![(leaf.id, area)],
             TileNode::Split(s) => {
-                let (a_rect, b_rect) = split_rect(
-                    area,
-                    s.dir,
-                    s.ratio,
-                    gap_to_cells(s.dir, s.gap, gap_px_per_unit, cell_w, cell_h),
-                );
+                let (a_rect, b_rect) = s.split_area(area, gap_px_per_unit, cell_w, cell_h);
                 let mut r = s.a.compute_rects(a_rect, gap_px_per_unit, cell_w, cell_h);
                 r.extend(s.b.compute_rects(b_rect, gap_px_per_unit, cell_w, cell_h));
                 r
@@ -1155,12 +1169,7 @@ impl TileNode {
         match self {
             TileNode::Leaf(_) => None,
             TileNode::Split(s) => {
-                let (a_rect, b_rect) = split_rect(
-                    area,
-                    s.dir,
-                    s.ratio,
-                    gap_to_cells(s.dir, s.gap, gap_px_per_unit, cell_w, cell_h),
-                );
+                let (a_rect, b_rect) = s.split_area(area, gap_px_per_unit, cell_w, cell_h);
                 if let Some(hit) = s.a.hit_test_split_divider(
                     a_rect,
                     col,
@@ -1226,6 +1235,141 @@ impl TileNode {
                     dir: s.dir,
                     area,
                 })
+            }
+        }
+    }
+
+    pub fn hit_test_expand_edge(
+        &self,
+        area: Rect,
+        col: f32,
+        row: f32,
+        tolerance: f32,
+        gap_px_per_unit: f32,
+        cell_w: f32,
+        cell_h: f32,
+    ) -> Option<ExpandEdgeHit> {
+        match self {
+            TileNode::Leaf(leaf) => {
+                let edge = leaf.expand_edge?;
+                let threshold = leaf.expand_threshold?;
+                let on_expand = leaf.on_expand.clone()?;
+                let outer = tolerance.max(0.6);
+                let inner = (tolerance * 0.6).min(0.35);
+                let hit = match edge {
+                    TileDropEdge::Top => {
+                        row >= area.row - outer
+                            && row <= area.row + inner
+                            && col >= area.col
+                            && col < area.col + area.width
+                    }
+                    TileDropEdge::Bottom => {
+                        let bottom = area.row + area.height;
+                        row >= bottom - inner
+                            && row <= bottom + outer
+                            && col >= area.col
+                            && col < area.col + area.width
+                    }
+                    TileDropEdge::Left => {
+                        col >= area.col - outer
+                            && col <= area.col + inner
+                            && row >= area.row
+                            && row < area.row + area.height
+                    }
+                    TileDropEdge::Right => {
+                        let right = area.col + area.width;
+                        col >= right - inner
+                            && col <= right + outer
+                            && row >= area.row
+                            && row < area.row + area.height
+                    }
+                };
+                hit.then_some(ExpandEdgeHit {
+                    tile_id: leaf.id,
+                    buffer_idx: leaf.buffer_idx,
+                    edge,
+                    dir: edge.split_dir(),
+                    rect: area,
+                    threshold,
+                    on_expand,
+                })
+            }
+            TileNode::Split(s) => {
+                let (a_rect, b_rect) = s.split_area(area, gap_px_per_unit, cell_w, cell_h);
+                s.a.hit_test_expand_edge(
+                    a_rect,
+                    col,
+                    row,
+                    tolerance,
+                    gap_px_per_unit,
+                    cell_w,
+                    cell_h,
+                )
+                .or_else(|| {
+                    s.b.hit_test_expand_edge(
+                        b_rect,
+                        col,
+                        row,
+                        tolerance,
+                        gap_px_per_unit,
+                        cell_w,
+                        cell_h,
+                    )
+                })
+            }
+        }
+    }
+
+    pub fn find_parent_split_for_buffer(
+        &self,
+        area: Rect,
+        buffer_idx: usize,
+        dir: SplitDir,
+        gap_px_per_unit: f32,
+        cell_w: f32,
+        cell_h: f32,
+    ) -> Option<SplitDividerHit> {
+        match self {
+            TileNode::Leaf(_) => None,
+            TileNode::Split(s) => {
+                let (a_rect, b_rect) = s.split_area(area, gap_px_per_unit, cell_w, cell_h);
+                if let Some(hit) = s.a.find_parent_split_for_buffer(
+                    a_rect,
+                    buffer_idx,
+                    dir,
+                    gap_px_per_unit,
+                    cell_w,
+                    cell_h,
+                ) {
+                    return Some(hit);
+                }
+                if let Some(hit) = s.b.find_parent_split_for_buffer(
+                    b_rect,
+                    buffer_idx,
+                    dir,
+                    gap_px_per_unit,
+                    cell_w,
+                    cell_h,
+                ) {
+                    return Some(hit);
+                }
+                let contains_direct = |node: &TileNode| match node {
+                    TileNode::Leaf(leaf) => leaf.buffer_idx == buffer_idx,
+                    TileNode::Split(sub) if sub.dir != dir => {
+                        sub.a.find_leaf_by_buffer_idx(buffer_idx).is_some()
+                            || sub.b.find_leaf_by_buffer_idx(buffer_idx).is_some()
+                    }
+                    TileNode::Split(_) => false,
+                };
+                if s.dir == dir && (contains_direct(&s.a) || contains_direct(&s.b)) {
+                    Some(SplitDividerHit {
+                        split_id: s.id,
+                        dir: s.dir,
+                        area,
+                    })
+                } else {
+                    None
+                }
             }
         }
     }
@@ -1429,17 +1573,22 @@ impl TileSplit {
         if max_ratio - min_ratio > 1e-4 {
             return true;
         }
-        let collapsible = |node: &TileNode| match node {
-            TileNode::Leaf(leaf) => {
-                leaf.collapse_threshold.is_some()
-                    && match self.dir {
-                        SplitDir::Vertical => leaf.min_width.is_some(),
-                        SplitDir::Horizontal => leaf.min_height.is_some(),
-                    }
+        fn collapsible(node: &TileNode, dir: SplitDir) -> bool {
+            match node {
+                TileNode::Leaf(leaf) => {
+                    leaf.collapse_threshold.is_some()
+                        && match dir {
+                            SplitDir::Vertical => leaf.min_width.is_some(),
+                            SplitDir::Horizontal => leaf.min_height.is_some(),
+                        }
+                }
+                TileNode::Split(sub) if sub.dir != dir => {
+                    collapsible(&sub.a, dir) || collapsible(&sub.b, dir)
+                }
+                TileNode::Split(_) => false,
             }
-            TileNode::Split(_) => false,
-        };
-        collapsible(&self.a) || collapsible(&self.b)
+        }
+        collapsible(&self.a, self.dir) || collapsible(&self.b, self.dir)
     }
 
     /// Clamp `ratio` so children `a` and `b` satisfy their min/max extent
@@ -1478,6 +1627,21 @@ impl TileSplit {
             ratio = ratio.max(1.0 - b_max / content);
         }
         ratio.clamp(0.0, 1.0)
+    }
+
+    /// Divide `area` between children `a` and `b` using the non-destructively
+    /// clamped effective ratio so transient small viewports never overwrite the
+    /// split's stored target ratio.
+    pub fn split_area(
+        &self,
+        area: Rect,
+        gap_px_per_unit: f32,
+        cell_w: f32,
+        cell_h: f32,
+    ) -> (Rect, Rect) {
+        let ratio = self.clamp_ratio(self.ratio, area, gap_px_per_unit, cell_w, cell_h);
+        let gap = gap_to_cells(self.dir, self.gap, gap_px_per_unit, cell_w, cell_h);
+        split_rect(area, self.dir, ratio, gap)
     }
 }
 

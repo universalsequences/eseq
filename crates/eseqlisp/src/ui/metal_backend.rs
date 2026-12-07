@@ -8,7 +8,8 @@ mod inner {
     use std::ops::Range;
     use std::path::PathBuf;
     use std::ptr::NonNull;
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
     use crossterm::event::{
@@ -75,15 +76,36 @@ mod inner {
 
     /// Lightweight TextMeasurer that delegates to `SizedFontCache` for font
     /// metrics without needing a GPU atlas. Used by the layout engine.
+    ///
+    /// The effective scale (`window_scale_factor * ui_zoom`) is shared with the
+    /// backend through an atomic so layout metrics track runtime zoom and
+    /// monitor DPI changes without re-registering the measurer.
     pub(crate) struct PropTextMeasurer {
         fonts: std::cell::RefCell<FaceFonts>,
+        scale_bits: Arc<AtomicU64>,
+        built_scale_bits: std::cell::Cell<u64>,
     }
 
     impl PropTextMeasurer {
-        pub(crate) fn new(scale: f64) -> Option<Self> {
+        pub(crate) fn new(scale_bits: Arc<AtomicU64>) -> Option<Self> {
+            let bits = scale_bits.load(Ordering::Relaxed);
+            let fonts = FaceFonts::new(f64::from_bits(bits))?;
             Some(Self {
-                fonts: std::cell::RefCell::new(FaceFonts::new(scale)?),
+                fonts: std::cell::RefCell::new(fonts),
+                scale_bits,
+                built_scale_bits: std::cell::Cell::new(bits),
             })
+        }
+
+        fn sync_scale(&self) {
+            let bits = self.scale_bits.load(Ordering::Relaxed);
+            if bits == self.built_scale_bits.get() {
+                return;
+            }
+            if let Some(fonts) = FaceFonts::new(f64::from_bits(bits)) {
+                *self.fonts.borrow_mut() = fonts;
+            }
+            self.built_scale_bits.set(bits);
         }
     }
 
@@ -92,24 +114,29 @@ mod inner {
             if text.is_empty() {
                 return 0.0;
             }
+            self.sync_scale();
             let size_tenths = (font_size * 10.0).round() as u16;
             self.fonts.borrow_mut().regular.measure_text(text, size_tenths)
         }
 
         fn line_height_px(&self, font_size: f32) -> f32 {
+            self.sync_scale();
             let size_tenths = (font_size * 10.0).round() as u16;
             self.fonts.borrow_mut().regular.line_height(size_tenths)
         }
 
         fn cap_height_px(&self, font_size: f32) -> f32 {
+            self.sync_scale();
             let size_tenths = (font_size * 10.0).round() as u16;
             self.fonts.borrow_mut().regular.cap_height(size_tenths)
         }
         fn descent_px(&self, font_size: f32) -> f32 {
+            self.sync_scale();
             let size_tenths = (font_size * 10.0).round() as u16;
             self.fonts.borrow_mut().regular.descent(size_tenths)
         }
         fn text_ink_extents_px(&self, text: &str, font_size: f32) -> (f32, f32) {
+            self.sync_scale();
             let size_tenths = (font_size * 10.0).round() as u16;
             self.fonts.borrow().regular.text_ink_extents(text, size_tenths)
         }
@@ -117,14 +144,17 @@ mod inner {
             if text.is_empty() {
                 return 0.0;
             }
+            self.sync_scale();
             let size_tenths = (font_size * 10.0).round() as u16;
             self.fonts.borrow_mut().get_mut(face).measure_text(text, size_tenths)
         }
         fn char_advance_face_px(&self, ch: char, font_size: f32, face: TextFace) -> f32 {
+            self.sync_scale();
             let size_tenths = (font_size * 10.0).round() as u16;
             self.fonts.borrow_mut().get_mut(face).char_advance(ch, size_tenths)
         }
         fn cap_height_face_px(&self, font_size: f32, face: TextFace) -> f32 {
+            self.sync_scale();
             let size_tenths = (font_size * 10.0).round() as u16;
             self.fonts.borrow_mut().get_mut(face).cap_height(size_tenths)
         }
@@ -2780,6 +2810,15 @@ fragment float4 live_spectrogram_frag(
         /// Pixels per point when there is no winit window: the capture
         /// scale, or the host view's backing scale when embedded.
         embed_scale: f64,
+        /// Last observed OS window (or offscreen/embed) backing scale factor.
+        window_scale_factor: f64,
+        /// User-controlled global UI zoom multiplier (1.0 = 100%).
+        ui_zoom: f32,
+        /// Effective scale (`window_scale_factor * ui_zoom`) the current glyph
+        /// atlases were built for.
+        atlas_effective_scale: f64,
+        /// Live effective scale (f64 bits) shared with `PropTextMeasurer`.
+        prop_text_scale_bits: Arc<AtomicU64>,
     }
 
     impl MetalBackend {
@@ -2984,6 +3023,10 @@ fragment float4 live_spectrogram_frag(
                 monospace_font_size_pt,
                 monospace_font_path: None,
                 embed_scale: 1.0,
+                window_scale_factor: 1.0,
+                ui_zoom: crate::editor::DEFAULT_UI_ZOOM,
+                atlas_effective_scale: 0.0,
+                prop_text_scale_bits: Arc::new(AtomicU64::new(1.0f64.to_bits())),
             })
         }
 
@@ -3002,25 +3045,85 @@ fragment float4 live_spectrogram_frag(
             Ok(())
         }
 
-        fn initialize_graphics(&mut self, scale: f64) -> Result<(), BackendError> {
-            let atlas = self.create_monospace_atlas(self.monospace_font_size_pt * scale)?;
-            self.atlas = Some(atlas);
+        fn base_scale_factor(&self) -> f64 {
+            self.window
+                .as_ref()
+                .map(|w| w.scale_factor())
+                .unwrap_or(self.embed_scale)
+        }
+
+        fn effective_scale(&self) -> f64 {
+            let base = if self.window_scale_factor.is_finite() && self.window_scale_factor > 0.0 {
+                self.window_scale_factor
+            } else {
+                self.base_scale_factor()
+            };
+            let base = if base.is_finite() && base > 0.0 { base } else { 1.0 };
+            let zoom = if self.ui_zoom.is_finite() && self.ui_zoom > 0.0 {
+                self.ui_zoom as f64
+            } else {
+                1.0
+            };
+            (base * zoom).max(0.25)
+        }
+
+        fn rebuild_scale_dependent_resources(
+            &mut self,
+            effective_scale: f64,
+        ) -> Result<bool, BackendError> {
+            if !effective_scale.is_finite() || effective_scale <= 0.0 {
+                return Ok(false);
+            }
+            if self.atlas.is_some() && (effective_scale - self.atlas_effective_scale).abs() < 1e-4 {
+                return Ok(false);
+            }
+            let atlas = self.create_monospace_atlas(self.monospace_font_size_pt * effective_scale)?;
             let text_zoom = if self.text_atlas_zoom.is_finite() && self.text_atlas_zoom > 0.0 {
                 self.text_atlas_zoom
             } else {
                 1.0
             };
             let text_atlas = self.create_monospace_atlas(
-                self.monospace_font_size_pt * text_zoom as f64 * scale,
+                self.monospace_font_size_pt * text_zoom as f64 * effective_scale,
             )?;
+            let (cell_w, cell_h) = (atlas.cell_w.max(1) as f64, atlas.cell_h.max(1) as f64);
+            self.atlas = Some(atlas);
             self.text_atlas = Some(text_atlas);
             self.text_atlas_zoom = text_zoom;
-            self.prop_atlas = ProportionalGlyphAtlas::new(&self.device, scale);
+            self.prop_atlas = ProportionalGlyphAtlas::new(&self.device, effective_scale);
+            self.atlas_effective_scale = effective_scale;
+            self.prop_text_scale_bits
+                .store(effective_scale.to_bits(), Ordering::Relaxed);
+            widget_render::set_ui_scale_factor(effective_scale as f32);
             self.mono_atlas_generation = self.mono_atlas_generation.wrapping_add(1);
             self.prop_atlas_generation = self.prop_atlas_generation.wrapping_add(1);
+            self.cached_text_key = None;
+            self.cached_text_quads.clear();
+            self.cached_text_buffer = None;
+            self.cached_text_vertex_count = 0;
+            self.prop_text_layout_cache = ProportionalTextLayoutCache::new();
+            self.retained_tile_primitives.clear();
+            self.retained_widget_scenes.clear();
             self.retained_compiled_runs.clear();
             self.retained_compiled_bytes = 0;
-            self.prop_text_layout_cache = ProportionalTextLayoutCache::new();
+            self.clear_widget_scene_caches();
+            self.last_chrome_stamp.set(None);
+            let exact_col = (self.cursor_physical.x / cell_w).max(0.0) as f32;
+            let exact_row = (self.cursor_physical.y / cell_h).max(0.0) as f32;
+            self.cursor_pos = (exact_col, exact_row);
+            self.cursor_cell = (exact_col.floor() as u16, exact_row.floor() as u16);
+            Ok(true)
+        }
+
+        fn initialize_graphics(&mut self, scale: f64) -> Result<(), BackendError> {
+            self.window_scale_factor = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
+            let effective_scale = self.window_scale_factor * self.ui_zoom as f64;
+            self.atlas_effective_scale = 0.0;
+            self.rebuild_scale_dependent_resources(effective_scale)?;
 
             // ── Render pipeline ──────────────────────────────────────────────
             let src = NSString::from_str(SHADER_SRC);
@@ -4525,13 +4628,22 @@ fragment float4 live_spectrogram_frag(
         /// Create a TextMeasurer for the proportional font. Called once after
         /// atlas initialization to hand off to the layout engine.
         pub fn create_text_measurer(&self) -> Option<Box<dyn TextMeasurer>> {
-            let scale = self
-                .window
-                .as_ref()
-                .map(|w| w.scale_factor())
-                .unwrap_or(self.embed_scale);
-            let measurer = PropTextMeasurer::new(scale)?;
+            let measurer = PropTextMeasurer::new(self.prop_text_scale_bits.clone())?;
             Some(Box::new(measurer))
+        }
+
+        /// Apply a global UI zoom factor (1.0 = 100%). Rebuilds glyph atlases,
+        /// proportional text metrics, and design-pixel scaling when the
+        /// effective scale changes. Returns true if scale-dependent resources
+        /// were rebuilt.
+        pub fn sync_ui_zoom(&mut self, zoom: f32) -> bool {
+            if !zoom.is_finite() || zoom <= 0.0 {
+                return false;
+            }
+            self.ui_zoom = zoom;
+            let effective = self.effective_scale();
+            self.rebuild_scale_dependent_resources(effective)
+                .unwrap_or(false)
         }
 
         /// The window's drawable size in pixels, or None without a window.
@@ -4560,11 +4672,7 @@ fragment float4 live_spectrogram_frag(
             let needs_rebuild =
                 self.text_atlas.is_none() || (self.text_atlas_zoom - zoom).abs() > 0.001;
             if needs_rebuild {
-                let scale = self
-                    .window
-                    .as_ref()
-                    .map(|w| w.scale_factor())
-                    .unwrap_or(self.embed_scale);
+                let scale = self.effective_scale();
                 let next = self
                     .create_monospace_atlas(self.monospace_font_size_pt * zoom as f64 * scale)
                     .ok()?;
@@ -7570,6 +7678,26 @@ tab_icon_glyphs.push((widget, glyph));
                 WindowEvent::RedrawRequested => {
                     self.pending.push_back(Event::Resize(0, 0));
                 }
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    if scale_factor.is_finite() && scale_factor > 0.0 {
+                        self.window_scale_factor = scale_factor;
+                        self.layer.setContentsScale(scale_factor);
+                        let effective = self.effective_scale();
+                        let _ = self.rebuild_scale_dependent_resources(effective);
+                        if let Some(w) = self.window.as_ref() {
+                            let size = w.inner_size();
+                            self.layer.setDrawableSize(CGSize {
+                                width: size.width as f64,
+                                height: size.height as f64,
+                            });
+                            w.request_redraw();
+                            self.pending.push_back(Event::Resize(
+                                size.width as u16,
+                                size.height as u16,
+                            ));
+                        }
+                    }
+                }
                 WindowEvent::DroppedFile(path) => {
                     // macOS sends no CursorMoved during an external drag,
                     // so the tracked cursor position is stale here; ask
@@ -10511,7 +10639,11 @@ tab_icon_glyphs.push((widget, glyph));
             color_b: rgba,
             color_c: rgba,
             color_d: rgba,
-            corner_radius: normalized_overlay_radius(height, cell_h, 7.0),
+            corner_radius: normalized_overlay_radius(
+                height,
+                cell_h,
+                widget_render::ui_design_px(7.0),
+            ),
             pixel_aspect: if height > 0.0 {
                 (width * cell_w) / (height * cell_h)
             } else {
@@ -12403,6 +12535,281 @@ tab_icon_glyphs.push((widget, glyph));
                 "expected narrow high-frequency ridge to render in the top band, changed={changed}"
             );
             clear_spectrogram_frames();
+        }
+
+        #[test]
+        fn sync_ui_zoom_scales_cells_proportional_metrics_text_atlas_and_design_px() {
+            let mut backend = unwrap_backend(MetalBackend::new_capture(640, 480), "metal backend");
+            unwrap_backend(backend.initialize_offscreen(2.0), "offscreen init");
+
+            let measurer = backend.create_text_measurer().expect("prop text measurer");
+            let base_cell = backend.cell_dimensions();
+            let base_text_cell = backend.sync_text_zoom(0.85).expect("base text zoom");
+            let base_prop_w = measurer.measure_text_px("Sequencer", 12.0);
+            let base_prop_h = measurer.line_height_px(12.0);
+            let base_px_scale = widget_render::ui_px_scale();
+            assert!((base_px_scale - 1.0).abs() < 1e-4);
+
+            assert!(backend.sync_ui_zoom(1.5));
+            let zoomed_cell = backend.cell_dimensions();
+            let zoomed_text_cell = backend.sync_text_zoom(0.85).expect("zoomed text zoom");
+            let zoomed_prop_w = measurer.measure_text_px("Sequencer", 12.0);
+            let zoomed_prop_h = measurer.line_height_px(12.0);
+            let zoomed_px_scale = widget_render::ui_px_scale();
+
+            assert!(
+                zoomed_cell.0 > base_cell.0 * 1.35 && zoomed_cell.1 > base_cell.1 * 1.35,
+                "expected cell dimensions to grow ~1.5x: base={base_cell:?} zoomed={zoomed_cell:?}"
+            );
+            assert!(
+                zoomed_text_cell.0 > base_text_cell.0 * 1.35
+                    && zoomed_text_cell.1 > base_text_cell.1 * 1.35,
+                "expected text cells to grow ~1.5x: base={base_text_cell:?} zoomed={zoomed_text_cell:?}"
+            );
+            assert!(
+                zoomed_prop_w > base_prop_w * 1.35 && zoomed_prop_h > base_prop_h * 1.35,
+                "expected proportional metrics to track zoom dynamically: base=({base_prop_w},{base_prop_h}) zoomed=({zoomed_prop_w},{zoomed_prop_h})"
+            );
+            assert!((zoomed_px_scale - 1.5).abs() < 1e-4);
+
+            // Resetting restores the original scale and does not rebuild when already at 1.0.
+            assert!(backend.sync_ui_zoom(1.0));
+            assert!(!backend.sync_ui_zoom(1.0));
+            assert!((widget_render::ui_px_scale() - 1.0).abs() < 1e-4);
+        }
+
+        #[test]
+        fn textbox_and_text_input_hit_detection_tracks_runtime_ui_zoom_changes() {
+            use crate::editor::{Editor, EditorConfig};
+            use crate::runtime::Runtime;
+            use crate::ui::frame::build_tiled_render_frame_borderless;
+
+            let width_px = 1280u32;
+            let height_px = 720u32;
+            let mut backend = unwrap_backend(
+                MetalBackend::new_capture(width_px, height_px),
+                "metal backend",
+            );
+            unwrap_backend(backend.initialize_offscreen(2.0), "offscreen init");
+
+            let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+            // Start at a non-default "saved" zoom level (1.5x), mirroring restored ui.json.
+            editor.set_ui_zoom(1.5).expect("saved zoom");
+            assert!(backend.sync_ui_zoom(editor.ui_zoom()));
+            let (cell_w, cell_h) = backend.cell_dimensions();
+            let measurer = backend.create_text_measurer().expect("prop text measurer");
+            editor.set_text_measurer(measurer, cell_w, cell_h);
+
+            let textbox_text = "illicit mammoth rhythm pattern with plenty of narrow and wide letters to wrap cleanly";
+            let input_text = "illicit mammoth";
+            editor
+                .runtime_mut()
+                .eval_str(&format!(
+                    r#"(effect
+                        (v-stack :width :fill :gap 1.0 :padding 1.0
+                            (textbox :key "agent-input" :value "{textbox_text}" :width 24 :min-lines 3 :max-lines 6 :font-size 12)
+                            (text-input :key "rename-input" :value "{input_text}" :width 24 :height 1.5 :font-size 12)))"#
+                ))
+                .expect("eval ui");
+            editor.refresh_runtime_side_effects();
+
+            fn find_by_key<'a>(
+                node: &'a crate::layout::LayoutNode,
+                key: &str,
+            ) -> Option<&'a crate::layout::LayoutNode> {
+                if node.stable_key.as_deref() == Some(key) {
+                    return Some(node);
+                }
+                node.children.iter().find_map(|child| find_by_key(child, key))
+            }
+
+            let target = unwrap_backend(
+                backend.create_tiled_capture_target(width_px, height_px),
+                "capture target",
+            );
+
+            // Check click hit detection at the initial saved zoom (1.5x), then after
+            // zooming out (1.0x) and zooming in (1.8x).
+            for zoom in [1.5f32, 1.0, 1.8, 1.0] {
+                editor.set_ui_zoom(zoom).expect("set zoom");
+                backend.sync_ui_zoom(editor.ui_zoom());
+                let (cell_w, cell_h) = backend.cell_dimensions();
+                editor.set_layout_cell_dimensions(cell_w, cell_h);
+                let cols = (width_px as f32 / cell_w).floor().max(1.0) as usize;
+                let rows = (height_px as f32 / cell_h).floor().max(1.0) as usize;
+                editor.update_tile_rects(cols as u16, rows as u16);
+
+                let tiled = build_tiled_render_frame_borderless(&mut editor, cols, rows);
+                unwrap_backend(
+                    backend.render_tiled_target(&tiled, Some(&target)),
+                    "render tiled frame",
+                );
+
+                let layout = editor.widget_layout().expect("widget layout").clone();
+                let tb = find_by_key(&layout, "agent-input").expect("textbox node").clone();
+                let ti = find_by_key(&layout, "rename-input").expect("text-input node").clone();
+                let font_size = 12.0f32;
+                let size_tenths = (font_size * 10.0).round() as u16;
+
+                // Measure rendered glyph X positions directly from the backend's live prop_atlas
+                // so the test asserts true screen-pixel alignment between rendered glyphs and clicks.
+                let wrapped = widget_render::text_input::wrap_text_to_measured_lines(
+                    textbox_text,
+                    (tb.rect.width - 1.0).max(1.0),
+                    font_size,
+                    cell_w,
+                );
+                assert!(
+                    wrapped.len() >= 2,
+                    "expected multi-line wrap at zoom {zoom}: {wrapped:?}"
+                );
+
+                // Click a character on line 0 and a character on line 1 of the textbox.
+                for (line_idx, line) in wrapped.iter().take(2).enumerate() {
+                    let offset = (line.end - line.start) / 2;
+                    let expected_char = line.start + offset;
+                    let prefix: String = line.text.chars().take(offset).collect();
+                    let advance_px: f32 = {
+                        let prop_atlas = backend.prop_atlas.as_mut().expect("prop atlas");
+                        prefix
+                            .chars()
+                            .filter_map(|ch| {
+                                prop_atlas
+                                    .get_or_rasterize_face(ch, size_tenths, TextFace::Regular)
+                                    .map(|entry| entry.advance)
+                            })
+                            .sum()
+                    };
+                    let click_col = tb.rect.col + 0.5 + advance_px / cell_w + 0.02;
+                    let click_row = tb.rect.row + 0.15 + (line_idx as f32 + 0.5) * 1.15;
+                    let event = MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column: click_col.floor() as u16,
+                        row: click_row.floor() as u16,
+                        modifiers: KeyModifiers::NONE,
+                    };
+                    editor.handle_tiled_mouse_precise(event, click_col, click_row, 0);
+                    let up = MouseEvent {
+                        kind: MouseEventKind::Up(MouseButton::Left),
+                        ..event
+                    };
+                    editor.handle_tiled_mouse_precise(up, click_col, click_row, 0);
+
+                    let caret = widget_render::text_input::cursor_x_from_char_cache(
+                        &line.text,
+                        font_size,
+                        offset,
+                        cell_w,
+                    );
+                    let actual_idx = widget_render::text_input::closest_char_index_for_x(
+                        &line.text,
+                        font_size,
+                        advance_px / cell_w + 0.02,
+                        cell_w,
+                    );
+                    assert_eq!(actual_idx, offset, "zoom {zoom} line {line_idx}");
+                    assert!(
+                        (caret - advance_px / cell_w).abs() < 0.05,
+                        "caret cells ({caret}) must match rendered glyph advance ({}) at zoom {zoom}",
+                        advance_px / cell_w
+                    );
+
+                    // Verify the widget's actual stored cursor_pos matches the clicked character.
+                    // Focus renders a cursor rect at the caret position; confirm it sits over
+                    // the clicked glyph rather than a stale-zoom offset.
+                    let viewport = WidgetViewport {
+                        cell_w,
+                        cell_h,
+                        vp_w: width_px as f32,
+                        vp_h: height_px as f32,
+                        time_seconds: 0.0,
+                        focused_widget_id: Some(tb.widget_id),
+                        focused_branch: true,
+                        overlay_viewport_bottom: rows as f32,
+                        scroll_top: 0.0,
+                        scroll_left: 0.0,
+                        inherited_hover: false,
+                    };
+                    let prims = widget_render::widget_primitives_for_node(&tb, viewport);
+                    let caret_rect = prims
+                        .iter()
+                        .find_map(|p| match p {
+                            widget_render::GpuPrimitive::Rect(r) if (r.rect.width - 0.08).abs() < 1e-3 => {
+                                Some(r.rect)
+                            }
+                            _ => None,
+                        })
+                        .expect("textbox caret rect");
+                    let expected_caret_col = tb.rect.col + 0.5 + advance_px / cell_w;
+                    let expected_caret_row = tb.rect.row + 0.15 + line_idx as f32 * 1.15 + 0.05;
+                    assert!(
+                        (caret_rect.col - expected_caret_col).abs() < 0.1
+                            && (caret_rect.row - expected_caret_row).abs() < 0.1,
+                        "zoom {zoom} line {line_idx} char {expected_char}: caret={caret_rect:?} expected=({expected_caret_col}, {expected_caret_row})"
+                    );
+                }
+
+                // Also click in the single-line text-input and verify caret alignment.
+                let target_offset = 10usize;
+                let prefix: String = input_text.chars().take(target_offset).collect();
+                let advance_px: f32 = {
+                    let prop_atlas = backend.prop_atlas.as_mut().expect("prop atlas");
+                    prefix
+                        .chars()
+                        .filter_map(|ch| {
+                            prop_atlas
+                                .get_or_rasterize_face(ch, size_tenths, TextFace::Regular)
+                                .map(|entry| entry.advance)
+                        })
+                        .sum()
+                };
+                let click_col = ti.rect.col + 0.5 + advance_px / cell_w + 0.02;
+                let click_row = ti.rect.row + ti.rect.height * 0.5;
+                let event = MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: click_col.floor() as u16,
+                    row: click_row.floor() as u16,
+                    modifiers: KeyModifiers::NONE,
+                };
+                editor.handle_tiled_mouse_precise(event, click_col, click_row, 0);
+                editor.handle_tiled_mouse_precise(
+                    MouseEvent {
+                        kind: MouseEventKind::Up(MouseButton::Left),
+                        ..event
+                    },
+                    click_col,
+                    click_row,
+                    0,
+                );
+                let viewport = WidgetViewport {
+                    cell_w,
+                    cell_h,
+                    vp_w: width_px as f32,
+                    vp_h: height_px as f32,
+                    time_seconds: 0.0,
+                    focused_widget_id: Some(ti.widget_id),
+                    focused_branch: true,
+                    overlay_viewport_bottom: rows as f32,
+                    scroll_top: 0.0,
+                    scroll_left: 0.0,
+                    inherited_hover: false,
+                };
+                let prims = widget_render::widget_primitives_for_node(&ti, viewport);
+                let caret_rect = prims
+                    .iter()
+                    .find_map(|p| match p {
+                        widget_render::GpuPrimitive::Rect(r) if (r.rect.width - 0.08).abs() < 1e-3 => {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("text-input caret rect");
+                let expected_caret_col = ti.rect.col + 0.5 + advance_px / cell_w;
+                assert!(
+                    (caret_rect.col - expected_caret_col).abs() < 0.1,
+                    "zoom {zoom} text-input: caret={caret_rect:?} expected_col={expected_caret_col}"
+                );
+            }
         }
     }
 }

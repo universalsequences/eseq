@@ -1111,6 +1111,14 @@ impl<'a> LayoutEngine<'a> {
             }
         }
 
+        if widget_type == "popover" && !children.is_empty() {
+            let frame = current_frame_viewport().unwrap_or(rect);
+            let popover_rect = widget_render::popover::popover_rect_for_value(node, frame, rect);
+            for (key, value) in widget_render::modal::injected_layout_props(frame, popover_rect) {
+                props.insert(key, value);
+            }
+        }
+
         // Same handoff for open context menus. Their panel rect depends on
         // child measurement, so it is recovered from the laid-out children's
         // bounding box instead of re-derived from the node's props.
@@ -5152,6 +5160,59 @@ mod tests {
         assert_eq!(layout.rect.width, 80.0);
         assert_eq!(layout.children[0].rect.width, 120.0);
         assert_eq!(layout.children[1].rect.col, 121.0);
+    }
+
+    #[test]
+    fn fill_hstack_positions_trailing_flex_after_overflowing_nested_non_fill_hstack() {
+        let trailing = build_widget(
+            "box",
+            vec![
+                kw("flex"),
+                num(1.0),
+                kw("min-width"),
+                num(18.0),
+                kw("height"),
+                num(2.0),
+            ],
+        );
+        let overflow_group = hstack(
+            1.0,
+            vec![
+                bx(Some(60.0), Some(2.0), vec![]),
+                bx(Some(60.0), Some(2.0), vec![]),
+            ],
+        );
+        let tree = hstack_fill(1.0, vec![overflow_group, trailing.clone()]);
+        let engine = LayoutEngine::new(80, 24, 1.0);
+        let layout = engine.layout(&tree).unwrap();
+
+        assert_eq!(layout.rect.width, 80.0);
+        assert_eq!(layout.children[0].rect.width, 121.0);
+        assert_eq!(layout.children[1].rect.col, 122.0);
+        assert_eq!(layout.children[1].rect.width, 18.0);
+
+        // Same invariant when the overflowing non-fill h-stack sits inside an unsized box.
+        let wrapped = hstack_fill(
+            1.0,
+            vec![
+                bx(
+                    None,
+                    Some(2.0),
+                    vec![hstack(
+                        1.0,
+                        vec![
+                            bx(Some(60.0), Some(2.0), vec![]),
+                            bx(Some(60.0), Some(2.0), vec![]),
+                        ],
+                    )],
+                ),
+                trailing,
+            ],
+        );
+        let wrapped_layout = engine.layout(&wrapped).unwrap();
+        assert_eq!(wrapped_layout.children[0].rect.width, 121.0);
+        assert_eq!(wrapped_layout.children[1].rect.col, 122.0);
+        assert_eq!(wrapped_layout.children[1].rect.width, 18.0);
     }
 
     #[test]

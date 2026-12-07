@@ -576,9 +576,14 @@ pub struct WgpuAppBackend {
     /// Scale factor delivered by `WindowEvent::ScaleFactorChanged`, applied
     /// after the winit pump returns (atlas rebuilds need `&mut self`).
     pending_scale_factor: Option<f64>,
-    /// Scale factor the current glyph atlases were built at.
+    /// Last observed OS window backing scale factor.
+    window_scale_factor: f64,
+    /// User-controlled global UI zoom multiplier (1.0 = 100%).
+    ui_zoom: f32,
+    /// Effective scale (`window_scale_factor * ui_zoom`) the current glyph
+    /// atlases were built at.
     atlas_scale_factor: f64,
-    /// Live scale factor (f64 bits) shared with `PropTextMeasurer`.
+    /// Live effective scale (f64 bits) shared with `PropTextMeasurer`.
     prop_text_scale_bits: Arc<AtomicU64>,
     close_requested: bool,
     suppress_scroll_until: Option<Instant>,
@@ -684,6 +689,8 @@ impl WgpuAppBackend {
             pending_file_drops: VecDeque::new(),
             pending_resize: false,
             pending_scale_factor: None,
+            window_scale_factor: 1.0,
+            ui_zoom: crate::editor::DEFAULT_UI_ZOOM,
             atlas_scale_factor: 1.0,
             prop_text_scale_bits: Arc::new(AtomicU64::new(1.0f64.to_bits())),
             close_requested: false,
@@ -845,6 +852,32 @@ impl WgpuAppBackend {
             .unwrap_or((8.0, 16.0))
     }
 
+    fn effective_scale(&self) -> f64 {
+        let base = if self.window_scale_factor.is_finite() && self.window_scale_factor > 0.0 {
+            self.window_scale_factor
+        } else {
+            self.window
+                .as_ref()
+                .map(|w| w.scale_factor())
+                .unwrap_or(1.0)
+        };
+        let zoom = if self.ui_zoom.is_finite() && self.ui_zoom > 0.0 {
+            self.ui_zoom as f64
+        } else {
+            1.0
+        };
+        (base * zoom).max(0.25)
+    }
+
+    pub fn sync_ui_zoom(&mut self, zoom: f32) -> bool {
+        if !zoom.is_finite() || zoom <= 0.0 {
+            return false;
+        }
+        self.ui_zoom = zoom;
+        let effective = self.effective_scale();
+        self.apply_effective_scale(effective)
+    }
+
     pub fn sync_text_zoom(&mut self, zoom: f32) -> Option<(f32, f32)> {
         if !zoom.is_finite() || zoom <= 0.0 {
             return self
@@ -856,11 +889,7 @@ impl WgpuAppBackend {
         let needs_rebuild =
             self.text_atlas.is_none() || (self.text_atlas_zoom - zoom).abs() > 0.001;
         if needs_rebuild {
-            let scale = self
-                .window
-                .as_ref()
-                .map(|w| w.scale_factor())
-                .unwrap_or(1.0);
+            let scale = self.effective_scale();
             let gpu = self.gpu.as_ref()?;
             let next = WgpuGlyphAtlas::new(
                 &gpu.device,
@@ -887,13 +916,18 @@ impl WgpuAppBackend {
         if !scale.is_finite() || scale <= 0.0 {
             return;
         }
-        if (scale - self.atlas_scale_factor).abs() < 1e-3 {
-            return;
+        self.window_scale_factor = scale;
+        let effective = self.effective_scale();
+        self.apply_effective_scale(effective);
+    }
+
+    fn apply_effective_scale(&mut self, scale: f64) -> bool {
+        if !scale.is_finite() || scale <= 0.0 {
+            return false;
         }
-        eprintln!(
-            "eseq: window scale factor {} -> {}",
-            self.atlas_scale_factor, scale
-        );
+        if self.atlas.is_some() && (scale - self.atlas_scale_factor).abs() < 1e-4 {
+            return false;
+        }
         self.atlas_scale_factor = scale;
         self.prop_text_scale_bits
             .store(scale.to_bits(), Ordering::Relaxed);
@@ -925,6 +959,15 @@ impl WgpuAppBackend {
                 scale,
             );
             self.prop_text_layout_cache = PropTextLayoutCache::new();
+            self.retained_widget_scenes.clear();
+        }
+        if let Some(atlas) = self.atlas.as_ref() {
+            let cell_w = atlas.cell_w.max(1) as f64;
+            let cell_h = atlas.cell_h.max(1) as f64;
+            let exact_col = (self.cursor_physical.x / cell_w).max(0.0) as f32;
+            let exact_row = (self.cursor_physical.y / cell_h).max(0.0) as f32;
+            self.cursor_pos = (exact_col, exact_row);
+            self.cursor_cell = (exact_col.floor() as u16, exact_row.floor() as u16);
         }
         // The cell grid changed size: force a relayout against the new grid.
         if let Some(window) = &self.window {
@@ -933,6 +976,7 @@ impl WgpuAppBackend {
                 .push_back(Event::Resize(size.width as u16, size.height as u16));
             window.request_redraw();
         }
+        true
     }
 
     /// Recompile widget pipelines whose SDF registry sources changed (user
@@ -3884,16 +3928,18 @@ impl Backend for WgpuAppBackend {
         // real factor arrives as ScaleFactorChanged and is applied by
         // `apply_scale_factor`.
         let scale = window.scale_factor();
-        self.atlas_scale_factor = scale;
+        self.window_scale_factor = scale;
+        let effective_scale = self.effective_scale();
+        self.atlas_scale_factor = effective_scale;
         self.prop_text_scale_bits
-            .store(scale.to_bits(), Ordering::Relaxed);
-        widget_render::set_ui_scale_factor(scale as f32);
+            .store(effective_scale.to_bits(), Ordering::Relaxed);
+        widget_render::set_ui_scale_factor(effective_scale as f32);
         let atlas = WgpuGlyphAtlas::new(
             &gpu.device,
             &gpu.atlas_layout,
             &gpu.nearest_sampler,
             MONOSPACE_FONT_NAME,
-            self.monospace_font_size_pt * scale,
+            self.monospace_font_size_pt * effective_scale,
         );
         let text_zoom = if self.text_atlas_zoom.is_finite() && self.text_atlas_zoom > 0.0 {
             self.text_atlas_zoom
@@ -3905,13 +3951,13 @@ impl Backend for WgpuAppBackend {
             &gpu.atlas_layout,
             &gpu.nearest_sampler,
             MONOSPACE_FONT_NAME,
-            self.monospace_font_size_pt * text_zoom as f64 * scale,
+            self.monospace_font_size_pt * text_zoom as f64 * effective_scale,
         );
         let prop_atlas = WgpuPropGlyphAtlas::new(
             &gpu.device,
             &gpu.atlas_layout,
             &gpu.linear_sampler,
-            scale,
+            effective_scale,
         );
 
         self.atlas = atlas;

@@ -305,7 +305,9 @@
 ;; sequencer always, the mixer and device panels while their toggles are on.
 ;; Docking one of those would show it twice.
 (def factory-shows? (buffer)
-  (or (= buffer "*sequencer*")
+  (or (and (= buffer "*sequencer*")
+           (or (eseq.seq-step-tabs/seq-arrangement-view?)
+               eseq.seq-core-state/sequencer-panel-visible))
       (and (= buffer "*mixer*") eseq.seq-core-state/mixer-panel-visible)
       (and (= buffer "*fx*") eseq.seq-core-state/lower-panel-visible)))
 
@@ -475,9 +477,10 @@
     (list spec built)
     (let ((b (first left)))
       (let ((put (if (= (len placed) 0)
-                   (let ((region (filter (lambda (h) (dock-named? (dock-spec-buffers spec) h))
-                                         (dock-spec-buffers (factory-step-and-track-layout-spec)))))
-                     (dock-put spec b region :right main-dock-ratio))
+                   (let ((have (dock-spec-buffers spec))
+                         (step-region (filter (lambda (h) (dock-named? have h))
+                                              (dock-spec-buffers (factory-step-and-track-layout-spec)))))
+                     (dock-put spec b (if (> (len step-region) 0) step-region have) :right main-dock-ratio))
                    (dock-put spec b placed :below (/ 1.0 (+ (len placed) 1))))))
         (dock-fallback (first put) (rest left) (append built (list (nth put 1))) (append placed (list b)))))))
 
@@ -650,7 +653,7 @@
 (def buffer-tile-spec (buffer)
   (let ((fx-h eseq.seq-step-tabs/lower-fx-layout-height))
     (if (= buffer "*mixer*")
-      (let ((h (eseq.seq-core-state/mixer-panel-height))) (panel-tile-spec buffer nil nil h h))
+      (let ((h (eseq.seq-core-state/mixer-panel-height))) (panel-tile-spec buffer nil nil h nil))
       (if (= buffer "*fx*")
         (panel-tile-spec buffer nil nil fx-h fx-h)
         (if (= buffer "*piano-roll*")
@@ -730,13 +733,38 @@
 (def sidebar-ratio ()
   (if (pc/param-macro-mapping-active?) macro-mapping-sidebar-ratio samples-sidebar-ratio))
 
+;; When the step sequencer is hidden (full mix mode), *mixer* takes the full
+;; main region and exposes a pull-open handle on its top edge so shrinking
+;; the mixer brings the sequencer back in one continuous drag.
+(def mixer-full-layout-spec (min-height)
+  (list :buf "*mixer*"
+    :hide-status true
+    :border-radius (eseq.seq-core-state/radius buffer-radius)
+    :border-width border-width
+    :background-color :buffer-bg
+    :min-height min-height
+    :expand-edge :top
+    :expand-threshold 1.0
+    :on-expand (lambda () (eseq.seq-panels/seq-show-sequencer-panel))))
+
+(def main-panel-visible? ()
+  (or (eseq.seq-step-tabs/seq-arrangement-view?)
+      eseq.seq-core-state/sequencer-panel-visible))
+
 (def main-and-mixer-layout-spec ()
-  (if eseq.seq-core-state/mixer-panel-visible
-    (list :rows :gap tile-gap
-      0.55 (main-panel-layout-spec)
-      0.45 (let ((h (eseq.seq-core-state/mixer-panel-height)))
-             (mixer-panel-layout-spec nil nil h h)))
-    (main-panel-layout-spec)))
+  (let ((show-main (main-panel-visible?))
+        (show-mixer eseq.seq-core-state/mixer-panel-visible)
+        (h (eseq.seq-core-state/mixer-panel-height)))
+    (if (and show-main show-mixer)
+      ;; The mixer asks for next to nothing so it starts at its minimum
+      ;; height, while allowing the user to drag it taller (remembered) and
+      ;; drag past the sequencer's collapse threshold into full mix mode.
+      (list :rows :gap tile-gap :remember "sequencer-mixer-split"
+        0.99 (main-panel-layout-spec)
+        0.01 (mixer-panel-layout-spec nil nil h nil))
+      (if show-mixer
+        (mixer-full-layout-spec h)
+        (main-panel-layout-spec)))))
 
 (def lower-panel-layout-spec (lower-buffer lower-ratio lower-min-height lower-max-height)
   (let ((main-layout
