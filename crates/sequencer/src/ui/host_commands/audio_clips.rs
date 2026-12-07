@@ -248,10 +248,18 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<Option<String>, St
     // Commands that do not require `:track`.
     match name {
         "audio-clip-undo" => {
-            return app.audio_clip_undo().map(|ok| ok.then(|| "Undid clip edit".into()));
+            return match app::edit::undo(app) {
+                app::history::HistoryReplay::Applied(mv) => Ok(Some(format!("Undid {}", mv.label))),
+                app::history::HistoryReplay::Unavailable => Ok(Some("Nothing to undo".into())),
+                app::history::HistoryReplay::Failed(err) => Err(format!("{err:?}")),
+            };
         }
         "audio-clip-redo" => {
-            return app.audio_clip_redo().map(|ok| ok.then(|| "Redid clip edit".into()));
+            return match app::edit::redo(app) {
+                app::history::HistoryReplay::Applied(mv) => Ok(Some(format!("Redid {}", mv.label))),
+                app::history::HistoryReplay::Unavailable => Ok(Some("Nothing to redo".into())),
+                app::history::HistoryReplay::Failed(err) => Err(format!("{err:?}")),
+            };
         }
         "audio-clip-stamp-update" => {
             app.audio_clip_stamp_update_ext(

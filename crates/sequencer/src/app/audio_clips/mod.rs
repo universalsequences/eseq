@@ -96,14 +96,6 @@ pub(crate) struct RenderedClip {
     pub(crate) analyzing_key: Option<String>,
 }
 
-/// One undoable clip sculpting snapshot.
-#[derive(Clone)]
-pub(crate) struct ClipUndoEntry {
-    pub(crate) track_id: TrackId,
-    pub(crate) clip_id: AudioClipId,
-    pub(crate) snapshot: AudioClip,
-}
-
 /// Transient state while Wet-Stamp Paste-Mix / Lift Selection is active.
 pub(crate) struct ActiveStampState {
     pub(crate) stamp: edits::StagedStamp,
@@ -223,9 +215,6 @@ pub struct AudioClipRuntime {
     pub(crate) staged_rev: u64,
     /// Monotonic counter for unique `SampleBuffer` keys (`clip-edit:*`, `clip-slice:*`).
     pub(crate) buffer_seq: u64,
-    /// Clip sculpting undo/redo stacks (atomic whole-clip snapshots, including Warp folds).
-    pub(crate) edit_undo: Vec<ClipUndoEntry>,
-    pub(crate) edit_redo: Vec<ClipUndoEntry>,
     /// Offline Bake Clip & Group Resample background jobs.
     pub(crate) bakes: bake::BakeRuntime,
 }
@@ -261,8 +250,6 @@ impl Default for AudioClipRuntime {
             active_stamp: None,
             staged_rev: 0,
             buffer_seq: 0,
-            edit_undo: Vec::new(),
-            edit_redo: Vec::new(),
             bakes: bake::BakeRuntime::default(),
         }
     }
@@ -1251,8 +1238,6 @@ impl App {
         self.audio_clips.rendered.clear();
         self.audio_clips.edit_cache.clear();
         self.audio_clips.active_stamp = None;
-        self.audio_clips.edit_undo.clear();
-        self.audio_clips.edit_redo.clear();
         // Each track's launch is gone: a fresh request per track tells
         // whoever remembers a launch (Spores' memo) that it no longer plays.
         let board = &self.state.audio_player_slots().board;

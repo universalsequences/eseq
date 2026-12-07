@@ -71,6 +71,31 @@ pub enum EditPatch {
     NeuralNetwork(NeuralNetworkPatch),
     RackMacro(RackMacroPatch),
     RackPads(RackPadsPatch),
+    AudioClipEdit(AudioClipEditPatch),
+}
+
+/// Before/after snapshot of one session [`crate::sequencer::AudioClip`] for
+/// non-destructive waveform sculpting ops (Reverse, Silence, Gain, Fade,
+/// Duplicate, PasteMix / Lift, PasteOverwrite, Edit bypass/delete/warp tweak).
+#[derive(Clone, Debug)]
+pub struct AudioClipEditPatch {
+    pub track_id: TrackId,
+    pub clip_id: crate::sequencer::AudioClipId,
+    pub before: crate::sequencer::AudioClip,
+    pub after: crate::sequencer::AudioClip,
+}
+
+impl AudioClipEditPatch {
+    pub fn retained_bytes(&self) -> usize {
+        fn clip_bytes(clip: &crate::sequencer::AudioClip) -> usize {
+            clip.name.capacity()
+                + clip.source.capacity()
+                + clip.edits.capacity() * 160
+                + clip.warp.markers.capacity() * 24
+                + clip.scenes.capacity() * std::mem::size_of::<SceneId>()
+        }
+        std::mem::size_of::<Self>() + clip_bytes(&self.before) + clip_bytes(&self.after)
+    }
 }
 
 /// A scene's clip pointer is an edit, not a snapshot of the rack's topology

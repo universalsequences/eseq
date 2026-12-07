@@ -11805,6 +11805,19 @@ fn replay_patch(app: &mut App, patch: &EditPatch, mode: ApplyMode) -> Result<(),
         EditPatch::BarTranspose(patch) => {
             replay_bar_transpose_patch(app, patch, mode, true).map(|_| ())
         }
+        EditPatch::AudioClipEdit(patch) => {
+            let target = match mode {
+                ApplyMode::Undo => &patch.before,
+                ApplyMode::Redo => &patch.after,
+                ApplyMode::UserEdit | ApplyMode::ProjectLoad => {
+                    return Err(EditError::ReplayFailed(
+                        "audio-clip edit replay requires undo or redo mode".to_string(),
+                    ));
+                }
+            };
+            app.restore_audio_clip_snapshot(patch.track_id, patch.clip_id, target.clone());
+            Ok(())
+        }
     }
 }
 
@@ -11889,6 +11902,7 @@ fn pending_gesture_publishes_scheduler(patch: &EditPatch) -> bool {
         // The scheduler reads bar transposes off the published track snapshot,
         // so the value has to be audible on the very next trigger.
         EditPatch::BarTranspose(patch) => patch.before != patch.after,
+        EditPatch::AudioClipEdit(_) => false,
     }
 }
 
@@ -12415,6 +12429,7 @@ fn edit_patch_retained_bytes(patch: &EditPatch) -> usize {
         EditPatch::NeuralNetwork(patch) => patch.retained_bytes(),
         EditPatch::RackMacro(patch) => patch.retained_bytes(),
         EditPatch::RackPads(patch) => patch.retained_bytes(),
+        EditPatch::AudioClipEdit(patch) => patch.retained_bytes(),
     }
 }
 
@@ -12576,7 +12591,8 @@ pub fn cancel_active_gesture(app: &mut App) -> Result<bool, EditError> {
         | EditPatch::GraphOverride(_)
         | EditPatch::NeuralNetwork(_)
         | EditPatch::RackMacro(_)
-        | EditPatch::RackPads(_) => {
+        | EditPatch::RackPads(_)
+        | EditPatch::AudioClipEdit(_) => {
             replay_patch(app, &patch, ApplyMode::Undo)?;
         }
         EditPatch::SceneStructure(_) => {

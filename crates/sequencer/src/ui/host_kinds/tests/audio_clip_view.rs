@@ -1303,5 +1303,26 @@ fn lift_selection_toolbar_shortcut_and_browser_sample_drop_on_waveform() {
         "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) c.duration)"
     )));
     assert!((doubled_dur - 4.0).abs() < 1e-2, "Cmd+D doubles 2.0s clip to 4.0s, got {doubled_dur}");
+
+    // Global app-native Cmd+Z (`sequencer_history_shortcut` -> `app::edit::undo`)
+    // undoes the Duplicate directly in `*piano-roll*` back to 2.0 s!
+    let cmd_z = crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('z'),
+        crossterm::event::KeyModifiers::SUPER,
+    );
+    assert_eq!(
+        crate::sequencer_history_shortcut(&h.editor, &cmd_z),
+        Some(crate::SequencerHistoryShortcut::Undo),
+        "Cmd+Z resolves to app-native Undo in Clip View"
+    );
+    assert!(matches!(
+        sequencer::app::edit::undo(&mut h.app),
+        sequencer::app::history::HistoryReplay::Applied(_)
+    ));
+    h.clip_view_settle(&vocal_wav);
+    let undone_dur = num(h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) c.duration)"
+    )));
+    assert!((undone_dur - 2.0).abs() < 1e-2, "app-native Undo restores 2.0s duration, got {undone_dur}");
 }
 

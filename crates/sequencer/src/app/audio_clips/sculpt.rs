@@ -19,11 +19,9 @@ use super::edits::{
     render_warp_offline, resolve_edit_pos, StagedStamp,
 };
 use super::{
-    clip_channel_first_bucket, ActiveStampState, ClipUndoEntry, RenderedClip, SliceClipboard,
+    clip_channel_first_bucket, ActiveStampState, RenderedClip, SliceClipboard,
     CLIP_WAVEFORM_FIRST_BUCKET,
 };
-
-const MAX_CLIP_UNDO: usize = 64;
 
 fn register_rendered_waveform(key: &str, pcm: &SourcePcm) {
     let path = PathBuf::from(key);
@@ -149,16 +147,57 @@ impl App {
         format!("{prefix}:{}", self.audio_clips.buffer_seq)
     }
 
-    fn push_clip_undo(&mut self, track_id: TrackId, clip: &AudioClip) {
-        self.audio_clips.edit_undo.push(ClipUndoEntry {
-            track_id,
-            clip_id: clip.id,
-            snapshot: clip.clone(),
-        });
-        if self.audio_clips.edit_undo.len() > MAX_CLIP_UNDO {
-            self.audio_clips.edit_undo.remove(0);
+    fn commit_audio_clip_edit_history(
+        &mut self,
+        track_id: TrackId,
+        clip_id: AudioClipId,
+        before: AudioClip,
+        label: &str,
+    ) {
+        let Some(after) = self.audio_clips.store.get(track_id, clip_id).cloned() else {
+            return;
+        };
+        if before == after {
+            return;
         }
-        self.audio_clips.edit_redo.clear();
+        crate::app::edit::finish_active_gesture(self);
+        let patch = crate::app::history::AudioClipEditPatch {
+            track_id,
+            clip_id,
+            before,
+            after,
+        };
+        let bytes = patch.retained_bytes();
+        self.history.commit(
+            label,
+            None,
+            crate::app::history::EditPatch::AudioClipEdit(patch),
+            bytes,
+        );
+    }
+
+    /// Restore a session audio clip snapshot during unified `app.history`
+    /// Undo/Redo replay, cleanly dropping any uncommitted staged Wet Stamp.
+    pub(crate) fn restore_audio_clip_snapshot(
+        &mut self,
+        track_id: TrackId,
+        clip_id: AudioClipId,
+        snapshot: AudioClip,
+    ) {
+        if let Some(active) = self.audio_clips.active_stamp.take() {
+            if active.owns_waveform_key {
+                eseqlisp::audio::sample::SampleBuffer::unregister(&active.waveform_key);
+            }
+            self.audio_clips.staged_rev += 1;
+        }
+        self.audio_clips.store.edit(track_id, clip_id, |clip| {
+            *clip = snapshot;
+        });
+        self.audio_clips.view_revision += 1;
+        if let Some(track) = self.track_registry.index_of(track_id) {
+            let _ = self.audio_clip_refresh_playing(track, clip_id);
+        }
+        self.sync_audio_clips();
     }
 
     /// Re-evaluate any edited or actively-staged clips whose inputs changed,
@@ -485,14 +524,14 @@ impl App {
     }
 
     /// Helper: fold non-identity `clip.warp` (remapping `[start_sec, end_sec)`
-    /// into the post-fold timeline!) and return `(start_pos, end_pos, folded)`.
+    /// into the post-fold timeline!) and return `(track_id, pre_fold_snapshot, range, folded)`.
     fn prepare_clip_for_range_op(
         &mut self,
         track: usize,
         id: AudioClipId,
         start_sec: f64,
         end_sec: f64,
-    ) -> Result<(TrackId, EditRange, bool), String> {
+    ) -> Result<(TrackId, AudioClip, EditRange, bool), String> {
         let track_id = self.require_clip_track(track)?;
         let clip_before = self.clip_on(track_id, track, id)?.clone();
         let pcm = self
@@ -512,7 +551,6 @@ impl App {
             return Err("selection is outside clip bounds".into());
         }
 
-        self.push_clip_undo(track_id, &clip_before);
         let mut folded = false;
         let (warped, canvas_bpm, anchor) = self
             .audio_clip_edit(track, id, |clip| {
@@ -533,7 +571,7 @@ impl App {
             start: frame_to_edit_pos(lo_frame as f64, warped, sr, canvas_bpm, anchor),
             end: frame_to_edit_pos(hi_frame as f64, warped, sr, canvas_bpm, anchor),
         };
-        Ok((track_id, range, folded))
+        Ok((track_id, clip_before, range, folded))
     }
 
     pub fn audio_clip_reverse_range(
@@ -544,10 +582,11 @@ impl App {
         end_sec: f64,
         edge: EdgeMode,
     ) -> Result<(), String> {
-        let (_, range, folded) = self.prepare_clip_for_range_op(track, id, start_sec, end_sec)?;
+        let (track_id, before, range, folded) = self.prepare_clip_for_range_op(track, id, start_sec, end_sec)?;
         self.audio_clip_edit(track, id, |clip| {
             clip.push_edit(ClipEditOp::Reverse { range, edge, xfade_ms: 3.0 });
         })?;
+        self.commit_audio_clip_edit_history(track_id, id, before, "Reverse clip range");
         self.finish_clip_edit(track, id, folded)
     }
 
@@ -559,10 +598,11 @@ impl App {
         end_sec: f64,
         edge: EdgeMode,
     ) -> Result<(), String> {
-        let (_, range, folded) = self.prepare_clip_for_range_op(track, id, start_sec, end_sec)?;
+        let (track_id, before, range, folded) = self.prepare_clip_for_range_op(track, id, start_sec, end_sec)?;
         self.audio_clip_edit(track, id, |clip| {
             clip.push_edit(ClipEditOp::Silence { range, edge, xfade_ms: 3.0 });
         })?;
+        self.commit_audio_clip_edit_history(track_id, id, before, "Silence clip range");
         self.finish_clip_edit(track, id, folded)
     }
 
@@ -574,10 +614,23 @@ impl App {
         end_sec: f64,
         gain_db: f32,
     ) -> Result<(), String> {
-        let (_, range, folded) = self.prepare_clip_for_range_op(track, id, start_sec, end_sec)?;
+        self.audio_clip_gain_range_labeled(track, id, start_sec, end_sec, gain_db, "Adjust clip gain")
+    }
+
+    fn audio_clip_gain_range_labeled(
+        &mut self,
+        track: usize,
+        id: AudioClipId,
+        start_sec: f64,
+        end_sec: f64,
+        gain_db: f32,
+        label: &str,
+    ) -> Result<(), String> {
+        let (track_id, before, range, folded) = self.prepare_clip_for_range_op(track, id, start_sec, end_sec)?;
         self.audio_clip_edit(track, id, |clip| {
             clip.push_edit(ClipEditOp::Gain { range, gain_db: gain_db.clamp(-48.0, 24.0), xfade_ms: 3.0 });
         })?;
+        self.commit_audio_clip_edit_history(track_id, id, before, label);
         self.finish_clip_edit(track, id, folded)
     }
 
@@ -603,7 +656,7 @@ impl App {
         // Normalize to -0.5 dBFS cleanly.
         let target = 10f32.powf(-0.5 / 20.0);
         let gain_db = 20.0 * (target / peak).log10();
-        self.audio_clip_gain_range(track, id, start_sec, end_sec, gain_db)?;
+        self.audio_clip_gain_range_labeled(track, id, start_sec, end_sec, gain_db, "Normalize clip range")?;
         Ok(gain_db)
     }
 
@@ -615,10 +668,15 @@ impl App {
         end_sec: f64,
         direction: FadeDirection,
     ) -> Result<(), String> {
-        let (_, range, folded) = self.prepare_clip_for_range_op(track, id, start_sec, end_sec)?;
+        let (track_id, before, range, folded) = self.prepare_clip_for_range_op(track, id, start_sec, end_sec)?;
         self.audio_clip_edit(track, id, |clip| {
             clip.push_edit(ClipEditOp::Fade { range, direction, curve: 1.0 });
         })?;
+        let label = match direction {
+            FadeDirection::In => "Fade in clip range",
+            FadeDirection::Out => "Fade out clip range",
+        };
+        self.commit_audio_clip_edit_history(track_id, id, before, label);
         self.finish_clip_edit(track, id, folded)
     }
 
@@ -664,7 +722,7 @@ impl App {
                 }
             }
         };
-        let (_, range, _) = self.prepare_clip_for_range_op(track, id, start_sec, end_sec)?;
+        let (track_id, before, range, _) = self.prepare_clip_for_range_op(track, id, start_sec, end_sec)?;
         let project_bpm = f64::from(self.state.transport.bpm.load(Ordering::Relaxed).max(1));
         self.audio_clip_edit(track, id, |clip| {
             let canvas_bpm = clip.warp.effective_sample_bpm(project_bpm);
@@ -685,6 +743,8 @@ impl App {
                 }
             }
         })?;
+        let label = if range_sec.is_some() { "Duplicate selection" } else { "Duplicate clip" };
+        self.commit_audio_clip_edit_history(track_id, id, before, label);
         self.finish_clip_edit(track, id, true)
     }
 
@@ -734,7 +794,6 @@ impl App {
         let project_bpm = f64::from(self.state.transport.bpm.load(Ordering::Relaxed).max(1));
         let mut at_frame = (at_sec.max(0.0) * rate).round() as u64;
 
-        self.push_clip_undo(track_id, &clip_before);
         let mut folded = false;
         let (warped, canvas_bpm, anchor) = self.audio_clip_edit(track, id, |clip| {
             let (did_fold, _) = fold_warp_if_needed(clip, pcm.frames() as u64, sr, project_bpm, Some((at_frame, at_frame)));
@@ -763,6 +822,7 @@ impl App {
                 trim_end: clipboard.trim_end,
             });
         })?;
+        self.commit_audio_clip_edit_history(track_id, id, clip_before, "Paste Overwrite");
         self.finish_clip_edit(track, id, folded)
     }
 
@@ -774,7 +834,6 @@ impl App {
     ) -> Result<(), String> {
         let track_id = self.require_clip_track(track)?;
         let before = self.clip_on(track_id, track, id)?.clone();
-        self.push_clip_undo(track_id, &before);
         let found = self.audio_clip_edit(track, id, |clip| {
             if let Some(edit) = clip.edits.iter_mut().find(|e| e.id == edit_id) {
                 edit.bypassed = !edit.bypassed;
@@ -786,6 +845,7 @@ impl App {
         if !found {
             return Err(format!("no edit {edit_id} on clip {}", id.0));
         }
+        self.commit_audio_clip_edit_history(track_id, id, before, "Toggle clip edit bypass");
         self.finish_clip_edit(track, id, false)
     }
 
@@ -797,7 +857,6 @@ impl App {
     ) -> Result<(), String> {
         let track_id = self.require_clip_track(track)?;
         let before = self.clip_on(track_id, track, id)?.clone();
-        self.push_clip_undo(track_id, &before);
         let removed = self.audio_clip_edit(track, id, |clip| {
             let n = clip.edits.len();
             clip.edits.retain(|e| e.id != edit_id);
@@ -806,6 +865,7 @@ impl App {
         if !removed {
             return Err(format!("no edit {edit_id} on clip {}", id.0));
         }
+        self.commit_audio_clip_edit_history(track_id, id, before, "Delete clip edit");
         self.finish_clip_edit(track, id, false)
     }
 
@@ -825,7 +885,6 @@ impl App {
     ) -> Result<(), String> {
         let track_id = self.require_clip_track(track)?;
         let before = self.clip_on(track_id, track, id)?.clone();
-        self.push_clip_undo(track_id, &before);
         let updated = self.audio_clip_edit(track, id, |clip| {
             if let Some(ClipEditOp::Warp { warp, .. }) = clip.edits.iter_mut().find(|e| e.id == edit_id).map(|e| &mut e.op) {
                 if let Some(m) = mode {
@@ -851,61 +910,27 @@ impl App {
         if !updated {
             return Err(format!("no warp edit {edit_id} on clip {}", id.0));
         }
+        self.commit_audio_clip_edit_history(track_id, id, before, "Update warp edit");
         self.finish_clip_edit(track, id, false)
     }
 
-    /// Atomic Undo of the last clip sculpting op (unfolding any auto-folded
+    /// Undo via the unified `app.history` stack (unfolding any auto-folded
     /// `ClipEditOp::Warp` back into live `clip.warp` with all original markers).
     pub fn audio_clip_undo(&mut self) -> Result<bool, String> {
-        self.audio_clip_stamp_cancel();
-        let Some(entry) = self.audio_clips.edit_undo.pop() else {
-            return Ok(false);
-        };
-        let Some(current) = self.audio_clips.store.get(entry.track_id, entry.clip_id).cloned() else {
-            return Ok(false);
-        };
-        self.audio_clips.edit_redo.push(ClipUndoEntry {
-            track_id: entry.track_id,
-            clip_id: entry.clip_id,
-            snapshot: current,
-        });
-        let clip_id = entry.clip_id;
-        let track_id = entry.track_id;
-        self.audio_clips.store.edit(track_id, clip_id, |clip| {
-            *clip = entry.snapshot;
-        });
-        self.audio_clips.view_revision += 1;
-        if let Some(track) = self.track_registry.index_of(track_id) {
-            let _ = self.audio_clip_refresh_playing(track, clip_id);
+        match crate::app::edit::undo(self) {
+            crate::app::history::HistoryReplay::Applied(_) => Ok(true),
+            crate::app::history::HistoryReplay::Unavailable => Ok(false),
+            crate::app::history::HistoryReplay::Failed(err) => Err(format!("{err:?}")),
         }
-        self.sync_audio_clips();
-        Ok(true)
     }
 
+    /// Redo via the unified `app.history` stack.
     pub fn audio_clip_redo(&mut self) -> Result<bool, String> {
-        self.audio_clip_stamp_cancel();
-        let Some(entry) = self.audio_clips.edit_redo.pop() else {
-            return Ok(false);
-        };
-        let Some(current) = self.audio_clips.store.get(entry.track_id, entry.clip_id).cloned() else {
-            return Ok(false);
-        };
-        self.audio_clips.edit_undo.push(ClipUndoEntry {
-            track_id: entry.track_id,
-            clip_id: entry.clip_id,
-            snapshot: current,
-        });
-        let clip_id = entry.clip_id;
-        let track_id = entry.track_id;
-        self.audio_clips.store.edit(track_id, clip_id, |clip| {
-            *clip = entry.snapshot;
-        });
-        self.audio_clips.view_revision += 1;
-        if let Some(track) = self.track_registry.index_of(track_id) {
-            let _ = self.audio_clip_refresh_playing(track, clip_id);
+        match crate::app::edit::redo(self) {
+            crate::app::history::HistoryReplay::Applied(_) => Ok(true),
+            crate::app::history::HistoryReplay::Unavailable => Ok(false),
+            crate::app::history::HistoryReplay::Failed(err) => Err(format!("{err:?}")),
         }
-        self.sync_audio_clips();
-        Ok(true)
     }
 
     fn finish_clip_edit(&mut self, track: usize, id: AudioClipId, folded: bool) -> Result<(), String> {
@@ -1407,9 +1432,8 @@ impl App {
                 stored
             }
         };
-        if let Some(pre) = active.pre_fold_snapshot {
-            self.push_clip_undo(track_id, &pre);
-        }
+        let is_lift = active.stamp.cut_range.is_some();
+        let is_overwrite = active.stamp.overwrite;
         let op = active.stamp.as_op(source_ref);
         let editing_id = active.stamp.editing_id;
         self.audio_clips.store.edit(track_id, clip_id, |clip| {
@@ -1422,6 +1446,16 @@ impl App {
                 clip.push_edit(op);
             }
         });
+        if let Some(pre) = active.pre_fold_snapshot {
+            let label = if is_lift {
+                "Lift clip range"
+            } else if is_overwrite {
+                "Paste Overwrite"
+            } else {
+                "Paste Mix"
+            };
+            self.commit_audio_clip_edit_history(track_id, clip_id, pre, label);
+        }
         if active.owns_waveform_key {
             eseqlisp::audio::sample::SampleBuffer::unregister(&active.waveform_key);
         }

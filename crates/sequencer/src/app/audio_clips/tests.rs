@@ -727,11 +727,31 @@ fn lift_selection_move_pitch_undo_and_browser_sample_drop_wet_stamp() {
     assert_eq!(app.audio_clip_store().get(track_id, clip_id).unwrap().loop_end, 48_000);
 
     // 2. Explicit sub-range [0.25, 0.50) -> grows 1.0 s clip to 1.25 s (60_000 frames).
+    let history_before = app.history.undo_len();
     app.audio_clip_duplicate_range(track, clip_id, Some((0.25, 0.50)), EdgeMode::MicroFade).unwrap();
+    assert_eq!(app.history.undo_len(), history_before + 1, "clip sculpting records directly into unified app.history");
     let sub_clip = app.audio_clip_store().get(track_id, clip_id).unwrap().clone();
     assert_eq!(sub_clip.loop_end, 60_000);
     let sub_pcm = app.audio_clip_effective_pcm(&sub_clip).unwrap();
     assert_eq!(sub_pcm.frames(), 60_000);
+
+    // Unified app::edit::undo / redo (used by global Cmd+Z / Cmd+Shift+Z)
+    // undoes & redoes Paste Overwrite and Duplicate cleanly!
+    app.audio_clip_paste_overwrite(track, clip_id, 0.0).unwrap();
+    assert_eq!(app.history.undo_len(), history_before + 2);
+    let undo_move = match crate::app::edit::undo(app) {
+        crate::app::history::HistoryReplay::Applied(mv) => mv,
+        other => panic!("expected Paste Overwrite undo via app::edit::undo, got {other:?}"),
+    };
+    assert_eq!(undo_move.label, "Paste Overwrite");
+    assert_eq!(app.audio_clip_store().get(track_id, clip_id).unwrap().edits.len(), sub_clip.edits.len());
+
+    let redo_move = match crate::app::edit::redo(app) {
+        crate::app::history::HistoryReplay::Applied(mv) => mv,
+        other => panic!("expected Paste Overwrite redo via app::edit::redo, got {other:?}"),
+    };
+    assert_eq!(redo_move.label, "Paste Overwrite");
+    assert_eq!(app.audio_clip_store().get(track_id, clip_id).unwrap().edits.len(), sub_clip.edits.len() + 1);
 }
 
 
