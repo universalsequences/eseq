@@ -343,7 +343,7 @@ fragment float4 prop_frag(
     // The pipeline uses standard alpha blending (srcAlpha, 1-srcAlpha)
     // so glyphs composite over the background rect without clipping neighbors.
     // bg.a is how far a run that overruns its width has faded out here.
-    return float4(in.fg.rgb, coverage * (1.0 - in.bg.a));
+    return float4(in.fg.rgb, in.fg.a * coverage * (1.0 - in.bg.a));
 }
 "#;
 

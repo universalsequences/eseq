@@ -132,6 +132,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("export-worker") {
         return sequencer::bounce::command::run(std::env::args().skip(2));
     }
+    if std::env::args().nth(1).as_deref() == Some("clip-bake-worker") {
+        return sequencer::app::audio_clips::run_clip_bake_worker(std::env::args().skip(2));
+    }
     let capture_args = capture::CaptureArgs::parse_env()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     let mcp_args = mcp::McpArgs::parse_env()

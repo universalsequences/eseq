@@ -41,7 +41,7 @@ use eseqlisp::{Editor, HostEvent, NativeContext, Runtime};
 use sequencer::app::{self, audio_clips::ClipLaunchOptions};
 use sequencer::instruments::warp_map::{normalize_markers, WarpMarker};
 use sequencer::quantized_launch::LaunchQuantize;
-use sequencer::sequencer::{AudioClip, AudioClipId, SequencerState, WarpMode};
+use sequencer::sequencer::{AudioClip, AudioClipId, EdgeMode, FadeDirection, SequencerState, WarpMode};
 
 use super::{map_number, map_string, map_usize};
 use crate::LoopCtx;
@@ -58,6 +58,30 @@ pub(super) const COMMANDS: &[&str] = &[
     "audio-clip-duplicate",
     "audio-clip-copy",
     "audio-clip-paste",
+    "audio-clip-copy-slice",
+    "audio-clip-extract-selection",
+    "audio-clip-reverse-range",
+    "audio-clip-silence-range",
+    "audio-clip-gain-range",
+    "audio-clip-normalize-range",
+    "audio-clip-fade-range",
+    "audio-clip-duplicate-range",
+    "audio-clip-paste-overwrite",
+    "audio-clip-edit-bypass",
+    "audio-clip-edit-delete",
+    "audio-clip-edit-update-warp",
+    "audio-clip-undo",
+    "audio-clip-redo",
+    "audio-clip-stamp-begin",
+    "audio-clip-stamp-drop-sample",
+    "audio-clip-lift-range",
+    "audio-clip-stamp-update",
+    "audio-clip-stamp-copy",
+    "audio-clip-stamp-commit",
+    "audio-clip-stamp-cancel",
+    "audio-clip-audition-range",
+    "audio-clip-bake",
+    "group-resample-into-clip",
 ];
 
 /// The `audio-clip-set!` keys a playing voice hears: an edit with any of
@@ -212,7 +236,61 @@ fn clip_value(clip: &AudioClip) -> Value {
     Value::Map(map)
 }
 
-fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
+fn parse_edge_mode(map: &Map) -> EdgeMode {
+    match map_string(map, "edge").as_deref() {
+        Some("zero-cross" | "zero_cross") => EdgeMode::ZeroCross,
+        Some("hard-cut" | "hard_cut" | "hard") => EdgeMode::HardCut,
+        _ => EdgeMode::MicroFade,
+    }
+}
+
+fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<Option<String>, String> {
+    // Commands that do not require `:track`.
+    match name {
+        "audio-clip-undo" => {
+            return app.audio_clip_undo().map(|ok| ok.then(|| "Undid clip edit".into()));
+        }
+        "audio-clip-redo" => {
+            return app.audio_clip_redo().map(|ok| ok.then(|| "Redid clip edit".into()));
+        }
+        "audio-clip-stamp-update" => {
+            app.audio_clip_stamp_update_ext(
+                map_number(map, "at"),
+                map_number(map, "gain-db").map(|v| v as f32),
+                map_number(map, "transpose").map(|v| v as f32),
+                map_flag(map, "reversed"),
+                map_number(map, "fade-ms").map(|v| v as f32),
+                map_number(map, "trim-start-sec"),
+                map_number(map, "trim-end-sec"),
+                map_number(map, "in-sec"),
+                map_number(map, "length-sec"),
+            )?;
+            return Ok(None);
+        }
+        "audio-clip-stamp-copy" => {
+            let (dur, label) = app.audio_clip_stamp_copy()?;
+            return Ok(Some(format!("Copied stamp '{label}' ({dur:.2}s)")));
+        }
+        "audio-clip-stamp-commit" => {
+            app.audio_clip_stamp_commit()?;
+            return Ok(Some("Stamped Paste-Mix".into()));
+        }
+        "audio-clip-stamp-cancel" => {
+            app.audio_clip_stamp_cancel();
+            return Ok(None);
+        }
+        "group-resample-into-clip" => {
+            let group_id = map_number(map, "group-id").ok_or("expected :group-id")? as u64;
+            let target_track = map_usize(map, "target-track").ok_or("expected :target-track")?;
+            let target_slot = map_usize(map, "scene");
+            let cycles = map_usize(map, "cycles").unwrap_or(1).max(1);
+            let preroll = map_flag(map, "preroll").unwrap_or(true);
+            app.audio_clip_resample_group(group_id, target_track, target_slot, cycles, preroll)?;
+            return Ok(Some(format!("Resampling group ({cycles}×)…")));
+        }
+        _ => {}
+    }
+
     let track = map_usize(map, "track").ok_or("expected a track index")?;
     let clip = map_number(map, "id").map(|id| AudioClipId(id as u64));
     match name {
@@ -222,8 +300,8 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
             let name = map_string(map, "name").unwrap_or_default();
             let id = clip.map(|clip| clip.0);
             match app.audio_clip_create(track, &source, &name, slot, id) {
-                Ok(created) if map_flag(map, "guess-tempo") == Some(true) => app.audio_clip_guess_tempo(track, created),
-                Ok(_) => Ok(()),
+                Ok(created) if map_flag(map, "guess-tempo") == Some(true) => app.audio_clip_guess_tempo(track, created).map(|()| None),
+                Ok(_) => Ok(None),
                 Err(error) => {
                     if let Some(id) = id {
                         app.state.audio_player_slots().board.remove(id);
@@ -235,7 +313,7 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
         "audio-clip-replace-source" => {
             let clip = clip.ok_or("expected a clip id")?;
             let source = map_string(map, "source").ok_or("expected a source")?;
-            app.audio_clip_replace_source(track, clip, &source, &map_string(map, "name").unwrap_or_default())
+            app.audio_clip_replace_source(track, clip, &source, &map_string(map, "name").unwrap_or_default()).map(|()| None)
         }
         "audio-clip-set" => {
             let clip = clip.ok_or("expected a clip id")?;
@@ -254,25 +332,25 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
             if edited.is_ok() && sounding {
                 app.audio_clip_refresh_playing(track, clip)?;
             }
-            edited
+            edited.map(|()| None)
         }
         // No :id: deselect (clicking an empty slot).
         "audio-clip-select" => match clip {
-            Some(clip) => app.audio_clip_select(track, clip),
+            Some(clip) => app.audio_clip_select(track, clip).map(|()| None),
             None => {
                 app.audio_clip_set_selection(None);
-                Ok(())
+                Ok(None)
             }
         },
         "audio-clip-move" => {
             let clip = clip.ok_or("expected a clip id")?;
             let to = map_usize(map, "to-track").unwrap_or(track);
-            app.audio_clip_move(track, clip, to, map_usize(map, "scene"))
+            app.audio_clip_move(track, clip, to, map_usize(map, "scene")).map(|()| None)
         }
-        "audio-clip-duplicate" => app.audio_clip_duplicate(track, clip.ok_or("expected a clip id")?).map(|_| ()),
-        "audio-clip-copy" => app.audio_clip_copy(track, clip.ok_or("expected a clip id")?),
-        "audio-clip-paste" => app.audio_clip_paste(track, map_usize(map, "scene")).map(|_| ()),
-        "audio-clip-delete" => app.audio_clip_delete(track, clip.ok_or("expected a clip id")?),
+        "audio-clip-duplicate" => app.audio_clip_duplicate(track, clip.ok_or("expected a clip id")?).map(|_| None),
+        "audio-clip-copy" => app.audio_clip_copy(track, clip.ok_or("expected a clip id")?).map(|()| None),
+        "audio-clip-paste" => app.audio_clip_paste(track, map_usize(map, "scene")).map(|_| None),
+        "audio-clip-delete" => app.audio_clip_delete(track, clip.ok_or("expected a clip id")?).map(|()| None),
         "audio-clip-launch" => {
             let quantize = map_string(map, "quantize").and_then(|q| parse_quantize(&q));
             let options = ClipLaunchOptions {
@@ -285,9 +363,167 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<(), String> {
                 sample_bpm: map_number(map, "sample-bpm"),
                 anchor_frame: map_number(map, "anchor"),
             };
-            app.audio_clip_launch(track, clip, options).map(|_| ())
+            app.audio_clip_launch(track, clip, options).map(|_| None)
         }
-        _ => Ok(()),
+        "audio-clip-copy-slice" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let start = map_number(map, "start").ok_or("expected :start")?;
+            let end = map_number(map, "end").ok_or("expected :end")?;
+            let (dur, label) = app.audio_clip_copy_slice(track, clip, start, end)?;
+            Ok(Some(format!("Copied slice ({label}, {dur:.2}s)")))
+        }
+        "audio-clip-extract-selection" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let start = map_number(map, "start").ok_or("expected :start")?;
+            let end = map_number(map, "end").ok_or("expected :end")?;
+            app.audio_clip_extract_selection(track, clip, start, end)?;
+            Ok(Some("Extracted selection to next clip slot".into()))
+        }
+        "audio-clip-reverse-range" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let start = map_number(map, "start").ok_or("expected :start")?;
+            let end = map_number(map, "end").ok_or("expected :end")?;
+            app.audio_clip_reverse_range(track, clip, start, end, parse_edge_mode(map))?;
+            Ok(Some("Reversed selection".into()))
+        }
+        "audio-clip-silence-range" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let start = map_number(map, "start").ok_or("expected :start")?;
+            let end = map_number(map, "end").ok_or("expected :end")?;
+            app.audio_clip_silence_range(track, clip, start, end, parse_edge_mode(map))?;
+            Ok(Some("Silenced selection".into()))
+        }
+        "audio-clip-gain-range" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let start = map_number(map, "start").ok_or("expected :start")?;
+            let end = map_number(map, "end").ok_or("expected :end")?;
+            let gain_db = map_number(map, "gain-db").ok_or("expected :gain-db")? as f32;
+            app.audio_clip_gain_range(track, clip, start, end, gain_db)?;
+            Ok(Some(format!("Applied {gain_db:+.1} dB to selection")))
+        }
+        "audio-clip-normalize-range" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let start = map_number(map, "start").ok_or("expected :start")?;
+            let end = map_number(map, "end").ok_or("expected :end")?;
+            let gain_db = app.audio_clip_normalize_range(track, clip, start, end)?;
+            Ok(Some(format!("Normalized selection ({gain_db:+.1} dB)")))
+        }
+        "audio-clip-fade-range" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let start = map_number(map, "start").ok_or("expected :start")?;
+            let end = map_number(map, "end").ok_or("expected :end")?;
+            let direction = match map_string(map, "direction").as_deref() {
+                Some("out") => FadeDirection::Out,
+                _ => FadeDirection::In,
+            };
+            app.audio_clip_fade_range(track, clip, start, end, direction)?;
+            Ok(Some(if direction == FadeDirection::In { "Applied Fade In".into() } else { "Applied Fade Out".into() }))
+        }
+        "audio-clip-duplicate-range" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let range = match (map_number(map, "start"), map_number(map, "end")) {
+                (Some(s), Some(e)) => Some((s, e)),
+                _ => None,
+            };
+            app.audio_clip_duplicate_range(track, clip, range, parse_edge_mode(map))?;
+            Ok(Some(if range.is_some() {
+                "Duplicated selection".into()
+            } else {
+                "Duplicated clip (×2)".into()
+            }))
+        }
+        "audio-clip-paste-overwrite" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let at = map_number(map, "at").unwrap_or(0.0);
+            app.audio_clip_paste_overwrite(track, clip, at)?;
+            Ok(Some("Pasted slice (overwrite)".into()))
+        }
+        "audio-clip-edit-bypass" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let edit_id = map_number(map, "edit-id").ok_or("expected :edit-id")? as u64;
+            app.audio_clip_toggle_edit_bypass(track, clip, edit_id)?;
+            Ok(None)
+        }
+        "audio-clip-edit-delete" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let edit_id = map_number(map, "edit-id").ok_or("expected :edit-id")? as u64;
+            app.audio_clip_delete_edit(track, clip, edit_id)?;
+            Ok(Some("Deleted clip edit".into()))
+        }
+        "audio-clip-edit-update-warp" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let edit_id = map_number(map, "edit-id").ok_or("expected :edit-id")? as u64;
+            let mode = match map_string(map, "warp").as_deref() {
+                Some("beats") => Some(WarpMode::Beats),
+                Some("repitch" | "re-pitch") => Some(WarpMode::Repitch),
+                _ => None,
+            };
+            app.audio_clip_update_warp_edit(
+                track,
+                clip,
+                edit_id,
+                mode,
+                map_number(map, "preserve").map(|v| v.round() as i32),
+                map_number(map, "fill").map(|v| v.round() as i32),
+                map_number(map, "decay").map(|v| v as f32),
+                map_number(map, "sample-bpm").map(|v| v as f32),
+            )?;
+            Ok(None)
+        }
+        "audio-clip-stamp-begin" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let at = map_number(map, "at").unwrap_or(0.0);
+            let edit_id = map_number(map, "edit-id").map(|v| v as u64);
+            let overwrite = map_flag(map, "overwrite").unwrap_or(false);
+            app.audio_clip_stamp_begin(track, clip, at, edit_id, overwrite)?;
+            Ok(None)
+        }
+        "audio-clip-stamp-drop-sample" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let path = map_string(map, "path").ok_or("expected :path")?;
+            let label = map_string(map, "name").unwrap_or_default();
+            let at = map_number(map, "at").unwrap_or(0.0);
+            app.audio_clip_stamp_from_file(track, clip, &path, &label, at)?;
+            Ok(None)
+        }
+        "audio-clip-lift-range" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let start = map_number(map, "start").ok_or("expected :start")?;
+            let end = map_number(map, "end").ok_or("expected :end")?;
+            app.audio_clip_lift_range(track, clip, start, end, parse_edge_mode(map))?;
+            Ok(None)
+        }
+        "audio-clip-bake" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let with_fx = map_flag(map, "with-fx").unwrap_or(true);
+            let preroll = map_flag(map, "preroll").unwrap_or(true);
+            match app.audio_clip_bake(track, clip, with_fx, preroll)? {
+                Some(_) => Ok(Some("Baked dry clip to next slot".into())),
+                None => Ok(Some("Baking clip with FX to next slot…".into())),
+            }
+        }
+        "audio-clip-audition-range" => {
+            let clip = clip.ok_or("expected a clip id")?;
+            let start = map_number(map, "start").unwrap_or(0.0);
+            let end = map_number(map, "end").unwrap_or(0.0);
+            let track_id = app.audio_clip_track_id(track).ok_or("not an audio track")?;
+            let stored = app
+                .audio_clip_store()
+                .get(track_id, clip)
+                .ok_or("clip not found")?
+                .clone();
+            let pcm = app
+                .audio_clip_effective_pcm(&stored)
+                .ok_or("clip audio not loaded")?;
+            let sr = pcm.sample_rate.max(1);
+            let from = ((start.min(end).max(0.0) * f64::from(sr)).round() as usize).min(pcm.frames());
+            let to = ((start.max(end) * f64::from(sr)).round() as usize).min(pcm.frames());
+            if to > from {
+                sequencer::audio::preview::play_region(Arc::new(pcm.samples.to_vec()), sr, from, to, false);
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -301,10 +537,30 @@ pub(super) fn handle(name: &str, payload: Value, app: &mut app::App, editor: &mu
         }
         return;
     }
-    if let Err(error) = apply(name, map, app) {
-        editor.handle_host_event(HostEvent::Status(format!("{name}: {error}")));
+    match apply(name, map, app) {
+        Ok(msg) => {
+            if let Some(msg) = msg {
+                editor.handle_host_event(HostEvent::Status(msg));
+            }
+            // Entering Wet-Stamp mode (including via a sample dragged from the
+            // browser sidebar) activates the Clip View tile and focuses the
+            // waveform so Enter, Esc, arrows, Cmd+C, and Cmd+Shift+V work
+            // immediately without an extra click.
+            if matches!(
+                name,
+                "audio-clip-stamp-drop-sample" | "audio-clip-stamp-begin" | "audio-clip-lift-range"
+            ) {
+                if editor.switch_active_tile_to_buffer_named("*piano-roll*") {
+                    let _ = editor.focus_widget_by_stable_key(
+                        "eseq.audio-clip/audio-clip-waveform",
+                        Some("waveform"),
+                    );
+                }
+            }
+        }
+        Err(error) => editor.handle_host_event(HostEvent::Status(format!("{name}: {error}"))),
     }
-    // Publish now, so a launch is armed before the next audio block.
+    // Publish now, so a launch or edit swap lands before the next audio block.
     app.sync_audio_clips();
 }
 
@@ -402,7 +658,7 @@ pub(crate) fn apply_capture_command(name: &str, payload: &Value, app: &mut app::
     let result = if name == "audio-clip-preload" {
         map_string(map, "source").map(|source| app.audio_clip_preload(&source)).ok_or_else(|| "expected a source".into())
     } else {
-        apply(name, map, app)
+        apply(name, map, app).map(|_| ())
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     app.sync_audio_clips();
@@ -419,6 +675,9 @@ pub(crate) fn poll(app: &mut app::App, editor: &mut Editor) {
     app.sync_audio_clips();
     for error in app.take_audio_clip_errors() {
         editor.handle_host_event(HostEvent::Status(format!("audio clip: {error}")));
+    }
+    for notice in app.take_audio_clip_bake_notices() {
+        editor.handle_host_event(HostEvent::Status(notice));
     }
 }
 

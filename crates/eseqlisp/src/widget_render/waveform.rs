@@ -160,8 +160,30 @@ impl WaveformBuffer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapMode {
+    Grid,
+    Transients,
+    Free,
+}
+
+#[derive(Clone)]
+struct StampOverlay {
+    start: f64,
+    end: f64,
+    buffer: Option<WaveformBuffer>,
+    gain: f32,
+    reversed: bool,
+    trim_start: f64,
+    trim_end: f64,
+}
+
 /// The gap between a stereo waveform's two lanes, in cells.
 const WAVEFORM_LANE_GAP: f32 = 0.15;
+
+/// Snap radius in columns when `:snap-mode :transients` pulls a cursor, range
+/// or stamp onto a nearby onset.
+const TRANSIENT_SNAP_REACH: f32 = 1.6;
 
 #[derive(Clone)]
 struct WaveformView {
@@ -207,6 +229,15 @@ struct WaveformView {
     /// `:snap-to-grid true`: marker, bar, slice, range and cursor drags
     /// land on the drawn grid (a tempo ruler's counts from its origin).
     snap_to_grid: bool,
+    /// `:snap-mode` (`:grid` | `:transients` | `:free`); falls back to
+    /// `snap_to_grid` when absent.
+    snap_mode: SnapMode,
+    /// `:stamp-overlay`: transient Wet-Stamp Paste-Mix band + optional ghost
+    /// slice buffer (`docs/audio-clip-sculpting-spec.md` §6.3).
+    stamp: Option<StampOverlay>,
+    /// `:edit-highlight`: subtle region tint while hovering an op in the
+    /// Clip View `Edits` drawer.
+    edit_highlight: Option<(f64, f64)>,
     gain: f32,
     buffer: Option<WaveformBuffer>,
     /// `:warp-markers`, as `(source seconds, axis time)` points (two or
@@ -246,6 +277,12 @@ enum HitRegion {
     /// The transient strip away from any handle (where a double-click adds
     /// a warp marker).
     WarpStrip { time: f64 },
+    /// Inside the active `:stamp-overlay` band (drags horizontally to slip
+    /// the Wet-Stamp Paste-Mix timing).
+    /// Wet-Stamp Paste-Mix edges (left/right trim handles) and body (slide).
+    StampStart,
+    StampEnd,
+    StampOverlay { time: f64 },
     Content { time: f64 },
 }
 
@@ -308,7 +345,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
             "zoom-max-duration", "selection-start", "selection-end", "marker-selection", "marker-style", "range-start",
             "range-end", "playhead-beat", "playhead-map",
             "active-marker", "playhead-time", "cursor-time", "slices", "slice-active", "playhead-slice", "stereo-lanes",
-            "active-slice", "slice-select", "transients", "warp-markers", "selected-warp-marker", "grid-subdivide", "snap-to-grid", "header-height", "sidebar-width", "time-ruler",
+            "active-slice", "slice-select", "transients", "warp-markers", "selected-warp-marker", "grid-subdivide", "snap-to-grid", "snap-mode", "stamp-overlay", "edit-highlight", "header-height", "sidebar-width", "time-ruler",
             "ruler-font-size", "ruler-color", "ruler-bg", "grid-major-color",
             "grid-minor-color", "bg", "background-color", "waveform-color",
             "inactive-waveform-color", "marker-color", "active-marker-color",
@@ -596,10 +633,13 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
                 | HitRegion::EndMarker
                 | HitRegion::SliceMarker { .. }
                 | HitRegion::StartFlag { .. }
-                | HitRegion::WarpMarker { .. },
+                | HitRegion::WarpMarker { .. }
+                | HitRegion::StampStart
+                | HitRegion::StampEnd,
             ) => {
                 super::WidgetCursor::EwResize
             }
+            Some(HitRegion::StampOverlay { .. }) => super::WidgetCursor::Grab,
             _ => super::WidgetCursor::Default,
         }
     }
@@ -620,11 +660,9 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
         let view = WaveformView::from_props(&node.props, node.rect);
         let action = match mouse_kind {
             MouseEventKind::Down(MouseButton::Left) => view.handle_pointer_down(local_col, local_row, modifiers),
-            MouseEventKind::Drag(MouseButton::Left) => view.handle_pointer_drag(local_col, local_row, gesture),
-            MouseEventKind::Up(MouseButton::Left) => view.handle_pointer_up(local_col, local_row, gesture),
-            MouseEventKind::Down(MouseButton::Right) => {
-                view.handle_pointer_down(local_col, local_row, KeyModifiers::ALT)
-            }
+            MouseEventKind::Drag(MouseButton::Left) => view.handle_pointer_drag_mod(local_col, local_row, gesture, modifiers),
+            MouseEventKind::Up(MouseButton::Left) => view.handle_pointer_up_mod(local_col, local_row, gesture, modifiers),
+            MouseEventKind::Down(MouseButton::Right) => view.handle_right_click(local_col, local_row),
             MouseEventKind::ScrollUp
             | MouseEventKind::ScrollDown
             | MouseEventKind::ScrollLeft
@@ -1164,6 +1202,42 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
         push_bar_mode_range(&mut primitives, &view, &node.props, waveform_rect);
     }
 
+    if let Some((start, end)) = view.edit_highlight {
+        let view_end = view.view_start + view.view_duration;
+        let lo = start.max(view.view_start);
+        let hi = end.min(view_end);
+        if hi > lo {
+            primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                x: view.x_for_time(lo),
+                y: waveform_rect.row,
+                width: (view.x_for_time(hi) - view.x_for_time(lo)).max(0.0),
+                height: waveform_rect.height,
+                color: crate::backend::Color::rgba(0.95, 0.72, 0.25, 0.12),
+            }));
+        }
+    }
+
+    // Wet-Stamp Paste-Mix translucent band sits behind the live summed waveform;
+    // the faint ghost silhouette of just the stamped slice draws over the
+    // summed waveform below so its contour stays legible while dragging.
+    if let Some(stamp) = &view.stamp {
+        let view_end = view.view_start + view.view_duration;
+        let lo = stamp.start.max(view.view_start);
+        let hi = stamp.end.min(view_end);
+        if hi > lo && stamp.end > stamp.start {
+            let x0 = view.x_for_time(lo);
+            let x1 = view.x_for_time(hi);
+            let stamp_tint = crate::backend::Color::rgba(0.18, 0.80, 0.92, 0.16);
+            primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                x: x0,
+                y: waveform_rect.row,
+                width: (x1 - x0).max(0.0),
+                height: waveform_rect.height,
+                color: stamp_tint,
+            }));
+        }
+    }
+
     let stereo = get_bool(&node.props, "stereo-lanes", false);
     let lanes = view.buffer.as_ref().map(|buffer| buffer.lanes(stereo)).unwrap_or_default();
     let selection = view.normalized_selection();
@@ -1251,6 +1325,63 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
         }
     }
 
+    // Faint cyan ghost silhouette of the pasted slice drawn gently over the
+    // combined waveform so the user can see what they are positioning.
+    if let Some(stamp) = &view.stamp {
+        if let Some(ghost_buf) = &stamp.buffer {
+            let view_end = view.view_start + view.view_duration;
+            let lo = stamp.start.max(view.view_start);
+            let hi = stamp.end.min(view_end);
+            if hi > lo && stamp.end > stamp.start {
+                let x0 = view.x_for_time(lo);
+                let x1 = view.x_for_time(hi);
+                let stamp_span = (stamp.end - stamp.start).max(1e-9);
+                let u0 = ((lo - stamp.start) / stamp_span).clamp(0.0, 1.0);
+                let u1 = ((hi - stamp.start) / stamp_span).clamp(0.0, 1.0);
+                let trim_span = (stamp.trim_end - stamp.trim_start).clamp(1e-4, 1.0);
+                let t0 = (stamp.trim_start + u0 * trim_span).clamp(0.0, 1.0);
+                let t1 = (stamp.trim_start + u1 * trim_span).clamp(0.0, 1.0);
+                let (s0, s1) = if stamp.reversed { (1.0 - t1, 1.0 - t0) } else { (t0, t1) };
+                let ghost_color = crate::backend::Color::rgba(0.24, 0.88, 1.0, 0.36);
+                let ghost_lanes = ghost_buf.lanes(stereo);
+                let g_lane_count = ghost_lanes.len().max(1) as f32;
+                let g_lane_height = ((waveform_rect.height - WAVEFORM_LANE_GAP * (g_lane_count - 1.0)) / g_lane_count).max(0.0);
+                let clip_dur = (hi - lo).max(1e-9);
+                for (lane, gb) in ghost_lanes.iter().enumerate() {
+                    let level = view.best_level_for(gb, clip_dur, (x1 - x0).max(1.0));
+                    primitives.push(GpuPrimitive::Waveform(GpuWaveformPrimitive {
+                        rect: Rect {
+                            col: x0,
+                            row: waveform_rect.row + lane as f32 * (g_lane_height + WAVEFORM_LANE_GAP),
+                            width: (x1 - x0).max(0.0),
+                            height: g_lane_height,
+                        },
+                        sample_key: gb.sample.cache_key(),
+                        sample_start: s0.min(s1) as f32,
+                        sample_end: s0.max(s1) as f32,
+                        samples_per_bucket: level.samples_per_bucket as u32,
+                        bucket_count: level.buckets.len() as u32,
+                        selection_start: 0.0,
+                        selection_end: 1.0,
+                        show_selection_start: false,
+                        show_selection_end: false,
+                        playhead_position: 0.0,
+                        show_playhead: false,
+                        waveform_color: ghost_color,
+                        inactive_waveform_color: ghost_color,
+                        marker_color: ghost_color,
+                        active_marker_color: ghost_color,
+                        active_selection_start: false,
+                        active_selection_end: false,
+                        selection_color: ghost_color,
+                        gain: (view.gain * stamp.gain).max(0.0),
+                        open_edges: 0,
+                    }));
+                }
+            }
+        }
+    }
+
     // Markers, their lines and the transient ticks: one anti-aliased mesh,
     // which draws in the late pass over the rest of the widget.
     let mut mesh = ShadedMesh::new();
@@ -1283,6 +1414,47 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
     }
     if view.bar_markers {
         push_bar_mode_lines(&mut mesh, viewport, &view, &node.props, waveform_rect);
+    }
+    if let Some(stamp) = &view.stamp {
+        let edge_color = crate::backend::Color::rgba(0.24, 0.88, 1.0, 0.92);
+        let handle_h = 0.55f32.min(waveform_rect.height * 0.25);
+        let handle_w = 0.42f32;
+        if view.time_visible(stamp.start) {
+            let x = view.x_for_time(stamp.start);
+            push_marker_line(
+                &mut mesh,
+                viewport,
+                x,
+                waveform_rect.row,
+                waveform_rect.row + waveform_rect.height,
+                edge_color,
+            );
+            primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                x,
+                y: waveform_rect.row,
+                width: handle_w,
+                height: handle_h,
+                color: edge_color,
+            }));
+        }
+        if view.time_visible(stamp.end) {
+            let x = view.x_for_time(stamp.end);
+            push_marker_line(
+                &mut mesh,
+                viewport,
+                x,
+                waveform_rect.row,
+                waveform_rect.row + waveform_rect.height,
+                edge_color,
+            );
+            primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                x: (x - handle_w).max(waveform_rect.col),
+                y: waveform_rect.row,
+                width: handle_w,
+                height: handle_h,
+                color: edge_color,
+            }));
+        }
     }
 
     let lod = view.slice_lod();
@@ -1478,6 +1650,20 @@ impl WaveformView {
             slice_select: get_bool(props, "slice-select", false),
             grid_subdivide: get_num(props, "grid-subdivide", 1.0),
             snap_to_grid: get_bool(props, "snap-to-grid", false),
+            snap_mode: match props.get("snap-mode").and_then(as_name).as_deref() {
+                Some("grid") => SnapMode::Grid,
+                Some("transients") => SnapMode::Transients,
+                Some("free") => SnapMode::Free,
+                _ => {
+                    if get_bool(props, "snap-to-grid", false) {
+                        SnapMode::Grid
+                    } else {
+                        SnapMode::Free
+                    }
+                }
+            },
+            stamp: props.get("stamp-overlay").and_then(parse_stamp_overlay),
+            edit_highlight: props.get("edit-highlight").and_then(parse_time_span),
             gain: (get_num(props, "gain", 1.0) as f32).max(0.0),
             buffer: props.get("buffer").and_then(parse_waveform_buffer),
             warp: Vec::new(),
@@ -1530,6 +1716,14 @@ impl WaveformView {
         }
         for time in self.slices.iter_mut().chain(self.transients.iter_mut().flatten()) {
             *time = piecewise(&self.warp, *time, false);
+        }
+        if let Some(stamp) = &mut self.stamp {
+            stamp.start = piecewise(&self.warp, stamp.start, false);
+            stamp.end = piecewise(&self.warp, stamp.end, false);
+        }
+        if let Some((start, end)) = &mut self.edit_highlight {
+            *start = piecewise(&self.warp, *start, false);
+            *end = piecewise(&self.warp, *end, false);
         }
     }
 
@@ -1635,13 +1829,27 @@ impl WaveformView {
         }
     }
 
-    /// `time` on the drawn grid when `:snap-to-grid` is on, else as is.
-    fn snap(&self, time: f64) -> f64 {
-        if self.snap_to_grid {
-            self.time_viewport().snap_to_grid(time, self.time_ruler.as_ref())
-        } else {
-            time
+    /// `time` snapped according to `:snap-mode` (bypassed when `free` is true).
+    fn snap_with_free(&self, time: f64, free: bool) -> f64 {
+        if free {
+            return time;
         }
+        match self.snap_mode {
+            SnapMode::Free => time,
+            SnapMode::Grid => self.time_viewport().snap_to_grid(time, self.time_ruler.as_ref()),
+            SnapMode::Transients => {
+                let col = self.x_for_time(time);
+                let transients = self.transients.iter().flatten().copied().enumerate();
+                self.nearest_time(transients, col, TRANSIENT_SNAP_REACH)
+                    .map_or(time, |(_, t)| t)
+            }
+        }
+    }
+
+    /// `time` on the drawn grid (or nearest transient) when snapping is on,
+    /// else as is.
+    fn snap(&self, time: f64) -> f64 {
+        self.snap_with_free(time, false)
     }
 
     /// The shortest start-to-end span a marker drag leaves: one grid step
@@ -1974,7 +2182,7 @@ impl WaveformView {
         if local_row < waveform.row || local_row >= waveform.row + waveform.height {
             return None;
         }
-        if self.marker_selection {
+        if self.marker_selection && !self.bar_markers {
             if let Some(marker) = self.marker_hit_test(local_col, local_row, waveform) {
                 return Some(marker);
             }
@@ -1982,9 +2190,22 @@ impl WaveformView {
         if let Some((index, time)) = self.slice_marker_hit_test(local_col) {
             return Some(HitRegion::SliceMarker { index, time });
         }
-        Some(HitRegion::Content {
-            time: self.time_at_col(local_col),
-        })
+        let time = self.time_at_col(local_col);
+        if let Some(stamp) = &self.stamp {
+            let x_start = self.x_for_time(stamp.start);
+            let x_end = self.x_for_time(stamp.end);
+            let reach = 0.65f32.min(((x_end - x_start).abs() * 0.33).max(0.25));
+            if self.time_visible(stamp.end) && (local_col - x_end).abs() <= reach {
+                return Some(HitRegion::StampEnd);
+            }
+            if self.time_visible(stamp.start) && (local_col - x_start).abs() <= reach {
+                return Some(HitRegion::StampStart);
+            }
+            if time >= stamp.start && time <= stamp.end {
+                return Some(HitRegion::StampOverlay { time });
+            }
+        }
+        Some(HitRegion::Content { time })
     }
 
     /// The start or end flag under column `local_col`: each grabs on the
@@ -2178,12 +2399,31 @@ impl WaveformView {
                     ("time", Value::Number(self.snap(time))),
                 ]))
             }
+            HitRegion::StampStart => Some(map_value(vec![
+                ("kind", keyword(":drag-stamp-start")),
+                ("free", Value::Bool(modifiers.contains(KeyModifiers::SUPER))),
+            ])),
+            HitRegion::StampEnd => Some(map_value(vec![
+                ("kind", keyword(":drag-stamp-end")),
+                ("free", Value::Bool(modifiers.contains(KeyModifiers::SUPER))),
+            ])),
+            HitRegion::StampOverlay { time } => {
+                let stamp = self.stamp.as_ref()?;
+                Some(map_value(vec![
+                    ("kind", keyword(":drag-stamp")),
+                    ("offset", Value::Number(time - stamp.start)),
+                    ("free", Value::Bool(modifiers.contains(KeyModifiers::SUPER))),
+                ]))
+            }
+            // Clicking outside an active stamp commits it rather than starting a range drag.
+            HitRegion::Content { .. } if self.stamp.is_some() => None,
             // In slice mode the body is a slice picker, not a range selector,
             // so a press on it starts no drag at all.
             HitRegion::Content { .. } if self.slice_select => None,
             HitRegion::Content { time } => Some(map_value(vec![
                 ("kind", keyword(":select-range")),
                 ("time", Value::Number(time)),
+                ("free", Value::Bool(modifiers.contains(KeyModifiers::SUPER))),
             ])),
         }
     }
@@ -2212,10 +2452,16 @@ impl WaveformView {
                         ("time", Value::Number(self.snap(time))),
                     ]))
                 }),
-            HitRegion::StartFlag { .. } => None,
+            HitRegion::StartFlag { .. }
+            | HitRegion::StampStart
+            | HitRegion::StampEnd
+            | HitRegion::StampOverlay { .. } => None,
+            HitRegion::Content { .. } if self.stamp.is_some() => {
+                Some(action_map(vec![("type", keyword(":commit-stamp"))]))
+            }
             HitRegion::Header | HitRegion::Content { .. } => Some(action_map(vec![
                 ("type", keyword(":set-cursor")),
-                ("time", Value::Number(self.snapped_time_at_col(local_col))),
+                ("time", Value::Number(self.snap_with_free(self.time_at_col(local_col), modifiers.contains(KeyModifiers::SUPER)))),
             ])),
             HitRegion::StartMarker => Some(action_map(vec![
                 ("type", keyword(":begin-marker-drag")),
@@ -2262,18 +2508,78 @@ impl WaveformView {
         }
     }
 
+    fn handle_right_click(&self, local_col: f32, local_row: f32) -> Option<Value> {
+        match self.hit_test(local_col, local_row)? {
+            HitRegion::WarpMarker { .. } | HitRegion::SliceMarker { .. } => {
+                self.handle_pointer_down(local_col, local_row, KeyModifiers::ALT)
+            }
+            HitRegion::Content { time } | HitRegion::StampOverlay { time } => {
+                let in_range = self
+                    .range_start
+                    .zip(self.range_end)
+                    .is_some_and(|(s, e)| e > s && time >= s && time <= e);
+                let menu_time = if in_range { time } else { self.snap_with_free(time, false) };
+                let at = map_value(vec![
+                    ("col", Value::Number(f64::from(local_col))),
+                    ("row", Value::Number(f64::from(local_row))),
+                ]);
+                Some(action_map(vec![
+                    ("type", keyword(":context-menu")),
+                    ("time", Value::Number(menu_time)),
+                    ("in-range", Value::Bool(in_range)),
+                    ("at", at),
+                ]))
+            }
+            _ => None,
+        }
+    }
+
     fn handle_pointer_drag(
         &self,
         local_col: f32,
         local_row: f32,
         gesture: Option<&Value>,
     ) -> Option<Value> {
-        self.hit_test(local_col, local_row)?;
+        self.handle_pointer_drag_mod(local_col, local_row, gesture, KeyModifiers::empty())
+    }
+
+    fn handle_pointer_drag_mod(
+        &self,
+        local_col: f32,
+        local_row: f32,
+        gesture: Option<&Value>,
+        modifiers: KeyModifiers,
+    ) -> Option<Value> {
         let gesture = get_map(gesture?)?;
+        let free = modifiers.contains(KeyModifiers::SUPER)
+            || matches!(gesture.get("free"), Some(Value::Bool(true)));
+        if matches!(gesture.get("kind"), Some(Value::Keyword(kind)) if kind == "drag-stamp-start") {
+            let time = self.snap_with_free(self.time_at_col(local_col), free).max(0.0);
+            return Some(action_map(vec![
+                ("type", keyword(":trim-stamp-start")),
+                ("time", Value::Number(time)),
+            ]));
+        }
+        if matches!(gesture.get("kind"), Some(Value::Keyword(kind)) if kind == "drag-stamp-end") {
+            let time = self.snap_with_free(self.time_at_col(local_col), free).max(0.0);
+            return Some(action_map(vec![
+                ("type", keyword(":trim-stamp-end")),
+                ("time", Value::Number(time)),
+            ]));
+        }
+        if matches!(gesture.get("kind"), Some(Value::Keyword(kind)) if kind == "drag-stamp") {
+            let offset = gesture.get("offset").and_then(as_number).unwrap_or(0.0);
+            let time = self.snap_with_free(self.time_at_col(local_col) - offset, free).max(0.0);
+            return Some(action_map(vec![
+                ("type", keyword(":move-stamp")),
+                ("time", Value::Number(time)),
+            ]));
+        }
+        self.hit_test(local_col, local_row)?;
         match gesture.get("kind") {
             Some(Value::Keyword(kind)) if kind == "select-range" => {
-                let start = self.snap(as_number(gesture.get("time")?)?);
-                let end = self.snapped_time_at_col(local_col);
+                let start = self.snap_with_free(as_number(gesture.get("time")?)?, free);
+                let end = self.snap_with_free(self.time_at_col(local_col), free);
                 // Bar mode: the body selects a range; only the bar moves the
                 // markers.
                 let action = if self.bar_markers { ":set-range" } else { ":set-selection" };
@@ -2373,14 +2679,31 @@ impl WaveformView {
     fn handle_pointer_up(
         &self,
         local_col: f32,
-        _local_row: f32,
+        local_row: f32,
         gesture: Option<&Value>,
     ) -> Option<Value> {
+        self.handle_pointer_up_mod(local_col, local_row, gesture, KeyModifiers::empty())
+    }
+
+    fn handle_pointer_up_mod(
+        &self,
+        local_col: f32,
+        _local_row: f32,
+        gesture: Option<&Value>,
+        modifiers: KeyModifiers,
+    ) -> Option<Value> {
         let gesture = get_map(gesture?)?;
+        let free = modifiers.contains(KeyModifiers::SUPER)
+            || matches!(gesture.get("free"), Some(Value::Bool(true)));
         match gesture.get("kind") {
+            Some(Value::Keyword(kind))
+                if kind == "drag-stamp" || kind == "drag-stamp-start" || kind == "drag-stamp-end" =>
+            {
+                Some(action_map(vec![("type", keyword(":end-stamp-drag"))]))
+            }
             Some(Value::Keyword(kind)) if kind == "select-range" && self.bar_markers => {
-                let start = self.snap(as_number(gesture.get("time")?)?);
-                let end = self.snapped_time_at_col(local_col);
+                let start = self.snap_with_free(as_number(gesture.get("time")?)?, free);
+                let end = self.snap_with_free(self.time_at_col(local_col), free);
                 Some(action_map(vec![
                     ("type", keyword(":end-range")),
                     ("start", Value::Number(start.min(end))),
@@ -2492,6 +2815,39 @@ impl WaveformView {
     }
 
     fn handle_key(&self, key: WidgetKeyEvent) -> Option<Value> {
+        if self.stamp.is_some() {
+            match key.code {
+                KeyCode::Enter => return Some(action_map(vec![("type", keyword(":commit-stamp"))])),
+                KeyCode::Esc => return Some(action_map(vec![("type", keyword(":cancel-stamp"))])),
+                KeyCode::Left => {
+                    return Some(action_map(vec![
+                        ("type", keyword(":nudge-stamp")),
+                        ("dir", Value::Number(-1.0)),
+                        ("fine", Value::Bool(key.modifiers.contains(KeyModifiers::SUPER))),
+                    ]));
+                }
+                KeyCode::Right => {
+                    return Some(action_map(vec![
+                        ("type", keyword(":nudge-stamp")),
+                        ("dir", Value::Number(1.0)),
+                        ("fine", Value::Bool(key.modifiers.contains(KeyModifiers::SUPER))),
+                    ]));
+                }
+                KeyCode::Up => {
+                    return Some(action_map(vec![
+                        ("type", keyword(":nudge-stamp-gain")),
+                        ("dir", Value::Number(1.0)),
+                    ]));
+                }
+                KeyCode::Down => {
+                    return Some(action_map(vec![
+                        ("type", keyword(":nudge-stamp-gain")),
+                        ("dir", Value::Number(-1.0)),
+                    ]));
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 self.zoom_action(self.view_start + self.view_duration * 0.5, 1.1)
@@ -2695,6 +3051,38 @@ fn parse_number_list(value: &Value) -> Vec<f64> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+fn parse_time_span(value: &Value) -> Option<(f64, f64)> {
+    let map = get_map(value)?;
+    let start = map.get("start").and_then(as_number).filter(|n| n.is_finite())?;
+    let end = map.get("end").and_then(as_number).filter(|n| n.is_finite())?;
+    (end > start).then_some((start, end))
+}
+
+fn parse_stamp_overlay(value: &Value) -> Option<StampOverlay> {
+    let map = get_map(value)?;
+    let start = map.get("start").and_then(as_number).filter(|n| n.is_finite())?;
+    let end = map.get("end").and_then(as_number).filter(|n| n.is_finite())?;
+    if !(end > start) {
+        return None;
+    }
+    let buffer = map.get("buffer").and_then(parse_waveform_buffer);
+    let gain = map.get("gain").and_then(as_number).map(|n| n as f32).unwrap_or(1.0);
+    let reversed = matches!(map.get("reversed"), Some(Value::Bool(true)));
+    let trim_start = map
+        .get("trim-start")
+        .and_then(as_number)
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 0.999);
+    let trim_end = map
+        .get("trim-end")
+        .and_then(as_number)
+        .filter(|n| n.is_finite())
+        .unwrap_or(1.0)
+        .clamp(trim_start + 1e-4, 1.0);
+    Some(StampOverlay { start, end, buffer, gain, reversed, trim_start, trim_end })
 }
 
 fn parse_waveform_buffer(value: &Value) -> Option<WaveformBuffer> {
@@ -3624,7 +4012,7 @@ mod tests {
 
     /// `:marker-style :bar`: the strip under the ruler grabs the start and end
     /// at the bar's ends and slides the whole window from its middle; the
-    /// body only grabs the thin lines.
+    /// waveform body never grabs loop start/end lines.
     #[test]
     fn bar_markers_grab_ends_and_slide_the_window() {
         let props = HashMap::from([
@@ -3648,6 +4036,15 @@ mod tests {
         assert!(matches!(view.hit_test((start_x + end_x) / 2.0, row), Some(HitRegion::SelectionBar)));
         let body = view.waveform_body_rect();
         assert!(body.row >= strip.row + strip.height, "the body starts below the strip");
+        // Even directly on the loop start/end x-columns, the waveform body is content (never StartMarker/EndMarker).
+        assert!(matches!(
+            view.hit_test(start_x, body.row + 0.5),
+            Some(HitRegion::Content { .. })
+        ));
+        assert!(matches!(
+            view.hit_test(end_x, body.row + 0.5),
+            Some(HitRegion::Content { .. })
+        ));
         // Away from a line the body is content, not a flag.
         assert!(matches!(
             view.hit_test(start_x + 2.0, body.row + 0.2),
@@ -3748,5 +4145,88 @@ mod tests {
             other => panic!("expected waveform widget map with string :buffer, got {other:?}"),
         }
         crate::audio::sample::unregister_sample(key);
+    }
+
+    #[test]
+    fn stamp_overlay_drags_inside_commits_outside_and_right_click_opens_context_menu() {
+        let mut props = HashMap::new();
+        props.insert("view-start".into(), Value::Number(0.0));
+        props.insert("view-duration".into(), Value::Number(4.0));
+        props.insert("header-height".into(), Value::Number(1.0));
+        props.insert("marker-style".into(), keyword(":bar"));
+        props.insert("marker-selection".into(), Value::Bool(true));
+        props.insert("range-start".into(), Value::Number(1.0));
+        props.insert("range-end".into(), Value::Number(2.0));
+        props.insert(
+            "stamp-overlay".into(),
+            map_value(vec![
+                ("start", Value::Number(1.0)),
+                ("end", Value::Number(2.0)),
+                ("gain", Value::Number(1.0)),
+            ]),
+        );
+        let rect = Rect { row: 0.0, col: 0.0, width: 40.0, height: 10.0 };
+        let view = WaveformView::from_props(&props, rect);
+        // Dragging inside [1.0, 2.0] (cols 10..20) starts drag-stamp and emits :move-stamp.
+        let gesture = view.begin_gesture(15.0, 5.0, KeyModifiers::empty()).expect("stamp gesture");
+        let moved = view
+            .handle_pointer_drag(25.0, 5.0, Some(&gesture))
+            .expect("move-stamp");
+        let moved = get_map(&moved).unwrap();
+        assert_eq!(moved.get("type"), Some(&keyword(":move-stamp")));
+        assert!((as_number(moved.get("time").unwrap()).unwrap() - 2.0).abs() < 1e-3);
+        // Clicking outside [1.0, 2.0] (col 30 = 3.0s) commits the stamp.
+        let commit = view
+            .handle_pointer_down(30.0, 5.0, KeyModifiers::empty())
+            .expect("commit-stamp");
+        assert_eq!(get_map(&commit).unwrap().get("type"), Some(&keyword(":commit-stamp")));
+        // Enter commits and Esc cancels while staging.
+        let enter = view.handle_key(WidgetKeyEvent { code: KeyCode::Enter, modifiers: KeyModifiers::empty() }).unwrap();
+        assert_eq!(get_map(&enter).unwrap().get("type"), Some(&keyword(":commit-stamp")));
+        let esc = view.handle_key(WidgetKeyEvent { code: KeyCode::Esc, modifiers: KeyModifiers::empty() }).unwrap();
+        assert_eq!(get_map(&esc).unwrap().get("type"), Some(&keyword(":cancel-stamp")));
+        // Dragging right edge (col 20 = 2.0s) trims the end; left edge (col 10 = 1.0s) trims the start.
+        let end_gesture = view.begin_gesture(20.0, 5.0, KeyModifiers::empty()).expect("stamp end gesture");
+        let trimmed_end = view
+            .handle_pointer_drag(16.0, 5.0, Some(&end_gesture))
+            .expect("trim-stamp-end");
+        let trimmed_end = get_map(&trimmed_end).unwrap();
+        assert_eq!(trimmed_end.get("type"), Some(&keyword(":trim-stamp-end")));
+        assert!((as_number(trimmed_end.get("time").unwrap()).unwrap() - 1.6).abs() < 1e-3);
+
+        let start_gesture = view.begin_gesture(10.0, 5.0, KeyModifiers::empty()).expect("stamp start gesture");
+        let trimmed_start = view
+            .handle_pointer_drag(13.0, 5.0, Some(&start_gesture))
+            .expect("trim-stamp-start");
+        let trimmed_start = get_map(&trimmed_start).unwrap();
+        assert_eq!(trimmed_start.get("type"), Some(&keyword(":trim-stamp-start")));
+        assert!((as_number(trimmed_start.get("time").unwrap()).unwrap() - 1.3).abs() < 1e-3);
+
+        // Right-click on the body emits :context-menu with :in-range true inside [1.0, 2.0].
+        let menu = view.handle_right_click(15.0, 5.0).expect("context-menu");
+        let map = get_map(&menu).unwrap();
+        assert_eq!(map.get("type"), Some(&keyword(":context-menu")));
+        assert_eq!(map.get("in-range"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn transient_snap_mode_snaps_to_nearest_onset_and_cmd_bypasses() {
+        let mut props = HashMap::new();
+        props.insert("view-start".into(), Value::Number(0.0));
+        props.insert("view-duration".into(), Value::Number(4.0));
+        props.insert("header-height".into(), Value::Number(1.0));
+        props.insert("snap-mode".into(), keyword(":transients"));
+        props.insert(
+            "transients".into(),
+            Value::List(vec![
+                std::rc::Rc::new(std::cell::RefCell::new(Value::Number(1.23))),
+                std::rc::Rc::new(std::cell::RefCell::new(Value::Number(2.75))),
+            ]),
+        );
+        let rect = Rect { row: 0.0, col: 0.0, width: 40.0, height: 10.0 };
+        let view = WaveformView::from_props(&props, rect);
+        // Near 1.23s snaps right onto 1.23s; free=true leaves raw time.
+        assert!((view.snap_with_free(1.27, false) - 1.23).abs() < 1e-6);
+        assert!((view.snap_with_free(1.27, true) - 1.27).abs() < 1e-6);
     }
 }

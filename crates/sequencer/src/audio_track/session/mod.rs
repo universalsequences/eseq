@@ -169,6 +169,9 @@ pub struct SessionSource {
     pub markers: Arc<[WarpMarker]>,
     /// [`crate::instruments::warp_map::markers_key`] of `markers`: a change resets the Beats voice onto them.
     pub markers_key: u64,
+    /// Monotonic revision of the clip's evaluated waveform sculpting stack
+    /// (`0` for unedited clips); forces republish when `pcm` changes in place.
+    pub edit_rev: u64,
 }
 
 impl SessionSource {

@@ -252,6 +252,10 @@ impl AudioTrackRuntime {
         self.store_dir = Some(dir);
     }
 
+    pub fn has_store_dir_override(&self) -> bool {
+        self.store_dir.is_some() || std::env::var_os("ESEQ_AUDIO_STORE_DIR").is_some()
+    }
+
     /// The waveform registry key the timeline and clip editor draw a source
     /// with (`eseqlisp::audio::sample` registry).
     pub fn waveform_key(&self, meta: &AudioSourceMeta) -> String {

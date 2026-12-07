@@ -369,3 +369,369 @@ fn a_clips_source_is_analysed_for_onsets_and_a_dropped_clip_takes_its_tempo() {
     assert_eq!(bpm(app, later), Some(120.0));
 }
 
+fn write_stereo_tone_wav(dir: &std::path::Path, name: &str, frames: usize, value: f32) -> String {
+    let path = dir.join(name);
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+    for n in 0..frames {
+        let ramp = value * (0.2 + 0.8 * (n as f32 / frames.max(1) as f32));
+        writer.write_sample(ramp).unwrap();
+        writer.write_sample(-ramp).unwrap();
+    }
+    writer.finalize().unwrap();
+    path.display().to_string()
+}
+
+#[test]
+fn clip_sculpting_warp_fold_wet_stamp_and_atomic_undo_work_end_to_end() {
+    use crate::instruments::warp_map::WarpMarker;
+    use crate::sequencer::{ClipEditOp, EdgeMode, FadeDirection, RegionWarp, WarpMode};
+
+    let (mut rig, track) = audio_rig();
+    let dir = tempfile::tempdir().unwrap();
+    let vocal_wav = write_stereo_tone_wav(dir.path(), "vocal.wav", 48_000, 0.25);
+    let kick_wav = write_stereo_tone_wav(dir.path(), "kick.wav", 12_000, 0.5);
+
+    let app = rig.app();
+    app.set_audio_store_dir(dir.path().join("store"));
+    let track_id = app.audio_clip_track_id(track).unwrap();
+    let vocal = app.audio_clip_create(track, &vocal_wav, "Vocal", Some(0), None).unwrap();
+    let kick = app.audio_clip_create(track, &kick_wav, "Kick", Some(1), None).unwrap();
+    app.audio_clip_preload(&vocal_wav);
+    app.audio_clip_preload(&kick_wav);
+    app.audio_clips.wait_for_decodes();
+    app.sync_audio_clips();
+
+    // Give vocal active Beats 82% decay + 2 warp markers.
+    app.audio_clip_edit(track, vocal, |c| {
+        c.warp = RegionWarp {
+            enabled: true,
+            mode: WarpMode::Beats,
+            sample_bpm: Some(120.0),
+            anchor_frame: 0,
+            preserve: 4,
+            fill: 1,
+            decay: 0.82,
+            markers: vec![
+                WarpMarker { frame: 0.0, beat: 0.0 },
+                WarpMarker { frame: 24_000.0, beat: 1.0 },
+            ],
+        };
+    })
+    .unwrap();
+    app.sync_audio_clips();
+
+    // Copy a 0.2s slice from kick clip into the Slice Clipboard.
+    let (dur, label) = app.audio_clip_copy_slice(track, kick, 0.0, 0.2).unwrap();
+    assert!((dur - 0.2).abs() < 1e-3);
+    assert_eq!(label, "Kick");
+    assert!(app.audio_clip_has_slice_clipboard());
+
+    // Begin Wet-Stamp Paste-Mix onto warped vocal: folds Warp₁ cleanly; cancelling restores original warp!
+    app.audio_clip_stamp_begin(track, vocal, 0.25, None, false).unwrap();
+    assert!(app.audio_clip_store().get(track_id, vocal).unwrap().warp.markers.is_empty());
+    assert_eq!(app.audio_clip_store().get(track_id, vocal).unwrap().edits.len(), 1);
+    app.audio_clip_stamp_update(Some(0.35), Some(-3.0), Some(-2.0), Some(true), Some(4.0)).unwrap();
+    app.audio_clip_stamp_cancel();
+    let after_cancel = app.audio_clip_store().get(track_id, vocal).unwrap();
+    assert_eq!(after_cancel.warp.markers.len(), 2, "cancel restores pre-fold warp markers");
+    assert!((after_cancel.warp.decay - 0.82).abs() < 1e-5);
+    assert!(after_cancel.edits.is_empty());
+
+    // Begin again, slide, and commit Wet-Stamp Paste-Mix.
+    app.audio_clip_stamp_begin(track, vocal, 0.25, None, false).unwrap();
+    app.audio_clip_stamp_update(Some(0.3), Some(0.0), Some(0.0), Some(false), Some(2.0)).unwrap();
+    app.audio_clip_stamp_commit().unwrap();
+    let committed = app.audio_clip_store().get(track_id, vocal).unwrap().clone();
+    assert_eq!(committed.edits.len(), 2, "Warp₁ + PasteMix");
+    assert!(matches!(committed.edits[0].op, ClipEditOp::Warp { .. }));
+    assert!(matches!(committed.edits[1].op, ClipEditOp::PasteMix { .. }));
+    assert!(committed.warp.markers.is_empty());
+    assert_eq!(committed.warp.decay, 0.0);
+
+    // Subsequent Reverse while top warp is identity adds NO junk Warp op.
+    app.audio_clip_reverse_range(track, vocal, 0.05, 0.2, EdgeMode::MicroFade).unwrap();
+    assert_eq!(app.audio_clip_store().get(track_id, vocal).unwrap().edits.len(), 3);
+
+    // Historical Warp₁ decay edit (82% -> 40%) re-evaluates cleanly.
+    let warp_edit_id = committed.edits[0].id;
+    app.audio_clip_update_warp_edit(track, vocal, warp_edit_id, None, None, None, Some(0.40), None).unwrap();
+    if let ClipEditOp::Warp { warp, .. } = &app.audio_clip_store().get(track_id, vocal).unwrap().edits[0].op {
+        assert!((warp.decay - 0.40).abs() < 1e-5);
+    } else {
+        panic!("expected Warp op at index 0");
+    }
+
+    // Fade + Extract selection to next empty slot (slot 2).
+    app.audio_clip_fade_range(track, vocal, 0.0, 0.1, FadeDirection::Out).unwrap();
+    let extracted = app.audio_clip_extract_selection(track, vocal, 0.1, 0.4).unwrap();
+    assert_eq!(app.audio_clip_store().get(track_id, extracted).unwrap().slot, Some(2));
+
+    // Undo unwinds back step-by-step all the way to pre-fold original Warp!
+    assert!(app.audio_clip_undo().unwrap()); // undo Fade
+    assert!(app.audio_clip_undo().unwrap()); // undo Warp₁ decay tweak
+    assert!(app.audio_clip_undo().unwrap()); // undo Reverse
+    assert!(app.audio_clip_undo().unwrap()); // undo PasteMix + unfold Warp₁!
+    let unfolded = app.audio_clip_store().get(track_id, vocal).unwrap();
+    assert!(unfolded.edits.is_empty());
+    assert_eq!(unfolded.warp.markers.len(), 2, "Cmd+Z unfolds Warp₁ back into live clip.warp");
+    assert!((unfolded.warp.decay - 0.82).abs() < 1e-5);
+}
+
+#[test]
+fn bake_clip_dry_and_with_fx_and_group_resample_land_in_target_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    let wav_a = write_stereo_tone_wav(dir.path(), "a.wav", 24_000, 0.3); // 1 beat at 120 BPM
+    let wav_b = write_stereo_tone_wav(dir.path(), "b.wav", 48_000, 0.2); // 2 beats at 120 BPM
+
+    // Build project, run synchronous Dry Bake, add Space Echo + PasteMix edit,
+    // and capture immutable offline specs for Post-FX Bake & Group Resample.
+    // Drop `rig` before running isolated offline renders so two C audiograph
+    // engines are never active in the same process (production uses the
+    // dedicated `metal_seq clip-bake-worker` subprocess).
+    let (bake_project, bake_spec, group_project, group_spec) = {
+        let (mut rig, track_a) = audio_rig();
+        let app = rig.app();
+        app.set_audio_store_dir(store_dir.clone());
+        let track_b = app.add_audio_track().unwrap();
+        let tid_a = app.audio_clip_track_id(track_a).unwrap();
+
+        let clip_a = app.audio_clip_create(track_a, &wav_a, "Layer A", Some(0), None).unwrap();
+        let clip_b = app.audio_clip_create(track_b, &wav_b, "Layer B", Some(0), None).unwrap();
+        app.audio_clip_preload(&wav_a);
+        app.audio_clip_preload(&wav_b);
+        app.audio_clips.wait_for_decodes();
+        app.sync_audio_clips();
+
+        // Dry bake lands immediately in slot 1 of track_a.
+        let dry_id = app.audio_clip_bake(track_a, clip_a, false, false).unwrap().expect("dry bake is sync");
+        let dry_clip = app.audio_clip_store().get(tid_a, dry_id).unwrap();
+        assert_eq!(dry_clip.slot, Some(1));
+        assert!(app.audio_clip_effective_pcm(dry_clip).unwrap().frames() >= 23_900);
+
+        // Copy slice from clip_b, paste-mix into clip_a, and add Space Echo to track_a.
+        app.audio_clip_copy_slice(track_b, clip_b, 0.0, 0.25).unwrap();
+        app.audio_clip_stamp_begin(track_a, clip_a, 0.1, None, false).unwrap();
+        app.audio_clip_stamp_commit().unwrap();
+        app.add_builtin_effect_sync(track_a, "Space Echo").unwrap();
+        app.sync_audio_clips();
+
+        let (bake_project, bake_spec, _, target_slot, _, _) =
+            app.build_clip_bake_spec(track_a, clip_a, true).unwrap();
+        assert_eq!(target_slot, 2, "next empty slot below dry bake is slot 2");
+
+        // Group track_a + track_b and build Group Resample spec.
+        let _bus_id = app.group_tracks_recorded(vec![track_a, track_b]).unwrap();
+        let group_id = app.groups.last().unwrap().id;
+        app.audio_clip_launch(track_a, Some(clip_a), crate::app::audio_clips::ClipLaunchOptions::now()).unwrap();
+        app.audio_clip_launch(track_b, Some(clip_b), crate::app::audio_clips::ClipLaunchOptions::now()).unwrap();
+        app.sync_audio_clips();
+
+        let (group_project, group_spec, _, _) =
+            app.build_group_resample_spec(group_id, track_a, 1, true).unwrap();
+        (bake_project, bake_spec, group_project, group_spec)
+    };
+
+    // Isolated Post-FX Bake with Space Echo + PasteMix edit.
+    let (baked_samples, baked_sr) =
+        crate::app::audio_clips::bake::run_offline_bake_isolated(bake_project, &bake_spec).unwrap();
+    assert_eq!(baked_sr, 48_000);
+    let peak = baked_samples.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+    assert!(peak > 0.05, "post-FX Space Echo bake captured audible audio (peak={peak})");
+
+    // Isolated Group Resample across track_a + track_b (longest loop = 2 beats = 48_000 frames).
+    let (group_samples, group_sr) =
+        crate::app::audio_clips::bake::run_offline_bake_isolated(group_project, &group_spec).unwrap();
+    assert_eq!(group_sr, 48_000);
+    let group_frames = group_samples.len() / 2;
+    assert!((group_frames as i64 - 48_000).abs() <= 64, "captured longest loop: {group_frames}");
+    let group_peak = group_samples.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+    assert!(group_peak > 0.05, "group resample captured combined audio (peak={group_peak})");
+
+    // Verify landing rendered PCM back into a fresh App slot cleanly.
+    let (mut rig, track_a) = audio_rig();
+    let app = rig.app();
+    app.set_audio_store_dir(store_dir);
+    let tid_a = app.audio_clip_track_id(track_a).unwrap();
+    let landed = app
+        .land_baked_clip_pcm(tid_a, Some(2), false, true, true, 120, "Layer A [bake]", baked_samples, baked_sr)
+        .unwrap();
+    assert_eq!(app.audio_clip_store().ids_in_slot(tid_a, 2), vec![landed]);
+    assert!(app.audio_clip_effective_pcm(app.audio_clip_store().get(tid_a, landed).unwrap()).is_some());
+}
+
+#[test]
+fn lift_selection_move_pitch_undo_and_browser_sample_drop_wet_stamp() {
+    use crate::sequencer::{ClipEditOp, EdgeMode};
+    let (mut rig, track) = audio_rig();
+    let dir = tempfile::tempdir().unwrap();
+    let base_wav = write_stereo_tone_wav(dir.path(), "base.wav", 48_000, 0.4); // 1.0 s
+    let drop_wav = write_stereo_tone_wav(dir.path(), "snare.wav", 9_600, 0.5); // 0.2 s
+
+    let app = rig.app();
+    app.set_audio_store_dir(dir.path().join("store"));
+    let track_id = app.audio_clip_track_id(track).unwrap();
+    let clip_id = app.audio_clip_create(track, &base_wav, "Vocal", Some(0), None).unwrap();
+    app.audio_clip_preload(&base_wav);
+    app.audio_clips.wait_for_decodes();
+    app.sync_audio_clips();
+
+    // Lift [0.1, 0.3) -> move to 0.55 s and pitch down -5 st live while wet.
+    app.audio_clip_lift_range(track, clip_id, 0.1, 0.3, EdgeMode::MicroFade).unwrap();
+    app.audio_clip_stamp_update(Some(0.55), None, Some(-5.0), None, None).unwrap();
+    let clip = app.audio_clip_store().get(track_id, clip_id).unwrap();
+    let stamp = app.audio_clip_stamp_view(clip).expect("lift stamp active");
+    assert!(stamp.is_lift, "lifted stamp sets is_lift");
+    assert!((stamp.transpose - -5.0).abs() < 1e-4);
+
+    // Live preview silences original hole [0.14..0.26s] and adds lifted slice at 0.55s.
+    let wet_pcm = app.audio_clip_effective_pcm(clip).unwrap();
+    let hole_peak = (6_720..12_480).fold(0.0f32, |m, f| m.max(wet_pcm.samples[f * 2].abs()));
+    assert!(hole_peak < 1e-3, "original hole should be silent while lifted, peak={hole_peak}");
+
+    // Commit -> single atomic PasteMix edit with cut_range set.
+    app.audio_clip_stamp_commit().unwrap();
+    let committed = app.audio_clip_store().get(track_id, clip_id).unwrap();
+    assert_eq!(committed.edits.len(), 1);
+    assert!(matches!(
+        committed.edits[0].op,
+        ClipEditOp::PasteMix { cut_range: Some(_), transpose, .. } if (transpose - -5.0).abs() < 1e-4
+    ));
+    let edit_id = committed.edits[0].id;
+
+    // Bypassing that single Lift edit restores the original audio in the hole!
+    app.audio_clip_toggle_edit_bypass(track, clip_id, edit_id).unwrap();
+    let bypassed_pcm = app.audio_clip_effective_pcm(app.audio_clip_store().get(track_id, clip_id).unwrap()).unwrap();
+    let restored_peak = (6_720..12_480).fold(0.0f32, |m, f| m.max(bypassed_pcm.samples[f * 2].abs()));
+    assert!(restored_peak > 0.1, "bypassing lift restores original audio, peak={restored_peak}");
+
+    // Undo unwinds un-bypass, bypass, and then removes the Lift edit atomically.
+    app.audio_clip_toggle_edit_bypass(track, clip_id, edit_id).unwrap();
+    assert!(app.audio_clip_undo().unwrap()); // undo un-bypass
+    assert!(app.audio_clip_undo().unwrap()); // undo bypass
+    assert!(app.audio_clip_undo().unwrap()); // undo Lift
+    assert!(app.audio_clip_store().get(track_id, clip_id).unwrap().edits.is_empty());
+
+    // Drag-and-drop sample file from browser directly into Wet-Stamp Paste-Mix at 0.4 s.
+    app.audio_clip_stamp_from_file(track, clip_id, &drop_wav, "Crisp Snare", 0.4).unwrap();
+    let clip = app.audio_clip_store().get(track_id, clip_id).unwrap();
+    let drop_stamp = app.audio_clip_stamp_view(clip).expect("browser drop stamp active");
+    assert!(!drop_stamp.is_lift);
+    assert_eq!(drop_stamp.label, "Crisp Snare");
+    assert!((drop_stamp.start - 0.4).abs() < 1e-3);
+    assert!((drop_stamp.end - 0.6).abs() < 1e-3);
+
+    // Trim the right half off (0.6 -> 0.5 s) -> trim_end = 0.5, start stays 0.4.
+    app.audio_clip_stamp_update_ext(None, None, None, None, None, None, Some(0.5), None, None).unwrap();
+    let trimmed_end = app.audio_clip_stamp_view(app.audio_clip_store().get(track_id, clip_id).unwrap()).unwrap();
+    assert!((trimmed_end.start - 0.4).abs() < 1e-3);
+    assert!((trimmed_end.end - 0.5).abs() < 1e-3);
+    assert!((trimmed_end.trim_end - 0.5).abs() < 1e-2);
+
+    // Trim the left edge in (0.4 -> 0.45 s) -> end stays pinned at 0.5, trim_start = 0.25!
+    app.audio_clip_stamp_update_ext(None, None, None, None, None, Some(0.45), None, None, None).unwrap();
+    let trimmed_both = app.audio_clip_stamp_view(app.audio_clip_store().get(track_id, clip_id).unwrap()).unwrap();
+    assert!((trimmed_both.start - 0.45).abs() < 1e-3);
+    assert!((trimmed_both.end - 0.5).abs() < 1e-3);
+    assert!((trimmed_both.trim_start - 0.25).abs() < 1e-2);
+
+    app.audio_clip_stamp_commit().unwrap();
+    let after_drop = app.audio_clip_store().get(track_id, clip_id).unwrap();
+    assert_eq!(after_drop.edits.len(), 1);
+    assert!(matches!(
+        after_drop.edits[0].op,
+        ClipEditOp::PasteMix { cut_range: None, trim_start, trim_end, .. }
+            if (trim_start - 0.25).abs() < 1e-2 && (trim_end - 0.5).abs() < 1e-2
+    ));
+
+    // Dropping a super-long sample (4.0 s) onto a 1.0 s clip at 0.4 s auto-fits
+    // its right trim handle to the clip's end (1.0 s, length = 0.6 s) while
+    // keeping all 4.0 s available to slip (`In`) or resize (`Len`) from the toolbar.
+    let long_wav = write_stereo_tone_wav(dir.path(), "long_track.wav", 192_000, 0.35);
+    app.audio_clip_stamp_from_file(track, clip_id, &long_wav, "Long Track", 0.4).unwrap();
+    let long_stamp = app.audio_clip_stamp_view(app.audio_clip_store().get(track_id, clip_id).unwrap()).unwrap();
+    assert!((long_stamp.start - 0.4).abs() < 1e-3);
+    assert!((long_stamp.end - 1.0).abs() < 1e-3, "expected auto-fit to clip end 1.0, got {}", long_stamp.end);
+    assert!((long_stamp.in_sec - 0.0).abs() < 1e-3);
+    assert!((long_stamp.length_sec - 0.6).abs() < 1e-3);
+    assert!((long_stamp.full_dur_sec - 4.0).abs() < 1e-3);
+
+    // Slipping `In` to 1.5 s keeps `start` (0.4 s) and `length_sec` (0.6 s) fixed.
+    app.audio_clip_stamp_update_ext(None, None, None, None, None, None, None, Some(1.5), None).unwrap();
+    let slipped = app.audio_clip_stamp_view(app.audio_clip_store().get(track_id, clip_id).unwrap()).unwrap();
+    assert!((slipped.start - 0.4).abs() < 1e-3);
+    assert!((slipped.end - 1.0).abs() < 1e-3);
+    assert!((slipped.in_sec - 1.5).abs() < 1e-2);
+    assert!((slipped.length_sec - 0.6).abs() < 1e-2);
+
+    // Tweaking `Len` to 0.25 s keeps `in_sec` (1.5 s) and `start` (0.4 s) fixed.
+    app.audio_clip_stamp_update_ext(None, None, None, None, None, None, None, None, Some(0.25)).unwrap();
+    let resized = app.audio_clip_stamp_view(app.audio_clip_store().get(track_id, clip_id).unwrap()).unwrap();
+    assert!((resized.start - 0.4).abs() < 1e-3);
+    assert!((resized.end - 0.65).abs() < 1e-2);
+    assert!((resized.in_sec - 1.5).abs() < 1e-2);
+    assert!((resized.length_sec - 0.25).abs() < 1e-2);
+
+    // Edit gain/pitch/reverse/fade on the live wet stamp, then Copy (Cmd+C)
+    // BEFORE committing -> commit -> Paste Mix at 0.1 s carries the exact copy!
+    app.audio_clip_stamp_update(None, Some(-3.0), Some(-5.0), Some(true), Some(8.0)).unwrap();
+    let before_copy = app.audio_clip_stamp_view(app.audio_clip_store().get(track_id, clip_id).unwrap()).unwrap();
+    let (copied_dur, copied_label) = app.audio_clip_stamp_copy().unwrap();
+    assert_eq!(copied_label, "Long Track");
+    assert!((copied_dur - before_copy.length_sec).abs() < 1e-4);
+    app.audio_clip_stamp_commit().unwrap();
+
+    app.audio_clip_stamp_begin(track, clip_id, 0.1, None, false).unwrap();
+    let pasted = app.audio_clip_stamp_view(app.audio_clip_store().get(track_id, clip_id).unwrap()).unwrap();
+    assert_eq!(pasted.label, "Long Track");
+    assert!((pasted.start - 0.1).abs() < 1e-3);
+    assert!((pasted.gain_db - -3.0).abs() < 1e-3);
+    assert!((pasted.transpose - -5.0).abs() < 1e-3);
+    assert!(pasted.reversed);
+    assert!((pasted.fade_ms - 8.0).abs() < 1e-3);
+    assert!((pasted.trim_start - before_copy.trim_start).abs() < 1e-4);
+    assert!((pasted.trim_end - before_copy.trim_end).abs() < 1e-4);
+    assert!((pasted.in_sec - before_copy.in_sec).abs() < 1e-3);
+    assert!((pasted.length_sec - before_copy.length_sec).abs() < 1e-3);
+    assert!(eseqlisp::audio::sample::get_registered_sample(&pasted.buffer_key).is_some());
+    app.audio_clip_stamp_cancel();
+
+    // Non-destructive Duplicate op:
+    // 1. No range -> doubles the entire clip (1.0 s -> 2.0 s) and loop_end.
+    app.audio_clip_edit(track, clip_id, |c| {
+        c.looping = true;
+        c.loop_start = 0;
+        c.loop_end = 48_000;
+    }).unwrap();
+    app.audio_clip_duplicate_range(track, clip_id, None, EdgeMode::HardCut).unwrap();
+    let doubled_clip = app.audio_clip_store().get(track_id, clip_id).unwrap().clone();
+    assert_eq!(doubled_clip.loop_end, 96_000, "doubling loop doubles loop_end");
+    let doubled_pcm = app.audio_clip_effective_pcm(&doubled_clip).unwrap();
+    assert_eq!(doubled_pcm.frames(), 96_000, "doubling 1.0s clip produces 2.0s buffer");
+    assert!((doubled_pcm.samples[1000] - doubled_pcm.samples[48_000 * 2 + 1000]).abs() < 1e-5);
+    let dup_edit_id = doubled_clip.edits.last().unwrap().id;
+    assert!(matches!(doubled_clip.edits.last().unwrap().op, ClipEditOp::Duplicate { .. }));
+
+    // Bypassing Duplicate restores original 1.0 s buffer length; Undo reverts loop_end too.
+    app.audio_clip_toggle_edit_bypass(track, clip_id, dup_edit_id).unwrap();
+    let bypassed_pcm = app.audio_clip_effective_pcm(app.audio_clip_store().get(track_id, clip_id).unwrap()).unwrap();
+    assert_eq!(bypassed_pcm.frames(), 48_000, "bypassing Duplicate restores 1.0s length");
+    assert!(app.audio_clip_undo().unwrap()); // undo bypass
+    assert!(app.audio_clip_undo().unwrap()); // undo Duplicate
+    assert_eq!(app.audio_clip_store().get(track_id, clip_id).unwrap().loop_end, 48_000);
+
+    // 2. Explicit sub-range [0.25, 0.50) -> grows 1.0 s clip to 1.25 s (60_000 frames).
+    app.audio_clip_duplicate_range(track, clip_id, Some((0.25, 0.50)), EdgeMode::MicroFade).unwrap();
+    let sub_clip = app.audio_clip_store().get(track_id, clip_id).unwrap().clone();
+    assert_eq!(sub_clip.loop_end, 60_000);
+    let sub_pcm = app.audio_clip_effective_pcm(&sub_clip).unwrap();
+    assert_eq!(sub_pcm.frames(), 60_000);
+}
+
+

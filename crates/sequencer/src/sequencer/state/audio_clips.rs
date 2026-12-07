@@ -18,6 +18,226 @@ use super::{RegionWarp, SceneId, TrackId, WarpMode};
 #[serde(transparent)]
 pub struct AudioClipId(pub u64);
 
+/// A coordinate in a clip's timeline at the point a [`ClipEdit`] runs:
+/// - `Frames` when unwarped (or anchored directly in buffer frames).
+/// - `Beats` when warped, so BPM re-evaluations keep beat-anchored ops locked
+///   to musical positions without stretching pasted one-shots.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "unit", rename_all = "snake_case")]
+pub enum EditPos {
+    Frames { frame: f64 },
+    Beats { beat: f64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EditRange {
+    pub start: EditPos,
+    pub end: EditPos,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeMode {
+    /// Short equal-power crossfade (default 3 ms) at edit boundaries.
+    #[default]
+    MicroFade,
+    /// Snap boundaries to nearest zero-crossing within ±5 ms.
+    ZeroCross,
+    /// Sample-exact hard cut (for intentional clicks/glitches).
+    HardCut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FadeDirection {
+    In,
+    Out,
+}
+
+fn default_xfade_ms() -> f32 {
+    3.0
+}
+
+fn default_fade_curve() -> f32 {
+    1.0
+}
+
+fn default_trim_end() -> f32 {
+    1.0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_u64_edit(value: &u64) -> bool {
+    *value == 0
+}
+
+/// One non-destructive waveform sculpting operation on an [`AudioClip`]
+/// (`docs/audio-clip-sculpting-spec.md` §4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipEdit {
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bypassed: bool,
+    pub op: ClipEditOp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClipEditOp {
+    /// Folded prior Warp stage rendered into a uniform-tempo canvas.
+    Warp {
+        warp: RegionWarp,
+        /// Target BPM the warped canvas was materialized at (project BPM at fold).
+        render_bpm: f64,
+        /// Source length in frames before folding (for deterministic remap).
+        source_frames: u64,
+        /// Starting source frame when a very long stem was windowed on fold.
+        #[serde(default, skip_serializing_if = "is_zero_u64_edit")]
+        crop_start_frame: u64,
+        /// Ending source frame (exclusive; 0 means full `source_frames`).
+        #[serde(default, skip_serializing_if = "is_zero_u64_edit")]
+        crop_end_frame: u64,
+    },
+    Reverse {
+        range: EditRange,
+        #[serde(default)]
+        edge: EdgeMode,
+        #[serde(default = "default_xfade_ms")]
+        xfade_ms: f32,
+    },
+    Silence {
+        range: EditRange,
+        #[serde(default)]
+        edge: EdgeMode,
+        #[serde(default = "default_xfade_ms")]
+        xfade_ms: f32,
+    },
+    Gain {
+        range: EditRange,
+        gain_db: f32,
+        #[serde(default = "default_xfade_ms")]
+        xfade_ms: f32,
+    },
+    Fade {
+        range: EditRange,
+        direction: FadeDirection,
+        #[serde(default = "default_fade_curve")]
+        curve: f32,
+    },
+    /// Stamp an immutable audio snapshot additively onto the canvas at `at`.
+    /// When `cut_range` is `Some`, silences that original range first (an atomic
+    /// "Lift / Move / Pitch Selection" edit).
+    PasteMix {
+        at: EditPos,
+        /// Content-addressed sample ref (`samples/<hash>.wav`).
+        slice_source: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        label: String,
+        #[serde(default)]
+        gain_db: f32,
+        #[serde(default)]
+        transpose: f32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        reversed: bool,
+        #[serde(default = "default_xfade_ms")]
+        fade_in_ms: f32,
+        #[serde(default = "default_xfade_ms")]
+        fade_out_ms: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cut_range: Option<EditRange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cut_edge: Option<EdgeMode>,
+        /// Normalized trim window `[trim_start, trim_end)` in `0.0..=1.0` along
+        /// the playback direction (after `reversed`).
+        #[serde(default)]
+        trim_start: f32,
+        #[serde(default = "default_trim_end")]
+        trim_end: f32,
+    },
+    /// Replace `[at, at + slice_len)` with the snapshot (with edge crossfade).
+    PasteOverwrite {
+        at: EditPos,
+        slice_source: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        label: String,
+        #[serde(default)]
+        gain_db: f32,
+        #[serde(default)]
+        transpose: f32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        reversed: bool,
+        #[serde(default)]
+        edge: EdgeMode,
+        #[serde(default = "default_xfade_ms")]
+        xfade_ms: f32,
+        #[serde(default)]
+        trim_start: f32,
+        #[serde(default = "default_trim_end")]
+        trim_end: f32,
+    },
+    /// Insert a copy of `[range.start, range.end)` immediately after `range.end`,
+    /// growing the clip by that span (for doubling a loop or duplicating a beat).
+    Duplicate {
+        range: EditRange,
+        #[serde(default)]
+        edge: EdgeMode,
+        #[serde(default = "default_xfade_ms")]
+        xfade_ms: f32,
+    },
+}
+
+impl ClipEditOp {
+    /// Sample reference read by a paste op, if any.
+    pub fn slice_source(&self) -> Option<&str> {
+        match self {
+            Self::PasteMix { slice_source, .. } | Self::PasteOverwrite { slice_source, .. } => {
+                Some(slice_source.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Concise human-readable summary for the Clip View `Edits` drawer.
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Warp { warp, .. } => {
+                if warp.mode == WarpMode::Beats && warp.decay > 0.005 {
+                    format!("Warp · Beats {}%", (warp.decay * 100.0).round() as i32)
+                } else {
+                    format!("Warp · {}", warp.mode.name())
+                }
+            }
+            Self::Reverse { .. } => "Reverse".into(),
+            Self::Silence { .. } => "Silence".into(),
+            Self::Gain { gain_db, .. } => format!("Gain {gain_db:+.1} dB"),
+            Self::Fade { direction: FadeDirection::In, .. } => "Fade In".into(),
+            Self::Fade { direction: FadeDirection::Out, .. } => "Fade Out".into(),
+            Self::PasteMix { label, cut_range, transpose, reversed, .. } => {
+                let prefix = if cut_range.is_some() { "Lift" } else { "Mix" };
+                let mut text = if label.is_empty() {
+                    if cut_range.is_some() { "Lift Selection".into() } else { "Paste Mix".into() }
+                } else {
+                    format!("{prefix} · {label}")
+                };
+                if transpose.abs() > 0.05 {
+                    text.push_str(&format!(" {:+.0}st", transpose));
+                }
+                if *reversed {
+                    text.push_str(" Rev");
+                }
+                text
+            }
+            Self::PasteOverwrite { label, .. } => {
+                if label.is_empty() { "Paste Over".into() } else { format!("Over · {label}") }
+            }
+            Self::Duplicate { .. } => "Duplicate".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioClip {
     pub id: AudioClipId,
@@ -43,6 +263,11 @@ pub struct AudioClip {
     pub warp: RegionWarp,
     pub transpose: f32,
     pub gain_db: f32,
+    /// Ordered non-destructive waveform sculpting stack
+    /// (`docs/audio-clip-sculpting-spec.md`).
+    pub edits: Vec<ClipEdit>,
+    /// Next unique edit id within this clip.
+    pub next_edit_id: u64,
 }
 
 impl AudioClip {
@@ -61,7 +286,30 @@ impl AudioClip {
             warp: RegionWarp { enabled: true, mode: WarpMode::Beats, ..RegionWarp::default() },
             transpose: 0.0,
             gain_db: 0.0,
+            edits: Vec::new(),
+            next_edit_id: 1,
         }
+    }
+
+    pub fn allocate_edit_id(&mut self) -> u64 {
+        let max_existing = self.edits.iter().map(|e| e.id).max().unwrap_or(0);
+        let id = self.next_edit_id.max(max_existing + 1).max(1);
+        self.next_edit_id = id + 1;
+        id
+    }
+
+    pub fn push_edit(&mut self, op: ClipEditOp) -> u64 {
+        let id = self.allocate_edit_id();
+        self.edits.push(ClipEdit { id, bypassed: false, op });
+        id
+    }
+
+    pub fn has_active_edits(&self) -> bool {
+        self.edits.iter().any(|edit| !edit.bypassed)
+    }
+
+    pub fn slice_sources(&self) -> impl Iterator<Item = &str> {
+        self.edits.iter().filter_map(|edit| edit.op.slice_source())
     }
 }
 
@@ -94,6 +342,8 @@ pub struct ProjectAudioClip {
     pub transpose: f32,
     #[serde(default)]
     pub gain_db: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<ClipEdit>,
 }
 
 fn default_true() -> bool {
@@ -265,6 +515,7 @@ impl AudioClipStore {
                 warp: clip.warp.clone(),
                 transpose: clip.transpose,
                 gain_db: clip.gain_db,
+                edits: clip.edits.clone(),
             })
             .collect()
     }
@@ -274,6 +525,7 @@ impl AudioClipStore {
         let mut store = Self::default();
         for saved in saved {
             store.next_id = store.next_id.max(saved.id.0 + 1);
+            let next_edit_id = saved.edits.iter().map(|edit| edit.id).max().unwrap_or(0) + 1;
             store.clips.entry(saved.track).or_default().push(AudioClip {
                 id: saved.id,
                 name: saved.name,
@@ -287,6 +539,8 @@ impl AudioClipStore {
                 warp: saved.warp,
                 transpose: saved.transpose,
                 gain_db: saved.gain_db,
+                edits: saved.edits,
+                next_edit_id,
             });
         }
         store.revision = 1;
@@ -367,5 +621,41 @@ mod tests {
         let minimal: ProjectAudioClip =
             serde_json::from_str(r#"{"track":1,"id":5,"source":"samples/s.wav"}"#).unwrap();
         assert!(minimal.looping && minimal.scene.is_none());
+        assert!(minimal.edits.is_empty());
+    }
+
+    #[test]
+    fn audio_clip_edits_round_trip_through_project_serialization() {
+        let mut store = AudioClipStore::default();
+        let track = TrackId(2);
+        let id = store.create(track, |id| {
+            let mut clip = AudioClip::new(id, "samples/vocal.wav");
+            clip.push_edit(ClipEditOp::Reverse {
+                range: EditRange { start: EditPos::Beats { beat: 0.5 }, end: EditPos::Beats { beat: 1.5 } },
+                edge: EdgeMode::MicroFade,
+                xfade_ms: 4.0,
+            });
+            clip.push_edit(ClipEditOp::PasteMix {
+                at: EditPos::Beats { beat: 1.0 },
+                slice_source: "samples/kick.wav".into(),
+                label: "kick".into(),
+                gain_db: -2.5,
+                transpose: -3.0,
+                reversed: true,
+                fade_in_ms: 3.0,
+                fade_out_ms: 5.0,
+                cut_range: Some(EditRange { start: EditPos::Beats { beat: 0.5 }, end: EditPos::Beats { beat: 1.0 } }),
+                cut_edge: Some(EdgeMode::MicroFade),
+                trim_start: 0.1,
+                trim_end: 0.75,
+            });
+            clip
+        });
+        let saved = store.to_project();
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: Vec<ProjectAudioClip> = serde_json::from_str(&json).unwrap();
+        let restored = AudioClipStore::from_project(back);
+        assert_eq!(restored.get(track, id), store.get(track, id));
+        assert_eq!(restored.get(track, id).unwrap().next_edit_id, 3);
     }
 }

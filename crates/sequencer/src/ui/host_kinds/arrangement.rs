@@ -897,17 +897,75 @@ impl HostKinds {
                         let shown = app.audio_clip_shown(track).map_or(0, |id| id.0);
                         let playing = key.3[track];
                         let clips = app.audio_clip_store().clips(stable).iter().map(|clip| {
-                            let info = app.audio_clip_source_info(&clip.source);
+                            let info = app.audio_clip_effective_info(clip);
                             let rate = info.map_or(48_000.0, |(rate, _)| f64::from(rate.max(1)));
                             let duration = info.map_or(0.0, |(_, frames)| frames as f64 / rate);
                             let seconds = |frames: u64| frames as f64 / rate;
                             let loop_end = if clip.loop_end == 0 { duration } else { seconds(clip.loop_end).min(duration) };
+                            let is_shown = clip.id.0 == shown;
+                            let edits_value = if is_shown {
+                                crate::values::list_value(clip.edits.iter().map(|edit| {
+                                    let kind = match &edit.op {
+                                        sequencer::sequencer::ClipEditOp::Warp { .. } => "warp",
+                                        sequencer::sequencer::ClipEditOp::Reverse { .. } => "reverse",
+                                        sequencer::sequencer::ClipEditOp::Silence { .. } => "silence",
+                                        sequencer::sequencer::ClipEditOp::Gain { .. } => "gain",
+                                        sequencer::sequencer::ClipEditOp::Fade { .. } => "fade",
+                                        sequencer::sequencer::ClipEditOp::PasteMix { .. } => "paste-mix",
+                                        sequencer::sequencer::ClipEditOp::PasteOverwrite { .. } => "paste-overwrite",
+                                        sequencer::sequencer::ClipEditOp::Duplicate { .. } => "duplicate",
+                                    };
+                                    let (s0, s1) = app.audio_clip_edit_span_seconds(clip, edit.id).unwrap_or((0.0, 0.0));
+                                    let mut fields: Vec<(&str, Value)> = vec![
+                                        ("id", number(edit.id as f64)),
+                                        ("kind", text(kind)),
+                                        ("label", text(&edit.op.summary())),
+                                        ("bypassed", Value::Bool(edit.bypassed)),
+                                        ("start", number(s0)),
+                                        ("end", number(s1)),
+                                    ];
+                                    if let sequencer::sequencer::ClipEditOp::Warp { warp, .. } = &edit.op {
+                                        fields.push(("warp-mode", text(warp.mode.name())));
+                                        fields.push(("warp-preserve", number(f64::from(warp.preserve))));
+                                        fields.push(("warp-fill", number(f64::from(warp.fill))));
+                                        fields.push(("warp-decay", number(f64::from(warp.decay))));
+                                        fields.push(("sample-bpm", number(warp.effective_sample_bpm(project_bpm))));
+                                    }
+                                    crate::values::map_value(fields)
+                                }))
+                            } else {
+                                Value::Nil
+                            };
+                            let stamp_value = if is_shown {
+                                app.audio_clip_stamp_view(clip).map_or(Value::Nil, |st| {
+                                    let linear_gain = 10f64.powf(f64::from(st.gain_db) / 20.0);
+                                    crate::values::map_value([
+                                        ("start", number(st.start)),
+                                        ("end", number(st.end)),
+                                        ("buffer", crate::values::map_value([("registry-key", text(&st.buffer_key))])),
+                                        ("gain-db", number(f64::from(st.gain_db))),
+                                        ("gain", number(linear_gain)),
+                                        ("transpose", number(f64::from(st.transpose))),
+                                        ("reversed", Value::Bool(st.reversed)),
+                                        ("fade-ms", number(f64::from(st.fade_ms))),
+                                        ("label", text(&st.label)),
+                                        ("is-lift", Value::Bool(st.is_lift)),
+                                        ("trim-start", number(f64::from(st.trim_start))),
+                                        ("trim-end", number(f64::from(st.trim_end))),
+                                        ("in-sec", number(st.in_sec)),
+                                        ("length-sec", number(st.length_sec)),
+                                        ("full-dur-sec", number(st.full_dur_sec)),
+                                    ])
+                                })
+                            } else {
+                                Value::Nil
+                            };
                             crate::values::map_value([
                                 ("id", number(clip.id.0 as f64)),
                                 ("track", number(track as f64)),
                                 ("name", text(&clip.name)),
                                 ("source", text(&clip.source)),
-                                ("sample", text(&sequencer::app::audio_clips::clip_waveform_key(&clip.source))),
+                                ("sample", text(&app.audio_clip_effective_waveform_key(clip))),
                                 ("loaded", Value::Bool(info.is_some())),
                                 ("loading", Value::Bool(app.audio_clip_source_loading(&clip.source))),
                                 ("sample-rate", number(rate)),
@@ -927,13 +985,13 @@ impl HostKinds {
                                     "warp-markers",
                                     markers_value(clip.warp.markers.iter().map(|marker| (marker.frame / rate, marker.beat))),
                                 ),
-                                // Its source's onsets (seconds; empty until
+                                // Its effective onsets (seconds; empty until
                                 // analysed): the Clip View's transients, so
                                 // only the shown clip carries them.
                                 (
                                     "onsets",
-                                    if clip.id.0 == shown {
-                                        let (onsets, rate) = app.audio_clip_onsets(&clip.source).unwrap_or_default();
+                                    if is_shown {
+                                        let (onsets, rate) = app.audio_clip_effective_onsets(clip).unwrap_or_default();
                                         let rate = f64::from(rate.max(1));
                                         crate::values::list_value(
                                             onsets.iter().map(|&frame| number(f64::from(frame) / rate)),
@@ -946,6 +1004,10 @@ impl HostKinds {
                                 ("gain", number(f64::from(clip.gain_db))),
                                 ("playing", Value::Bool(clip.id.0 == playing)),
                                 ("scene", clip.slot.map_or(Value::Nil, |row| number(row as f64))),
+                                ("edits", edits_value),
+                                ("edit-count", number(clip.edits.len() as f64)),
+                                ("stamp", stamp_value),
+                                ("has-slice-clipboard", Value::Bool(app.audio_clip_has_slice_clipboard())),
                             ])
                         });
                         crate::values::map_value([

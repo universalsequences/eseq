@@ -70,7 +70,7 @@ impl Rig {
     }
 
     fn source(&mut self, clip: u64, pcm: Arc<SourcePcm>) {
-        self.playback.sources.push(SessionSource { clip, pcm, onsets: Arc::from([]), markers: Arc::from([]), markers_key: markers_key(&[]) });
+        self.playback.sources.push(SessionSource { clip, pcm, onsets: Arc::from([]), markers: Arc::from([]), markers_key: markers_key(&[]), edit_rev: 0 });
     }
 
     fn set_markers(&mut self, markers: Arc<[WarpMarker]>) {

@@ -13,6 +13,7 @@ pub(crate) struct OfflineAudioSession<'a> {
     source_end: u64,
     topology_epoch: u64,
     bpm: u32,
+    include_session_clips: bool,
     failed: bool,
 }
 
@@ -20,6 +21,20 @@ impl<'a> OfflineAudioSession<'a> {
     /// The caller must prepare an isolated, fresh graph and publish its initial
     /// playing snapshot before construction. The engine outlives all DSP use.
     pub(crate) fn new(engine: &'a engine::HeadlessEngine, source_end: u64) -> io::Result<Self> {
+        Self::new_with_session(engine, source_end, false)
+    }
+
+    /// Offline session render that drives `SessionClock` so launched session
+    /// audio clips sound through their track and group FX chains.
+    pub(crate) fn new_session(engine: &'a engine::HeadlessEngine, source_end: u64) -> io::Result<Self> {
+        Self::new_with_session(engine, source_end, true)
+    }
+
+    fn new_with_session(
+        engine: &'a engine::HeadlessEngine,
+        source_end: u64,
+        include_session_clips: bool,
+    ) -> io::Result<Self> {
         let snapshot = engine.state.latest_scheduler_snapshot();
         if engine.channels != 2 || source_end == 0 || !snapshot.transport.playing {
             return Err(io::Error::other("Offline rendering requires a stereo playing session and a nonempty source range"));
@@ -42,6 +57,7 @@ impl<'a> OfflineAudioSession<'a> {
             engine, data, scheduler, source_end,
             topology_epoch: snapshot.transport.topology_epoch,
             bpm: snapshot.transport.bpm,
+            include_session_clips,
             failed: false,
         };
         session.check_delivery()?;
@@ -122,8 +138,12 @@ impl<'a> OfflineAudioSession<'a> {
         // as playback. The scheduler has produced source-time notices first.
         controls(start)?;
         self.check_delivery()?;
-        render_audio_block(&mut self.data, output,
-            AudioOutputPurpose::Export { source_end_sample: self.source_end });
+        let purpose = if self.include_session_clips {
+            AudioOutputPurpose::SessionExport { source_end_sample: self.source_end }
+        } else {
+            AudioOutputPurpose::Export { source_end_sample: self.source_end }
+        };
+        render_audio_block(&mut self.data, output, purpose);
         self.check_delivery()?;
         if output.iter().any(|sample| !sample.is_finite()) {
             return Err(io::Error::other(format!("Non-finite audio in offline block at sample {start}")));

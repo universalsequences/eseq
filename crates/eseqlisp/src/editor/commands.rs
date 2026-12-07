@@ -17,18 +17,37 @@ impl Editor {
         if let Some(handled) = self.docked_edit_action(action) {
             return handled;
         }
+        let key = KeyEvent::new(code, if action == "delete" { KeyModifiers::NONE } else { primary });
         if self.focused_widget_id().is_some() {
             // A widget that refuses the key may still take it through its
             // :on-focus-key (the patcher's Lisp-bound copy/paste/delete).
-            let handled = self.deliver_key_to_focused_widget(KeyEvent::new(code,
-                if action == "delete" { KeyModifiers::NONE } else { primary }));
-            if !handled && action == "cut"
-                && self.deliver_key_to_focused_widget(KeyEvent::new(KeyCode::Char('c'), primary)) {
+            let handled = self.deliver_key_to_focused_widget(key);
+            if handled {
+                return true;
+            }
+            if action == "cut"
+                && self.deliver_key_to_focused_widget(KeyEvent::new(KeyCode::Char('c'), primary))
+            {
                 self.deliver_key_to_focused_widget(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+                return true;
+            }
+            // A focused non-text widget (e.g. a toolbar picker or button) that
+            // declined Edit > Copy/Cut/Paste yields to the active buffer's
+            // mode keymap (e.g. audio-clip-mode's s-c / s-x / s-v). If no mode
+            // binding handles it either, still stop here so a declining widget
+            // does not modify unrelated step/text selections.
+            if self.handle_mode_keybinding(&key_str(key)) {
+                self.mark_needs_redraw();
             }
             return true;
         }
-        if self.active_buffer().view_mode == crate::editor::ViewMode::UiOnly { return false; }
+        if self.active_buffer().view_mode == crate::editor::ViewMode::UiOnly {
+            if self.handle_mode_keybinding(&key_str(key)) {
+                self.mark_needs_redraw();
+                return true;
+            }
+            return false;
+        }
         match action {
             "copy" => { self.copy_active_region_to_clipboard(); },
             "paste" => self.run_command("paste-from-clipboard"),

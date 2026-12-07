@@ -21,9 +21,9 @@ use super::App;
 /// any runs, so the poll that lands them keeps coming).
 static DECODES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether a clip source is still decoding.
+/// Whether a clip source is still decoding or an offline bake is running.
 pub fn decoding() -> bool {
-    DECODES_IN_FLIGHT.load(Ordering::Relaxed) > 0
+    DECODES_IN_FLIGHT.load(Ordering::Relaxed) > 0 || bake::bakes_in_flight()
 }
 
 struct Decoded {
@@ -61,9 +61,58 @@ impl ClipLaunchOptions {
 #[derive(Clone, PartialEq)]
 struct PublishedSession {
     launch: Option<SessionLaunch>,
-    /// Each resident source's clip, onset count (onsets land later) and
-    /// warp markers ([`markers_key`]).
-    sources: Vec<(u64, usize, u64)>,
+    /// Each resident source's clip, onset count (onsets land later),
+    /// warp markers ([`markers_key`]), and edit revision.
+    sources: Vec<(u64, usize, u64, u64)>,
+}
+
+/// An immutable audio slice snapshot on the waveform sculpting clipboard
+/// (`docs/audio-clip-sculpting-spec.md` §3.4).
+#[derive(Clone)]
+pub struct SliceClipboard {
+    pub pcm: Arc<SourcePcm>,
+    pub label: String,
+    /// Content-addressed sample ref once persisted on first commit/extract.
+    pub stored_ref: Option<String>,
+    /// SampleBuffer registry key for the Wet-Stamp ghost silhouette overlay.
+    pub waveform_key: String,
+    /// Non-destructive stamp edits preserved when copying an active Wet Stamp.
+    pub gain_db: f32,
+    pub transpose: f32,
+    pub reversed: bool,
+    pub fade_in_ms: f32,
+    pub fade_out_ms: f32,
+    pub trim_start: f32,
+    pub trim_end: f32,
+}
+
+/// Cached rendered audio for a clip with active edits or a live staged stamp.
+pub(crate) struct RenderedClip {
+    pub(crate) eval_key: u64,
+    pub(crate) edit_rev: u64,
+    pub(crate) pcm: Arc<SourcePcm>,
+    pub(crate) waveform_key: String,
+    pub(crate) onsets: Arc<[u32]>,
+    pub(crate) analyzing_key: Option<String>,
+}
+
+/// One undoable clip sculpting snapshot.
+#[derive(Clone)]
+pub(crate) struct ClipUndoEntry {
+    pub(crate) track_id: TrackId,
+    pub(crate) clip_id: AudioClipId,
+    pub(crate) snapshot: AudioClip,
+}
+
+/// Transient state while Wet-Stamp Paste-Mix / Lift Selection is active.
+pub(crate) struct ActiveStampState {
+    pub(crate) stamp: edits::StagedStamp,
+    /// Pre-fold clip snapshot restored on `Cancel` (or saved as Undo on `Commit`).
+    pub(crate) pre_fold_snapshot: Option<AudioClip>,
+    pub(crate) waveform_key: String,
+    /// True when `waveform_key` was registered exclusively for this staging
+    /// session (e.g. Lift or browser drop) and should be unregistered on end.
+    pub(crate) owns_waveform_key: bool,
 }
 
 
@@ -162,6 +211,23 @@ pub struct AudioClipRuntime {
     /// relaunch): a recording pass compares it with its start to tell
     /// whether anything was launched.
     launch_requests: u64,
+    /// Waveform selection Slice Clipboard (distinct from whole-clip `clipboard`).
+    pub(crate) slice_clipboard: Option<SliceClipboard>,
+    /// Per-clip prefix cache for [`edits::evaluate_clip_stack`].
+    pub(crate) edit_cache: edits::ClipEditCache,
+    /// Evaluated post-edit PCM and waveform keys for clips with edits or active staging.
+    pub(crate) rendered: HashMap<AudioClipId, RenderedClip>,
+    /// Active Wet-Stamp Paste-Mix staging session, if any.
+    pub(crate) active_stamp: Option<ActiveStampState>,
+    /// Monotonic counter bumped on every staged-stamp tweak (drives cache & UI refresh).
+    pub(crate) staged_rev: u64,
+    /// Monotonic counter for unique `SampleBuffer` keys (`clip-edit:*`, `clip-slice:*`).
+    pub(crate) buffer_seq: u64,
+    /// Clip sculpting undo/redo stacks (atomic whole-clip snapshots, including Warp folds).
+    pub(crate) edit_undo: Vec<ClipUndoEntry>,
+    pub(crate) edit_redo: Vec<ClipUndoEntry>,
+    /// Offline Bake Clip & Group Resample background jobs.
+    pub(crate) bakes: bake::BakeRuntime,
 }
 
 impl Default for AudioClipRuntime {
@@ -189,6 +255,15 @@ impl Default for AudioClipRuntime {
             analyzing: HashMap::new(),
             analyses: HashMap::new(),
             awaiting_tempo: HashSet::new(),
+            slice_clipboard: None,
+            edit_cache: edits::ClipEditCache::default(),
+            rendered: HashMap::new(),
+            active_stamp: None,
+            staged_rev: 0,
+            buffer_seq: 0,
+            edit_undo: Vec::new(),
+            edit_redo: Vec::new(),
+            bakes: bake::BakeRuntime::default(),
         }
     }
 }
@@ -401,7 +476,10 @@ impl App {
             clip.loop_start = fresh.loop_start;
             clip.loop_end = fresh.loop_end;
             clip.warp = RegionWarp { enabled: clip.warp.enabled, mode: clip.warp.mode, ..fresh.warp };
+            clip.edits.clear();
+            clip.next_edit_id = 1;
         })?;
+        self.invalidate_clip_rendered(id);
         // The launch's window/tempo overrides were the old sample's (only
         // when the track's launch is this clip).
         if self.audio_clips.launches.get(&track_id).is_some_and(|launch| launch.clip == id.0) {
@@ -432,6 +510,10 @@ impl App {
     pub fn audio_clip_delete(&mut self, track: usize, id: AudioClipId) -> Result<(), String> {
         let track_id = self.require_clip_track(track)?;
         self.audio_clips.store.delete(track_id, id).ok_or_else(|| format!("no audio clip {} on track {track}", id.0))?;
+        self.invalidate_clip_rendered(id);
+        if self.audio_clips.active_stamp.as_ref().is_some_and(|s| s.stamp.clip == id) {
+            self.audio_clips.active_stamp = None;
+        }
         if self.audio_clips.selected == Some((track_id, id)) {
             self.audio_clip_set_selection(None);
         }
@@ -594,6 +676,9 @@ impl App {
                 ..launch
             };
             self.audio_clips.request_decode(&found.source);
+            for slice in found.slice_sources() {
+                self.audio_clips.request_decode(slice);
+            }
             // Launching a clip selects it (Ableton: the Clip View follows).
             self.audio_clips.selected = Some((track_id, id));
             self.audio_clips.launch_options.insert(track_id, options);
@@ -732,6 +817,39 @@ impl App {
         (selected_track == track_id && self.audio_clips.store.get(track_id, id).is_some()).then_some(id)
     }
 
+    /// Effective PCM for `clip`: evaluated post-edit PCM when edited/staged,
+    /// else raw resident source PCM.
+    pub fn audio_clip_effective_pcm(&self, clip: &AudioClip) -> Option<Arc<SourcePcm>> {
+        if let Some(rendered) = self.audio_clips.rendered.get(&clip.id) {
+            return Some(Arc::clone(&rendered.pcm));
+        }
+        self.audio_clips.resident(&clip.source).cloned()
+    }
+
+    /// Effective rate and length in frames for `clip` (post-edit when edited).
+    pub fn audio_clip_effective_info(&self, clip: &AudioClip) -> Option<(u32, usize)> {
+        self.audio_clip_effective_pcm(clip).map(|pcm| (pcm.sample_rate, pcm.frames()))
+    }
+
+    /// Effective `SampleBuffer` registry key for `clip` (post-edit when edited).
+    pub fn audio_clip_effective_waveform_key(&self, clip: &AudioClip) -> String {
+        if let Some(rendered) = self.audio_clips.rendered.get(&clip.id) {
+            return rendered.waveform_key.clone();
+        }
+        clip_waveform_key(&clip.source)
+    }
+
+    /// Effective onsets for `clip` (re-analysed post-edit onsets when edited,
+    /// falling back to raw source onsets).
+    pub fn audio_clip_effective_onsets(&self, clip: &AudioClip) -> Option<(&[u32], u32)> {
+        if let Some(rendered) = self.audio_clips.rendered.get(&clip.id) {
+            if !rendered.onsets.is_empty() {
+                return Some((&rendered.onsets, rendered.pcm.sample_rate));
+            }
+        }
+        self.audio_clip_onsets(&clip.source)
+    }
+
     /// A clip source's decoded rate and length in frames, once resident.
     pub fn audio_clip_source_info(&self, source: &str) -> Option<(u32, usize)> {
         self.audio_clips.resident(source).map(|pcm| (pcm.sample_rate, pcm.frames()))
@@ -805,6 +923,7 @@ impl App {
         // Track reorders and deletes move the bits; republish each frame.
         self.publish_audio_session_overrides();
         self.audio_clips.drain_decodes();
+        self.poll_clip_bakes();
         self.sync_clip_analyses();
         let players: Vec<(usize, usize, TrackId)> = self
             .graph
@@ -817,41 +936,83 @@ impl App {
             })
             .collect();
         self.audio_clips.published.retain(|slot, _| players.iter().any(|&(_, live, _)| live == *slot));
-        // The selected clip decodes, so the Clip View draws its waveform.
-        let shown = self
+        // The selected clip decodes (along with any slice snapshots its edits
+        // reference), so the Clip View draws its post-edit waveform.
+        let shown_sources: Vec<String> = self
             .audio_clips
             .selected
             .filter(|(track_id, _)| players.iter().any(|&(_, _, live)| live == *track_id))
             .and_then(|(track_id, id)| self.audio_clips.store.get(track_id, id))
-            .map(|clip| clip.source.clone());
-        if let Some(source) = shown {
+            .map(|clip| {
+                let mut srcs = vec![clip.source.clone()];
+                srcs.extend(clip.slice_sources().map(str::to_string));
+                srcs
+            })
+            .unwrap_or_default();
+        for source in shown_sources {
             if !self.audio_clips.failed_sources.contains(&source) {
                 self.audio_clips.request_decode(&source);
             }
         }
+        // Also decode slice sources of any clip whose base source is already resident.
+        let slice_decodes: Vec<String> = players
+            .iter()
+            .flat_map(|&(_, _, track_id)| self.audio_clips.store.clips(track_id))
+            .filter(|clip| self.audio_clips.resident(&clip.source).is_some())
+            .flat_map(|clip| clip.slice_sources().map(str::to_string))
+            .collect();
+        for source in slice_decodes {
+            if !self.audio_clips.failed_sources.contains(&source) {
+                self.audio_clips.request_decode(&source);
+            }
+        }
+        self.sync_rendered_clip_edits(&players);
         let board = &self.state.audio_player_slots().board;
         for &(track, slot, track_id) in &players {
             let runtime = &self.audio_clips;
             let launch = runtime.launches.get(&track_id).copied();
             let resident = || {
-                runtime.store.clips(track_id).iter().filter(|clip| runtime.resident(&clip.source).is_some())
+                runtime.store.clips(track_id).iter().filter(|clip| {
+                    runtime.rendered.contains_key(&clip.id) || runtime.resident(&clip.source).is_some()
+                })
             };
-            let onsets = |clip: &AudioClip| runtime.analyses.get(&clip.source).map(|analysis| &analysis.onsets);
+            let edit_rev = |clip: &AudioClip| runtime.rendered.get(&clip.id).map_or(0, |r| r.edit_rev);
+            let onsets = |clip: &AudioClip| -> Option<&Arc<[u32]>> {
+                if let Some(r) = runtime.rendered.get(&clip.id) {
+                    if !r.onsets.is_empty() {
+                        return Some(&r.onsets);
+                    }
+                }
+                runtime.analyses.get(&clip.source).map(|analysis| &analysis.onsets)
+            };
             let key = PublishedSession {
                 launch,
                 sources: resident()
-                    .map(|clip| (clip.id.0, onsets(clip).map_or(0, |onsets| onsets.len()), markers_key(&clip.warp.markers)))
+                    .map(|clip| {
+                        (
+                            clip.id.0,
+                            onsets(clip).map_or(0, |onsets| onsets.len()),
+                            markers_key(&clip.warp.markers),
+                            edit_rev(clip),
+                        )
+                    })
                     .collect(),
             };
             if runtime.published.get(&slot) != Some(&key) {
                 let sources = resident()
                     .filter_map(|clip| {
+                        let pcm = runtime
+                            .rendered
+                            .get(&clip.id)
+                            .map(|r| Arc::clone(&r.pcm))
+                            .or_else(|| runtime.resident(&clip.source).cloned())?;
                         Some(SessionSource {
                             clip: clip.id.0,
-                            pcm: Arc::clone(runtime.resident(&clip.source)?),
+                            pcm,
                             onsets: onsets(clip).map_or_else(|| Arc::from([]), Arc::clone),
                             markers: Arc::from(clip.warp.markers.as_slice()),
                             markers_key: markers_key(&clip.warp.markers),
+                            edit_rev: edit_rev(clip),
                         })
                     })
                     .collect();
@@ -1070,16 +1231,28 @@ impl App {
         if let Some(max) = store.max_id() {
             self.board().reserve_clip_ids_through(max.0);
         }
-        // Decoded audio no loaded clip names is let go.
+        // Decoded audio no loaded clip (or edit slice) names is let go.
         let named: HashSet<&str> = (0..self.tracks.len())
             .filter_map(|track| self.track_registry.id_at(track))
-            .flat_map(|id| store.clips(id).iter().map(|clip| clip.source.as_str()))
+            .flat_map(|id| {
+                store.clips(id).iter().flat_map(|clip| {
+                    std::iter::once(clip.source.as_str()).chain(clip.slice_sources())
+                })
+            })
             .collect();
         self.audio_clips.pcm.retain(|source, _| named.contains(source.as_str()));
         self.audio_clips.analyses.retain(|source, _| named.contains(source.as_str()));
         self.audio_clips.analyzing.retain(|source, _| named.contains(source.as_str()));
         self.audio_clips.to_analyze.retain(|(source, ..)| named.contains(source.as_str()));
         self.audio_clips.awaiting_tempo.clear();
+        for rendered in self.audio_clips.rendered.values() {
+            eseqlisp::audio::sample::SampleBuffer::unregister(&rendered.waveform_key);
+        }
+        self.audio_clips.rendered.clear();
+        self.audio_clips.edit_cache.clear();
+        self.audio_clips.active_stamp = None;
+        self.audio_clips.edit_undo.clear();
+        self.audio_clips.edit_redo.clear();
         // Each track's launch is gone: a fresh request per track tells
         // whoever remembers a launch (Spores' memo) that it no longer plays.
         let board = &self.state.audio_player_slots().board;
@@ -1099,6 +1272,10 @@ impl App {
     }
 }
 
+mod bake;
+pub use bake::{bakes_in_flight, run_clip_bake_worker, PendingBakeSlot};
 mod capture;
+pub mod edits;
+mod sculpt;
 #[cfg(test)]
 mod tests;

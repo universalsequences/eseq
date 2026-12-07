@@ -96,6 +96,12 @@
         paste-audio-clip
         duplicate-audio-clip
         delete-audio-clip
+        bake-audio-clip
+        bake-audio-clip-dry
+        resample-pick
+        start-group-resample-pick!
+        cancel-group-resample-pick!
+        pick-group-resample-slot!
         open-audio-clip-menu
         rename-audio-clip
         clip-pad-menu-action
@@ -1173,22 +1179,89 @@
         :drop-hover-border-color :fg
         :on-drop (lambda (event) (drop-in-clip-slot t row clip event))))
 
+(def-kind resample-pick
+  :key ()
+  :state ((active false)
+          (group-id -1)
+          (group-name "")
+          (cycles 1)
+          (preroll true)))
+
+(def start-group-resample-pick! (g)
+  (set! eseq.seq-core-state/mixer-show-clip-grid true)
+  (set! resample-pick.group-id g.gid)
+  (set! resample-pick.group-name (or g.name (str "Group " g.gid)))
+  (set! resample-pick.cycles 1)
+  (set! resample-pick.preroll true)
+  (set! resample-pick.active true)
+  (status (str "Click any audio track clip slot to resample " resample-pick.group-name)))
+
+(def cancel-group-resample-pick! ()
+  (set! resample-pick.active false)
+  (set! resample-pick.group-id -1))
+
+(def pick-group-resample-slot! (t row)
+  (let ((gid resample-pick.group-id)
+        (cycles resample-pick.cycles)
+        (preroll resample-pick.preroll))
+    (cancel-group-resample-pick!)
+    (when (>= gid 0)
+      (host-command "group-resample-into-clip"
+        (dict :group-id gid :target-track t.index :scene row :cycles cycles :preroll preroll)))))
+
+(def group-resample-pick-banner ()
+  (box :key "mixer-resample-pick-banner" :width :fill :height 1.7
+    :background-color '(rgba 0.10 0.30 0.38 0.85)
+    (h-stack :width :fill :height :fill :gap 0.6 :align :center
+      (box :width 0.4 :height 0)
+      (label (str "RESAMPLE " resample-pick.group-name " → Click any audio clip slot")
+        :key "mixer-resample-pick-label" :font-size 10
+        :color '(rgba 0.45 0.94 1.0 1) :bg :transparent)
+      (each '(1 2 4) |n|
+        (button (str n "×")
+          :key (str "mixer-resample-cycles-" n)
+          :width 3.0 :height 1.1 :font-size 9.5
+          :active (= resample-pick.cycles n)
+          :active-background-color '(rgba 0.22 0.82 0.95 1)
+          :active-color :black
+          :on-click (lambda (ev) (set! resample-pick.cycles n))))
+      (button "Preroll"
+        :key "mixer-resample-preroll"
+        :width 5.4 :height 1.1 :font-size 9.5
+        :active resample-pick.preroll
+        :active-background-color '(rgba 0.22 0.82 0.95 1)
+        :active-color :black
+        :on-click (lambda (ev) (set! resample-pick.preroll (not resample-pick.preroll))))
+      (box :flex 1 :height 0)
+      (button "Cancel" :key "mixer-resample-cancel" :width 5.4 :height 1.1 :font-size 9.5
+        :on-click (lambda (ev) (cancel-group-resample-pick!)))
+      (box :width 0.4 :height 0))))
+
 (def audio-empty-slot (t row k)
-  (apply box
-    (append
-      (list :key (audio-slot-key t row nil)
-        :width :fill :height (* audio-slot-height k)
-        :background-color '(rgba 1 1 1 0.07)
-        :style mixer-slot-style
-        :on-click (lambda (event) (deselect-audio-clips! t))
-        :on-right-click (lambda (event) (open-audio-clip-menu event t row nil)))
-      (audio-slot-drop-props t row nil))))
+  (let ((picking resample-pick.active))
+    (apply box
+      (append
+        (list :key (audio-slot-key t row nil)
+          :width :fill :height (* audio-slot-height k)
+          :background-color (if picking '(rgba 0.18 0.78 0.92 0.24) '(rgba 1 1 1 0.07))
+          :border-color (if picking '(rgba 0.30 0.88 1.0 0.85) :none)
+          :style mixer-slot-style
+          :on-click (lambda (event)
+            (if picking
+              (pick-group-resample-slot! t row)
+              (deselect-audio-clips! t)))
+          :on-right-click (lambda (event)
+            (if picking
+              (cancel-group-resample-pick!)
+              (open-audio-clip-menu event t row nil))))
+        (audio-slot-drop-props t row nil)))))
 
 (def audio-clip-slot (t row clip k)
   (let ((cell (first (filter |x| (= x.pid clip.id) t.cells)))
         (playing (and cell cell.active))
         (queued (and cell cell.queued))
         (shown (audio-clip-selected? t clip.id))
+        (picking resample-pick.active)
         (h (* audio-slot-height k))
         (title (audio-clip-title clip))
         (key (audio-slot-key t row clip))
@@ -1202,8 +1275,13 @@
         (list :key key
           :width :fill :height h
           :padding 0.12
-          :background-color (if shown :fx-panel-header-selected-bg (audio-slot-rgba t 0.45 1))
-          :on-right-click (lambda (event) (open-audio-clip-menu event t row clip)))
+          :background-color (cond (picking '(rgba 0.24 0.86 1.0 0.95))
+                                  (shown :fx-panel-header-selected-bg)
+                                  (else (audio-slot-rgba t 0.45 1)))
+          :on-right-click (lambda (event)
+            (if picking
+              (cancel-group-resample-pick!)
+              (open-audio-clip-menu event t row clip))))
         (audio-slot-drop-props t row clip)
         (list
          (h-stack :width :fill :height :fill :gap 0
@@ -1217,7 +1295,10 @@
                                     (shown :fx-panel-header-selected-bg)
                                     (else colour))
             :style mixer-slot-style
-            :on-click (lambda (event) (when cell (launch-track-pattern cell)))
+            :on-click (lambda (event)
+              (if picking
+                (pick-group-resample-slot! t row)
+                (when cell (launch-track-pattern cell))))
             (label "▶" :width :fill :height :fill :h-align :center :v-align :center
               :font-size (* 10.8 k) :bg :transparent
               :color (cond (playing '(rgba 0.45 1 0.35 1))
@@ -1233,12 +1314,15 @@
             :background-color colour
             :style mixer-slot-style
             :on-click (lambda (event)
-              (activate-track-control)
-              (set! selection.track t)
-              (when cell (eseq.audio-clip/show-clip! cell false)))
+              (if picking
+                (pick-group-resample-slot! t row)
+                (do
+                  (activate-track-control)
+                  (set! selection.track t)
+                  (when cell (eseq.audio-clip/show-clip! cell false)))))
             ;; Its clicks already selected it: only open the panel.
             :on-double-click (lambda (event)
-              (when (and cell (not (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")))
+              (when (and (not picking) cell (not (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")))
                 (eseq.seq-panels/seq-open-piano-roll-bottom-for-track t.index)))
             (h-stack :width :fill :height :fill :gap 0 :align :center
               ;; Air between the launch square and the name.
@@ -1344,6 +1428,10 @@
 (def duplicate-audio-clip (t row clip) (audio-clip-command "audio-clip-duplicate" t clip))
 (def copy-audio-clip (t row clip) (audio-clip-command "audio-clip-copy" t clip))
 (def delete-audio-clip (t row clip) (audio-clip-delete! t.index clip.id))
+(def bake-audio-clip (t row clip)
+  (host-command "audio-clip-bake" (dict :track t.index :id clip.id :with-fx true)))
+(def bake-audio-clip-dry (t row clip)
+  (host-command "audio-clip-bake" (dict :track t.index :id clip.id :with-fx false)))
 ;; Paste into the slot, replacing its clip (an unplaced clip has no slot:
 ;; it is deleted for the pasted one, which is unplaced too). The host says
 ;; so when nothing was copied.
@@ -1356,7 +1444,7 @@
     ;; menu-of's body, wider (menu-of takes no :width).
     (context-menu :is-open audio-clip-menu.open
       :anchor audio-clip-menu.at
-      :width 15
+      :width 18
       :on-close (lambda () (set! audio-clip-menu.open false))
       (if (not audio-clip-menu.open)
         (list)
@@ -1370,6 +1458,9 @@
             (list
               (item "Rename…" "rename" rename-audio-clip)
               (item "Duplicate" "duplicate" duplicate-audio-clip)
+              (menu-separator :key "audio-clip-menu-sep-0")
+              (item "Bake to Next Slot" "bake" bake-audio-clip)
+              (item "Bake Dry to Next Slot" "bake-dry" bake-audio-clip-dry)
               (menu-separator :key "audio-clip-menu-sep-1")
               (item "Copy" "copy" copy-audio-clip)
               (paste-item)
@@ -2043,6 +2134,7 @@
         (append
           (if g.rack (rack-group-menu-actions g) group-menu-actions)
           (list
+            (dict :id :resample-into-clip :label "Resample into Clip…" :icon :export)
             (dict :id :bounce-to-audio :label "Bounce Group to Audio" :icon :export)
             (dict :id :bounce-to-audio-mute :label "Bounce Group & Mute" :icon :export))
           (if g.rack (list collect-menu-action) (list))
@@ -2073,6 +2165,7 @@
     (match (get action :id)
       :rename (begin-rename t g)
       :duplicate (duplicate-track t)
+      :resample-into-clip (when g (start-group-resample-pick! g))
       :bounce-to-audio (host-command "bounce-to-audio" (bounce-payload t g false false))
       :bounce-to-audio-mute (host-command "bounce-to-audio" (bounce-payload t g true false))
       :bounce-to-audio-prefx (host-command "bounce-to-audio" (bounce-payload t g false true))
@@ -2325,6 +2418,7 @@
 
 (def handle-key (key text)
   (match key
+    "ESC" (if resample-pick.active (do (cancel-group-resample-pick!) true) false)
     "LEFT" (select-prev-channel)
     "RIGHT" (select-next-channel)
     "BS" (delete-key)
@@ -2832,21 +2926,24 @@
 ;; function, so a package can replace the strip-per-track view with its own
 ;; (e.g. a grid of compact channels) via (override eseq.mixer/mixer-body …).
 (def mixer-body ()
-  (h-stack :padding 0.2 :gap 1.5 :height :fill :align :stretch
-    (h-stack :gap 0.2 :height :fill :align :stretch
-      (each (render-order) |item|
-        (render-item item)))
-    (sample-drop-zone)
-    (h-stack :gap 0.5 :height :fill :align :stretch
-      (each (display-buses) |b|
-        (subtree :key (str "mixer-v2-bus-" b.index)
-          (if (group-bus? b)
-            (nothing)
-            (bus-strip b))))
-      (track-context-menu)
-      (clip-pad-context-menu)
-      (audio-clip-context-menu)
-      (subtree :key "mixer-param-plock-menu" (pc/param-plock-context-menu "mixer")))))
+  (v-stack :width :fill :height :fill :gap 0
+    (when resample-pick.active
+      (group-resample-pick-banner))
+    (h-stack :padding 0.2 :gap 1.5 :flex 1 :shrink 1 :width :fill :height :fill :align :stretch
+      (h-stack :gap 0.2 :height :fill :align :stretch
+        (each (render-order) |item|
+          (render-item item)))
+      (sample-drop-zone)
+      (h-stack :gap 0.5 :height :fill :align :stretch
+        (each (display-buses) |b|
+          (subtree :key (str "mixer-v2-bus-" b.index)
+            (if (group-bus? b)
+              (nothing)
+              (bus-strip b))))
+        (track-context-menu)
+        (clip-pad-context-menu)
+        (audio-clip-context-menu)
+        (subtree :key "mixer-param-plock-menu" (pc/param-plock-context-menu "mixer"))))))
 
 (effect-buffer "*mixer*"
   (mixer-body))

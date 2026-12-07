@@ -148,7 +148,11 @@ pub use crate::groove::{
 //       their scene row by index). Older files have none. Older builds would
 //       parse the file and drop every clip on the next save, so they must
 //       refuse it.
-const PROJECT_FILE_VERSION: u32 = 23;
+//  24 - audio clip waveform sculpting stack (docs/audio-clip-sculpting-spec.md):
+//       `ProjectAudioClip::edits` holds ordered non-destructive clip edits
+//       (Warp, Reverse, Silence, Gain, Fade, PasteMix, PasteOverwrite). Older
+//       files default `edits` to empty; older builds would drop them on save.
+const PROJECT_FILE_VERSION: u32 = 24;
 
 /// The first file version whose `track_sounds` is the lane's loaded sound in
 /// either view (version history entry 22).

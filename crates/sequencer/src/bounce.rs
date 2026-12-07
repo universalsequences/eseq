@@ -13,7 +13,7 @@ pub mod job;
 mod error;
 mod dynamics;
 mod session;
-mod tap;
+pub(crate) mod tap;
 pub use error::{ExportError, ExportStage};
 pub use plan::{BouncePlan, BouncePhase, BounceProgress, render_to_wav};
 

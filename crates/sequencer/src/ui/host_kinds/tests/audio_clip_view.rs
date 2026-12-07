@@ -866,3 +866,442 @@ fn a_session_clip_lights_the_tracks_return_button_and_it_hands_the_track_back() 
     assert!(!playing(&h), "Back to Arrangement stops it too");
     assert_eq!(manual_latch(&mut h), Value::Bool(false));
 }
+
+#[test]
+fn session_clip_view_sculpting_toolbar_wet_stamp_edits_drawer_and_group_resample_pick_ui() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let loop_wav = write_wav(dir.path(), "vocal.wav", 96_000);
+    let kick_wav = write_wav(dir.path(), "kick.wav", 24_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    h.show_all();
+
+    let vocal = num(h.eval(&format!(r#"(audio-clip-create {t} "{loop_wav}" :name "Vocal" :scene 0)"#)));
+    let kick = num(h.eval(&format!(r#"(audio-clip-create {t} "{kick_wav}" :name "Kick" :scene 1)"#)));
+    h.eval(&format!("(audio-clip-select! {t} {kick})"));
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (track {t}))"));
+    h.eval(&format!("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track {t})"));
+    h.clip_view_settle(&kick_wav);
+
+    // Reserved 1-row toolbar is always present in default state (zero layout shift),
+    // and Edits drawer starts collapsed.
+    assert!(h.clip_view_has("audio-clip-toolbar"));
+    assert!(h.clip_view_has("audio-clip-default-bar"));
+    assert!(h.clip_view_has("audio-clip-snap-mode"));
+    assert!(h.clip_view_has("audio-clip-bake-next"));
+    assert!(h.clip_view_has("audio-clip-edits-label"));
+    assert!(!h.clip_view_has("audio-clip-edits-empty"), "Edits drawer starts collapsed");
+
+    // Select a range on Kick and press Cmd+C -> copies slice into Slice Clipboard!
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :end-range :start 0.0 :end 0.25))
+           (eseq.audio-clip/region-copy-key))"
+    ));
+    h.clip_view_settle(&kick_wav);
+    assert!(h.app.audio_clip_has_slice_clipboard(), "Cmd+C on session clip range copies slice");
+
+    // Switch to Vocal clip and enter Wet-Stamp Paste-Mix via Cmd+Shift+V.
+    h.eval(&format!("(audio-clip-select! {t} {vocal})"));
+    h.clip_view_settle(&loop_wav);
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :set-cursor :time 0.5))
+           (eseq.audio-clip/region-paste-mix-key))"
+    ));
+    h.clip_view_settle(&loop_wav);
+
+    // Reserved toolbar transformed cleanly into the Wet-Stamp staging bar + :stamp-overlay set!
+    assert!(h.clip_view_has("audio-clip-toolbar"));
+    assert!(h.clip_view_has("audio-clip-stamp-bar"));
+    assert!(h.clip_view_has("audio-clip-stamp-gain"));
+    assert!(h.clip_view_has("audio-clip-stamp-pitch"));
+    assert!(h.clip_view_has("audio-clip-stamp-commit"));
+    let wave = h
+        .clip_view_widgets()
+        .into_iter()
+        .find(|w| w.get("key") == Some(&Value::String("audio-clip-waveform".into())))
+        .expect("waveform");
+    assert!(matches!(wave.get("stamp-overlay"), Some(Value::Map(_))), "waveform receives :stamp-overlay");
+
+    // Helper: assert every listed key has a finite, nonzero measured layout rect.
+    let assert_rects = |h: &mut Harness, buffer: &str, keys: &[&str]| {
+        h.editor.set_layout_viewport(200, 45);
+        h.editor.switch_active_tile_to_buffer_named(buffer);
+        let layout = h.editor.widget_layout().unwrap_or_else(|| panic!("{buffer} widget layout"));
+        fn walk(node: &eseqlisp::layout::LayoutNode, key: &str) -> Option<eseqlisp::layout::Rect> {
+            if node.props.get("key") == Some(&Value::String(key.to_string())) {
+                return Some(node.rect);
+            }
+            for child in &node.children {
+                if let Some(r) = walk(child, key) {
+                    return Some(r);
+                }
+            }
+            None
+        }
+        for key in keys {
+            let r = walk(&layout, key).unwrap_or_else(|| panic!("{buffer} layout node missing for key {key}"));
+            assert!(
+                r.width.is_finite() && r.width > 0.0 && r.height.is_finite() && r.height > 0.0,
+                "{buffer} {key} must have finite nonzero rect, got {r:?}"
+            );
+        }
+    };
+
+    // Wet-Stamp staging toolbar controls & waveform all measure finite nonzero rects.
+    assert_rects(
+        &mut h,
+        "*piano-roll*",
+        &[
+            "audio-clip-toolbar",
+            "audio-clip-stamp-bar",
+            "audio-clip-stamp-gain",
+            "audio-clip-stamp-pitch",
+            "audio-clip-stamp-in",
+            "audio-clip-stamp-len",
+            "audio-clip-stamp-commit",
+            "audio-clip-waveform",
+        ],
+    );
+
+    // Commit stamp via :commit-stamp action -> toolbar returns to default bar, Edits count is non-zero.
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :commit-stamp)))"
+    ));
+    h.clip_view_settle(&loop_wav);
+    assert!(h.clip_view_has("audio-clip-default-bar"));
+    assert!(!h.clip_view_has("audio-clip-stamp-bar"));
+
+    // Unfold Edits drawer via its fold header -> committed edit row renders with bypass & delete controls.
+    let header = h
+        .clip_view_widgets()
+        .into_iter()
+        .find(|w| w.get("key") == Some(&Value::String("audio-clip-edits-label".into())))
+        .expect("audio-clip-edits-label");
+    let on_click = header.get("on-click").cloned().expect("edits fold on-click");
+    h.editor.runtime_mut().invoke(on_click, vec![Value::Nil, Value::Nil, Value::Nil]).expect("click edits header");
+    h.clip_view_settle(&loop_wav);
+    assert!(h.clip_view_has("audio-clip-edits-undo"));
+    assert!(h.clip_view_has("audio-clip-edits-bake"));
+
+    // Verify finite, nonzero measured layout rects for default toolbar, waveform, and Edits controls.
+    assert_rects(
+        &mut h,
+        "*piano-roll*",
+        &[
+            "audio-clip-toolbar",
+            "audio-clip-default-bar",
+            "audio-clip-waveform",
+            "audio-clip-edits-undo",
+            "audio-clip-edits-bake",
+        ],
+    );
+
+    // Right-click waveform body outside any range moves the cursor there and opens the context menu cleanly.
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :context-menu :time 0.75 :in-range false :at (dict :col 20 :row 8))))"
+    ));
+    h.clip_view_settle(&loop_wav);
+    assert!(h.clip_view_has("ac-menu-paste-mix-cursor"));
+    let wave = h
+        .clip_view_widgets()
+        .into_iter()
+        .find(|w| w.get("key") == Some(&Value::String("audio-clip-waveform".into())))
+        .expect("waveform");
+    assert_eq!(wave.get("cursor-time"), Some(&Value::Number(0.75)));
+
+    // Group resample target-slot pick banner appears in mixer and preserves non-collapsed mixer slots.
+    let t2 = h.app.add_audio_track().unwrap();
+    let _bus = h.app.group_tracks_recorded(vec![t, t2]).unwrap();
+    let gid = h.app.groups.last().unwrap().id;
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.sync();
+    h.show_all();
+    let slot_key = format!("audio-clip-slot-{t}-0");
+    assert_rects(&mut h, "*mixer*", &[&slot_key]);
+
+    h.eval(&format!("(eseq.mixer/start-group-resample-pick! (dict :gid {gid} :name \"ResampleGrp\"))"));
+    h.sync();
+    h.show_all();
+    assert_rects(
+        &mut h,
+        "*mixer*",
+        &["mixer-resample-pick-banner", "mixer-resample-cancel", &slot_key],
+    );
+
+    // Pressing ESC in the mixer cancels group resample pick mode.
+    assert_eq!(h.eval("(eseq.mixer/handle-key \"ESC\" \"\")"), Value::Bool(true));
+    h.sync();
+    h.show_all();
+    let mut mixer_widgets = Vec::new();
+    widgets_with_prop(&h.buffer_tree("*mixer*").0, "key", &mut mixer_widgets);
+    assert!(
+        !mixer_widgets.iter().any(|w| w.get("key") == Some(&Value::String("mixer-resample-pick-banner".into()))),
+        "ESC dismisses Group Resample pick banner"
+    );
+}
+
+/// Entering Wet-Stamp Paste-Mix while zoomed & scrolled into a warped clip
+/// (triggering auto-warp fold with a different `sample_bpm`) must keep the
+/// exact same musical beat range pinned in the viewport — and preserve it
+/// again if the user cancels the stamp (`Esc`).
+#[test]
+fn wet_stamp_paste_mix_preserves_scrolled_viewport_across_warp_fold_and_cancel() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    // 4 seconds at 90 BPM = 6 beats; project is 120 BPM so entering Wet-Stamp folds warp!
+    let loop_wav = write_wav(dir.path(), "song.wav", 192_000);
+    let hit_wav = write_wav(dir.path(), "hit.wav", 12_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    h.show_all();
+
+    let song = num(h.eval(&format!(r#"(audio-clip-create {t} "{loop_wav}" :name "Song" :scene 0)"#)));
+    let hit = num(h.eval(&format!(r#"(audio-clip-create {t} "{hit_wav}" :name "Hit" :scene 1)"#)));
+    h.eval(&format!("(audio-clip-set! {t} {song} :sample-bpm 90 :warp :beats :anchor 0)"));
+    h.eval(&format!("(audio-clip-select! {t} {hit})"));
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (track {t}))"));
+    h.eval(&format!("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track {t})"));
+    h.clip_view_settle(&hit_wav);
+
+    // Copy a slice from Hit.
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :end-range :start 0.0 :end 0.2))
+           (eseq.audio-clip/region-copy-key))"
+    ));
+    h.clip_view_settle(&hit_wav);
+
+    // Switch to Song, zoom in to 1 beat wide and scroll to beats [2.0, 3.0]
+    // (at 90 BPM: 1.3333s .. 2.0000s).
+    h.eval(&format!("(audio-clip-select! {t} {song})"));
+    h.clip_view_settle(&loop_wav);
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/adopt-clip-view! c)
+           (eseq.audio-clip/waveform-action c (dict :type :zoom-view :anchor-time 0.0 :factor 6.0))
+           (eseq.audio-clip/waveform-action c (dict :type :scroll-view :delta-time (/ 4.0 3.0))))"
+    ));
+    h.clip_view_settle(&loop_wav);
+
+    let visible_beats = |h: &mut Harness| -> (f64, f64) {
+        let b0 = num(h.eval(&format!(
+            "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+               (eseq.audio-clip/clip-beat c (eseq.audio-clip/clip-view-start c)))"
+        )));
+        let b1 = num(h.eval(&format!(
+            "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+               (eseq.audio-clip/clip-beat c (+ (eseq.audio-clip/clip-view-start c) (eseq.audio-clip/clip-view-duration c))))"
+        )));
+        (b0, b1)
+    };
+    let (before_b0, before_b1) = visible_beats(&mut h);
+    assert!((before_b0 - 2.0).abs() < 1e-2 && (before_b1 - 3.0).abs() < 1e-2,
+        "pre-fold visible beat window should be [2, 3], got ({before_b0}, {before_b1})");
+
+    // Enter Wet-Stamp Paste-Mix via Cmd+Shift+V (folds 90 BPM -> 120 BPM!).
+    h.eval("(eseq.audio-clip/region-paste-mix-key)");
+    h.clip_view_settle(&loop_wav);
+
+    let (during_b0, during_b1) = visible_beats(&mut h);
+    assert!(
+        (during_b0 - before_b0).abs() < 1e-2 && (during_b1 - before_b1).abs() < 1e-2,
+        "viewport must stay on beats ({before_b0}, {before_b1}) after warp fold, got ({during_b0}, {during_b1})"
+    );
+
+    // Stamp itself landed inside the visible viewport, NOT back at loop-start (0.0)!
+    let stamp_start = num(h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (get c.stamp :start))"
+    )));
+    let view_start = num(h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/clip-view-start c))"
+    )));
+    let view_dur = num(h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/clip-view-duration c))"
+    )));
+    assert!(
+        stamp_start >= view_start && stamp_start <= view_start + view_dur,
+        "stamp_start={stamp_start} should land inside visible viewport [{view_start}, {}]",
+        view_start + view_dur
+    );
+
+    // Canceling the stamp unfolds the warp back to 90 BPM — viewport STILL stays on [2, 3]!
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :cancel-stamp)))"
+    ));
+    h.clip_view_settle(&loop_wav);
+    let (after_b0, after_b1) = visible_beats(&mut h);
+    assert!(
+        (after_b0 - before_b0).abs() < 1e-2 && (after_b1 - before_b1).abs() < 1e-2,
+        "viewport must stay on beats ({before_b0}, {before_b1}) after cancel unfold, got ({after_b0}, {after_b1})"
+    );
+}
+
+/// Selecting a range exposes the contextual `Lift / Move` toolbar button,
+/// `Cmd+X` lifts the selection into Wet-Stamp mode (`LIFT · ...`), and
+/// dropping a browser sample onto the waveform enters Wet-Stamp Paste-Mix at
+/// the drop coordinate.
+#[test]
+fn lift_selection_toolbar_shortcut_and_browser_sample_drop_on_waveform() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let vocal_wav = write_wav(dir.path(), "vocal.wav", 96_000); // 2.0 s
+    let hit_wav = write_wav(dir.path(), "browser-kick.wav", 12_000); // 0.25 s
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    h.show_all();
+
+    let vocal = num(h.eval(&format!(r#"(audio-clip-create {t} "{vocal_wav}" :name "Vocal" :scene 0)"#)));
+    h.eval(&format!("(audio-clip-select! {t} {vocal})"));
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (track {t}))"));
+    h.eval(&format!("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track {t})"));
+    h.clip_view_settle(&vocal_wav);
+
+    // Drag a range -> contextual Lift / Move button appears in the reserved toolbar.
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :end-range :start 0.25 :end 0.75)))"
+    ));
+    h.clip_view_settle(&vocal_wav);
+    assert!(h.clip_view_has("audio-clip-range-lift"), "contextual Lift / Move button shown for active range");
+    h.editor.set_layout_viewport(200, 45);
+    h.editor.switch_active_tile_to_buffer_named("*piano-roll*");
+    let layout = h.editor.widget_layout().expect("piano-roll widget layout");
+    fn find_rect(node: &eseqlisp::layout::LayoutNode, key: &str) -> Option<eseqlisp::layout::Rect> {
+        if node.props.get("key") == Some(&Value::String(key.to_string())) {
+            return Some(node.rect);
+        }
+        node.children.iter().find_map(|c| find_rect(c, key))
+    }
+    let lift_rect = find_rect(&layout, "audio-clip-range-lift").expect("lift button rect");
+    assert!(lift_rect.width > 0.0 && lift_rect.height > 0.0, "lift button has nonzero rect: {lift_rect:?}");
+    let dup_rect = find_rect(&layout, "audio-clip-range-dup").expect("duplicate range button rect");
+    assert!(dup_rect.width > 0.0 && dup_rect.height > 0.0, "duplicate range button has nonzero rect: {dup_rect:?}");
+
+    // Real macOS Edit -> Copy (`perform_edit_action("copy")`) copies the active
+    // range even when no widget is focused in `*piano-roll*`!
+    assert!(h.editor.focused_widget_id().is_none(), "no widget focused before Edit > Copy");
+    assert!(h.editor.perform_edit_action("copy"), "Edit > Copy dispatches to audio-clip-mode");
+    h.clip_view_settle(&vocal_wav);
+    assert_eq!(
+        h.eval(&format!("(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) c.has-slice-clipboard)")),
+        Value::Bool(true),
+        "perform_edit_action(copy) populates slice clipboard"
+    );
+
+    // Cmd+X lifts the range into Wet-Stamp mode (is-lift = true).
+    assert_eq!(h.eval("(eseq.audio-clip/region-lift-key)"), Value::Bool(true));
+    h.clip_view_settle(&vocal_wav);
+    assert!(h.clip_view_has("audio-clip-stamp-bar"));
+    assert_eq!(
+        h.eval(&format!("(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) (get c.stamp :is-lift))")),
+        Value::Bool(true)
+    );
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :commit-stamp)))"
+    ));
+    h.clip_view_settle(&vocal_wav);
+
+    // With no range selected, the `×2 Loop` button is shown with a nonzero rect.
+    let layout_default = h.editor.widget_layout().expect("default toolbar layout");
+    let dbl_rect = find_rect(&layout_default, "audio-clip-double-loop").expect("double loop button rect");
+    assert!(dbl_rect.width > 0.0 && dbl_rect.height > 0.0, "double loop button has nonzero rect: {dbl_rect:?}");
+
+    // Drop a sample from the browser onto the waveform at u = 0.5 -> enters Wet-Stamp Paste-Mix at 1.0 s.
+    let drop_box = h
+        .clip_view_widgets()
+        .into_iter()
+        .find(|w| w.get("key") == Some(&Value::String("audio-clip-waveform-drop".into())))
+        .expect("waveform drop target box");
+    assert!(drop_box.contains_key("on-drop"), "waveform drop box exposes :on-drop");
+    h.eval(&format!(
+        r#"(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+             (eseq.audio-clip/drop-sample-on-waveform c
+               (dict :u 0.5 :payload (dict :path "{hit_wav}" :label "BrowserKick"))))"#
+    ));
+    h.clip_view_settle(&vocal_wav);
+    assert!(h.clip_view_has("audio-clip-stamp-bar"));
+    assert_eq!(
+        h.eval(&format!("(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) (get c.stamp :is-lift))")),
+        Value::Bool(false)
+    );
+    let drop_start = num(h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) (get c.stamp :start))"
+    )));
+    assert!((drop_start - 1.0).abs() < 1e-2, "u=0.5 on 2.0s clip drops stamp at ~1.0s, got {drop_start}");
+
+    // Tweak the active wet stamp, focus a toolbar picker (NOT the waveform!),
+    // and invoke real macOS Edit -> Copy (`perform_edit_action("copy")`) BEFORE
+    // committing -> commit -> move cursor -> press real `Cmd+Shift+V` KeyEvent!
+    h.eval("(host-command \"audio-clip-stamp-update\" (dict :transpose -7 :reversed true :gain-db -4.5 :length-sec 0.12))");
+    h.clip_view_settle(&vocal_wav);
+    let _ = h.editor.widget_layout();
+    assert!(
+        h.editor.focus_widget_by_stable_key(
+            "eseq.audio-clip/audio-clip-stamp-pitch",
+            Some("number-picker"),
+        ),
+        "focus toolbar pitch picker"
+    );
+    assert!(
+        h.editor.perform_edit_action("copy"),
+        "Edit > Copy while toolbar picker is focused still copies active wet stamp"
+    );
+    h.clip_view_settle(&vocal_wav);
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :commit-stamp)))"
+    ));
+    h.clip_view_settle(&vocal_wav);
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :click :time 0.25)))"
+    ));
+    h.clip_view_settle(&vocal_wav);
+
+    // Real Cmd+Shift+V KeyEvent (`SUPER | SHIFT` -> `S-s-v`) enters Wet-Stamp Paste-Mix!
+    h.editor.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('v'),
+        crossterm::event::KeyModifiers::SUPER | crossterm::event::KeyModifiers::SHIFT,
+    ));
+    h.clip_view_settle(&vocal_wav);
+    assert!(h.clip_view_has("audio-clip-stamp-bar"), "real Cmd+Shift+V enters Wet-Stamp Paste-Mix");
+    assert_eq!(
+        num(h.eval(&format!("(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) (get c.stamp :transpose))"))),
+        -7.0
+    );
+    assert_eq!(
+        h.eval(&format!("(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) (get c.stamp :reversed))")),
+        Value::Bool(true)
+    );
+    let pasted_len = num(h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) (get c.stamp :length-sec))"
+    )));
+    assert!((pasted_len - 0.12).abs() < 1e-2, "pasted copy keeps length-sec ~0.12, got {pasted_len}");
+
+    // Cancel stamp, then press real Cmd+D KeyEvent -> doubles the 2.0 s clip to 4.0 s!
+    h.eval("(host-command \"audio-clip-stamp-cancel\" (dict))");
+    h.clip_view_settle(&vocal_wav);
+    h.editor.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('d'),
+        crossterm::event::KeyModifiers::SUPER,
+    ));
+    h.clip_view_settle(&vocal_wav);
+    let doubled_dur = num(h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) c.duration)"
+    )));
+    assert!((doubled_dur - 4.0).abs() < 1e-2, "Cmd+D doubles 2.0s clip to 4.0s, got {doubled_dur}");
+}
+

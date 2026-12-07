@@ -32,7 +32,10 @@ pub(super) fn enable_flush_denormals_to_zero() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AudioOutputPurpose {
     Playback,
+    /// Offline arrangement export (session clips silenced so arrangement alone renders).
     Export { source_end_sample: u64 },
+    /// Offline session clip / group resample (publishes SessionClock so session clips play).
+    SessionExport { source_end_sample: u64 },
 }
 
 pub(super) fn audio_callback(data: &mut AudioCallbackData, output: &mut [f32]) {
@@ -841,19 +844,24 @@ pub(super) fn render_audio_block(
     );
     let source_end = match purpose {
         AudioOutputPurpose::Playback => None,
-        AudioOutputPurpose::Export { source_end_sample } => Some(source_end_sample),
+        AudioOutputPurpose::Export { source_end_sample }
+        | AudioOutputPurpose::SessionExport { source_end_sample } => Some(source_end_sample),
     };
     dispatch_block_events_until(data, block_start_sample, source_end);
     // The render timeline the audio tracks' session clips launch against
-    // (docs/audio-session-clips-spec.md §6): playback only, so an export
-    // renders the arrangement alone.
+    // (docs/audio-session-clips-spec.md §6): playback and offline session
+    // resamples, so arrangement export still renders the arrangement alone.
     {
         let bpm = data.state.transport.bpm.load(Ordering::Relaxed).max(1) as f64;
+        let drive_session = matches!(
+            purpose,
+            AudioOutputPurpose::Playback | AudioOutputPurpose::SessionExport { .. }
+        );
         data.state.audio_player_slots().clock.publish(
             block_start_sample,
             data.transport_beats,
             bpm / (data.sample_rate * 60.0),
-            transport_playing && purpose == AudioOutputPurpose::Playback,
+            transport_playing && drive_session,
         );
     }
     // After the scheduled params, so a region lock wins over a stamp.
