@@ -445,6 +445,42 @@ fn dragging_the_mixer_divider_resizes_the_clip_area_and_saves_it() {
     assert_eq!(height(&mut h), before);
 }
 
+/// Dragged far down, the divider stops where the strips' mixer section
+/// still fits the room the mixer has (its tile plus what the sequencer above
+/// can give up), instead of pushing the meters out of the strips.
+#[test]
+fn the_mixer_divider_stops_before_the_meters_leave_the_strips() {
+    let mut h = distro();
+    let t = h.app.add_audio_track().unwrap();
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.sync();
+    h.show_all();
+    // The harness draws no frames, so no tile reports its height: stand in
+    // a 16-row mixer under a 10-row sequencer. This checks the cap's
+    // arithmetic, not the real tiles' layout.
+    h.eval(r#"(set! eseq.mixer/tile-rows (lambda (b) (if (= b "*mixer*") 16 (if (= b "*sequencer*") 10 nil))))"#);
+    let room = 16.0 + (10.0 - num(h.eval("eseq.mixer/main-panel-keep-rows")));
+    let mut keyed = Vec::new();
+    widgets_with_prop(&h.buffer_tree("*mixer*").0, "key", &mut keyed);
+    let split = keyed
+        .into_iter()
+        .find(|w| w.get("key") == Some(&Value::String(format!("mixer-clip-split-{t}"))))
+        .expect("the divider");
+    let at = |h: &mut Harness, row: f64| h.eval(&format!("(dict :row {row} :col 3)"));
+    let e = at(&mut h, 10.0);
+    h.editor.runtime_mut().invoke(split.get("on-mouse-down").cloned().unwrap(), vec![e]).expect("down");
+    let e = at(&mut h, 200.0);
+    h.editor.runtime_mut().invoke(split.get("on-drag").cloned().unwrap(), vec![e]).expect("drag");
+    let e = at(&mut h, 200.0);
+    h.editor.runtime_mut().invoke(split.get("on-mouse-up").cloned().unwrap(), vec![e]).expect("up");
+    h.sync();
+    h.show_all();
+    let clips = num(h.eval("(eseq.seq-core-state/effective-clip-area-height)"));
+    let strip = num(h.eval("(eseq.mixer/strip-height)"));
+    assert!(strip <= room, "a {strip}-row strip in {room} rows (clip area {clips})");
+    assert!(room - strip < 0.5, "it stops at the room, not short of it: {strip} of {room}");
+}
+
 /// An audio track's slot rows are not the project's scenes: with one scene
 /// they still fill the list, and go on past the last clip. The slots' menu
 /// copies a clip and pastes it into another audio track's empty slot (the

@@ -1737,8 +1737,31 @@
 (def clip-area-min 2)
 (def clip-area-max 12)
 
+;; A tile's visible height in rows, nil while it is not shown.
+(def tile-rows (buffer)
+  (let ((info (tile-scroll-info buffer)))
+    (if (and info (get info :mounted)) (get info :viewport-height) nil)))
+
+;; The rows the main panel above the mixer keeps when a taller clip area
+;; takes room from it.
+(def main-panel-keep-rows 6)
+
+;; The tallest clip area that still leaves every strip's sends, meters and
+;; label inside the room the *mixer* tile can have: its own height plus
+;; what the main panel above it can give up. Past that the mixer section
+;; would be pushed out of the strips. clip-area-max until the tiles have
+;; reported their size.
+(def clip-area-room-max ()
+  (let ((mixer (tile-rows "*mixer*")))
+    (if (= mixer nil)
+      clip-area-max
+      (let ((main (or (tile-rows (if (eseq.seq-step-tabs/seq-arrangement-view?) "*arrangement*" "*sequencer*")) 0))
+            (room (+ mixer (max 0 (- main main-panel-keep-rows))))
+            (others (- (strip-height) (clip-area-height))))
+        (clamp (/ (floor (* 2 (- room others))) 2) clip-area-min clip-area-max)))))
+
 (def preview-clip-area! (h)
-  (let ((h (min clip-area-max (max clip-area-min (/ (round (* h 2)) 2)))))
+  (let ((h (clamp (/ (round (* h 2)) 2) clip-area-min (clip-area-room-max))))
     (unless (= h (clip-area-height))
       (set! clip-area-view.drag h))))
 
