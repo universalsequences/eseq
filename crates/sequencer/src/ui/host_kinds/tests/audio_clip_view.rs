@@ -820,3 +820,49 @@ fn the_clip_and_warp_sections_fold_from_their_headers() {
         assert!(h.clip_view_has(field), "{field} opens again");
     }
 }
+
+/// A session clip playing on an audio track overrides its arrangement
+/// regions: the track reads as latched (its regions dim, its header's
+/// return button lights), and that button, or the arrangement's Back to
+/// Arrangement, stops the clip so the regions play again.
+#[test]
+fn a_session_clip_lights_the_tracks_return_button_and_it_hands_the_track_back() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let wav = write_wav(dir.path(), "loop.wav", 48_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.settle();
+    let clip = h.app.audio_clip_create(t, &wav, "Loop", None, None).unwrap();
+    let launch = |h: &mut Harness| {
+        h.app
+            .audio_clip_launch(t, Some(clip), sequencer::app::audio_clips::ClipLaunchOptions::now())
+            .unwrap();
+        h.settle();
+    };
+    let latched = |h: &mut Harness| h.eval_all(&format!("(let ((x (track {t}))) x.latched)"));
+    let playing = |h: &Harness| h.app.audio_clip_current_launch(t).is_some_and(|l| l.clip != 0);
+    let click = |h: &mut Harness, key: &str| {
+        let mut keyed = Vec::new();
+        widgets_with_prop(&h.buffer_tree("*arrangement*").0, "key", &mut keyed);
+        let button = keyed
+            .into_iter()
+            .find(|w| w.get("key") == Some(&Value::String(key.to_string())))
+            .unwrap_or_else(|| panic!("{key} in the arrangement"));
+        let on_click = button.get("on-click").cloned().expect("on-click");
+        h.editor.runtime_mut().invoke(on_click, vec![Value::Nil]).expect("click");
+        h.settle();
+    };
+    assert_eq!(latched(&mut h), Value::Bool(false));
+    launch(&mut h);
+    assert_eq!(latched(&mut h), Value::Bool(true), "the clip overrides the regions");
+    let manual_latch = |h: &mut Harness| h.eval("(import eseq.kinds :refer (song)) song.manual-latch");
+    assert_eq!(manual_latch(&mut h), Value::Bool(true), "Back to Arrangement lights");
+    click(&mut h, &format!("back-to-song-{t}"));
+    assert!(!playing(&h), "the track's button stops its clip");
+    assert_eq!(latched(&mut h), Value::Bool(false));
+    launch(&mut h);
+    click(&mut h, "arr-back-to-arrangement");
+    assert!(!playing(&h), "Back to Arrangement stops it too");
+    assert_eq!(manual_latch(&mut h), Value::Bool(false));
+}

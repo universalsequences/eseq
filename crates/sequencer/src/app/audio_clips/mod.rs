@@ -600,7 +600,44 @@ impl App {
             self.audio_clips.view_revision += 1;
         }
         self.audio_clips.launches.insert(track_id, launch);
+        self.publish_audio_session_overrides();
         Ok(token)
+    }
+
+    /// The audio tracks a launched session clip overrides: the clip plays
+    /// in place of the track's arrangement regions (it re-arms on Play)
+    /// until the track is stopped or handed back.
+    pub fn audio_session_override_tracks(&self) -> Vec<usize> {
+        self.audio_clip_tracks()
+            .into_iter()
+            .filter(|(_, id)| self.audio_clips.launches.get(id).is_some_and(|launch| launch.clip != 0))
+            .map(|(track, _)| track)
+            .collect()
+    }
+
+    /// Publish `audio_session_override_tracks` for the UI (`track.latched`,
+    /// `song.manual-latch`), beside the MIDI latch mask.
+    pub(crate) fn publish_audio_session_overrides(&self) {
+        // Every frame: fold the bits without collecting the tracks.
+        let mask = (0..self.tracks.len().min(64))
+            .filter(|&track| {
+                self.audio_clip_track_id(track)
+                    .and_then(|id| self.audio_clips.launches.get(&id))
+                    .is_some_and(|launch| launch.clip != 0)
+            })
+            .fold(0u64, |mask, track| mask | 1 << track);
+        self.state.set_audio_session_override_mask(mask);
+    }
+
+    /// Back to Arrangement for audio tracks: stop the session clips on
+    /// `tracks` at once, so their arrangement regions play again. The
+    /// performer's stop, so a recording captures it.
+    pub(crate) fn release_audio_session_overrides(&mut self, tracks: &[usize]) -> Vec<String> {
+        // Each launch republishes the override mask.
+        tracks
+            .iter()
+            .filter_map(|&track| self.audio_clip_launch(track, None, ClipLaunchOptions::now()).err())
+            .collect()
     }
 
     /// Move clip `id` of `track` to slot row `slot` (`None`: no row) of
@@ -765,6 +802,8 @@ impl App {
     /// sources to its region player, and copy the players' status and the
     /// clip index to the natives' board. Every frame; cheap when idle.
     pub fn sync_audio_clips(&mut self) {
+        // Track reorders and deletes move the bits; republish each frame.
+        self.publish_audio_session_overrides();
         self.audio_clips.drain_decodes();
         self.sync_clip_analyses();
         let players: Vec<(usize, usize, TrackId)> = self
@@ -1051,6 +1090,7 @@ impl App {
         }
         self.audio_clips.store = store;
         self.audio_clips.launches.clear();
+        self.publish_audio_session_overrides();
         self.audio_clips.selected = None;
         self.audio_clips.launch_options.clear();
         self.audio_clips.failed_sources.clear();

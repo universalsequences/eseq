@@ -574,6 +574,17 @@
 ;; width (spec 4.2: the per-track sidebar role is played by the header).
 (def header-width 34.0)
 
+;; Back to Arrangement above the tracks' per-track return buttons (the
+;; header's right edge, Ableton's place for it): lit while any track does
+;; not play the arrangement; a click hands them all back, MIDI lanes and
+;; audio tracks' session clips alike.
+(def arrangement-return-button ()
+  (subtree :key "arr-back-to-arrangement-row"
+    (box :key "arr-back-to-arrangement"
+      :width 2.6 :height 1.8
+      :on-click |x y r| (when song.manual-latch (set! song.manual-latch false))
+      (eseq.transport/back-to-arrangement-icon :width 2.6 :height 1.8 :active #'song.manual-latch))))
+
 ;; Whether lane i is within lanes a..b (inclusive, either order).
 (def lane-in? (i a b)
   (and (>= i (min a b)) (<= i (max a b))))
@@ -4217,8 +4228,11 @@
           :width header-width :height scene-lane-height
           (v-stack :width :fill :height :fill :align :start :gap 0
             (box :width :fill :height scene-ruler-band-height :v-align :end
-              (subtree :key "arr-scene-row-hint"
-                (placement-hint)))
+              (h-stack :width :fill :align :end :gap 0
+                (box :width 0 :flex 1
+                  (subtree :key "arr-scene-row-hint"
+                    (placement-hint)))
+                (arrangement-return-button)))
             (box :key "scene-row-header"
               :width :fill :height scene-row-band-height
               :padding 0.5 :v-align :center

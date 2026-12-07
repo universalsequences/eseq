@@ -1051,7 +1051,7 @@
 ;; take never trigger a re-layout, only a repaint.
 (defwidget seqv-back-to-song-icon
   :width 1.5 :height 1.5
-  :state (take-state)
+  :state (take-state latched)
   :shader
   (sdf/layer
     (sdf/fill
@@ -1061,21 +1061,21 @@
             (d3 (- (* (- p1x p3x) (- y p3y)) (* (- p1y p3y) (- x p3x)))))
           (max (max d1 d2) d3)))
       (material :color
-        (if (= take-state 1)
-          (rgba 0.35 0.82 0.40 1.0)
-          (if (= take-state 2)
-            :mixer-control-bg
+        (if (> latched 0.5)
+          :arrangement-return-base
+          (if (= take-state 1)
+            (rgba 0.35 0.82 0.40 1.0)
             (rgba 0 0 0 0)))))))
 
 
 (defwidget seqv-back-to-song-bg
   :width 1.5 :height 1.5
-  :state (take-state)
+  :state (take-state latched)
   :shader
-        (if (= take-state 1)
-          (rgba 0.3 0.3 0.3 0.5)
-          (if (= take-state 2)
-            (rgba 0.32 0.33 0.37 0.5)
+        (if (> latched 0.5)
+          (rgba 0.32 0.33 0.37 0.5)
+          (if (= take-state 1)
+            (rgba 0.3 0.3 0.3 0.5)
             (rgba 0 0 0 0))))
 
 ;; Compact mixer track row — the common track actions plus an inline
@@ -1222,20 +1222,23 @@
         (box :width 0.3)
         (if track-row-volume (track-volume-control t) (box :width 0 :height 0))
         (if track-row-volume (box :width 0.4) (box :width 0 :height 0))
-        ;; Take-lane indicator (takes spec 10 UX): green = a take governs
-        ;; the lane (steps dim, grid read-only); grey = the performer
-        ;; latched the lane away — click returns it to the song; invisible
-        ;; on pattern lanes. Always laid out — the bound take state only
-        ;; repaints the widget, so pattern<->take flips never re-layout.
+        ;; Back to Arrangement, per track (Ableton's per-track button):
+        ;; lit while the track does not play the arrangement — a launch
+        ;; latched it, or a session clip plays on it (audio) — and a click
+        ;; hands it back. Green, when not latched: a take governs the lane
+        ;; (steps dim, grid read-only). Invisible otherwise. Always laid
+        ;; out — the bound states only repaint, so flips never re-layout.
         (box :width 2 :height :fill
           :background "seqv-back-to-song-bg"
           :take-state #'t.governed
+          :latched #'t.latched
           (box :width 2 :height 1.5
             :background "seqv-back-to-song-icon"
             :key (str "back-to-song-" i)
             :take-state #'t.governed
+            :latched #'t.latched
             :on-click (lambda (event)
-              (when (> t.governed take-none)
+              (when t.latched
                 (set! t.latched false)))))))))
 
 (def track-actions (t)

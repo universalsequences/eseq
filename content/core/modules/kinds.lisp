@@ -1196,7 +1196,7 @@
          (used-banks (list-of bank) :doc "The banks with a scene that uses the track: one that gives it a pattern cell (steps or none); a kit's pad follows its kit (the kit's used-banks); empty when no scene does. Bank-scoped views hide a track the viewed bank does not use (docs/rig-spec.md §9, eseq.scene-banks/used-in-viewed-bank?)")
          (governed  :int    :doc "take-none, take-governed (a take plays on the lane: steps dimmed and locked) or take-latched (a take lane the performer latched away)")
          (latched   :bool   :set set-track-latched
-                    :doc "Latched away from the song by a manual launch; set false to hand the lane back to the song")
+                    :doc "Not playing the arrangement: latched away by a manual launch, or (an audio track) a session clip plays on it; set false to hand the lane back (an audio track's clip stops)")
          (pad       pad     :doc "The drum rack pad this member track backs, or nil")
          (variants  (list-of variant) :doc "The track's p-lock variants, by label (stamp-variant!)")
          ;; Process lanes.

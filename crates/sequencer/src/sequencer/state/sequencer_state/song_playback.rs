@@ -485,6 +485,21 @@ impl SequencerState {
         self.song_manual_latch.load(Ordering::Acquire)
     }
 
+    /// Audio tracks a launched session clip overrides (bit per track).
+    pub fn audio_session_override_mask(&self) -> u64 {
+        self.audio_session_overrides.load(Ordering::Acquire)
+    }
+
+    pub fn set_audio_session_override_mask(&self, mask: u64) {
+        self.audio_session_overrides.store(mask, Ordering::Release);
+    }
+
+    /// Every track that does not follow the arrangement: MIDI lanes a launch
+    /// latched and audio tracks a session clip plays on.
+    pub fn arrangement_override_mask(&self) -> u64 {
+        self.song_manual_latch_mask() | self.audio_session_override_mask()
+    }
+
     /// Bitmask of lanes whose live-grid step content does not belong to the
     /// current scene: song-latched lanes (the performer's launch is live
     /// there), scene-silenced lanes (an explicit-empty row override left

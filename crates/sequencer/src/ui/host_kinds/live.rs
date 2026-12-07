@@ -727,7 +727,7 @@ pub(super) fn live_value<S: KindStore>(
                     track_setting_locks(&sources.state, track, step)
                 }
                 f::TRACK_LATCHED => Value::Bool(song_lane_latched(
-                    sources.state.song_manual_latch_mask(),
+                    sources.state.arrangement_override_mask(),
                     track,
                 )),
                 f::TRACK_VARIANTS => {

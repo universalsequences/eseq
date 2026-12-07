@@ -405,6 +405,17 @@ kinds, kind-bindings spec §14.2d; formerly `SEQ.song-track-latched` and
 `SEQ.song-scene-latched` from `sync_song_state`). Provisional
 (pending-capture) items never dim — they ARE what is being recorded.
 
+Audio tracks (2026-12): a launched session clip overrides its track's
+regions, so `track.latched` and `song.manual-latch` read
+`arrangement_override_mask` = the MIDI latch mask | the audio session
+override mask (`App::publish_audio_session_overrides`). The regions dim
+like MIDI clips. Back to Song, global or per track, stops those clips.
+The arrangement shows Ableton's controls: each track header's return
+button (the sequencer header's back-to-song column) lights orange while
+`track.latched` and hands that track back on a click — stopped too, for
+a MIDI lane whose latch survived Stop — and a Back to Arrangement button
+sits above that column in the ruler band, beside the transport's.
+
 ## 10.4 A latched lane owns its sound (2026-08-03, user-reported bug)
 
 Symptom: with takes (each carrying its own Sound) in the timeline and a

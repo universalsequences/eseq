@@ -142,6 +142,29 @@ fn launches_while_recording_leave_the_ties_alone() {
     );
 }
 
+/// A launched session clip overrides its audio track's arrangement: the
+/// track shows as overridden (`track.latched`) beside the MIDI latch, and
+/// Back to Song, global or per track, stops the clip so the regions play.
+#[test]
+fn back_to_song_stops_the_session_clips_that_override_audio_tracks() {
+    let (mut rig, track) = audio_rig();
+    let app = rig.app();
+    let other = app.add_audio_track().unwrap();
+    let clip = app.audio_clip_create(track, &plate(), "Plate", None, None).unwrap();
+    let theirs = app.audio_clip_create(other, &plate(), "Plate", None, None).unwrap();
+    assert_eq!(app.state.arrangement_override_mask(), 0);
+    app.audio_clip_launch(track, Some(clip), super::ClipLaunchOptions::now()).unwrap();
+    app.audio_clip_launch(other, Some(theirs), super::ClipLaunchOptions::now()).unwrap();
+    assert_eq!(app.audio_session_override_tracks(), vec![track, other]);
+    assert_eq!(app.state.arrangement_override_mask(), 1 << track | 1 << other);
+    app.back_to_song_track(track).unwrap();
+    assert_eq!(app.audio_clip_current_launch(track).map(|launch| launch.clip), Some(0), "stopped");
+    assert_eq!(app.audio_session_override_tracks(), vec![other], "the other plays on");
+    app.back_to_song().unwrap();
+    assert!(app.audio_session_override_tracks().is_empty());
+    assert_eq!(app.state.arrangement_override_mask(), 0);
+}
+
 /// The slot rows of `track`'s clips, by clip name.
 fn rows(app: &crate::app::App, track: usize) -> Vec<(String, Option<usize>)> {
     let id = app.audio_clip_track_id(track).unwrap();

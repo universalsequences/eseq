@@ -198,7 +198,7 @@ fn set_song(
             if value.flag()? {
                 return value.fail("false (a launch latches; false hands the lane back)");
             }
-            song_lane_latched(app.state.song_manual_latch_mask(), track)
+            song_lane_latched(app.state.arrangement_override_mask(), track)
                 .then(|| app.back_to_song_track(track))
                 .transpose()?
         }

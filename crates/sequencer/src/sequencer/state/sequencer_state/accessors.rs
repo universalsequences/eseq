@@ -381,6 +381,7 @@ impl SequencerState {
             note_audition: crate::scheduler::audition::AuditionMailbox::default(),
             sampler_retargets: Default::default(),
             song_manual_latch: AtomicU64::new(0),
+            audio_session_overrides: AtomicU64::new(0),
             audio_track_lanes: AtomicU64::new(0),
             song_scene_latch: AtomicBool::new(false),
             song_take_lane_mask: AtomicU64::new(0),

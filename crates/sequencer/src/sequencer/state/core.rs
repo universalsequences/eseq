@@ -1107,8 +1107,15 @@ pub struct SequencerState {
     /// row mirror leaves the lane alone. Transient transport state; never
     /// serialized. Bit `t` = track `t` (`MAX_TRACKS <= 64`).
     pub(super) song_manual_latch: AtomicU64,
-    /// The audio tracks. They never latch: their only content is their
-    /// arrangement regions, so a scene launch has nothing to override there
+    /// Audio tracks a session clip overrides (bit per track index): a clip
+    /// is launched there, so its arrangement regions are ducked out until
+    /// it stops. The audio counterpart of `song_manual_latch`, published by
+    /// the control thread when the launches change and every frame
+    /// (`App::sync_audio_clips`, so track reorders move the bits).
+    pub(super) audio_session_overrides: AtomicU64,
+    /// The audio tracks. They never join `song_manual_latch`: a scene
+    /// launch has no pattern to override there; a session clip overrides
+    /// them through `audio_session_overrides` instead
     /// (docs/audio-tracks-spec.md). Bit `t` = track `t`; kept current by
     /// `App::sync_audio_track_playback`.
     pub(super) audio_track_lanes: AtomicU64,

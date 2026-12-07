@@ -44,7 +44,7 @@ pub(crate) struct ClipCapture {
 }
 
 impl App {
-    fn audio_clip_tracks(&self) -> Vec<(usize, TrackId)> {
+    pub(super) fn audio_clip_tracks(&self) -> Vec<(usize, TrackId)> {
         (0..self.tracks.len())
             .filter_map(|track| Some((track, self.audio_clip_track_id(track)?)))
             .collect()

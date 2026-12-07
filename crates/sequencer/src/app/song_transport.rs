@@ -297,8 +297,18 @@ impl App {
     /// current beat with anchored phase. Audible on the next scheduled
     /// chunk; the control-side mirror re-applies the current row here.
     pub fn back_to_song(&mut self) -> Result<String, String> {
+        // Audio tracks a session clip plays on come back too: their clips
+        // stop and the arrangement regions play again.
+        let audio = self.audio_session_override_tracks();
+        for error in self.release_audio_session_overrides(&audio) {
+            eprintln!("audio clip: {error}");
+        }
         if self.state.song_manual_latch_mask() == 0 && !self.state.song_scene_latch() {
-            return Ok("No manual overrides are latched".to_string());
+            return Ok(if audio.is_empty() {
+                "No manual overrides are latched".to_string()
+            } else {
+                "Back to arrangement: session clips stopped".to_string()
+            });
         }
         // Pending quantized manual launches must not fire after the return.
         let _ = self.state.quantized_launches().cancel_all();
@@ -350,8 +360,13 @@ impl App {
     /// manual-override latch so it snaps back to whatever the song resolves
     /// at the current beat; other latched lanes stay the performer's.
     pub fn back_to_song_track(&mut self, track: usize) -> Result<String, String> {
-        if !self.song_playback_authority_active() {
-            return Err("Back to Song is only available during song playback".to_string());
+        // An audio track hands back by stopping its session clip, playing
+        // or not.
+        if self.audio_clip_current_launch(track).is_some_and(|launch| launch.clip != 0) {
+            if let Some(error) = self.release_audio_session_overrides(&[track]).pop() {
+                return Err(error);
+            }
+            return Ok(format!("Track {}: back to arrangement", track + 1));
         }
         if track >= self.tracks.len() {
             return Err(format!("Track {} does not exist", track + 1));
@@ -360,6 +375,16 @@ impl App {
             return Ok(format!("Track {} is not manually overridden", track + 1));
         }
         self.state.clear_song_manual_latch_track(track);
+        // The latch survives Stop, and so does the lane's lit return button:
+        // stopped, hand the lane's live grid back to the scene as
+        // `back_to_song` does, so the next Play follows the arrangement.
+        if !self.song_playback_authority_active() {
+            self.state.resync_live_grid_to_current_scene();
+            self.state
+                .restore_track_sounds_to_mirror_masked(1u64 << track.min(63));
+            self.sync_track_sound_bindings();
+            return Ok(format!("Track {}: back to arrangement", track + 1));
+        }
         if let Some(song) = self.active_runtime_song.clone() {
             let ordinal = self
                 .state
@@ -1827,6 +1852,20 @@ mod tests {
     }
 
     #[test]
+    fn a_lanes_return_button_works_while_stopped() {
+        // The latch survives Stop, and the lane's button stays lit: handing
+        // the lane back then must work too (it once errored).
+        let mut app = app_with_song();
+        app.song_transport_play(false).expect("song playback");
+        app.apply_manual_pattern_launch(&PatternLaunchTarget::Scene { scene: 1 })
+            .expect("the launch latches");
+        app.song_transport_stop().expect("stop");
+        assert_ne!(app.state.song_manual_latch_mask() & 1, 0, "the latch survived Stop");
+        app.back_to_song_track(0).expect("handed back while stopped");
+        assert_eq!(app.state.song_manual_latch_mask() & 1, 0);
+    }
+
+    #[test]
     fn a_pattern_recording_never_reroutes_into_takes() {
         // The kind is stamped for the whole recording (unified-transport
         // spec 5): flipping the toggle to Take mid-recording neither
@@ -2067,9 +2106,8 @@ mod tests {
             false,
         )
         .expect("song committed");
-        assert!(app
-            .back_to_song_track(0)
-            .is_err(), "only valid during song playback");
+        let status = app.back_to_song_track(0).expect("stopped, nothing latched: a no-op");
+        assert!(status.contains("not manually overridden"), "{status}");
         app.song_transport_play(false).expect("song playback");
         app.apply_manual_pattern_launch(&PatternLaunchTarget::SceneTracks {
             scene: 1,

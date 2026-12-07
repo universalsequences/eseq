@@ -439,7 +439,7 @@ pub(crate) fn song_recording_kind_label(
 /// Some lane, or the scene, is manually latched away from the song (takes
 /// spec 10): `song.manual-latch`.
 pub(crate) fn song_manual_latch(state: &SequencerState) -> bool {
-    state.song_manual_latch_mask() != 0 || state.song_scene_latch()
+    state.arrangement_override_mask() != 0 || state.song_scene_latch()
 }
 
 /// Whether `track`'s bit is set in the manual-latch `mask`

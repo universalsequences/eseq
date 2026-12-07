@@ -16,7 +16,12 @@ it; the clip-stop button stops the track and unties the scene. A launched clip p
 warped to the transport tempo (Beats by default), loops, and keeps playing
 until another clip, a stop or a transport Stop. While a track plays a session
 clip its arrangement regions are silent (Ableton's session-over-arrangement
-rule); stopping the clip hands the track back to the arrangement.
+rule); stopping the clip hands the track back to the arrangement. A
+launched clip shows that: the track reads `track.latched` (and
+`song.manual-latch`), its arrangement regions dim, and its header's
+per-track return button lights; that button, or Back to Arrangement (the
+transport's or the arrangement's), stops the clip
+(docs/unified-transport-spec.md §10.3).
 
 The same launch is a Lisp API, with per-launch overrides (start, loop, sample
 BPM, legato, quantize, `:from-beat`), so a package such as Spores plays stems
