@@ -1081,16 +1081,53 @@
 (def record-into-takes? () (= transport.record-target "take"))
 
 (def toggle-record-target! ()
-  (set! transport.record-target (if (record-into-takes?) "pattern" "take")))
+  (set! transport.record-target (if (record-into-takes?) "pattern" "take"))
+  ;; The icon alone does not say what it means: name the choice.
+  (toast (if (record-into-takes?)
+           "Record into takes: armed tracks record new takes in the arrangement"
+           "Record into patterns: armed tracks overdub the playing pattern")))
 
-(def record-target-toggle (key width height font)
+;; Pattern: a row of steps over a second (a loop of steps). Take: staggered
+;; lane bars (clips on an arrangement timeline).
+(defwidget record-target-icon
+  :width 3.0 :height 2.0
+  :paint-margin 0.5
+  :state (take)
+  :shader
+  (if (= take 1)
+    (sdf/layer
+      (sdf/fill (sdf/translate -0.256 -0.32 (sdf/rounded-rect 0.416 0.112 0.064))
+        (material :color :clock-fg))
+      (sdf/fill (sdf/translate 0.224 0 (sdf/rounded-rect 0.48 0.112 0.064))
+        (material :color :clock-fg))
+      (sdf/fill (sdf/translate -0.096 0.32 (sdf/rounded-rect 0.32 0.112 0.064))
+        (material :color :clock-fg)))
+    (sdf/layer
+      (sdf/fill (sdf/translate -0.48 -0.176 (sdf/rounded-rect 0.112 0.112 0.04))
+        (material :color :clock-fg))
+      (sdf/fill (sdf/translate -0.16 -0.176 (sdf/rounded-rect 0.112 0.112 0.04))
+        (material :color :clock-fg))
+      (sdf/fill (sdf/translate 0.16 -0.176 (sdf/rounded-rect 0.112 0.112 0.04))
+        (material :color :clock-fg))
+      (sdf/fill (sdf/translate 0.48 -0.176 (sdf/rounded-rect 0.112 0.112 0.04))
+        (material :color :clock-fg))
+      (sdf/fill (sdf/translate -0.48 0.176 (sdf/rounded-rect 0.112 0.112 0.04))
+        (material :color :transport-led-dim))
+      (sdf/fill (sdf/translate -0.16 0.176 (sdf/rounded-rect 0.112 0.112 0.04))
+        (material :color :clock-fg))
+      (sdf/fill (sdf/translate 0.16 0.176 (sdf/rounded-rect 0.112 0.112 0.04))
+        (material :color :transport-led-dim))
+      (sdf/fill (sdf/translate 0.48 0.176 (sdf/rounded-rect 0.112 0.112 0.04))
+        (material :color :clock-fg)))))
+
+(def record-target-toggle (key width height)
   (subtree :key key
     (box :debug-name key :width width :height height
-      :background "pattern-pill-bg"
       :style transport-icon-style
       :v-align :center
       :on-click |x y r| (toggle-record-target!)
-      (pill-label (if (record-into-takes?) "TAKE" "PATTERN") true :font font))))
+      (record-target-icon :width width :height height
+        :take (if (record-into-takes?) 1 0)))))
 
 ;; A label on a pill: white while on (a value or a #' binding), else gray.
 (def pill-label (text on &key (font 9))
@@ -1142,7 +1179,7 @@
         
         (rec-icon :width 3.0 :height 2.0 :active #'transport.recording
           ))
-      (record-target-toggle "transport-record-target" 6.2 1.5 11)
+      (record-target-toggle "transport-record-target" 3.0 2.0)
       (subtree :key "transport-master-record-button"
         (box :debug-name "transport-master-record-button"
           :width 4.6 :height 1.5
@@ -1632,7 +1669,7 @@
       (box :width 2.97 :on-click |x y r| (toggle! transport.recording)
         :on-right-click (lambda (event) (open-menu! record-quantize-menu event))
         (rec-icon :width 2.97 :height 2.03 :active #'transport.recording))
-      (record-target-toggle "titlebar-record-target" 5.4 1.35 10)
+      (record-target-toggle "titlebar-record-target" 2.97 2.03)
       ;; Back to Arrangement: lit while a manual launch overrides the
       ;; arrangement; a click hands the latched lanes back. Always laid
       ;; out, so lighting it does not move the row.

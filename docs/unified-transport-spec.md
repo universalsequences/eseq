@@ -159,7 +159,9 @@ Loop overdub is essential (it is how patterns are built) and arrangement
 capture is essential. An armed track's notes can only go one place, so a
 toggle beside Record picks it: **Take** or **Pattern**
 (`transport.record-target`, `"take"` / `"pattern"`, default Pattern,
-saved with the project as `eseq.transport.record-target`). The view does
+saved with the project as `eseq.transport.record-target`). It is an icon
+(a step grid for Pattern, staggered clip bars for Take), and a click
+toasts what the new choice means until hover help exists. The view does
 not matter. (Rev 2026-12: this replaces "the view is the mode", where the
 arrangement view meant Capture and the session view meant Overdub — which
 made it impossible to jam launches in the session view and keep them.)
