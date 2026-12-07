@@ -211,6 +211,15 @@ fn new_set_paths_change_the_model() {
     h.eval_all("(set! transport.roll-mode false)");
     h.drain();
     assert!(!h.shared.state.transport.roll_mode.load(Ordering::Relaxed));
+    // The Take | Pattern toggle: Pattern until set.
+    assert_eq!(h.eval_all("transport.record-target"), s("pattern"));
+    h.eval_all("(set! transport.record-target \"take\")");
+    h.drain();
+    assert!(h.shared.state.transport.record_into_takes.load(Ordering::Relaxed));
+    assert_eq!(h.eval_all("transport.record-target"), s("take"));
+    h.eval_all("(set! transport.record-target \"pattern\")");
+    h.drain();
+    assert!(!h.shared.state.transport.record_into_takes.load(Ordering::Relaxed));
     // Read-only stays read-only.
     let error = h
         .editor

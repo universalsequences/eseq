@@ -158,6 +158,10 @@ pub struct AudioClipRuntime {
     clipboard: Option<AudioClip>,
     /// What the clips play while the arrangement records ([`capture`]).
     capture: Option<capture::ClipCapture>,
+    /// The performer's launches and stops made so far (not a clip edit's
+    /// relaunch): a recording pass compares it with its start to tell
+    /// whether anything was launched.
+    launch_requests: u64,
 }
 
 impl Default for AudioClipRuntime {
@@ -180,6 +184,7 @@ impl Default for AudioClipRuntime {
             indexed: None,
             clipboard: None,
             capture: None,
+            launch_requests: 0,
             to_analyze: Vec::new(),
             analyzing: HashMap::new(),
             analyses: HashMap::new(),
@@ -327,6 +332,12 @@ fn gain_from_db(db: f32) -> f32 {
 }
 
 impl App {
+    /// How many clip launches and stops have been asked for (see
+    /// `launch_requests`).
+    pub(crate) fn audio_clip_launch_requests(&self) -> u64 {
+        self.audio_clips.launch_requests
+    }
+
     pub fn audio_clip_store(&self) -> &AudioClipStore {
         &self.audio_clips.store
     }
@@ -426,7 +437,7 @@ impl App {
         }
         // Deleting the playing clip stops it.
         if self.audio_clips.launches.get(&track_id).is_some_and(|launch| launch.clip == id.0) {
-            self.audio_clip_launch(track, None, ClipLaunchOptions::default())?;
+            self.launch_audio_clip(track, None, ClipLaunchOptions::default())?;
         }
         Ok(())
     }
@@ -507,10 +518,24 @@ impl App {
     }
 
     /// Launch clip `clip` on `track` (`None`: stop the track) at its
-    /// quantize boundary. The launch resolves the clip now, so later clip
-    /// edits leave it alone; its source starts decoding if it is not
-    /// resident. Returns the launch token.
+    /// quantize boundary: the performer's launch, which a recording pass
+    /// counts (see `launch_requests`). The launch resolves the clip now, so
+    /// later clip edits leave it alone; its source starts decoding if it is
+    /// not resident. Returns the launch token.
     pub fn audio_clip_launch(
+        &mut self,
+        track: usize,
+        clip: Option<AudioClipId>,
+        options: ClipLaunchOptions,
+    ) -> Result<u64, String> {
+        let token = self.launch_audio_clip(track, clip, options)?;
+        self.audio_clips.launch_requests += 1;
+        Ok(token)
+    }
+
+    /// `audio_clip_launch` without counting it as the performer's: a clip
+    /// edit's relaunch, or the stop a delete or move makes.
+    fn launch_audio_clip(
         &mut self,
         track: usize,
         clip: Option<AudioClipId>,
@@ -632,7 +657,7 @@ impl App {
         }
         for track in stop {
             let now = ClipLaunchOptions::now();
-            self.audio_clip_launch(track, None, now)?;
+            self.launch_audio_clip(track, None, now)?;
         }
         self.audio_clips.selected = Some((to_id, id));
         self.audio_clips.view_revision += 1;
@@ -714,7 +739,7 @@ impl App {
         // An edit relaunches the clip in place: it is no new launch, and
         // selects nothing (editing another track's clip keeps the Clip View).
         let selection = self.audio_clips.selected;
-        self.audio_clip_launch(track, Some(id), options)?;
+        self.launch_audio_clip(track, Some(id), options)?;
         self.audio_clips.selected = selection;
         // The stored overrides stay the original launch's.
         self.audio_clips.launch_options.insert(track_id, stored);

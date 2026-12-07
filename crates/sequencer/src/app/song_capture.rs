@@ -115,6 +115,19 @@ pub struct SongCaptureTake {
     /// Moves whenever `pushes` changes, so the provisional push lane is
     /// republished only then.
     pushes_revision: u64,
+    /// A Pattern-target recording (unified-transport spec 5): what had been
+    /// launched when the pass began. Such a pass touches the arrangement
+    /// only if the performer launched something past it; None (a Take
+    /// recording) always commits.
+    pattern_pass: Option<LaunchBaseline>,
+}
+
+/// The launches a pass had seen when it began: its own capture events and
+/// the audio clip launch requests so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaunchBaseline {
+    events: usize,
+    audio_launches: u64,
 }
 
 /// One scene push gesture as performed: absolute arrangement beats, the
@@ -333,6 +346,7 @@ impl App {
             // begins), so a take started inside one UI tick of the last
             // never matches its published revision.
             pushes_revision: self.pending_revision << 32,
+            pattern_pass: None,
         });
         // Take recording rides the same capture pass (takes spec 8.2): one
         // transport gesture, two streams, one commit. Same timeline offset.
@@ -348,6 +362,28 @@ impl App {
         // A new take is new provisional content: a capture started in the
         // same tick another ended must not show the old one's.
         self.pending_revision = self.pending_revision.wrapping_add(1);
+    }
+
+    /// Mark the open pass as a Pattern recording whose launches so far
+    /// (Play's own scene latch among them) are not the performer's: from
+    /// here, only a further launch makes it touch the arrangement.
+    pub(crate) fn mark_pattern_capture_pass(&mut self) {
+        let audio_launches = self.audio_clip_launch_requests();
+        if let Some(take) = self.song_capture_take.as_mut() {
+            take.pattern_pass = Some(LaunchBaseline { events: take.events.len(), audio_launches });
+        }
+    }
+
+    /// Whether the open pass is a Pattern recording in which nothing has
+    /// been launched: a clip, a scene, an audio clip or a scene push.
+    pub(crate) fn pattern_capture_pass_unlaunched(&self) -> bool {
+        self.song_capture_take.as_ref().is_some_and(|take| {
+            take.pattern_pass.is_some_and(|base| {
+                take.events.len() <= base.events
+                    && take.pushes.is_empty()
+                    && self.audio_clip_launch_requests() <= base.audio_launches
+            })
+        })
     }
 
     /// Discard the staging take (Cancel, spec 7.4.8). The committed song is

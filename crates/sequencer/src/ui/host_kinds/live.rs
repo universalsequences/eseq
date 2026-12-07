@@ -974,6 +974,14 @@ pub(super) fn live_value<S: KindStore>(
                 let quantize = sequencer::record_quantize::RecordQuantize::from_atomic(raw as u8);
                 Value::String(quantize.transport_label().to_string())
             }
+            f::TRANSPORT_RECORD_TARGET => Value::String(
+                if sources.state.transport.record_into_takes.load(Ordering::Relaxed) {
+                    "take"
+                } else {
+                    "pattern"
+                }
+                .to_string(),
+            ),
             f::MASTER_PEAK_L => number(shared.borrow().master_peaks.0),
             f::MASTER_PEAK_R => number(shared.borrow().master_peaks.1),
             f::MASTER_RECORDING => Value::Bool(sources.master_recording.load(Ordering::Relaxed)),

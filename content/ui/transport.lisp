@@ -1075,6 +1075,23 @@
 
 ;; ── Transport layout ──
 
+;; The Take | Pattern toggle beside Record (unified-transport spec 5):
+;; where armed tracks' notes record. Either way a recording captures the
+;; launches made during it into the arrangement.
+(def record-into-takes? () (= transport.record-target "take"))
+
+(def toggle-record-target! ()
+  (set! transport.record-target (if (record-into-takes?) "pattern" "take")))
+
+(def record-target-toggle (key width height font)
+  (subtree :key key
+    (box :debug-name key :width width :height height
+      :background "pattern-pill-bg"
+      :style transport-icon-style
+      :v-align :center
+      :on-click |x y r| (toggle-record-target!)
+      (pill-label (if (record-into-takes?) "TAKE" "PATTERN") true :font font))))
+
 ;; A label on a pill: white while on (a value or a #' binding), else gray.
 (def pill-label (text on &key (font 9))
   (label text :font-size font :color :transport-led-dim :active on 
@@ -1125,6 +1142,7 @@
         
         (rec-icon :width 3.0 :height 2.0 :active #'transport.recording
           ))
+      (record-target-toggle "transport-record-target" 6.2 1.5 11)
       (subtree :key "transport-master-record-button"
         (box :debug-name "transport-master-record-button"
           :width 4.6 :height 1.5
@@ -1614,6 +1632,7 @@
       (box :width 2.97 :on-click |x y r| (toggle! transport.recording)
         :on-right-click (lambda (event) (open-menu! record-quantize-menu event))
         (rec-icon :width 2.97 :height 2.03 :active #'transport.recording))
+      (record-target-toggle "titlebar-record-target" 5.4 1.35 10)
       ;; Back to Arrangement: lit while a manual launch overrides the
       ;; arrangement; a click hands the latched lanes back. Always laid
       ;; out, so lighting it does not move the row.

@@ -1355,6 +1355,8 @@ pub(crate) mod f {
     pub(crate) const TRANSPORT_METRONOME: FieldKey = (TRANSPORT, "metronome");
     pub(crate) const TRANSPORT_ROLL_MODE: FieldKey = (TRANSPORT, "roll-mode");
     pub(crate) const TRANSPORT_RECORD_QUANTIZE: FieldKey = (TRANSPORT, "record-quantize");
+    /// Where armed notes record: "pattern" or "take" (unified-transport spec 5).
+    pub(crate) const TRANSPORT_RECORD_TARGET: FieldKey = (TRANSPORT, "record-target");
     pub(crate) const TRANSPORT_ROLL_RATE: FieldKey = (TRANSPORT, "roll-rate");
     pub(crate) const TRANSPORT_SEQUENCE_ROLLING: FieldKey = (TRANSPORT, "sequence-rolling");
     pub(crate) const TRANSPORT_TRACK_EVENTS: FieldKey = (TRANSPORT, "track-events");
@@ -2017,6 +2019,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRANSPORT_METRONOME, ":bool", Live),
     (f::TRANSPORT_ROLL_MODE, ":bool", Live),
     (f::TRANSPORT_RECORD_QUANTIZE, ":string", Live),
+    (f::TRANSPORT_RECORD_TARGET, ":string", Live),
     (f::TRANSPORT_ROLL_RATE, ":string", Live),
     (f::TRANSPORT_SEQUENCE_ROLLING, ":bool", Live),
     // Read only when the history's revision moved (`events.rs`).

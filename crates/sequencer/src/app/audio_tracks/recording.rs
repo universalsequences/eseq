@@ -387,6 +387,11 @@ impl App {
     /// status line rather than silently skipped.
     pub(crate) fn begin_audio_takes(&mut self) {
         self.discard_audio_takes();
+        // A Pattern recording (unified-transport spec 5) overdubs patterns;
+        // it records no audio into the arrangement.
+        if self.recording_kind == Some(crate::app::song_transport::RecordingKind::Overdub) {
+            return;
+        }
         // Devices open as tracks are armed; make sure of it for a track
         // armed in the same breath as Record.
         self.sync_audio_inputs();

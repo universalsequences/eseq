@@ -1199,10 +1199,11 @@ pub struct App {
     /// The single active launch authority (docs/song-mode-spec.md 13); all
     /// transitions go through the methods in `song_transport.rs`.
     pub song_transport_mode: song_transport::SongTransportMode,
-    /// What the engaged recording writes (docs/unified-transport-spec.md 5):
-    /// stamped from the active view when recording engages, cleared at Stop.
-    /// `Capture` accompanies `ArrangementCapture`; `Overdub` rides
-    /// `SongPlayback` and routes armed notes into the looping live pattern.
+    /// Where the engaged recording writes armed notes
+    /// (docs/unified-transport-spec.md 5): stamped from the Take | Pattern
+    /// toggle when recording engages, cleared at Stop. Both ride an
+    /// `ArrangementCapture` pass for launches; `Capture` routes armed notes
+    /// into takes, `Overdub` into the looping live pattern.
     pub recording_kind: Option<song_transport::RecordingKind>,
     /// Armed state for arrangement capture at the next Play (spec 7.4/7.5;
     /// `seq-song-capture-arm`).

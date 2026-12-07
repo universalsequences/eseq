@@ -792,7 +792,12 @@ fn run_transport(
                     Some("Song playback started".to_string())
                 }
                 sequencer::app::song_transport::SongTransportMode::ArrangementCapture => {
-                    Some("Arrangement capture started".to_string())
+                    Some(match app.recording_kind {
+                        Some(sequencer::app::song_transport::RecordingKind::Overdub) => {
+                            "Recording into patterns started".to_string()
+                        }
+                        _ => "Recording takes started".to_string(),
+                    })
                 }
                 _ => None,
             })

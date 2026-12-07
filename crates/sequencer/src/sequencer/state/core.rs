@@ -217,6 +217,10 @@ pub struct TransportState {
     /// Monotonic audio-clock anchor published by the audio callback.
     pub record_clock: RecordClockAnchor,
     pub metronome_enabled: AtomicBool,
+    /// Where an armed track's recorded notes go (unified-transport spec 5,
+    /// the transport's Take | Pattern toggle): true into a take in the
+    /// arrangement, false overdubbed into the pattern that is playing.
+    pub record_into_takes: AtomicBool,
     pub record_quantize_thresh: AtomicU32,
     /// Roll mode toggle (docs/rolling-core-spec.md 3): while on, held live
     /// keys retrigger on the roll grid instead of firing immediately.

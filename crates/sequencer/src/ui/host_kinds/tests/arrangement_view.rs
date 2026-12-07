@@ -244,12 +244,30 @@ fn clip_note_dots_match_the_views_flattening() {
     assert_eq!(format!("{:?}", h.eval(flattened)), "(4 true)");
 }
 
+/// The transport's Take | Pattern toggle is saved with the project, and a
+/// project saved without it records into patterns.
+#[test]
+fn the_record_target_is_saved_with_the_project() {
+    let mut h = distro();
+    let takes = |h: &Harness| h.app.state.transport.record_into_takes.load(std::sync::atomic::Ordering::Relaxed);
+    h.eval("(eseq.transport/toggle-record-target!)");
+    h.drain();
+    assert!(takes(&h), "the toggle sets Take");
+    let Value::String(saved) = h.eval("(str (eseq.views/saved-state))") else { panic!("saved state") };
+    assert!(saved.contains("eseq.transport.record-target"), "{saved}");
+    h.eval("(set! eseq.views/opened-extras (list))");
+    h.eval("(run-hook eseq.views/restore-extras-hook)");
+    h.drain();
+    assert!(!takes(&h), "a project without it records into patterns");
+}
+
 /// A capture in flight draws from `song.pending-*`: the recorded take and
 /// the captured launches, inert (no id), until the capture ends.
 #[test]
 fn a_capture_in_flight_draws_provisional_items() {
     let mut h = distro();
     h.app.set_arrangement_view_visible(true);
+    h.app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
     h.app.song_transport_play(true).expect("capture starts");
     let now = Instant::now();
     h.app.state.transport.record_clock.publish(0.0, now);

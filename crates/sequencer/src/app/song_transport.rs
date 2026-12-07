@@ -45,10 +45,11 @@ impl SongTransportMode {
     }
 }
 
-/// What an engaged recording writes (docs/unified-transport-spec.md 5):
-/// stamped once when recording engages from the view under the performer —
-/// arrangement view records a take, the session/Seq view overdubs into the
-/// looping pattern clips. Switching views mid-recording never reroutes notes.
+/// Where an engaged recording writes armed tracks' notes
+/// (docs/unified-transport-spec.md 5): stamped once when recording engages,
+/// from the transport's Take | Pattern toggle — a take in the arrangement,
+/// or an overdub into the pattern that is playing. Either way the pass
+/// captures launches. Flipping the toggle mid-recording never reroutes notes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordingKind {
     Capture,
@@ -63,6 +64,41 @@ impl App {
         if mode == SongTransportMode::Stopped {
             self.recording_kind = None;
         }
+    }
+
+    /// The kind a recording engaged now takes: the Take | Pattern toggle.
+    pub fn record_target_kind(&self) -> RecordingKind {
+        if self.state.transport.record_into_takes.load(std::sync::atomic::Ordering::Relaxed) {
+            RecordingKind::Capture
+        } else {
+            RecordingKind::Overdub
+        }
+    }
+
+    /// Open the capture pass a recording rides (spec 5): stamp the kind
+    /// first, so a Pattern pass opens no audio takes, then the take, then
+    /// arrangement capture.
+    fn begin_recording_pass(&mut self, timeline_start_beat: f64) -> RecordingKind {
+        let kind = self.record_target_kind();
+        self.recording_kind = Some(kind);
+        self.begin_song_capture_take(timeline_start_beat);
+        self.set_song_transport_mode(SongTransportMode::ArrangementCapture);
+        kind
+    }
+
+    /// End a Pattern pass that launched nothing without touching the
+    /// arrangement: its take is dropped and the transport is back to plain
+    /// song playback, overdub lanes still latched, as if it had never
+    /// captured. False when the pass has something to commit.
+    fn drop_unlaunched_pattern_pass(&mut self) -> bool {
+        if self.song_transport_mode != SongTransportMode::ArrangementCapture
+            || !self.pattern_capture_pass_unlaunched()
+        {
+            return false;
+        }
+        self.discard_song_capture_take();
+        self.set_song_transport_mode(SongTransportMode::SongPlayback);
+        true
     }
 
     /// Whether the transport is playing from the state machine's viewpoint:
@@ -95,8 +131,9 @@ impl App {
     }
 
     /// Recording engaged while the song is ALREADY playing: promote
-    /// `SongPlayback` into `ArrangementCapture` so armed note input records
-    /// into takes (takes spec 8) and commits with the splice at Stop.
+    /// `SongPlayback` into `ArrangementCapture` so launches are captured and
+    /// armed note input records where the Take | Pattern toggle says (takes
+    /// spec 8 for a take), committing with the splice at Stop.
     ///
     /// Without this, record-arm-then-record during song playback left the
     /// mode at `SongPlayback`, `take_recording_active()` read false, and the
@@ -112,9 +149,11 @@ impl App {
         {
             return false;
         }
-        self.begin_song_capture_take(self.active_song_start_beat.unwrap_or(0.0));
-        self.set_song_transport_mode(SongTransportMode::ArrangementCapture);
-        self.recording_kind = Some(RecordingKind::Capture);
+        if self.begin_recording_pass(self.active_song_start_beat.unwrap_or(0.0))
+            == RecordingKind::Overdub
+        {
+            self.mark_pattern_capture_pass();
+        }
         true
     }
 
@@ -132,22 +171,19 @@ impl App {
     ///   current record beat and playback continues on the arrangement it
     ///   just became.
     ///
-    /// View-keyed exactly like the note path: the Seq view means loop
-    /// overdub, not arrangement capture.
+    /// Whatever the Take | Pattern toggle says: both capture launches.
     pub fn set_song_record_engaged(&mut self, engaged: bool) -> Result<Option<String>, String> {
         match (engaged, self.song_transport_mode) {
-            (true, SongTransportMode::SongPlayback) => {
-                if !self.arrangement_view_visible {
-                    if self.recording_kind.is_none() && self.state.is_playing() {
-                        self.recording_kind = Some(RecordingKind::Overdub);
-                    }
-                    return Ok(None);
-                }
-                Ok(self
-                    .promote_song_playback_to_capture()
-                    .then(|| "Arrangement capture punched in".to_string()))
-            }
+            (true, SongTransportMode::SongPlayback) => Ok(self
+                .promote_song_playback_to_capture()
+                .then(|| "Recording punched in".to_string())),
             (false, SongTransportMode::ArrangementCapture) => self.song_capture_punch_out(),
+            // A Pattern pass a loop wrap dropped leaves the overdub stamped;
+            // record off ends it, so record on again opens a fresh pass.
+            (false, SongTransportMode::SongPlayback) => {
+                self.recording_kind = None;
+                Ok(None)
+            }
             // Stopped, or already in the requested state: the record button
             // is just an arm flag and Play decides the mode.
             _ => Ok(None),
@@ -160,6 +196,10 @@ impl App {
     /// teardown; the ordering rules it documents apply here identically.
     pub fn song_capture_punch_out(&mut self) -> Result<Option<String>, String> {
         if self.song_transport_mode != SongTransportMode::ArrangementCapture {
+            return Ok(None);
+        }
+        if self.drop_unlaunched_pattern_pass() {
+            self.recording_kind = None;
             return Ok(None);
         }
         // Same authority as the stop boundary: the latency-compensated
@@ -189,18 +229,16 @@ impl App {
         result
     }
 
-    /// Stamp the recording kind from the view under the performer at the
-    /// first armed note of a recording engaged mid-playback
-    /// (unified-transport spec 5): the arrangement view promotes into
-    /// arrangement capture; the session/Seq view stamps loop overdub. A
-    /// recording that already stamped its kind is never re-routed.
+    /// Stamp the recording kind at the first armed note of a recording
+    /// engaged mid-playback (unified-transport spec 5): song playback
+    /// promotes into a recording pass on the Take | Pattern toggle; a
+    /// transport playing outside the state machine overdubs. A recording
+    /// that already stamped its kind is never re-routed.
     pub fn stamp_recording_kind_for_note(&mut self) {
         if self.recording_kind.is_some() {
             return;
         }
-        if self.arrangement_view_visible {
-            self.promote_song_playback_to_capture();
-        } else if self.state.is_playing() {
+        if !self.promote_song_playback_to_capture() && self.state.is_playing() {
             self.recording_kind = Some(RecordingKind::Overdub);
         }
     }
@@ -364,15 +402,16 @@ impl App {
     /// Play (docs/unified-transport-spec.md 4.1): the arrangement is the only
     /// transport — playback always starts from the arrangement cursor,
     /// open-ended. `record` is the transport record signal at Play time
-    /// (pattern/note record toggle or `seq-song-capture-arm`); the active
-    /// view picks what it records (spec 5): arrangement view → arrangement
-    /// capture, session view → loop overdub. Returns the entered mode.
+    /// (pattern/note record toggle or `seq-song-capture-arm`): recording
+    /// always captures launches, and the Take | Pattern toggle picks where
+    /// armed notes go (spec 5), whatever view is showing. Returns the
+    /// entered mode.
     pub fn song_transport_play(&mut self, record: bool) -> Result<SongTransportMode, String> {
         if self.transport_engaged() {
             return Err("Transport is already playing".to_string());
         }
         let start_beat = self.arrangement_cursor_beat;
-        if record && self.arrangement_view_visible {
+        if record {
             // Arrangement capture: recording always runs ON TOP of song
             // playback (takes spec 9.3, empty-arrangement spec 6) — the
             // arrangement always exists, so there is no bootstrap mode. The
@@ -383,25 +422,25 @@ impl App {
             // point while recording — grooving past it extends the
             // arrangement rather than cutting the take off.
             self.prepare_song_playback_at(start_beat)?;
-            self.begin_song_capture_take(
+            let kind = self.begin_recording_pass(
                 self.active_song_start_beat
                     .expect("song start records its normalized beat"),
             );
-            self.set_song_transport_mode(SongTransportMode::ArrangementCapture);
-            self.recording_kind = Some(RecordingKind::Capture);
             // Auto-latch AFTER the take opens (so the launch is captured as
             // the pass's initial state, spec 4.1) but BEFORE the transport
             // starts — the scheduler fills its first lookahead window the
             // moment the transport flips, and a latch applied after that
             // misses every step-1 event on the first pass.
             self.auto_latch_selected_scene_on_silent_start();
+            // A Pattern pass counts the performer's launches from here: the
+            // latch just made is Play's, not theirs.
+            if kind == RecordingKind::Overdub {
+                self.mark_pattern_capture_pass();
+            }
             self.state.start_playback();
             return Ok(SongTransportMode::ArrangementCapture);
         }
         self.prepare_song_playback_at(start_beat)?;
-        if record {
-            self.recording_kind = Some(RecordingKind::Overdub);
-        }
         // Same ordering rule as the capture branch: latch first, then start.
         self.auto_latch_selected_scene_on_silent_start();
         self.state.start_playback();
@@ -600,7 +639,13 @@ impl App {
                 let state = Arc::clone(&self.state);
                 state.coalesce_publishes(|| self.song_playback_stop())
             }
-            SongTransportMode::ArrangementCapture => self.arrangement_capture_stop(),
+            SongTransportMode::ArrangementCapture => {
+                if self.drop_unlaunched_pattern_pass() {
+                    let state = Arc::clone(&self.state);
+                    return state.coalesce_publishes(|| self.song_playback_stop());
+                }
+                self.arrangement_capture_stop()
+            }
         }
     }
 
@@ -799,7 +844,12 @@ impl App {
         // Song-loop wrap while recording (takes spec 12): recording across
         // the wrap is disallowed — punch-out is forced at `end_beat` and
         // the pass commits what exists.
-        if notice.wrapped && self.song_transport_mode == SongTransportMode::ArrangementCapture {
+        // A Pattern pass that launched nothing has nothing to punch out:
+        // it drops its take and keeps overdubbing across the wrap.
+        if notice.wrapped
+            && self.song_transport_mode == SongTransportMode::ArrangementCapture
+            && !self.drop_unlaunched_pattern_pass()
+        {
             self.song_transport_stop()?;
             return Ok(());
         }
@@ -1173,22 +1223,77 @@ mod tests {
     }
 
     #[test]
-    fn record_in_session_view_stamps_loop_overdub() {
-        // Unified-transport spec 5: the session view records loop overdub —
-        // song playback mode, no staging take, no song-edit lock; armed
-        // notes fall through to the live-pattern write.
+    fn a_pattern_recording_overdubs_notes_and_captures_launches() {
+        // Unified-transport spec 5: with the toggle on Pattern (the
+        // default), in any view, a recording rides a capture pass for its
+        // launches while armed notes overdub the playing pattern rather
+        // than taking.
         let mut app = app_with_song();
+        let song_before = app.state.committed_song();
         let mode = app.song_transport_play(true).expect("play succeeds");
-        assert_eq!(mode, SongTransportMode::SongPlayback);
+        assert_eq!(mode, SongTransportMode::ArrangementCapture);
         assert_eq!(app.recording_kind, Some(RecordingKind::Overdub));
-        assert!(!app.take_recording_active());
-        assert!(!app.song_edits_locked());
-        assert!(app.song_capture_take.is_none());
+        assert!(!app.take_recording_active(), "notes overdub, not take");
+        assert!(app.song_capture_take.is_some(), "launches are captured");
+        // Nothing launched: the stop is a plain overdub stop.
+        app.state.set_scheduler_rendered_beats(8.0);
         app.song_transport_stop().expect("stop succeeds");
+        assert_eq!(app.song_transport_mode, SongTransportMode::Stopped);
+        assert!(app.song_capture_take.is_none());
+        assert_eq!(app.state.committed_song(), song_before, "the arrangement is untouched");
         assert_eq!(
             app.recording_kind, None,
             "the recording kind is transport-scoped"
         );
+        app.state.set_scheduler_rendered_beats(0.0);
+    }
+
+    #[test]
+    fn a_pattern_recording_that_launches_writes_its_launches_into_the_arrangement() {
+        let mut app = app_with_song();
+        let depth = app.history.undo_len();
+        app.state.set_scheduler_rendered_beats(0.0);
+        app.song_transport_play(true).expect("recording starts");
+        app.state.set_scheduler_rendered_beats(6.0);
+        app.apply_manual_pattern_launch(&PatternLaunchTarget::Scene { scene: 2 })
+            .expect("captured launch");
+        app.state.set_scheduler_rendered_beats(10.0);
+        app.song_transport_stop().expect("stop commits the splice");
+        let song = committed(&app);
+        assert_eq!(
+            song.rows.iter().map(|row| (row.start_beat, row.scene)).collect::<Vec<_>>(),
+            vec![(0.0, Some(0)), (4.0, Some(1)), (6.0, Some(2))],
+            "the launch at beat 6 is spliced in"
+        );
+        assert_eq!(app.history.undo_len(), depth + 1, "one commit, one entry");
+        app.state.set_scheduler_rendered_beats(0.0);
+    }
+
+    #[test]
+    fn plays_own_scene_latch_is_not_a_launch_of_a_pattern_recording() {
+        // An empty arrangement: Play latches the current scene inside the
+        // pass. That latch is Play's, so a Pattern recording with no launch
+        // of the performer's still leaves the arrangement empty.
+        let mut app = test_app();
+        app.arr_clear().expect("an empty arrangement");
+        app.state.set_scheduler_rendered_beats(0.0);
+        app.song_transport_play(true).expect("recording starts");
+        assert_ne!(app.state.song_manual_latch_mask(), 0, "Play latched the scene");
+        app.state.set_scheduler_rendered_beats(8.0);
+        app.song_transport_stop().expect("stop succeeds");
+        // (Play itself gives an empty arrangement one silent row.)
+        assert!(
+            app.state
+                .committed_song()
+                .is_none_or(|song| song.rows.iter().all(|row| row.scene.is_none())),
+            "nothing was launched, so no scene was recorded"
+        );
+        assert_ne!(
+            app.state.song_manual_latch_mask(),
+            0,
+            "the latch survives the stop, as after any overdub"
+        );
+        app.state.set_scheduler_rendered_beats(0.0);
     }
 
     #[test]
@@ -1591,21 +1696,25 @@ mod tests {
         app.song_transport_stop().expect("stop succeeds");
     }
 
-    /// View-keyed like the note path: in the Seq view the record button means
-    /// loop overdub, not arrangement capture.
+    /// The view does not matter: record engaged mid-playback in the Seq view
+    /// punches in, overdubbing notes (the Pattern toggle) and capturing
+    /// launches; punched out with nothing launched, the arrangement is as
+    /// it was.
     #[test]
-    fn record_engaged_in_the_seq_view_never_punches_into_capture() {
+    fn record_engaged_in_the_seq_view_punches_in_a_pattern_recording() {
         let mut app = app_with_song();
+        let song_before = app.state.committed_song();
         assert!(!app.arrangement_view_visible, "the Seq tab");
         app.song_transport_play(false).expect("song playback starts");
         app.set_song_record_engaged(true).expect("record engages");
-        assert_eq!(
-            app.song_transport_mode,
-            SongTransportMode::SongPlayback,
-            "the Seq view records into the loop, not over the arrangement"
-        );
-        assert!(app.song_capture_take.is_none());
+        assert_eq!(app.song_transport_mode, SongTransportMode::ArrangementCapture);
+        assert!(app.song_capture_take.is_some());
         assert_eq!(app.recording_kind, Some(RecordingKind::Overdub));
+        app.set_song_record_engaged(false).expect("record disengages");
+        assert_eq!(app.song_transport_mode, SongTransportMode::SongPlayback, "still playing");
+        assert!(app.song_capture_take.is_none());
+        assert_eq!(app.recording_kind, None);
+        assert_eq!(app.state.committed_song(), song_before);
         app.song_transport_stop().expect("stop succeeds");
     }
 
@@ -1623,7 +1732,8 @@ mod tests {
     #[test]
     fn play_with_arrangement_and_record_enters_capture_on_top_of_playback() {
         let mut app = app_with_song();
-        app.set_arrangement_view_visible(true);
+        // The Take toggle, in the Seq view: the view no longer matters.
+        record_into_takes(&app);
         let song_before = app.state.committed_song();
         let mode = app.song_transport_play(true).expect("capture starts");
         assert_eq!(mode, SongTransportMode::ArrangementCapture);
@@ -1674,6 +1784,7 @@ mod tests {
         // playing must record into a take, not into the scene's looping
         // pattern — so the note path promotes the mode first.
         let mut app = app_with_song();
+        record_into_takes(&app);
         app.song_transport_play(false).expect("song playback");
         assert!(!app.take_recording_active());
         assert!(app.promote_song_playback_to_capture(), "promotion happens");
@@ -1699,38 +1810,61 @@ mod tests {
     }
 
     #[test]
-    fn overdub_recording_never_promotes_into_capture() {
-        // The kind is stamped for the whole recording (unified-transport
-        // spec 5): an overdub engaged in the session view never reroutes
-        // into a take, even via the promotion path.
+    fn record_off_then_on_reopens_a_pattern_pass() {
+        // A pass a loop wrap dropped leaves the overdub stamped in plain
+        // song playback; record off ends it so record on captures again.
         let mut app = app_with_song();
-        app.song_transport_play(true).expect("overdub playback");
+        app.song_transport_play(true).expect("pattern recording");
+        assert!(app.drop_unlaunched_pattern_pass(), "what a wrap does");
         assert_eq!(app.recording_kind, Some(RecordingKind::Overdub));
+        assert!(app.song_capture_take.is_none());
+        app.set_song_record_engaged(false).expect("record off");
+        assert_eq!(app.recording_kind, None);
+        app.set_song_record_engaged(true).expect("record on");
+        assert_eq!(app.song_transport_mode, SongTransportMode::ArrangementCapture);
+        assert!(app.song_capture_take.is_some(), "a fresh pass captures launches");
+        app.song_transport_stop().unwrap();
+    }
+
+    #[test]
+    fn a_pattern_recording_never_reroutes_into_takes() {
+        // The kind is stamped for the whole recording (unified-transport
+        // spec 5): flipping the toggle to Take mid-recording neither
+        // re-promotes nor sends notes into a take.
+        let mut app = app_with_song();
+        app.song_transport_play(true).expect("pattern recording");
+        assert_eq!(app.recording_kind, Some(RecordingKind::Overdub));
+        record_into_takes(&app);
         assert!(!app.promote_song_playback_to_capture());
-        assert_eq!(app.song_transport_mode, SongTransportMode::SongPlayback);
+        app.stamp_recording_kind_for_note();
+        assert_eq!(app.recording_kind, Some(RecordingKind::Overdub));
         assert!(!app.take_recording_active());
         app.song_transport_stop().unwrap();
     }
 
     #[test]
-    fn note_stamp_routes_by_the_active_view() {
-        // stamp_recording_kind_for_note (unified-transport spec 5): the view
-        // under the performer at the first armed note picks the kind.
+    fn note_stamp_routes_by_the_record_target() {
+        // stamp_recording_kind_for_note (unified-transport spec 5): the
+        // Take | Pattern toggle at the first armed note picks the kind,
+        // whatever the view; both capture launches.
         let mut app = app_with_song();
+        record_into_takes(&app);
         app.song_transport_play(false).expect("song playback");
-        app.set_arrangement_view_visible(true);
         app.stamp_recording_kind_for_note();
         assert_eq!(app.recording_kind, Some(RecordingKind::Capture));
         assert_eq!(app.song_transport_mode, SongTransportMode::ArrangementCapture);
+        assert!(app.take_recording_active());
         app.state.set_scheduler_rendered_beats(8.0);
         app.song_transport_stop().expect("capture stop-commits");
         app.state.set_scheduler_rendered_beats(0.0);
 
         let mut app = app_with_song();
+        app.set_arrangement_view_visible(true);
         app.song_transport_play(false).expect("song playback");
         app.stamp_recording_kind_for_note();
         assert_eq!(app.recording_kind, Some(RecordingKind::Overdub));
-        assert_eq!(app.song_transport_mode, SongTransportMode::SongPlayback);
+        assert_eq!(app.song_transport_mode, SongTransportMode::ArrangementCapture);
+        assert!(!app.take_recording_active());
         app.song_transport_stop().unwrap();
     }
 
@@ -2430,10 +2564,16 @@ mod tests {
         app.song_transport_stop().unwrap();
     }
 
+    /// The transport's Take | Pattern toggle set to Take.
+    fn record_into_takes(app: &App) {
+        app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Start arrangement capture on an app whose rendered-beat clock is 0.
     fn start_capture(app: &mut App) {
         app.state.set_scheduler_rendered_beats(0.0);
         app.set_arrangement_view_visible(true);
+        record_into_takes(app);
         let mode = app.song_transport_play(true).expect("capture starts");
         assert_eq!(mode, SongTransportMode::ArrangementCapture);
     }

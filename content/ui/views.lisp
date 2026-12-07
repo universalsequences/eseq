@@ -1522,6 +1522,12 @@
     ;; package must not reset what it holds.
     (when (extra-value key) (restore (extra-value key)))))
 
+;; The transport's Take | Pattern toggle; a project without it records
+;; into patterns.
+(def-saved-state "eseq.transport.record-target"
+  (lambda () transport.record-target)
+  (lambda (target) (set! transport.record-target (if (= target "take") "take" "pattern"))))
+
 ;; The mixer strips' clip area height the project set by dragging their
 ;; divider (eseq.mixer); nil: the customize knob's.
 (def-saved-state "eseq.mixer.clip-area-height"

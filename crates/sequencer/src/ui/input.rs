@@ -2194,10 +2194,10 @@ fn live_note_off(
                 state.transport.record_quantize.load(Ordering::Relaxed) as u8,
             );
             // Recording engaged mid-playback: stamp the recording
-            // kind from the active view (unified-transport spec 5) —
-            // arrangement view promotes into arrangement capture so
-            // this performance records as a take; the session view
-            // stamps loop overdub into the looping live pattern.
+            // kind from the Take | Pattern toggle (unified-transport
+            // spec 5) — song playback promotes into a recording pass
+            // that captures launches, and armed notes go into a take
+            // or overdub the looping live pattern.
             if !note.targets.is_empty() {
                 app.stamp_recording_kind_for_note();
             }

@@ -3,6 +3,7 @@ use crate::*;
 pub(super) const COMMANDS: &[&str] = &[
     "set-live-bpm",
     "set-record-quantize",
+    "set-record-target",
     "set-metronome",
     "set-roll-mode",
     "set-scroll-inertia",
@@ -91,6 +92,21 @@ pub(super) fn handle(
                 .record_quantize
                 .store(quantize as u32, Ordering::Release);
             // The next tick pushes `transport.record-quantize`.
+            editor.mark_needs_redraw();
+        }
+        "set-record-target" => {
+            let into_takes = match payload {
+                Value::String(target) if target == "take" => true,
+                Value::String(target) if target == "pattern" => false,
+                _ => {
+                    editor.handle_host_event(HostEvent::Error(
+                        "set-record-target expects \"pattern\" or \"take\"".to_string(),
+                    ));
+                    return;
+                }
+            };
+            state.transport.record_into_takes.store(into_takes, Ordering::Release);
+            // The next tick pushes `transport.record-target`.
             editor.mark_needs_redraw();
         }
         "set-scroll-inertia" => {

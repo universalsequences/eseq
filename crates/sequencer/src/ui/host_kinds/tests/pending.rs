@@ -23,6 +23,8 @@ impl Harness {
     /// record clock at beat 0; returns the anchor instant.
     fn start_capture(&mut self) -> Instant {
         self.app.set_arrangement_view_visible(true);
+        // The Take | Pattern toggle on Take: notes record into takes.
+        self.app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
         self.app.song_transport_play(true).expect("capture starts");
         assert!(self.app.pending_capture_active());
         let now = Instant::now();

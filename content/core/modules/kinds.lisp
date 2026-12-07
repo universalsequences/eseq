@@ -142,6 +142,7 @@
 (def set-transport-metronome (tr v) (host-command "set-metronome" v))
 (def set-transport-roll-mode (tr v) (host-command "set-roll-mode" v))
 (def set-transport-record-quantize (tr v) (host-command "set-record-quantize" v))
+(def set-transport-record-target (tr v) (host-command "set-record-target" v))
 (def set-transport-launch-quantize (tr v) (host-command "set-scene-launch-quantize" v))
 (def set-master-recording (m v) (seq-set-master-recording v))
 ;; Track settings (the track panel): absolute, addressed by the track's stable
@@ -1549,6 +1550,8 @@
          (roll-mode       :bool   :set set-transport-roll-mode)
          (record-quantize :string :set set-transport-record-quantize
                           :doc "Live-record quantization: off, 1/16, …, 1 bar")
+         (record-target   :string :set set-transport-record-target
+                          :doc "Where armed notes record: pattern (overdub the playing pattern) or take (a take in the arrangement); either way recording captures launches")
          (roll-rate       :string :set set-transport-roll-rate :doc "One of roll-rate-options")
          (sequence-rolling :bool  :doc "A sequence roll is held")
          (track-events    (list-of (list-of :number))

@@ -1371,6 +1371,7 @@ mod tests {
         let mut app = two_track_app();
         app.arr_clear().expect("start from an empty arrangement");
         app.set_arrangement_view_visible(true);
+        app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
 
         let clock_zero = Instant::now();
         app.state.transport.record_clock.publish(0.0, clock_zero);
@@ -1544,9 +1545,12 @@ mod tests {
 
 impl App {
     /// Whether take recording is currently retargeting armed-track notes.
+    /// A Pattern recording rides the capture pass for its launches, but
+    /// overdubs notes rather than taking them.
     pub fn take_recording_active(&self) -> bool {
         self.take_recording.is_some()
             && self.song_transport_mode == SongTransportMode::ArrangementCapture
+            && self.recording_kind != Some(super::song_transport::RecordingKind::Overdub)
     }
 
     /// Capture a rack macro without editing the source pattern or sound.

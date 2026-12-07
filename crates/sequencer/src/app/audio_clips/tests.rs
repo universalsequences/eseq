@@ -250,6 +250,28 @@ fn a_launch_publishes_to_the_tracks_player_once_its_source_decodes() {
     assert!(app.state.audio_player_slots().board.find(track, &plate()).is_none());
 }
 
+/// A recording pass counts the performer's launches: a launch and a stop
+/// count; a playing clip's edit relaunch, a delete's stop and a launch that
+/// fails do not.
+#[test]
+fn only_the_performers_launches_count() {
+    let (mut rig, track) = audio_rig();
+    let app = rig.app();
+    let clip = app.audio_clip_create(track, &plate(), "Plate", None, None).unwrap();
+    let count = |app: &crate::app::App| app.audio_clip_launch_requests();
+    app.audio_clip_launch(track, Some(clip), super::ClipLaunchOptions::now()).unwrap();
+    assert_eq!(count(app), 1);
+    app.audio_clip_edit(track, clip, |c| c.gain_db = -6.0).unwrap();
+    app.audio_clip_refresh_playing(track, clip).unwrap();
+    assert_eq!(count(app), 1, "an edit's relaunch is no launch");
+    assert!(app.audio_clip_launch(track, Some(crate::sequencer::AudioClipId(999)), Default::default()).is_err());
+    assert_eq!(count(app), 1, "a failed launch is none");
+    app.audio_clip_delete(track, clip).unwrap();
+    assert_eq!(count(app), 1, "a delete's stop is none");
+    app.audio_clip_launch(track, None, super::ClipLaunchOptions::now()).unwrap();
+    assert_eq!(count(app), 2, "the performer's stop counts");
+}
+
 #[test]
 fn launching_a_missing_clip_or_on_a_note_track_is_an_error_that_settles() {
     let (mut rig, track) = audio_rig();

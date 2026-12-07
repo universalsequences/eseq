@@ -183,7 +183,7 @@ pub(crate) fn clear_scene_cell_command(app: &mut app::App, payload: Value) -> Re
         }
         // A capture records launches, and has no "this lane stops" event.
         if app.pending_capture_active() {
-            return Err("Clip stop is unavailable while an arrangement capture records".to_string());
+            return Err("Clip stop is unavailable while recording launches".to_string());
         }
         quantize = payload_launch_quantize(&payload, app.state.is_playing())?;
     }
