@@ -32,6 +32,13 @@ const CLIP_LEVEL: f32 = 0.995;
 /// preventing near-silent noise floor ticks from leaving a sliver at -60 dB.
 const PEAK_HOLD_MIN_LEVEL: f32 = 0.025;
 
+/// Sparse Ableton-style dB labels (0 / 24 / 48) when the meter is shrunk compact.
+const TINY_LABELS: [(f32, &str); 3] = [
+    (0.0, "0"),
+    (-24.0, "24"),
+    (-48.0, "48"),
+];
+
 /// Compact dB labels (every 12 dB) when the meter is short.
 const COMPACT_LABELS: [(f32, &str); 6] = [
     (0.0, "0"),
@@ -558,10 +565,15 @@ Example: (mixer-meter :value #'t.volume :level-l #'t.peak-l :level-r #'t.peak-r 
             viewport,
         ));
 
-        // 2. Left 6 dB tick marks with alternating major/minor brightness.
+        // 2. Left 6 dB tick marks with alternating major/minor brightness
+        // (major 12 dB ticks only when compact so ticks never crowd into a blur).
         if has_handle {
+            let major_only = node.rect.height < 3.2;
             let tick_col = (outer_trough.col - tick_gap - tick_w).max(node.rect.col);
             for (db, is_major) in TICKS_DB {
+                if major_only && !is_major {
+                    continue;
+                }
                 let tick_y = scale_top + db_to_pos(db) * scale_h - tick_h * 0.5;
                 prims.push(GpuPrimitive::Rect(GpuRectPrimitive {
                     rect: Rect {
@@ -656,7 +668,13 @@ Example: (mixer-meter :value #'t.volume :level-l #'t.peak-l :level-r #'t.peak-r 
             let tip_y = scale_top + fader_to_pos(value) * scale_h;
             let tri_gap = px_w(2.5);
             let tri_w = px_w(22.4).min((handle_zone_w - tri_gap).max(0.2));
-            let tri_half_h = px_h(12.4);
+            let tri_half_h = if node.rect.height < 3.5 {
+                px_h(12.4)
+                    .min(inner_trough.height * 0.18)
+                    .max(px_h(6.0))
+            } else {
+                px_h(12.4)
+            };
             let tip_x = (outer_trough.col - tri_gap).max(node.rect.col + tri_w);
             let base_x = (tip_x - tri_w).max(node.rect.col);
             push_aa_triangle(
@@ -672,12 +690,17 @@ Example: (mixer-meter :value #'t.volume :level-l #'t.peak-l :level-r #'t.peak-r 
             );
         }
 
-        // 8. Right-side dB scale labels (6 dB steps when tall, 12 dB steps when compact).
+        // 8. Right-side dB scale labels (6 dB when tall, 12 dB when compact,
+        // 0/24/48 when tiny, omitted when ultra-short).
         let label_col = outer_trough.col + outer_trough.width + label_gap;
         let labels: &[(f32, &str)] = if tall_scale {
             &TALL_LABELS
-        } else {
+        } else if node.rect.height >= 3.8 {
             &COMPACT_LABELS
+        } else if node.rect.height >= 1.7 {
+            &TINY_LABELS
+        } else {
+            &[]
         };
         for &(db, text) in labels {
             prims.push(GpuPrimitive::ProportionalText(
@@ -952,5 +975,35 @@ mod tests {
             .expect("measured size");
         assert!((size.width - 5.10).abs() < 0.001);
         assert!((size.height - 18.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn tiny_meter_renders_sparse_ableton_db_labels_and_hides_when_ultra_short() {
+        let mut props = HashMap::new();
+        props.insert("value".to_string(), Value::Number(60.0 / 66.0));
+        props.insert("level-l".to_string(), Value::Number(0.5));
+        props.insert("level-r".to_string(), Value::Number(0.5));
+
+        let labels_at = |height: f32| -> Vec<String> {
+            let rect = Rect {
+                row: 10.0,
+                col: 3.0,
+                width: 4.95,
+                height,
+            };
+            let node = test_node(rect, props.clone());
+            MIXER_METER_WIDGET
+                .build_primitives("mixer-meter", &node, test_viewport(0.0))
+                .into_iter()
+                .filter_map(|p| match p {
+                    GpuPrimitive::ProportionalText(t) => Some(t.text),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert_eq!(labels_at(2.4), vec!["0", "24", "48"]);
+        assert!(labels_at(1.2).is_empty());
+        assert_eq!(labels_at(4.5), vec!["0", "12", "24", "36", "48", "60"]);
     }
 }

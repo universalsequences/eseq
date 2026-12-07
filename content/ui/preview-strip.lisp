@@ -74,7 +74,7 @@
 (def preview-strip (p prefix bg empty on-toggle &key (span nil))
   (if p.buffer
     (box :key (str prefix "preview-strip") :width :fill :height 2.5
-      :background-color bg :corner-radius 8 :padding 0.03
+      :background-color :bg :corner-radius 16 :padding 0.03
       (h-stack :width :fill :gap 0.35 :align :baseline
         (box :key (str prefix "preview-headphone") :width 2.3 :height 2.5 :align :center
           :on-click |x y r| (on-toggle)

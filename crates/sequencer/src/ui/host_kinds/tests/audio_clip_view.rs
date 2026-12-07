@@ -396,8 +396,9 @@ fn audio_clip_slots_launch_in_place_and_move_by_drag() {
     assert_eq!(rows(&h, u), vec![(ids[1], None)]);
 }
 
-/// Dragging the strips' sends divider resizes every strip's clip area at
-/// once, and the project keeps the height.
+/// Dragging the strips' internal separator reallocates height between the
+/// clips+sends region above and the meter section below without resizing the
+/// outer *mixer* tile, and the project saves the meter-section height.
 #[test]
 fn dragging_the_mixer_divider_resizes_the_clip_area_and_saves_it() {
     let mut h = distro();
@@ -405,8 +406,9 @@ fn dragging_the_mixer_divider_resizes_the_clip_area_and_saves_it() {
     h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
     h.sync();
     h.show_all();
-    let height = |h: &mut Harness| num(h.eval("(eseq.seq-core-state/effective-clip-area-height)"));
-    let before = height(&mut h);
+    let saved_meter = |h: &mut Harness| num(h.eval("(eseq.seq-core-state/effective-meter-section-height)"));
+    let live_meter = |h: &mut Harness| num(h.eval("(eseq.mixer/meter-section-height)"));
+    let before = saved_meter(&mut h);
     let mut keyed = Vec::new();
     widgets_with_prop(&h.buffer_tree("*mixer*").0, "key", &mut keyed);
     let split = keyed
@@ -417,37 +419,41 @@ fn dragging_the_mixer_divider_resizes_the_clip_area_and_saves_it() {
     let drag = split.get("on-drag").cloned().expect("on-drag");
     let up = split.get("on-mouse-up").cloned().expect("on-mouse-up");
     let at = |h: &mut Harness, row: f64| h.eval(&format!("(dict :row {row} :col 3)"));
-    let strips = |h: &mut Harness| num(h.eval("(eseq.mixer/clip-area-height)"));
     let e = at(&mut h, 10.0);
     h.editor.runtime_mut().invoke(down, vec![e]).expect("down");
-    // One gesture, several moves: the strips follow each, while the tile
-    // (and the project) keep the old height until the release, so no
-    // relayout ends the drag.
-    for (row, more) in [(11.1, 1.0), (13.2, 3.0), (12.4, 2.5)] {
+    // Dragging DOWN shrinks the meter section (giving more room to clips above);
+    // dragging UP grows it. Project state commits on release.
+    for (row, expected_delta) in [(11.5, -1.5), (12.8, -2.8), (9.0, 1.0)] {
         let e = at(&mut h, row);
         h.editor.runtime_mut().invoke(drag.clone(), vec![e]).expect("drag");
         h.sync();
         h.show_all();
-        assert_eq!(strips(&mut h), before + more, "{row}: half-cell steps");
-        assert_eq!(height(&mut h), before, "the tile waits for the release");
+        assert!(
+            (live_meter(&mut h) - (before + expected_delta)).abs() < 0.05,
+            "{row}: live meter={}, expected={}",
+            live_meter(&mut h),
+            before + expected_delta
+        );
+        assert_eq!(saved_meter(&mut h), before, "project state waits for release");
     }
-    let e = at(&mut h, 12.4);
+    let e = at(&mut h, 9.0);
     h.editor.runtime_mut().invoke(up, vec![e]).expect("up");
-    assert_eq!(height(&mut h), before + 2.5, "the release keeps the last height");
-    assert_eq!(strips(&mut h), before + 2.5);
+    assert!((saved_meter(&mut h) - (before + 1.0)).abs() < 0.05, "release keeps the last meter height");
+    assert!((live_meter(&mut h) - (before + 1.0)).abs() < 0.05);
     // Saved with the project, and a project without it goes back to the knob.
     let saved = h.eval("(str (eseq.views/saved-state))");
     let Value::String(saved) = saved else { panic!("saved state") };
-    assert!(saved.contains("eseq.mixer.clip-area-height"), "{saved}");
+    assert!(saved.contains("eseq.mixer.meter-height"), "{saved}");
     h.eval("(run-hook eseq.views/restore-extras-hook)");
     h.eval("(set! eseq.views/opened-extras (list))");
     h.eval("(run-hook eseq.views/restore-extras-hook)");
-    assert_eq!(height(&mut h), before);
+    assert_eq!(saved_meter(&mut h), before);
 }
 
-/// Dragged far down, the divider stops where the strips' mixer section
-/// still fits the room the mixer has (its tile plus what the sequencer above
-/// can give up), instead of pushing the meters out of the strips.
+/// Dragged far down, the internal separator shrinks the meter section all the
+/// way down to its compact Ableton floor (`meter-section-min`, tiny meter +
+/// shrunken mute/solo/arm); dragged far up, it leaves room for the clips
+/// sliver inside the *mixer* tile without resizing the tile.
 #[test]
 fn the_mixer_divider_stops_before_the_meters_leave_the_strips() {
     let mut h = distro();
@@ -455,11 +461,7 @@ fn the_mixer_divider_stops_before_the_meters_leave_the_strips() {
     h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
     h.sync();
     h.show_all();
-    // The harness draws no frames, so no tile reports its height: stand in
-    // a 16-row mixer under a 10-row sequencer. This checks the cap's
-    // arithmetic, not the real tiles' layout.
-    h.eval(r#"(set! eseq.mixer/tile-rows (lambda (b) (if (= b "*mixer*") 16 (if (= b "*sequencer*") 10 nil))))"#);
-    let room = 16.0 + (10.0 - num(h.eval("eseq.mixer/main-panel-keep-rows")));
+    h.eval(r#"(set! eseq.mixer/tile-rows (lambda (b) (if (= b "*mixer*") 16 nil)))"#);
     let mut keyed = Vec::new();
     widgets_with_prop(&h.buffer_tree("*mixer*").0, "key", &mut keyed);
     let split = keyed
@@ -467,6 +469,8 @@ fn the_mixer_divider_stops_before_the_meters_leave_the_strips() {
         .find(|w| w.get("key") == Some(&Value::String(format!("mixer-clip-split-{t}"))))
         .expect("the divider");
     let at = |h: &mut Harness, row: f64| h.eval(&format!("(dict :row {row} :col 3)"));
+
+    // Far down -> clamps cleanly at meter-section-min (compact tiny meter + shrunken M/S/R).
     let e = at(&mut h, 10.0);
     h.editor.runtime_mut().invoke(split.get("on-mouse-down").cloned().unwrap(), vec![e]).expect("down");
     let e = at(&mut h, 200.0);
@@ -475,10 +479,23 @@ fn the_mixer_divider_stops_before_the_meters_leave_the_strips() {
     h.editor.runtime_mut().invoke(split.get("on-mouse-up").cloned().unwrap(), vec![e]).expect("up");
     h.sync();
     h.show_all();
-    let clips = num(h.eval("(eseq.seq-core-state/effective-clip-area-height)"));
-    let strip = num(h.eval("(eseq.mixer/strip-height)"));
-    assert!(strip <= room, "a {strip}-row strip in {room} rows (clip area {clips})");
-    assert!(room - strip < 0.5, "it stops at the room, not short of it: {strip} of {room}");
+    let min_h = num(h.eval("eseq.mixer/meter-section-min"));
+    let down_h = num(h.eval("(eseq.seq-core-state/effective-meter-section-height)"));
+    assert!((down_h - min_h).abs() < 0.05, "dragging far down stops at compact floor {min_h}, got {down_h}");
+
+    // Far up -> clamps cleanly inside the 16-row mixer tile (leaving room for clips + chrome).
+    let e = at(&mut h, 10.0);
+    h.editor.runtime_mut().invoke(split.get("on-mouse-down").cloned().unwrap(), vec![e]).expect("down");
+    let e = at(&mut h, -200.0);
+    h.editor.runtime_mut().invoke(split.get("on-drag").cloned().unwrap(), vec![e]).expect("drag");
+    let e = at(&mut h, -200.0);
+    h.editor.runtime_mut().invoke(split.get("on-mouse-up").cloned().unwrap(), vec![e]).expect("up");
+    h.sync();
+    h.show_all();
+    let up_h = num(h.eval("(eseq.seq-core-state/effective-meter-section-height)"));
+    let room_max = num(h.eval("(eseq.mixer/meter-section-room-max)"));
+    assert!((up_h - room_max).abs() < 0.05, "dragging far up stops at room max {room_max}, got {up_h}");
+    assert!(up_h < 16.0 && up_h >= 10.0, "leaves room for clips + badge inside 16-row mixer: {up_h}");
 }
 
 /// An audio track's slot rows are not the project's scenes: with one scene

@@ -349,6 +349,12 @@ pub struct TileSplit {
     pub b: Box<TileNode>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitSide {
+    A,
+    B,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SplitDividerHit {
     pub split_id: TileId,
@@ -1154,6 +1160,81 @@ impl TileNode {
                 s.b.find_split_mut(id)
             }
         }
+    }
+
+    /// Locate split `id` inside `area`, returning its current `Rect` and the
+    /// nearest enclosing ancestor split that shares its `SplitDir` (even if
+    /// perpendicular splits sit in between), together with that ancestor's
+    /// `Rect` and which side (`A` or `B`) contains `id`.
+    pub fn find_split_with_same_axis_parent(
+        &self,
+        id: TileId,
+        target_dir: SplitDir,
+        area: Rect,
+        gap_px_per_unit: f32,
+        cell_w: f32,
+        cell_h: f32,
+    ) -> Option<(Rect, Option<(TileId, Rect, SplitSide)>)> {
+        fn walk(
+            node: &TileNode,
+            id: TileId,
+            target_dir: SplitDir,
+            area: Rect,
+            parent: Option<(TileId, Rect, SplitSide)>,
+            gap_px_per_unit: f32,
+            cell_w: f32,
+            cell_h: f32,
+        ) -> Option<(Rect, Option<(TileId, Rect, SplitSide)>)> {
+            let TileNode::Split(s) = node else {
+                return None;
+            };
+            if s.id == id {
+                return Some((area, parent));
+            }
+            let (a_rect, b_rect) = s.split_area(area, gap_px_per_unit, cell_w, cell_h);
+            let next_a_parent = if s.dir == target_dir {
+                Some((s.id, area, SplitSide::A))
+            } else {
+                parent
+            };
+            if let Some(found) = walk(
+                &s.a,
+                id,
+                target_dir,
+                a_rect,
+                next_a_parent,
+                gap_px_per_unit,
+                cell_w,
+                cell_h,
+            ) {
+                return Some(found);
+            }
+            let next_b_parent = if s.dir == target_dir {
+                Some((s.id, area, SplitSide::B))
+            } else {
+                parent
+            };
+            walk(
+                &s.b,
+                id,
+                target_dir,
+                b_rect,
+                next_b_parent,
+                gap_px_per_unit,
+                cell_w,
+                cell_h,
+            )
+        }
+        walk(
+            self,
+            id,
+            target_dir,
+            area,
+            None,
+            gap_px_per_unit,
+            cell_w,
+            cell_h,
+        )
     }
 
     pub fn hit_test_split_divider(

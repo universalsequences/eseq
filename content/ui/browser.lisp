@@ -2172,7 +2172,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                 (get tab :icon)))))))))
 
 (def sample-preview-strip ()
-  (box :padding 0.2 :background-color :mixer-strip-bg
+  (box :padding 0.2 :background-color :bg :corner-radius 2
     (v-stack :width :fill :gap 0
       (h-stack :width :fill :gap 0.5 :align :center
         (box :width 0 :flex 1 :bg :transparent

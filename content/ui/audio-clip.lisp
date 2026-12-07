@@ -299,7 +299,7 @@
 (def panel-width 29)
 ;; A session clip's panel is one column (Ableton's), its sections scrolling
 ;; under the clip's name.
-(def session-panel-width 15)
+(def session-panel-width 16)
 (def session-column 13.4)
 
 (def section-label (key text)
@@ -1041,7 +1041,7 @@
 ;; A session panel section's header, Ableton's: its name, and an arrow
 ;; that points down while open; a click folds or opens it.
 (def fold-header (key text folded? on-toggle)
-  (box :key key :width :fill :height 1.3
+  (box :key key :width :fill :height 1.0
     :background-color '(rgba 1 1 1 0.06)
     :on-click |x y r| (on-toggle)
     (h-stack :width :fill :height :fill :gap 0 :align :center
@@ -1183,18 +1183,18 @@
 
 (def session-edit-row (c e)
   (let ((eid (get e :id))
-        (kind (get e :kind))
-        (bypassed (= (get e :bypassed) true))
-        (expanded (= audio-clip.edit-expanded-id eid)))
+      (kind (get e :kind))
+      (bypassed (= (get e :bypassed) true))
+      (expanded (= audio-clip.edit-expanded-id eid)))
     (v-stack :key (str "audio-clip-edit-row-" eid) :width :fill :gap 0.2
       (box :width :fill :height 1.15 :corner-radius 3
         :background-color (if expanded '(rgba 0.25 0.65 0.90 0.22) '(rgba 1 1 1 0.05))
         :on-hover (lambda (entering)
-                    (set! audio-clip.edit-hover-id (if entering eid -1)))
+          (set! audio-clip.edit-hover-id (if entering eid -1)))
         (h-stack :width :fill :height :fill :gap 0.25 :align :center
           (button (if bypassed "○" "●")
             :key (str "audio-clip-edit-bypass-" eid)
-            :width 1.4 :height 1.0 :font-size 9
+            :width 1.4 :height 0.7 :font-size 9
             :color (if bypassed :dim '(rgba 0.95 0.68 0.25 1))
             :on-click (lambda (ev)
               (host-command "audio-clip-edit-bypass"
@@ -1203,10 +1203,10 @@
             :on-click (lambda (ev)
               (cond
                 ((or (= kind "paste-mix") (= kind "paste-overwrite"))
-                 (host-command "audio-clip-stamp-begin"
-                   (dict :track c.track :id c.id :at (or (get e :start) 0.0) :edit-id eid)))
+                  (host-command "audio-clip-stamp-begin"
+                    (dict :track c.track :id c.id :at (or (get e :start) 0.0) :edit-id eid)))
                 ((= kind "warp")
-                 (set! audio-clip.edit-expanded-id (if expanded -1 eid)))
+                  (set! audio-clip.edit-expanded-id (if expanded -1 eid)))
                 (else nil)))
             (label (get e :label) :truncate true :width :fill :height :fill :v-align :center
               :font-size 9.5 :bg :transparent
@@ -1218,7 +1218,9 @@
               (when (= audio-clip.edit-expanded-id eid)
                 (set! audio-clip.edit-expanded-id -1))
               (host-command "audio-clip-edit-delete"
-                (dict :track c.track :id c.id :edit-id eid))))))
+                (dict :track c.track :id c.id :edit-id eid))))
+          (box :width 1)
+          ))
       ;; Inline historical Warp parameter editor: tweaking Decay/Preserve/Mode/BPM
       ;; re-evaluates all subsequent edits on top automatically.
       (when (and expanded (= kind "warp"))
@@ -1284,9 +1286,9 @@
 (def session-clip-panel (c)
   (box :key "audio-clip-panel" :width session-panel-width :height :fill
     :background-color :mixer-strip-bg
-    (v-stack :width :fill :height :fill :gap 0.45
+    (v-stack :width :fill :height :fill :gap 0.15
       (v-stack :width :fill :gap 0
-        (box :width :fill :height 0.6)
+        (box :width :fill :height 0.16)
         (section-body
           (label (clip-label c) :truncate true :key "audio-clip-name" :font-size 11 :bg :transparent)))
       (scroll :key "audio-clip-panel-scroll" :width :fill :flex 1 :edge-fade false :scrollbar :auto

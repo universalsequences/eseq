@@ -1534,6 +1534,12 @@
   (lambda () eseq.seq-core-state/mixer-project-clip-area-height)
   (lambda (h) (set! eseq.seq-core-state/mixer-project-clip-area-height (if (number? h) h nil))))
 
+;; The mixer strips' meter-section height the project set by dragging the
+;; internal clips+sends / meter separator (eseq.mixer); nil: the default knob.
+(def-saved-state "eseq.mixer.meter-height"
+  (lambda () eseq.seq-core-state/mixer-project-meter-height)
+  (lambda (h) (set! eseq.seq-core-state/mixer-project-meter-height (if (number? h) h nil))))
+
 (def gather-extras ()
   (do
     (set! gathered-extras (list))

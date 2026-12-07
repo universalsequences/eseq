@@ -67,6 +67,7 @@
         seq-ctrl-g
         seq-duplicate
         clip-area-height
+        meter-section-height
         strip-height
         grouped-strip-height
         collapsed-strip-height
@@ -122,14 +123,21 @@
 ;; `override` one strip kind independently. The constants are the stock
 ;; 13.8-cell strip minus its 4.0-cell clip area, and the historical offsets
 ;; of the other strip kinds from it.
-;; While the strips' divider is dragged, the height it previews (see
-;; `strip-resize-divider`), else the knob's.
+;; While the strips' internal divider is dragged, the meter-section height it
+;; previews (see `strip-resize-divider`), else the effective project/custom knob.
 (def-kind clip-area-view
+  :key ()
+  :state ((drag :number :default nil)))
+
+(def-kind meter-section-view
   :key ()
   :state ((drag :number :default nil)))
 
 (def clip-area-height ()
   (or clip-area-view.drag (eseq.seq-core-state/effective-clip-area-height)))
+
+(def meter-section-height ()
+  (or meter-section-view.drag (eseq.seq-core-state/effective-meter-section-height)))
 
 ;; The clip-stop bar under the clip area; 0 in compact mode.
 (def clip-stop-row-height ()
@@ -1258,14 +1266,14 @@
 
 (def audio-clip-slot (t row clip k)
   (let ((cell (first (filter |x| (= x.pid clip.id) t.cells)))
-        (playing (and cell cell.active))
-        (queued (and cell cell.queued))
-        (shown (audio-clip-selected? t clip.id))
-        (picking resample-pick.active)
-        (h (* audio-slot-height k))
-        (title (audio-clip-title clip))
-        (key (audio-slot-key t row clip))
-        (colour (audio-slot-rgba t 1 1)))
+      (playing (and cell cell.active))
+      (queued (and cell cell.queued))
+      (shown (audio-clip-selected? t clip.id))
+      (picking resample-pick.active)
+      (h (* audio-slot-height k))
+      (title (audio-clip-title clip))
+      (key (audio-slot-key t row clip))
+      (colour (audio-slot-rgba t 1 1)))
     ;; A clip's cells sit inside a thin frame (an h-stack draws no border):
     ;; a muted shade of its colour, the selected-device blue on the selected
     ;; clip (the one the Clip View shows). Always there, so selecting
@@ -1275,64 +1283,67 @@
         (list :key key
           :width :fill :height h
           :padding 0.12
+          :corner-radius 16
           :background-color (cond (picking '(rgba 0.24 0.86 1.0 0.95))
-                                  (shown :fx-panel-header-selected-bg)
-                                  (else (audio-slot-rgba t 0.45 1)))
+            (shown :fx-panel-header-selected-bg)
+            (else (audio-slot-rgba t 0.45 1)))
           :on-right-click (lambda (event)
             (if picking
               (cancel-group-resample-pick!)
               (open-audio-clip-menu event t row clip))))
         (audio-slot-drop-props t row clip)
         (list
-         (h-stack :width :fill :height :fill :gap 0
-          ;; The launch square: the clip's colour (the selected blue when
-          ;; the clip is selected), black with a green ▶ while it plays
-          ;; (half black, pale ▶ while queued).
-          (box :key (str key "-launch")
-            :width (* 2.3 k) :height :fill
-            :background-color (cond (playing '(rgba 0 0 0 1))
-                                    (queued '(rgba 0 0 0 0.5))
-                                    (shown :fx-panel-header-selected-bg)
-                                    (else colour))
-            :style mixer-slot-style
-            :on-click (lambda (event)
-              (if picking
-                (pick-group-resample-slot! t row)
-                (when cell (launch-track-pattern cell))))
-            (label "▶" :width :fill :height :fill :h-align :center :v-align :center
-              :font-size (* 10.8 k) :bg :transparent
-              :color (cond (playing '(rgba 0.45 1 0.35 1))
-                           (queued '(rgba 0.45 1 0.35 0.55))
-                           (else '(rgba 0 0 0 0.75)))))
-          ;; The name: a click selects it (the Clip View shows it if it is
-          ;; up), a double-click opens it there; dragging it moves the clip
-          ;; to another slot.
-          (box :key (str key "-name")
-            :width 0 :flex 1 :height :fill
-            :drag-type audio-clip-drag-type :drag-modifier :none
-            :drag-payload (dict :track t.index :id clip.id :label title)
-            :background-color colour
-            :style mixer-slot-style
-            :on-click (lambda (event)
-              (if picking
-                (pick-group-resample-slot! t row)
-                (do
-                  (activate-track-control)
-                  (set! selection.track t)
-                  (when cell (eseq.audio-clip/show-clip! cell false)))))
-            ;; Its clicks already selected it: only open the panel.
-            :on-double-click (lambda (event)
-              (when (and (not picking) cell (not (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")))
-                (eseq.seq-panels/seq-open-piano-roll-bottom-for-track t.index)))
-            (h-stack :width :fill :height :fill :gap 0 :align :center
-              ;; Air between the launch square and the name.
-              (box :width (* 0.8 k) :height :fill)
-              ;; :width 0 :flex 1: the label takes the room left and fades
-              ;; out at its edge rather than being clipped by the cell.
-              (label title :truncate true :width 0 :flex 1 :height :fill :v-align :center
-                :font-size (* 10.5 k) :bg :transparent
-                :color '(rgba 0 0 0 0.88))
-              (box :width (* 0.4 k) :height :fill)))))))))
+          (h-stack :width :fill :height :fill :gap 0
+            ;; The launch square: the clip's colour (the selected blue when
+            ;; the clip is selected), black with a green ▶ while it plays
+            ;; (half black, pale ▶ while queued).
+            (box :key (str key "-launch")
+              :width (* 2.3 k) :height :fill
+              :corner-radius 16
+              :background-color (cond (playing '(rgba 0 0 0 1))
+                (queued '(rgba 0 0 0 0.5))
+                (shown :fx-panel-header-selected-bg)
+                (else colour))
+              :style mixer-slot-style
+              :on-click (lambda (event)
+                (if picking
+                  (pick-group-resample-slot! t row)
+                  (when cell (launch-track-pattern cell))))
+              (label "▶" :width :fill :height :fill :h-align :center :v-align :center
+                :font-size (* 10.8 k) :bg :transparent
+                :color (cond (playing '(rgba 0.45 1 0.35 1))
+                  (queued '(rgba 0.45 1 0.35 0.55))
+                  (else '(rgba 0 0 0 0.75)))))
+            ;; The name: a click selects it (the Clip View shows it if it is
+            ;; up), a double-click opens it there; dragging it moves the clip
+            ;; to another slot.
+            (box :key (str key "-name")
+              :width 0 :flex 1 :height :fill
+              :corner-radius 16
+              :drag-type audio-clip-drag-type :drag-modifier :none
+              :drag-payload (dict :track t.index :id clip.id :label title)
+              :background-color colour
+              :style mixer-slot-style
+              :on-click (lambda (event)
+                (if picking
+                  (pick-group-resample-slot! t row)
+                  (do
+                    (activate-track-control)
+                    (set! selection.track t)
+                    (when cell (eseq.audio-clip/show-clip! cell false)))))
+              ;; Its clicks already selected it: only open the panel.
+              :on-double-click (lambda (event)
+                (when (and (not picking) cell (not (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")))
+                  (eseq.seq-panels/seq-open-piano-roll-bottom-for-track t.index)))
+              (h-stack :width :fill :height :fill :gap 0 :align :center
+                ;; Air between the launch square and the name.
+                (box :width (* 0.8 k) :height :fill)
+                ;; :width 0 :flex 1: the label takes the room left and fades
+                ;; out at its edge rather than being clipped by the cell.
+                (label title :truncate true :width 0 :flex 1 :height :fill :v-align :center
+                  :font-size (* 10.5 k) :bg :transparent
+                  :color '(rgba 0 0 0 0.88))
+                (box :width (* 0.4 k) :height :fill)))))))))
 
 (def mixer-slot-style
   (ui/style :hover (dict :brightness 1.18 :transition (dict :brightness 0.06 :ease :smoothstep))))
@@ -1368,10 +1379,11 @@
 
 (def audio-clip-slot-list (t height)
   (let ((clips (audio-session-clips t))
-        (h (if height height (clip-area-height)))
-        (loose (filter |c| (= (get c :scene) nil) clips))
-        (k (clip-cell-scale)))
-    (let ((rows (audio-slot-rows h k)))
+      (h (if height height (clip-area-height)))
+      (rows-h (if (number? h) h (max 24.0 (or (tile-rows "*mixer*") 24.0))))
+      (loose (filter |c| (= (get c :scene) nil) clips))
+      (k (clip-cell-scale)))
+    (let ((rows (audio-slot-rows rows-h k)))
       (box :width :fill :height h :align :top
         ;; One scroll group: the audio tracks' slot lists scroll together, a
         ;; row per slot across the mixer, as Ableton's session columns do.
@@ -1526,6 +1538,11 @@
               :on-click |x y r| (mod-in-click dest-kind address input)
               :on-mouse-up |x y r| (mod-in-click dest-kind address input))))))
 
+;; Height of the mod-port row across tracks, buses, and group headers. Includes
+;; subtle vertical breathing room below the jacks so they never hug the colored
+;; track badge underneath.
+(def mod-port-row-height 0.72)
+
 ;; The port rows are their own subtrees: a route patched or a cable drawn
 ;; re-renders the rows alone.
 (def mod-port-row (t)
@@ -1533,48 +1550,56 @@
     (track-mod-ports t)))
 
 (def track-mod-ports (t)
-  (box :height 0.48 :width :fill
-    (h-stack :key (str "mod-ports-" t.index)
-      :width 9.8 :height 0.1 :gap 0.42 :align :center
-      (each (range 0 (mod-out-count t)) |output|
-        (mixer-v2-mod-port
-          :key (if (= output 0) (str "mod-out-" t.index) (str "mod-out-" t.index "-" output))
-          :patch-port true
-          :direction :out
-          :cable-hang mixer-cable-hang
-          :track t.index
-          :source (source-key t.index output)
-          :active (track-mod-output? t)
-          :pending (and (= mod-patch.source t) (= mod-patch.output output))
-          :output true
-          :selected false
-          :level (mod-out-port-level t output)
-          :style (if (track-mod-output? t) mod-output-style nil)
-          :on-click |x y r| (mod-out-click t output)
-          :on-mouse-down |x y r| (mod-out-click t output)
-          :on-patch-cancel (lambda (source) (cancel-mod-draw))
-          :on-patch-miss (lambda () (clear-delete-target))))
-      ;; Outputs left of the rule, inputs right of it.
-      (box :key (str "mod-port-divider-" t.index)
-        :width 0.08 :height 0.28 :background-color :dim)
-      (each (range 0 (mod-in-count t)) |input|
-        (mod-in-port t "track" t.index input
-          :key (str "mod-in-" t.index "-" input)
-          :track t.index)))))
+  (box :height mod-port-row-height :width :fill
+    (v-stack :gap 0 :width :fill :height :fill :align :center
+      (box :height 0.06)
+      (box :height 0.46 :width :fill
+        (h-stack :key (str "mod-ports-" t.index)
+          :width 9.8 :height 0.1 :gap 0.42 :align :center
+          (each (range 0 (mod-out-count t)) |output|
+            (mixer-v2-mod-port
+              :key (if (= output 0) (str "mod-out-" t.index) (str "mod-out-" t.index "-" output))
+              :patch-port true
+              :direction :out
+              :cable-hang mixer-cable-hang
+              :track t.index
+              :source (source-key t.index output)
+              :active (track-mod-output? t)
+              :pending (and (= mod-patch.source t) (= mod-patch.output output))
+              :output true
+              :selected false
+              :level (mod-out-port-level t output)
+              :style (if (track-mod-output? t) mod-output-style nil)
+              :on-click |x y r| (mod-out-click t output)
+              :on-mouse-down |x y r| (mod-out-click t output)
+              :on-patch-cancel (lambda (source) (cancel-mod-draw))
+              :on-patch-miss (lambda () (clear-delete-target))))
+          ;; Outputs left of the rule, inputs right of it.
+          (box :key (str "mod-port-divider-" t.index)
+            :width 0.08 :height 0.28 :background-color :dim)
+          (each (range 0 (mod-in-count t)) |input|
+            (mod-in-port t "track" t.index input
+              :key (str "mod-in-" t.index "-" input)
+              :track t.index))))
+      (box :height 0.20))))
 
 (def bus-mod-port-row (b)
   (subtree :key (str "mixer-v2-bus-mod-port-row-" b.bid)
     (bus-mod-ports b)))
 
 (def bus-mod-ports (b)
-  (box :height 0.48 :width :fill
-    (h-stack :key (str "bus-mod-ports-" b.bid)
-      :width 7.1 :height 0.05 :gap 0.42 :align :center
-      (each (range 0 4) |input|
-        (mod-in-port b "bus" b.bid input
-          :key (str "bus-mod-in-" b.bid "-" input)
-          :dest-kind "bus"
-          :dest b.bid)))))
+  (box :height mod-port-row-height :width :fill
+    (v-stack :gap 0 :width :fill :height :fill :align :center
+      (box :height 0.06)
+      (box :height 0.46 :width :fill
+        (h-stack :key (str "bus-mod-ports-" b.bid)
+          :width 7.1 :height 0.05 :gap 0.42 :align :center
+          (each (range 0 4) |input|
+            (mod-in-port b "bus" b.bid input
+              :key (str "bus-mod-in-" b.bid "-" input)
+              :dest-kind "bus"
+              :dest b.bid))))
+      (box :height 0.20))))
 
 ;; ── Faders and meters ──
 
@@ -1852,72 +1877,119 @@
 (def strip-section-divider ()
   (box :width :fill :height 0.06 :background-color :mixer-strip-border))
 
-;; The track strips' divider also resizes: dragging it moves the line
-;; between the clips above and the mixer section below on every strip at
-;; once (the clip area's height, in half-cell steps), as Ableton's session
-;; split does. The project keeps the height it sets (eseq.views saves it).
-;; While dragging, only the strips' insides follow (the clip area grows,
-;; the faders give way): resizing the *mixer* tile relays out the frame,
-;; which would end the drag. The tile takes the height on release.
-(def clip-area-min 2)
-(def clip-area-max 12)
+;; ── Ableton-style internal separator & progressive hiding ──
+;;
+;; Dragging the internal separator reallocates vertical room *inside* the
+;; strips between the clips+sends region above and the meter+controls region
+;; below by adjusting `meter-section-height`. It NEVER resizes the outer
+;; *mixer* tile.
+;;
+;; As either the internal separator or the outer *mixer* pane shrinks,
+;; elements hide progressively (Ableton Live style):
+;;   1. Visible clip rows reduce (via scroll inside the flex clip area)
+;;   2. Sends band disappears
+;;   3. Output routing dropdown disappears
+;;   4. Mod input/output ports disappear
+;;   5. Inside the meter section:
+;;        a. Pan knob disappears (< `pan-min-meter-h`)
+;;        b. Mute/Solo/Arm buttons shrink & meter switches to 0/24/48
+;;           (< `full-buttons-min-meter-h`)
+;;   6. Meter section and divider disappear (< `meter-section-min-strip-h`),
+;;      leaving a tiny sliver of clips + clip-stop bar + track badge.
+
+(def meter-section-min 2.15)
+(def meter-section-max 24.0)
+(def pan-min-meter-h 4.85)
+(def full-buttons-min-meter-h 3.05)
+
+;; Grouped member strips sit inside `live-group-container`'s top/bottom spacers
+;; (~0.8 cells shorter), so their thresholds shift down to hide in lockstep
+;; with loose tracks, group headers, and buses.
+(def group-strip-inset 0.8)
+(def strip-thresh (base in-group?) (if in-group? (max 0 (- base group-strip-inset)) base))
+
+;; Effective baseline meter height used to compute when outer-pane chrome hides:
+;; if the user shrank the meter via the internal separator, sends/output/mod-ports
+;; stay visible down to correspondingly shorter pane heights.
+(def effective-meter-budget ()
+  (clamp (meter-section-height) meter-section-min 5.4))
+
+(def sends-min-strip-h (clips?)
+  (+ (if clips? 7.2 4.6) (effective-meter-budget)))
+
+(def output-min-strip-h (clips?)
+  (+ (if clips? 5.1 2.6) (effective-meter-budget)))
+
+(def mod-ports-min-strip-h (clips?)
+  (+ (if clips? 4.1 1.6) (effective-meter-budget)))
+
+(def meter-section-min-strip-h (clips?)
+  (if clips? 5.6 3.4))
 
 ;; A tile's visible height in rows, nil while it is not shown.
 (def tile-rows (buffer)
   (let ((info (tile-scroll-info buffer)))
     (if (and info (get info :mounted)) (get info :viewport-height) nil)))
 
-;; The rows the main panel above the mixer keeps when a taller clip area
-;; takes room from it.
-(def main-panel-keep-rows 6)
-
-;; The tallest clip area that still leaves every strip's sends, meters and
-;; label inside the room the *mixer* tile can have: its own height plus
-;; what the main panel above it can give up. Past that the mixer section
-;; would be pushed out of the strips. clip-area-max until the tiles have
-;; reported their size.
-(def clip-area-room-max ()
+;; Maximum meter-section height that still leaves room inside the *mixer* tile
+;; for the minimal clip sliver, clip-stop bar, divider, and track badge.
+(def meter-section-room-max ()
   (let ((mixer (tile-rows "*mixer*")))
     (if (= mixer nil)
-      clip-area-max
-      (let ((main (or (tile-rows (if (eseq.seq-step-tabs/seq-arrangement-view?) "*arrangement*" "*sequencer*")) 0))
-            (room (+ mixer (max 0 (- main main-panel-keep-rows))))
-            (others (- (strip-height) (clip-area-height))))
-        (clamp (/ (floor (* 2 (- room others))) 2) clip-area-min clip-area-max)))))
+      meter-section-max
+      (let ((reserve (if (compact?) 2.2 4.0)))
+        (clamp (/ (floor (* 10 (- mixer reserve))) 10) meter-section-min meter-section-max)))))
 
-(def preview-clip-area! (h)
-  (let ((h (clamp (/ (round (* h 2)) 2) clip-area-min (clip-area-room-max))))
-    (unless (= h (clip-area-height))
-      (set! clip-area-view.drag h))))
+(def preview-meter-section! (h)
+  (let ((h (clamp (/ (round (* h 10)) 10) meter-section-min (meter-section-room-max))))
+    (unless (= h (meter-section-height))
+      (set! meter-section-view.drag h))))
 
-(def commit-clip-area! ()
-  (let ((h clip-area-view.drag))
-    (set! clip-area-view.drag nil)
-    (when (and h (not (= h (eseq.seq-core-state/effective-clip-area-height))))
-      (set! eseq.seq-core-state/mixer-project-clip-area-height h))))
+(def commit-meter-section! ()
+  (let ((h meter-section-view.drag))
+    (set! meter-section-view.drag nil)
+    (when (and h (not (= h (eseq.seq-core-state/effective-meter-section-height))))
+      (set! eseq.seq-core-state/mixer-project-meter-height h))))
 
-;; A strip's divider (key: its widget key), resizable on the factory
-;; mixer's strips with the clip grid shown; a styled panel's strip (mx) has
-;; no clip area of its own to resize.
-(def strip-resize-divider (key mx)
-  (if (or mx (compact?))
-    (strip-section-divider)
-    (apply box
-      (append
-        (list :key key :width :fill :height 0.3 :v-align :center :cursor :ns-resize)
-        (drag-gesture
-          :begin (lambda (e) (clip-area-height))
-          :move (lambda (e start rows cols) (preview-clip-area! (+ start rows)))
-          :end (lambda (e start) (commit-clip-area!)))
-        (list (strip-section-divider))))))
+;; A strip's internal separator (key: its widget key). In the factory mixer
+;; with clips shown, dragging it up grows the meter section (shrinking clips)
+;; and dragging it down shrinks the meter section all the way down to a tiny
+;; meter + shrunken mute/solo/arm (growing clips), without ever resizing the
+;; *mixer* tile.
+(def strip-resize-divider (key mx &optional (in-group? false))
+  (let ((clips? (if mx (mx-clips? mx) (not (compact?)))))
+    (if (or mx (compact?))
+      (box :width :fill :height 0.06
+        :min-container-height (strip-thresh (sends-min-strip-h clips?) in-group?)
+        (strip-section-divider))
+      (apply box
+        (append
+          (list :key key :width :fill :height 0.3 :v-align :center :cursor :ns-resize
+                :min-container-height (strip-thresh (meter-section-min-strip-h true) in-group?))
+          (drag-gesture
+            :begin (lambda (e)
+                     (clamp (min (meter-section-height) (meter-section-room-max))
+                       meter-section-min meter-section-max))
+            :move (lambda (e start rows cols) (preview-meter-section! (- start rows)))
+            :end (lambda (e start) (commit-meter-section!)))
+          (list (strip-section-divider)))))))
+
+(def meter-section-props (mx clips? in-group?)
+  (let ((min-show (strip-thresh (meter-section-min-strip-h clips?) in-group?)))
+    (if (and (not mx) clips?)
+      (list :width :fill :height (meter-section-height) :shrink 1 :min-height meter-section-min
+            :min-container-height min-show)
+      (list :width :fill :flex 1 :shrink 1 :min-height meter-section-min
+            :min-container-height min-show))))
 
 ;; Height reserved for the Sends band across tracks, groups, and buses so
 ;; every channel's mixer section and meter start on the exact same row.
 (def sends-section-height 1.98)
 
 ;; Track sends row (Bus A / Bus B side-by-side in their own full-width band).
-(def track-sends-section (t)
+(def track-sends-section (t &optional (min-h 0))
   (box :width :fill :height sends-section-height :h-align :center :v-align :center
+    :min-container-height min-h
     (h-stack :gap 0.2 :align :center
       ;; Stable identities keep only Bus A / Bus B here even when
       ;; other buses are created or the bus list is reordered.
@@ -1930,41 +2002,64 @@
 ;; the track label. Everything that changes while mixing or playing is a
 ;; binding, so only the label, the clip grid and the mod ports ever re-render.
 (def track-strip (t &optional (mx nil))
-  ;; Grouped strips drop the output dropdown, so they are shorter to avoid
-  ;; dead space at the bottom inside the group container.
-  (track-frame t track-strip-width
-    (strip-height-in mx (if t.group (grouped-strip-height) (strip-height))) 2 12
-    (track-strip-props t)
-    (v-stack :gap 0.08 :width :fill :height :fill
-      ;; Grouped tracks drop the output dropdown (their output is the group
-      ;; bus); the container provides the color above.
-      (if t.group nil (track-output-dropdown t))
-      (if mx
-        (track-fill-slot t mx)
-        (if (compact?) nil (track-pattern-grid t)))
-      (track-sends-section t)
-      (strip-resize-divider (str "mixer-clip-split-" t.index) mx)
-      (box :width :fill :flex 1 :shrink 1 :min-height fader-rows
-        (h-stack :gap 0 :align :stretch :width :fill :height :fill
-          (v-stack :gap 0.08 :align :left :justify :end :height :fill :width 5.4
-            (knob-number :label "pan"
-              :key (str "track-pan-" t.index)
-              :value #'t.pan
-              :min -1 :max 1 :origin 0 :decimals 2
-              :font-size 8 :label-font-size 8
-              :text-color :dim :label-color :dim
-              :width 5.4 :height 2.05 :knob-size 2.0
-              :on-change (lambda (v)
-                (clear-delete-target)
-                (set! t.pan v)))
-            (h-stack :gap 0 (box :width 0.4) (v-stack
-            (subtree :key (str "mixer-v2-strip-buttons-" t.index)
-              (strip-buttons-vertical t)))))
-          (box :flex 1 :height 1)
-          (track-meter-control t)))
-      (mod-port-row t)
-      (subtree :key (str "mixer-v2-strip-label-" t.index)
-        (strip-label t)))))
+  (let ((clips? (if mx (mx-clips? mx) (not (compact?))))
+        (in-group? (if t.group true false)))
+    (track-frame t track-strip-width
+      (strip-height-in mx (if t.group (grouped-strip-height) (strip-height))) 2 12
+      (track-strip-props t)
+      (v-stack :gap 0.08 :width :fill :height :fill
+        ;; Grouped tracks drop the output dropdown (their output is the group
+        ;; bus); the container provides the color above.
+        (if t.group
+          nil
+          (box :width :fill :min-container-height (strip-thresh (output-min-strip-h clips?) false)
+            (track-output-dropdown t)))
+        (if mx
+          (track-fill-slot t mx)
+          (if (compact?)
+            nil
+            (box :width :fill :flex 1 :shrink 1 :min-height 1.0 :bg :transparent
+              (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
+                (track-pattern-cell-grid t :fill)))))
+        (if (or mx (compact?))
+          nil
+          (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
+            (track-clip-stop-bar t 0.95)))
+        (track-sends-section t (strip-thresh (sends-min-strip-h clips?) in-group?))
+        (strip-resize-divider (str "mixer-clip-split-" t.index) mx in-group?)
+        (apply box
+          (append
+            (meter-section-props mx clips? in-group?)
+            (list
+              (h-stack :gap 0 :align :stretch :width :fill :height :fill
+                (v-stack :gap 0.08 :align :left :justify :end :height :fill :width 5.4
+                  (knob-number :label "pan"
+                    :key (str "track-pan-" t.index)
+                    :min-container-height pan-min-meter-h
+                    :value #'t.pan
+                    :min -1 :max 1 :origin 0 :decimals 2
+                    :font-size 8 :label-font-size 8
+                    :text-color :dim :label-color :dim
+                    :width 5.4 :height 2.05 :knob-size 2.0
+                    :on-change (lambda (v)
+                      (clear-delete-target)
+                      (set! t.pan v)))
+                  (h-stack :gap 0 :min-container-height full-buttons-min-meter-h
+                    (box :width 0.4)
+                    (v-stack
+                      (subtree :key (str "mixer-v2-strip-buttons-" t.index)
+                        (strip-buttons-vertical t))))
+                  (h-stack :gap 0 :max-container-height full-buttons-min-meter-h
+                    (box :width 0.4)
+                    (v-stack
+                      (subtree :key (str "mixer-v2-strip-buttons-compact-" t.index)
+                        (strip-buttons-compact t)))))
+                (box :flex 1 :height 1)
+                (track-meter-control t)))))
+        (box :width :fill :min-container-height (strip-thresh (mod-ports-min-strip-h clips?) in-group?)
+          (mod-port-row t))
+        (subtree :key (str "mixer-v2-strip-label-" t.index)
+          (strip-label t))))))
 
 ;; A strip button: `active` binds its lit state; `bg` and `idle-color` are
 ;; its unlit look, `active-bg` and `color` its lit one.
@@ -1994,6 +2089,21 @@
     (strip-button "R" #'t.armed 
       :width 3.0 
       :height 0.8 :font-size 8.5
+      :color :black :active-bg arm-color
+      :on-click (lambda (event) (activate-track-control) (toggle! t.armed)))))
+
+;; Compact mute/solo/arm stack shown when the meter section is shrunk below
+;; `full-buttons-min-meter-h` (Ableton compact mixer look).
+(def strip-buttons-compact (t)
+  (v-stack :gap 0.06 :align :center
+    (strip-button (str (eseq.kinds/track-number t)) #'t.audible
+      :width 3.0 :height 0.68 :font-size 7.5
+      :on-click (lambda (event) (activate-track-control) (toggle! t.muted)))
+    (strip-button "S" #'t.soloed
+      :width 3.0 :height 0.58 :font-size 7.2
+      :on-click (lambda (event) (activate-track-control) (toggle! t.soloed)))
+    (strip-button "R" #'t.armed
+      :width 3.0 :height 0.58 :font-size 7.2
       :color :black :active-bg arm-color
       :on-click (lambda (event) (activate-track-control) (toggle! t.armed)))))
 
@@ -2039,16 +2149,17 @@
 
 ;; A jack with its label above it.
 (def module-jack (text port)
-  (v-stack :align :center :gap 0.08 :width module-jack-width
+  (v-stack :align :center :gap 0.06 :width module-jack-width
     (label (module-label-text text)
       :font-size 7 :color :dim :bg :transparent
       :h-align :center :v-align :center
-      :width module-jack-width :height 0.55)
+      :width module-jack-width :height 0.48)
     port))
 
-(def module-out-port (t output)
+(def module-out-port (t output &key (key-suffix "") (height 0.88))
   (mixer-v2-mod-port
-    :key (if (= output 0) (str "mod-out-" t.index) (str "mod-out-" t.index "-" output))
+    :key (str (if (= output 0) (str "mod-out-" t.index) (str "mod-out-" t.index "-" output)) key-suffix)
+    :width 1.55 :height height
     :patch-port true
     :direction :out
     :cable-hang mixer-cable-hang
@@ -2069,15 +2180,16 @@
 ;; a port re-renders the jacks alone.
 (def module-jacks (t)
   (subtree :key (str "mixer-v2-module-jacks-" t.index)
-    (v-stack :gap 0.3 :align :center :width :fill
+    (v-stack :gap 0.16 :align :center :width :fill
       (h-stack :key (str "module-ins-" t.index) :gap 0.15 :align :center
         (each (range 0 4) |input|
           (module-jack (module-in-label t input)
             (mod-in-port t "track" t.index input
               :key (str "mod-in-" t.index "-" input)
+              :width 1.55 :height 0.88
               :track t.index))))
       (box :key (str "module-outs-" t.index)
-        :width :fill :padding 0.2
+        :width :fill :padding 0.14
         :background-color :mixer-control-bg
         :corner-radius (eseq.seq-core-state/radius 10)
         (h-stack :gap 0.2 :align :center :width :fill
@@ -2086,37 +2198,115 @@
             (module-jack (module-out-label t output) (module-out-port t output)))
           (box :flex 1 :height 0.1))))))
 
+;; Compact jacks (no text labels) when the module's body is shrunk to medium height.
+(def module-jacks-compact (t)
+  (subtree :key (str "mixer-v2-module-jacks-compact-" t.index)
+    (v-stack :gap 0.10 :align :center :width :fill
+      (h-stack :key (str "module-ins-compact-" t.index) :gap 0.28 :align :center
+        (each (range 0 4) |input|
+          (mod-in-port t "track" t.index input
+            :key (str "mod-in-" t.index "-" input "-c")
+            :width 1.45 :height 0.72
+            :track t.index)))
+      (box :key (str "module-outs-compact-" t.index)
+        :width :fill :padding 0.10
+        :background-color :mixer-control-bg
+        :corner-radius (eseq.seq-core-state/radius 8)
+        (h-stack :gap 0.25 :align :center :width :fill
+          (box :flex 1 :height 0.1)
+          (each (range 0 (mod-out-count t)) |output|
+            (module-out-port t output :key-suffix "-c" :height 0.72))
+          (box :flex 1 :height 0.1))))))
+
+;; Single-row jack bar for tiny module height (matches compact track strips).
+(def module-jacks-tiny (t)
+  (subtree :key (str "mixer-v2-module-jacks-tiny-" t.index)
+    (box :height 0.54 :width :fill
+      (h-stack :key (str "module-ports-tiny-" t.index)
+        :width 9.8 :height 0.1 :gap 0.42 :align :center
+        (each (range 0 (mod-out-count t)) |output|
+          (module-out-port t output :key-suffix "-t" :height 0.54))
+        (box :key (str "module-port-divider-tiny-" t.index)
+          :width 0.08 :height 0.28 :background-color :dim)
+        (each (range 0 (min 4 (- 5 (mod-out-count t)))) |input|
+          (mod-in-port t "track" t.index input
+            :key (str "mod-in-" t.index "-" input "-t")
+            :width 1.35 :height 0.54
+            :track t.index))))))
+
 ;; A module has no audio, so mute (an audio-path gate) and solo do nothing
 ;; useful on it; record arm still plays notes into its pattern.
 (def module-strip-buttons (t)
   (h-stack :gap 0.35
-    (strip-button (str (eseq.kinds/track-number t)) true)
-    (strip-button "R" #'t.armed :color :black :active-bg arm-color
+    (strip-button (str (eseq.kinds/track-number t)) true :height 0.85 :font-size 9)
+    (strip-button "R" #'t.armed :height 0.85 :font-size 8.5 :color :black :active-bg arm-color
       :on-click (lambda (event) (activate-track-control) (toggle! t.armed)))))
 
+(def module-strip-buttons-compact (t)
+  (h-stack :gap 0.3
+    (strip-button (str (eseq.kinds/track-number t)) true :height 0.68 :font-size 7.5)
+    (strip-button "R" #'t.armed :height 0.68 :font-size 7.2 :color :black :active-bg arm-color
+      :on-click (lambda (event) (activate-track-control) (toggle! t.armed)))))
+
+(def module-full-jacks-min-h 4.35)
+
 (def module-strip (t &optional (mx nil))
-  (track-frame t track-strip-width
-    (strip-height-in mx (if t.group (grouped-strip-height) (strip-height))) 2 12
-    (track-strip-props t)
-    (v-stack :gap 0.18 :width :fill :height :fill
-      ;; Holds the output dropdown's place: the clip grid stays level with
-      ;; the other strips'.
-      (if t.group
-        (if mx (box :height 0.001) nil)
-        (box :width :fill :height 1.0 :bg :transparent))
-      ;; In a panel the strip is tall: the jacks and the buttons sit at the
-      ;; bottom, the buttons level with every other strip's (the spacer under
-      ;; them is the port row a track strip has there).
-      (if mx
-        (or (track-fill-slot t mx) (fill-slot))
-        (if (compact?) nil (track-pattern-grid t)))
-      (if mx nil (box :width :fill :flex 1))
-      (module-jacks t)
-      (subtree :key (str "mixer-v2-strip-buttons-" t.index)
-        (module-strip-buttons t))
-      (box :width :fill :height 0.8)
-      (subtree :key (str "mixer-v2-strip-label-" t.index)
-        (strip-label t)))))
+  (let ((clips? (if mx (mx-clips? mx) (not (compact?))))
+        (in-group? (if t.group true false)))
+    (track-frame t track-strip-width
+      (strip-height-in mx (if t.group (grouped-strip-height) (strip-height))) 2 12
+      (track-strip-props t)
+      (v-stack :gap 0.08 :width :fill :height :fill
+        ;; Holds the output dropdown's place: the clip grid stays level with
+        ;; the other strips'.
+        (if t.group
+          (if mx (box :height 0.001) nil)
+          (box :width :fill :height 0.98 :bg :transparent
+            :min-container-height (strip-thresh (output-min-strip-h clips?) false)))
+        (if mx
+          (or (track-fill-slot t mx) (fill-slot))
+          (if (compact?)
+            nil
+            (box :width :fill :flex 1 :shrink 1 :min-height 1.0 :bg :transparent
+              (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
+                (track-pattern-cell-grid t :fill)))))
+        (if (or mx (compact?))
+          nil
+          (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
+            (track-clip-stop-bar t 0.95)))
+        ;; Matches the Sends band + internal separator so modulator strips align
+        ;; level with audio/MIDI tracks and resize cleanly via the separator too.
+        (box :width :fill :height sends-section-height :bg :transparent
+          :min-container-height (strip-thresh (sends-min-strip-h clips?) in-group?))
+        (strip-resize-divider (str "mixer-clip-split-" t.index) mx in-group?)
+        (apply box
+          (append
+            (meter-section-props mx clips? in-group?)
+            (list
+              (v-stack :gap 0.14 :align :center :justify :end :width :fill :height :fill
+                ;; Full labeled jacks + buttons when the body has room (>= 4.35 rows).
+                (v-stack :gap 0.14 :align :center :width :fill
+                  :min-container-height module-full-jacks-min-h
+                  (module-jacks t)
+                  (subtree :key (str "mixer-v2-strip-buttons-" t.index)
+                    (module-strip-buttons t)))
+                ;; Medium compact jacks (unlabeled ins + out inset + compact buttons).
+                (v-stack :gap 0.10 :align :center :width :fill
+                  :min-container-height full-buttons-min-meter-h
+                  :max-container-height module-full-jacks-min-h
+                  (module-jacks-compact t)
+                  (subtree :key (str "mixer-v2-strip-buttons-med-" t.index)
+                    (module-strip-buttons-compact t)))
+                ;; Tiny compact mode (matches compact M/S/R + 0/24/48 meter height).
+                (v-stack :gap 0.14 :align :center :width :fill
+                  :max-container-height full-buttons-min-meter-h
+                  (subtree :key (str "mixer-v2-strip-buttons-compact-" t.index)
+                    (module-strip-buttons-compact t))
+                  (module-jacks-tiny t))))))
+        (box :width :fill :height mod-port-row-height
+          :min-container-height (strip-thresh (mod-ports-min-strip-h clips?) in-group?))
+        (subtree :key (str "mixer-v2-strip-label-" t.index)
+          (strip-label t))))))
 
 ;; ── Menus and renames ──
 
@@ -2363,27 +2553,46 @@
   (str (eseq.kinds/track-number t) " " (substring t.name 0 3)))
 
 (def track-collapsed-strip (t &optional (mx nil))
-  (track-frame t 4.7 (strip-height-in mx (collapsed-strip-height)) 2 10 (track-strip-props t)
-    (v-stack :gap 0.08 :align :center :height :fill
-      ;; Output dropdown + sends band spacers keep the collapsed strip's meter
-      ;; level with full strips' meters at any height.
-      (if t.group nil (box :width :fill :height 0.98 :bg :transparent))
-      (if mx
-        (if (mx-has-slot? mx) (fill-slot) nil)
-        (if (compact?) nil (box :width :fill :height (+ (clip-area-height) (clip-stop-row-height)) :bg :transparent)))
-      (box :width :fill :height sends-section-height :bg :transparent)
-      (strip-resize-divider (str "mixer-clip-split-" t.index) mx)
-      (box :width compact-fader-width :flex 1 :shrink 1 :min-height 3.0
-        (track-meter-control t :fill compact-fader-width))
-      (strip-button "M" #'t.muted :key (str "track-collapsed-mute-" t.index) :width 3.65 :height 0.72 :font-size 9
-        :on-click (lambda (event) (activate-track-control) (toggle! t.muted)))
-      (track-label-box t (str "track-collapsed-label-" t.index) 3.65
-        :drag-type "track-badge"
-        :drag-payload (dict :track t.index)
-        (if (= strip-rename.track t)
-          (track-rename-input t "track-collapsed-rename-input-" 3.65 9)
-          (track-badge t (collapsed-label t)
-            (str "track-collapsed-label-content-" t.index)))))))
+  (let ((clips? (if mx (mx-clips? mx) (not (compact?))))
+        (in-group? (if t.group true false)))
+    (track-frame t 4.7 (strip-height-in mx (collapsed-strip-height)) 2 10 (track-strip-props t)
+      (v-stack :gap 0.08 :align :center :height :fill
+        ;; Output dropdown + sends band spacers keep the collapsed strip's meter
+        ;; level with full strips' meters at any height.
+        (if t.group
+          nil
+          (box :width :fill :height 0.98 :bg :transparent
+            :min-container-height (strip-thresh (output-min-strip-h clips?) false)))
+        (if mx
+          (if (mx-has-slot? mx) (fill-slot) nil)
+          (if (compact?)
+            nil
+            (box :width :fill :flex 1 :shrink 1 :min-height 1.0 :bg :transparent)))
+        (if (or mx (compact?))
+          nil
+          (box :width :fill :height 0.95 :bg :transparent))
+        (box :width :fill :height sends-section-height :bg :transparent
+          :min-container-height (strip-thresh (sends-min-strip-h clips?) in-group?))
+        (strip-resize-divider (str "mixer-clip-split-" t.index) mx in-group?)
+        (apply box
+          (append
+            (if (and (not mx) clips?)
+              (list :width compact-fader-width :height (meter-section-height) :shrink 1 :min-height meter-section-min
+                    :min-container-height (strip-thresh (meter-section-min-strip-h true) in-group?))
+              (list :width compact-fader-width :flex 1 :shrink 1 :min-height meter-section-min
+                    :min-container-height (strip-thresh (meter-section-min-strip-h clips?) in-group?)))
+            (list (track-meter-control t :fill compact-fader-width))))
+        (box :width 3.65 :height mod-port-row-height :h-align :center :v-align :center
+          :min-container-height (strip-thresh (mod-ports-min-strip-h clips?) in-group?)
+          (strip-button "M" #'t.muted :key (str "track-collapsed-mute-" t.index) :width 3.65 :height 0.62 :font-size 8.5
+            :on-click (lambda (event) (activate-track-control) (toggle! t.muted))))
+        (track-label-box t (str "track-collapsed-label-" t.index) 3.65
+          :drag-type "track-badge"
+          :drag-payload (dict :track t.index)
+          (if (= strip-rename.track t)
+            (track-rename-input t "track-collapsed-rename-input-" 3.65 9)
+            (track-badge t (collapsed-label t)
+              (str "track-collapsed-label-content-" t.index))))))))
 
 ;; ── Buses ──
 
@@ -2455,65 +2664,78 @@
     _ false))
 
 (def bus-strip (b &optional (mx nil))
-  (box :key (str "bus-strip-" b.index)
-    :width bus-strip-width :height (strip-height-in mx (bus-strip-height))
-    ;; Bound selection state (eseq-4jv): a raw `selected-bus` read here
-    ;; re-rendered every bus strip on each selection.
-    :selected (eseq.seq-core-state/bus-selected-ref b)
-    :muted #'b.muted
-    :background-color :mixer-strip-bg
-    :selected-background-color :mixer-strip-selected-bg
-    :muted-background-color :mixer-strip-muted-bg
-    :background "mixer-strip-footer"
-    :footer-audible 1
-    :footer-selected 0
-    :footer :mixer-label-bg
-    :footer-muted :mixer-label-bg
-    :band-h mixer-strip-footer-height
-    :border-width 2
-    :corner-radius (eseq.seq-core-state/radius 16)
-    :border-color :mixer-strip-border
-    :selected-border-color :mixer-strip-selected-border
-    :drop-hover-border-color :mixer-strip-selected-border
-    :padding 0.20
-    :drop-types (list "audio-effect")
-    :drop-meta (dict :kind "bus" :bus b.index)
-    :on-drop (lambda (event) (drop-effect-on-bus event))
-    :on-click (lambda (event) (select-bus b))
-    :on-double-click (lambda (event) (show-fx-for-bus b))
-    (v-stack :gap 0.08 :width :fill :height :fill
-      (bus-output-dropdown b)
-      (if mx
-        (if (mx-devices? mx)
-          (fill-slot (bus-device-list b mx))
-          (if (mx-has-slot? mx) (fill-slot) nil))
-        (if (compact?)
+  (let ((clips? (if mx (mx-clips? mx) (not (compact?)))))
+    (box :key (str "bus-strip-" b.index)
+      :width bus-strip-width :height (strip-height-in mx (bus-strip-height))
+      ;; Bound selection state (eseq-4jv): a raw `selected-bus` read here
+      ;; re-rendered every bus strip on each selection.
+      :selected (eseq.seq-core-state/bus-selected-ref b)
+      :muted #'b.muted
+      :background-color :mixer-strip-bg
+      :selected-background-color :mixer-strip-selected-bg
+      :muted-background-color :mixer-strip-muted-bg
+      :background "mixer-strip-footer"
+      :footer-audible 1
+      :footer-selected 0
+      :footer :mixer-label-bg
+      :footer-muted :mixer-label-bg
+      :band-h mixer-strip-footer-height
+      :border-width 2
+      :corner-radius (eseq.seq-core-state/radius 16)
+      :border-color :mixer-strip-border
+      :selected-border-color :mixer-strip-selected-border
+      :drop-hover-border-color :mixer-strip-selected-border
+      :padding 0.20
+      :drop-types (list "audio-effect")
+      :drop-meta (dict :kind "bus" :bus b.index)
+      :on-drop (lambda (event) (drop-effect-on-bus event))
+      :on-click (lambda (event) (select-bus b))
+      :on-double-click (lambda (event) (show-fx-for-bus b))
+      (v-stack :gap 0.08 :width :fill :height :fill
+        (box :width :fill :min-container-height (output-min-strip-h clips?)
+          (bus-output-dropdown b))
+        (if mx
+          (if (mx-devices? mx)
+            (fill-slot (bus-device-list b mx))
+            (if (mx-has-slot? mx) (fill-slot) nil))
+          (if (compact?)
+            nil
+            (box :width :fill :flex 1 :shrink 1 :min-height 1.0 :bg :transparent)))
+        (if (or mx (compact?))
           nil
-          (box :width :fill :height (+ (clip-area-height) (clip-stop-row-height)) :bg :transparent)))
-      ;; Matches the track strips' Sends band so bus meters align level with tracks.
-      (box :width :fill :height sends-section-height :bg :transparent)
-      (strip-resize-divider (str "mixer-clip-split-bus-" b.index) mx)
-      (box :width :fill :flex 1 :shrink 1 :min-height fader-rows
-        (h-stack :gap 0 :width :fill :height :fill :align :stretch
-          (v-stack :gap 0.08 :align :center :justify :end :height :fill :width 3.0
-            (bus-buttons-vertical b nil))
-          (box :flex 1 :height 1)
-          (bus-meter-control b false mx)))
-      ;; Mix/Main is the graph output and has no external modulation inputs.
-      ;; Every other bus has the same four backend inputs used by group buses.
-      (if (main-bus? b)
-        (box :height 0.68)
-        (bus-mod-port-row b))
-      (button (bus-label b)
-        :part "mixer/bus-name" :bus b
-        :width :fill :height 0.88 :padding 0 :font-size 10
-        :background-color :transparent
-        :border-color :transparent
-        :highlight-color :transparent
-        :shadow-color :transparent
-        :color :fg
-        :on-click (lambda (event) (select-bus b))
-        :on-double-click (lambda (event) (show-fx-for-bus b))))))
+          (box :width :fill :height 0.95 :bg :transparent))
+        ;; Matches the track strips' Sends band so bus meters align level with tracks.
+        (box :width :fill :height sends-section-height :bg :transparent
+          :min-container-height (sends-min-strip-h clips?))
+        (strip-resize-divider (str "mixer-clip-split-bus-" b.index) mx false)
+        (apply box
+          (append
+            (meter-section-props mx clips? false)
+            (list
+              (h-stack :gap 0 :width :fill :height :fill :align :stretch
+                (v-stack :gap 0.08 :align :center :justify :end :height :fill :width 3.0
+                  (box :width :fill :min-container-height full-buttons-min-meter-h
+                    (bus-buttons-vertical b nil))
+                  (box :width :fill :max-container-height full-buttons-min-meter-h
+                    (bus-buttons-compact b nil)))
+                (box :flex 1 :height 1)
+                (bus-meter-control b false mx)))))
+        ;; Mix/Main is the graph output and has no external modulation inputs.
+        ;; Every other bus has the same four backend inputs used by group buses.
+        (box :width :fill :min-container-height (mod-ports-min-strip-h clips?)
+          (if (main-bus? b)
+            (box :height mod-port-row-height)
+            (bus-mod-port-row b)))
+        (button (bus-label b)
+          :part "mixer/bus-name" :bus b
+          :width :fill :height 0.88 :padding 0 :font-size 10
+          :background-color :transparent
+          :border-color :transparent
+          :highlight-color :transparent
+          :shadow-color :transparent
+          :color :fg
+          :on-click (lambda (event) (select-bus b))
+          :on-double-click (lambda (event) (show-fx-for-bus b)))))))
 
 ;; Bus b's devices in the lower panel (its FX), every time.
 (def show-fx-for-bus (b)
@@ -2536,6 +2758,25 @@
       (if (and g g.rack)
         (strip-button "R" #'g.armed :key (str "group-arm-" g.gid)
           :width 3.0 :height 0.8 :font-size 8.5
+          :color :black :active-bg arm-color
+          :on-click (lambda (event) (select-strip) (toggle! g.armed)))
+        (nothing)))))
+
+(def bus-buttons-compact (b g)
+  (let ((select-strip (lambda () (if g (select-group g) (select-bus b)))))
+    (v-stack :gap 0.06 :align :center
+      (strip-button (if g "M" (bus-mute-label b)) #'b.muted
+        :key (if g (str "group-mute-compact-" g.gid) nil)
+        :width 3.0 :height 0.68 :font-size 7.5
+        :bg :control-on-bg :active-bg :mixer-control-bg
+        :idle-color :control-on-fg :color :dim
+        :on-click (lambda (event) (select-strip) (toggle! b.muted)))
+      (strip-button "S" #'b.soloed :key (if g (str "group-solo-compact-" g.gid) nil)
+        :width 3.0 :height 0.58 :font-size 7.2
+        :on-click (lambda (event) (select-strip) (toggle! b.soloed)))
+      (if (and g g.rack)
+        (strip-button "R" #'g.armed :key (str "group-arm-compact-" g.gid)
+          :width 3.0 :height 0.58 :font-size 7.2
           :color :black :active-bg arm-color
           :on-click (lambda (event) (select-strip) (toggle! g.armed)))
         (nothing)))))
@@ -2647,9 +2888,10 @@
 (def group-header-slot (g &optional (mx nil))
   (let ((b g.bus)
       (bus-idx (if b b.index -1))
+      (clips? (if mx (mx-clips? mx) (not (compact?))))
       ;; Compact mode has no clip area for the column to stand in; a styled
       ;; strip shows it in its filling slot.
-      (show-clips (and (if mx (mx-clips? mx) (not (compact?))) (has-clips? g))))
+      (show-clips (and clips? (has-clips? g))))
     (box :key (str "group-bus-strip-" bus-idx)
       :width 10.2 :height (strip-height-in mx (group-bus-strip-height))
       :padding 0
@@ -2664,10 +2906,11 @@
       :drop-meta (dict :kind "bus" :bus bus-idx)
       :on-drop (lambda (event) (drop-on-group-header event g))
       (v-stack :gap 0.08 :width :fill :align :center :height :fill
-        (bus-output-dropdown b)
+        (box :width :fill :min-container-height (output-min-strip-h clips?)
+          (bus-output-dropdown b))
         ;; Where a plain track strip shows its pattern grid, a clip-bearing
         ;; rack shows its clip run vertically (§6.2). Everything else keeps the
-        ;; spacer that levels the meters.
+        ;; flexible spacer that levels the meters.
         (if mx
           (if (and b (mx-devices? mx))
             (if show-clips
@@ -2679,21 +2922,41 @@
               (fill-slot (rack-clip-area g mx))
               (if (mx-has-slot? mx) (fill-slot) nil)))
           (if show-clips
-            (rack-clip-area g)
+            (box :width :fill :flex 1 :shrink 1 :min-height 1.0 :bg :transparent
+              (rack-clip-column g true))
             (if (compact?)
               nil
-              (box :width :fill :height (+ (clip-area-height) (clip-stop-row-height)) :bg :transparent))))
-        (box :width :fill :height (- sends-section-height 0.57 ) :bg :transparent)
-        (strip-resize-divider (str "mixer-clip-split-group-" g.gid) mx)
+              (box :width :fill :flex 1 :shrink 1 :min-height 1.0 :bg :transparent))))
+        (if (or mx (compact?))
+          nil
+          (if show-clips
+            (subtree :key (str "mixer-rack-clip-stop-" g.gid)
+              (clip-stop-bar (str "rack-clip-stop-" g.gid) (not (= g.rack-clip nil))
+                (lambda ()
+                  (when g.rack-clip
+                    (activate-track-control)
+                    (silence-rack! g)))
+                0.95))
+            (box :width :fill :height 0.95 :bg :transparent)))
+        (box :width :fill :height sends-section-height :bg :transparent
+          :min-container-height (sends-min-strip-h clips?))
+        (strip-resize-divider (str "mixer-clip-split-group-" g.gid) mx false)
         (if b
-          (box :width :fill :flex 1 :shrink 1 :min-height 3.2
-            (h-stack :gap 0 :width :fill :height :fill :align :stretch
-              (v-stack :gap 0.08 :align :center :justify :end :height :fill :width 3.0
-                (bus-buttons-vertical b g))
-              (box :flex 1 :height 1)
-              (bus-meter-control b true mx)))
-          (box :width :fill :flex 1 :shrink 1 :min-height 3.2))
-        (if b (bus-mod-port-row b) (box :height 0.68))
+          (apply box
+            (append
+              (meter-section-props mx clips? false)
+              (list
+                (h-stack :gap 0 :width :fill :height :fill :align :stretch
+                  (v-stack :gap 0.08 :align :center :justify :end :height :fill :width 3.0
+                    (box :width :fill :min-container-height full-buttons-min-meter-h
+                      (bus-buttons-vertical b g))
+                    (box :width :fill :max-container-height full-buttons-min-meter-h
+                      (bus-buttons-compact b g)))
+                  (box :flex 1 :height 1)
+                  (bus-meter-control b true mx)))))
+          (apply box (meter-section-props mx clips? false)))
+        (box :width :fill :min-container-height (mod-ports-min-strip-h clips?)
+          (if b (bus-mod-port-row b) (box :height mod-port-row-height)))
         (box :width :fill :height 0.88 :padding 0
           :background-color :transparent
           :key (str "group-badge-" g.gid)

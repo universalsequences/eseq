@@ -273,7 +273,7 @@
   (let ((buffer (seq-visible-step-panel-buffer))
         (tabs (seq-main-step-tabs))
         (collapse-props
-          (list :min-height 6
+          (list :min-height 2.5
                 :collapse-threshold 0.35
                 :on-collapse (lambda () (eseq.seq-panels/seq-hide-sequencer-panel)))))
     (if (and (> (len tabs) 1) (seq-main-step-tab-buffer? buffer))

@@ -47,6 +47,10 @@
         track-selected-ref
         mixer-clip-area-height
         mixer-project-clip-area-height
+        mixer-meter-section-height
+        mixer-project-meter-height
+        effective-meter-section-height
+        mixer-min-height
         mixer-panel-height
         effective-clip-stop-row-height
         corner-radius-scale
@@ -254,6 +258,24 @@
 ;; sends divider (nil: it set none, the knob above holds). The project keeps
 ;; it (eseq.views saves it with the project).
 (defstate mixer-project-clip-area-height nil)
+
+;; Preferred height (cells) of the mixer's bottom meter/controls section below
+;; the internal clips+sends / meter separator. Dragging the internal separator
+;; updates `mixer-project-meter-height` without ever resizing the outer *mixer*
+;; tile.
+(defcustom mixer-meter-section-height 5.4
+  :type :number :min 2.2 :max 24 :step 0.2
+  :doc "Preferred height (cells) of the mixer strip meter section below the clips/sends separator.")
+
+(defstate mixer-project-meter-height nil)
+
+(def effective-meter-section-height ()
+  (or mixer-project-meter-height mixer-meter-section-height))
+
+;; Minimum height (cells) of the *mixer* tile itself: just enough to show a
+;; tiny sliver of clips, the clip-stop bar, and the track badge (Ableton-style
+;; progressive hiding collapses sends, pan, and finally the meter as the pane shrinks).
+(def mixer-min-height 3.2)
 
 (def effective-clip-area-height ()
   (if mixer-show-clip-grid

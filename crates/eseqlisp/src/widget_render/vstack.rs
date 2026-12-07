@@ -9,6 +9,34 @@ pub struct VStackWidget;
 
 pub static VSTACK_WIDGET: VStackWidget = VStackWidget;
 
+/// Whether a `v-stack` child is visible at a container height of `available_height`.
+///
+/// Children may declare `:min-container-height N` (hidden when `available_height < N`)
+/// and/or `:max-container-height N` (hidden when `available_height >= N`). Hidden
+/// children are omitted before measurement, gap calculation, and layout so they leave
+/// no phantom gaps and receive no hit-testing or rendering.
+///
+/// When `available_height` is non-finite (unconstrained natural measurement),
+/// `:min-container-height` children are included and `:max-container-height` children
+/// are excluded.
+pub fn child_visible_for_height(child: &Value, available_height: f32) -> bool {
+    if available_height.is_finite() {
+        if let Some(min_h) = get_prop_num(child, "min-container-height").map(f64_to_f32)
+            && available_height < min_h
+        {
+            return false;
+        }
+        if let Some(max_h) = get_prop_num(child, "max-container-height").map(f64_to_f32)
+            && available_height >= max_h
+        {
+            return false;
+        }
+        true
+    } else {
+        get_prop_num(child, "max-container-height").is_none()
+    }
+}
+
 impl WidgetDefinition for VStackWidget {
     fn names(&self) -> &'static [&'static str] {
         &["v-stack"]
@@ -51,6 +79,8 @@ each, not map. Example: (v-stack :gap 0.4 :padding 0.6 :align :stretch (label \
             "height",
             "flex",
             "min-height",
+            "min-container-height",
+            "max-container-height",
             "shrink",
         ]
     }
@@ -77,6 +107,7 @@ each, not map. Example: (v-stack :gap 0.4 :padding 0.6 :align :stretch (label \
         let mut child_sizes = children
             .iter()
             .copied()
+            .filter(|child| child_visible_for_height(child, constraints.max_height))
             .filter_map(|child| {
                 let mut size = measure_child(child, inner)?;
                 if let Some(min_height) = get_prop_num(child, "min-height").map(f64_to_f32) {
@@ -141,6 +172,7 @@ each, not map. Example: (v-stack :gap 0.4 :padding 0.6 :align :stretch (label \
         let mut measured: Vec<(&Value, Size, f32)> = children
             .iter()
             .copied()
+            .filter(|child| child_visible_for_height(child, area.height))
             .filter_map(|child| {
                 let mut size = measure_child(child, inner_constraints)?;
                 if let Some(min_height) = get_prop_num(child, "min-height").map(f64_to_f32) {

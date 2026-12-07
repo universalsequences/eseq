@@ -615,7 +615,25 @@ impl<'a> LayoutEngine<'a> {
                 (get_prop_num(tree, "value").map(f64_to_f32).unwrap_or(0.0) as usize)
                     .min(children_values.len().saturating_sub(1))
             });
+            let vstack_visible_map = (widget_type == "v-stack").then(|| {
+                let mut next = 0usize;
+                children_values
+                    .iter()
+                    .map(|child| {
+                        if widget_render::vstack::child_visible_for_height(child, constraints.max_height) {
+                            let idx = next;
+                            next += 1;
+                            Some(idx)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
             let layout_child_idx = |tree_child_idx: usize| -> Option<usize> {
+                if let Some(ref visible) = vstack_visible_map {
+                    return visible.get(tree_child_idx).copied().flatten();
+                }
                 match selected_tab_idx {
                     Some(selected) if tree_child_idx == selected => Some(0),
                     Some(_) => None,
@@ -776,11 +794,27 @@ impl<'a> LayoutEngine<'a> {
                     "missing-layout-child:{widget_type}[{target_child_idx}]"
                 ));
             }
-            let child_indices = children_values
-                .iter()
-                .enumerate()
-                .map(|(idx, child)| (*child as *const Value as usize, idx))
-                .collect::<HashMap<_, _>>();
+            let child_indices = if widget_type == "v-stack" {
+                let mut next = 0usize;
+                children_values
+                    .iter()
+                    .filter_map(|child| {
+                        if widget_render::vstack::child_visible_for_height(child, rect.height) {
+                            let idx = next;
+                            next += 1;
+                            Some((*child as *const Value as usize, idx))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<HashMap<_, _>>()
+            } else {
+                children_values
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, child)| (*child as *const Value as usize, idx))
+                    .collect::<HashMap<_, _>>()
+            };
 
             let measure_ctx = MeasureCtx {
                 text_measurer: self.text_measurer,
@@ -1366,6 +1400,12 @@ fn reuse_layout_node_impl(
             let selected = (get_prop_num(tree, "value").map(f64_to_f32).unwrap_or(0.0) as usize)
                 .min(children_values.len().saturating_sub(1));
             children_values.get(selected).copied().into_iter().collect()
+        } else if widget_type == "v-stack" {
+            children_values
+                .iter()
+                .copied()
+                .filter(|child| widget_render::vstack::child_visible_for_height(child, existing.rect.height))
+                .collect()
         } else {
             children_values.to_vec()
         };
@@ -1552,7 +1592,7 @@ fn try_reconcile_reuse(
     }
     // Children are paired through their cells: no per-child Value clone on
     // the (dominant) unchanged path.
-    let child_cells = effective_widget_child_cells(tree);
+    let child_cells = effective_widget_child_cells(tree, existing.rect.height);
     if child_cells.len() != existing.children.len() {
         return Err(format_reconcile_reason(
             format!(
@@ -1630,8 +1670,12 @@ fn try_reconcile_reuse(
 }
 
 /// The effective child cells of a widget-tree node (tabs show only the
-/// selected child), without cloning the child values.
-fn effective_widget_child_cells(tree: &Value) -> Vec<std::rc::Rc<std::cell::RefCell<Value>>> {
+/// selected child; responsive `v-stack`s show only children visible at
+/// `container_height`), without cloning the child values.
+fn effective_widget_child_cells(
+    tree: &Value,
+    container_height: f32,
+) -> Vec<std::rc::Rc<std::cell::RefCell<Value>>> {
     let Value::Map(map) = tree else {
         return Vec::new();
     };
@@ -1642,12 +1686,19 @@ fn effective_widget_child_cells(tree: &Value) -> Vec<std::rc::Rc<std::cell::RefC
         },
         None => Vec::new(),
     };
-    if get_widget_type(tree).as_deref() == Some("tabs") {
-        let selected = (get_prop_num(tree, "value").map(f64_to_f32).unwrap_or(0.0) as usize)
-            .min(cells.len().saturating_sub(1));
-        cells.get(selected).cloned().into_iter().collect()
-    } else {
-        cells
+    match get_widget_type(tree).as_deref() {
+        Some("tabs") => {
+            let selected = (get_prop_num(tree, "value").map(f64_to_f32).unwrap_or(0.0) as usize)
+                .min(cells.len().saturating_sub(1));
+            cells.get(selected).cloned().into_iter().collect()
+        }
+        Some("v-stack") => cells
+            .into_iter()
+            .filter(|cell| {
+                widget_render::vstack::child_visible_for_height(&cell.borrow(), container_height)
+            })
+            .collect(),
+        _ => cells,
     }
 }
 
@@ -2036,7 +2087,7 @@ fn plan_layout_reuse_node(
         dirty_widget_ids.push(existing.widget_id);
     }
 
-    let effective_children_values = effective_widget_child_cells(tree);
+    let effective_children_values = effective_widget_child_cells(tree, existing.rect.height);
     if effective_children_values.len() != existing.children.len() {
         return Err(format!("children-len:{widget_type}"));
     }
@@ -2310,6 +2361,12 @@ fn reuse_layout_node_at_path(
             let selected = (get_prop_num(tree, "value").map(f64_to_f32).unwrap_or(0.0) as usize)
                 .min(children_values.len().saturating_sub(1));
             children_values.get(selected).copied().into_iter().collect()
+        } else if widget_type == "v-stack" {
+            children_values
+                .iter()
+                .copied()
+                .filter(|child| widget_render::vstack::child_visible_for_height(child, existing.rect.height))
+                .collect()
         } else {
             children_values.to_vec()
         };
@@ -2411,6 +2468,8 @@ const PARENT_SIZING_PROPS: &[&str] = &[
     "max-width",
     "min-height",
     "max-height",
+    "min-container-height",
+    "max-container-height",
 ];
 
 fn size_affecting_props_equal(
@@ -5354,5 +5413,123 @@ mod tests {
                 "changing :flex must not keep the stale width"
             );
         }
+    }
+
+    #[test]
+    fn vstack_hides_children_by_container_height_and_reconciles() {
+        let make = |label: &str| {
+            build_widget(
+                "v-stack",
+                vec![
+                    kw("width"),
+                    kw("fill"),
+                    kw("height"),
+                    kw("fill"),
+                    kw("gap"),
+                    num(1.0),
+                    build_widget(
+                        "box",
+                        vec![
+                            kw("key"),
+                            Value::String("clips".into()),
+                            kw("width"),
+                            kw("fill"),
+                            kw("flex"),
+                            num(1.0),
+                            kw("shrink"),
+                            num(1.0),
+                            kw("min-height"),
+                            num(1.0),
+                        ],
+                    ),
+                    build_widget(
+                        "box",
+                        vec![
+                            kw("key"),
+                            Value::String("sends".into()),
+                            kw("width"),
+                            kw("fill"),
+                            kw("height"),
+                            num(2.0),
+                            kw("min-container-height"),
+                            num(10.0),
+                        ],
+                    ),
+                    build_widget(
+                        "box",
+                        vec![
+                            kw("key"),
+                            Value::String("full-btns".into()),
+                            kw("width"),
+                            kw("fill"),
+                            kw("height"),
+                            num(3.0),
+                            kw("min-container-height"),
+                            num(6.0),
+                        ],
+                    ),
+                    build_widget(
+                        "box",
+                        vec![
+                            kw("key"),
+                            Value::String("compact-btns".into()),
+                            kw("width"),
+                            kw("fill"),
+                            kw("height"),
+                            num(2.0),
+                            kw("min-container-height"),
+                            num(4.0),
+                            kw("max-container-height"),
+                            num(6.0),
+                        ],
+                    ),
+                    build_widget(
+                        "box",
+                        vec![
+                            kw("key"),
+                            Value::String("badge".into()),
+                            kw("width"),
+                            kw("fill"),
+                            kw("height"),
+                            num(1.0),
+                            kw("debug-name"),
+                            Value::String(label.into()),
+                        ],
+                    ),
+                ],
+            )
+        };
+        let keys = |node: &LayoutNode| -> Vec<String> {
+            node.children
+                .iter()
+                .filter_map(|c| c.stable_key.clone())
+                .collect()
+        };
+
+        // Tall (12 rows): clips, sends, full-btns, badge (compact-btns excluded).
+        let tall = LayoutEngine::new(20, 12, 1.0).layout(&make("a")).unwrap();
+        assert_eq!(keys(&tall), vec!["clips", "sends", "full-btns", "badge"]);
+        assert!((tall.children[0].rect.height - 3.0).abs() < 0.01);
+
+        // Medium (8 rows): sends hidden, no phantom gap left behind.
+        let med = LayoutEngine::new(20, 8, 1.0).layout(&make("a")).unwrap();
+        assert_eq!(keys(&med), vec!["clips", "full-btns", "badge"]);
+        // 8 - 2 gaps - 3 (full-btns) - 1 (badge) = 2 for clips.
+        assert!((med.children[0].rect.height - 2.0).abs() < 0.01);
+
+        // Compact (5 rows): full-btns hidden, compact-btns shown.
+        let compact = LayoutEngine::new(20, 5, 1.0).layout(&make("a")).unwrap();
+        assert_eq!(keys(&compact), vec!["clips", "compact-btns", "badge"]);
+
+        // Tiny (3 rows): only clips + badge remain.
+        let tiny = LayoutEngine::new(20, 3, 1.0).layout(&make("a")).unwrap();
+        assert_eq!(keys(&tiny), vec!["clips", "badge"]);
+        assert!((tiny.children[0].rect.height - 1.0).abs() < 0.01);
+
+        // Reuse & reconcile work in-place while children are hidden.
+        let mut dirty = Vec::new();
+        let reused = reuse_layout_node(&compact, &make("b"), &mut dirty)
+            .expect("reuse should succeed with hidden responsive children");
+        assert_eq!(keys(&reused), vec!["clips", "compact-btns", "badge"]);
     }
 }

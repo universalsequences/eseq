@@ -653,11 +653,11 @@
 (def buffer-tile-spec (buffer)
   (let ((fx-h eseq.seq-step-tabs/lower-fx-layout-height))
     (if (= buffer "*mixer*")
-      (let ((h (eseq.seq-core-state/mixer-panel-height))) (panel-tile-spec buffer nil nil h nil))
+      (panel-tile-spec buffer nil nil eseq.seq-core-state/mixer-min-height nil)
       (if (= buffer "*fx*")
         (panel-tile-spec buffer nil nil fx-h fx-h)
         (if (= buffer "*piano-roll*")
-          (panel-tile-spec buffer nil nil fx-h 50)
+          (panel-tile-spec buffer nil nil fx-h nil)
           (if (= buffer "*sequencer*")
             (list :buf buffer :hide-status true :border-radius (eseq.seq-core-state/radius 12)
               :border-width eseq.seq-step-tabs/seq-tile-border-width :background-color :buffer-bg :min-width 25)
@@ -680,7 +680,7 @@
     :border-radius (eseq.seq-core-state/radius buffer-radius)
     :border-width border-width
     :background-color :buffer-bg
-    :min-height 8))
+    :min-height 4))
 
 (defcustom processes-code-ratio 0.5
   :type :number :min 0.2 :max 0.8 :step 0.01
@@ -754,16 +754,17 @@
 (def main-and-mixer-layout-spec ()
   (let ((show-main (main-panel-visible?))
         (show-mixer eseq.seq-core-state/mixer-panel-visible)
-        (h (eseq.seq-core-state/mixer-panel-height)))
+        (min-h eseq.seq-core-state/mixer-min-height)
+        ;; Comfortable default proportion on startup while letting the user
+        ;; freely shrink the mixer down to `min-h` (a tiny clip sliver) or grow
+        ;; it up into full mix mode.
+        (mixer-share (if eseq.seq-core-state/mixer-show-clip-grid 0.36 0.22)))
     (if (and show-main show-mixer)
-      ;; The mixer asks for next to nothing so it starts at its minimum
-      ;; height, while allowing the user to drag it taller (remembered) and
-      ;; drag past the sequencer's collapse threshold into full mix mode.
       (list :rows :gap tile-gap :remember "sequencer-mixer-split"
-        0.99 (main-panel-layout-spec)
-        0.01 (mixer-panel-layout-spec nil nil h nil))
+        (- 1.0 mixer-share) (main-panel-layout-spec)
+        mixer-share (mixer-panel-layout-spec nil nil min-h nil))
       (if show-mixer
-        (mixer-full-layout-spec h)
+        (mixer-full-layout-spec min-h)
         (main-panel-layout-spec)))))
 
 (def lower-panel-layout-spec (lower-buffer lower-ratio lower-min-height lower-max-height)
@@ -1031,7 +1032,7 @@
 (def apply-piano-roll-layout ()
   (do
     (set! eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")
-    (apply-lower-panel-layout "*piano-roll*" lower-panel-ratio eseq.seq-step-tabs/lower-fx-layout-height 50)))
+    (apply-lower-panel-layout "*piano-roll*" lower-panel-ratio eseq.seq-step-tabs/lower-fx-layout-height nil)))
 
 ;; The patch canvas is a host-made buffer with no mode of its own, so it
 ;; gets the pane's base keys: without them `/` on the Patch tab opens no
@@ -1086,7 +1087,7 @@
     (set-layout-with-transport
       (with-main-dock
         (if (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")
-          (lower-panel-layout-spec "*piano-roll*" lower-panel-ratio h 50)
+          (lower-panel-layout-spec "*piano-roll*" lower-panel-ratio h nil)
           (lower-panel-layout-spec "*fx*" lower-panel-ratio h h))))))
 
 ;; The patch editor's panels changed (a toggle): the tab's body with the
@@ -1113,17 +1114,12 @@
           (apply-piano-roll-layout)
           (apply-fx-layout))))))
 
-;; The *mixer* tile follows the clip-area and corner-radius knobs: a package that grows the
-;; strips via `setopt` gets the taller tile without also having to know the
-;; layout entry points. The observer runs once at load, before the startup
-;; layout exists, so that first run only records the value; later changes
-;; reapply the current layout. `seen` is a plain global, not a defstate, so
-;; writing it here does not re-trigger the observer.
+;; Re-apply the layout when the corner-radius knob changes (never on internal
+;; mixer separator drags, which only reallocate space inside the *mixer* tile).
 (def mixer-clip-area-height-seen nil)
 
 (observe
-  (let ((h (str (eseq.seq-core-state/effective-clip-area-height)
-                "/" eseq.seq-core-state/corner-radius-scale)))
+  (let ((h (str eseq.seq-core-state/corner-radius-scale)))
     (do
       (if (and mixer-clip-area-height-seen
                (not (= mixer-clip-area-height-seen h))

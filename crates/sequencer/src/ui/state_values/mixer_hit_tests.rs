@@ -527,12 +527,15 @@ fn mixer_height_grows_meters_anchors_sends_and_collapses_or_restores_sequencer()
     editor.runtime_mut().eval_str("(eseq.seq-layout/apply-fx-layout)").unwrap();
     editor.refresh_runtime_side_effects();
 
-    // Compact startup: *mixer* starts at its minimum height, with *sequencer* above it.
+    // Compact startup: *mixer* starts at a comfortable compact height, with *sequencer* above it.
     let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
     let seq_tile = frame.tiles.iter().find(|t| t.frame.buffer_name == "*sequencer*").expect("sequencer tile");
     let mix_tile = frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mixer tile");
     let compact_mix_h = mix_tile.rect.height;
-    assert!((compact_mix_h - 10.5).abs() < 0.75, "starts at minimum mixer height: {compact_mix_h}");
+    assert!(
+        (10.0..=14.0).contains(&compact_mix_h),
+        "starts at comfortable compact mixer height: {compact_mix_h}"
+    );
     let compact_layout = mix_tile.frame.widget_layout.as_deref().expect("mixer layout");
     let compact_meter = find_layout_node_by_stable_key(compact_layout, "mixer-v2-track-meter-0")
         .expect("compact track meter")
@@ -620,5 +623,159 @@ fn mixer_height_grows_meters_anchors_sends_and_collapses_or_restores_sequencer()
     assert!(
         restored_frame.tiles.iter().any(|t| t.frame.buffer_name == "*sequencer*"),
         "sequencer tile should be visible again after pulling mixer down"
+    );
+}
+
+#[test]
+fn mixer_progressive_hiding_internal_separator_and_three_pane_resize() {
+    let mut editor = full_grid_editor_for_scroll_tests();
+    set_full_grid_track_count(&mut editor, 3, 16);
+    editor
+        .runtime_mut()
+        .eval_str("(setopt eseq.seq-core-state/mixer-show-clip-grid true)")
+        .unwrap();
+    editor
+        .runtime_mut()
+        .eval_str("(eseq.seq-layout/apply-piano-roll-layout)")
+        .unwrap();
+    editor.refresh_runtime_side_effects();
+
+    // 1. At comfortable full mixer height (~17 rows): sends, pan, full buttons,
+    //    meter, mod ports, and track badge are all visible, and mod ports have
+    //    vertical breathing room above the track badge.
+    let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    let mix_tile = frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mixer tile");
+    let mix_h_before_sep = mix_tile.rect.height;
+    assert!(mix_h_before_sep >= 14.0, "startup mixer with clips should be roomy: {mix_h_before_sep}");
+    let layout = mix_tile.frame.widget_layout.as_deref().expect("mixer layout");
+    assert!(find_layout_node_by_stable_key_suffix(layout, "/track-0-send-1").is_some(), "sends visible when full");
+    assert!(find_layout_node_by_stable_key_suffix(layout, "/track-pan-0").is_some(), "pan visible when full");
+    assert!(find_layout_node_by_stable_key(layout, "mixer-v2-strip-buttons-0").is_some(), "full buttons visible when full");
+    assert!(find_layout_node_by_stable_key(layout, "mixer-v2-track-meter-0").is_some(), "meter visible when full");
+    let mod_ports = find_layout_node_by_stable_key_suffix(layout, "/mod-ports-0").expect("mod ports visible");
+    let label = find_layout_node_by_stable_key(layout, "mixer-v2-strip-label-0").expect("track badge visible");
+    let gap_above_badge = label.rect.row - (mod_ports.rect.row + mod_ports.rect.height);
+    assert!(
+        gap_above_badge >= 0.15,
+        "mod ports should have vertical padding above the badge: mod={:?}, label={:?}, gap={gap_above_badge}",
+        mod_ports.rect,
+        label.rect
+    );
+
+    // 2. Dragging the internal clips+sends / meter separator DOWN shrinks the
+    //    meter section (hiding pan and switching to compact M/S/R buttons) and
+    //    grows the clips area WITHOUT resizing the outer *mixer* tile.
+    let sep = find_layout_node_by_stable_key_suffix(layout, "/mixer-clip-split-0").expect("internal separator");
+    let sep_x = mix_tile.rect.col + sep.rect.col + sep.rect.width * 0.5;
+    let sep_y = mix_tile.rect.row + sep.rect.row + sep.rect.height * 0.5;
+    let clips_before = find_layout_node_by_stable_key(layout, "mixer-v2-track-pattern-grid-0")
+        .expect("clips grid")
+        .rect
+        .height;
+    pointer_at(&mut editor, MouseEventKind::Down(MouseButton::Left), (sep_x, sep_y));
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (sep_x, sep_y + 3.5));
+    pointer_at(&mut editor, MouseEventKind::Up(MouseButton::Left), (sep_x, sep_y + 3.5));
+
+    let after_sep_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    let after_sep_mix = after_sep_frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mixer tile");
+    assert!(
+        (after_sep_mix.rect.height - mix_h_before_sep).abs() < 0.05,
+        "dragging internal separator must NEVER resize the outer mixer tile: before={mix_h_before_sep}, after={}",
+        after_sep_mix.rect.height
+    );
+    let after_sep_layout = after_sep_mix.frame.widget_layout.as_deref().expect("mixer layout");
+    let clips_after = find_layout_node_by_stable_key(after_sep_layout, "mixer-v2-track-pattern-grid-0")
+        .expect("clips grid")
+        .rect
+        .height;
+    assert!(clips_after > clips_before + 2.0, "clips should grow when separator moves down: {clips_before} -> {clips_after}");
+    assert!(
+        find_layout_node_by_stable_key_suffix(after_sep_layout, "/track-pan-0").is_none(),
+        "pan knob must hide when meter section shrinks compact"
+    );
+    assert!(
+        find_layout_node_by_stable_key(after_sep_layout, "mixer-v2-strip-buttons-compact-0").is_some(),
+        "compact M/S/R buttons must show when meter section shrinks to Ableton compact floor"
+    );
+    assert!(
+        find_layout_node_by_stable_key(after_sep_layout, "mixer-v2-track-meter-0").is_some(),
+        "tiny meter must stay visible at internal separator floor"
+    );
+
+    // Reset meter preference so outer-pane progressive hiding starts from full default.
+    editor
+        .runtime_mut()
+        .eval_str("(set! eseq.seq-core-state/mixer-project-meter-height nil)")
+        .unwrap();
+    editor.refresh_runtime_side_effects();
+
+    // 3. Drag the Mixer / Clip Editor (*piano-roll*) divider far UP: clip editor
+    //    grows past 45 rows while BOTH *sequencer* and *mixer* shrink dynamically
+    //    all the way down to a tiny sliver of clips (meter hidden, Screenshot 4).
+    let pre_grow = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    let mix_t = pre_grow.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").unwrap();
+    let clip_t = pre_grow.tiles.iter().find(|t| t.frame.buffer_name == "*piano-roll*").unwrap();
+    let div_x = mix_t.rect.col + mix_t.rect.width * 0.5;
+    let div_y = (mix_t.rect.row + mix_t.rect.height + clip_t.rect.row) * 0.5;
+    let high_y = 10.5;
+    pointer_at(&mut editor, MouseEventKind::Down(MouseButton::Left), (div_x, div_y));
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (div_x, high_y));
+    pointer_at(&mut editor, MouseEventKind::Up(MouseButton::Left), (div_x, high_y));
+
+    let tiny_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    let tiny_seq = tiny_frame.tiles.iter().find(|t| t.frame.buffer_name == "*sequencer*").expect("seq");
+    let tiny_mix = tiny_frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mix");
+    let tall_clip = tiny_frame.tiles.iter().find(|t| t.frame.buffer_name == "*piano-roll*").expect("clip");
+    assert!(
+        tall_clip.rect.height > 48.0,
+        "clip editor should grow freely when mixer & sequencer shrink: {}",
+        tall_clip.rect.height
+    );
+    assert!(
+        tiny_mix.rect.height < 4.5,
+        "mixer should shrink to a tiny clip sliver: {}",
+        tiny_mix.rect.height
+    );
+    assert!(
+        tiny_seq.rect.height < 5.0,
+        "sequencer should also shrink dynamically: {}",
+        tiny_seq.rect.height
+    );
+    let tiny_layout = tiny_mix.frame.widget_layout.as_deref().expect("tiny mixer layout");
+    assert!(find_layout_node_by_stable_key_suffix(tiny_layout, "/track-0-send-1").is_none(), "sends hidden in sliver");
+    assert!(find_layout_node_by_stable_key_suffix(tiny_layout, "/track-pan-0").is_none(), "pan hidden in sliver");
+    assert!(find_layout_node_by_stable_key(tiny_layout, "mixer-v2-track-meter-0").is_none(), "meter hidden in sliver");
+    let sliver_clips = find_layout_node_by_stable_key(tiny_layout, "mixer-v2-track-pattern-grid-0")
+        .expect("clips sliver remains visible");
+    let sliver_stop = find_layout_node_by_stable_key(tiny_layout, "mixer-v2-track-clip-stop-0")
+        .expect("clip-stop bar remains visible alongside minimal clips");
+    let sliver_badge = find_layout_node_by_stable_key(tiny_layout, "mixer-v2-strip-label-0")
+        .expect("track badge remains visible");
+    assert!(
+        sliver_clips.rect.height >= 0.8
+            && sliver_stop.rect.height >= 0.8
+            && sliver_badge.rect.height >= 0.8
+    );
+
+    // 4. Dragging the Sequencer / Mixer divider far DOWN dynamically shrinks
+    //    the tall clip editor back toward its 11.5 min-height so sequencer grows.
+    let seq_mix_y = (tiny_seq.rect.row + tiny_seq.rect.height + tiny_mix.rect.row) * 0.5;
+    pointer_at(&mut editor, MouseEventKind::Down(MouseButton::Left), (div_x, seq_mix_y));
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (div_x, 46.0));
+    pointer_at(&mut editor, MouseEventKind::Up(MouseButton::Left), (div_x, 46.0));
+
+    let grown_seq_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    let grown_seq = grown_seq_frame.tiles.iter().find(|t| t.frame.buffer_name == "*sequencer*").expect("seq");
+    let shrunk_clip = grown_seq_frame.tiles.iter().find(|t| t.frame.buffer_name == "*piano-roll*").expect("clip");
+    assert!(
+        grown_seq.rect.height > 35.0,
+        "sequencer should grow by pushing into clip editor: {}",
+        grown_seq.rect.height
+    );
+    assert!(
+        shrunk_clip.rect.height < tall_clip.rect.height - 20.0 && shrunk_clip.rect.height >= 11.4,
+        "clip editor should dynamically shrink toward its min-height: {} -> {}",
+        tall_clip.rect.height,
+        shrunk_clip.rect.height
     );
 }

@@ -4658,6 +4658,103 @@ impl Editor {
         let side_pane = self.inspect_source_tile_id;
         let (cell_w, cell_h) = self.runtime.layout_cell_dims();
         let gap_px = crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT);
+
+        // Resolve the split's live area and any enclosing same-axis ancestor
+        // split so dragging a divider past its sibling's floor can smoothly
+        // push into the outer split (e.g. growing *sequencer* past *mixer*'s
+        // compact floor shrinks the lower clip editor / devices pane down to
+        // its own min-height before collapsing *mixer*).
+        let root_area = self.tile_root_rect();
+        let (mut area, same_axis_parent) = root_area
+            .and_then(|root| {
+                self.tile_root.find_split_with_same_axis_parent(
+                    split_id, dir, root, gap_px, cell_w, cell_h,
+                )
+            })
+            .unwrap_or((area, None));
+
+        let mut parent_absorbed_push = false;
+        if let Some((parent_id, parent_area, side)) = same_axis_parent
+            && let Some((inner_gap, inner_a_min, inner_b_min)) =
+                self.tile_root.find_split_mut(split_id).map(|s| {
+                    (
+                        crate::tile::gap_to_cells(dir, s.gap, gap_px, cell_w, cell_h),
+                        s.a.min_extent(dir, gap_px, cell_w, cell_h),
+                        s.b.min_extent(dir, gap_px, cell_w, cell_h),
+                    )
+                })
+        {
+            let axis_origin = match dir {
+                SplitDir::Horizontal => area.row,
+                SplitDir::Vertical => area.col,
+            };
+            let axis_len = match dir {
+                SplitDir::Horizontal => area.height,
+                SplitDir::Vertical => area.width,
+            };
+            let cursor = match dir {
+                SplitDir::Horizontal => precise_row,
+                SplitDir::Vertical => precise_col,
+            };
+            let raw_pos = cursor - axis_origin;
+            let parent_total = match dir {
+                SplitDir::Horizontal => parent_area.height,
+                SplitDir::Vertical => parent_area.width,
+            };
+            let parent_update = self.tile_root.find_split_mut(parent_id).and_then(|parent| {
+                let parent_gap =
+                    crate::tile::gap_to_cells(dir, parent.gap, gap_px, cell_w, cell_h);
+                let parent_content = (parent_total - parent_gap.min(parent_total.max(0.0))).max(0.0);
+                if parent_content <= 0.0 {
+                    return None;
+                }
+                let current_eff =
+                    parent.clamp_ratio(parent.ratio, parent_area, gap_px, cell_w, cell_h);
+                match side {
+                    crate::tile::SplitSide::A => {
+                        let needed_a = raw_pos + inner_gap + inner_b_min;
+                        if needed_a > axis_len + 1e-3 {
+                            let desired = (needed_a / parent_content).clamp(0.0, 1.0);
+                            let clamped =
+                                parent.clamp_ratio(desired, parent_area, gap_px, cell_w, cell_h);
+                            if clamped > current_eff + 1e-4 {
+                                parent.ratio = clamped;
+                                return Some((parent.remember_key.clone(), clamped));
+                            }
+                        }
+                        None
+                    }
+                    crate::tile::SplitSide::B => {
+                        if raw_pos < inner_a_min - 1e-3 {
+                            let deficit = inner_a_min - raw_pos;
+                            let needed_b = axis_len + deficit;
+                            let desired = (1.0 - needed_b / parent_content).clamp(0.0, 1.0);
+                            let clamped =
+                                parent.clamp_ratio(desired, parent_area, gap_px, cell_w, cell_h);
+                            if clamped < current_eff - 1e-4 {
+                                parent.ratio = clamped;
+                                return Some((parent.remember_key.clone(), clamped));
+                            }
+                        }
+                        None
+                    }
+                }
+            });
+            if let Some((remember_key, clamped)) = parent_update {
+                parent_absorbed_push = true;
+                if let Some(key) = remember_key {
+                    self.remembered_split_ratios.insert(key, clamped);
+                }
+                if let Some((updated_area, _)) = root_area.and_then(|root| {
+                    self.tile_root.find_split_with_same_axis_parent(
+                        split_id, dir, root, gap_px, cell_w, cell_h,
+                    )
+                }) {
+                    area = updated_area;
+                }
+            }
+        }
+
         if let Some(split) = self.tile_root.find_split_mut(split_id) {
             let raw_ratio = match dir {
                 SplitDir::Horizontal => {
@@ -4687,12 +4784,13 @@ impl Editor {
             {
                 self.tile_resize_collapse_armed = true;
             }
-            let collapse_callback = if content > 0.0 && self.tile_resize_collapse_armed {
-                collapse_for(&split.a, dir, a_attempted, side_pane)
-                    .or_else(|| collapse_for(&split.b, dir, b_attempted, side_pane))
-            } else {
-                None
-            };
+            let collapse_callback =
+                if !parent_absorbed_push && content > 0.0 && self.tile_resize_collapse_armed {
+                    collapse_for(&split.a, dir, a_attempted, side_pane)
+                        .or_else(|| collapse_for(&split.b, dir, b_attempted, side_pane))
+                } else {
+                    None
+                };
             // When explicit min/max bounds exist on the split's children, let
             // `clamp_ratio` govern the floor/ceiling rather than clipping at
             // `split_ratio_for_point`'s generic 0.1..0.9 guardrail.

@@ -10512,6 +10512,97 @@ fn resize_window_remembers_the_constraint_clamped_ratio() {
 }
 
 #[test]
+fn three_pane_vertical_split_cascades_and_shrinks_both_other_panes() {
+    let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+    editor.open_scratch_buffer("*seq*", "");
+    editor.open_scratch_buffer("*mix*", "");
+    editor.open_scratch_buffer("*clip*", "");
+
+    let layout = r#"
+        (set-layout
+          (list :rows :gap 0 :remember "outer"
+            0.5 (list :rows :gap 0 :remember "inner"
+                  0.5 (list :buf "*seq*" :min-height 2.5)
+                  0.5 (list :buf "*mix*" :min-height 2.4))
+            0.5 (list :buf "*clip*" :min-height 11.5)))
+    "#;
+    editor.runtime_mut().eval_str(layout).unwrap();
+    editor.refresh_runtime_side_effects();
+    editor.update_tile_rects(100, 60);
+
+    let height_of = |editor: &mut Editor, name: &str| -> f32 {
+        editor.update_tile_rects(100, 60);
+        let buf_idx = editor.buffers.iter().position(|b| b.name == name).unwrap();
+        let tile_id = editor.tile_root.find_leaf_by_buffer_idx(buf_idx).unwrap().id;
+        editor
+            .cached_tile_rects
+            .iter()
+            .find(|(id, _)| *id == tile_id)
+            .unwrap()
+            .1
+            .height
+    };
+    let rect_of = |editor: &mut Editor, name: &str| -> crate::layout::Rect {
+        editor.update_tile_rects(100, 60);
+        let buf_idx = editor.buffers.iter().position(|b| b.name == name).unwrap();
+        let tile_id = editor.tile_root.find_leaf_by_buffer_idx(buf_idx).unwrap().id;
+        editor
+            .cached_tile_rects
+            .iter()
+            .find(|(id, _)| *id == tile_id)
+            .unwrap()
+            .1
+    };
+    let drag_y = |editor: &mut Editor, from_y: f32, to_y: f32| {
+        for (kind, y) in [
+            (crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), from_y),
+            (crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left), to_y),
+            (crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left), to_y),
+        ] {
+            editor.handle_tiled_mouse_precise(
+                crossterm::event::MouseEvent {
+                    kind,
+                    column: 50,
+                    row: y as u16,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                },
+                50.0,
+                y,
+                0,
+            );
+        }
+    };
+
+    // Start: seq ~15, mix ~15, clip ~30.
+    let seq0 = height_of(&mut editor, "*seq*");
+    let mix0 = height_of(&mut editor, "*mix*");
+    let clip0 = height_of(&mut editor, "*clip*");
+    assert!(clip0 > 25.0 && seq0 > 12.0 && mix0 > 12.0, "{seq0}, {mix0}, {clip0}");
+
+    // 1. Drag inner divider (seq/mix) far DOWN: mix shrinks to 2.4, then clip
+    //    shrinks dynamically toward its 11.5 min-height so seq can grow tall.
+    let seq_rect = rect_of(&mut editor, "*seq*");
+    drag_y(&mut editor, seq_rect.row + seq_rect.height, seq_rect.row + 40.0);
+    let seq1 = height_of(&mut editor, "*seq*");
+    let mix1 = height_of(&mut editor, "*mix*");
+    let clip1 = height_of(&mut editor, "*clip*");
+    assert!(seq1 >= 39.0, "seq should grow past mix's floor into clip: {seq1}");
+    assert!((mix1 - 2.4).abs() < 0.2, "mix should shrink to its floor: {mix1}");
+    assert!(clip1 < clip0 - 8.0 && clip1 >= 11.5, "clip should shrink dynamically: {clip0} -> {clip1}");
+
+    // 2. Drag outer divider (mix/clip) far UP: BOTH seq and mix shrink down to
+    //    their tiny floors so clip can fill almost the whole window.
+    let clip_rect = rect_of(&mut editor, "*clip*");
+    drag_y(&mut editor, clip_rect.row, seq_rect.row + 4.0);
+    let seq2 = height_of(&mut editor, "*seq*");
+    let mix2 = height_of(&mut editor, "*mix*");
+    let clip2 = height_of(&mut editor, "*clip*");
+    assert!((seq2 - 2.5).abs() < 0.2, "seq should shrink to its floor: {seq2}");
+    assert!((mix2 - 2.4).abs() < 0.2, "mix should stay at its floor: {mix2}");
+    assert!(clip2 > 50.0, "clip should grow to take almost the entire window: {clip2}");
+}
+
+#[test]
 fn fixed_height_fx_panel_keeps_exact_height_and_no_vertical_scroll_across_resizes() {
     use crate::ui::window_chrome::{self, WindowChrome};
 
