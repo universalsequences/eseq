@@ -828,6 +828,15 @@
   (filter (lambda (u) (not (= u nil)))
     (map (lambda (pair) (effect-param-update fx (nth pair 0) (nth pair 1))) pairs)))
 
+;; Only step-sequenced tracks support step p-locks (never bus/group effects
+;; or audio clip tracks, which have no step sequencer).
+(def fx-step-plock-allowed? (fx)
+  (and (not (get fx :bus-fx))
+       (let ((t (if (get fx :track-idx)
+                  (dv/track-at (get fx :track-idx))
+                  selection.track)))
+         (not (and t (= t.instrument-type "audio"))))))
+
 ;; Set fx's param p to `stored`, already in the effect commands' stored units
 ;; (a preset table's), or p-lock the selected steps to it.
 (def fx-set-effect-stored-value (fx p stored)
@@ -841,14 +850,14 @@
               :param (get p :idx)
               :value stored))
     (if (get fx :bus-fx)
-      (host-command (if (seq-has-selection?) "set-bus-effect-plock" "set-bus-effect-param")
+      (host-command "set-bus-effect-param"
         (dict :bus (get fx :bus-idx) :slot-idx (get fx :slot-idx)
               :param-idx (get p :idx) :value stored))
     (if (get fx :midi-fx)
       (host-command
         (if (seq-has-selection?) "set-midi-fx-plock" "set-midi-fx-param")
         (dict :slot-idx (get fx :slot-idx) :param-idx (get p :idx) :value stored))
-      (if (seq-has-selection?)
+      (if (and (seq-has-selection?) (fx-step-plock-allowed? fx))
         (seq-set-effect-plock (get fx :slot-idx) (get p :idx) stored (dv/fx-node-id fx))
         (host-command "set-effect-param"
           (dict :slot-idx (get fx :slot-idx)
@@ -1322,10 +1331,12 @@
                 :label label))
         (host-command
           (if (get fx :bus-fx)
-            (if (seq-has-selection?) "set-bus-effect-plock-option" "set-bus-effect-param-option")
+            "set-bus-effect-param-option"
             (if (get fx :midi-fx)
               (if (seq-has-selection?) "set-midi-fx-plock-option" "set-midi-fx-param-option")
-              (if (seq-has-selection?) "set-effect-plock-option" "set-effect-param-option")))
+              (if (and (seq-has-selection?) (fx-step-plock-allowed? fx))
+                "set-effect-plock-option"
+                "set-effect-param-option")))
           (dict :bus (get fx :bus-idx) :slot-idx (get fx :slot-idx)
                 :target-node-id (dv/fx-node-id fx)
                 :param-idx (get p :idx) :label label))))

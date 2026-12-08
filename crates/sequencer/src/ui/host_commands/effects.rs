@@ -673,6 +673,11 @@ pub(super) fn handle(
                         ));
                         return;
                     };
+                    // Audio tracks have no step sequencer; never write step
+                    // p-locks onto them even if steps remain selected on
+                    // another track.
+                    let is_step_plock =
+                        name == "set-effect-plock-batch" && !app.is_audio_track(track);
                     let steps = map_usize_list(map, "steps").unwrap_or_else(|| {
                         selected_steps
                             .lock()
@@ -692,7 +697,7 @@ pub(super) fn handle(
                                 .params
                                 .get(param_idx)?;
                             let value = value.clamp(desc.min, desc.max);
-                            Some(if name == "set-effect-plock-batch" {
+                            Some(if is_step_plock {
                                 app::AppCommand::SetEffectPlockMulti {
                                     track,
                                     steps: steps.clone(),
@@ -710,7 +715,7 @@ pub(super) fn handle(
                             })
                         })
                         .collect::<Vec<_>>();
-                    if name == "set-effect-param-batch" {
+                    if !is_step_plock {
                         let values: Vec<(usize, f32)> = commands
                             .iter()
                             .filter_map(|command| match command {
@@ -732,7 +737,7 @@ pub(super) fn handle(
                             _ => None,
                         })
                         .collect::<Vec<_>>();
-                    if name == "set-effect-param-batch"
+                    if !is_step_plock
                         && try_latch_effect_param_print(
                             ctx.shared,
                             track,
@@ -743,7 +748,7 @@ pub(super) fn handle(
                     {
                         return;
                     }
-                    let result = if name == "set-effect-plock-batch" {
+                    let result = if is_step_plock {
                         let gesture = map_string(map, "gesture")
                             .unwrap_or_else(|| "effect-curve".to_string());
                         let label = map_string(map, "label")
@@ -909,101 +914,37 @@ pub(super) fn handle(
                                 .and_then(|desc| desc.params.get(param_idx))
                                 .cloned();
                             if let Some(desc) = desc {
+                                // Buses and groups do not support p-locking:
+                                // always read and toggle the base parameter.
                                 let current = app
                                     .buses
                                     .get(bus_idx)
                                     .and_then(|bus| bus.effect_slots.get(slot_idx))
-                                    .map(|slot| {
-                                        let default = slot
-                                            .defaults
-                                            .get(param_idx)
-                                            .copied()
-                                            .unwrap_or(desc.default);
-                                        selected
-                                            .iter()
-                                            .copied()
-                                            .min()
-                                            .and_then(|step| {
-                                                slot.plocks
-                                                    .get(step)
-                                                    .and_then(|step_plocks| {
-                                                        step_plocks.get(param_idx)
-                                                    })
-                                                    .copied()
-                                                    .flatten()
-                                            })
-                                            .unwrap_or(default)
-                                    })
+                                    .and_then(|slot| slot.defaults.get(param_idx).copied())
                                     .unwrap_or(desc.default);
                                 let next =
                                     desc.clamp(if current > 0.5 { 0.0 } else { 1.0 });
-                                if selected.is_empty() {
-                                    let printable = !matches!(
-                                        desc.host_control,
-                                        Some(sequencer::effects::HostControl::FxSidechain { .. })
-                                    ) && !sequencer::instruments::voice_modulator::is_envelope_source_param_value(
-                                        desc.node_param_idx,
-                                        next,
-                                    );
-                                    let track = current_track.load(Ordering::Relaxed);
-                                    if printable
-                                        && try_latch_param_print(
-                                            ctx.shared,
-                                            track,
-                                            &[(PrintTarget::BusEffect {
-                                                bus_idx,
-                                                slot_idx,
-                                                param_idx,
-                                            }, next)],
-                                        )
-                                    {
-                                        return;
-                                    }
-                                    match app.apply_recorded_bus_effect_value_mutation(
-                                        bus_idx,
-                                        slot_idx,
-                                        "Set bus effect parameter",
-                                        format!("param:{param_idx}"),
-                                        |app| app.set_bus_effect_param(
-                                            bus_idx, slot_idx, param_idx, next,
-                                        ),
-                                    ) {
-                                        Ok(()) => {
-                                            app.publish_bus_effect_runtime();
-                                            *bus_state.lock().unwrap() =
-                                                app.buses.clone();
-                                        }
-                                        Err(error) => {
-                                            editor.handle_host_event(
-                                                HostEvent::Status(format!(
-                                                    "Error toggling bus effect param: {error}"
-                                                )),
-                                            );
-                                            return;
-                                        }
-                                    }
-                                } else {
-                                    let result = app.apply_recorded_bus_effect_value_mutation(
-                                        bus_idx,
-                                        slot_idx,
-                                        "Set bus effect p-lock",
-                                        format!("plock:param:{param_idx}"),
-                                        |app| {
-                                            for step in selected {
-                                                app.set_bus_effect_plock(
-                                                    bus_idx, slot_idx, step, param_idx, next,
-                                                )?;
-                                            }
-                                            Ok(())
-                                        },
-                                    );
-                                    if result.is_ok() {
+                                match app.apply_recorded_bus_effect_value_mutation(
+                                    bus_idx,
+                                    slot_idx,
+                                    "Set bus effect parameter",
+                                    format!("param:{param_idx}"),
+                                    |app| app.set_bus_effect_param(
+                                        bus_idx, slot_idx, param_idx, next,
+                                    ),
+                                ) {
+                                    Ok(()) => {
                                         app.publish_bus_effect_runtime();
-                                        *bus_state.lock().unwrap() = app.buses.clone();
-                                    } else if let Err(error) = result {
-                                        editor.handle_host_event(HostEvent::Status(format!(
-                                            "Error toggling bus effect p-lock: {error}"
-                                        )));
+                                        *bus_state.lock().unwrap() =
+                                            app.buses.clone();
+                                    }
+                                    Err(error) => {
+                                        editor.handle_host_event(
+                                            HostEvent::Status(format!(
+                                                "Error toggling bus effect param: {error}"
+                                            )),
+                                        );
+                                        return;
                                     }
                                 }
                                 fx_epoch.fetch_add(1, Ordering::Relaxed);
@@ -1078,6 +1019,7 @@ pub(super) fn handle(
                             .and_then(|desc| desc.params.get(param_idx))
                             .cloned();
                         if let Some(desc) = desc {
+                            let is_audio = app.is_audio_track(track);
                             let chain = &state.pattern.effect_chains[track];
                             let neural_selection =
                                 selected_neural_neurons.lock().unwrap().clone();
@@ -1085,6 +1027,9 @@ pub(super) fn handle(
                                 .get(slot_idx)
                                 .map(|slot| {
                                     let default = slot.defaults.get(param_idx);
+                                    if is_audio {
+                                        return default;
+                                    }
                                     sequencer::lisp_host::selected_neural_effect_plock_value(
                                         &state,
                                         &neural_selection,
@@ -1106,6 +1051,29 @@ pub(super) fn handle(
                                 .unwrap_or(desc.default);
                             let next =
                                 desc.clamp(if current > 0.5 { 0.0 } else { 1.0 });
+                            if is_audio {
+                                if !lock_selected_regions(
+                                    &mut app,
+                                    &mut editor,
+                                    &fx_epoch,
+                                    track,
+                                    slot_idx,
+                                    &[(param_idx, next)],
+                                ) {
+                                    app::apply_command(
+                                        &mut app,
+                                        app::AppCommand::SetEffectParam {
+                                            track,
+                                            slot_idx,
+                                            param_idx,
+                                            value: next,
+                                        },
+                                    );
+                                }
+                                fx_epoch.fetch_add(1, Ordering::Relaxed);
+                                ui_epoch.fetch_add(1, Ordering::Relaxed);
+                                return;
+                            }
                             let neural_history_before = (!neural_selection.is_empty())
                                 .then(|| state.capture_project_scenes());
                             let wrote_neural_plock = write_selected_neural_effect_plock(
@@ -1243,6 +1211,16 @@ pub(super) fn handle(
                             ui_epoch.fetch_add(1, Ordering::Relaxed);
                         } else {
                             let value = selected_idx as f32;
+                            if lock_selected_regions(
+                                &mut app,
+                                &mut editor,
+                                &fx_epoch,
+                                track,
+                                slot_idx,
+                                &[(param_idx, value)],
+                            ) {
+                                return;
+                            }
                             let (neural_selection, wrote_neural_plock, neural_history_before) =
                                 record_selected_neural_effect_plock(
                                     &mut editor,
@@ -1371,6 +1349,29 @@ pub(super) fn handle(
                             );
                         } else {
                             let value = selected_idx as f32;
+                            if app.is_audio_track(track) {
+                                if !lock_selected_regions(
+                                    &mut app,
+                                    &mut editor,
+                                    &fx_epoch,
+                                    track,
+                                    slot_idx,
+                                    &[(param_idx, value)],
+                                ) {
+                                    app::apply_command(
+                                        &mut app,
+                                        app::AppCommand::SetEffectParam {
+                                            track,
+                                            slot_idx,
+                                            param_idx,
+                                            value,
+                                        },
+                                    );
+                                    fx_epoch.fetch_add(1, Ordering::Relaxed);
+                                    ui_epoch.fetch_add(1, Ordering::Relaxed);
+                                }
+                                return;
+                            }
                             let (_, wrote_neural_plock, neural_history_before) =
                                 record_selected_neural_effect_plock(
                                     &mut editor,

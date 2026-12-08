@@ -399,7 +399,7 @@ pub(super) fn handle(
             rt.run_reactive_cycle();
             editor.refresh_runtime_side_effects();
         }
-        "set-bus-effect-param" => {
+        "set-bus-effect-param" | "set-bus-effect-plock" => {
             if let Value::Map(ref map) = payload {
                 let bus_idx = map.get("bus").and_then(|cell| match &*cell.borrow() {
                     Value::Number(n) => Some(*n as usize),
@@ -429,106 +429,30 @@ pub(super) fn handle(
                         .and_then(|desc| desc.params.get(param_idx))
                         .cloned();
                     let stored = desc.as_ref().map(|param| param.clamp(value)).unwrap_or(value);
-                    let printable = desc.as_ref().is_some_and(|param| {
-                        !matches!(
-                            param.host_control,
-                            Some(sequencer::effects::HostControl::FxSidechain { .. })
-                        ) && !sequencer::instruments::voice_modulator::is_envelope_source_param_value(
-                            param.node_param_idx,
-                            stored,
-                        )
-                    });
-                    let track = current_track.load(Ordering::Relaxed);
-                    let print_gesture = printable
-                        && try_latch_param_print(
-                            ctx.shared,
-                            track,
-                            &[(PrintTarget::BusEffect {
-                                bus_idx,
-                                slot_idx,
-                                param_idx,
-                            }, stored)],
-                        );
-                    if !print_gesture {
-                        match app.apply_recorded_bus_effect_value_mutation(
-                            bus_idx,
-                            slot_idx,
-                            "Set bus effect parameter",
-                            format!("param:{param_idx}"),
-                            |app| app.set_bus_effect_param(
-                                bus_idx, slot_idx, param_idx, stored,
-                            ),
-                        ) {
-                            Ok(()) => bus_effect_param_applied(
-                                app,
-                                ctx.shared,
-                                desc.as_ref(),
-                            ),
-                            Err(error) => editor.handle_host_event(HostEvent::Status(
-                                format!("Error setting bus effect param: {error}"),
-                            )),
-                        }
-                    }
-                }
-            }
-        }
-        "set-bus-effect-plock" => {
-            if let Value::Map(ref map) = payload {
-                let bus_idx = map.get("bus").and_then(|cell| match &*cell.borrow() {
-                    Value::Number(n) => Some(*n as usize),
-                    _ => None,
-                });
-                let slot_idx =
-                    map.get("slot-idx").and_then(|cell| match &*cell.borrow() {
-                        Value::Number(n) => Some(*n as usize),
-                        _ => None,
-                    });
-                let param_idx =
-                    map.get("param-idx").and_then(|cell| match &*cell.borrow() {
-                        Value::Number(n) => Some(*n as usize),
-                        _ => None,
-                    });
-                let value = map.get("value").and_then(|cell| match &*cell.borrow() {
-                    Value::Number(n) => Some(*n as f32),
-                    _ => None,
-                });
-                if let (Some(bus_idx), Some(slot_idx), Some(param_idx), Some(value)) =
-                    (bus_idx, slot_idx, param_idx, value)
-                {
-                    let steps: Vec<usize> =
-                        selected_steps.lock().unwrap().iter().copied().collect();
-                    let result = app.apply_recorded_bus_effect_value_mutation(
+                    // Buses and groups do not support p-locking: always update
+                    // the base parameter directly.
+                    match app.apply_recorded_bus_effect_value_mutation(
                         bus_idx,
                         slot_idx,
-                        "Set bus effect p-lock",
-                        format!("plock:param:{param_idx}"),
-                        |app| {
-                            for step in steps {
-                                app.set_bus_effect_plock(
-                                    bus_idx, slot_idx, step, param_idx, value,
-                                )?;
-                            }
-                            Ok(())
-                        },
-                    );
-                    match result {
-                        Ok(()) => {
-                            app.publish_bus_effect_runtime();
-                            *bus_state.lock().unwrap() = app.buses.clone();
-                            let rt = editor.runtime_mut();
-                            rt.run_reactive_cycle();
-                            editor.refresh_runtime_side_effects();
-                            fx_epoch.fetch_add(1, Ordering::Relaxed);
-                            ui_epoch.fetch_add(1, Ordering::Relaxed);
-                        }
+                        "Set bus effect parameter",
+                        format!("param:{param_idx}"),
+                        |app| app.set_bus_effect_param(
+                            bus_idx, slot_idx, param_idx, stored,
+                        ),
+                    ) {
+                        Ok(()) => bus_effect_param_applied(
+                            app,
+                            ctx.shared,
+                            desc.as_ref(),
+                        ),
                         Err(error) => editor.handle_host_event(HostEvent::Status(
-                            format!("Error setting bus effect p-lock: {error}"),
+                            format!("Error setting bus effect param: {error}"),
                         )),
                     }
                 }
             }
         }
-        "set-bus-effect-param-option" => {
+        "set-bus-effect-param-option" | "set-bus-effect-plock-option" => {
             if let Value::Map(ref map) = payload {
                 let bus_idx = map.get("bus").and_then(|cell| match &*cell.borrow() {
                     Value::Number(n) => Some(*n as usize),
@@ -563,110 +487,22 @@ pub(super) fn handle(
                             Some(sequencer::effects::HostControl::FxSidechain { .. })
                         );
                         let value = selected_idx as f32;
-                        let printable = !is_host_sidechain
-                            && app.buses
-                                .get(bus_idx)
-                                .and_then(|bus| bus.effect_descriptors.get(slot_idx))
-                                .and_then(|desc| desc.params.get(param_idx))
-                                .is_some_and(|param| {
-                                    !sequencer::instruments::voice_modulator::is_envelope_source_param_value(
-                                        param.node_param_idx,
-                                        value,
-                                    )
-                                });
-                        let track = current_track.load(Ordering::Relaxed);
-                        let print_gesture = printable
-                            && try_latch_param_print(
-                                ctx.shared,
-                                track,
-                                &[(PrintTarget::BusEffect {
-                                    bus_idx,
-                                    slot_idx,
-                                    param_idx,
-                                }, value)],
-                            );
-                        if !print_gesture {
-                            match app.apply_recorded_bus_effect_value_mutation(
-                                bus_idx,
-                                slot_idx,
-                                "Set bus effect option",
-                                format!("param:{param_idx}"),
-                                |app| {
-                                    if is_host_sidechain {
-                                        app.apply_bus_effect_sidechain_selection(
-                                            bus_idx, slot_idx, param_idx, selected_idx,
-                                        );
-                                    }
-                                    app.set_bus_effect_param(
-                                        bus_idx, slot_idx, param_idx, value,
-                                    )
-                                },
-                            ) {
-                                Ok(()) => {
-                                    app.publish_bus_effect_runtime();
-                                    *bus_state.lock().unwrap() = app.buses.clone();
-                                    let rt = editor.runtime_mut();
-                                    rt.run_reactive_cycle();
-                                    editor.refresh_runtime_side_effects();
-                                    fx_epoch.fetch_add(1, Ordering::Relaxed);
-                                    ui_epoch.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(error) => editor.handle_host_event(HostEvent::Status(
-                                    format!("Error setting bus effect option: {error}"),
-                                )),
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        "set-bus-effect-plock-option" => {
-            if let Value::Map(ref map) = payload {
-                let bus_idx = map.get("bus").and_then(|cell| match &*cell.borrow() {
-                    Value::Number(n) => Some(*n as usize),
-                    _ => None,
-                });
-                let slot_idx =
-                    map.get("slot-idx").and_then(|cell| match &*cell.borrow() {
-                        Value::Number(n) => Some(*n as usize),
-                        _ => None,
-                    });
-                let param_idx =
-                    map.get("param-idx").and_then(|cell| match &*cell.borrow() {
-                        Value::Number(n) => Some(*n as usize),
-                        _ => None,
-                    });
-                let label = map.get("label").and_then(|cell| match &*cell.borrow() {
-                    Value::String(s) => Some(s.clone()),
-                    _ => None,
-                });
-                if let (Some(bus_idx), Some(slot_idx), Some(param_idx), Some(label)) =
-                    (bus_idx, slot_idx, param_idx, label)
-                {
-                    if let Some(selected_idx) = app.bus_effect_param_option_index(
-                        bus_idx, slot_idx, param_idx, &label,
-                    ) {
-                        let steps: Vec<usize> =
-                            selected_steps.lock().unwrap().iter().copied().collect();
-                        let result = app.apply_recorded_bus_effect_value_mutation(
+                        match app.apply_recorded_bus_effect_value_mutation(
                             bus_idx,
                             slot_idx,
-                            "Set bus effect p-lock option",
-                            format!("plock:param:{param_idx}"),
+                            "Set bus effect option",
+                            format!("param:{param_idx}"),
                             |app| {
-                                for step in steps {
-                                    app.set_bus_effect_plock(
-                                        bus_idx,
-                                        slot_idx,
-                                        step,
-                                        param_idx,
-                                        selected_idx as f32,
-                                    )?;
+                                if is_host_sidechain {
+                                    app.apply_bus_effect_sidechain_selection(
+                                        bus_idx, slot_idx, param_idx, selected_idx,
+                                    );
                                 }
-                                Ok(())
+                                app.set_bus_effect_param(
+                                    bus_idx, slot_idx, param_idx, value,
+                                )
                             },
-                        );
-                        match result {
+                        ) {
                             Ok(()) => {
                                 app.publish_bus_effect_runtime();
                                 *bus_state.lock().unwrap() = app.buses.clone();
@@ -676,11 +512,9 @@ pub(super) fn handle(
                                 fx_epoch.fetch_add(1, Ordering::Relaxed);
                                 ui_epoch.fetch_add(1, Ordering::Relaxed);
                             }
-                            Err(error) => {
-                                editor.handle_host_event(HostEvent::Status(format!(
-                                    "Error setting bus effect p-lock option: {error}"
-                                )))
-                            }
+                            Err(error) => editor.handle_host_event(HostEvent::Status(
+                                format!("Error setting bus effect option: {error}"),
+                            )),
                         }
                     }
                 }

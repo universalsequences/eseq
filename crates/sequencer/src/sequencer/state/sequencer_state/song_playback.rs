@@ -716,6 +716,20 @@ impl SequencerState {
         track < 64 && self.audio_track_lanes.load(Ordering::Acquire) >> track & 1 == 1
     }
 
+    /// Whether `track` is an audio track, read from its live instrument-type
+    /// flag (valid immediately after track creation, before song/arrangement
+    /// lane sync).
+    pub fn is_audio_track(&self, track: usize) -> bool {
+        self.runtime
+            .instrument_type_flags
+            .get(track)
+            .is_some_and(|flag| {
+                InstrumentType::from_runtime_flag(flag.load(Ordering::Acquire))
+                    == InstrumentType::Audio
+            })
+            || self.is_audio_track_lane(track)
+    }
+
     /// Mark the tracks that never latch (audio tracks), dropping any latch
     /// they already hold.
     pub fn set_audio_track_lane_mask(&self, mask: u64) {

@@ -346,7 +346,13 @@ pub(crate) fn try_latch_param_print(
     track: usize,
     targets: &[(PrintTarget, f32)],
 ) -> bool {
+    // Audio tracks have no step sequencer and buses/groups do not support
+    // p-locking; never divert their knob moves into a step print latch.
     if targets.is_empty()
+        || shared.state.is_audio_track(track)
+        || targets
+            .iter()
+            .all(|(target, _)| matches!(target, PrintTarget::BusEffect { .. }))
         || shared.current_track.load(Ordering::Relaxed) != track
         || !shared.selected_steps.lock().unwrap().is_empty()
         || !shared.state.is_playing()

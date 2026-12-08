@@ -848,3 +848,126 @@ fn playing_over_locked_steps_repaints_the_knobs() {
         );
     }
 }
+
+#[test]
+fn audio_track_and_bus_effects_never_step_plock_or_freeze_knobs() {
+    use crate::step_print::{try_latch_param_print, PrintTarget};
+    let mut h = distro();
+    // 1. Add an audio track and put a Filter effect on it.
+    let audio_track = h.app.add_audio_track().expect("add audio track");
+    let fx_slot = h
+        .app
+        .add_builtin_effect_sync(audio_track, "Filter")
+        .expect("add filter on audio track");
+    let fx_param = h.app.graph.effect_descriptors[audio_track][fx_slot].params[0].clone();
+    let fx_target = if (fx_param.default - fx_param.min).abs() > (fx_param.max - fx_param.default).abs() {
+        fx_param.min + (fx_param.max - fx_param.min) * 0.25
+    } else {
+        fx_param.min + (fx_param.max - fx_param.min) * 0.75
+    };
+    let stray_plock_value = fx_param.min + (fx_param.max - fx_param.min) * 0.5;
+    h.shared.current_track.store(audio_track, Ordering::Relaxed);
+    h.shared.selected_steps.lock().unwrap().insert(0);
+    h.set_playing(true);
+    h.shared.recording.store(true, Ordering::Relaxed);
+    h.drain_and_sync();
+
+    // Live print latch must reject audio track effects and bus effects.
+    assert!(!try_latch_param_print(
+        &h.shared,
+        audio_track,
+        &[(PrintTarget::Effect { slot_idx: fx_slot, param_idx: 0 }, fx_target)],
+    ));
+    assert!(!try_latch_param_print(
+        &h.shared,
+        audio_track,
+        &[(PrintTarget::BusEffect { bus_idx: 1, slot_idx: 0, param_idx: 0 }, 0.4)],
+    ));
+
+    // Sending a batch p-lock command on an audio track updates the base param
+    // instead of writing a step p-lock, and never freezes the knob.
+    h.eval_all(&format!(
+        "(host-command \"set-effect-plock-batch\" \
+           (dict :track {audio_track} :slot-idx {fx_slot} \
+                 :updates (list (dict :param-idx 0 :value {fx_target}))))"
+    ));
+    h.drain_and_sync();
+    assert!(
+        h.app.state.pattern.effect_chains[audio_track][fx_slot]
+            .plocks
+            .get(0, 0)
+            .is_none(),
+        "audio track effect must never record step p-locks"
+    );
+    let actual_base = h.app.state.pattern.effect_chains[audio_track][fx_slot].defaults.get(0);
+    assert!(
+        (actual_base - fx_target).abs() < 1e-2,
+        "audio track effect base param should update directly (expected {fx_target}, got {actual_base})"
+    );
+
+    // Even if a stray legacy step p-lock is present on an audio track effect,
+    // the param kind must ignore it (not locked, not frozen, moving knob works),
+    // and clear-param-plocks scrubs the stray step p-lock cleanly.
+    h.app.state.pattern.effect_chains[audio_track][fx_slot]
+        .plocks
+        .set(0, 0, stray_plock_value);
+    h.drain_and_sync();
+    h.eval_all(&format!(
+        "(def at-t (nth (eseq.kinds/tracks) {audio_track})) \
+         (def at-fx (first (filter (lambda (d) (and (= d.role \"effect\") (= d.slot {fx_slot}))) at-t.devices))) \
+         (def at-p (first at-fx.params))"
+    ));
+    assert_eq!(h.eval_all("at-p.locked"), Value::Bool(false));
+    assert_eq!(h.eval_all("at-p.has-locks"), Value::Bool(false));
+    assert!((num(h.eval_all("at-p.value")) - fx_target as f64).abs() < 1e-2);
+    h.eval_all(&format!(
+        "(host-command \"clear-param-plocks\" \
+           (dict :track {audio_track} :slot-idx {fx_slot} :param-idx 0 :target \"effect\"))"
+    ));
+    h.drain_and_sync();
+    assert!(
+        h.app.state.pattern.effect_chains[audio_track][fx_slot]
+            .plocks
+            .get(0, 0)
+            .is_none(),
+        "clear-param-plocks should remove stray legacy step p-locks on audio tracks"
+    );
+
+    // 2. Bus effect (Bus A, index 1): sending set-bus-effect-plock
+    //    updates base param directly and never records bus plocks or lights has-locks.
+    let bus_slot_idx = if h.app.buses[1].effect_slots.first().is_some_and(|s| s.node_id != 0) {
+        0
+    } else {
+        h.app
+            .add_builtin_bus_effect_sync(1, "Filter")
+            .expect("add filter on bus A")
+    };
+    let bus_param = h.app.buses[1].effect_descriptors[bus_slot_idx].params[0].clone();
+    let bus_target = if (bus_param.default - bus_param.min).abs() > (bus_param.max - bus_param.default).abs() {
+        bus_param.min + (bus_param.max - bus_param.min) * 0.25
+    } else {
+        bus_param.min + (bus_param.max - bus_param.min) * 0.75
+    };
+    h.eval_all(&format!(
+        "(host-command \"set-bus-effect-plock\" \
+           (dict :bus 1 :slot-idx {bus_slot_idx} :param-idx 0 :value {bus_target}))"
+    ));
+    h.drain_and_sync();
+    let bus_slot = &h.app.buses[1].effect_slots[bus_slot_idx];
+    assert!(
+        bus_slot.plocks.iter().all(|step| step.get(0).copied().flatten().is_none()),
+        "bus effect must never record step p-locks"
+    );
+    assert!(
+        (bus_slot.defaults[0] - bus_target).abs() < 1e-2,
+        "bus effect base param should update directly (expected {bus_target}, got {})",
+        bus_slot.defaults[0]
+    );
+    h.eval_all(&format!(
+        "(def bus-a (nth (eseq.kinds/buses) 1)) \
+         (def bus-fx (first (filter (lambda (d) (= d.slot {bus_slot_idx})) bus-a.devices))) \
+         (def bus-p (first bus-fx.params))"
+    ));
+    assert_eq!(h.eval_all("bus-p.locked"), Value::Bool(false));
+    assert_eq!(h.eval_all("bus-p.has-locks"), Value::Bool(false));
+}

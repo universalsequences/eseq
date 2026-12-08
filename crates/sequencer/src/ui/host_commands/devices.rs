@@ -195,6 +195,9 @@ fn param_edit(
     let Some(track_id) = track_id else {
         return Err("bus effects take no p-locks".into());
     };
+    if app.is_audio_track(owner) {
+        return Err("audio track effects take no step p-locks".into());
+    }
     let steps = super::track_steps(map, track_id, "the param's track")?;
     let locking = name == "set-device-param-locks";
     let lock = match locking {

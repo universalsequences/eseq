@@ -1542,9 +1542,11 @@ pub(super) fn handle(
                 return;
             }
             // An audio track's effect locks live on its regions (eseq-a921).
+            // Also clear any stray legacy step p-locks on the slot so an old
+            // project's audio track knob can never stay stuck.
             let region_slot = slot_idx.filter(|_| target == "effect" && app.is_audio_track(track));
             let changed = if let Some(slot_idx) = region_slot {
-                match app.audio_track_clear_effect_locks(track, slot_idx, param_idx) {
+                let region_cleared = match app.audio_track_clear_effect_locks(track, slot_idx, param_idx) {
                     Ok(()) => {
                         app.sync_audio_track_playback();
                         true
@@ -1553,7 +1555,21 @@ pub(super) fn handle(
                         editor.handle_host_event(HostEvent::Error(error));
                         false
                     }
-                }
+                };
+                let step_cleared = clear_plocks_command(
+                    &app,
+                    &target,
+                    track,
+                    (0..MAX_STEPS).collect(),
+                    param_idx,
+                    Some(slot_idx),
+                    rack_slot,
+                )
+                .is_some_and(|command| {
+                    app::try_apply_command(&mut app, command)
+                        .is_ok_and(|outcome| outcome != app::edit::EditOutcome::NoOp)
+                });
+                region_cleared || step_cleared
             } else {
                 let command =
                     clear_plocks_command(&app, &target, track, steps, param_idx, slot_idx, rack_slot);

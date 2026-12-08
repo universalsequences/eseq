@@ -463,23 +463,28 @@ fn read_param(
             live::live_lock_value(sources, shared, owner, target)
         })
         .flatten();
+    let is_audio_track = !is_bus && state.is_audio_track(owner);
     device.device.with_values(state, buses, owner, |values| {
         let display = match values {
             DeviceValues::Live(slot) => shown.then(|| {
                 // Regions selected on an audio track: their lock, else the
-                // track value (eseq-a921).
+                // track value (eseq-a921). Audio tracks have no step
+                // sequencer, so never fall through to step p-locks.
                 if let (DeviceSlot::Effect(effect), Some(view)) = (device.device, region_view.as_deref()) {
                     if let Some(region) = view.shown(owner, effect, index) {
                         return region.map_or((slot.defaults.get(index), false), |value| (value, true));
                     }
                 }
-                if let Some(locked_value) = live_lock {
-                    return (locked_value, true);
-                }
                 let effective = device.device.macro_key(state, buses, owner, index).map(|key| {
                     let overrides = &shared.borrow().macro_overrides;
                     (overrides.get(&key).copied()).unwrap_or_else(|| slot.defaults.get(index))
                 });
+                if is_audio_track {
+                    return (effective.unwrap_or_else(|| slot.defaults.get(index)), false);
+                }
+                if let Some(locked_value) = live_lock {
+                    return (locked_value, true);
+                }
                 device_param_display(state, owner, slot, pdesc, index, step(), effective)
             }),
             DeviceValues::Rack { rack, values } => shown.then(|| {
@@ -529,14 +534,28 @@ fn read_param(
             overridden: neural.is_some(),
             base: base.then(|| values.base(pdesc, index)),
             has_locks: has_locks.then(|| {
-                values.has_lock(index, num_steps())
-                    || matches!((device.device, region_view.as_deref()), (DeviceSlot::Effect(effect), Some(view))
-                        if view.has_lock(owner, effect, index))
+                if is_bus {
+                    false
+                } else if is_audio_track {
+                    matches!(
+                        (device.device, region_view.as_deref()),
+                        (DeviceSlot::Effect(effect), Some(view))
+                            if view.has_lock(owner, effect, index)
+                    )
+                } else {
+                    values.has_lock(index, num_steps())
+                        || matches!((device.device, region_view.as_deref()), (DeviceSlot::Effect(effect), Some(view))
+                            if view.has_lock(owner, effect, index))
+                }
             }),
             step_locks: step_locks.then(|| {
-                (0..num_steps())
-                    .filter_map(|step| Some((step, values.lock(step, index)?)))
-                    .collect()
+                if is_bus || is_audio_track {
+                    Vec::new()
+                } else {
+                    (0..num_steps())
+                        .filter_map(|step| Some((step, values.lock(step, index)?)))
+                        .collect()
+                }
             }),
         }
     })
