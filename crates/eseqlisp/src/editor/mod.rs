@@ -780,6 +780,8 @@ pub struct Editor {
     active_tile_resize_drag: Option<TileResizeDrag>,
     active_tile_expand_drag: Option<crate::tile::ExpandEdgeHit>,
     tile_resize_initial_ratio: Option<f32>,
+    tile_resize_remember_key: Option<String>,
+    tile_resize_preserved_a_chains: Vec<Vec<PreservedStackSplit>>,
     tile_resize_collapse_armed: bool,
     eval_flash: Option<SExpFlash>,
     mark: Option<Mark>,
@@ -911,6 +913,15 @@ struct RuntimeSourceContextRevision {
     cursor: (usize, usize),
 }
 
+#[derive(Debug, Clone)]
+struct PreservedStackSplit {
+    split_id: TileId,
+    remember_key: Option<String>,
+    initial_ratio: f32,
+    preserved_b_extent: f32,
+    gap_cells: f32,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TileResizeDrag {
     split_id: TileId,
@@ -924,6 +935,15 @@ enum TileCollapse {
     Callback(Value),
     /// The side pane is in no layout spec: the editor closes it itself.
     CloseSidePane(TileId),
+}
+
+struct TileCollapseOutcome {
+    collapse: TileCollapse,
+    /// True when a nested topmost tile inside `split.a` collapsed while the
+    /// dragged outer split itself survives (e.g. `*sequencer*` collapsed while
+    /// dragging `*piano-roll*` up past `*mixer*`), so the active drag hands
+    /// off seamlessly to the rebuilt outer split.
+    continue_outer_drag: bool,
 }
 
 impl Editor {
@@ -1028,6 +1048,8 @@ impl Editor {
             active_tile_resize_drag: None,
             active_tile_expand_drag: None,
             tile_resize_initial_ratio: None,
+            tile_resize_remember_key: None,
+            tile_resize_preserved_a_chains: Vec::new(),
             tile_resize_collapse_armed: true,
             eval_flash: None,
             mark: None,
@@ -4373,6 +4395,118 @@ impl Editor {
         }
     }
 
+    fn capture_preserved_a_chains(
+        &self,
+        split_id: TileId,
+        dir: SplitDir,
+        area: Rect,
+    ) -> Vec<Vec<PreservedStackSplit>> {
+        fn collect_chains(
+            node: &TileNode,
+            dir: SplitDir,
+            rect: Rect,
+            gap_px: f32,
+            cell_w: f32,
+            cell_h: f32,
+            out: &mut Vec<Vec<PreservedStackSplit>>,
+        ) {
+            let TileNode::Split(sub) = node else {
+                return;
+            };
+            let (a_rect, b_rect) = sub.split_area(rect, gap_px, cell_w, cell_h);
+            if sub.dir != dir {
+                collect_chains(&sub.a, dir, a_rect, gap_px, cell_w, cell_h, out);
+                collect_chains(&sub.b, dir, b_rect, gap_px, cell_w, cell_h, out);
+                return;
+            }
+            let mut chain = Vec::new();
+            let mut cur_node = node;
+            let mut cur_rect = rect;
+            while let TileNode::Split(s) = cur_node {
+                if s.dir != dir {
+                    break;
+                }
+                let (ar, br) = s.split_area(cur_rect, gap_px, cell_w, cell_h);
+                let b_extent = match dir {
+                    SplitDir::Horizontal => br.height,
+                    SplitDir::Vertical => br.width,
+                };
+                let gap_cells = crate::tile::gap_to_cells(dir, s.gap, gap_px, cell_w, cell_h);
+                chain.push(PreservedStackSplit {
+                    split_id: s.id,
+                    remember_key: s.remember_key.clone(),
+                    initial_ratio: s.ratio,
+                    preserved_b_extent: b_extent,
+                    gap_cells,
+                });
+                cur_node = &s.a;
+                cur_rect = ar;
+            }
+            if !chain.is_empty() {
+                out.push(chain);
+            }
+        }
+
+        let (cell_w, cell_h) = self.runtime.layout_cell_dims();
+        let gap_px = crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT);
+        let Some(split) = self.tile_root.find_split(split_id) else {
+            return Vec::new();
+        };
+        let (a_rect, _) = split.split_area(area, gap_px, cell_w, cell_h);
+        let mut chains = Vec::new();
+        collect_chains(&split.a, dir, a_rect, gap_px, cell_w, cell_h, &mut chains);
+        chains
+    }
+
+    fn start_tile_resize_drag_for_hit(
+        &mut self,
+        hit: crate::tile::SplitDividerHit,
+        armed: bool,
+        remember_initial_ratio: bool,
+    ) {
+        let (initial_ratio, remember_key) = self
+            .tile_root
+            .find_split(hit.split_id)
+            .map(|s| (Some(s.ratio), s.remember_key.clone()))
+            .unwrap_or((None, None));
+        let preserved_a_chains = self.capture_preserved_a_chains(hit.split_id, hit.dir, hit.area);
+        self.active_tile_expand_drag = None;
+        self.active_tile_resize_drag = Some(TileResizeDrag {
+            split_id: hit.split_id,
+            dir: hit.dir,
+            area: hit.area,
+        });
+        self.tile_resize_initial_ratio = if remember_initial_ratio {
+            initial_ratio
+        } else {
+            None
+        };
+        self.tile_resize_remember_key = remember_key;
+        self.tile_resize_preserved_a_chains = preserved_a_chains;
+        self.tile_resize_collapse_armed = armed;
+        self.widget_cursor = tile_resize_cursor(hit.dir);
+    }
+
+    fn clear_tile_resize_drag(&mut self) {
+        self.active_tile_resize_drag = None;
+        self.tile_resize_initial_ratio = None;
+        self.tile_resize_remember_key = None;
+        self.tile_resize_preserved_a_chains.clear();
+        self.tile_resize_collapse_armed = true;
+    }
+
+    fn find_split_by_remember_key(
+        &self,
+        key: &str,
+        dir: SplitDir,
+    ) -> Option<crate::tile::SplitDividerHit> {
+        let root_area = self.tile_root_rect()?;
+        let (cell_w, cell_h) = self.runtime.layout_cell_dims();
+        let gap_px = crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT);
+        self.tile_root
+            .find_split_by_remember_key(key, dir, root_area, gap_px, cell_w, cell_h)
+    }
+
     fn begin_tile_resize_drag(
         &mut self,
         precise_col: f32,
@@ -4380,24 +4514,13 @@ impl Editor {
         border_inset: u16,
     ) -> bool {
         if let Some(hit) = self.tile_resize_hit_at_screen(precise_col, precise_row, border_inset) {
-            let initial_ratio = self.tile_root.find_split_mut(hit.split_id).map(|s| s.ratio);
-            self.active_tile_expand_drag = None;
-            self.active_tile_resize_drag = Some(TileResizeDrag {
-                split_id: hit.split_id,
-                dir: hit.dir,
-                area: hit.area,
-            });
-            self.tile_resize_initial_ratio = initial_ratio;
-            self.tile_resize_collapse_armed = true;
-            self.widget_cursor = tile_resize_cursor(hit.dir);
-            let _ =
-                self.update_tile_split_ratio(hit.split_id, hit.dir, hit.area, precise_col, precise_row);
+            self.start_tile_resize_drag_for_hit(hit, true, true);
+            let _ = self.update_active_tile_split_ratio(precise_col, precise_row);
             return true;
         }
         if let Some(expand) = self.tile_expand_hit_at_screen(precise_col, precise_row, border_inset)
         {
-            self.active_tile_resize_drag = None;
-            self.tile_resize_initial_ratio = None;
+            self.clear_tile_resize_drag();
             self.tile_resize_collapse_armed = false;
             self.widget_cursor = tile_resize_cursor(expand.dir);
             self.active_tile_expand_drag = Some(expand);
@@ -4445,20 +4568,8 @@ impl Editor {
                                 cell_h,
                             )
                         }) {
-                            self.active_tile_resize_drag = Some(TileResizeDrag {
-                                split_id: hit.split_id,
-                                dir: hit.dir,
-                                area: hit.area,
-                            });
-                            self.tile_resize_initial_ratio = None;
-                            self.tile_resize_collapse_armed = false;
-                            let _ = self.update_tile_split_ratio(
-                                hit.split_id,
-                                hit.dir,
-                                hit.area,
-                                precise_col,
-                                precise_row,
-                            );
+                            self.start_tile_resize_drag_for_hit(hit, false, false);
+                            let _ = self.update_active_tile_split_ratio(precise_col, precise_row);
                         } else {
                             self.widget_cursor = WidgetCursor::Default;
                             self.suppress_mouse_until_left_up = true;
@@ -4476,46 +4587,48 @@ impl Editor {
             }
         }
 
-        let Some(drag) = self.active_tile_resize_drag else {
+        if self.active_tile_resize_drag.is_none() {
             return false;
-        };
+        }
 
         match mouse.kind {
             MouseEventKind::Drag(MouseButton::Left) => {
-                self.widget_cursor = tile_resize_cursor(drag.dir);
-                let collapse_callback = self.update_tile_split_ratio(
-                    drag.split_id,
-                    drag.dir,
-                    drag.area,
-                    precise_col,
-                    precise_row,
-                );
-                if let Some(collapse) = collapse_callback {
-                    self.active_tile_resize_drag = None;
-                    self.tile_resize_initial_ratio = None;
-                    self.tile_resize_collapse_armed = true;
+                for _ in 0..8 {
+                    let Some(drag) = self.active_tile_resize_drag else {
+                        break;
+                    };
+                    let remember_key = self.tile_resize_remember_key.clone();
+                    self.widget_cursor = tile_resize_cursor(drag.dir);
+                    let collapse_outcome =
+                        self.update_active_tile_split_ratio(precise_col, precise_row);
+                    let Some(outcome) = collapse_outcome else {
+                        break;
+                    };
+                    self.collapse_tile(outcome.collapse);
+                    if outcome.continue_outer_drag
+                        && let Some(remember_key) = remember_key.as_deref()
+                        && let Some(new_hit) =
+                            self.find_split_by_remember_key(remember_key, drag.dir)
+                    {
+                        self.start_tile_resize_drag_for_hit(new_hit, true, true);
+                        continue;
+                    }
+                    self.clear_tile_resize_drag();
                     self.last_mouse_precise = None;
                     self.widget_cursor = WidgetCursor::Default;
                     self.suppress_mouse_until_left_up = true;
-                    self.collapse_tile(collapse);
+                    break;
                 }
                 true
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                let collapse_callback = self.update_tile_split_ratio(
-                    drag.split_id,
-                    drag.dir,
-                    drag.area,
-                    precise_col,
-                    precise_row,
-                );
-                self.active_tile_resize_drag = None;
-                self.tile_resize_initial_ratio = None;
-                self.tile_resize_collapse_armed = true;
+                let collapse_outcome =
+                    self.update_active_tile_split_ratio(precise_col, precise_row);
+                self.clear_tile_resize_drag();
                 self.last_mouse_precise = None;
                 self.widget_cursor = WidgetCursor::Default;
-                if let Some(collapse) = collapse_callback {
-                    self.collapse_tile(collapse);
+                if let Some(outcome) = collapse_outcome {
+                    self.collapse_tile(outcome.collapse);
                 }
                 true
             }
@@ -4595,6 +4708,21 @@ impl Editor {
         )
     }
 
+    fn update_active_tile_split_ratio(
+        &mut self,
+        precise_col: f32,
+        precise_row: f32,
+    ) -> Option<TileCollapseOutcome> {
+        let drag = self.active_tile_resize_drag?;
+        self.update_tile_split_ratio(
+            drag.split_id,
+            drag.dir,
+            drag.area,
+            precise_col,
+            precise_row,
+        )
+    }
+
     fn update_tile_split_ratio(
         &mut self,
         split_id: TileId,
@@ -4602,7 +4730,25 @@ impl Editor {
         area: Rect,
         precise_col: f32,
         precise_row: f32,
-    ) -> Option<TileCollapse> {
+    ) -> Option<TileCollapseOutcome> {
+        let preserved_a_chains = self.tile_resize_preserved_a_chains.clone();
+        let preserved_a_chains = preserved_a_chains.as_slice();
+        fn has_collapsible_leaf(node: &TileNode, dir: SplitDir) -> bool {
+            match node {
+                TileNode::Leaf(leaf) => {
+                    leaf.collapse_threshold.is_some()
+                        && match dir {
+                            SplitDir::Vertical => leaf.min_width.is_some(),
+                            SplitDir::Horizontal => leaf.min_height.is_some(),
+                        }
+                }
+                TileNode::Split(sub) if sub.dir != dir => {
+                    has_collapsible_leaf(&sub.a, dir) || has_collapsible_leaf(&sub.b, dir)
+                }
+                TileNode::Split(_) => false,
+            }
+        }
+
         fn collapse_for(
             node: &TileNode,
             dir: SplitDir,
@@ -4755,91 +4901,263 @@ impl Editor {
             }
         }
 
-        if let Some(split) = self.tile_root.find_split_mut(split_id) {
-            let raw_ratio = match dir {
-                SplitDir::Horizontal => {
-                    ((precise_row - area.row) / area.height.max(1.0)).clamp(0.0, 1.0)
-                }
-                SplitDir::Vertical => {
-                    ((precise_col - area.col) / area.width.max(1.0)).clamp(0.0, 1.0)
-                }
-            };
-            let mut ratio = split_ratio_for_point(area, dir, precise_col, precise_row);
-            // Enforce minimum sizes from layout spec
+        // Gather outer split geometry and evaluate nested stack collapse before
+        // mutating ratios.
+        let split_info = self.tile_root.find_split(split_id).map(|split| {
             let total = match dir {
                 SplitDir::Vertical => area.width,
                 SplitDir::Horizontal => area.height,
             };
             let gap = crate::tile::gap_to_cells(dir, split.gap, gap_px, cell_w, cell_h);
             let content = (total - gap.min(total.max(0.0))).max(0.0);
-            // Measure attempted sizes against the unclamped pointer position so
-            // dragging all the way to the edge can always cross a pane's
-            // collapse threshold regardless of window size.
-            let a_attempted = content * raw_ratio;
-            let b_attempted = content * (1.0 - raw_ratio);
-            if !self.tile_resize_collapse_armed
-                && content > 0.0
-                && past_min_for_collapsible(&split.a, dir, a_attempted)
-                && past_min_for_collapsible(&split.b, dir, b_attempted)
-            {
-                self.tile_resize_collapse_armed = true;
+            let a_min = split.a.min_extent(dir, gap_px, cell_w, cell_h);
+            let b_min = split.b.min_extent(dir, gap_px, cell_w, cell_h);
+            let a_max = split.a.max_extent(dir, gap_px, cell_w, cell_h);
+            let b_max = split.b.max_extent(dir, gap_px, cell_w, cell_h);
+            (
+                content,
+                a_min,
+                b_min,
+                a_max,
+                b_max,
+                split.remember_key.clone(),
+            )
+        });
+        let Some((content, a_min, b_min, a_max, b_max, outer_remember_key)) = split_info else {
+            return None;
+        };
+
+        let raw_ratio = match dir {
+            SplitDir::Horizontal => {
+                ((precise_row - area.row) / area.height.max(1.0)).clamp(0.0, 1.0)
             }
-            let collapse_callback =
-                if !parent_absorbed_push && content > 0.0 && self.tile_resize_collapse_armed {
-                    collapse_for(&split.a, dir, a_attempted, side_pane)
-                        .or_else(|| collapse_for(&split.b, dir, b_attempted, side_pane))
-                } else {
-                    None
-                };
-            // When explicit min/max bounds exist on the split's children, let
-            // `clamp_ratio` govern the floor/ceiling rather than clipping at
-            // `split_ratio_for_point`'s generic 0.1..0.9 guardrail.
-            if content > 0.0 {
-                let a_min = split.a.min_extent(dir, gap_px, cell_w, cell_h);
-                let b_min = split.b.min_extent(dir, gap_px, cell_w, cell_h);
-                if a_min > 0.0 && raw_ratio < ratio {
-                    ratio = raw_ratio;
-                }
-                if b_min > 0.0 && raw_ratio > ratio {
-                    ratio = raw_ratio;
-                }
+            SplitDir::Vertical => {
+                ((precise_col - area.col) / area.width.max(1.0)).clamp(0.0, 1.0)
             }
-            ratio = split.clamp_ratio(ratio, area, gap_px, cell_w, cell_h);
-            split.ratio = ratio;
-            let remembered = split
-                .remember_key
-                .clone()
-                .map(|remember_key| (remember_key, ratio));
-            if let Some((remember_key, ratio)) = remembered {
-                if collapse_callback.is_some()
-                    && let Some(initial) = self.tile_resize_initial_ratio
-                {
-                    self.remembered_split_ratios.insert(remember_key, initial);
-                } else {
-                    self.remembered_split_ratios.insert(remember_key, ratio);
-                }
-            }
-            // Recompute layouts for all inactive tiles with their new dimensions
-            let mut buf_indices: Vec<usize> = Vec::new();
-            for id in self.tile_root.leaf_ids() {
-                if id == self.active_tile {
+        };
+        let mut ratio = split_ratio_for_point(area, dir, precise_col, precise_row);
+
+        // Measure attempted sizes against the unclamped pointer position so
+        // dragging all the way to the edge can always cross a pane's collapse
+        // threshold, bounded by any opposite-side max_extent so fixed-size
+        // panes (like `*fx*`) never collapse their neighbor in an impossible
+        // growth direction.
+        let min_a_by_b_max = b_max.map(|bm| (content - bm).max(0.0)).unwrap_or(0.0);
+        let min_b_by_a_max = a_max.map(|am| (content - am).max(0.0)).unwrap_or(0.0);
+        let a_attempted = (content * raw_ratio).max(min_a_by_b_max);
+        let b_attempted = (content * (1.0 - raw_ratio)).max(min_b_by_a_max);
+
+        // Evaluate nested same-axis stacks inside `split.a`: hold non-top tiles
+        // at their starting extents while the topmost collapsible tile shrinks
+        // through its collapse threshold, then collapse the topmost tile first.
+        let mut nested_a_floor: f32 = 0.0;
+        let mut nested_top_collapse: Option<(TileCollapse, Vec<PreservedStackSplit>, f32)> = None;
+        let mut nested_past_min = true;
+
+        if content > 0.0 && !preserved_a_chains.is_empty() {
+            for chain in preserved_a_chains {
+                let Some(top_split_entry) = chain.last() else {
                     continue;
-                }
-                if let Some(leaf) = self.tile_root.find_leaf_mut(id) {
-                    leaf.cached_inactive_frame = None;
-                    if !buf_indices.contains(&leaf.buffer_idx) {
-                        buf_indices.push(leaf.buffer_idx);
+                };
+                let Some(top_split) = self.tile_root.find_split(top_split_entry.split_id) else {
+                    continue;
+                };
+                let top_node = &top_split.a;
+                let preserved_sum: f32 = chain
+                    .iter()
+                    .map(|e| e.preserved_b_extent + e.gap_cells)
+                    .sum();
+                let top_attempted = a_attempted - preserved_sum;
+                let top_min = top_node.min_extent(dir, gap_px, cell_w, cell_h);
+                if has_collapsible_leaf(top_node, dir) {
+                    if top_attempted < top_min {
+                        nested_past_min = false;
+                    }
+                    // Keep the preserved tiles below `top_node` at their full
+                    // starting size while pushing `top_node` through its
+                    // collapse threshold.
+                    let floor = (top_min + preserved_sum).min((content - b_min).max(a_min));
+                    nested_a_floor = nested_a_floor.max(floor);
+                    if nested_top_collapse.is_none()
+                        && !parent_absorbed_push
+                        && self.tile_resize_collapse_armed
+                        && let Some(collapse) =
+                            collapse_for(top_node, dir, top_attempted, side_pane)
+                    {
+                        let post_collapse_a = (preserved_sum - top_split_entry.gap_cells).max(0.0);
+                        nested_top_collapse = Some((collapse, chain.clone(), post_collapse_a));
                     }
                 }
             }
-            for buf_idx in buf_indices {
-                self.refresh_inactive_tile_layouts_for_buffer(buf_idx);
+        }
+
+        if !self.tile_resize_collapse_armed && content > 0.0 {
+            let direct_past_min = self.tile_root.find_split(split_id).is_some_and(|split| {
+                past_min_for_collapsible(&split.a, dir, a_attempted)
+                    && past_min_for_collapsible(&split.b, dir, b_attempted)
+            });
+            if direct_past_min && nested_past_min {
+                self.tile_resize_collapse_armed = true;
             }
-            self.mark_needs_redraw();
-            collapse_callback
+        }
+
+        let collapse_outcome = if let Some((collapse, chain, post_collapse_a)) = nested_top_collapse
+        {
+            // Restore inner split ratios so reopening the collapsed top pane
+            // brings it back at its pre-drag proportion, while keeping the
+            // outer split right where the surviving stack sits.
+            for entry in &chain {
+                if let Some(key) = &entry.remember_key {
+                    self.remembered_split_ratios
+                        .insert(key.clone(), entry.initial_ratio);
+                }
+            }
+            if let Some(key) = &outer_remember_key
+                && content > 0.0
+            {
+                let post_ratio = (post_collapse_a / content).clamp(0.05, 0.95);
+                self.remembered_split_ratios.insert(key.clone(), post_ratio);
+            }
+            Some(TileCollapseOutcome {
+                collapse,
+                continue_outer_drag: true,
+            })
+        } else if !parent_absorbed_push && content > 0.0 && self.tile_resize_collapse_armed {
+            self.tile_root
+                .find_split(split_id)
+                .and_then(|split| {
+                    collapse_for(&split.a, dir, a_attempted, side_pane)
+                        .or_else(|| collapse_for(&split.b, dir, b_attempted, side_pane))
+                })
+                .map(|collapse| TileCollapseOutcome {
+                    collapse,
+                    continue_outer_drag: false,
+                })
         } else {
             None
+        };
+
+        // When explicit min/max bounds exist on the split's children, let
+        // `clamp_ratio` govern the floor/ceiling rather than clipping at
+        // `split_ratio_for_point`'s generic 0.1..0.9 guardrail.
+        if content > 0.0 {
+            if a_min > 0.0 && raw_ratio < ratio {
+                ratio = raw_ratio;
+            }
+            if b_min > 0.0 && raw_ratio > ratio {
+                ratio = raw_ratio;
+            }
+            if nested_a_floor > 0.0 {
+                ratio = ratio.max(nested_a_floor / content);
+            }
         }
+
+        let applied_ratio = if let Some(split) = self.tile_root.find_split_mut(split_id) {
+            ratio = split.clamp_ratio(ratio, area, gap_px, cell_w, cell_h);
+            split.ratio = ratio;
+            Some(ratio)
+        } else {
+            None
+        };
+        let Some(ratio) = applied_ratio else {
+            return None;
+        };
+
+        let is_nested_collapse = collapse_outcome
+            .as_ref()
+            .is_some_and(|o| o.continue_outer_drag);
+        let is_direct_collapse = collapse_outcome
+            .as_ref()
+            .is_some_and(|o| !o.continue_outer_drag);
+
+        // Update outer remembered ratio (nested collapse already stored its
+        // post-collapse handoff ratio above).
+        if !is_nested_collapse
+            && let Some(remember_key) = outer_remember_key
+        {
+            if is_direct_collapse
+                && let Some(initial) = self.tile_resize_initial_ratio
+            {
+                self.remembered_split_ratios.insert(remember_key, initial);
+            } else {
+                self.remembered_split_ratios.insert(remember_key, ratio);
+            }
+        }
+
+        // Preserve the starting heights of non-top panes in any nested same-axis
+        // stack inside `split.a` so only the topmost tile changes height.
+        if !is_nested_collapse && content > 0.0 && !preserved_a_chains.is_empty() {
+            if is_direct_collapse {
+                for chain in preserved_a_chains {
+                    for entry in chain {
+                        if let Some(key) = &entry.remember_key {
+                            self.remembered_split_ratios
+                                .insert(key.clone(), entry.initial_ratio);
+                        }
+                    }
+                }
+            } else {
+                let a_extent = content * ratio;
+                for chain in preserved_a_chains {
+                    let mut remaining = a_extent;
+                    for entry in chain {
+                        let Some(sub) = self.tile_root.find_split_mut(entry.split_id) else {
+                            break;
+                        };
+                        let sub_content = (remaining - entry.gap_cells).max(0.0);
+                        if sub_content <= 0.0 {
+                            break;
+                        }
+                        let desired_a = (sub_content - entry.preserved_b_extent).max(0.0);
+                        let sub_area = match dir {
+                            SplitDir::Horizontal => Rect {
+                                row: 0.0,
+                                col: 0.0,
+                                width: area.width.max(1.0),
+                                height: remaining,
+                            },
+                            SplitDir::Vertical => Rect {
+                                row: 0.0,
+                                col: 0.0,
+                                width: remaining,
+                                height: area.height.max(1.0),
+                            },
+                        };
+                        let clamped = sub.clamp_ratio(
+                            desired_a / sub_content,
+                            sub_area,
+                            gap_px,
+                            cell_w,
+                            cell_h,
+                        );
+                        sub.ratio = clamped;
+                        if let Some(key) = sub.remember_key.clone() {
+                            self.remembered_split_ratios.insert(key, clamped);
+                        }
+                        remaining = sub_content * clamped;
+                    }
+                }
+            }
+        }
+
+        // Recompute layouts for all inactive tiles with their new dimensions
+        let mut buf_indices: Vec<usize> = Vec::new();
+        for id in self.tile_root.leaf_ids() {
+            if id == self.active_tile {
+                continue;
+            }
+            if let Some(leaf) = self.tile_root.find_leaf_mut(id) {
+                leaf.cached_inactive_frame = None;
+                if !buf_indices.contains(&leaf.buffer_idx) {
+                    buf_indices.push(leaf.buffer_idx);
+                }
+            }
+        }
+        for buf_idx in buf_indices {
+            self.refresh_inactive_tile_layouts_for_buffer(buf_idx);
+        }
+        self.mark_needs_redraw();
+        collapse_outcome
     }
 
     pub fn needs_redraw(&self) -> bool {

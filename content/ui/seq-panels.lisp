@@ -59,7 +59,9 @@
         seq-hide-sequencer-panel
         seq-show-sequencer-panel
         seq-hide-mixer-panel
+        seq-show-mixer-panel
         seq-hide-fx-panel
+        clip-editor-lower-visible?
         seq-hide-patcher-mixer-panel
         seq-hide-patcher-lower-panel
         seq-patcher-layout?
@@ -112,15 +114,25 @@
       (eseq.seq-layout/refresh-current-layout))
     nil))
 
+;; A flexible clip editor (`*piano-roll*`, which also hosts the audio clip
+;; waveform editor) can occupy the whole workspace with both `*sequencer*`
+;; and `*mixer*` hidden. Fixed-height `*fx*` (or no lower panel) requires at
+;; least one upper panel above it.
+(def clip-editor-lower-visible? ()
+  (and eseq.seq-core-state/lower-panel-visible
+       (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")))
+
 (def seq-hide-sequencer-panel ()
   (if (and eseq.seq-core-state/sequencer-panel-visible
            (not (eseq.seq-step-tabs/seq-arrangement-view?)))
     (do
       (sync-step-panel-buffer-from-current-window)
       (set! eseq.seq-core-state/sequencer-panel-visible false)
-      ;; Going to full mix mode ensures the mixer is visible so the main area
-      ;; is never left completely empty.
-      (set! eseq.seq-core-state/mixer-panel-visible true)
+      ;; Ensure at least one upper panel remains unless a flexible clip editor
+      ;; is visible below and can take the full height.
+      (when (and (not eseq.seq-core-state/mixer-panel-visible)
+                 (not (clip-editor-lower-visible?)))
+        (set! eseq.seq-core-state/mixer-panel-visible true))
       (eseq.seq-layout/refresh-current-layout))
     nil))
 
@@ -136,10 +148,19 @@
     (do
       (sync-step-panel-buffer-from-current-window)
       (set! eseq.seq-core-state/mixer-panel-visible false)
-      ;; Never hide both main panels at once in session view.
+      ;; Never hide both main panels at once in session view unless a flexible
+      ;; clip editor is visible below and can take the full height.
       (when (and (not (eseq.seq-step-tabs/seq-arrangement-view?))
-                 (not eseq.seq-core-state/sequencer-panel-visible))
+                 (not eseq.seq-core-state/sequencer-panel-visible)
+                 (not (clip-editor-lower-visible?)))
         (set! eseq.seq-core-state/sequencer-panel-visible true))
+      (eseq.seq-layout/refresh-current-layout))
+    nil))
+
+(def seq-show-mixer-panel ()
+  (if (not eseq.seq-core-state/mixer-panel-visible)
+    (do
+      (set! eseq.seq-core-state/mixer-panel-visible true)
       (eseq.seq-layout/refresh-current-layout))
     nil))
 
@@ -147,6 +168,10 @@
   (if eseq.seq-core-state/lower-panel-visible
     (do
       (set! eseq.seq-core-state/lower-panel-visible false)
+      (when (and (not (eseq.seq-step-tabs/seq-arrangement-view?))
+                 (not eseq.seq-core-state/sequencer-panel-visible)
+                 (not eseq.seq-core-state/mixer-panel-visible))
+        (set! eseq.seq-core-state/sequencer-panel-visible true))
       (eseq.seq-layout/refresh-current-layout))
     nil))
 
@@ -240,7 +265,8 @@
         (set! eseq.seq-core-state/mixer-panel-visible next)
         (when (and (not next)
                    (not (eseq.seq-step-tabs/seq-arrangement-view?))
-                   (not eseq.seq-core-state/sequencer-panel-visible))
+                   (not eseq.seq-core-state/sequencer-panel-visible)
+                   (not (clip-editor-lower-visible?)))
           (set! eseq.seq-core-state/sequencer-panel-visible true)))
       (eseq.seq-layout/refresh-current-layout))))
 
@@ -250,7 +276,13 @@
       (set! eseq.seq-core-state/patcher-lower-visible (not eseq.seq-core-state/patcher-lower-visible))
       (eseq.seq-layout/refresh-patcher-layout))
     (do
-      (set! eseq.seq-core-state/lower-panel-visible (not eseq.seq-core-state/lower-panel-visible))
+      (let ((next (not eseq.seq-core-state/lower-panel-visible)))
+        (set! eseq.seq-core-state/lower-panel-visible next)
+        (when (and (not next)
+                   (not (eseq.seq-step-tabs/seq-arrangement-view?))
+                   (not eseq.seq-core-state/sequencer-panel-visible)
+                   (not eseq.seq-core-state/mixer-panel-visible))
+          (set! eseq.seq-core-state/sequencer-panel-visible true)))
       (eseq.seq-layout/refresh-current-layout))))
 
 (def seq-restore-instrument-patcher-layout ()

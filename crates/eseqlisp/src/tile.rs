@@ -1147,6 +1147,21 @@ impl TileNode {
         }
     }
 
+    pub fn find_split(&self, id: TileId) -> Option<&TileSplit> {
+        match self {
+            TileNode::Leaf(_) => None,
+            TileNode::Split(s) => {
+                if s.id == id {
+                    return Some(s);
+                }
+                if let Some(split) = s.a.find_split(id) {
+                    return Some(split);
+                }
+                s.b.find_split(id)
+            }
+        }
+    }
+
     pub fn find_split_mut(&mut self, id: TileId) -> Option<&mut TileSplit> {
         match self {
             TileNode::Leaf(_) => None,
@@ -1235,6 +1250,35 @@ impl TileNode {
             cell_w,
             cell_h,
         )
+    }
+
+    /// Locate a split by its `:remember` key and axis inside `area`, returning
+    /// its live `SplitDividerHit` (used to hand off an active resize drag after
+    /// a nested pane collapses and the layout rebuilds).
+    pub fn find_split_by_remember_key(
+        &self,
+        key: &str,
+        dir: SplitDir,
+        area: Rect,
+        gap_px_per_unit: f32,
+        cell_w: f32,
+        cell_h: f32,
+    ) -> Option<SplitDividerHit> {
+        let TileNode::Split(s) = self else {
+            return None;
+        };
+        if s.dir == dir && s.remember_key.as_deref() == Some(key) {
+            return Some(SplitDividerHit {
+                split_id: s.id,
+                dir: s.dir,
+                area,
+            });
+        }
+        let (a_rect, b_rect) = s.split_area(area, gap_px_per_unit, cell_w, cell_h);
+        s.a.find_split_by_remember_key(key, dir, a_rect, gap_px_per_unit, cell_w, cell_h)
+            .or_else(|| {
+                s.b.find_split_by_remember_key(key, dir, b_rect, gap_px_per_unit, cell_w, cell_h)
+            })
     }
 
     pub fn hit_test_split_divider(

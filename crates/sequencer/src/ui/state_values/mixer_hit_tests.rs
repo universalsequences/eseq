@@ -709,37 +709,64 @@ fn mixer_progressive_hiding_internal_separator_and_three_pane_resize() {
         .unwrap();
     editor.refresh_runtime_side_effects();
 
-    // 3. Drag the Mixer / Clip Editor (*piano-roll*) divider far UP: clip editor
-    //    grows past 45 rows while BOTH *sequencer* and *mixer* shrink dynamically
-    //    all the way down to a tiny sliver of clips (meter hidden, Screenshot 4).
+    // 3. Drag the Mixer / Clip Editor (*piano-roll*) divider UP:
+    //    a) First it pushes *mixer* upward at its full height while shrinking
+    //       ONLY *sequencer* above it (mixer keeps its sends/pan/meter intact).
+    //    b) Continuing UP collapses *sequencer* and seamlessly hands off to
+    //       shrink *mixer* down to a tiny clip sliver (meter hidden).
+    //    c) Continuing UP collapses *mixer* too, letting *piano-roll* fill the
+    //       entire workspace.
     let pre_grow = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    let seq_t = pre_grow.tiles.iter().find(|t| t.frame.buffer_name == "*sequencer*").unwrap();
     let mix_t = pre_grow.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").unwrap();
     let clip_t = pre_grow.tiles.iter().find(|t| t.frame.buffer_name == "*piano-roll*").unwrap();
+    let mix_h_initial = mix_t.rect.height;
+    let seq_h_initial = seq_t.rect.height;
     let div_x = mix_t.rect.col + mix_t.rect.width * 0.5;
     let div_y = (mix_t.rect.row + mix_t.rect.height + clip_t.rect.row) * 0.5;
-    let high_y = 10.5;
-    pointer_at(&mut editor, MouseEventKind::Down(MouseButton::Left), (div_x, div_y));
-    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (div_x, high_y));
-    pointer_at(&mut editor, MouseEventKind::Up(MouseButton::Left), (div_x, high_y));
 
+    // 3a. Drag UP by 6 rows: *sequencer* shrinks, *mixer* preserves its height.
+    pointer_at(&mut editor, MouseEventKind::Down(MouseButton::Left), (div_x, div_y));
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (div_x, div_y - 6.0));
+    let mid_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    let mid_seq = mid_frame.tiles.iter().find(|t| t.frame.buffer_name == "*sequencer*").expect("seq still visible");
+    let mid_mix = mid_frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mix still visible");
+    assert!(
+        (mid_mix.rect.height - mix_h_initial).abs() < 0.35,
+        "mixer height must stay preserved while sequencer shrinks: before={mix_h_initial}, after={}",
+        mid_mix.rect.height
+    );
+    assert!(
+        mid_seq.rect.height < seq_h_initial - 4.0,
+        "only sequencer should shrink first: before={seq_h_initial}, after={}",
+        mid_seq.rect.height
+    );
+    let mid_layout = mid_mix.frame.widget_layout.as_deref().expect("mid mixer layout");
+    assert!(
+        find_layout_node_by_stable_key_suffix(mid_layout, "/track-0-send-1").is_some(),
+        "mixer sends must stay visible while sequencer shrinks above it"
+    );
+
+    // 3b. Continue the same drag UP far enough to collapse *sequencer* and then
+    //     shrink *mixer* down to a tiny clip sliver (~3.8 rows).
+    let sliver_y = seq_t.rect.row + 3.8;
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (div_x, sliver_y));
     let tiny_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
-    let tiny_seq = tiny_frame.tiles.iter().find(|t| t.frame.buffer_name == "*sequencer*").expect("seq");
-    let tiny_mix = tiny_frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mix");
+    assert!(
+        tiny_frame.tiles.iter().all(|t| t.frame.buffer_name != "*sequencer*"),
+        "sequencer should collapse once pushed to nothing"
+    );
+    let tiny_mix = tiny_frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mix sliver");
     let tall_clip = tiny_frame.tiles.iter().find(|t| t.frame.buffer_name == "*piano-roll*").expect("clip");
     assert!(
-        tall_clip.rect.height > 48.0,
-        "clip editor should grow freely when mixer & sequencer shrink: {}",
+        tall_clip.rect.height > 55.0,
+        "clip editor should grow freely after sequencer collapses and mixer shrinks: {}",
         tall_clip.rect.height
     );
     assert!(
         tiny_mix.rect.height < 4.5,
-        "mixer should shrink to a tiny clip sliver: {}",
+        "mixer should shrink to a tiny clip sliver once sequencer is gone: {}",
         tiny_mix.rect.height
-    );
-    assert!(
-        tiny_seq.rect.height < 5.0,
-        "sequencer should also shrink dynamically: {}",
-        tiny_seq.rect.height
     );
     let tiny_layout = tiny_mix.frame.widget_layout.as_deref().expect("tiny mixer layout");
     assert!(find_layout_node_by_stable_key_suffix(tiny_layout, "/track-0-send-1").is_none(), "sends hidden in sliver");
@@ -757,9 +784,41 @@ fn mixer_progressive_hiding_internal_separator_and_three_pane_resize() {
             && sliver_badge.rect.height >= 0.8
     );
 
-    // 4. Dragging the Sequencer / Mixer divider far DOWN dynamically shrinks
-    //    the tall clip editor back toward its 11.5 min-height so sequencer grows.
-    let seq_mix_y = (tiny_seq.rect.row + tiny_seq.rect.height + tiny_mix.rect.row) * 0.5;
+    // 3c. Continue the same drag all the way to the top edge: *mixer* collapses
+    //     too, leaving *piano-roll* occupying the entire workspace.
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (div_x, seq_t.rect.row + 0.5));
+    pointer_at(&mut editor, MouseEventKind::Up(MouseButton::Left), (div_x, seq_t.rect.row + 0.5));
+    let full_clip_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    assert!(
+        full_clip_frame.tiles.iter().all(|t| t.frame.buffer_name != "*sequencer*" && t.frame.buffer_name != "*mixer*"),
+        "both sequencer and mixer should be hidden when clip editor is dragged all the way up"
+    );
+    let full_clip = full_clip_frame
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*piano-roll*")
+        .expect("full-height clip editor");
+    assert!(full_clip.rect.height > 60.0, "full clip editor should span workspace: {}", full_clip.rect.height);
+
+    // 4. Pull down from the top edge of full-height *piano-roll* to restore
+    //    *mixer*, then restore *sequencer* and verify 3-pane downward push
+    //    into *piano-roll* still works.
+    let top_y = full_clip.rect.row + 0.1;
+    pointer_at(&mut editor, MouseEventKind::Down(MouseButton::Left), (div_x, top_y));
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (div_x, top_y + 18.0));
+    pointer_at(&mut editor, MouseEventKind::Up(MouseButton::Left), (div_x, top_y + 18.0));
+    let restored_mix_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    assert!(
+        restored_mix_frame.tiles.iter().any(|t| t.frame.buffer_name == "*mixer*"),
+        "pulling down from full clip editor top edge should bring back *mixer*"
+    );
+
+    editor.runtime_mut().eval_str("(eseq.seq-panels/seq-show-sequencer-panel)").unwrap();
+    editor.refresh_runtime_side_effects();
+    let three_pane = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    let three_seq = three_pane.tiles.iter().find(|t| t.frame.buffer_name == "*sequencer*").expect("seq");
+    let three_mix = three_pane.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mix");
+    let seq_mix_y = (three_seq.rect.row + three_seq.rect.height + three_mix.rect.row) * 0.5;
     pointer_at(&mut editor, MouseEventKind::Down(MouseButton::Left), (div_x, seq_mix_y));
     pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (div_x, 46.0));
     pointer_at(&mut editor, MouseEventKind::Up(MouseButton::Left), (div_x, 46.0));
@@ -773,10 +832,73 @@ fn mixer_progressive_hiding_internal_separator_and_three_pane_resize() {
         grown_seq.rect.height
     );
     assert!(
-        shrunk_clip.rect.height < tall_clip.rect.height - 20.0 && shrunk_clip.rect.height >= 11.4,
-        "clip editor should dynamically shrink toward its min-height: {} -> {}",
-        tall_clip.rect.height,
+        shrunk_clip.rect.height >= 11.4,
+        "clip editor should clamp at its min-height during downward seq push: {}",
         shrunk_clip.rect.height
+    );
+}
+
+#[test]
+fn piano_roll_collapses_when_dragged_to_zero_and_fx_keeps_upper_panel() {
+    let mut editor = full_grid_editor_for_scroll_tests();
+    set_full_grid_track_count(&mut editor, 3, 16);
+    editor
+        .runtime_mut()
+        .eval_str("(eseq.seq-layout/apply-piano-roll-layout)")
+        .unwrap();
+    editor.refresh_runtime_side_effects();
+
+    // 1. Dragging *piano-roll* divider all the way down past min-height toward 0
+    //    collapses *piano-roll* (just like *fx*).
+    let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 50);
+    let mix_t = frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mix");
+    let clip_t = frame.tiles.iter().find(|t| t.frame.buffer_name == "*piano-roll*").expect("clip");
+    let div_x = mix_t.rect.col + mix_t.rect.width * 0.5;
+    let div_y = (mix_t.rect.row + mix_t.rect.height + clip_t.rect.row) * 0.5;
+    pointer_at(&mut editor, MouseEventKind::Down(MouseButton::Left), (div_x, div_y));
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (div_x, 49.5));
+    pointer_at(&mut editor, MouseEventKind::Up(MouseButton::Left), (div_x, 49.5));
+
+    let after_collapse = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 50);
+    assert!(
+        after_collapse.tiles.iter().all(|t| t.frame.buffer_name != "*piano-roll*"),
+        "dragging piano roll down to 0 height should collapse it"
+    );
+
+    // 2. Reopen *piano-roll*, hide both *sequencer* and *mixer* -> allowed.
+    editor
+        .runtime_mut()
+        .eval_str(
+            "(do (set! eseq.seq-core-state/lower-panel-visible true) \
+                 (eseq.seq-layout/apply-piano-roll-layout) \
+                 (eseq.seq-panels/seq-hide-sequencer-panel) \
+                 (eseq.seq-panels/seq-hide-mixer-panel))",
+        )
+        .unwrap();
+    editor.refresh_runtime_side_effects();
+    let solo_clip = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 50);
+    assert!(solo_clip.tiles.iter().any(|t| t.frame.buffer_name == "*piano-roll*"));
+    assert!(solo_clip.tiles.iter().all(|t| t.frame.buffer_name != "*sequencer*" && t.frame.buffer_name != "*mixer*"));
+
+    // 3. Switching to fixed-height *fx* must restore an upper panel above it,
+    //    and dragging the *fx* divider UP must NOT collapse that upper panel.
+    editor
+        .runtime_mut()
+        .eval_str("(eseq.seq-layout/apply-fx-layout)")
+        .unwrap();
+    editor.refresh_runtime_side_effects();
+    let fx_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 50);
+    let fx_seq = fx_frame.tiles.iter().find(|t| t.frame.buffer_name == "*sequencer*").expect("sequencer restored above *fx*");
+    let fx_tile = fx_frame.tiles.iter().find(|t| t.frame.buffer_name == "*fx*").expect("fx tile");
+    let fx_div_y = (fx_seq.rect.row + fx_seq.rect.height + fx_tile.rect.row) * 0.5;
+    pointer_at(&mut editor, MouseEventKind::Down(MouseButton::Left), (div_x, fx_div_y));
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (div_x, fx_seq.rect.row + 0.5));
+    pointer_at(&mut editor, MouseEventKind::Up(MouseButton::Left), (div_x, fx_seq.rect.row + 0.5));
+
+    let after_fx_up = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 50);
+    assert!(
+        after_fx_up.tiles.iter().any(|t| t.frame.buffer_name == "*sequencer*"),
+        "dragging fixed-height *fx* divider UP must never collapse the panel above it"
     );
 }
 

@@ -736,17 +736,37 @@
 
 ;; When the step sequencer is hidden (full mix mode), *mixer* takes the full
 ;; main region and exposes a pull-open handle on its top edge so shrinking
-;; the mixer brings the sequencer back in one continuous drag.
+;; the mixer brings the sequencer back in one continuous drag. When a flexible
+;; clip editor (`*piano-roll*`) is open below, `*mixer*` can also collapse so
+;; the clip editor can expand to the full workspace height.
 (def mixer-full-layout-spec (min-height)
-  (list :buf "*mixer*"
+  (let ((base (list :buf "*mixer*"
+                :hide-status true
+                :border-radius (eseq.seq-core-state/radius buffer-radius)
+                :border-width border-width
+                :background-color :buffer-bg
+                :min-height min-height
+                :expand-edge :top
+                :expand-threshold 1.0
+                :on-expand (lambda () (eseq.seq-panels/seq-show-sequencer-panel)))))
+    (if (and eseq.seq-core-state/lower-panel-visible
+             (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*"))
+      (append base (list :collapse-threshold 0.25
+                         :on-collapse (lambda () (eseq.seq-panels/seq-hide-mixer-panel))))
+      base)))
+
+;; When both `*sequencer*` and `*mixer*` are hidden while a clip editor is
+;; open, the clip editor fills the workspace and exposes a pull-open handle on
+;; its top edge to bring `*mixer*` back in one continuous drag.
+(def piano-roll-full-layout-spec (lower-buffer)
+  (list :buf lower-buffer
     :hide-status true
     :border-radius (eseq.seq-core-state/radius buffer-radius)
     :border-width border-width
     :background-color :buffer-bg
-    :min-height min-height
     :expand-edge :top
     :expand-threshold 1.0
-    :on-expand (lambda () (eseq.seq-panels/seq-show-sequencer-panel))))
+    :on-expand (lambda () (eseq.seq-panels/seq-show-mixer-panel))))
 
 (def main-panel-visible? ()
   (or (eseq.seq-step-tabs/seq-arrangement-view?)
@@ -776,21 +796,32 @@
         (main-panel-layout-spec)))))
 
 (def lower-panel-layout-spec (lower-buffer lower-ratio lower-min-height lower-max-height)
-  (let ((main-layout
-          ;; With the views rail on, the rail owns the browser (its eye).
-          (if (and eseq.seq-core-state/samples-sidebar-visible (not views-rail))
+  (let ((has-upper (or (main-panel-visible?) eseq.seq-core-state/mixer-panel-visible))
+        (clip-editor? (= lower-buffer "*piano-roll*"))
+        ;; With the views rail on, the rail owns the browser (its eye).
+        (sidebar? (and eseq.seq-core-state/samples-sidebar-visible (not views-rail))))
+    (if (and eseq.seq-core-state/lower-panel-visible clip-editor? (not has-upper))
+      (let ((full-lower (piano-roll-full-layout-spec lower-buffer)))
+        (with-transport
+          (if sidebar?
             (list :cols :gap tile-gap
               (sidebar-ratio) (samples-sidebar-layout-spec)
-              (- 1.0 (sidebar-ratio)) (main-and-mixer-layout-spec))
-            (main-and-mixer-layout-spec))))
-    (with-transport
-      (if eseq.seq-core-state/lower-panel-visible
-        (list :rows :gap tile-gap :remember (str "sequencer-lower-panel:" lower-buffer)
-          0.95 main-layout
-          lower-ratio (if (= lower-buffer "*fx*")
-            (fx-panel-layout-spec nil nil lower-min-height lower-max-height)
-            (list :buf lower-buffer :hide-status true :border-radius (eseq.seq-core-state/radius buffer-radius) :border-width border-width :background-color :buffer-bg :min-height lower-min-height :max-height lower-max-height)))
-        main-layout))))
+              (- 1.0 (sidebar-ratio)) full-lower)
+            full-lower)))
+      (let ((main-layout
+              (if sidebar?
+                (list :cols :gap tile-gap
+                  (sidebar-ratio) (samples-sidebar-layout-spec)
+                  (- 1.0 (sidebar-ratio)) (main-and-mixer-layout-spec))
+                (main-and-mixer-layout-spec))))
+        (with-transport
+          (if eseq.seq-core-state/lower-panel-visible
+            (list :rows :gap tile-gap :remember (str "sequencer-lower-panel:" lower-buffer)
+              0.95 main-layout
+              lower-ratio (collapsible-panel-layout-spec lower-buffer
+                            (lambda () (eseq.seq-panels/seq-hide-fx-panel))
+                            nil nil lower-min-height lower-max-height))
+            main-layout))))))
 
 ;; Every patcher bottom-bar panel shares the regular fx-panel height so the
 ;; instrument preview isn't padded out by a taller neighbor.
@@ -1035,6 +1066,10 @@
 (def apply-fx-layout ()
   (do
     (set! eseq.seq-step-tabs/lower-panel-buffer "*fx*")
+    ;; Fixed-height `*fx*` always needs at least one upper panel above it.
+    (when (and (not (main-panel-visible?))
+               (not eseq.seq-core-state/mixer-panel-visible))
+      (set! eseq.seq-core-state/sequencer-panel-visible true))
     (apply-lower-panel-layout "*fx*" lower-panel-ratio eseq.seq-step-tabs/lower-fx-layout-height eseq.seq-step-tabs/lower-fx-layout-height)))
 
 (def apply-piano-roll-layout ()
