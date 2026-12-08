@@ -779,3 +779,56 @@ fn mixer_progressive_hiding_internal_separator_and_three_pane_resize() {
         shrunk_clip.rect.height
     );
 }
+
+#[test]
+fn default_startup_mixer_height_shows_all_strip_elements_including_sends() {
+    for clips in [false, true] {
+        for transport_row in [false, true] {
+            let mut editor = full_grid_editor_for_scroll_tests();
+            set_full_grid_track_count(&mut editor, 3, 16);
+            editor
+                .runtime_mut()
+                .eval_str(&format!(
+                    "(do (setopt eseq.seq-core-state/mixer-show-clip-grid {}) \
+                         (setopt eseq.seq-layout/transport-row {}) \
+                         (eseq.seq-layout/apply-fx-layout))",
+                    if clips { "true" } else { "false" },
+                    if transport_row { "true" } else { "false" },
+                ))
+                .unwrap();
+            editor.refresh_runtime_side_effects();
+
+            // Default window height (~850px at 13pt) is ~45 rows.
+            let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 140, 45);
+            let mix_tile = frame
+                .tiles
+                .iter()
+                .find(|t| t.frame.buffer_name == "*mixer*")
+                .expect("mixer tile");
+            let layout = mix_tile.frame.widget_layout.as_deref().expect("mixer layout");
+            let send = find_layout_node_by_stable_key_suffix(layout, "/track-0-send-1")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "sends knob should be visible at startup (clips={clips}, transport_row={transport_row}, mixer_h={})",
+                        mix_tile.rect.height
+                    )
+                });
+            assert_finite_nonzero_rect(send, "startup send knob");
+            let pan = find_layout_node_by_stable_key_suffix(layout, "/track-pan-0")
+                .expect("pan knob visible at startup");
+            assert_finite_nonzero_rect(pan, "startup pan knob");
+            let buttons = find_layout_node_by_stable_key(layout, "mixer-v2-strip-buttons-0")
+                .expect("full M/S/R buttons visible at startup");
+            assert_finite_nonzero_rect(buttons, "startup M/S/R buttons");
+            let meter = find_layout_node_by_stable_key(layout, "mixer-v2-track-meter-0")
+                .expect("meter visible at startup");
+            assert_finite_nonzero_rect(meter, "startup meter");
+            let mod_ports = find_layout_node_by_stable_key_suffix(layout, "/mod-ports-0")
+                .expect("mod ports visible at startup");
+            assert_finite_nonzero_rect(mod_ports, "startup mod ports");
+            let label = find_layout_node_by_stable_key(layout, "mixer-v2-strip-label-0")
+                .expect("track label visible at startup");
+            assert_finite_nonzero_rect(label, "startup track label");
+        }
+    }
+}

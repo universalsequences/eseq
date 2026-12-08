@@ -497,7 +497,8 @@
 (def body-with (body buffer)
   (let ((s (core-surface buffer)))
     (if (and s s.fixed)
-      (list :rows 0.7 body 0.3 buffer)
+      (let ((share (if (= buffer "*mixer*") (layout/default-mixer-share) 0.3)))
+        (list :rows (- 1.0 share) body share buffer))
       (list :cols 0.5 body 0.5 buffer))))
 
 ;; Add a panel or a module's buffer to view `name` (it stays wherever else it

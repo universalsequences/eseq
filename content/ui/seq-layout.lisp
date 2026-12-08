@@ -49,6 +49,7 @@
         views-rail-showing?
         toggle-views-rail
         main-layout-spec
+        default-mixer-share
         buffer-tile-spec
         tile-gap
         main-docked
@@ -751,14 +752,21 @@
   (or (eseq.seq-step-tabs/seq-arrangement-view?)
       eseq.seq-core-state/sequencer-panel-visible))
 
+;; Default vertical share of `main-and-mixer` given to `*mixer*` on startup:
+;; tall enough at default window sizes (~44-47 rows with `*fx*` visible) so
+;; progressive hiding keeps every strip section — including sends knobs —
+;; visible out of the box, while still letting the user shrink the mixer down
+;; to `mixer-min-height`.
+(def default-mixer-share ()
+  (if eseq.seq-core-state/lower-panel-visible
+    (if eseq.seq-core-state/mixer-show-clip-grid 0.62 0.50)
+    (if eseq.seq-core-state/mixer-show-clip-grid 0.45 0.35)))
+
 (def main-and-mixer-layout-spec ()
   (let ((show-main (main-panel-visible?))
         (show-mixer eseq.seq-core-state/mixer-panel-visible)
         (min-h eseq.seq-core-state/mixer-min-height)
-        ;; Comfortable default proportion on startup while letting the user
-        ;; freely shrink the mixer down to `min-h` (a tiny clip sliver) or grow
-        ;; it up into full mix mode.
-        (mixer-share (if eseq.seq-core-state/mixer-show-clip-grid 0.36 0.22)))
+        (mixer-share (default-mixer-share)))
     (if (and show-main show-mixer)
       (list :rows :gap tile-gap :remember "sequencer-mixer-split"
         (- 1.0 mixer-share) (main-panel-layout-spec)
