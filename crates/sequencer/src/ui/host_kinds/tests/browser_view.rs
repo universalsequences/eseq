@@ -622,3 +622,95 @@ fn bench_instrument_tab_search_typing() {
         e2e_total
     );
 }
+
+#[test]
+fn sample_preview_shows_sample_tags_below_waveform() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn find_key<'a>(
+        node: &'a eseqlisp::layout::LayoutNode,
+        key: &str,
+    ) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        if node
+            .stable_key
+            .as_deref()
+            .is_some_and(|k| k == key || k.ends_with(&format!("/{key}")))
+        {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find_key(child, key))
+    }
+
+    let mut h = distro();
+    h.editor
+        .runtime_mut()
+        .register_native("seq-sample-tags-for-path", |args, _ctx| {
+            let tags: &[&str] = match args.first() {
+                Some(Value::String(p)) if p == "/tmp/tagged-kick.wav" => {
+                    &["kick", "808", "analog"]
+                }
+                _ => &[],
+            };
+            Ok(Value::List(
+                tags.iter()
+                    .map(|tag| Rc::new(RefCell::new(Value::String((*tag).to_string()))))
+                    .collect(),
+            ))
+        });
+
+    h.eval(
+        "(eseq.browser/select-tab \"samples\")
+         (eseq.browser/sync-sample-preview \"/tmp/tagged-kick.wav\")",
+    );
+    h.sync();
+    h.show_all();
+
+    let layout_of = |h: &mut Harness| {
+        let (tree, _) = h.buffer_tree("*samples*");
+        h.editor
+            .runtime_mut()
+            .layout_snapshot_for_tree_with_viewport(&tree, Some((28.0, 48.0)))
+            .expect("samples tab lays out")
+    };
+
+    let layout = layout_of(&mut h);
+    let info_line = find_key(&layout, "sample-info-line").expect("sample-info-line");
+    let tags_box = find_key(&layout, "sample-preview-tags").expect("sample-preview-tags");
+    assert!(
+        tags_box.rect.width.is_finite()
+            && tags_box.rect.width > 1.0
+            && tags_box.rect.height.is_finite()
+            && tags_box.rect.height > 0.5,
+        "sample-preview-tags must have finite nonzero rect, got {:?}",
+        tags_box.rect
+    );
+    assert!(
+        tags_box.rect.row >= info_line.rect.row + info_line.rect.height - 1e-3,
+        "sample-preview-tags ({:?}) must sit below waveform/info line ({:?})",
+        tags_box.rect,
+        info_line.rect
+    );
+    for (idx, tag) in [(0, "kick"), (1, "808"), (2, "analog")] {
+        let key = format!("sample-preview-tag-{idx}-{tag}");
+        let chip = find_key(&layout, &key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            chip.rect.width.is_finite()
+                && chip.rect.width > 1.0
+                && chip.rect.height.is_finite()
+                && chip.rect.height > 0.4,
+            "{key} must have finite nonzero rect, got {:?}",
+            chip.rect
+        );
+    }
+
+    // Untagged sample hides the preview tag row cleanly.
+    h.eval("(eseq.browser/sync-sample-preview \"/tmp/untagged.wav\")");
+    h.sync();
+    h.show_all();
+    let layout = layout_of(&mut h);
+    assert!(
+        find_key(&layout, "sample-preview-tags").is_none(),
+        "untagged sample should not render sample-preview-tags"
+    );
+}

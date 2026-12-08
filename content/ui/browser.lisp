@@ -214,6 +214,7 @@
           ;; What the previewed sample is from (`seq-sample-source`): its
           ;; record, the video it was recorded off, or nil.
           (source :any :default nil)
+          (tags :any :default (list))
           (span :any :default nil)))
 
 ;; The Instruments and Audio FX tabs: the saved-instrument tier filter, the
@@ -712,6 +713,7 @@
     (do
       (set! sample-preview.region (if (= path "") nil (seq-sample-region path)))
       (set! sample-preview.source (if (= path "") nil (seq-sample-source path)))
+      (set! sample-preview.tags (if (= path "") (list) (seq-sample-tags-for-path path)))
       (set! sample-preview.span nil)))
   (sync-preview! sample-preview path))
 
@@ -2171,6 +2173,34 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                 (get tab :label)
                 (get tab :icon)))))))))
 
+(def sample-preview-tags ()
+  (let ((tags sample-preview.tags))
+    (if (and (list? tags) (> (len tags) 0))
+      (box :key "sample-preview-tags" :debug-name "sample-preview-tags"
+           :width :fill :padding-top 0.25 :padding-left 0.2 :padding-right 0.2
+           :bg :transparent
+        (wrap :width :fill :gap 0.25 :row-gap 0.15 :align :center
+          (each (range 0 (len tags)) |i|
+            (let ((tag (nth tags i))
+                  (selected (listed? (nth tags i) sample-pick.tags)))
+              (button tag
+                :key (str "sample-preview-tag-" i "-" tag)
+                :debug-name (str "sample-preview-tag-" tag)
+                :variant :ghost
+                :background-color (if selected
+                  :mixer-strip-selected-bg
+                  :mixer-control-bg)
+                :color (if selected :fg :dim)
+                :border-color (if selected :dim :none)
+                :height 0.75
+                :padding 0.5
+                :font-size 10.0
+                :corner-radius 5
+                :on-click |x y r| (do
+                  (set! browser-view.search "")
+                  (toggle-tag tag)))))))
+      (box :width 0 :height 0))))
+
 (def sample-preview-strip ()
   (box :padding 0.2 :background-color :bg :corner-radius 2
     (v-stack :width :fill :gap 0
@@ -2180,7 +2210,8 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
             (lambda () (toggle-auto-preview))
             :span sample-preview.span))
         (sample-preview-cover))
-      (sample-info-line))))
+      (sample-info-line)
+      (sample-preview-tags))))
 
 ;; ── The samples filters: drawers, the results bar, the list header ──
 
