@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::audio_track::SessionLaunch;
-use crate::sequencer::{AudioClipId, AudioRegion, AudioSourceId, AudioSourceMeta, ClipId, TrackId};
+use crate::sequencer::{AudioClip, AudioClipId, AudioRegion, AudioSourceId, AudioSourceMeta, ClipId, TrackId};
 
 use super::super::App;
 use super::clip_source_path;
@@ -132,8 +132,10 @@ impl App {
             return Ok(None);
         }
         let spb = self.seconds_per_beat();
-        // Each clip source imported once into the arrangement's store.
-        let mut metas: HashMap<String, AudioSourceMeta> = HashMap::new();
+        // Each clip source imported once into the arrangement's store. Keyed by
+        // `(clip_id when edited, source)` so an edited clip never collides with
+        // an unedited clip sharing the same raw source file.
+        let mut metas: HashMap<(Option<AudioClipId>, String), AudioSourceMeta> = HashMap::new();
         let mut planned: Vec<(usize, AudioRegion, AudioSourceMeta)> = Vec::new();
         for (fired, end) in spans {
             let Some(track) = self.track_registry.index_of(fired.track) else {
@@ -147,12 +149,15 @@ impl App {
             else {
                 continue;
             };
-            let meta = match metas.get(&clip.source) {
+            let cache_key = (
+                clip.has_active_edits().then_some(clip.id),
+                clip.source.clone(),
+            );
+            let meta = match metas.get(&cache_key) {
                 Some(meta) => meta.clone(),
                 None => {
-                    let path: PathBuf = clip_source_path(&clip.source);
-                    let meta = self.import_audio_file(&path)?;
-                    metas.insert(clip.source.clone(), meta.clone());
+                    let meta = self.import_session_clip_source(&clip)?;
+                    metas.insert(cache_key, meta.clone());
                     meta
                 }
             };
@@ -250,10 +255,55 @@ impl App {
         )))
     }
 
+    /// Import `clip`'s audible audio into the arrangement's content-addressed
+    /// audio store. When the clip has active non-destructive waveform edits
+    /// (paste-mix, reverse, gain, fade, silence, etc.) or an active staged
+    /// stamp, evaluate and persist the post-edit PCM so the arrangement plays
+    /// the exact edited clip rather than the raw unedited base file.
+    fn import_session_clip_source(&mut self, clip: &AudioClip) -> Result<AudioSourceMeta, String> {
+        let has_staged = self
+            .audio_clips
+            .active_stamp
+            .as_ref()
+            .is_some_and(|s| s.stamp.clip == clip.id);
+        if clip.has_active_edits() || has_staged {
+            self.audio_clip_preload(&clip.source);
+            let slice_sources: Vec<String> = clip.slice_sources().map(str::to_string).collect();
+            for slice in &slice_sources {
+                self.audio_clip_preload(slice);
+            }
+            self.wait_for_audio_clip_decodes();
+            self.sync_audio_clips();
+            let rendered = self
+                .audio_clips
+                .rendered
+                .get(&clip.id)
+                .map(|r| std::sync::Arc::clone(&r.pcm))
+                .ok_or_else(|| "clip edits are not decoded yet".to_string())?;
+            let display_name = if !clip.name.is_empty() {
+                clip.name.clone()
+            } else {
+                clip_source_path(&clip.source)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("clip")
+                    .to_string()
+            };
+            return self.import_audio_pcm(
+                display_name,
+                rendered.samples.to_vec(),
+                rendered.sample_rate,
+            );
+        }
+        let path: PathBuf = clip_source_path(&clip.source);
+        self.import_audio_file(&path)
+    }
+
     /// Lift session audio clip `id` of `track` into an `ArrangementClipboard`
     /// so copying a clip in session/mixer view pastes directly into the
-    /// arrangement timeline with its start, loop window, warp, pitch, gain,
-    /// and name preserved.
+    /// arrangement timeline with its edited audio, start, loop window, warp,
+    /// pitch, gain, and name preserved.
     pub fn session_audio_clip_to_clipboard(
         &mut self,
         track: usize,
@@ -266,8 +316,7 @@ impl App {
             .get(track_id, id)
             .ok_or_else(|| format!("no audio clip {} on track {track}", id.0))?
             .clone();
-        let path: PathBuf = clip_source_path(&clip.source);
-        let meta = self.import_audio_file(&path)?;
+        let meta = self.import_session_clip_source(&clip)?;
         let frames = meta.frames as f64;
         if !(frames > 0.0) {
             return Err("The audio clip has no audio frames".to_string());
@@ -424,5 +473,83 @@ mod tests {
         );
         assert_eq!(lane[0].name.as_deref(), Some("Loop"));
         assert!(app.audio_clips.capture.is_none());
+    }
+
+    #[test]
+    fn copied_edited_session_audio_clip_pastes_post_edit_audio_into_arrangement() {
+        let mut rig = Rig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let app = rig.app();
+        app.set_audio_store_dir(dir.path().join("store"));
+        app.state.transport.bpm.store(120, Ordering::Relaxed);
+        let track = app.add_audio_track().unwrap();
+
+        // Base clip: silent (0.0) for 1 second.
+        let write_const = |name: &str, value: f32| {
+            let path = dir.path().join(name);
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            for _ in 0..48_000 {
+                writer.write_sample(value).unwrap();
+                writer.write_sample(value).unwrap();
+            }
+            writer.finalize().unwrap();
+            path.display().to_string()
+        };
+        let silent_wav = write_const("silent.wav", 0.0);
+        let tone_wav = write_const("tone.wav", 0.5);
+
+        let clip = app
+            .audio_clip_create(track, &silent_wav, "Edited Stem", Some(0), None)
+            .unwrap();
+        let donor = app
+            .audio_clip_create(track, &tone_wav, "Donor", Some(1), None)
+            .unwrap();
+        app.audio_clip_preload(&silent_wav);
+        app.audio_clip_preload(&tone_wav);
+        app.wait_for_audio_clip_decodes();
+        app.sync_audio_clips();
+
+        // Copy a slice from donor and paste-mix it into the silent clip at 0.25s,
+        // then commit the stamp.
+        app.audio_clip_copy_slice(track, donor, 0.0, 0.5).unwrap();
+        app.audio_clip_stamp_begin(track, clip, 0.25, None, false).unwrap();
+        app.audio_clip_stamp_commit().unwrap();
+        app.sync_audio_clips();
+
+        // Now copy the edited session clip and paste into the arrangement.
+        app.audio_clip_copy(track, clip).unwrap();
+        let clipboard = app.session_audio_clip_to_clipboard(track, clip).unwrap();
+        app.song_region_paste(&clipboard, 0.0).unwrap();
+
+        let arrangement = app.state.committed_arrangement().expect("arrangement");
+        let regions = arrangement.audio_lane(track);
+        assert_eq!(regions.len(), 1);
+        let source_meta = arrangement
+            .audio_source(regions[0].source)
+            .expect("source meta");
+        let stored_path = app.audio_tracks.store_dir().join(&source_meta.file);
+        let decoded = eseqlisp::audio::sample::decode_wav_bytes(
+            &std::fs::read(&stored_path).expect("read persisted edited wav"),
+        )
+        .expect("decode persisted edited wav");
+        // At 0.5s (frame 24_000, inside the [0.25s, 0.75s] paste-mix), the
+        // arrangement audio must carry the ~0.5 mixed tone rather than 0.0.
+        let mid_sample = decoded.samples[24_000 * decoded.channels as usize];
+        assert!(
+            mid_sample > 0.4,
+            "arrangement region must contain committed paste-mix edit, got {mid_sample}"
+        );
+        // At 0.05s (before the paste-mix), it stays silent.
+        let early_sample = decoded.samples[2_400 * decoded.channels as usize];
+        assert!(
+            early_sample.abs() < 1e-3,
+            "unmodified prefix should stay silent, got {early_sample}"
+        );
     }
 }

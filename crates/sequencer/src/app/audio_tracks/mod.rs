@@ -357,6 +357,37 @@ impl App {
         Ok(meta)
     }
 
+    /// Persist interleaved stereo f32 PCM into the content-addressed audio
+    /// store, cache it for playback/waveforms, and return its `AudioSourceMeta`
+    /// (not yet registered with the arrangement). Used when transferring an
+    /// edited session clip's post-edit audio into the arrangement.
+    pub fn import_audio_pcm(
+        &mut self,
+        name: String,
+        stereo: Vec<f32>,
+        sample_rate: u32,
+    ) -> Result<AudioSourceMeta, String> {
+        let sample_rate = sample_rate.max(1);
+        let frames = (stereo.len() / 2) as u64;
+        if frames == 0 {
+            return Err("Audio PCM has no frames".to_string());
+        }
+        let bytes = encode_float_wav_bytes(sample_rate, 2, &stereo)?;
+        let file = crate::audio_input::store_audio_bytes(&self.audio_tracks.store_dir(), &bytes)?;
+        let meta = AudioSourceMeta {
+            file,
+            name,
+            sample_rate,
+            channels: 2,
+            frames,
+        };
+        if !self.audio_tracks.pcm.contains_key(&meta.file) {
+            self.submit_audio_source_analysis(&meta.file, &stereo, sample_rate);
+            self.audio_tracks.insert_pcm(&meta, stereo, sample_rate);
+        }
+        Ok(meta)
+    }
+
     /// Queue `file`'s onset/tempo analysis (once per key).
     fn submit_audio_source_analysis(&mut self, file: &str, stereo: &[f32], sample_rate: u32) {
         if self.audio_tracks.analysis_ids.contains_key(file) || stereo.is_empty() {
