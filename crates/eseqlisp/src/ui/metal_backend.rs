@@ -4102,11 +4102,11 @@ fragment float4 live_spectrogram_frag(
                         self.stats.note_draw_command();
                     }
                     CompiledWidgetRunPipeline::Widget(widget_type) => {
-                        let Some(pipeline) = self.widget_pipelines.get(widget_type) else {
+                        let Some(pipeline) = self.ensure_widget_pipeline(widget_type) else {
                             continue;
                         };
                         if state.pipeline.as_ref() != Some(&command.pipeline) {
-                            enc.setRenderPipelineState(pipeline);
+                            enc.setRenderPipelineState(&pipeline);
                             state.pipeline = Some(command.pipeline.clone());
                         }
                         unsafe {
@@ -4140,7 +4140,7 @@ fragment float4 live_spectrogram_frag(
                 WidgetRunCommandPhase::BackgroundInstances => {
                     let (bg_runs, _) = partition_widget_instance_runs(primitives);
                     for (widget_type, instances) in bg_runs {
-                        let Some(wpipe) = self.widget_pipelines.get(&widget_type) else {
+                        let Some(wpipe) = self.ensure_widget_pipeline(&widget_type) else {
                             continue;
                         };
                         draw_widget_instances(
@@ -4148,7 +4148,7 @@ fragment float4 live_spectrogram_frag(
                             &self.device,
                             &mut self.upload_arena,
                             &mut self.stats,
-                            wpipe,
+                            &wpipe,
                             instances.as_slice(),
                         );
                     }
@@ -4175,7 +4175,7 @@ fragment float4 live_spectrogram_frag(
                 WidgetRunCommandPhase::ForegroundInstances => {
                     let (_, fg_runs) = partition_widget_instance_runs(primitives);
                     for (widget_type, instances) in fg_runs {
-                        let Some(wpipe) = self.widget_pipelines.get(&widget_type) else {
+                        let Some(wpipe) = self.ensure_widget_pipeline(&widget_type) else {
                             continue;
                         };
                         draw_widget_instances(
@@ -4183,7 +4183,7 @@ fragment float4 live_spectrogram_frag(
                             &self.device,
                             &mut self.upload_arena,
                             &mut self.stats,
-                            wpipe,
+                            &wpipe,
                             instances.as_slice(),
                         );
                     }
@@ -4269,7 +4269,7 @@ fragment float4 live_spectrogram_frag(
                 let prep_started = self.measure_frame.then(Instant::now);
                 let (bg_runs, fg_runs) = partition_widget_instance_runs(seg_prims);
                 for (widget_type, instances) in &bg_runs {
-                    let Some(wpipe) = self.widget_pipelines.get(widget_type) else {
+                    let Some(wpipe) = self.ensure_widget_pipeline(widget_type) else {
                         continue;
                     };
                     if instances.is_empty() {
@@ -4280,7 +4280,7 @@ fragment float4 live_spectrogram_frag(
                         &self.device,
                         &mut self.upload_arena,
                         &mut self.stats,
-                        wpipe,
+                        &wpipe,
                         instances.as_slice(),
                     );
                 }
@@ -4380,7 +4380,7 @@ fragment float4 live_spectrogram_frag(
                 }
 
                 for (widget_type, instances) in &fg_runs {
-                    let Some(wpipe) = self.widget_pipelines.get(widget_type) else {
+                    let Some(wpipe) = self.ensure_widget_pipeline(widget_type) else {
                         continue;
                     };
                     if instances.is_empty() {
@@ -4391,7 +4391,7 @@ fragment float4 live_spectrogram_frag(
                         &self.device,
                         &mut self.upload_arena,
                         &mut self.stats,
-                        wpipe,
+                        &wpipe,
                         instances.as_slice(),
                     );
                 }
@@ -4750,6 +4750,32 @@ fragment float4 live_spectrogram_frag(
         pub fn create_text_measurer(&self) -> Option<Box<dyn TextMeasurer>> {
             let measurer = PropTextMeasurer::new(self.prop_text_scale_bits.clone())?;
             Some(Box::new(measurer))
+        }
+
+        /// Set the initial UI zoom before `initialize()` so glyph atlases are
+        /// built once at the persisted zoom instead of rebuilding immediately
+        /// after startup.
+        pub fn set_initial_ui_zoom(&mut self, zoom: f32) {
+            if zoom.is_finite() && zoom > 0.0 {
+                self.ui_zoom = zoom;
+            }
+        }
+
+        /// Control whether `initialize()` reveals the window immediately.
+        /// Apps can keep it hidden until Frame 1 is populated and rendered,
+        /// then call `show_window()`.
+        pub fn set_initial_window_visible(&mut self, visible: bool) {
+            self.initial_window_visible = visible;
+        }
+
+        /// Reveal the initialized window and ensure native traffic-light inset
+        /// and window chrome metrics are synced immediately.
+        pub fn show_window(&mut self) {
+            if let Some(window) = &self.window {
+                window.set_visible(true);
+                crate::ui::platform::inset_traffic_lights(window);
+            }
+            self.sync_window_chrome();
         }
 
         /// Apply a global UI zoom factor (1.0 = 100%). Rebuilds glyph atlases,
@@ -5339,73 +5365,111 @@ fragment float4 live_spectrogram_frag(
             Ok(())
         }
 
-        /// Compile Metal pipelines for any SDF widgets that have been registered
-        /// since the last render. This enables lazy compilation of defwidget shaders.
+        /// Invalidate any already-compiled SDF widget pipelines whose source
+        /// changed since the last registry generation. Compilation itself is
+        /// strictly lazy on first draw (`ensure_widget_pipeline`) so startup
+        /// never blocks compiling hundreds of off-screen `defwidget` shaders.
         fn compile_pending_sdf_pipelines(&mut self) {
             use crate::widget_render::sdf_widget;
             let generation = sdf_widget::sdf_widget_registry_generation();
             if self.sdf_widget_pipeline_registry_generation == generation {
                 return;
             }
-            for (name, shader_src) in sdf_widget::sdf_widget_shader_sources() {
-                if self
+            if !self.sdf_widget_pipeline_sources.is_empty() {
+                let stale: Vec<String> = self
                     .sdf_widget_pipeline_sources
-                    .get(&name)
-                    .is_some_and(|current| current == &shader_src)
-                {
-                    continue;
-                }
-                let full_src = format!(
-                    "{}{}{}",
-                    WIDGET_SHADER_PREAMBLE, DEFAULT_WIDGET_VERTEX_SHADER, shader_src
-                );
-                let src_ns = NSString::from_str(&full_src);
-                let wlib = match self
-                    .device
-                    .newLibraryWithSource_options_error(&src_ns, None)
-                {
-                    Ok(lib) => lib,
-                    Err(err) => {
-                        eprintln!(
-                            "SDF widget '{}': shader compilation failed: {:?}",
-                            name, err
-                        );
-                        self.widget_pipelines.remove(&name);
-                        self.sdf_widget_pipeline_sources.insert(name, shader_src);
-                        continue;
-                    }
-                };
-                let (Some(wvert), Some(wfrag)) = (
-                    wlib.newFunctionWithName(&NSString::from_str("widget_vert")),
-                    wlib.newFunctionWithName(&NSString::from_str("widget_frag")),
-                ) else {
-                    continue;
-                };
-                let wdesc = MTLRenderPipelineDescriptor::new();
-                wdesc.setVertexFunction(Some(&wvert));
-                wdesc.setFragmentFunction(Some(&wfrag));
-                let wattach = unsafe { wdesc.colorAttachments().objectAtIndexedSubscript(0) };
-                wattach.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-                wattach.setBlendingEnabled(true);
-                {
-                    use objc2_metal::{MTLBlendFactor, MTLBlendOperation};
-                    wattach.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
-                    wattach.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-                    wattach.setRgbBlendOperation(MTLBlendOperation::Add);
-                    wattach.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-                    wattach.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-                    wattach.setAlphaBlendOperation(MTLBlendOperation::Add);
-                }
-                if let Ok(pipeline_state) = self
-                    .device
-                    .newRenderPipelineStateWithDescriptor_error(&wdesc)
-                {
-                    self.sdf_widget_pipeline_sources
-                        .insert(name.clone(), shader_src);
-                    self.widget_pipelines.insert(name, pipeline_state);
+                    .iter()
+                    .filter(|(name, compiled_src)| {
+                        sdf_widget::sdf_widget_shader_source(name).as_deref()
+                            != Some(compiled_src.as_str())
+                    })
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for name in stale {
+                    self.sdf_widget_pipeline_sources.remove(&name);
+                    self.widget_pipelines.remove(&name);
                 }
             }
             self.sdf_widget_pipeline_registry_generation = generation;
+        }
+
+        /// Return the Metal pipeline for `widget_type`, lazily compiling a
+        /// registered `defwidget` SDF shader on its first draw.
+        fn ensure_widget_pipeline(
+            &mut self,
+            widget_type: &str,
+        ) -> Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+            if let Some(pipeline) = self.widget_pipelines.get(widget_type) {
+                return Some(pipeline.clone());
+            }
+            let shader_src =
+                crate::widget_render::sdf_widget::sdf_widget_shader_source(widget_type)?;
+            if self
+                .sdf_widget_pipeline_sources
+                .get(widget_type)
+                .is_some_and(|current| current == &shader_src)
+            {
+                // Previous compile for this exact source already failed.
+                return None;
+            }
+            let full_src = format!(
+                "{}{}{}",
+                WIDGET_SHADER_PREAMBLE, DEFAULT_WIDGET_VERTEX_SHADER, shader_src
+            );
+            let src_ns = NSString::from_str(&full_src);
+            let wlib = match self
+                .device
+                .newLibraryWithSource_options_error(&src_ns, None)
+            {
+                Ok(lib) => lib,
+                Err(err) => {
+                    eprintln!(
+                        "SDF widget '{}': shader compilation failed: {:?}",
+                        widget_type, err
+                    );
+                    self.widget_pipelines.remove(widget_type);
+                    self.sdf_widget_pipeline_sources
+                        .insert(widget_type.to_string(), shader_src);
+                    return None;
+                }
+            };
+            let (Some(wvert), Some(wfrag)) = (
+                wlib.newFunctionWithName(&NSString::from_str("widget_vert")),
+                wlib.newFunctionWithName(&NSString::from_str("widget_frag")),
+            ) else {
+                self.sdf_widget_pipeline_sources
+                    .insert(widget_type.to_string(), shader_src);
+                return None;
+            };
+            let wdesc = MTLRenderPipelineDescriptor::new();
+            wdesc.setVertexFunction(Some(&wvert));
+            wdesc.setFragmentFunction(Some(&wfrag));
+            let wattach = unsafe { wdesc.colorAttachments().objectAtIndexedSubscript(0) };
+            wattach.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            wattach.setBlendingEnabled(true);
+            {
+                use objc2_metal::{MTLBlendFactor, MTLBlendOperation};
+                wattach.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+                wattach.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+                wattach.setRgbBlendOperation(MTLBlendOperation::Add);
+                wattach.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+                wattach.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+                wattach.setAlphaBlendOperation(MTLBlendOperation::Add);
+            }
+            if let Ok(pipeline_state) = self
+                .device
+                .newRenderPipelineStateWithDescriptor_error(&wdesc)
+            {
+                self.sdf_widget_pipeline_sources
+                    .insert(widget_type.to_string(), shader_src);
+                self.widget_pipelines
+                    .insert(widget_type.to_string(), pipeline_state.clone());
+                Some(pipeline_state)
+            } else {
+                self.sdf_widget_pipeline_sources
+                    .insert(widget_type.to_string(), shader_src);
+                None
+            }
         }
 
         fn compile_widget_pipeline_source(
@@ -6844,13 +6908,13 @@ tab_icon_glyphs.push((widget, glyph));
                 );
             }
             for (widget, glyph) in &tab_icon_glyphs {
-                if let Some(pipeline) = self.widget_pipelines.get(*widget) {
+                if let Some(pipeline) = self.ensure_widget_pipeline(*widget) {
                     draw_widget_instances(
                         &enc,
                         &self.device,
                         &mut self.upload_arena,
                         &mut self.stats,
-                        pipeline,
+                        &pipeline,
                         std::slice::from_ref(glyph),
                     );
                 }
@@ -8244,7 +8308,7 @@ tab_icon_glyphs.push((widget, glyph));
 
             // Background SDF widgets (behind text)
             for (widget_type, instances) in &primitive_bg_runs {
-                let Some(wpipe) = self.widget_pipelines.get(widget_type) else {
+                let Some(wpipe) = self.ensure_widget_pipeline(widget_type) else {
                     continue;
                 };
                 if instances.is_empty() {
@@ -8255,7 +8319,7 @@ tab_icon_glyphs.push((widget, glyph));
                     &self.device,
                     &mut self.upload_arena,
                     &mut self.stats,
-                    wpipe,
+                    &wpipe,
                     instances.as_slice(),
                 );
             }
@@ -8365,7 +8429,7 @@ tab_icon_glyphs.push((widget, glyph));
 
             let mut widget_upload_bytes = 0;
             for (widget_type, instances) in &primitive_instance_runs {
-                let Some(wpipe) = self.widget_pipelines.get(widget_type) else {
+                let Some(wpipe) = self.ensure_widget_pipeline(widget_type) else {
                     continue;
                 };
                 if instances.is_empty() {
@@ -8378,7 +8442,7 @@ tab_icon_glyphs.push((widget, glyph));
                     &self.device,
                     &mut self.upload_arena,
                     &mut self.stats,
-                    wpipe,
+                    &wpipe,
                     instances.as_slice(),
                 );
             }

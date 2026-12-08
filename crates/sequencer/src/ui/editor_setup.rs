@@ -33,6 +33,11 @@ pub(crate) fn create_editor_and_backend(
     let mut backend =
         AppBackend::new_with_size_and_font_size(1250, 850, METAL_SEQ_TEXT_FONT_SIZE_PT)
             .map_err(|_| "render backend creation failed")?;
+    // Seed persisted UI zoom before `initialize()` so glyph atlases build once
+    // at the target scale, and keep the window hidden until the first populated
+    // frame is synced and rendered (eliminating the blank/un-inset startup flash).
+    backend.set_initial_ui_zoom(editor.ui_zoom());
+    backend.set_initial_window_visible(false);
     configure_application_font(&mut backend)?;
     backend
         .initialize()

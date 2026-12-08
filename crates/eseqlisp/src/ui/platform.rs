@@ -246,8 +246,9 @@ pub fn install_traffic_light_inset(window: &Window) {
     use block2::RcBlock;
     use objc2::runtime::AnyObject;
     use objc2_app_kit::{
-        NSWindow, NSWindowDidEndLiveResizeNotification, NSWindowDidExitFullScreenNotification,
-        NSWindowDidResizeNotification,
+        NSWindow, NSWindowDidBecomeKeyNotification, NSWindowDidBecomeMainNotification,
+        NSWindowDidChangeScreenNotification, NSWindowDidEndLiveResizeNotification,
+        NSWindowDidExitFullScreenNotification, NSWindowDidResizeNotification,
     };
     use objc2_foundation::{NSNotification, NSNotificationCenter};
 
@@ -272,6 +273,9 @@ pub fn install_traffic_light_inset(window: &Window) {
             NSWindowDidResizeNotification,
             NSWindowDidEndLiveResizeNotification,
             NSWindowDidExitFullScreenNotification,
+            NSWindowDidBecomeKeyNotification,
+            NSWindowDidBecomeMainNotification,
+            NSWindowDidChangeScreenNotification,
         ]
     } {
         // The window lives as long as the app; the observer token is

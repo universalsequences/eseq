@@ -869,6 +869,22 @@ impl WgpuAppBackend {
         (base * zoom).max(0.25)
     }
 
+    pub fn set_initial_ui_zoom(&mut self, zoom: f32) {
+        if zoom.is_finite() && zoom > 0.0 {
+            self.ui_zoom = zoom;
+        }
+    }
+
+    pub fn set_initial_window_visible(&mut self, visible: bool) {
+        self.initial_window_visible = visible;
+    }
+
+    pub fn show_window(&mut self) {
+        if let Some(window) = &self.window {
+            window.set_visible(true);
+        }
+    }
+
     pub fn sync_ui_zoom(&mut self, zoom: f32) -> bool {
         if !zoom.is_finite() || zoom <= 0.0 {
             return false;

@@ -1501,6 +1501,11 @@ pub fn sdf_widget_shader_sources() -> Vec<(String, String)> {
     })
 }
 
+/// Look up the shader source for a single registered SDF widget by name.
+pub fn sdf_widget_shader_source(name: &str) -> Option<String> {
+    SDF_WIDGETS.with(|w| w.borrow().get(name).map(|def| def.shader_source.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

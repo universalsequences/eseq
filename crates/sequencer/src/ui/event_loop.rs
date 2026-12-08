@@ -535,6 +535,7 @@ pub(crate) fn run_event_loop(
         )));
     }
     let mut pointer_is_down = false;
+    let mut window_revealed = false;
     // Hardware MIDI note-ons a Lisp mapping consumed, so their note-offs route
     // the same way even if the mapping's answer has changed meanwhile.
     let mut lisp_consumed_midi_notes: std::collections::HashSet<LiveNoteSource> =
@@ -542,7 +543,9 @@ pub(crate) fn run_event_loop(
 
     drive_host_loop(&mut backend, |mut backend, action| {
         if action == HostLoopAction::LiveResize {
-            render_live_resize(&mut editor, backend, &mut frame_pacer, &mut ui_loop_stats);
+            if window_revealed {
+                render_live_resize(&mut editor, backend, &mut frame_pacer, &mut ui_loop_stats);
+            }
             return Ok(HostLoopControl::WaitUntil(Instant::now()));
         }
         if let Some(server) = &benchmark_server {
@@ -2621,7 +2624,12 @@ pub(crate) fn run_event_loop(
             &mut ui_loop_stats,
         )? {
             TickFlow::Quit => return Ok(HostLoopControl::Exit),
-            TickFlow::Continue => {}
+            TickFlow::Continue => {
+                if !window_revealed {
+                    backend.show_window();
+                    window_revealed = true;
+                }
+            }
         }
         // The palette's search entries are walked here, between frames while
         // input is quiet, rather than on the first letter typed into it: the
