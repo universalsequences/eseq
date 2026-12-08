@@ -365,6 +365,10 @@ struct TimelineView {
     /// `:move-snap-mode :mouse-delta` (`mouse_delta_move_start`).
     move_mouse_delta: bool,
     resize_alignment_helper: bool,
+    /// `:resize-snap-mode :duration` — end-edge resizes always snap the note's
+    /// duration to whole multiples of the active grid step unless Cmd/Ctrl is
+    /// held for free resizing.
+    resize_snap_duration: bool,
     /// `:resize-direction-lock true` — an end-edge resize's first movement
     /// fixes its meaning for the whole gesture (`direction_locked_resize_end`).
     resize_direction_lock: bool,
@@ -3183,6 +3187,10 @@ impl TimelineView {
                 props.get("resize-snap-mode"),
                 Some(Value::Keyword(mode)) | Some(Value::String(mode)) if mode == "alignment-helper"
             ),
+            resize_snap_duration: matches!(
+                props.get("resize-snap-mode"),
+                Some(Value::Keyword(mode)) | Some(Value::String(mode)) if mode == "duration"
+            ),
             resize_direction_lock: props
                 .get("resize-direction-lock")
                 .and_then(as_bool)
@@ -4508,9 +4516,11 @@ impl TimelineView {
         }
         match self.hit_test(local_col, local_row)? {
             HitRegion::Background { .. } => {
-                let start = self
-                    .cursor_time
-                    .unwrap_or_else(|| self.cursor_snap_time(self.time_at_col(local_col)));
+                // Single-click parks the edit cursor at the nearest (rounded)
+                // grid line, while double-clicking to insert a note floors to
+                // the grid cell containing the pointer (Ableton-style).
+                let grid = self.alignment_helper_grid_step();
+                let start = ((self.time_at_col(local_col) / grid) + 1e-9).floor() * grid;
                 let default_duration = self.default_create_duration();
                 Some(action_map(vec![
                     ("type", keyword(":finish-create-item")),
@@ -4712,6 +4722,15 @@ impl TimelineView {
                         .and_then(as_number)
                         .unwrap_or(0.0);
                     raw_time - raw_time_offset
+                } else if self.resize_snap_duration {
+                    let raw_time_offset = gesture
+                        .get("raw-time-offset")
+                        .and_then(as_number)
+                        .unwrap_or(0.0);
+                    let raw_end = raw_time - raw_time_offset;
+                    let grid = self.effective_resize_snap().max(0.0001);
+                    let cells = ((raw_end - item.start) / grid).round().max(1.0);
+                    item.start + cells * grid
                 } else if self.resize_direction_lock {
                     self.direction_locked_resize_end(
                         raw_time,
@@ -9791,7 +9810,88 @@ mod tests {
     }
 
     #[test]
-    fn double_click_create_uses_nearest_zoomed_cursor_grid_snap() {
+    fn duration_resize_mode_snaps_duration_to_grid_unless_cmd_held() {
+        let props = HashMap::from([
+            ("tool".to_string(), keyword_value("pointer")),
+            (
+                "lanes".to_string(),
+                list_value_raw(vec![map_value_raw(vec![
+                    ("id", number_value(0.0)),
+                    ("label", Value::String("C4".to_string())),
+                ])]),
+            ),
+            (
+                "items".to_string(),
+                list_value_raw(vec![map_value_raw(vec![
+                    ("id", number_value(1.0)),
+                    ("lane", number_value(0.0)),
+                    ("start", number_value(4.0)),
+                    ("end", number_value(6.0)),
+                ])]),
+            ),
+            ("view-start".to_string(), number_value(0.0)),
+            ("view-duration".to_string(), number_value(16.0)),
+            ("snap".to_string(), number_value(1.0)),
+            ("resize-snap".to_string(), keyword_value("grid")),
+            ("resize-snap-mode".to_string(), keyword_value("duration")),
+            ("min-duration".to_string(), number_value(0.03125)),
+            (
+                "time-ruler".to_string(),
+                map_value_raw(vec![
+                    ("mode", keyword_value("bars-beats")),
+                    ("beats-per-bar", number_value(4.0)),
+                ]),
+            ),
+        ]);
+        // 128 cols over 16 beats -> 8 cols/beat, grid_step = 1.0 beat.
+        let view = TimelineView::from_props(
+            &props,
+            Rect {
+                row: 0.0,
+                col: 0.0,
+                width: 128.0,
+                height: 8.0,
+            },
+        );
+        assert_eq!(view.effective_resize_snap(), 1.0);
+        // End of note is at beat 6.0 -> col 48.0.
+        let gesture = view.begin_gesture(48.0, 2.0).expect("resize-end gesture");
+        // Growing without Cmd snaps duration to nearest grid multiple.
+        assert_eq!(drag_resize_time(&view, 53.6, &gesture), 7.0); // raw end 6.7 -> dur 2.7 -> 3.0
+        // Shrinking without Cmd snaps duration to grid (min 1 grid cell).
+        assert_eq!(drag_resize_time(&view, 42.4, &gesture), 5.0); // raw end 5.3 -> dur 1.3 -> 1.0
+        assert_eq!(drag_resize_time(&view, 33.6, &gesture), 5.0); // raw end 4.2 -> clamped to 1 grid cell
+
+        // Holding Cmd bypasses snapping completely (free resize down to min-duration).
+        let free = view
+            .handle_pointer_drag_with_modifiers(42.4, 2.0, Some(&gesture), KeyModifiers::SUPER)
+            .expect("free resize");
+        let Value::Map(free_map) = free else {
+            panic!("expected action map");
+        };
+        let Some(Value::Number(free_time)) =
+            free_map.get("time").map(|value| value.borrow().clone())
+        else {
+            panic!("expected resize time");
+        };
+        assert!((free_time - 5.3).abs() < 1e-4, "Cmd drag should be free: {free_time}");
+
+        let tiny = view
+            .handle_pointer_drag_with_modifiers(33.6, 2.0, Some(&gesture), KeyModifiers::SUPER)
+            .expect("tiny free resize");
+        let Value::Map(tiny_map) = tiny else {
+            panic!("expected action map");
+        };
+        let Some(Value::Number(tiny_time)) =
+            tiny_map.get("time").map(|value| value.borrow().clone())
+        else {
+            panic!("expected resize time");
+        };
+        assert!((tiny_time - 4.2).abs() < 1e-4, "Cmd drag should allow sub-grid duration: {tiny_time}");
+    }
+
+    #[test]
+    fn double_click_create_floors_to_zoomed_grid_cell() {
         let props = HashMap::from([
             ("tool".to_string(), keyword_value("pointer")),
             (
@@ -9806,6 +9906,9 @@ mod tests {
             ("snap".to_string(), number_value(1.0)),
             ("resize-snap".to_string(), keyword_value("grid")),
             ("resize-snap-mode".to_string(), keyword_value("round")),
+            // Simulate first click having already parked the cursor at the
+            // rounded grid line (2.5) for a click at 2.4.
+            ("cursor-time".to_string(), number_value(2.5)),
             (
                 "time-ruler".to_string(),
                 map_value_raw(vec![
@@ -9824,6 +9927,19 @@ mod tests {
             },
         );
 
+        // Single click at 2.4 (col 76.8) rounds cursor to 2.5.
+        let down = view
+            .handle_pointer_down(76.8, 2.0)
+            .expect("single click should set cursor");
+        let Value::Map(down_map) = down else {
+            panic!("expected action map");
+        };
+        assert_eq!(
+            down_map.get("time").map(|value| value.borrow().clone()),
+            Some(Value::Number(2.5))
+        );
+
+        // Double click at the same spot (2.4) floors to the cell start (2.0).
         let action = view
             .handle_double_click(76.8, 2.0)
             .expect("double click should create");
@@ -9832,11 +9948,11 @@ mod tests {
         };
         assert_eq!(
             map.get("start").map(|value| value.borrow().clone()),
-            Some(Value::Number(2.5))
+            Some(Value::Number(2.0))
         );
         assert_eq!(
             map.get("end").map(|value| value.borrow().clone()),
-            Some(Value::Number(3.0))
+            Some(Value::Number(2.5))
         );
     }
 

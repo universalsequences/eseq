@@ -439,8 +439,7 @@
         :move-snap-mode :mouse-delta
         :resize-snap :grid
         :snap-mode :floor
-        :resize-snap-mode :alignment-helper
-        :resize-direction-lock true
+        :resize-snap-mode :duration
         :scroll-mode :smooth
         :on-action piano-roll-action))))
 

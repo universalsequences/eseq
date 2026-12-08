@@ -2165,10 +2165,13 @@ impl Editor {
     ) -> Option<crate::widget_render::EventOutput> {
         let node = gesture.node;
         // SDF widgets see the modifiers held now, so a Shift pressed mid-drag
-        // reaches their pointer dict; other widgets keep the ones from the
-        // press that started the gesture.
+        // reaches their pointer dict; timelines also track live Cmd/Ctrl during
+        // drag so holding or releasing Cmd toggles snap bypass immediately.
         let modifiers = if crate::widget_render::sdf_widget::sdf_widget_def(&node.widget_type).is_some() {
             modifiers
+        } else if node.widget_type == "timeline" && matches!(mouse_kind, MouseEventKind::Drag(_)) {
+            let snap_mask = KeyModifiers::SUPER | KeyModifiers::CONTROL;
+            (gesture.modifiers & !snap_mask) | (modifiers & snap_mask)
         } else {
             gesture.modifiers
         };
