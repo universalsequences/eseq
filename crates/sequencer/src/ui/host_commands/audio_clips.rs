@@ -535,7 +535,7 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<Option<String>, St
     }
 }
 
-pub(super) fn handle(name: &str, payload: Value, app: &mut app::App, editor: &mut Editor, _ctx: &mut LoopCtx<'_>) {
+pub(super) fn handle(name: &str, payload: Value, app: &mut app::App, editor: &mut Editor, ctx: &mut LoopCtx<'_>) {
     let Value::Map(map) = &payload else {
         return;
     };
@@ -563,6 +563,22 @@ pub(super) fn handle(name: &str, payload: Value, app: &mut app::App, editor: &mu
                         "eseq.audio-clip/audio-clip-waveform",
                         Some("waveform"),
                     );
+                }
+            }
+            if name == "audio-clip-copy" {
+                if let (Some(track), Some(clip_id)) = (
+                    map_usize(map, "track"),
+                    map_number(map, "id").map(|id| AudioClipId(id as u64)),
+                ) {
+                    match app.session_audio_clip_to_clipboard(track, clip_id) {
+                        Ok(copied) => {
+                            *ctx.shared.arrangement_clipboard.lock().unwrap() = Some(copied);
+                            editor.handle_host_event(HostEvent::Status("Copied audio clip".to_string()));
+                        }
+                        Err(_) => {
+                            editor.handle_host_event(HostEvent::Status("Copied audio clip".to_string()));
+                        }
+                    }
                 }
             }
         }

@@ -1029,22 +1029,30 @@ fn run_region_clipboard(
     match name {
         "song-region-copy" => {
             // The audio clip editor's range copies a stretch of the region's
-            // source, which need not be on the timeline at all.
-            let audio_range = match payload {
-                Value::Map(map) => map_number(map, "audio-region").map(|id| {
-                    (
-                        id,
-                        map_number(map, "source-start").unwrap_or(0.0),
-                        map_number(map, "source-end").unwrap_or(0.0),
-                    )
-                }),
-                _ => None,
-            };
-            let copied = match audio_range {
-                Some((id, start, end)) => {
-                    app.audio_source_range_copy(ClipId(id as u64), start, end)?
+            // source, which need not be on the timeline at all; the mixer's
+            // clip pads copy a single pattern or rack clip into the same
+            // arrangement clipboard.
+            let copied = match payload {
+                Value::Map(map) => {
+                    if let Some(id) = map_number(map, "audio-region") {
+                        app.audio_source_range_copy(
+                            ClipId(id as u64),
+                            map_number(map, "source-start").unwrap_or(0.0),
+                            map_number(map, "source-end").unwrap_or(0.0),
+                        )?
+                    } else if let (Some(track), Some(pid)) =
+                        (map_usize(map, "track"), map_number(map, "pattern-id"))
+                    {
+                        app.pattern_clip_copy(track, PatternId(pid as u64))?
+                    } else if let (Some(group_id), Some(clip_id)) =
+                        (map_number(map, "rack-group-id"), map_number(map, "rack-clip-id"))
+                    {
+                        app.rack_clip_copy(group_id as u64, clip_id as u64)?
+                    } else {
+                        app.song_region_copy()?
+                    }
                 }
-                None => app.song_region_copy()?,
+                _ => app.song_region_copy()?,
             };
             let spans = copied.span_count();
             let lanes = copied.lane_count();

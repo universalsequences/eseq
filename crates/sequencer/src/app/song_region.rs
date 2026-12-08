@@ -231,6 +231,11 @@ pub struct ArrangementClipboard {
     /// offsets already advanced to each slice. An audio track silent
     /// throughout still appears, so paste silences it.
     pub audio: Vec<(usize, Vec<crate::sequencer::AudioRegion>)>,
+    /// Audio sources owned by regions in `audio` that were copied outside an
+    /// existing arrangement (for example a session audio clip from the mixer).
+    /// Paste registers each source into the target arrangement and remaps its
+    /// `AudioSourceId` onto the pasted regions.
+    pub audio_sources: Vec<(crate::sequencer::AudioSourceId, crate::sequencer::AudioSourceMeta)>,
 }
 
 impl ArrangementClipboard {
@@ -594,6 +599,86 @@ impl App {
             scene_pushes,
             racks,
             audio,
+            audio_sources: Vec::new(),
+        })
+    }
+
+    /// Copy a single session pattern clip (from the mixer) into an arrangement
+    /// clipboard so pasting into the arrangement timeline drops one full loop
+    /// cycle of that pattern at the destination beat.
+    pub fn pattern_clip_copy(
+        &self,
+        track: usize,
+        pattern_id: crate::sequencer::PatternId,
+    ) -> Result<ArrangementClipboard, String> {
+        let len_beats = self.state.with_project_scenes(|scenes| {
+            let data = scenes
+                .track_pools
+                .get(track)
+                .and_then(|pool| pool.get(pattern_id))
+                .ok_or_else(|| "The pattern is no longer available on this track".to_string())?;
+            let steps = data.track_params.num_steps.max(1);
+            Ok::<_, String>(data.track_params.timebase.cycle_beats(steps))
+        })?;
+        if !(len_beats.is_finite() && len_beats > 0.0) {
+            return Err("The pattern has no length".to_string());
+        }
+        Ok(ArrangementClipboard {
+            len_beats,
+            snap_beats: 0.0,
+            tracks: vec![(
+                track,
+                vec![ClipboardSpan {
+                    rel_start: 0.0,
+                    rel_end: len_beats,
+                    source: LaneSource::Pattern(pattern_id),
+                    offset_steps: 0.0,
+                }],
+            )],
+            ..ArrangementClipboard::default()
+        })
+    }
+
+    /// Copy a single rack clip (from the mixer) into an arrangement clipboard
+    /// so pasting into the arrangement timeline drops one full cycle at the
+    /// destination beat.
+    pub fn rack_clip_copy(
+        &self,
+        group_id: u64,
+        rack_clip: RackClipId,
+    ) -> Result<ArrangementClipboard, String> {
+        let len_beats = self.state.with_project_scenes(|scenes| {
+            let bank = scenes
+                .rack_bank(group_id)
+                .ok_or_else(|| "The rack has no clip bank".to_string())?;
+            let clip = bank
+                .clip(rack_clip)
+                .ok_or_else(|| format!("The rack has no clip {rack_clip}"))?;
+            let length = bank
+                .members
+                .iter()
+                .zip(&clip.cells)
+                .filter_map(|(track, cell)| {
+                    let data = scenes.track_pools.get(*track)?.get((*cell)?)?;
+                    let steps = data.track_params.num_steps.max(1);
+                    Some(data.track_params.timebase.cycle_beats(steps))
+                })
+                .fold(0.0_f64, f64::max);
+            Ok::<_, String>(if length > 0.0 { length } else { 4.0 })
+        })?;
+        Ok(ArrangementClipboard {
+            len_beats,
+            snap_beats: 0.0,
+            racks: vec![(
+                group_id,
+                vec![RackClipboardSpan {
+                    rel_start: 0.0,
+                    rel_end: len_beats,
+                    rack_clip,
+                    rel_anchor: 0.0,
+                }],
+            )],
+            ..ArrangementClipboard::default()
         })
     }
 
@@ -645,6 +730,9 @@ impl App {
             Ok(arrangement)
         })();
         self.commit_region_edit("Paste region", arrangement_before, build, scenes_before)?;
+        if !clipboard.audio.is_empty() {
+            self.sync_audio_track_playback();
+        }
 
         let span_count = clipboard.span_count();
         let lane_count = clipboard.lane_count();
@@ -1020,24 +1108,48 @@ impl App {
             }
         }
         let spb = self.seconds_per_beat();
+        let mut remapped_sources = HashMap::new();
+        for (placeholder, meta) in &clipboard.audio_sources {
+            let id = arrangement.add_audio_source(meta.clone())?;
+            remapped_sources.insert(*placeholder, id);
+        }
+        // A single session audio clip copied from the mixer pastes onto the
+        // arrangement cursor's audio track when one is focused, else onto the
+        // track it was copied from.
+        let single_session_audio = !clipboard.audio_sources.is_empty()
+            && clipboard.audio.len() == 1
+            && clipboard.tracks.is_empty()
+            && clipboard.racks.is_empty()
+            && !clipboard.scene_lane;
+        let cursor_audio_track = (self.arrangement_cursor_track >= 0)
+            .then_some(self.arrangement_cursor_track as usize)
+            .filter(|track| self.is_audio_track(*track));
         for (track, regions) in &clipboard.audio {
+            let target_track = if single_session_audio {
+                cursor_audio_track.unwrap_or(*track)
+            } else {
+                *track
+            };
             // Paste is same-track, like clips; a track that is no longer an
             // audio track takes nothing.
-            if !self.is_audio_track(*track) {
+            if !self.is_audio_track(target_track) {
                 continue;
             }
-            arrangement.occlude_audio_span(*track, dest_beat, dest_end, spb)?;
+            arrangement.occlude_audio_span(target_track, dest_beat, dest_end, spb)?;
             for region in regions {
+                let mut pasted = region.clone();
+                if let Some(&mapped) = remapped_sources.get(&pasted.source) {
+                    pasted.source = mapped;
+                }
                 // A source dropped since the copy (an undone import) pastes
                 // as silence rather than an invalid region.
-                if arrangement.audio_source(region.source).is_none() {
+                if arrangement.audio_source(pasted.source).is_none() {
                     continue;
                 }
-                let mut pasted = region.clone();
                 pasted.id = arrangement.allocate_clip_id()?;
                 pasted.start_beat += dest_beat;
                 pasted.end_beat += dest_beat;
-                arrangement.insert_audio_region_sorted(*track, pasted);
+                arrangement.insert_audio_region_sorted(target_track, pasted);
             }
         }
         if clipboard.scene_lane {
@@ -2651,5 +2763,69 @@ mod tests {
             app.song_region_selection,
             Some(SongRegionSelection::new(0, 0, 12.0, 16.0))
         );
+    }
+
+    #[test]
+    fn session_audio_clip_and_pattern_clip_copy_paste_into_arrangement() {
+        let mut rig = crate::app::test_rig::Rig::new();
+        let app = rig.app();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let wav_path = temp.path().join("clip.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&wav_path, spec).unwrap();
+        for _ in 0..48_000 {
+            writer.write_sample(0.25_f32).unwrap();
+            writer.write_sample(-0.25_f32).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let audio_a = app.add_audio_track().expect("audio track a");
+        let audio_b = app.add_audio_track().expect("audio track b");
+        let track_id = app.audio_clip_track_id(audio_a).expect("track id");
+        let clip_id = app.audio_clips.store.create(track_id, |id| {
+            let mut clip = crate::sequencer::AudioClip::new(id, wav_path.display().to_string());
+            clip.name = "Bass Stem".to_string();
+            clip.gain_db = -3.0;
+            clip.transpose = 2.0;
+            clip.looping = false;
+            clip
+        });
+
+        // Copy session audio clip and paste into an empty arrangement at beat 4.0.
+        app.audio_clip_copy(audio_a, clip_id).expect("copy audio clip");
+        let clipboard = app
+            .session_audio_clip_to_clipboard(audio_a, clip_id)
+            .expect("convert audio clip to arrangement clipboard");
+        app.arrangement_cursor_track = audio_b as isize;
+        app.song_region_paste(&clipboard, 4.0)
+            .expect("paste audio clip into arrangement");
+
+        let arrangement = app.state.committed_arrangement().expect("arrangement created");
+        let regions = arrangement.audio_lane(audio_b);
+        assert_eq!(regions.len(), 1, "audio clip pastes onto focused audio track");
+        assert!((regions[0].start_beat - 4.0).abs() < 1e-6);
+        assert!(regions[0].end_beat > 4.0);
+        assert_eq!(regions[0].name.as_deref(), Some("Bass Stem"));
+        assert!((regions[0].gain_db - (-3.0)).abs() < 1e-4);
+        assert!((regions[0].transpose - 2.0).abs() < 1e-4);
+        assert!(arrangement.audio_source(regions[0].source).is_some());
+
+        // Copy a session pattern clip from track 0 and paste at beat 8.0.
+        let pid = app.state.with_project_scenes(|scenes| scenes.scenes[0].cells[0]).expect("track 0 pattern");
+        let pat_clipboard = app.pattern_clip_copy(0, pid).expect("copy pattern clip");
+        app.song_region_paste(&pat_clipboard, 8.0)
+            .expect("paste pattern clip into arrangement");
+        let arrangement = app.state.committed_arrangement().expect("arrangement");
+        let pasted = arrangement.track_lanes[0]
+            .iter()
+            .find(|c| (c.start_beat - 8.0).abs() < 1e-6)
+            .expect("pasted pattern clip at beat 8");
+        assert_eq!(pasted.pattern_id, Some(pid.0));
+        assert!(pasted.end_beat > 8.0);
     }
 }

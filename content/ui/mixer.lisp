@@ -1112,6 +1112,12 @@
 (def delete-track-pattern-cell (c)
   (host-command "delete-track-pattern" (dict :track c.track.index :pattern-id c.pid)))
 
+(def copy-track-pattern-cell (c)
+  (host-command "song-region-copy" (dict :track c.track.index :pattern-id c.pid)))
+
+(def copy-rack-clip! (rc)
+  (host-command "song-region-copy" (dict :rack-group-id rc.group.id :rack-clip-id rc.id)))
+
 ;; Mounted once per mixer buffer, beside the strip menu.
 (def clip-pad-context-menu ()
   ;; Its own subtree, its items built only while open: opening it re-renders
@@ -1122,6 +1128,8 @@
         (list
           (menu-item "Launch" :key "clip-pad-menu-launch"
             :on-select (clip-pad-menu-action launch-track-pattern launch-rack-clip!))
+          (menu-item "Copy" :key "clip-pad-menu-copy"
+            :on-select (clip-pad-menu-action copy-track-pattern-cell copy-rack-clip!))
           (menu-separator :key "clip-pad-menu-sep")
           (menu-item "Delete" :key "clip-pad-menu-delete"
             :on-select (clip-pad-menu-action delete-track-pattern-cell delete-rack-clip!)))
@@ -3305,8 +3313,19 @@
   :inherit "eseq.sequencer-keys/sequencer-keys")
 (def paste-effect ()
   (seq-paste-effect))
+(def copy-selected-clip ()
+  (let ((t (current-track)))
+    (when t
+      (if (= t.instrument-type "audio")
+        (let ((shown (and (map? t.audio-session) (get t.audio-session :shown))))
+          (when (and shown (> shown 0))
+            (host-command "audio-clip-copy" (dict :track t.index :id shown))))
+        (let ((active (find (lambda (c) c.active) t.cells)))
+          (when active
+            (copy-track-pattern-cell active)))))))
 (mode-bind-key "seq-mixer-mode" "LEFT" "select-prev-channel")
 (mode-bind-key "seq-mixer-mode" "RIGHT" "select-next-channel")
+(mode-bind-key "seq-mixer-mode" "s-c" "copy-selected-clip")
 (mode-bind-key "seq-mixer-mode" "s-v" "paste-effect")
 (mode-bind-key "seq-mixer-mode" "C-S-v" "paste-effect")
 (set-buffer-mode-for "*mixer*" "seq-mixer-mode")

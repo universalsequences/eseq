@@ -249,6 +249,69 @@ impl App {
             if count == 1 { "" } else { "s" }
         )))
     }
+
+    /// Lift session audio clip `id` of `track` into an `ArrangementClipboard`
+    /// so copying a clip in session/mixer view pastes directly into the
+    /// arrangement timeline with its start, loop window, warp, pitch, gain,
+    /// and name preserved.
+    pub fn session_audio_clip_to_clipboard(
+        &mut self,
+        track: usize,
+        id: AudioClipId,
+    ) -> Result<crate::app::song_region::ArrangementClipboard, String> {
+        let track_id = self.require_clip_track(track)?;
+        let clip = self
+            .audio_clips
+            .store
+            .get(track_id, id)
+            .ok_or_else(|| format!("no audio clip {} on track {track}", id.0))?
+            .clone();
+        let path: PathBuf = clip_source_path(&clip.source);
+        let meta = self.import_audio_file(&path)?;
+        let frames = meta.frames as f64;
+        if !(frames > 0.0) {
+            return Err("The audio clip has no audio frames".to_string());
+        }
+        let spb = self.seconds_per_beat();
+        let loop_end = if clip.loop_end == 0 || (clip.loop_end as f64) > frames {
+            frames
+        } else {
+            clip.loop_end as f64
+        };
+        let loop_start = (clip.loop_start as f64).clamp(0.0, (loop_end - 1.0).max(0.0));
+        let start_frame = if clip.looping {
+            (clip.start_frame as f64).clamp(loop_start, (loop_end - 1.0).max(loop_start))
+        } else {
+            (clip.start_frame as f64).clamp(0.0, (frames - 1.0).max(0.0))
+        };
+        let placeholder_source = AudioSourceId(1);
+        let mut region = AudioRegion::new(ClipId(0), placeholder_source, 0.0, 1.0);
+        region.loop_enabled = clip.looping;
+        region.loop_start = loop_start as u64;
+        region.loop_end = loop_end as u64;
+        region.warp = clip.warp.clone();
+        region.transpose = clip.transpose;
+        region.source_offset = start_frame as u64;
+        region.gain_db = clip.gain_db;
+        region.name = (!clip.name.is_empty()).then(|| clip.name.clone());
+        let len_beats = if clip.looping {
+            region
+                .beats_between(loop_start, loop_end, spb, meta.sample_rate)
+                .max(0.25)
+        } else {
+            region
+                .beats_between(start_frame, frames, spb, meta.sample_rate)
+                .max(0.25)
+        };
+        region.end_beat = len_beats;
+        Ok(crate::app::song_region::ArrangementClipboard {
+            len_beats,
+            snap_beats: 0.0,
+            audio: vec![(track, vec![region])],
+            audio_sources: vec![(placeholder_source, meta)],
+            ..crate::app::song_region::ArrangementClipboard::default()
+        })
+    }
 }
 
 /// Each clip launch with the raw beat its stretch ends (the track's next
