@@ -116,11 +116,11 @@
 ;; the window's top edge, Rex-style. Pairs with `transport-row` off: a
 ;; full-width transport row sits under the traffic lights itself, so with it
 ;; showing nothing moves.
-(defcustom titlebar-corner false
+(defcustom titlebar-corner true
   :type :bool
   :doc "Titlebar band only over the column under the window buttons; other tiles run to the top edge.")
 
-(defcustom transport-row true
+(defcustom transport-row false
   :type :bool
   :doc "Show the *transport* row above the layout.")
 
@@ -135,7 +135,7 @@
 
 ;; Views rail (experiment, ui/views.lisp): a column of view tabs at the
 ;; window's left edge. Every view's tree carries it, the main layout too.
-(defcustom views-rail false
+(defcustom views-rail true
   :type :bool
   :doc "Show the *views* rail (view tabs and a mini transport) at the window's left edge.")
 

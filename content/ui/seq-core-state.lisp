@@ -248,7 +248,7 @@
 
 ;; Compact mode: hide the clip launch grid entirely. Strips lose the whole
 ;; clip area and the *mixer* tile shrinks with them.
-(defcustom mixer-show-clip-grid false
+(defcustom mixer-show-clip-grid true
   :type :bool
   :doc "Show the pattern clip launch grid at the top of each mixer track strip; off gives a compact mixer.")
 

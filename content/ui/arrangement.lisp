@@ -556,7 +556,7 @@
 (def track-cursor-color :fg)
 (def track-cursor-width 2)
 
-(defcustom arrangement-pinch-zoom 4
+(defcustom arrangement-pinch-zoom 1.5
   :type :number :min 1 :max 32 :step 0.5
   :doc "How far one trackpad pinch zooms the arrangement (1 is the piano roll's rate).")
 ;; Clip corner radius in CELLS (GarageBand-style rounded clips), so it scales

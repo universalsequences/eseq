@@ -150,7 +150,7 @@
   (not eseq.seq-core-state/mixer-show-clip-grid))
 
 ;; Strip widths (cells), customize-tier knobs.
-(defcustom track-strip-width 12.9
+(defcustom track-strip-width 11
   :type :number :min 11 :max 24 :step 0.1
   :doc "Width (cells) of a track strip in the mixer.")
 

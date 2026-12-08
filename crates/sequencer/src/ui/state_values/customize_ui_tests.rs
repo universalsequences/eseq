@@ -34,14 +34,14 @@ fn eval(editor: &mut eseqlisp::Editor, form: &str) -> Value {
 }
 
 fn customize_layout(editor: &mut eseqlisp::Editor) -> std::sync::Arc<LayoutNode> {
-    // The modal is mounted by eseq.file-dialogs in the step-panel buffers.
-    let sequencer_id = editor
+    // The modal is mounted by eseq.file-dialogs in the global *modals* overlay.
+    let modals_id = editor
         .buffers
         .iter()
-        .find(|buffer| buffer.name == "*sequencer*")
-        .expect("sequencer buffer")
+        .find(|buffer| buffer.name == "*modals*")
+        .expect("modals buffer")
         .id;
-    editor.set_active_buffer(sequencer_id);
+    editor.set_active_buffer(modals_id);
     editor.runtime_mut().run_reactive_cycle();
     editor.refresh_runtime_side_effects();
     if let Some(status) = editor.runtime_mut().take_status_message() {
@@ -50,7 +50,7 @@ fn customize_layout(editor: &mut eseqlisp::Editor) -> std::sync::Arc<LayoutNode>
     editor.set_layout_viewport(160, 60);
     let layout = editor
         .widget_layout()
-        .expect("sequencer layout with the customize modal open");
+        .expect("modals layout with the customize modal open");
     assert_finite_layout_tree(&layout);
     layout
 }
@@ -342,16 +342,16 @@ fn compact_mixer_knob_drops_the_clip_grid_and_shrinks_the_mixer_panel() {
 #[test]
 fn clip_launch_cells_scale_with_the_track_strip_width() {
     let mut editor = full_grid_editor_for_scroll_tests();
-    assert_eq!(eval(&mut editor, "(eseq.mixer/clip-cell-scale)"), Value::Number(1.0));
-    eval(&mut editor, "(setopt eseq.mixer/track-strip-width 25.8)");
-    assert_eq!(eval(&mut editor, "(eseq.mixer/clip-cell-scale)"), Value::Number(2.0));
-    // Six scaled columns still fit the strip at the knob's floor.
-    eval(&mut editor, "(setopt eseq.mixer/track-strip-width 11)");
+    // Six scaled columns fit the strip at the default width (11, the knob's floor).
     let scale = match eval(&mut editor, "(eseq.mixer/clip-cell-scale)") {
         Value::Number(n) => n,
         other => panic!("{other:?}"),
     };
     assert!(6.0 * 2.0 * scale <= 11.0, "scale {scale}");
+    eval(&mut editor, "(setopt eseq.mixer/track-strip-width 12.9)");
+    assert_eq!(eval(&mut editor, "(eseq.mixer/clip-cell-scale)"), Value::Number(1.0));
+    eval(&mut editor, "(setopt eseq.mixer/track-strip-width 25.8)");
+    assert_eq!(eval(&mut editor, "(eseq.mixer/clip-cell-scale)"), Value::Number(2.0));
 }
 
 #[test]

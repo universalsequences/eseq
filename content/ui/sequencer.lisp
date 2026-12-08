@@ -1126,15 +1126,15 @@
 ;; badge in the header derive their heights from this one number, so it sets
 ;; how tall (or how dense) the whole sequencer reads. No shader change is
 ;; needed: the step widgets scale their artwork with the box.
-(defcustom step-cell-width 3
+(defcustom step-cell-width 2.75
   :type :number :min 1.5 :max 6 :step 0.05
   :doc "Width (cells) of each step in the sequencer grid; the playhead bar under each row spans the same width.")
 
-(defcustom step-cell-height 1
+(defcustom step-cell-height 1.25
   :type :number :min 1 :max 4 :step 0.05
   :doc "Height (cells) of each step in the sequencer grid; track rows and the colour badge scale with it.")
 
-(defcustom step-cell-inner-fill-scale 1.0
+(defcustom step-cell-inner-fill-scale 0.65
   :type :number :min 0.1 :max 1 :step 0.05
   :doc "Scale of inner fill size of step cells.")
 

@@ -1857,9 +1857,6 @@
       (titlebar-project-title)
       (box :width (window-titlebar-inset) :flex 1))))
 
-(effect-buffer "*titlebar*"
-  (titlebar-body))
-
 ;; ── The titlebar's transport (views rail on) ──
 ;; One thin row laid out after Ableton's control bar: related controls share
 ;; a panel, split into cells by hairlines, and the panels sit in the order
@@ -2553,3 +2550,6 @@
 
 (effect-buffer "*transport*"
   (transport-body))
+
+(effect-buffer "*titlebar*"
+  (titlebar-body))
