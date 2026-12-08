@@ -105,6 +105,7 @@
 (import eseq.sequencer)
 (import eseq.arrangement)
 (import eseq.detail-bar)
+(import eseq.modals)
 (load "@/ui/effects/step-buffer.lisp")
 
 ; Startup layout is applied by Rust after this file loads. Keep this file free of

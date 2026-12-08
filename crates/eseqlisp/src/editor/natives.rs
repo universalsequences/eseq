@@ -2001,6 +2001,29 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
     );
 
     runtime.register_native_with_docs(
+        "set-overlay-buffer",
+        "(set-overlay-buffer buffer)",
+        "Mount a transparent window-level overlay UI buffer outside the split\n\
+         tree (or clear it with nil). The overlay spans the full window, passes\n\
+         pointer events through when no modal is open, persists across layout\n\
+         and view changes, and ensures global modals render and receive input\n\
+         regardless of which content buffers are currently visible.",
+        |args, ctx| {
+            let buffer = match args.first() {
+                Some(Value::String(name)) => Some(name.clone()),
+                Some(Value::Nil) | None => None,
+                Some(other) => {
+                    return Err(format!(
+                        "set-overlay-buffer: expected a buffer name or nil, got {other:?}"
+                    ));
+                }
+            };
+            ctx.set_overlay_buffer(buffer);
+            Ok(Value::Bool(true))
+        },
+    );
+
+    runtime.register_native_with_docs(
         "set-buffer-footer",
         "(set-buffer-footer buffer footer-buffer &key rows min-rows max-rows background-color)",
         "Dock a UI buffer as the footer of another: every tile showing BUFFER\n\

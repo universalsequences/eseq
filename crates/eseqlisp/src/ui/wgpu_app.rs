@@ -2290,7 +2290,7 @@ impl WgpuAppBackend {
                 .unwrap_or(theme::BG());
 
             // Tile chrome background
-            {
+            if tile_bg.a > 0.0 {
                 let gpu = self.gpu.as_ref().expect("gpu initialized");
                 let chrome = gpu
                     .widget_pipelines

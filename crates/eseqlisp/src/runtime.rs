@@ -1132,6 +1132,9 @@ pub enum TileOp {
     SetTitlebar(Option<TitlebarSpec>),
     /// Mount a UI buffer in the window bottom bar band, or clear it (`None`).
     SetBottomBar(Option<BottomBarSpec>),
+    /// Mount a transparent window-level overlay buffer (for global modals), or
+    /// clear it (`None`).
+    SetOverlayBuffer(Option<String>),
     /// Declare (or clear, with `footer: None`) the footer of a buffer.
     /// `top` declares the header (`set-buffer-header`) instead.
     SetBufferFooter { buffer: String, footer: Option<FooterSpec>, top: bool },
@@ -1924,6 +1927,13 @@ impl NativeContext {
             .borrow_mut()
             .pending_tile_ops
             .push(TileOp::SetBottomBar(spec));
+    }
+
+    pub fn set_overlay_buffer(&mut self, buffer: Option<String>) {
+        self.shared
+            .borrow_mut()
+            .pending_tile_ops
+            .push(TileOp::SetOverlayBuffer(buffer));
     }
 
     pub fn set_buffer_footer(&mut self, buffer: String, footer: Option<FooterSpec>, top: bool) {

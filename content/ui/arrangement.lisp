@@ -4195,31 +4195,6 @@
       (audio-rename-modal))
     (subtree :key "arr-error-banner"
       (error-banner))
-    ;; Sound palette overlay (takes spec 17.6): opened from a clip via the
-    ;; toolbar/badge gestures; renders as a centered modal over the whole
-    ;; frame (modal spec §4) with zero footprint here while closed.
-    (subtree :key "arr-sound-palette"
-      (eseq.sound-palette/panel))
-    ;; Sample import modal: same mount as *sequencer* (the two buffers never
-    ;; share a tile); Rust activates whichever tile shows it before opening.
-    (subtree :key "arr-export-song"
-      (eseq.export-song/panel))
-    (subtree :key "arr-file-dialogs"
-      (eseq.file-dialogs/panel))
-    (subtree :key "arr-sample-import"
-      (eseq.sample-import/panel))
-    (subtree :key "arr-retrospective"
-      (eseq.retrospective/panel))
-    (subtree :key "arr-resample"
-      (eseq.resample/panel))
-    (subtree :key "arr-sample-region"
-      (eseq.sample-region/panel))
-    (subtree :key "arr-chop-to-pads"
-      (eseq.chop-to-pads/panel))
-    (subtree :key "arr-sample-new-pack"
-      (eseq.sample-region/new-pack-panel))
-    (subtree :key "arr-factory-promote"
-      (eseq.factory-promote/panel))
     ;; The scene row: empty ruler gutter (with Cmd+P placement hint when active)
     ;; above the aligned Scenes header beside the scene lane.
     (box :width :fill

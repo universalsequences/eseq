@@ -16803,13 +16803,14 @@ use panel_kinds_seed::*;
         );
     }
 
-    /// The file dialogs are mounted by the step-panel buffers only. With a
-    /// script sequencer tab in front the main tile shows the script's buffer,
-    /// so opening Save there used to set the modal open with nothing to
-    /// render it. The opener now flips the step panel back to the Seq tab.
+    /// Global modals live in the window-level `*modals*` overlay buffer, so
+    /// opening Save or the unsaved-quit prompt over a script sequencer tab,
+    /// maximized mixer, or another view renders the modal without switching
+    /// away from the user's current view or tab.
     #[test]
     fn metal_seq_save_dialog_opens_over_a_script_sequencer_tab() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        assert_eq!(editor.overlay_buffer_name(), Some("*modals*"));
         editor
             .runtime_mut()
             .eval_str(
@@ -16825,7 +16826,11 @@ use panel_kinds_seed::*;
         assert_eq!(editor.active_buffer().name, "*16x16*");
 
         crate::host_commands::activate_dialog_tile(&mut editor);
-        assert_eq!(editor.active_buffer().name, "*sequencer*", "the Seq tab is in front again");
+        assert_eq!(
+            editor.active_buffer().name,
+            "*16x16*",
+            "opening a global dialog keeps the active script tab in front"
+        );
 
         editor
             .runtime_mut()
@@ -16839,6 +16844,39 @@ use panel_kinds_seed::*;
             crossterm::event::KeyCode::Esc,
             crossterm::event::KeyModifiers::NONE,
         ));
+
+        // Even with *sequencer* completely hidden (maximized *mixer*), the
+        // unsaved-quit modal opens via the *modals* overlay and stays over *mixer*.
+        editor
+            .runtime_mut()
+            .eval_str(r#"(set-layout (list :buf "*mixer*" :hide-status true))"#)
+            .unwrap();
+        editor.refresh_runtime_side_effects();
+        editor.update_tile_rects(140, 48);
+        assert_eq!(editor.active_buffer().name, "*mixer*");
+        editor
+            .runtime_mut()
+            .eval_str("(eseq.file-dialogs/open-unsaved-quit-prompt)")
+            .unwrap();
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let _ = eseqlisp::ui::frame::build_tiled_render_frame_borderless(&mut editor, 140, 48);
+        assert!(
+            editor.modal_is_open(),
+            "unsaved-quit modal must open even when *sequencer* is hidden"
+        );
+        assert_eq!(
+            editor.active_buffer().name,
+            "*mixer*",
+            "opening unsaved-quit modal leaves maximized *mixer* in front"
+        );
+        editor.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        assert!(!editor.modal_is_open());
     }
 
     #[test]

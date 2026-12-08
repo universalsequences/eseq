@@ -37,22 +37,21 @@ fn midi_send_bytes(map: &HashMap<String, Rc<RefCell<Value>>>) -> Option<Vec<u8>>
 
 /// The Save / Save As / About modals are mounted in the step-panel buffers,
 /// and a modal only receives pointer input through the active tile.
-/// Make the tile that mounts the file dialogs (`eseq.file-dialogs/panel`)
-/// the active one, so the modal about to open is both rendered and reachable
-/// by the pointer. The panel is mounted by the two step-panel buffers only;
-/// while a script sequencer tab is in front, the main tile shows the script's
-/// own buffer and neither switch finds a tile. In that case the step panel is
-/// flipped back to the Seq tab first — one click to return to the script
-/// beats a modal that opens where nothing renders it.
+/// Ensure the host has a mounted surface that renders global modals
+/// (`eseq.file-dialogs/panel`, etc.). With the window-level `*modals*` overlay
+/// buffer mounted, modals render and capture input over whatever buffer,
+/// panel, or view is currently showing, so no view or tab switch is needed.
+/// Falls back to activating `*arrangement*` / `*sequencer*` only when no
+/// overlay buffer is mounted (for example in a minimal test harness).
 pub(crate) fn activate_dialog_tile(editor: &mut Editor) {
+    if editor.overlay_buffer_name().is_some() {
+        return;
+    }
     if editor.switch_active_tile_to_buffer_named("*arrangement*")
         || editor.switch_active_tile_to_buffer_named("*sequencer*")
     {
         return;
     }
-    // The dialogs are mounted in main's buffers. From another view, go to
-    // main first: selecting the step tab below would otherwise put
-    // *sequencer* into whichever of that view's tiles is active (the rail).
     if editor.current_view() != "main"
         && editor.runtime_mut().eval_str(r#"(eseq.views/show-view "main")"#).is_ok()
     {

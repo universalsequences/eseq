@@ -6164,51 +6164,53 @@ fragment float4 live_spectrogram_frag(
                     .or(tile.background_color)
                     .unwrap_or(theme::BG());
                 enc.setScissorRect(mtl_scissor(tile_scissor));
-                if let (Some(tile_chrome_pipeline), Some(instance)) = (
-                    tile_chrome_pipeline.as_ref(),
-                    tile_chrome_instance_px(
-                        frame_left_px,
-                        frame_top_px,
-                        frame_width_px,
-                        frame_height_px,
-                        widget_render::ui_design_px(tile.border_radius_px),
-                        0.0,
-                        tile_bg,
-                        Color::rgba(0.0, 0.0, 0.0, 0.0),
-                        vp_w,
-                        vp_h,
-                    ),
-                ) {
-                    draw_widget_instances(
-                        &enc,
-                        &self.device,
-                        &mut self.upload_arena,
-                        &mut self.stats,
-                        tile_chrome_pipeline,
-                        std::slice::from_ref(&instance),
-                    );
-                } else {
-                    let mut tile_bg_verts = Vec::new();
-                    push_rounded_rect_fill_px(
-                        &mut tile_bg_verts,
-                        frame_left_px,
-                        frame_top_px,
-                        frame_width_px,
-                        frame_height_px,
-                        widget_render::ui_design_px(tile.border_radius_px),
-                        tile_bg,
-                        vp_w,
-                        vp_h,
-                    );
-                    draw_vertices(
-                        &enc,
-                        &self.device,
-                        &mut self.upload_arena,
-                        &mut self.stats,
-                        &pipeline,
-                        &atlas_texture,
-                        &tile_bg_verts,
-                    );
+                if tile_bg.a > 0.0 {
+                    if let (Some(tile_chrome_pipeline), Some(instance)) = (
+                        tile_chrome_pipeline.as_ref(),
+                        tile_chrome_instance_px(
+                            frame_left_px,
+                            frame_top_px,
+                            frame_width_px,
+                            frame_height_px,
+                            widget_render::ui_design_px(tile.border_radius_px),
+                            0.0,
+                            tile_bg,
+                            Color::rgba(0.0, 0.0, 0.0, 0.0),
+                            vp_w,
+                            vp_h,
+                        ),
+                    ) {
+                        draw_widget_instances(
+                            &enc,
+                            &self.device,
+                            &mut self.upload_arena,
+                            &mut self.stats,
+                            tile_chrome_pipeline,
+                            std::slice::from_ref(&instance),
+                        );
+                    } else {
+                        let mut tile_bg_verts = Vec::new();
+                        push_rounded_rect_fill_px(
+                            &mut tile_bg_verts,
+                            frame_left_px,
+                            frame_top_px,
+                            frame_width_px,
+                            frame_height_px,
+                            widget_render::ui_design_px(tile.border_radius_px),
+                            tile_bg,
+                            vp_w,
+                            vp_h,
+                        );
+                        draw_vertices(
+                            &enc,
+                            &self.device,
+                            &mut self.upload_arena,
+                            &mut self.stats,
+                            &pipeline,
+                            &atlas_texture,
+                            &tile_bg_verts,
+                        );
+                    }
                 }
 
                 enc.setScissorRect(mtl_scissor(content_scissor));

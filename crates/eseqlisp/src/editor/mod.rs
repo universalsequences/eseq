@@ -1643,6 +1643,17 @@ impl Editor {
                 },
             ));
         }
+        if let Some(overlay_id) = self.tile_root.overlay_id() {
+            self.cached_tile_rects.push((
+                overlay_id,
+                crate::layout::Rect {
+                    row: 0.0,
+                    col: 0.0,
+                    width: full_right,
+                    height: window_bottom,
+                },
+            ));
+        }
         let viewport_sizes: Vec<(TileId, f32, f32)> = self
             .cached_tile_rects
             .iter()
@@ -1807,8 +1818,13 @@ impl Editor {
 
     /// Find which tile contains the given screen coordinate.
     pub fn tile_at_screen(&self, col: f32, row: f32) -> Option<TileId> {
-        // Topmost first: a footer's rect lies inside its host's.
+        // Topmost first: a footer's rect lies inside its host's. The window
+        // overlay is transparent click-through when no modal is open (open
+        // modals claim pointer input via `overlay_owner_tile` before hit-test).
         for (tile_id, rect) in self.cached_tile_rects.iter().rev() {
+            if self.tile_root.is_overlay(*tile_id) {
+                continue;
+            }
             if col >= rect.col
                 && col < rect.col + rect.width
                 && row >= rect.row
@@ -7325,6 +7341,13 @@ impl Editor {
             {
                 leaf.buffer_idx -= 1;
             }
+            if self.tile_root.overlay.as_ref().is_some_and(|leaf| leaf.buffer_idx == idx) {
+                self.unmount_overlay_buffer();
+            } else if let Some(leaf) = self.tile_root.overlay.as_mut()
+                && leaf.buffer_idx > idx
+            {
+                leaf.buffer_idx -= 1;
+            }
             true
         } else {
             false
@@ -11867,6 +11890,12 @@ impl Editor {
                     }
                 }
                 crate::runtime::TileOp::SetBottomBar(None) => self.unmount_bottom_bar(),
+                crate::runtime::TileOp::SetOverlayBuffer(Some(buffer)) => {
+                    if let Err(error) = self.mount_overlay_buffer(buffer) {
+                        self.minibuffer = Some(format!("set-overlay-buffer: {error}"));
+                    }
+                }
+                crate::runtime::TileOp::SetOverlayBuffer(None) => self.unmount_overlay_buffer(),
                 crate::runtime::TileOp::SetBufferFooter { buffer, footer, top } => {
                     self.set_buffer_footer(buffer, footer, top);
                 }

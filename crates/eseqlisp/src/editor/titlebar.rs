@@ -141,6 +141,51 @@ impl Editor {
         self.after_titlebar_change();
     }
 
+    /// Name of the buffer mounted in the window overlay slot, if any.
+    pub fn overlay_buffer_name(&self) -> Option<&str> {
+        let leaf = self.tile_root.overlay.as_ref()?;
+        self.buffers.get(leaf.buffer_idx).map(|buffer| buffer.name.as_str())
+    }
+
+    pub(super) fn mount_overlay_buffer(&mut self, buffer: String) -> Result<(), String> {
+        let buffer_idx = self
+            .buffers
+            .iter()
+            .position(|candidate| candidate.name == buffer)
+            .ok_or_else(|| format!("no buffer named '{buffer}'"))?;
+        if self.tile_root.content.find_leaf_by_buffer_idx(buffer_idx).is_some() {
+            return Err(format!("'{buffer}' is already showing in a tile"));
+        }
+        if self.tile_root.overlay.as_ref().is_some_and(|leaf| leaf.buffer_idx == buffer_idx) {
+            return Ok(());
+        }
+        let mut leaf = TileLeaf::new(self.alloc_tile_id(), buffer_idx);
+        leaf.show_status = false;
+        leaf.show_border = false;
+        leaf.border_width_px = 0.0;
+        leaf.border_radius_px = 0.0;
+        leaf.background_color = Some(crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0));
+        leaf.background_color_name = None;
+        leaf.cached_inactive_frame = None;
+        self.tile_root.overlay = Some(leaf);
+        self.after_titlebar_change();
+        self.refresh_inactive_tile_layouts_for_buffer(buffer_idx);
+        Ok(())
+    }
+
+    pub(super) fn unmount_overlay_buffer(&mut self) {
+        let Some(overlay_id) = self.tile_root.overlay_id() else {
+            return;
+        };
+        if self.active_tile == overlay_id
+            && let Some(first) = self.tile_root.content_leaf_ids().first().copied()
+        {
+            self.switch_active_tile(first);
+        }
+        self.tile_root.overlay = None;
+        self.after_titlebar_change();
+    }
+
     fn after_titlebar_change(&mut self) {
         if let Some((width, height)) = self.cached_tiled_frame_size {
             self.update_tile_rects(width as u16, height as u16);
@@ -732,6 +777,66 @@ mod tests {
         editor.update_tile_rects(80, 20);
         let bar_full = editor.tile_rect(editor.tile_root.bottom_bar_id().unwrap()).unwrap();
         assert_eq!((bar_full.col, bar_full.width), (0.0, 80.0));
+        reset_chrome();
+    }
+
+    #[test]
+    fn overlay_buffer_renders_global_modal_across_views_and_passes_clicks_through_when_closed() {
+        window_chrome::set(WindowChrome { titlebar_rows: 0.0, leading_cols: 0.0, content_rows: 20.0 });
+        let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+        editor.set_layout_viewport(80, 20);
+        editor.update_tile_rects(80, 20);
+        eval(&mut editor, r#"
+            (defstate bg-clicks 0)
+            (defstate modal-open false)
+            (defstate modal-clicks 0)
+            (effect-buffer "*a*"
+              (button "A" :width 20 :height 5
+                :on-click (lambda (e) (set! bg-clicks (+ bg-clicks 1)))))
+            (effect-buffer "*b*" (box :width 20 :height 5))
+            (effect-buffer "*modals*"
+              (v-stack :width 0 :height 0 :bg :transparent
+                (modal :is-open modal-open :on-close (lambda () (set! modal-open false))
+                  :width-px 300 :height-px 120
+                  (button "Confirm" :width 12 :height 2
+                    :on-click (lambda (e) (set! modal-clicks (+ modal-clicks 1)))))))
+            (set-layout (list :buf "*a*" :hide-status true))
+            (set-overlay-buffer "*modals*")
+        "#);
+        editor.refresh_runtime_side_effects();
+        editor.update_tile_rects(80, 20);
+        let _ = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, 80, 20);
+
+        assert_eq!(editor.overlay_buffer_name(), Some("*modals*"));
+        assert!(!editor.modal_is_open());
+
+        // When closed, clicks pass straight through the overlay to *a*.
+        click(&mut editor, 4.0, 2.0);
+        editor.refresh_runtime_side_effects();
+        assert_eq!(eval(&mut editor, "bg-clicks"), Value::Number(1.0));
+
+        // Switch to another view/layout where *a* is completely hidden; the overlay persists.
+        eval(&mut editor, r#"(select-view "other" (list :buf "*b*" :hide-status true))"#);
+        editor.refresh_runtime_side_effects();
+        editor.update_tile_rects(80, 20);
+        assert_eq!(editor.overlay_buffer_name(), Some("*modals*"));
+        assert_eq!(editor.active_buffer().name, "*b*");
+
+        // Open the modal: it opens and captures Escape without changing *b*.
+        eval(&mut editor, "(set! modal-open true)");
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let _ = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, 80, 20);
+        assert!(editor.modal_is_open(), "overlay modal should be open over *b*");
+
+        editor.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        assert_eq!(eval(&mut editor, "modal-open"), Value::Bool(false));
+        assert_eq!(editor.active_buffer().name, "*b*", "closing modal leaves active view intact");
         reset_chrome();
     }
 }

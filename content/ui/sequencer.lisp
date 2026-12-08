@@ -4477,26 +4477,6 @@
 ;; to edge with an :around (a buffer body runs on every redraw).
 (def sequencer-body ()
   (v-stack :key "sequencer-grid" :width :fill :fill-content-style true :padding 0.00 :gap 0.0
-    ;; Sample import modal: opened by Rust after a file drop; renders as a
-    ;; centered overlay (modal spec) with zero footprint here while closed.
-    (subtree :key "seq-export-song"
-      (eseq.export-song/panel))
-    (subtree :key "seq-file-dialogs"
-      (eseq.file-dialogs/panel))
-    (subtree :key "seq-sample-import"
-      (eseq.sample-import/panel))
-    (subtree :key "seq-retrospective"
-      (eseq.retrospective/panel))
-    (subtree :key "seq-resample"
-      (eseq.resample/panel))
-    (subtree :key "seq-sample-region"
-      (eseq.sample-region/panel))
-    (subtree :key "seq-chop-to-pads"
-      (eseq.chop-to-pads/panel))
-    (subtree :key "seq-sample-new-pack"
-      (eseq.sample-region/new-pack-panel))
-    (subtree :key "seq-factory-promote"
-      (eseq.factory-promote/panel))
     (subtree :key "seq-rack-clip-menu"
       (rack-clip-context-menu))
     (subtree :key "seq-rack-clip-rename"

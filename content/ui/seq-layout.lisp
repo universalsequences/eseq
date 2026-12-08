@@ -214,7 +214,8 @@
       :corner (and titlebar-corner (not views-rail)))
     (if detail-bar
       (set-bottom-bar "*detail-bar*" :height detail-bar-height :background-color :bg :avoid-flush true)
-      (set-bottom-bar nil))))
+      (set-bottom-bar nil))
+    (set-overlay-buffer "*modals*")))
 
 (def toggle-titlebar-corner ()
   (setopt titlebar-corner (not titlebar-corner)))
