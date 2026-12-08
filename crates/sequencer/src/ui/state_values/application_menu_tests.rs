@@ -1,6 +1,61 @@
 use super::*;
 
 #[test]
+fn cmd_t_adds_audio_track_and_cmd_shift_t_adds_midi_track() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut editor = full_grid_editor_for_scroll_tests();
+    let view_before = editor.current_view().to_string();
+
+    // Cmd+T triggers add-track-audio and does not spawn a new view tab.
+    editor.drain_host_commands();
+    editor.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::SUPER));
+    let cmds = editor.drain_host_commands();
+    assert!(
+        cmds.iter()
+            .any(|e| matches!(e, HostCommand::Custom { name, .. } if name == "add-track-audio")),
+        "Cmd+T should queue add-track-audio, got: {cmds:?}"
+    );
+    assert_eq!(
+        editor.current_view(),
+        view_before,
+        "Cmd+T must no longer create a new view tab"
+    );
+
+    // Cmd+Shift+T triggers add-track-empty (MIDI track).
+    editor.drain_host_commands();
+    editor.handle_key(KeyEvent::new(
+        KeyCode::Char('t'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    ));
+    let cmds = editor.drain_host_commands();
+    assert!(
+        cmds.iter()
+            .any(|e| matches!(e, HostCommand::Custom { name, .. } if name == "add-track-empty")),
+        "Cmd+Shift+T should queue add-track-empty, got: {cmds:?}"
+    );
+
+    // Create menu advertises Cmd+T for Audio Track and Cmd+Shift+T for MIDI Track.
+    editor
+        .runtime_mut()
+        .eval_str(r#"(set-window-buffer "*transport*")"#)
+        .unwrap();
+    editor
+        .runtime_mut()
+        .eval_str(r#"(eseq.transport/open-application-menu "Create" (dict :at (dict :col 2 :row 1)))"#)
+        .unwrap();
+    editor.runtime_mut().run_reactive_cycle();
+    editor.refresh_runtime_side_effects();
+    let layout = editor.widget_layout().unwrap();
+    let audio_node =
+        find_layout_node_by_stable_key_suffix(&layout, "/create-menu-audio").expect("audio menu item");
+    let midi_node =
+        find_layout_node_by_stable_key_suffix(&layout, "/create-menu-midi").expect("midi menu item");
+    assert!(matches!(audio_node.props.get("shortcut"), Some(Value::String(s)) if !s.is_empty()));
+    assert!(matches!(midi_node.props.get("shortcut"), Some(Value::String(s)) if !s.is_empty()));
+}
+
+#[test]
 fn edit_instrument_menu_tracks_selection_and_opens_existing_editor() {
     let mut editor = full_grid_editor_for_scroll_tests();
     editor

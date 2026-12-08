@@ -221,7 +221,7 @@
 
 (defcustom new-view-buffer "*sequencer*"
   :type :string
-  :doc "Buffer a new view (Cmd+T) starts with.")
+  :doc "Buffer a new view tab starts with.")
 
 (def index-in (names name i)
   (if (= (len names) 0)
@@ -352,7 +352,7 @@
                   (map (lambda (n) (first (filter (lambda (v) (= v.name n)) vs))) view-order))
           (filter (lambda (v) (not (named? view-order v.name))) vs)))
 
-;; Every view in rail order: main and the views made with Cmd+T / add-view,
+;; Every view in rail order: main and the views made with New Tab / add-view,
 ;; as dragged (the Views section), then the panels and the modules (the
 ;; Panels section).
 (def all-views ()
@@ -1825,7 +1825,6 @@
 ;; Clicking the rail focuses it: `/` still opens the command palette.
 (set-buffer-mode-for "*views*" "eseq.sequencer-keys/view-keys")
 
-(bind-key "s-t" "eseq.views/new-view")
 (bind-key "s-]" "eseq.views/next-view")
 (bind-key "s-[" "eseq.views/previous-view")
 ;; Cmd+W: close the tile the keyboard is in.

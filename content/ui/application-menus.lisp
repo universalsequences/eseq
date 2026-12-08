@@ -198,10 +198,12 @@
 
 (def add-bus () :doc "Add a mixer bus." :command "Add Bus" :icon :sliders :group "Create"
   (host-command "add-bus" (dict)))
-(def add-midi-track () :doc "Add an empty MIDI track." :command "Add MIDI Track" :pinned true :icon :midi :group "Create"
+(def add-midi-track () :doc "Add an empty MIDI track." :command "Add MIDI Track" :pinned true :icon :midi :shortcut "S-s-t" :group "Create"
   (host-command "add-track-empty" (dict)))
-(def add-audio-track () :doc "Add an audio track: drop samples on its lane." :command "Add Audio Track" :pinned true :icon :waveform :group "Create"
+(def add-audio-track () :doc "Add an audio track: drop samples on its lane." :command "Add Audio Track" :pinned true :icon :waveform :shortcut "s-t" :group "Create"
   (host-command "add-track-audio" (dict)))
+(bind-key "s-t" "eseq.application-menus/add-audio-track")
+(bind-key "S-s-t" "eseq.application-menus/add-midi-track")
 (def add-drum-rack () :doc "Add a drum rack track." :command "Add Drum Rack" :pinned true :icon :sampler :group "Create"
   (host-command "add-track-rack" (dict)))
 (def add-layer-rack () :doc "Add a layer rack track." :command "Add Layer Rack" :group "Create"
@@ -272,8 +274,8 @@
           (lambda () (eseq.browser/enter-new-effect-editor)))
         nil
         (application-menu-entry "create-menu-bus" "Bus" "" (lambda () (add-bus)))
-        (application-menu-entry "create-menu-midi" "MIDI Track" "" (lambda () (add-midi-track)))
-        (application-menu-entry "create-menu-audio" "Audio Track" "" (lambda () (add-audio-track)))
+        (merge (application-menu-entry "create-menu-midi" "MIDI Track" "t" (lambda () (add-midi-track))) :shortcut (dict :key "t" :modifiers (list :primary :shift)))
+        (application-menu-entry "create-menu-audio" "Audio Track" "t" (lambda () (add-audio-track)))
         (application-menu-entry "create-menu-sampler" "Sampler Track" ""
           (lambda () (eseq.browser/add-sampler-track)))
         (application-menu-entry "create-menu-drum-rack" "Drum Rack" "" (lambda () (add-drum-rack)))
