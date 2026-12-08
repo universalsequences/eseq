@@ -45,8 +45,6 @@ const FLAG_REACH: f32 = 0.9;
 /// tall at a labelled mark, short between (Ableton's clip view ruler).
 const RULER_TALL_TICK: f32 = 0.3;
 const RULER_SHORT_TICK: f32 = 0.1;
-/// The transient strip's `:strip-border` lines, in rows (about a pixel).
-const STRIP_BORDER_HEIGHT: f32 = 0.0625;
 /// The strip's height once it also holds warp marker handles.
 const WARP_STRIP_HEIGHT: f32 = 0.95;
 /// How far either side of a warp marker a click grabs it, in columns.
@@ -1098,10 +1096,11 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
                 } else {
                     RULER_SHORT_TICK
                 };
+            let (tx, tw) = viewport.snap_vline(x, 1.0);
             primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-                x: x - 0.0625,
+                x: tx,
                 y: foot - height,
-                width: 0.125,
+                width: tw,
                 height,
                 color: tick_color(if tall { 0.55 } else { 0.35 }),
             }));
@@ -1148,12 +1147,14 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
             }));
         }
         if let Some(border) = optional_color(&node.props, "strip-border") {
-            for y in [strip.row, strip.row + strip.height - STRIP_BORDER_HEIGHT] {
+            let (_, bh) = viewport.snap_hline(strip.row, 1.0);
+            for y in [strip.row, strip.row + strip.height - bh] {
+                let (by, bh) = viewport.snap_hline(y, 1.0);
                 primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
                     x: strip.col,
-                    y,
+                    y: by,
                     width: strip.width,
-                    height: STRIP_BORDER_HEIGHT,
+                    height: bh,
                     color: border,
                 }));
             }
@@ -1169,10 +1170,11 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
         .time_viewport()
         .metal_grid_lines(view.time_ruler.as_ref())
     {
+        let (gx, gw) = viewport.snap_vline(x, 1.0);
         primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-            x: x - 0.0625,
+            x: gx,
             y: grid_top,
-            width: 0.125,
+            width: gw,
             height: (body_bottom - grid_top).max(0.0),
             color: if is_major {
                 grid_major_color
@@ -1255,7 +1257,13 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
             ..waveform_rect
         };
         let pieces = if view.warp.is_empty() { Vec::new() } else { view.waveform_pieces(buffer) };
-        let level = view.best_level(buffer);
+        let Some(level) = view.best_level_for_px(
+            buffer,
+            view.view_duration,
+            waveform_rect.width * viewport.cell_w,
+        ) else {
+            continue;
+        };
         let whole = GpuWaveformPrimitive {
             rect: waveform_rect,
             sample_key: buffer.sample.cache_key(),
@@ -1299,7 +1307,13 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
             // Each piece reads the peaks its own stretch needs: one shared
             // level would draw a stretched piece from a squeezed one's
             // coarse buckets (blocky).
-            let level = view.best_level_for(buffer, source_end - source_start, waveform_rect.width * span);
+            let Some(level) = view.best_level_for_px(
+                buffer,
+                source_end - source_start,
+                waveform_rect.width * span * viewport.cell_w,
+            ) else {
+                continue;
+            };
             primitives.push(GpuPrimitive::Waveform(GpuWaveformPrimitive {
                 rect: Rect {
                     col: waveform_rect.col + waveform_rect.width * x0 as f32,
@@ -1348,7 +1362,13 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
                 let g_lane_height = ((waveform_rect.height - WAVEFORM_LANE_GAP * (g_lane_count - 1.0)) / g_lane_count).max(0.0);
                 let clip_dur = (hi - lo).max(1e-9);
                 for (lane, gb) in ghost_lanes.iter().enumerate() {
-                    let level = view.best_level_for(gb, clip_dur, (x1 - x0).max(1.0));
+                    let Some(level) = view.best_level_for_px(
+                        gb,
+                        clip_dur,
+                        ((x1 - x0) * viewport.cell_w).max(1.0),
+                    ) else {
+                        continue;
+                    };
                     primitives.push(GpuPrimitive::Waveform(GpuWaveformPrimitive {
                         rect: Rect {
                             col: x0,
@@ -1496,15 +1516,16 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
     let band_height = (waveform_rect.row - content.row).max(0.0);
     for (index, time) in view.drawn_slices(&lod) {
         let x = view.x_for_time(time);
+        let (sx, sw) = viewport.snap_vline(x, 1.0);
         if !view.slice_is_active(index) {
             // Sensitivity-deactivated markers are a tick in the flag band
             // only: present and grabbable, never competing with real cuts.
             let mut color = marker_color(&node.props);
             color.a *= 0.7;
             primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-                x: x - 0.0625,
+                x: sx,
                 y: content.row,
-                width: 0.125,
+                width: sw,
                 height: band_height,
                 color,
             }));
@@ -1513,9 +1534,9 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
         let mut line = active_color;
         line.a *= lod.active_line_alpha;
         primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-            x: x - 0.0625,
+            x: sx,
             y: content.row,
-            width: 0.125,
+            width: sw,
             height: content.height,
             color: line,
         }));
@@ -1533,9 +1554,9 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
             // Too dense for flags: a full-strength tick in the band keeps the
             // grab point visible without the flags fusing into one bar.
             primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-                x: x - 0.0625,
+                x: sx,
                 y: content.row,
-                width: 0.125,
+                width: sw,
                 height: band_height,
                 color: active_color,
             }));
@@ -1901,30 +1922,20 @@ impl WaveformView {
     }
 
     fn best_level<'a>(&self, buffer: &'a WaveformBuffer) -> &'a WaveformLevel {
-        self.best_level_for(buffer, self.view_duration, self.content_rect().width)
+        self.best_level_for_px(buffer, self.view_duration, self.content_rect().width)
+            .unwrap_or(&buffer.sample.levels()[0])
     }
 
-    /// The peak level for `seconds` of source drawn across `width` columns.
-    fn best_level_for<'a>(&self, buffer: &'a WaveformBuffer, seconds: f64, width: f32) -> &'a WaveformLevel {
-        let content_width = width.max(1.0) as f64;
+    /// The peak level for `seconds` of source drawn across `pixel_width`
+    /// physical pixels (or terminal columns when called from TUI rendering).
+    fn best_level_for_px<'a>(
+        &self,
+        buffer: &'a WaveformBuffer,
+        seconds: f64,
+        pixel_width: f32,
+    ) -> Option<&'a WaveformLevel> {
         let visible_frames = seconds * buffer.sample.sample_rate as f64;
-        let target_samples_per_pixel = (visible_frames / content_width).max(1.0);
-        let preferred_max_bucket = (target_samples_per_pixel * 0.5).max(1.0);
-
-        buffer
-            .sample
-            .levels()
-            .iter()
-            .take_while(|level| level.samples_per_bucket as f64 <= preferred_max_bucket)
-            .last()
-            .or_else(|| {
-                buffer
-                    .sample
-                    .levels()
-                    .iter()
-                    .find(|level| level.samples_per_bucket as f64 >= target_samples_per_pixel)
-            })
-            .unwrap_or(&buffer.sample.levels()[0])
+        buffer.sample.best_peak_level(visible_frames, pixel_width)
     }
 
     fn waveform_rows(&self, min: f32, max: f32) -> (u16, u16) {
@@ -4228,5 +4239,112 @@ mod tests {
         // Near 1.23s snaps right onto 1.23s; free=true leaves raw time.
         assert!((view.snap_with_free(1.27, false) - 1.23).abs() < 1e-6);
         assert!((view.snap_with_free(1.27, true) - 1.27).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gpu_waveform_primitive_selects_mip_level_from_physical_pixel_width() {
+        let key = "test-waveform-mip-px-selection";
+        let frames = 262_144usize;
+        let sample_rate = 44_100u32;
+        let pcm = vec![0.25f32; frames];
+        crate::audio::sample::SampleBuffer::from_pcm(
+            std::path::PathBuf::from(key),
+            sample_rate,
+            1,
+            pcm,
+        )
+        .register();
+        let duration = frames as f64 / sample_rate as f64;
+        let mut props = HashMap::new();
+        props.insert("buffer".into(), Value::String(key.to_string()));
+        props.insert("view-start".into(), Value::Number(0.0));
+        props.insert("view-duration".into(), Value::Number(duration));
+        props.insert("header-height".into(), Value::Number(0.0));
+        props.insert("sidebar-width".into(), Value::Number(0.0));
+        let node = LayoutNode {
+            widget_id: 1,
+            stable_widget_id: None,
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: None,
+            widget_type: "waveform".to_string(),
+            rect: Rect { row: 0.0, col: 0.0, width: 100.0, height: 8.0 },
+            props,
+            children: Vec::new(),
+            focusable: false,
+            animation: Default::default(),
+        };
+        let viewport = WidgetViewport::window(16.0, 32.0, 1600.0, 400.0, 0.0);
+        let primitives = build_primitives(&node, viewport);
+        let wf = primitives
+            .iter()
+            .find_map(|p| match p {
+                GpuPrimitive::Waveform(w) => Some(w),
+                _ => None,
+            })
+            .expect("waveform primitive");
+        // 100 cells * 16 px/cell = 1600 px -> 262_144 / 1600 = 163.84 frames/px -> <= 81.92 spb -> 64.
+        // Previously this divided by 100 cells and picked 1024 spb (16x too coarse).
+        assert_eq!(wf.samples_per_bucket, 64);
+        crate::audio::sample::unregister_sample(key);
+    }
+
+    #[test]
+    fn grid_lines_snap_to_exact_one_screen_pixel_at_compact_cell_widths() {
+        let mut props = HashMap::new();
+        props.insert("view-start".into(), Value::Number(0.0));
+        props.insert("view-duration".into(), Value::Number(3.73));
+        props.insert("header-height".into(), Value::Number(1.0));
+        props.insert("sidebar-width".into(), Value::Number(0.0));
+        props.insert(
+            "time-ruler".into(),
+            map_value(vec![
+                ("mode", keyword(":tempo")),
+                ("bpm", Value::Number(120.0)),
+                ("origin", Value::Number(0.0)),
+            ]),
+        );
+        props.insert("grid-subdivide".into(), Value::Number(4.0));
+        let node = LayoutNode {
+            widget_id: 1,
+            stable_widget_id: None,
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: None,
+            widget_type: "waveform".to_string(),
+            rect: Rect { row: 0.0, col: 0.0, width: 120.0, height: 10.0 },
+            props,
+            children: Vec::new(),
+            focusable: false,
+            animation: Default::default(),
+        };
+        // cell_w = 7.0 px (where the old 0.125-cell width was 0.875 px and dropped out)
+        let mut viewport = WidgetViewport::window(7.0, 14.0, 900.0, 200.0, 0.0);
+        viewport.scroll_left = 0.37;
+        let primitives = build_primitives(&node, viewport);
+        let grid_quads: Vec<_> = primitives
+            .iter()
+            .filter_map(|p| match p {
+                GpuPrimitive::Quad(q) if (q.height - 9.0).abs() < 1e-4 => Some(q),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            grid_quads.len() >= 16,
+            "expected dense tempo grid lines, got {}",
+            grid_quads.len()
+        );
+        for q in &grid_quads {
+            let px_width = q.width * viewport.cell_w;
+            assert!(
+                (px_width - 1.0).abs() < 1e-4,
+                "every grid line must be exactly 1.0 physical pixel wide, got {px_width}"
+            );
+            let screen_left_px = (q.x - viewport.scroll_left) * viewport.cell_w;
+            assert!(
+                (screen_left_px - screen_left_px.round()).abs() < 1e-4,
+                "grid line left edge must snap to an integer pixel, got {screen_left_px}"
+            );
+        }
     }
 }

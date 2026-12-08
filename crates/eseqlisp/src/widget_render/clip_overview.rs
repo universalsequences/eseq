@@ -311,13 +311,7 @@ and :view-duration (all bindable via #' refs). Dragging horizontally scrubs \
         if let Some(sample_key) = sample_key_prop(&node.props)
             && let Some(sample) = get_registered_sample(sample_key)
         {
-            let target_px = (inner.width * cell_w).max(16.0);
-            let desired_spb = (sample.frames as f32 / target_px).max(1.0);
-            let level = sample
-                .levels()
-                .iter()
-                .min_by_key(|lvl| ((lvl.samples_per_bucket as f32) - desired_spb).abs() as u64)
-                .or_else(|| sample.levels().first());
+            let level = sample.best_peak_level(sample.frames as f64, inner.width * cell_w);
             if let Some(level) = level {
                 let dur = sample.duration_seconds.max(0.001) as f32;
                 let reg_start = (super::get_f32_prop(&node.props, "region-start", 0.0) / dur)

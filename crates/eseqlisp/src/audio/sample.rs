@@ -127,6 +127,23 @@ impl SampleBuffer {
         &self.peaks
     }
 
+    /// Coarsest peak level that still provides at least ~2 buckets per
+    /// physical pixel (`samples_per_bucket <= frames_per_px * 0.5`), giving
+    /// the GPU fragment shader sub-pixel fidelity across every zoom level.
+    pub fn best_peak_level(&self, visible_frames: f64, pixel_width: f32) -> Option<&WaveformMipLevel> {
+        let first = self.peaks.first()?;
+        let px = (pixel_width as f64).max(1.0);
+        let frames_per_px = (visible_frames / px).max(1.0);
+        let max_spb = (frames_per_px * 0.5).max(1.0);
+        Some(
+            self.peaks
+                .iter()
+                .take_while(|level| level.samples_per_bucket as f64 <= max_spb)
+                .last()
+                .unwrap_or(first),
+        )
+    }
+
     /// Register stereo-folded `stereo` (interleaved L/R) under `path`, plus
     /// its two channel waveforms when the source had two or more channels
     /// (a mono source folded to two equal channels draws as one).
@@ -596,7 +613,7 @@ fn build_peak_pyramid(samples: &[f32]) -> Vec<WaveformMipLevel> {
 fn build_peak_pyramid_from(samples: &[f32], first: usize) -> Vec<WaveformMipLevel> {
     let mut levels = Vec::new();
     let mut samples_per_bucket = first.max(1);
-    let max_bucket = 4096usize.min(samples.len().max(1));
+    let max_bucket = 65536usize.min(samples.len().max(1));
     while samples_per_bucket <= max_bucket {
         let mut buckets = Vec::new();
         for chunk in samples.chunks(samples_per_bucket) {
@@ -951,5 +968,27 @@ mod tests {
         let fetched = get_registered_sample(&registered.cache_key()).expect("registered sample");
         assert_eq!(fetched.sample_rate, 48_000);
         assert_eq!(fetched.frames, 48_000);
+    }
+
+    #[test]
+    fn best_peak_level_targets_subpixel_buckets_across_zooms() {
+        let sample = SampleBuffer {
+            id: "mip-test.wav".to_string(),
+            path: PathBuf::from("/tmp/mip-test.wav"),
+            sample_rate: 44_100,
+            channels: 1,
+            frames: 262_144,
+            duration_seconds: 262_144.0 / 44_100.0,
+            peaks: build_peak_pyramid(&vec![0.0; 262_144]),
+        };
+        // 262_144 frames across 1024 physical pixels -> 256 frames/px -> <= 128 spb.
+        let level = sample.best_peak_level(262_144.0, 1024.0).expect("level");
+        assert_eq!(level.samples_per_bucket, 128);
+        // Zoomed in: 512 frames across 1024 physical pixels -> finest level (1 spb).
+        let fine = sample.best_peak_level(512.0, 1024.0).expect("fine level");
+        assert_eq!(fine.samples_per_bucket, 1);
+        // Very zoomed out: 262_144 frames across 16 pixels -> 16384 frames/px -> 8192 spb.
+        let coarse = sample.best_peak_level(262_144.0, 16.0).expect("coarse level");
+        assert_eq!(coarse.samples_per_bucket, 8192);
     }
 }

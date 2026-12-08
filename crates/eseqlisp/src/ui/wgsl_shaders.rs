@@ -1103,6 +1103,93 @@ fn waveform_vert(
     return out;
 }
 
+fn wf_monotone_cubic(v0: f32, v1: f32, v2: f32, v3: f32, t: f32) -> f32 {
+    let d0 = v1 - v0;
+    let d1 = v2 - v1;
+    let d2 = v3 - v2;
+    let m1 = select(0.0, 2.0 * d0 * d1 / (d0 + d1), d0 * d1 > 1e-12);
+    let m2 = select(0.0, 2.0 * d1 * d2 / (d1 + d2), d1 * d2 > 1e-12);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return (2.0 * t3 - 3.0 * t2 + 1.0) * v1
+         + (t3 - 2.0 * t2 + t) * m1
+         + (-2.0 * t3 + 3.0 * t2) * v2
+         + (t3 - t2) * m2;
+}
+
+fn wf_sample_envelope(last_bucket: i32, idx: f32) -> vec2<f32> {
+    let clamped = clamp(idx, 0.0, f32(last_bucket));
+    let i1 = clamp(i32(floor(clamped)), 0, last_bucket);
+    let t = clamped - f32(i1);
+    let i0 = max(i1 - 1, 0);
+    let i2 = min(i1 + 1, last_bucket);
+    let i3 = min(i1 + 2, last_bucket);
+    let mn = wf_monotone_cubic(
+        waveform_data[i0 * 2],
+        waveform_data[i1 * 2],
+        waveform_data[i2 * 2],
+        waveform_data[i3 * 2],
+        t);
+    let mx = wf_monotone_cubic(
+        waveform_data[i0 * 2 + 1],
+        waveform_data[i1 * 2 + 1],
+        waveform_data[i2 * 2 + 1],
+        waveform_data[i3 * 2 + 1],
+        t);
+    return vec2<f32>(min(mn, mx), max(mn, mx));
+}
+
+fn wf_to_rel_px(val: f32, gain: f32, frag_uv_y: f32, inv_px_y: f32) -> f32 {
+    let uv_y = 0.5 + clamp(val * gain, -1.0, 1.0) * 0.5;
+    return (uv_y - frag_uv_y) * inv_px_y;
+}
+
+fn wf_dist_to_seg(a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let ab = b - a;
+    let len2 = dot(ab, ab);
+    let t = select(0.0, clamp(-dot(a, ab) / len2, 0.0, 1.0), len2 > 1e-8);
+    return length(a + ab * t);
+}
+
+// Updates state = vec2(inside_flag, min_dist) against trapezoid segment (x0, y0) -> (x1, y1).
+fn wf_update_sdf_seg(
+    x0: f32,
+    y0: vec2<f32>,
+    x1: f32,
+    y1: vec2<f32>,
+    state: vec2<f32>,
+) -> vec2<f32> {
+    var xa = x0;
+    var xb = x1;
+    var ya = y0;
+    var yb = y1;
+    if (xa > xb) {
+        xa = x1;
+        xb = x0;
+        ya = y1;
+        yb = y0;
+    }
+    var inside_f = state.x;
+    if (xa <= 0.0 && 0.0 <= xb) {
+        let span = xb - xa;
+        let t = select(0.5, clamp(-xa / span, 0.0, 1.0), span > 1e-6);
+        let lo = mix(ya.x, yb.x, t);
+        let hi = mix(ya.y, yb.y, t);
+        if (0.0 >= lo && 0.0 <= hi) {
+            inside_f = 1.0;
+        }
+    }
+    var min_d = state.y;
+    min_d = min(min_d, wf_dist_to_seg(vec2<f32>(xa, ya.y), vec2<f32>(xb, yb.y)));
+    min_d = min(min_d, wf_dist_to_seg(vec2<f32>(xa, ya.x), vec2<f32>(xb, yb.x)));
+    return vec2<f32>(inside_f, min_d);
+}
+
+fn wf_over(acc: vec4<f32>, src_rgb: vec3<f32>, src_a: f32) -> vec4<f32> {
+    let a = clamp(src_a, 0.0, 1.0);
+    return vec4<f32>(src_rgb * a + acc.rgb * (1.0 - a), a + acc.a * (1.0 - a));
+}
+
 @fragment
 fn waveform_frag(input: WaveformVaryings) -> @location(0) vec4<f32> {
     let sample_start = input.ranges.x;
@@ -1123,26 +1210,22 @@ fn waveform_frag(input: WaveformVaryings) -> @location(0) vec4<f32> {
     }
 
     let content_uv = input.uv;
-    // Hoisted so the playhead's antialiasing width is not a derivative taken
-    // inside `if (show_playhead == 1)`.
-    let d_uv_x = fwidth(content_uv.x);
-    let d_uv_y = fwidth(content_uv.y);
+    let d_uv_x = max(fwidth(content_uv.x), 1e-6);
+    let px_y = max(fwidth(content_uv.y), 1e-5);
+    let inv_px_y = 1.0 / px_y;
 
-    var rgb = input.bg_color.rgb;
-    var alpha = 0.0;
+    var acc = vec4<f32>(0.0);
 
     let has_selection = selection_end > selection_start + 0.001;
     if (has_selection &&
         content_uv.x >= selection_start &&
         content_uv.x <= selection_end) {
-        rgb = mix(rgb, input.selection_color.rgb, 0.30);
-        alpha = max(alpha, 0.06);
+        acc = wf_over(acc, input.selection_color.rgb, 0.018 * input.selection_color.a);
     }
 
     let center_line = 1.0 - smoothstep(0.0, 0.004, abs(content_uv.y - 0.5));
     let center_rgb = mix(input.bg_color.rgb, input.border_color.rgb, 0.5);
-    rgb = mix(rgb, center_rgb, center_line * 0.20);
-    alpha = max(alpha, center_line * 0.18);
+    acc = wf_over(acc, center_rgb, center_line * 0.18);
 
     let boundary_width = max(d_uv_x * 0.9, 0.0015);
     let boundary_aa = max(d_uv_x * 0.75, 0.00075);
@@ -1164,10 +1247,9 @@ fn waveform_frag(input: WaveformVaryings) -> @location(0) vec4<f32> {
         input.marker_color.rgb,
         input.active_marker_color.rgb,
         active_selection_end == 1);
-    rgb = mix(rgb, start_marker_rgb, start_boundary * 0.85);
-    rgb = mix(rgb, end_marker_rgb, end_boundary * 0.85);
+    acc = wf_over(acc, start_marker_rgb, start_boundary * 0.75);
+    acc = wf_over(acc, end_marker_rgb, end_boundary * 0.75);
     let boundary_mask = max(start_boundary, end_boundary);
-    alpha = max(alpha, boundary_mask * 0.75);
 
     let flag_height = 0.1575;
     let flag_width = flag_height / max(aspect_ratio, 0.0001);
@@ -1181,70 +1263,113 @@ fn waveform_frag(input: WaveformVaryings) -> @location(0) vec4<f32> {
     let end_flag = select(0.0, 1.0,
         has_selection && show_selection_end == 1 && flag_y <= flag_height &&
         end_flag_dx >= 0.0 && end_flag_dx <= flag_width * flag_taper);
-    let flag_mask = max(start_flag, end_flag);
-    rgb = mix(rgb, start_marker_rgb, start_flag);
-    rgb = mix(rgb, end_marker_rgb, end_flag);
-    alpha = max(alpha, flag_mask);
+    acc = wf_over(acc, start_marker_rgb, start_flag);
+    acc = wf_over(acc, end_marker_rgb, end_flag);
 
-    let sample_t = clamp(mix(sample_start, sample_end, content_uv.x), 0.0, 1.0);
-    let exact_idx = sample_t * f32(bucket_count - 1u);
-    let pixel_span = max(fwidth(exact_idx), 1.0);
-    let idx_left = clamp(exact_idx - pixel_span * 0.5, 0.0, f32(bucket_count - 1u));
-    let idx_right = clamp(exact_idx + pixel_span * 0.5, 0.0, f32(bucket_count - 1u));
-
+    // Crisp 2D Euclidean SDF vector waveform (matches MSL waveform_frag).
     let last_bucket = i32(bucket_count - 1u);
-    let idx_a = clamp(i32(floor(exact_idx)), 0, last_bucket);
-    let idx_b = min(idx_a + 1, last_bucket);
-    let idx_la = clamp(i32(floor(idx_left)), 0, last_bucket);
-    let idx_lb = min(idx_la + 1, last_bucket);
-    let idx_ra = clamp(i32(floor(idx_right)), 0, last_bucket);
-    let idx_rb = min(idx_ra + 1, last_bucket);
-
-    let frac = fract(exact_idx);
-    let frac_left = fract(idx_left);
-    let frac_right = fract(idx_right);
-
-    let min_center = mix(waveform_data[idx_a * 2], waveform_data[idx_b * 2], frac);
-    let max_center = mix(waveform_data[idx_a * 2 + 1], waveform_data[idx_b * 2 + 1], frac);
-    let min_left = mix(waveform_data[idx_la * 2], waveform_data[idx_lb * 2], frac_left);
-    let max_left = mix(waveform_data[idx_la * 2 + 1], waveform_data[idx_lb * 2 + 1], frac_left);
-    let min_right = mix(waveform_data[idx_ra * 2], waveform_data[idx_rb * 2], frac_right);
-    let max_right = mix(waveform_data[idx_ra * 2 + 1], waveform_data[idx_rb * 2 + 1], frac_right);
-
-    let min_val = min(min_center, min(min_left, min_right));
-    let max_val = max(max_center, max(max_left, max_right));
-    // Signed, positive up (see the Metal shader).
+    let last_idx = f32(last_bucket);
+    let sample_t = clamp(mix(sample_start, sample_end, content_uv.x), 0.0, 1.0);
+    let exact_idx = sample_t * last_idx;
+    let idx_dx = (sample_end - sample_start) * last_idx * d_uv_x;
+    let d_idx = abs(idx_dx);
     let gain = max(input.misc.z, 0.0);
-    var y_min = 0.5 + clamp(min_val * gain, -1.0, 1.0) * 0.5;
-    var y_max = 0.5 + clamp(max_val * gain, -1.0, 1.0) * 0.5;
 
-    // Antialias over one vertical pixel only (see the Metal shader).
-    let px_y = max(d_uv_y, 1e-5);
-    let min_thickness = px_y * 1.5;
-    if (y_max - y_min < min_thickness) {
-        let center = (y_min + y_max) * 0.5;
-        y_min = center - min_thickness * 0.5;
-        y_max = center + min_thickness * 0.5;
+    let reach_px = 1.25;
+    var sdf_state = vec2<f32>(0.0, 1e6);
+
+    if (d_idx >= 0.5 && d_idx <= 5.0) {
+        let inv_idx_dx = 1.0 / idx_dx;
+        let i_start = clamp(i32(floor(exact_idx - reach_px * d_idx)), 0, last_bucket);
+        let i_end = clamp(i32(ceil(exact_idx + reach_px * d_idx)), 0, last_bucket);
+
+        var x_prev = (f32(i_start) - exact_idx) * inv_idx_dx;
+        var y_prev = vec2<f32>(
+            wf_to_rel_px(waveform_data[i_start * 2], gain, content_uv.y, inv_px_y),
+            wf_to_rel_px(waveform_data[i_start * 2 + 1], gain, content_uv.y, inv_px_y));
+        if (i_start == 0) {
+            sdf_state.y = min(
+                sdf_state.y,
+                wf_dist_to_seg(vec2<f32>(x_prev, y_prev.x), vec2<f32>(x_prev, y_prev.y)));
+        }
+        var i = i_start + 1;
+        loop {
+            if (i > i_end) {
+                break;
+            }
+            let x_curr = (f32(i) - exact_idx) * inv_idx_dx;
+            let y_curr = vec2<f32>(
+                wf_to_rel_px(waveform_data[i * 2], gain, content_uv.y, inv_px_y),
+                wf_to_rel_px(waveform_data[i * 2 + 1], gain, content_uv.y, inv_px_y));
+            sdf_state = wf_update_sdf_seg(x_prev, y_prev, x_curr, y_curr, sdf_state);
+            x_prev = x_curr;
+            y_prev = y_curr;
+            i = i + 1;
+        }
+        if (i_end == last_bucket) {
+            sdf_state.y = min(
+                sdf_state.y,
+                wf_dist_to_seg(vec2<f32>(x_prev, y_prev.x), vec2<f32>(x_prev, y_prev.y)));
+        }
+    } else {
+        let du = (2.0 * reach_px) / 10.0;
+        var u_prev = -reach_px;
+        var idx_prev = exact_idx + u_prev * idx_dx;
+        var env_prev = wf_sample_envelope(last_bucket, idx_prev);
+        var y_prev = vec2<f32>(
+            wf_to_rel_px(env_prev.x, gain, content_uv.y, inv_px_y),
+            wf_to_rel_px(env_prev.y, gain, content_uv.y, inv_px_y));
+
+        for (var k = 0; k < 10; k = k + 1) {
+            let u_curr = -reach_px + f32(k + 1) * du;
+            let idx_curr = exact_idx + u_curr * idx_dx;
+            let env_curr = wf_sample_envelope(last_bucket, idx_curr);
+            let y_curr = vec2<f32>(
+                wf_to_rel_px(env_curr.x, gain, content_uv.y, inv_px_y),
+                wf_to_rel_px(env_curr.y, gain, content_uv.y, inv_px_y));
+
+            var seg_y0 = y_prev;
+            var seg_y1 = y_curr;
+            if (abs(idx_curr - idx_prev) > 1.0) {
+                let lo_i = clamp(i32(ceil(min(idx_prev, idx_curr))), 0, last_bucket);
+                let hi_i = clamp(i32(floor(max(idx_prev, idx_curr))), 0, last_bucket);
+                if (lo_i <= hi_i) {
+                    let count = hi_i - lo_i + 1;
+                    let step = max(1, (count + 3) / 4);
+                    var p_min = min(env_prev.x, env_curr.x);
+                    var p_max = max(env_prev.y, env_curr.y);
+                    var b = lo_i;
+                    loop {
+                        if (b > hi_i) {
+                            break;
+                        }
+                        p_min = min(p_min, waveform_data[b * 2]);
+                        p_max = max(p_max, waveform_data[b * 2 + 1]);
+                        b = b + step;
+                    }
+                    let py_min = wf_to_rel_px(p_min, gain, content_uv.y, inv_px_y);
+                    let py_max = wf_to_rel_px(p_max, gain, content_uv.y, inv_px_y);
+                    seg_y0 = vec2<f32>(min(seg_y0.x, py_min), max(seg_y0.y, py_max));
+                    seg_y1 = vec2<f32>(min(seg_y1.x, py_min), max(seg_y1.y, py_max));
+                }
+            }
+
+            sdf_state = wf_update_sdf_seg(u_prev, seg_y0, u_curr, seg_y1, sdf_state);
+            u_prev = u_curr;
+            idx_prev = idx_curr;
+            env_prev = env_curr;
+            y_prev = y_curr;
+        }
     }
-    let edge_aa = px_y * 0.5;
-    let above_min = smoothstep(y_min - edge_aa, y_min + edge_aa, content_uv.y);
-    let below_max = smoothstep(y_max + edge_aa, y_max - edge_aa, content_uv.y);
-    let fill_alpha = above_min * below_max;
 
-    let upper_edge = 1.0 - smoothstep(0.0, px_y, abs(content_uv.y - y_max));
-    let lower_edge = 1.0 - smoothstep(0.0, px_y, abs(content_uv.y - y_min));
-    let edge_alpha = max(upper_edge, lower_edge);
+    let sd = select(sdf_state.y, -sdf_state.y, sdf_state.x > 0.5);
+    let wave_cov = clamp(1.0 - sd, 0.0, 1.0);
 
     let in_selection = has_selection &&
         content_uv.x >= selection_start &&
         content_uv.x <= selection_end;
-    let wave_color = select(input.inactive_waveform_color.rgb, input.waveform_color.rgb, in_selection);
-    let fill_color = mix(rgb, wave_color, 0.88);
-    let edge_color = mix(wave_color, vec3<f32>(1.0, 1.0, 1.0), 0.15);
-    rgb = mix(rgb, fill_color, fill_alpha);
-    rgb = mix(rgb, edge_color, edge_alpha * 0.9);
-    alpha = max(alpha, fill_alpha);
-    alpha = max(alpha, edge_alpha * 0.9);
+    let wave_rgba = select(input.inactive_waveform_color, input.waveform_color, in_selection);
+    acc = wf_over(acc, wave_rgba.rgb, wave_cov * wave_rgba.a);
 
     if (show_playhead == 1) {
         let playhead_dist = abs(content_uv.x - playhead_position);
@@ -1265,8 +1390,7 @@ fn waveform_frag(input: WaveformVaryings) -> @location(0) vec4<f32> {
             playhead_alpha * 0.95,
             max(playhead_alpha, boundary_mask),
             playhead_overlaps_selection_boundary);
-        rgb = mix(rgb, playhead_color, playhead_mix);
-        alpha = max(alpha, playhead_mix);
+        acc = wf_over(acc, playhead_color, playhead_mix);
     }
 
     // border_color.a: bit 0 leaves the left side open, bit 1 the right
@@ -1276,13 +1400,12 @@ fn waveform_frag(input: WaveformVaryings) -> @location(0) vec4<f32> {
                        select(1.0 - content_uv.x, 1.0, (open_edges & 2u) != 0u));
     let border = min(border_x, min(content_uv.y, 1.0 - content_uv.y));
     let border_mask = 1.0 - smoothstep(0.0, 0.004, border);
-    rgb = mix(rgb, input.border_color.rgb, border_mask * 0.8);
-    alpha = max(alpha, border_mask * 0.7);
+    acc = wf_over(acc, input.border_color.rgb, border_mask * 0.7);
 
-    if (alpha < 0.001) {
+    if (acc.a < 0.001) {
         discard;
     }
-    return vec4<f32>(rgb, alpha);
+    return vec4<f32>(acc.rgb / acc.a, acc.a);
 }
 "#;
 

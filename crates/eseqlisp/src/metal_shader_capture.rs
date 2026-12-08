@@ -522,4 +522,34 @@ mod tests {
         assert_eq!(std::mem::size_of::<PatchCableInstance>() % 16, 0);
         assert_eq!(std::mem::size_of::<PatchCableInstance>(), 160);
     }
+
+    #[test]
+    fn waveform_shader_produces_smooth_horizontal_antialiasing_on_steep_slopes() {
+        let Some(renderer) = MetalCaptureRenderer::new() else {
+            return;
+        };
+        let pixels = renderer.render("waveform").expect("render waveform scene");
+        // Scan upper half of the active decaying-sine lobes (y = 50..115, x = 80..360)
+        // for horizontal transitions between empty background and filled waveform.
+        // With 2D subpixel coverage AA, steep lobe flanks produce intermediate
+        // partially-covered pixels rather than hard binary 0 -> 255 jumps.
+        let mut partial_edge_pixels = 0usize;
+        let mut interior_pixels = 0usize;
+        for y in 50..115usize {
+            for x in 80..360usize {
+                let off = (y * WIDTH as usize + x) * 4;
+                let a = pixels[off + 3];
+                if a > 20 && a < 235 {
+                    partial_edge_pixels += 1;
+                } else if a >= 235 {
+                    interior_pixels += 1;
+                }
+            }
+        }
+        assert!(interior_pixels > 500, "expected filled waveform body, got {interior_pixels}");
+        assert!(
+            partial_edge_pixels > 150,
+            "expected smooth 2D AA transition pixels on steep waveform edges, got {partial_edge_pixels}"
+        );
+    }
 }

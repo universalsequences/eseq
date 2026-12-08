@@ -1406,23 +1406,28 @@ fn build_primitives(
         let label_center = label_row + 0.5;
         let tick_top = (label_center - cap_rows * 0.5 - 3.0 * px_rows).max(rect.row + 0.04);
         let tick_height = (tick_bottom - tick_top).max(0.0);
-        let stroke = 0.08;
         if tick_height > 0.0 {
             for (x, is_major) in view.metal_grid_lines() {
                 if is_major {
+                    let (tx, tw) = viewport.snap_vline(x, 1.0);
                     primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-                        x: x - stroke * 0.5,
+                        x: tx,
                         y: tick_top,
-                        width: stroke,
+                        width: tw,
                         height: tick_height,
                         color: theme::TIMELINE_RULER_FG(),
                     }));
                 } else {
+                    let (tx, tw) = viewport.snap_vline(x, 1.0);
+                    let (ty, th) = viewport.snap_hline(
+                        tick_bottom - 0.16,
+                        (0.12 * viewport.cell_h).round().max(1.0),
+                    );
                     primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-                        x: x - 0.06,
-                        y: tick_bottom - 0.16,
-                        width: 0.12,
-                        height: 0.12,
+                        x: tx,
+                        y: ty,
+                        width: tw,
+                        height: th,
                         color: theme::BRIGHT_BLACK(),
                     }));
                 }
@@ -1640,10 +1645,11 @@ fn build_primitives(
 
     let grid_lines = view.metal_grid_lines();
     for &(x, is_major) in &grid_lines {
+        let (gx, gw) = viewport.snap_vline(x, 1.0);
         primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-            x: x - 0.0625,
+            x: gx,
             y: content.row,
-            width: 0.125,
+            width: gw,
             height: content.height,
             color: if is_major {
                 theme::BRIGHT_BLACK()
@@ -1698,10 +1704,11 @@ fn build_primitives(
                 if grid_x <= x || grid_x >= x + width {
                     continue;
                 }
+                let (gx, gw) = viewport.snap_vline(grid_x, 1.0);
                 primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-                    x: grid_x - 0.0625,
+                    x: gx,
                     y,
-                    width: 0.125,
+                    width: gw,
                     height,
                     color: crate::backend::Color {
                         r: 0.02,
@@ -1927,10 +1934,11 @@ fn build_primitives(
                 if grid_x <= x + 0.1 || grid_x >= x + width - 0.1 {
                     continue;
                 }
+                let (gx, gw) = viewport.snap_vline(grid_x, 1.0);
                 primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-                    x: grid_x - 0.0625,
+                    x: gx,
                     y: content_rect.1,
-                    width: 0.125,
+                    width: gw,
                     height: content_rect.3,
                     color: crate::backend::Color {
                         r: 0.02,
@@ -2181,23 +2189,21 @@ fn build_primitives(
 
     // Whole device pixels, like the scroll: a followed playhead sits still
     // while the snapped content moves under it.
-    if let Some(playhead_x) = view
-        .metal_playhead_x()
-        .map(|x| (x * viewport.cell_w).round() / viewport.cell_w)
-    {
+    if let Some(playhead_x) = view.metal_playhead_x() {
+        let (px, pw) = viewport.snap_vline(playhead_x, (0.125 * viewport.cell_w).round().max(1.0));
         if view.header_height > 0.0 {
             primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-                x: playhead_x - 0.0625,
+                x: px,
                 y: rect.row,
-                width: 0.125,
+                width: pw,
                 height: view.header_height,
                 color: theme::TIMELINE_PLAYHEAD(),
             }));
         }
         primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-            x: playhead_x - 0.0625,
+            x: px,
             y: content.row,
-            width: 0.125,
+            width: pw,
             height: content.height,
             color: theme::TIMELINE_PLAYHEAD(),
         }));
@@ -2565,10 +2571,11 @@ fn push_item_content_primitives(
                     None => (y, height),
                 };
                 for line_x in item_cycle_separator_xs(view, item, viewport) {
+                    let (lx, lw) = viewport.snap_vline(line_x, 1.0);
                     primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-                        x: line_x - 0.0625,
+                        x: lx,
                         y: separator_y,
-                        width: 0.125,
+                        width: lw,
                         height: separator_height,
                         color: separator_color,
                     }));
@@ -2872,15 +2879,12 @@ fn push_waveform_columns(
         if sx1 - sx0 <= 0.0 || s_span <= 0.0 {
             continue;
         }
-        // The coarsest peak level that still resolves half a pixel.
-        let frames_per_px =
-            s_span * sample.sample_rate as f64 / ((sx1 - sx0) * viewport.cell_w).max(1.0) as f64;
-        let level = sample
-            .peaks
-            .iter()
-            .take_while(|level| level.samples_per_bucket as f64 <= (frames_per_px * 0.5).max(1.0))
-            .last()
-            .unwrap_or(&sample.peaks[0]);
+        let Some(level) = sample.best_peak_level(
+            s_span * sample.sample_rate as f64,
+            (sx1 - sx0) * viewport.cell_w,
+        ) else {
+            continue;
+        };
         primitives.push(GpuPrimitive::Waveform(super::GpuWaveformPrimitive {
             rect: Rect { row: body_y, col: sx0, width: sx1 - sx0, height: body_height },
             sample_key: sample.cache_key(),
@@ -8234,11 +8238,12 @@ mod tests {
             .iter()
             .filter_map(|primitive| match primitive {
                 GpuPrimitive::Quad(quad)
-                    if quad.width == 0.125
+                    if (quad.width * viewport.cell_w - 1.0).abs() < 1e-4
                         && (quad.color.r - 0.02).abs() < f32::EPSILON
                         && (quad.color.g - 0.025).abs() < f32::EPSILON
                         && (quad.color.b - 0.03).abs() < f32::EPSILON
-                        && quad.color.a < 0.3 =>
+                        && ((quad.color.a - 0.22).abs() < 1e-4
+                            || (quad.color.a - 0.10).abs() < 1e-4) =>
                 {
                     Some(quad)
                 }
@@ -8289,7 +8294,7 @@ mod tests {
         assert!(
             !primitives.iter().any(|primitive| {
                 matches!(primitive, GpuPrimitive::Quad(quad)
-                    if quad.width == 0.125
+                    if (quad.width * viewport.cell_w - 1.0).abs() < 1e-4
                         && (quad.color.a - 0.42).abs() < f32::EPSILON)
             }),
             "rounded fill segments replace the explicit repeat rule"

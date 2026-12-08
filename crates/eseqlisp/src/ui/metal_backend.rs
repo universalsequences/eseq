@@ -1521,6 +1521,95 @@ vertex WaveformVaryings waveform_vert(
     return out;
 }
 
+inline float wf_monotone_cubic(float v0, float v1, float v2, float v3, float t) {
+    float d0 = v1 - v0;
+    float d1 = v2 - v1;
+    float d2 = v3 - v2;
+    float m1 = (d0 * d1 > 1e-12) ? (2.0 * d0 * d1 / (d0 + d1)) : 0.0;
+    float m2 = (d1 * d2 > 1e-12) ? (2.0 * d1 * d2 / (d1 + d2)) : 0.0;
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return (2.0 * t3 - 3.0 * t2 + 1.0) * v1
+         + (t3 - 2.0 * t2 + t) * m1
+         + (-2.0 * t3 + 3.0 * t2) * v2
+         + (t3 - t2) * m2;
+}
+
+inline float2 wf_sample_envelope(
+    device const float* waveform_data,
+    int last_bucket,
+    float idx)
+{
+    float clamped = clamp(idx, 0.0, float(last_bucket));
+    int i1 = clamp(int(floor(clamped)), 0, last_bucket);
+    float t = clamped - float(i1);
+    int i0 = max(i1 - 1, 0);
+    int i2 = min(i1 + 1, last_bucket);
+    int i3 = min(i1 + 2, last_bucket);
+    float mn = wf_monotone_cubic(
+        waveform_data[i0 * 2],
+        waveform_data[i1 * 2],
+        waveform_data[i2 * 2],
+        waveform_data[i3 * 2],
+        t);
+    float mx = wf_monotone_cubic(
+        waveform_data[i0 * 2 + 1],
+        waveform_data[i1 * 2 + 1],
+        waveform_data[i2 * 2 + 1],
+        waveform_data[i3 * 2 + 1],
+        t);
+    return float2(min(mn, mx), max(mn, mx));
+}
+
+inline float wf_to_rel_px(float val, float gain, float frag_uv_y, float inv_px_y) {
+    float uv_y = 0.5 + clamp(val * gain, -1.0, 1.0) * 0.5;
+    return (uv_y - frag_uv_y) * inv_px_y;
+}
+
+inline float wf_dist_to_seg(float2 a, float2 b) {
+    float2 ab = b - a;
+    float len2 = dot(ab, ab);
+    float t = len2 > 1e-8 ? clamp(-dot(a, ab) / len2, 0.0, 1.0) : 0.0;
+    return length(a + ab * t);
+}
+
+inline void wf_update_sdf_seg(
+    float x0,
+    float2 y0,
+    float x1,
+    float2 y1,
+    thread bool& inside,
+    thread float& min_d)
+{
+    float xa = x0;
+    float xb = x1;
+    float2 ya = y0;
+    float2 yb = y1;
+    if (xa > xb) {
+        xa = x1;
+        xb = x0;
+        ya = y1;
+        yb = y0;
+    }
+    if (xa <= 0.0 && 0.0 <= xb) {
+        float span = xb - xa;
+        float t = span > 1e-6 ? clamp(-xa / span, 0.0, 1.0) : 0.5;
+        float lo = mix(ya.x, yb.x, t);
+        float hi = mix(ya.y, yb.y, t);
+        if (0.0 >= lo && 0.0 <= hi) {
+            inside = true;
+        }
+    }
+    min_d = min(min_d, wf_dist_to_seg(float2(xa, ya.y), float2(xb, yb.y)));
+    min_d = min(min_d, wf_dist_to_seg(float2(xa, ya.x), float2(xb, yb.x)));
+}
+
+inline void wf_over(thread float3& acc_rgb, thread float& acc_a, float3 src_rgb, float src_a) {
+    float a = clamp(src_a, 0.0, 1.0);
+    acc_rgb = src_rgb * a + acc_rgb * (1.0 - a);
+    acc_a = a + acc_a * (1.0 - a);
+}
+
 fragment float4 waveform_frag(
     WaveformVaryings in [[stage_in]],
     device const float* waveform_data [[buffer(1)]])
@@ -1529,26 +1618,27 @@ fragment float4 waveform_frag(
         discard_fragment();
     }
 
-    float2 uv = in.uv;
-    float2 content_uv = uv;
-    float3 rgb = in.bg_color.rgb;
-    float alpha = 0.0;
+    float2 content_uv = in.uv;
+    float d_uv_x = max(fwidth(content_uv.x), 1e-6);
+    float px_y = max(fwidth(content_uv.y), 1e-5);
+    float inv_px_y = 1.0 / px_y;
+
+    float3 acc_rgb = float3(0.0);
+    float acc_a = 0.0;
 
     bool has_selection = in.selection_end > in.selection_start + 0.001;
     if (has_selection &&
         content_uv.x >= in.selection_start &&
         content_uv.x <= in.selection_end) {
-        rgb = mix(rgb, in.selection_color.rgb, 0.30);
-        alpha = max(alpha, 0.06);
+        wf_over(acc_rgb, acc_a, in.selection_color.rgb, 0.018 * in.selection_color.a);
     }
 
     float center_line = 1.0 - smoothstep(0.0, 0.004, abs(content_uv.y - 0.5));
     float3 center_rgb = mix(in.bg_color.rgb, in.border_color.rgb, 0.5);
-    rgb = mix(rgb, center_rgb, center_line * 0.20);
-    alpha = max(alpha, center_line * 0.18);
+    wf_over(acc_rgb, acc_a, center_rgb, center_line * 0.18);
 
-    float boundary_width = max(fwidth(content_uv.x) * 0.9, 0.0015);
-    float boundary_aa = max(fwidth(content_uv.x) * 0.75, 0.00075);
+    float boundary_width = max(d_uv_x * 0.9, 0.0015);
+    float boundary_aa = max(d_uv_x * 0.75, 0.00075);
     float start_dist = abs(content_uv.x - in.selection_start);
     float end_dist = abs(content_uv.x - in.selection_end);
     float start_boundary = has_selection && in.show_selection_start == 1
@@ -1563,10 +1653,9 @@ fragment float4 waveform_frag(
     float3 end_marker_rgb = in.active_selection_end == 1
         ? in.active_marker_color.rgb
         : in.marker_color.rgb;
-    rgb = mix(rgb, start_marker_rgb, start_boundary * 0.85);
-    rgb = mix(rgb, end_marker_rgb, end_boundary * 0.85);
+    wf_over(acc_rgb, acc_a, start_marker_rgb, start_boundary * 0.75);
+    wf_over(acc_rgb, acc_a, end_marker_rgb, end_boundary * 0.75);
     float boundary_mask = max(start_boundary, end_boundary);
-    alpha = max(alpha, boundary_mask * 0.75);
 
     float flag_height = 0.1575;
     float flag_width = flag_height / max(in.aspect_ratio, 0.0001);
@@ -1582,80 +1671,113 @@ fragment float4 waveform_frag(
         end_flag_dx >= 0.0 && end_flag_dx <= flag_width * flag_taper
         ? 1.0
         : 0.0;
-    float flag_mask = max(start_flag, end_flag);
-    rgb = mix(rgb, start_marker_rgb, start_flag);
-    rgb = mix(rgb, end_marker_rgb, end_flag);
-    alpha = max(alpha, flag_mask);
+    wf_over(acc_rgb, acc_a, start_marker_rgb, start_flag);
+    wf_over(acc_rgb, acc_a, end_marker_rgb, end_flag);
 
+    // Crisp 2D Euclidean SDF vector waveform (SVG-style filled + 1px stroked
+    // path): solid opaque ink on every peak/coil/feather with exact 1px
+    // perpendicular linear anti-aliasing and zero area-average blur.
+    int last_bucket = int(in.bucket_count - 1u);
+    float last_idx = float(last_bucket);
     float sample_t = clamp(mix(in.sample_start, in.sample_end, content_uv.x), 0.0, 1.0);
-    float exact_idx = sample_t * float(in.bucket_count - 1);
-    float pixel_span = max(fwidth(exact_idx), 1.0);
-    float idx_left = clamp(exact_idx - pixel_span * 0.5, 0.0, float(in.bucket_count - 1));
-    float idx_right = clamp(exact_idx + pixel_span * 0.5, 0.0, float(in.bucket_count - 1));
-
-    int idx_a = clamp(int(floor(exact_idx)), 0, int(in.bucket_count - 1));
-    int idx_b = min(idx_a + 1, int(in.bucket_count - 1));
-    int idx_la = clamp(int(floor(idx_left)), 0, int(in.bucket_count - 1));
-    int idx_lb = min(idx_la + 1, int(in.bucket_count - 1));
-    int idx_ra = clamp(int(floor(idx_right)), 0, int(in.bucket_count - 1));
-    int idx_rb = min(idx_ra + 1, int(in.bucket_count - 1));
-
-    float frac = fract(exact_idx);
-    float frac_left = fract(idx_left);
-    float frac_right = fract(idx_right);
-
-    float min_center = mix(waveform_data[idx_a * 2], waveform_data[idx_b * 2], frac);
-    float max_center = mix(waveform_data[idx_a * 2 + 1], waveform_data[idx_b * 2 + 1], frac);
-    float min_left = mix(waveform_data[idx_la * 2], waveform_data[idx_lb * 2], frac_left);
-    float max_left = mix(waveform_data[idx_la * 2 + 1], waveform_data[idx_lb * 2 + 1], frac_left);
-    float min_right = mix(waveform_data[idx_ra * 2], waveform_data[idx_rb * 2], frac_right);
-    float max_right = mix(waveform_data[idx_ra * 2 + 1], waveform_data[idx_rb * 2 + 1], frac_right);
-
-    float min_val = min(min_center, min(min_left, min_right));
-    float max_val = max(max_center, max(max_left, max_right));
-    // Signed, positive up (uv.y 1 is the top): zoomed in, a column's
-    // min..max is the wave's own stroke, so it reads as a line (Ableton)
-    // rather than an envelope mirrored about the centre.
+    float exact_idx = sample_t * last_idx;
+    float idx_dx = (in.sample_end - in.sample_start) * last_idx * d_uv_x;
+    float d_idx = abs(idx_dx);
     float gain = max(in.gain, 0.0);
-    float y_min = 0.5 + clamp(min_val * gain, -1.0, 1.0) * 0.5;
-    float y_max = 0.5 + clamp(max_val * gain, -1.0, 1.0) * 0.5;
 
-    // Antialias the envelope over one *vertical* pixel. Mixing in the
-    // horizontal derivative made narrow rects (short clips, zoomed out)
-    // smear their edges over dozens of pixels.
-    float px_y = max(fwidth(content_uv.y), 1e-5);
-    // At least a pixel and a half: silence and a sample-zoom line stay
-    // visible.
-    float min_thickness = px_y * 1.5;
-    if (y_max - y_min < min_thickness) {
-        float center = (y_min + y_max) * 0.5;
-        y_min = center - min_thickness * 0.5;
-        y_max = center + min_thickness * 0.5;
+    const float REACH_PX = 1.25;
+    bool inside = false;
+    float min_d = 1e6;
+
+    if (d_idx >= 0.5 && d_idx <= 5.0) {
+        // Direct bucket-vertex polygon within +-REACH_PX horizontal pixels:
+        // preserves every individual cycle/coil and feathered peak at full
+        // solid ink opacity.
+        float inv_idx_dx = 1.0 / idx_dx;
+        int i_start = clamp(int(floor(exact_idx - REACH_PX * d_idx)), 0, last_bucket);
+        int i_end = clamp(int(ceil(exact_idx + REACH_PX * d_idx)), 0, last_bucket);
+
+        float x_prev = (float(i_start) - exact_idx) * inv_idx_dx;
+        float2 y_prev = float2(
+            wf_to_rel_px(waveform_data[i_start * 2], gain, content_uv.y, inv_px_y),
+            wf_to_rel_px(waveform_data[i_start * 2 + 1], gain, content_uv.y, inv_px_y));
+        if (i_start == 0) {
+            min_d = min(min_d, wf_dist_to_seg(float2(x_prev, y_prev.x), float2(x_prev, y_prev.y)));
+        }
+        for (int i = i_start + 1; i <= i_end; ++i) {
+            float x_curr = (float(i) - exact_idx) * inv_idx_dx;
+            float2 y_curr = float2(
+                wf_to_rel_px(waveform_data[i * 2], gain, content_uv.y, inv_px_y),
+                wf_to_rel_px(waveform_data[i * 2 + 1], gain, content_uv.y, inv_px_y));
+            wf_update_sdf_seg(x_prev, y_prev, x_curr, y_curr, inside, min_d);
+            x_prev = x_curr;
+            y_prev = y_curr;
+        }
+        if (i_end == last_bucket) {
+            min_d = min(min_d, wf_dist_to_seg(float2(x_prev, y_prev.x), float2(x_prev, y_prev.y)));
+        }
+    } else {
+        // Zoomed in (<0.5 buckets/px -> monotone cubic spline) or extreme
+        // zoom-out (>5 buckets/px -> peak-preserving bins): 10 segments across
+        // [-REACH_PX, +REACH_PX].
+        float du = (2.0 * REACH_PX) / 10.0;
+        float u_prev = -REACH_PX;
+        float idx_prev = exact_idx + u_prev * idx_dx;
+        float2 env_prev = wf_sample_envelope(waveform_data, last_bucket, idx_prev);
+        float2 y_prev = float2(
+            wf_to_rel_px(env_prev.x, gain, content_uv.y, inv_px_y),
+            wf_to_rel_px(env_prev.y, gain, content_uv.y, inv_px_y));
+
+        for (int k = 0; k < 10; ++k) {
+            float u_curr = -REACH_PX + float(k + 1) * du;
+            float idx_curr = exact_idx + u_curr * idx_dx;
+            float2 env_curr = wf_sample_envelope(waveform_data, last_bucket, idx_curr);
+            float2 y_curr = float2(
+                wf_to_rel_px(env_curr.x, gain, content_uv.y, inv_px_y),
+                wf_to_rel_px(env_curr.y, gain, content_uv.y, inv_px_y));
+
+            float2 seg_y0 = y_prev;
+            float2 seg_y1 = y_curr;
+            if (abs(idx_curr - idx_prev) > 1.0) {
+                int lo_i = clamp(int(ceil(min(idx_prev, idx_curr))), 0, last_bucket);
+                int hi_i = clamp(int(floor(max(idx_prev, idx_curr))), 0, last_bucket);
+                if (lo_i <= hi_i) {
+                    int count = hi_i - lo_i + 1;
+                    int step = max(1, (count + 3) / 4);
+                    float p_min = min(env_prev.x, env_curr.x);
+                    float p_max = max(env_prev.y, env_curr.y);
+                    for (int b = lo_i; b <= hi_i; b += step) {
+                        p_min = min(p_min, waveform_data[b * 2]);
+                        p_max = max(p_max, waveform_data[b * 2 + 1]);
+                    }
+                    float py_min = wf_to_rel_px(p_min, gain, content_uv.y, inv_px_y);
+                    float py_max = wf_to_rel_px(p_max, gain, content_uv.y, inv_px_y);
+                    seg_y0 = float2(min(seg_y0.x, py_min), max(seg_y0.y, py_max));
+                    seg_y1 = float2(min(seg_y1.x, py_min), max(seg_y1.y, py_max));
+                }
+            }
+
+            wf_update_sdf_seg(u_prev, seg_y0, u_curr, seg_y1, inside, min_d);
+            u_prev = u_curr;
+            idx_prev = idx_curr;
+            env_prev = env_curr;
+            y_prev = y_curr;
+        }
     }
-    float edge_aa = px_y * 0.5;
-    float above_min = smoothstep(y_min - edge_aa, y_min + edge_aa, content_uv.y);
-    float below_max = smoothstep(y_max + edge_aa, y_max - edge_aa, content_uv.y);
-    float fill_alpha = above_min * below_max;
 
-    float upper_edge = 1.0 - smoothstep(0.0, px_y, abs(content_uv.y - y_max));
-    float lower_edge = 1.0 - smoothstep(0.0, px_y, abs(content_uv.y - y_min));
-    float edge_alpha = max(upper_edge, lower_edge);
+    float sd = inside ? -min_d : min_d;
+    float wave_cov = clamp(1.0 - sd, 0.0, 1.0);
 
     bool in_selection = has_selection &&
         content_uv.x >= in.selection_start &&
         content_uv.x <= in.selection_end;
-    float3 wave_color = in_selection ? in.waveform_color.rgb : in.inactive_waveform_color.rgb;
-    float3 fill_color = mix(rgb, wave_color, 0.88);
-    float3 edge_color = mix(wave_color, float3(1.0, 1.0, 1.0), 0.15);
-    rgb = mix(rgb, fill_color, fill_alpha);
-    rgb = mix(rgb, edge_color, edge_alpha * 0.9);
-    alpha = max(alpha, fill_alpha);
-    alpha = max(alpha, edge_alpha * 0.9);
+    float4 wave_rgba = in_selection ? in.waveform_color : in.inactive_waveform_color;
+    wf_over(acc_rgb, acc_a, wave_rgba.rgb, wave_cov * wave_rgba.a);
 
     if (in.show_playhead == 1) {
         float playhead_dist = abs(content_uv.x - in.playhead_position);
         float playhead_width = 0.003;
-        float playhead_aa = max(fwidth(content_uv.x) * 1.5, 0.001);
+        float playhead_aa = max(d_uv_x * 1.5, 0.001);
         float playhead_alpha = 1.0 - smoothstep(playhead_width - playhead_aa, playhead_width + playhead_aa, playhead_dist);
         bool playhead_overlaps_selection_boundary =
             has_selection && (playhead_dist <= boundary_width + boundary_aa) &&
@@ -1669,8 +1791,7 @@ fragment float4 waveform_frag(
         float playhead_mix = playhead_overlaps_selection_boundary
             ? max(playhead_alpha, boundary_mask)
             : playhead_alpha * 0.95;
-        rgb = mix(rgb, playhead_color, playhead_mix);
-        alpha = max(alpha, playhead_mix);
+        wf_over(acc_rgb, acc_a, playhead_color, playhead_mix);
     }
 
     // border_color.a: bit 0 leaves the left side open, bit 1 the right
@@ -1680,13 +1801,12 @@ fragment float4 waveform_frag(
                          (open_edges & 2u) != 0u ? 1.0 : 1.0 - content_uv.x);
     float border = min(border_x, min(content_uv.y, 1.0 - content_uv.y));
     float border_mask = 1.0 - smoothstep(0.0, 0.004, border);
-    rgb = mix(rgb, in.border_color.rgb, border_mask * 0.8);
-    alpha = max(alpha, border_mask * 0.7);
+    wf_over(acc_rgb, acc_a, in.border_color.rgb, border_mask * 0.7);
 
-    if (alpha < 0.001) {
+    if (acc_a < 0.001) {
         discard_fragment();
     }
-    return float4(rgb, alpha);
+    return float4(acc_rgb / acc_a, acc_a);
 }
 "#;
 

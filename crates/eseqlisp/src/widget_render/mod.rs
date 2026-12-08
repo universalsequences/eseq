@@ -832,6 +832,30 @@ impl WidgetViewport {
             inherited_hover: false,
         }
     }
+
+    /// Snap a vertical hairline centered at `x_col` (in cells) to whole
+    /// physical screen pixels with an integer width (`>= 1` physical pixel),
+    /// returning `(left_col, width_col)`.
+    ///
+    /// Guarantees un-antialiased `GpuQuadPrimitive` grid lines, ruler ticks,
+    /// and hairlines never drop out between pixel centers or alternate widths
+    /// across zoom levels, DPIs, or scroll offsets.
+    pub fn snap_vline(&self, x_col: f32, width_px: f32) -> (f32, f32) {
+        let cell_w = self.cell_w.max(1.0);
+        let w_px = width_px.round().max(1.0);
+        let left_px = ((x_col - self.scroll_left) * cell_w - w_px * 0.5).round();
+        (left_px / cell_w + self.scroll_left, w_px / cell_w)
+    }
+
+    /// Snap a horizontal hairline whose top edge is at `y_row` (in cells) to
+    /// whole physical screen pixels with an integer height (`>= 1` physical
+    /// pixel), returning `(top_row, height_row)`.
+    pub fn snap_hline(&self, y_row: f32, height_px: f32) -> (f32, f32) {
+        let cell_h = self.cell_h.max(1.0);
+        let h_px = height_px.round().max(1.0);
+        let top_px = ((y_row - self.scroll_top) * cell_h).round();
+        (top_px / cell_h + self.scroll_top, h_px / cell_h)
+    }
 }
 
 #[derive(Clone, PartialEq)]
