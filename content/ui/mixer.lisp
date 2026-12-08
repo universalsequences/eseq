@@ -516,9 +516,14 @@
 ;; A kit dropped on a drum rack's container replaces that rack's kit.
 (def drop-track-into-group (event g)
   (clear-delete-target)
-  (if (eseq.drum-rack-v2/kit-drop? event)
-    (eseq.drum-rack-v2/drop-kit-on-rack event g)
-    (eseq.drum-rack-v2/drop-reorder-on-group event g)))
+  (if (and (= event.drag-type "effect-instance") g.bus)
+    (do
+      (select-group g)
+      (effect-dd/drop-existing-effect event.payload
+        (dict :chain "append" :track -1 :bus g.bus.index :slot -1)))
+    (if (eseq.drum-rack-v2/kit-drop? event)
+      (eseq.drum-rack-v2/drop-kit-on-rack event g)
+      (eseq.drum-rack-v2/drop-reorder-on-group event g))))
 
 ;; Drag a track badge onto the "Drop samples here" zone -> remove it from its group.
 (def drop-track-out-of-group (event)
@@ -578,15 +583,18 @@
     (list "sample" "audio-effect" "midi-effect" "effect-instance")))
 
 (def drop-effect-on-bus (event)
-  (let ((kind event.payload.kind)
-        (name event.payload.name)
-        (i event.target.bus)
+  (let ((i event.target.bus)
         (b (nth (buses) i)))
     (when b (select-bus b))
-    (match kind
-      "builtin-audio-effect" (host-command "add-builtin-bus-effect" (dict :bus i :name name))
-      "custom-audio-effect" (host-command "add-bus-effect" (dict :bus i :name name))
-      _ (status "Drop an audio effect on a bus"))))
+    (if (= event.drag-type "effect-instance")
+      (effect-dd/drop-existing-effect event.payload
+        (dict :chain "append" :track -1 :bus i :slot -1))
+      (let ((kind event.payload.kind)
+            (name event.payload.name))
+        (match kind
+          "builtin-audio-effect" (host-command "add-builtin-bus-effect" (dict :bus i :name name))
+          "custom-audio-effect" (host-command "add-bus-effect" (dict :bus i :name name))
+          _ (status "Drop an audio effect on a bus"))))))
 
 ;; ── Mod routes ──
 ;; Port props speak the host's patch-cable addresses: track positions, bus
@@ -797,19 +805,24 @@
 (def device-pill-kind (d)
   (if (not d.enabled) 3 (if (= d.role "instrument") 1 2)))
 
-(def device-pill (key d on-open on-pop)
-  (box :key (str key "-dev-" d.did)
-    :debug-name "mixer-device-row"
-    :width :fill :height device-row-height :padding 0.07
-    :on-click (lambda (event) (on-open d))
-    :on-double-click (lambda (event) (when on-pop (on-pop d)))
-    (box :width :fill :height (- device-row-height 0.14)
-      :background "device-pill-bg" :kind (device-pill-kind d)
-      (apply label (substring (if (= d.role "instrument") d.name d.display-name) 0 (name-chars device-row-chars))
-        :key (str key "-dev-label-" d.did)
-        :width :fill :font-size 9 :h-align :center :v-align :center
-        :color (if d.enabled :button-primary-fg :dim)
-        bare-text))))
+(def device-pill (key d on-open on-pop &optional (drag-payload nil))
+  (let ((base (list
+                :key (str key "-dev-" d.did)
+                :debug-name "mixer-device-row"
+                :width :fill :height device-row-height :padding 0.07
+                :on-click (lambda (event) (on-open d))
+                :on-double-click (lambda (event) (when on-pop (on-pop d)))))
+        (drag (if drag-payload
+                (list :drag-type "effect-instance" :drag-payload drag-payload)
+                (list)))
+        (child (box :width :fill :height (- device-row-height 0.14)
+                 :background "device-pill-bg" :kind (device-pill-kind d)
+                 (apply label (substring (if (= d.role "instrument") d.name d.display-name) 0 (name-chars device-row-chars))
+                   :key (str key "-dev-label-" d.did)
+                   :width :fill :font-size 9 :h-align :center :v-align :center
+                   :color (if d.enabled :button-primary-fg :dim)
+                   bare-text))))
+    (apply box (append base drag (list child)))))
 
 ;; The recessed well a strip's slots sit in.
 (def device-well-color '(rgba 0 0 0 0.2))
@@ -818,7 +831,7 @@
 ;; takes the rest of the height (and scrolls past it).
 ;; `on-pop` (nil: nothing) is called with the device a row is double-clicked
 ;; on: the style's :pop-device, a panel giving the device a tile of its own.
-(def device-list (key devices on-open on-pop)
+(def device-list (key devices on-open on-pop &optional (drag-for nil))
   (let ((instruments (filter (lambda (d) (= d.role "instrument")) devices))
         (effects (filter (lambda (d) (not (= d.role "instrument"))) devices)))
     (v-stack :key (str key "-devices") :gap 0.3 :width :fill :height :fill
@@ -834,7 +847,25 @@
         :corner-radius (eseq.seq-core-state/radius 10) :background-color device-well-color
         (scroll :key (str key "-device-scroll") :width :fill :height :fill
           (v-stack :gap 0 :width :fill
-            (each effects |d| (device-pill key d on-open on-pop))))))))
+            (each effects |d|
+              (device-pill key d on-open on-pop
+                (if drag-for (drag-for d) nil)))))))))
+
+(def track-device-drag-payload (t d)
+  (cond
+    ((and (= d.role "effect") (>= d.slot 0))
+     (dict :kind "audio-effect-instance" :chain "audio"
+           :track t.index :rack-slot -1 :bus -1 :slot d.slot :name d.display-name))
+    ((and (= d.role "midi-fx") (>= d.slot 0))
+     (dict :kind "midi-effect-instance" :chain "midi"
+           :track t.index :rack-slot -1 :bus -1 :slot d.slot :name d.display-name))
+    (else nil)))
+
+(def bus-device-drag-payload (b d)
+  (if (>= d.slot 0)
+    (dict :kind "bus-effect-instance" :chain "bus"
+          :track -1 :rack-slot -1 :bus b.index :slot d.slot :name d.display-name)
+    nil))
 
 (def open-track-device (t d)
   (select-track t)
@@ -848,13 +879,15 @@
   (subtree :key (str "mixer-track-devices-" t.index)
     (device-list (str "mixer-track-" t.index) t.devices
       (lambda (d) (open-track-device t d))
-      (get mx :pop-device))))
+      (get mx :pop-device)
+      (lambda (d) (track-device-drag-payload t d)))))
 
 (def bus-device-list (b mx)
   (subtree :key (str "mixer-bus-devices-" b.index)
     (device-list (str "mixer-bus-" b.index) b.devices
       (lambda (d) (open-bus-device b d))
-      (get mx :pop-device))))
+      (get mx :pop-device)
+      (lambda (d) (bus-device-drag-payload b d)))))
 
 ;; The clip pads' height where a slot holds the devices under them.
 (def stacked-clips-height 4.0)
@@ -2686,7 +2719,7 @@
       :selected-border-color :mixer-strip-selected-border
       :drop-hover-border-color :mixer-strip-selected-border
       :padding 0.20
-      :drop-types (list "audio-effect")
+      :drop-types (list "audio-effect" "effect-instance")
       :drop-meta (dict :kind "bus" :bus b.index)
       :on-drop (lambda (event) (drop-effect-on-bus event))
       :on-click (lambda (event) (select-bus b))
@@ -2901,7 +2934,7 @@
       :on-click (lambda (event) (eseq.sequencer/show-fx-for-group g))
       :drop-hover-border-color :mixer-strip-selected-border
       :drop-types (if b
-        (list "sample" "instrument" "instrument-preset" "audio-effect")
+        (list "sample" "instrument" "instrument-preset" "audio-effect" "effect-instance")
         (list))
       :drop-meta (dict :kind "bus" :bus bus-idx)
       :on-drop (lambda (event) (drop-on-group-header event g))
@@ -3014,7 +3047,7 @@
         (status "Drop a sample file, not a folder")))))
 
 (def drop-on-group-header (event g)
-  (if (= event.drag-type "audio-effect")
+  (if (or (= event.drag-type "audio-effect") (= event.drag-type "effect-instance"))
     (drop-effect-on-bus event)
     (drop-new-track-into-group event g)))
 
@@ -3083,9 +3116,10 @@
       :border-color :mixer-strip-border
       :selected-border-color :mixer-strip-selected-border
       :drop-hover-border-color :mixer-strip-selected-border
-      :drop-types (if g.rack
-                    (eseq.drum-rack-v2/with-kit-drop-type eseq.drum-rack-v2/reorder-drag-types)
-                    eseq.drum-rack-v2/reorder-drag-types)
+      :drop-types (let ((base (if g.rack
+                                (eseq.drum-rack-v2/with-kit-drop-type eseq.drum-rack-v2/reorder-drag-types)
+                                eseq.drum-rack-v2/reorder-drag-types)))
+                    (if g.bus (append base (list "effect-instance")) base))
       :drop-meta (dict :kind "group" :gidx g.index)
       :on-drop (lambda (event) (drop-track-into-group event g))
       :on-click (lambda (event) (select-group g))
@@ -3269,6 +3303,10 @@
 
 (define-mode "seq-mixer-mode" :read-only true :live-keys true :on-key "handle-key"
   :inherit "eseq.sequencer-keys/sequencer-keys")
+(def paste-effect ()
+  (seq-paste-effect))
 (mode-bind-key "seq-mixer-mode" "LEFT" "select-prev-channel")
 (mode-bind-key "seq-mixer-mode" "RIGHT" "select-next-channel")
+(mode-bind-key "seq-mixer-mode" "s-v" "paste-effect")
+(mode-bind-key "seq-mixer-mode" "C-S-v" "paste-effect")
 (set-buffer-mode-for "*mixer*" "seq-mixer-mode")

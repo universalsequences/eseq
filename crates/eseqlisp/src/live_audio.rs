@@ -175,6 +175,87 @@ pub fn retain_mix_meter_frames(active_keys: &HashSet<String>) {
     mix_meter_frames().retain(|key| active_keys.contains(key));
 }
 
+/// Live stereo level, peak-hold, gain-reduction, and soft-clip activity
+/// readings for one built-in Limiter instance (`sequencer::effects::limiter`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LimiterMeterFrame {
+    pub revision: u64,
+    pub level_db: [f32; 2],
+    pub peak_db: [f32; 2],
+    pub gr_db: [f32; 2],
+    pub gr_peak_db: [f32; 2],
+    pub clip_activity: f32,
+}
+
+static LIMITER_METER_FRAMES: OnceLock<PaintResourceStore<LimiterMeterFrame>> = OnceLock::new();
+
+fn limiter_meter_frames() -> &'static PaintResourceStore<LimiterMeterFrame> {
+    LIMITER_METER_FRAMES.get_or_init(PaintResourceStore::default)
+}
+
+pub fn publish_limiter_meter_frame(key: impl Into<String>, frame: LimiterMeterFrame) {
+    limiter_meter_frames().publish(key.into(), frame);
+}
+
+pub fn limiter_meter_frame(key: &str) -> Option<LimiterMeterFrame> {
+    limiter_meter_frames().get(key)
+}
+
+pub fn retain_limiter_meter_frames(active_keys: &HashSet<String>) {
+    limiter_meter_frames().retain(|key| active_keys.contains(key));
+}
+
+pub fn clear_limiter_meter_frames() {
+    limiter_meter_frames().clear();
+}
+
+/// Live scrolling envelope history for one built-in Clipper instance:
+/// `(pre_clip_db, post_clip_db)` pairs recorded every `stride` samples, oldest
+/// first, plus peak-hold clip reduction in dB.
+#[derive(Clone, Debug)]
+pub struct ClipperMeterFrame {
+    pub revision: u64,
+    pub clip_db: f32,
+    pub sample_rate: f32,
+    pub stride: usize,
+    pub history: Arc<Vec<[f32; 2]>>,
+}
+
+impl ClipperMeterFrame {
+    pub fn is_well_formed(&self) -> bool {
+        self.sample_rate.is_finite()
+            && self.sample_rate > 0.0
+            && self.stride > 0
+            && !self.history.is_empty()
+    }
+}
+
+static CLIPPER_METER_FRAMES: OnceLock<PaintResourceStore<Arc<ClipperMeterFrame>>> =
+    OnceLock::new();
+
+fn clipper_meter_frames() -> &'static PaintResourceStore<Arc<ClipperMeterFrame>> {
+    CLIPPER_METER_FRAMES.get_or_init(PaintResourceStore::default)
+}
+
+pub fn publish_clipper_meter_frame(key: impl Into<String>, frame: ClipperMeterFrame) {
+    if !frame.is_well_formed() {
+        return;
+    }
+    clipper_meter_frames().publish(key.into(), Arc::new(frame));
+}
+
+pub fn clipper_meter_frame(key: &str) -> Option<Arc<ClipperMeterFrame>> {
+    clipper_meter_frames().get(key)
+}
+
+pub fn retain_clipper_meter_frames(active_keys: &HashSet<String>) {
+    clipper_meter_frames().retain(|key| active_keys.contains(key));
+}
+
+pub fn clear_clipper_meter_frames() {
+    clipper_meter_frames().clear();
+}
+
 /// Live meter history for one compressor effect instance: fine-grained
 /// (output dB, gain-reduction dB) entries recorded by the DSP every `stride`
 /// samples, oldest first, plus the latest block meters.

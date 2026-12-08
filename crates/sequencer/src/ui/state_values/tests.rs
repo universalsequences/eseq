@@ -685,6 +685,8 @@ use panel_kinds_seed::*;
             "ui/preview-strip.lisp",
             "ui/effects/process-panel.lisp",
             "ui/effects/builtin/compressor.lisp",
+            "ui/effects/builtin/clipper.lisp",
+            "ui/effects/builtin/limiter.lisp",
             "ui/effects/builtin/convolution-reverb.lisp",
             "ui/effects/builtin/filter-table.lisp",
             "ui/effects/builtin/filterbank.lisp",

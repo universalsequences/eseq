@@ -16,8 +16,7 @@
 (export percent-knob
         number-knob
         option-row
-        dynamics-ui
-        limiter-ui)
+        dynamics-ui)
 
 (def percent-knob (fx label-text p)
   (knob-number :label label-text
@@ -99,18 +98,4 @@
         (eseq.effects.param-grid/fx-param-grid params fx)))))
 
 ;; The Compressor panel lives in ui/effects/builtin/compressor.lisp.
-
-(def limiter-ui (fx)
-  (let ((params (get fx :params)))
-    (let ((input-p (eseq.effects.builtin.filter-core/builtin-fx-param params "input"))
-          (ceiling-p (eseq.effects.builtin.filter-core/builtin-fx-param params "ceiling"))
-          (release-p (eseq.effects.builtin.filter-core/builtin-fx-param params "release"))
-          (lookahead-p (eseq.effects.builtin.filter-core/builtin-fx-param params "lookahead")))
-      (if (and input-p ceiling-p release-p lookahead-p)
-        (v-stack :gap 0.34
-          (h-stack :gap 0.65 :align :center
-            (number-knob fx "input" input-p 1)
-            (number-knob fx "ceil" ceiling-p 1)
-            (number-knob fx "rel" release-p 0)
-            (number-knob fx "look" lookahead-p 1)))
-        (eseq.effects.param-grid/fx-param-grid params fx)))))
+;; The Limiter panel lives in ui/effects/builtin/limiter.lisp.

@@ -4,6 +4,7 @@ pub mod button;
 pub mod button_press;
 pub mod cable;
 pub mod clip_overview;
+pub mod clipper_display;
 pub mod compressor_display;
 pub mod command_palette;
 pub mod context_menu;
@@ -14,6 +15,7 @@ pub mod eq8_editor;
 pub mod event_view;
 pub mod focus_decoration;
 pub mod gate_led;
+pub mod limiter_meter;
 pub mod mix_meter;
 pub mod grid;
 pub mod hslider;
@@ -1501,9 +1503,11 @@ static WIDGET_DEFINITIONS: &[&dyn WidgetDefinition] = &[
     &phaser_notch::PHASER_NOTCH_WIDGET,
     &multiband_meter::MULTIBAND_METER_WIDGET,
     &compressor_display::COMPRESSOR_DISPLAY_WIDGET,
+    &clipper_display::CLIPPER_DISPLAY_WIDGET,
     &roar_shaper::ROAR_SHAPER_WIDGET,
     &roar_filter::ROAR_FILTER_WIDGET,
     &gate_led::GATE_LED_WIDGET,
+    &limiter_meter::LIMITER_METER_WIDGET,
     &mix_meter::MIX_METER_WIDGET,
     &device_meter::DEVICE_METER_WIDGET,
     &probe_view::PROBE_VIEW_WIDGET,

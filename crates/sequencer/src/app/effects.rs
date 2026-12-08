@@ -48,6 +48,7 @@ struct BusEffectEntry {
 pub(super) enum EffectClipboard {
     Audio {
         source: RetainedEffectSource,
+        descriptor: EffectDescriptor,
         values: crate::effects::EffectSlotValuesSnapshot,
     },
     Midi {
@@ -62,6 +63,83 @@ fn without_parameter_locks(
     values.plocks.clear();
     values.key_locks.clear();
     values
+}
+
+/// Remap authoring values from `source_desc` onto `target_desc` when copying
+/// or moving an effect across chain types (track <-> bus <-> rack).
+/// Matches parameters by index when names agree and falls back to name lookup;
+/// resets host-routed sidechain params (their source lists differ across
+/// chains) and drops voice-envelope modulation sources when targeting chains
+/// that do not support them (buses, rack slots).
+fn remap_effect_values_for_target(
+    source_desc: &EffectDescriptor,
+    target_desc: &EffectDescriptor,
+    values: &crate::effects::EffectSlotValuesSnapshot,
+    allow_envelope_mod: bool,
+) -> crate::effects::EffectSlotValuesSnapshot {
+    let mut defaults = target_desc.params.iter().map(|p| p.default).collect::<Vec<_>>();
+    for (param_idx, param) in target_desc.params.iter().enumerate() {
+        if matches!(param.host_control, Some(HostControl::FxSidechain { .. })) {
+            continue;
+        }
+        let source_idx = if source_desc
+            .params
+            .get(param_idx)
+            .is_some_and(|candidate| candidate.name == param.name)
+        {
+            Some(param_idx)
+        } else {
+            source_desc
+                .params
+                .iter()
+                .position(|candidate| candidate.name == param.name)
+        };
+        let Some(value) = source_idx.and_then(|idx| values.defaults.get(idx).copied()) else {
+            continue;
+        };
+        if !allow_envelope_mod
+            && crate::instruments::voice_modulator::is_envelope_source_param_value(
+                param.node_param_idx,
+                value,
+            )
+        {
+            continue;
+        }
+        defaults[param_idx] = value.clamp(param.min, param.max);
+    }
+    let tensor_params = target_desc
+        .tensor_params
+        .iter()
+        .map(|spec| {
+            let mut default = spec.default.clone();
+            if let Some(src) = values.tensor_params.iter().find(|candidate| {
+                candidate.name == spec.name
+                    && candidate.shape == spec.shape
+                    && candidate.default.len() == default.len()
+            }) {
+                default.clone_from(&src.default);
+            }
+            crate::effects::TensorParamSnapshot {
+                name: spec.name.clone(),
+                shape: spec.shape.clone(),
+                cell_offset: spec.cell_offset,
+                default,
+                plocks: Vec::new(),
+            }
+        })
+        .collect();
+    crate::effects::EffectSlotValuesSnapshot {
+        num_params: target_desc.params.len(),
+        defaults,
+        plocks: crate::effects::StepLockRows::default(),
+        key_locks: std::collections::BTreeMap::new(),
+        tensor_params,
+        ir: values.ir.clone(),
+        prepared_ir: values.prepared_ir.clone(),
+        table: values.table.clone(),
+        prepared_table: values.prepared_table.clone(),
+        sampler_slice_edits: values.sampler_slice_edits.clone(),
+    }
 }
 
 fn retained_effect_name(source: &RetainedEffectSource) -> &str {
@@ -119,16 +197,26 @@ impl App {
             .get(track)
             .and_then(|chain| chain.get(slot))
             .ok_or_else(|| "Selected audio effect no longer exists".to_string())?;
-        if state.node_id.load(Ordering::Relaxed) == 0 {
+        let source_node = state.node_id.load(Ordering::Relaxed) as i32;
+        if source_node == 0 {
             return Err("Selected audio effect no longer exists".to_string());
         }
-        let values = without_parameter_locks(EffectSlotSnapshot::capture_authoring_values(state));
-        let name = self.graph.effect_descriptors[track][slot]
-            .name
-            .trim()
-            .to_string();
+        let mut values =
+            without_parameter_locks(EffectSlotSnapshot::capture_authoring_values(state));
+        values.ir = values
+            .ir
+            .or_else(|| crate::effects::conv_reverb::ir_ref_for(source_node));
+        values.table = values
+            .table
+            .or_else(|| crate::effects::filter_table::table_ref_for(source_node));
+        let descriptor = self.graph.effect_descriptors[track][slot].clone();
+        let name = descriptor.name.trim().to_string();
         let source = self.track_effect_source(track, slot)?;
-        self.effect_clipboard = Some(EffectClipboard::Audio { source, values });
+        self.effect_clipboard = Some(EffectClipboard::Audio {
+            source,
+            descriptor,
+            values,
+        });
         Ok(name)
     }
 
@@ -228,6 +316,133 @@ impl App {
         Ok(())
     }
 
+    /// Load `source` into `track`'s effect slot `slot` with `values` remapped
+    /// against `source_descriptor` when provided.
+    fn load_effect_into_track_slot_with_descriptor(
+        &mut self,
+        track: usize,
+        slot: usize,
+        source: &RetainedEffectSource,
+        source_descriptor: Option<&EffectDescriptor>,
+        values: &crate::effects::EffectSlotValuesSnapshot,
+    ) -> Result<(), String> {
+        match source {
+            RetainedEffectSource::NativeBuiltin { name } => {
+                self.load_builtin_effect_to_slot_sync(track, slot, name)?;
+            }
+            RetainedEffectSource::Compiled {
+                name,
+                source: code,
+                asset_base,
+                origin,
+            } => {
+                let result = self.editor.dylib_cache.acquire(
+                    lisp_host::DGenCompileKind::Effect,
+                    *origin,
+                    code,
+                    self.graph.sample_rate,
+                    asset_base.as_deref(),
+                )?;
+                self.apply_compiled_effect_to_slot_sync(result, name, slot, track)?;
+            }
+        }
+        self.retain_effect_source(FxChainLocator::Track(track), slot, source.clone())?;
+        let applied_values = match source_descriptor {
+            Some(src_desc) => remap_effect_values_for_target(
+                src_desc,
+                &self.graph.effect_descriptors[track][slot],
+                values,
+                true,
+            ),
+            None => values.clone(),
+        };
+        EffectSlotSnapshot::restore_authoring_values(
+            &self.state.pattern.effect_chains[track][slot],
+            &applied_values,
+        )?;
+        self.state.save_current_track_effect_snapshot(track);
+        self.push_track_effect_slot_defaults(track, slot);
+        let node_id = self.state.pattern.effect_chains[track][slot]
+            .node_id
+            .load(Ordering::Relaxed) as i32;
+        if let (Some(reference), Some(ir)) = (&applied_values.ir, &applied_values.prepared_ir) {
+            self.restore_prepared_track_effect_ir(track, slot, reference, ir.clone())?;
+        }
+        if let (Some(reference), Some(table)) =
+            (&applied_values.table, &applied_values.prepared_table)
+        {
+            self.apply_restored_filter_table_to_node(node_id, reference, table.clone())?;
+        }
+        self.state.publish_scheduler_snapshot();
+        Ok(())
+    }
+
+    /// Load `source` into `bus_idx`'s effect slot `slot` with `values` remapped
+    /// against `source_descriptor` (stripping p-locks, sidechain indices, and
+    /// unsupported voice-envelope modulation sources).
+    fn load_effect_into_bus_slot(
+        &mut self,
+        bus_idx: usize,
+        slot: usize,
+        source: &RetainedEffectSource,
+        source_descriptor: &EffectDescriptor,
+        values: &crate::effects::EffectSlotValuesSnapshot,
+    ) -> Result<(), String> {
+        match source {
+            RetainedEffectSource::NativeBuiltin { name } => {
+                self.load_builtin_bus_effect_to_slot_sync(bus_idx, slot, name)?;
+            }
+            RetainedEffectSource::Compiled {
+                name,
+                source: code,
+                asset_base,
+                origin,
+            } => {
+                let result = self.editor.dylib_cache.acquire(
+                    lisp_host::DGenCompileKind::Effect,
+                    *origin,
+                    code,
+                    self.graph.sample_rate,
+                    asset_base.as_deref(),
+                )?;
+                self.apply_compiled_bus_effect_to_slot_sync(bus_idx, slot, name, result)?;
+            }
+        }
+        let locator = self.bus_fx_locator(bus_idx)?;
+        self.retain_effect_source(locator, slot, source.clone())?;
+        let target_desc = self.buses[bus_idx].effect_descriptors[slot].clone();
+        let remapped = remap_effect_values_for_target(source_descriptor, &target_desc, values, false);
+        {
+            let bus_slot = &mut self.buses[bus_idx].effect_slots[slot];
+            bus_slot.defaults = remapped.defaults;
+            for tensor in &mut bus_slot.tensor_params {
+                if let Some(src_tensor) = remapped.tensor_params.iter().find(|candidate| {
+                    candidate.name == tensor.name
+                        && candidate.shape == tensor.shape
+                        && candidate.default.len() == tensor.default.len()
+                }) {
+                    tensor.default.clone_from(&src_tensor.default);
+                }
+            }
+            bus_slot.ir.clone_from(&remapped.ir);
+            bus_slot.table.clone_from(&remapped.table);
+            bus_slot
+                .sampler_slice_edits
+                .clone_from(&remapped.sampler_slice_edits);
+        }
+        self.push_bus_effect_slot_defaults(bus_idx, slot);
+        self.sync_bus_effect_mod_active_defaults(bus_idx, slot);
+        if let (Some(reference), Some(ir)) = (&remapped.ir, &remapped.prepared_ir) {
+            self.restore_prepared_bus_effect_ir(bus_idx, slot, reference, ir.clone())?;
+        }
+        if let (Some(reference), Some(table)) = (&remapped.table, &remapped.prepared_table) {
+            self.restore_prepared_bus_filter_table(bus_idx, slot, reference, table.clone())?;
+        }
+        self.initialize_other_bus_pattern_effect_slot(bus_idx, slot);
+        self.publish_bus_effect_runtime();
+        Ok(())
+    }
+
     pub fn copy_bus_effect_to_clipboard(
         &mut self,
         bus: usize,
@@ -240,7 +455,9 @@ impl App {
             .and_then(|bus| bus.effect_slots.get(slot))
             .filter(|state| state.node_id != 0)
             .ok_or_else(|| "Selected bus effect no longer exists".to_string())?;
-        let name = self.buses[bus].effect_descriptors[slot].name.trim().to_string();
+        let source_node = state.node_id as i32;
+        let descriptor = self.buses[bus].effect_descriptors[slot].clone();
+        let name = descriptor.name.trim().to_string();
         let source = self
             .editor
             .effect_chain_leases
@@ -248,9 +465,19 @@ impl App {
             .cloned()
             .map(Ok)
             .unwrap_or_else(|| self.retained_effect_source_for_name(&name))?;
-        let values = without_parameter_locks(state.authoring_values());
+        let mut values = without_parameter_locks(state.authoring_values());
+        values.ir = values
+            .ir
+            .or_else(|| crate::effects::conv_reverb::ir_ref_for(source_node));
+        values.table = values
+            .table
+            .or_else(|| crate::effects::filter_table::table_ref_for(source_node));
         self.retain_effect_source(bus_id, slot, source.clone())?;
-        self.effect_clipboard = Some(EffectClipboard::Audio { source, values });
+        self.effect_clipboard = Some(EffectClipboard::Audio {
+            source,
+            descriptor,
+            values,
+        });
         Ok(name)
     }
 
@@ -266,7 +493,9 @@ impl App {
             .get(effect_slot)
             .filter(|state| state.node_id != 0)
             .ok_or_else(|| "Selected rack-slot effect no longer exists".to_string())?;
-        let name = rack.effect_descriptors[effect_slot].name.trim().to_string();
+        let source_node = state.node_id as i32;
+        let descriptor = rack.effect_descriptors[effect_slot].clone();
+        let name = descriptor.name.trim().to_string();
         let locator = FxChainLocator::RackSlot {
             track,
             slot: rack_slot,
@@ -278,9 +507,19 @@ impl App {
             .cloned()
             .map(Ok)
             .unwrap_or_else(|| self.retained_effect_source_for_name(&name))?;
-        let values = without_parameter_locks(state.authoring_values());
+        let mut values = without_parameter_locks(state.authoring_values());
+        values.ir = values
+            .ir
+            .or_else(|| crate::effects::conv_reverb::ir_ref_for(source_node));
+        values.table = values
+            .table
+            .or_else(|| crate::effects::filter_table::table_ref_for(source_node));
         self.retain_effect_source(locator, effect_slot, source.clone())?;
-        self.effect_clipboard = Some(EffectClipboard::Audio { source, values });
+        self.effect_clipboard = Some(EffectClipboard::Audio {
+            source,
+            descriptor,
+            values,
+        });
         Ok(name)
     }
 
@@ -320,7 +559,11 @@ impl App {
             .clone()
             .ok_or_else(|| "Effect clipboard is empty".to_string())?;
         match copied {
-            EffectClipboard::Audio { source, values } => {
+            EffectClipboard::Audio {
+                source,
+                descriptor,
+                values,
+            } => {
                 let name = retained_effect_name(&source).to_string();
                 let slot = (BUILTIN_SLOT_COUNT..BUILTIN_SLOT_COUNT + MAX_CUSTOM_FX)
                     .find(|slot| {
@@ -334,7 +577,15 @@ impl App {
                 self.apply_recorded_track_effect_chain_mutation(
                     track,
                     "Paste audio effect",
-                    |app| app.load_effect_into_track_slot(track, slot, &source, &values),
+                    |app| {
+                        app.load_effect_into_track_slot_with_descriptor(
+                            track,
+                            slot,
+                            &source,
+                            Some(&descriptor),
+                            &values,
+                        )
+                    },
                 )?;
                 Ok(format!("Pasted audio effect '{name}' to track {}", track + 1))
             }
@@ -360,6 +611,248 @@ impl App {
                 Ok(format!("Pasted MIDI FX '{name}' to track {}", track + 1))
             }
         }
+    }
+
+    pub fn paste_effect_clipboard_to_bus(&mut self, bus_idx: usize) -> Result<String, String> {
+        let bus_name = self
+            .buses
+            .get(bus_idx)
+            .map(|bus| bus.name.clone())
+            .ok_or_else(|| format!("Bus {} does not exist", bus_idx + 1))?;
+        let copied = self
+            .effect_clipboard
+            .clone()
+            .ok_or_else(|| "Effect clipboard is empty".to_string())?;
+        match copied {
+            EffectClipboard::Audio {
+                source,
+                descriptor,
+                values,
+            } => {
+                let name = retained_effect_name(&source).to_string();
+                let slot = self
+                    .next_free_bus_effect_slot(bus_idx)
+                    .ok_or_else(|| "No free bus effect slots available".to_string())?;
+                self.apply_recorded_bus_effect_chain_mutation(
+                    bus_idx,
+                    "Paste bus effect",
+                    |app| {
+                        app.load_effect_into_bus_slot(bus_idx, slot, &source, &descriptor, &values)
+                    },
+                )?;
+                Ok(format!("Pasted audio effect '{name}' to {bus_name}"))
+            }
+            EffectClipboard::Midi { .. } => {
+                Err("MIDI FX cannot be pasted onto a bus or group".to_string())
+            }
+        }
+    }
+
+    /// Move a track audio effect into a bus or group's effect chain,
+    /// preserving parameters, IRs, and filter tables while dropping p-locks
+    /// and chain-specific routing/envelope modulation.
+    pub fn move_track_effect_to_bus_sync(
+        &mut self,
+        source_track: usize,
+        source_slot: usize,
+        target_bus: usize,
+        target_slot: Option<usize>,
+    ) -> Result<usize, String> {
+        if source_track >= self.tracks.len() {
+            return Err("Invalid source track index".to_string());
+        }
+        if target_bus >= self.buses.len() {
+            return Err(format!("Bus {} not found", target_bus + 1));
+        }
+        if source_slot < BUILTIN_SLOT_COUNT {
+            return Err("Cannot move a built-in effect slot".to_string());
+        }
+        let state = self
+            .state
+            .pattern
+            .effect_chains
+            .get(source_track)
+            .and_then(|chain| chain.get(source_slot))
+            .filter(|state| state.node_id.load(Ordering::Relaxed) != 0)
+            .ok_or_else(|| "Source effect slot is empty".to_string())?;
+        let source_node = state.node_id.load(Ordering::Relaxed) as i32;
+        let mut values =
+            without_parameter_locks(EffectSlotSnapshot::capture_authoring_values(state));
+        values.ir = values
+            .ir
+            .or_else(|| crate::effects::conv_reverb::ir_ref_for(source_node));
+        values.table = values
+            .table
+            .or_else(|| crate::effects::filter_table::table_ref_for(source_node));
+        let source_descriptor = self.graph.effect_descriptors[source_track][source_slot].clone();
+        let source = self.track_effect_source(source_track, source_slot)?;
+
+        let insert_before = target_slot.filter(|slot| {
+            self.buses
+                .get(target_bus)
+                .and_then(|bus| bus.effect_slots.get(*slot))
+                .is_some_and(|effect| effect.node_id != 0)
+        });
+        let destination_slot = match insert_before {
+            Some(slot) => self.prepare_bus_effect_insert_slot(target_bus, slot)?,
+            None => self
+                .next_free_bus_effect_slot(target_bus)
+                .ok_or_else(|| "No free bus effect slots available".to_string())?,
+        };
+        self.load_effect_into_bus_slot(
+            target_bus,
+            destination_slot,
+            &source,
+            &source_descriptor,
+            &values,
+        )?;
+        self.graph_controller()
+            .delete_custom_effect_slot(source_track, source_slot)?;
+        self.state.publish_scheduler_snapshot();
+        Ok(destination_slot)
+    }
+
+    /// Move a bus or group audio effect into a track's effect chain,
+    /// preserving parameters, IRs, and filter tables while dropping p-locks.
+    pub fn move_bus_effect_to_track_sync(
+        &mut self,
+        source_bus: usize,
+        source_slot: usize,
+        target_track: usize,
+        target_slot: Option<usize>,
+    ) -> Result<usize, String> {
+        if source_bus >= self.buses.len() {
+            return Err(format!("Bus {} not found", source_bus + 1));
+        }
+        if target_track >= self.tracks.len() {
+            return Err("Invalid target track index".to_string());
+        }
+        if target_slot.is_some_and(|slot| slot < BUILTIN_SLOT_COUNT) {
+            return Err("Cannot move before a built-in effect slot".to_string());
+        }
+        let bus_locator = self.bus_fx_locator(source_bus)?;
+        let state = self
+            .buses
+            .get(source_bus)
+            .and_then(|bus| bus.effect_slots.get(source_slot))
+            .filter(|state| state.node_id != 0)
+            .ok_or_else(|| "Source bus effect slot is empty".to_string())?;
+        let source_node = state.node_id as i32;
+        let source_descriptor = self.buses[source_bus].effect_descriptors[source_slot].clone();
+        let name = source_descriptor.name.trim().to_string();
+        let source = self
+            .editor
+            .effect_chain_leases
+            .source(bus_locator, source_slot)
+            .cloned()
+            .map(Ok)
+            .unwrap_or_else(|| self.retained_effect_source_for_name(&name))?;
+        let mut values = without_parameter_locks(state.authoring_values());
+        values.ir = values
+            .ir
+            .or_else(|| crate::effects::conv_reverb::ir_ref_for(source_node));
+        values.table = values
+            .table
+            .or_else(|| crate::effects::filter_table::table_ref_for(source_node));
+
+        let insert_before = target_slot.filter(|slot| {
+            self.state
+                .pattern
+                .effect_chains
+                .get(target_track)
+                .and_then(|chain| chain.get(*slot))
+                .is_some_and(|effect| effect.node_id.load(Ordering::Relaxed) != 0)
+        });
+        let destination_slot = match insert_before {
+            Some(slot) => self.prepare_custom_effect_insert_slot(target_track, slot)?,
+            None => (BUILTIN_SLOT_COUNT..BUILTIN_SLOT_COUNT + MAX_CUSTOM_FX)
+                .find(|slot| {
+                    self.state.pattern.effect_chains[target_track]
+                        .get(*slot)
+                        .is_some_and(|state| state.node_id.load(Ordering::Relaxed) == 0)
+                })
+                .ok_or_else(|| "No free audio effect slots available".to_string())?,
+        };
+        self.load_effect_into_track_slot_with_descriptor(
+            target_track,
+            destination_slot,
+            &source,
+            Some(&source_descriptor),
+            &values,
+        )?;
+        self.state
+            .copy_current_effect_values_to_all_track_patterns(target_track, destination_slot);
+        self.delete_bus_effect_slot(source_bus, source_slot)?;
+        self.publish_bus_effect_runtime();
+        self.state.publish_scheduler_snapshot();
+        Ok(destination_slot)
+    }
+
+    /// Move a bus/group effect within the same bus or across to a different
+    /// bus/group.
+    pub fn move_bus_effect_between_buses_sync(
+        &mut self,
+        source_bus: usize,
+        source_slot: usize,
+        target_bus: usize,
+        target_slot: Option<usize>,
+    ) -> Result<usize, String> {
+        if source_bus == target_bus {
+            return self.move_bus_effect_slot_sync(source_bus, source_slot, target_slot);
+        }
+        if source_bus >= self.buses.len() {
+            return Err(format!("Bus {} not found", source_bus + 1));
+        }
+        if target_bus >= self.buses.len() {
+            return Err(format!("Bus {} not found", target_bus + 1));
+        }
+        let bus_locator = self.bus_fx_locator(source_bus)?;
+        let state = self
+            .buses
+            .get(source_bus)
+            .and_then(|bus| bus.effect_slots.get(source_slot))
+            .filter(|state| state.node_id != 0)
+            .ok_or_else(|| "Source bus effect slot is empty".to_string())?;
+        let source_node = state.node_id as i32;
+        let source_descriptor = self.buses[source_bus].effect_descriptors[source_slot].clone();
+        let name = source_descriptor.name.trim().to_string();
+        let source = self
+            .editor
+            .effect_chain_leases
+            .source(bus_locator, source_slot)
+            .cloned()
+            .map(Ok)
+            .unwrap_or_else(|| self.retained_effect_source_for_name(&name))?;
+        let mut values = without_parameter_locks(state.authoring_values());
+        values.ir = values
+            .ir
+            .or_else(|| crate::effects::conv_reverb::ir_ref_for(source_node));
+        values.table = values
+            .table
+            .or_else(|| crate::effects::filter_table::table_ref_for(source_node));
+
+        let insert_before = target_slot.filter(|slot| {
+            self.buses
+                .get(target_bus)
+                .and_then(|bus| bus.effect_slots.get(*slot))
+                .is_some_and(|effect| effect.node_id != 0)
+        });
+        let destination_slot = match insert_before {
+            Some(slot) => self.prepare_bus_effect_insert_slot(target_bus, slot)?,
+            None => self
+                .next_free_bus_effect_slot(target_bus)
+                .ok_or_else(|| "No free bus effect slots available".to_string())?,
+        };
+        self.load_effect_into_bus_slot(
+            target_bus,
+            destination_slot,
+            &source,
+            &source_descriptor,
+            &values,
+        )?;
+        self.delete_bus_effect_slot(source_bus, source_slot)?;
+        self.publish_bus_effect_runtime();
+        Ok(destination_slot)
     }
 
     pub(super) fn reclaim_applied_effect_leases(&mut self) {
@@ -1877,6 +2370,10 @@ impl App {
             "Limiter" => (
                 crate::effects::limiter::limiter_vtable(),
                 crate::effects::limiter::LIMITER_STATE_SIZE * std::mem::size_of::<f32>(),
+            ),
+            "Clipper" => (
+                crate::effects::clipper::clipper_vtable(),
+                crate::effects::clipper::CLIPPER_STATE_SIZE * std::mem::size_of::<f32>(),
             ),
             "Loudness Meter" => (
                 crate::effects::mix_meter::loudness_meter_vtable(),
@@ -12241,7 +12738,7 @@ mod tests {
             .set(0, 0, 0.25);
 
         app.copy_track_effect_to_clipboard(0, slot).unwrap();
-        let Some(EffectClipboard::Audio { source, values }) = &app.effect_clipboard else {
+        let Some(EffectClipboard::Audio { source, values, .. }) = &app.effect_clipboard else {
             panic!("audio effect should be copied");
         };
         assert_eq!(source, &retained, "copy must not resolve an unsaved draft by library name");
@@ -12550,5 +13047,163 @@ mod tests {
             "arp"
         );
         assert_eq!(app.state.pattern.midi_fx_slots[0][arp_slot].defaults.get(0), 0.42);
+    }
+
+    #[test]
+    fn copy_and_paste_audio_effects_across_tracks_groups_and_buses() {
+        let graph = TestLiveGraph::new("fx-copy-paste-cross-chain", 64, 48_000, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        app.graph_controller().add_blank_sampler_track().unwrap();
+        app.graph_controller().add_blank_sampler_track().unwrap();
+        let bus_a_id = app.add_bus_channel("Return A");
+        let bus_b_id = app.add_bus_channel("Group 1");
+        let bus_a = app.buses.iter().position(|b| b.id == bus_a_id).unwrap();
+        let bus_b = app.buses.iter().position(|b| b.id == bus_b_id).unwrap();
+
+        // Install Limiter on Track 0 and tweak input & ceiling.
+        let src_slot = app.add_builtin_effect_sync(0, "Limiter").unwrap();
+        let input_idx = app.graph.effect_descriptors[0][src_slot]
+            .params
+            .iter()
+            .position(|p| p.name == "input")
+            .unwrap();
+        let ceiling_idx = app.graph.effect_descriptors[0][src_slot]
+            .params
+            .iter()
+            .position(|p| p.name == "ceiling")
+            .unwrap();
+        app.state.pattern.effect_chains[0][src_slot]
+            .defaults
+            .set(input_idx, 6.5);
+        app.state.pattern.effect_chains[0][src_slot]
+            .defaults
+            .set(ceiling_idx, -1.2);
+
+        // Track -> Bus A (copy/paste).
+        assert_eq!(app.copy_track_effect_to_clipboard(0, src_slot).unwrap(), "Limiter");
+        app.paste_effect_clipboard_to_bus(bus_a).unwrap();
+        assert_eq!(app.buses[bus_a].effect_descriptors[0].name, "Limiter");
+        assert!((app.buses[bus_a].effect_slots[0].defaults[input_idx] - 6.5).abs() < 1.0e-5);
+        assert!((app.buses[bus_a].effect_slots[0].defaults[ceiling_idx] - (-1.2)).abs() < 1.0e-5);
+
+        // Bus A -> Bus B (group bus) via copy/paste.
+        app.set_bus_effect_param(bus_a, 0, input_idx, 3.25).unwrap();
+        assert_eq!(app.copy_bus_effect_to_clipboard(bus_a, 0).unwrap(), "Limiter");
+        app.paste_effect_clipboard_to_bus(bus_b).unwrap();
+        assert_eq!(app.buses[bus_b].effect_descriptors[0].name, "Limiter");
+        assert!((app.buses[bus_b].effect_slots[0].defaults[input_idx] - 3.25).abs() < 1.0e-5);
+
+        // Bus B (group bus) -> Track 1 via copy/paste.
+        app.paste_effect_clipboard_to_track(1).unwrap();
+        assert_eq!(app.graph.effect_descriptors[1][BUILTIN_SLOT_COUNT].name, "Limiter");
+        assert!(
+            (app.state.pattern.effect_chains[1][BUILTIN_SLOT_COUNT].defaults.get(input_idx) - 3.25)
+                .abs()
+                < 1.0e-5
+        );
+
+        // MIDI FX cannot be pasted onto a bus or group.
+        let midi_slot = app.add_midi_fx_to_track_sync(0, "arp").unwrap();
+        app.copy_midi_effect_to_clipboard(0, midi_slot).unwrap();
+        assert!(app.paste_effect_clipboard_to_bus(bus_a).is_err());
+
+        graph.process_block();
+    }
+
+    #[test]
+    fn move_audio_effects_across_tracks_groups_and_buses_with_atomic_undo_redo() {
+        let graph = TestLiveGraph::new("fx-move-cross-chain", 64, 48_000, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        app.graph_controller().add_blank_sampler_track().unwrap();
+        app.graph_controller().add_blank_sampler_track().unwrap();
+        let bus_a_id = app.add_bus_channel("Return A");
+        let bus_b_id = app.add_bus_channel("Group 1");
+        let bus_a = app.buses.iter().position(|b| b.id == bus_a_id).unwrap();
+        let bus_b = app.buses.iter().position(|b| b.id == bus_b_id).unwrap();
+
+        let src_slot = app.add_builtin_effect_sync(0, "Limiter").unwrap();
+        let input_idx = app.graph.effect_descriptors[0][src_slot]
+            .params
+            .iter()
+            .position(|p| p.name == "input")
+            .unwrap();
+        app.state.pattern.effect_chains[0][src_slot]
+            .defaults
+            .set(input_idx, 4.5);
+        let history_before = app.history.undo_len();
+
+        // 1. Track 0 -> Bus A (atomic move + undo/redo).
+        let bus_a_slot = app
+            .move_track_effect_to_bus_recorded(0, src_slot, bus_a, None)
+            .unwrap();
+        assert_eq!(app.history.undo_len(), history_before + 1);
+        assert_eq!(
+            app.state.pattern.effect_chains[0][src_slot].node_id.load(Ordering::Relaxed),
+            0,
+            "source track slot must be cleared after moving to bus"
+        );
+        assert_eq!(app.buses[bus_a].effect_descriptors[bus_a_slot].name, "Limiter");
+        assert!((app.buses[bus_a].effect_slots[bus_a_slot].defaults[input_idx] - 4.5).abs() < 1.0e-5);
+
+        assert!(matches!(
+            crate::app::edit::undo(&mut app),
+            crate::app::history::HistoryReplay::Applied(_)
+        ));
+        assert_ne!(
+            app.state.pattern.effect_chains[0][src_slot].node_id.load(Ordering::Relaxed),
+            0,
+            "undo must restore track effect"
+        );
+        assert_eq!(app.buses[bus_a].effect_slots[bus_a_slot].node_id, 0, "undo must clear bus effect");
+
+        assert!(matches!(
+            crate::app::edit::redo(&mut app),
+            crate::app::history::HistoryReplay::Applied(_)
+        ));
+        assert_eq!(app.buses[bus_a].effect_descriptors[bus_a_slot].name, "Limiter");
+
+        // 2. Bus A -> Bus B (Group bus) with atomic undo/redo.
+        let bus_b_slot = app
+            .move_bus_effect_between_buses_recorded(bus_a, bus_a_slot, bus_b, None)
+            .unwrap();
+        assert_eq!(app.buses[bus_a].effect_slots[bus_a_slot].node_id, 0);
+        assert_eq!(app.buses[bus_b].effect_descriptors[bus_b_slot].name, "Limiter");
+        assert!((app.buses[bus_b].effect_slots[bus_b_slot].defaults[input_idx] - 4.5).abs() < 1.0e-5);
+
+        assert!(matches!(
+            crate::app::edit::undo(&mut app),
+            crate::app::history::HistoryReplay::Applied(_)
+        ));
+        assert_eq!(app.buses[bus_a].effect_descriptors[bus_a_slot].name, "Limiter");
+        assert_eq!(app.buses[bus_b].effect_slots[bus_b_slot].node_id, 0);
+
+        assert!(matches!(
+            crate::app::edit::redo(&mut app),
+            crate::app::history::HistoryReplay::Applied(_)
+        ));
+        assert_eq!(app.buses[bus_b].effect_descriptors[bus_b_slot].name, "Limiter");
+
+        // 3. Bus B (Group bus) -> Track 1 with atomic undo/redo.
+        let track1_slot = app
+            .move_bus_effect_to_track_recorded(bus_b, bus_b_slot, 1, None)
+            .unwrap();
+        assert_eq!(app.buses[bus_b].effect_slots[bus_b_slot].node_id, 0);
+        assert_eq!(app.graph.effect_descriptors[1][track1_slot].name, "Limiter");
+        assert!(
+            (app.state.pattern.effect_chains[1][track1_slot].defaults.get(input_idx) - 4.5).abs()
+                < 1.0e-5
+        );
+
+        assert!(matches!(
+            crate::app::edit::undo(&mut app),
+            crate::app::history::HistoryReplay::Applied(_)
+        ));
+        assert_eq!(app.buses[bus_b].effect_descriptors[bus_b_slot].name, "Limiter");
+        assert_eq!(
+            app.state.pattern.effect_chains[1][track1_slot].node_id.load(Ordering::Relaxed),
+            0
+        );
+
+        graph.process_block();
     }
 }

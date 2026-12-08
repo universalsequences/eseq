@@ -154,6 +154,13 @@ pub(super) fn handle(
                         return Ok(());
                     }
                 }
+                if editor.active_buffer().name == "*mixer*" && action == "paste" {
+                    editor
+                        .runtime_mut()
+                        .invoke_global("seq-paste-effect", vec![])
+                        .map_err(|e| format!("{e:?}"))?;
+                    return Ok(());
+                }
                 let shared = ctx.shared;
                 if app.tracks.is_empty() || metal_has_selected_bus(editor) {
                     return Ok(());

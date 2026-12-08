@@ -1409,6 +1409,361 @@ impl App {
         Ok(destination_slot)
     }
 
+    /// Move a track-chain audio effect into a bus or group's effect chain as
+    /// ONE atomic undo step covering both chains. A failure anywhere restores both.
+    pub fn move_track_effect_to_bus_recorded(
+        &mut self,
+        source_track: usize,
+        source_slot: usize,
+        target_bus: usize,
+        target_slot: Option<usize>,
+    ) -> Result<usize, String> {
+        finish_active_gesture(self);
+        let track_id = self
+            .track_registry
+            .id_at(source_track)
+            .ok_or_else(|| format!("Track {} has no stable identity", source_track + 1))?;
+        let bus_id = self
+            .buses
+            .get(target_bus)
+            .map(|bus| bus.id)
+            .ok_or_else(|| format!("Bus {} not found", target_bus + 1))?;
+        let track_before = self.capture_track_effect_chain_state(source_track, None)?;
+        let bus_before = self.capture_bus_effect_chain_state(target_bus, None)?;
+        let track_ids_by_node = track_before
+            .instances
+            .iter()
+            .enumerate()
+            .map(|(offset, instance)| {
+                let node_id = self.state.pattern.effect_chains[source_track]
+                    [BUILTIN_SLOT_COUNT + offset]
+                    .node_id
+                    .load(Ordering::Relaxed);
+                (node_id, instance.id)
+            })
+            .collect::<HashMap<_, _>>();
+        let bus_ids_by_node = bus_before
+            .instances
+            .iter()
+            .enumerate()
+            .map(|(slot, instance)| (self.buses[target_bus].effect_slots[slot].node_id, instance.id))
+            .collect::<HashMap<_, _>>();
+
+        let applied = (|| {
+            let destination_slot = self.move_track_effect_to_bus_sync(
+                source_track,
+                source_slot,
+                target_bus,
+                target_slot,
+            )?;
+            let track_after_move =
+                self.capture_track_effect_chain_state(source_track, Some(&track_ids_by_node))?;
+            self.remap_recorded_track_effect_edit(source_track, &track_before, &track_after_move)?;
+            let bus_after_move =
+                self.capture_bus_effect_chain_state(target_bus, Some(&bus_ids_by_node))?;
+            let mut old_to_new = vec![None; crate::lisp_host::MAX_CUSTOM_FX];
+            for (old_slot, old) in bus_before.instances.iter().enumerate() {
+                old_to_new[old_slot] = bus_after_move
+                    .instances
+                    .iter()
+                    .position(|candidate| candidate.id == old.id);
+            }
+            self.macro_engine.remap_effect_mappings_for_bus(bus_id, &old_to_new);
+            self.revalidate_live_macro_targets();
+            self.state.publish_scheduler_snapshot();
+            let track_after = self.capture_track_effect_chain_state(source_track, None)?;
+            let bus_after = self.capture_bus_effect_chain_state(target_bus, None)?;
+            Ok::<_, String>((destination_slot, track_after, bus_after))
+        })();
+
+        let (destination_slot, track_after, bus_after) = match applied {
+            Ok(applied) => applied,
+            Err(error) => {
+                let rollback = (|| {
+                    let current =
+                        self.capture_bus_effect_chain_state(target_bus, Some(&bus_ids_by_node))?;
+                    self.restore_bus_effect_chain_state(target_bus, &current, &bus_before)?;
+                    let current = self.capture_track_effect_chain_state(
+                        source_track,
+                        Some(&track_ids_by_node),
+                    )?;
+                    self.restore_track_effect_chain_state(source_track, &current, &track_before)
+                })();
+                return match rollback {
+                    Ok(()) => Err(error),
+                    Err(rollback) => Err(format!(
+                        "Track-to-bus effect move failed ({error}); restoring both chains also failed ({rollback})"
+                    )),
+                };
+            }
+        };
+
+        let track_patch = EffectChainPatch {
+            track: track_id,
+            before: track_before,
+            after: track_after,
+        };
+        let bus_patch = BusEffectChainPatch {
+            bus: bus_id,
+            before: bus_before,
+            after: bus_after,
+        };
+        let retained_bytes = std::mem::size_of::<Vec<EditPatch>>()
+            + track_patch.retained_bytes()
+            + bus_patch.retained_bytes();
+        self.history.commit(
+            "Move audio effect to bus",
+            None,
+            EditPatch::Composite(vec![
+                EditPatch::EffectChain(track_patch),
+                EditPatch::BusEffectChain(bus_patch),
+            ]),
+            retained_bytes,
+        );
+        Ok(destination_slot)
+    }
+
+    /// Move a bus or group audio effect into a track's effect chain as ONE
+    /// atomic undo step covering both chains. A failure anywhere restores both.
+    pub fn move_bus_effect_to_track_recorded(
+        &mut self,
+        source_bus: usize,
+        source_slot: usize,
+        target_track: usize,
+        target_slot: Option<usize>,
+    ) -> Result<usize, String> {
+        finish_active_gesture(self);
+        let bus_id = self
+            .buses
+            .get(source_bus)
+            .map(|bus| bus.id)
+            .ok_or_else(|| format!("Bus {} not found", source_bus + 1))?;
+        let track_id = self
+            .track_registry
+            .id_at(target_track)
+            .ok_or_else(|| format!("Track {} has no stable identity", target_track + 1))?;
+        let bus_before = self.capture_bus_effect_chain_state(source_bus, None)?;
+        let track_before = self.capture_track_effect_chain_state(target_track, None)?;
+        let bus_ids_by_node = bus_before
+            .instances
+            .iter()
+            .enumerate()
+            .map(|(slot, instance)| (self.buses[source_bus].effect_slots[slot].node_id, instance.id))
+            .collect::<HashMap<_, _>>();
+        let track_ids_by_node = track_before
+            .instances
+            .iter()
+            .enumerate()
+            .map(|(offset, instance)| {
+                let node_id = self.state.pattern.effect_chains[target_track]
+                    [BUILTIN_SLOT_COUNT + offset]
+                    .node_id
+                    .load(Ordering::Relaxed);
+                (node_id, instance.id)
+            })
+            .collect::<HashMap<_, _>>();
+
+        let applied = (|| {
+            let destination_slot = self.move_bus_effect_to_track_sync(
+                source_bus,
+                source_slot,
+                target_track,
+                target_slot,
+            )?;
+            let bus_after_move =
+                self.capture_bus_effect_chain_state(source_bus, Some(&bus_ids_by_node))?;
+            let mut old_to_new = vec![None; crate::lisp_host::MAX_CUSTOM_FX];
+            for (old_slot, old) in bus_before.instances.iter().enumerate() {
+                old_to_new[old_slot] = bus_after_move
+                    .instances
+                    .iter()
+                    .position(|candidate| candidate.id == old.id);
+            }
+            self.macro_engine.remap_effect_mappings_for_bus(bus_id, &old_to_new);
+            let track_after_move =
+                self.capture_track_effect_chain_state(target_track, Some(&track_ids_by_node))?;
+            self.remap_recorded_track_effect_edit(target_track, &track_before, &track_after_move)?;
+            self.revalidate_live_macro_targets();
+            self.state.publish_scheduler_snapshot();
+            let bus_after = self.capture_bus_effect_chain_state(source_bus, None)?;
+            let track_after = self.capture_track_effect_chain_state(target_track, None)?;
+            Ok::<_, String>((destination_slot, bus_after, track_after))
+        })();
+
+        let (destination_slot, bus_after, track_after) = match applied {
+            Ok(applied) => applied,
+            Err(error) => {
+                let rollback = (|| {
+                    let current = self.capture_track_effect_chain_state(
+                        target_track,
+                        Some(&track_ids_by_node),
+                    )?;
+                    self.restore_track_effect_chain_state(target_track, &current, &track_before)?;
+                    let current =
+                        self.capture_bus_effect_chain_state(source_bus, Some(&bus_ids_by_node))?;
+                    self.restore_bus_effect_chain_state(source_bus, &current, &bus_before)
+                })();
+                return match rollback {
+                    Ok(()) => Err(error),
+                    Err(rollback) => Err(format!(
+                        "Bus-to-track effect move failed ({error}); restoring both chains also failed ({rollback})"
+                    )),
+                };
+            }
+        };
+
+        let bus_patch = BusEffectChainPatch {
+            bus: bus_id,
+            before: bus_before,
+            after: bus_after,
+        };
+        let track_patch = EffectChainPatch {
+            track: track_id,
+            before: track_before,
+            after: track_after,
+        };
+        let retained_bytes = std::mem::size_of::<Vec<EditPatch>>()
+            + bus_patch.retained_bytes()
+            + track_patch.retained_bytes();
+        self.history.commit(
+            "Move bus effect to track",
+            None,
+            EditPatch::Composite(vec![
+                EditPatch::BusEffectChain(bus_patch),
+                EditPatch::EffectChain(track_patch),
+            ]),
+            retained_bytes,
+        );
+        Ok(destination_slot)
+    }
+
+    /// Move a bus/group effect within one bus or across two buses/groups as
+    /// ONE atomic undo step covering both chains.
+    pub fn move_bus_effect_between_buses_recorded(
+        &mut self,
+        source_bus: usize,
+        source_slot: usize,
+        target_bus: usize,
+        target_slot: Option<usize>,
+    ) -> Result<usize, String> {
+        if source_bus == target_bus {
+            return self.apply_recorded_bus_effect_chain_mutation(
+                source_bus,
+                "Move bus effect",
+                |app| app.move_bus_effect_slot_sync(source_bus, source_slot, target_slot),
+            );
+        }
+        finish_active_gesture(self);
+        let source_bus_id = self
+            .buses
+            .get(source_bus)
+            .map(|bus| bus.id)
+            .ok_or_else(|| format!("Bus {} not found", source_bus + 1))?;
+        let target_bus_id = self
+            .buses
+            .get(target_bus)
+            .map(|bus| bus.id)
+            .ok_or_else(|| format!("Bus {} not found", target_bus + 1))?;
+        let source_before = self.capture_bus_effect_chain_state(source_bus, None)?;
+        let target_before = self.capture_bus_effect_chain_state(target_bus, None)?;
+        let source_ids_by_node = source_before
+            .instances
+            .iter()
+            .enumerate()
+            .map(|(slot, instance)| (self.buses[source_bus].effect_slots[slot].node_id, instance.id))
+            .collect::<HashMap<_, _>>();
+        let target_ids_by_node = target_before
+            .instances
+            .iter()
+            .enumerate()
+            .map(|(slot, instance)| (self.buses[target_bus].effect_slots[slot].node_id, instance.id))
+            .collect::<HashMap<_, _>>();
+
+        let applied = (|| {
+            let destination_slot = self.move_bus_effect_between_buses_sync(
+                source_bus,
+                source_slot,
+                target_bus,
+                target_slot,
+            )?;
+            let source_after_move =
+                self.capture_bus_effect_chain_state(source_bus, Some(&source_ids_by_node))?;
+            let target_after_move =
+                self.capture_bus_effect_chain_state(target_bus, Some(&target_ids_by_node))?;
+            let mut src_old_to_new = vec![None; crate::lisp_host::MAX_CUSTOM_FX];
+            for (old_slot, old) in source_before.instances.iter().enumerate() {
+                src_old_to_new[old_slot] = source_after_move
+                    .instances
+                    .iter()
+                    .position(|candidate| candidate.id == old.id);
+            }
+            let mut dst_old_to_new = vec![None; crate::lisp_host::MAX_CUSTOM_FX];
+            for (old_slot, old) in target_before.instances.iter().enumerate() {
+                dst_old_to_new[old_slot] = target_after_move
+                    .instances
+                    .iter()
+                    .position(|candidate| candidate.id == old.id);
+            }
+            self.macro_engine
+                .remap_effect_mappings_for_bus(source_bus_id, &src_old_to_new);
+            self.macro_engine
+                .remap_effect_mappings_for_bus(target_bus_id, &dst_old_to_new);
+            self.revalidate_live_macro_targets();
+            self.state.publish_scheduler_snapshot();
+            let source_after = self.capture_bus_effect_chain_state(source_bus, None)?;
+            let target_after = self.capture_bus_effect_chain_state(target_bus, None)?;
+            Ok::<_, String>((destination_slot, source_after, target_after))
+        })();
+
+        let (destination_slot, source_after, target_after) = match applied {
+            Ok(applied) => applied,
+            Err(error) => {
+                let rollback = (|| {
+                    let current = self.capture_bus_effect_chain_state(
+                        target_bus,
+                        Some(&target_ids_by_node),
+                    )?;
+                    self.restore_bus_effect_chain_state(target_bus, &current, &target_before)?;
+                    let current = self.capture_bus_effect_chain_state(
+                        source_bus,
+                        Some(&source_ids_by_node),
+                    )?;
+                    self.restore_bus_effect_chain_state(source_bus, &current, &source_before)
+                })();
+                return match rollback {
+                    Ok(()) => Err(error),
+                    Err(rollback) => Err(format!(
+                        "Cross-bus effect move failed ({error}); restoring both chains also failed ({rollback})"
+                    )),
+                };
+            }
+        };
+
+        let source_patch = BusEffectChainPatch {
+            bus: source_bus_id,
+            before: source_before,
+            after: source_after,
+        };
+        let target_patch = BusEffectChainPatch {
+            bus: target_bus_id,
+            before: target_before,
+            after: target_after,
+        };
+        let retained_bytes = std::mem::size_of::<Vec<EditPatch>>()
+            + source_patch.retained_bytes()
+            + target_patch.retained_bytes();
+        self.history.commit(
+            "Move audio effect between buses",
+            None,
+            EditPatch::Composite(vec![
+                EditPatch::BusEffectChain(source_patch),
+                EditPatch::BusEffectChain(target_patch),
+            ]),
+            retained_bytes,
+        );
+        Ok(destination_slot)
+    }
+
     /// Move a track-chain effect into one of the same track's rack slots as
     /// ONE undo step covering both chains. A failure anywhere restores both.
     pub fn move_track_effect_to_rack_slot_recorded(

@@ -787,6 +787,16 @@ pub(crate) fn metal_has_selected_bus(editor: &mut Editor) -> bool {
     )
 }
 
+pub(crate) fn metal_selected_bus(editor: &mut Editor) -> Option<usize> {
+    if !metal_has_selected_bus(editor) {
+        return None;
+    }
+    match editor.runtime_mut().eval_str("eseq.seq-core-state/selected-bus") {
+        Ok(Some(Value::Number(bus))) if bus >= 0.0 => Some(bus as usize),
+        _ => None,
+    }
+}
+
 fn metal_selected_drum_rack_bus(editor: &mut Editor) -> Option<usize> {
     match editor.runtime_mut().eval_str(
         "(if (eseq.drum-rack-v2/rack-of-bus eseq.seq-core-state/selected-bus) \

@@ -5,7 +5,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eseqlisp::live_audio::{
-    BandMeterFrame, CompressorMeterFrame, SequencerNoteEvent, SequencerNoteRollFrame,
+    BandMeterFrame, ClipperMeterFrame, CompressorMeterFrame, SequencerNoteEvent,
+    SequencerNoteRollFrame,
+};
+use eseqlisp::widget_render::clipper_display::{
+    collect_clipper_meter_requests, ClipperMeterRequest,
 };
 use eseqlisp::widget_render::compressor_display::{
     collect_compressor_meter_requests, CompressorMeterRequest,
@@ -15,6 +19,7 @@ use eseqlisp::widget_render::multiband_meter::{collect_band_meter_requests, Band
 use eseqlisp::widget_render::device_meter::collect_device_meter_sources;
 use eseqlisp::widget_render::sdf_arrays::collect_sequencer_note_requests;
 use eseqlisp::widget_render::gate_led::collect_gate_led_requests;
+use eseqlisp::widget_render::limiter_meter::collect_limiter_meter_requests;
 use eseqlisp::widget_render::mix_meter::collect_mix_meter_requests;
 use eseqlisp::widget_render::probe_view::{collect_probe_view_requests, ProbeViewRequest};
 use eseqlisp::widget_render::roar_shaper::collect_roar_meter_requests;
@@ -69,6 +74,72 @@ struct TapNode {
     source_node: i32,
     ring_frames: usize,
     state: Vec<f32>,
+}
+
+/// Read the readings at the head of a Limiter node's state and publish them
+/// for its `limiter-meter` widget; returns whether they moved.
+fn publish_limiter_meter(lg: LiveGraphPtr, node_id: i32, data_key: &str) -> bool {
+    use eseqlisp::live_audio::{
+        limiter_meter_frame, publish_limiter_meter_frame, LimiterMeterFrame,
+    };
+    use sequencer::effects::limiter as lim;
+    let mut state = [0.0f32; lim::HEAD_FLOATS];
+    let mut state_size = 0usize;
+    let copied = unsafe {
+        audiograph::get_node_state_into(
+            lg.0,
+            node_id,
+            state.as_mut_ptr().cast(),
+            state.len() * std::mem::size_of::<f32>(),
+            &mut state_size as *mut usize,
+        )
+    };
+    if !copied || state_size < lim::HEAD_FLOATS * std::mem::size_of::<f32>() {
+        return false;
+    }
+    let level_db = [
+        state[lim::STATE_METER_LEVEL_L_DB],
+        state[lim::STATE_METER_LEVEL_R_DB],
+    ];
+    let peak_db = [
+        state[lim::STATE_METER_PEAK_L_DB],
+        state[lim::STATE_METER_PEAK_R_DB],
+    ];
+    let gr_db = [
+        state[lim::STATE_METER_GR_L_DB],
+        state[lim::STATE_METER_GR_R_DB],
+    ];
+    let gr_peak_db = [
+        state[lim::STATE_METER_GR_PEAK_L_DB],
+        state[lim::STATE_METER_GR_PEAK_R_DB],
+    ];
+    let clip_activity = state[lim::STATE_METER_CLIP_ACTIVITY];
+    let last = limiter_meter_frame(data_key);
+    let moved = last.map_or(true, |last| {
+        (last.level_db[0] - level_db[0]).abs() > 0.05
+            || (last.level_db[1] - level_db[1]).abs() > 0.05
+            || (last.peak_db[0] - peak_db[0]).abs() > 0.05
+            || (last.peak_db[1] - peak_db[1]).abs() > 0.05
+            || (last.gr_db[0] - gr_db[0]).abs() > 0.05
+            || (last.gr_db[1] - gr_db[1]).abs() > 0.05
+            || (last.gr_peak_db[0] - gr_peak_db[0]).abs() > 0.05
+            || (last.gr_peak_db[1] - gr_peak_db[1]).abs() > 0.05
+            || (last.clip_activity - clip_activity).abs() > 0.02
+    });
+    if moved {
+        publish_limiter_meter_frame(
+            data_key,
+            LimiterMeterFrame {
+                revision: last.map_or(1, |last| last.revision + 1),
+                level_db,
+                peak_db,
+                gr_db,
+                gr_peak_db,
+                clip_activity,
+            },
+        );
+    }
+    moved
 }
 
 /// Read the readings at the head of a Loudness Meter or Band Analyzer node's
@@ -148,6 +219,7 @@ pub(crate) struct LiveAudioAnalyzerManager {
     processors: HashMap<String, SpectrogramProcessor>,
     meter_nodes: HashMap<String, MeterNode>,
     compressor_nodes: HashMap<String, CompressorMeterNode>,
+    clipper_nodes: HashMap<String, CompressorMeterNode>,
     /// Probe values of the visible patchers' live instances.
     probes: ProbePublisher,
     /// Recent emitted note events per visible `seq-note-roll` slot id.
@@ -168,6 +240,7 @@ impl LiveAudioAnalyzerManager {
             processors: HashMap::new(),
             meter_nodes: HashMap::new(),
             compressor_nodes: HashMap::new(),
+            clipper_nodes: HashMap::new(),
             probes: ProbePublisher::new(),
             seq_note_histories: HashMap::new(),
             seq_note_latest_midi: HashMap::new(),
@@ -196,6 +269,7 @@ impl LiveAudioAnalyzerManager {
         let mut scope_grouped: HashMap<TapKey, Vec<ScopeRequest>> = HashMap::new();
         let mut meter_requests: HashMap<String, BandMeterRequest> = HashMap::new();
         let mut compressor_requests: HashMap<String, CompressorMeterRequest> = HashMap::new();
+        let mut clipper_requests: HashMap<String, ClipperMeterRequest> = HashMap::new();
         let mut device_meter_sources = Vec::new();
         let mut seq_note_roll_requests: HashMap<u64, f32> = HashMap::new();
         let mut patcher_paths = HashSet::new();
@@ -256,8 +330,21 @@ impl LiveAudioAnalyzerManager {
                         source: request.source,
                     });
             }
+            for request in collect_limiter_meter_requests(layout.as_ref()) {
+                meter_requests
+                    .entry(request.data_key.clone())
+                    .or_insert(BandMeterRequest {
+                        data_key: request.data_key,
+                        source: request.source,
+                    });
+            }
             for request in collect_compressor_meter_requests(layout.as_ref()) {
                 compressor_requests
+                    .entry(request.data_key.clone())
+                    .or_insert(request);
+            }
+            for request in collect_clipper_meter_requests(layout.as_ref()) {
+                clipper_requests
                     .entry(request.data_key.clone())
                     .or_insert(request);
             }
@@ -302,6 +389,7 @@ impl LiveAudioAnalyzerManager {
         };
         let meters_changed = self.sync_band_meters(app, meter_requests, poll_due)
             | self.sync_compressor_meters(app, compressor_requests, poll_due)
+            | self.sync_clipper_meters(app, clipper_requests, poll_due)
             | self.sync_device_meters(app, device_meter_sources.into_iter().collect(), poll_due)
             | self.sync_sequencer_note_rolls(seq_note_roll_requests, poll_due)
             | probes_changed;
@@ -524,6 +612,7 @@ impl LiveAudioAnalyzerManager {
         }
         eseqlisp::live_audio::retain_band_meter_frames(&requests.keys().cloned().collect());
         eseqlisp::live_audio::retain_mix_meter_frames(&requests.keys().cloned().collect());
+        eseqlisp::live_audio::retain_limiter_meter_frames(&requests.keys().cloned().collect());
 
         for (data_key, request) in requests {
             let Some(node_id) = resolve_effect_node(app, &request.source) else {
@@ -563,6 +652,10 @@ impl LiveAudioAnalyzerManager {
             };
             if data_key.starts_with("mix-meter:") {
                 changed |= publish_mix_meter(self.lg, node.node_id, &data_key);
+                continue;
+            }
+            if data_key.starts_with("limiter-meter:") {
+                changed |= publish_limiter_meter(self.lg, node.node_id, &data_key);
                 continue;
             }
             let is_roar = data_key.starts_with("roar-meter:");
@@ -927,6 +1020,111 @@ impl LiveAudioAnalyzerManager {
                     out_db: state[comp::STATE_METER_OUT_DB],
                     sample_rate: state[comp::STATE_SAMPLE_RATE],
                     stride: comp::METER_STRIDE,
+                    history: Arc::new(history),
+                },
+            );
+            changed = true;
+        }
+        changed
+    }
+
+    /// Watches the Clipper effect nodes behind visible `clipper-display`
+    /// widgets and republishes their scrolling pre/post-clip meter rings.
+    fn sync_clipper_meters(
+        &mut self,
+        app: &app::App,
+        requests: HashMap<String, ClipperMeterRequest>,
+        poll_due: bool,
+    ) -> bool {
+        use sequencer::effects::clipper as cl;
+
+        let mut changed = false;
+        let stale_keys = self
+            .clipper_nodes
+            .keys()
+            .filter(|key| !requests.contains_key(*key))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in stale_keys {
+            if let Some(node) = self.clipper_nodes.remove(&key) {
+                let _ = unsafe { audiograph::remove_node_from_watchlist(self.lg.0, node.node_id) };
+            }
+        }
+        eseqlisp::live_audio::retain_clipper_meter_frames(&requests.keys().cloned().collect());
+
+        for (data_key, request) in requests {
+            let Some(node_id) = resolve_effect_node(app, &request.source) else {
+                if let Some(node) = self.clipper_nodes.remove(&data_key) {
+                    let _ =
+                        unsafe { audiograph::remove_node_from_watchlist(self.lg.0, node.node_id) };
+                }
+                continue;
+            };
+            let needs_watch = self
+                .clipper_nodes
+                .get(&data_key)
+                .map(|node| node.node_id != node_id)
+                .unwrap_or(true);
+            if needs_watch {
+                if let Some(node) = self.clipper_nodes.remove(&data_key) {
+                    let _ =
+                        unsafe { audiograph::remove_node_from_watchlist(self.lg.0, node.node_id) };
+                }
+                if !unsafe { audiograph::add_node_to_watchlist(self.lg.0, node_id) } {
+                    continue;
+                }
+                self.clipper_nodes.insert(
+                    data_key.clone(),
+                    CompressorMeterNode {
+                        node_id,
+                        revision: 0,
+                        last_ring_write: -1.0,
+                    },
+                );
+            }
+            if !poll_due {
+                continue;
+            }
+            let Some(node) = self.clipper_nodes.get_mut(&data_key) else {
+                continue;
+            };
+            let mut state = vec![0.0f32; cl::CLIPPER_STATE_SIZE];
+            let state_bytes = state.len() * std::mem::size_of::<f32>();
+            let mut state_size = 0usize;
+            let copied = unsafe {
+                audiograph::get_node_state_into(
+                    self.lg.0,
+                    node.node_id,
+                    state.as_mut_ptr().cast(),
+                    state_bytes,
+                    &mut state_size as *mut usize,
+                )
+            };
+            if !copied || state_size < state_bytes {
+                continue;
+            }
+            let ring_write = state[cl::STATE_RING_WRITE];
+            if ring_write == node.last_ring_write {
+                continue;
+            }
+            node.last_ring_write = ring_write;
+            node.revision += 1;
+            let head = (ring_write.max(0.0) as usize) % cl::METER_RING_LEN;
+            let mut history = Vec::with_capacity(cl::METER_RING_LEN);
+            for i in 0..cl::METER_RING_LEN {
+                let entry = (head + i) % cl::METER_RING_LEN;
+                history.push([
+                    state[cl::STATE_METER_RING + entry * 2],
+                    state[cl::STATE_METER_RING + entry * 2 + 1],
+                ]);
+            }
+            eseqlisp::live_audio::publish_clipper_meter_frame(
+                data_key,
+                ClipperMeterFrame {
+                    revision: node.revision,
+                    clip_db: state[cl::STATE_METER_CLIP_DB],
+                    sample_rate: state[cl::STATE_SAMPLE_RATE],
+                    stride: cl::METER_STRIDE,
                     history: Arc::new(history),
                 },
             );

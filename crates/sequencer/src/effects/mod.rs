@@ -30,7 +30,7 @@ pub mod filter_table_presets;
 pub(crate) mod gatepitch;
 pub mod panel_section;
 #[allow(dead_code)]
-pub(crate) mod limiter;
+pub mod limiter;
 pub mod mix_meter;
 pub mod multiverb;
 #[allow(dead_code)]
@@ -51,6 +51,7 @@ pub mod opamp_clip;
 pub mod fuzz;
 pub mod hysteresis;
 pub(crate) mod slowdown;
+pub mod clipper;
 pub(crate) mod chorus;
 #[allow(dead_code)]
 pub mod stereo_panner;
@@ -2513,6 +2514,7 @@ mod tests {
                 "444 Compressor",
                 "Band Analyzer",
                 "Chorus",
+                "Clipper",
                 "Compressor",
                 "ConVerb",
                 "Delay",
@@ -2543,6 +2545,7 @@ mod tests {
             vec![
                 "Band Analyzer",
                 "Chorus",
+                "Clipper",
                 "Compressor",
                 "ConVerb",
                 "Dimension",
@@ -2568,6 +2571,7 @@ mod tests {
             vec![
                 "Band Analyzer",
                 "Chorus",
+                "Clipper",
                 "Compressor",
                 "ConVerb",
                 "Dimension",
@@ -3791,6 +3795,7 @@ impl EffectDescriptor {
             "444 Compressor",
             "Band Analyzer",
             "Chorus",
+            "Clipper",
             "Compressor",
             "ConVerb",
             "Delay",
@@ -3871,6 +3876,7 @@ impl EffectDescriptor {
             "Space Echo" => Some(Self::builtin_space_echo()),
             "Slowdown" => Some(slowdown::descriptor()),
             "Chorus" => Some(chorus::descriptor()),
+            "Clipper" => Some(Self::builtin_clipper()),
             "Dimension" => Some(Self::builtin_dimension()),
             "Phaser-Flanger" => Some(Self::builtin_phaser_flanger()),
             "Roar" => Some(Self::builtin_roar()),
@@ -8965,8 +8971,114 @@ impl EffectDescriptor {
         )
     }
 
-    /// General-purpose lookahead limiter.
+    /// Transparent 4x-oversampled mastering Clipper (Ableton Live style).
+    pub fn builtin_clipper() -> Self {
+        use crate::effects::clipper as cl;
+        Self::new(EffectDescriptorData {
+            name: "Clipper".to_string(),
+            input_channels: 2,
+            output_channels: 2,
+            instrument_modulators: Vec::new(),
+            declared_latency_samples: Some(crate::effects::oversample4::LATENCY_SAMPLES as u32),
+            instrument_modulation_targets: Vec::new(),
+            tensor_params: Vec::new(),
+            params: vec![
+                ParamDescriptor {
+                    name: "input".to_string(),
+                    min: -24.0,
+                    max: 24.0,
+                    default: 0.0,
+                    kind: ParamKind::Continuous {
+                        unit: Some("dB".to_string()),
+                    },
+                    scaling: ParamScaling::Linear,
+                    node_param_idx: cl::CLIPPER_PARAM_INPUT_DB as u32,
+                    node_param_span: 1,
+                    percent_ratio: false,
+                    host_control: None,
+                    ui_metadata: None,
+                },
+                ParamDescriptor {
+                    name: "ceiling".to_string(),
+                    min: -18.0,
+                    max: 0.0,
+                    default: -0.3,
+                    kind: ParamKind::Continuous {
+                        unit: Some("dB".to_string()),
+                    },
+                    scaling: ParamScaling::Linear,
+                    node_param_idx: cl::CLIPPER_PARAM_CEILING_DB as u32,
+                    node_param_span: 1,
+                    percent_ratio: false,
+                    host_control: None,
+                    ui_metadata: None,
+                },
+                ParamDescriptor {
+                    name: "lift".to_string(),
+                    min: 0.0,
+                    max: 1.0,
+                    default: 0.0,
+                    kind: ParamKind::Continuous {
+                        unit: Some("%".to_string()),
+                    },
+                    scaling: ParamScaling::Linear,
+                    node_param_idx: cl::CLIPPER_PARAM_LIFT as u32,
+                    node_param_span: 1,
+                    percent_ratio: true,
+                    host_control: None,
+                    ui_metadata: None,
+                },
+                ParamDescriptor {
+                    name: "output".to_string(),
+                    min: -24.0,
+                    max: 24.0,
+                    default: 0.0,
+                    kind: ParamKind::Continuous {
+                        unit: Some("dB".to_string()),
+                    },
+                    scaling: ParamScaling::Linear,
+                    node_param_idx: cl::CLIPPER_PARAM_OUTPUT_DB as u32,
+                    node_param_span: 1,
+                    percent_ratio: false,
+                    host_control: None,
+                    ui_metadata: None,
+                },
+                ParamDescriptor {
+                    name: "mode".to_string(),
+                    min: 0.0,
+                    max: 1.0,
+                    default: cl::MODE_HARD,
+                    kind: ParamKind::Enum {
+                        labels: vec!["Soft".to_string(), "Hard".to_string()],
+                    },
+                    scaling: ParamScaling::Linear,
+                    node_param_idx: cl::CLIPPER_PARAM_MODE as u32,
+                    node_param_span: 1,
+                    percent_ratio: false,
+                    host_control: None,
+                    ui_metadata: None,
+                },
+                ParamDescriptor {
+                    name: "delta".to_string(),
+                    min: 0.0,
+                    max: 1.0,
+                    default: 0.0,
+                    kind: ParamKind::Boolean,
+                    scaling: ParamScaling::Linear,
+                    node_param_idx: cl::CLIPPER_PARAM_DELTA as u32,
+                    node_param_span: 1,
+                    percent_ratio: false,
+                    host_control: None,
+                    ui_metadata: None,
+                },
+                Self::enabled_param(cl::CLIPPER_PARAM_ENABLED as u32, 1.0),
+            ],
+        })
+    }
+
+    /// Mastering-grade lookahead brickwall limiter (Ableton Live 12 style).
     pub fn builtin_limiter() -> Self {
+        use crate::effects::limiter as lim;
         Self::new(EffectDescriptorData {
             name: "Limiter".to_string(),
             input_channels: 2,
@@ -8985,7 +9097,7 @@ impl EffectDescriptor {
                         unit: Some("dB".to_string()),
                     },
                     scaling: ParamScaling::Linear,
-                    node_param_idx: crate::effects::limiter::LIMITER_PARAM_INPUT_GAIN_DB as u32,
+                    node_param_idx: lim::LIMITER_PARAM_INPUT_GAIN_DB as u32,
                     node_param_span: 1,
                     percent_ratio: false,
                     host_control: None,
@@ -9000,7 +9112,7 @@ impl EffectDescriptor {
                         unit: Some("dB".to_string()),
                     },
                     scaling: ParamScaling::Linear,
-                    node_param_idx: crate::effects::limiter::LIMITER_PARAM_CEILING_DB as u32,
+                    node_param_idx: lim::LIMITER_PARAM_CEILING_DB as u32,
                     node_param_span: 1,
                     percent_ratio: false,
                     host_control: None,
@@ -9015,7 +9127,7 @@ impl EffectDescriptor {
                         unit: Some("ms".to_string()),
                     },
                     scaling: ParamScaling::Exponential,
-                    node_param_idx: crate::effects::limiter::LIMITER_PARAM_RELEASE_MS as u32,
+                    node_param_idx: lim::LIMITER_PARAM_RELEASE_MS as u32,
                     node_param_span: 1,
                     percent_ratio: false,
                     host_control: None,
@@ -9024,19 +9136,113 @@ impl EffectDescriptor {
                 ParamDescriptor {
                     name: "lookahead".to_string(),
                     min: 0.0,
-                    max: 20.0,
-                    default: 3.0,
-                    kind: ParamKind::Continuous {
-                        unit: Some("ms".to_string()),
+                    max: 2.0,
+                    default: 1.0,
+                    kind: ParamKind::Enum {
+                        labels: vec![
+                            "1.5 ms".to_string(),
+                            "3 ms".to_string(),
+                            "6 ms".to_string(),
+                        ],
                     },
                     scaling: ParamScaling::Linear,
-                    node_param_idx: crate::effects::limiter::LIMITER_PARAM_LOOKAHEAD_MS as u32,
+                    node_param_idx: lim::LIMITER_PARAM_LOOKAHEAD_MS as u32,
                     node_param_span: 1,
                     percent_ratio: false,
                     host_control: None,
                     ui_metadata: None,
                 },
-                Self::enabled_param(crate::effects::limiter::LIMITER_PARAM_ENABLED as u32, 1.0),
+                ParamDescriptor {
+                    name: "maximize".to_string(),
+                    min: 0.0,
+                    max: 1.0,
+                    default: 0.0,
+                    kind: ParamKind::Boolean,
+                    scaling: ParamScaling::Linear,
+                    node_param_idx: lim::LIMITER_PARAM_MAXIMIZE as u32,
+                    node_param_span: 1,
+                    percent_ratio: false,
+                    host_control: None,
+                    ui_metadata: None,
+                },
+                ParamDescriptor {
+                    name: "threshold".to_string(),
+                    min: -24.0,
+                    max: 0.0,
+                    default: 0.0,
+                    kind: ParamKind::Continuous {
+                        unit: Some("dB".to_string()),
+                    },
+                    scaling: ParamScaling::Linear,
+                    node_param_idx: lim::LIMITER_PARAM_THRESHOLD_DB as u32,
+                    node_param_span: 1,
+                    percent_ratio: false,
+                    host_control: None,
+                    ui_metadata: None,
+                },
+                ParamDescriptor {
+                    name: "auto release".to_string(),
+                    min: 0.0,
+                    max: 1.0,
+                    default: 0.0,
+                    kind: ParamKind::Boolean,
+                    scaling: ParamScaling::Linear,
+                    node_param_idx: lim::LIMITER_PARAM_AUTO_RELEASE as u32,
+                    node_param_span: 1,
+                    percent_ratio: false,
+                    host_control: None,
+                    ui_metadata: None,
+                },
+                ParamDescriptor {
+                    name: "link".to_string(),
+                    min: 0.0,
+                    max: 1.0,
+                    default: 1.0,
+                    kind: ParamKind::Continuous {
+                        unit: Some("%".to_string()),
+                    },
+                    scaling: ParamScaling::Linear,
+                    node_param_idx: lim::LIMITER_PARAM_LINK as u32,
+                    node_param_span: 1,
+                    percent_ratio: true,
+                    host_control: None,
+                    ui_metadata: None,
+                },
+                ParamDescriptor {
+                    name: "mode".to_string(),
+                    min: 0.0,
+                    max: 2.0,
+                    default: lim::MODE_STANDARD,
+                    kind: ParamKind::Enum {
+                        labels: vec![
+                            "Standard".to_string(),
+                            "Soft Clip".to_string(),
+                            "True Peak".to_string(),
+                        ],
+                    },
+                    scaling: ParamScaling::Linear,
+                    node_param_idx: lim::LIMITER_PARAM_MODE as u32,
+                    node_param_span: 1,
+                    percent_ratio: false,
+                    host_control: None,
+                    ui_metadata: None,
+                },
+                ParamDescriptor {
+                    name: "routing".to_string(),
+                    min: 0.0,
+                    max: 1.0,
+                    default: lim::ROUTING_LR,
+                    kind: ParamKind::Enum {
+                        labels: vec!["L/R".to_string(), "M/S".to_string()],
+                    },
+                    scaling: ParamScaling::Linear,
+                    node_param_idx: lim::LIMITER_PARAM_ROUTING as u32,
+                    node_param_span: 1,
+                    percent_ratio: false,
+                    host_control: None,
+                    ui_metadata: None,
+                },
+                Self::enabled_param(lim::LIMITER_PARAM_ENABLED as u32, 1.0),
             ],
         })
     }

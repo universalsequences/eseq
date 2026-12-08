@@ -55,55 +55,78 @@
         (target-track (get target :track))
         (source-bus (get payload :bus))
         (target-bus (get target :bus))
-        (target-slot (get target :slot)))
-    (if (and (= kind "audio-effect-instance") (= source-chain "audio")
-             (or (= target-chain "audio")
-                 (and (= target-chain "append")
-                      (or (= target-bus nil) (< target-bus 0))
-                      (= (get target :rack-slot) nil))))
-      (host-command "move-effect-slot"
-        (dict :source-track source-track :source-slot source-slot
-              :target-track target-track :target-slot target-slot
-              :position target-chain))
-      (if (and (= kind "midi-effect-instance") (= source-chain "midi")
-               (or (= target-chain "midi")
-                   (and (= target-chain "append")
-                        (or (= target-bus nil) (< target-bus 0))
-                        (= (get target :rack-slot) nil))))
-        (host-command "move-midi-fx-slot"
-          (dict :source-track source-track :source-slot source-slot
-                :target-track target-track :target-slot target-slot
-                :position target-chain))
-        (if (and (= kind "bus-effect-instance") (= source-chain "bus")
-                 (or (= target-chain "bus") (= target-chain "append"))
-                 (= source-bus target-bus))
-          (host-command "move-bus-effect-slot"
-            (dict :bus target-bus :source-slot source-slot
-                  :target-slot target-slot :position target-chain))
-          (if (and (= kind "rack-effect-instance") (= source-chain "rack")
-                   (or (= target-chain "rack") (= target-chain "append"))
-                   (= source-track target-track)
-                   (= (get payload :rack-slot) (get target :rack-slot)))
-            (host-command "move-rack-slot-effect"
-              (dict :track target-track
-                    :rack-slot (get target :rack-slot)
-                    :source-slot source-slot
-                    :target-slot target-slot
-                    :position target-chain))
-            ;; A track effect dropped into one of its own track's rack slots
-            ;; moves there with its settings.
-            (if (and (= kind "audio-effect-instance") (= source-chain "audio")
-                     (or (= target-chain "rack") (= target-chain "append"))
-                     (not (= (get target :rack-slot) nil))
-                     (>= (get target :rack-slot) 0)
-                     (= source-track target-track))
-              (host-command "move-track-effect-to-rack-slot"
-                (dict :track target-track
-                      :rack-slot (get target :rack-slot)
-                      :source-slot source-slot
-                      :target-slot target-slot
-                      :position target-chain))
-              (status "Move effects within the same audio, MIDI, bus, or rack-slot chain"))))))))
+        (target-slot (get target :slot))
+        (target-rack-slot (get target :rack-slot))
+        (target-is-bus (or (= target-chain "bus")
+                           (and (= target-chain "append")
+                                (not (= target-bus nil))
+                                (>= target-bus 0))))
+        (target-is-track (or (= target-chain "audio")
+                             (and (= target-chain "append")
+                                  (or (= target-bus nil) (< target-bus 0))
+                                  (= target-rack-slot nil)))))
+    (cond
+      ;; Track audio effect -> track audio chain (same or different track).
+      ((and (= kind "audio-effect-instance") (= source-chain "audio") target-is-track)
+       (host-command "move-effect-slot"
+         (dict :source-track source-track :source-slot source-slot
+               :target-track target-track :target-slot target-slot
+               :position target-chain)))
+      ;; Track audio effect -> bus or group effect chain.
+      ((and (= kind "audio-effect-instance") (= source-chain "audio") target-is-bus)
+       (host-command "move-track-effect-to-bus"
+         (dict :source-track source-track :source-slot source-slot
+               :target-bus target-bus :target-slot target-slot
+               :position target-chain)))
+      ;; Bus/group effect -> bus or group effect chain (same or different bus/group).
+      ((and (= kind "bus-effect-instance") (= source-chain "bus") target-is-bus)
+       (host-command "move-bus-effect-slot"
+         (dict :source-bus source-bus :target-bus target-bus :bus target-bus
+               :source-slot source-slot :target-slot target-slot
+               :position target-chain)))
+      ;; Bus/group effect -> track audio effect chain.
+      ((and (= kind "bus-effect-instance") (= source-chain "bus") target-is-track)
+       (host-command "move-bus-effect-to-track"
+         (dict :source-bus source-bus :source-slot source-slot
+               :target-track target-track :target-slot target-slot
+               :position target-chain)))
+      ;; MIDI FX -> track MIDI chain (same or different track).
+      ((and (= kind "midi-effect-instance") (= source-chain "midi")
+            (or (= target-chain "midi")
+                (and (= target-chain "append")
+                     (or (= target-bus nil) (< target-bus 0))
+                     (= target-rack-slot nil))))
+       (host-command "move-midi-fx-slot"
+         (dict :source-track source-track :source-slot source-slot
+               :target-track target-track :target-slot target-slot
+               :position target-chain)))
+      ((and (= kind "midi-effect-instance") (= source-chain "midi") target-is-bus)
+       (status "MIDI FX cannot be moved onto a bus or group"))
+      ;; Rack-slot effect reorder within the same rack slot.
+      ((and (= kind "rack-effect-instance") (= source-chain "rack")
+            (or (= target-chain "rack") (= target-chain "append"))
+            (= source-track target-track)
+            (= (get payload :rack-slot) target-rack-slot))
+       (host-command "move-rack-slot-effect"
+         (dict :track target-track
+               :rack-slot target-rack-slot
+               :source-slot source-slot
+               :target-slot target-slot
+               :position target-chain)))
+      ;; Track audio effect -> one of its own track's rack slots.
+      ((and (= kind "audio-effect-instance") (= source-chain "audio")
+            (or (= target-chain "rack") (= target-chain "append"))
+            (not (= target-rack-slot nil))
+            (>= target-rack-slot 0)
+            (= source-track target-track))
+       (host-command "move-track-effect-to-rack-slot"
+         (dict :track target-track
+               :rack-slot target-rack-slot
+               :source-slot source-slot
+               :target-slot target-slot
+               :position target-chain)))
+      (else
+       (status "Move effects within audio, MIDI, bus/group, or rack-slot chains")))))
 
 (def drop-on-effect (event)
   (let ((payload (get event :payload))

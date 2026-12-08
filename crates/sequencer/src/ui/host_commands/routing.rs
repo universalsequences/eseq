@@ -845,19 +845,30 @@ pub(super) fn handle(
             }
         }
         "move-bus-effect-slot" => {
-            let bus_idx = extract_usize_from_payload(&payload, "bus");
+            let source_bus = extract_usize_from_payload(&payload, "source-bus")
+                .or_else(|| extract_usize_from_payload(&payload, "bus"));
+            let target_bus = extract_usize_from_payload(&payload, "target-bus")
+                .or_else(|| extract_usize_from_payload(&payload, "bus"));
             let source_slot = extract_usize_from_payload(&payload, "source-slot");
             let target_slot = extract_usize_from_payload(&payload, "target-slot");
-            if let (Some(bus_idx), Some(source_slot)) = (bus_idx, source_slot) {
-                match app.apply_recorded_bus_effect_chain_mutation(
-                    bus_idx,
-                    "Move bus effect",
-                    |app| app.move_bus_effect_slot_sync(bus_idx, source_slot, target_slot),
+            if let (Some(source_bus), Some(target_bus), Some(source_slot)) =
+                (source_bus, target_bus, source_slot)
+            {
+                match app.move_bus_effect_between_buses_recorded(
+                    source_bus,
+                    source_slot,
+                    target_bus,
+                    target_slot,
                 ) {
                     Ok(slot_idx) => {
                         app.publish_bus_effect_runtime();
                         *bus_state.lock().unwrap() = app.buses.clone();
                         let rt = editor.runtime_mut();
+                        if source_bus != target_bus {
+                            let _ = rt.eval_str(&format!(
+                                "(set! eseq.seq-core-state/selected-bus {target_bus})"
+                            ));
+                        }
                         rt.run_reactive_cycle();
                         editor.refresh_runtime_side_effects();
                         fx_epoch.fetch_add(1, Ordering::Relaxed);

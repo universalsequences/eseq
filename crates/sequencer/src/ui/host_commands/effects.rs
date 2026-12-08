@@ -36,6 +36,8 @@ pub(super) const COMMANDS: &[&str] = &[
     "insert-effect-before-slot",
     "insert-midi-fx-before-slot",
     "move-effect-slot",
+    "move-track-effect-to-bus",
+    "move-bus-effect-to-track",
     "copy-effect-values-to-all-scenes",
     "move-midi-fx-slot",
     "copy-selected-effect",
@@ -1957,6 +1959,78 @@ pub(super) fn handle(
                 }
             }
         }
+        "move-track-effect-to-bus" => {
+            let source_track = extract_usize_from_payload(&payload, "source-track");
+            let source_slot = extract_usize_from_payload(&payload, "source-slot");
+            let target_bus = extract_usize_from_payload(&payload, "target-bus");
+            let target_slot = extract_usize_from_payload(&payload, "target-slot");
+            if let (Some(source_track), Some(source_slot), Some(target_bus)) =
+                (source_track, source_slot, target_bus)
+            {
+                match app.move_track_effect_to_bus_recorded(
+                    source_track,
+                    source_slot,
+                    target_bus,
+                    target_slot,
+                ) {
+                    Ok(slot_idx) => {
+                        app.publish_bus_effect_runtime();
+                        *ctx.shared.bus_state.lock().unwrap() = app.buses.clone();
+                        let rt = editor.runtime_mut();
+                        let _ = rt.eval_str(&format!(
+                            "(set! eseq.seq-core-state/selected-bus {target_bus})"
+                        ));
+                        rt.run_reactive_cycle();
+                        editor.refresh_runtime_side_effects();
+                        fx_epoch.fetch_add(1, Ordering::Relaxed);
+                        ui_epoch.fetch_add(1, Ordering::Relaxed);
+                        editor.handle_host_event(HostEvent::Status(format!(
+                            "Moved effect to bus slot {}",
+                            slot_idx + 1
+                        )));
+                    }
+                    Err(error) => editor.handle_host_event(HostEvent::Status(format!(
+                        "Error moving effect to bus: {error}"
+                    ))),
+                }
+            }
+        }
+        "move-bus-effect-to-track" => {
+            let source_bus = extract_usize_from_payload(&payload, "source-bus");
+            let source_slot = extract_usize_from_payload(&payload, "source-slot");
+            let target_track = extract_usize_from_payload(&payload, "target-track");
+            let target_slot = extract_usize_from_payload(&payload, "target-slot");
+            if let (Some(source_bus), Some(source_slot), Some(target_track)) =
+                (source_bus, source_slot, target_track)
+            {
+                ctx.shared.select_single_track(target_track, app.tracks.len());
+                app.ui.cursor_track = target_track;
+                match app.move_bus_effect_to_track_recorded(
+                    source_bus,
+                    source_slot,
+                    target_track,
+                    target_slot,
+                ) {
+                    Ok(slot_idx) => {
+                        app.publish_bus_effect_runtime();
+                        *ctx.shared.bus_state.lock().unwrap() = app.buses.clone();
+                        let rt = editor.runtime_mut();
+                        let _ = rt.eval_str("(set! eseq.seq-core-state/selected-bus -1)");
+                        rt.run_reactive_cycle();
+                        editor.refresh_runtime_side_effects();
+                        fx_epoch.fetch_add(1, Ordering::Relaxed);
+                        ui_epoch.fetch_add(1, Ordering::Relaxed);
+                        editor.handle_host_event(HostEvent::Status(format!(
+                            "Moved bus effect to track slot {}",
+                            slot_idx + 1
+                        )));
+                    }
+                    Err(error) => editor.handle_host_event(HostEvent::Status(format!(
+                        "Error moving bus effect to track: {error}"
+                    ))),
+                }
+            }
+        }
         "copy-effect-values-to-all-scenes" => {
             let chain = extract_string_from_payload(&payload, "chain");
             let track = extract_usize_from_payload(&payload, "track");
@@ -2044,9 +2118,19 @@ pub(super) fn handle(
             }
         }
         "paste-effect" => {
-            let track = current_track.load(Ordering::Relaxed);
-            match app.paste_effect_clipboard_to_track(track) {
+            let selected_bus = crate::input::metal_selected_bus(editor);
+            let result = if let Some(bus_idx) = selected_bus {
+                app.paste_effect_clipboard_to_bus(bus_idx)
+            } else {
+                let track = current_track.load(Ordering::Relaxed);
+                app.paste_effect_clipboard_to_track(track)
+            };
+            match result {
                 Ok(message) => {
+                    if selected_bus.is_some() {
+                        app.publish_bus_effect_runtime();
+                        *ctx.shared.bus_state.lock().unwrap() = app.buses.clone();
+                    }
                     let rt = editor.runtime_mut();
                     rt.run_reactive_cycle();
                     editor.refresh_runtime_side_effects();
