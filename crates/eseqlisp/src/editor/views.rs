@@ -1054,4 +1054,67 @@ mod tests {
         send(&mut editor, MouseEventKind::Up(MouseButton::Left), b.col + b.width - 2.0, b.row + b.height * 0.5);
         assert_eq!(shown_buffers(&editor), ["*strip*", "*b*", "*a*"]);
     }
+
+    #[test]
+    fn hovering_cursor_widget_in_inactive_tile_shows_its_cursor() {
+        use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+        let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+        editor.set_layout_cell_dimensions(9.0, 18.0);
+        editor.set_layout_viewport(80, 30);
+        editor.update_tile_rects(80, 30);
+        eval(
+            &mut editor,
+            r#"
+            (effect-buffer "*seq*" (box :width :fill :height :fill))
+            (effect-buffer "*mixer*"
+              (v-stack :width :fill :height :fill :gap 0
+                (box :width :fill :height 5)
+                (box :key "divider" :width :fill :height 2 :cursor :ns-resize
+                  :on-mouse-down (lambda (e) nil)
+                  (box :width :fill :height 0.1))
+                (box :width :fill :height 5)))
+            (set-layout (list :rows
+              0.5 (list :buf "*seq*" :hide-status true)
+              0.5 (list :buf "*mixer*" :hide-status true)))
+            "#,
+        );
+        editor.update_tile_rects(80, 30);
+        let _ = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, 80, 30);
+
+        let tile_id_of = |editor: &Editor, name: &str| {
+            let idx = editor.buffers.iter().position(|b| b.name == name).unwrap();
+            editor.tile_root.content.find_leaf_by_buffer_idx(idx).unwrap().id
+        };
+        let seq_id = tile_id_of(&editor, "*seq*");
+        let mixer_id = tile_id_of(&editor, "*mixer*");
+        editor.switch_active_tile(seq_id);
+        assert_eq!(editor.active_tile, seq_id);
+
+        let mixer_rect = editor.tile_rect(mixer_id).unwrap();
+        let send_move = |editor: &mut Editor, col: f32, row: f32| {
+            let event = MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: col as u16,
+                row: row as u16,
+                modifiers: KeyModifiers::NONE,
+            };
+            editor.handle_tiled_mouse_precise(event, col, row, 0);
+        };
+
+        // Hover over the :ns-resize divider inside the INACTIVE *mixer* tile.
+        send_move(&mut editor, mixer_rect.col + 10.0, mixer_rect.row + 6.0);
+        assert_eq!(
+            editor.widget_cursor(),
+            crate::widget_render::WidgetCursor::NsResize,
+            "hovering a :ns-resize widget in an inactive tile should show NsResize"
+        );
+        assert_eq!(editor.active_tile, seq_id, "hovering must not change active tile");
+
+        // Moving onto a plain region of the inactive tile resets cursor to Default.
+        send_move(&mut editor, mixer_rect.col + 10.0, mixer_rect.row + 2.0);
+        assert_eq!(
+            editor.widget_cursor(),
+            crate::widget_render::WidgetCursor::Default
+        );
+    }
 }

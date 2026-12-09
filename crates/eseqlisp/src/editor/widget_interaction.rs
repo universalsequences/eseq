@@ -1373,11 +1373,17 @@ impl Editor {
         let layout_row = local_row + leaf.widget_scroll_top + text_scroll;
 
         let Some(node) = hit_test_layout(&layout, layout_row, layout_col).cloned() else {
+            self.widget_cursor = WidgetCursor::Default;
             if sdf_widget::clear_sdf_hit_states_except(None) {
                 self.mark_needs_redraw();
             }
             return;
         };
+
+        let offset = event_scroll_offset_for(Some(&layout), node.widget_id);
+        crate::widget_render::scroll::set_current_event_scroll_offset(offset);
+        self.widget_cursor = widget_render::cursor_for_node(&node, layout_col, layout_row);
+        crate::widget_render::scroll::set_current_event_scroll_offset(None);
 
         let background_sdf = if node.widget_type == "box" {
             node.props
