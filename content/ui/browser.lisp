@@ -2173,13 +2173,16 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                 (get tab :label)
                 (get tab :icon)))))))))
 
+;; Fixed single-row tag strip below the preview waveform/info line: always
+;; carves out one row so switching samples never shifts layout, and caps wrap
+;; to `:max-rows 1` so only tags that fit completely on that row render.
 (def sample-preview-tags ()
   (let ((tags sample-preview.tags))
-    (if (and (list? tags) (> (len tags) 0))
-      (box :key "sample-preview-tags" :debug-name "sample-preview-tags"
-           :width :fill :padding-top 0.25 :padding-left 0.2 :padding-right 0.2
-           :bg :transparent
-        (wrap :width :fill :gap 0.25 :row-gap 0.15 :align :center
+    (box :key "sample-preview-tags" :debug-name "sample-preview-tags"
+         :width :fill :height 1.0 :padding-left 0.2 :padding-right 0.2
+         :v-align :center :bg :transparent
+      (if (and (list? tags) (> (len tags) 0))
+        (wrap :width :fill :max-rows 1 :gap 0.25 :align :center
           (each (range 0 (len tags)) |i|
             (let ((tag (nth tags i))
                   (selected (listed? (nth tags i) sample-pick.tags)))
@@ -2198,8 +2201,8 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                 :corner-radius 5
                 :on-click |x y r| (do
                   (set! browser-view.search "")
-                  (toggle-tag tag)))))))
-      (box :width 0 :height 0))))
+                  (toggle-tag tag))))))
+        (box :width 0 :height 0 :bg :transparent)))))
 
 (def sample-preview-strip ()
   (box :padding 0.2 :background-color :bg :corner-radius 2

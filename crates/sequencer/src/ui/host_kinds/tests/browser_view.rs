@@ -642,6 +642,23 @@ fn sample_preview_shows_sample_tags_below_waveform() {
         node.children.iter().find_map(|child| find_key(child, key))
     }
 
+    fn collect_tag_buttons<'a>(
+        node: &'a eseqlisp::layout::LayoutNode,
+        out: &mut Vec<&'a eseqlisp::layout::LayoutNode>,
+    ) {
+        if node.widget_type == "button"
+            && node
+                .stable_key
+                .as_deref()
+                .is_some_and(|k| k.contains("sample-preview-tag-"))
+        {
+            out.push(node);
+        }
+        for child in &node.children {
+            collect_tag_buttons(child, out);
+        }
+    }
+
     let mut h = distro();
     h.editor
         .runtime_mut()
@@ -650,6 +667,18 @@ fn sample_preview_shows_sample_tags_below_waveform() {
                 Some(Value::String(p)) if p == "/tmp/tagged-kick.wav" => {
                     &["kick", "808", "analog"]
                 }
+                Some(Value::String(p)) if p == "/tmp/many-tags.wav" => &[
+                    "kick",
+                    "808",
+                    "analog",
+                    "punchy",
+                    "layered",
+                    "saturated",
+                    "acoustic",
+                    "vintage",
+                    "percussion",
+                    "sub-bass",
+                ],
                 _ => &[],
             };
             Ok(Value::List(
@@ -659,13 +688,6 @@ fn sample_preview_shows_sample_tags_below_waveform() {
             ))
         });
 
-    h.eval(
-        "(eseq.browser/select-tab \"samples\")
-         (eseq.browser/sync-sample-preview \"/tmp/tagged-kick.wav\")",
-    );
-    h.sync();
-    h.show_all();
-
     let layout_of = |h: &mut Harness| {
         let (tree, _) = h.buffer_tree("*samples*");
         h.editor
@@ -674,16 +696,36 @@ fn sample_preview_shows_sample_tags_below_waveform() {
             .expect("samples tab lays out")
     };
 
+    // 1. Untagged sample still reserves the fixed 1-row tag area (no layout shift).
+    h.eval(
+        "(eseq.browser/select-tab \"samples\")
+         (eseq.browser/sync-sample-preview \"/tmp/untagged.wav\")",
+    );
+    h.sync();
+    h.show_all();
+    let untagged_layout = layout_of(&mut h);
+    let untagged_box = find_key(&untagged_layout, "sample-preview-tags")
+        .expect("sample-preview-tags reserves 1 row even when untagged");
+    let reserved_height = untagged_box.rect.height;
+    assert!(
+        reserved_height.is_finite() && reserved_height > 0.5,
+        "reserved height must be finite nonzero, got {reserved_height}"
+    );
+    let mut untagged_buttons = Vec::new();
+    collect_tag_buttons(untagged_box, &mut untagged_buttons);
+    assert!(untagged_buttons.is_empty());
+
+    // 2. Tagged sample renders its chips below the waveform/info line with identical height.
+    h.eval("(eseq.browser/sync-sample-preview \"/tmp/tagged-kick.wav\")");
+    h.sync();
+    h.show_all();
     let layout = layout_of(&mut h);
     let info_line = find_key(&layout, "sample-info-line").expect("sample-info-line");
     let tags_box = find_key(&layout, "sample-preview-tags").expect("sample-preview-tags");
     assert!(
-        tags_box.rect.width.is_finite()
-            && tags_box.rect.width > 1.0
-            && tags_box.rect.height.is_finite()
-            && tags_box.rect.height > 0.5,
-        "sample-preview-tags must have finite nonzero rect, got {:?}",
-        tags_box.rect
+        (tags_box.rect.height - reserved_height).abs() < 1e-3,
+        "tagged row height ({}) must match untagged reserved height ({reserved_height})",
+        tags_box.rect.height
     );
     assert!(
         tags_box.rect.row >= info_line.rect.row + info_line.rect.height - 1e-3,
@@ -704,13 +746,37 @@ fn sample_preview_shows_sample_tags_below_waveform() {
         );
     }
 
-    // Untagged sample hides the preview tag row cleanly.
-    h.eval("(eseq.browser/sync-sample-preview \"/tmp/untagged.wav\")");
+    // 3. Many tags stay strictly on 1 row, omit overflow tags, never overflow
+    //    horizontally, and never grow the box height.
+    h.eval("(eseq.browser/sync-sample-preview \"/tmp/many-tags.wav\")");
     h.sync();
     h.show_all();
-    let layout = layout_of(&mut h);
+    let many_layout = layout_of(&mut h);
+    let many_box = find_key(&many_layout, "sample-preview-tags").expect("sample-preview-tags");
     assert!(
-        find_key(&layout, "sample-preview-tags").is_none(),
-        "untagged sample should not render sample-preview-tags"
+        (many_box.rect.height - reserved_height).abs() < 1e-3,
+        "many-tags height ({}) must not grow past 1 row ({reserved_height})",
+        many_box.rect.height
     );
+    let mut many_buttons = Vec::new();
+    collect_tag_buttons(many_box, &mut many_buttons);
+    assert!(
+        !many_buttons.is_empty() && many_buttons.len() < 10,
+        "only the tags that fit on 1 row should render (got {})",
+        many_buttons.len()
+    );
+    let first_row = many_buttons[0].rect.row;
+    let right_limit = many_box.rect.col + many_box.rect.width + 1e-3;
+    for chip in &many_buttons {
+        assert!(
+            (chip.rect.row - first_row).abs() < 1e-3,
+            "all visible tag chips must share row {first_row}, got {:?}",
+            chip.rect
+        );
+        assert!(
+            chip.rect.col + chip.rect.width <= right_limit,
+            "tag chip {:?} must not overflow container right edge {right_limit}",
+            chip.rect
+        );
+    }
 }

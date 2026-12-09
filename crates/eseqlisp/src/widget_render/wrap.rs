@@ -80,6 +80,13 @@ fn row_size(row: &[WrappedChild<'_>], gap: f32) -> Size {
     }
 }
 
+fn max_rows_cap(node: &Value) -> Option<usize> {
+    get_prop_num(node, "max-rows")
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map(|n| n.floor() as usize)
+        .filter(|&n| n > 0)
+}
+
 impl WidgetDefinition for WrapWidget {
     fn names(&self) -> &'static [&'static str] {
         &["wrap"]
@@ -92,7 +99,9 @@ bank of unknown size. :gap is the space between children on a line (default 0.5)
 :row-gap the space between lines (defaults to :gap); :padding insets every side. \
 :align places each child within its line's height: :center (default), :start, :end, \
 :stretch. :justify distributes each line's leftover width: :start (default), \
-:center, :end, :space-between, :space-around, :space-evenly. It wraps at the width \
+:center, :end, :space-between, :space-around, :space-evenly. :max-rows N caps the \
+number of laid-out rows (for example :max-rows 1 shows only the children that fit on \
+one row without wrapping or overflowing horizontally). It wraps at the width \
 its parent gives it, at :width N, or at the parent's full width with :width :fill. \
 Children keep their natural size (clamped to the line width); :flex has no effect \
 inside a wrap. Natural height is the line heights plus row gaps, so it grows as the \
@@ -105,6 +114,7 @@ width shrinks. Example: (wrap :width :fill :gap 0.4 (each tags |t i| (button t :
             "padding",
             "gap",
             "row-gap",
+            "max-rows",
             "align",
             "justify",
             "width",
@@ -116,7 +126,7 @@ width shrinks. Example: (wrap :width :fill :gap 0.4 (each tags |t i| (button t :
     }
 
     fn size_affecting_props(&self) -> &'static [&'static str] {
-        &["padding", "gap", "row-gap", "align", "justify", "width"]
+        &["padding", "gap", "row-gap", "max-rows", "align", "justify", "width"]
     }
 
     fn measure(
@@ -143,7 +153,10 @@ width shrinks. Example: (wrap :width :fill :gap 0.4 (each tags |t i| (button t :
         }
 
         let measured = measured_children(children, inner, measure_child);
-        let rows = wrap_rows(&measured, inner.max_width, gap);
+        let mut rows = wrap_rows(&measured, inner.max_width, gap);
+        if let Some(cap) = max_rows_cap(node) {
+            rows.truncate(cap);
+        }
         let row_sizes = rows
             .iter()
             .map(|row| row_size(row, gap))
@@ -188,7 +201,10 @@ width shrinks. Example: (wrap :width :fill :gap 0.4 (each tags |t i| (button t :
             aspect: 1.0,
         };
         let measured = measured_children(children, inner, measure_child);
-        let rows = wrap_rows(&measured, inner_width, gap);
+        let mut rows = wrap_rows(&measured, inner_width, gap);
+        if let Some(cap) = max_rows_cap(node) {
+            rows.truncate(cap);
+        }
 
         let mut laid_out = Vec::new();
         let mut row_top = area.row + pad_y;
@@ -353,5 +369,66 @@ mod tests {
         assert_eq!(rects[0].row, 0.0);
         assert_eq!(rects[1].row, 0.0);
         assert_eq!(rects[2].row, 2.0);
+    }
+
+    #[test]
+    fn wrap_max_rows_omits_overflow_rows_without_widening() {
+        let mut map = HashMap::new();
+        map.insert("width".to_string(), Rc::new(RefCell::new(Value::Number(10.0))));
+        map.insert("gap".to_string(), Rc::new(RefCell::new(Value::Number(1.0))));
+        map.insert("max-rows".to_string(), Rc::new(RefCell::new(Value::Number(1.0))));
+        let node = Value::Map(map);
+        let children = vec![child(4.0, 1.0), child(4.0, 1.0), child(4.0, 1.0)];
+        let ctx = MeasureCtx {
+            text_measurer: None,
+            cell_w: 1.0,
+            cell_h: 1.0,
+            inherited_font_size: 12.0,
+        };
+        let size = WRAP_WIDGET
+            .measure(
+                &node,
+                &children.iter().collect::<Vec<_>>(),
+                Constraints {
+                    min_width: 0.0,
+                    max_width: 10.0,
+                    min_height: 0.0,
+                    max_height: 100.0,
+                    aspect: 1.0,
+                },
+                &ctx,
+                &mut |child, _| Some(child_size(child)),
+            )
+            .expect("measure capped wrap");
+        assert_eq!(size, Size { width: 10.0, height: 1.0 });
+
+        let mut rects = Vec::new();
+        let laid_out = WRAP_WIDGET.layout_children(
+            &node,
+            Rect { row: 0.0, col: 0.0, width: 10.0, height: 1.0 },
+            &children.iter().collect::<Vec<_>>(),
+            1.0,
+            &ctx,
+            LayoutCtx::default(),
+            &mut |child, _| Some(child_size(child)),
+            &mut |_, rect, _| {
+                rects.push(rect);
+                LayoutNode {
+                    widget_id: rects.len() as u64,
+                    stable_widget_id: None,
+                    subtree_root_id: None,
+                    parent_subtree_root_id: None,
+                    stable_key: None,
+                    widget_type: "test".to_string(),
+                    rect,
+                    props: HashMap::new(),
+                    children: Vec::new(),
+                    focusable: false,
+                    animation: Default::default(),
+                }
+            },
+        );
+        assert_eq!(laid_out.len(), 2, "only the 2 items that fit in row 0 should lay out");
+        assert!(rects.iter().all(|r| r.row == 0.0 && r.col + r.width <= 10.0));
     }
 }
