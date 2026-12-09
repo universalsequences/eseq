@@ -2782,7 +2782,11 @@ fragment float4 live_spectrogram_frag(
             let band_tiles = tiled
                 .tiles
                 .iter()
-                .filter(|frame| Some(frame.tile_id) != tiled.titlebar_tile && frame.rect.row < band_rows)
+                .filter(|frame| {
+                    Some(frame.tile_id) != tiled.titlebar_tile
+                        && Some(frame.tile_id) != tiled.overlay_tile
+                        && frame.rect.row < band_rows
+                })
                 .map(|frame| frame.rect)
                 .collect();
             (band_rows > 0.0).then(|| Self {
@@ -12141,7 +12145,7 @@ tab_icon_glyphs.push((widget, glyph));
             root.children = vec![label, knob, envelope, styled];
             let area = Rect { col: 3.0, row: 2.0,
                 width: width as f32 / cell_w - 6.0, height: height as f32 / cell_h - 4.0 };
-            let mut tiled = TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, offscreen_jobs: vec![], tiles: vec![TileFrame {
+            let mut tiled = TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, overlay_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, offscreen_jobs: vec![], tiles: vec![TileFrame {
                 tile_id: 1, rect: area, body_rect: area, footer_rows: 0.0, header_rows: 0.0, tabs: vec![], is_active: true,
                 show_status: false, show_border: false, border_width_px: 0.0,
                 border_radius_px: 0.0, background_color: None, background_color_name: None,
@@ -12227,7 +12231,7 @@ tab_icon_glyphs.push((widget, glyph));
                 label.rect = Rect { col, row: row + 3.0, width: 6.0, height: 1.0 };
                 root.children.extend([knob, label]);
             }
-            TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, offscreen_jobs: vec![], tiles: vec![TileFrame {
+            TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, overlay_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, offscreen_jobs: vec![], tiles: vec![TileFrame {
                 tile_id: 1, rect: area, body_rect: area, footer_rows: 0.0, header_rows: 0.0, tabs: vec![], is_active: true,
                 show_status: false, show_border: false, border_width_px: 0.0,
                 border_radius_px: 0.0, background_color: None, background_color_name: None,
@@ -12277,7 +12281,7 @@ tab_icon_glyphs.push((widget, glyph));
             ]));
             patcher.widget_id = 98500;
             patcher.rect = area;
-            let tiled = TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, offscreen_jobs: vec![], tiles: vec![TileFrame {
+            let tiled = TiledRenderFrame { completion: None, toast: None, titlebar_tile: None, overlay_tile: None, palette: None, tile_drop_preview: None, tile_drag_ghost: None, offscreen_jobs: vec![], tiles: vec![TileFrame {
                 tile_id: 1, rect: area, body_rect: area, footer_rows: 0.0, header_rows: 0.0, tabs: vec![], is_active: true,
                 show_status: false, show_border: false, border_width_px: 0.0,
                 border_radius_px: 0.0, background_color: None, background_color_name: None,
@@ -12996,6 +13000,59 @@ tab_icon_glyphs.push((widget, glyph));
                     "zoom {zoom} text-input: caret={caret_rect:?} expected_col={expected_caret_col}"
                 );
             }
+        }
+
+        #[test]
+        fn overlay_tile_does_not_block_titlebar_window_drag() {
+            use crate::editor::{Editor, EditorConfig};
+            use crate::runtime::Runtime;
+            use crate::ui::window_chrome::{self, WindowChrome};
+
+            window_chrome::set(WindowChrome {
+                titlebar_rows: 2.0,
+                leading_cols: 8.0,
+                content_rows: 20.0,
+            });
+            let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+            editor.set_layout_viewport(100, 22);
+            editor.update_tile_rects(100, 22);
+            editor
+                .runtime_mut()
+                .eval_str(
+                    r#"
+                    (effect-buffer "*titlebar*"
+                      (h-stack :width :fill :height :fill
+                        (button "Play" :width 8 :height 1.5 :on-click (lambda (e) nil))
+                        (box :width 0 :flex 1)))
+                    (effect-buffer "*main*" (box :width :fill :height :fill))
+                    (effect-buffer "*modals*" (v-stack :width 0 :height 0 :bg :transparent))
+                    (set-layout (list :buf "*main*" :hide-status true))
+                    (set-titlebar "*titlebar*" :height 2.0)
+                    (set-overlay-buffer "*modals*")
+                    "#,
+                )
+                .unwrap();
+            editor.refresh_runtime_side_effects();
+            editor.update_tile_rects(100, 22);
+
+            let frame = crate::ui::frame::build_tiled_render_frame_borderless(&mut editor, 100, 22);
+            assert!(frame.titlebar_tile.is_some());
+            assert!(frame.overlay_tile.is_some());
+
+            let target = TitlebarDragTarget::from_frame(&frame).expect("titlebar drag target");
+            assert!(
+                target.drags_window(60.0, 1.0),
+                "empty titlebar space must still drag the window when *modals* overlay is mounted"
+            );
+            assert!(
+                !target.drags_window(10.0, 1.0),
+                "interactive titlebar button must not start a window drag"
+            );
+            assert!(
+                !target.drags_window(60.0, 5.0),
+                "press below the titlebar band must not drag the window"
+            );
+            window_chrome::set(WindowChrome::default());
         }
     }
 }

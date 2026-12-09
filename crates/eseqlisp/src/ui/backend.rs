@@ -806,6 +806,8 @@ pub struct TiledRenderFrame {
     pub toast: Option<ToastFrame>,           // bottom-right toast (global)
     /// The tile shown in the window titlebar band (`set-titlebar`), if any.
     pub titlebar_tile: Option<TileId>,
+    /// The transparent window-level overlay tile (`set-overlay-buffer`), if any.
+    pub overlay_tile: Option<TileId>,
     /// The command palette, when open (global, above everything).
     pub palette: Option<PaletteFrame>,
     /// While a tile is dragged by its header: the half of the target tile

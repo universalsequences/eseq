@@ -768,6 +768,7 @@ impl Editor {
             completion: None,
             toast: None,
             titlebar_tile: None,
+            overlay_tile: None,
             palette: None,
             tile_drop_preview: None,
             tile_drag_ghost: None,

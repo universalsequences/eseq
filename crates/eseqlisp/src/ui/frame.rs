@@ -1723,6 +1723,7 @@ fn build_tiled_render_frame_impl(
         completion,
         toast,
         titlebar_tile: editor.tile_root.titlebar_id(),
+        overlay_tile: editor.tile_root.overlay_id(),
         tile_drop_preview: editor.tile_drop_preview_rect(),
         tile_drag_ghost: editor.tile_drag_ghost_tab(),
         palette: editor.palette_frame(),
