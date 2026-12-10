@@ -647,9 +647,11 @@ pub(super) fn handle(
                     editor.refresh_runtime_side_effects();
                     editor.handle_host_event(HostEvent::Status(format!("Renamed to '{}'", name.trim())));
                 }
-                Err(error) => editor.handle_host_event(HostEvent::Status(format!(
-                    "Could not rename: {error}"
-                ))),
+                Err(error) => {
+                    let message = format!("Could not rename: {error}");
+                    editor.show_toast(message.clone(), eseqlisp::ToastKind::Error);
+                    editor.handle_host_event(HostEvent::Status(message));
+                }
             }
         }
         "load-project" => {

@@ -801,15 +801,15 @@ fn run_transport(
             let record = transport_record_signal(app, ctx);
             app.song_transport_play(record).map(|mode| match mode {
                 sequencer::app::song_transport::SongTransportMode::SongPlayback => {
-                    Some("Song playback started".to_string())
-                }
-                sequencer::app::song_transport::SongTransportMode::ArrangementCapture => {
                     Some(match app.recording_kind {
                         Some(sequencer::app::song_transport::RecordingKind::Overdub) => {
                             "Recording into patterns started".to_string()
                         }
-                        _ => "Recording takes started".to_string(),
+                        _ => "Song playback started".to_string(),
                     })
+                }
+                sequencer::app::song_transport::SongTransportMode::ArrangementCapture => {
+                    Some("Arrangement capture started".to_string())
                 }
                 _ => None,
             })

@@ -562,7 +562,7 @@
 ;; Clip corner radius in CELLS (GarageBand-style rounded clips), so it scales
 ;; with the UI zoom like the lane heights above. 0 gives the square clips
 ;; every other timeline host draws.
-(def clip-corner-radius 0.142)
+(def clip-corner-radius 0.0142)
 ;; Requests one finer candidate from the timeline's zoom-adaptive grid. The
 ;; widget promotes crowded candidates to a readable aligned interval, and that
 ;; one resolved interval drives lines, labels, cursor placement, marquee, and
@@ -1970,7 +1970,7 @@
       ;; "No clip selected".
       :clear-selection
       (if (and (eseq.piano-roll/piano-roll-arrangement-mode?)
-            (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*")
+            (eseq.seq-panels/clip-editor-lower-visible?)
             (not (empty? (real-clip-ids i (or (get event :ids) '())))))
         ;; Retarget the editor, but the cursor still lands where the press
         ;; did: the body is where the transport start is placed.
@@ -4145,7 +4145,7 @@
     :corner-radius 16
     :padding 0.5
     :align :center
-    :drop-types (list "sample" "instrument" "instrument-preset" "sound")
+    :drop-types (list "sample" "audio-clip" "audio-region" "instrument" "instrument-preset" "sound")
     :drop-meta (dict :kind "new-sample-track")
     :on-drop |event| (eseq.sequencer/drop-new-track event)
     (label "Drop sounds here to add a track"

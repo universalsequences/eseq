@@ -241,6 +241,75 @@ impl Editor {
         any
     }
 
+    /// Queue a scroll-group reveal for `buffer_name` to run against its
+    /// freshly laid-out widget tree at the end of the next frame build (before
+    /// painting). Coalesces repeated requests for the same `(buffer, group)` so
+    /// the reveal always uses exact post-resize / post-bank-switch geometry.
+    pub fn scroll_group_reveal_keys(
+        &mut self,
+        buffer_name: String,
+        group: String,
+        keys: Vec<String>,
+    ) {
+        if buffer_name.is_empty() || group.is_empty() || keys.is_empty() {
+            return;
+        }
+        let key_set: std::collections::HashSet<String> = keys.into_iter().collect();
+        if let Some(existing) = self
+            .pending_scroll_group_reveals
+            .iter_mut()
+            .find(|(b, g, _)| *b == buffer_name && *g == group)
+        {
+            existing.2 = key_set;
+        } else {
+            self.pending_scroll_group_reveals
+                .push((buffer_name, group, key_set));
+        }
+        self.mark_needs_redraw();
+    }
+
+    /// Apply any deferred scroll-group reveal requests against the freshly built
+    /// layouts in `tiles`, before the backend paints the frame.
+    pub fn flush_pending_scroll_group_reveals(
+        &mut self,
+        tiles: &mut [crate::backend::TileFrame],
+    ) {
+        if self.pending_scroll_group_reveals.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_scroll_group_reveals);
+        for (buffer_name, group, keys) in pending {
+            let Some(tile) = tiles
+                .iter_mut()
+                .find(|t| t.frame.buffer_name == buffer_name)
+            else {
+                continue;
+            };
+            let Some(layout) = tile.frame.widget_layout.as_deref() else {
+                continue;
+            };
+            let h_viewport = self.tile_root.find_leaf(tile.tile_id).and_then(|leaf| {
+                let vw = if leaf.widget_viewport_width > 0.0 {
+                    leaf.widget_viewport_width
+                } else {
+                    tile.rect.width as f32
+                };
+                (vw > 0.0).then_some((leaf.widget_scroll_left, leaf.widget_scroll_left + vw))
+            });
+            let moved = crate::widget_render::scroll::scroll_group_to_reveal_layout_keys(
+                layout,
+                &group,
+                &keys,
+                h_viewport,
+            );
+            for id in moved {
+                if !tile.frame.dirty_widget_ids.contains(&id) {
+                    tile.frame.dirty_widget_ids.push(id);
+                }
+            }
+        }
+    }
+
     fn invalidate_preview_layouts_for(&mut self, key: &SurfaceKey, tiles: &[TileFrame]) {
         let mut active_dirty = false;
         let mut inactive_buf_indices: Vec<usize> = Vec::new();

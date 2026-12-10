@@ -748,8 +748,9 @@ fn mixer_progressive_hiding_internal_separator_and_three_pane_resize() {
     );
 
     // 3b. Continue the same drag UP far enough to collapse *sequencer* and then
-    //     shrink *mixer* down to a tiny clip sliver (~3.8 rows).
-    let sliver_y = seq_t.rect.row + 3.8;
+    //     shrink *mixer* down to a tiny clip sliver (~3.8 rows; +0.5 accounts
+    //     for half the 1-row divider gap below *mixer*).
+    let sliver_y = seq_t.rect.row + 4.3;
     pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (div_x, sliver_y));
     let tiny_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
     assert!(
@@ -953,4 +954,171 @@ fn default_startup_mixer_height_shows_all_strip_elements_including_sends() {
             assert_finite_nonzero_rect(label, "startup track label");
         }
     }
+}
+
+#[test]
+fn grouped_mixer_strips_never_overflow_headers_when_shrunk() {
+    let mut editor = full_grid_editor_for_scroll_tests();
+    editor.set_layout_aspect(2.0);
+    set_full_grid_track_count(&mut editor, 4, 16);
+    let mut group = rack_group_fixture(false);
+    group.rack = None;
+    group.members = vec![0, 1];
+    apply_group_bindings(&mut editor, group);
+
+    let set_mixer_height = |editor: &mut Editor, h: f32| {
+        editor
+            .runtime_mut()
+            .eval_str(&format!(
+                "(set-layout (list :rows :gap 0 \
+                   0.5 (list :buf \"*mixer*\" :hide-status true :borderless true :min-height {h:.2} :max-height {h:.2}) \
+                   0.5 (list :buf \"*fx*\" :hide-status true :borderless true)))"
+            ))
+            .unwrap();
+        editor.refresh_runtime_side_effects();
+    };
+
+    for clips in [true, false] {
+        for min_meter in [false, true] {
+            editor
+                .runtime_mut()
+                .eval_str(&format!(
+                    "(do (setopt eseq.seq-core-state/mixer-show-clip-grid {}) \
+                         (set! eseq.seq-core-state/mixer-project-meter-height {}))",
+                    if clips { "true" } else { "false" },
+                    if min_meter { "eseq.mixer/meter-section-min" } else { "nil" },
+                ))
+                .unwrap();
+            editor.refresh_runtime_side_effects();
+
+            let mut step = 0;
+            while step <= 35 {
+                let h = 12.0 - step as f32 * 0.25;
+                step += 1;
+                set_mixer_height(&mut editor, h);
+                let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 40);
+                let mix_tile = frame
+                    .tiles
+                    .iter()
+                    .find(|t| t.frame.buffer_name == "*mixer*")
+                    .expect("mixer tile");
+                let layout = mix_tile.frame.widget_layout.as_deref().expect("mixer layout");
+
+                let group_badge = find_layout_node_by_stable_key_suffix(layout, "/group-badge-7")
+                    .expect("group badge visible");
+                assert_finite_nonzero_rect(group_badge, "group badge");
+                assert!(
+                    group_badge.rect.row + group_badge.rect.height <= mix_tile.rect.height + 0.05,
+                    "group badge overflowed mixer tile at h={h:.2}, clips={clips}, min_meter={min_meter}: badge={:?}, tile_h={}",
+                    group_badge.rect,
+                    mix_tile.rect.height
+                );
+
+                for track_idx in [0usize, 1, 2] {
+                    let strip = find_layout_node_by_stable_key(
+                        layout,
+                        &format!("mixer-v2-track-{track_idx}"),
+                    )
+                    .unwrap_or_else(|| panic!("strip {track_idx} missing at h={h:.2}"));
+                    let label = find_layout_node_by_stable_key(
+                        layout,
+                        &format!("mixer-v2-strip-label-{track_idx}"),
+                    )
+                    .unwrap_or_else(|| panic!("label {track_idx} missing at h={h:.2}"));
+                    assert_finite_nonzero_rect(strip, "track strip frame");
+                    assert_finite_nonzero_rect(label, "track label");
+
+                    let strip_bottom = strip.rect.row + strip.rect.height;
+                    let label_bottom = label.rect.row + label.rect.height;
+                    assert!(
+                        label_bottom <= strip_bottom + 0.05,
+                        "track {track_idx} label overflowed its strip at h={h:.2}, clips={clips}, min_meter={min_meter}: label={:?}, strip={:?}",
+                        label.rect,
+                        strip.rect
+                    );
+                    assert!(
+                        label.rect.row >= strip.rect.row - 0.02,
+                        "track {track_idx} label above strip top at h={h:.2}: label={:?}, strip={:?}",
+                        label.rect,
+                        strip.rect
+                    );
+
+                    if let Some(meter) = find_layout_node_by_stable_key(
+                        layout,
+                        &format!("mixer-v2-track-meter-{track_idx}"),
+                    ) {
+                        assert!(
+                            meter.rect.row + meter.rect.height <= label.rect.row + 0.05,
+                            "track {track_idx} meter overlapped label at h={h:.2}, clips={clips}, min_meter={min_meter}: meter={:?}, label={:?}",
+                            meter.rect,
+                            label.rect
+                        );
+                    }
+                    if let Some(stop) = find_layout_node_by_stable_key(
+                        layout,
+                        &format!("mixer-v2-track-clip-stop-{track_idx}"),
+                    ) {
+                        assert!(
+                            stop.rect.row + stop.rect.height <= label.rect.row + 0.05,
+                            "track {track_idx} clip-stop overlapped label at h={h:.2}, clips={clips}, min_meter={min_meter}: stop={:?}, label={:?}",
+                            stop.rect,
+                            label.rect
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify early lockstep transition to the no-meters stage when groups exist:
+    // at h=7.4 both grouped and loose strips show meters; at h=6.4 (where grouped
+    // strips previously overflowed) both have switched cleanly to no-meters.
+    editor
+        .runtime_mut()
+        .eval_str(
+            "(do (setopt eseq.seq-core-state/mixer-show-clip-grid true) \
+                 (set! eseq.seq-core-state/mixer-project-meter-height nil))",
+        )
+        .unwrap();
+    editor.refresh_runtime_side_effects();
+
+    set_mixer_height(&mut editor, 7.4);
+    let tall_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 40);
+    let tall_layout = tall_frame
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .unwrap()
+        .frame
+        .widget_layout
+        .as_deref()
+        .unwrap();
+    assert!(
+        find_layout_node_by_stable_key(tall_layout, "mixer-v2-track-meter-0").is_some(),
+        "grouped track meter visible at h=7.4"
+    );
+    assert!(
+        find_layout_node_by_stable_key(tall_layout, "mixer-v2-track-meter-2").is_some(),
+        "loose track meter visible at h=7.4"
+    );
+
+    set_mixer_height(&mut editor, 6.4);
+    let short_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 40);
+    let short_layout = short_frame
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .unwrap()
+        .frame
+        .widget_layout
+        .as_deref()
+        .unwrap();
+    assert!(
+        find_layout_node_by_stable_key(short_layout, "mixer-v2-track-meter-0").is_none(),
+        "grouped track meter hides before overflowing at h=6.4"
+    );
+    assert!(
+        find_layout_node_by_stable_key(short_layout, "mixer-v2-track-meter-2").is_none(),
+        "loose track meter hides in lockstep with grouped tracks at h=6.4"
+    );
 }

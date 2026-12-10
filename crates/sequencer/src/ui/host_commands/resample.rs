@@ -154,8 +154,17 @@ fn store(payload: &Value) -> Result<(std::path::PathBuf, bool), String> {
     let paths = sequencer::app_paths::app_paths();
     let mut db = sequencer::sample_db::SampleDb::open(&paths.sample_db_path())
         .map_err(|error| format!("Could not open the sample library: {error}"))?;
-    let stored = sequencer::sample_import::import_pcm_sample(
-        samples, sample_rate, 2, &name, &tags, &paths.samples_dir(), &mut db,
+    let stored = sequencer::sample_import::import_derived_pcm_sample(
+        samples,
+        sample_rate,
+        2,
+        &name,
+        &tags,
+        sequencer::sample_db::RESAMPLE_METHOD,
+        None,
+        None,
+        &paths.samples_dir(),
+        &mut db,
     )?;
     Ok((stored.path, stored.inserted))
 }

@@ -777,6 +777,7 @@ mod tests {
         );
 
         // Record the clip launch from arrangement capture.
+        app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
         app.song_transport_play(true).expect("capture starts");
         assert_eq!(app.song_transport_mode, SongTransportMode::ArrangementCapture);
         app.apply_manual_pattern_launch(&crate::quantized_launch::PatternLaunchTarget::TrackPattern {
@@ -1545,12 +1546,9 @@ mod tests {
 
 impl App {
     /// Whether take recording is currently retargeting armed-track notes.
-    /// A Pattern recording rides the capture pass for its launches, but
-    /// overdubs notes rather than taking them.
     pub fn take_recording_active(&self) -> bool {
         self.take_recording.is_some()
             && self.song_transport_mode == SongTransportMode::ArrangementCapture
-            && self.recording_kind != Some(super::song_transport::RecordingKind::Overdub)
     }
 
     /// Capture a rack macro without editing the source pattern or sound.

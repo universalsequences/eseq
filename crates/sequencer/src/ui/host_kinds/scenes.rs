@@ -2,9 +2,9 @@
 
 use super::*;
 
-/// A fresh session's launch quantization: 1/16, the same grid as
-/// `RecordQuantize::DEFAULT`, since the titlebar picker sets both.
-const DEFAULT_SCENE_LAUNCH_QUANTIZE: LaunchQuantize = LaunchQuantize::Sixteenth;
+/// A fresh session's launch quantization: one bar (record quantize is set
+/// separately).
+const DEFAULT_SCENE_LAUNCH_QUANTIZE: LaunchQuantize = LaunchQuantize::Bar;
 
 impl HostKinds {
     /// Scenes, banks, their fields, and the transport's scene fields.

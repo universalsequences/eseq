@@ -1152,6 +1152,73 @@ impl SequencerState {
         Some(id)
     }
 
+    /// Move pattern `pattern_id` of `track` to visual clip slot `target_slot`
+    /// (`None`: unplaced), swapping with any pattern currently there. Never
+    /// alters scene cell assignments or playback.
+    pub fn move_track_pattern_slot(
+        &self,
+        track: usize,
+        pattern_id: PatternId,
+        target_slot: Option<usize>,
+    ) -> bool {
+        self.pattern
+            .scenes
+            .lock()
+            .unwrap()
+            .move_track_pattern_slot(track, pattern_id, target_slot)
+    }
+
+    /// Rename pattern `pattern_id` of `track` (empty clears custom name).
+    pub fn rename_track_pattern(
+        &self,
+        track: usize,
+        pattern_id: PatternId,
+        name: String,
+    ) -> bool {
+        self.pattern
+            .scenes
+            .lock()
+            .unwrap()
+            .rename_track_pattern(track, pattern_id, name)
+    }
+
+    /// Duplicate pattern `source_id` of `track` into the next clip slot below
+    /// it, shifting clips below down by one without changing any scene cell or
+    /// the live playing clip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn duplicate_track_pattern_to_next_slot(
+        &self,
+        track: usize,
+        source_id: PatternId,
+        num_tracks: usize,
+        buffer_ids: &[i32],
+        sample_rates: &[u32],
+        names: &[String],
+        instrument_types: &[InstrumentType],
+    ) -> Option<PatternId> {
+        if track >= num_tracks {
+            return None;
+        }
+        let current_snapshot = self.capture_current_pattern_snapshot(
+            num_tracks,
+            buffer_ids,
+            sample_rates,
+            names,
+            instrument_types,
+        );
+        let save_masks = self.masked_save_masks();
+        let mut scenes = self.pattern.scenes.lock().unwrap();
+        let current_scene = self.current_scene_index();
+        scenes.save_scene_snapshot_masked(
+            current_scene,
+            current_snapshot,
+            save_masks.0,
+            save_masks.1,
+            save_masks.2,
+        );
+        scenes.duplicate_track_pattern_to_next_slot(track, source_id)
+    }
+
     pub fn delete_track_pattern(
         &self,
         track: usize,

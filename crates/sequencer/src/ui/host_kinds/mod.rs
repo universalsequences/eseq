@@ -961,6 +961,8 @@ pub(crate) mod f {
     pub(crate) const CELL_QUEUED: FieldKey = (CELL, "queued");
     pub(crate) const CELL_SELECTED: FieldKey = (CELL, "selected");
     pub(crate) const CELL_BANKS: FieldKey = (CELL, "banks");
+    pub(crate) const CELL_SLOT: FieldKey = (CELL, "slot");
+    pub(crate) const CELL_NAME: FieldKey = (CELL, "name");
 
     pub(crate) const SCENE_SPAN_INDEX: FieldKey = (SCENE_SPAN, "index");
     pub(crate) const SCENE_SPAN_SCENE: FieldKey = (SCENE_SPAN, "scene");
@@ -1372,7 +1374,7 @@ pub(crate) mod f {
     pub(crate) const TRANSPORT_METRONOME: FieldKey = (TRANSPORT, "metronome");
     pub(crate) const TRANSPORT_ROLL_MODE: FieldKey = (TRANSPORT, "roll-mode");
     pub(crate) const TRANSPORT_RECORD_QUANTIZE: FieldKey = (TRANSPORT, "record-quantize");
-    /// Where armed notes record: "pattern" or "take" (unified-transport spec 5).
+    /// What recording targets: "pattern" (overdub only) or "take" (arrangement capture + takes) (unified-transport spec 5).
     pub(crate) const TRANSPORT_RECORD_TARGET: FieldKey = (TRANSPORT, "record-target");
     pub(crate) const TRANSPORT_ROLL_RATE: FieldKey = (TRANSPORT, "roll-rate");
     pub(crate) const TRANSPORT_SEQUENCE_ROLLING: FieldKey = (TRANSPORT, "sequence-rolling");
@@ -1405,6 +1407,7 @@ pub(crate) mod f {
     /// What an audio track can record from: `{:label :device :left :right}`
     /// per device channel and channel pair.
     pub(crate) const PROJECT_AUDIO_INPUT_OPTIONS: FieldKey = (PROJECT, "audio-input-options");
+    pub(crate) const PROJECT_MAX_CLIP_SLOT: FieldKey = (PROJECT, "max-clip-slot");
     pub(crate) const PROJECT_SCENES: FieldKey = (PROJECT, "scenes");
     pub(crate) const PROJECT_BANKS: FieldKey = (PROJECT, "banks");
     pub(crate) const PROJECT_BUSES: FieldKey = (PROJECT, "buses");
@@ -1611,6 +1614,8 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::CELL_QUEUED, ":bool", Live),
     (f::CELL_SELECTED, ":bool", Live),
     (f::CELL_BANKS, "(list-of bank)", Model),
+    (f::CELL_SLOT, ":any", Model),
+    (f::CELL_NAME, ":string", Model),
     (f::SCENE_SPAN_INDEX, ":int", Model),
     (f::SCENE_SPAN_SCENE, "scene", Model),
     (f::SCENE_SPAN_START, ":number", Model),
@@ -2076,6 +2081,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::PROJECT_TRACKS, "(list-of track)", Model),
     (f::PROJECT_ORDERED_TRACKS, "(list-of track)", Model),
     (f::PROJECT_AUDIO_INPUT_OPTIONS, "(list-of :any)", Model),
+    (f::PROJECT_MAX_CLIP_SLOT, ":int", Model),
     (f::PROJECT_SCENES, "(list-of scene)", Model),
     (f::PROJECT_BANKS, "(list-of bank)", Model),
     (f::PROJECT_BUSES, "(list-of bus)", Model),

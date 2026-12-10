@@ -17,6 +17,7 @@ use std::path::PathBuf;
 pub(super) const COMMANDS: &[&str] = &[
     "sample-region-open", "sample-region-close", "sample-region-commit",
     "sample-pack-new", "sample-pack-add", "sample-pack-remove",
+    "sample-promote-to-library",
 ];
 
 struct Draft {
@@ -173,6 +174,21 @@ fn edit_pack(payload: &Value, add: bool) -> Result<String, String> {
     }
 }
 
+fn promote_to_library(payload: &Value) -> Result<String, String> {
+    let hash = payload_hash(payload)?;
+    let paths = sequencer::app_paths::app_paths();
+    let mut db = sequencer::sample_db::SampleDb::open(&paths.sample_db_path())
+        .map_err(|error| format!("Could not open the sample library: {error}"))?;
+    let promoted = db
+        .promote_to_library(&hash)
+        .map_err(|error| format!("Could not move sample to Library: {error}"))?;
+    Ok(if promoted {
+        "Moved sample to Library".to_string()
+    } else {
+        "Sample is already in Library".to_string()
+    })
+}
+
 fn open_new_pack(editor: &mut Editor, payload: &Value) -> Result<(), String> {
     let path = extract_string_from_payload(payload, "path").ok_or("Choose a sample")?;
     activate_modal_tile(editor);
@@ -220,6 +236,10 @@ fn run(name: &str, payload: Value, app: &mut app::App, editor: &mut Editor) {
                 let _ = refresh_sample_browser_buffer(editor);
                 editor.show_transient_message(message);
             }),
+        "sample-promote-to-library" => promote_to_library(&payload).map(|message| {
+            let _ = refresh_sample_browser_buffer(editor);
+            editor.show_transient_message(message);
+        }),
         _ => Ok(()),
     };
     if let Err(error) = result {

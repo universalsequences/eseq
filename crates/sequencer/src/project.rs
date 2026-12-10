@@ -486,6 +486,18 @@ pub struct ProjectSoundMetadata {
     pub author: String,
 }
 
+/// Visual clip-slot row and optional custom name for a MIDI/pattern clip in a
+/// scene cell (only written when moved off its scene row or renamed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectPatternClipMeta {
+    pub track: usize,
+    pub scene: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<usize>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
 #[derive(Clone, Serialize)]
 pub struct ProjectFile {
     pub version: u32,
@@ -570,6 +582,10 @@ pub struct ProjectFile {
     /// in files below v23, which have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_clips: Vec<crate::sequencer::ProjectAudioClip>,
+    /// Visual clip-slot rows and custom names for pattern clips (omitted when
+    /// every clip sits in its scene row with no custom name).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pattern_clip_meta: Vec<ProjectPatternClipMeta>,
     /// Per scene, the rack clip pointers of `ProjectScene::rack_clips`
     /// (rack-clips spec 3): `(group id, clip id)`. Outer index = scene; a rack
     /// with no entry is silent in that scene. Absent in files below v13, whose
@@ -805,6 +821,8 @@ struct ProjectFileWire {
     #[serde(default)]
     audio_clips: Vec<crate::sequencer::ProjectAudioClip>,
     #[serde(default)]
+    pattern_clip_meta: Vec<ProjectPatternClipMeta>,
+    #[serde(default)]
     scene_rack_clips: Vec<Vec<(u64, RackClipId)>>,
     #[serde(default)]
     scene_slot_enable: Vec<Vec<(usize, Vec<u64>)>>,
@@ -892,6 +910,7 @@ impl<'de> Deserialize<'de> for ProjectFile {
             track_order: wire.track_order,
             audio_inputs: wire.audio_inputs,
             audio_clips: wire.audio_clips,
+            pattern_clip_meta: wire.pattern_clip_meta,
             scene_rack_clips: wire.scene_rack_clips,
             scene_slot_enable: wire.scene_slot_enable,
             scene_parked_kits: wire.scene_parked_kits,
@@ -4291,6 +4310,30 @@ pub fn save_kit_preset(name: &str, kit: &ProjectKitPreset) -> std::io::Result<Pa
     Ok(path)
 }
 
+/// Whether `a` and `b` name the same filesystem entry (handles symlinks and
+/// case-insensitive filesystems such as macOS APFS where `Bass.sound` and
+/// `bass.sound` resolve to the same inode).
+fn same_filesystem_entry(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(meta_a), Ok(meta_b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(canon_a), Ok(canon_b)) => canon_a == canon_b,
+            _ => false,
+        }
+    }
+}
+
 /// Renames a saved Sound or kit of the user's own: its file and the name
 /// inside it. Factory files, and a name another file already has, are
 /// refused. Returns the new path.
@@ -4302,7 +4345,9 @@ pub fn rename_user_preset(path: &Path, name: &str) -> std::io::Result<PathBuf> {
     }
     let paths = crate::app_paths::app_paths();
     let parent = path.parent().unwrap_or(Path::new(""));
-    if parent != paths.sounds_dir() && parent != paths.user_kits_dir() {
+    if !same_filesystem_entry(parent, &paths.sounds_dir())
+        && !same_filesystem_entry(parent, &paths.user_kits_dir())
+    {
         return refuse(
             std::io::ErrorKind::PermissionDenied,
             "Factory Sounds and kits cannot be renamed".to_string(),
@@ -4313,11 +4358,26 @@ pub fn rename_user_preset(path: &Path, name: &str) -> std::io::Result<PathBuf> {
 
 /// [`rename_user_preset`] without the check that the file is the user's.
 fn rename_preset_file(path: &Path, name: &str) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let refuse = |kind, message: String| Err(std::io::Error::new(kind, message));
+    let name = name.trim();
+    if name.is_empty() {
+        return refuse(std::io::ErrorKind::InvalidInput, "A name is needed".to_string());
+    }
+    let stem = sanitize_project_name(name);
+    if stem.is_empty() {
+        return refuse(
+            std::io::ErrorKind::InvalidInput,
+            "Name must contain a letter or number".to_string(),
+        );
+    }
     let parent = path.parent().unwrap_or(Path::new(""));
     let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or("sound");
-    let target = parent.join(format!("{}.{extension}", sanitize_project_name(name)));
-    if target != path && target.exists() {
+    let target = parent.join(format!("{stem}.{extension}"));
+    let same_file = same_filesystem_entry(path, &target);
+    if !same_file && target.exists() {
         return refuse(std::io::ErrorKind::AlreadyExists, format!("'{name}' already exists"));
     }
     let mut json: serde_json::Value = read_kit_json(path)?;
@@ -4329,9 +4389,22 @@ fn rename_preset_file(path: &Path, name: &str) -> std::io::Result<PathBuf> {
             return refuse(std::io::ErrorKind::InvalidData, format!("{} has no metadata", path.display()));
         }
     }
-    std::fs::write(&target, json.to_string())?;
-    if target != path {
-        std::fs::remove_file(path)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{stem}.rename-{}-{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, json.to_string())?;
+    let commit = if target == path {
+        std::fs::rename(&tmp, path)
+    } else if same_file {
+        // Case-only rename on a case-insensitive filesystem (e.g. macOS APFS):
+        // atomically swap the file's contents first, then rename the directory
+        // entry to the new casing without unlinking the shared inode.
+        std::fs::rename(&tmp, path).and_then(|()| std::fs::rename(path, &target))
+    } else {
+        std::fs::rename(&tmp, &target).and_then(|()| std::fs::remove_file(path))
+    };
+    if let Err(error) = commit {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
     }
     Ok(target)
 }
@@ -5251,6 +5324,38 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&new).unwrap()).unwrap();
         assert_eq!(json["metadata"]["name"], "Sub Bass");
         assert_eq!(json["metadata"]["tags"][0], "x", "the rest of the file is kept");
+
+        // Case-only rename (e.g. "Sub Bass" -> "SUB BASS") must succeed even on
+        // case-insensitive filesystems (macOS APFS), updating both metadata.name
+        // and the directory entry's casing without unlinking the file.
+        let recased = rename_preset_file(&new, "SUB BASS").unwrap();
+        assert_eq!(recased, dir.path().join("SUB-BASS.sound"));
+        assert!(recased.exists(), "case-only rename must keep the file on disk");
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.iter().any(|name| name == "SUB-BASS.sound"),
+            "directory entry should reflect new casing, got {entries:?}"
+        );
+        let recased_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&recased).unwrap()).unwrap();
+        assert_eq!(recased_json["metadata"]["name"], "SUB BASS");
+        assert_eq!(recased_json["metadata"]["tags"][0], "x");
+
+        // Punctuation-only rename (same sanitized stem) updates metadata.name in place.
+        let same_stem = rename_preset_file(&recased, "SUB-BASS").unwrap();
+        assert_eq!(same_stem, recased);
+        let same_stem_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&same_stem).unwrap()).unwrap();
+        assert_eq!(same_stem_json["metadata"]["name"], "SUB-BASS");
+
+        // A name that sanitizes to an empty stem is refused without touching the file.
+        let bad = rename_preset_file(&same_stem, "!!!").unwrap_err();
+        assert_eq!(bad.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(same_stem.exists());
     }
 
     #[test]
@@ -5888,6 +5993,7 @@ mod tests {
             track_order: Vec::new(),
             audio_inputs: Vec::new(),
             audio_clips: Vec::new(),
+            pattern_clip_meta: Vec::new(),
         }
     }
 

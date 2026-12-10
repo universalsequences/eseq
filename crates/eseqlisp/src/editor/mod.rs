@@ -873,6 +873,9 @@ pub struct Editor {
     /// (buffer name, stable-key substring, layouts left) from `reveal-widget`;
     /// applied when that buffer's tile next gets a layout that carries the key.
     pending_widget_reveal: Option<(String, String, u8)>,
+    /// Deferred `(buffer, scroll-group, target keys)` reveals waiting for the
+    /// target buffer's next fresh layout pass (e.g. after a bank switch or clone).
+    pending_scroll_group_reveals: Vec<(String, String, HashSet<String>)>,
     text_zoom: f32,
     ui_zoom: f32,
     text_cell_width_scale: f32,
@@ -1104,6 +1107,7 @@ impl Editor {
             last_slider_drag_widget_id: None,
             pending_inline_writeback: None,
             pending_widget_reveal: None,
+            pending_scroll_group_reveals: Vec::new(),
             text_zoom: DEFAULT_TEXT_ZOOM,
             ui_zoom: DEFAULT_UI_ZOOM,
             text_cell_width_scale: DEFAULT_TEXT_ZOOM,
@@ -10586,16 +10590,34 @@ impl Editor {
                     .iter()
                     .map(|root_id| paths_by_root.get(root_id).map(|path| path.as_slice()))
                     .collect();
-                if let Some(batched_paths) = batched_paths
-                    && crate::layout::reuse_layout_node_for_subtree_paths_in_place(
+                if let Some(batched_paths) = batched_paths {
+                    if crate::layout::reuse_layout_node_for_subtree_paths_in_place(
                         existing,
                         tree,
                         &batched_paths,
                         &mut dirty_widget_ids,
                     )
                     .is_ok()
-                {
-                    batched_applied = true;
+                    {
+                        batched_applied = true;
+                    } else if batched_paths.len() > 1 {
+                        dirty_widget_ids.clear();
+                        if let Ok(updated) =
+                            self.runtime.relayout_subtree_paths_for_tree_with_viewport(
+                                existing.as_ref(),
+                                tree,
+                                &batched_paths,
+                                Some((cols, rows)),
+                                frame_viewport,
+                                content_scroll,
+                                &mut dirty_widget_ids,
+                            )
+                        {
+                            *existing = std::sync::Arc::new(updated);
+                            reuse_mode = "targeted-relayout";
+                            batched_applied = true;
+                        }
+                    }
                 }
                 if !batched_applied {
                     dirty_widget_ids.clear();
@@ -11901,6 +11923,9 @@ impl Editor {
                 }
                 crate::runtime::TileOp::SetTileScroll { buffer, left, top } => {
                     self.set_tile_scroll_by_buffer_name(&buffer, left, top);
+                }
+                crate::runtime::TileOp::ScrollGroupRevealKeys { buffer, group, keys } => {
+                    self.scroll_group_reveal_keys(buffer, group, keys);
                 }
                 crate::runtime::TileOp::SetWindowBuffer(name) => {
                     if let Some(idx) = self.buffers.iter().position(|b| b.name == name) {

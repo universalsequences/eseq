@@ -8,11 +8,16 @@
 //! material already "on tape" exactly like the hardware's motor swoop.
 //!
 //! Inside the feedback loop: germanium-ish preamp clip on the input, a record
-//! stage at 2× oversampling (HF pre-emphasis → tanh with bias asymmetry →
-//! de-emphasis) so highs saturate first and self-oscillation blooms dark, a
-//! playback loss lowpass + head-bump shelf, and bass/treble tone shelves.
-//! Wow/flutter (flutter deepens with loop energy — motor strain), a periodic
-//! tape-splice gain dip + thump, hiss and head crosstalk scale with "age".
+//! stage at 2× oversampling (HF pre-emphasis → monotonic biased-tanh magnetic
+//! saturation → exact-inverse de-emphasis) so highs saturate first and
+//! self-oscillation blooms dark without linear passband ripple, a post-record
+//! sub-sonic DC blocker, speed-tracking playback HF loss, and magnetic/coupling
+//! highpass rolloffs so feedback lives in the warm midrange instead of booming
+//! in the sub-bass. Head bump and Baxandall-style bass/treble shelves sit
+//! post-feedback on the echo output (matching the RE-201 topology) so tone
+//! sculpting never destabilizes feedback. Wow/flutter (flutter deepens with
+//! loop energy — motor strain), a periodic tape-splice gain dip + thump, hiss
+//! and head crosstalk scale with "age".
 //!
 //! The RE-201 spring voice retains its fitted stretched-allpass tanks, with
 //! rate reduction when their bandwidth permits it. The independent Grampian
@@ -178,7 +183,12 @@ const STATE_TAPE_OFFSET: usize = STATE_GRAMPIAN + grampian::STATE_LEN;
 /// Frames the input has been silent and the tape, heads and springs below
 /// -120 dB (`effects::tail_sleep`). Runtime only, never a param.
 const STATE_QUIET_FRAMES: usize = STATE_TAPE_OFFSET + TAPE_BUF_LEN;
-const STATE_END: usize = STATE_QUIET_FRAMES + 1;
+// In-loop magnetic playback & feedback-coupling highpass states (appended
+// after runtime tail-sleep state so all param slot indices stay stable).
+const STATE_PLAY_HP: usize = STATE_QUIET_FRAMES + 1;
+const STATE_SIDE_PLAY_HP: usize = STATE_PLAY_HP + 1;
+const STATE_FB_HP: usize = STATE_SIDE_PLAY_HP + 1;
+const STATE_END: usize = STATE_FB_HP + 1;
 
 pub const SPACE_ECHO_STATE_SIZE: usize = STATE_END;
 
@@ -283,20 +293,26 @@ fn target_speed(sync: f32, head_mask: u8, knob: f32, div: f32, offset: f32, bpm:
     }
 }
 
-// INTENSITY knob → loop gain. Most of the throw stays below unity (long but
-// decaying repeat trails); the loop only crosses into self-oscillation near
-// the top (~0.9 knob) and peaks at a gentle 1.08, so runaway builds over
-// seconds and hovers in the saturator's soft region instead of slamming
-// straight into distortion.
+// INTENSITY knob → loop gain. C¹-smooth taper: 0..0.75 gives clean decaying
+// repeats, 0.75..0.93 sweeps into long floating dub trails (still decaying
+// cleanly across single- and multi-head modes), and 0.93..1.00 crosses smoothly
+// into warm saturated self-oscillation up to 1.26 so even wow/flutter-smeared
+// 3-head modes bloom effortlessly at full intensity.
 #[inline]
 fn intensity_gain(knob: f32) -> f32 {
     let k = knob.clamp(0.0, 1.0);
     if k < 0.75 {
-        k / 0.75 * 0.72
+        k / 0.75 * 0.60
     } else {
-        0.72 + (k - 0.75) / 0.25 * 0.36
+        let t = (k - 0.75) / 0.25;
+        0.60 + 0.20 * t + 0.46 * t * t
     }
 }
+
+// Magnetic tape saturation parameters: monotonic, bounded biased tanh with
+// exact zero-DC at silence and unity small-signal gain.
+const TAPE_DRIVE: f32 = 1.35;
+const TAPE_BIAS: f32 = 0.08;
 
 // Germanium-flavoured preamp: soft asymmetric clip with a mild even-harmonic
 // term. The DC introduced by the asymmetry is blocked downstream.
@@ -345,6 +361,24 @@ fn lowpass_coeffs(freq: f32, sr: f32) -> BiquadCoeffs {
 #[inline]
 fn one_pole_coef(freq: f32, sr: f32) -> f32 {
     1.0 - (-std::f32::consts::TAU * freq / super::safe_sample_rate(sr)).exp()
+}
+
+// Zavalishin TPT (bilinear) 1-pole highpass: exact zero at DC, exact -3 dB at
+// `freq`, exact unity gain at high frequencies (never overshoots 1.0).
+#[inline]
+fn tpt_one_pole_k(freq: f32, sr: f32) -> f32 {
+    let sr = super::safe_sample_rate(sr);
+    let f = super::nyquist_clamp(freq, sr, 5.0, 0.45);
+    let g = (std::f32::consts::PI * f / sr).tan();
+    g / (1.0 + g)
+}
+
+#[inline]
+fn tpt_highpass(x: f32, k: f32, state: &mut f32) -> f32 {
+    let v = (x - *state) * k;
+    let lp = v + *state;
+    *state = lp + v;
+    x - lp
 }
 
 // 4-point Hermite read — the read heads glide continuously, so linear
@@ -528,20 +562,30 @@ unsafe extern "C" fn space_echo_process(
     };
     let mut internal_peak = 0.0f32;
 
-    // Per-block coefficients. The loss cutoff tracks tape speed: slower tape
-    // loses more highs, so cranking REPEAT RATE down also darkens the repeats.
+    // Per-block coefficients. The loss cutoff tracks tape speed within the
+    // physical motor range: slower tape loses more highs, while long tempo-sync
+    // divisions keep the slow-motor voicing instead of collapsing into mud.
     let mut smooth_speed = (*s.add(STATE_SMOOTH_SPEED)).max(f32::MIN_POSITIVE);
     if sync <= 0.5 {
         smooth_speed = smooth_speed.clamp(MIN_SPEED, MAX_SPEED);
     }
     let base_target_speed = target_speed(sync, head_mask, rate_knob, sync_div, sync_offset, bpm);
-    let loss_lp = lowpass_coeffs(6500.0 * smooth_speed.powf(0.7), sr);
+    let tone_speed = smooth_speed.clamp(MIN_SPEED, MAX_SPEED);
+    let loss_lp = lowpass_coeffs(5200.0 * tone_speed.powf(0.7), sr);
+    let play_hp_k = tpt_one_pole_k(65.0, sr);
+    let fb_hp_k = tpt_one_pole_k(135.0, sr);
     let fs_os = sr * 2.0;
     let os_lp = lowpass_coeffs(sr * 0.45, fs_os);
-    // First-order shelves built from one-pole lowpasses.
-    let emph_coef = one_pole_coef(3000.0, fs_os);
-    let bump_coef = one_pole_coef(70.0, sr);
-    let bump_sub_coef = one_pole_coef(25.0, sr);
+    // Record pre-emphasis (+6 dB above 2.8 kHz) and its exact discrete-time
+    // inverse de-emphasis so small-signal loop response has zero passband peak.
+    let emph_coef = one_pole_coef(2800.0, fs_os);
+    let emph_inv_denom = 1.0 / (2.0 - emph_coef);
+    let tape_bias_tanh = TAPE_BIAS.tanh();
+    let tape_sat_norm = 1.0 / (TAPE_DRIVE * (1.0 - tape_bias_tanh * tape_bias_tanh));
+    // Post-feedback output head-bump (~78 Hz shoulder on the 65 Hz playback
+    // rolloff) and Baxandall-style bass/treble shelves.
+    let bump_coef = one_pole_coef(110.0, sr);
+    let bump_sub_coef = one_pole_coef(55.0, sr);
     let bump_gain = db_to_amp(2.0) - 1.0;
     let bass_coef = one_pole_coef(250.0, sr);
     let bass_gain = db_to_amp(bass * 8.0) - 1.0;
@@ -570,7 +614,8 @@ unsafe extern "C" fn space_echo_process(
     let hiss_gain = age * age * 0.015;
     let hiss_coef = one_pole_coef(9000.0, sr);
     let crosstalk = 0.01 * (0.3 + 0.7 * age);
-    let dc_r = (-std::f32::consts::TAU * 10.0 / sr).exp();
+    let preamp_dc_r = (-std::f32::consts::TAU * 10.0 / sr).exp();
+    let loop_dc_r = (-std::f32::consts::TAU * 25.0 / sr).exp();
 
     // Spring coefficients (per-block: a handful of transcendentals). The
     // tension knob is smoothed across blocks so coefficient steps stay small.
@@ -657,6 +702,8 @@ unsafe extern "C" fn space_echo_process(
     let mut os_down_z2 = *s.add(STATE_OS_DOWN_Z2);
     let mut loss_z1 = *s.add(STATE_LOSS_Z1);
     let mut loss_z2 = *s.add(STATE_LOSS_Z2);
+    let mut play_hp = *s.add(STATE_PLAY_HP);
+    let mut fb_hp = *s.add(STATE_FB_HP);
     let mut bump_lp = *s.add(STATE_BUMP_LP);
     let mut bump_sub_lp = *s.add(STATE_BUMP_SUB_LP);
     let mut bass_lp = *s.add(STATE_BASS_LP);
@@ -666,6 +713,7 @@ unsafe extern "C" fn space_echo_process(
     let mut loop_dc_y1 = *s.add(STATE_LOOP_DC_Y1);
     let mut side_loss_z1 = *s.add(STATE_SIDE_LOSS_Z1);
     let mut side_loss_z2 = *s.add(STATE_SIDE_LOSS_Z2);
+    let mut side_play_hp = *s.add(STATE_SIDE_PLAY_HP);
     let mut side_bump_lp = *s.add(STATE_SIDE_BUMP_LP);
     let mut side_bump_sub_lp = *s.add(STATE_SIDE_BUMP_SUB_LP);
     let mut side_bass_lp = *s.add(STATE_SIDE_BASS_LP);
@@ -699,7 +747,15 @@ unsafe extern "C" fn space_echo_process(
         std::slice::from_raw_parts_mut(s.add(STATE_GRAMPIAN), grampian::STATE_LEN);
 
     let target_intensity = intensity_gain(intensity_knob);
-    let fb_norm = 1.0 / (head_mask.count_ones().max(1)) as f32;
+    let active_heads = head_mask.count_ones().max(1) as f32;
+    // Compromise between coherent 1/N and incoherent 1/sqrt(N) normalization:
+    // multi-head modes still decay cleanly below self-oscillation (even with
+    // zero wow/flutter) yet sustain smoothly into lush self-oscillation at max
+    // intensity when wow/flutter decorrelates the heads.
+    let fb_norm = 1.0 / active_heads.powf(0.72);
+    // Equal-power output scaling keeps perceived loudness consistent when
+    // switching between 1-, 2-, and 3-head modes.
+    let out_norm = 1.0 / active_heads.sqrt();
 
     // Stereo pan per head, scaled by the width knob: a single active head
     // stays centered (like the hardware), a pair splits L/R so the repeats
@@ -736,7 +792,7 @@ unsafe extern "C" fn space_echo_process(
         smooth_treble += param_smooth * (treble_gain - smooth_treble);
         smooth_dry += param_smooth * (dry_level - smooth_dry);
         smooth_width += param_smooth * (width - smooth_width);
-        let loop_gain = (smooth_intensity + intensity_mod.clamp(-1.0, 1.0) * 1.15).clamp(0.0, 1.15);
+        let loop_gain = (smooth_intensity + intensity_mod.clamp(-1.0, 1.0) * 1.15).clamp(0.0, 1.32);
 
         // Rate modulation goes through the same motor smoother, so modulating
         // it produces tape-style pitch warble rather than zipper noise.
@@ -766,7 +822,7 @@ unsafe extern "C" fn space_echo_process(
         let pre = preamp_clip(mono);
         // DC block (the asymmetric clip rides on a small offset).
         let pre = {
-            let y = pre - preamp_dc_x1 + dc_r * preamp_dc_y1;
+            let y = pre - preamp_dc_x1 + preamp_dc_r * preamp_dc_y1;
             preamp_dc_x1 = pre;
             preamp_dc_y1 = y;
             y
@@ -786,23 +842,24 @@ unsafe extern "C" fn space_echo_process(
         let loop_in = pre + loop_gain * fb_prev + hiss_lp * hiss_gain + thump;
 
         // ── Record stage at 2× oversampling ──
-        // Pre-emphasis (+6 dB above 3 kHz) → tanh with even-order asymmetry →
-        // de-emphasis. HF saturates first, so runaway feedback blooms dark.
+        // Pre-emphasis (+6 dB above 2.8 kHz) → monotonic biased-tanh magnetic
+        // saturation → exact-inverse de-emphasis. HF saturates first so
+        // runaway feedback blooms dark with zero small-signal passband peak.
         let mut rec = 0.0;
         for k_os in 0..2 {
             let stuffed = if k_os == 0 { loop_in * 2.0 } else { 0.0 };
             let up = biquad_sample(stuffed, os_lp, &mut os_up_z1, &mut os_up_z2);
             pre_emph_lp += emph_coef * (up - pre_emph_lp);
-            let emphasized = up + 1.0 * (up - pre_emph_lp); // +6 dB high shelf
-            let shaped = emphasized + 0.10 * emphasized * emphasized;
-            let saturated = (shaped * 1.1).tanh() / 1.1;
-            de_emph_lp += emph_coef * (saturated - de_emph_lp);
-            let deemphasized = saturated - 0.5 * (saturated - de_emph_lp); // -6 dB shelf
+            let emphasized = up + (up - pre_emph_lp);
+            let saturated =
+                ((emphasized * TAPE_DRIVE + TAPE_BIAS).tanh() - tape_bias_tanh) * tape_sat_norm;
+            let deemphasized = (saturated + (1.0 - emph_coef) * de_emph_lp) * emph_inv_denom;
+            de_emph_lp += emph_coef * (deemphasized - de_emph_lp);
             rec = biquad_sample(deemphasized, os_lp, &mut os_down_z1, &mut os_down_z2);
         }
-        // In-loop DC block keeps the asymmetric term from accumulating.
+        // In-loop DC & sub-sonic block keeps bias-asymmetry residue off tape.
         let rec = {
-            let y = rec - loop_dc_x1 + dc_r * loop_dc_y1;
+            let y = rec - loop_dc_x1 + loop_dc_r * loop_dc_y1;
             loop_dc_x1 = rec;
             loop_dc_y1 = y;
             y
@@ -861,41 +918,47 @@ unsafe extern "C" fn space_echo_process(
             }
         }
 
-        // ── Playback EQ + tone (inside the loop: repeats darken cumulatively) ──
+        // ── Playback loss (inside the loop: repeats band-limit cumulatively) ──
         let after_loss = biquad_sample(echo_sum, loss_lp, &mut loss_z1, &mut loss_z2);
-        bump_lp += bump_coef * (after_loss - bump_lp);
+        let after_play_hp = tpt_highpass(after_loss, play_hp_k, &mut play_hp);
+
+        // Feedback tap sits BEFORE head-bump and Bass/Treble tone shelves
+        // (matching the RE-201 topology) and passes through a feedback coupling
+        // HPF so sub-bass clears across repeats while mids bloom cleanly.
+        // Normalize by head count so multi-head modes regenerate at the same
+        // rate as a single head.
+        fb_prev = tpt_highpass(after_play_hp * fb_norm, fb_hp_k, &mut fb_hp);
+
+        // ── Output head-bump + Bass/Treble tone stack (post-feedback) ──
+        bump_lp += bump_coef * (after_play_hp - bump_lp);
         bump_sub_lp += bump_sub_coef * (bump_lp - bump_sub_lp);
-        let after_bump = after_loss + bump_gain * (bump_lp - bump_sub_lp);
+        let after_bump = after_play_hp + bump_gain * (bump_lp - bump_sub_lp);
         bass_lp += bass_coef * (after_bump - bass_lp);
         let after_bass = after_bump + smooth_bass * bass_lp;
         treble_lp += treble_coef * (after_bass - treble_lp);
         let echo = after_bass + smooth_treble * (after_bass - treble_lp);
-        // Normalize the feedback tap by head count: the output keeps the full
-        // multi-head sum, but the loop sees unity total gain, so 1+2 modes
-        // regenerate at the same rate as a single head instead of 2× hotter.
-        fb_prev = echo * fb_norm;
 
-        // Stereo width: the panned-head difference signal runs through a copy
-        // of the playback EQ so both channels keep the in-loop tone; the
-        // feedback tap above stays mono, so width never changes the
-        // regeneration behavior.
+        // Stereo width: the panned-head difference signal runs through the same
+        // playback and output EQ so L/R stay tonally matched; the feedback tap
+        // above stays mono, so width never changes regeneration behavior.
         let side_in = smooth_width
             * (head_pan[0] * heads[0] + head_pan[1] * heads[1] + head_pan[2] * heads[2]);
         let side_loss = biquad_sample(side_in, loss_lp, &mut side_loss_z1, &mut side_loss_z2);
-        side_bump_lp += bump_coef * (side_loss - side_bump_lp);
+        let side_play = tpt_highpass(side_loss, play_hp_k, &mut side_play_hp);
+        side_bump_lp += bump_coef * (side_play - side_bump_lp);
         side_bump_sub_lp += bump_sub_coef * (side_bump_lp - side_bump_sub_lp);
-        let side_bump = side_loss + bump_gain * (side_bump_lp - side_bump_sub_lp);
+        let side_bump = side_play + bump_gain * (side_bump_lp - side_bump_sub_lp);
         side_bass_lp += bass_coef * (side_bump - side_bass_lp);
         let side_bass = side_bump + smooth_bass * side_bass_lp;
         side_treble_lp += treble_coef * (side_bass - side_treble_lp);
         let side = side_bass + smooth_treble * (side_bass - side_treble_lp);
 
-        // ── Spring reverb (fed from preamp + echo, per the RE-201 bus) ──
+        // ── Spring reverb (fed from preamp + pre-tone echo, per the RE-201 bus) ──
         // RE-201 uses rate reduction and its envelope gate; Grampian runs at
         // host rate with delay-aware activity detection. Both real engines
         // run during type crossfades, before the shared return tone controls.
         let (tank_a, tank_b) = if reverb_on {
-            let spring_in = (pre + echo) * 0.7;
+            let spring_in = (pre + after_bump * out_norm) * 0.7;
             spring_type_mix = if spring_type == 1 {
                 (spring_type_mix + type_fade_step).min(1.0)
             } else { (spring_type_mix - type_fade_step).max(0.0) };
@@ -964,7 +1027,7 @@ unsafe extern "C" fn space_echo_process(
             (0.0, 0.0)
         };
 
-        let echo_gain = (smooth_echo + echo_mod).clamp(0.0, 1.5);
+        let echo_gain = (smooth_echo + echo_mod).clamp(0.0, 1.5) * out_norm;
         let echo_out_l = (echo + side) * echo_gain;
         let echo_out_r = (echo - side) * echo_gain;
         let rev_gain = (smooth_reverb + reverb_mod).clamp(0.0, 1.5);
@@ -1012,6 +1075,8 @@ unsafe extern "C" fn space_echo_process(
     *s.add(STATE_OS_DOWN_Z2) = os_down_z2;
     *s.add(STATE_LOSS_Z1) = loss_z1;
     *s.add(STATE_LOSS_Z2) = loss_z2;
+    *s.add(STATE_PLAY_HP) = play_hp;
+    *s.add(STATE_FB_HP) = fb_hp;
     *s.add(STATE_BUMP_LP) = bump_lp;
     *s.add(STATE_BUMP_SUB_LP) = bump_sub_lp;
     *s.add(STATE_BASS_LP) = bass_lp;
@@ -1022,6 +1087,7 @@ unsafe extern "C" fn space_echo_process(
     *s.add(STATE_SMOOTH_WIDTH) = smooth_width;
     *s.add(STATE_SIDE_LOSS_Z1) = side_loss_z1;
     *s.add(STATE_SIDE_LOSS_Z2) = side_loss_z2;
+    *s.add(STATE_SIDE_PLAY_HP) = side_play_hp;
     *s.add(STATE_SIDE_BUMP_LP) = side_bump_lp;
     *s.add(STATE_SIDE_BUMP_SUB_LP) = side_bump_sub_lp;
     *s.add(STATE_SIDE_BASS_LP) = side_bass_lp;
@@ -2033,6 +2099,91 @@ mod tests {
             assert!(v.is_finite(), "non-finite sample: {v}");
             assert!(v.abs() < 16.0, "runaway sample: {v}");
         }
+    }
+
+    #[test]
+    fn pre_and_de_emphasis_are_exact_linear_inverses() {
+        let fs_os = SR as f32 * 2.0;
+        let emph_coef = one_pole_coef(2800.0, fs_os);
+        let emph_inv_denom = 1.0 / (2.0 - emph_coef);
+        for freq in [100.0f32, 1000.0, 2800.0, 6000.0, 12000.0] {
+            let mut pre_lp = 0.0f32;
+            let mut de_lp = 0.0f32;
+            let mut max_err = 0.0f32;
+            for n in 0..4096 {
+                let x = (std::f32::consts::TAU * freq * n as f32 / fs_os).sin();
+                pre_lp += emph_coef * (x - pre_lp);
+                let emph = x + (x - pre_lp);
+                let de = (emph + (1.0 - emph_coef) * de_lp) * emph_inv_denom;
+                de_lp += emph_coef * (de - de_lp);
+                max_err = max_err.max((de - x).abs());
+            }
+            assert!(
+                max_err < 1e-5,
+                "pre/de-emphasis mismatch at {freq} Hz: max_err={max_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn tape_saturator_is_monotonic_zero_dc_and_unity_slope() {
+        let bias_tanh = TAPE_BIAS.tanh();
+        let norm = 1.0 / (TAPE_DRIVE * (1.0 - bias_tanh * bias_tanh));
+        let sat = |x: f32| ((x * TAPE_DRIVE + TAPE_BIAS).tanh() - bias_tanh) * norm;
+
+        assert!(sat(0.0).abs() < 1e-7, "zero input must yield zero DC");
+        let eps = 1e-4f32;
+        let slope = (sat(eps) - sat(-eps)) / (2.0 * eps);
+        assert!(
+            (slope - 1.0).abs() < 1e-4,
+            "small-signal slope should be unity, got {slope}"
+        );
+        let mut prev = sat(-20.0);
+        for i in -199..=200 {
+            let x = i as f32 * 0.1;
+            let y = sat(x);
+            assert!(y.is_finite() && y.abs() < 1.5, "bounded at x={x}: y={y}");
+            assert!(y >= prev, "non-monotonic at x={x}: {y} < {prev}");
+            prev = y;
+        }
+    }
+
+    #[test]
+    fn tpt_highpass_blocks_dc_and_passes_highs_at_unity() {
+        let k = tpt_one_pole_k(115.0, SR as f32);
+        let mut s = 0.0f32;
+        let mut dc_out = 0.0f32;
+        for _ in 0..SR as usize {
+            dc_out = tpt_highpass(1.0, k, &mut s);
+        }
+        assert!(dc_out.abs() < 1e-5, "DC should decay to zero, got {dc_out}");
+
+        // At cutoff (115 Hz), magnitude should be -3.01 dB (~0.707).
+        let mut s = 0.0f32;
+        let n = SR as usize / 2;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = (std::f32::consts::TAU * 115.0 * i as f32 / SR as f32).sin();
+            out.push(tpt_highpass(x, k, &mut s));
+        }
+        let gain_fc = rms(&out[n / 2..]) * std::f32::consts::SQRT_2;
+        assert!(
+            (gain_fc - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.01,
+            "gain at cutoff should be ~0.707, got {gain_fc}"
+        );
+
+        // Well above cutoff (8 kHz), gain should be unity without overshoot.
+        let mut s = 0.0f32;
+        let mut out = Vec::with_capacity(4096);
+        for i in 0..4096 {
+            let x = (std::f32::consts::TAU * 8000.0 * i as f32 / SR as f32).sin();
+            out.push(tpt_highpass(x, k, &mut s));
+        }
+        let gain_hf = rms(&out[2048..]) * std::f32::consts::SQRT_2;
+        assert!(
+            (gain_hf - 1.0).abs() < 0.005,
+            "high-frequency gain should be ~1.0, got {gain_hf}"
+        );
     }
 }
 

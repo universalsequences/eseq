@@ -362,6 +362,10 @@ pub(super) fn icon_name_value(value: &str) -> Option<f32> {
         "list" | "layers" | "chains" => Some(25.0),
         "knob" | "macro" => Some(26.0),
         "module" => Some(27.0),
+        "reverse" => Some(28.0),
+        "silence" | "mute" => Some(29.0),
+        "duplicate" | "copy" => Some(30.0),
+        "packs" => Some(31.0),
         _ => None,
     }
 }
@@ -688,6 +692,45 @@ fragment float4 widget_frag(WidgetVaryings in [[stage_in]])
         } else {
             d = min(abs(drop) - stroke, glint);
         }
+    } else if (in.value_t > 30.5) {
+        // packs: Ableton-style stack of three offset landscape cards (front
+        // card with top title bar, two cards stepping back toward top-right).
+        float front = button_icon_round_rect(p - float2(-0.09, 0.12), float2(0.36, 0.27), 0.04);
+        float front_rule = button_icon_segment(p, float2(-0.43, -0.02), float2(0.25, -0.02)) - stroke * 0.72;
+        float mid = button_icon_round_rect(p - float2(0.01, 0.01), float2(0.36, 0.27), 0.04);
+        float back = button_icon_round_rect(p - float2(0.11, -0.10), float2(0.36, 0.27), 0.04);
+        float front_out = min(abs(front) - stroke, max(front_rule, front));
+        float mid_out = max(abs(mid) - stroke, -(front - 0.03));
+        float back_out = max(abs(back) - stroke, -(min(front, mid) - 0.03));
+        d = min(front_out, min(mid_out, back_out));
+    } else if (in.value_t > 29.5) {
+        // duplicate: two overlapping rounded squares, back card tucked behind front.
+        float front = button_icon_round_rect(p - float2(0.14, 0.14), float2(0.30, 0.32), 0.07);
+        float back = button_icon_round_rect(p - float2(-0.14, -0.14), float2(0.30, 0.32), 0.07);
+        float front_out = abs(front) - stroke;
+        float back_out = max(abs(back) - stroke, -(front - 0.05));
+        d = min(front_out, back_out);
+    } else if (in.value_t > 28.5) {
+        // silence: speaker cone on the left paired with a mute cross on the right.
+        float sp_back = button_icon_segment(p, float2(-0.48, -0.15), float2(-0.48, 0.15)) - stroke;
+        float sp_top = button_icon_segment(p, float2(-0.48, -0.15), float2(-0.24, -0.15)) - stroke;
+        float sp_bot = button_icon_segment(p, float2(-0.48, 0.15), float2(-0.24, 0.15)) - stroke;
+        float sp_cone_t = button_icon_segment(p, float2(-0.24, -0.15), float2(0.04, -0.40)) - stroke;
+        float sp_cone_b = button_icon_segment(p, float2(-0.24, 0.15), float2(0.04, 0.40)) - stroke;
+        float sp_front = button_icon_segment(p, float2(0.04, -0.40), float2(0.04, 0.40)) - stroke;
+        float x_a = button_icon_segment(p, float2(0.22, -0.15), float2(0.50, 0.15)) - stroke;
+        float x_b = button_icon_segment(p, float2(0.50, -0.15), float2(0.22, 0.15)) - stroke;
+        float sp = min(min(sp_back, min(sp_top, sp_bot)), min(sp_front, min(sp_cone_t, sp_cone_b)));
+        d = min(sp, min(x_a, x_b));
+    } else if (in.value_t > 27.5) {
+        // reverse: two opposing horizontal arrows (left on top, right on bottom).
+        float top_shaft = button_icon_segment(p, float2(-0.46, -0.22), float2(0.46, -0.22)) - stroke;
+        float top_hi = button_icon_segment(p, float2(-0.46, -0.22), float2(-0.22, -0.44)) - stroke;
+        float top_lo = button_icon_segment(p, float2(-0.46, -0.22), float2(-0.22, 0.00)) - stroke;
+        float bot_shaft = button_icon_segment(p, float2(-0.46, 0.22), float2(0.46, 0.22)) - stroke;
+        float bot_hi = button_icon_segment(p, float2(0.46, 0.22), float2(0.22, 0.00)) - stroke;
+        float bot_lo = button_icon_segment(p, float2(0.46, 0.22), float2(0.22, 0.44)) - stroke;
+        d = min(min(top_shaft, min(top_hi, top_lo)), min(bot_shaft, min(bot_hi, bot_lo)));
     } else if (in.value_t > 26.5) {
         // module: compact Eurorack-style faceplate — rounded vertical unit
         // with a shaded lower patchbay, an upper rotary dial with pointer
@@ -1701,6 +1744,10 @@ mod tests {
             "heart",
             "package",
             "module",
+            "reverse",
+            "silence",
+            "duplicate",
+            "packs",
         ] {
             let props = HashMap::from([("icon".to_string(), Value::Keyword(icon.to_string()))]);
             assert!(icon_value(&props).is_some(), "{icon} should resolve");

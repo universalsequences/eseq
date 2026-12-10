@@ -44,6 +44,54 @@ impl EditFocus {
 }
 
 impl App {
+    /// Pin a session pattern on `track` for editing in `*piano-roll*` without
+    /// launching or playing it. Passing `None` returns the track to live follow.
+    pub fn set_session_clip_edit_focus(
+        &mut self,
+        track: usize,
+        pattern: Option<PatternId>,
+    ) -> bool {
+        let Some(track_id) = self.track_registry.id_at(track) else {
+            return false;
+        };
+        let next = match pattern {
+            Some(pid) if self.state.capture_pattern_num_steps(track, pid).is_ok() => Some(pid),
+            Some(_) => return false,
+            None => None,
+        };
+        let prev = self.session_clip_edit_focus.get(&track_id).copied();
+        if prev == next {
+            return false;
+        }
+        match next {
+            Some(pid) => {
+                self.session_clip_edit_focus.insert(track_id, pid);
+            }
+            None => {
+                self.session_clip_edit_focus.remove(&track_id);
+            }
+        }
+        true
+    }
+
+    pub fn clear_session_clip_edit_focus_for_track(&mut self, track: usize) {
+        if let Some(track_id) = self.track_registry.id_at(track) {
+            self.session_clip_edit_focus.remove(&track_id);
+        }
+    }
+
+    pub fn clear_session_clip_edit_focus_if_pattern(&mut self, track: usize, pattern: PatternId) {
+        if let Some(track_id) = self.track_registry.id_at(track) {
+            if self.session_clip_edit_focus.get(&track_id).copied() == Some(pattern) {
+                self.session_clip_edit_focus.remove(&track_id);
+            }
+        }
+    }
+
+    pub fn clear_all_session_clip_edit_focus(&mut self) {
+        self.session_clip_edit_focus.clear();
+    }
+
     /// Resolve the track's edit focus from the sound binding (spec 3.1/3.2).
     ///
     /// A bound pattern that happens to be the effective pattern resolves to
@@ -51,11 +99,23 @@ impl App {
     /// live-when-effective-else-pool rule applied at resolution time, so the
     /// editors and the write path always agree on where the truth is.
     pub fn track_edit_focus(&self, track: usize) -> EditFocus {
-        // Note editors (step grid / Session piano roll) always address the
-        // live session grid when the arrangement view is off screen (clip-edit
-        // spec §3.3.2), even while a selected clip's SOUND binding stays active
-        // on the devices panel across view switches (track-sound spec §2.10).
+        // When the arrangement view is off screen, honor any explicit session
+        // clip edit pin (e.g. double-clicking a non-playing clip in `*mixer*`),
+        // otherwise address the track's live effective pattern (clip-edit spec
+        // §3.3.2), even while a selected arrangement clip's SOUND binding stays
+        // active on the devices panel across view switches.
         if !self.arrangement_view_visible {
+            if let Some(track_id) = self.track_registry.id_at(track) {
+                if let Some(&pattern) = self.session_clip_edit_focus.get(&track_id) {
+                    if self.state.capture_pattern_num_steps(track, pattern).is_ok() {
+                        return if self.state.effective_track_pattern_id(track) == Some(pattern) {
+                            EditFocus::Live { track }
+                        } else {
+                            EditFocus::Pattern { track, pattern }
+                        };
+                    }
+                }
+            }
             return EditFocus::Live { track };
         }
         match self.track_sound_binding(track).source {
@@ -112,6 +172,17 @@ impl App {
                 Some(self.state.track_take(track, take)?.name)
             }
             EditFocus::Pattern { track, pattern } => {
+                if !self.arrangement_view_visible {
+                    let custom_name = self
+                        .state
+                        .with_project_scenes(|scenes| {
+                            scenes.track_pools.get(track).map(|pool| pool.name(pattern).to_string())
+                        })
+                        .filter(|name| !name.trim().is_empty());
+                    return Some(
+                        custom_name.unwrap_or_else(|| format!("Pattern {}", pattern.0)),
+                    );
+                }
                 let clips = self.pattern_clip_use_count(track, pattern);
                 Some(if clips > 0 {
                     format!(

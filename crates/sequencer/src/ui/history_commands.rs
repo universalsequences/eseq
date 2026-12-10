@@ -1105,6 +1105,7 @@ pub(super) fn apply_piano_roll_gesture_update(
         let label = match kind {
             PianoRollDragKind::Move => "Move piano-roll notes",
             PianoRollDragKind::Resize => "Resize piano-roll notes",
+            PianoRollDragKind::Stretch => "Stretch piano-roll notes",
         };
         *active = Some(ActivePianoRollHistoryGesture {
             kind,
@@ -1238,6 +1239,369 @@ pub(super) fn rack_slot_effect_param_needs_panel_rebuild(
 /// mode re-derive the slice markers the waveform draws.
 pub(super) fn param_change_needs_fx_rebuild(param: &sequencer::effects::ParamDescriptor) -> bool {
     matches!(param.name.as_str(), "sens" | "slice")
+}
+
+pub(super) struct QuantizeStepsOutcome {
+    pub(super) outcome: app::edit::EditOutcome,
+    pub(super) affected: Vec<(usize, Vec<usize>)>,
+    pub(super) selection_update: Option<(usize, Vec<usize>)>,
+    pub(super) status: String,
+}
+
+pub(super) fn apply_quantize_steps_host_command(
+    app: &mut app::App,
+    default_track: usize,
+    selected_steps: &Arc<Mutex<HashSet<usize>>>,
+    active_delete_target: &Arc<Mutex<Option<ActiveDeleteTarget>>>,
+    payload: &Value,
+) -> Result<QuantizeStepsOutcome, String> {
+    use sequencer::quantize::{quantize_step_time, QuantizeGrid};
+    use sequencer::sequencer::StepSnapshot;
+    use std::collections::BTreeMap;
+
+    let map = match payload {
+        Value::Map(map) => Some(map),
+        Value::Nil => None,
+        _ => return Err("quantize-steps payload was invalid".to_string()),
+    };
+
+    let grid = match map.and_then(|m| map_string(m, "grid")) {
+        Some(label) => QuantizeGrid::from_label(&label)
+            .ok_or_else(|| format!("unknown quantize grid '{label}'"))?,
+        None => QuantizeGrid::DEFAULT,
+    };
+    let amount = map
+        .and_then(|m| map_number(m, "amount"))
+        .filter(|value| value.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    let quantize_all = map.is_some_and(|m| map_bool(m, "all"));
+    let explicit_steps = map.and_then(|m| map_usize_list(m, "steps"));
+    let primary_track = map
+        .and_then(|m| map_usize(m, "track"))
+        .unwrap_or(default_track);
+    let track_count = app.state.active_track_count();
+    if primary_track >= track_count {
+        return Err(format!("quantize-steps track {primary_track} was out of range"));
+    }
+
+    let current_selection: Vec<usize> = {
+        let guard = selected_steps.lock().unwrap();
+        let mut steps = guard.iter().copied().collect::<Vec<_>>();
+        steps.sort_unstable();
+        steps
+    };
+    let follow_selection =
+        !quantize_all && explicit_steps.is_none() && !current_selection.is_empty();
+
+    let mut tracks = if let Some(explicit_tracks) = map.and_then(|m| map_usize_list(m, "tracks")) {
+        explicit_tracks
+            .into_iter()
+            .filter(|track| *track < track_count)
+            .collect::<Vec<_>>()
+    } else if follow_selection {
+        match active_delete_target.lock().unwrap().as_ref() {
+            Some(ActiveDeleteTarget::TrackSteps { tracks }) if tracks.len() >= 2 => tracks
+                .iter()
+                .copied()
+                .filter(|track| *track < track_count)
+                .collect(),
+            _ => vec![primary_track],
+        }
+    } else {
+        vec![primary_track]
+    };
+    tracks.sort_unstable();
+    tracks.dedup();
+    if tracks.is_empty() {
+        tracks.push(primary_track);
+    }
+
+    struct IncomingNote {
+        source_step: usize,
+        note: PianoRollNote,
+    }
+    struct TrackQuantizePlan {
+        track: usize,
+        /// Source steps (cleared before merging), with their undo snapshots.
+        snapshots: HashMap<usize, StepSnapshot>,
+        incoming: BTreeMap<usize, Vec<IncomingNote>>,
+        affected_steps: Vec<usize>,
+        selection_map: HashMap<usize, Vec<usize>>,
+    }
+
+    let mut plans = Vec::new();
+    let mut total_moved_notes = 0usize;
+    let mut total_active_notes = 0usize;
+
+    for track in tracks {
+        let num_steps = app.state.pattern.track_params[track]
+            .get_num_steps()
+            .min(MAX_STEPS);
+        if num_steps == 0 {
+            continue;
+        }
+        let timebase = app.state.pattern.track_params[track].get_timebase();
+        let step_beats = timebase.step_beats(num_steps);
+        let mut target_steps = if quantize_all {
+            (0..num_steps).collect::<Vec<_>>()
+        } else if let Some(steps) = &explicit_steps {
+            steps
+                .iter()
+                .copied()
+                .filter(|step| *step < num_steps)
+                .collect::<Vec<_>>()
+        } else if !current_selection.is_empty() {
+            current_selection
+                .iter()
+                .copied()
+                .filter(|step| *step < num_steps)
+                .collect::<Vec<_>>()
+        } else {
+            (0..num_steps).collect::<Vec<_>>()
+        };
+        target_steps.sort_unstable();
+        target_steps.dedup();
+
+        let mut snapshots = HashMap::new();
+        let mut incoming: BTreeMap<usize, Vec<IncomingNote>> = BTreeMap::new();
+        let mut affected_steps = Vec::new();
+        let mut moved_notes = 0usize;
+        let mut selection_map: HashMap<usize, Vec<usize>> = HashMap::new();
+
+        for step in target_steps {
+            let snapshot = app.state.capture_step_snapshot(track, step);
+            if !snapshot.active {
+                continue;
+            }
+            let step_duration = snapshot.params[StepParam::Duration.index()]
+                .max(PIANO_ROLL_MIN_DURATION);
+            let source_notes: Vec<PianoRollNote> = if snapshot.chord.is_empty() {
+                vec![PianoRollNote {
+                    transpose: snapshot.params[StepParam::Transpose.index()],
+                    duration: step_duration,
+                    delay: piano_roll_sanitize_delay(snapshot.params[StepParam::Delay.index()]),
+                    id: 0,
+                }]
+            } else {
+                snapshot
+                    .chord
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, transpose)| {
+                        let duration = snapshot
+                            .chord_durations
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(0.0);
+                        let delay = snapshot.chord_delays.get(idx).copied().unwrap_or(0.0);
+                        let id = snapshot.chord_ids.get(idx).copied().unwrap_or(0);
+                        PianoRollNote {
+                            transpose: *transpose,
+                            duration: if duration > 0.0 {
+                                duration
+                            } else {
+                                step_duration
+                            },
+                            delay: piano_roll_sanitize_delay(delay),
+                            id,
+                        }
+                    })
+                    .collect()
+            };
+            total_active_notes += source_notes.len();
+
+            let quantized: Vec<(usize, PianoRollNote, bool)> = source_notes
+                .into_iter()
+                .map(|note| {
+                    let (dest_step, dest_delay) = quantize_step_time(
+                        step as f64 + note.delay as f64,
+                        num_steps,
+                        step_beats,
+                        grid,
+                        amount,
+                        true,
+                    );
+                    let changed = dest_step != step || (dest_delay - note.delay).abs() > 1.0e-5;
+                    (
+                        dest_step,
+                        PianoRollNote {
+                            delay: dest_delay,
+                            ..note
+                        },
+                        changed,
+                    )
+                })
+                .collect();
+
+            let changed_here = quantized.iter().filter(|(_, _, changed)| *changed).count();
+            if changed_here == 0 {
+                continue;
+            }
+            moved_notes += changed_here;
+            affected_steps.push(step);
+            snapshots.insert(step, snapshot);
+            let mut dests = Vec::new();
+            for (dest_step, note, _) in quantized {
+                affected_steps.push(dest_step);
+                dests.push(dest_step);
+                incoming
+                    .entry(dest_step)
+                    .or_default()
+                    .push(IncomingNote {
+                        source_step: step,
+                        note,
+                    });
+            }
+            dests.sort_unstable();
+            dests.dedup();
+            selection_map.insert(step, dests);
+        }
+
+        if moved_notes > 0 {
+            affected_steps.sort_unstable();
+            affected_steps.dedup();
+            total_moved_notes += moved_notes;
+            plans.push(TrackQuantizePlan {
+                track,
+                snapshots,
+                incoming,
+                affected_steps,
+                selection_map,
+            });
+        }
+    }
+
+    if total_moved_notes == 0 {
+        let status = if total_active_notes == 0 {
+            "no active steps to quantize".to_string()
+        } else {
+            format!("steps already quantized to {}", grid.label())
+        };
+        return Ok(QuantizeStepsOutcome {
+            outcome: app::edit::EditOutcome::NoOp,
+            affected: Vec::new(),
+            selection_update: None,
+            status,
+        });
+    }
+
+    let targets: Vec<(usize, Vec<usize>)> = plans
+        .iter()
+        .map(|plan| (plan.track, plan.affected_steps.clone()))
+        .collect();
+    let outcome = app::edit::apply_recorded_multi_track_step_mutation(
+        app,
+        &targets,
+        "Quantize steps",
+        "Quantize steps on tracks",
+        |app| {
+            for plan in &plans {
+                for &source_step in plan.snapshots.keys() {
+                    app.state.clear_step_payload_no_publish(plan.track, source_step);
+                }
+                let lanes = PianoRollLanes::live(&app.state, plan.track);
+                for (&dest_step, incoming_notes) in &plan.incoming {
+                    let existing_active = app.state.pattern.patterns[plan.track].is_active(dest_step);
+                    let first_source = incoming_notes[0].source_step;
+                    let same_source = incoming_notes
+                        .iter()
+                        .all(|item| item.source_step == first_source);
+                    if !existing_active && same_source {
+                        let mut snap = plan.snapshots[&first_source].clone();
+                        if snap.chord.is_empty() && incoming_notes.len() == 1 {
+                            snap.params[StepParam::Delay.index()] = incoming_notes[0].note.delay;
+                            app.state.restore_step_snapshot_no_publish(
+                                plan.track,
+                                dest_step,
+                                &snap,
+                            );
+                        } else {
+                            let notes: Vec<PianoRollNote> =
+                                incoming_notes.iter().map(|item| item.note).collect();
+                            snap.chord = notes.iter().map(|n| n.transpose).collect();
+                            snap.chord_durations = notes.iter().map(|n| n.duration).collect();
+                            snap.chord_delays = notes.iter().map(|n| n.delay).collect();
+                            snap.chord_ids = notes.iter().map(|n| n.id).collect();
+                            snap.params[StepParam::Transpose.index()] = notes[0].transpose;
+                            snap.params[StepParam::Duration.index()] = notes
+                                .iter()
+                                .map(|n| n.duration)
+                                .fold(PIANO_ROLL_MIN_DURATION, f32::max);
+                            snap.params[StepParam::Delay.index()] = 0.0;
+                            app.state.restore_step_snapshot_no_publish(
+                                plan.track,
+                                dest_step,
+                                &snap,
+                            );
+                        }
+                    } else {
+                        if !existing_active {
+                            let seed_source = incoming_notes
+                                .iter()
+                                .find(|item| item.source_step == dest_step)
+                                .map(|item| item.source_step)
+                                .unwrap_or(first_source);
+                            let mut seed = plan.snapshots[&seed_source].clone();
+                            seed.chord.clear();
+                            seed.chord_durations.clear();
+                            seed.chord_delays.clear();
+                            seed.chord_ids.clear();
+                            seed.params[StepParam::Delay.index()] = 0.0;
+                            app.state.restore_step_snapshot_no_publish(
+                                plan.track,
+                                dest_step,
+                                &seed,
+                            );
+                        }
+                        let mut merged = if existing_active {
+                            lanes.note_entries(dest_step)
+                        } else {
+                            Vec::new()
+                        };
+                        merged.extend(incoming_notes.iter().map(|item| item.note));
+                        lanes.set_note_entries(dest_step, &merged);
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+    .map_err(|error| format!("could not quantize steps: {error:?}"))?;
+
+    let mut selection_update = None;
+    if follow_selection && matches!(outcome, app::edit::EditOutcome::Applied(_)) {
+        if let Some(primary_plan) = plans.iter().find(|plan| plan.track == primary_track) {
+            let mut next_selected = HashSet::new();
+            for &step in &current_selection {
+                if let Some(dests) = primary_plan.selection_map.get(&step) {
+                    next_selected.extend(dests.iter().copied());
+                } else {
+                    next_selected.insert(step);
+                }
+            }
+            let mut guard = selected_steps.lock().unwrap();
+            let mut changed: Vec<usize> =
+                guard.symmetric_difference(&next_selected).copied().collect();
+            changed.sort_unstable();
+            if !changed.is_empty() {
+                *guard = next_selected;
+                selection_update = Some((primary_track, changed));
+            }
+        }
+    }
+
+    let status = sequencer::quantize::quantize_summary(total_moved_notes, grid, amount);
+    let affected = plans
+        .into_iter()
+        .map(|plan| (plan.track, plan.affected_steps))
+        .collect();
+    Ok(QuantizeStepsOutcome {
+        outcome,
+        affected,
+        selection_update,
+        status,
+    })
 }
 
 pub(super) struct AgentDraftApplyResult {

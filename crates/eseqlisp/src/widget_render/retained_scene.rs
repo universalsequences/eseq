@@ -474,7 +474,10 @@ impl RetainedScene {
                 let (paint, resources) = PaintDependencies::capture(|| build_widget_primitives_for_node(paint_layout, viewport));
                 head.extend(paint);
                 self.nodes[index].resources = resources;
-                if layout.widget_type == "box" && layout.props.contains_key("background") {
+                if layout.widget_type == "box"
+                    && layout.props.contains_key("background")
+                    && !layout.children.is_empty()
+                {
                     head.push(GpuPrimitive::PushClipRect(
                         self.nodes[index].box_background_rect.unwrap_or(layout.rect)));
                     tail.push(GpuPrimitive::PopClipRect);

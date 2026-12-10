@@ -661,6 +661,21 @@ with true as the pointer enters it and false as it leaves. Example: \
             });
         }
 
+        // Fast path: when both dimensions fill finite parent constraints (and
+        // text is not wrapped), the label's layout size is already determined
+        // without measuring glyph advances.
+        if !node_wrap_enabled(node)
+            && crate::layout::prop_is_keyword(node, "width", "fill")
+            && crate::layout::prop_is_keyword(node, "height", "fill")
+            && constraints.max_width.is_finite()
+            && constraints.max_height.is_finite()
+        {
+            return Some(Size {
+                width: constraints.max_width,
+                height: constraints.max_height,
+            });
+        }
+
         // If a TextMeasurer is available (Metal backend), use proportional measurement.
         if let Some(measurer) = ctx.text_measurer {
             let px_width = if let Some(explicit_w) = explicit_width {

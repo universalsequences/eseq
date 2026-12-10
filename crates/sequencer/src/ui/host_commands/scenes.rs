@@ -63,10 +63,17 @@ pub(super) const COMMANDS: &[&str] = &[
     "set-scene-launch-quantize",
     "fork-track-pattern",
     "clone-track-pattern",
+    "duplicate-track-pattern",
+    "move-track-pattern-slot",
+    "rename-track-pattern",
+    "copy-track-pattern",
+    "paste-track-pattern",
+    "insert-empty-track-pattern",
     "delete-track-pattern",
     "set-scene-cell",
     "clear-scene-cell",
     "launch-track-pattern",
+    "focus-track-pattern",
     "switch-pattern",
     "switch-pattern-relative",
     "rename-scene",
@@ -148,6 +155,27 @@ fn queue_track_clip_launch(
 }
 
 /// Report a status (`Ok`) or an error.
+/// Point the piano roll at `track`'s new edit focus within this command, so
+/// natives later in the same tick read it. The reactive tick's projection
+/// then sees no change, so the stale note selection (whose ids address the
+/// old source) is dropped here instead, as the tick would.
+fn project_piano_roll_focus(app: &app::App, ctx: &LoopCtx<'_>, track: usize) {
+    let focus = super::super::piano_roll::PianoRollFocusSpec::from_focus(app.track_edit_focus(track));
+    let changed = std::mem::replace(&mut *ctx.shared.piano_roll_focus.lock().unwrap(), focus) != focus;
+    if changed {
+        let had_selection = {
+            let mut selection = ctx.shared.piano_roll_selection.lock().unwrap();
+            let had_selection = !selection.is_empty();
+            selection.clear();
+            had_selection
+        };
+        *ctx.shared.piano_roll_move_state.lock().unwrap() = None;
+        if had_selection {
+            ctx.shared.fx_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn report(editor: &mut Editor, result: Result<String, String>) {
     editor.handle_host_event(match result {
         Ok(status) => HostEvent::Status(status),
@@ -183,7 +211,7 @@ pub(crate) fn clear_scene_cell_command(app: &mut app::App, payload: Value) -> Re
         }
         // A capture records launches, and has no "this lane stops" event.
         if app.pending_capture_active() {
-            return Err("Clip stop is unavailable while recording launches".to_string());
+            return Err("Clip stop is unavailable while an arrangement capture records".to_string());
         }
         quantize = payload_launch_quantize(&payload, app.state.is_playing())?;
     }
@@ -424,6 +452,294 @@ pub(super) fn handle(
                 pattern_id.0
             )));
         }
+        "duplicate-track-pattern" => {
+            let Value::Map(ref map) = payload else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Track pattern duplicate failed: invalid payload".to_string(),
+                ));
+                return;
+            };
+            let track = map.get("track").and_then(|cell| match &*cell.borrow() {
+                Value::Number(n) if *n >= 0.0 => Some(*n as usize),
+                _ => None,
+            });
+            let pattern_id = map
+                .get("pattern-id")
+                .or_else(|| map.get("pattern_id"))
+                .and_then(|cell| match &*cell.borrow() {
+                    Value::Number(n) if *n >= 1.0 => Some(PatternId(*n as u64)),
+                    _ => None,
+                });
+            let (Some(track), Some(source_id)) = (track, pattern_id) else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Track pattern duplicate failed: missing track or pattern id".to_string(),
+                ));
+                return;
+            };
+            let num_tracks = app.tracks.len();
+            let duplicated = app.apply_recorded_scene_structure_mutation(
+                "Duplicate pattern clip",
+                |app| {
+                    app.state
+                        .duplicate_track_pattern_to_next_slot(
+                            track,
+                            source_id,
+                            num_tracks,
+                            &app.graph.track_buffer_ids,
+                            &app.graph.track_sample_rates,
+                            &app.tracks,
+                            &app.graph.track_instrument_types,
+                        )
+                        .ok_or_else(|| {
+                            format!(
+                                "Could not duplicate track {} pattern {}",
+                                app.track_number(track),
+                                source_id.0
+                            )
+                        })
+                },
+            );
+            let new_id = match duplicated {
+                Ok(new_id) => new_id,
+                Err(error) => {
+                    editor.handle_host_event(HostEvent::Status(error));
+                    return;
+                }
+            };
+            {
+                let mut guard = active_delete_target.lock().unwrap();
+                *guard = Some(ActiveDeleteTarget::TrackPattern {
+                    track,
+                    pattern_id: new_id,
+                });
+            }
+            active_delete_target_version.fetch_add(1, Ordering::Relaxed);
+            ui_epoch.fetch_add(1, Ordering::Relaxed);
+            editor.handle_host_event(HostEvent::Status(format!(
+                "Duplicated track {} pattern {}",
+                app.track_number(track),
+                new_id.0
+            )));
+        }
+        "move-track-pattern-slot" => {
+            let Value::Map(ref map) = payload else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Move pattern clip failed: invalid payload".to_string(),
+                ));
+                return;
+            };
+            let track = map.get("track").and_then(|cell| match &*cell.borrow() {
+                Value::Number(n) if *n >= 0.0 => Some(*n as usize),
+                _ => None,
+            });
+            let pattern_id = map
+                .get("pattern-id")
+                .or_else(|| map.get("pattern_id"))
+                .and_then(|cell| match &*cell.borrow() {
+                    Value::Number(n) if *n >= 1.0 => Some(PatternId(*n as u64)),
+                    _ => None,
+                });
+            let slot = map.get("slot").and_then(|cell| match &*cell.borrow() {
+                Value::Number(n) if *n >= 0.0 => Some(*n as usize),
+                _ => None,
+            });
+            let (Some(track), Some(pattern_id)) = (track, pattern_id) else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Move pattern clip failed: missing track or pattern id".to_string(),
+                ));
+                return;
+            };
+            let moved = app.apply_recorded_scene_structure_mutation("Move pattern clip", |app| {
+                if app.state.move_track_pattern_slot(track, pattern_id, slot) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Could not move track {} pattern {}",
+                        app.track_number(track),
+                        pattern_id.0
+                    ))
+                }
+            });
+            if let Err(error) = moved {
+                editor.handle_host_event(HostEvent::Status(error));
+                return;
+            }
+            {
+                let mut guard = active_delete_target.lock().unwrap();
+                *guard = Some(ActiveDeleteTarget::TrackPattern { track, pattern_id });
+            }
+            active_delete_target_version.fetch_add(1, Ordering::Relaxed);
+            ui_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+        "rename-track-pattern" => {
+            let Value::Map(ref map) = payload else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Rename pattern clip failed: invalid payload".to_string(),
+                ));
+                return;
+            };
+            let track = map.get("track").and_then(|cell| match &*cell.borrow() {
+                Value::Number(n) if *n >= 0.0 => Some(*n as usize),
+                _ => None,
+            });
+            let pattern_id = map
+                .get("pattern-id")
+                .or_else(|| map.get("pattern_id"))
+                .and_then(|cell| match &*cell.borrow() {
+                    Value::Number(n) if *n >= 1.0 => Some(PatternId(*n as u64)),
+                    _ => None,
+                });
+            let name = map
+                .get("name")
+                .and_then(|cell| match &*cell.borrow() {
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let (Some(track), Some(pattern_id)) = (track, pattern_id) else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Rename pattern clip failed: missing track or pattern id".to_string(),
+                ));
+                return;
+            };
+            let renamed = app.apply_recorded_scene_structure_mutation("Rename pattern clip", |app| {
+                if app.state.rename_track_pattern(track, pattern_id, name.clone()) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Could not rename track {} pattern {}",
+                        app.track_number(track),
+                        pattern_id.0
+                    ))
+                }
+            });
+            if let Err(error) = renamed {
+                editor.handle_host_event(HostEvent::Status(error));
+                return;
+            }
+            ui_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+        "copy-track-pattern" => {
+            let Value::Map(ref map) = payload else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Copy pattern clip failed: invalid payload".to_string(),
+                ));
+                return;
+            };
+            let track = map.get("track").and_then(|cell| match &*cell.borrow() {
+                Value::Number(n) if *n >= 0.0 => Some(*n as usize),
+                _ => None,
+            });
+            let pattern_id = map
+                .get("pattern-id")
+                .or_else(|| map.get("pattern_id"))
+                .and_then(|cell| match &*cell.borrow() {
+                    Value::Number(n) if *n >= 1.0 => Some(PatternId(*n as u64)),
+                    _ => None,
+                });
+            let (Some(track), Some(pattern_id)) = (track, pattern_id) else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Copy pattern clip failed: missing track or pattern id".to_string(),
+                ));
+                return;
+            };
+            match app.copy_pattern_clip_to_clipboard(track, pattern_id) {
+                Ok(label) => {
+                    // Also populate the arrangement clipboard so Cmd+C in the
+                    // mixer can paste straight onto the arrangement timeline.
+                    if let Ok(arr) = app.pattern_clip_copy(track, pattern_id) {
+                        *ctx.shared.arrangement_clipboard.lock().unwrap() = Some(arr);
+                    }
+                    editor.handle_host_event(HostEvent::Status(format!("Copied {label}")));
+                }
+                Err(error) => editor.handle_host_event(HostEvent::Status(error)),
+            }
+        }
+        "paste-track-pattern" => {
+            let Value::Map(ref map) = payload else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Paste pattern clip failed: invalid payload".to_string(),
+                ));
+                return;
+            };
+            let track = map.get("track").and_then(|cell| match &*cell.borrow() {
+                Value::Number(n) if *n >= 0.0 => Some(*n as usize),
+                _ => None,
+            });
+            let slot = map.get("slot").and_then(|cell| match &*cell.borrow() {
+                Value::Number(n) if *n >= 0.0 => Some(*n as usize),
+                _ => None,
+            });
+            let Some(track) = track else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Paste pattern clip failed: missing track".to_string(),
+                ));
+                return;
+            };
+            match app.paste_pattern_clip_from_clipboard(track, slot) {
+                Ok(new_id) => {
+                    {
+                        let mut guard = active_delete_target.lock().unwrap();
+                        *guard = Some(ActiveDeleteTarget::TrackPattern {
+                            track,
+                            pattern_id: new_id,
+                        });
+                    }
+                    active_delete_target_version.fetch_add(1, Ordering::Relaxed);
+                    ui_epoch.fetch_add(1, Ordering::Relaxed);
+                    editor.handle_host_event(HostEvent::Status(format!(
+                        "Pasted pattern {} on track {}",
+                        new_id.0,
+                        app.track_number(track)
+                    )));
+                }
+                Err(error) => editor.handle_host_event(HostEvent::Status(error)),
+            }
+        }
+        "insert-empty-track-pattern" => {
+            let Value::Map(ref map) = payload else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Insert empty clip failed: invalid payload".to_string(),
+                ));
+                return;
+            };
+            let track = map.get("track").and_then(|cell| match &*cell.borrow() {
+                Value::Number(n) if *n >= 0.0 => Some(*n as usize),
+                _ => None,
+            });
+            let slot = map.get("slot").and_then(|cell| match &*cell.borrow() {
+                Value::Number(n) if *n >= 0.0 => Some(*n as usize),
+                _ => None,
+            });
+            let Some(track) = track else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Insert empty clip failed: missing track".to_string(),
+                ));
+                return;
+            };
+            match app.insert_empty_pattern_clip(track, slot) {
+                Ok(new_id) => {
+                    {
+                        let mut guard = active_delete_target.lock().unwrap();
+                        *guard = Some(ActiveDeleteTarget::TrackPattern {
+                            track,
+                            pattern_id: new_id,
+                        });
+                    }
+                    active_delete_target_version.fetch_add(1, Ordering::Relaxed);
+                    if app.set_session_clip_edit_focus(track, Some(new_id)) {
+                        project_piano_roll_focus(app, ctx, track);
+                    }
+                    ui_epoch.fetch_add(1, Ordering::Relaxed);
+                    editor.handle_host_event(HostEvent::Status(format!(
+                        "Inserted empty pattern {} on track {}",
+                        new_id.0,
+                        app.track_number(track)
+                    )));
+                }
+                Err(error) => editor.handle_host_event(HostEvent::Status(error)),
+            }
+        }
         "delete-track-pattern" => {
             let Value::Map(ref map) = payload else {
                 editor.handle_host_event(HostEvent::Status(
@@ -488,6 +804,18 @@ pub(super) fn handle(
                 ));
             }
             app.push_all_restored_defaults();
+            app.clear_session_clip_edit_focus_if_pattern(track, PatternId(pattern_id));
+            {
+                let mut guard = active_delete_target.lock().unwrap();
+                if matches!(
+                    guard.as_ref(),
+                    Some(ActiveDeleteTarget::TrackPattern { track: t, pattern_id: p })
+                        if *t == track && p.0 == pattern_id
+                ) {
+                    *guard = None;
+                    active_delete_target_version.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             editor.handle_host_event(HostEvent::Status(format!(
                 "Deleted track {} pattern {}",
                 app.track_number(track),
@@ -774,6 +1102,7 @@ pub(super) fn handle(
             // claim a lane, take lanes included) and record the launch into
             // an active arrangement capture.
             app.observe_manual_clip_launch(track, PatternId(pattern_id));
+            app.clear_session_clip_edit_focus_for_track(track);
 
             let ct = current_track_for_app(&mut app, &current_track).unwrap_or(track);
             let rt = editor.runtime_mut();
@@ -796,6 +1125,32 @@ pub(super) fn handle(
                 app.track_number(track),
                 pattern_id
             )));
+        }
+        "focus-track-pattern" => {
+            let Value::Map(ref map) = payload else {
+                return;
+            };
+            let track = map.get("track").and_then(|cell| match &*cell.borrow() {
+                Value::Number(n) if *n >= 0.0 => Some(*n as usize),
+                _ => None,
+            });
+            let pattern_id = map
+                .get("pattern-id")
+                .or_else(|| map.get("pattern_id"))
+                .and_then(|cell| match &*cell.borrow() {
+                    Value::Number(n) if *n >= 1.0 => Some(PatternId(*n as u64)),
+                    _ => None,
+                });
+            let Some(track) = track else {
+                return;
+            };
+            if track >= app.tracks.len() {
+                return;
+            }
+            if app.set_session_clip_edit_focus(track, pattern_id) {
+                project_piano_roll_focus(app, ctx, track);
+                ui_epoch.fetch_add(1, Ordering::Relaxed);
+            }
         }
         "switch-pattern" | "switch-pattern-relative" => {
             let profile_switch = pattern_switch_profile_enabled();

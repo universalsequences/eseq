@@ -43,7 +43,7 @@ pub mod reverb;
 #[allow(dead_code)]
 pub mod roar;
 #[allow(dead_code)]
-pub(crate) mod space_echo;
+pub mod space_echo;
 pub mod spring;
 pub mod triode;
 pub mod oversample4;

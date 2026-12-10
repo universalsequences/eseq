@@ -576,15 +576,15 @@ impl<'a> LayoutEngine<'a> {
     /// `relayout_node_at_path`: it lets an auto-height root grow beyond its old
     /// viewport-sized rect without turning a targeted relayout into a full-tree
     /// measurement.
-    fn measure_node_at_path(
+    fn measure_node_at_paths(
         &self,
         existing: &LayoutNode,
         tree: &Value,
         constraints: Constraints,
         inherited_font_size: f32,
-        child_path: &[usize],
+        child_paths: &[&[usize]],
     ) -> Result<Size, String> {
-        if child_path.is_empty() {
+        if child_paths.iter().any(|path| path.is_empty()) {
             return self
                 .measure(tree, constraints, inherited_font_size, true)
                 .ok_or_else(|| "target-measure-failed".to_string());
@@ -600,11 +600,15 @@ impl<'a> LayoutEngine<'a> {
         validate_replacement_root_identity(existing, tree)?;
 
         with_children(tree, |children_values| {
-            let target_child_idx = child_path[0];
-            if target_child_idx >= existing.children.len() {
-                return Err(format!(
-                    "missing-layout-child:{widget_type}[{target_child_idx}]"
-                ));
+            let mut grouped: HashMap<usize, Vec<&[usize]>> = HashMap::new();
+            for path in child_paths {
+                let target_child_idx = path[0];
+                if target_child_idx >= existing.children.len() {
+                    return Err(format!(
+                        "missing-layout-child:{widget_type}[{target_child_idx}]"
+                    ));
+                }
+                grouped.entry(target_child_idx).or_default().push(&path[1..]);
             }
             let child_indices = children_values
                 .iter()
@@ -663,14 +667,14 @@ impl<'a> LayoutEngine<'a> {
                     let child_ptr = child as *const Value as usize;
                     let tree_child_idx = child_indices.get(&child_ptr).copied()?;
                     let child_idx = layout_child_idx(tree_child_idx)?;
-                    if child_idx == target_child_idx {
+                    if let Some(sub_paths) = grouped.get(&child_idx) {
                         let existing_child = existing.children.get(child_idx)?;
-                        match self.measure_node_at_path(
+                        match self.measure_node_at_paths(
                             existing_child,
                             child,
                             child_constraints,
                             font_size,
-                            &child_path[1..],
+                            sub_paths,
                         ) {
                             Ok(size) => Some(size),
                             Err(reason) => {
@@ -727,20 +731,20 @@ impl<'a> LayoutEngine<'a> {
         Ok(layout)
     }
 
-    fn relayout_node_at_path(
+    fn relayout_node_at_paths(
         &self,
         existing: &LayoutNode,
         tree: &Value,
         rect: Rect,
         inherited_font_size: f32,
         layout_ctx: LayoutCtx,
-        child_path: &[usize],
+        child_paths: &[&[usize]],
         dirty_widget_ids: &mut Vec<u64>,
         next_widget_id: &mut u64,
         trace_path: &mut Vec<String>,
         in_tree: bool,
     ) -> Result<LayoutNode, String> {
-        if child_path.is_empty() {
+        if child_paths.iter().any(|path| path.is_empty()) {
             return self.layout_replacement_subtree(
                 existing,
                 tree,
@@ -788,11 +792,15 @@ impl<'a> LayoutEngine<'a> {
             let font_size = get_prop_num(tree, "font-size")
                 .map(f64_to_f32)
                 .unwrap_or(inherited_font_size);
-            let target_child_idx = child_path[0];
-            if target_child_idx >= existing.children.len() {
-                return Err(format!(
-                    "missing-layout-child:{widget_type}[{target_child_idx}]"
-                ));
+            let mut grouped: HashMap<usize, Vec<&[usize]>> = HashMap::new();
+            for path in child_paths {
+                let target_child_idx = path[0];
+                if target_child_idx >= existing.children.len() {
+                    return Err(format!(
+                        "missing-layout-child:{widget_type}[{target_child_idx}]"
+                    ));
+                }
+                grouped.entry(target_child_idx).or_default().push(&path[1..]);
             }
             let child_indices = if widget_type == "v-stack" {
                 let mut next = 0usize;
@@ -823,7 +831,7 @@ impl<'a> LayoutEngine<'a> {
                 inherited_font_size: font_size,
             };
             let mut build_idx = 0usize;
-            let mut visited_target_child = false;
+            let mut visited_targets = HashSet::with_capacity(grouped.len());
             let mut failure = None::<String>;
             let children = definition.layout_children(
                 tree,
@@ -835,7 +843,7 @@ impl<'a> LayoutEngine<'a> {
                 &mut |child, child_constraints| {
                     let child_ptr = child as *const Value as usize;
                     if let Some(idx) = child_indices.get(&child_ptr).copied()
-                        && idx != target_child_idx
+                        && !grouped.contains_key(&idx)
                         && get_prop_num(child, "flex").is_none_or(|flex| flex <= 0.0)
                         && let Some(existing_child) = existing.children.get(idx)
                     {
@@ -863,16 +871,16 @@ impl<'a> LayoutEngine<'a> {
                             child_in_tree,
                         );
                     };
-                    if idx == target_child_idx {
-                        visited_target_child = true;
+                    if let Some(sub_paths) = grouped.get(&idx) {
+                        visited_targets.insert(idx);
                         trace_path.push(format!("{widget_type}[{idx}]"));
-                        let result = self.relayout_node_at_path(
+                        let result = self.relayout_node_at_paths(
                             existing_child,
                             child,
                             child_rect,
                             font_size,
                             child_layout_ctx,
-                            &child_path[1..],
+                            sub_paths,
                             dirty_widget_ids,
                             next_widget_id,
                             trace_path,
@@ -929,10 +937,12 @@ impl<'a> LayoutEngine<'a> {
             if let Some(reason) = failure {
                 return Err(reason);
             }
-            if !visited_target_child {
-                return Err(format!(
-                    "target-child-not-laid-out:{widget_type}[{target_child_idx}]"
-                ));
+            for &target_child_idx in grouped.keys() {
+                if !visited_targets.contains(&target_child_idx) {
+                    return Err(format!(
+                        "target-child-not-laid-out:{widget_type}[{target_child_idx}]"
+                    ));
+                }
             }
 
             let focusable = matches!(new_props.get("focusable"), Some(Value::Bool(true)));
@@ -2122,6 +2132,22 @@ pub fn relayout_subtree_path_result(
     dirty_widget_ids: &mut Vec<u64>,
     engine: &LayoutEngine<'_>,
 ) -> Result<LayoutNode, String> {
+    relayout_subtree_paths_result(existing, tree, &[child_path], dirty_widget_ids, engine)
+}
+
+/// Applies targeted subtree relayout across several changed subtree paths in
+/// ONE traversal of the layout tree instead of cloning the full tree once per
+/// changed subtree (e.g. resizing a shared divider across 16+ mixer strips).
+pub fn relayout_subtree_paths_result(
+    existing: &LayoutNode,
+    tree: &Value,
+    child_paths: &[&[usize]],
+    dirty_widget_ids: &mut Vec<u64>,
+    engine: &LayoutEngine<'_>,
+) -> Result<LayoutNode, String> {
+    if child_paths.is_empty() {
+        return Ok(existing.clone());
+    }
     let _layout_geometry = engine.begin_pass();
     let mut trace_path = Vec::new();
     let mut next_widget_id = max_layout_widget_id(existing).wrapping_add(1);
@@ -2131,12 +2157,12 @@ pub fn relayout_subtree_path_result(
         Some(natural) => (engine.terminal_cols.max(natural), Some(natural)),
         None => engine.root_layout_width(tree),
     };
-    let root_size = engine.measure_node_at_path(
+    let root_size = engine.measure_node_at_paths(
         existing,
         tree,
         engine.root_constraints(root_max_width),
         DEFAULT_FONT_SIZE,
-        child_path,
+        child_paths,
     )?;
     let root_rect = engine.root_rect(
         tree,
@@ -2145,13 +2171,13 @@ pub fn relayout_subtree_path_result(
         existing.rect.row,
         existing.rect.col,
     );
-    let mut layout = engine.relayout_node_at_path(
+    let mut layout = engine.relayout_node_at_paths(
         existing,
         tree,
         root_rect,
         DEFAULT_FONT_SIZE,
         LayoutCtx::default(),
-        child_path,
+        child_paths,
         dirty_widget_ids,
         &mut next_widget_id,
         &mut trace_path,
@@ -5531,5 +5557,92 @@ mod tests {
         let reused = reuse_layout_node(&compact, &make("b"), &mut dirty)
             .expect("reuse should succeed with hidden responsive children");
         assert_eq!(keys(&reused), vec!["clips", "compact-btns", "badge"]);
+    }
+
+    #[test]
+    fn relayout_subtree_paths_batches_multiple_resized_siblings() {
+        let strip = |idx: usize, meter_h: f64| {
+            build_widget(
+                "v-stack",
+                vec![
+                    kw("key"),
+                    Value::String(format!("strip-{idx}")),
+                    kw("width"),
+                    num(10.0),
+                    kw("height"),
+                    kw("fill"),
+                    kw("gap"),
+                    num(0.5),
+                    build_widget(
+                        "box",
+                        vec![
+                            kw("key"),
+                            Value::String(format!("clips-{idx}")),
+                            kw("width"),
+                            kw("fill"),
+                            kw("flex"),
+                            num(1.0),
+                            kw("shrink"),
+                            num(1.0),
+                            kw("min-height"),
+                            num(1.0),
+                        ],
+                    ),
+                    build_widget(
+                        "box",
+                        vec![
+                            kw("key"),
+                            Value::String(format!("meter-{idx}")),
+                            kw("width"),
+                            kw("fill"),
+                            kw("height"),
+                            num(meter_h),
+                        ],
+                    ),
+                ],
+            )
+        };
+        let make_row = |meter_h: f64| {
+            build_widget(
+                "h-stack",
+                vec![
+                    kw("width"),
+                    kw("fill"),
+                    kw("height"),
+                    kw("fill"),
+                    kw("gap"),
+                    num(1.0),
+                    strip(0, meter_h),
+                    strip(1, meter_h),
+                    strip(2, meter_h),
+                ],
+            )
+        };
+
+        let engine = LayoutEngine::new(40, 20, 1.0);
+        let initial = engine.layout(&make_row(6.0)).unwrap();
+        let updated_tree = make_row(4.0);
+        let fresh = engine.layout(&updated_tree).unwrap();
+
+        let paths: [&[usize]; 3] = [&[0, 1], &[1, 1], &[2, 1]];
+        let mut dirty = Vec::new();
+        let batched =
+            relayout_subtree_paths_result(&initial, &updated_tree, &paths, &mut dirty, &engine)
+                .expect("batched multi-path relayout should succeed");
+
+        assert_eq!(batched.rect, fresh.rect);
+        for i in 0..3 {
+            assert_eq!(batched.children[i].rect, fresh.children[i].rect);
+            assert_eq!(
+                batched.children[i].children[0].rect,
+                fresh.children[i].children[0].rect,
+                "strip {i} flex clip box should grow to match fresh layout"
+            );
+            assert_eq!(
+                batched.children[i].children[1].rect,
+                fresh.children[i].children[1].rect,
+                "strip {i} resized meter box should match fresh layout"
+            );
+        }
     }
 }

@@ -26,12 +26,14 @@
 (import eseq.track-collapse)
 (import eseq.audio-clip)
 (import eseq.effects.pad-variants)
-(import eseq.view-kit :refer (nothing listed? color-rgba))
+(import eseq.quantize)
+(import eseq.view-kit :refer (nothing listed? color-rgba open-menu! menu-of))
 (import eseq.kinds :refer (track piano-roll pitch-min pitch-max focus-step-params
                            focus-step-value set-focus-step! lock-param! unlock-param!
                            lock-rack-macro! unlock-rack-macro!))
 
 (export piano-roll-view
+        piano-roll-menu
         lane-view
         num-steps
         set-view-range!
@@ -41,7 +43,9 @@
         piano-roll-request-fit
         piano-roll-apply-pending-fit
         piano-roll-action
-        piano-roll-select-all)
+        piano-roll-select-all
+        open-piano-roll-menu
+        piano-roll-context-menu)
 
 ;; The note grid's view: the time window (start, duration, in steps), the
 ;; first lane shown and the lane height (cells), the cursor, the marquee
@@ -75,6 +79,11 @@
 ;; which shows instead while set and still on that track. `edit-value`: the
 ;; value being dragged (the axis readout). `shown`: whether the lane shows
 ;; above its footer (the footer's lane toggle).
+(def-kind piano-roll-menu
+  :key ()
+  :state ((open false)
+          (at :point :default nil)))
+
 (def-kind lane-view
   :key ()
   :state ((shown true)
@@ -88,7 +97,8 @@
 ;; Entered from arrangement clip gestures (true) or from anywhere else.
 (def set-arrangement-mode! (on) (set! piano-roll-view.arrangement on))
 
-(def header-height 2)
+(def header-height 2.9)
+(def stretch-gutter-height 0.9)
 ;; Automation lane row under the note grid (bead eseq-2k9p.21): a border
 ;; line over the lane's body.
 (def automation-height 3.0)
@@ -122,7 +132,8 @@
 (def native-actions
   (list :select :clear-selection :finish-marquee-select :delete-items :copy-items
         :paste-items :nudge-selection :move-items-absolute :resize-item-absolute
-        :finish-move-items :finish-resize-items :finish-create-item))
+        :stretch-items :quantize-items :finish-move-items :finish-resize-items
+        :finish-stretch-items :finish-create-item))
 
 (def event-num (event key fallback)
   (let ((value (get event key)))
@@ -376,6 +387,58 @@
       (set! piano-roll-view.marquee nil)
       (seq-piano-roll-action (dict :type :select :ids items)))))
 
+(def open-piano-roll-menu (event)
+  (open-menu! piano-roll-menu event))
+
+(def piano-roll-context-menu ()
+  (let ((selected-ids (map |n| n.item (filter |n| n.selected piano-roll.notes)))
+        (has-selection (not (empty? selected-ids)))
+        (has-notes (not (empty? piano-roll.notes)))
+        (summary (eseq.quantize/quantize-summary)))
+    (menu-of piano-roll-menu
+      (menu-item (str (if has-selection "Quantize (" "Quantize All (") summary ")")
+        :key "piano-roll-menu-quantize"
+        :shortcut "Cmd+U"
+        :disabled (not has-notes)
+        :on-select (lambda (event)
+          (set! piano-roll-menu.open false)
+          (eseq.quantize/quantize-piano-roll)))
+      (menu-item "Quantize Settings…"
+        :key "piano-roll-menu-quantize-settings"
+        :shortcut "Shift+Cmd+U"
+        :on-select (lambda (event)
+          (set! piano-roll-menu.open false)
+          (eseq.quantize/open-quantize-settings)))
+      (menu-separator :key "piano-roll-menu-sep-1")
+      (menu-item "Select All"
+        :key "piano-roll-menu-select-all"
+        :shortcut "Cmd+A"
+        :disabled (not has-notes)
+        :on-select (lambda (event)
+          (set! piano-roll-menu.open false)
+          (piano-roll-select-all)))
+      (menu-item "Copy"
+        :key "piano-roll-menu-copy"
+        :shortcut "Cmd+C"
+        :disabled (not has-selection)
+        :on-select (lambda (event)
+          (set! piano-roll-menu.open false)
+          (piano-roll-action (dict :type :copy-items :ids selected-ids))))
+      (menu-item "Paste"
+        :key "piano-roll-menu-paste"
+        :shortcut "Cmd+V"
+        :on-select (lambda (event)
+          (set! piano-roll-menu.open false)
+          (piano-roll-action (dict :type :paste-items :time piano-roll-view.cursor))))
+      (menu-separator :key "piano-roll-menu-sep-2")
+      (menu-item "Delete"
+        :key "piano-roll-menu-delete"
+        :shortcut "Backspace"
+        :disabled (not has-selection)
+        :on-select (lambda (event)
+          (set! piano-roll-menu.open false)
+          (delete-selected-notes))))))
+
 ;; A note as the timeline draws it, by the id the editor addresses. A note
 ;; on a step that plays a drum-rack pad variant takes the variant's colour
 ;; and names it (docs/rack-pad-variants-spec.md §6.3).
@@ -386,6 +449,9 @@
           :color (eseq.effects.pad-variants/pad-variant-rgb n.pad-variant))
     (dict :id n.item :lane (note-lane n) :start n.start :end (note-end n)
           :selected n.selected :label n.label)))
+
+(def piano-roll-time-ruler (dict :mode :bars-beats :beats-per-bar 4))
+(def piano-roll-grid-subdivide 4)
 
 (def piano-roll-timeline (t)
   (let ((v piano-roll-view))
@@ -402,12 +468,16 @@
         :sidebar-width lane-gutter-width
         :sidebar-style :piano
         :header-height header-height
-        :time-ruler (dict :mode :bars-beats :beats-per-bar 4)
+        :header-bottom-gutter stretch-gutter-height
+        :selection-stretch true
+        :time-ruler piano-roll-time-ruler
         :item-color t.color
         :loop-color t.color
         :tool :pointer
         :playhead-time #'piano-roll.playhead
         :cursor-time #'piano-roll-view.cursor
+        :cursor-blink true
+        :cursor-marker-width-scale 1.5
         :pressed-lane #'piano-roll-view.pressed-lane
         :lanes lanes
         :items (map note-item piano-roll.notes)
@@ -431,16 +501,18 @@
         :scroll-viewport-height (- eseq.seq-step-tabs/piano-roll-default-pane-height
           (lower-height))
         :snap 1
-        ;; Twice the readable zoom-adaptive grid at every zoom (drawing and
-        ;; snapping); :grid-density alone is undone by the readability floor.
-        :grid-subdivide 2
+        ;; Four times the readable zoom-adaptive grid for drawn gridlines, and
+        ;; twice the drawn gridlines for snapping (Ableton-style half-grid snap).
+        :grid-subdivide piano-roll-grid-subdivide
+        :snap-subdivide 2
         :min-duration 0.03125
         :create-duration v.create-duration
         :move-snap-mode :mouse-delta
         :resize-snap :grid
         :snap-mode :floor
-        :resize-snap-mode :duration
+        :resize-snap-mode :endpoint
         :scroll-mode :smooth
+        :on-right-click |event| (open-piano-roll-menu event)
         :on-action piano-roll-action))))
 
 ;; ── Clip panel (clip-edit-target spec 6) ───────────────────────────────────
@@ -611,28 +683,34 @@
             (step-target row)
             (dict :label "Velocity" :editable false)))))))
 
-(def lane-point (fs value locked)
+(def selected-note-steps ()
+  (map |n| (floor n.start) (filter |n| n.selected piano-roll.notes)))
+
+(def lane-point (fs value locked selected)
   (dict :step fs.index :start fs.start :end fs.end :value value :locked locked
-        :active fs.active))
+        :active fs.active :selected selected))
 
 ;; A device lane's points: each step holding a lock in `locks` ((step value)
 ;; rows), and each other active step at `base` (gray).
-(def lock-points (locks base)
+(def lock-points (locks base sel)
   (filter |point| point
-    (map |fs| (let ((lock (first (filter |row| (= (first row) fs.index) locks))))
+    (map |fs| (let ((lock (first (filter |row| (= (first row) fs.index) locks)))
+                    (selected (listed? fs.index sel)))
                 (if lock
-                  (lane-point fs (nth lock 1) true)
-                  (when fs.active (lane-point fs base false))))
+                  (lane-point fs (nth lock 1) true selected)
+                  (when fs.active (lane-point fs base false selected))))
          piano-roll.steps)))
 
 ;; A step param's points are its values at the active steps; a device
 ;; param's or rack macro's its locks and base (live focus only).
 (def lane-points (target)
-  (let ((kind (get target :kind)) (x (get target :target)))
+  (let ((kind (get target :kind))
+        (x (get target :target))
+        (sel (selected-note-steps)))
     (if (= kind :step)
-      (map |fs| (lane-point fs (focus-step-value fs x) true)
+      (map |fs| (lane-point fs (focus-step-value fs x) true (listed? fs.index sel))
            (filter |fs| fs.active piano-roll.steps))
-      (if (and kind (live-focus?)) (lock-points x.step-locks x.base) (list)))))
+      (if (and kind (live-focus?)) (lock-points x.step-locks x.base sel) (list)))))
 
 (def current-lane (t)
   (let ((target (lane-target t)))
@@ -688,9 +766,19 @@
       :macro (unlock-rack-macro! x (live-steps step))
       :step (write-lane target step (get target :default)))))
 
-;; The lane's `on-change` contract: `(:set step value)` per press/drag frame,
-;; `(:finish step value)` on release, `(:clear step value)` on double-click or
-;; alt-click.
+;; Clear multiple selected steps at once.
+(def clear-lane-many (target steps)
+  (let ((x (get target :target))
+        (live (map |s| (nth piano-roll.track.steps s) steps)))
+    (match (get target :kind)
+      :param (unlock-param! x live)
+      :macro (unlock-rack-macro! x live)
+      :step (each steps |s| (write-lane target s (get target :default))))))
+
+;; The lane's `on-change` contract: `(:set step value)` or
+;; `(:set-many ((step value) ...) anchor-value)` per press/drag frame,
+;; `(:finish step value)` on release, `(:clear step value)` /
+;; `(:clear-many (step ...) 0)` on double-click or alt-click.
 (def automation-action (kind step value)
   (let ((target (lane-target piano-roll.track)))
     ;; Release always clears feedback, even if the focus became read-only.
@@ -698,7 +786,10 @@
     (when (get target :editable)
       (match kind
         :set (do (set! lane-view.edit-value value) (write-lane target step value))
-        :clear (do (set! lane-view.edit-value nil) (clear-lane target step))))))
+        :set-many (do (set! lane-view.edit-value value)
+                      (each step |pair| (write-lane target (first pair) (nth pair 1))))
+        :clear (do (set! lane-view.edit-value nil) (clear-lane target step))
+        :clear-many (do (set! lane-view.edit-value nil) (clear-lane-many target step))))))
 
 (def format-lane-value (v)
   (if (= v nil)
@@ -755,6 +846,9 @@
           :max (get lane :max)
           :default (get lane :default)
           :increment (get lane :increment)
+          :time-ruler piano-roll-time-ruler
+          :background :piano-white-lane
+          :grid-subdivide piano-roll-grid-subdivide
           :view-start #'piano-roll-view.start
           :view-duration #'piano-roll-view.duration
           :color t.color
@@ -827,6 +921,7 @@
           ;; The clip panel runs the buffer's full height; the grid, the
           ;; lane and its footer stack to its right.
           (h-stack :width :fill :gap 0.0 :height :fill
+            (subtree :key "piano-roll-context-menu" (piano-roll-context-menu))
             (subtree :key "clip-panel" (clip-panel t))
             (box :width 0.2 :height :fill :background-color :border-active)
             (box :flex 1 :width 0 :height :fill

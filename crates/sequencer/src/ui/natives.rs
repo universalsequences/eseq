@@ -3363,10 +3363,16 @@ pub(crate) fn init_runtime(
                     return Ok(Value::Bool(false));
                 }
                 let valid = track < st.active_track_count()
-                    && st
+                    && (st
                         .track_pattern_cells(track)
                         .iter()
-                        .any(|cell| cell.pattern_id == pattern_id);
+                        .any(|cell| cell.pattern_id == pattern_id)
+                        || st
+                            .audio_player_slots()
+                            .board
+                            .clips(track)
+                            .iter()
+                            .any(|clip| clip.id == pattern_id.0));
                 if !valid {
                     ctx.set_status("Cannot delete missing track pattern");
                     let mut guard = delete_target.lock().unwrap();
@@ -6869,6 +6875,15 @@ pub(crate) fn init_runtime(
             map_value([("name", Value::String(pack.name)), ("member", Value::Bool(member))])
         })))
     });
+    let sample_db_for_pack_tree = sample_db.clone();
+    runtime.register_native("seq-sample-pack-tree", move |args, _ctx| {
+        let query = match args.first() {
+            Some(Value::String(s)) => s.as_str(),
+            _ => "",
+        };
+        crate::browser::build_sample_pack_tree_value(&sample_db_for_pack_tree, query)
+            .map_err(|error| format!("failed to build sample pack tree: {error}"))
+    });
     let sample_db_for_tags = sample_db.clone();
     runtime.register_native("seq-sample-tags-for-path", move |args, _ctx| {
         let path = match args.first() {
@@ -8187,6 +8202,11 @@ fn document_metal_seq_natives(runtime: &mut Runtime) {
             "seq-sample-packs",
             "(seq-sample-packs path)",
             "Every sample pack as a map of :name and :member (whether the sample at path is in it).",
+        ),
+        (
+            "seq-sample-pack-tree",
+            "(seq-sample-pack-tree query)",
+            "Every sample pack as a folder tree node containing its member samples, filtered by query.",
         ),
         (
             "seq-sample-region",

@@ -9,6 +9,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "piano-roll-gesture-finish",
     "piano-roll-history-action",
     "delete-selected-steps",
+    "quantize-steps",
     "paste-steps",
     "set-step-param-history",
     "print-step-param",
@@ -336,6 +337,57 @@ pub(super) fn handle(
                         piano_roll_edit_landed(ctx, track, PianoRollLanding::Recorded);
                     }
                     editor.show_transient_message(status);
+                }
+                Err(error) => editor.handle_host_event(HostEvent::Error(error)),
+            }
+        }
+        "quantize-steps" => {
+            let default_track = current_track.load(Ordering::Relaxed);
+            match apply_quantize_steps_host_command(
+                &mut app,
+                default_track,
+                &selected_steps,
+                &ctx.shared.active_delete_target,
+                &payload,
+            ) {
+                Ok(QuantizeStepsOutcome {
+                    outcome: app::edit::EditOutcome::Applied(_),
+                    affected,
+                    selection_update,
+                    status,
+                }) => {
+                    *auto_follow_override_until.lock().unwrap() =
+                        Some(Instant::now() + AUTO_FOLLOW_COOLDOWN);
+                    for (track, steps) in affected {
+                        ui_invalidations.push(UiInvalidation::StepBatch { track, steps });
+                        ui_invalidations.push(UiInvalidation::PianoRoll {
+                            track,
+                            change: PianoRollInvalidation::Items,
+                        });
+                    }
+                    if let Some((track, changed_steps)) = selection_update {
+                        ui_invalidations.push(UiInvalidation::StepSelection {
+                            track,
+                            changed_steps,
+                        });
+                    }
+                    fx_epoch.fetch_add(1, Ordering::Relaxed);
+                    editor.show_transient_message(status);
+                }
+                Ok(QuantizeStepsOutcome {
+                    outcome: app::edit::EditOutcome::NoOp,
+                    status,
+                    ..
+                }) => {
+                    editor.show_transient_message(status);
+                }
+                Ok(QuantizeStepsOutcome {
+                    outcome: app::edit::EditOutcome::AppliedUnrecorded,
+                    ..
+                }) => {
+                    editor.handle_host_event(HostEvent::Error(
+                        "Step quantize was applied without history".to_string(),
+                    ));
                 }
                 Err(error) => editor.handle_host_event(HostEvent::Error(error)),
             }

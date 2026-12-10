@@ -38,6 +38,7 @@
 (import eseq.step-grid-interactions :as sgi)
 ;; The step strip's param grid: every track's steps as value cells.
 (import eseq.step-param-grid :as pg)
+(import eseq.quantize)
 
 ;; Drag-and-drop sample import modal (zero footprint while closed).
 (import eseq.sample-import)
@@ -144,7 +145,10 @@
         open-pad-menu
         choose-pad-role
         pad-selected?
-        rack-pad-context-menu)
+        rack-pad-context-menu
+        step-menu
+        open-step-menu
+        step-context-menu)
 
 ;; ── View state ──
 
@@ -592,8 +596,14 @@
     (eseq.drum-rack-v2/drop-reorder-on-track event (track-at (get (get event :target) :track)))
     (if (eseq.drum-rack-v2/kit-drop? event)
       (eseq.drum-rack-v2/drop-kit-new-rack event)
-    (if (listed? (get event :drag-type) (list "sound" "instrument" "instrument-preset"))
-      (eseq.browser/drop-sound-on-track event)
+    (if (listed? (get event :drag-type) (list "sound" "instrument" "instrument-preset" "audio-clip" "audio-region"))
+      (do
+        (let ((target (get event :target))
+              (t (track-at (get target :track))))
+          (when (and (eseq.browser/audio-clip-drag? (get event :drag-type))
+                     t (not (get target :from-pad)))
+            (select-track-for-edit t)))
+        (eseq.browser/drop-sound-on-track event))
       (drop-sample-on-track event)))))
 
 (def drop-new-track (event)
@@ -606,6 +616,8 @@
                 (status "Drop a Sound item, not a folder"))
       "instrument" (eseq.browser/drop-instrument-new-track payload)
       "instrument-preset" (eseq.browser/drop-preset-new-track payload nil)
+      "audio-clip" (eseq.browser/drop-audio-clip-to-sampler payload (dict :target "add-track"))
+      "audio-region" (eseq.browser/drop-audio-clip-to-sampler payload (dict :target "add-track"))
       _ (if path
           (host-command "add-track-sample" (dict :path path :preserve-browser-context true))
           (status "Drop a sample file, not a folder")))))
@@ -1242,6 +1254,7 @@
         ;; out — the bound states only repaint, so flips never re-layout.
         (box :width 2 :height :fill
           :background "seqv-back-to-song-bg"
+          :corner-radius 32
           :take-state #'t.governed
           :latched #'t.latched
           (box :width 2 :height 1.5
@@ -1349,6 +1362,140 @@
       (odd2 (mod (floor (/ step 32)) 2)))
     (if (= odd2 1) (if (= odd1 1) 0 1) odd1)))
 
+(def-kind step-menu
+  :key ()
+  :state ((open false)
+          (at :point :default nil)
+          (track track :default nil)
+          (step :any :default nil)
+          (in-selection false)))
+
+(def open-step-menu (t s evt)
+  (unless (song-governed? t)
+    (let ((in-sel (and t.selected (seq-has-selection?) (sgi/step-selected? s.index))))
+      (set! eseq.seq-core-state/selected-bus -1)
+      (unless t.selected (set! selection.track t))
+      (unless in-sel (sgi/set-cursor-step-for-track t.index s.index))
+      (set! clip-menu.open false)
+      (set! pad-menu.open false)
+      (set! step-menu.track t)
+      (set! step-menu.step s)
+      (set! step-menu.in-selection in-sel)
+      (open-menu! step-menu evt))))
+
+(def step-context-menu ()
+  (let ((t step-menu.track)
+        (s step-menu.step)
+        (in-sel step-menu.in-selection)
+        (summary (eseq.quantize/quantize-summary)))
+    (apply menu-of step-menu
+      (if (and step-menu.open t s)
+        (if in-sel
+          (list
+            (menu-item (str "Quantize Selection (" summary ")")
+              :key "step-menu-quantize-selection"
+              :shortcut "Cmd+U"
+              :on-select (lambda (evt)
+                (set! step-menu.open false)
+                (eseq.quantize/quantize-steps)))
+            (menu-item (str "Quantize All Steps (" summary ")")
+              :key "step-menu-quantize-all"
+              :on-select (lambda (evt)
+                (set! step-menu.open false)
+                (eseq.quantize/quantize-all-track-steps t)))
+            (menu-item "Quantize Settings…"
+              :key "step-menu-quantize-settings"
+              :shortcut "Shift+Cmd+U"
+              :on-select (lambda (evt)
+                (set! step-menu.open false)
+                (eseq.quantize/open-quantize-settings)))
+            (menu-separator :key "step-menu-sep-1")
+            (menu-item "Select All Steps"
+              :key "step-menu-select-all"
+              :shortcut "Cmd+A"
+              :on-select (lambda (evt)
+                (set! step-menu.open false)
+                (select-all-current-track-steps)))
+            (menu-item "Copy"
+              :key "step-menu-copy"
+              :shortcut "Cmd+C"
+              :on-select (lambda (evt)
+                (set! step-menu.open false)
+                (host-command "menu-edit" (dict :action "copy"))))
+            (menu-item "Paste"
+              :key "step-menu-paste"
+              :shortcut "Cmd+V"
+              :on-select (lambda (evt)
+                (set! step-menu.open false)
+                (host-command "menu-edit" (dict :action "paste"))))
+            (menu-separator :key "step-menu-sep-2")
+            (menu-item "Clear Selection"
+              :key "step-menu-clear"
+              :shortcut "Backspace"
+              :on-select (lambda (evt)
+                (set! step-menu.open false)
+                (sgi/delete-selected-steps))))
+          (append
+            (if s.active
+              (list
+                (menu-item (str "Quantize Step (" summary ")")
+                  :key "step-menu-quantize-step"
+                  :on-select (lambda (evt)
+                    (set! step-menu.open false)
+                    (eseq.quantize/quantize-track-steps t (list s.index)))))
+              (list))
+            (list
+              (menu-item (str "Quantize All Steps (" summary ")")
+                :key "step-menu-quantize-all"
+                :shortcut "Cmd+U"
+                :on-select (lambda (evt)
+                  (set! step-menu.open false)
+                  (eseq.quantize/quantize-all-track-steps t)))
+              (menu-item "Quantize Settings…"
+                :key "step-menu-quantize-settings"
+                :shortcut "Shift+Cmd+U"
+                :on-select (lambda (evt)
+                  (set! step-menu.open false)
+                  (eseq.quantize/open-quantize-settings)))
+              (menu-separator :key "step-menu-sep-1")
+              (menu-item "Select All Steps"
+                :key "step-menu-select-all"
+                :shortcut "Cmd+A"
+                :on-select (lambda (evt)
+                  (set! step-menu.open false)
+                  (select-all-current-track-steps))))
+            (if s.active
+              (list
+                (menu-item "Copy"
+                  :key "step-menu-copy"
+                  :shortcut "Cmd+C"
+                  :on-select (lambda (evt)
+                    (set! step-menu.open false)
+                    (when (seq-has-selection?) (seq-clear-selection))
+                    (sgi/set-cursor-step-for-track t.index s.index)
+                    (host-command "menu-edit" (dict :action "copy")))))
+              (list))
+            (list
+              (menu-item "Paste"
+                :key "step-menu-paste"
+                :shortcut "Cmd+V"
+                :on-select (lambda (evt)
+                  (set! step-menu.open false)
+                  (when (seq-has-selection?) (seq-clear-selection))
+                  (sgi/set-cursor-step-for-track t.index s.index)
+                  (host-command "menu-edit" (dict :action "paste")))))
+            (if s.active
+              (list
+                (menu-separator :key "step-menu-sep-2")
+                (menu-item "Clear Step"
+                  :key "step-menu-clear-step"
+                  :on-select (lambda (evt)
+                    (set! step-menu.open false)
+                    (seq-select-step-range s.index s.index)
+                    (sgi/delete-selected-steps))))
+              (list))))
+        (list)))))
+
 ;; Step s of track t: the cursor frame around the step's shell.
 (def step-cell (t s)
   (box
@@ -1358,6 +1505,7 @@
     :on-drag (lambda (evt) (grid-step-drag s evt))
     :on-mouse-up (lambda (evt) (grid-step-pointer-up s evt))
     :on-double-click (lambda (evt) (grid-step-double-click s evt))
+    :on-right-click (lambda (evt) (open-step-menu t s evt))
     :background "seqv-step-cursor"
     :index s.index
     :track t
@@ -1426,7 +1574,8 @@
                     (h-stack :gap 0.0
                       (each steps |s|
                         (if (>= param-mode 0)
-                          (pg/param-step-cell t s param-mode step-cell-width step-cell-height #'grid-cursor.step)
+                          (pg/param-step-cell t s param-mode step-cell-width step-cell-height #'grid-cursor.step
+                            :on-right-click (lambda (evt) (open-step-menu t s evt)))
                           (step-cell t s)))
                       (each (range (len steps) row-width) |col|
                         (box :width step-cell-width :height step-cell-height)))))
@@ -3203,6 +3352,7 @@
       :cursor #'t.cursor
       :on-click (lambda (evt) (when s (expanded-step-click t s evt)))
       :on-drag (lambda (evt) (when s (expanded-step-drag t s evt)))
+      :on-right-click (lambda (evt) (when s (open-step-menu t s evt)))
       (v-stack :align :center :gap expanded-step-column-gap
         (slot-slider t s mode lane look i)
         (slot-toggle t s i)
@@ -3406,7 +3556,7 @@
 ;; two must agree.
 (def sound-drop-types (t)
   (if (eseq.track-collapse/replaceable-type? t.instrument-type)
-    (list "sample" "instrument" "instrument-preset" "sound")
+    (list "sample" "audio-clip" "audio-region" "instrument" "instrument-preset" "sound")
     (list "sample")))
 
 ;; One track's grid row. Rack members render through this exact path — a rack
@@ -3789,6 +3939,7 @@
       (if open (clip-rename-body rc) (nothing)))))
 
 (def open-clip-menu (event rc)
+  (set! step-menu.open false)
   (set! clip-menu.clip rc)
   (open-menu! clip-menu event))
 
@@ -4122,6 +4273,12 @@
               (dict :name instrument :preset (get payload :preset)
                 :group-id g.gid :pad-note note)))
           (status "Drop an instrument preset")))
+      "audio-clip"
+      (eseq.browser/drop-audio-clip-to-sampler payload
+        (dict :target "add-track" :group-id g.gid :pad-note note))
+      "audio-region"
+      (eseq.browser/drop-audio-clip-to-sampler payload
+        (dict :target "add-track" :group-id g.gid :pad-note note))
       _
       (if path
         (host-command "add-track-sample"
@@ -4140,7 +4297,7 @@
   (append (list "rack-pad" "kit")
     (if p
       (sound-drop-types p.track)
-      (list "sample" "instrument" "instrument-preset"))))
+      (list "sample" "audio-clip" "audio-region" "instrument" "instrument-preset"))))
 
 ;; A pad dragged from the grid carries its rack and note; the drop target
 ;; only needs to know which note it lands on. The drag stays within one rack:
@@ -4194,6 +4351,7 @@
 ;; Mounted once at the *fx* rack panel root (like the clip menu in the grid)
 ;; so it overlays the pad grid instead of being clipped by its cell.
 (def open-pad-menu (event p)
+  (set! step-menu.open false)
   (focus-pad! p)
   (set! pad-menu.pad p)
   (open-menu! pad-menu event))
@@ -4477,6 +4635,8 @@
 ;; to edge with an :around (a buffer body runs on every redraw).
 (def sequencer-body ()
   (v-stack :key "sequencer-grid" :width :fill :fill-content-style true :padding 0.00 :gap 0.0
+    (subtree :key "seq-step-menu"
+      (step-context-menu))
     (subtree :key "seq-rack-clip-menu"
       (rack-clip-context-menu))
     (subtree :key "seq-rack-clip-rename"
@@ -4493,7 +4653,7 @@
       :border-color :transparent
       :drop-hover-border-color :mixer-strip-selected-border
       :corner-radius (eseq.seq-core-state/radius 10)
-      :drop-types (list "sample" "instrument" "instrument-preset" "sound" "kit")
+      :drop-types (list "sample" "audio-clip" "audio-region" "instrument" "instrument-preset" "sound" "kit")
       :drop-meta (dict :kind "new-sample-track")
       :on-drop (lambda (event) (drop-new-track event))
       :on-double-click (lambda (event) (host-command "add-track-empty" (dict)))

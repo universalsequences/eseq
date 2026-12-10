@@ -439,6 +439,7 @@ fn list_icon_fill(icon: f32) -> [f32; 4] {
         13 => theme::LIST_ICON_PRESET(),
         14 => theme::RED(),
         27 => theme::LIST_ICON_MIDI_FX(),
+        31 => theme::LIST_ICON_FOLDER(),
         _ => theme::LIST_ICON_MISC(),
     };
     color.to_rgba()

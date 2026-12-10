@@ -1125,6 +1125,17 @@ pub struct UiState {
     pub sidebar_search_focused: bool,
 }
 
+/// Snapshot of a copied session MIDI/pattern clip held by `App` for pasting
+/// into mixer clip slots (on the same track or onto another MIDI/instrument
+/// track, preserving the destination track's sound).
+#[derive(Clone, Debug)]
+pub struct PatternClipClipboard {
+    pub seq: crate::sequencer::TrackPatternSeq,
+    pub data: crate::sequencer::TrackPatternData,
+    pub name: String,
+    pub source_track_id: Option<crate::sequencer::TrackId>,
+}
+
 pub struct App {
     pub state: Arc<SequencerState>,
     pub track_registry: crate::sequencer::TrackRegistry,
@@ -1176,6 +1187,9 @@ pub struct App {
     /// Session audio clips, their decoded sources and each audio track's
     /// launch (docs/audio-session-clips-spec.md).
     pub(crate) audio_clips: audio_clips::AudioClipRuntime,
+    /// Session MIDI/pattern clip clipboard for mixer Cmd+C / Cmd+V and slot
+    /// context menu Paste.
+    pub pattern_clip_clipboard: Option<PatternClipClipboard>,
     pub rack_selected_slots: Vec<usize>,
     pub sample_path_registry: HashMap<String, PathBuf>,
     pub sample_buffer_path_registry: HashMap<i32, PathBuf>,
@@ -1199,11 +1213,13 @@ pub struct App {
     /// The single active launch authority (docs/song-mode-spec.md 13); all
     /// transitions go through the methods in `song_transport.rs`.
     pub song_transport_mode: song_transport::SongTransportMode,
-    /// Where the engaged recording writes armed notes
-    /// (docs/unified-transport-spec.md 5): stamped from the Take | Pattern
-    /// toggle when recording engages, cleared at Stop. Both ride an
-    /// `ArrangementCapture` pass for launches; `Capture` routes armed notes
-    /// into takes, `Overdub` into the looping live pattern.
+    /// What the engaged recording writes (docs/unified-transport-spec.md 5):
+    /// stamped from the Take | Pattern toggle when recording engages, cleared
+    /// at Stop (or when Record is disengaged during `SongPlayback`). `Capture`
+    /// accompanies `ArrangementCapture` (takes, audio takes, and scene/clip
+    /// launches into the arrangement); `Overdub` rides `SongPlayback` and
+    /// routes armed notes into the looping live pattern without capturing
+    /// launches.
     pub recording_kind: Option<song_transport::RecordingKind>,
     /// Armed state for arrangement capture at the next Play (spec 7.4/7.5;
     /// `seq-song-capture-arm`).
@@ -1298,6 +1314,10 @@ pub struct App {
     /// switched to the Seq tab, where nothing shows what the panel is bound
     /// to. Returning to the arrangement re-binds to the same selection.
     pub(crate) arrangement_view_visible: bool,
+    /// Per-track pinned session pattern for editing in `*piano-roll*` without
+    /// launching/playing it (keyed by stable `TrackId`). Cleared when that
+    /// track explicitly launches a clip or when scenes switch.
+    pub(crate) session_clip_edit_focus: HashMap<crate::sequencer::TrackId, crate::sequencer::PatternId>,
     /// Per track, the non-scene source whose device state is currently
     /// loaded into the live mirror (takes spec 16.2). `None` = the mirror
     /// holds the effective scene pattern's devices, i.e. nothing is borrowed.
@@ -2344,6 +2364,18 @@ impl App {
         if matches!(target, PatternLaunchTarget::Scene { .. }) {
             self.graph_controller().sync_current_pattern_mod_routes();
         }
+        match target {
+            PatternLaunchTarget::Scene { .. } => self.clear_all_session_clip_edit_focus(),
+            PatternLaunchTarget::SceneTracks { tracks, .. } => {
+                for &track in tracks {
+                    self.clear_session_clip_edit_focus_for_track(track);
+                }
+            }
+            PatternLaunchTarget::TrackPattern { track, .. }
+            | PatternLaunchTarget::TrackStop { track } => {
+                self.clear_session_clip_edit_focus_for_track(*track);
+            }
+        }
         self.push_all_restored_defaults();
         // Manual-override latch (takes spec 10, unified-transport rev 3):
         // EVERY manual launch is an override of the arrangement — playing or
@@ -3196,6 +3228,7 @@ impl App {
             audio_tracks: Default::default(),
             audio_input: Default::default(),
             audio_clips: Default::default(),
+            pattern_clip_clipboard: None,
             rack_selected_slots: Vec::new(),
             sample_path_registry: HashMap::new(),
             sample_buffer_path_registry: HashMap::new(),
@@ -3335,6 +3368,7 @@ impl App {
             arrangement_cursor_beat: 0.0,
             arrangement_cursor_track: -1,
             arrangement_view_visible: false,
+            session_clip_edit_focus: HashMap::new(),
             loaded_sound_binding: Vec::new(),
             song_held_sources: Vec::new(),
             sound_binding_monitored: Vec::new(),
@@ -4489,5 +4523,204 @@ impl App {
                 *edits = None;
             }
         }
+    }
+
+    /// Copy session MIDI/pattern clip `pattern_id` of `track` onto the
+    /// session pattern-clip clipboard (saving live edits first if active).
+    pub fn copy_pattern_clip_to_clipboard(
+        &mut self,
+        track: usize,
+        pattern_id: crate::sequencer::PatternId,
+    ) -> Result<String, String> {
+        let num_tracks = self.tracks.len();
+        if track >= num_tracks {
+            return Err(format!("Track {} is out of range", track + 1));
+        }
+        if self.is_audio_track(track) {
+            return Err("Use audio-clip-copy for audio tracks".to_string());
+        }
+        let current_snapshot = self.state.capture_current_pattern_snapshot(
+            num_tracks,
+            &self.graph.track_buffer_ids,
+            &self.graph.track_sample_rates,
+            &self.tracks,
+            &self.graph.track_instrument_types,
+        );
+        let save_masks = self.state.masked_save_masks();
+        let entry = self.state.with_project_scenes_mut(|scenes| {
+            let current_scene = scenes.current_scene;
+            scenes.save_scene_snapshot_masked(
+                current_scene,
+                current_snapshot,
+                save_masks.0,
+                save_masks.1,
+                save_masks.2,
+            );
+            scenes.track_pools.get(track).and_then(|pool| {
+                let data = pool.get(pattern_id)?;
+                let seq = pool.seq(pattern_id)?.clone();
+                let name = pool.name(pattern_id).to_string();
+                Some((seq, data, name))
+            })
+        });
+        let Some((seq, data, name)) = entry else {
+            return Err(format!(
+                "Pattern {} not found on track {}",
+                pattern_id.0,
+                self.track_number(track)
+            ));
+        };
+        let label = if name.is_empty() {
+            format!("Pattern {}", pattern_id.0)
+        } else {
+            name.clone()
+        };
+        self.pattern_clip_clipboard = Some(PatternClipClipboard {
+            seq,
+            data,
+            name,
+            source_track_id: self.track_registry.id_at(track),
+        });
+        Ok(label)
+    }
+
+    /// Paste the copied MIDI/pattern clip into `slot` of `track` (`None`:
+    /// unplaced), replacing any clip currently occupying `slot`. A replaced
+    /// clip is deleted, so scenes that played it lose that cell (the pasted
+    /// clip joins no scene), and a replaced playing clip silences the track
+    /// until the next launch. Pasting onto another MIDI/instrument track keeps
+    /// that track's own sound while transferring the copied sequence.
+    pub fn paste_pattern_clip_from_clipboard(
+        &mut self,
+        track: usize,
+        slot: Option<usize>,
+    ) -> Result<crate::sequencer::PatternId, String> {
+        let num_tracks = self.tracks.len();
+        if track >= num_tracks {
+            return Err(format!("Track {} is out of range", track + 1));
+        }
+        if self.is_audio_track(track) {
+            return Err("Cannot paste a MIDI clip onto an audio track".to_string());
+        }
+        let clipboard = self
+            .pattern_clip_clipboard
+            .clone()
+            .ok_or_else(|| "Nothing copied".to_string())?;
+        let target_track_id = self.track_registry.id_at(track);
+        let same_track = clipboard.source_track_id.is_some()
+            && clipboard.source_track_id == target_track_id;
+        let pasted = self.apply_recorded_scene_structure_mutation("Paste pattern clip", |app| {
+            let current_snapshot = app.state.capture_current_pattern_snapshot(
+                num_tracks,
+                &app.graph.track_buffer_ids,
+                &app.graph.track_sample_rates,
+                &app.tracks,
+                &app.graph.track_instrument_types,
+            );
+            let save_masks = app.state.masked_save_masks();
+            let (new_id, replaced_effective) = app.state.with_project_scenes_mut(|scenes| {
+                let current_scene = scenes.current_scene;
+                scenes.save_scene_snapshot_masked(
+                    current_scene,
+                    current_snapshot,
+                    save_masks.0,
+                    save_masks.1,
+                    save_masks.2,
+                );
+                scenes.ensure_pattern_slots(track);
+                let effective_before = scenes.effective_pattern_id(track);
+                let mut replaced_effective = false;
+                if let Some(dest) = slot {
+                    let occupants: Vec<crate::sequencer::PatternId> = scenes
+                        .resolved_pattern_slots(track)
+                        .into_iter()
+                        .filter_map(|(pid, row)| (row == Some(dest)).then_some(pid))
+                        .collect();
+                    for other in occupants {
+                        if effective_before == Some(other) {
+                            replaced_effective = true;
+                        }
+                        scenes.delete_track_pattern(track, other);
+                    }
+                }
+                let data = if same_track {
+                    clipboard.data.clone()
+                } else {
+                    let sound_refs = scenes.effective_sound_refs(track);
+                    let pool = scenes.track_pools.get(track);
+                    let patch = sound_refs
+                        .and_then(|refs| pool.and_then(|p| p.sounds.patches.get(&refs.patch)))
+                        .map(|arc| (**arc).clone())
+                        .unwrap_or_else(crate::sequencer::Patch::new_default);
+                    let mix = sound_refs
+                        .and_then(|refs| pool.and_then(|p| p.sounds.mixes.get(&refs.mix)))
+                        .map(|arc| (**arc).clone())
+                        .unwrap_or_default();
+                    crate::sequencer::TrackPatternData::compose(&clipboard.seq, &patch, &mix)
+                };
+                let pool = scenes
+                    .track_pools
+                    .get_mut(track)
+                    .ok_or_else(|| format!("Track {} has no pattern pool", track + 1))?;
+                let id = pool.insert(data);
+                pool.slots.insert(id, slot);
+                if !clipboard.name.is_empty() {
+                    pool.names.insert(id, clipboard.name.clone());
+                }
+                Ok::<_, String>((id, replaced_effective))
+            })?;
+            if replaced_effective {
+                app.state.clear_live_track_note_content(track);
+                app.state.set_scene_silenced(track, true);
+                app.state.publish_scheduler_snapshot();
+            }
+            Ok(new_id)
+        })?;
+        Ok(pasted)
+    }
+
+    /// Insert a brand-new empty MIDI/pattern clip into `slot` of `track`
+    /// (`None`: first free slot). Rejects audio tracks and already-occupied
+    /// slots. Preserves the track's current sound with per-step p-locks
+    /// cleared and never alters scene cell assignments or live playback.
+    pub fn insert_empty_pattern_clip(
+        &mut self,
+        track: usize,
+        slot: Option<usize>,
+    ) -> Result<crate::sequencer::PatternId, String> {
+        let num_tracks = self.tracks.len();
+        if track >= num_tracks {
+            return Err(format!("Track {} is out of range", track + 1));
+        }
+        if self.is_audio_track(track) {
+            return Err("Cannot insert an empty clip onto an audio track".to_string());
+        }
+        let fallback_instrument_type = self
+            .graph
+            .track_instrument_types
+            .get(track)
+            .copied()
+            .unwrap_or(crate::sequencer::InstrumentType::Sampler);
+        self.apply_recorded_scene_structure_mutation("Insert empty clip", |app| {
+            let current_snapshot = app.state.capture_current_pattern_snapshot(
+                num_tracks,
+                &app.graph.track_buffer_ids,
+                &app.graph.track_sample_rates,
+                &app.tracks,
+                &app.graph.track_instrument_types,
+            );
+            let save_masks = app.state.masked_save_masks();
+            app.state.with_project_scenes_mut(|scenes| {
+                let current_scene = scenes.current_scene;
+                scenes.save_scene_snapshot_masked(
+                    current_scene,
+                    current_snapshot,
+                    save_masks.0,
+                    save_masks.1,
+                    save_masks.2,
+                );
+                scenes.insert_empty_track_pattern(track, slot, fallback_instrument_type)
+            })
+        })
     }
 }

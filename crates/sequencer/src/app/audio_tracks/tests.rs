@@ -1152,6 +1152,20 @@ fn warp_locks_beat_span_across_tempo_changes_scales_on_half_double_and_stretches
     assert!((lane(app, f.track)[0].warp.sample_bpm.unwrap() - 240.0).abs() < 1e-2);
     assert!((app.audio_region_views()[f.track][0].span_seconds - 2.0).abs() < 1e-3);
 
+    // Switch to Complex mode: PlaybackRegion uses complex_warp (pitch-independent harmonic stretch).
+    app.audio_region_update(
+        id,
+        AudioRegionPatch { warp_mode: Some(WarpMode::Complex), ..Default::default() },
+        false,
+    )
+    .unwrap();
+    app.sync_audio_track_playback();
+    let snap = app.audio_players.published(slot).expect("published");
+    assert!(snap.regions[0].beats_warp.is_none());
+    assert!(snap.regions[0].repitch_frames_per_beat.is_none());
+    assert!(snap.regions[0].complex_warp.is_some());
+    assert_eq!(app.audio_region_views()[f.track][0].warp_mode, WarpMode::Complex);
+
     // Switch to Re-Pitch mode: PlaybackRegion uses repitch_frames_per_beat instead of beats_warp.
     app.audio_region_update(
         id,
@@ -1162,6 +1176,7 @@ fn warp_locks_beat_span_across_tempo_changes_scales_on_half_double_and_stretches
     app.sync_audio_track_playback();
     let snap = app.audio_players.published(slot).expect("published");
     assert!(snap.regions[0].beats_warp.is_none());
+    assert!(snap.regions[0].complex_warp.is_none());
     assert!(snap.regions[0].repitch_frames_per_beat.is_some());
 }
 

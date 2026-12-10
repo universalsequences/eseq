@@ -1302,16 +1302,13 @@ draw passes. Example: \
         };
         let mut prims = Vec::new();
 
-        // `:corner-radius` in design pixels, like `box`. Absent keeps the
-        // shader's historical pill default; 0 is square.
-        let corner_radius_px = match node.props.get("corner-radius") {
-            Some(Value::Number(n)) => Some((*n as f32).max(0.0)),
-            _ => None,
-        };
-        let radius_for = |rect: Rect| {
-            corner_radius_px
-                .map(|px| normalized_corner_radius(rect, viewport, px))
-                .unwrap_or(0.0)
+        // `:corner-radius` in design pixels (up to full pill `1.0`), or `:pill`.
+        // Absent keeps the shader's historical default; 0 is square.
+        let corner_radius_prop = node.props.get("corner-radius");
+        let radius_for = |rect: Rect| match corner_radius_prop {
+            Some(Value::Keyword(k)) if k == "pill" => 1.0,
+            Some(Value::Number(n)) => normalized_corner_radius(rect, viewport, (*n as f32).max(0.0)),
+            _ => 0.0,
         };
 
         let cell_aspect = cell_aspect(viewport.cell_w, viewport.cell_h);
@@ -1497,11 +1494,12 @@ draw passes. Example: \
             }
 
             // ── Chevron badge + arrows ──
-            // `:badge false`: the bare chevron, no badge plate or ring (a
-            // low-key trigger that reads as text, like Ableton's footers).
-            let show_badge = super::get_bool_prop(&node.props, "badge", true);
+            // `:badge false` (or a transparent `:badge-color`) hides the badge
+            // plate and its border completely, leaving just the bare chevron.
             let badge_color =
                 resolve_named_color(&node.props, "badge-color", theme::DROPDOWN_BADGE_BG());
+            let show_badge = super::get_bool_prop(&node.props, "badge", true)
+                && !(has_color_prop(&node.props, "badge-color") && badge_color.a <= 0.001);
             if show_badge {
             prims.push(surface_face(
                 DROPDOWN_BADGE_FACE_WIDGET,
@@ -1828,16 +1826,15 @@ draw passes. Example: \
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 fn normalized_corner_radius(rect: Rect, viewport: WidgetViewport, radius_px: f32) -> f32 {
-    // The shared shader's radius is normalized to half the primitive height.
-    // Converting from pixels keeps dropdown corners intentional across widths,
-    // heights, and font/cell aspect ratios. A tiny positive value opts out of
-    // the shader's historical pill default for intentionally square-ish rects.
+    // The shared shader's radius is normalized to half the primitive height
+    // (1.0 = full semicircular pill). A tiny positive value opts out of the
+    // shader's default for intentionally square rects.
     if radius_px <= 0.0 {
         return 0.001;
     }
     let radius_px = super::ui_design_px(radius_px);
     let px_h = (rect.height * viewport.cell_h).max(1.0);
-    ((radius_px * 2.0) / px_h).clamp(0.001, 0.5)
+    ((radius_px * 2.0) / px_h).clamp(0.001, 1.0)
 }
 
 /// How a `dropdown-surface` primitive is lit; see `DROPDOWN_SURFACE_SHADER`.
@@ -2881,5 +2878,106 @@ mod tests {
             height: 0.7,
         };
         assert!((trigger_text_row(&props, rect) - 1.77).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn dropdown_supports_full_pill_corner_radius_and_hiding_badge_completely() {
+        let viewport = WidgetViewport {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            vp_w: 400.0,
+            vp_h: 300.0,
+            time_seconds: 0.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            overlay_viewport_bottom: 15.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            inherited_hover: false,
+        };
+        let make_node = |extra: Vec<(&str, Value)>| {
+            let mut props = HashMap::from([
+                ("options".to_string(), string_list(&["One", "Two"])),
+                ("value".to_string(), Value::String("One".to_string())),
+            ]);
+            for (k, v) in extra {
+                props.insert(k.to_string(), v);
+            }
+            LayoutNode {
+                widget_id: 99_101,
+                stable_widget_id: None,
+                subtree_root_id: None,
+                parent_subtree_root_id: None,
+                stable_key: None,
+                widget_type: "dropdown".to_string(),
+                rect: Rect { row: 1.0, col: 1.0, width: 12.0, height: 1.2 },
+                props,
+                children: Vec::new(),
+                focusable: true,
+                animation: Default::default(),
+            }
+        };
+        let render_prims = |node: &LayoutNode| {
+            crate::widget_render::collect_gpu_primitives(node, viewport, 0.0, 2).0
+        };
+        let surface_radii = |prims: &[GpuPrimitive]| -> Vec<f32> {
+            prims
+                .iter()
+                .filter_map(|p| match p {
+                    GpuPrimitive::WidgetInstance { widget_type, instance, .. }
+                        if widget_type == SURFACE_WIDGET || widget_type == DROPDOWN_FACE_WIDGET =>
+                    {
+                        Some(instance.corner_radius)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Explicit `:corner-radius :pill` and large pixel radii both reach full pill (1.0),
+        // not clamped at 0.5.
+        let pill_node = make_node(vec![("corner-radius", Value::Keyword("pill".to_string()))]);
+        let pill_prims = render_prims(&pill_node);
+        assert_eq!(surface_radii(&pill_prims)[0], 1.0);
+
+        let large_px_node = make_node(vec![("corner-radius", Value::Number(24.0))]);
+        let large_prims = render_prims(&large_px_node);
+        assert!(
+            surface_radii(&large_prims)[0] > 0.9,
+            "large numeric corner-radius should reach full pill: {:?}",
+            surface_radii(&large_prims)
+        );
+
+        // Both `:badge false` and `:badge-color :transparent` omit the badge plate
+        // (including its border) while keeping the trigger surface and chevron.
+        let count_surfaces = |prims: &[GpuPrimitive]| {
+            prims
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p,
+                        GpuPrimitive::WidgetInstance { widget_type, .. }
+                            if widget_type == SURFACE_WIDGET
+                                || widget_type == DROPDOWN_FACE_WIDGET
+                                || widget_type == DROPDOWN_BADGE_FACE_WIDGET
+                    )
+                })
+                .count()
+        };
+        let default_node = make_node(vec![]);
+        let default_prims = render_prims(&default_node);
+        assert_eq!(count_surfaces(&default_prims), 2, "default draws trigger + badge");
+
+        let no_badge = make_node(vec![("badge", Value::Bool(false))]);
+        let no_badge_prims = render_prims(&no_badge);
+        assert_eq!(count_surfaces(&no_badge_prims), 1, ":badge false must drop badge plate & border");
+
+        let transparent_badge = make_node(vec![("badge-color", Value::Keyword("transparent".to_string()))]);
+        let transparent_prims = render_prims(&transparent_badge);
+        assert_eq!(
+            count_surfaces(&transparent_prims),
+            1,
+            ":badge-color :transparent must drop badge plate & border"
+        );
     }
 }

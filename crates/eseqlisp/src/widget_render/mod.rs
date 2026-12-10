@@ -2809,7 +2809,7 @@ fn collect_gpu_primitives_recursive(
         return;
     }
 
-    if node.widget_type == "box" && node.props.contains_key("background") {
+    if node.widget_type == "box" && node.props.contains_key("background") && !node.children.is_empty() {
         let child_hover =
             crate::widget_render::sdf_widget::get_sdf_hit_state(node.widget_id).hit_region >= 0;
         let child_viewport = WidgetViewport {
@@ -2936,7 +2936,7 @@ fn collect_gpu_primitive_runs_recursive(
         return;
     }
 
-    if node.widget_type == "box" && node.props.contains_key("background") {
+    if node.widget_type == "box" && node.props.contains_key("background") && !node.children.is_empty() {
         let child_hover =
             crate::widget_render::sdf_widget::get_sdf_hit_state(node.widget_id).hit_region >= 0;
         let child_viewport = WidgetViewport {
@@ -3134,7 +3134,7 @@ fn collect_gpu_primitive_runs_retained_recursive(
         return;
     }
 
-    if node.widget_type == "box" && node.props.contains_key("background") {
+    if node.widget_type == "box" && node.props.contains_key("background") && !node.children.is_empty() {
         let child_hover =
             crate::widget_render::sdf_widget::get_sdf_hit_state(node.widget_id).hit_region >= 0;
         let child_viewport = WidgetViewport {
@@ -3367,7 +3367,7 @@ fn refresh_gpu_primitive_runs_retained_in_place_recursive(
         return;
     }
 
-    if node.widget_type == "box" && node.props.contains_key("background") {
+    if node.widget_type == "box" && node.props.contains_key("background") && !node.children.is_empty() {
         let child_hover =
             crate::widget_render::sdf_widget::get_sdf_hit_state(node.widget_id).hit_region >= 0;
         let child_viewport = WidgetViewport {

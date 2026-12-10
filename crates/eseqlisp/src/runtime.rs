@@ -12,8 +12,8 @@ use crate::host::{BufferId, HostCommand};
 use crate::hot_reload::{ReloadReport, SourceOverlay};
 use crate::layout::{
     LayoutEngine, LayoutNode, TextMeasurer, layout_contains_widget_id,
-    relayout_subtree_path_result, reuse_layout_failure_reason, reuse_layout_node,
-    reuse_layout_node_for_subtree_path_result, same_layout_geometry, subtree_root_paths,
+    relayout_subtree_paths_result, reuse_layout_failure_reason, reuse_layout_node,
+    reuse_layout_node_for_subtree_paths_in_place, same_layout_geometry, subtree_root_paths,
 };
 use crate::reactive::ReactiveRegistry;
 use crate::vm::{
@@ -1140,6 +1140,10 @@ pub enum TileOp {
     SetBufferFooter { buffer: String, footer: Option<FooterSpec>, top: bool },
     /// Programmatically scroll the tile showing `buffer` (clamped natively).
     SetTileScroll { buffer: String, left: Option<f32>, top: Option<f32> },
+    /// Scroll every mounted `scroll` widget in `group` inside `buffer` by the
+    /// minimum distance needed to maximize the number of matching keyed
+    /// descendants fully visible in their own scroll viewports.
+    ScrollGroupRevealKeys { buffer: String, group: String, keys: Vec<String> },
 }
 
 /// `set-buffer-footer`: the buffer docked at the bottom of every tile that
@@ -1948,6 +1952,18 @@ impl NativeContext {
             .borrow_mut()
             .pending_tile_ops
             .push(TileOp::SetTileScroll { buffer, left, top });
+    }
+
+    pub fn scroll_group_reveal_keys(
+        &mut self,
+        buffer: String,
+        group: String,
+        keys: Vec<String>,
+    ) {
+        self.shared
+            .borrow_mut()
+            .pending_tile_ops
+            .push(TileOp::ScrollGroupRevealKeys { buffer, group, keys });
     }
 
     pub fn set_window_buffer(&mut self, name: String) {
@@ -5558,6 +5574,27 @@ impl Runtime {
         content_scroll: (f32, f32),
         dirty_widget_ids: &mut Vec<u64>,
     ) -> Result<LayoutNode, String> {
+        self.relayout_subtree_paths_for_tree_with_viewport(
+            existing,
+            tree,
+            &[child_path],
+            viewport,
+            frame_viewport,
+            content_scroll,
+            dirty_widget_ids,
+        )
+    }
+
+    pub(crate) fn relayout_subtree_paths_for_tree_with_viewport(
+        &self,
+        existing: &LayoutNode,
+        tree: &Value,
+        child_paths: &[&[usize]],
+        viewport: Option<(f32, f32)>,
+        frame_viewport: Option<crate::layout::Rect>,
+        content_scroll: (f32, f32),
+        dirty_widget_ids: &mut Vec<u64>,
+    ) -> Result<LayoutNode, String> {
         let (cols, rows) = viewport.unwrap_or((self.layout_cols, self.layout_rows));
         let mut engine = if let Some(measurer) = self.text_measurer.as_deref() {
             LayoutEngine::with_text_measurer_exact(
@@ -5573,7 +5610,7 @@ impl Runtime {
         };
         engine.frame_viewport = frame_viewport;
         engine.content_scroll = content_scroll;
-        relayout_subtree_path_result(existing, tree, child_path, dirty_widget_ids, &engine)
+        relayout_subtree_paths_result(existing, tree, child_paths, dirty_widget_ids, &engine)
     }
 
     /// Lay `tree` out from scratch with this runtime's text measurer and cell
@@ -5860,57 +5897,62 @@ impl Runtime {
             .current_widget_tree
             .as_ref()
             .ok_or_else(|| "missing-tree".to_string())?;
-        let mut layout = self
+        let previous_layout = self
             .current_layout
             .clone()
             .ok_or_else(|| "missing-layout".to_string())?;
         let mut roots = subtree_roots.to_vec();
         roots.sort_unstable();
         roots.dedup();
-        let mut dirty_widget_ids = Vec::new();
-        let mut geometry_changed = false;
-        let mut used_partial_relayout = false;
-        for subtree_root_id in roots {
-            let previous_layout = layout.clone();
-            let paths = subtree_root_paths(layout.as_ref());
+        let paths = subtree_root_paths(previous_layout.as_ref());
+        let mut child_paths: Vec<&[usize]> = Vec::with_capacity(roots.len());
+        for &subtree_root_id in &roots {
             let Some(child_path) = paths.get(&subtree_root_id) else {
                 return Err(format!("missing-subtree-path:{subtree_root_id}"));
             };
-            let child_layout = layout_node_at_path(layout.as_ref(), child_path)
-                .ok_or_else(|| format!("missing-layout-path:{subtree_root_id}"))?;
-            let updated = match reuse_layout_node_for_subtree_path_result(
-                layout.as_ref(),
+            child_paths.push(child_path.as_slice());
+        }
+        let mut dirty_widget_ids = Vec::new();
+        // Fast path: paint-only batched in-place reuse in one traversal. The
+        // previous layout stays shared, so this pays one full-tree clone for
+        // the whole batch (not one per root); geometry is guaranteed unchanged.
+        let mut layout = previous_layout.clone();
+        let (used_partial_relayout, geometry_changed) =
+            match reuse_layout_node_for_subtree_paths_in_place(
+                &mut layout,
                 tree,
-                child_path,
+                &child_paths,
                 &mut dirty_widget_ids,
             ) {
-                Ok(updated) => updated,
+                Ok(()) => (false, false),
                 Err(reuse_reason) => {
-                    used_partial_relayout = true;
-                    self.relayout_subtree_for_tree_with_viewport(
-                        layout.as_ref(),
+                    dirty_widget_ids.clear();
+                    let updated = self.relayout_subtree_paths_for_tree_with_viewport(
+                        previous_layout.as_ref(),
                         tree,
-                        child_path,
+                        &child_paths,
                         None,
                         self.layout_frame_viewport,
                         self.layout_content_scroll,
                         &mut dirty_widget_ids,
                     )
                     .map_err(|relayout_reason| {
-                        format!(
-                            "subtree:{subtree_root_id}:{reuse_reason}; partial-relayout:{relayout_reason}"
-                        )
-                    })?
+                        format!("batched-reuse:{reuse_reason}; partial-relayout:{relayout_reason}")
+                    })?;
+                    let geom_changed = !same_layout_geometry(previous_layout.as_ref(), &updated);
+                    layout = Arc::new(updated);
+                    (true, geom_changed)
                 }
             };
-            let updated_child = layout_node_at_path(&updated, child_path)
-                .ok_or_else(|| format!("missing-updated-layout-path:{subtree_root_id}"))?;
+        for child_path in &child_paths {
+            let Some(old_child) = layout_node_at_path(previous_layout.as_ref(), child_path) else {
+                continue;
+            };
+            let Some(new_child) = layout_node_at_path(layout.as_ref(), child_path) else {
+                continue;
+            };
             self.reactive_registry
-                .replace_widget_bindings_for_layout_subtree(child_layout, updated_child);
-            if !same_layout_geometry(previous_layout.as_ref(), &updated) {
-                geometry_changed = true;
-            }
-            layout = Arc::new(updated);
+                .replace_widget_bindings_for_layout_subtree(old_child, new_child);
         }
         let mut combined_dirty_widget_ids = std::mem::take(&mut self.dirty_widget_ids);
         combined_dirty_widget_ids.extend(dirty_widget_ids);
@@ -6001,6 +6043,29 @@ impl Runtime {
             let shared = self.shared.borrow();
             (shared.current_buffer_id, shared.current_buffer_name.clone())
         };
+        let target_is_active = |target: &EffectTarget| match target {
+            EffectTarget::Observer => false,
+            EffectTarget::BufferId(id) => *id == current_buffer_id,
+            EffectTarget::BufferName(name) => *name == current_buffer_name,
+        };
+        // If a newly-produced update targets the now-active buffer, drain any
+        // older queued updates for that same buffer from `pending_buffer_widget_trees`
+        // and apply them strictly BEFORE the newer batch. Otherwise the newer
+        // update commits directly to `current_widget_tree` while the older
+        // queued update stays behind and clobbers it on the next editor flush.
+        let mut prior_active_pending = Vec::new();
+        if trees.iter().any(|pending| target_is_active(pending.target())) {
+            let mut shared = self.shared.borrow_mut();
+            let mut kept = Vec::with_capacity(shared.pending_buffer_widget_trees.len());
+            for queued in shared.pending_buffer_widget_trees.drain(..) {
+                if target_is_active(queued.target()) {
+                    prior_active_pending.push(queued);
+                } else {
+                    kept.push(queued);
+                }
+            }
+            shared.pending_buffer_widget_trees = kept;
+        }
         let trace = trace_ui_enabled();
         if trace && pending_widget_tree_count > 0 {
             eprintln!(
@@ -6064,126 +6129,142 @@ impl Runtime {
                 }
                 replacements.clear();
             };
-        for pending in trees {
-            affected_buffers.insert(effect_target_label(pending.target()));
-            let targets_active_buffer = match pending.target() {
-                EffectTarget::Observer => false,
-                EffectTarget::BufferId(id) => *id == current_buffer_id,
-                EffectTarget::BufferName(name) => *name == current_buffer_name,
-            };
-            if trace {
-                let kind = match &pending {
-                    PendingUiUpdate::FullTree(_) => "full",
-                    PendingUiUpdate::ReplaceSubtree { .. } => "subtree",
-                };
-                eprintln!(
-                    "[ui-trace][flush] item kind={} target={} active={}",
-                    kind,
-                    effect_target_label(pending.target()),
-                    targets_active_buffer
+        for (is_prior, batch_trees) in [(true, prior_active_pending), (false, trees)] {
+            if !is_prior {
+                flush_active_subtree_replacements(
+                    self,
+                    &mut active_subtree_replacements,
+                    &mut active_changed_subtree_roots,
+                    &mut inactive_pending,
                 );
             }
-            if targets_active_buffer {
-                active_buffer_targets += 1;
-                match &pending {
-                    PendingUiUpdate::FullTree(pending) => {
-                        if let Some(true) =
-                            self.current_committed_ui_snapshot
-                                .as_ref()
-                                .and_then(|snapshot| {
-                                    snapshot
-                                        .matching_non_root_subtree_root_id_for_tree(&pending.tree)
-                                        .map(|subtree_root_id| {
-                                            active_subtree_replacements.push(
-                                                ActiveSubtreeReplacement {
-                                                    source_buffer_id: pending.source_buffer_id,
-                                                    source_file: pending.source_file.clone(),
-                                                    target: pending.target.clone(),
-                                                    subtree_root_id,
-                                                    tree: probed_shallow_clone(
-                                                        "w2:flush-full-as-subtree",
-                                                        &pending.tree,
-                                                    ),
-                                                    reactive_dependencies: pending
-                                                        .reactive_dependencies
-                                                        .clone(),
-                                                },
-                                            );
-                                            true
-                                        })
-                                })
-                        {
-                            subtree_reruns += 1;
-                            reevaluated_subtree_roots += 1;
-                            pending_subtree_patch_count += 1;
-                        } else {
-                            flush_active_subtree_replacements(
-                                self,
-                                &mut active_subtree_replacements,
-                                &mut active_changed_subtree_roots,
-                                &mut inactive_pending,
-                            );
-                            full_buffer_reruns += 1;
-                            let unchanged = self
-                                .current_widget_tree
-                                .as_ref()
-                                .is_some_and(|current| *current == pending.tree);
-                            if !unchanged {
-                                self.current_widget_tree = Some(probed_shallow_clone(
-                                    "w2:flush-full-tree-store",
-                                    &pending.tree,
-                                ));
-                                self.commit_current_ui_snapshot(Some(
-                                    CommittedBufferUiSnapshot::from_tree(
-                                        probed_shallow_clone(
-                                            "w2:flush-full-tree-commit",
-                                            &pending.tree,
-                                        ),
-                                        pending.source_buffer_id,
-                                        pending.reactive_dependencies.clone(),
-                                    ),
-                                ));
-                                active_tree_requires_full_relayout = true;
+            for pending in batch_trees {
+                if !is_prior {
+                    affected_buffers.insert(effect_target_label(pending.target()));
+                }
+                let targets_active_buffer = target_is_active(pending.target());
+                if trace && !is_prior {
+                    let kind = match &pending {
+                        PendingUiUpdate::FullTree(_) => "full",
+                        PendingUiUpdate::ReplaceSubtree { .. } => "subtree",
+                    };
+                    eprintln!(
+                        "[ui-trace][flush] item kind={} target={} active={}",
+                        kind,
+                        effect_target_label(pending.target()),
+                        targets_active_buffer
+                    );
+                }
+                if targets_active_buffer {
+                    if !is_prior {
+                        active_buffer_targets += 1;
+                    }
+                    match &pending {
+                        PendingUiUpdate::FullTree(pending) => {
+                            if let Some(true) =
+                                self.current_committed_ui_snapshot
+                                    .as_ref()
+                                    .and_then(|snapshot| {
+                                        snapshot
+                                            .matching_non_root_subtree_root_id_for_tree(&pending.tree)
+                                            .map(|subtree_root_id| {
+                                                active_subtree_replacements.push(
+                                                    ActiveSubtreeReplacement {
+                                                        source_buffer_id: pending.source_buffer_id,
+                                                        source_file: pending.source_file.clone(),
+                                                        target: pending.target.clone(),
+                                                        subtree_root_id,
+                                                        tree: probed_shallow_clone(
+                                                            "w2:flush-full-as-subtree",
+                                                            &pending.tree,
+                                                        ),
+                                                        reactive_dependencies: pending
+                                                            .reactive_dependencies
+                                                            .clone(),
+                                                    },
+                                                );
+                                                true
+                                            })
+                                    })
+                            {
+                                if !is_prior {
+                                    subtree_reruns += 1;
+                                    reevaluated_subtree_roots += 1;
+                                    pending_subtree_patch_count += 1;
+                                }
                             } else {
-                                self.commit_current_ui_snapshot(Some(
-                                    CommittedBufferUiSnapshot::from_tree(
-                                        probed_shallow_clone(
-                                            "w2:flush-unchanged-tree-commit",
-                                            &pending.tree,
+                                flush_active_subtree_replacements(
+                                    self,
+                                    &mut active_subtree_replacements,
+                                    &mut active_changed_subtree_roots,
+                                    &mut inactive_pending,
+                                );
+                                if !is_prior {
+                                    full_buffer_reruns += 1;
+                                }
+                                let unchanged = self
+                                    .current_widget_tree
+                                    .as_ref()
+                                    .is_some_and(|current| *current == pending.tree);
+                                if !unchanged {
+                                    self.current_widget_tree = Some(probed_shallow_clone(
+                                        "w2:flush-full-tree-store",
+                                        &pending.tree,
+                                    ));
+                                    self.commit_current_ui_snapshot(Some(
+                                        CommittedBufferUiSnapshot::from_tree(
+                                            probed_shallow_clone(
+                                                "w2:flush-full-tree-commit",
+                                                &pending.tree,
+                                            ),
+                                            pending.source_buffer_id,
+                                            pending.reactive_dependencies.clone(),
                                         ),
-                                        pending.source_buffer_id,
-                                        pending.reactive_dependencies.clone(),
-                                    ),
-                                ));
+                                    ));
+                                    active_tree_requires_full_relayout = true;
+                                } else {
+                                    self.commit_current_ui_snapshot(Some(
+                                        CommittedBufferUiSnapshot::from_tree(
+                                            probed_shallow_clone(
+                                                "w2:flush-unchanged-tree-commit",
+                                                &pending.tree,
+                                            ),
+                                            pending.source_buffer_id,
+                                            pending.reactive_dependencies.clone(),
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        PendingUiUpdate::ReplaceSubtree {
+                            source_buffer_id,
+                            subtree_root_id,
+                            tree,
+                            reactive_dependencies,
+                            ..
+                        } => {
+                            active_subtree_replacements.push(ActiveSubtreeReplacement {
+                                source_buffer_id: *source_buffer_id,
+                                source_file: pending.source_file().map(PathBuf::from),
+                                target: pending.target().clone(),
+                                subtree_root_id: *subtree_root_id,
+                                tree: probed_shallow_clone("w2:flush-replace-subtree", tree),
+                                reactive_dependencies: reactive_dependencies.clone(),
+                            });
+                            if !is_prior {
+                                subtree_reruns += 1;
+                                reevaluated_subtree_roots += 1;
+                                pending_subtree_patch_count += 1;
                             }
                         }
                     }
-                    PendingUiUpdate::ReplaceSubtree {
-                        source_buffer_id,
-                        subtree_root_id,
-                        tree,
-                        reactive_dependencies,
-                        ..
-                    } => {
-                        active_subtree_replacements.push(ActiveSubtreeReplacement {
-                            source_buffer_id: *source_buffer_id,
-                            source_file: pending.source_file().map(PathBuf::from),
-                            target: pending.target().clone(),
-                            subtree_root_id: *subtree_root_id,
-                            tree: probed_shallow_clone("w2:flush-replace-subtree", tree),
-                            reactive_dependencies: reactive_dependencies.clone(),
-                        });
-                        subtree_reruns += 1;
-                        reevaluated_subtree_roots += 1;
-                        pending_subtree_patch_count += 1;
+                } else {
+                    inactive_buffer_targets += 1;
+                    if matches!(&pending, PendingUiUpdate::FullTree(_)) {
+                        full_buffer_reruns += 1;
                     }
+                    inactive_pending.push(pending);
                 }
-            } else {
-                inactive_buffer_targets += 1;
-                if matches!(&pending, PendingUiUpdate::FullTree(_)) {
-                    full_buffer_reruns += 1;
-                }
-                inactive_pending.push(pending);
             }
         }
         flush_active_subtree_replacements(

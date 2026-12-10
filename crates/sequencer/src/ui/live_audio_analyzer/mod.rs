@@ -83,7 +83,7 @@ fn publish_limiter_meter(lg: LiveGraphPtr, node_id: i32, data_key: &str) -> bool
         limiter_meter_frame, publish_limiter_meter_frame, LimiterMeterFrame,
     };
     use sequencer::effects::limiter as lim;
-    let mut state = [0.0f32; lim::HEAD_FLOATS];
+    let mut state = vec![0.0f32; lim::LIMITER_STATE_SIZE];
     let mut state_size = 0usize;
     let copied = unsafe {
         audiograph::get_node_state_into(
@@ -1138,6 +1138,7 @@ impl LiveAudioAnalyzerManager {
             || !self.processors.is_empty()
             || !self.meter_nodes.is_empty()
             || !self.compressor_nodes.is_empty()
+            || !self.clipper_nodes.is_empty()
             || !self.device_meters.is_empty()
             || !self.seq_note_histories.is_empty();
         let had_probes = self.probes.clear();
@@ -1151,7 +1152,10 @@ impl LiveAudioAnalyzerManager {
         eseqlisp::live_audio::retain_spectrogram_frames(&HashSet::<String>::new());
         eseqlisp::live_audio::retain_scope_frames(&HashSet::<String>::new());
         eseqlisp::live_audio::retain_band_meter_frames(&HashSet::<String>::new());
+        eseqlisp::live_audio::retain_mix_meter_frames(&HashSet::<String>::new());
+        eseqlisp::live_audio::retain_limiter_meter_frames(&HashSet::<String>::new());
         eseqlisp::live_audio::retain_compressor_meter_frames(&HashSet::<String>::new());
+        eseqlisp::live_audio::retain_clipper_meter_frames(&HashSet::<String>::new());
         eseqlisp::live_audio::retain_sequencer_note_rolls(&HashSet::<u64>::new());
         had_live_data || had_probes
     }
@@ -1231,6 +1235,9 @@ impl LiveAudioAnalyzerManager {
             let _ = unsafe { audiograph::remove_node_from_watchlist(self.lg.0, node.node_id) };
         }
         for (_, node) in std::mem::take(&mut self.compressor_nodes) {
+            let _ = unsafe { audiograph::remove_node_from_watchlist(self.lg.0, node.node_id) };
+        }
+        for (_, node) in std::mem::take(&mut self.clipper_nodes) {
             let _ = unsafe { audiograph::remove_node_from_watchlist(self.lg.0, node.node_id) };
         }
     }

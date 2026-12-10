@@ -49,7 +49,7 @@
         set-bar-transpose! mod-in-level mod-out-signal
         mute-group-options accum-mode-options tuning-root-options tuning-mode-options
         voice-priority-options mono-trigger-options mod-role-options mod-steps-options swing-resolution-options
-        roll-rate-options launch-quantize-options record-quantize-options
+        roll-rate-options launch-quantize launch-quantize-options record-quantize-options
         launch-cell! stop-track-cell! select-region! clear-region! take-none take-governed take-latched
         pad-role-options groove-scale-options set-clip-groove!
         trigger-pad! launch-rack-clip! silence-rack! save-rack-clip-as! delete-rack-clip!
@@ -1210,7 +1210,8 @@
   :state ((expanded false)
           (param-mode 0)
           (cursor 0)
-          (page 0)))
+          (page 0)
+          (selected-empty-slot :number :default nil)))
 
 ;; A clip on a track's arrangement lane: (nth t.clips 0). Keyed by its stable
 ;; clip id: moving or resizing it keeps the instance.
@@ -1243,7 +1244,9 @@
          (override :bool :doc "The track plays a launched pattern instead of its scene's (true on every cell of the track)")
          (queued   :bool :doc "Waiting for a quantized launch")
          (selected :bool :set set-cell-selected :doc "Selected as the mixer's delete target")
-         (banks    (list-of bank) :doc "The scene banks whose scenes use the pattern; empty when none does yet")))
+         (banks    (list-of bank) :doc "The scene banks whose scenes use the pattern; empty when none does yet")
+         (slot     :any  :doc "Visual clip-slot row in the mixer (0-based int, or nil when unplaced); independent of scene ties")
+         (name     :string :doc "Custom clip name (empty for the default Pattern N label)")))
 
 ;; A scene change on the song's scene lane, as the span it governs:
 ;; (nth song.spans 0). Scene changes have no ids, so spans are positional: an
@@ -1551,7 +1554,7 @@
          (record-quantize :string :set set-transport-record-quantize
                           :doc "Live-record quantization: off, 1/16, …, 1 bar")
          (record-target   :string :set set-transport-record-target
-                          :doc "Where armed notes record: pattern (overdub the playing pattern) or take (a take in the arrangement); either way recording captures launches")
+                          :doc "Where recording writes: pattern (overdub playing patterns; launches do not record into the arrangement) or take (record takes, audio, and scene/clip launches into the arrangement)")
          (roll-rate       :string :set set-transport-roll-rate :doc "One of roll-rate-options")
          (sequence-rolling :bool  :doc "A sequence roll is held")
          (track-events    (list-of (list-of :number))
@@ -1994,6 +1997,7 @@
   :host ((tracks (list-of track))
          (ordered-tracks (list-of track) :doc "The tracks in display order (drag-reorderable); (tracks) stays in index order")
          (audio-input-options (list-of :any) :doc "What an audio track can record from: maps with :label :device :left :right (zero-based channels; :right nil for mono)")
+         (max-clip-slot :int :doc "One past the highest occupied session clip slot row across all tracks")
          (scenes (list-of scene))
          (banks  (list-of bank))
          (buses  (list-of bus))
@@ -2134,11 +2138,11 @@
 (def graph-max-poly-selection-options
   '("deterministic" "propagation" "random" "markov" "loudest" "lowest-transpose" "highest-transpose" "seed-first"))
 
-;; The transport's launch quantization; "1/16" (the host's default) until
+;; The transport's launch quantization; "1 bar" (the host's default) until
 ;; the host publishes it.
 (def launch-quantize ()
   (let ((q transport.launch-quantize))
-    (if (or (= q nil) (= q "")) "1/16" q)))
+    (if (or (= q nil) (= q "")) "1 bar" q)))
 
 ;; Launch a scene with the transport's launch quantization.
 (def launch! (s)

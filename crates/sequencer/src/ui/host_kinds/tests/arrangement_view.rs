@@ -444,6 +444,7 @@ fn a_capture_in_flight_grows_the_rack_row() {
     let verse = h.app.current_rack_clip(group).expect("the scene's clip");
     h.share_buses_and_groups();
     h.app.set_arrangement_view_visible(true);
+    h.app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
     h.app.song_transport_play(true).expect("capture starts");
     // Put the record head 8 beats in, past the starting scene's launch. The
     // beats carry the offset: the clock counts from a process-wide origin, so
@@ -774,7 +775,9 @@ fn select_all_then_delete_empties_the_track_and_rack_lanes() {
 #[test]
 fn the_view_follows_the_playhead_until_a_hand_scroll() {
     let mut h = distro();
+    h.drain();
     h.app.set_arrangement_view_visible(true);
+    h.app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
     h.app.song_transport_play(true).expect("capture starts");
     let head = |h: &mut Harness, beat: f64| {
         h.app.state.transport.record_clock.publish(beat, Instant::now());

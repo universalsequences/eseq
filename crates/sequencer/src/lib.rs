@@ -90,6 +90,7 @@ pub mod paths;
 pub mod plock_variants;
 pub mod plugin_export;
 pub mod project;
+pub mod quantize;
 pub mod quantized_launch;
 pub mod record_quantize;
 pub mod recorder;

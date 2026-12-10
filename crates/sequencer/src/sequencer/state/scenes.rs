@@ -51,12 +51,14 @@ pub enum SceneCellClear {
     StopAtBoundary,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackPatternCellView {
     pub pattern_id: PatternId,
     pub assigned_to_current_scene: bool,
     pub active_effective: bool,
     pub overridden: bool,
+    pub slot: Option<usize>,
+    pub name: String,
 }
 
 /// One track's pattern pool, in the split storage form (takes spec §17.2):
@@ -73,6 +75,13 @@ pub struct TrackPatternPool {
     /// `Arc::make_mut`. At 20-clip pools the eager deep clone cost ~30ms per
     /// capture (×2 per edit, plus the same again freeing evicted patches).
     pub patterns: HashMap<PatternId, Arc<StoredPattern>>,
+    /// Visual clip-slot row per pattern in the mixer (independent of which
+    /// scenes play the pattern, matching `AudioClip::slot`). `Some(None)` means
+    /// explicitly unplaced; absent means not yet placed (resolved on read).
+    pub slots: HashMap<PatternId, Option<usize>>,
+    /// Optional user-assigned clip name per pattern (empty/absent -> default
+    /// `Pattern N` label).
+    pub names: HashMap<PatternId, String>,
     pub next_id: u64,
     pub sounds: TrackSoundPool,
     pub(crate) rack_binding_sync: RackBindingSyncCache,
@@ -123,6 +132,8 @@ impl Default for TrackPatternPool {
     fn default() -> Self {
         Self {
             patterns: HashMap::new(),
+            slots: HashMap::new(),
+            names: HashMap::new(),
             // Reserve 0 for atomic/sentinel uses; real track pattern ids start at 1.
             next_id: 1,
             sounds: TrackSoundPool::default(),
@@ -318,7 +329,25 @@ impl TrackPatternPool {
     pub fn remove(&mut self, id: PatternId) -> Option<TrackPatternData> {
         let composed = self.get(id)?;
         self.patterns.remove(&id);
+        self.slots.remove(&id);
+        self.names.remove(&id);
         Some(composed)
+    }
+
+    pub fn name(&self, id: PatternId) -> &str {
+        self.names.get(&id).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn set_name(&mut self, id: PatternId, name: String) -> bool {
+        if !self.patterns.contains_key(&id) {
+            return false;
+        }
+        if name.trim().is_empty() {
+            self.names.remove(&id);
+        } else {
+            self.names.insert(id, name);
+        }
+        true
     }
 
     /// Every `(patch_ref, mix_ref)` reachable from a pattern in this pool.
@@ -435,6 +464,7 @@ impl ProjectScenes {
                 match snapshot.track_pattern_data(track) {
                     Some(data) => {
                         let id = track_pools[track].insert(data);
+                        track_pools[track].slots.insert(id, Some(scene_idx));
                         cells[track] = Some(id);
                         cell_sounds.push(
                             track_pools[track].refs(id).expect("pattern just inserted"),
@@ -1559,19 +1589,10 @@ impl ProjectScenes {
         )
     }
 
-    pub fn track_pattern_cells(&self, track: usize) -> Vec<TrackPatternCellView> {
+    fn visible_pattern_ids(&self, track: usize) -> Vec<PatternId> {
         let Some(pool) = self.track_pools.get(track) else {
             return Vec::new();
         };
-        let assigned = self
-            .scenes
-            .get(self.current_scene)
-            .and_then(|scene| scene.cells.get(track))
-            .copied()
-            .flatten();
-        let override_id = self.track_overrides.get(track).copied().flatten();
-        let active = override_id.or(assigned);
-        let overridden = override_id.is_some();
         // Take chunks are hidden from the clip grid (takes spec 11.2):
         // ownership by a take is the single source of truth for "hidden".
         // The track-sound carrier (track-sound spec §2.1) is not a clip
@@ -1586,12 +1607,236 @@ impl ProjectScenes {
             .filter(|id| Some(*id) != track_sound)
             .collect::<Vec<_>>();
         ids.sort_by_key(|id| id.0);
+        ids
+    }
+
+    fn is_visible_pattern(&self, track: usize, id: PatternId) -> bool {
+        let Some(pool) = self.track_pools.get(track) else {
+            return false;
+        };
+        if !pool.contains(id) {
+            return false;
+        }
+        if self.take_pools.get(track).is_some_and(|takes| takes.is_claimed(id)) {
+            return false;
+        }
+        self.track_sound_pattern(track) != Some(id)
+    }
+
+    /// Resolve every visible pattern's visual clip-slot row on `track`.
+    /// Explicit `pool.slots` entries win (including `Some(None)` for unplaced
+    /// clips). Any visible pattern without an explicit slot gets its first
+    /// referencing scene index if unoccupied, else the first free row from 0.
+    pub fn resolved_pattern_slots(&self, track: usize) -> HashMap<PatternId, Option<usize>> {
+        let Some(pool) = self.track_pools.get(track) else {
+            return HashMap::new();
+        };
+        let ids = self.visible_pattern_ids(track);
+        let mut resolved = HashMap::with_capacity(ids.len());
+        let mut occupied = HashSet::new();
+        for &id in &ids {
+            if let Some(&explicit) = pool.slots.get(&id) {
+                resolved.insert(id, explicit);
+                if let Some(row) = explicit {
+                    occupied.insert(row);
+                }
+            }
+        }
+        for &id in &ids {
+            if resolved.contains_key(&id) {
+                continue;
+            }
+            let preferred = (0..self.scenes.len())
+                .position(|scene_idx| self.composed_scene_cell(scene_idx, track) == Some(id));
+            let row = match preferred {
+                Some(row) if !occupied.contains(&row) => row,
+                _ => (0usize..).find(|row| !occupied.contains(row)).unwrap_or(0),
+            };
+            occupied.insert(row);
+            resolved.insert(id, Some(row));
+        }
+        resolved
+    }
+
+    /// Pin every visible pattern's resolved slot into `pool.slots` so
+    /// subsequent moves, swaps, or insertions never shift existing clips.
+    pub fn ensure_pattern_slots(&mut self, track: usize) {
+        let resolved = self.resolved_pattern_slots(track);
+        if let Some(pool) = self.track_pools.get_mut(track) {
+            for (id, slot) in resolved {
+                pool.slots.entry(id).or_insert(slot);
+            }
+        }
+    }
+
+    fn first_free_pattern_slot_from(&self, track: usize, start: usize) -> usize {
+        let resolved = self.resolved_pattern_slots(track);
+        let occupied: HashSet<usize> = resolved.values().copied().flatten().collect();
+        (start..).find(|row| !occupied.contains(row)).unwrap_or(start)
+    }
+
+    /// Move pattern `id` of `track` to visual clip slot `target_slot` (`None`:
+    /// unplaced), swapping with any pattern currently occupying `target_slot`.
+    /// Never modifies scene cell assignments (`Scene::cells`).
+    pub fn move_track_pattern_slot(
+        &mut self,
+        track: usize,
+        id: PatternId,
+        target_slot: Option<usize>,
+    ) -> bool {
+        if !self.is_visible_pattern(track, id) {
+            return false;
+        }
+        self.ensure_pattern_slots(track);
+        let visible = self.visible_pattern_ids(track);
+        let Some(pool) = self.track_pools.get_mut(track) else {
+            return false;
+        };
+        let old_slot = pool.slots.get(&id).copied().flatten();
+        if old_slot == target_slot {
+            return true;
+        }
+        if let Some(dest) = target_slot {
+            let occupants: Vec<PatternId> = visible
+                .into_iter()
+                .filter(|other| *other != id && pool.slots.get(other).copied().flatten() == Some(dest))
+                .collect();
+            for other in occupants {
+                pool.slots.insert(other, old_slot);
+            }
+        }
+        pool.slots.insert(id, target_slot);
+        true
+    }
+
+    /// Rename pattern `id` of `track` (empty/whitespace clears the custom name).
+    pub fn rename_track_pattern(&mut self, track: usize, id: PatternId, name: String) -> bool {
+        if !self.is_visible_pattern(track, id) {
+            return false;
+        }
+        self.track_pools
+            .get_mut(track)
+            .is_some_and(|pool| pool.set_name(id, name))
+    }
+
+    /// Duplicate pattern `source_id` of `track` into the slot directly below
+    /// it, shifting clips at `>= source_slot + 1` down by one (mirroring
+    /// `audio_clip_duplicate`). Never modifies scene cell assignments or the
+    /// live playing override.
+    pub fn duplicate_track_pattern_to_next_slot(
+        &mut self,
+        track: usize,
+        source_id: PatternId,
+    ) -> Option<PatternId> {
+        if !self.is_visible_pattern(track, source_id) {
+            return None;
+        }
+        self.ensure_pattern_slots(track);
+        let visible = self.visible_pattern_ids(track);
+        let pool = self.track_pools.get_mut(track)?;
+        let source = pool.get(source_id)?;
+        let source_slot = pool.slots.get(&source_id).copied().flatten();
+        let source_name = pool.name(source_id).to_string();
+        let id = pool.insert(source);
+        if !source_name.is_empty() {
+            pool.names.insert(id, source_name);
+        }
+        if let Some(row) = source_slot {
+            let next = row + 1;
+            for other in visible {
+                if let Some(Some(slot)) = pool.slots.get_mut(&other) {
+                    if *slot >= next {
+                        *slot += 1;
+                    }
+                }
+            }
+            pool.slots.insert(id, Some(next));
+        } else {
+            pool.slots.insert(id, None);
+        }
+        Some(id)
+    }
+
+    /// Insert a brand-new empty pattern clip on `track` at visual clip slot
+    /// `slot` (`None`: first free slot from row 0), inheriting the track's
+    /// current sound (`Patch` and `Mix`) with all per-step p-locks cleared and
+    /// an empty default sequence. Fails if `slot` is already occupied by a
+    /// visible pattern. Never modifies scene cell assignments or the live
+    /// playing override.
+    pub fn insert_empty_track_pattern(
+        &mut self,
+        track: usize,
+        slot: Option<usize>,
+        fallback_instrument_type: InstrumentType,
+    ) -> Result<PatternId, String> {
+        if track >= self.track_pools.len() {
+            return Err(format!("Track {} has no pattern pool", track + 1));
+        }
+        self.ensure_pattern_slots(track);
+        let target_slot = match slot {
+            Some(dest) => {
+                let occupied = self
+                    .resolved_pattern_slots(track)
+                    .into_values()
+                    .any(|row| row == Some(dest));
+                if occupied {
+                    return Err(format!(
+                        "Clip slot {} on track {} is already occupied",
+                        dest + 1,
+                        track + 1
+                    ));
+                }
+                dest
+            }
+            None => self.first_free_pattern_slot_from(track, 0),
+        };
+        let sound_refs = self
+            .track_sound_refs(track)
+            .or_else(|| self.effective_sound_refs(track));
+        let pool = self
+            .track_pools
+            .get_mut(track)
+            .ok_or_else(|| format!("Track {} has no pattern pool", track + 1))?;
+        let mut patch = sound_refs
+            .and_then(|refs| pool.sounds.patches.get(&refs.patch))
+            .map(|arc| (**arc).clone())
+            .unwrap_or_else(|| {
+                let mut default_patch = Patch::new_default();
+                default_patch.instrument_type = fallback_instrument_type;
+                default_patch
+            });
+        patch.clear_step_plocks();
+        let mix = sound_refs
+            .and_then(|refs| pool.sounds.mixes.get(&refs.mix))
+            .map(|arc| (**arc).clone())
+            .unwrap_or_default();
+        let data = TrackPatternData::compose(&TrackPatternSeq::new_default(), &patch, &mix);
+        let id = pool.insert(data);
+        pool.slots.insert(id, Some(target_slot));
+        Ok(id)
+    }
+
+    pub fn track_pattern_cells(&self, track: usize) -> Vec<TrackPatternCellView> {
+        let Some(pool) = self.track_pools.get(track) else {
+            return Vec::new();
+        };
+        // Respect clip-bearing rack composition (`composed_scene_cell`) so
+        // drum rack member tracks report the rack clip's assigned/active
+        // pattern rather than stale or empty raw `scene.cells` entries.
+        let assigned = self.composed_scene_cell(self.current_scene, track);
+        let override_id = self.track_overrides.get(track).copied().flatten();
+        let active = override_id.or(assigned);
+        let overridden = override_id.is_some();
+        let ids = self.visible_pattern_ids(track);
+        let slots = self.resolved_pattern_slots(track);
         ids.into_iter()
             .map(|pattern_id| TrackPatternCellView {
                 pattern_id,
                 assigned_to_current_scene: Some(pattern_id) == assigned,
                 active_effective: Some(pattern_id) == active,
                 overridden,
+                slot: slots.get(&pattern_id).copied().flatten(),
+                name: pool.name(pattern_id).to_string(),
             })
             .collect()
     }
@@ -1610,8 +1855,9 @@ impl ProjectScenes {
             std::collections::HashMap::new();
         let mut offset = 0usize;
         for (bank_index, bank) in self.banks.iter().enumerate() {
-            for scene in self.scenes.iter().skip(offset).take(bank.len) {
-                let Some(id) = scene.cells.get(track).copied().flatten() else {
+            let end = (offset + bank.len).min(self.scenes.len());
+            for scene_idx in offset..end {
+                let Some(id) = self.composed_scene_cell(scene_idx, track) else {
                     continue;
                 };
                 let banks = memberships.entry(id).or_default();
@@ -1661,8 +1907,12 @@ impl ProjectScenes {
     }
 
     pub fn fork_track_pattern(&mut self, track: usize) -> Option<PatternId> {
+        self.ensure_pattern_slots(track);
+        let slot = self.first_free_pattern_slot_from(track, 0);
         let source = self.effective_track_pattern(track)?;
-        let id = self.track_pools.get_mut(track)?.insert(source);
+        let pool = self.track_pools.get_mut(track)?;
+        let id = pool.insert(source);
+        pool.slots.insert(id, Some(slot));
         *self.track_overrides.get_mut(track)? = Some(id);
         Some(id)
     }
@@ -1691,9 +1941,24 @@ impl ProjectScenes {
         if track >= self.scenes.get(self.current_scene)?.cells.len() {
             return None;
         }
+        self.ensure_pattern_slots(track);
+        let source_slot = self
+            .track_pools
+            .get(track)?
+            .slots
+            .get(&source_id)
+            .copied()
+            .flatten();
+        let next_slot = self.first_free_pattern_slot_from(track, source_slot.map_or(0, |s| s + 1));
         let source = self.track_pools.get(track)?.get(source_id)?;
-        let id = self.track_pools.get_mut(track)?.insert(source);
-        let refs = self.track_pools.get(track)?.refs(id)?;
+        let source_name = self.track_pools.get(track)?.name(source_id).to_string();
+        let pool = self.track_pools.get_mut(track)?;
+        let id = pool.insert(source);
+        pool.slots.insert(id, Some(next_slot));
+        if !source_name.is_empty() {
+            pool.names.insert(id, source_name);
+        }
+        let refs = pool.refs(id)?;
         let scene = self.scenes.get_mut(self.current_scene)?;
         scene.cells[track] = Some(id);
         if let Some(cell_sound) = scene.cell_sounds.get_mut(track) {
@@ -1792,7 +2057,10 @@ impl ProjectScenes {
             };
             match source_pattern {
                 Some(source) => {
+                    self.ensure_pattern_slots(track);
+                    let slot = self.first_free_pattern_slot_from(track, scene_idx);
                     let id = self.track_pools[track].insert(source);
+                    self.track_pools[track].slots.insert(id, Some(slot));
                     cells[track] = Some(id);
                     cell_sounds.push(
                         self.track_pools[track]
@@ -1950,6 +2218,12 @@ impl ProjectScenes {
             let before = self.track_pools[track].patterns.len();
             self.track_pools[track]
                 .patterns
+                .retain(|id, _| referenced.contains(id));
+            self.track_pools[track]
+                .slots
+                .retain(|id, _| referenced.contains(id));
+            self.track_pools[track]
+                .names
                 .retain(|id, _| referenced.contains(id));
             removed += before - self.track_pools[track].patterns.len();
         }

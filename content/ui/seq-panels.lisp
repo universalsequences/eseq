@@ -326,6 +326,8 @@
 
 (def open-piano-roll-bottom-for-track-core (track)
   (do
+    (when (>= eseq.seq-core-state/selected-bus 0)
+      (set! eseq.seq-core-state/selected-bus -1))
     (set! eseq.seq-core-state/lower-panel-visible true)
     (if (= eseq.seq-step-tabs/step-panel-buffer "*piano-roll*")
       (set! eseq.seq-step-tabs/step-panel-buffer (seq-current-step-buffer))

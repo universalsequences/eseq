@@ -22,9 +22,10 @@ use std::rc::Rc;
 use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
 
 use super::{
-    get_f32_prop, resolve_named_color, styled_cell, CellBuffer, EventOutput, GpuCirclePrimitive,
-    GpuCircleVisibleHalf, GpuPrimitive, GpuRectPrimitive, MouseEventOutcome, WidgetDefinition,
-    WidgetEvent, WidgetViewport,
+    get_f32_prop, resolve_named_color, styled_cell,
+    time_view::{TimeRuler, TimeViewport},
+    CellBuffer, EventOutput, GpuCirclePrimitive, GpuCircleVisibleHalf, GpuPrimitive,
+    GpuRectPrimitive, MouseEventOutcome, WidgetDefinition, WidgetEvent, WidgetViewport,
 };
 use crate::backend::Color;
 use crate::layout::{f64_to_f32, get_prop_num, Constraints, LayoutNode, MeasureCtx, Rect, Size};
@@ -39,10 +40,21 @@ const DEFAULT_HEIGHT: f32 = 4.0;
 /// Horizontal hit tolerance around a point's onset, in design pixels.
 const HIT_TOLERANCE_PX: f32 = 7.0;
 
+#[derive(Clone, Debug)]
+struct ActiveMultiDrag {
+    widget_id: u64,
+    anchor_step: usize,
+    anchor_orig: f32,
+    press_row: f32,
+    /// `(step, original_value)` captured at press for every selected point.
+    group: Vec<(usize, f32)>,
+}
+
 thread_local! {
     // Only one lane can be under the pointer. Avoid retaining state for every
     // lane ever mounted while switching tracks and parameters.
     static HOVERED_POINT: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
+    static ACTIVE_MULTI_DRAG: RefCell<Option<ActiveMultiDrag>> = const { RefCell::new(None) };
 }
 
 fn set_hovered_point(widget_id: u64, point: Option<LanePoint>) {
@@ -76,6 +88,9 @@ pub struct LanePoint {
     pub locked: bool,
     /// A triggered note (draws the duration bar); an off-step lock has none.
     pub active: bool,
+    /// Linked to note selection in the piano roll above: highlighted together
+    /// and dragged relatively in tandem.
+    pub selected: bool,
 }
 
 fn map_num(map: &HashMap<String, Rc<RefCell<Value>>>, key: &str) -> Option<f64> {
@@ -115,6 +130,7 @@ pub fn lane_points(props: &HashMap<String, Value>) -> Vec<LanePoint> {
                 value,
                 locked: map_bool(map, "locked", true),
                 active: map_bool(map, "active", true),
+                selected: map_bool(map, "selected", false),
             })
         })
         .collect()
@@ -140,10 +156,63 @@ pub fn lane_scale(props: &HashMap<String, Value>) -> LaneScale {
     }
 }
 
+fn get_f64_prop(props: &HashMap<String, Value>, key: &str, default: f64) -> f64 {
+    match props.get(key) {
+        Some(Value::Number(n)) if n.is_finite() => *n,
+        Some(Value::ReactiveRef { slot, .. }) => {
+            let n = crate::reactive::read_float_slot(slot);
+            if n.is_finite() { n } else { default }
+        }
+        _ => default,
+    }
+}
+
 fn view_axis(props: &HashMap<String, Value>) -> (f64, f64) {
-    let start = get_f32_prop(props, "view-start", 0.0) as f64;
-    let duration = (get_f32_prop(props, "view-duration", 16.0) as f64).max(0.0001);
+    let start = get_f64_prop(props, "view-start", 0.0);
+    let duration = get_f64_prop(props, "view-duration", 16.0).max(0.0001);
     (start, duration)
+}
+
+/// Match `timeline`'s pixel-snapped scroll phase so vertical gridlines and
+/// note onsets stay pixel-locked to the note grid above while scrolling.
+fn pixel_snapped_view_start(rect: Rect, view_start: f64, view_duration: f64, cell_w: f32) -> f64 {
+    let pixels = rect.width as f64 * cell_w as f64;
+    let pixels_per_time = pixels / view_duration;
+    if !(pixels_per_time.is_finite() && pixels_per_time > 0.0) {
+        return view_start;
+    }
+    (view_start * pixels_per_time).round() / pixels_per_time
+}
+
+fn time_ruler(props: &HashMap<String, Value>) -> Option<TimeRuler> {
+    let Value::Map(map) = props.get("time-ruler")? else {
+        return None;
+    };
+    let resolved: HashMap<String, Value> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), v.borrow().clone()))
+        .collect();
+    TimeRuler::from_map(&resolved)
+}
+
+fn grid_viewport(
+    props: &HashMap<String, Value>,
+    rect: Rect,
+    view_start: f64,
+    view_duration: f64,
+) -> TimeViewport {
+    TimeViewport {
+        rect,
+        header_height: 0.0,
+        sidebar_width: 0.0,
+        view_start,
+        view_duration,
+        zoom_min_duration: 0.0001,
+        zoom_max_duration: 10000.0,
+        grid_density: get_f64_prop(props, "grid-density", 1.0).clamp(1.0, 8.0),
+        fine_grid: matches!(props.get("fine-grid"), Some(Value::Bool(true))),
+        grid_subdivide: get_f64_prop(props, "grid-subdivide", 1.0),
+    }
 }
 
 /// Column for `time`, in the same cell space the sibling `timeline` uses for
@@ -174,6 +243,16 @@ pub fn y_for_value(rect: Rect, scale: LaneScale, value: f32) -> f32 {
     rect.row + rect.height * (1.0 - t)
 }
 
+fn clamp_and_snap(raw: f32, scale: LaneScale) -> f32 {
+    let clamped = raw.clamp(scale.min, scale.max);
+    if scale.increment > 0.0 {
+        (((clamped - scale.min) / scale.increment).round() * scale.increment + scale.min)
+            .clamp(scale.min, scale.max)
+    } else {
+        clamped
+    }
+}
+
 /// Inverse of `y_for_value`, snapped to `increment` when one is set.
 pub fn value_for_row(rect: Rect, scale: LaneScale, local_row: f32) -> f32 {
     let t = if rect.height > 0.0 {
@@ -181,13 +260,7 @@ pub fn value_for_row(rect: Rect, scale: LaneScale, local_row: f32) -> f32 {
     } else {
         0.0
     };
-    let raw = scale.min + t * (scale.max - scale.min);
-    if scale.increment > 0.0 {
-        (((raw - scale.min) / scale.increment).round() * scale.increment + scale.min)
-            .clamp(scale.min, scale.max)
-    } else {
-        raw
-    }
+    clamp_and_snap(scale.min + t * (scale.max - scale.min), scale)
 }
 
 /// Hit the full duration of an active point, not just its onset. Like the
@@ -226,10 +299,73 @@ fn lane_event(kind: &str, step: usize, value: f32) -> WidgetEvent {
     ]))
 }
 
+fn lane_set_many_event(updates: &[(usize, f32)], anchor_value: f32) -> WidgetEvent {
+    let pairs = updates
+        .iter()
+        .map(|&(step, val)| {
+            Rc::new(RefCell::new(Value::List(vec![
+                Rc::new(RefCell::new(Value::Number(step as f64))),
+                Rc::new(RefCell::new(Value::Number(val as f64))),
+            ])))
+        })
+        .collect();
+    WidgetEvent::Custom(Value::List(vec![
+        Rc::new(RefCell::new(Value::Keyword("set-many".to_string()))),
+        Rc::new(RefCell::new(Value::List(pairs))),
+        Rc::new(RefCell::new(Value::Number(anchor_value as f64))),
+    ]))
+}
+
+fn lane_clear_many_event(steps: &[usize]) -> WidgetEvent {
+    let list = steps
+        .iter()
+        .map(|&step| Rc::new(RefCell::new(Value::Number(step as f64))))
+        .collect();
+    WidgetEvent::Custom(Value::List(vec![
+        Rc::new(RefCell::new(Value::Keyword("clear-many".to_string()))),
+        Rc::new(RefCell::new(Value::List(list))),
+        Rc::new(RefCell::new(Value::Number(0.0))),
+    ]))
+}
+
+fn selected_group(props: &HashMap<String, Value>) -> Vec<(usize, f32)> {
+    lane_points(props)
+        .into_iter()
+        .filter(|p| p.selected)
+        .map(|p| (p.step, p.value))
+        .collect()
+}
+
 fn accent_color(props: &HashMap<String, Value>) -> Color {
     match props.get("color") {
         Some(value) => theme::parse_color_value(value).unwrap_or_else(theme::WIDGET_KNOB_FILLED),
         None => theme::WIDGET_KNOB_FILLED(),
+    }
+}
+
+fn bar_color(props: &HashMap<String, Value>) -> Color {
+    resolve_named_color(props, "bar-color", theme::FG_MUTED())
+}
+
+fn selected_color(props: &HashMap<String, Value>) -> Color {
+    resolve_named_color(
+        props,
+        "selected-color",
+        Color {
+            r: 0.74,
+            g: 0.94,
+            b: 1.0,
+            a: 1.0,
+        },
+    )
+}
+
+fn lift_toward_white(color: Color, factor: f32) -> Color {
+    Color {
+        r: color.r + (1.0 - color.r) * factor,
+        g: color.g + (1.0 - color.g) * factor,
+        b: color.b + (1.0 - color.b) * factor,
+        ..color
     }
 }
 
@@ -292,9 +428,15 @@ Example: (automation-lane :width :fill :height 3 :points pts :min 0 :max 127 \
             "increment",
             "view-start",
             "view-duration",
+            "time-ruler",
+            "grid-density",
+            "grid-subdivide",
+            "fine-grid",
             "width",
             "height",
             "color",
+            "bar-color",
+            "selected-color",
             "base-color",
             "background",
             "dot-size",
@@ -369,18 +511,62 @@ Example: (automation-lane :width :fill :height 3 :points pts :min 0 :max 127 \
                     return MouseEventOutcome::Ignore;
                 };
                 set_hovered_point(node.widget_id, Some(point));
+                let group = if point.selected {
+                    selected_group(&node.props)
+                } else {
+                    Vec::new()
+                };
                 if modifiers.contains(KeyModifiers::ALT) {
+                    ACTIVE_MULTI_DRAG.with(|drag| *drag.borrow_mut() = None);
+                    if group.len() > 1 {
+                        let steps: Vec<usize> = group.iter().map(|&(step, _)| step).collect();
+                        return MouseEventOutcome::Dispatch(lane_clear_many_event(&steps));
+                    }
                     return MouseEventOutcome::Dispatch(lane_event(
                         "clear",
                         point.step,
                         point.value,
                     ));
                 }
+                if group.len() > 1 {
+                    ACTIVE_MULTI_DRAG.with(|drag| {
+                        *drag.borrow_mut() = Some(ActiveMultiDrag {
+                            widget_id: node.widget_id,
+                            anchor_step: point.step,
+                            anchor_orig: point.value,
+                            press_row: local_row,
+                            group,
+                        });
+                    });
+                    return MouseEventOutcome::Consume;
+                }
+                ACTIVE_MULTI_DRAG.with(|drag| *drag.borrow_mut() = None);
                 let scale = lane_scale(&node.props);
                 let value = value_for_row(axis, scale, local_row);
                 MouseEventOutcome::Dispatch(lane_event("set", point.step, value))
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                let active_multi = ACTIVE_MULTI_DRAG.with(|drag| {
+                    drag.borrow()
+                        .as_ref()
+                        .filter(|d| d.widget_id == node.widget_id)
+                        .cloned()
+                });
+                if let Some(drag) = active_multi {
+                    let scale = lane_scale(&node.props);
+                    let raw_delta = if axis.height > 0.0 {
+                        ((drag.press_row - local_row) / axis.height) * (scale.max - scale.min)
+                    } else {
+                        0.0
+                    };
+                    let updates: Vec<(usize, f32)> = drag
+                        .group
+                        .iter()
+                        .map(|&(step, orig)| (step, clamp_and_snap(orig + raw_delta, scale)))
+                        .collect();
+                    let anchor_val = clamp_and_snap(drag.anchor_orig + raw_delta, scale);
+                    return MouseEventOutcome::Dispatch(lane_set_many_event(&updates, anchor_val));
+                }
                 let Some(point) = point_at_col(node, anchor_col, cell_w) else {
                     return MouseEventOutcome::Consume;
                 };
@@ -388,12 +574,36 @@ Example: (automation-lane :width :fill :height 3 :points pts :min 0 :max 127 \
                 let value = value_for_row(axis, scale, local_row);
                 MouseEventOutcome::Dispatch(lane_event("set", point.step, value))
             }
-            MouseEventKind::Up(MouseButton::Left) => match point_at_col(node, anchor_col, cell_w) {
-                Some(point) => {
-                    MouseEventOutcome::Dispatch(lane_event("finish", point.step, point.value))
+            MouseEventKind::Up(MouseButton::Left) => {
+                let finished_multi = ACTIVE_MULTI_DRAG.with(|drag| {
+                    let mut slot = drag.borrow_mut();
+                    if slot.as_ref().is_some_and(|d| d.widget_id == node.widget_id) {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(drag) = finished_multi {
+                    let scale = lane_scale(&node.props);
+                    let raw_delta = if axis.height > 0.0 {
+                        ((drag.press_row - local_row) / axis.height) * (scale.max - scale.min)
+                    } else {
+                        0.0
+                    };
+                    let anchor_val = clamp_and_snap(drag.anchor_orig + raw_delta, scale);
+                    return MouseEventOutcome::Dispatch(lane_event(
+                        "finish",
+                        drag.anchor_step,
+                        anchor_val,
+                    ));
                 }
-                None => MouseEventOutcome::Consume,
-            },
+                match point_at_col(node, anchor_col, cell_w) {
+                    Some(point) => {
+                        MouseEventOutcome::Dispatch(lane_event("finish", point.step, point.value))
+                    }
+                    None => MouseEventOutcome::Consume,
+                }
+            }
             _ => MouseEventOutcome::Ignore,
         }
     }
@@ -408,6 +618,13 @@ Example: (automation-lane :width :fill :height 3 :points pts :min 0 :max 127 \
         // Double-click cannot see the cell width; the design-pixel tolerance
         // is small enough that one cell is a fair stand-in.
         let point = point_at_col(node, local_col, 1.0)?;
+        if point.selected {
+            let group = selected_group(&node.props);
+            if group.len() > 1 {
+                let steps: Vec<usize> = group.iter().map(|&(step, _)| step).collect();
+                return Some(lane_clear_many_event(&steps));
+            }
+        }
         Some(lane_event("clear", point.step, point.value))
     }
 
@@ -447,12 +664,15 @@ Example: (automation-lane :width :fill :height 3 :points pts :min 0 :max 127 \
             return Vec::new();
         }
         let scale = lane_scale(&node.props);
-        let (view_start, view_duration) = view_axis(&node.props);
+        let (raw_view_start, view_duration) = view_axis(&node.props);
+        let view_start = pixel_snapped_view_start(rect, raw_view_start, view_duration, viewport.cell_w);
         let accent = accent_color(&node.props);
+        let neutral_bar = bar_color(&node.props);
+        let sel_color = selected_color(&node.props);
         let base = base_color(&node.props);
         let cell_h = viewport.cell_h.max(1.0);
         let hairline_h = (super::ui_design_px(1.0) / cell_h).min(rect.height * 0.25);
-        let bar_h = (super::ui_design_px(3.5) / cell_h).min(rect.height * 0.25);
+        let bar_h = (super::ui_design_px(2.0) / cell_h).min(rect.height * 0.25);
         let right = rect.col + rect.width;
         let axis = value_rect(rect, cell_h);
 
@@ -460,6 +680,27 @@ Example: (automation-lane :width :fill :height 3 :points pts :min 0 :max 127 \
             rect,
             color: background_color(&node.props),
         })];
+        // Extend the sibling timeline's vertical gridlines through the lane
+        // whenever a `:time-ruler` is configured.
+        if let Some(ruler) = time_ruler(&node.props) {
+            let vp = grid_viewport(&node.props, rect, view_start, view_duration);
+            for (x, is_major) in vp.metal_grid_lines(Some(&ruler)) {
+                let (gx, gw) = viewport.snap_vline(x, 1.0);
+                prims.push(GpuPrimitive::Rect(GpuRectPrimitive {
+                    rect: Rect {
+                        col: gx,
+                        row: rect.row,
+                        width: gw,
+                        height: rect.height,
+                    },
+                    color: if is_major {
+                        theme::BRIGHT_BLACK()
+                    } else {
+                        theme::TIMELINE_GRID_MINOR()
+                    },
+                }));
+            }
+        }
         // Faint rule at the parameter's default, so a lane full of gray base
         // points still reads against "unchanged".
         if let Some(default) = node.props.get("default").and_then(|value| match value {
@@ -481,25 +722,45 @@ Example: (automation-lane :width :fill :height 3 :points pts :min 0 :max 127 \
         }
 
         let hovered = hovered_step(node.widget_id);
+        let points = lane_points(&node.props);
+        let hovering_selected = hovered
+            .is_some_and(|step| points.iter().any(|p| p.step == step && p.selected));
         let dot_px = super::ui_design_px(get_f32_prop(&node.props, "dot-size", 5.5)).max(1.0);
         let mut dots = Vec::new();
-        for point in lane_points(&node.props) {
+        for point in points {
             let x0 = x_for_time(rect, view_start, view_duration, point.start);
             let x1 = x_for_time(rect, view_start, view_duration, point.end);
             if x1 < rect.col || x0 > right {
                 continue;
             }
             let y = y_for_value(axis, scale, point.value);
-            let mut color = if point.locked { accent } else { base };
-            if hovered == Some(point.step) {
-                // Lift the existing locked/base color toward white, preserving
-                // the distinction between locked and inherited values.
-                color = Color {
-                    r: color.r + (1.0 - color.r) * 0.4,
-                    g: color.g + (1.0 - color.g) * 0.4,
-                    b: color.b + (1.0 - color.b) * 0.4,
-                    ..color
-                };
+            let is_hovered =
+                hovered == Some(point.step) || (point.selected && hovering_selected);
+            // Ableton-style automation markers: unselected points draw only
+            // their dot in the track color while their duration stem stays a
+            // neutral themed color; selected points light up both dot and stem
+            // in the selection highlight color.
+            let mut dot_color = if point.selected {
+                sel_color
+            } else if point.locked {
+                accent
+            } else {
+                base
+            };
+            let mut stem_color = if point.selected {
+                Color {
+                    a: sel_color.a * 0.88,
+                    ..sel_color
+                }
+            } else {
+                Color {
+                    a: neutral_bar.a * if point.locked { 0.78 } else { 0.45 },
+                    ..neutral_bar
+                }
+            };
+            if is_hovered {
+                dot_color = lift_toward_white(dot_color, 0.4);
+                stem_color = lift_toward_white(stem_color, 0.4);
             }
             if point.active && x1 > x0 {
                 let bar_left = x0.max(rect.col);
@@ -511,10 +772,7 @@ Example: (automation-lane :width :fill :height 3 :points pts :min 0 :max 127 \
                         width: (bar_right - bar_left).max(0.0),
                         height: bar_h,
                     },
-                    color: Color {
-                        a: color.a * 0.85,
-                        ..color
-                    },
+                    color: stem_color,
                 }));
             }
             if x0 >= rect.col && x0 <= right {
@@ -522,7 +780,7 @@ Example: (automation-lane :width :fill :height 3 :points pts :min 0 :max 127 \
                 dots.push(GpuPrimitive::Circle(GpuCirclePrimitive {
                     center: [x0, y],
                     radius_px: dot_px,
-                    color,
+                    color: dot_color,
                     visible_half: GpuCircleVisibleHalf::Full,
                 }));
             }
@@ -869,5 +1127,220 @@ mod tests {
             .filter(|primitive| matches!(primitive, GpuPrimitive::Rect(_)))
             .count();
         assert_eq!(rects, 3);
+    }
+
+    #[test]
+    fn build_primitives_draws_matching_gridlines_when_time_ruler_is_set() {
+        let mut props = velocity_props();
+        let mut ruler = HashMap::new();
+        ruler.insert(
+            "mode".to_string(),
+            Rc::new(RefCell::new(Value::Keyword("bars-beats".to_string()))),
+        );
+        ruler.insert(
+            "beats-per-bar".to_string(),
+            Rc::new(RefCell::new(Value::Number(4.0))),
+        );
+        props.insert("time-ruler".to_string(), Value::Map(ruler));
+        props.insert("grid-subdivide".to_string(), Value::Number(4.0));
+        let mut lane_node = node(props);
+        lane_node.rect.width = 128.0;
+
+        let vp = viewport();
+        let prims = AUTOMATION_LANE_WIDGET.build_primitives("automation-lane", &lane_node, vp);
+        let expected_vp = grid_viewport(&lane_node.props, lane_node.rect, 0.0, 16.0);
+        let expected_ruler = time_ruler(&lane_node.props).expect("ruler");
+        let expected_lines = expected_vp.metal_grid_lines(Some(&expected_ruler));
+        assert!(!expected_lines.is_empty());
+
+        let grid_rects: Vec<&GpuRectPrimitive> = prims
+            .iter()
+            .filter_map(|p| match p {
+                GpuPrimitive::Rect(r) if r.rect.height == lane_node.rect.height && r.rect.width < 1.0 => {
+                    Some(r)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(grid_rects.len(), expected_lines.len());
+        for (rect, (x, is_major)) in grid_rects.iter().zip(expected_lines.iter()) {
+            let (expected_x, expected_w) = vp.snap_vline(*x, 1.0);
+            assert!((rect.rect.col - expected_x).abs() < 1e-6);
+            assert!((rect.rect.width - expected_w).abs() < 1e-6);
+            let expected_color = if *is_major {
+                theme::BRIGHT_BLACK()
+            } else {
+                theme::TIMELINE_GRID_MINOR()
+            };
+            assert_eq!(rect.color, expected_color);
+        }
+    }
+
+    #[test]
+    fn unselected_bar_is_neutral_while_dot_is_track_color_and_selected_uses_highlight() {
+        let p0 = point_value(0.0, 0.0, 2.0, 100.0, true);
+        let mut p1 = point_value(4.0, 4.0, 6.0, 80.0, true);
+        if let Value::Map(map) = &mut p1 {
+            map.insert("selected".to_string(), Rc::new(RefCell::new(Value::Bool(true))));
+        }
+        let mut props = velocity_props();
+        props.insert(
+            "points".to_string(),
+            Value::List(vec![Rc::new(RefCell::new(p0)), Rc::new(RefCell::new(p1))]),
+        );
+        let track_color = Color::rgba(1.0, 0.25, 0.5, 1.0);
+        props.insert(
+            "color".to_string(),
+            Value::List(vec![
+                Rc::new(RefCell::new(Value::Number(1.0))),
+                Rc::new(RefCell::new(Value::Number(0.25))),
+                Rc::new(RefCell::new(Value::Number(0.5))),
+            ]),
+        );
+        let lane = node(props);
+        let prims = AUTOMATION_LANE_WIDGET.build_primitives("automation-lane", &lane, viewport());
+        let bars: Vec<&GpuRectPrimitive> = prims
+            .iter()
+            .skip(1) // skip background
+            .filter_map(|p| match p {
+                GpuPrimitive::Rect(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        let dots: Vec<&GpuCirclePrimitive> = prims
+            .iter()
+            .filter_map(|p| match p {
+                GpuPrimitive::Circle(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(dots.len(), 2);
+        // Unselected point 0: dot is track color, bar is neutral (not track color).
+        assert_eq!(dots[0].color, track_color);
+        assert_ne!(
+            (bars[0].color.r, bars[0].color.g, bars[0].color.b),
+            (track_color.r, track_color.g, track_color.b),
+            "unselected bar should be neutral, not track color"
+        );
+        // Selected point 1: both dot and bar use selection highlight color.
+        assert_eq!(dots[1].color, selected_color(&lane.props));
+        assert_eq!(
+            (bars[1].color.r, bars[1].color.g, bars[1].color.b),
+            (dots[1].color.r, dots[1].color.g, dots[1].color.b)
+        );
+    }
+
+    #[test]
+    fn dragging_selected_automation_points_edits_them_relatively_in_tandem() {
+        let make_sel_point = |step: f64, val: f64| {
+            let mut p = point_value(step, step, step + 1.0, val, true);
+            if let Value::Map(map) = &mut p {
+                map.insert("selected".to_string(), Rc::new(RefCell::new(Value::Bool(true))));
+            }
+            p
+        };
+        let mut props = HashMap::new();
+        props.insert(
+            "points".to_string(),
+            Value::List(vec![
+                Rc::new(RefCell::new(make_sel_point(0.0, 0.5))),
+                Rc::new(RefCell::new(make_sel_point(4.0, 0.8))),
+                Rc::new(RefCell::new(make_sel_point(8.0, 1.0))),
+            ]),
+        );
+        props.insert("min".to_string(), Value::Number(0.0));
+        props.insert("max".to_string(), Value::Number(1.0));
+        props.insert("increment".to_string(), Value::Number(0.0));
+        props.insert("view-start".to_string(), Value::Number(0.0));
+        props.insert("view-duration".to_string(), Value::Number(16.0));
+        props.insert("on-change".to_string(), Value::Keyword("cb".to_string()));
+        let lane = node(props);
+        let axis = value_rect(lane.rect, 16.0);
+        // Press on step 4 (col 14.0) at row corresponding to 0.8.
+        let press_row = axis.row + axis.height * 0.2;
+        let down = AUTOMATION_LANE_WIDGET.mouse_event(
+            &lane,
+            MouseEventKind::Down(MouseButton::Left),
+            14.0,
+            press_row,
+            None,
+            None,
+            KeyModifiers::NONE,
+            8.0,
+            16.0,
+        );
+        assert!(matches!(down, MouseEventOutcome::Consume), "multi-drag press does not jump");
+
+        // Drag down by 0.1 of range -> values shift to 0.4, 0.7, 0.9.
+        let drag_down_row = press_row + axis.height * 0.1;
+        let drag = AUTOMATION_LANE_WIDGET.mouse_event(
+            &lane,
+            MouseEventKind::Drag(MouseButton::Left),
+            14.0,
+            drag_down_row,
+            Some((14.0, press_row)),
+            None,
+            KeyModifiers::NONE,
+            8.0,
+            16.0,
+        );
+        let MouseEventOutcome::Dispatch(event) = drag else {
+            panic!("expected set-many dispatch");
+        };
+        let output = AUTOMATION_LANE_WIDGET.handle_event(&lane, event).unwrap();
+        assert_eq!(output.args[0], Value::Keyword("set-many".to_string()));
+        let Value::List(pairs) = &output.args[1] else {
+            panic!("expected pairs list");
+        };
+        let vals: Vec<(usize, f64)> = pairs
+            .iter()
+            .map(|entry| {
+                let Value::List(pair) = &*entry.borrow() else {
+                    panic!("expected pair");
+                };
+                let Value::Number(step) = *pair[0].borrow() else {
+                    panic!("step");
+                };
+                let Value::Number(v) = *pair[1].borrow() else {
+                    panic!("val");
+                };
+                (step as usize, v)
+            })
+            .collect();
+        assert_eq!(vals.len(), 3);
+        assert!((vals[0].1 - 0.4).abs() < 1e-4, "0.5 - 0.1 -> {}", vals[0].1);
+        assert!((vals[1].1 - 0.7).abs() < 1e-4, "0.8 - 0.1 -> {}", vals[1].1);
+        assert!((vals[2].1 - 0.9).abs() < 1e-4, "1.0 - 0.1 -> {}", vals[2].1);
+
+        // Dragging UP by 0.1 clamps 1.0 at 1.0, and dragging back DOWN restores 0.4/0.7/0.9.
+        let drag_up_row = press_row - axis.height * 0.1;
+        let _ = AUTOMATION_LANE_WIDGET.mouse_event(
+            &lane,
+            MouseEventKind::Drag(MouseButton::Left),
+            14.0,
+            drag_up_row,
+            Some((14.0, press_row)),
+            None,
+            KeyModifiers::NONE,
+            8.0,
+            16.0,
+        );
+        let up = AUTOMATION_LANE_WIDGET.mouse_event(
+            &lane,
+            MouseEventKind::Up(MouseButton::Left),
+            14.0,
+            drag_down_row,
+            Some((14.0, press_row)),
+            None,
+            KeyModifiers::NONE,
+            8.0,
+            16.0,
+        );
+        let MouseEventOutcome::Dispatch(event) = up else {
+            panic!("expected finish");
+        };
+        let output = AUTOMATION_LANE_WIDGET.handle_event(&lane, event).unwrap();
+        assert_eq!(output.args[0], Value::Keyword("finish".to_string()));
     }
 }

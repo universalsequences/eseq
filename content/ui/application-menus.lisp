@@ -288,6 +288,10 @@
           (application-menu-entry "pattern-menu-double" "Double Pattern Length" "=" (lambda () (double-pattern-length)))
           (application-menu-entry "pattern-menu-half" "Half Pattern Length" "-" (lambda () (half-pattern-length)))
           nil
+          (application-menu-entry "pattern-menu-quantize" "Quantize" "u" (lambda () (eseq.quantize/quantize)))
+          (merge (application-menu-entry "pattern-menu-quantize-settings" "Quantize Settings…" "" (lambda () (eseq.quantize/open-quantize-settings)))
+                 :shortcut (dict :key "u" :modifiers (list :primary :shift)))
+          nil
           (application-menu-entry "pattern-menu-clone" "Clone Track Pattern" "" (lambda () (clone-track-pattern)))
           (application-menu-entry "pattern-menu-capture-midi" "Capture MIDI…" "" (lambda () (capture-midi)))
           (application-menu-entry "pattern-menu-capture-resample" "Resample Last 30 s…" "" (lambda () (capture-resample)))
@@ -415,6 +419,8 @@
     :items (map (lambda (item)
       (if (and item (not (= (get item :id) "pattern-menu-double"))
                     (not (= (get item :id) "pattern-menu-half"))
+                    (not (= (get item :id) "pattern-menu-quantize"))
+                    (not (= (get item :id) "pattern-menu-quantize-settings"))
                     (not (= (get item :id) "pattern-menu-capture-midi"))
                     (not (= (get item :id) "pattern-menu-capture-resample")))
         (merge item :enabled-when track-pattern-enabled?) item))

@@ -731,7 +731,6 @@ pub(crate) struct ProcessLaneEditInfo {
     pub(crate) value: f32,
     pub(crate) min: f32,
     pub(crate) max: f32,
-    pub(crate) decimals: u8,
 }
 
 pub(crate) fn process_lane_edit_info_for_mode(
@@ -769,7 +768,6 @@ pub(super) fn process_lane_edit_info_from_entry(
         value: *entry.values.get(step)?,
         min: entry.min,
         max: entry.max,
-        decimals: entry.decimals,
     })
 }
 

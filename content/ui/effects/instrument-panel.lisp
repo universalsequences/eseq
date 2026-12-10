@@ -264,19 +264,22 @@
           (host-command "add-rack-sample-slot"
             (dict :track track :path path :preserve-browser-context true :bank-id bank))
           (status "Drop a sample file, not a folder"))
-        (if (= drag-type "instrument")
-          (if name
-            (host-command "add-rack-instrument-slot"
-              (dict :track track :name name :bank-id bank))
-            (status "Drop an instrument, not a folder"))
-          (if (= drag-type "instrument-preset")
-            (let ((instrument (eseq.browser/preset-payload-instrument payload)))
-              (if instrument
-                (host-command "add-rack-instrument-slot"
-                  (dict :track track :name instrument :preset (get payload :preset)
-                        :bank-id bank))
-                (status "Drop an instrument preset")))
-            (status "Drop a sample or instrument")))))))
+        (if (eseq.browser/audio-clip-drag? drag-type)
+          (eseq.browser/drop-audio-clip-to-sampler payload
+            (dict :target "add-rack-slot" :track track :bank-id bank))
+          (if (= drag-type "instrument")
+            (if name
+              (host-command "add-rack-instrument-slot"
+                (dict :track track :name name :bank-id bank))
+              (status "Drop an instrument, not a folder"))
+            (if (= drag-type "instrument-preset")
+              (let ((instrument (eseq.browser/preset-payload-instrument payload)))
+                (if instrument
+                  (host-command "add-rack-instrument-slot"
+                    (dict :track track :name instrument :preset (get payload :preset)
+                          :bank-id bank))
+                  (status "Drop an instrument preset")))
+              (status "Drop a sample or instrument"))))))))
 
 (def rack-panel-drop-on-container (event)
   (if (= (get event :drag-type) "sound")
@@ -319,7 +322,11 @@
                       (dict :track track :slot slot :path path
                             :preserve-browser-context true)))
                   (status "Drop a sample file, not a folder")))
-              (status "Drop a sample or instrument"))))))))
+              (if (eseq.browser/audio-clip-drag? drag-type)
+                (eseq.browser/drop-audio-clip-to-sampler payload
+                  (rack-swap-payload track slot
+                    (dict :target "replace-rack-slot" :track track :slot slot)))
+                (status "Drop a sample or instrument")))))))))
 
 (def rack-slot-select (slot)
   (host-command "select-rack-slot"
@@ -404,8 +411,8 @@
 ;; A slot row takes effects (its chain) and devices (replace for the bank).
 (def rack-slot-row-drop (slot event)
   (let ((drag-type (get event :drag-type)))
-    (if (or (= drag-type "sample") (= drag-type "instrument")
-            (= drag-type "instrument-preset") (= drag-type "sound"))
+    (if (or (= drag-type "sample") (eseq.browser/audio-clip-drag? drag-type)
+            (= drag-type "instrument") (= drag-type "instrument-preset") (= drag-type "sound"))
       (rack-selected-instrument-drop event)
       (rack-slot-drop-fx slot event))))
 
@@ -504,7 +511,7 @@
       :border-color (if selected :mixer-strip-border :transparent)
       :selected-border-color :mixer-strip-selected-border
       :corner-radius 5
-      :drop-types (list "audio-effect" "sample" "instrument" "instrument-preset")
+      :drop-types (list "audio-effect" "sample" "audio-clip" "audio-region" "instrument" "instrument-preset")
       :drop-meta (dict :kind "rack-slot-fx"
         :track (get slot :track)
         :rack-slot (get slot :idx)
@@ -675,7 +682,7 @@
        :selected 0
        :h-align :center
        :v-align :center
-       :drop-types (list "sample" "instrument" "instrument-preset" "sound")
+       :drop-types (list "sample" "audio-clip" "audio-region" "instrument" "instrument-preset" "sound")
        :drop-meta (dict :track (get inst :track))
        :drop-hover-border-color :mixer-strip-selected-border
        :on-drop (lambda (event) (rack-panel-drop-on-container event))
@@ -840,7 +847,7 @@
               (box :width 0 :height 0)))))
       :key (str "rack-panel-" (get inst :track)) :debug-name "rack-panel"
       :hover-info (pf/fx-latency-hover-info 0 0)
-      :drop-types (list "sample" "instrument" "instrument-preset" "sound")
+      :drop-types (list "sample" "audio-clip" "audio-region" "instrument" "instrument-preset" "sound")
       :drop-meta (dict :track (get inst :track))
       :drop-hover-border-color :mixer-strip-selected-border
       :on-drop (lambda (event) (rack-panel-drop-on-container event))
@@ -1018,11 +1025,9 @@
           :color :instrument-panel-bg
           :header :fx-panel-header-bg
           :selected-header :fx-panel-header-selected-bg
+          :drop-types (list "sample" "audio-clip" "audio-region" "instrument" "instrument-preset" "sound")
           ;; Rack-slot instruments reuse this panel renderer, but the rack owns
           ;; their drop semantics.
-          :drop-types (if (= (get inst :rack-slot) nil)
-            (list "sample" "instrument" "instrument-preset" "sound")
-            (list "sample" "instrument" "instrument-preset" "sound"))
           :drop-meta (if (= (get inst :rack-slot) nil)
             (dict :kind "instrument-panel" :track (get inst :track))
             (dict :kind "rack-selected-instrument"

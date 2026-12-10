@@ -556,6 +556,91 @@ mod tests {
                 .all(|primitive| !matches!(primitive, GpuPrimitive::ForegroundRect(_)))
         );
     }
+
+    #[test]
+    fn second_enter_does_not_reenter_edit_mode_or_show_cursor() {
+        let mut node = test_number_picker_node(HashMap::from([
+            ("value".to_string(), Value::Number(12.0)),
+            ("min".to_string(), Value::Number(0.0)),
+            ("max".to_string(), Value::Number(99.0)),
+            ("decimals".to_string(), Value::Number(0.0)),
+        ]));
+        node.widget_id = 99_421;
+        clear_number_picker_edit_state(node.widget_id);
+
+        let focused_viewport = WidgetViewport {
+            focused_widget_id: Some(node.widget_id),
+            ..test_viewport()
+        };
+        let has_cursor_rect = |node: &LayoutNode| {
+            NumberPickerWidget
+                .build_primitives("number-picker", node, focused_viewport)
+                .iter()
+                .any(|prim| matches!(prim, GpuPrimitive::Rect(_)))
+        };
+        let key = |code: KeyCode| WidgetKeyEvent {
+            code,
+            modifiers: KeyModifiers::empty(),
+        };
+
+        // Idle Enter does not arm edit mode via the edit helper or widget key handler.
+        let mut idle_state = NumberPickerEditState::default();
+        assert_eq!(
+            handle_number_picker_edit_key(&mut idle_state, key(KeyCode::Enter), 12.0, 0.0, 99.0),
+            None
+        );
+        assert!(!idle_state.editing);
+        assert!(matches!(
+            NUMBER_PICKER_WIDGET.key_event(&node, key(KeyCode::Enter)),
+            Some(WidgetEvent::Custom(Value::Nil))
+        ));
+        assert!(!number_picker_edit_state(node.widget_id).editing);
+        assert!(!has_cursor_rect(&node));
+
+        // Typing digits enters edit mode and shows the cursor.
+        assert!(matches!(
+            NUMBER_PICKER_WIDGET.key_event(&node, key(KeyCode::Char('4'))),
+            Some(WidgetEvent::Custom(Value::Nil))
+        ));
+        assert!(matches!(
+            NUMBER_PICKER_WIDGET.key_event(&node, key(KeyCode::Char('2'))),
+            Some(WidgetEvent::Custom(Value::Nil))
+        ));
+        assert!(number_picker_edit_state(node.widget_id).editing);
+        assert!(has_cursor_rect(&node));
+
+        // First Enter commits and hides the cursor.
+        let Some(WidgetEvent::Custom(Value::Number(committed))) =
+            NUMBER_PICKER_WIDGET.key_event(&node, key(KeyCode::Enter))
+        else {
+            panic!("first Enter should commit the edited value");
+        };
+        assert_eq!(committed, 42.0);
+        assert!(!number_picker_edit_state(node.widget_id).editing);
+        assert!(!has_cursor_rect(&node));
+
+        // Second Enter stays idle (no cursor, no second commit).
+        assert!(matches!(
+            NUMBER_PICKER_WIDGET.key_event(&node, key(KeyCode::Enter)),
+            Some(WidgetEvent::Custom(Value::Nil))
+        ));
+        let state_after = number_picker_edit_state(node.widget_id);
+        assert!(!state_after.editing);
+        assert!(state_after.edit_text.is_empty());
+        assert!(!has_cursor_rect(&node));
+
+        // Typing again starts a fresh edit normally.
+        assert!(matches!(
+            NUMBER_PICKER_WIDGET.key_event(&node, key(KeyCode::Char('7'))),
+            Some(WidgetEvent::Custom(Value::Nil))
+        ));
+        let resumed = number_picker_edit_state(node.widget_id);
+        assert!(resumed.editing);
+        assert_eq!(resumed.edit_text, "7");
+        assert!(has_cursor_rect(&node));
+
+        clear_number_picker_edit_state(node.widget_id);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -725,7 +810,6 @@ pub fn handle_number_picker_edit_key(
     value: f64,
     min: f64,
     max: f64,
-    decimals: u32,
 ) -> Option<NumberPickerEditOutcome> {
     match key.code {
         KeyCode::Char(c)
@@ -759,23 +843,16 @@ pub fn handle_number_picker_edit_key(
             state.cursor_pos = (state.cursor_pos + 1).min(state.edit_text.len());
             Some(NumberPickerEditOutcome::StateChanged)
         }
-        KeyCode::Enter => {
-            if state.editing {
-                let parsed = state
-                    .edit_text
-                    .parse::<f64>()
-                    .unwrap_or(value)
-                    .clamp(min, max);
-                state.editing = false;
-                state.edit_text.clear();
-                state.cursor_pos = 0;
-                Some(NumberPickerEditOutcome::Commit(parsed))
-            } else {
-                state.editing = true;
-                state.edit_text = format_value(value, decimals);
-                state.cursor_pos = state.edit_text.len();
-                Some(NumberPickerEditOutcome::StateChanged)
-            }
+        KeyCode::Enter if state.editing => {
+            let parsed = state
+                .edit_text
+                .parse::<f64>()
+                .unwrap_or(value)
+                .clamp(min, max);
+            state.editing = false;
+            state.edit_text.clear();
+            state.cursor_pos = 0;
+            Some(NumberPickerEditOutcome::Commit(parsed))
         }
         KeyCode::Esc => {
             state.editing = false;
@@ -793,10 +870,9 @@ pub fn handle_number_picker_edit_key_for_widget(
     value: f64,
     min: f64,
     max: f64,
-    decimals: u32,
 ) -> Option<NumberPickerEditOutcome> {
     let mut state = get_state(widget_id);
-    let outcome = handle_number_picker_edit_key(&mut state, key, value, min, max, decimals)?;
+    let outcome = handle_number_picker_edit_key(&mut state, key, value, min, max)?;
     set_state(widget_id, state);
     Some(outcome)
 }
@@ -929,7 +1005,7 @@ travel instead, and :taper \"log\"/\"square\"/\"cube\" bends it); :drag :relativ
 moves :drag-step per row instead (Shift is 10x) with :min/:max open unless given. \
 :drag-snap N snaps a drag to multiples of N while a typed value keeps the picker's \
 own precision (a semitone-snapped tuning that still takes cents); Shift drags freely. \
-When focused, typing digits starts an edit, Enter commits (or starts editing), Esc \
+When focused, typing digits starts an edit, Enter commits, Esc \
 cancels. :on-change receives one number, already clamped and snapped; \
 :on-release receives no arguments when a drag ends; :on-press \
 is its twin, called when the pointer goes down on the picker. :mode :slider draws a filled \
@@ -1227,6 +1303,9 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
 
     fn key_event(&self, node: &LayoutNode, key: WidgetKeyEvent) -> Option<WidgetEvent> {
         let mut state = get_state(node.widget_id);
+        if !state.editing && key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
+            return Some(WidgetEvent::Custom(Value::Nil));
+        }
         let value = get_f32_prop(&node.props, "value", 0.0) as f64;
         let decimals = get_f32_prop(&node.props, "decimals", 2.0) as u32;
         let (min, max) = picker_bounds(&node.props);
@@ -1241,7 +1320,6 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
             displayed_value,
             displayed_min,
             displayed_max,
-            decimals,
         )? {
             NumberPickerEditOutcome::StateChanged => {
                 set_state(node.widget_id, state);

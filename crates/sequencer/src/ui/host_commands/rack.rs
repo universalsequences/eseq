@@ -2935,6 +2935,7 @@ mod tests {
         for midi in [false, true] {
             let mut h = RackHarness::new(HashSet::from([STEP]));
             h.app.set_arrangement_view_visible(true);
+            h.state.transport.record_into_takes.store(true, Ordering::Relaxed);
             h.app.song_transport_mode = app::song_transport::SongTransportMode::SongPlayback;
             h.state.transport.playing.store(true, Ordering::Relaxed);
             h.shared.recording.store(true, Ordering::Relaxed);

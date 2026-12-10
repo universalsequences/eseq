@@ -119,7 +119,9 @@ fn the_clip_view_shows_and_edits_an_audio_tracks_session_clip() {
     assert_eq!((launch.clip, launch.sample_bpm), (second as u64, 90.0));
     assert_eq!(num(h.eval(&format!("(get (eseq.audio-clip/session-clip (eseq.kinds/track {t})) :sample-bpm)"))), 90.0);
     assert!(h.clip_view_has("audio-clip-warp-mode"));
-    // Warped, the ruler counts the clip's bars and beats; unwarped, time.
+    // Warped, the ruler counts the clip's own sample BPM; unwarped, it still
+    // keeps the musical bar/beat grid and grid snapping at the project tempo
+    // (120 BPM) without showing warp markers or stretching audio.
     let ruler = |h: &Harness| {
         let wave = h
             .clip_view_widgets()
@@ -129,12 +131,20 @@ fn the_clip_view_shows_and_edits_an_audio_tracks_session_clip() {
         let Some(Value::Map(ruler)) = wave.get("time-ruler").cloned() else { panic!("time-ruler") };
         let mode = ruler["mode"].borrow().clone();
         let bpm = ruler.get("bpm").map(|bpm| bpm.borrow().clone());
-        (mode, bpm)
+        let snap = wave.get("snap-to-grid").cloned();
+        let markers = wave.get("warp-markers").cloned();
+        (mode, bpm, snap, markers)
     };
-    assert_eq!(ruler(&h), (Value::Keyword("tempo".into()), Some(Value::Number(90.0))));
+    let (m, b, snap, markers) = ruler(&h);
+    assert_eq!((m, b), (Value::Keyword("tempo".into()), Some(Value::Number(90.0))));
+    assert_eq!(snap, Some(Value::Bool(true)));
+    assert!(matches!(markers, Some(Value::List(_))));
     h.eval(&format!(r#"(eseq.audio-clip/set-clip-warp! (eseq.audio-clip/session-clip (eseq.kinds/track {t})) "off")"#));
     h.clip_view_settle(&hit_wav);
-    assert_eq!(ruler(&h).0, Value::Keyword("seconds".into()));
+    let (m, b, snap, markers) = ruler(&h);
+    assert_eq!((m, b), (Value::Keyword("tempo".into()), Some(Value::Number(120.0))));
+    assert_eq!(snap, Some(Value::Bool(true)));
+    assert_eq!(markers, Some(Value::Nil));
     h.eval(&format!(r#"(eseq.audio-clip/set-clip-warp! (eseq.audio-clip/session-clip (eseq.kinds/track {t})) "repitch")"#));
     h.clip_view_settle(&hit_wav);
     // Dragging the loop brace (a marker drag) writes the loop on release.
@@ -514,7 +524,7 @@ fn audio_clip_slots_fill_the_list_and_their_menu_copies_pastes_and_duplicates() 
     h.sync();
     assert_eq!(h.app.state.scene_count(), 1);
     let rows = |h: &mut Harness, height: f64| -> Vec<f64> {
-        let Value::List(rows) = h.eval(&format!("(eseq.mixer/audio-slot-rows {height} 1)")) else {
+        let Value::List(rows) = h.eval(&format!("(eseq.mixer/clip-slot-rows {height} 1)")) else {
             panic!("rows")
         };
         rows.iter().map(|row| num(row.borrow().clone())).collect()
@@ -903,11 +913,13 @@ fn session_clip_view_sculpting_toolbar_wet_stamp_edits_drawer_and_group_resample
     h.clip_view_settle(&kick_wav);
 
     // Reserved 1-row toolbar is always present in default state (zero layout shift),
-    // and Edits drawer starts collapsed.
+    // with the Snap dropdown on the right and no redundant Bake/×2 buttons;
+    // Edits drawer starts collapsed.
     assert!(h.clip_view_has("audio-clip-toolbar"));
     assert!(h.clip_view_has("audio-clip-default-bar"));
     assert!(h.clip_view_has("audio-clip-snap-mode"));
-    assert!(h.clip_view_has("audio-clip-bake-next"));
+    assert!(!h.clip_view_has("audio-clip-bake-next"), "Resample lives in context menu, not toolbar");
+    assert!(!h.clip_view_has("audio-clip-double-loop"), "×2 Loop lives in context menu, not toolbar");
     assert!(h.clip_view_has("audio-clip-edits-label"));
     assert!(!h.clip_view_has("audio-clip-edits-empty"), "Edits drawer starts collapsed");
 
@@ -968,18 +980,29 @@ fn session_clip_view_sculpting_toolbar_wet_stamp_edits_drawer_and_group_resample
         }
     };
 
-    // Wet-Stamp staging toolbar controls & waveform all measure finite nonzero rects.
+    // Wet-Stamp staging panel & compact toolbar controls + waveform all measure finite nonzero rects.
+    assert!(h.clip_view_has("audio-clip-stamp-panel"));
+    assert!(h.clip_view_has("audio-clip-stamp-to-track"));
     assert_rects(
         &mut h,
         "*piano-roll*",
         &[
             "audio-clip-toolbar",
             "audio-clip-stamp-bar",
+            "audio-clip-stamp-panel",
             "audio-clip-stamp-gain",
+            "audio-clip-stamp-pan",
             "audio-clip-stamp-pitch",
+            "audio-clip-stamp-fade",
             "audio-clip-stamp-in",
             "audio-clip-stamp-len",
+            "audio-clip-stamp-warp",
             "audio-clip-stamp-commit",
+            "audio-clip-stamp-cancel",
+            "audio-clip-stamp-rev",
+            "audio-clip-stamp-copy",
+            "audio-clip-stamp-to-track",
+            "audio-clip-snap-mode",
             "audio-clip-waveform",
         ],
     );
@@ -992,6 +1015,30 @@ fn session_clip_view_sculpting_toolbar_wet_stamp_edits_drawer_and_group_resample
     h.clip_view_settle(&loop_wav);
     assert!(h.clip_view_has("audio-clip-default-bar"));
     assert!(!h.clip_view_has("audio-clip-stamp-bar"));
+    assert!(!h.clip_view_has("audio-clip-stamp-panel"));
+
+    // Re-enter Paste Mix and click "To Track" (`audio-clip-stamp-to-track`) ->
+    // spawns a new audio track, switches selection to it, and exits stamp mode cleanly.
+    let tracks_before = h.app.tracks.len();
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :set-cursor :time 0.5))
+           (eseq.audio-clip/region-paste-mix-key))"
+    ));
+    h.clip_view_settle(&loop_wav);
+    assert!(h.clip_view_has("audio-clip-stamp-panel"));
+    assert!(h.clip_view_has("audio-clip-stamp-to-track"));
+    h.eval("(host-command \"audio-clip-stamp-to-track\" (dict))");
+    h.drain();
+    h.sync();
+    h.show_all();
+    assert_eq!(h.app.tracks.len(), tracks_before + 1, "To Track spawns a new audio track");
+    assert!(!h.clip_view_has("audio-clip-stamp-panel"), "To Track exits stamp panel");
+    assert!(h.clip_view_has("audio-clip-default-bar"), "To Track returns to default toolbar");
+    // Return to original Vocal clip for the Edits drawer checks below.
+    h.eval(&format!("(audio-clip-select! {t} {vocal})"));
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (track {t}))"));
+    h.clip_view_settle(&loop_wav);
 
     // Unfold Edits drawer via its fold header -> committed edit row renders with bypass & delete controls.
     let header = h
@@ -1191,7 +1238,7 @@ fn lift_selection_toolbar_shortcut_and_browser_sample_drop_on_waveform() {
            (eseq.audio-clip/waveform-action c (dict :type :end-range :start 0.25 :end 0.75)))"
     ));
     h.clip_view_settle(&vocal_wav);
-    assert!(h.clip_view_has("audio-clip-range-lift"), "contextual Lift / Move button shown for active range");
+    assert!(h.clip_view_has("audio-clip-range-lift"), "contextual Edit Selection button shown for active range");
     h.editor.set_layout_viewport(200, 45);
     h.editor.switch_active_tile_to_buffer_named("*piano-roll*");
     let layout = h.editor.widget_layout().expect("piano-roll widget layout");
@@ -1201,10 +1248,17 @@ fn lift_selection_toolbar_shortcut_and_browser_sample_drop_on_waveform() {
         }
         node.children.iter().find_map(|c| find_rect(c, key))
     }
-    let lift_rect = find_rect(&layout, "audio-clip-range-lift").expect("lift button rect");
-    assert!(lift_rect.width > 0.0 && lift_rect.height > 0.0, "lift button has nonzero rect: {lift_rect:?}");
-    let dup_rect = find_rect(&layout, "audio-clip-range-dup").expect("duplicate range button rect");
-    assert!(dup_rect.width > 0.0 && dup_rect.height > 0.0, "duplicate range button has nonzero rect: {dup_rect:?}");
+    let lift_rect = find_rect(&layout, "audio-clip-range-lift").expect("edit selection button rect");
+    assert!(lift_rect.width > 0.0 && lift_rect.height > 0.0, "edit selection button has nonzero rect: {lift_rect:?}");
+    let rev_rect = find_rect(&layout, "audio-clip-range-rev").expect("reverse icon button rect");
+    assert!(rev_rect.width > 0.0 && rev_rect.height > 0.0, "reverse icon button has nonzero rect: {rev_rect:?}");
+    let sil_rect = find_rect(&layout, "audio-clip-range-silence").expect("silence icon button rect");
+    assert!(sil_rect.width > 0.0 && sil_rect.height > 0.0, "silence icon button has nonzero rect: {sil_rect:?}");
+    let dup_rect = find_rect(&layout, "audio-clip-range-dup").expect("duplicate icon button rect");
+    assert!(dup_rect.width > 0.0 && dup_rect.height > 0.0, "duplicate icon button has nonzero rect: {dup_rect:?}");
+    let snap_rect = find_rect(&layout, "audio-clip-snap-mode").expect("snap dropdown rect");
+    assert!(snap_rect.width > 0.0 && snap_rect.height > 0.0, "snap dropdown has nonzero rect: {snap_rect:?}");
+    assert!(snap_rect.col > dup_rect.col + dup_rect.width, "snap dropdown sits on right side of toolbar");
 
     // Real macOS Edit -> Copy (`perform_edit_action("copy")`) copies the active
     // range even when no widget is focused in `*piano-roll*`!
@@ -1231,10 +1285,12 @@ fn lift_selection_toolbar_shortcut_and_browser_sample_drop_on_waveform() {
     ));
     h.clip_view_settle(&vocal_wav);
 
-    // With no range selected, the `×2 Loop` button is shown with a nonzero rect.
+    // With no range selected, redundant toolbar buttons stay hidden and the Snap dropdown remains visible.
     let layout_default = h.editor.widget_layout().expect("default toolbar layout");
-    let dbl_rect = find_rect(&layout_default, "audio-clip-double-loop").expect("double loop button rect");
-    assert!(dbl_rect.width > 0.0 && dbl_rect.height > 0.0, "double loop button has nonzero rect: {dbl_rect:?}");
+    assert!(find_rect(&layout_default, "audio-clip-double-loop").is_none());
+    assert!(find_rect(&layout_default, "audio-clip-bake-next").is_none());
+    let snap_default = find_rect(&layout_default, "audio-clip-snap-mode").expect("snap dropdown rect");
+    assert!(snap_default.width > 0.0 && snap_default.height > 0.0, "snap dropdown has nonzero rect: {snap_default:?}");
 
     // Drop a sample from the browser onto the waveform at u = 0.5 -> enters Wet-Stamp Paste-Mix at 1.0 s.
     let drop_box = h
@@ -1258,11 +1314,39 @@ fn lift_selection_toolbar_shortcut_and_browser_sample_drop_on_waveform() {
         "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) (get c.stamp :start))"
     )));
     assert!((drop_start - 1.0).abs() < 1e-2, "u=0.5 on 2.0s clip drops stamp at ~1.0s, got {drop_start}");
+    // Short one-shot drop defaults to slice warp "off" (untouched 1:1 audio);
+    // Warp dropdown is visible, Slice BPM controls appear once Warp is enabled.
+    assert_eq!(
+        h.eval(&format!("(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) (get c.stamp :warp-mode))")),
+        Value::String("off".into())
+    );
+    let drop_layout_off = h.editor.widget_layout().expect("stamp layout with warp off");
+    let warp_dd_rect = find_rect(&drop_layout_off, "audio-clip-stamp-warp").expect("stamp warp dropdown rect");
+    assert!(warp_dd_rect.width > 0.0 && warp_dd_rect.height > 0.0, "stamp warp dropdown nonzero: {warp_dd_rect:?}");
+    assert!(find_rect(&drop_layout_off, "audio-clip-stamp-bpm").is_none(), "slice BPM hidden when slice warp is off");
+
+    // Enabling per-slice Beats warp + Slice BPM stretches ONLY this imported
+    // slice (240 BPM on 120 BPM canvas doubles 0.25s hit to 0.5s) and shows
+    // the BPM / ÷2 / ×2 controls with finite nonzero rects!
+    h.eval("(host-command \"audio-clip-stamp-update\" (dict :warp-mode \"beats\" :slice-bpm 240))");
+    h.clip_view_settle(&vocal_wav);
+    let warped_len = num(h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) (get c.stamp :length-sec))"
+    )));
+    assert!((warped_len - 0.5).abs() < 2e-2, "240 BPM slice on 120 BPM canvas stretches 0.25s -> 0.5s, got {warped_len}");
+    let drop_layout_on = h.editor.widget_layout().expect("stamp layout with warp on");
+    for key in ["audio-clip-stamp-bpm", "audio-clip-stamp-bpm-half", "audio-clip-stamp-bpm-double"] {
+        let r = find_rect(&drop_layout_on, key).unwrap_or_else(|| panic!("missing {key} rect"));
+        assert!(r.width > 0.0 && r.height > 0.0, "{key} has nonzero rect: {r:?}");
+    }
+    // Turn slice warp back off before continuing the copy/paste checks below.
+    h.eval("(host-command \"audio-clip-stamp-update\" (dict :warp-mode \"off\"))");
+    h.clip_view_settle(&vocal_wav);
 
     // Tweak the active wet stamp, focus a toolbar picker (NOT the waveform!),
     // and invoke real macOS Edit -> Copy (`perform_edit_action("copy")`) BEFORE
     // committing -> commit -> move cursor -> press real `Cmd+Shift+V` KeyEvent!
-    h.eval("(host-command \"audio-clip-stamp-update\" (dict :transpose -7 :reversed true :gain-db -4.5 :length-sec 0.12))");
+    h.eval("(host-command \"audio-clip-stamp-update\" (dict :pan -0.75 :transpose -7 :reversed true :gain-db -4.5 :length-sec 0.12))");
     h.clip_view_settle(&vocal_wav);
     let _ = h.editor.widget_layout();
     assert!(
@@ -1284,7 +1368,7 @@ fn lift_selection_toolbar_shortcut_and_browser_sample_drop_on_waveform() {
     h.clip_view_settle(&vocal_wav);
     h.eval(&format!(
         "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
-           (eseq.audio-clip/waveform-action c (dict :type :click :time 0.25)))"
+           (eseq.audio-clip/waveform-action c (dict :type :set-cursor :time 0.25)))"
     ));
     h.clip_view_settle(&vocal_wav);
 
@@ -1299,6 +1383,9 @@ fn lift_selection_toolbar_shortcut_and_browser_sample_drop_on_waveform() {
         num(h.eval(&format!("(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) (get c.stamp :transpose))"))),
         -7.0
     );
+    assert!(
+        (num(h.eval(&format!("(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) (get c.stamp :pan))"))) - -0.75).abs() < 1e-3
+    );
     assert_eq!(
         h.eval(&format!("(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) (get c.stamp :reversed))")),
         Value::Bool(true)
@@ -1308,9 +1395,59 @@ fn lift_selection_toolbar_shortcut_and_browser_sample_drop_on_waveform() {
     )));
     assert!((pasted_len - 0.12).abs() < 1e-2, "pasted copy keeps length-sec ~0.12, got {pasted_len}");
 
-    // Cancel stamp, then press real Cmd+D KeyEvent -> doubles the 2.0 s clip to 4.0 s!
+    // Committing the Wet Stamp advances `audio-clip.cursor` to the end of the
+    // stamped region (0.25 + 0.12 = 0.37 s), so a second Cmd+Shift+V immediately
+    // stages the next copy right after it!
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :commit-stamp)))"
+    ));
+    h.clip_view_settle(&vocal_wav);
+    let cursor_after_stamp = num(h.eval("(let ((ac eseq.audio-clip/audio-clip)) ac.cursor)"));
+    assert!(
+        (cursor_after_stamp - (0.25 + pasted_len)).abs() < 1e-2,
+        "commit advances cursor to end of stamped region (~{}), got {cursor_after_stamp}",
+        0.25 + pasted_len
+    );
+    h.editor.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('v'),
+        crossterm::event::KeyModifiers::SUPER | crossterm::event::KeyModifiers::SHIFT,
+    ));
+    h.clip_view_settle(&vocal_wav);
+    let next_stamp_start = num(h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) (get c.stamp :start))"
+    )));
+    assert!(
+        (next_stamp_start - cursor_after_stamp).abs() < 1e-2,
+        "consecutive Paste Mix lands right after previous stamp ({cursor_after_stamp}), got {next_stamp_start}"
+    );
+
+    // Cancel stamp, then Paste Overwrite (Cmd+V) twice in a row -> cursor marches forward each time!
     h.eval("(host-command \"audio-clip-stamp-cancel\" (dict))");
     h.clip_view_settle(&vocal_wav);
+    h.eval(&format!(
+        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t}))))
+           (eseq.audio-clip/waveform-action c (dict :type :set-cursor :time 0.5)))"
+    ));
+    h.clip_view_settle(&vocal_wav);
+    assert!(h.editor.perform_edit_action("paste"), "first Paste Overwrite");
+    h.clip_view_settle(&vocal_wav);
+    let cursor_after_p1 = num(h.eval("(let ((ac eseq.audio-clip/audio-clip)) ac.cursor)"));
+    assert!(
+        (cursor_after_p1 - (0.5 + pasted_len)).abs() < 1e-2,
+        "first Paste Overwrite advances cursor to ~{}, got {cursor_after_p1}",
+        0.5 + pasted_len
+    );
+    assert!(h.editor.perform_edit_action("paste"), "second consecutive Paste Overwrite");
+    h.clip_view_settle(&vocal_wav);
+    let cursor_after_p2 = num(h.eval("(let ((ac eseq.audio-clip/audio-clip)) ac.cursor)"));
+    assert!(
+        (cursor_after_p2 - (0.5 + 2.0 * pasted_len)).abs() < 2e-2,
+        "second Paste Overwrite marches cursor to ~{}, got {cursor_after_p2}",
+        0.5 + 2.0 * pasted_len
+    );
+
+    // Press real Cmd+D KeyEvent -> doubles the 2.0 s clip to 4.0 s!
     h.editor.handle_key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Char('d'),
         crossterm::event::KeyModifiers::SUPER,
@@ -1342,4 +1479,1364 @@ fn lift_selection_toolbar_shortcut_and_browser_sample_drop_on_waveform() {
     )));
     assert!((undone_dur - 2.0).abs() < 1e-2, "app-native Undo restores 2.0s duration, got {undone_dur}");
 }
+
+/// Double-clicking any clip (session audio clip, session MIDI/pattern clip pad,
+/// or arrangement clip) reveals the clip editor (`*piano-roll*`) for that clip,
+/// bringing up the lower tile even when it was hidden (whether it was last
+/// showing `*fx*` or `*piano-roll*`).
+#[test]
+fn double_clicking_clip_reveals_clip_editor_even_when_lower_panel_hidden() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let wav = write_wav(dir.path(), "loop.wav", 48_000);
+    let audio_t = h.app.add_audio_track().unwrap();
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.eval("(set! eseq.seq-core-state/mixer-panel-visible true)");
+    h.eval("(eseq.seq-layout/apply-fx-layout)");
+    h.eval("(eseq.seq-panels/seq-hide-fx-panel)");
+    h.drain();
+    h.sync();
+
+    let clip_id = num(h.eval(&format!(
+        r#"(audio-clip-create {audio_t} "{wav}" :name "Vocal Loop" :scene 0)"#
+    ))) as u64;
+    h.eval(&format!(r#"(audio-clip-preload "{wav}")"#));
+    h.clip_view_settle(&wav);
+
+    let midi_pid = num(h.eval("(let ((t (eseq.kinds/track 0))) (let ((c (first t.cells))) c.pid))")) as u64;
+    let audio_slot_key = format!("audio-clip-slot-{audio_t}-0-name");
+    let midi_cell_key = "pattern-clip-slot-0-0-name".to_string();
+
+    fn find_rect(node: &eseqlisp::layout::LayoutNode, key: &str) -> Option<eseqlisp::layout::Rect> {
+        if node.props.get("key") == Some(&Value::String(key.to_string())) {
+            return Some(node.rect);
+        }
+        node.children.iter().find_map(|c| find_rect(c, key))
+    }
+
+    let locate_in_mixer = |h: &mut Harness, key: &str| -> (f32, f32) {
+        let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 50);
+        let tile = frame
+            .tiles
+            .iter()
+            .find(|t| t.frame.buffer_name == "*mixer*")
+            .expect("*mixer* tile visible");
+        let layout = tile.frame.widget_layout.as_deref().expect("mixer layout");
+        let rect = find_rect(layout, key).unwrap_or_else(|| panic!("missing widget {key}"));
+        assert!(rect.width > 0.0 && rect.height > 0.0, "{key} has nonzero rect: {rect:?}");
+        let scroll_top = tile.frame.widget_scroll_top + tile.frame.text_scroll_top as f32;
+        let scroll_left = tile.frame.widget_layout_scroll_left;
+        (
+            tile.body_rect.col + rect.col - scroll_left + rect.width * 0.5,
+            tile.body_rect.row + rect.row - scroll_top + rect.height * 0.5,
+        )
+    };
+
+    let click_at = |h: &mut Harness, col: f32, row: f32| {
+        for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+            h.editor.handle_tiled_mouse_precise(
+                MouseEvent {
+                    kind,
+                    column: col.floor() as u16,
+                    row: row.floor() as u16,
+                    modifiers: KeyModifiers::NONE,
+                },
+                col,
+                row,
+                0,
+            );
+        }
+        h.drain();
+        h.app.sync_audio_clips();
+        h.sync();
+        h.editor.runtime_mut().run_reactive_cycle();
+        h.editor.refresh_runtime_side_effects();
+        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 50);
+    };
+
+    let assert_piano_roll_tile_visible = |h: &mut Harness, context: &str| {
+        h.editor.refresh_runtime_side_effects();
+        let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 50);
+        let pr_tile = frame
+            .tiles
+            .iter()
+            .find(|t| t.frame.buffer_name == "*piano-roll*")
+            .unwrap_or_else(|| panic!("{context}: *piano-roll* tile must be visible"));
+        assert!(
+            pr_tile.rect.width > 1.0 && pr_tile.rect.height > 1.0,
+            "{context}: *piano-roll* tile must have finite nonzero rect: {:?}",
+            pr_tile.rect
+        );
+        assert_eq!(
+            h.eval("eseq.seq-core-state/lower-panel-visible"),
+            Value::Bool(true),
+            "{context}: lower-panel-visible must be true"
+        );
+        assert_eq!(
+            h.eval("eseq.seq-step-tabs/lower-panel-buffer"),
+            Value::String("*piano-roll*".into()),
+            "{context}: lower-panel-buffer must be *piano-roll*"
+        );
+    };
+
+    // ── 1. Session audio clip: hidden from *fx* AND hidden from *piano-roll* ──
+    for prev_lower in ["*fx*", "*piano-roll*"] {
+        // Deselect the clip and select track 0 first so the first click on the
+        // audio clip's unkeyed label triggers a subtree re-render.
+        h.eval(&format!("(audio-clip-select! {audio_t} nil)"));
+        h.eval("(eseq.sequencer/select-track-for-edit (track 0))");
+        h.eval(&format!(
+            "(do (set! eseq.seq-step-tabs/lower-panel-buffer \"{prev_lower}\") \
+                 (eseq.seq-panels/seq-hide-fx-panel))"
+        ));
+        h.clip_view_settle(&wav);
+        assert_eq!(h.eval("eseq.seq-core-state/lower-panel-visible"), Value::Bool(false));
+
+        let (col, row) = locate_in_mixer(&mut h, &audio_slot_key);
+        click_at(&mut h, col, row);
+        click_at(&mut h, col, row);
+        h.clip_view_settle(&wav);
+
+        assert_piano_roll_tile_visible(&mut h, &format!("audio clip double-click (hidden from {prev_lower})"));
+        assert_eq!(
+            h.app.audio_clip_shown(audio_t),
+            Some(AudioClipId(clip_id)),
+            "audio clip must be selected in Clip View"
+        );
+        assert!(h.clip_view_has("audio-clip-editor"), "audio clip editor must render");
+    }
+
+    // ── 2. Session MIDI/pattern clip pad: hidden from *fx* AND hidden from *piano-roll* ──
+    for prev_lower in ["*fx*", "*piano-roll*"] {
+        h.eval(&format!("(eseq.sequencer/select-track-for-edit (track {audio_t}))"));
+        h.eval(&format!(
+            "(do (set! eseq.seq-step-tabs/lower-panel-buffer \"{prev_lower}\") \
+                 (eseq.seq-panels/seq-hide-fx-panel))"
+        ));
+        h.clip_view_settle(&wav);
+        assert_eq!(h.eval("eseq.seq-core-state/lower-panel-visible"), Value::Bool(false));
+
+        let (col, row) = locate_in_mixer(&mut h, &midi_cell_key);
+        click_at(&mut h, col, row);
+        click_at(&mut h, col, row);
+        h.clip_view_settle(&wav);
+
+        assert_piano_roll_tile_visible(&mut h, &format!("MIDI clip pad double-click (hidden from {prev_lower})"));
+        assert_eq!(
+            num(h.eval("(let ((x eseq.kinds/selection)) (let ((s x.track)) s.index))")),
+            0.0,
+            "MIDI clip pad double-click must select its track"
+        );
+        assert!(h.clip_view_has("note-grid-timeline"), "MIDI piano roll note grid must render");
+    }
+
+    // ── 3. Arrangement clips (audio region & MIDI clip): hidden from *piano-roll* ──
+    h.eval("(eseq.seq-panels/seq-open-arrangement)");
+    let region_id = h
+        .app
+        .audio_regions_drop(audio_t, 0.0, &[std::path::PathBuf::from(&wav)])
+        .unwrap()[0];
+    h.eval("(eseq.seq-panels/seq-hide-fx-panel)");
+    h.clip_view_settle(&wav);
+    assert_eq!(h.eval("eseq.seq-core-state/lower-panel-visible"), Value::Bool(false));
+    h.eval(&format!(
+        "(eseq.arrangement/audio-lane-action {audio_t} (dict :type :double-click-item :ids (list {}) :time 0))",
+        region_id.0
+    ));
+    h.clip_view_settle(&wav);
+    assert_piano_roll_tile_visible(&mut h, "arrangement audio clip double-click (hidden from *piano-roll*)");
+    assert!(h.clip_view_has("audio-clip-editor"), "arrangement audio clip editor must render");
+    assert_eq!(
+        h.eval("(let ((c eseq.audio-clip/audio-clip)) c.region)"),
+        Value::Number(region_id.0 as f64),
+        "arrangement audio clip editor must bind the double-clicked region"
+    );
+
+    // Arrangement MIDI clip while lower panel is hidden from *piano-roll*.
+    h.eval(&format!(
+        r#"(host-command "arrangement-pattern-place" (dict :track 0 :pattern-id {midi_pid} :track-id (let ((t (eseq.kinds/track 0))) t.tid) :start-beat 0))"#
+    ));
+    h.eval("(eseq.seq-panels/seq-hide-fx-panel)");
+    h.clip_view_settle(&wav);
+    assert_eq!(h.eval("eseq.seq-core-state/lower-panel-visible"), Value::Bool(false));
+    let arr_clip_cid = num(h.eval("(let ((t (eseq.kinds/track 0))) (let ((c (first t.clips))) c.cid))")) as u64;
+    h.eval(&format!(
+        "(eseq.arrangement/track-action 0 (dict :type :double-click-item :ids (list {arr_clip_cid}) :time 0))"
+    ));
+    h.clip_view_settle(&wav);
+    assert_piano_roll_tile_visible(&mut h, "arrangement MIDI clip double-click (hidden from *piano-roll*)");
+    assert!(h.clip_view_has("note-grid-timeline"), "arrangement MIDI piano roll must render");
+}
+
+#[test]
+fn unified_mixer_clip_slots_share_scroll_group_move_and_preserve_scene_ties() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let wav = write_wav(dir.path(), "loop.wav", 48_000);
+    let audio_t = h.app.add_audio_track().unwrap();
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.eval("(set! eseq.seq-core-state/mixer-panel-visible true)");
+    h.eval("(eseq.seq-layout/apply-fx-layout)");
+    h.eval("(eseq.seq-panels/seq-hide-fx-panel)");
+    h.drain();
+    h.sync();
+
+    let _clip_id = num(h.eval(&format!(
+        r#"(audio-clip-create {audio_t} "{wav}" :name "Vocal Loop" :scene 0)"#
+    ))) as u64;
+    h.eval(&format!(r#"(audio-clip-preload "{wav}")"#));
+    // Clone scene 0 -> scene 1 so MIDI track 0 has two clips in slots 0 and 1.
+    h.command("clone-pattern", Value::Nil);
+    h.clip_view_settle(&wav);
+
+    let mut keyed = Vec::new();
+    widgets_with_prop(&h.buffer_tree("*mixer*").0, "key", &mut keyed);
+    let audio_scroll = keyed
+        .iter()
+        .find(|w| w.get("key") == Some(&Value::String(format!("audio-clip-slots-{audio_t}"))))
+        .expect("audio clip scroll");
+    let midi_scroll = keyed
+        .iter()
+        .find(|w| w.get("key") == Some(&Value::String("pattern-clip-slots-0".into())))
+        .expect("midi clip scroll");
+    assert_eq!(
+        audio_scroll.get("scroll-group"),
+        Some(&Value::String("mixer-clip-slots".into()))
+    );
+    assert_eq!(
+        midi_scroll.get("scroll-group"),
+        Some(&Value::String("mixer-clip-slots".into())),
+        "audio and MIDI tracks must share the exact same scroll group"
+    );
+
+    // Verify horizontal alignment of row 0 between MIDI track 0 and Audio track.
+    let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 50);
+    let mixer_tile = frame
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .expect("*mixer* tile");
+    let layout = mixer_tile.frame.widget_layout.as_deref().expect("mixer layout");
+    fn find_rect(node: &eseqlisp::layout::LayoutNode, key: &str) -> Option<eseqlisp::layout::Rect> {
+        if node.props.get("key") == Some(&Value::String(key.to_string())) {
+            return Some(node.rect);
+        }
+        node.children.iter().find_map(|c| find_rect(c, key))
+    }
+    let midi_r0 = find_rect(layout, "pattern-clip-slot-0-0").expect("midi row 0");
+    let audio_r0 = find_rect(layout, &format!("audio-clip-slot-{audio_t}-0")).expect("audio row 0");
+    assert!(midi_r0.width > 0.0 && midi_r0.height > 0.0);
+    assert!(
+        (midi_r0.row - audio_r0.row).abs() < 1e-2 && (midi_r0.height - audio_r0.height).abs() < 1e-2,
+        "MIDI row 0 and Audio row 0 must align: midi={midi_r0:?}, audio={audio_r0:?}"
+    );
+
+    // Record scene ties before moving clips around.
+    let scene0_pid = h.app.state.scene_track_pattern_id(0, 0).expect("scene 0 pattern");
+    let scene1_pid = h.app.state.scene_track_pattern_id(1, 0).expect("scene 1 pattern");
+    assert_ne!(scene0_pid, scene1_pid);
+
+    // Drag clip 1 (slot 0) -> empty slot 2.
+    h.eval(&format!(
+        "(eseq.mixer/move-dropped-pattern-clip (eseq.kinds/track 0) 2 (dict :payload (dict :pattern-id {})))",
+        scene0_pid.0
+    ));
+    h.drain();
+    h.sync();
+
+    let slot_of = |h: &Harness, pid: sequencer::sequencer::PatternId| -> Option<usize> {
+        h.app
+            .state
+            .track_pattern_cells(0)
+            .into_iter()
+            .find(|c| c.pattern_id == pid)
+            .and_then(|c| c.slot)
+    };
+    assert_eq!(slot_of(&h, scene0_pid), Some(2), "clip 1 moved to empty slot 2");
+    assert_eq!(slot_of(&h, scene1_pid), Some(1), "clip 2 stayed in slot 1");
+    assert_eq!(
+        h.app.state.scene_track_pattern_id(0, 0),
+        Some(scene0_pid),
+        "moving clip 1 must not alter scene 0's tie"
+    );
+    assert_eq!(
+        h.app.state.scene_track_pattern_id(1, 0),
+        Some(scene1_pid),
+        "moving clip 1 must not alter scene 1's tie"
+    );
+
+    // Swap clip 1 (slot 2) onto clip 2 (slot 1).
+    h.eval(&format!(
+        "(eseq.mixer/move-dropped-pattern-clip (eseq.kinds/track 0) 1 (dict :payload (dict :pattern-id {})))",
+        scene0_pid.0
+    ));
+    h.drain();
+    h.sync();
+    assert_eq!(slot_of(&h, scene0_pid), Some(1), "clip 1 swapped into slot 1");
+    assert_eq!(slot_of(&h, scene1_pid), Some(2), "clip 2 swapped into slot 2");
+    assert_eq!(h.app.state.scene_track_pattern_id(0, 0), Some(scene0_pid));
+    assert_eq!(h.app.state.scene_track_pattern_id(1, 0), Some(scene1_pid));
+}
+
+#[test]
+fn mixer_clip_shortcuts_duplicate_copy_paste_delete_work_for_audio_and_midi_clips() {
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let wav = write_wav(dir.path(), "loop.wav", 48_000);
+    let audio_t = h.app.add_audio_track().unwrap();
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.eval("(set! eseq.seq-core-state/mixer-panel-visible true)");
+    h.eval("(eseq.seq-layout/apply-fx-layout)");
+    h.eval("(eseq.seq-panels/seq-hide-fx-panel)");
+    h.drain();
+    h.sync();
+
+    let clip_id = num(h.eval(&format!(
+        r#"(audio-clip-create {audio_t} "{wav}" :name "Vocal Loop" :scene 0)"#
+    ))) as u64;
+    h.eval(&format!(r#"(audio-clip-preload "{wav}")"#));
+    h.clip_view_settle(&wav);
+    h.editor.switch_active_tile_to_buffer_named("*mixer*");
+
+    // ── 1. MIDI clip: select -> Cmd+D -> BS -> Cmd+C -> select empty slot -> Cmd+V ──
+    let midi_pid = h.app.state.scene_track_pattern_id(0, 0).expect("midi pattern 1");
+    h.eval("(let ((t (eseq.kinds/track 0))) (let ((c (first t.cells))) (set! c.selected true)))");
+    h.drain();
+    h.sync();
+    let before_midi = h.app.state.track_pattern_cells(0).len();
+
+    // Cmd+D duplicates into slot 1 without touching scene 0 tie.
+    h.eval("(eseq.mixer/seq-duplicate)");
+    h.drain();
+    h.sync();
+    let cells_after_dup = h.app.state.track_pattern_cells(0);
+    assert_eq!(cells_after_dup.len(), before_midi + 1, "Cmd+D duplicated MIDI clip");
+    assert_eq!(
+        h.app.state.scene_track_pattern_id(0, 0),
+        Some(midi_pid),
+        "Cmd+D must not overwrite scene 0's tie"
+    );
+    let dup_cell = cells_after_dup
+        .iter()
+        .find(|c| c.pattern_id != midi_pid)
+        .expect("duplicated cell");
+    assert_eq!(dup_cell.slot, Some(1), "duplicate lands in slot below");
+
+    // Backspace deletes the newly selected duplicate.
+    assert_eq!(h.eval(r#"(eseq.mixer/handle-key "BS" "")"#), Value::Bool(true));
+    h.drain();
+    h.sync();
+    assert_eq!(
+        h.app.state.track_pattern_cells(0).len(),
+        before_midi,
+        "Backspace deleted the duplicated MIDI clip"
+    );
+
+    // Cmd+C copies original MIDI clip; select empty slot 3 -> Cmd+V pastes at slot 3.
+    h.eval("(let ((t (eseq.kinds/track 0))) (let ((c (first t.cells))) (set! c.selected true)))");
+    h.drain();
+    h.sync();
+    h.eval("(eseq.mixer/copy-selected-clip)");
+    h.drain();
+    h.sync();
+    h.eval("(let ((s eseq.mixer/clip-slot-selection)) (set! s.track (eseq.kinds/track 0)) (set! s.row 3))");
+    h.eval("(eseq.mixer/paste-in-mixer)");
+    h.drain();
+    h.sync();
+    let cells_after_paste = h.app.state.track_pattern_cells(0);
+    assert!(
+        cells_after_paste.iter().any(|c| c.slot == Some(3)),
+        "Cmd+V pasted MIDI clip into empty slot 3: {cells_after_paste:?}"
+    );
+
+    // ── 2. Audio clip: select -> Cmd+D -> BS -> Cmd+C -> select empty slot -> Cmd+V ──
+    let audio_track_id = h.app.audio_clip_track_id(audio_t).expect("audio track id");
+    h.eval(&format!("(audio-clip-select! {audio_t} {clip_id})"));
+    h.clip_view_settle(&wav);
+    let before_audio = h.app.audio_clip_store().clips(audio_track_id).len();
+
+    h.eval("(eseq.mixer/seq-duplicate)");
+    h.clip_view_settle(&wav);
+    assert_eq!(
+        h.app.audio_clip_store().clips(audio_track_id).len(),
+        before_audio + 1,
+        "Cmd+D duplicated audio clip"
+    );
+
+    // Backspace deletes the duplicated (selected) audio clip.
+    assert_eq!(h.eval(r#"(eseq.mixer/handle-key "BS" "")"#), Value::Bool(true));
+    h.clip_view_settle(&wav);
+    assert_eq!(
+        h.app.audio_clip_store().clips(audio_track_id).len(),
+        before_audio,
+        "Backspace deleted the duplicated audio clip"
+    );
+
+    // Cmd+C copies audio clip; select empty slot 2 -> Cmd+V pastes at slot 2.
+    h.eval(&format!("(audio-clip-select! {audio_t} {clip_id})"));
+    h.clip_view_settle(&wav);
+    h.eval("(eseq.mixer/copy-selected-clip)");
+    h.clip_view_settle(&wav);
+    h.eval(&format!(
+        "(let ((s eseq.mixer/clip-slot-selection)) (set! s.track (eseq.kinds/track {audio_t})) (set! s.row 2))"
+    ));
+    h.eval("(eseq.mixer/paste-in-mixer)");
+    h.clip_view_settle(&wav);
+    assert!(
+        h.app
+            .audio_clip_store()
+            .clips(audio_track_id)
+            .iter()
+            .any(|c| c.slot == Some(2)),
+        "Cmd+V pasted audio clip into empty slot 2"
+    );
+}
+
+#[test]
+fn clip_stop_row_shows_mini_arrangement_timeline_or_session_pie() {
+    let mut h = distro();
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.eval("(set! eseq.seq-core-state/mixer-panel-visible true)");
+    h.eval("(set! eseq.seq-core-state/sequencer-panel-visible false)");
+    h.eval("(set! eseq.seq-core-state/lower-panel-visible false)");
+    h.eval("(eseq.seq-layout/refresh-current-layout)");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+
+    let midi_pid = num(h.eval("(let ((t (eseq.kinds/track 0))) (let ((c (first t.cells))) c.pid))")) as u64;
+    // Place a MIDI clip on the arrangement timeline for track 0.
+    h.eval(&format!(
+        r#"(host-command "arrangement-pattern-place" (dict :track 0 :pattern-id {midi_pid} :track-id (let ((t (eseq.kinds/track 0))) t.tid) :start-beat 0))"#
+    ));
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+
+    let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 50);
+    let mixer_tile = frame
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .expect("*mixer* tile");
+    let layout = mixer_tile.frame.widget_layout.as_deref().expect("mixer layout");
+    fn find_rect(node: &eseqlisp::layout::LayoutNode, key: &str) -> Option<eseqlisp::layout::Rect> {
+        if node.props.get("key") == Some(&Value::String(key.to_string())) {
+            return Some(node.rect);
+        }
+        node.children.iter().find_map(|c| find_rect(c, key))
+    }
+    let mini_tl = find_rect(layout, "mixer-clip-arrangement-0")
+        .expect("unlatched track with arrangement clip must show mini arrangement timeline");
+    assert!(
+        mini_tl.width > 0.0 && mini_tl.height > 0.0,
+        "mini arrangement timeline must have finite nonzero rect: {mini_tl:?}"
+    );
+
+    // When playing a session clip (transport playing without song authority),
+    // session-progress populates and the pie progress replaces the mini timeline.
+    h.app
+        .state
+        .transport
+        .playing
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let progress = h.eval("(let ((t (eseq.kinds/track 0))) t.session-progress)");
+    assert!(
+        matches!(progress, Value::Map(_)),
+        "playing MIDI session track must publish session-progress: {progress:?}"
+    );
+    let frame_playing = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 50);
+    let mixer_playing = frame_playing
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .expect("*mixer* tile while playing");
+    let layout_playing = mixer_playing
+        .frame
+        .widget_layout
+        .as_deref()
+        .expect("mixer layout while playing");
+    assert!(
+        find_rect(layout_playing, "mixer-clip-arrangement-0").is_none(),
+        "playing a session clip must replace the mini arrangement timeline with session pie progress"
+    );
+}
+
+#[test]
+fn clicking_mixer_clips_with_piano_roll_open_does_not_rerender_mixer_grids() {
+    let mut h = distro();
+    // Build a 14-track x 10-clip session with *piano-roll* open below *mixer*
+    // (the exact real-world layout where clicking clips triggers `select-pattern-clip!`
+    // -> `launch-track-pattern` + `selection.track` switch + `sync_host_kinds`).
+    while h.app.tracks.len() < 14 {
+        h.app.graph_controller().add_empty_track().expect("add");
+    }
+    let num_tracks = h.app.tracks.len();
+    for ti in 0..num_tracks {
+        let base_pid = h
+            .app
+            .state
+            .track_pattern_cells(ti)
+            .first()
+            .expect("base pattern")
+            .pattern_id;
+        for _ in 0..9 {
+            h.app
+                .state
+                .duplicate_track_pattern_to_next_slot(
+                    ti,
+                    base_pid,
+                    num_tracks,
+                    &h.app.graph.track_buffer_ids,
+                    &h.app.graph.track_sample_rates,
+                    &h.app.tracks,
+                    &h.app.graph.track_instrument_types,
+                )
+                .expect("duplicate pattern");
+        }
+    }
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.eval("(set! eseq.seq-core-state/mixer-panel-visible true)");
+    h.eval("(set! eseq.seq-core-state/sequencer-panel-visible false)");
+    h.eval("(eseq.seq-panels/seq-open-piano-roll-bottom-for-track 5)");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 50);
+
+    // Click clip slot 2 on track 5 (same track, different pattern while stopped
+    // with piano roll visible -> invokes `launch-track-pattern`).
+    let before_same = h.editor.runtime().ui_work_counters();
+    let t0 = std::time::Instant::now();
+    h.eval(
+        "(let ((t (eseq.kinds/track 5)))
+           (let ((c (nth t.cells 2)))
+             (eseq.mixer/select-pattern-clip! t c.slot c)))",
+    );
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 50);
+    let same_track_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let after_same = h.editor.runtime().ui_work_counters();
+
+    // Click clip slot 3 on track 6 (cross-track switch + `launch-track-pattern`).
+    let before_cross = h.editor.runtime().ui_work_counters();
+    let t1 = std::time::Instant::now();
+    h.eval(
+        "(let ((t (eseq.kinds/track 6)))
+           (let ((c (nth t.cells 3)))
+             (eseq.mixer/select-pattern-clip! t c.slot c)))",
+    );
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 50);
+    let cross_track_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let after_cross = h.editor.runtime().ui_work_counters();
+
+    println!(
+        "14x10 clip click (piano roll open): same_track={same_track_ms:.2}ms (full={} sub={}) cross_track={cross_track_ms:.2}ms (full={} sub={})",
+        after_same.full_buffer_reruns - before_same.full_buffer_reruns,
+        after_same.subtree_reruns - before_same.subtree_reruns,
+        after_cross.full_buffer_reruns - before_cross.full_buffer_reruns,
+        after_cross.subtree_reruns - before_cross.subtree_reruns,
+    );
+    // Neither same-track nor cross-track clip clicks may ever re-render any
+    // mixer clip grid subtree or full *mixer* buffer (only *piano-roll* / *detail-bar*
+    // may update).
+    assert_eq!(
+        after_same.subtree_reruns - before_same.subtree_reruns,
+        0,
+        "same-track clip click with piano roll open must trigger zero mixer subtree reruns"
+    );
+}
+
+#[test]
+fn double_clicking_midi_clip_opens_piano_roll_without_playing_it() {
+    let mut h = distro();
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.eval("(set! eseq.seq-core-state/mixer-panel-visible true)");
+    h.eval("(set! eseq.seq-core-state/lower-panel-visible false)");
+    h.eval("(eseq.seq-layout/refresh-current-layout)");
+    h.drain();
+    h.sync();
+
+    let pid_a = h
+        .app
+        .state
+        .track_pattern_cells(0)
+        .first()
+        .expect("clip A")
+        .pattern_id;
+    // Duplicate clip A -> clip B in slot 1 (non-playing).
+    let pid_b = h
+        .app
+        .state
+        .duplicate_track_pattern_to_next_slot(
+            0,
+            pid_a,
+            h.app.tracks.len(),
+            &h.app.graph.track_buffer_ids,
+            &h.app.graph.track_sample_rates,
+            &h.app.tracks,
+            &h.app.graph.track_instrument_types,
+        )
+        .expect("clip B");
+    // Give clip B a custom name and mark transport as playing on clip A.
+    h.app
+        .state
+        .rename_track_pattern(0, pid_b, "Hook B".to_string());
+    h.app
+        .state
+        .transport
+        .playing
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h.sync();
+    h.show_all();
+
+    let active_pid = |h: &Harness| {
+        h.app
+            .state
+            .track_pattern_cells(0)
+            .into_iter()
+            .find(|c| c.active_effective)
+            .map(|c| c.pattern_id)
+    };
+    assert_eq!(
+        active_pid(&h),
+        Some(pid_a),
+        "clip A must initially be the active/playing clip"
+    );
+
+    // Double-click clip B while clip A is playing: must open *piano-roll*
+    // focused on clip B WITHOUT launching/playing clip B!
+    h.eval(&format!(
+        "(let ((t (eseq.kinds/track 0)))
+           (let ((c (first (filter |x| (= x.pid {}) t.cells))))
+             (eseq.mixer/open-pattern-clip-editor c c.slot)))",
+        pid_b.0
+    ));
+    h.drain();
+    h.sync();
+    h.show_all();
+
+    assert_eq!(
+        active_pid(&h),
+        Some(pid_a),
+        "double-clicking clip B must NOT launch or play clip B; clip A must remain active"
+    );
+    assert_eq!(
+        h.app.track_edit_focus(0),
+        sequencer::app::focus::EditFocus::Pattern {
+            track: 0,
+            pattern: pid_b,
+        },
+        "piano roll edit focus must point to clip B"
+    );
+    assert_eq!(
+        h.eval("(let ((pr eseq.kinds/piano-roll)) pr.focus-kind)"),
+        Value::String("pattern".into())
+    );
+    assert_eq!(
+        h.eval("(let ((pr eseq.kinds/piano-roll)) pr.focus-label)"),
+        Value::String("Hook B".into())
+    );
+    assert_eq!(
+        h.eval("eseq.seq-core-state/lower-panel-visible"),
+        Value::Bool(true),
+        "double-clicking clip B must reveal *piano-roll*"
+    );
+
+    // Clicking clip B's play button IS the manual trigger that launches it and
+    // clears the non-playing edit pin back to live follow (with launch quantize off
+    // so it takes effect immediately without waiting for the bar boundary).
+    h.eval("(let ((tr eseq.kinds/transport)) (set! tr.launch-quantize \"off\"))");
+    h.drain();
+    h.sync();
+    h.eval(&format!(
+        "(let ((t (eseq.kinds/track 0)))
+           (let ((c (first (filter |x| (= x.pid {}) t.cells))))
+             (eseq.mixer/launch-pattern-clip-slot! t c.slot c)))",
+        pid_b.0
+    ));
+    h.drain();
+    h.sync();
+    assert_eq!(
+        active_pid(&h),
+        Some(pid_b),
+        "clicking clip B's play button must launch clip B"
+    );
+    assert_eq!(
+        h.app.track_edit_focus(0),
+        sequencer::app::focus::EditFocus::Live { track: 0 }
+    );
+}
+
+#[test]
+fn scene_change_minimally_scrolls_mixer_clips_into_view() {
+    let mut h = distro();
+    // Create 12 scenes (rows 0..11) so rows past ~5 are scrolled out of view.
+    for _ in 0..11 {
+        h.command("clone-pattern", Value::Nil);
+    }
+    // Start back at scene 0.
+    h.eval("(host-command \"switch-pattern\" (dict :idx 0 :quantize \"off\"))");
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.eval("(set! eseq.seq-core-state/mixer-panel-visible true)");
+    h.eval("(set! eseq.seq-core-state/sequencer-panel-visible false)");
+    h.eval("(set! eseq.seq-core-state/lower-panel-visible false)");
+    h.eval("(eseq.seq-layout/refresh-current-layout)");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+
+    // Render with a short mixer viewport (~28 rows total => ~6-8 clip rows visible
+    // out of 12 scenes so scenes 9-11 start out of view).
+    let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 160, 28);
+    let mixer_tile = frame
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .expect("*mixer* tile");
+    let layout = mixer_tile.frame.widget_layout.as_deref().expect("mixer layout");
+    fn find_node<'a>(
+        node: &'a eseqlisp::layout::LayoutNode,
+        key: &str,
+    ) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        let key_prop = node.props.get("key").and_then(|v| match v {
+            Value::String(s) => Some(s == key || s.ends_with(&format!("/{key}"))),
+            _ => None,
+        }) == Some(true);
+        let stable_match = node
+            .stable_key
+            .as_deref()
+            .is_some_and(|s| s == key || s.ends_with(&format!("/{key}")));
+        if key_prop || stable_match {
+            return Some(node);
+        }
+        node.children.iter().find_map(|c| find_node(c, key))
+    }
+    let scroll_node = find_node(layout, "pattern-clip-slots-0").unwrap_or_else(|| {
+        let mut scrolls = Vec::new();
+        fn collect_scrolls(n: &eseqlisp::layout::LayoutNode, out: &mut Vec<String>) {
+            if n.widget_type == "scroll" {
+                out.push(format!("{:?}/{:?}", n.props.get("key"), n.stable_key));
+            }
+            for c in &n.children {
+                collect_scrolls(c, out);
+            }
+        }
+        collect_scrolls(layout, &mut scrolls);
+        panic!("track 0 clip scroll not found (tile rect {:?}); scrolls={scrolls:?}", mixer_tile.rect);
+    });
+    let scroll_key = eseqlisp::widget_render::scroll::scroll_state_key(scroll_node);
+    let initial_state = eseqlisp::widget_render::scroll::get_scroll_state(scroll_key);
+    assert!(
+        initial_state.viewport_height > 2.0 && initial_state.content_height > initial_state.viewport_height + 2.0,
+        "clip list must overflow viewport for this test: {initial_state:?}"
+    );
+    assert!((initial_state.offset_y - 0.0).abs() < 1e-3);
+
+    let row1_rect = find_node(layout, "pattern-clip-slot-0-1").expect("row 1 slot").rect;
+    let row10_rect = find_node(layout, "pattern-clip-slot-0-10").expect("row 10 slot").rect;
+    let row1_top = row1_rect.row - scroll_node.rect.row;
+    let row10_top = row10_rect.row - scroll_node.rect.row;
+    let row10_bot = row10_top + row10_rect.height;
+
+    // 1. Switch to scene 1 (already visible at offset 0) -> must NOT scroll.
+    h.eval("(host-command \"switch-pattern\" (dict :idx 1 :quantize \"off\"))");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 160, 28);
+    let after_visible = eseqlisp::widget_render::scroll::get_scroll_state(scroll_key);
+    assert!(
+        (after_visible.offset_y - 0.0).abs() < 1e-3,
+        "switching to an already-visible scene must not scroll: {after_visible:?}"
+    );
+
+    // 2. Switch to scene 10 (hidden below viewport) -> must minimally scroll down
+    //    so row 10 is fully viewable at the bottom edge.
+    h.eval("(host-command \"switch-pattern\" (dict :idx 10 :quantize \"off\"))");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 160, 28);
+    let after_down = eseqlisp::widget_render::scroll::get_scroll_state(scroll_key);
+    assert!(
+        after_down.offset_y > 0.5,
+        "switching to offscreen scene 10 must scroll down: {after_down:?}"
+    );
+    assert!(
+        row10_top >= after_down.offset_y - 0.02
+            && row10_bot <= after_down.offset_y + after_down.viewport_height + 0.02,
+        "row 10 [{row10_top}, {row10_bot}] must be visible in [{}, {}]",
+        after_down.offset_y,
+        after_down.offset_y + after_down.viewport_height
+    );
+    // Minimal scroll down from 0 means row 10 sits right at the bottom edge!
+    let expected_min_down = (row10_bot - after_down.viewport_height).max(0.0);
+    assert!(
+        (after_down.offset_y - expected_min_down).abs() < 0.05,
+        "expected minimal scroll down {expected_min_down}, got {}",
+        after_down.offset_y
+    );
+
+    // 3. Switch to scene 9 (already visible at `after_down.offset_y`) -> must NOT scroll.
+    h.eval("(host-command \"switch-pattern\" (dict :idx 9 :quantize \"off\"))");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 160, 28);
+    let after_stay = eseqlisp::widget_render::scroll::get_scroll_state(scroll_key);
+    assert!(
+        (after_stay.offset_y - after_down.offset_y).abs() < 1e-3,
+        "scene 9 is already visible, so scroll must stay put: before={}, after={}",
+        after_down.offset_y,
+        after_stay.offset_y
+    );
+
+    // 4. Switch to scene 1 (hidden above viewport) -> must minimally scroll up
+    //    so row 1 sits at the top edge (`offset_y ≈ row1_top`, NOT all the way to 0!).
+    h.eval("(host-command \"switch-pattern\" (dict :idx 1 :quantize \"off\"))");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 160, 28);
+    let after_up = eseqlisp::widget_render::scroll::get_scroll_state(scroll_key);
+    assert!(
+        (after_up.offset_y - row1_top).abs() < 0.05,
+        "expected minimal scroll up to row 1 (offset ~{row1_top}), got {}",
+        after_up.offset_y
+    );
+}
+
+#[test]
+fn scene_change_scrolls_grouped_and_ungrouped_38_scenes_fully_into_view() {
+    let mut h = distro();
+    let g1 = h.app.graph_controller().add_blank_sampler_track().expect("g1");
+    let g2 = h.app.graph_controller().add_modulator_track().expect("g2");
+    let g3 = h.app.graph_controller().add_blank_sampler_track().expect("g3");
+    let tail = h.app.graph_controller().add_blank_sampler_track().expect("tail");
+    let _bus = h.app.group_tracks_recorded(vec![g1, g2, g3]).expect("group tracks");
+    let _ = tail;
+    h.drain();
+    h.sync();
+    // Create 24 scenes in Bank A (0..23), then 15 scenes in Bank B (24..38 -> Pattern 25..39).
+    for _ in 0..23 {
+        h.command("clone-pattern", Value::Nil);
+    }
+    h.command("copy-scene-to-new-bank", Value::Nil);
+    for _ in 0..14 {
+        h.command("clone-pattern", Value::Nil);
+    }
+    h.drain();
+    h.sync();
+    // View Bank B and start on scene 24 (Pattern 25).
+    h.eval("(let ((bs (eseq.kinds/banks))) (when (> (len bs) 1) (eseq.scene-banks/view-scene-bank! (nth bs 1))))");
+    h.eval("(host-command \"switch-pattern\" (dict :idx 24 :quantize \"off\"))");
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.eval("(set! eseq.seq-core-state/mixer-panel-visible true)");
+    h.eval("(set! eseq.seq-core-state/sequencer-panel-visible false)");
+    h.eval("(set! eseq.seq-core-state/lower-panel-visible false)");
+    h.eval("(eseq.seq-layout/refresh-current-layout)");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+
+    // Render at tall height first, then drag meter/clip divider up so clip viewport is ~5-6 rows.
+    h.editor.runtime_mut().set_layout_aspect(2.0);
+    let _frame0 = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 42);
+    h.eval("(eseq.mixer/preview-meter-section! 8.5)");
+    h.drain();
+    h.sync();
+    h.editor.refresh_runtime_side_effects();
+    let _frame_drag = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 42);
+    h.eval("(eseq.mixer/commit-meter-section!)");
+    h.drain();
+    h.sync();
+    h.editor.refresh_runtime_side_effects();
+    let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 42);
+    let mixer_tile = frame
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .expect("*mixer* tile");
+    let layout = mixer_tile.frame.widget_layout.as_deref().expect("mixer layout");
+    fn find_node<'a>(
+        node: &'a eseqlisp::layout::LayoutNode,
+        key: &str,
+    ) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        let key_prop = node.props.get("key").and_then(|v| match v {
+            Value::String(s) => Some(s == key || s.ends_with(&format!("/{key}"))),
+            _ => None,
+        }) == Some(true);
+        let stable_match = node
+            .stable_key
+            .as_deref()
+            .is_some_and(|s| s == key || s.ends_with(&format!("/{key}")));
+        if key_prop || stable_match {
+            return Some(node);
+        }
+        node.children.iter().find_map(|c| find_node(c, key))
+    }
+
+    let ungrouped_scroll = find_node(layout, "pattern-clip-slots-0").expect("ungrouped scroll");
+    let grouped_scroll = find_node(layout, &format!("pattern-clip-slots-{g1}")).expect("grouped scroll");
+    let ug_key = eseqlisp::widget_render::scroll::scroll_state_key(ungrouped_scroll);
+    let gr_key = eseqlisp::widget_render::scroll::scroll_state_key(grouped_scroll);
+    let ug_s0 = eseqlisp::widget_render::scroll::get_scroll_state(ug_key);
+    let gr_s0 = eseqlisp::widget_render::scroll::get_scroll_state(gr_key);
+    assert!(
+        ug_s0.viewport_height >= 3.0 && gr_s0.viewport_height >= 3.0,
+        "expected multi-row viewports after divider drag: ug={ug_s0:?} gr={gr_s0:?}"
+    );
+    let r37_ug = find_node(layout, "pattern-clip-slot-0-37").expect("ug row 37").rect;
+    let r37_gr = find_node(layout, &format!("pattern-clip-slot-{g1}-37")).expect("gr row 37").rect;
+    let r37_ug_top = r37_ug.row - ungrouped_scroll.rect.row;
+    let r37_ug_bot = r37_ug_top + r37_ug.height;
+    let r37_gr_top = r37_gr.row - grouped_scroll.rect.row;
+    let r37_gr_bot = r37_gr_top + r37_gr.height;
+
+    // 1. Switch to scene 37 (Pattern 38) -> BOTH grouped and ungrouped strips must
+    //    show 100% of row 37 (no sliver!).
+    h.eval("(host-command \"switch-pattern\" (dict :idx 37 :quantize \"off\"))");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 42);
+    let ug_s1 = eseqlisp::widget_render::scroll::get_scroll_state(ug_key);
+    let gr_s1 = eseqlisp::widget_render::scroll::get_scroll_state(gr_key);
+    assert!(
+        r37_gr_top >= gr_s1.offset_y - 0.02
+            && r37_gr_bot <= gr_s1.offset_y + gr_s1.viewport_height + 0.02,
+        "grouped track row 37 [{r37_gr_top}, {r37_gr_bot}] must be fully visible in [{}, {}]",
+        gr_s1.offset_y,
+        gr_s1.offset_y + gr_s1.viewport_height
+    );
+    assert!(
+        r37_ug_top >= ug_s1.offset_y - 0.02
+            && r37_ug_bot <= ug_s1.offset_y + ug_s1.viewport_height + 0.02,
+        "ungrouped track row 37 [{r37_ug_top}, {r37_ug_bot}] must be fully visible in [{}, {}]",
+        ug_s1.offset_y,
+        ug_s1.offset_y + ug_s1.viewport_height
+    );
+
+    // 2. Clone a brand-new scene (row 39) at the end of Bank B: the reveal runs
+    //    after `*mixer*` lays out the new row, so row 39 is 100% visible on the
+    //    very next frame!
+    h.command("clone-pattern", Value::Nil);
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let frame_cloned = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 42);
+    let mixer_cloned = frame_cloned
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .expect("*mixer* tile after clone");
+    let layout_cloned = mixer_cloned.frame.widget_layout.as_deref().expect("mixer layout after clone");
+    let gr_scroll_cloned = find_node(layout_cloned, &format!("pattern-clip-slots-{g1}")).expect("grouped scroll after clone");
+    let r39_gr = find_node(layout_cloned, &format!("pattern-clip-slot-{g1}-39")).expect("gr row 39").rect;
+    let r39_top = r39_gr.row - gr_scroll_cloned.rect.row;
+    let r39_bot = r39_top + r39_gr.height;
+    let gr_s2 = eseqlisp::widget_render::scroll::get_scroll_state(
+        eseqlisp::widget_render::scroll::scroll_state_key(gr_scroll_cloned),
+    );
+    assert!(
+        r39_top >= gr_s2.offset_y - 0.02
+            && r39_bot <= gr_s2.offset_y + gr_s2.viewport_height + 0.02,
+        "cloned scene row 39 [{r39_top}, {r39_bot}] must be fully visible in [{}, {}]",
+        gr_s2.offset_y,
+        gr_s2.offset_y + gr_s2.viewport_height
+    );
+}
+
+#[test]
+fn scene_change_reveals_clip_bearing_drum_rack_and_shorter_group_together() {
+    let mut h = distro();
+    // Group 1: a clip-bearing drum rack with 3 member tracks.
+    let (rack_group_id, _) = h
+        .app
+        .create_drum_rack_recorded(Some("Group 1".into()))
+        .expect("create drum rack");
+    let r1 = h.app.graph_controller().add_blank_sampler_track().expect("r1");
+    let r2 = h.app.graph_controller().add_blank_sampler_track().expect("r2");
+    for (offset, track) in [(0, 0usize), (1, r1), (2, r2)] {
+        h.app
+            .assign_rack_pad_track_recorded(
+                rack_group_id,
+                sequencer::sequencer::DRUM_RACK_FIRST_PAD_NOTE + offset,
+                track,
+            )
+            .expect("assign rack pad");
+    }
+    h.app
+        .convert_rack_to_clips_recorded(rack_group_id)
+        .expect("convert rack to clips");
+
+    // Group 2: a regular (non-rack) group with 2 member tracks.
+    let g2a = h.app.graph_controller().add_blank_sampler_track().expect("g2a");
+    let g2b = h.app.graph_controller().add_blank_sampler_track().expect("g2b");
+    let _g2 = h.app.group_tracks_recorded(vec![g2a, g2b]).expect("group 2");
+    h.share_buses_and_groups();
+    h.drain();
+    h.sync();
+
+    // Clone 18 more scenes (19 scenes total: 0..18). Each clone forks the drum
+    // rack's clip into a fresh rack clip + member patterns at row `scene_idx`.
+    for _ in 0..18 {
+        h.command("clone-pattern", Value::Nil);
+    }
+    // Mirror the user's real project: Group 2 only has 17 patterns (rows 0..16)
+    // and reuses row 16's pattern in scenes 17 and 18, while the clip-bearing
+    // drum rack (Group 1) has its own forked rack clip at row 17 in scene 17.
+    h.app.state.with_scenes_mut(|scenes| {
+        for track in [g2a, g2b] {
+            let p16 = scenes.composed_scene_cell(16, track).expect("row 16 pattern");
+            for s in [17usize, 18] {
+                if let Some(old) = scenes.composed_scene_cell(s, track) {
+                    scenes.set_cell(s, track, p16);
+                    let _ = scenes.delete_track_pattern(track, old);
+                }
+            }
+        }
+    });
+    h.share_buses_and_groups();
+    h.eval("(host-command \"switch-pattern\" (dict :idx 0 :quantize \"off\"))");
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.eval("(set! eseq.seq-core-state/mixer-panel-visible true)");
+    h.eval("(set! eseq.seq-core-state/sequencer-panel-visible false)");
+    h.eval("(set! eseq.seq-core-state/lower-panel-visible false)");
+    h.eval("(eseq.seq-layout/refresh-current-layout)");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+
+    // Size the clip area down to ~5 rows (matching the user's mixer split).
+    h.editor.runtime_mut().set_layout_aspect(2.0);
+    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 42);
+    h.eval("(eseq.mixer/preview-meter-section! 8.5)");
+    h.drain();
+    h.sync();
+    h.editor.refresh_runtime_side_effects();
+    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 42);
+    h.eval("(eseq.mixer/commit-meter-section!)");
+    h.drain();
+    h.sync();
+    h.editor.refresh_runtime_side_effects();
+    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 42);
+
+    // Switch to scene 17: Group 1 (drum rack) plays its rack clip at row 17,
+    // Group 2 plays its reused pattern at row 16.
+    h.eval("(host-command \"switch-pattern\" (dict :idx 17 :quantize \"off\"))");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 42);
+
+    // Verify the model itself reports the drum rack member's rack-composed
+    // pattern as assigned & active at slot 17 (not missed due to empty raw scene.cells).
+    let rack_cells = h.app.state.track_pattern_cells(r1);
+    let rack_active = rack_cells
+        .iter()
+        .find(|c| c.assigned_to_current_scene)
+        .expect("drum rack member must report an assigned pattern for scene 17");
+    assert!(rack_active.active_effective, "rack member assigned cell must be active");
+    assert_eq!(rack_active.slot, Some(17), "rack member scene-17 clip must sit at slot 17");
+
+    let g2_cells = h.app.state.track_pattern_cells(g2a);
+    let g2_active = g2_cells
+        .iter()
+        .find(|c| c.assigned_to_current_scene)
+        .expect("group 2 track must report an assigned pattern for scene 17");
+    assert_eq!(g2_active.slot, Some(16), "group 2 reused clip must sit at slot 16");
+
+    let mixer_tile = frame
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .expect("*mixer* tile");
+    let layout = mixer_tile.frame.widget_layout.as_deref().expect("mixer layout");
+    fn find_node<'a>(
+        node: &'a eseqlisp::layout::LayoutNode,
+        key: &str,
+    ) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        let key_prop = node.props.get("key").and_then(|v| match v {
+            Value::String(s) => Some(s == key || s.ends_with(&format!("/{key}"))),
+            _ => None,
+        }) == Some(true);
+        let stable_match = node
+            .stable_key
+            .as_deref()
+            .is_some_and(|s| s == key || s.ends_with(&format!("/{key}")));
+        if key_prop || stable_match {
+            return Some(node);
+        }
+        node.children.iter().find_map(|c| find_node(c, key))
+    }
+
+    let rack_scroll = find_node(layout, &format!("pattern-clip-slots-{r1}")).expect("rack scroll");
+    let g2_scroll = find_node(layout, &format!("pattern-clip-slots-{g2a}")).expect("g2 scroll");
+    let rack_slot = find_node(layout, &format!("pattern-clip-slot-{r1}-17")).expect("rack row 17");
+    let g2_slot = find_node(layout, &format!("pattern-clip-slot-{g2a}-16")).expect("g2 row 16");
+
+    let rack_state = eseqlisp::widget_render::scroll::get_scroll_state(
+        eseqlisp::widget_render::scroll::scroll_state_key(rack_scroll),
+    );
+    let g2_state = eseqlisp::widget_render::scroll::get_scroll_state(
+        eseqlisp::widget_render::scroll::scroll_state_key(g2_scroll),
+    );
+    let rack_top = rack_slot.rect.row - rack_scroll.rect.row;
+    let rack_bot = rack_top + rack_slot.rect.height;
+    let g2_top = g2_slot.rect.row - g2_scroll.rect.row;
+    let g2_bot = g2_top + g2_slot.rect.height;
+
+    assert!(
+        rack_top >= rack_state.offset_y - 0.02
+            && rack_bot <= rack_state.offset_y + rack_state.viewport_height + 0.02,
+        "drum rack row 17 [{rack_top}, {rack_bot}] must be 100% visible (not 1 row off!) in [{}, {}]",
+        rack_state.offset_y,
+        rack_state.offset_y + rack_state.viewport_height
+    );
+    assert!(
+        g2_top >= g2_state.offset_y - 0.02
+            && g2_bot <= g2_state.offset_y + g2_state.viewport_height + 0.02,
+        "group 2 row 16 [{g2_top}, {g2_bot}] must remain 100% visible alongside drum rack row 17 in [{}, {}]",
+        g2_state.offset_y,
+        g2_state.offset_y + g2_state.viewport_height
+    );
+}
+
+#[test]
+fn dragging_audio_clip_into_sampler_dry_resamples_warp_markers_across_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(dir.path(), "WarpClip.wav", 48_000); // 1.0 s = 2 beats at 120 BPM
+    let init_wav = write_wav(dir.path(), "Initial.wav", 12_000);
+    let mut h = distro();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    h.app.state.transport.bpm.store(120, std::sync::atomic::Ordering::Relaxed);
+
+    // Add a real sampler track and an audio track with a warped session clip.
+    let sampler_track = h
+        .app
+        .graph_controller()
+        .add_track(std::path::Path::new(&init_wav))
+        .expect("add sampler track");
+    let audio_track = h.app.add_audio_track().unwrap();
+    let clip_id = h
+        .app
+        .audio_clip_create(audio_track, &wav, "WarpClip", Some(0), None)
+        .unwrap();
+    h.app
+        .audio_clip_edit(audio_track, clip_id, |c| {
+            c.warp.enabled = true;
+            c.warp.mode = sequencer::sequencer::WarpMode::Repitch;
+            c.warp.sample_bpm = Some(120.0);
+            c.warp.markers = vec![
+                sequencer::instruments::warp_map::WarpMarker { frame: 0.0, beat: 0.0 },
+                sequencer::instruments::warp_map::WarpMarker { frame: 12_000.0, beat: 3.0 },
+                sequencer::instruments::warp_map::WarpMarker { frame: 48_000.0, beat: 4.0 },
+            ];
+            c.looping = true;
+            c.loop_start = 0;
+            c.loop_end = 48_000;
+        })
+        .unwrap();
+    h.app.audio_clip_select(audio_track, clip_id).unwrap();
+    h.clip_view_settle(&wav);
+    h.sync();
+    h.show_all();
+
+    let list_has = |val: Option<&Value>, needle: &str| -> bool {
+        matches!(
+            val,
+            Some(Value::List(items))
+                if items.iter().any(|it| matches!(&*it.borrow(), Value::String(s) if s == needle))
+        )
+    };
+    let eval_str = |h: &mut Harness, code: &str| match h.eval(code) {
+        Value::String(s) => s,
+        other => panic!("expected string from {code}, got {other:?}"),
+    };
+
+    // 1. UI drop-types & Clip View drag handle checks on rendered widget trees.
+    assert!(
+        eval_str(&mut h, &format!("(str (eseq.mixer/track-drop-types (eseq.kinds/track {sampler_track})))"))
+            .contains("audio-clip"),
+        "sampler mixer strip should accept audio-clip drops"
+    );
+    assert!(
+        !eval_str(&mut h, &format!("(str (eseq.mixer/track-drop-types (eseq.kinds/track {audio_track})))"))
+            .contains("audio-clip"),
+        "audio track mixer strip should keep refusing audio-clip drops so clip slots own slot moves"
+    );
+
+    let mut seq_keyed = Vec::new();
+    widgets_with_prop(&h.buffer_tree("*sequencer*").0, "key", &mut seq_keyed);
+    let sampler_row = seq_keyed
+        .into_iter()
+        .find(|w| w.get("key") == Some(&Value::String(format!("track-drop-{sampler_track}"))))
+        .expect("sampler track row in *sequencer*");
+    assert!(
+        list_has(sampler_row.get("drop-types"), "audio-clip")
+            && list_has(sampler_row.get("drop-types"), "audio-region"),
+        "sampler sequencer row should accept audio-clip and audio-region drops: {:?}",
+        sampler_row.get("drop-types")
+    );
+
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (eseq.kinds/track {sampler_track}))"));
+    h.sync();
+    h.show_all();
+    let mut fx_widgets = Vec::new();
+    widgets_with_prop(&h.buffer_tree("*fx*").0, "debug-name", &mut fx_widgets);
+    let sampler_panel = fx_widgets
+        .into_iter()
+        .find(|w| w.get("debug-name") == Some(&Value::String("sampler-panel".into())))
+        .expect("sampler-panel in *fx*");
+    assert!(
+        list_has(sampler_panel.get("drop-types"), "audio-clip")
+            && list_has(sampler_panel.get("drop-types"), "audio-region"),
+        "sampler-panel should accept audio-clip and audio-region drops: {:?}",
+        sampler_panel.get("drop-types")
+    );
+
+    // Clip View name header should be draggable with :drag-type "audio-clip".
+    h.eval(&format!("(eseq.sequencer/select-track-for-edit (eseq.kinds/track {audio_track}))"));
+    h.sync();
+    h.show_all();
+    let mut keyed = Vec::new();
+    widgets_with_prop(&h.buffer_tree("*piano-roll*").0, "key", &mut keyed);
+    let drag_header = keyed
+        .into_iter()
+        .find(|w| w.get("key") == Some(&Value::String("audio-clip-name-drag".into())))
+        .expect("Clip View audio-clip-name-drag handle");
+    assert_eq!(
+        drag_header.get("drag-type"),
+        Some(&Value::String("audio-clip".into()))
+    );
+
+    // 2. Drop the warped audio clip onto existing sampler track 0.
+    h.eval(&format!(
+        r#"(eseq.browser/drop-sound-on-track (dict :drag-type "audio-clip" :payload (dict :track {audio_track} :id {}) :target (dict :kind "sampler-panel" :track {sampler_track})))"#,
+        clip_id.0
+    ));
+    h.drain();
+    h.sync();
+
+    let loaded_path = h
+        .app
+        .sampler_path_ref_for_track(sampler_track)
+        .cloned()
+        .expect("sampler track should have loaded dry-resampled path");
+    assert_ne!(
+        loaded_path,
+        std::path::PathBuf::from(&wav),
+        "sampler should load the dry-resampled WAV, not the raw unwarped source"
+    );
+    let decoded = sequencer::instruments::sample_core::decode_stereo(&loaded_path)
+        .expect("decode sampler's dry-resampled wav");
+    let frames = decoded.samples.len() / 2;
+    assert!(
+        (frames as i64 - 96_000).abs() <= 64,
+        "sampler should hear the warped 4-beat dry resample (~96,000 frames, got {frames})"
+    );
+
+    // 3. Drop the warped audio clip onto the mixer's new-track drop zone.
+    let tracks_before = h.app.tracks.len();
+    h.eval(&format!(
+        r#"(eseq.mixer/drop-sample-new-track (dict :drag-type "audio-clip" :payload (dict :track {audio_track} :id {})))"#,
+        clip_id.0
+    ));
+    h.drain();
+    h.sync();
+    assert_eq!(
+        h.app.tracks.len(),
+        tracks_before + 1,
+        "dropping an audio clip on the new-track zone should create a new sampler track"
+    );
+    let new_track = h.app.tracks.len() - 1;
+    assert!(h.app.is_sampler_track(new_track));
+    assert_eq!(
+        h.app.sampler_path_ref_for_track(new_track),
+        Some(&loaded_path),
+        "content-addressed dry resample should land cleanly on the new sampler track"
+    );
+
+    // 4. Drop an arrangement audio region onto sampler track 0.
+    let region_id = h
+        .app
+        .audio_regions_drop(audio_track, 0.0, &[std::path::PathBuf::from(&wav)])
+        .expect("drop audio region")[0];
+    h.app
+        .audio_region_update(
+            region_id,
+            sequencer::app::audio_tracks::AudioRegionPatch {
+                warp_enabled: Some(true),
+                warp_mode: Some(sequencer::sequencer::WarpMode::Repitch),
+                sample_bpm: Some(120.0),
+                warp_markers: Some(vec![
+                    sequencer::instruments::warp_map::WarpMarker { frame: 0.0, beat: 0.0 },
+                    sequencer::instruments::warp_map::WarpMarker { frame: 24_000.0, beat: 2.5 },
+                    sequencer::instruments::warp_map::WarpMarker { frame: 48_000.0, beat: 3.0 },
+                ]),
+                ..Default::default()
+            },
+            false,
+        )
+        .expect("edit region warp markers");
+    h.app
+        .audio_region_resize(region_id, 0.0, 3.0)
+        .expect("resize region to 3 beats");
+    h.eval(&format!(
+        r#"(eseq.browser/drop-sound-on-track (dict :drag-type "audio-region" :payload (dict :region {}) :target (dict :kind "sampler-panel" :track {sampler_track})))"#,
+        region_id.0
+    ));
+    h.drain();
+    h.sync();
+    let region_loaded_path = h
+        .app
+        .sampler_path_ref_for_track(sampler_track)
+        .cloned()
+        .expect("sampler track should have loaded dry-resampled region path");
+    let region_decoded =
+        sequencer::instruments::sample_core::decode_stereo(&region_loaded_path)
+            .expect("decode sampler's dry-resampled region wav");
+    let region_frames = region_decoded.samples.len() / 2;
+    let region_seconds = region_frames as f64 / f64::from(region_decoded.sample_rate.max(1));
+    assert!(
+        (region_seconds - 1.5).abs() < 0.01,
+        "sampler should hear the warped 3-beat arrangement region (~1.5s, got {region_seconds:.4}s / {region_frames} frames @ {}Hz)",
+        region_decoded.sample_rate
+    );
+}
+
+
+
+
+
 

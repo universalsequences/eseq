@@ -1707,6 +1707,7 @@ fn build_tiled_render_frame_impl(
     }
 
     editor.drain_pending_preview_scrolls();
+    editor.flush_pending_scroll_group_reveals(&mut tiles);
     let (cell_w, cell_h) = editor.runtime().layout_cell_dims();
     let offscreen_jobs = editor.plan_offscreen_surface_jobs(
         &tiles,

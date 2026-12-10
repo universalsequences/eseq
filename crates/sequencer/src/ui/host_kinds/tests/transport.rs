@@ -292,8 +292,8 @@ fn scene_launch_quantize_round_trips_through_the_host_kinds_field() {
     use sequencer::quantized_launch::LaunchQuantize;
     let mut h = Harness::new();
     h.sync();
-    assert_eq!(h.frame.host_kinds.scene_launch_quantize(), LaunchQuantize::Sixteenth);
-    assert_eq!(h.eval("transport.launch-quantize"), Value::String("1/16".into()));
+    assert_eq!(h.frame.host_kinds.scene_launch_quantize(), LaunchQuantize::Bar);
+    assert_eq!(h.eval("transport.launch-quantize"), Value::String("1 bar".into()));
     for (label, quantize, shown) in [
         ("off", LaunchQuantize::Off, "off"),
         ("1/4", LaunchQuantize::Quarter, "1/4"),

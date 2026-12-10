@@ -34,6 +34,8 @@
         scene-next
         bank-previous
         bank-next
+        quantize
+        quantize-settings
         open-command-palette)
 
 (def mode-name "eseq.sequencer-keys/sequencer-keys")
@@ -112,6 +114,12 @@
 (def bank-previous () (bank-step -1))
 (def bank-next () (bank-step 1))
 
+;; Cmd+U / Shift+Cmd+U: quantize selection (piano roll or step sequencer) and
+;; open quantize settings in the command palette. Late-bound qualified calls
+;; keep this keymap module free of UI-root imports.
+(def quantize () (do (eseq.quantize/quantize) true))
+(def quantize-settings () (do (eseq.quantize/open-quantize-settings) true))
+
 ;; /: the command palette. Only sequencer views bind it, so a slash still
 ;; types into code buffers and focused text fields.
 (def open-command-palette () (do (command-palette) true))
@@ -170,3 +178,5 @@
 (mode-bind-key mode-name "C-RIGHT" "scene-next")
 (mode-bind-key mode-name "M-s-LEFT" "bank-previous")
 (mode-bind-key mode-name "M-s-RIGHT" "bank-next")
+(mode-bind-key mode-name "s-u" "quantize")
+(mode-bind-key mode-name "S-s-u" "quantize-settings")

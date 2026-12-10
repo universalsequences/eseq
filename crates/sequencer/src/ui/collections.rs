@@ -119,9 +119,18 @@ pub(crate) fn set_color(key: &str, color: Option<u8>) {
 
 /// Carry a color from `old` to `new` (a renamed file).
 pub(crate) fn move_key(old: &str, new: &str) {
-    if let Some(color) = color_of(old) {
-        set_color(old, None);
-        set_color(new, Some(color));
+    if old == new {
+        return;
+    }
+    let Ok(mut colors) = cell().lock() else {
+        return;
+    };
+    if let Some(color) = colors.remove(old) {
+        colors.insert(new.to_string(), color);
+        EPOCH.fetch_add(1, Ordering::Relaxed);
+        if let Err(error) = save_to(&collections_path(), &colors) {
+            eprintln!("[collections] {error}");
+        }
     }
 }
 

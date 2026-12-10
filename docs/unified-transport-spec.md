@@ -156,44 +156,34 @@ parked cursor while stopped, no fork.
 ## 5. Recording — the Take | Pattern toggle
 
 Loop overdub is essential (it is how patterns are built) and arrangement
-capture is essential. An armed track's notes can only go one place, so a
-toggle beside Record picks it: **Take** or **Pattern**
-(`transport.record-target`, `"take"` / `"pattern"`, default Pattern,
-saved with the project as `eseq.transport.record-target`). It is an icon
-(a step grid for Pattern, staggered clip bars for Take), and a click
-toasts what the new choice means until hover help exists. The view does
-not matter. (Rev 2026-12: this replaces "the view is the mode", where the
-arrangement view meant Capture and the session view meant Overdub — which
-made it impossible to jam launches in the session view and keep them.)
+capture is essential. A toggle beside Record picks which one recording
+targets: **Take** or **Pattern** (`transport.record-target`, `"take"` /
+`"pattern"`, default Pattern, saved with the project as
+`eseq.transport.record-target`). It is an icon (a step grid for Pattern,
+staggered clip bars for Take), and a click toasts what the new choice
+means until hover help exists. The view does not matter.
 
-- **Every recording captures launches.** Recording engages at
-  Play-with-record-on, at Record engaged mid-playback, or at the first
-  armed note while already playing (`promote_song_playback_to_capture`);
-  in each case it opens an ArrangementCapture pass: staging take,
-  launches recorded, `[P, Q)` splice on stop, edit lock, forced punch-out
-  on wrap. On a silent start, the §4.1 auto-latch fires *inside* the pass.
+- Recording engages at Play-with-record-on, at Record engaged
+  mid-playback, or at the first armed note while already playing
+  (`promote_song_playback_to_capture` / `stamp_recording_kind_for_note`).
 - At that instant the toggle picks the kind, stamped for the whole
   recording on App (`recording_kind: Option<RecordingKind>`), cleared on
-  stop/cancel. Flipping the toggle mid-recording reroutes nothing.
-- `Capture` (Take): armed notes go into takes (takes spec 8); armed audio
-  tracks record audio takes.
-- `Overdub` (Pattern): the session-record note path (input.rs): quantized
-  live-pattern writes into the armed track's current pattern, modulo loop
-  length. `take_recording_active()` is false; no audio takes open.
-- **A Pattern pass touches the arrangement only if something was
-  launched in it.** The pass records a baseline when it opens (after
-  Play's auto-latch, so that latch is not the performer's): its capture
-  events and the audio clip launch requests so far. At Stop, punch-out or
-  a song wrap, a pass with no further launch, scene push or audio clip
-  launch drops its take and becomes plain song playback — Stop then runs
-  the SongPlayback stop (the overdub latch survives it; the arrangement is
-  untouched); a wrap keeps playing and overdubbing, with no pass open, so
-  launches after it are not captured until Record is turned off and on
-  again (record off ends the overdub stamp; record on opens a fresh
-  pass). A pass that launched commits like a Take pass — including the
-  forced punch-out at a song-loop wrap, which stops the transport.
-- Only the performer's launches count: a clip edit's relaunch of a
-  playing audio clip, or the stop a clip delete or move makes, does not.
+  stop/cancel (or when Record is disengaged during `SongPlayback`).
+  Flipping the toggle mid-recording reroutes nothing.
+- `Capture` (Take): opens an `ArrangementCapture` pass — staging take,
+  scene changes / clip launches / audio clip launches / scene pushes
+  recorded into the arrangement, armed notes recorded into takes (takes
+  spec 8), armed audio tracks recording audio takes, `[P, Q)` splice on
+  stop or punch-out, edit lock, forced punch-out on wrap. On a silent
+  start, the §4.1 auto-latch fires *inside* the pass so the initial scene
+  is captured.
+- `Overdub` (Pattern): stays in `SongPlayback` (no `ArrangementCapture`,
+  no staging take, no song-edit lock, no forced punch-out on wrap, no
+  audio takes). Armed notes follow the session-record path (`input.rs`):
+  quantized live-pattern writes into the armed track's current pattern,
+  modulo loop length. Scene changes, clip launches, audio clip launches,
+  and scene pushes still play/latch live but never record into or touch
+  the arrangement.
 
 ### 5.1 Overdub auto-latches the armed lanes
 

@@ -10755,14 +10755,21 @@ pub fn apply_recorded_step_mutation(
     Ok(EditOutcome::Applied(history_move))
 }
 
-/// Clears steps on several tracks as ONE history entry: the rack-wide /
-/// multi-track select-all followed by Backspace. One track degenerates to a
-/// plain step-cells patch; more become a Composite of per-track patches so a
-/// single undo restores every track.
-pub fn apply_recorded_multi_track_step_clear(
+/// Applies a step mutation across one or more tracks as ONE history entry.
+/// One changed track commits a plain `StepCells` patch; multiple changed tracks
+/// commit a `Composite` of per-track patches so a single undo restores every
+/// track. `mutate` must perform no-publish step edits over the listed
+/// `(track, steps)` targets.
+pub fn apply_recorded_multi_track_step_mutation<F>(
     app: &mut App,
     targets: &[(usize, Vec<usize>)],
-) -> Result<EditOutcome, EditError> {
+    single_label: &'static str,
+    multi_label: &'static str,
+    mutate: F,
+) -> Result<EditOutcome, EditError>
+where
+    F: FnOnce(&mut App) -> Result<(), EditError>,
+{
     struct Pending {
         track: usize,
         pattern_id: PatternId,
@@ -10781,7 +10788,7 @@ pub fn apply_recorded_multi_track_step_clear(
         }
         if !seen_tracks.insert(*track) {
             return Err(EditError::InvalidTarget(format!(
-                "multi-track step clear contains track {track} more than once"
+                "multi-track step mutation contains track {track} more than once"
             )));
         }
         let track_id = app
@@ -10827,10 +10834,9 @@ pub fn apply_recorded_multi_track_step_clear(
         }
     };
 
-    for entry in &pending {
-        for step in &entry.steps {
-            app.state.clear_step_payload_inner(entry.track, *step);
-        }
+    if let Err(error) = mutate(app) {
+        rollback_all(app, &pending);
+        return Err(error);
     }
 
     let mut patches = Vec::with_capacity(pending.len());
@@ -10884,7 +10890,7 @@ pub fn apply_recorded_multi_track_step_clear(
     if patches.is_empty() {
         return Ok(EditOutcome::NoOp);
     }
-    // Publish per track exactly as the single-track path does: the clears
+    // Publish per track exactly as the single-track path does: the edits
     // above were no-publish writes.
     for patch in &patches {
         if let Err(error) = replay_step_patch(app, patch, ApplyMode::Redo) {
@@ -10892,7 +10898,11 @@ pub fn apply_recorded_multi_track_step_clear(
             return Err(error);
         }
     }
-    let label = if patches.len() == 1 { "Clear steps" } else { "Clear steps on tracks" };
+    let label = if patches.len() == 1 {
+        single_label
+    } else {
+        multi_label
+    };
     let patch = if patches.len() == 1 {
         EditPatch::StepCells(patches.pop().expect("one patch"))
     } else {
@@ -10902,6 +10912,30 @@ pub fn apply_recorded_multi_track_step_clear(
     finish_active_gesture(app);
     let history_move = app.history.commit(label, None, patch, retained_bytes);
     Ok(EditOutcome::Applied(history_move))
+}
+
+/// Clears steps on several tracks as ONE history entry: the rack-wide /
+/// multi-track select-all followed by Backspace. One track degenerates to a
+/// plain step-cells patch; more become a Composite of per-track patches so a
+/// single undo restores every track.
+pub fn apply_recorded_multi_track_step_clear(
+    app: &mut App,
+    targets: &[(usize, Vec<usize>)],
+) -> Result<EditOutcome, EditError> {
+    apply_recorded_multi_track_step_mutation(
+        app,
+        targets,
+        "Clear steps",
+        "Clear steps on tracks",
+        |app| {
+            for (track, steps) in targets {
+                for step in normalized_steps(steps) {
+                    app.state.clear_step_payload_inner(*track, step);
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 fn is_macro_configuration_command(cmd: &AppCommand) -> bool {

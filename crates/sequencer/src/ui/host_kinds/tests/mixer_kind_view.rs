@@ -628,3 +628,233 @@ fn the_sidebar_dragged_in_one_tab_is_that_wide_in_every_tab() {
     show(&mut h, "main");
     assert_eq!(width(&mut h).2, in_y, "and so has Main");
 }
+
+/// Right-clicking an empty clip slot on an instrument/MIDI track offers
+/// "Insert empty clip" alongside "Paste", inserting an empty pattern at that
+/// slot with the track's sound (and no leaked step p-locks), focusing it for
+/// editing, and supporting undo/redo.
+#[test]
+fn empty_slot_context_menu_inserts_empty_clip_for_instrument_tracks() {
+    let mut h = distro();
+    // Seed step content and an effect step p-lock on Pattern 1 so we verify
+    // the inserted empty clip starts clean while keeping the track's device.
+    h.app.state.toggle_step_and_clear_plocks(0, 0);
+    h.add_effect(0, "Filter");
+    h.app.state.pattern.effect_chains[0][0].plocks.set(0, 0, 0.25);
+    h.app.set_arrangement_view_visible(false);
+    render(&mut h);
+
+    let cells_before = h.app.state.track_pattern_cells(0);
+    assert_eq!(cells_before.len(), 1, "track 0 starts with Pattern 1");
+    let orig_pid = cells_before[0].pattern_id;
+
+    // Right-click empty slot row 2 on track 0 via its rendered widget callback.
+    let (tree, _) = h.buffer_tree("*mixer*");
+    let layout = eseqlisp::layout::LayoutEngine::new(200, 44, 0.5)
+        .layout(&tree)
+        .expect("mixer layout before right-click");
+    let empty_slot = keyed(&layout, "pattern-clip-slot-0-2")
+        .expect("empty slot at row 2 on track 0")
+        .clone();
+    assert!(
+        empty_slot.rect.width.is_finite()
+            && empty_slot.rect.width > 0.0
+            && empty_slot.rect.height.is_finite()
+            && empty_slot.rect.height > 0.0,
+        "empty slot should have finite nonzero rect: {:?}",
+        empty_slot.rect
+    );
+    let on_right_click = empty_slot
+        .props
+        .get("on-right-click")
+        .expect("empty slot on-right-click")
+        .clone();
+    let event = h.eval("(dict :at (dict :col 10 :row 8))");
+    h.editor
+        .runtime_mut()
+        .invoke(on_right_click, vec![event])
+        .expect("invoke empty slot right-click");
+    render(&mut h);
+
+    // The open context menu must lay out both Insert empty clip and Paste with
+    // finite nonzero geometry.
+    let (menu_tree, _) = h.buffer_tree("*mixer*");
+    let menu_layout = eseqlisp::layout::LayoutEngine::new(200, 44, 0.5)
+        .layout(&menu_tree)
+        .expect("mixer layout with menu open");
+    let insert_item = keyed(&menu_layout, "clip-pad-menu-insert-empty")
+        .expect("Insert empty clip menu item")
+        .clone();
+    let paste_item = keyed(&menu_layout, "clip-pad-menu-paste")
+        .expect("Paste menu item")
+        .clone();
+    for (label, node) in [("insert-empty", &insert_item), ("paste", &paste_item)] {
+        assert!(
+            node.rect.width.is_finite()
+                && node.rect.width > 0.0
+                && node.rect.height.is_finite()
+                && node.rect.height > 0.0,
+            "{label} menu item should have finite nonzero rect: {:?}",
+            node.rect
+        );
+    }
+
+    // Select "Insert empty clip".
+    let on_select = insert_item
+        .props
+        .get("on-select")
+        .expect("insert-empty on-select")
+        .clone();
+    h.editor
+        .runtime_mut()
+        .invoke(on_select, vec![Value::Nil])
+        .expect("invoke Insert empty clip");
+    render(&mut h);
+
+    assert_eq!(
+        h.eval("(let ((m eseq.mixer/clip-pad-menu)) m.open)"),
+        Value::Bool(false),
+        "menu closes after selecting Insert empty clip"
+    );
+
+    let cells_after = h.app.state.track_pattern_cells(0);
+    assert_eq!(cells_after.len(), 2, "track 0 now has 2 pattern clips");
+    let inserted = cells_after
+        .iter()
+        .find(|c| c.pattern_id != orig_pid)
+        .expect("newly inserted clip");
+    assert_eq!(inserted.slot, Some(2), "inserted clip lands in clicked row 2");
+    assert!(!inserted.active_effective, "inserting does not launch or replace the active clip");
+    assert!(
+        cells_after
+            .iter()
+            .any(|c| c.pattern_id == orig_pid && c.active_effective),
+        "original Pattern 1 remains active"
+    );
+
+    // Verify empty sequence + preserved device chain + cleared step p-locks.
+    let inserted_data = h
+        .app
+        .state
+        .with_project_scenes(|scenes| scenes.track_pools[0].get(inserted.pattern_id))
+        .expect("inserted pattern data");
+    assert!(
+        inserted_data.track_bits.iter().all(|&w| w == 0),
+        "inserted clip has no active steps"
+    );
+    assert!(
+        inserted_data.chord_snapshot.steps.iter().all(|s| s.is_empty()),
+        "inserted clip has no chord notes"
+    );
+    let orig_data = h
+        .app
+        .state
+        .with_project_scenes(|scenes| scenes.track_pools[0].get(orig_pid))
+        .expect("original pattern data");
+    assert!(
+        inserted_data.effect_slots[0].num_params > 0
+            && inserted_data.effect_slots[0].defaults == orig_data.effect_slots[0].defaults,
+        "inserted clip preserves the track's effect chain defaults"
+    );
+    assert!(
+        !orig_data.effect_slots[0].plocks.is_empty(),
+        "original Pattern 1 keeps its step p-lock"
+    );
+    assert!(
+        inserted_data.effect_slots[0].plocks.is_empty(),
+        "inserted clip clears step p-locks from the template sound"
+    );
+
+    // Selection and piano-roll edit focus point at the new clip.
+    assert_eq!(
+        *h.shared.active_delete_target.lock().unwrap(),
+        Some(crate::ActiveDeleteTarget::TrackPattern {
+            track: 0,
+            pattern_id: inserted.pattern_id,
+        })
+    );
+    assert_eq!(
+        h.app.track_edit_focus(0),
+        sequencer::app::focus::EditFocus::Pattern {
+            track: 0,
+            pattern: inserted.pattern_id,
+        }
+    );
+
+    // Re-inserting into an already-occupied slot fails without clobbering.
+    assert!(
+        h.app.insert_empty_pattern_clip(0, Some(2)).is_err(),
+        "occupied slot must reject Insert empty clip"
+    );
+    assert_eq!(h.app.state.track_pattern_cells(0).len(), 2);
+
+    // Undo removes the inserted clip; redo restores it at slot 2.
+    assert!(matches!(
+        sequencer::app::edit::undo(&mut h.app),
+        sequencer::app::history::HistoryReplay::Applied(_)
+    ));
+    let cells_undone = h.app.state.track_pattern_cells(0);
+    assert_eq!(cells_undone.len(), 1);
+    assert_eq!(cells_undone[0].pattern_id, orig_pid);
+
+    assert!(matches!(
+        sequencer::app::edit::redo(&mut h.app),
+        sequencer::app::history::HistoryReplay::Applied(_)
+    ));
+    let cells_redone = h.app.state.track_pattern_cells(0);
+    assert_eq!(cells_redone.len(), 2);
+    let redone = cells_redone
+        .iter()
+        .find(|c| c.pattern_id == inserted.pattern_id)
+        .expect("redo restores same clip id");
+    assert_eq!(redone.slot, Some(2));
+}
+
+/// Empty slots on audio tracks keep only Paste (no Insert empty clip), and
+/// the host rejects inserting an empty MIDI/pattern clip onto an audio track.
+#[test]
+fn empty_slot_context_menu_omits_insert_empty_clip_for_audio_tracks() {
+    let mut h = distro();
+    let audio_track = h.app.add_audio_track().expect("add audio track");
+    render(&mut h);
+
+    let (tree, _) = h.buffer_tree("*mixer*");
+    let layout = eseqlisp::layout::LayoutEngine::new(200, 44, 0.5)
+        .layout(&tree)
+        .expect("mixer layout");
+    let empty_slot = keyed(&layout, &format!("audio-clip-slot-{audio_track}-1"))
+        .expect("empty audio clip slot at row 1")
+        .clone();
+    let on_right_click = empty_slot
+        .props
+        .get("on-right-click")
+        .expect("audio empty slot on-right-click")
+        .clone();
+    let event = h.eval("(dict :at (dict :col 10 :row 8))");
+    h.editor
+        .runtime_mut()
+        .invoke(on_right_click, vec![event])
+        .expect("invoke audio empty slot right-click");
+    render(&mut h);
+
+    let (menu_tree, _) = h.buffer_tree("*mixer*");
+    let menu_layout = eseqlisp::layout::LayoutEngine::new(200, 44, 0.5)
+        .layout(&menu_tree)
+        .expect("mixer layout with audio menu open");
+    let paste_item = keyed(&menu_layout, "audio-clip-menu-paste")
+        .expect("audio empty slot still offers Paste");
+    assert!(
+        paste_item.rect.width.is_finite()
+            && paste_item.rect.width > 0.0
+            && paste_item.rect.height.is_finite()
+            && paste_item.rect.height > 0.0
+    );
+    assert!(
+        keyed(&menu_layout, "clip-pad-menu-insert-empty").is_none(),
+        "audio empty slot must not offer Insert empty clip"
+    );
+    assert!(
+        h.app.insert_empty_pattern_clip(audio_track, Some(1)).is_err(),
+        "host rejects inserting an empty pattern clip on an audio track"
+    );
+}

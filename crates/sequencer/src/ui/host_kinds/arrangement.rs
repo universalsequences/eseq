@@ -674,12 +674,15 @@ impl HostKinds {
         let key = CellKey::read(app, tracks, banks);
         let tracks = app.state.tracks_pattern_cells(self.track_ids.len());
         let mut all = Vec::new();
+        let mut max_clip_slot: usize = 0;
         for (track, (cells, memberships)) in tracks.iter().enumerate() {
             let Some(track_id) = self.track_ids[track] else {
                 continue;
             };
             if app.is_audio_track(track) {
-                self.push_audio_cells(pusher, app, track, track_id, &mut all);
+                max_clip_slot = max_clip_slot.max(self.push_audio_cells(
+                    pusher, app, track, track_id, &mut all,
+                ));
                 continue;
             }
             let wanted: Vec<u64> = cells.iter().map(|cell| cell.pattern_id.0).collect();
@@ -687,6 +690,9 @@ impl HostKinds {
             let first = all.len();
             for (cell, id) in cells.iter().zip(ids) {
                 let Some(id) = id else { continue };
+                if let Some(slot) = cell.slot {
+                    max_clip_slot = max_clip_slot.max(slot + 1);
+                }
                 pusher.push(id, f::CELL_TRACK, Value::Instance(track_id));
                 pusher.push(id, f::CELL_PID, number(cell.pattern_id.0 as f64));
                 pusher.push(id, f::CELL_ACTIVE, Value::Bool(cell.active_effective));
@@ -696,12 +702,21 @@ impl HostKinds {
                 let banks = memberships.get(&cell.pattern_id).into_iter().flatten();
                 let banks = banks.filter_map(|bank| self.bank_ids.get(*bank).copied().flatten());
                 pusher.push(id, f::CELL_BANKS, instance_list(banks));
+                pusher.push(
+                    id,
+                    f::CELL_SLOT,
+                    cell.slot.map_or(Value::Nil, |slot| number(slot as f64)),
+                );
+                pusher.push(id, f::CELL_NAME, Value::String(cell.name.clone()));
                 all.push(id);
             }
             let list = instance_list(all[first..].iter().copied());
             pusher.push(track_id, f::TRACK_CELLS, list);
             let playing = cells.iter().any(|cell| cell.active_effective);
             pusher.push(track_id, f::TRACK_CLIP_PLAYING, Value::Bool(playing));
+        }
+        if let Some(project) = pusher.singleton(PROJECT) {
+            pusher.push(project, f::PROJECT_MAX_CLIP_SLOT, number(max_clip_slot as f64));
         }
         if all != self.song.cells {
             self.song.cell_observed.reset();
@@ -723,9 +738,9 @@ impl HostKinds {
         track: usize,
         track_id: InstanceId,
         all: &mut Vec<InstanceId>,
-    ) {
+    ) -> usize {
         let Some(stable) = app.audio_clip_track_id(track) else {
-            return;
+            return 0;
         };
         let clips = app.audio_clip_store().clips(stable);
         let playing = audio_lit_clip(app, track);
@@ -745,8 +760,12 @@ impl HostKinds {
         let wanted: Vec<u64> = clips.iter().map(|clip| clip.id.0).collect();
         let ids = pusher.reconcile_children(track_id, CELL, &wanted);
         let first = all.len();
+        let mut max_slot = 0usize;
         for ((clip, row), id) in clips.iter().zip(&rows).zip(ids) {
             let Some(id) = id else { continue };
+            if let Some(slot) = clip.slot {
+                max_slot = max_slot.max(slot + 1);
+            }
             pusher.push(id, f::CELL_TRACK, Value::Instance(track_id));
             pusher.push(id, f::CELL_PID, number(clip.id.0 as f64));
             pusher.push(id, f::CELL_ACTIVE, Value::Bool(clip.id.0 == playing));
@@ -759,10 +778,17 @@ impl HostKinds {
                 _ => self.bank_ids.iter().copied().flatten().collect(),
             };
             pusher.push(id, f::CELL_BANKS, instance_list(banks.into_iter()));
+            pusher.push(
+                id,
+                f::CELL_SLOT,
+                clip.slot.map_or(Value::Nil, |slot| number(slot as f64)),
+            );
+            pusher.push(id, f::CELL_NAME, Value::String(clip.name.clone()));
             all.push(id);
         }
         pusher.push(track_id, f::TRACK_CELLS, instance_list(all[first..].iter().copied()));
         pusher.push(track_id, f::TRACK_CLIP_PLAYING, Value::Bool(playing != 0));
+        max_slot
     }
 
     /// The observed cell fields (`queued`, `selected`), from a list kept per
@@ -1017,6 +1043,7 @@ impl HostKinds {
                                 ("warp", Value::Bool(clip.warp.enabled)),
                                 ("warp-mode", text(clip.warp.mode.name())),
                                 ("sample-bpm", number(clip.warp.effective_sample_bpm(project_bpm))),
+                                ("project-bpm", number(project_bpm)),
                                 ("warp-preserve", number(f64::from(clip.warp.preserve))),
                                 ("warp-fill", number(f64::from(clip.warp.fill))),
                                 ("warp-decay", number(f64::from(clip.warp.decay))),
@@ -1052,8 +1079,13 @@ impl HostKinds {
             self.song.audio_session_key = Some(key);
         }
         // The playhead: per tick, only what moved.
-        let board = &app.state.audio_player_slots().board;
+        let slots = app.state.audio_player_slots();
+        let board = &slots.board;
+        let clock = slots.clock.read();
         let transport = app.state.is_playing();
+        let song_authority = app.song_playback_authority_active();
+        let override_mask = app.state.arrangement_override_mask();
+        let take_mask = app.state.song_take_lane_mask();
         self.song
             .session_positions
             .resize(self.track_ids.len(), None);
@@ -1063,7 +1095,8 @@ impl HostKinds {
         self.song.session_phases.resize(self.track_ids.len(), 0);
         for (track, id) in self.track_ids.iter().enumerate() {
             let Some(track_id) = *id else { continue };
-            let status = (transport && app.is_audio_track(track))
+            let is_audio = app.is_audio_track(track);
+            let status = (transport && is_audio)
                 .then(|| board.status(track))
                 .filter(|status| status.playing_clip != 0 && status.source_rate > 0);
             let position =
@@ -1072,9 +1105,45 @@ impl HostKinds {
                 self.song.session_positions[track] = position;
                 pusher.push(track_id, f::TRACK_SESSION_POSITION, position.map_or(Value::Nil, number));
             }
-            let progress = status
-                .map(|status| status.progress)
-                .filter(|progress| progress.cycle_beats > 0.0);
+            let progress = if is_audio {
+                status
+                    .map(|status| status.progress)
+                    .filter(|progress| progress.cycle_beats > 0.0)
+            } else if transport {
+                let latched = track < 64 && ((override_mask >> track) & 1) == 1;
+                let take_lane = track < 64 && ((take_mask >> track) & 1) == 1;
+                if (!song_authority || latched)
+                    && !take_lane
+                    && !app.state.is_scene_silenced(track)
+                    && app
+                        .state
+                        .with_project_scenes(|scenes| scenes.effective_pattern_id(track))
+                        .is_some()
+                {
+                    app.state.pattern.track_params.get(track).and_then(|params| {
+                        let num_steps = params.get_num_steps().clamp(1, sequencer::sequencer::MAX_STEPS);
+                        let step_beats = params.get_timebase().step_beats(num_steps);
+                        let cycle_beats = step_beats * num_steps as f64;
+                        if !(cycle_beats > 0.0) {
+                            return None;
+                        }
+                        let beats = if clock.playing && clock.block_beat.is_finite() {
+                            clock.block_beat.max(0.0)
+                        } else {
+                            app.state.track_step(track) as f64 * step_beats
+                        };
+                        Some(sequencer::audio_track::ClipProgress {
+                            looping: true,
+                            cycles: beats / cycle_beats,
+                            cycle_beats,
+                        })
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let phase = progress.map_or(0, |progress| {
                 (progress.cycles.max(0.0).fract() * SESSION_PHASE_STEPS) as u16
             });

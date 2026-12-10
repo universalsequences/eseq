@@ -92,12 +92,15 @@ fn sample_browser_loading_and_settled_layouts_have_finite_geometry() {
     let loading_filter =
         find_layout_node_by_stable_key_suffix(&loading_layout, "/sample-tag-filter").unwrap();
     assert_finite_nonzero_rect(loading_filter, "loading sample filter container");
-    // Without chips yet, the filter container must stay compact instead of forcing
-    // a 4-row blank gap under the empty Tags header.
+    let loading_tags =
+        find_layout_node_by_stable_key_suffix(&loading_layout, "/sample-drawer-tags").unwrap();
+    assert_finite_nonzero_rect(loading_tags, "loading tags accordion");
+    // Without chips yet, the Tags accordion must stay compact instead of forcing
+    // a multi-row blank gap under the empty Tags header.
     assert!(
-        loading_filter.rect.height < 3.5,
-        "empty loading filter box should not reserve multi-row chip height: {:?}",
-        loading_filter.rect
+        loading_tags.rect.height < 2.5,
+        "empty loading Tags accordion should not reserve multi-row chip height: {:?}",
+        loading_tags.rect
     );
 
     // After settling, chips and items populate with finite nonzero geometry.
@@ -111,6 +114,185 @@ fn sample_browser_loading_and_settled_layouts_have_finite_geometry() {
     assert_finite_nonzero_rect(tree, "settled sample results tree");
     let Value::List(items) = &tree.props["items"] else { panic!("result items"); };
     assert_eq!(items.len(), 40);
+}
+
+#[test]
+fn sample_browser_categories_separate_library_slices_and_resamples_with_finite_geometry() {
+    use sequencer::sample_db::{RegionOrigin, RESAMPLE_METHOD, SLICE_METHOD};
+
+    let mut db = sequencer::sample_db::SampleDb::open_in_memory().unwrap();
+    db.insert_sample_with_tags("lib1", Some("Kick 909"), &["kick".into()]).unwrap();
+    db.insert_sample_with_tags("lib2", Some("Snare 808"), &["snare".into()]).unwrap();
+    db.insert_derived_sample("slc1", Some("Vocal slice 1"), &[], SLICE_METHOD, Some("lib1"), None).unwrap();
+    db.insert_derived_sample("slc2", Some("Vocal slice 2"), &[], SLICE_METHOD, Some("lib1"), None).unwrap();
+    db.insert_derived_sample("slc3", Some("Vocal slice 3"), &[], SLICE_METHOD, Some("lib1"), None).unwrap();
+    db.insert_region_sample(
+        "reg1",
+        Some("Kick region 1"),
+        &[],
+        &RegionOrigin {
+            parent_hash: "lib1".into(),
+            parent_title: Some("Kick 909".into()),
+            start_frame: 0,
+            end_frame: 11_025,
+            sample_rate: 44_100,
+        },
+    )
+    .unwrap();
+    db.insert_derived_sample("res1", Some("Group A (fx)"), &[], RESAMPLE_METHOD, None, None).unwrap();
+    db.insert_derived_sample("res2", Some("Clip B (dry)"), &[], RESAMPLE_METHOD, None, None).unwrap();
+
+    let mut editor = browser_editor_on_instrument_tab();
+    let browser = install_browser(&mut editor, db);
+    set_browser_view_field(&mut editor, "browser-view", "tab", r#""samples""#);
+    editor.refresh_runtime_side_effects();
+    editor.set_active_buffer(browser_id(&editor));
+    editor.set_layout_viewport(72, 60);
+    settle_browser(&mut editor, &browser);
+    editor.refresh_runtime_side_effects();
+
+    // Default Sample view shows only the 2 curated Library samples (zero slices,
+    // regions, or resamples) and renders both Ableton-style accordions (Type + Tags)
+    // inside 1 single scroll container with finite nonzero geometry.
+    let lib_layout = editor.widget_layout().unwrap();
+    for key in [
+        "/sample-tag-filter-scroll",
+        "/sample-drawer-type",
+        "/sample-drawer-type-title",
+        "/sample-drawer-tags",
+        "/sample-drawer-tags-title",
+        "/sample-category-library",
+        "/sample-category-slices",
+        "/sample-category-resamples",
+    ] {
+        let node = find_layout_node_by_stable_key_suffix(&lib_layout, key)
+            .unwrap_or_else(|| panic!("missing accordion/type node {key}"));
+        assert_finite_nonzero_rect(node, key);
+    }
+    let lib_tree = find_layout_node_by_stable_key_suffix(&lib_layout, "/samples-tab-tree").unwrap();
+    assert_finite_nonzero_rect(lib_tree, "library sample tree");
+    let Value::List(lib_items) = &lib_tree.props["items"] else { panic!("library items"); };
+    assert_eq!(lib_items.len(), 2, "Sample (library) must exclude slices, regions, and resamples");
+
+    // Switch to Slices -> shows all 3 clip slices + 1 merged region sample.
+    editor.runtime_mut().eval_str(r#"(eseq.browser/pick-sample-category "made/slice")"#).unwrap();
+    editor.refresh_runtime_side_effects();
+    settle_browser(&mut editor, &browser);
+    editor.refresh_runtime_side_effects();
+    let slice_layout = editor.widget_layout().unwrap();
+    let slice_tree = find_layout_node_by_stable_key_suffix(&slice_layout, "/samples-tab-tree").unwrap();
+    assert_finite_nonzero_rect(slice_tree, "slices sample tree");
+    let Value::List(slice_items) = &slice_tree.props["items"] else { panic!("slice items"); };
+    assert_eq!(slice_items.len(), 4, "Slices must include both clip slices and saved regions");
+
+    // Switch to Resamples -> shows only the 2 resamples.
+    editor.runtime_mut().eval_str(r#"(eseq.browser/pick-sample-category "made/resample")"#).unwrap();
+    editor.refresh_runtime_side_effects();
+    settle_browser(&mut editor, &browser);
+    editor.refresh_runtime_side_effects();
+    let res_layout = editor.widget_layout().unwrap();
+    let res_tree = find_layout_node_by_stable_key_suffix(&res_layout, "/samples-tab-tree").unwrap();
+    assert_finite_nonzero_rect(res_tree, "resamples sample tree");
+    let Value::List(res_items) = &res_tree.props["items"] else { panic!("resample items"); };
+    assert_eq!(res_items.len(), 2, "Resamples must show all 2 resamples");
+}
+
+#[test]
+fn sample_browser_packs_tab_renders_pack_folders_and_single_select_pack_origin() {
+    let dir = std::env::temp_dir().join(format!(
+        "eseq-packs-tab-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("samples.db");
+    {
+        let mut db = sequencer::sample_db::SampleDb::open(&db_path).unwrap();
+        db.insert_sample_with_tags("k1", Some("Kick A"), &["kick".into()]).unwrap();
+        db.insert_sample_with_tags("k2", Some("Kick B"), &["kick".into()]).unwrap();
+        db.insert_sample_with_tags("s1", Some("Snare A"), &["snare".into()]).unwrap();
+        db.add_to_pack("Kicks", "k1").unwrap();
+        db.add_to_pack("Kicks", "k2").unwrap();
+        db.add_to_pack("Snares", "s1").unwrap();
+    }
+
+    let browser_db = sequencer::sample_db::SampleDb::open(&db_path).unwrap();
+    let pack_db = sequencer::sample_db::SampleDb::open(&db_path).unwrap();
+
+    let mut editor = browser_editor_on_instrument_tab();
+    let browser = install_browser(&mut editor, browser_db);
+    editor.runtime_mut().register_native("seq-sample-pack-tree", move |args, _ctx| {
+        let query = match args.first() {
+            Some(Value::String(s)) => s.as_str(),
+            _ => "",
+        };
+        build_sample_pack_tree_value(&pack_db, query).map_err(|e| e.to_string())
+    });
+
+    editor.runtime_mut().eval_str("(setopt eseq.seq-layout/views-rail true)").unwrap();
+    set_browser_view_field(&mut editor, "browser-view", "tab", r#""packs""#);
+    editor.refresh_runtime_side_effects();
+    editor.set_active_buffer(browser_id(&editor));
+    editor.set_layout_viewport(36, 48);
+
+    // Dedicated Packs tab renders one folder per pack with its member samples.
+    let packs_layout = editor.widget_layout().unwrap();
+    let packs_tree = find_layout_node_by_stable_key_suffix(&packs_layout, "/packs-tab-tree")
+        .expect("packs tab should render packs-tab-tree");
+    assert_finite_nonzero_rect(packs_tree, "packs folder tree");
+    let Value::List(folders) = &packs_tree.props["items"] else { panic!("pack folders"); };
+    assert_eq!(folders.len(), 2, "expected 2 pack folders (Kicks, Snares)");
+
+    // Filtering by search narrows pack folders to matching packs/samples.
+    set_browser_view_field(&mut editor, "browser-view", "search", r#""snare""#);
+    editor.refresh_runtime_side_effects();
+    let filtered_layout = editor.widget_layout().unwrap();
+    let filtered_tree = find_layout_node_by_stable_key_suffix(&filtered_layout, "/packs-tab-tree").unwrap();
+    let Value::List(filtered_folders) = &filtered_tree.props["items"] else { panic!("filtered folders"); };
+    assert_eq!(filtered_folders.len(), 1, "search should keep only the matching Snares pack");
+
+    // On the Samples tab, single-select pack origin invariant still holds:
+    // selecting Pack B while Pack A is active replaces Pack A rather than AND-ing to 0.
+    set_browser_view_field(&mut editor, "browser-view", "search", r#""""#);
+    set_browser_view_field(&mut editor, "browser-view", "tab", r#""samples""#);
+    editor.refresh_runtime_side_effects();
+    settle_browser(&mut editor, &browser);
+    editor.refresh_runtime_side_effects();
+
+    let samples_layout = editor.widget_layout().unwrap();
+    let lib = find_layout_node_by_stable_key_suffix(&samples_layout, "/sample-category-library").unwrap();
+    let slices = find_layout_node_by_stable_key_suffix(&samples_layout, "/sample-category-slices").unwrap();
+    let resamples = find_layout_node_by_stable_key_suffix(&samples_layout, "/sample-category-resamples").unwrap();
+    assert_finite_nonzero_rect(lib, "Sample type chip");
+    assert_finite_nonzero_rect(slices, "Slices type chip");
+    assert_finite_nonzero_rect(resamples, "Resamples type chip");
+    assert!((lib.rect.row - slices.rect.row).abs() < 0.05, "Type chips should share one row");
+    assert!((lib.rect.row - resamples.rect.row).abs() < 0.05, "Type chips should share one row");
+
+    editor.runtime_mut().eval_str(r#"(eseq.browser/toggle-origin "pack/Kicks")"#).unwrap();
+    editor.refresh_runtime_side_effects();
+    settle_browser(&mut editor, &browser);
+    editor.refresh_runtime_side_effects();
+    let layout = editor.widget_layout().unwrap();
+    let tree = find_layout_node_by_stable_key_suffix(&layout, "/samples-tab-tree").unwrap();
+    let Value::List(items) = &tree.props["items"] else { panic!("items"); };
+    assert_eq!(items.len(), 2, "Kicks pack origin should show 2 samples");
+
+    editor.runtime_mut().eval_str(r#"(eseq.browser/toggle-origin "pack/Snares")"#).unwrap();
+    assert_eq!(
+        editor.runtime_mut().eval_str("(let ((p eseq.browser/sample-pick)) (len p.origins))").unwrap(),
+        Some(Value::Number(1.0)),
+        "only one pack origin may be active at a time"
+    );
+    editor.refresh_runtime_side_effects();
+    settle_browser(&mut editor, &browser);
+    editor.refresh_runtime_side_effects();
+    let layout = editor.widget_layout().unwrap();
+    let tree = find_layout_node_by_stable_key_suffix(&layout, "/samples-tab-tree").unwrap();
+    let Value::List(items) = &tree.props["items"] else { panic!("items"); };
+    assert_eq!(items.len(), 1, "switching pack origin must replace previous pack and show Snares");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Compare the old synchronous query and the worker using the same library,

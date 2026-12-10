@@ -406,6 +406,9 @@ pub struct WidgetGesture {
 #[derive(Debug, Clone)]
 pub struct WidgetClick {
     pub widget_id: u64,
+    pub stable_widget_id: Option<u64>,
+    pub identity_widget_id: Option<u64>,
+    pub identity_stable_widget_id: Option<u64>,
     pub precise_col: f32,
     pub precise_row: f32,
     pub at: Instant,

@@ -522,6 +522,45 @@ fn widget_frag(input: WidgetVaryings) -> @location(0) vec4<f32>
         } else {
             d = min(abs(drop) - stroke, glint);
         }
+    } else if (input.value_t > 30.5) {
+        // packs: Ableton-style stack of three offset landscape cards (front
+        // card with top title bar, two cards stepping back toward top-right).
+        let front = button_icon_round_rect(p - vec2<f32>(-0.09, 0.12), vec2<f32>(0.36, 0.27), 0.04);
+        let front_rule = button_icon_segment(p, vec2<f32>(-0.43, -0.02), vec2<f32>(0.25, -0.02)) - stroke * 0.72;
+        let mid = button_icon_round_rect(p - vec2<f32>(0.01, 0.01), vec2<f32>(0.36, 0.27), 0.04);
+        let back = button_icon_round_rect(p - vec2<f32>(0.11, -0.10), vec2<f32>(0.36, 0.27), 0.04);
+        let front_out = min(abs(front) - stroke, max(front_rule, front));
+        let mid_out = max(abs(mid) - stroke, -(front - 0.03));
+        let back_out = max(abs(back) - stroke, -(min(front, mid) - 0.03));
+        d = min(front_out, min(mid_out, back_out));
+    } else if (input.value_t > 29.5) {
+        // duplicate: two overlapping rounded squares, back card tucked behind front.
+        let front = button_icon_round_rect(p - vec2<f32>(0.14, 0.14), vec2<f32>(0.30, 0.32), 0.07);
+        let back = button_icon_round_rect(p - vec2<f32>(-0.14, -0.14), vec2<f32>(0.30, 0.32), 0.07);
+        let front_out = abs(front) - stroke;
+        let back_out = max(abs(back) - stroke, -(front - 0.05));
+        d = min(front_out, back_out);
+    } else if (input.value_t > 28.5) {
+        // silence: speaker cone on the left paired with a mute cross on the right.
+        let sp_back = button_icon_segment(p, vec2<f32>(-0.48, -0.15), vec2<f32>(-0.48, 0.15)) - stroke;
+        let sp_top = button_icon_segment(p, vec2<f32>(-0.48, -0.15), vec2<f32>(-0.24, -0.15)) - stroke;
+        let sp_bot = button_icon_segment(p, vec2<f32>(-0.48, 0.15), vec2<f32>(-0.24, 0.15)) - stroke;
+        let sp_cone_t = button_icon_segment(p, vec2<f32>(-0.24, -0.15), vec2<f32>(0.04, -0.40)) - stroke;
+        let sp_cone_b = button_icon_segment(p, vec2<f32>(-0.24, 0.15), vec2<f32>(0.04, 0.40)) - stroke;
+        let sp_front = button_icon_segment(p, vec2<f32>(0.04, -0.40), vec2<f32>(0.04, 0.40)) - stroke;
+        let x_a = button_icon_segment(p, vec2<f32>(0.22, -0.15), vec2<f32>(0.50, 0.15)) - stroke;
+        let x_b = button_icon_segment(p, vec2<f32>(0.50, -0.15), vec2<f32>(0.22, 0.15)) - stroke;
+        let sp = min(min(sp_back, min(sp_top, sp_bot)), min(sp_front, min(sp_cone_t, sp_cone_b)));
+        d = min(sp, min(x_a, x_b));
+    } else if (input.value_t > 27.5) {
+        // reverse: two opposing horizontal arrows (left on top, right on bottom).
+        let top_shaft = button_icon_segment(p, vec2<f32>(-0.46, -0.22), vec2<f32>(0.46, -0.22)) - stroke;
+        let top_hi = button_icon_segment(p, vec2<f32>(-0.46, -0.22), vec2<f32>(-0.22, -0.44)) - stroke;
+        let top_lo = button_icon_segment(p, vec2<f32>(-0.46, -0.22), vec2<f32>(-0.22, 0.00)) - stroke;
+        let bot_shaft = button_icon_segment(p, vec2<f32>(-0.46, 0.22), vec2<f32>(0.46, 0.22)) - stroke;
+        let bot_hi = button_icon_segment(p, vec2<f32>(0.46, 0.22), vec2<f32>(0.22, 0.00)) - stroke;
+        let bot_lo = button_icon_segment(p, vec2<f32>(0.46, 0.22), vec2<f32>(0.22, 0.44)) - stroke;
+        d = min(min(top_shaft, min(top_hi, top_lo)), min(bot_shaft, min(bot_hi, bot_lo)));
     } else if (input.value_t > 26.5) {
         // module: compact Eurorack-style faceplate — rounded vertical unit
         // with a shaded lower patchbay, an upper rotary dial with pointer

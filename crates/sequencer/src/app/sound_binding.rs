@@ -414,8 +414,9 @@ impl App {
         Some((bar(first), bar((last - 1e-9).max(first))))
     }
 
-    /// Track whether the arrangement view is on screen (used by recording-kind
-    /// selection and note-editor `EditFocus`, NEVER for sound ownership).
+    /// Track whether the arrangement view is on screen (used by note-editor
+    /// `EditFocus` and view dormancy, NEVER for sound ownership or recording
+    /// target selection).
     ///
     /// View-independent active sound (track-sound spec §2.10): switching
     /// between Session and Arrangement is a pure camera change — it never
@@ -1477,6 +1478,7 @@ pub(crate) mod tests {
         );
 
         // Record, press Scene 1 mid-pass, stop.
+        app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
         app.song_transport_play(true).expect("capture starts");
         app.apply_pattern_launch(&crate::quantized_launch::PatternLaunchTarget::Scene {
             scene: 0,

@@ -14,7 +14,7 @@ pub enum RecordQuantize {
 }
 
 impl RecordQuantize {
-    pub const DEFAULT: Self = Self::Sixteenth;
+    pub const DEFAULT: Self = Self::Off;
 
     pub fn from_transport_label(label: &str) -> Option<Self> {
         match label.trim().to_ascii_lowercase().as_str() {
@@ -53,11 +53,12 @@ impl RecordQuantize {
     pub const fn from_atomic(value: u8) -> Self {
         match value {
             0 => Self::Off,
+            1 => Self::Sixteenth,
             2 => Self::Eighth,
             3 => Self::Quarter,
             4 => Self::Half,
             5 => Self::Bar,
-            _ => Self::Sixteenth,
+            _ => Self::DEFAULT,
         }
     }
 }

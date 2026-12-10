@@ -2435,62 +2435,208 @@ fragment float4 live_spectrogram_frag(
         fill_extra_cols: f32,
         layout_width: f32,
         unsupported: Vec<usize>,
+        /// Local primitive index and un-offset rect (`Some` = PushClipRect, `None` = PopClipRect).
+        clips: Vec<(usize, Option<Rect>)>,
     }
 
-    #[derive(Clone, PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     struct BatchSourceStamp {
         widget_id: u64,
         ordinal: u16,
         revision: u64,
-        len: usize,
-        translation: [u32; 2],
+        start: usize,
+        end: usize,
     }
 
     #[derive(Default)]
     struct RetainedTilePrimitives {
         runs: Vec<OffsetGpuPrimitiveRun>,
-        primitives: Vec<widget_render::GpuPrimitive>,
         run_indices: Vec<usize>,
-        metrics: [u32; 6],
+        total_primitives: usize,
     }
 
     impl RetainedTilePrimitives {
-        fn update(&mut self, scene_id: u32, runs: Vec<widget_render::retained_scene::PreparedRun>,
-            origin: [f32; 2], layout_width: f32, fill_extra_cols: f32,
-            cell_w: f32, cell_h: f32, vp_w: f32, vp_h: f32)
-        {
-            let metrics = [layout_width.to_bits(), fill_extra_cols.to_bits(), cell_w.to_bits(),
-                cell_h.to_bits(), vp_w.to_bits(), vp_h.to_bits()];
-            let same_shape = self.runs.len() == runs.len() && self.runs.iter().zip(&runs).all(|(old, run)|
-                old.source.widget_id == run.widget_id && old.source.ordinal == run.ordinal
-                    && old.source.primitives.len() == run.primitives.len());
+        fn scan_run_metadata(
+            primitives: &[widget_render::GpuPrimitive],
+        ) -> (Vec<usize>, Vec<(usize, Option<Rect>)>) {
+            let mut unsupported = Vec::new();
+            let mut clips = Vec::new();
+            for (offset, primitive) in primitives.iter().enumerate() {
+                if !primitive_run_supported_for_cache(std::slice::from_ref(primitive)) {
+                    unsupported.push(offset);
+                }
+                match primitive {
+                    widget_render::GpuPrimitive::PushClipRect(rect) => {
+                        clips.push((offset, Some(*rect)));
+                    }
+                    widget_render::GpuPrimitive::PopClipRect => {
+                        clips.push((offset, None));
+                    }
+                    _ => {}
+                }
+            }
+            (unsupported, clips)
+        }
+
+        fn update(
+            &mut self,
+            scene_id: u32,
+            runs: Vec<widget_render::retained_scene::PreparedRun>,
+            origin: [f32; 2],
+            layout_width: f32,
+            fill_extra_cols: f32,
+        ) {
+            let same_shape = self.runs.len() == runs.len()
+                && self.runs.iter().zip(&runs).all(|(old, run)| {
+                    old.source.widget_id == run.widget_id
+                        && old.source.ordinal == run.ordinal
+                        && old.source.primitives.len() == run.primitives.len()
+                });
             if !same_shape {
-                self.runs.clear(); self.primitives.clear(); self.run_indices.clear();
+                self.runs.clear();
+                self.run_indices.clear();
+                self.total_primitives = 0;
             }
             for (index, run) in runs.into_iter().enumerate() {
                 let translation = [origin[0] + run.translation[0], origin[1] + run.translation[1]];
-                let previous = self.runs.get(index);
-                let changed = self.metrics != metrics || previous.is_none_or(|old|
-                    old.source.revision != run.revision || old.translation != translation);
-                if changed {
-                    let start = previous.map_or(self.primitives.len(), |old| old.primitive_start);
-                    let mut unsupported = Vec::new();
-                    for (offset, primitive) in run.primitives.iter().enumerate() {
-                        if !primitive_run_supported_for_cache(std::slice::from_ref(primitive)) {
-                            unsupported.push(offset);
-                        }
-                        let primitive = offset_primitive(extend_right_edge_primitive(primitive.clone(),
-                            layout_width, fill_extra_cols, cell_w, vp_w),
-                            translation[0], translation[1], cell_w, cell_h, vp_w, vp_h);
-                        if same_shape { self.primitives[start + offset] = primitive; }
-                        else { self.primitives.push(primitive); self.run_indices.push(index); }
+                if same_shape {
+                    let old = &mut self.runs[index];
+                    if old.source.revision == run.revision && old.scene_id == scene_id {
+                        old.translation = translation;
+                        old.fill_extra_cols = fill_extra_cols;
+                        old.layout_width = layout_width;
+                    } else {
+                        let (unsupported, clips) = Self::scan_run_metadata(&run.primitives);
+                        let start = old.primitive_start;
+                        *old = OffsetGpuPrimitiveRun {
+                            scene_id,
+                            source: run,
+                            primitive_start: start,
+                            translation,
+                            fill_extra_cols,
+                            layout_width,
+                            unsupported,
+                            clips,
+                        };
                     }
-                    let updated = OffsetGpuPrimitiveRun { scene_id, source: run, primitive_start: start,
-                        translation, fill_extra_cols, layout_width, unsupported };
-                    if same_shape { self.runs[index] = updated; } else { self.runs.push(updated); }
+                } else {
+                    let start = self.total_primitives;
+                    let len = run.primitives.len();
+                    let (unsupported, clips) = Self::scan_run_metadata(&run.primitives);
+                    self.run_indices.resize(start + len, index);
+                    self.total_primitives = start + len;
+                    self.runs.push(OffsetGpuPrimitiveRun {
+                        scene_id,
+                        source: run,
+                        primitive_start: start,
+                        translation,
+                        fill_extra_cols,
+                        layout_width,
+                        unsupported,
+                        clips,
+                    });
                 }
             }
-            self.metrics = metrics;
+        }
+
+        fn split_segment_ranges(
+            &self,
+            base_scissor: ScissorRect,
+            cell_w: f32,
+            cell_h: f32,
+        ) -> Vec<(ScissorRect, Range<usize>)> {
+            if !self.runs.iter().any(|run| !run.clips.is_empty()) {
+                return vec![(base_scissor, 0..self.total_primitives)];
+            }
+            let mut segments = Vec::new();
+            let mut clips = ClipStack::new(base_scissor);
+            let mut seg_start = 0;
+            for run in &self.runs {
+                if run.clips.is_empty() {
+                    continue;
+                }
+                for &(local_offset, clip_rect) in &run.clips {
+                    let global_idx = run.primitive_start + local_offset;
+                    if global_idx > seg_start {
+                        segments.push((clips.current(), seg_start..global_idx));
+                    }
+                    match clip_rect {
+                        Some(mut rect) => {
+                            if run.fill_extra_cols > 0.001
+                                && run.layout_width > 0.0
+                                && (rect.col + rect.width - run.layout_width).abs() <= 0.01
+                            {
+                                rect.width += run.fill_extra_cols;
+                            }
+                            rect.col += run.translation[0];
+                            rect.row += run.translation[1];
+                            clips.push_cells(rect, cell_w, cell_h);
+                        }
+                        None => {
+                            clips.pop();
+                        }
+                    }
+                    seg_start = global_idx + 1;
+                }
+            }
+            if seg_start < self.total_primitives {
+                segments.push((clips.current(), seg_start..self.total_primitives));
+            }
+            segments
+        }
+
+        fn materialize_offset_primitives(
+            &self,
+            range: Range<usize>,
+            cell_w: f32,
+            cell_h: f32,
+            vp_w: f32,
+            vp_h: f32,
+        ) -> Vec<widget_render::GpuPrimitive> {
+            self.materialize_offset_primitives_where(range, cell_w, cell_h, vp_w, vp_h, |_| true)
+        }
+
+        /// Clone and offset only the primitives in `range` that `keep` accepts,
+        /// so callers that want a few special kinds skip cloning the rest.
+        fn materialize_offset_primitives_where(
+            &self,
+            range: Range<usize>,
+            cell_w: f32,
+            cell_h: f32,
+            vp_w: f32,
+            vp_h: f32,
+            keep: impl Fn(&widget_render::GpuPrimitive) -> bool,
+        ) -> Vec<widget_render::GpuPrimitive> {
+            let mut out = Vec::with_capacity(range.len());
+            let mut cursor = range.start;
+            while cursor < range.end {
+                let run_index = self.run_indices[cursor];
+                let run = &self.runs[run_index];
+                let local_start = cursor - run.primitive_start;
+                let local_end = (range.end - run.primitive_start).min(run.source.primitives.len());
+                for primitive in &run.source.primitives[local_start..local_end] {
+                    if !keep(primitive) {
+                        continue;
+                    }
+                    out.push(offset_primitive(
+                        extend_right_edge_primitive(
+                            primitive.clone(),
+                            run.layout_width,
+                            run.fill_extra_cols,
+                            cell_w,
+                            vp_w,
+                        ),
+                        run.translation[0],
+                        run.translation[1],
+                        cell_w,
+                        cell_h,
+                        vp_w,
+                        vp_h,
+                    ));
+                }
+                cursor = run.primitive_start + local_end;
+            }
+            out
         }
     }
 
@@ -4006,25 +4152,51 @@ fragment float4 live_spectrogram_frag(
         }
 
         fn compiled_widget_batch(
-            &mut self, runs: &[OffsetGpuPrimitiveRun], run_range: Range<usize>,
-            range: Range<usize>, primitives: &[widget_render::GpuPrimitive],
-            cell_w: f32, cell_h: f32, vp_w: f32, vp_h: f32,
+            &mut self,
+            runs: &[OffsetGpuPrimitiveRun],
+            run_range: Range<usize>,
+            range: Range<usize>,
+            cell_w: f32,
+            cell_h: f32,
+            vp_w: f32,
+            vp_h: f32,
         ) -> Option<std::rc::Rc<CompiledWidgetRun>> {
             let first = &runs[run_range.start];
-            let key = RetainedRunKey { batch: true, scene_id: first.scene_id,
-                widget_id: first.source.widget_id, ordinal: first.source.ordinal,
-                start: range.start, end: range.end };
+            let first_local_start = range.start - first.primitive_start;
+            // Key by batch-local start and primitive count rather than global
+            // flattened offset so culling an offscreen sibling never shifts keys.
+            let key = RetainedRunKey {
+                batch: true,
+                scene_id: first.scene_id,
+                widget_id: first.source.widget_id,
+                ordinal: first.source.ordinal,
+                start: first_local_start,
+                end: range.len(),
+            };
             let stamp = RetainedRunStamp {
                 paint_revision: first.source.revision,
                 shader_generation: widget_render::sdf_widget::sdf_widget_registry_generation(),
-                theme_generation: theme::generation(), mono_atlas_generation: self.mono_atlas_generation,
+                theme_generation: theme::generation(),
+                mono_atlas_generation: self.mono_atlas_generation,
                 prop_atlas_generation: self.prop_atlas_generation,
                 metrics: [cell_w.to_bits(), cell_h.to_bits(), vp_w.to_bits(), vp_h.to_bits()],
-                fill_extra_cols_bits: first.fill_extra_cols.to_bits(), layout_width_bits: first.layout_width.to_bits(),
+                fill_extra_cols_bits: first.fill_extra_cols.to_bits(),
+                layout_width_bits: first.layout_width.to_bits(),
             };
-            let source_stamp = |run: &OffsetGpuPrimitiveRun| BatchSourceStamp {
-                widget_id: run.source.widget_id, ordinal: run.source.ordinal, revision: run.source.revision,
-                len: run.source.primitives.len(), translation: run.translation.map(f32::to_bits),
+            let run_local_slice = |run: &OffsetGpuPrimitiveRun| -> Range<usize> {
+                let start = range.start.saturating_sub(run.primitive_start);
+                let end = (range.end - run.primitive_start).min(run.source.primitives.len());
+                start..end
+            };
+            let source_stamp = |run: &OffsetGpuPrimitiveRun| {
+                let slice = run_local_slice(run);
+                BatchSourceStamp {
+                    widget_id: run.source.widget_id,
+                    ordinal: run.source.ordinal,
+                    revision: run.source.revision,
+                    start: slice.start,
+                    end: slice.end,
+                }
             };
             if let Some(entry) = self.retained_compiled_runs.get_mut(&key)
                 && entry.stamp == stamp
@@ -4034,15 +4206,44 @@ fragment float4 live_spectrogram_frag(
                 self.stats.note_widget_run_cache_hit();
                 return entry.compiled.clone();
             }
-            if let Some(previous) = self.retained_compiled_runs.remove(&key) { self.retained_compiled_bytes -= previous.bytes; }
-            let compiled = std::rc::Rc::new(self.compile_simple_widget_run(&primitives[range], cell_w, cell_h, vp_w, vp_h)?);
+            if let Some(previous) = self.retained_compiled_runs.remove(&key) {
+                self.retained_compiled_bytes -= previous.bytes;
+            }
+            // Compile un-offset primitives so the batch translates on the GPU via
+            // `set_render_translation` and stays cached across scroll positions.
+            let mut batch_primitives = Vec::with_capacity(range.len());
+            for run in &runs[run_range.clone()] {
+                let slice = run_local_slice(run);
+                for primitive in &run.source.primitives[slice] {
+                    batch_primitives.push(extend_right_edge_primitive(
+                        primitive.clone(),
+                        run.layout_width,
+                        run.fill_extra_cols,
+                        cell_w,
+                        vp_w,
+                    ));
+                }
+            }
+            let compiled = std::rc::Rc::new(self.compile_simple_widget_run(
+                &batch_primitives,
+                cell_w,
+                cell_h,
+                vp_w,
+                vp_h,
+            )?);
             self.stats.note_widget_run_cache_miss();
             let bytes = compiled.commands.iter().map(|command| command.buffer.capacity()).sum();
             self.retained_compiled_bytes += bytes;
-            self.retained_compiled_runs.insert(key, RetainedCompiledRun {
-                stamp, sources: runs[run_range].iter().map(source_stamp).collect(),
-                compiled: Some(std::rc::Rc::clone(&compiled)), last_used_frame: self.compiled_widget_run_frame, bytes,
-            });
+            self.retained_compiled_runs.insert(
+                key,
+                RetainedCompiledRun {
+                    stamp,
+                    sources: runs[run_range].iter().map(source_stamp).collect(),
+                    compiled: Some(std::rc::Rc::clone(&compiled)),
+                    last_used_frame: self.compiled_widget_run_frame,
+                    bytes,
+                },
+            );
             Some(compiled)
         }
 
@@ -4462,9 +4663,7 @@ fragment float4 live_spectrogram_frag(
             enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
             seg_scissor: ScissorRect,
             segment_range: Range<usize>,
-            offset_prims: &[widget_render::GpuPrimitive],
-            run_indices: &[usize],
-            offset_runs: &[OffsetGpuPrimitiveRun],
+            retained: &RetainedTilePrimitives,
             _dirty_widget_ids: &[u64],
             atlas_texture: &ProtocolObject<dyn MTLTexture>,
             cell_w: f32,
@@ -4476,52 +4675,111 @@ fragment float4 live_spectrogram_frag(
         ) -> Duration {
             #[cfg(test)]
             if self.force_dynamic_runs {
-                return self.draw_dynamic_segment_all(enc, seg_scissor,
-                    &offset_prims[segment_range], atlas_texture, cell_w, cell_h,
-                    vp_w, vp_h, image_load_budget, render_time_seconds);
+                let dynamic = retained.materialize_offset_primitives(
+                    segment_range,
+                    cell_w,
+                    cell_h,
+                    vp_w,
+                    vp_h,
+                );
+                return self.draw_dynamic_segment_all(
+                    enc,
+                    seg_scissor,
+                    &dynamic,
+                    atlas_texture,
+                    cell_w,
+                    cell_h,
+                    vp_w,
+                    vp_h,
+                    image_load_budget,
+                    render_time_seconds,
+                );
             }
+            let run_indices = &retained.run_indices;
+            let offset_runs = &retained.runs;
+            let primitive_z = |global_idx: usize| -> i32 {
+                let r = &offset_runs[run_indices[global_idx]];
+                widget_render::effective_z_index(&r.source.primitives[global_idx - r.primitive_start])
+            };
             let prop_atlas_texture = self.prop_atlas.as_ref().map(|atlas| atlas.texture.clone());
             let prep_started = self.measure_frame.then(Instant::now);
             let mut groups = Vec::new();
+            let mut has_unsupported = false;
             let mut cursor = segment_range.start;
             while cursor < segment_range.end {
                 let run_index = run_indices[cursor];
                 let start = cursor;
-                let z = widget_render::effective_z_index(&offset_prims[cursor]);
+                let z = primitive_z(cursor);
                 cursor += 1;
-                while cursor < segment_range.end && run_indices[cursor] == run_index
-                    && widget_render::effective_z_index(&offset_prims[cursor]) == z
+                while cursor < segment_range.end
+                    && run_indices[cursor] == run_index
+                    && primitive_z(cursor) == z
                 {
                     cursor += 1;
                 }
                 let run = &offset_runs[run_index];
                 let local_range = start - run.primitive_start..cursor - run.primitive_start;
                 let mut last_run = run_index;
-                if run.supports(local_range.clone()) {
-                    // A bounded batch localizes invalidation; z and clip remain barriers.
+                let run_supported = run.supports(local_range.clone());
+                if run_supported {
+                    // A bounded batch localizes invalidation; z, clip, and translation remain barriers.
                     while cursor < segment_range.end && last_run - run_index < 31 {
                         let next_run = run_indices[cursor];
-                        if next_run != last_run + 1 { break; }
+                        if next_run != last_run + 1 {
+                            break;
+                        }
                         let next = &offset_runs[next_run];
+                        if next.translation != run.translation
+                            || next.fill_extra_cols.to_bits() != run.fill_extra_cols.to_bits()
+                            || next.layout_width.to_bits() != run.layout_width.to_bits()
+                        {
+                            break;
+                        }
                         let begin = cursor;
                         let mut end = begin;
-                        while end < segment_range.end && run_indices[end] == next_run
-                            && widget_render::effective_z_index(&offset_prims[end]) == z { end += 1; }
-                        if end == begin || !next.supports(begin - next.primitive_start..end - next.primitive_start) { break; }
+                        while end < segment_range.end
+                            && run_indices[end] == next_run
+                            && primitive_z(end) == z
+                        {
+                            end += 1;
+                        }
+                        if end == begin
+                            || !next.supports(begin - next.primitive_start..end - next.primitive_start)
+                        {
+                            break;
+                        }
                         cursor = end;
                         last_run = next_run;
                     }
-                }
-                let (compiled, translation) = if last_run > run_index {
-                    (self.compiled_widget_batch(offset_runs, run_index..last_run + 1, start..cursor,
-                        offset_prims, cell_w, cell_h, vp_w, vp_h), [0.0, 0.0])
                 } else {
-                    (self.compiled_retained_widget_run(run, local_range, cell_w, cell_h, vp_w, vp_h), [
-                        run.translation[0] * cell_w * 2.0 / vp_w, -run.translation[1] * cell_h * 2.0 / vp_h,
-                    ])
+                    has_unsupported = true;
+                }
+                let gpu_translation = [
+                    run.translation[0] * cell_w * 2.0 / vp_w,
+                    -run.translation[1] * cell_h * 2.0 / vp_h,
+                ];
+                let compiled = if last_run > run_index {
+                    self.compiled_widget_batch(
+                        offset_runs,
+                        run_index..last_run + 1,
+                        start..cursor,
+                        cell_w,
+                        cell_h,
+                        vp_w,
+                        vp_h,
+                    )
+                } else {
+                    self.compiled_retained_widget_run(run, local_range, cell_w, cell_h, vp_w, vp_h)
                 };
-                if compiled.is_some() { self.stats.note_widget_run_cached_draw(); }
-                groups.push((z, compiled, start..cursor, translation));
+                // Non-compiled groups materialize once here, not once per phase.
+                let dynamic = if compiled.is_some() {
+                    self.stats.note_widget_run_cached_draw();
+                    Vec::new()
+                } else {
+                    has_unsupported = true;
+                    retained.materialize_offset_primitives(start..cursor, cell_w, cell_h, vp_w, vp_h)
+                };
+                groups.push((z, compiled, dynamic, gpu_translation));
             }
             let preparation_time = prep_started.map_or(Duration::ZERO, |started| started.elapsed());
 
@@ -4541,38 +4799,42 @@ fragment float4 live_spectrogram_frag(
             for (idx, (z, ..)) in groups.iter().enumerate() {
                 groups_by_z.entry(*z).or_default().push(idx);
             }
-            let single_layer = groups_by_z.len() == 1;
-            // Bucket only special non-compiled primitives (images, cables,
-            // waveforms, wavetables, spectrograms) by z-layer in one O(P) pass.
-            // Most patcher node z-layers have none, eliminating O(L × P) clones.
+            // Only materialize special non-compiled primitives (images, cables,
+            // waveforms, wavetables, spectrograms) when this segment actually
+            // contains unsupported primitives.
             let mut special_by_z: HashMap<i32, Vec<widget_render::GpuPrimitive>> = HashMap::new();
-            if !single_layer {
-                for primitive in &offset_prims[segment_range.clone()] {
-                    let mut inner = primitive;
-                    while let widget_render::GpuPrimitive::ZLayer { primitive, .. } = inner {
-                        inner = primitive;
-                    }
-                    if matches!(
-                        inner,
-                        widget_render::GpuPrimitive::Image(_)
-                            | widget_render::GpuPrimitive::PatchCable(_)
-                            | widget_render::GpuPrimitive::Waveform(_)
-                            | widget_render::GpuPrimitive::Wavetable(_)
-                            | widget_render::GpuPrimitive::LiveSpectrogram(_)
-                    ) {
-                        let z = widget_render::effective_z_index(primitive);
-                        special_by_z.entry(z).or_default().push(primitive.clone());
-                    }
+            if has_unsupported {
+                let materialized = retained.materialize_offset_primitives_where(
+                    segment_range.clone(),
+                    cell_w,
+                    cell_h,
+                    vp_w,
+                    vp_h,
+                    |primitive| {
+                        let mut inner = primitive;
+                        while let widget_render::GpuPrimitive::ZLayer { primitive: next, .. } = inner {
+                            inner = next;
+                        }
+                        matches!(
+                            inner,
+                            widget_render::GpuPrimitive::Image(_)
+                                | widget_render::GpuPrimitive::PatchCable(_)
+                                | widget_render::GpuPrimitive::Waveform(_)
+                                | widget_render::GpuPrimitive::Wavetable(_)
+                                | widget_render::GpuPrimitive::LiveSpectrogram(_)
+                        )
+                    },
+                );
+                for primitive in materialized {
+                    let z = widget_render::effective_z_index(&primitive);
+                    special_by_z.entry(z).or_default().push(primitive);
                 }
             }
             for (z, group_indices) in groups_by_z {
                 // Preserve the existing painter contract: all phases of a lower
                 // z layer complete before any phase of the next layer.
-                let layer_special: &[widget_render::GpuPrimitive] = if single_layer {
-                    &offset_prims[segment_range.clone()]
-                } else {
-                    special_by_z.get(&z).map(Vec::as_slice).unwrap_or(&[])
-                };
+                let layer_special: &[widget_render::GpuPrimitive] =
+                    special_by_z.get(&z).map(Vec::as_slice).unwrap_or(&[]);
                 for (phase_idx, phase) in PHASES.iter().copied().enumerate() {
                     if phase_idx == 1 && !layer_special.is_empty() {
                         if let Some(image_pipeline) = self.image_pipeline.clone() {
@@ -4613,8 +4875,7 @@ fragment float4 live_spectrogram_frag(
                         }
 
                         if let Some(waveform_pipeline) = self.waveform_pipeline.clone() {
-                            let waveforms =
-                                collect_waveform_primitives(layer_special);
+                            let waveforms = collect_waveform_primitives(layer_special);
                             self.draw_waveform_primitives(
                                 enc,
                                 &waveform_pipeline,
@@ -4627,8 +4888,7 @@ fragment float4 live_spectrogram_frag(
                         }
 
                         if let Some(wavetable_pipeline) = self.wavetable_pipeline.clone() {
-                            let wavetables =
-                                collect_wavetable_primitives(layer_special);
+                            let wavetables = collect_wavetable_primitives(layer_special);
                             self.draw_wavetable_primitives(
                                 enc,
                                 &wavetable_pipeline,
@@ -4640,11 +4900,11 @@ fragment float4 live_spectrogram_frag(
                             );
                         }
 
-                        if let Some(live_spectrogram_pipeline) = self.live_spectrogram_pipeline.clone()
+                        if let Some(live_spectrogram_pipeline) =
+                            self.live_spectrogram_pipeline.clone()
                         {
-                            let spectrograms = collect_live_spectrogram_primitives(
-                                layer_special,
-                            );
+                            let spectrograms =
+                                collect_live_spectrogram_primitives(layer_special);
                             self.draw_live_spectrogram_primitives(
                                 enc,
                                 &live_spectrogram_pipeline,
@@ -4659,16 +4919,33 @@ fragment float4 live_spectrogram_frag(
 
                     let mut encoded_state = EncodedWidgetState::default();
                     for &group_idx in &group_indices {
-                        let (_, compiled, range, translation) = &groups[group_idx];
+                        let (_, compiled, dynamic, translation) = &groups[group_idx];
                         if let Some(compiled) = compiled {
                             self.draw_compiled_widget_run_phase(
-                                enc, compiled, phase, atlas_texture,
-                                prop_atlas_texture.as_deref(), *translation, &mut encoded_state);
+                                enc,
+                                compiled,
+                                phase,
+                                atlas_texture,
+                                prop_atlas_texture.as_deref(),
+                                *translation,
+                                &mut encoded_state,
+                            );
                         } else {
+                            if encoded_state.translation != Some([0.0, 0.0]) {
+                                set_render_translation(enc, [0.0, 0.0]);
+                            }
                             encoded_state = EncodedWidgetState::default();
                             self.draw_dynamic_widget_run_phase(
-                                enc, &offset_prims[range.clone()], phase, atlas_texture,
-                                prop_atlas_texture.as_deref(), cell_w, cell_h, vp_w, vp_h);
+                                enc,
+                                dynamic,
+                                phase,
+                                atlas_texture,
+                                prop_atlas_texture.as_deref(),
+                                cell_w,
+                                cell_h,
+                                vp_w,
+                                vp_h,
+                            );
                         }
                     }
                 }
@@ -6332,18 +6609,19 @@ fragment float4 live_spectrogram_frag(
                     scene_counts[4] += scene.bounds_refreshed_nodes;
                     paint_reasons.accumulate(scene.paint_reasons);
                     let mut retained = self.retained_tile_primitives.remove(&tile.tile_id).unwrap_or_default();
-                    retained.update(tile.tile_id, scene.runs, [widget_col_off, widget_row_off],
-                        layout.rect.width, fill_extra_cols, cell_w, cell_h, vp_w, vp_h);
-                    let offset_prims = &retained.primitives;
-                    let offset_run_indices = &retained.run_indices;
-                    let offset_runs = &retained.runs;
+                    retained.update(
+                        tile.tile_id,
+                        scene.runs,
+                        [widget_col_off, widget_row_off],
+                        layout.rect.width,
+                        fill_extra_cols,
+                    );
                     let overlay_prims = scene.overlay;
-                    self.stats.note_widget_primitives(offset_prims.len());
+                    self.stats.note_widget_primitives(retained.total_primitives);
                     widget_scene_build_time += scene_started.map_or(Duration::ZERO, |started| started.elapsed());
                     // Split primitives into segments at clip rect boundaries.
                     // Each segment gets its own scissor rect for proper scroll clipping.
-                    let segments =
-                        split_prim_segment_ranges(&offset_prims, content_scissor, cell_w, cell_h);
+                    let segments = retained.split_segment_ranges(content_scissor, cell_w, cell_h);
                     self.stats.note_widget_segments(segments.len());
 
                     for (seg_scissor, seg_range) in &segments {
@@ -6352,9 +6630,7 @@ fragment float4 live_spectrogram_frag(
                             &enc,
                             *seg_scissor,
                             seg_range.clone(),
-                            &offset_prims,
-                            &offset_run_indices,
-                            &offset_runs,
+                            &retained,
                             &tile.frame.dirty_widget_ids,
                             &atlas_texture,
                             cell_w,
@@ -12169,6 +12445,8 @@ tab_icon_glyphs.push((widget, glyph));
                 tiled.tiles[0].frame.widget_layout_scroll_left = offset;
                 let warm = unwrap_backend(backend.render_tiled_capture(&tiled, &target), "retained frame");
                 assert_eq!(warm.static_allocations, 0, "scroll {offset} allocated geometry");
+                assert_eq!(warm.cache_misses, 0, "scroll {offset} missed compiled batch cache");
+                assert_eq!(warm.geometry_upload_bytes, 0, "scroll {offset} re-uploaded geometry");
                 let retained = target.rgba();
                 if offset != 0.0 { assert_ne!(retained, first_pixels); }
                 backend.force_dynamic_runs = true;

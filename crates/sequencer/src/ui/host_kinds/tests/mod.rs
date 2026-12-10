@@ -593,6 +593,7 @@ mod piano_roll;
 mod piano_roll_view;
 mod plock_sequencers_view;
 mod project_peek_view;
+mod quantize;
 mod rack_view;
 mod sampler_pads_view;
 mod racks;

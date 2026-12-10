@@ -301,6 +301,356 @@ fn follow_scroll_group(key: u64, offset_y: f32) {
     }
 }
 
+/// One target child's content-relative vertical span paired with its own
+/// enclosing `scroll` container's live viewport and scroll limit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RevealTarget {
+    pub top: f32,
+    pub bottom: f32,
+    pub viewport_height: f32,
+    pub max_scroll: f32,
+}
+
+/// Compute the minimum-movement vertical scroll offset in `[0, group_max_scroll]`
+/// that maximizes the number of `targets` fully visible inside each target's
+/// own `[offset_i, offset_i + viewport_i]` (where `offset_i = offset.clamp(0, max_scroll_i)`).
+///
+/// Returns `current` unchanged when `targets` is empty, `group_max_scroll <= 0`,
+/// or every target is already fully viewable at `current`.
+pub(crate) fn minimal_scroll_for_targets(
+    current: f32,
+    group_max_scroll: f32,
+    targets: &[RevealTarget],
+) -> f32 {
+    let group_max_scroll = group_max_scroll.max(0.0);
+    let cur = current.clamp(0.0, group_max_scroll);
+    if targets.is_empty() || group_max_scroll <= 0.0 {
+        return cur;
+    }
+    const EPS: f32 = 1e-3;
+    let all_visible = targets.iter().all(|t| {
+        if !t.top.is_finite()
+            || !t.bottom.is_finite()
+            || !t.viewport_height.is_finite()
+            || t.viewport_height <= 0.0
+        {
+            return true;
+        }
+        let lo = t.top.min(t.bottom);
+        let hi = t.top.max(t.bottom);
+        let member_max = t.max_scroll.max(0.0);
+        let cur_i = cur.clamp(0.0, member_max);
+        lo >= cur_i - EPS && hi <= cur_i + t.viewport_height + EPS
+    });
+    if all_visible {
+        return cur;
+    }
+
+    // Target `[lo, hi]` in a scroll container of height `vh` and scroll limit
+    // `member_max` is fully visible when `y.clamp(0, member_max)` lies in
+    // `[max(0, hi - vh), min(member_max, lo)]`. When `lo >= member_max`, any
+    // group offset `y >= member_max` clamps to `member_max`, so extend `end`
+    // to `group_max_scroll` whenever `hi - vh <= member_max`.
+    let mut events: Vec<(f32, i32)> = Vec::with_capacity(targets.len() * 2);
+    for t in targets {
+        if !t.top.is_finite()
+            || !t.bottom.is_finite()
+            || !t.viewport_height.is_finite()
+            || t.viewport_height <= 0.0
+        {
+            continue;
+        }
+        let lo = t.top.min(t.bottom);
+        let hi = t.top.max(t.bottom);
+        let member_max = t.max_scroll.max(0.0).min(group_max_scroll);
+        let a_raw = (hi - t.viewport_height).max(0.0);
+        let a = a_raw.min(member_max);
+        let b = if lo >= member_max - EPS && a_raw <= member_max + EPS {
+            group_max_scroll
+        } else {
+            lo.clamp(0.0, member_max)
+        };
+        let (start, end) = if a <= b { (a, b) } else { (b, b) };
+        events.push((start, 1));
+        events.push((end, -1));
+    }
+    if events.is_empty() {
+        return cur;
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut count = 0i32;
+    let mut best_count = 0i32;
+    let mut best_offset = cur;
+    let mut best_dist = f32::INFINITY;
+    let mut consider = |c: i32, lo: f32, hi: f32| {
+        if c <= 0 {
+            return;
+        }
+        let candidate = cur.clamp(lo, hi);
+        let dist = (candidate - cur).abs();
+        if c > best_count || (c == best_count && dist < best_dist - 1e-5) {
+            best_count = c;
+            best_offset = candidate;
+            best_dist = dist;
+        }
+    };
+
+    let mut i = 0;
+    while i < events.len() {
+        let x = events[i].0;
+        while i < events.len() && (events[i].0 - x).abs() <= 1e-6 && events[i].1 > 0 {
+            count += events[i].1;
+            i += 1;
+        }
+        let has_end_here = i < events.len() && (events[i].0 - x).abs() <= 1e-6;
+        let next_x = if has_end_here {
+            x
+        } else if i < events.len() {
+            events[i].0
+        } else {
+            x
+        };
+        consider(count, x, next_x);
+        while i < events.len() && (events[i].0 - x).abs() <= 1e-6 && events[i].1 < 0 {
+            count += events[i].1;
+            i += 1;
+        }
+        if i < events.len() {
+            consider(count, x, events[i].0);
+        }
+    }
+
+    best_offset.clamp(0.0, group_max_scroll)
+}
+
+fn node_matches_reveal_keys(node: &LayoutNode, keys: &HashSet<String>) -> bool {
+    if let Some(Value::String(k)) = node.props.get("key")
+        && keys.contains(k.as_str())
+    {
+        return true;
+    }
+    if let Some(sk) = node.stable_key.as_deref() {
+        if keys.contains(sk) {
+            return true;
+        }
+        if let Some((_, tail)) = sk.rsplit_once('/')
+            && keys.contains(tail)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct MountedScrollMember {
+    widget_id: u64,
+    state_key: u64,
+    viewport_height: f32,
+    content_height: f32,
+    max_scroll: f32,
+    well_visible: bool,
+    any_visible: bool,
+    targets: Vec<RevealTarget>,
+}
+
+fn collect_targets_in_scroll(
+    node: &LayoutNode,
+    scroll_origin_row: f32,
+    viewport_height: f32,
+    max_scroll: f32,
+    keys: &HashSet<String>,
+    out: &mut Vec<RevealTarget>,
+) {
+    if node.widget_type == "scroll" {
+        return;
+    }
+    if node_matches_reveal_keys(node, keys) {
+        let top = node.rect.row - scroll_origin_row;
+        let bottom = top + node.rect.height;
+        out.push(RevealTarget {
+            top,
+            bottom,
+            viewport_height,
+            max_scroll,
+        });
+        return;
+    }
+    for child in &node.children {
+        collect_targets_in_scroll(
+            child,
+            scroll_origin_row,
+            viewport_height,
+            max_scroll,
+            keys,
+            out,
+        );
+    }
+}
+
+fn collect_mounted_scroll_members(
+    node: &LayoutNode,
+    group: &str,
+    keys: &HashSet<String>,
+    horizontal_viewport: Option<(f32, f32)>,
+    out: &mut Vec<MountedScrollMember>,
+) {
+    if node.widget_type == "scroll"
+        && group_name(node.props.get("scroll-group")).as_deref() == Some(group)
+    {
+        let viewport_height = node.rect.height.max(0.0);
+        let content_height = current_content_height(node).max(
+            node.children
+                .first()
+                .map(|c| c.rect.height)
+                .unwrap_or(0.0),
+        );
+        let max_scroll = (content_height - viewport_height).max(0.0);
+        let (well_visible, any_visible) = match horizontal_viewport {
+            Some((vx0, vx1)) if vx1 > vx0 && node.rect.width > 0.0 => {
+                let overlap = (node.rect.col + node.rect.width).min(vx1) - node.rect.col.max(vx0);
+                (overlap >= node.rect.width * 0.25, overlap > 1e-3)
+            }
+            _ => (true, true),
+        };
+        let mut targets = Vec::new();
+        for child in &node.children {
+            collect_targets_in_scroll(
+                child,
+                node.rect.row,
+                viewport_height,
+                max_scroll,
+                keys,
+                &mut targets,
+            );
+        }
+        out.push(MountedScrollMember {
+            widget_id: node.widget_id,
+            state_key: scroll_state_key(node),
+            viewport_height,
+            content_height,
+            max_scroll,
+            well_visible,
+            any_visible,
+            targets,
+        });
+        return;
+    }
+    for child in &node.children {
+        collect_mounted_scroll_members(child, group, keys, horizontal_viewport, out);
+    }
+}
+
+/// Scroll every mounted `scroll` widget in `group` within `layout` by the
+/// minimum distance needed to maximize the number of matching keyed descendant
+/// widgets fully visible inside their own scroll viewport.
+///
+/// When `horizontal_viewport` is supplied and any horizontally-visible scroll
+/// container holds a matching target, optimization prioritizes those visible
+/// containers so off-screen strips cannot pull visible clips out of view.
+///
+/// Returns the `widget_id`s of mounted scroll nodes whose offset changed.
+pub fn scroll_group_to_reveal_layout_keys(
+    layout: &LayoutNode,
+    group: &str,
+    keys: &HashSet<String>,
+    horizontal_viewport: Option<(f32, f32)>,
+) -> Vec<u64> {
+    if group.is_empty() || keys.is_empty() {
+        return Vec::new();
+    }
+    let mut members = Vec::new();
+    collect_mounted_scroll_members(layout, group, keys, horizontal_viewport, &mut members);
+    if members.is_empty() {
+        return Vec::new();
+    }
+
+    let scrollable: Vec<&MountedScrollMember> = members
+        .iter()
+        .filter(|m| m.viewport_height > 0.0 && m.max_scroll > 1e-3)
+        .collect();
+    if scrollable.is_empty() {
+        return Vec::new();
+    }
+
+    let well_visible_targets: Vec<RevealTarget> = scrollable
+        .iter()
+        .filter(|m| m.well_visible)
+        .flat_map(|m| m.targets.iter().copied())
+        .collect();
+    let targets: Vec<RevealTarget> = if !well_visible_targets.is_empty() {
+        well_visible_targets
+    } else {
+        let any_visible_targets: Vec<RevealTarget> = scrollable
+            .iter()
+            .filter(|m| m.any_visible)
+            .flat_map(|m| m.targets.iter().copied())
+            .collect();
+        if !any_visible_targets.is_empty() {
+            any_visible_targets
+        } else {
+            scrollable
+                .iter()
+                .flat_map(|m| m.targets.iter().copied())
+                .collect()
+        }
+    };
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let group_max_scroll = scrollable
+        .iter()
+        .map(|m| m.max_scroll)
+        .fold(0.0_f32, f32::max);
+    let current = scrollable
+        .iter()
+        .map(|m| get_scroll_state(m.state_key).offset_y.clamp(0.0, m.max_scroll))
+        .fold(0.0_f32, f32::max);
+
+    let target = minimal_scroll_for_targets(current, group_max_scroll, &targets);
+    if (target - current).abs() <= 1e-4 {
+        return Vec::new();
+    }
+
+    let mut moved_widget_ids = Vec::new();
+    let mut updated_keys = HashSet::with_capacity(members.len());
+    for member in &members {
+        let mut state = get_scroll_state(member.state_key);
+        let before = state.offset_y;
+        state.content_height = member.content_height;
+        state.viewport_height = member.viewport_height;
+        state.offset_y = target;
+        clamp_offset(&mut state);
+        updated_keys.insert(member.state_key);
+        if (state.offset_y - before).abs() > 1e-4 {
+            note_scrolled(member.state_key);
+            set_scroll_state(member.state_key, state);
+            moved_widget_ids.push(member.widget_id);
+        }
+    }
+    // Keep any other registered members of the same group (e.g., in another tile)
+    // synchronized with the new offset.
+    if !moved_widget_ids.is_empty() {
+        let others: Vec<u64> = SCROLL_GROUP_MEMBERS
+            .with(|m| m.borrow().get(group).cloned().unwrap_or_default())
+            .into_iter()
+            .filter(|id| !updated_keys.contains(id))
+            .collect();
+        for id in others {
+            let mut state = get_scroll_state(id);
+            let before = state.offset_y;
+            state.offset_y = target;
+            clamp_offset(&mut state);
+            if (state.offset_y - before).abs() > 1e-4 {
+                note_scrolled(id);
+                set_scroll_state(id, state);
+            }
+        }
+    }
+    moved_widget_ids
+}
+
 pub fn take_relayout_scroll_keys() -> HashSet<u64> {
     RELAYOUT_SCROLL_KEYS.with(|keys| std::mem::take(&mut *keys.borrow_mut()))
 }
@@ -1125,5 +1475,152 @@ mod center_row_tests {
         assert_eq!(s.offset_y, 5.0);
         apply_center_request(&mut s, Some(-1.0), 1.0);
         assert_eq!(s.offset_y, 5.0, "negative is no request");
+    }
+
+    fn target(top: f32, bottom: f32, viewport_height: f32, max_scroll: f32) -> RevealTarget {
+        RevealTarget {
+            top,
+            bottom,
+            viewport_height,
+            max_scroll,
+        }
+    }
+
+    #[test]
+    fn minimal_scroll_preserves_offset_when_all_targets_are_visible() {
+        let targets = [
+            target(1.0, 1.92, 6.0, 20.0),
+            target(3.0, 3.92, 6.0, 20.0),
+            target(5.0, 5.92, 6.0, 20.0),
+        ];
+        // Viewport [0.5, 6.5] already contains all targets -> must not scroll.
+        let y = minimal_scroll_for_targets(0.5, 20.0, &targets);
+        assert!((y - 0.5).abs() < 1e-4, "expected no scroll, got {y}");
+    }
+
+    #[test]
+    fn minimal_scroll_moves_by_least_distance_up_or_down() {
+        let targets = [target(8.0, 8.92, 6.0, 20.0), target(10.0, 10.92, 6.0, 20.0)];
+        // From top (0.0) with 6-row viewport: need bottom 10.92 <= y + 6 => y >= 4.92.
+        let down = minimal_scroll_for_targets(0.0, 20.0, &targets);
+        assert!((down - 4.92).abs() < 1e-3, "expected minimal scroll down 4.92, got {down}");
+        // From bottom (12.0) with 6-row viewport: need top 8.0 >= y => y <= 8.0.
+        let up = minimal_scroll_for_targets(12.0, 20.0, &targets);
+        assert!((up - 8.0).abs() < 1e-3, "expected minimal scroll up 8.0, got {up}");
+    }
+
+    #[test]
+    fn minimal_scroll_maximizes_visible_count_and_breaks_ties_by_distance() {
+        // 1 outlier at row 0, 3 clustered at rows 8, 9, 10; viewport = 4.0.
+        let targets = [
+            target(0.0, 0.92, 4.0, 20.0),
+            target(8.0, 8.92, 4.0, 20.0),
+            target(9.0, 9.92, 4.0, 20.0),
+            target(10.0, 10.92, 4.0, 20.0),
+        ];
+        let y = minimal_scroll_for_targets(0.0, 20.0, &targets);
+        // Window [6.92, 10.92] shows all 3 clustered clips with minimal scroll from 0.
+        assert!((y - 6.92).abs() < 1e-3, "expected 6.92 to show all 3 clustered clips, got {y}");
+
+        // Symmetric tie: 2 clips near top [1..3], 2 clips near bottom [12..14]; viewport = 4.0.
+        let tied = [
+            target(1.0, 1.92, 4.0, 20.0),
+            target(2.0, 2.92, 4.0, 20.0),
+            target(12.0, 12.92, 4.0, 20.0),
+            target(13.0, 13.92, 4.0, 20.0),
+        ];
+        let from_top = minimal_scroll_for_targets(0.0, 20.0, &tied);
+        assert!((from_top - 0.0).abs() < 1e-3, "top tie stays at 0.0, got {from_top}");
+        let from_bottom = minimal_scroll_for_targets(15.0, 20.0, &tied);
+        assert!((from_bottom - 12.0).abs() < 1e-3, "bottom tie scrolls minimally to 12.0, got {from_bottom}");
+    }
+
+    #[test]
+    fn minimal_scroll_honors_each_strip_viewport_and_ignores_offscreen_strips() {
+        // Build a synthetic layout with two horizontally separated scroll members
+        // in the same group: strip 0 (cols 0..10, offscreen left) has an active
+        // target at row 2, while strip 1 (cols 30..40, onscreen) has an active
+        // target at row 12 inside a 5-row viewport.
+        let make_slot = |id: u64, key: &str, row: f32, col: f32| LayoutNode {
+            widget_id: id,
+            stable_widget_id: Some(id),
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: Some(key.to_string()),
+            widget_type: "box".to_string(),
+            rect: Rect { row, col, width: 10.0, height: 1.0 },
+            props: HashMap::from([("key".to_string(), Value::String(key.to_string()))]),
+            children: Vec::new(),
+            focusable: false,
+            animation: Default::default(),
+        };
+        let make_strip = |id: u64, col: f32, vh: f32, slot_key: &str, slot_row: f32| {
+            let slot = make_slot(id + 100, slot_key, slot_row, col);
+            let vstack = LayoutNode {
+                widget_id: id + 50,
+                stable_widget_id: Some(id + 50),
+                subtree_root_id: None,
+                parent_subtree_root_id: None,
+                stable_key: None,
+                widget_type: "v-stack".to_string(),
+                rect: Rect { row: 0.0, col, width: 10.0, height: 20.0 },
+                props: HashMap::new(),
+                children: vec![slot],
+                focusable: false,
+                animation: Default::default(),
+            };
+            LayoutNode {
+                widget_id: id,
+                stable_widget_id: Some(id),
+                subtree_root_id: None,
+                parent_subtree_root_id: None,
+                stable_key: Some(format!("strip-{id}")),
+                widget_type: "scroll".to_string(),
+                rect: Rect { row: 0.0, col, width: 10.0, height: vh },
+                props: HashMap::from([
+                    ("scroll-group".to_string(), Value::String("test-reveal-hview".to_string())),
+                    ("_content_height".to_string(), Value::Number(20.0)),
+                ]),
+                children: vec![vstack],
+                focusable: false,
+                animation: Default::default(),
+            }
+        };
+        // Strip A (offscreen left, 2 targets at row 2) vs Strip B (onscreen, 1 target at row 12).
+        let root = LayoutNode {
+            widget_id: 9001,
+            stable_widget_id: Some(9001),
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: None,
+            widget_type: "h-stack".to_string(),
+            rect: Rect { row: 0.0, col: 0.0, width: 60.0, height: 10.0 },
+            props: HashMap::new(),
+            children: vec![
+                make_strip(9101, 0.0, 5.0, "slot-a0", 2.0),
+                make_strip(9102, 10.0, 5.0, "slot-a1", 2.0),
+                make_strip(9103, 30.0, 5.0, "slot-b", 12.0),
+            ],
+            focusable: false,
+            animation: Default::default(),
+        };
+        let keys: HashSet<String> = ["slot-a0", "slot-a1", "slot-b"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        // Horizontal viewport [25, 50] only shows strip 9103 -> must reveal row 12 (offset = 8.0),
+        // NOT row 2 (even though 2 offscreen strips are at row 2)!
+        let moved = scroll_group_to_reveal_layout_keys(
+            &root,
+            "test-reveal-hview",
+            &keys,
+            Some((25.0, 50.0)),
+        );
+        assert!(!moved.is_empty());
+        let off = scroll_offset_y(9103);
+        assert!(
+            (off - 8.0).abs() < 1e-3,
+            "expected onscreen strip to reveal row [12, 13] in 5-row viewport at offset 8.0, got {off}"
+        );
     }
 }

@@ -646,6 +646,7 @@ use panel_kinds_seed::*;
             "ui/effects/instrument-panel.lisp",
             "ui/effects/buffers.lisp",
             "ui/effects/step-buffer.lisp",
+            "ui/quantize.lisp",
             "ui/piano-roll.lisp",
             "ui/mixer.lisp",
             "ui/patch-macros.lisp",
@@ -2106,6 +2107,12 @@ use panel_kinds_seed::*;
             .register_native(
                 "seq-sample-browser",
                 |_args, _ctx| Ok(test_sample_browser()),
+            );
+        editor
+            .runtime_mut()
+            .register_native(
+                "seq-sample-pack-tree",
+                |_args, _ctx| Ok(test_list(vec![])),
             );
         editor
             .runtime_mut()
@@ -24325,6 +24332,7 @@ use panel_kinds_seed::*;
                 false,
             )
             .expect("song committed");
+        test_app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
         test_app
     }
 
@@ -27112,7 +27120,6 @@ use panel_kinds_seed::*;
             (r#"(eseq.browser/activate-audio-effect (dict :kind "builtin-audio-effect" :name "reverb"))"#, "add-builtin-effect"),
             (r#"(eseq.browser/activate-audio-effect (dict :kind "custom-audio-effect" :name "test-effect"))"#, "add-effect"),
             (r#"(eseq.browser/activate-midi-effect (dict :kind "midi-effect" :name "arp"))"#, "add-midi-fx"),
-            (r#"(eseq.browser/load-preset "test-preset")"#, "load-instrument-preset"),
         ] {
             editor.runtime_mut().eval_str(
                 "(eseq.seq-panels/seq-open-arrangement-piano-roll-bottom-for-track 0)",
@@ -27132,6 +27139,32 @@ use panel_kinds_seed::*;
             assert_eq!(editor.runtime_mut().eval_str(
                 "(eseq.piano-roll/piano-roll-arrangement-mode?)",
             ).unwrap(), Some(Value::Bool(false)), "{action}");
+            editor.refresh_runtime_side_effects();
+        }
+
+        // Changing a synth's preset (from command menu, sidebar Presets tab,
+        // or nested sidebar preset activation) must NOT switch away from the
+        // currently open view (e.g. piano roll).
+        set_field(editor.runtime_mut(), track, "instrument-type", Value::String("custom".into()));
+        for (action, command) in [
+            (r#"(eseq.browser/load-preset "test-preset")"#, "load-instrument-preset"),
+            (r#"(eseq.browser/activate-instrument "test-synth" "test-preset")"#, "swap-track-instrument"),
+        ] {
+            editor.runtime_mut().eval_str(
+                "(eseq.seq-panels/seq-open-arrangement-piano-roll-bottom-for-track 0)",
+            ).unwrap();
+            editor.refresh_runtime_side_effects();
+            let _ = editor.drain_host_commands();
+            editor.runtime_mut().eval_str(action).unwrap();
+            assert!(editor.drain_host_commands().iter().any(|entry| matches!(entry,
+                eseqlisp::host::HostCommand::Custom { name, .. } if name == command
+            )), "missing {command} for {action}");
+            assert_eq!(editor.runtime_mut().eval_str(
+                "eseq.seq-step-tabs/lower-panel-buffer",
+            ).unwrap(), Some(Value::String("*piano-roll*".to_string())), "{action} must preserve piano roll");
+            assert_eq!(editor.runtime_mut().eval_str(
+                "(eseq.piano-roll/piano-roll-arrangement-mode?)",
+            ).unwrap(), Some(Value::Bool(true)), "{action} must preserve arrangement mode");
             editor.refresh_runtime_side_effects();
         }
     }
@@ -28329,16 +28362,35 @@ use panel_kinds_seed::*;
         );
         assert!(matches!(
             dropdown.props.get("value"),
-            Some(Value::String(value)) if value == "1/16"
+            Some(Value::String(value)) if value == "1 bar"
         ));
 
-        // The titlebar's grid picker sets launch and record quantize together.
+        // The titlebar's launch-quantize picker sets scene launch quantize only
+        // (decoupled from record quantize, which defaults to off).
         editor.drain_host_commands();
         editor
             .runtime_mut()
-            .eval_str(r#"(eseq.transport/seq-set-transport-quantize "1/4")"#)
-            .expect("choose transport quantization");
-        let both: Vec<(String, Value)> = editor
+            .eval_str(r#"(set-window-buffer "*titlebar*")"#)
+            .expect("switch to titlebar buffer");
+        editor.refresh_runtime_side_effects();
+        let titlebar_layout = editor.widget_layout().expect("titlebar layout");
+        let rail_dropdown =
+            find_layout_node_by_debug_name(&titlebar_layout, "rail-launch-quantize")
+                .expect("titlebar launch quantize dropdown");
+        assert!(matches!(
+            rail_dropdown.props.get("value"),
+            Some(Value::String(value)) if value == "1 bar"
+        ));
+        let on_change = rail_dropdown
+            .props
+            .get("on-change")
+            .expect("rail-launch-quantize on-change")
+            .clone();
+        editor
+            .runtime_mut()
+            .invoke(on_change, vec![Value::String("1/4".to_string())])
+            .expect("choose titlebar launch quantization");
+        let titlebar_commands: Vec<(String, Value)> = editor
             .drain_host_commands()
             .into_iter()
             .filter_map(|command| match command {
@@ -28347,12 +28399,15 @@ use panel_kinds_seed::*;
             })
             .collect();
         assert_eq!(
-            both,
-            vec![
-                ("set-scene-launch-quantize".to_string(), Value::String("1/4".to_string())),
-                ("set-record-quantize".to_string(), Value::String("1/4".to_string())),
-            ]
+            titlebar_commands,
+            vec![("set-scene-launch-quantize".to_string(), Value::String("1/4".to_string()))],
+            "titlebar launch quantize must not modify record quantize"
         );
+        editor
+            .runtime_mut()
+            .eval_str(r#"(set-window-buffer "*transport*")"#)
+            .expect("switch back to transport buffer");
+        editor.refresh_runtime_side_effects();
 
         editor.drain_host_commands();
         editor
@@ -28432,7 +28487,7 @@ use panel_kinds_seed::*;
             .expect("record quantize dropdown");
         assert!(matches!(
             record_quantize.props.get("value"),
-            Some(Value::String(value)) if value == "1/16"
+            Some(Value::String(value)) if value == "off"
         ));
 
         editor.drain_host_commands();
@@ -30696,7 +30751,14 @@ use panel_kinds_seed::*;
         assert_finite_nonzero_rect(panel, "custom instrument drop target");
         assert_eq!(
             panel.props.get("drop-types"),
-            Some(&test_string_list(&["sample", "instrument", "instrument-preset", "sound"]))
+            Some(&test_string_list(&[
+                "sample",
+                "audio-clip",
+                "audio-region",
+                "instrument",
+                "instrument-preset",
+                "sound",
+            ]))
         );
         assert_eq!(
             actions.props.get("options"),
@@ -33035,9 +33097,9 @@ use panel_kinds_seed::*;
             assert!(stop.rect.col >= strip.rect.col && stop.rect.row >= strip.rect.row);
             assert!(stop.rect.col + stop.rect.width <= strip.rect.col + strip.rect.width + 1e-3);
             assert!(stop.rect.row + stop.rect.height <= strip.rect.row + strip.rect.height + 1e-3);
-            assert!((stop.rect.col - cell.rect.col).abs() < 1e-3, "left edge of the first column");
-            assert!((stop.rect.width - cell.rect.width).abs() < 1e-3, "a grid cell's width");
-            assert!((stop.rect.height - cell.rect.height).abs() < 1e-3, "a grid cell's height");
+            assert!((stop.rect.col - cell.rect.col).abs() < 1e-3, "left edge aligned with clip launch square");
+            assert!((stop.rect.width - cell.rect.width).abs() < 1e-3, "clip launch square width");
+            assert!(stop.rect.height > 0.0 && stop.rect.height <= 1.0 + 1e-3, "fits inside the stop bar");
         }
         assert_eq!(
             editor.runtime_mut().eval_str("(eseq.mixer/strip-height)").unwrap(),
@@ -33187,12 +33249,12 @@ use panel_kinds_seed::*;
             Some(true),
             "fixture generation 0 should render track 0 pattern 1 active"
         );
-        // The cell is a flat pad: nothing inside it, its look all bound state.
+        // The launch square's look is all bound state (no children).
         assert_eq!(
             initial_cell.props.get("background"),
-            Some(&Value::String("clip-pad-bg".to_string()))
+            Some(&Value::String("clip-slot-launch-bg".to_string()))
         );
-        assert!(initial_cell.children.is_empty(), "a pad holds no glyph");
+        assert!(initial_cell.children.is_empty(), "a launch square holds no child widgets");
 
         let _ = editor.take_dirty_widget_ids();
         apply_mixer_v2_perf_pattern(&mut editor, track_count, cell_count, 1);
@@ -33238,6 +33300,136 @@ use panel_kinds_seed::*;
             layout_prop_bool(switched_new_cell, "active"),
             Some(true),
             "track 0 pattern 2 active binding should reflect the switched pattern"
+        );
+    }
+
+    #[test]
+    fn metal_seq_mixer_clip_click_and_divider_drag_do_not_rerender_clip_grids() {
+        let track_count = 16;
+        let cell_count = 12;
+        let mut editor = mixer_v2_perf_editor(track_count, cell_count);
+        let project_id = editor.runtime().singleton_instance("eseq.kinds:project").expect("project");
+        set_field(editor.runtime_mut(), project_id, "max-clip-slot", Value::Number(cell_count as f64));
+        for track in 0..track_count {
+            for cell in 0..cell_count {
+                let id = kind_cell(&editor, track, (track * 100 + cell + 1) as u64);
+                set_field(editor.runtime_mut(), id, "slot", Value::Number(cell as f64));
+            }
+        }
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let _ = eseqlisp::frame::build_render_frame(&mut editor, 160, 34);
+
+        let mixer_rev = |editor: &Editor| {
+            editor
+                .buffers
+                .iter()
+                .find(|b| b.name == "*mixer*")
+                .expect("*mixer* buffer")
+                .widget_tree_revision
+        };
+
+        // 1. Selecting & launching a clip on Track 5 (16 tracks x 12 clips = 192 clips):
+        //    must re-render ZERO clip grids (both :active and :selected/:sel bind to GPU).
+        let rev_before_click = mixer_rev(&editor);
+        let old_cell = kind_cell(&editor, 5, 501);
+        let new_cell = kind_cell(&editor, 5, 502);
+        set_field(editor.runtime_mut(), old_cell, "active", Value::Bool(false));
+        set_field(editor.runtime_mut(), new_cell, "active", Value::Bool(true));
+        set_field(editor.runtime_mut(), new_cell, "selected", Value::Bool(true));
+        editor
+            .runtime_mut()
+            .eval_str("(eseq.mixer/select-clip-slot! (eseq.kinds/track 5) 1)")
+            .expect("select clip slot");
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let click_trace = editor.runtime().last_ui_invalidation_trace();
+        let click_grid_reruns: Vec<&str> = click_trace
+            .as_ref()
+            .map(|t| {
+                t.reactive_exec_timings
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .filter(|k| k.contains("track-pattern-grid"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            click_grid_reruns.is_empty(),
+            "clicking a MIDI clip must re-render ZERO track clip grids, got {click_grid_reruns:?}"
+        );
+        assert_eq!(
+            mixer_rev(&editor),
+            rev_before_click,
+            "clicking a MIDI clip must not rebuild *mixer* widget tree"
+        );
+        let frame_after_click = eseqlisp::frame::build_render_frame(&mut editor, 160, 34);
+        let layout_after_click = frame_after_click.widget_layout.as_ref().expect("layout");
+        let slot_5_1 = find_layout_node_by_stable_key_suffix(layout_after_click, "/pattern-clip-slot-5-1")
+            .expect("track 5 slot 1 frame");
+        let launch_5_502 = find_layout_node_by_stable_key_suffix(layout_after_click, "/track-pattern-cell-5-502")
+            .expect("track 5 slot 1 launch square");
+        assert_eq!(layout_prop_bool(slot_5_1, "selected"), Some(true), "frame :selected bound");
+        assert_eq!(layout_prop_bool(launch_5_502, "sel"), Some(true), "launch :sel bound");
+        assert_eq!(layout_prop_bool(launch_5_502, "active"), Some(true), "launch :active bound");
+
+        // 2. Dragging the meter/clip divider across all 16 tracks:
+        //    must re-render ZERO clip grids (only each strip's meter-section subtree)
+        //    and batch all 19 subtree relayouts into ONE layout traversal.
+        let before_drag = editor.runtime().ui_work_counters();
+        editor
+            .runtime_mut()
+            .eval_str("(eseq.mixer/preview-meter-section! 4.2)")
+            .expect("preview meter drag");
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let _ = eseqlisp::frame::build_render_frame(&mut editor, 160, 34);
+        let after_drag = editor.runtime().ui_work_counters();
+        let drag_trace = editor.runtime().last_ui_invalidation_trace();
+        let drag_grid_reruns: Vec<&str> = drag_trace
+            .as_ref()
+            .map(|t| {
+                t.reactive_exec_timings
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .filter(|k| k.contains("track-pattern-grid"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            drag_grid_reruns.is_empty(),
+            "dragging the meter/clip separator must re-render ZERO clip grids, got {drag_grid_reruns:?}"
+        );
+        assert_eq!(
+            after_drag.full_buffer_reruns - before_drag.full_buffer_reruns,
+            0,
+            "dragging the meter/clip separator must not trigger a full *mixer* rerun"
+        );
+        assert_eq!(
+            after_drag.relayout_full - before_drag.relayout_full,
+            0,
+            "dragging the meter/clip separator must stay on targeted batched subtree relayout"
+        );
+
+        // 3. Clicking an empty slot on Track 5:
+        //    only Track 5's clip grid may re-render (1 subtree out of 16 tracks).
+        let before_empty = editor.runtime().ui_work_counters();
+        editor
+            .runtime_mut()
+            .eval_str("(eseq.mixer/select-empty-clip-slot! (eseq.kinds/track 5) 12)")
+            .expect("select empty slot");
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let after_empty = editor.runtime().ui_work_counters();
+        assert_eq!(
+            after_empty.full_buffer_reruns - before_empty.full_buffer_reruns,
+            0,
+            "clicking an empty slot must not trigger a full *mixer* rerun"
+        );
+        assert_eq!(
+            after_empty.subtree_reruns - before_empty.subtree_reruns,
+            1,
+            "clicking an empty slot on Track 5 must re-render ONLY Track 5's clip grid (1 subtree)"
         );
     }
 
@@ -47812,7 +48004,7 @@ use panel_kinds_seed::*;
             .expect("queued track pattern cell");
         assert_eq!(
             queued_cell.props.get("background"),
-            Some(&Value::String("clip-pad-queued-bg".to_string())),
+            Some(&Value::String("clip-slot-launch-queued-bg".to_string())),
             "a cell with a pending quantized launch must use the blinking background"
         );
         set_field(editor.runtime_mut(), cell_1_4, "queued", Value::Bool(false));
@@ -47827,7 +48019,7 @@ use panel_kinds_seed::*;
             .expect("settled track pattern cell");
         assert_eq!(
             settled_cell.props.get("background"),
-            Some(&Value::String("clip-pad-bg".to_string())),
+            Some(&Value::String("clip-slot-launch-bg".to_string())),
             "clearing the pending launch must restore the normal cell background"
         );
         set_field(editor.runtime_mut(), cell_1_4, "selected", Value::Bool(true));

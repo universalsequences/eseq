@@ -250,10 +250,6 @@ pub struct AudioClipRuntime {
     clipboard: Option<AudioClip>,
     /// What the clips play while the arrangement records ([`capture`]).
     capture: Option<capture::ClipCapture>,
-    /// The performer's launches and stops made so far (not a clip edit's
-    /// relaunch): a recording pass compares it with its start to tell
-    /// whether anything was launched.
-    launch_requests: u64,
     /// Waveform selection Slice Clipboard (distinct from whole-clip `clipboard`).
     pub(crate) slice_clipboard: Option<SliceClipboard>,
     /// Per-clip prefix cache for synchronous [`edits::evaluate_clip_stack`].
@@ -292,7 +288,6 @@ impl Default for AudioClipRuntime {
             indexed: None,
             clipboard: None,
             capture: None,
-            launch_requests: 0,
             to_analyze: Vec::new(),
             analyzing: HashMap::new(),
             analyses: HashMap::new(),
@@ -449,12 +444,6 @@ fn gain_from_db(db: f32) -> f32 {
 }
 
 impl App {
-    /// How many clip launches and stops have been asked for (see
-    /// `launch_requests`).
-    pub(crate) fn audio_clip_launch_requests(&self) -> u64 {
-        self.audio_clips.launch_requests
-    }
-
     pub fn audio_clip_store(&self) -> &AudioClipStore {
         &self.audio_clips.store
     }
@@ -646,19 +635,6 @@ impl App {
     /// edits leave it alone; its source starts decoding if it is not
     /// resident. Returns the launch token.
     pub fn audio_clip_launch(
-        &mut self,
-        track: usize,
-        clip: Option<AudioClipId>,
-        options: ClipLaunchOptions,
-    ) -> Result<u64, String> {
-        let token = self.launch_audio_clip(track, clip, options)?;
-        self.audio_clips.launch_requests += 1;
-        Ok(token)
-    }
-
-    /// `audio_clip_launch` without counting it as the performer's: a clip
-    /// edit's relaunch, or the stop a delete or move makes.
-    fn launch_audio_clip(
         &mut self,
         track: usize,
         clip: Option<AudioClipId>,

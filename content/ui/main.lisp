@@ -33,6 +33,7 @@
 (import eseq.patch-macros)
 (load "@/ui/effects.lisp")
 (import eseq.macros)
+(import eseq.quantize)
 (import eseq.piano-roll)
 (import eseq.choose-model)
 (import eseq.patch-learn)

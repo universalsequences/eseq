@@ -448,7 +448,7 @@ impl App {
         let bpm = self.state.transport.bpm.load(Ordering::Relaxed).max(20);
         let project_bpm = f64::from(bpm);
         let base_label = if clip.name.is_empty() { "Clip".to_string() } else { clip.name.clone() };
-        let new_name = format!("{base_label} [bake]");
+        let new_name = format!("{base_label} [resample]");
         let cycle_beats = self.audio_clip_cycle_beats(&clip, project_bpm).unwrap_or(4.0);
         let project = self.capture_export_project()?;
         let store_dir_override = self.audio_tracks.has_store_dir_override().then(|| self.audio_tracks.store_dir());
@@ -544,6 +544,135 @@ impl App {
         Ok((project, spec, target_track_id, label))
     }
 
+    /// Ensure `clip`'s base source, referenced slice sources, active edit stack,
+    /// and Beats-mode onset analysis are ready for synchronous dry rendering.
+    fn ensure_audio_clip_ready_for_dry_render(&mut self, clip: &AudioClip) -> Result<(), String> {
+        let mut sources = vec![clip.source.clone()];
+        sources.extend(clip.slice_sources().map(str::to_string));
+        let mut pending = false;
+        for source in sources {
+            if self.audio_clips.resident(&source).is_none()
+                && !self.audio_clips.failed_sources.contains(&source)
+            {
+                self.audio_clips.request_decode(&source);
+                pending = true;
+            }
+        }
+        // Only block when this clip's own sources are missing; unrelated
+        // in-flight decodes must not stall the UI thread.
+        if pending {
+            self.wait_for_audio_clip_decodes();
+        }
+        let needs_edits = clip.has_active_edits()
+            || self
+                .audio_clips
+                .active_stamp
+                .as_ref()
+                .is_some_and(|s| s.stamp.clip == clip.id);
+        if needs_edits {
+            self.sync_audio_clips();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while self.audio_clips.eval_worker.has_submitted(clip.id)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                self.sync_audio_clips();
+            }
+            // Rendering past the deadline would silently drop the edits.
+            if self.audio_clips.eval_worker.has_submitted(clip.id) {
+                return Err("Clip edits are still rendering; try again".into());
+            }
+        }
+        if clip.warp.enabled && clip.warp.mode == crate::sequencer::WarpMode::Beats {
+            self.sync_clip_analyses();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while self.audio_clips.analyzing.contains_key(&clip.source)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                self.sync_clip_analyses();
+            }
+        }
+        Ok(())
+    }
+
+    /// Synchronously dry-render session clip `id` of `track` into interleaved
+    /// stereo PCM (non-destructive edits + warp/warp markers + pitch + gain)
+    /// and store it as a content-addressed derived sample.
+    fn dry_render_and_store_audio_clip(
+        &mut self,
+        track: usize,
+        id: AudioClipId,
+    ) -> Result<(TrackId, AudioClip, String, String, f64), String> {
+        let track_id = self.require_clip_track(track)?;
+        let clip = self.clip_on(track_id, track, id)?.clone();
+        self.ensure_audio_clip_ready_for_dry_render(&clip)?;
+        let bpm = self.state.transport.bpm.load(Ordering::Relaxed).max(20);
+        let project_bpm = f64::from(bpm);
+        let base_label = if clip.name.is_empty() { "Clip".to_string() } else { clip.name.clone() };
+        let new_name = if base_label.ends_with(" [dry]") {
+            base_label
+        } else {
+            format!("{base_label} [dry]")
+        };
+        let pcm = self
+            .audio_clip_effective_pcm(&clip)
+            .ok_or("clip audio is not loaded yet")?;
+        let total = pcm.frames() as u64;
+        let end = if clip.loop_end == 0 { total } else { clip.loop_end.min(total) };
+        let start = if clip.looping {
+            clip.loop_start.min(end.saturating_sub(1))
+        } else {
+            clip.start_frame.min(end.saturating_sub(1))
+        };
+        if end <= start {
+            return Err("clip loop region is empty".into());
+        }
+        let rendered = if !is_identity_warp(&clip.warp, project_bpm) || clip.transpose.abs() > 1e-4 {
+            let onsets = self.audio_clip_effective_onsets(&clip).map_or(&[][..], |(o, _)| o);
+            render_warp_offline_with_transpose(
+                &pcm,
+                onsets,
+                &clip.warp,
+                project_bpm,
+                start,
+                end,
+                clip.transpose,
+            )
+        } else {
+            let s = start as usize;
+            let e = end as usize;
+            SourcePcm {
+                samples: pcm.samples[s * 2..e * 2].to_vec().into_boxed_slice(),
+                sample_rate: pcm.sample_rate,
+            }
+        };
+        let gain = gain_from_db(clip.gain_db);
+        let samples: Vec<f32> = rendered.samples.iter().map(|&v| v * gain).collect();
+        let source_ref = self.store_clip_pcm(
+            samples,
+            rendered.sample_rate,
+            &new_name,
+            &[],
+            Some(crate::sample_db::RESAMPLE_METHOD),
+            Some(&clip.source),
+        )?;
+        Ok((track_id, clip, source_ref, new_name, project_bpm))
+    }
+
+    /// Dry-resample session clip `id` of `track` (baking waveform edits, warp
+    /// markers/stretch, transpose, loop/start bounds, and gain) into a stored
+    /// WAV file and return its resolved filesystem path and display title.
+    pub fn audio_clip_dry_resample_to_path(
+        &mut self,
+        track: usize,
+        id: AudioClipId,
+    ) -> Result<(PathBuf, String), String> {
+        let (_track_id, _clip, source_ref, new_name, _project_bpm) =
+            self.dry_render_and_store_audio_clip(track, id)?;
+        Ok((super::clip_source_path(&source_ref), new_name))
+    }
+
     /// Bake session clip `id` of `track` into the next empty slot below it.
     /// - `with_fx = false`: instant synchronous dry render (edits + warp + pitch + gain).
     /// - `with_fx = true`: isolated subprocess render through the track's full FX
@@ -559,48 +688,9 @@ impl App {
             self.audio_clip_stamp_commit()?;
         }
         if !with_fx {
-            let track_id = self.require_clip_track(track)?;
-            let clip = self.clip_on(track_id, track, id)?.clone();
+            let (track_id, clip, source_ref, new_name, project_bpm) =
+                self.dry_render_and_store_audio_clip(track, id)?;
             let target_slot = self.next_empty_audio_slot(track_id, clip.slot);
-            let bpm = self.state.transport.bpm.load(Ordering::Relaxed).max(20);
-            let project_bpm = f64::from(bpm);
-            let base_label = if clip.name.is_empty() { "Clip".to_string() } else { clip.name.clone() };
-            let new_name = format!("{base_label} [dry]");
-            let pcm = self
-                .audio_clip_effective_pcm(&clip)
-                .ok_or("clip audio is not loaded yet")?;
-            let total = pcm.frames() as u64;
-            let end = if clip.loop_end == 0 { total } else { clip.loop_end.min(total) };
-            let start = if clip.looping {
-                clip.loop_start.min(end.saturating_sub(1))
-            } else {
-                clip.start_frame.min(end.saturating_sub(1))
-            };
-            if end <= start {
-                return Err("clip loop region is empty".into());
-            }
-            let rendered = if !is_identity_warp(&clip.warp, project_bpm) || clip.transpose.abs() > 1e-4 {
-                let onsets = self.audio_clip_effective_onsets(&clip).map_or(&[][..], |(o, _)| o);
-                render_warp_offline_with_transpose(
-                    &pcm,
-                    onsets,
-                    &clip.warp,
-                    project_bpm,
-                    start,
-                    end,
-                    clip.transpose,
-                )
-            } else {
-                let s = start as usize;
-                let e = end as usize;
-                SourcePcm {
-                    samples: pcm.samples[s * 2..e * 2].to_vec().into_boxed_slice(),
-                    sample_rate: pcm.sample_rate,
-                }
-            };
-            let gain = gain_from_db(clip.gain_db);
-            let samples: Vec<f32> = rendered.samples.iter().map(|&v| v * gain).collect();
-            let source_ref = self.store_clip_pcm(samples, rendered.sample_rate, &new_name, &[], Some(crate::sample_db::RESAMPLE_METHOD), Some(&clip.source))?;
             let new_id = self.audio_clip_create(track, &source_ref, &new_name, Some(target_slot), None)?;
             self.audio_clip_edit(track, new_id, |c| {
                 c.warp.enabled = clip.warp.enabled;
@@ -754,7 +844,14 @@ impl App {
         let Some(track) = self.track_registry.index_of(target_track) else {
             return Err("target audio track no longer exists".into());
         };
-        let source_ref = self.store_clip_pcm(samples, sample_rate, name, &[], Some(crate::sample_db::RESAMPLE_METHOD), None)?;
+        let source_ref = self.store_clip_pcm(
+            samples,
+            sample_rate,
+            name,
+            &[],
+            Some(crate::sample_db::RESAMPLE_METHOD),
+            None,
+        )?;
         if replace_existing {
             if let Some(slot) = target_slot {
                 for old in self.audio_clips.store.ids_in_slot(target_track, slot) {
@@ -830,9 +927,9 @@ impl App {
                                 })
                                 .unwrap_or_default();
                             if tail.is_empty() {
-                                Err(format!("bake worker exited ({exit})"))
+                                Err(format!("resample worker exited ({exit})"))
                             } else {
-                                Err(format!("bake worker exited ({exit}): {tail}"))
+                                Err(format!("resample worker exited ({exit}): {tail}"))
                             }
                         }
                     }

@@ -106,7 +106,7 @@ fn new_kinds_and_fields_read_through_kinds_after_sync() {
     assert_eq!(h.eval_all("transport.position"), Value::Number(17.0));
     assert_eq!(h.eval_all("transport.metronome"), Value::Bool(false));
     assert_eq!(h.eval_all("transport.roll-mode"), Value::Bool(false));
-    assert_eq!(h.eval_all("transport.record-quantize"), s("1/16"));
+    assert_eq!(h.eval_all("transport.record-quantize"), s("off"));
     assert_eq!(h.eval_all("master.peak-l"), Value::Number(0.25));
     assert_eq!(h.eval_all("master.peak-r"), Value::Number(0.5));
     assert_eq!(h.eval_all("master.recording"), Value::Bool(false));

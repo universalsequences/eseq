@@ -1391,6 +1391,10 @@ impl SequencerState {
         f(&self.pattern.scenes.lock().unwrap())
     }
 
+    pub(crate) fn with_project_scenes_mut<R>(&self, f: impl FnOnce(&mut ProjectScenes) -> R) -> R {
+        f(&mut self.pattern.scenes.lock().unwrap())
+    }
+
     pub fn project_scenes_revision(&self) -> u64 { self.pattern.scenes.revision() }
 
     /// Read one pool pattern's stored data. `None` when the pattern is gone.

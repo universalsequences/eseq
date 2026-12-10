@@ -311,6 +311,38 @@ impl Patch {
             process_chain: crate::process::TrackProcessChain::default(),
         }
     }
+
+    /// Clear all per-step parameter locks across this patch's instrument,
+    /// effect, MIDI-FX, sequencer, and rack slots while preserving devices,
+    /// presets, default values, key locks, and routing.
+    pub fn clear_step_plocks(&mut self) {
+        let clear_slot = |slot: &mut EffectSlotSnapshot| {
+            slot.plocks.clear();
+            slot.plock_param_ids.clear();
+        };
+        clear_slot(&mut self.instrument_slot);
+        for slot in &mut self.effect_slots {
+            clear_slot(slot);
+        }
+        for slot in &mut self.midi_fx_slots {
+            clear_slot(slot);
+        }
+        for slot in &mut self.sequencer_slots {
+            slot.clear_all_plocks();
+        }
+        if let Some(rack) = &mut self.rack_track {
+            for rack_macro in &mut rack.macros {
+                rack_macro.plocks.fill(None);
+            }
+            for slot in &mut rack.slots {
+                slot.param_plocks = RackSlotParamPlocks::default();
+                clear_slot(&mut slot.instrument_slot);
+                for fx in &mut slot.effect_slots {
+                    clear_slot(fx);
+                }
+            }
+        }
+    }
 }
 
 /// The stored (split) form of a pool pattern: sequence data plus the refs

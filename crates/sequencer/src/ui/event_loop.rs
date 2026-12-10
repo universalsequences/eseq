@@ -1126,6 +1126,8 @@ pub(crate) fn run_event_loop(
                     let key = normalize_command_shortcuts(raw_key);
                     if key.kind == crossterm::event::KeyEventKind::Press
                         && key.code == crossterm::event::KeyCode::Esc
+                        && editor.minibuffer_prompt().is_none()
+                        && editor.prompt_text().is_none()
                     {
                         // Placement can be armed while the toolbar owns focus.
                         // Escape must cancel it before ordinary selection handling.

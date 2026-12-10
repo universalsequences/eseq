@@ -703,20 +703,13 @@
 
 ;; A label field the host has not published yet reads "": show its default.
 (def label-or (text default) (if (= text "") default text))
-(def launch-quantize () (label-or transport.launch-quantize "1/16"))
+(def launch-quantize () (label-or transport.launch-quantize "1 bar"))
 
 (def seq-set-scene-launch-quantize (value)
   (set! transport.launch-quantize value))
 
 (def seq-set-record-quantize (value)
   (set! transport.record-quantize value))
-
-;; The titlebar's one grid picker: launch and record quantization together.
-;; Both start at 1/16; the rec button's right-click menu still sets record
-;; quantization alone.
-(def seq-set-transport-quantize (value)
-  (seq-set-scene-launch-quantize value)
-  (seq-set-record-quantize value))
 
 (def seq-switch-pattern (idx)
   (host-command "switch-pattern" (dict :idx idx :quantize (launch-quantize))))
@@ -1099,16 +1092,17 @@
 ;; ── Transport layout ──
 
 ;; The Take | Pattern toggle beside Record (unified-transport spec 5):
-;; where armed tracks' notes record. Either way a recording captures the
-;; launches made during it into the arrangement.
+;; "take" records takes, audio, and scene/clip launches into the arrangement;
+;; "pattern" overdubs armed tracks into the playing pattern without recording
+;; into the arrangement.
 (def record-into-takes? () (= transport.record-target "take"))
 
 (def toggle-record-target! ()
   (set! transport.record-target (if (record-into-takes?) "pattern" "take"))
   ;; The icon alone does not say what it means: name the choice.
   (toast (if (record-into-takes?)
-           "Record into takes: armed tracks record new takes in the arrangement"
-           "Record into patterns: armed tracks overdub the playing pattern")))
+           "Record into arrangement: takes, audio, and scene/clip launches"
+           "Record into patterns: overdub playing patterns (no arrangement recording)")))
 
 ;; Pattern: a row of steps over a second (a loop of steps). Take: staggered
 ;; lane bars (clips on an arrangement timeline).
@@ -1447,7 +1441,7 @@
           :badge-color :transport-led-bg
           :border-color :transparent
           :chevron-color :clock-fg
-          :value (label-or transport.record-quantize "1/16")
+          :value (label-or transport.record-quantize "off")
           :options record-quantize-options
           :on-change seq-set-record-quantize
           :width 6 :height 1.0 :font-size 9))
@@ -2403,7 +2397,7 @@
     (each record-quantize-options |q|
       (menu-item (str "Record quantize " q)
         :key (str "record-quantize-" q)
-        :checked (= q (label-or transport.record-quantize "1/16"))
+        :checked (= q (label-or transport.record-quantize "off"))
         :on-select (lambda (event)
           (set! record-quantize-menu.open false)
           (seq-set-record-quantize q))))))
@@ -2529,7 +2523,7 @@
       :chevron-color :fg-muted
       :value (launch-quantize)
       :options launch-quantize-options
-      :on-change seq-set-transport-quantize
+      :on-change seq-set-scene-launch-quantize
       :width 6.6 :height 1.0 :font-size 9)))
 
 (def rail-metronome-toggle ()

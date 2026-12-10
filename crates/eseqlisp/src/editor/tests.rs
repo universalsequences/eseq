@@ -8667,6 +8667,122 @@ fn focused_number_picker_escape_cancels_edit_and_runs_global_escape_binding() {
 }
 
 #[test]
+fn focused_number_picker_second_enter_keeps_focus_without_reentering_edit_mode() {
+    let init = r#"
+        (def enter-count (state 0))
+        (def change-count (state 0))
+        (def current-value (state 12))
+        (def handle-global-enter ()
+          (do
+            (set! enter-count (+ enter-count 1))
+            true))
+        (bind-key "RET" "handle-global-enter")
+    "#;
+    let runtime = Runtime::with_init_source(init);
+    let mut editor = Editor::new(
+        runtime,
+        EditorConfig {
+            init_source: Some(init.to_string()),
+            ..EditorConfig::default()
+        },
+    );
+    editor.set_layout_viewport(30, 8);
+    editor.refresh_runtime_side_effects();
+    let tree = editor
+        .runtime_mut()
+        .eval_str(
+            r#"
+                (number-picker
+                  :key "focused-enter-picker"
+                  :value current-value
+                  :min 0
+                  :max 99
+                  :decimals 0
+                  :width 8
+                  :height 1.4
+                  :on-change (lambda (v)
+                    (do
+                      (set! current-value v)
+                      (set! change-count (+ change-count 1)))))
+                "#,
+        )
+        .expect("build number picker")
+        .expect("number picker should produce a widget tree");
+    editor
+        .active_buffer_mut()
+        .set_widget_tree(Some(tree.clone()), None);
+    editor.runtime_mut().set_widget_tree(tree);
+    editor.active_buffer_mut().view_mode = super::ViewMode::UiOnly;
+    editor.set_layout_viewport(30, 8);
+    let _ = editor.widget_layout().expect("number picker layout");
+    assert!(editor.focus_widget_by_stable_key("focused-enter-picker", Some("number-picker")));
+    let picker_id = editor.focused_widget_id().expect("number picker focus");
+
+    editor.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+    editor.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    assert!(
+        crate::widget_render::number_picker::number_picker_edit_state(picker_id).editing,
+        "typing digits should enter edit mode"
+    );
+
+    // First Enter commits and hides the cursor while keeping focus.
+    editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        !crate::widget_render::number_picker::number_picker_edit_state(picker_id).editing,
+        "first Enter should exit edit mode"
+    );
+    assert_eq!(
+        editor.focused_widget_id(),
+        Some(picker_id),
+        "first Enter should keep focus on the number picker"
+    );
+    assert_eq!(
+        editor.runtime_mut().eval_str("current-value").unwrap(),
+        Some(Value::Number(42.0))
+    );
+    assert_eq!(
+        editor.runtime_mut().eval_str("change-count").unwrap(),
+        Some(Value::Number(1.0))
+    );
+    assert_eq!(
+        editor.runtime_mut().eval_str("enter-count").unwrap(),
+        Some(Value::Number(0.0))
+    );
+
+    // Second Enter must keep focus, stay out of edit mode, and not fall through.
+    editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        !crate::widget_render::number_picker::number_picker_edit_state(picker_id).editing,
+        "second Enter must not re-enter text/number input mode"
+    );
+    assert_eq!(
+        editor.focused_widget_id(),
+        Some(picker_id),
+        "second Enter should keep focus on the number picker"
+    );
+    assert_eq!(
+        editor.runtime_mut().eval_str("change-count").unwrap(),
+        Some(Value::Number(1.0)),
+        "second Enter must not re-fire :on-change"
+    );
+    assert_eq!(
+        editor.runtime_mut().eval_str("enter-count").unwrap(),
+        Some(Value::Number(0.0)),
+        "second Enter must not fall through to global RET bindings"
+    );
+
+    // Also verify editable ViewMode::Both: second Enter must not insert a newline into the buffer.
+    editor.active_buffer_mut().view_mode = super::ViewMode::Both;
+    editor.active_buffer_mut().set_text("hello");
+    editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(editor.active_buffer().text(), "hello");
+    assert_eq!(editor.focused_widget_id(), Some(picker_id));
+    assert!(
+        !crate::widget_render::number_picker::number_picker_edit_state(picker_id).editing
+    );
+}
+
+#[test]
 fn click_outside_focused_number_picker_blurs_it() {
     let runtime = Runtime::new();
     let mut editor = Editor::new(runtime, EditorConfig::default());
@@ -19846,4 +19962,188 @@ fn ui_zoom_natives_and_stepping_clamp_without_float_drift() {
     assert!((super::step_ui_zoom_factor(super::MAX_UI_ZOOM, 1) - super::MAX_UI_ZOOM).abs() < 1e-6);
     assert!((super::step_ui_zoom_factor(super::MIN_UI_ZOOM, -1) - super::MIN_UI_ZOOM).abs() < 1e-6);
 }
+
+#[test]
+fn stale_queued_inactive_subtree_does_not_clobber_newer_active_subtree() {
+    let mut runtime = Runtime::new();
+    runtime.register_reactive("APP", vec![], true);
+    let mut editor = Editor::new(runtime, EditorConfig::default());
+    editor.open_scratch_buffer("*panel*", "");
+    editor.runtime_mut().set_hidden_effect_buffer_names(std::collections::HashSet::new());
+    editor
+        .runtime_mut()
+        .eval_str(
+            r#"(set! APP.outer 0)
+               (set! APP.inner 0)
+               (effect-buffer "*panel*"
+                 (subtree :key "outer"
+                   (let ((o APP.outer))
+                     (v-stack :width :fill :height :fill
+                       (subtree :key "inner"
+                         (let ((i APP.inner))
+                           (label (if (= o 1) "stamp" (str "default-" i)) :key "mode-label")))))))"#,
+        )
+        .expect("install nested subtrees");
+    editor.refresh_runtime_side_effects();
+    editor.runtime_mut().run_reactive_cycle();
+    editor.refresh_runtime_side_effects();
+
+    // Mutate inner while *panel* is inactive -> queues an older inner subtree
+    // ("default-1") in pending_buffer_widget_trees.
+    editor.runtime_mut().eval_str("(set! APP.inner 1)").unwrap();
+    editor.runtime_mut().run_reactive_cycle();
+
+    // Activate *panel* before the editor flushes pending_buffer_widget_trees,
+    // then mutate outer and run a reactive cycle -> newer outer ("stamp") runs
+    // while *panel* is active.
+    assert!(editor.switch_active_tile_to_buffer_named("*panel*"));
+    editor.runtime_mut().eval_str("(set! APP.outer 1)").unwrap();
+    editor.runtime_mut().run_reactive_cycle();
+
+    // Flushing editor side effects must NOT replay the older "default-1" inner
+    // subtree over the newer "stamp" outer subtree.
+    editor.refresh_runtime_side_effects();
+
+    fn find_label_text(node: &Value, key: &str) -> Option<String> {
+        let Value::Map(map) = node else { return None };
+        if map.get("key").is_some_and(|v| *v.borrow() == Value::String(key.into())) {
+            return match map.get("text").map(|v| v.borrow().clone()) {
+                Some(Value::String(s)) => Some(s),
+                _ => None,
+            };
+        }
+        if let Some(Value::List(children)) = map.get("children").map(|v| v.borrow().clone()) {
+            for child in children {
+                if let Some(found) = find_label_text(&child.borrow(), key) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    let panel_tree = editor
+        .buffers
+        .iter()
+        .find(|b| b.name == "*panel*")
+        .and_then(|b| b.widget_tree.as_ref())
+        .expect("*panel* widget tree");
+    assert_eq!(
+        find_label_text(panel_tree, "mode-label").as_deref(),
+        Some("stamp"),
+        "older queued inactive inner subtree must not clobber newer active outer subtree"
+    );
+}
+
+#[test]
+fn double_click_on_unkeyed_child_survives_subtree_rerender_on_first_click() {
+    let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+    editor.set_layout_viewport(40, 10);
+    editor
+        .runtime
+        .eval_str(
+            r#"
+            (def selected (state false))
+            (def dbl-count (state 0))
+            (def row-dbl-count (state 0))
+            (effect
+              (v-stack
+                (subtree :key "slot-sub"
+                  (box :key "clip-slot-name"
+                    :width 16 :height 2
+                    :background-color (if selected :blue :gray)
+                    :on-click (lambda (e) (set! selected true))
+                    :on-double-click (lambda (e) (set! dbl-count (+ dbl-count 1)))
+                    (h-stack :width :fill :height :fill
+                      (label "Vocal Loop" :width :fill :height :fill))))
+                (box :key "row-with-buttons"
+                  :width 16 :height 2
+                  :on-double-click (lambda (e) (set! row-dbl-count (+ row-dbl-count 1)))
+                  (h-stack :width :fill :height :fill
+                    (box :key "btn-a" :width 2 :height 2 :on-click (lambda (e) nil) (label "A"))
+                    (box :key "btn-b" :width 2 :height 2 :on-click (lambda (e) nil) (label "B"))))))
+            "#,
+        )
+        .unwrap();
+    editor.set_layout_viewport(40, 10);
+    editor.update_tile_rects(40, 10);
+    let _ = crate::frame::build_tiled_render_frame_borderless(&mut editor, 40, 10);
+
+    // First click on the unkeyed label inside the keyed :on-double-click box.
+    editor.handle_tiled_mouse_precise(
+        mouse_event(MouseEventKind::Down(MouseButton::Left), 4, 1),
+        4.5,
+        1.0,
+        0,
+    );
+    editor.handle_tiled_mouse_precise(
+        mouse_event(MouseEventKind::Up(MouseButton::Left), 4, 1),
+        4.5,
+        1.0,
+        0,
+    );
+    assert!(
+        eval_bool(&mut editor, "selected"),
+        "first click selects the slot"
+    );
+
+    // Rebuild the frame between clicks (mirrors the live event loop): the
+    // subtree re-renders and assigns a fresh widget_id to the unkeyed label.
+    editor.runtime_mut().run_reactive_cycle();
+    editor.refresh_runtime_side_effects();
+    let _ = crate::frame::build_tiled_render_frame_borderless(&mut editor, 40, 10);
+
+    // Second click at the same point must still invoke :on-double-click.
+    editor.handle_tiled_mouse_precise(
+        mouse_event(MouseEventKind::Down(MouseButton::Left), 4, 1),
+        4.5,
+        1.0,
+        0,
+    );
+    editor.handle_tiled_mouse_precise(
+        mouse_event(MouseEventKind::Up(MouseButton::Left), 4, 1),
+        4.5,
+        1.0,
+        0,
+    );
+    assert_eq!(
+        numeric_state(&mut editor, "dbl-count"),
+        1.0,
+        "double-click on unkeyed child must survive first-click subtree re-render"
+    );
+
+    // Clicking two distinct sibling buttons within 1.5 cells slop must NOT
+    // falsely trigger the enclosing row's :on-double-click.
+    editor.handle_tiled_mouse_precise(
+        mouse_event(MouseEventKind::Down(MouseButton::Left), 1, 3),
+        1.5,
+        3.0,
+        0,
+    );
+    editor.handle_tiled_mouse_precise(
+        mouse_event(MouseEventKind::Up(MouseButton::Left), 1, 3),
+        1.5,
+        3.0,
+        0,
+    );
+    editor.handle_tiled_mouse_precise(
+        mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 3),
+        2.5,
+        3.0,
+        0,
+    );
+    editor.handle_tiled_mouse_precise(
+        mouse_event(MouseEventKind::Up(MouseButton::Left), 2, 3),
+        2.5,
+        3.0,
+        0,
+    );
+    assert_eq!(
+        numeric_state(&mut editor, "row-dbl-count"),
+        0.0,
+        "clicking two distinct interactive buttons must not trigger ancestor double-click"
+    );
+}
+
+
 

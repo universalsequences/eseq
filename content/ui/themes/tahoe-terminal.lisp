@@ -285,7 +285,7 @@
       :dropdown-bg       '(0.123 0.266 0.318)
       :dropdown-fg       '(0.92 0.94 0.99)
       :dropdown-ring     '(0.150 0.640 0.580)
-      :dropdown-chevron  '(0.07 0.08 0.08)
+      :dropdown-chevron  '(0.717 0.717 0.717 1.0)
       :dropdown-badge-bg '(0.150 0.640 0.580)
       :dropdown-menu-bg  '(0.079 0.184 0.223)
       :dropdown-menu-border '(0.266 0.467 0.541)
@@ -367,6 +367,7 @@
       :patcher-back-button-text '(0.513 0.681 0.742)
       :patcher-back-button-hover-text '(0.950 0.987 1.000)
       :patcher-macro-node-text        '(0.783 0.488 1.0 1.0)
+      :sampler-grid                   '(0.151 0.23 0.265 1.0)
       )))
 
 (tahoe-terminal-theme)

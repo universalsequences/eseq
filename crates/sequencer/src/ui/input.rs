@@ -843,7 +843,6 @@ struct SoftStepParamEditSpec {
     value: f32,
     min: f32,
     max: f32,
-    decimals: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -918,10 +917,6 @@ fn soft_step_param_edit_spec(
             value: state.pattern.step_data[target.track].get(target.step, *param),
             min: param.min(),
             max: param.max(),
-            decimals: match *param {
-                StepParam::Transpose | StepParam::Retrig | StepParam::RetrigRate => 0,
-                _ => 2,
-            },
         }),
         SoftStepParamEditKind::ProcessLane {
             instance_id,
@@ -938,7 +933,6 @@ fn soft_step_param_edit_spec(
                 value: lane.value,
                 min: lane.min,
                 max: lane.max,
-                decimals: lane.decimals,
             })
         }
     }
@@ -1122,6 +1116,10 @@ pub(crate) fn handle_metal_soft_step_param_key(
         return false;
     }
 
+    if editor.minibuffer_prompt().is_some() || editor.prompt_text().is_some() {
+        return false;
+    }
+
     if focused_widget_owns_typing(editor) {
         return false;
     }
@@ -1201,7 +1199,6 @@ pub(crate) fn handle_metal_soft_step_param_key(
         spec.value as f64,
         spec.min as f64,
         spec.max as f64,
-        u32::from(spec.decimals),
     );
 
     match outcome {
@@ -2322,9 +2319,10 @@ fn live_note_off(
             );
             // Recording engaged mid-playback: stamp the recording
             // kind from the Take | Pattern toggle (unified-transport
-            // spec 5) — song playback promotes into a recording pass
-            // that captures launches, and armed notes go into a take
-            // or overdub the looping live pattern.
+            // spec 5) — Take promotes into arrangement capture so
+            // notes record as takes (and launches record into the
+            // arrangement); Pattern stamps loop overdub into the
+            // looping live pattern.
             if !note.targets.is_empty() {
                 app.stamp_recording_kind_for_note();
             }
@@ -5807,7 +5805,6 @@ mod live_keyboard_tests {
                     1.0,
                     0.0,
                     1.0,
-                    2,
                 )
                 .is_some(),
                 "fixture should arm number-picker edit state with {key:?}"
@@ -5986,6 +5983,46 @@ mod live_keyboard_tests {
             state.pattern.step_data[0].get(4, StepParam::Transpose),
             -12.0,
             "Esc should leave the step value unchanged"
+        );
+
+        // When a command-palette prompt is open (e.g. sidebar Rename opened
+        // while *sequencer* remains the active tile), soft step editing must
+        // not steal digits, hyphens, dots, or Enter from the prompt.
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(palette-prompt "Rename" :placeholder "felucca afx" :submit-label "Rename"
+                     :on-submit (lambda (text) (set! readout-log (str "submitted:" text))))"#,
+            )
+            .expect("open rename palette");
+        editor.refresh_runtime_side_effects();
+        assert!(editor.palette_is_open());
+
+        for key in [
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ] {
+            assert!(
+                !handle_metal_soft_step_param_key(
+                    &mut editor,
+                    &key,
+                    &mut app,
+                    &current_track,
+                    &selected_steps,
+                    &mut edit,
+                ),
+                "soft step param edit must not intercept {key:?} while a palette prompt is open"
+            );
+            editor.handle_key(key);
+        }
+        assert!(!edit.is_active());
+        assert!(!editor.palette_is_open());
+        assert_eq!(
+            editor.runtime_mut().eval_str("readout-log").unwrap(),
+            Some(Value::String("submitted:2-.".to_string())),
+            "digits, hyphens, dots, and Enter should reach and submit the rename prompt"
         );
     }
 }

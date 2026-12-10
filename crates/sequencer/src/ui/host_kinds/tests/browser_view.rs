@@ -624,7 +624,7 @@ fn bench_instrument_tab_search_typing() {
 }
 
 #[test]
-fn sample_preview_shows_sample_tags_below_waveform() {
+fn sample_preview_shows_sample_tags_above_waveform() {
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -715,7 +715,7 @@ fn sample_preview_shows_sample_tags_below_waveform() {
     collect_tag_buttons(untagged_box, &mut untagged_buttons);
     assert!(untagged_buttons.is_empty());
 
-    // 2. Tagged sample renders its chips below the waveform/info line with identical height.
+    // 2. Tagged sample renders its chips above the waveform and info line with identical height.
     h.eval("(eseq.browser/sync-sample-preview \"/tmp/tagged-kick.wav\")");
     h.sync();
     h.show_all();
@@ -728,8 +728,8 @@ fn sample_preview_shows_sample_tags_below_waveform() {
         tags_box.rect.height
     );
     assert!(
-        tags_box.rect.row >= info_line.rect.row + info_line.rect.height - 1e-3,
-        "sample-preview-tags ({:?}) must sit below waveform/info line ({:?})",
+        tags_box.rect.row + tags_box.rect.height <= info_line.rect.row + 1e-3,
+        "sample-preview-tags ({:?}) must sit above the waveform/info line ({:?})",
         tags_box.rect,
         info_line.rect
     );

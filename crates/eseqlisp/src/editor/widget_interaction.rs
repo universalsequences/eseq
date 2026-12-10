@@ -177,6 +177,66 @@ fn double_click_dispatch_node(layout: &LayoutNode, hit_node: &LayoutNode) -> Opt
         .cloned()
 }
 
+/// Whether `node` owns its own pointer/focus interaction rather than being a
+/// passive visual child (such as a `label` or spacer `box`) inside an enclosing
+/// `:on-double-click` target.
+fn node_stops_double_click_identity(node: &LayoutNode) -> bool {
+    node.focusable
+        || node.props.contains_key("on-click")
+        || node.props.contains_key("on-mouse-down")
+        || node.props.contains_key("on-drag")
+        || node.props.contains_key("on-change")
+        || node.props.contains_key("on-action")
+        || node.props.contains_key("on-activate")
+        || matches!(
+            node.widget_type.as_str(),
+            "button"
+                | "slider"
+                | "hslider"
+                | "vslider"
+                | "knob"
+                | "timeline"
+                | "tree"
+                | "patcher"
+                | "matrix"
+                | "waveform"
+                | "scale-editor"
+                | "curve-editor"
+                | "eq8-editor"
+                | "automation-lane"
+                | "dropdown"
+                | "text-input"
+                | "number-picker"
+                | "toggle"
+                | "checkbox"
+                | "clip-overview"
+                | "preview"
+        )
+}
+
+/// Nearest ancestor (including `hit_node`) carrying `:on-double-click`, without
+/// crossing an intervening interactive control. Passive children (e.g. an
+/// unkeyed `label` inside a keyed `:on-double-click` `box`) inherit their
+/// handler's identity so a subtree re-render triggered by the first click does
+/// not break double-click detection when unkeyed children receive fresh IDs.
+/// `(widget_id, stable_widget_id)` of the nearest `:on-double-click`
+/// ancestor of `hit_node` (inclusive), the identity a double click matches on.
+fn double_click_identity(layout: &LayoutNode, hit_node: &LayoutNode) -> Option<(u64, Option<u64>)> {
+    let mut path = Vec::new();
+    if !path_to_widget_id(layout, hit_node.widget_id, &mut path) {
+        return None;
+    }
+    for node in path.into_iter().rev() {
+        if node.props.contains_key("on-double-click") {
+            return Some((node.widget_id, node.stable_widget_id));
+        }
+        if node_stops_double_click_identity(node) {
+            return None;
+        }
+    }
+    None
+}
+
 fn path_to_widget_id<'a>(
     node: &'a LayoutNode,
     target_id: u64,
@@ -1450,7 +1510,7 @@ impl Editor {
         let Some(node) = self.widget_node_at_local(local_col, local_row) else {
             return false;
         };
-        if !self.is_double_click_candidate(node.widget_id, precise_col, precise_row) {
+        if !self.is_double_click_candidate(&node, precise_col, precise_row) {
             return false;
         }
         let scrolled_col = local_col + self.widget_layout_scroll_left();
@@ -1496,7 +1556,7 @@ impl Editor {
 
     fn is_double_click_candidate(
         &self,
-        widget_id: u64,
+        node: &LayoutNode,
         precise_col: f32,
         precise_row: f32,
     ) -> bool {
@@ -1512,7 +1572,21 @@ impl Editor {
         let elapsed = click.at.elapsed();
         let delta_col = (click.precise_col - precise_col).abs();
         let delta_row = (click.precise_row - precise_row).abs();
-        let same_widget = click.widget_id == widget_id;
+        let direct_match = click.widget_id == node.widget_id
+            || (click.stable_widget_id.is_some()
+                && click.stable_widget_id == node.stable_widget_id);
+        let identity_match = !direct_match
+            && self
+                .runtime
+                .current_layout
+                .as_deref()
+                .and_then(|layout| double_click_identity(layout, node))
+                .is_some_and(|(widget_id, stable_widget_id)| {
+                    click.identity_widget_id == Some(widget_id)
+                        || (click.identity_stable_widget_id.is_some()
+                            && click.identity_stable_widget_id == stable_widget_id)
+                });
+        let same_widget = direct_match || identity_match;
         let within_window = elapsed <= DOUBLE_CLICK_WINDOW;
         let within_slop = delta_col <= DOUBLE_CLICK_SLOP && delta_row <= DOUBLE_CLICK_SLOP;
         let candidate = same_widget && within_window && within_slop;
@@ -1544,14 +1618,22 @@ impl Editor {
             self.active_leaf_mut().last_widget_click = None;
             return;
         };
-        let click = self
-            .widget_node_at_local(local_col, local_row)
-            .map(|node| WidgetClick {
+        let click = self.widget_node_at_local(local_col, local_row).map(|node| {
+            let identity = self
+                .runtime
+                .current_layout
+                .as_deref()
+                .and_then(|layout| double_click_identity(layout, &node));
+            WidgetClick {
                 widget_id: node.widget_id,
+                stable_widget_id: node.stable_widget_id,
+                identity_widget_id: identity.map(|(id, _)| id),
+                identity_stable_widget_id: identity.and_then(|(_, stable)| stable),
                 precise_col,
                 precise_row,
                 at: std::time::Instant::now(),
-            });
+            }
+        });
         self.active_leaf_mut().last_widget_click = click;
     }
 

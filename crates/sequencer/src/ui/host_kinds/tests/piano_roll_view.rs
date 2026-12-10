@@ -124,21 +124,29 @@ fn the_view_scrolls_zooms_and_fits_its_notes() {
                        \"lane-scroll\" view.lane-scroll \"lane-height\" view.lane-height))",
     );
     // Nothing to fit: C4 centred over the visible lanes. The 11.5-row pane
-    // less the 2-row header, the 1-row footer and the 3-row automation lane
-    // leaves 5.5 rows: 11 half-row lanes, so lane 48.5 centres at scroll 43.
+    // less the 2.9-row header (ruler + stretch gutter), the 1-row footer and
+    // the 3-row automation lane leaves 4.6 rows: 9.2 half-row lanes, so lane
+    // 48.5 centres at scroll 43.9.
     h.eval_pr("(eseq.piano-roll/piano-roll-request-fit-for-track 0)");
-    assert_eq!(field(&mut h, "lane-scroll"), number(43.0));
+    let assert_scroll = |h: &mut Harness, expected: f64| {
+        let Value::Number(scroll) = field(h, "lane-scroll") else {
+            panic!("lane-scroll is a number");
+        };
+        assert!((scroll - expected).abs() < 1e-9, "lane-scroll {scroll}, expected {expected}");
+    };
+    assert_scroll(&mut h, 43.9);
     let action = |h: &mut Harness, event: &str| {
         h.eval_pr(&format!(
             "(eseq.piano-roll/piano-roll-action (dict {event}))"
         ));
     };
-    // A lane scroll stops at the last lanes that fill the grid.
+    // A lane scroll stops at the last lanes that fill the grid: 97 lanes
+    // less the 9.2 visible.
     action(
         &mut h,
         ":type :scroll-view :lane-scroll 1000 :delta-lanes 0",
     );
-    assert_eq!(field(&mut h, "lane-scroll"), number(86.0));
+    assert_scroll(&mut h, 87.8);
     // A created or resized note's length is the next new note's.
     action(&mut h, ":type :finish-create-item :start 20 :end 22.5");
     h.show_all();
@@ -163,7 +171,7 @@ fn the_view_scrolls_zooms_and_fits_its_notes() {
     h.eval_pr("(set! view.lane-height 0.5) (eseq.piano-roll/piano-roll-request-fit)");
     assert_eq!(field(&mut h, "start"), number(1.0));
     assert_eq!(field(&mut h, "duration"), number(16.0));
-    assert_eq!(field(&mut h, "lane-scroll"), number(35.0));
+    assert_scroll(&mut h, 35.9);
     assert_eq!(h.eval_pr("view.fit"), Value::Nil, "applied");
 }
 
@@ -215,10 +223,12 @@ fn a_fit_for_another_track_waits_for_its_notes() {
     h.shared.current_track.store(1, Ordering::Relaxed);
     h.sync();
     assert_eq!(h.eval_pr("view.fit"), Value::Nil, "applied");
-    assert_eq!(
-        h.eval_pr("(list view.start view.duration view.lane-scroll)"),
-        h.eval_pr("(list 11 4 43)")
-    );
+    assert_eq!(h.eval_pr("(list view.start view.duration)"), h.eval_pr("(list 11 4)"));
+    let Value::Number(scroll) = h.eval_pr("view.lane-scroll") else {
+        panic!("lane-scroll is a number");
+    };
+    // Same visible-lane arithmetic as `the_view_scrolls_zooms_and_fits_its_notes`.
+    assert!((scroll - 43.9).abs() < 1e-9, "lane-scroll {scroll}");
 }
 
 /// The lane shows a step param's values at the active steps, or a device

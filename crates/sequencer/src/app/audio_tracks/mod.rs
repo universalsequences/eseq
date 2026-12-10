@@ -2170,6 +2170,65 @@ impl App {
         self.consolidate_audio_span(track, start_beat, end_beat)
     }
 
+    /// Dry-resample a single arrangement [`AudioRegion`] (baking warp/warp
+    /// markers, reverse, transpose, fades, channel mode, polarity, loop, and
+    /// gain) into a stored WAV file and return its resolved filesystem path
+    /// and display title.
+    pub fn audio_region_dry_resample_to_path(
+        &mut self,
+        region_id: ClipId,
+    ) -> Result<(PathBuf, String), String> {
+        let bpm = self.bpm() as f64;
+        let spb = 60.0 / bpm.max(1.0);
+        let host_rate = self.graph.sample_rate.max(1);
+        let (region, meta) = {
+            let arrangement = self.require_arrangement()?;
+            let (_track, region) = arrangement
+                .find_audio_region(region_id)
+                .ok_or_else(|| format!("Audio region {} not found", region_id.0))?;
+            let meta = arrangement.region_source(region)?.clone();
+            (region.clone(), meta)
+        };
+        let onsets = self.audio_source_onsets(&meta.file);
+        let pcm = self
+            .audio_tracks
+            .pcm
+            .get(&meta.file)
+            .cloned()
+            .ok_or_else(|| format!("Audio '{}' is offline; cannot resample", meta.name))?;
+        let playing = playback_region(&region, &pcm, onsets, spb, host_rate as f32);
+        let playback = AudioTrackPlayback {
+            regions: vec![playing],
+            lock_params: Vec::new(),
+            generation: 0,
+        };
+        let stereo = playback.render_offline(region.start_beat, region.end_beat, bpm, host_rate);
+        if stereo.len() < 2 {
+            return Err("Audio region rendered empty audio".to_string());
+        }
+        let base_label = region
+            .name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| meta.name.clone());
+        let new_name = if base_label.ends_with(" [dry]") {
+            base_label
+        } else {
+            format!("{base_label} [dry]")
+        };
+        let parent_path = self.audio_tracks.store_dir().join(&meta.file);
+        let parent_str = parent_path.display().to_string();
+        let source_ref = self.store_clip_pcm(
+            stereo,
+            host_rate,
+            &new_name,
+            &[],
+            Some(crate::sample_db::RESAMPLE_METHOD),
+            Some(&parent_str),
+        )?;
+        Ok((crate::app::audio_clips::clip_source_path(&source_ref), new_name))
+    }
+
     /// Start an asynchronous background consolidation of `[start_beat, end_beat)`
     /// on `track`. Poll [`App::poll_audio_consolidates`] on the UI tick to commit.
     pub fn start_audio_consolidate_span(

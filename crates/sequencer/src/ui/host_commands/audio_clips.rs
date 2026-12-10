@@ -41,7 +41,7 @@ use eseqlisp::{Editor, HostEvent, NativeContext, Runtime};
 use sequencer::app::{self, audio_clips::ClipLaunchOptions};
 use sequencer::instruments::warp_map::{normalize_markers, WarpMarker};
 use sequencer::quantized_launch::LaunchQuantize;
-use sequencer::sequencer::{AudioClip, AudioClipId, EdgeMode, FadeDirection, SequencerState, SliceWarpMode, WarpMode};
+use sequencer::sequencer::{AudioClip, AudioClipId, ClipId, EdgeMode, FadeDirection, SequencerState, SliceWarpMode, WarpMode};
 
 use super::{map_number, map_string, map_usize};
 use crate::LoopCtx;
@@ -82,6 +82,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "audio-clip-stamp-to-track",
     "audio-clip-audition-range",
     "audio-clip-bake",
+    "audio-clip-to-sampler",
     "group-resample-into-clip",
 ];
 
@@ -551,6 +552,73 @@ fn apply(
 /// Dry-resample a dragged session audio clip or arrangement audio region (with
 /// warp markers, stretch, edits, pitch, and gain baked in) and load the
 /// resulting WAV into the requested sampler target.
+fn handle_audio_clip_to_sampler(
+    map: &Map,
+    app: &mut app::App,
+    editor: &mut Editor,
+    ctx: &mut LoopCtx<'_>,
+) {
+    let target = map_string(map, "target").unwrap_or_else(|| "load-track".to_string());
+    if !matches!(
+        target.as_str(),
+        "load-track" | "add-track" | "add-rack-slot" | "replace-rack-slot"
+    ) {
+        editor.handle_host_event(HostEvent::Status(format!(
+            "Unsupported sampler drop target: {target}"
+        )));
+        return;
+    }
+
+    let rendered = if let Some(region_id) = map_number(map, "region-id").filter(|id| id.is_finite() && *id >= 0.0) {
+        app.audio_region_dry_resample_to_path(ClipId(region_id as u64))
+    } else if let (Some(source_track), Some(clip_id)) = (
+        map_usize(map, "source-track"),
+        map_number(map, "clip-id").filter(|id| id.is_finite() && *id >= 1.0),
+    ) {
+        app.audio_clip_dry_resample_to_path(source_track, AudioClipId(clip_id as u64))
+    } else {
+        Err("Missing audio clip or region source".to_string())
+    };
+
+    let (path, _title) = match rendered {
+        Ok(res) => res,
+        Err(err) => {
+            editor.handle_host_event(HostEvent::Status(format!(
+                "Could not dry-resample audio clip: {err}"
+            )));
+            return;
+        }
+    };
+
+    let _ = crate::edit_sessions::refresh_sample_browser_buffer(editor);
+
+    let mut forwarded = HashMap::new();
+    forwarded.insert("path".to_string(), cell(Value::String(path.display().to_string())));
+    forwarded.insert("preserve-browser-context".to_string(), cell(Value::Bool(false)));
+    for key in [
+        "track",
+        "slot",
+        "group-id",
+        "pad-note",
+        "preserve-track-selection",
+        "bank-id",
+        "all-banks",
+    ] {
+        if let Some(value) = map.get(key) {
+            forwarded.insert(key.to_string(), cell(value.borrow().clone()));
+        }
+    }
+    let forwarded = Value::Map(forwarded);
+
+    match target.as_str() {
+        "load-track" => super::samples::handle("load-sample-into-track", forwarded, app, editor, ctx),
+        "add-track" => super::tracks::handle("add-track-sample", forwarded, app, editor, ctx),
+        "add-rack-slot" => super::rack::handle("add-rack-sample-slot", forwarded, app, editor, ctx),
+        "replace-rack-slot" => super::rack::handle("replace-rack-slot-sample", forwarded, app, editor, ctx),
+        _ => {}
+    }
+}
+
 pub(super) fn handle(name: &str, payload: Value, app: &mut app::App, editor: &mut Editor, ctx: &mut LoopCtx<'_>) {
     let Value::Map(map) = &payload else {
         return;
@@ -559,6 +627,10 @@ pub(super) fn handle(name: &str, payload: Value, app: &mut app::App, editor: &mu
         if let Some(source) = map_string(map, "source") {
             app.audio_clip_preload(&source);
         }
+        return;
+    }
+    if name == "audio-clip-to-sampler" {
+        handle_audio_clip_to_sampler(map, app, editor, ctx);
         return;
     }
     if name == "audio-clip-stamp-to-track" {
@@ -622,6 +694,36 @@ pub(super) fn handle(name: &str, payload: Value, app: &mut app::App, editor: &mu
                         "eseq.audio-clip/audio-clip-waveform",
                         Some("waveform"),
                     );
+                }
+            }
+            if matches!(
+                name,
+                "audio-clip-select"
+                    | "audio-clip-duplicate"
+                    | "audio-clip-paste"
+                    | "audio-clip-move"
+                    | "audio-clip-delete"
+            ) {
+                let mut guard = ctx.shared.active_delete_target.lock().unwrap();
+                let next = app.audio_clip_selection().and_then(|(track_id, clip_id)| {
+                    let idx = app.track_registry.index_of(track_id)?;
+                    Some(crate::ActiveDeleteTarget::TrackPattern {
+                        track: idx,
+                        pattern_id: sequencer::sequencer::PatternId(clip_id.0),
+                    })
+                });
+                let should_write = match (&*guard, &next) {
+                    (_, Some(_)) => true,
+                    (Some(crate::ActiveDeleteTarget::TrackPattern { track: t, .. }), None) => {
+                        app.is_audio_track(*t)
+                    }
+                    _ => false,
+                };
+                if should_write && *guard != next {
+                    *guard = next;
+                    ctx.shared
+                        .active_delete_target_version
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             if name == "audio-clip-copy" {

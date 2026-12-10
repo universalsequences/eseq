@@ -5,8 +5,10 @@ use eseqlisp::vm::Value;
 use eseqlisp::Runtime;
 
 use sequencer::app::focus::EditFocus;
+use sequencer::quantize::{quantize_step_time, QuantizeGrid};
 use sequencer::sequencer::{
-    NoteId, PatternId, SequencerState, StepParam, TakeId, TrackPatternData, MAX_STEPS, NUM_PARAMS,
+    NoteId, PatternId, SequencerState, StepParam, TakeId, Timebase, TrackPatternData, MAX_STEPS,
+    NUM_PARAMS,
 };
 
 pub(crate) const PIANO_ROLL_ID_STRIDE: usize = 16;
@@ -212,6 +214,45 @@ impl PianoRollLanes {
             PianoRollFocusSpec::Take(_) => self.take_shape().map(|(_, total)| total).unwrap_or(16),
         };
         steps.max(1)
+    }
+
+    /// The focus source's step timebase (the live track's, the pinned pool
+    /// pattern's, or the take's first chunk).
+    pub(crate) fn timebase(&self) -> Timebase {
+        match self.focus {
+            PianoRollFocusSpec::Live => self.state.pattern.track_params[self.track].get_timebase(),
+            PianoRollFocusSpec::Pool(pattern) => self
+                .state
+                .with_pool_pattern(self.track, pattern, |data| data.track_params.timebase)
+                .unwrap_or(Timebase::Sixteenth),
+            PianoRollFocusSpec::Take(_) => self
+                .take_shape()
+                .and_then(|(chunks, _)| chunks.first().copied())
+                .and_then(|chunk| {
+                    self.state
+                        .with_pool_pattern(self.track, chunk, |data| data.track_params.timebase)
+                })
+                .unwrap_or(Timebase::Sixteenth),
+        }
+    }
+
+    /// Beats per step of the focus source. A take resolves its timebase
+    /// against its first chunk's length, not the whole take: `Polyrhythm`
+    /// divides one bar by the pattern's step count.
+    pub(crate) fn step_beats(&self) -> f64 {
+        let pattern_steps = match self.focus {
+            PianoRollFocusSpec::Take(_) => self
+                .take_shape()
+                .and_then(|(chunks, _)| chunks.first().copied())
+                .and_then(|chunk| {
+                    self.state
+                        .with_pool_pattern(self.track, chunk, |data| data.track_params.num_steps)
+                })
+                .unwrap_or(MAX_STEPS)
+                .clamp(1, MAX_STEPS),
+            PianoRollFocusSpec::Live | PianoRollFocusSpec::Pool(_) => self.num_steps(),
+        };
+        self.timebase().step_beats(pattern_steps)
     }
 
     /// Upper bound of addressable steps: `MAX_STEPS` for pattern targets, the
@@ -692,6 +733,7 @@ struct PianoRollMoveItem {
 pub(crate) enum PianoRollDragKind {
     Move,
     Resize,
+    Stretch,
 }
 
 pub(crate) struct PianoRollMoveState {
@@ -869,6 +911,8 @@ pub(crate) fn piano_roll_action_mutates_pattern(action: &Value) -> bool {
                 | "nudge-selection"
                 | "move-items-absolute"
                 | "resize-item-absolute"
+                | "stretch-items"
+                | "quantize-items"
                 | "paste-items"
                 | "finish-create-item"
         )
@@ -891,8 +935,10 @@ pub(crate) fn piano_roll_gesture_command(action: &Value) -> Option<PianoRollGest
     match value_as_keyword_or_string(map.get("type"))?.as_str() {
         "move-items-absolute" => Some(PianoRollGestureCommand::Update(PianoRollDragKind::Move)),
         "resize-item-absolute" => Some(PianoRollGestureCommand::Update(PianoRollDragKind::Resize)),
+        "stretch-items" => Some(PianoRollGestureCommand::Update(PianoRollDragKind::Stretch)),
         "finish-move-items" => Some(PianoRollGestureCommand::Finish(PianoRollDragKind::Move)),
         "finish-resize-items" => Some(PianoRollGestureCommand::Finish(PianoRollDragKind::Resize)),
+        "finish-stretch-items" => Some(PianoRollGestureCommand::Finish(PianoRollDragKind::Stretch)),
         _ => None,
     }
 }
@@ -916,6 +962,50 @@ pub(crate) fn piano_roll_gesture_touched_steps(
         .filter_map(|id| lanes.item_parts(*id).map(|(step, _)| step))
         .collect::<Vec<_>>();
     if action_type == "resize-item-absolute" {
+        steps.sort_unstable();
+        steps.dedup();
+        return Ok(steps);
+    }
+    if action_type == "stretch-items" {
+        let anchor = value_as_number(map.get("anchor")).unwrap_or(0.0);
+        let scale = value_as_number(map.get("scale")).unwrap_or(1.0).max(0.01);
+        let mut sorted_ids = ids;
+        sorted_ids.sort_unstable();
+        let (originals, last_positions) = {
+            let guard = move_state.lock().unwrap();
+            if let Some(existing) = guard.as_ref().filter(|existing| {
+                existing.kind == PianoRollDragKind::Stretch && existing.ids == sorted_ids
+            }) {
+                (existing.originals.clone(), existing.last_positions.clone())
+            } else {
+                let originals = sorted_ids
+                    .iter()
+                    .filter_map(|id| {
+                        let (step, voice_idx) = lanes.item_parts(*id)?;
+                        let note = lanes.note_entries(step).get(voice_idx).cloned()?;
+                        Some(PianoRollMoveItem {
+                            id: *id,
+                            step,
+                            transpose: note.transpose,
+                            duration: note.duration,
+                            delay: note.delay,
+                            note_id: note.id,
+                            variant: lanes.step_param(step, StepParam::Variant),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                (originals.clone(), originals)
+            }
+        };
+        steps.extend(originals.iter().map(|item| item.step));
+        steps.extend(last_positions.iter().map(|item| item.step));
+        let num_steps = lanes.num_steps();
+        for item in originals {
+            let orig_start = item.step as f64 + item.delay as f64;
+            let next_start = anchor + (orig_start - anchor) * scale;
+            let (next_step, _) = piano_roll_time_to_step_delay(next_start, num_steps);
+            steps.push(next_step);
+        }
         steps.sort_unstable();
         steps.dedup();
         return Ok(steps);
@@ -1011,18 +1101,22 @@ pub(crate) fn piano_roll_history_plan(
         ),
         "nudge-selection" => {
             let num_steps = lanes.num_steps();
-            let delta_time = value_as_number(map.get("delta-time"))
-                .unwrap_or(0.0)
-                .round() as isize;
-            let source_steps = parse_piano_roll_ids(map.get("ids"))
-                .into_iter()
-                .filter_map(|id| lanes.item_parts(id))
-                .map(|(step, _)| step)
-                .collect::<Vec<_>>();
-            let mut affected_steps = source_steps.clone();
-            affected_steps.extend(source_steps.into_iter().map(|step| {
-                (step as isize + delta_time).clamp(0, (num_steps - 1) as isize) as usize
-            }));
+            let delta_time = value_as_number(map.get("delta-time")).unwrap_or(0.0);
+            let mut affected_steps = Vec::new();
+            for id in parse_piano_roll_ids(map.get("ids")) {
+                let Some((step, voice_idx)) = lanes.item_parts(id) else {
+                    continue;
+                };
+                affected_steps.push(step);
+                let delay = lanes
+                    .note_entries(step)
+                    .get(voice_idx)
+                    .map(|note| note.delay as f64)
+                    .unwrap_or(0.0);
+                let (dest_step, _) =
+                    piano_roll_time_to_step_delay(step as f64 + delay + delta_time, num_steps);
+                affected_steps.push(dest_step);
+            }
             ("Nudge piano-roll notes", affected_steps)
         }
         "paste-items" => {
@@ -1036,6 +1130,35 @@ pub(crate) fn piano_roll_history_plan(
                 })
                 .collect();
             ("Paste piano-roll notes", affected_steps)
+        }
+        "quantize-items" => {
+            let num_steps = lanes.num_steps();
+            let (grid, amount) = parse_quantize_params(&map)?;
+            let ids = resolve_quantize_ids(lanes, num_steps, &map).0;
+            let step_beats = lanes.step_beats();
+            let wrap = !matches!(lanes.focus(), PianoRollFocusSpec::Take(_));
+            let mut affected_steps = Vec::new();
+            for id in ids {
+                let Some((step, voice_idx)) = lanes.item_parts(id) else {
+                    continue;
+                };
+                affected_steps.push(step);
+                let delay = lanes
+                    .note_entries(step)
+                    .get(voice_idx)
+                    .map(|note| note.delay as f64)
+                    .unwrap_or(0.0);
+                let (dest_step, _) = quantize_step_time(
+                    step as f64 + delay,
+                    num_steps,
+                    step_beats,
+                    grid,
+                    amount,
+                    wrap,
+                );
+                affected_steps.push(dest_step);
+            }
+            ("Quantize piano-roll notes", affected_steps)
         }
         _ => return Ok(None),
     };
@@ -1260,9 +1383,7 @@ pub(crate) fn apply_piano_roll_action_with_clipboard(
         "nudge-selection" => {
             *move_state.lock().unwrap() = None;
             let ids = parse_piano_roll_ids(action.get("ids"));
-            let delta_time = value_as_number(action.get("delta-time"))
-                .unwrap_or(0.0)
-                .round() as isize;
+            let delta_time = value_as_number(action.get("delta-time")).unwrap_or(0.0);
             let delta_lane = value_as_number(action.get("delta-lane"))
                 .unwrap_or(0.0)
                 .round() as isize;
@@ -1312,6 +1433,37 @@ pub(crate) fn apply_piano_roll_action_with_clipboard(
                 Ok("resize ignored".to_string())
             }
         }
+        "stretch-items" => {
+            let ids = parse_piano_roll_ids(action.get("ids"));
+            let anchor = value_as_number(action.get("anchor")).unwrap_or(0.0);
+            let scale = value_as_number(action.get("scale")).unwrap_or(1.0).max(0.01);
+            let next_ids =
+                stretch_piano_roll_items(lanes, num_steps, &ids, anchor, scale, move_state);
+            let mut selected = selection.lock().unwrap();
+            selected.clear();
+            selected.extend(next_ids);
+            Ok(format!("stretched {} note(s)", ids.len()))
+        }
+        "quantize-items" => {
+            *move_state.lock().unwrap() = None;
+            let (grid, amount) = parse_quantize_params(&action)?;
+            let (ids, had_selection) = resolve_quantize_ids(lanes, num_steps, &action);
+            if ids.is_empty() {
+                return Ok("no notes to quantize".to_string());
+            }
+            let (moved_count, next_ids) =
+                quantize_piano_roll_items(lanes, num_steps, &ids, grid, amount);
+            if had_selection {
+                let mut selected = selection.lock().unwrap();
+                selected.clear();
+                selected.extend(next_ids);
+            }
+            if moved_count == 0 {
+                Ok(format!("notes already quantized to {}", grid.label()))
+            } else {
+                Ok(sequencer::quantize::quantize_summary(moved_count, grid, amount))
+            }
+        }
         "set-cursor" => Ok("piano roll cursor".to_string()),
         "scroll-view" | "zoom-view" | "set-tool" => Ok("piano roll view".to_string()),
         other => Ok(format!("ignored piano roll action {other}")),
@@ -1330,7 +1482,7 @@ fn move_piano_roll_items_by_delta(
     lanes: &PianoRollLanes,
     num_steps: usize,
     ids: &[u64],
-    delta_time: isize,
+    delta_time: f64,
     delta_lane: isize,
 ) -> Vec<u64> {
     let originals = ids
@@ -1378,25 +1530,150 @@ fn move_piano_roll_items_by_delta(
 
     let mut next_ids = Vec::with_capacity(originals.len());
     for &(_, step, _, transpose, duration, delay, note_id, variant) in &originals {
-        let next_step = (step as isize + delta_time).clamp(0, (num_steps - 1) as isize) as usize;
+        let (next_step, next_delay) =
+            piano_roll_time_to_step_delay(step as f64 + delay as f64 + delta_time, num_steps);
         let lane = piano_roll_transpose_to_lane(transpose) as isize + delta_lane;
         let next_transpose = piano_roll_lane_to_transpose(lane.max(0) as usize);
         let mut notes = lanes.note_entries(next_step);
         notes.push(PianoRollNote {
             transpose: next_transpose,
             duration,
-            delay,
+            delay: next_delay,
             id: note_id,
         });
         lanes.set_note_entries(next_step, &notes);
         carry_pad_variant(lanes, next_step, variant);
         if let Some(next_voice_idx) =
-            piano_roll_find_note_index(lanes, next_step, next_transpose, duration, delay)
+            piano_roll_find_note_index(lanes, next_step, next_transpose, duration, next_delay)
         {
             next_ids.push(piano_roll_item_id(next_step, next_voice_idx));
         }
     }
     next_ids
+}
+
+fn parse_quantize_params(map: &HashMap<String, Value>) -> Result<(QuantizeGrid, f64), String> {
+    let grid = match value_as_keyword_or_string(map.get("grid")) {
+        Some(label) => QuantizeGrid::from_label(&label)
+            .ok_or_else(|| format!("unknown quantize grid '{label}'"))?,
+        None => QuantizeGrid::DEFAULT,
+    };
+    let amount = value_as_number(map.get("amount"))
+        .filter(|value| value.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    Ok((grid, amount))
+}
+
+fn resolve_quantize_ids(
+    lanes: &PianoRollLanes,
+    num_steps: usize,
+    map: &HashMap<String, Value>,
+) -> (Vec<u64>, bool) {
+    let ids = parse_piano_roll_ids(map.get("ids"));
+    if !ids.is_empty() {
+        return (ids, true);
+    }
+    let mut all = Vec::new();
+    for (step, notes) in lanes.note_entries_batch(num_steps).into_iter().enumerate() {
+        for voice_idx in 0..notes.len() {
+            all.push(piano_roll_item_id(step, voice_idx));
+        }
+    }
+    (all, false)
+}
+
+fn quantize_piano_roll_items(
+    lanes: &PianoRollLanes,
+    num_steps: usize,
+    ids: &[u64],
+    grid: QuantizeGrid,
+    amount: f64,
+) -> (usize, Vec<u64>) {
+    let step_beats = lanes.step_beats();
+    let wrap = !matches!(lanes.focus(), PianoRollFocusSpec::Take(_));
+    let originals = ids
+        .iter()
+        .filter_map(|&id| {
+            let (step, voice_idx) = lanes.item_parts(id)?;
+            let notes = lanes.note_entries(step);
+            let note = notes.get(voice_idx)?;
+            let (dest_step, dest_delay) = quantize_step_time(
+                step as f64 + note.delay as f64,
+                num_steps,
+                step_beats,
+                grid,
+                amount,
+                wrap,
+            );
+            Some((
+                id,
+                step,
+                voice_idx,
+                note.transpose,
+                note.duration,
+                note.delay,
+                note.id,
+                lanes.step_param(step, StepParam::Variant),
+                dest_step,
+                dest_delay,
+            ))
+        })
+        .collect::<Vec<_>>();
+
+    let moved_count = originals
+        .iter()
+        .filter(|&&(_, step, _, _, _, delay, _, _, dest_step, dest_delay)| {
+            dest_step != step || (dest_delay - delay).abs() > 1.0e-5
+        })
+        .count();
+    if moved_count == 0 {
+        return (0, originals.iter().map(|&(id, ..)| id).collect());
+    }
+
+    let mut removals_by_step: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &(_, step, voice_idx, ..) in &originals {
+        removals_by_step.entry(step).or_default().push(voice_idx);
+    }
+    for (step, mut voice_indices) in removals_by_step {
+        voice_indices.sort_unstable();
+        voice_indices.dedup();
+        let notes = lanes
+            .note_entries(step)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, note)| {
+                if voice_indices.binary_search(&idx).is_ok() {
+                    None
+                } else {
+                    Some(note)
+                }
+            })
+            .collect::<Vec<_>>();
+        lanes.set_note_entries(step, &notes);
+        if notes.is_empty() {
+            lanes.set_step_param(step, StepParam::Variant, 0.0);
+        }
+    }
+
+    let mut next_ids = Vec::with_capacity(originals.len());
+    for &(_, _, _, transpose, duration, _, note_id, variant, next_step, next_delay) in &originals {
+        let mut notes = lanes.note_entries(next_step);
+        notes.push(PianoRollNote {
+            transpose,
+            duration,
+            delay: next_delay,
+            id: note_id,
+        });
+        lanes.set_note_entries(next_step, &notes);
+        carry_pad_variant(lanes, next_step, variant);
+        if let Some(next_voice_idx) =
+            piano_roll_find_note_index(lanes, next_step, transpose, duration, next_delay)
+        {
+            next_ids.push(piano_roll_item_id(next_step, next_voice_idx));
+        }
+    }
+    (moved_count, next_ids)
 }
 
 fn resize_piano_roll_items_absolute(
@@ -1639,6 +1916,127 @@ fn move_piano_roll_items_absolute(
         .collect()
 }
 
+fn stretch_piano_roll_items(
+    lanes: &PianoRollLanes,
+    num_steps: usize,
+    ids: &[u64],
+    anchor: f64,
+    scale: f64,
+    move_state: &Arc<Mutex<Option<PianoRollMoveState>>>,
+) -> Vec<u64> {
+    let mut sorted_ids = ids.to_vec();
+    sorted_ids.sort_unstable();
+
+    let mut guard = move_state.lock().unwrap();
+    let needs_new_state = guard
+        .as_ref()
+        .map(|state| state.kind != PianoRollDragKind::Stretch || state.ids != sorted_ids)
+        .unwrap_or(true);
+
+    if needs_new_state {
+        let originals = ids
+            .iter()
+            .filter_map(|&id| {
+                let (step, voice_idx) = lanes.item_parts(id)?;
+                let notes = lanes.note_entries(step);
+                let note = notes.get(voice_idx)?;
+                Some(PianoRollMoveItem {
+                    id,
+                    step,
+                    transpose: note.transpose,
+                    duration: note.duration,
+                    delay: note.delay,
+                    note_id: note.id,
+                    variant: lanes.step_param(step, StepParam::Variant),
+                })
+            })
+            .collect::<Vec<_>>();
+        if originals.is_empty() {
+            return Vec::new();
+        }
+        *guard = Some(PianoRollMoveState {
+            kind: PianoRollDragKind::Stretch,
+            ids: sorted_ids,
+            anchor_id: 0,
+            anchor_start: anchor as f32,
+            anchor_lane: 0,
+            last_positions: originals.clone(),
+            originals,
+        });
+    }
+
+    let Some(stretch_state) = guard.as_mut() else {
+        return Vec::new();
+    };
+
+    for item in &stretch_state.last_positions {
+        let mut notes = lanes.note_entries(item.step);
+        // Match by id first: a same-pitch, same-offset unselected note earlier
+        // in the step must not be taken for the stretched one.
+        let by_id = notes
+            .iter()
+            .position(|note| item.note_id != 0 && note.id == item.note_id);
+        if let Some(pos) = by_id.or_else(|| {
+            notes.iter().position(|note| {
+                (note.transpose - item.transpose).abs() < f32::EPSILON
+                    && (note.delay - item.delay).abs() < f32::EPSILON
+            })
+        }) {
+            notes.remove(pos);
+            lanes.set_note_entries(item.step, &notes);
+            if notes.is_empty() {
+                lanes.set_step_param(item.step, StepParam::Variant, 0.0);
+            }
+        }
+    }
+
+    let mut next_positions = Vec::with_capacity(stretch_state.originals.len());
+    for item in &stretch_state.originals {
+        let orig_start = item.step as f64 + item.delay as f64;
+        let next_start = anchor + (orig_start - anchor) * scale;
+        let next_duration = piano_roll_sanitize_duration((item.duration as f64 * scale) as f32);
+        let (next_step, next_delay) = piano_roll_time_to_step_delay(next_start, num_steps);
+        let mut notes = lanes.note_entries(next_step);
+        notes.push(PianoRollNote {
+            transpose: item.transpose,
+            duration: next_duration,
+            delay: next_delay,
+            id: item.note_id,
+        });
+        lanes.set_note_entries(next_step, &notes);
+        carry_pad_variant(lanes, next_step, item.variant);
+        let next_voice_idx = lanes
+            .note_entries(next_step)
+            .iter()
+            .position(|note| item.note_id != 0 && note.id == item.note_id)
+            .or_else(|| {
+                piano_roll_find_note_index(
+                    lanes,
+                    next_step,
+                    item.transpose,
+                    next_duration,
+                    next_delay,
+                )
+            })
+            .unwrap_or(0);
+        next_positions.push(PianoRollMoveItem {
+            id: piano_roll_item_id(next_step, next_voice_idx),
+            step: next_step,
+            transpose: item.transpose,
+            duration: next_duration,
+            delay: next_delay,
+            note_id: item.note_id,
+            variant: item.variant,
+        });
+    }
+    stretch_state.last_positions = next_positions;
+    stretch_state
+        .last_positions
+        .iter()
+        .map(|item| item.id)
+        .collect()
+}
+
 
 #[cfg(test)]
 mod resize_tests {
@@ -1706,5 +2104,94 @@ mod resize_tests {
                 assert_eq!(other[0].delay, 0.25);
             }
         }
+    }
+
+    #[test]
+    fn nudge_selection_supports_fractional_grid_deltas() {
+        let state = Arc::new(SequencerState::new(1, vec![]));
+        let lanes = PianoRollLanes::live(&state, 0);
+        let selection = Arc::new(Mutex::new(HashSet::new()));
+        let move_state = Arc::new(Mutex::new(None));
+        lanes.set_note_entries(2, &[PianoRollNote {
+            transpose: 0.0, duration: 1.0, delay: 0.75, id: 0,
+        }]);
+        let id = piano_roll_item_id(2, 0);
+
+        // Nudge right by +0.5 crosses from step 2 delay 0.75 -> step 3 delay 0.25.
+        let right = map_value([
+            ("type", Value::Keyword("nudge-selection".to_string())),
+            ("ids", list_value(vec![Value::Number(id as f64)])),
+            ("delta-time", Value::Number(0.5)),
+            ("delta-lane", Value::Number(0.0)),
+        ]);
+        let clipboard = new_piano_roll_clipboard();
+        let plan = piano_roll_history_plan(&lanes, &right, &clipboard)
+            .expect("plan")
+            .expect("some plan");
+        assert!(plan.steps.contains(&2) && plan.steps.contains(&3));
+        apply_piano_roll_action(&lanes, &selection, &move_state, &right).expect("nudge right");
+        assert!(lanes.note_entries(2).is_empty());
+        let moved = lanes.note_entries(3);
+        assert_eq!(moved.len(), 1);
+        assert!((moved[0].delay - 0.25).abs() < 1e-6);
+
+        // Nudge left by -0.25 lands squarely on step 3 delay 0.0.
+        let next_id = *selection.lock().unwrap().iter().next().expect("selected");
+        let left = map_value([
+            ("type", Value::Keyword("nudge-selection".to_string())),
+            ("ids", list_value(vec![Value::Number(next_id as f64)])),
+            ("delta-time", Value::Number(-0.25)),
+            ("delta-lane", Value::Number(0.0)),
+        ]);
+        apply_piano_roll_action(&lanes, &selection, &move_state, &left).expect("nudge left");
+        let landed = lanes.note_entries(3);
+        assert_eq!(landed.len(), 1);
+        assert!((landed[0].delay - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stretch_items_scales_timing_and_duration_from_anchor_and_preserves_originals() {
+        let state = Arc::new(SequencerState::new(1, vec![]));
+        let lanes = PianoRollLanes::live(&state, 0);
+        let selection = Arc::new(Mutex::new(HashSet::new()));
+        let move_state = Arc::new(Mutex::new(None));
+        lanes.set_note_entries(2, &[PianoRollNote {
+            transpose: 0.0, duration: 1.0, delay: 0.0, id: 101,
+        }]);
+        lanes.set_note_entries(4, &[PianoRollNote {
+            transpose: 4.0, duration: 1.0, delay: 0.0, id: 102,
+        }]);
+        let ids = vec![
+            Value::Number(piano_roll_item_id(2, 0) as f64),
+            Value::Number(piano_roll_item_id(4, 0) as f64),
+        ];
+
+        // Stretch 2x from anchor=2.0 -> note 1 stays at 2.0 (dur 2.0), note 2 moves to 6.0 (dur 2.0).
+        let stretch_2x = map_value([
+            ("type", Value::Keyword("stretch-items".to_string())),
+            ("ids", list_value(ids.clone())),
+            ("anchor", Value::Number(2.0)),
+            ("scale", Value::Number(2.0)),
+        ]);
+        let touched = piano_roll_gesture_touched_steps(&lanes, &move_state, &stretch_2x)
+            .expect("touched steps");
+        assert!(touched.contains(&2) && touched.contains(&4) && touched.contains(&6));
+        apply_piano_roll_action(&lanes, &selection, &move_state, &stretch_2x).expect("stretch 2x");
+        assert_eq!(lanes.note_entries(2)[0].duration, 2.0);
+        assert!(lanes.note_entries(4).is_empty());
+        assert_eq!(lanes.note_entries(6)[0].duration, 2.0);
+        assert_eq!(selection.lock().unwrap().len(), 2);
+
+        // Shrink back to 1.0 within the same gesture -> restores exact originals (step 2 & 4, dur 1.0).
+        let stretch_1x = map_value([
+            ("type", Value::Keyword("stretch-items".to_string())),
+            ("ids", list_value(ids)),
+            ("anchor", Value::Number(2.0)),
+            ("scale", Value::Number(1.0)),
+        ]);
+        apply_piano_roll_action(&lanes, &selection, &move_state, &stretch_1x).expect("stretch 1x");
+        assert_eq!(lanes.note_entries(2)[0].duration, 1.0);
+        assert_eq!(lanes.note_entries(4)[0].duration, 1.0);
+        assert!(lanes.note_entries(6).is_empty());
     }
 }

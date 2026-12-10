@@ -143,6 +143,7 @@ fn sample_origin_label(origin: &str) -> &str {
     match origin {
         sequencer::sample_db::REGION_METHOD => "Regions",
         "made/freeze" => "Freezes",
+        "made/slice" => "Slices",
         "made/resample" => "Resamples",
         "unsourced/record" => "No record",
         _ if origin.starts_with(sequencer::sample_db::SAMPLE_FILTER_PREFIX) => "Original",
@@ -545,6 +546,9 @@ struct SampleBrowserData {
     origins: Vec<TagFacet>,
     /// Packs, named by their `pack/<name>` origin filter.
     packs: Vec<TagFacet>,
+    /// Counts for the Samples browser Type categories (`Sample`, `Slices`,
+    /// `Resamples`); saved sampler regions count as slices.
+    categories: sequencer::sample_db::SampleCategoryCounts,
     items: Vec<SampleTreeNode>,
     /// Chip labels for the origins whose name is a wire id (a selected
     /// `source/…` or `capture/…` filter): the source's or capture's title.
@@ -553,6 +557,23 @@ struct SampleBrowserData {
 
 impl SampleBrowserData {
     fn to_value(&self, palette: &[[f32; 3]]) -> Value {
+        let categories = vec![
+            map_value([
+                ("name", Value::String("library".into())),
+                ("label", Value::String("Sample".into())),
+                ("count", Value::Number(self.categories.library as f64)),
+            ]),
+            map_value([
+                ("name", Value::String(format!("{}{}", sequencer::sample_db::MADE_FILTER_PREFIX, sequencer::sample_db::SLICE_METHOD))),
+                ("label", Value::String("Slices".into())),
+                ("count", Value::Number(self.categories.slices as f64)),
+            ]),
+            map_value([
+                ("name", Value::String(format!("{}{}", sequencer::sample_db::MADE_FILTER_PREFIX, sequencer::sample_db::RESAMPLE_METHOD))),
+                ("label", Value::String("Resamples".into())),
+                ("count", Value::Number(self.categories.resamples as f64)),
+            ]),
+        ];
         map_value([
             ("tags", tag_facets_to_value(&self.tags)),
             ("origins", list_value(self.origins.iter().map(|origin| map_value([
@@ -575,6 +596,7 @@ impl SampleBrowserData {
                 ("count", Value::Number(pack.count as f64)),
                 ("selected", Value::Bool(pack.selected)),
             ])))),
+            ("categories", list_value(categories)),
             (
                 "items",
                 sample_tree_nodes_to_value_with_colors(&self.items, palette, |path| {
@@ -661,7 +683,8 @@ fn query_sample_browser(
             TagFacet { name, count: pack.samples.len(), selected }
         })
         .collect();
-    Ok(SampleBrowserData { tags, origins, packs, items, origin_labels })
+    let categories = db.category_counts()?;
+    Ok(SampleBrowserData { tags, origins, packs, categories, items, origin_labels })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -718,6 +741,43 @@ struct SampleBrowserWork {
     generation: u64,
     request: SampleBrowserRequest,
     ready_at: Instant,
+}
+
+/// Sample packs as a folder tree (one folder per pack, with its member samples
+/// as waveform leaves carrying collection color swatches), filtered by `query`.
+pub(crate) fn build_sample_pack_tree_value(db: &SampleDb, query: &str) -> rusqlite::Result<Value> {
+    let query_lower = query.trim().to_lowercase();
+    let palette = current_track_palette_rgb();
+    let packs = db.packs()?;
+    let mut folders = Vec::with_capacity(packs.len());
+    for pack in packs {
+        let origin = format!("{}{}", sequencer::sample_db::PACK_FILTER_PREFIX, pack.name);
+        let rows = db.query_browser_rows_sorted(
+            &[],
+            &[origin.as_str()],
+            None,
+            SAMPLE_BROWSER_MAX_RESULTS,
+            SampleSort::NameAscending,
+        )?;
+        let mut children = browser_rows_to_flat_nodes(rows, SampleSort::NameAscending);
+        if !query_lower.is_empty() && !pack.name.to_lowercase().contains(&query_lower) {
+            children.retain(|node| node.label_lower.contains(&query_lower));
+            if children.is_empty() {
+                continue;
+            }
+        }
+        let child_values = sample_tree_nodes_to_value_with_colors(&children, &palette, |path| {
+            super::collections::color_of(&format!("sample:{path}"))
+        });
+        folders.push(map_value([
+            ("kind", Value::String("pack".into())),
+            ("label", Value::String(pack.name.clone())),
+            ("folder", Value::String(pack.name)),
+            ("icon", Value::Keyword("folder".into())),
+            ("children", child_values),
+        ]));
+    }
+    Ok(list_value(folders))
 }
 
 pub(crate) fn register_sample_browser_native(
@@ -975,6 +1035,7 @@ fn empty_sample_browser_value() -> Value {
         ("tags", Value::List(vec![])),
         ("origins", Value::List(vec![])),
         ("packs", Value::List(vec![])),
+        ("categories", Value::List(vec![])),
         ("items", Value::List(vec![])),
         ("loading", Value::Bool(true)),
     ])
@@ -3813,6 +3874,7 @@ mod tests {
             if request.query == "old-error" { return Err("obsolete failure".to_string()); }
             Ok(SampleBrowserData {
                 tags: vec![], origins: vec![], packs: vec![],
+                categories: Default::default(),
                 items: sample_rows_to_tree_nodes(vec![sample("hash", Some(&request.query), &[])], false),
                 origin_labels: HashMap::new(),
             })
@@ -3837,7 +3899,7 @@ mod tests {
     fn debounced_sample_browser_reports_current_error_and_recovers() {
         let mut browser = DebouncedSampleBrowser::with_query(Duration::ZERO, move |request| {
             if request.query == "bad" { return Err("query failed".to_string()); }
-            Ok(SampleBrowserData { tags: vec![], origins: vec![], packs: vec![], items: vec![], origin_labels: HashMap::new() })
+            Ok(SampleBrowserData { tags: vec![], origins: vec![], packs: vec![], categories: Default::default(), items: vec![], origin_labels: HashMap::new() })
         });
         browser.query("bad", &[]).unwrap();
         assert_eq!(settle_sample_browser(&mut browser), Err("query failed".to_string()));
@@ -3853,7 +3915,7 @@ mod tests {
         let mut browser = DebouncedSampleBrowser::with_query(Duration::ZERO, move |request| {
             started_tx.send(request.query.clone()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            Ok(SampleBrowserData { tags: vec![], origins: vec![], packs: vec![], items: vec![], origin_labels: HashMap::new() })
+            Ok(SampleBrowserData { tags: vec![], origins: vec![], packs: vec![], categories: Default::default(), items: vec![], origin_labels: HashMap::new() })
         });
         browser.query("kick", &[]).unwrap();
         assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), "kick");
@@ -3924,6 +3986,7 @@ mod tests {
                 tags: vec![],
                 origins: vec![],
                 packs: vec![],
+                categories: Default::default(),
                 items: vec![],
                 origin_labels: HashMap::new(),
             })

@@ -8,7 +8,8 @@ use super::{
     CellBuffer, EventOutput, GpuPrimitive,
     GpuProportionalTextPrimitive, GpuQuadPrimitive,
     GpuRectPrimitive, MouseEventOutcome, WidgetDefinition, WidgetEvent, WidgetInstance,
-    WidgetKeyEvent, WidgetViewport, ndc_bounds, resolve_named_color, styled_cell,
+    WidgetKeyEvent, WidgetViewport, ndc_bounds, resolve_named_color, stroke::ShadedMesh,
+    styled_cell,
     time_view::{TimeRuler, TimeViewport},
 };
 use crate::layout::{Constraints, LayoutNode, MeasureCtx, Rect, Size, f64_to_f32, get_prop_num};
@@ -19,6 +20,10 @@ mod fades;
 mod loop_brace;
 
 const ALIGNMENT_HELPER_BACKWARD_SNAP_PROXIMITY: f64 = 0.25;
+const CURSOR_BLINK_PERIOD_SECS: f32 = 1.2;
+/// The cursor pulses for this many whole periods after it last moved, then
+/// rests on its base color so an idle timeline stops requesting frames.
+const CURSOR_BLINK_PERIODS: f32 = 8.0;
 
 pub struct TimelineWidget;
 
@@ -269,9 +274,18 @@ struct TimelineView {
     /// `:grid-subdivide N` (1..8): N times the readable grid at every zoom
     /// (`TimeViewport::grid_subdivide`).
     grid_subdivide: f64,
+    /// `:snap-subdivide N` (1..8): subdivides the drawn grid step by N for
+    /// move and resize snapping without adding extra drawn gridlines (cursor
+    /// clicks and double-click note insertion still snap to the visible drawn
+    /// grid).
+    snap_subdivide: f64,
     content_length: Option<f64>,
     content_length_min: f64,
     content_length_max: f64,
+    /// `:selection-stretch true`: uses `:header-bottom-gutter` as an Ableton-style
+    /// selection span row showing a cyan span bar and two draggable pentagon
+    /// stretch markers whenever multiple items are selected.
+    selection_stretch: bool,
     /// Dragging the loop band's BODY slides the loop window (clip-edit-target
     /// spec 5.1: band-body drag = slide window; today ≡ phase shift). Off by
     /// default; the piano roll opts in.
@@ -297,6 +311,10 @@ struct TimelineView {
     /// on its ruler lane and the vertical line on a separate content lane.
     cursor_marker_visible: bool,
     cursor_line_visible: bool,
+    /// `:cursor-blink true`: smoothly pulses the cursor between its base color
+    /// and white over `CURSOR_BLINK_PERIOD_SECS` (never disappearing, resetting
+    /// phase to the base color whenever the cursor moves).
+    cursor_blink: bool,
     cursor_marker_scale: f32,
     cursor_marker_width_scale: f32,
     cursor_marker_height_scale: f32,
@@ -365,10 +383,10 @@ struct TimelineView {
     /// `:move-snap-mode :mouse-delta` (`mouse_delta_move_start`).
     move_mouse_delta: bool,
     resize_alignment_helper: bool,
-    /// `:resize-snap-mode :duration` — end-edge resizes always snap the note's
-    /// duration to whole multiples of the active grid step unless Cmd/Ctrl is
-    /// held for free resizing.
-    resize_snap_duration: bool,
+    /// `:resize-snap-mode :endpoint` — end-edge resizes quantize the note's
+    /// END POINT to the active snap gridlines (never `start + k * grid`),
+    /// avoiding instant snaps on click/jitter and respecting Cmd/Ctrl bypass.
+    resize_snap_endpoint: bool,
     /// `:resize-direction-lock true` — an end-edge resize's first movement
     /// fixes its meaning for the whole gesture (`direction_locked_resize_end`).
     resize_direction_lock: bool,
@@ -405,11 +423,22 @@ enum SelectionRectStyle {
     Region,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SelectionStretchSpan {
+    bar_start: f64,
+    bar_end: f64,
+    left_marker: f64,
+    right_marker: f64,
+}
+
 #[derive(Clone)]
 enum HitRegion {
     Header,
     ContentLengthEnd,
     LoopBrace(loop_brace::BracePart),
+    StretchMarker {
+        edge: HoverEdge,
+    },
     Sidebar {
         lane: usize,
     },
@@ -446,6 +475,12 @@ thread_local! {
     static TIMELINE_PLACEMENT: RefCell<Option<(u64, f64)>> = const { RefCell::new(None) };
     static TIMELINE_HOVER_EDGE: RefCell<Option<(u64, Value, HoverEdge)>> =
         const { RefCell::new(None) };
+    static TIMELINE_HOVER_STRETCH: RefCell<Option<(u64, HoverEdge)>> =
+        const { RefCell::new(None) };
+    /// `(cursor_time_bits, phase_origin_seconds)` per widget id so moving the
+    /// cursor immediately restarts the blink cycle in the visible state.
+    static TIMELINE_CURSOR_BLINK: RefCell<HashMap<u64, (u64, f32)>> =
+        RefCell::new(HashMap::new());
     /// The item with fades under the pointer (its handles show) and the
     /// handle under it, if any.
     static TIMELINE_HOVER_FADE: RefCell<Option<(u64, Value, Option<fades::FadeHandle>)>> =
@@ -493,6 +528,77 @@ fn timeline_hover_edge_for(widget_id: u64, item_id: &Value) -> Option<HoverEdge>
                 (*hover_widget_id == widget_id && hover_item_id == item_id).then_some(*edge)
             })
     })
+}
+
+fn set_timeline_hover_stretch(widget_id: u64, hover: Option<HoverEdge>) {
+    TIMELINE_HOVER_STRETCH.with(|state| {
+        let mut state = state.borrow_mut();
+        let next = hover.map(|edge| (widget_id, edge));
+        if *state != next {
+            *state = next;
+            super::bump_widget_state_generation();
+        }
+    });
+}
+
+fn timeline_hover_stretch_for(widget_id: u64, edge: HoverEdge) -> bool {
+    TIMELINE_HOVER_STRETCH.with(|state| {
+        state
+            .borrow()
+            .is_some_and(|(hover_widget_id, hover_edge)| hover_widget_id == widget_id && hover_edge == edge)
+    })
+}
+
+/// Whether `widget_id`'s cursor at `cursor_time` is still inside its blink
+/// window. A new or moved cursor starts its window here, so a timeline that
+/// never paints (culled, hidden) still stops requesting frames.
+fn cursor_blink_active(widget_id: u64, cursor_time: f64) -> bool {
+    let now = crate::widget_render::sdf_widget::current_sdf_time_seconds();
+    let time_bits = (cursor_time + 0.0).to_bits();
+    TIMELINE_CURSOR_BLINK.with(|state| {
+        let mut state = state.borrow_mut();
+        let entry = state.entry(widget_id).or_insert((time_bits, now));
+        if entry.0 != time_bits {
+            *entry = (time_bits, now);
+        }
+        now - entry.1 < CURSOR_BLINK_PERIODS * CURSOR_BLINK_PERIOD_SECS
+    })
+}
+
+fn cursor_blink_color(
+    widget_id: u64,
+    cursor_time: f64,
+    now_seconds: f32,
+    base: crate::backend::Color,
+) -> crate::backend::Color {
+    let time_bits = (cursor_time + 0.0).to_bits();
+    let origin = TIMELINE_CURSOR_BLINK.with(|state| {
+        let mut state = state.borrow_mut();
+        match state.get_mut(&widget_id) {
+            Some((last_bits, origin)) if *last_bits == time_bits => {
+                if now_seconds < *origin {
+                    *origin = now_seconds;
+                }
+                *origin
+            }
+            _ => {
+                state.insert(widget_id, (time_bits, now_seconds));
+                now_seconds
+            }
+        }
+    });
+    let elapsed = (now_seconds - origin).max(0.0);
+    if elapsed >= CURSOR_BLINK_PERIODS * CURSOR_BLINK_PERIOD_SECS {
+        return base;
+    }
+    let phase = (elapsed / CURSOR_BLINK_PERIOD_SECS) * std::f32::consts::TAU;
+    let mix = (0.5 - 0.5 * phase.cos()).clamp(0.0, 1.0);
+    crate::backend::Color {
+        r: base.r + (1.0 - base.r) * mix,
+        g: base.g + (1.0 - base.g) * mix,
+        b: base.b + (1.0 - base.b) * mix,
+        a: base.a,
+    }
 }
 
 fn normalized_corner_radius(rect: Rect, viewport: WidgetViewport, radius_px: f32) -> f32 {
@@ -675,14 +781,14 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
             "zoom-max-duration", "playhead-time", "cursor-time", "pressed-lane", "time-ruler", "header-height",
             "header-bottom-gutter", "sidebar-width", "sidebar-style", "tool", "snap", "snap-mode",
             "resize-snap", "resize-snap-mode", "resize-direction-lock", "move-snap-mode", "marquee-snap", "min-duration",
-            "create-duration", "grid-density", "grid-subdivide", "fine-grid", "content-length", "content-length-min",
-            "content-length-max", "selection", "selection-rect", "selection-rect-style",
+            "create-duration", "grid-density", "grid-subdivide", "snap-subdivide", "fine-grid", "content-length", "content-length-min",
+            "content-length-max", "selection", "selection-rect", "selection-rect-style", "selection-stretch",
             "double-click-items", "band-slide", "window-marker", "window-span", "window-repeat",
             "lane-scroll", "lane-center", "lane-height", "scroll-viewport-height", "scroll-mode",
             "scroll-passthrough", "title-bar-height", "collapsed", "item-corner-radius", "item-color",
             "item-label-color", "item-label-font-size", "item-content-color", "loop-color",
             "loop-visible", "loop-brace", "loop-start", "loop-end", "loop-on",
-            "open-ended", "cursor-color", "cursor-marker-visible", "cursor-line-visible",
+            "open-ended", "cursor-color", "cursor-marker-visible", "cursor-line-visible", "cursor-blink",
             "cursor-marker-scale", "cursor-marker-width-scale", "cursor-marker-height-scale",
             "background-color", "border-top-color", "border-bottom-color", "border-width",
             "placement-active", "placement-item", "drop-ghost-start", "drop-ghost-end",
@@ -1027,7 +1133,12 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
                     (None, Some(HitRegion::ItemEdgeStart { item })) => Some((item.id.clone(), HoverEdge::Start)),
                     _ => None,
                 };
+                let hovered_stretch = match (&fade_hit, &hit) {
+                    (None, Some(HitRegion::StretchMarker { edge })) => Some(*edge),
+                    _ => None,
+                };
                 set_timeline_hover_edge(node.widget_id, hovered_edge);
+                set_timeline_hover_stretch(node.widget_id, hovered_stretch);
                 let hovered_fade = match (fade_hit, hit) {
                     (Some((item, spot, _)), _) => Some((item.id, Some(spot.handle))),
                     (
@@ -1096,6 +1207,7 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
         match view.hit_test(local_col, local_row) {
             Some(HitRegion::ItemEdgeEnd { .. })
             | Some(HitRegion::ItemEdgeStart { .. })
+            | Some(HitRegion::StretchMarker { .. })
             | Some(HitRegion::ContentLengthEnd)
             | Some(HitRegion::LoopBrace(loop_brace::BracePart::Start | loop_brace::BracePart::End)) => {
                 super::WidgetCursor::EwResize
@@ -1176,13 +1288,21 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
         build_primitives(node, viewport)
     }
 
-    /// A piano gutter animates its key press and release.
+    /// A piano gutter animates its key press and release; a blinking cursor
+    /// keeps animation frames active while visible.
     fn wants_animation_frames(&self, node: &LayoutNode) -> bool {
-        get_sidebar_style(&node.props) == SidebarStyle::Piano
-            && super::piano_keyboard::piano_animation_active(
-            node.widget_id,
-            crate::widget_render::sdf_widget::current_sdf_time_seconds(),
-        )
+        let cursor_blinks = node.props.get("cursor-blink").and_then(as_bool).unwrap_or(false)
+            && node
+                .props
+                .get("cursor-time")
+                .and_then(as_number)
+                .is_some_and(|time| time >= 0.0 && cursor_blink_active(node.widget_id, time));
+        cursor_blinks
+            || (get_sidebar_style(&node.props) == SidebarStyle::Piano
+                && super::piano_keyboard::piano_animation_active(
+                    node.widget_id,
+                    crate::widget_render::sdf_widget::current_sdf_time_seconds(),
+                ))
     }
 
     fn animation_frame_policy(&self) -> super::AnimationFramePolicy {
@@ -1410,9 +1530,11 @@ fn build_primitives(
         let label_center = label_row + 0.5;
         let tick_top = (label_center - cap_rows * 0.5 - 3.0 * px_rows).max(rect.row + 0.04);
         let tick_height = (tick_bottom - tick_top).max(0.0);
+        let ruler_labels = view.metal_time_ruler_labels();
         if tick_height > 0.0 {
             for (x, is_major) in view.metal_grid_lines() {
-                if is_major {
+                let has_label = ruler_labels.iter().any(|(lx, _)| (*lx - x).abs() < 0.01);
+                if is_major || has_label {
                     let (tx, tw) = viewport.snap_vline(x, 1.0);
                     primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
                         x: tx,
@@ -1437,7 +1559,7 @@ fn build_primitives(
                 }
             }
         }
-        for (x, label) in view.metal_time_ruler_labels() {
+        for (x, label) in ruler_labels {
             let label_col = x + 0.36;
             let label_width = label.chars().count() as f32 * 0.58 + 0.28;
             primitives.push(GpuPrimitive::Rect(GpuRectPrimitive {
@@ -1578,6 +1700,155 @@ fn build_primitives(
         }
         if let (Some(brace), Some(row)) = (view.loop_brace, brace_row) {
             loop_brace::push_loop_brace(&mut primitives, &view, brace, row, viewport);
+        }
+        if let Some((strip_top, strip_bottom)) = view.selection_stretch_strip_rows() {
+            let strip_height = (strip_bottom - strip_top).max(0.0);
+            let px_h = (1.0 / viewport.cell_h.max(1.0)).min(strip_height);
+            let px_w = 1.0 / viewport.cell_w.max(1.0);
+            // Dedicated dark row under the loop band for Ableton's selection
+            // span bar and stretch markers.
+            primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                x: content.col,
+                y: strip_top,
+                width: content.width,
+                height: strip_height,
+                color: crate::backend::Color {
+                    a: 0.35,
+                    ..theme::BG()
+                },
+            }));
+            for &(x, is_major) in &view.metal_grid_lines() {
+                let (gx, gw) = viewport.snap_vline(x, 1.0);
+                let mut color = if is_major {
+                    theme::BRIGHT_BLACK()
+                } else {
+                    theme::TIMELINE_GRID_MINOR()
+                };
+                color.a *= 0.65;
+                primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                    x: gx,
+                    y: strip_top,
+                    width: gw,
+                    height: strip_height,
+                    color,
+                }));
+            }
+            let hairline = crate::backend::Color {
+                a: 0.45,
+                ..theme::BRIGHT_BLACK()
+            };
+            primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                x: content.col,
+                y: strip_top,
+                width: content.width,
+                height: px_h,
+                color: hairline,
+            }));
+            primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                x: content.col,
+                y: strip_bottom - px_h,
+                width: content.width,
+                height: px_h,
+                color: hairline,
+            }));
+            if let Some(span) = view.selection_stretch_span() {
+                let view_end = view.view_start + view.view_duration;
+                let bar_h = (strip_height * 0.24).clamp(px_h * 2.0, strip_height * 0.34);
+                let bar_bottom = strip_bottom - px_h;
+                let bar_top = (bar_bottom - bar_h).max(strip_top);
+                let mut mesh = ShadedMesh::new();
+
+                if span.bar_end > view.view_start && span.bar_start < view_end {
+                    let x0 = view.x_for_time(span.bar_start.max(view.view_start)).max(content.col);
+                    let x1 = view.x_for_time(span.bar_end.min(view_end)).min(content.col + content.width);
+                    if x1 > x0 {
+                        primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                            x: x0,
+                            y: bar_top,
+                            width: x1 - x0,
+                            height: bar_h,
+                            color: SELECTED_ITEM_BORDER_COLOR,
+                        }));
+                        // Outward corner brackets at the visible start/end of the span bar.
+                        let wing = (bar_h * viewport.cell_h / viewport.cell_w.max(1.0)).max(px_w * 2.0);
+                        if span.bar_start >= view.view_start && x0 - wing >= content.col {
+                            mesh.push_convex_polygon(
+                                &[[x0 - wing, bar_top], [x0, bar_top], [x0, bar_bottom]],
+                                SELECTED_ITEM_BORDER_COLOR,
+                                viewport,
+                            );
+                        }
+                        if span.bar_end <= view_end && x1 + wing <= content.col + content.width {
+                            mesh.push_convex_polygon(
+                                &[[x1, bar_top], [x1 + wing, bar_top], [x1, bar_bottom]],
+                                SELECTED_ITEM_BORDER_COLOR,
+                                viewport,
+                            );
+                        }
+                    }
+                }
+
+                // Two pentagon/shield stretch markers standing directly on top
+                // of the selection bar (matching Ableton's MIDI stretch markers
+                // and our waveform warp markers).
+                let marker_top = strip_top + px_h * 1.5;
+                let marker_bottom = bar_top + px_h * 0.5;
+                let marker_h = (marker_bottom - marker_top).max(0.0);
+                if marker_h > px_h * 2.0 {
+                    let shoulder = marker_top + marker_h * 0.62;
+                    let half = (marker_h * 0.44 * viewport.cell_h / viewport.cell_w.max(1.0))
+                        .clamp(0.32, 0.62);
+                    let inset_x = px_w * 1.1;
+                    let inset_y = px_h * 1.1;
+                    for (edge, time) in [
+                        (HoverEdge::Start, span.left_marker),
+                        (HoverEdge::End, span.right_marker),
+                    ] {
+                        if time < view.view_start || time > view_end {
+                            continue;
+                        }
+                        let x = view.x_for_time(time);
+                        if x < content.col || x > content.col + content.width {
+                            continue;
+                        }
+                        let hovered = timeline_hover_stretch_for(node.widget_id, edge);
+                        let border = if hovered {
+                            SELECTED_ITEM_BORDER_COLOR
+                        } else {
+                            crate::backend::Color::rgba(0.76, 0.80, 0.86, 1.0)
+                        };
+                        let fill = if hovered {
+                            crate::backend::Color::rgba(0.54, 0.62, 0.70, 1.0)
+                        } else {
+                            crate::backend::Color::rgba(0.36, 0.39, 0.44, 1.0)
+                        };
+                        let outer = [
+                            [x - half, marker_top],
+                            [x + half, marker_top],
+                            [x + half, shoulder],
+                            [x, marker_bottom],
+                            [x - half, shoulder],
+                        ];
+                        mesh.push_convex_polygon(&outer, border, viewport);
+                        let inner_half = (half - inset_x).max(0.05);
+                        let inner_top = marker_top + inset_y;
+                        let inner_bottom = (marker_bottom - inset_y * 1.3).max(inner_top);
+                        let inner_shoulder =
+                            (inner_top + (inner_bottom - inner_top) * 0.62).min(inner_bottom);
+                        if inner_bottom > inner_top {
+                            let inner = [
+                                [x - inner_half, inner_top],
+                                [x + inner_half, inner_top],
+                                [x + inner_half, inner_shoulder],
+                                [x, inner_bottom],
+                                [x - inner_half, inner_shoulder],
+                            ];
+                            mesh.push_convex_polygon(&inner, fill, viewport);
+                        }
+                    }
+                }
+                mesh.push_into(&mut primitives);
+            }
         }
     }
 
@@ -2140,6 +2411,15 @@ fn build_primitives(
             * viewport.cell_h)
             .round()
             / viewport.cell_h;
+        let cursor_color = if view.cursor_blink {
+            view.cursor_time
+                .map(|time| {
+                    cursor_blink_color(node.widget_id, time, viewport.time_seconds, view.cursor_color)
+                })
+                .unwrap_or(view.cursor_color)
+        } else {
+            view.cursor_color
+        };
         let marker_y = view.cursor_marker_top(marker_height);
         if view.cursor_marker_visible && marker_height > 0.0 {
             push_cursor_marker(
@@ -2148,12 +2428,14 @@ fn build_primitives(
                 marker_y,
                 marker_width,
                 marker_height,
-                view.cursor_color,
+                cursor_color,
                 viewport,
             );
         }
         let line_y = content.row
-            + if view.cursor_marker_visible && view.header_bottom_gutter <= 0.0 {
+            + if view.cursor_marker_visible
+                && (view.header_bottom_gutter <= 0.0 || view.selection_stretch)
+            {
                 marker_height
             } else {
                 0.0
@@ -2178,7 +2460,7 @@ fn build_primitives(
             }));
             primitives.push(GpuPrimitive::ForegroundRect(super::GpuRectPrimitive {
                 rect: Rect { row: line_y, col: cursor_x - width * 0.5, width, height: line_height },
-                color: view.cursor_color,
+                color: cursor_color,
             }));
         } else {
             primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
@@ -2186,7 +2468,7 @@ fn build_primitives(
                 y: line_y,
                 width: line_width,
                 height: line_height,
-                color: view.cursor_color,
+                color: cursor_color,
             }));
         }
     }
@@ -3053,12 +3335,17 @@ impl TimelineView {
             grid_density: get_num(props, "grid-density", 1.0).clamp(1.0, 8.0),
             fine_grid: props.get("fine-grid").and_then(as_bool).unwrap_or(false),
             grid_subdivide: get_num(props, "grid-subdivide", 1.0),
+            snap_subdivide: get_num(props, "snap-subdivide", 1.0).clamp(1.0, 8.0),
             content_length: props
                 .get("content-length")
                 .and_then(as_number)
                 .map(|length| length.max(0.0)),
             content_length_min: get_num(props, "content-length-min", 1.0).max(0.0),
             content_length_max: get_num(props, "content-length-max", 256.0).max(1.0),
+            selection_stretch: props
+                .get("selection-stretch")
+                .and_then(as_bool)
+                .unwrap_or(false),
             band_slide: props
                 .get("band-slide")
                 .and_then(as_bool)
@@ -3107,6 +3394,10 @@ impl TimelineView {
                 .get("cursor-line-visible")
                 .and_then(as_bool)
                 .unwrap_or(true),
+            cursor_blink: props
+                .get("cursor-blink")
+                .and_then(as_bool)
+                .unwrap_or(false),
             cursor_marker_scale: get_num(props, "cursor-marker-scale", 1.0)
                 .clamp(0.25, 4.0) as f32,
             cursor_marker_width_scale: get_num(props, "cursor-marker-width-scale", 1.0)
@@ -3187,9 +3478,9 @@ impl TimelineView {
                 props.get("resize-snap-mode"),
                 Some(Value::Keyword(mode)) | Some(Value::String(mode)) if mode == "alignment-helper"
             ),
-            resize_snap_duration: matches!(
+            resize_snap_endpoint: matches!(
                 props.get("resize-snap-mode"),
-                Some(Value::Keyword(mode)) | Some(Value::String(mode)) if mode == "duration"
+                Some(Value::Keyword(mode)) | Some(Value::String(mode)) if mode == "endpoint"
             ),
             resize_direction_lock: props
                 .get("resize-direction-lock")
@@ -3646,10 +3937,18 @@ impl TimelineView {
         self.snap_value(time, self.effective_resize_snap(), true)
     }
 
-    fn alignment_helper_grid_step(&self) -> f64 {
+    fn drawn_grid_step(&self) -> f64 {
         self.time_viewport()
             .grid_step(self.time_ruler.as_ref())
             .max(0.0001)
+    }
+
+    fn snap_grid_step(&self) -> f64 {
+        (self.drawn_grid_step() / self.snap_subdivide.clamp(1.0, 8.0)).max(0.0001)
+    }
+
+    fn alignment_helper_grid_step(&self) -> f64 {
+        self.snap_grid_step()
     }
 
     fn alignment_helper_snapped_time(
@@ -3876,9 +4175,45 @@ impl TimelineView {
         (cell, cell + grid)
     }
 
+    /// `:resize-snap-mode :endpoint`: quantizes the note's END POINT to the
+    /// active snap gridlines (`effective_resize_snap()`), never to
+    /// `start + k * grid`, so an off-grid note's end still lands cleanly on
+    /// gridlines. Before latching onto a gridline, it only snaps once the
+    /// dragged end enters a valid gridline's rounding zone in the direction of
+    /// movement (never jumping opposite the drag on tiny/off-grid notes). Once
+    /// latched (or after free Cmd movement), subsequent frames snap to the
+    /// nearest valid gridline `>= start + min_duration`.
+    fn endpoint_resize_end(
+        &self,
+        raw_end: f64,
+        anchor_end: f64,
+        item: &TimelineItem,
+        gesture_value: &Value,
+    ) -> Option<f64> {
+        const EPS: f64 = 1e-9;
+        let grid = self.effective_resize_snap().max(0.0001);
+        let min_end = self.minimum_end_for(item);
+        let min_grid_end = ((min_end - EPS) / grid).ceil() * grid;
+        let rounded = (raw_end / grid).round() * grid;
+        if map_bool(gesture_value, "move-snapped") || map_bool(gesture_value, "moved") {
+            set_map_bool(gesture_value, "move-snapped", true);
+            return Some(rounded.max(min_grid_end));
+        }
+        let moving_right = raw_end > anchor_end + EPS;
+        let moving_left = raw_end < anchor_end - EPS;
+        let valid_target = rounded >= min_grid_end - EPS
+            && ((moving_right && rounded > anchor_end + EPS)
+                || (moving_left && rounded < anchor_end - EPS));
+        if !valid_target {
+            return None;
+        }
+        set_map_bool(gesture_value, "move-snapped", true);
+        Some(rounded.max(min_grid_end))
+    }
+
     fn effective_resize_snap(&self) -> f64 {
         if self.resize_snap_to_grid {
-            self.time_viewport().grid_step(self.time_ruler.as_ref())
+            self.snap_grid_step()
         } else {
             self.resize_snap
         }
@@ -3929,15 +4264,88 @@ impl TimelineView {
 
     fn cursor_marker_top(&self, marker_height: f32) -> f32 {
         let content_top = self.content_rect().row;
-        if self.header_bottom_gutter <= 0.0 {
+        if self.header_bottom_gutter <= 0.0 || self.selection_stretch {
             return content_top;
         }
         let gutter_top = content_top - self.header_bottom_gutter;
         gutter_top + (self.header_bottom_gutter - marker_height).max(0.0) * 0.5
     }
 
+    fn selection_stretch_strip_rows(&self) -> Option<(f32, f32)> {
+        if !self.selection_stretch || self.header_bottom_gutter <= 0.2 || self.header_height <= 0.2 {
+            return None;
+        }
+        let top = self.rect.row + (self.header_height - self.header_bottom_gutter).max(0.0);
+        let bottom = self.rect.row + self.header_height;
+        (bottom > top + 0.1).then_some((top, bottom))
+    }
+
+    fn selection_stretch_span(&self) -> Option<SelectionStretchSpan> {
+        self.selection_stretch_strip_rows()?;
+        let mut count = 0usize;
+        let mut min_start = f64::INFINITY;
+        let mut max_start = f64::NEG_INFINITY;
+        let mut max_end = f64::NEG_INFINITY;
+        for item in &self.items {
+            if !self.item_selected(item) {
+                continue;
+            }
+            count += 1;
+            min_start = min_start.min(item.start);
+            max_start = max_start.max(item.start);
+            max_end = max_end.max(item.end);
+        }
+        if count < 2 || !min_start.is_finite() || !max_end.is_finite() {
+            return None;
+        }
+        let left_marker = min_start;
+        let right_marker = if max_start > min_start + 1e-6 {
+            max_start
+        } else {
+            max_end
+        };
+        if right_marker <= left_marker + 1e-6 {
+            return None;
+        }
+        Some(SelectionStretchSpan {
+            bar_start: min_start,
+            bar_end: max_end.max(right_marker),
+            left_marker,
+            right_marker,
+        })
+    }
+
+    fn stretch_marker_hit(&self, local_col: f32, local_row: f32) -> Option<HoverEdge> {
+        let (strip_top, strip_bottom) = self.selection_stretch_strip_rows()?;
+        if local_row < strip_top || local_row >= strip_bottom {
+            return None;
+        }
+        let span = self.selection_stretch_span()?;
+        let content = self.content_rect();
+        let view_end = self.view_start + self.view_duration;
+        let hit_half = 0.9_f32;
+        let mut best: Option<(f32, HoverEdge)> = None;
+        for (edge, time) in [
+            (HoverEdge::Start, span.left_marker),
+            (HoverEdge::End, span.right_marker),
+        ] {
+            if time < self.view_start || time > view_end {
+                continue;
+            }
+            let x = self.x_for_time(time);
+            if x < content.col - hit_half || x > content.col + content.width + hit_half {
+                continue;
+            }
+            let dist = (local_col - x).abs();
+            if dist <= hit_half && best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                best = Some((dist, edge));
+            }
+        }
+        best.map(|(_, edge)| edge)
+    }
+
     fn cursor_snap_time(&self, time: f64) -> f64 {
-        let grid = self.alignment_helper_grid_step();
+        let grid = self.drawn_grid_step();
         (time / grid).round() * grid
     }
 
@@ -4085,6 +4493,16 @@ impl TimelineView {
         (height > 0.0).then(|| rect.row + height)
     }
 
+    fn hit_item_rect(&self, item: &TimelineItem) -> Option<Rect> {
+        let (col, row, width, height) = self.metal_item_rect(item)?;
+        Some(Rect {
+            row,
+            col,
+            width,
+            height,
+        })
+    }
+
     fn hit_test(&self, local_col: f32, local_row: f32) -> Option<HitRegion> {
         if local_col < self.rect.col || local_row < self.rect.row {
             return None;
@@ -4094,6 +4512,9 @@ impl TimelineView {
             return Some(HitRegion::Sidebar { lane });
         }
         if local_row < self.rect.row + self.header_height {
+            if let Some(edge) = self.stretch_marker_hit(local_col, local_row) {
+                return Some(HitRegion::StretchMarker { edge });
+            }
             if let Some(part) = self.loop_brace_hit(local_col, local_row) {
                 return Some(HitRegion::LoopBrace(part));
             }
@@ -4116,11 +4537,11 @@ impl TimelineView {
         // a boundary, and without this the two slop zones overlap and the
         // winner is decided by draw order — grabbing a clip's end edge would
         // flip to resizing the NEXT clip's start a pixel later. Slop hits are
-        // therefore collected as a fallback and only used when no item
-        // contains the pointer at all.
-        let mut slop_hit: Option<HitRegion> = None;
+        // therefore collected as a fallback (preferring the closest edge) and
+        // only used when no item contains the pointer at all.
+        let mut slop_hit: Option<(f32, HitRegion)> = None;
         for item in self.items.iter().rev() {
-            let Some(rect) = self.item_rect(item) else {
+            let Some(rect) = self.hit_item_rect(item) else {
                 continue;
             };
             if local_row < rect.row || local_row >= rect.row + rect.height {
@@ -4129,42 +4550,43 @@ impl TimelineView {
 
             let left = rect.col;
             let right = rect.col + rect.width;
-            // Narrow, roughly fixed-width grips (Ableton): a fat handle over
-            // a long clip swallows most of its title bar, and on abutting
-            // clips it makes the boundary a coin flip. Only title-barred
-            // hosts want that tightening — bar-less hosts (piano roll) keep
-            // the forgiving grips notes have always had.
+            // Title-barred clips keep Ableton's narrow fixed-width grips on the
+            // title bar. Bar-less items (piano roll notes) devote at most 20%
+            // of the note's interior to the end resize grip (capped at 2.0
+            // cells on wide notes), leaving at least 80% of even tiny notes for
+            // move/select, while the outside slop just right of the note stays
+            // a forgiving resize target.
             let handle_width = if self.has_title_bar() {
                 (rect.width * 0.24).clamp(0.5, 1.25)
             } else {
-                (rect.width * 0.24).clamp(1.25, 4.0)
+                (rect.width * 0.20).min(2.0)
             };
             let outside_slop = 0.75;
 
             // With a title bar the drag handles live on the bar only, so the
             // body stays a pure selection surface
             // (docs/arrangement-region-editing-spec.md 3.1). Without one
-            // (piano roll) the end handle spans the item's full height, as
-            // it always has.
+            // (piano roll) the end handle spans the item's full height and
+            // stays available even on narrow notes via the 20% interior strip
+            // plus the outside-right slop.
             let title_bar_bottom = self.item_title_bar_bottom(&rect);
             let in_title_bar = match title_bar_bottom {
                 Some(bottom) => local_row < bottom,
                 None => true,
             };
-            // A bar-less item too narrow to hold a grip AND a move zone is
-            // resize-only (Ableton): a note shrunk to a sliver would
-            // otherwise be a pure move surface with no way to ever grow it
-            // back. Its whole width (plus the outside slop) is the end grip.
-            let resize_only = title_bar_bottom.is_none() && rect.width <= handle_width * 2.0;
-            let has_handles = in_title_bar && (rect.width > 1.0 || resize_only);
-            // `item_rect` clamps a clip that begins left of the view to the
+            let has_handles = if title_bar_bottom.is_some() {
+                in_title_bar && rect.width > 1.0
+            } else {
+                true
+            };
+            // `hit_item_rect` clamps a clip that begins left of the view to the
             // content's left edge, so `left` is NOT the clip's start edge for
             // a scrolled-off clip. Offering a start grip there would trim an
             // invisible boundary on what looks like a plain title-bar drag.
             let start_edge_visible = item.start >= self.view_start;
 
             if local_col >= left && local_col < right {
-                if has_handles && (resize_only || local_col >= right - handle_width) {
+                if has_handles && local_col >= right - handle_width {
                     return Some(HitRegion::ItemEdgeEnd { item: item.clone() });
                 }
                 if has_handles
@@ -4180,19 +4602,25 @@ impl TimelineView {
                 return Some(HitRegion::ItemBody { item: item.clone() });
             }
 
-            if has_handles && slop_hit.is_none() {
+            if has_handles {
                 if local_col >= right && local_col <= right + outside_slop {
-                    slop_hit = Some(HitRegion::ItemEdgeEnd { item: item.clone() });
+                    let dist = local_col - right;
+                    if slop_hit.as_ref().is_none_or(|(best, _)| dist < *best) {
+                        slop_hit = Some((dist, HitRegion::ItemEdgeEnd { item: item.clone() }));
+                    }
                 } else if title_bar_bottom.is_some()
                     && start_edge_visible
                     && local_col <= left
                     && local_col >= left - outside_slop
                 {
-                    slop_hit = Some(HitRegion::ItemEdgeStart { item: item.clone() });
+                    let dist = left - local_col;
+                    if slop_hit.as_ref().is_none_or(|(best, _)| dist < *best) {
+                        slop_hit = Some((dist, HitRegion::ItemEdgeStart { item: item.clone() }));
+                    }
                 }
             }
         }
-        slop_hit.or(Some(HitRegion::Background {
+        slop_hit.map(|(_, hit)| hit).or(Some(HitRegion::Background {
             time: self.time_at_col(local_col),
         }))
     }
@@ -4272,6 +4700,7 @@ impl TimelineView {
                     } else {
                         vec![item.id.clone()]
                     };
+                    let preserve_multi_select = ids.len() > 1;
                     let raw_time = self.time_at_col(local_col);
                     // Captured at press: the drag clamp must not read the
                     // item list again mid-gesture, because the host's ghost
@@ -4286,6 +4715,7 @@ impl TimelineView {
                         ("time-offset", Value::Number(current_time - item.start)),
                         ("raw-time-offset", Value::Number(raw_time - item.start)),
                         ("move-snapped", Value::Bool(false)),
+                        ("preserve-multi-select", Value::Bool(preserve_multi_select)),
                         // Flipped by the first drag event that leaves home
                         // (`set_map_bool` only writes keys that exist).
                         ("moved", Value::Bool(false)),
@@ -4312,8 +4742,11 @@ impl TimelineView {
                         ("id", item.id),
                         ("ids", list_value(ids)),
                         ("anchor-end", Value::Number(item.end)),
+                        ("anchor-col", Value::Number(local_col as f64)),
                         ("raw-time-offset", Value::Number(raw_time - item.end)),
                         ("move-snapped", Value::Bool(false)),
+                        ("moved", Value::Bool(false)),
+                        ("last-end", Value::Number(f64::NAN)),
                         ("resize-grow", Value::Bool(false)),
                         ("resize-shrink", Value::Bool(false)),
                     ]))
@@ -4340,6 +4773,31 @@ impl TimelineView {
                 }
                 HitRegion::LoopBrace(part) => {
                     self.loop_brace_gesture(part, self.time_at_col(local_col))
+                }
+                HitRegion::StretchMarker { edge } => {
+                    let span = self.selection_stretch_span()?;
+                    let ids = self.selected_ids_for(Value::Nil);
+                    let ids: Vec<Value> = ids
+                        .into_iter()
+                        .filter(|id| !matches!(id, Value::Nil))
+                        .collect();
+                    if ids.len() < 2 {
+                        return None;
+                    }
+                    let (anchor, drag_origin, edge_kw) = match edge {
+                        HoverEdge::Start => (span.right_marker, span.left_marker, ":start"),
+                        HoverEdge::End => (span.left_marker, span.right_marker, ":end"),
+                    };
+                    let raw_time = self.time_at_col(local_col);
+                    Some(map_value(vec![
+                        ("kind", keyword(":stretch-selection")),
+                        ("edge", keyword(edge_kw)),
+                        ("ids", list_value(ids)),
+                        ("anchor-time", Value::Number(anchor)),
+                        ("drag-origin", Value::Number(drag_origin)),
+                        ("raw-time-offset", Value::Number(raw_time - drag_origin)),
+                        ("last-target", Value::Number(f64::NAN)),
+                    ]))
                 }
                 HitRegion::Background { .. } => Some(map_value(vec![
                     ("kind", keyword(":marquee")),
@@ -4467,8 +4925,24 @@ impl TimelineView {
                 HitRegion::ItemBody { item }
                 | HitRegion::ItemEdgeEnd { item }
                 | HitRegion::ItemTitleBar { item }
-                | HitRegion::ItemEdgeStart { item } => Some(self.select_action(item.id, ":replace", local_col)),
-                HitRegion::ContentLengthEnd | HitRegion::LoopBrace(_) => None,
+                | HitRegion::ItemEdgeStart { item } => {
+                    if self.item_selected(&item)
+                        && self.selected_ids_for(item.id.clone()).len() > 1
+                    {
+                        Some(action_map(vec![
+                            ("type", keyword(":set-cursor")),
+                            (
+                                "time",
+                                Value::Number(self.cursor_snap_time(self.time_at_col(local_col))),
+                            ),
+                        ]))
+                    } else {
+                        Some(self.select_action(item.id, ":replace", local_col))
+                    }
+                }
+                HitRegion::ContentLengthEnd
+                | HitRegion::LoopBrace(_)
+                | HitRegion::StretchMarker { .. } => None,
                 HitRegion::Background { time, .. } => Some(action_map(vec![
                     ("type", keyword(":clear-selection")),
                     ("time", Value::Number(self.cursor_snap_time(time))),
@@ -4517,9 +4991,9 @@ impl TimelineView {
         match self.hit_test(local_col, local_row)? {
             HitRegion::Background { .. } => {
                 // Single-click parks the edit cursor at the nearest (rounded)
-                // grid line, while double-clicking to insert a note floors to
-                // the grid cell containing the pointer (Ableton-style).
-                let grid = self.alignment_helper_grid_step();
+                // snap line, while double-clicking to insert a note floors to
+                // the visible drawn grid cell containing the pointer (Ableton-style).
+                let grid = self.drawn_grid_step();
                 let start = ((self.time_at_col(local_col) / grid) + 1e-9).floor() * grid;
                 let default_duration = self.default_create_duration();
                 Some(action_map(vec![
@@ -4578,7 +5052,7 @@ impl TimelineView {
         let survives_outside = matches!(
             gesture.get("kind"),
             Some(Value::Keyword(kind))
-                if matches!(kind.as_str(), "marquee" | "fade" | "move" | "resize-start" | "resize-end" | "slip")
+                if matches!(kind.as_str(), "marquee" | "fade" | "move" | "resize-start" | "resize-end" | "stretch-selection" | "slip")
         );
         if current_hit.is_none() && !survives_outside {
             return None;
@@ -4716,21 +5190,26 @@ impl TimelineView {
                     .get("anchor-end")
                     .and_then(as_number)
                     .unwrap_or(item.end);
+                if self.resize_snap_endpoint && !map_bool(gesture_value, "moved") {
+                    if let Some(anchor_col) = gesture.get("anchor-col").and_then(as_number) {
+                        if (local_col as f64 - anchor_col).abs() < 0.25 {
+                            return None;
+                        }
+                    }
+                }
                 let next_time = if bypass_snap {
                     let raw_time_offset = gesture
                         .get("raw-time-offset")
                         .and_then(as_number)
                         .unwrap_or(0.0);
                     raw_time - raw_time_offset
-                } else if self.resize_snap_duration {
+                } else if self.resize_snap_endpoint {
                     let raw_time_offset = gesture
                         .get("raw-time-offset")
                         .and_then(as_number)
                         .unwrap_or(0.0);
                     let raw_end = raw_time - raw_time_offset;
-                    let grid = self.effective_resize_snap().max(0.0001);
-                    let cells = ((raw_end - item.start) / grid).round().max(1.0);
-                    item.start + cells * grid
+                    self.endpoint_resize_end(raw_end, anchor_end, item, gesture_value)?
                 } else if self.resize_direction_lock {
                     self.direction_locked_resize_end(
                         raw_time,
@@ -4749,6 +5228,13 @@ impl TimelineView {
                     )?
                 }
                 .max(self.minimum_end_for(item));
+                if self.resize_snap_endpoint {
+                    set_map_bool(gesture_value, "moved", true);
+                    if !bypass_snap && map_number(gesture_value, "last-end") == Some(next_time) {
+                        return None;
+                    }
+                    set_map_number(gesture_value, "last-end", next_time);
+                }
                 Some(action_map(vec![
                     ("type", keyword(":resize-item-absolute")),
                     ("id", id.clone()),
@@ -4792,6 +5278,42 @@ impl TimelineView {
                     ("time", Value::Number(next_time)),
                     ("duration", Value::Number(item.end - next_time)),
                     ("duration-delta", Value::Number(item.start - next_time)),
+                ]))
+            }
+            Some(Value::Keyword(kind)) if kind == "stretch-selection" => {
+                let anchor = as_number(gesture.get("anchor-time")?)?;
+                let drag_origin = as_number(gesture.get("drag-origin")?)?;
+                let orig_span = drag_origin - anchor;
+                if orig_span.abs() < 1e-9 {
+                    return None;
+                }
+                let raw_time_offset = gesture
+                    .get("raw-time-offset")
+                    .and_then(as_number)
+                    .unwrap_or(0.0);
+                let raw_target = raw_time - raw_time_offset;
+                let snapped_target = if bypass_snap {
+                    raw_target
+                } else {
+                    let grid = self.effective_resize_snap().max(0.0001);
+                    (raw_target / grid).round() * grid
+                };
+                let min_span = self.minimum_duration().max(0.0625);
+                let target = if orig_span > 0.0 {
+                    snapped_target.max(anchor + min_span)
+                } else {
+                    snapped_target.max(0.0).min(anchor - min_span)
+                };
+                if !bypass_snap && map_number(gesture_value, "last-target") == Some(target) {
+                    return None;
+                }
+                set_map_number(gesture_value, "last-target", target);
+                let scale = ((target - anchor) / orig_span).max(0.01);
+                Some(action_map(vec![
+                    ("type", keyword(":stretch-items")),
+                    ("ids", gesture.get("ids")?.clone()),
+                    ("anchor", Value::Number(anchor)),
+                    ("scale", Value::Number(scale)),
                 ]))
             }
             Some(Value::Keyword(kind)) if kind == "resize-content-length" => {
@@ -5083,7 +5605,8 @@ impl TimelineView {
         let current_resize_time = self.snap_resize_time(raw_time);
         let current_marquee_time = raw_time;
         let current_lane = self.lane_at_row(local_row);
-        let gesture = get_map(gesture?)?;
+        let gesture_value = gesture?;
+        let gesture = get_map(gesture_value)?;
         match gesture.get("kind") {
             Some(Value::Keyword(kind)) if kind == "slip" => Some(action_map(vec![
                 ("type", keyword(":finish-slip-item")),
@@ -5150,13 +5673,24 @@ impl TimelineView {
                     ("mode", keyword(":replace")),
                 ]))
             }
-            Some(Value::Keyword(kind)) if kind == "move" => Some(action_map(vec![
-                ("type", keyword(":finish-move-items")),
-                ("ids", gesture.get("ids")?.clone()),
-                ("anchor-id", gesture.get("anchor-id")?.clone()),
-                ("row-delta", Value::Number(marquee_row_delta(&gesture, local_row))),
-                ("copy", Value::Bool(modifiers.contains(KeyModifiers::ALT))),
-            ])),
+            Some(Value::Keyword(kind)) if kind == "move" => {
+                if map_bool(gesture_value, "preserve-multi-select")
+                    && !map_bool(gesture_value, "moved")
+                {
+                    return Some(self.select_action(
+                        gesture.get("anchor-id")?.clone(),
+                        ":replace",
+                        local_col,
+                    ));
+                }
+                Some(action_map(vec![
+                    ("type", keyword(":finish-move-items")),
+                    ("ids", gesture.get("ids")?.clone()),
+                    ("anchor-id", gesture.get("anchor-id")?.clone()),
+                    ("row-delta", Value::Number(marquee_row_delta(&gesture, local_row))),
+                    ("copy", Value::Bool(modifiers.contains(KeyModifiers::ALT))),
+                ]))
+            }
             Some(Value::Keyword(kind)) if kind == "resize-end" || kind == "resize-start" => {
                 Some(action_map(vec![
                     ("type", keyword(":finish-resize-items")),
@@ -5164,6 +5698,10 @@ impl TimelineView {
                     ("id", gesture.get("id")?.clone()),
                 ]))
             }
+            Some(Value::Keyword(kind)) if kind == "stretch-selection" => Some(action_map(vec![
+                ("type", keyword(":finish-stretch-items")),
+                ("ids", gesture.get("ids")?.clone()),
+            ])),
             // Terminal pair for the content-length drag, mirroring the other
             // paired gestures: hosts that must not commit per drag-frame
             // (arrangement song-end -> one undoable primitive) listen for
@@ -5207,8 +5745,12 @@ impl TimelineView {
             .into_iter()
             .filter(|id| !matches!(id, Value::Nil))
             .collect::<Vec<_>>();
-        let fine_time = self.snap.max(1.0);
-        let coarse_time = (fine_time * 4.0).max(4.0);
+        let fine_time = if self.time_ruler.is_some() {
+            self.drawn_grid_step()
+        } else {
+            self.snap.max(1.0)
+        };
+        let coarse_time = fine_time * 4.0;
         let time_step = if key.modifiers.contains(KeyModifiers::SHIFT) {
             coarse_time
         } else {
@@ -9810,57 +10352,64 @@ mod tests {
     }
 
     #[test]
-    fn duration_resize_mode_snaps_duration_to_grid_unless_cmd_held() {
-        let props = HashMap::from([
-            ("tool".to_string(), keyword_value("pointer")),
-            (
-                "lanes".to_string(),
-                list_value_raw(vec![map_value_raw(vec![
-                    ("id", number_value(0.0)),
-                    ("label", Value::String("C4".to_string())),
-                ])]),
-            ),
-            (
-                "items".to_string(),
-                list_value_raw(vec![map_value_raw(vec![
-                    ("id", number_value(1.0)),
-                    ("lane", number_value(0.0)),
-                    ("start", number_value(4.0)),
-                    ("end", number_value(6.0)),
-                ])]),
-            ),
-            ("view-start".to_string(), number_value(0.0)),
-            ("view-duration".to_string(), number_value(16.0)),
-            ("snap".to_string(), number_value(1.0)),
-            ("resize-snap".to_string(), keyword_value("grid")),
-            ("resize-snap-mode".to_string(), keyword_value("duration")),
-            ("min-duration".to_string(), number_value(0.03125)),
-            (
-                "time-ruler".to_string(),
-                map_value_raw(vec![
-                    ("mode", keyword_value("bars-beats")),
-                    ("beats-per-bar", number_value(4.0)),
-                ]),
-            ),
-        ]);
-        // 128 cols over 16 beats -> 8 cols/beat, grid_step = 1.0 beat.
-        let view = TimelineView::from_props(
-            &props,
-            Rect {
-                row: 0.0,
-                col: 0.0,
-                width: 128.0,
-                height: 8.0,
-            },
-        );
+    fn endpoint_resize_mode_quantizes_end_point_to_grid_and_ignores_click_jitter() {
+        let make_view = |start: f64, end: f64| {
+            let props = HashMap::from([
+                ("tool".to_string(), keyword_value("pointer")),
+                (
+                    "lanes".to_string(),
+                    list_value_raw(vec![map_value_raw(vec![
+                        ("id", number_value(0.0)),
+                        ("label", Value::String("C4".to_string())),
+                    ])]),
+                ),
+                (
+                    "items".to_string(),
+                    list_value_raw(vec![map_value_raw(vec![
+                        ("id", number_value(1.0)),
+                        ("lane", number_value(0.0)),
+                        ("start", number_value(start)),
+                        ("end", number_value(end)),
+                    ])]),
+                ),
+                ("view-start".to_string(), number_value(0.0)),
+                ("view-duration".to_string(), number_value(16.0)),
+                ("snap".to_string(), number_value(1.0)),
+                ("resize-snap".to_string(), keyword_value("grid")),
+                ("resize-snap-mode".to_string(), keyword_value("endpoint")),
+                ("min-duration".to_string(), number_value(0.03125)),
+                (
+                    "time-ruler".to_string(),
+                    map_value_raw(vec![
+                        ("mode", keyword_value("bars-beats")),
+                        ("beats-per-bar", number_value(4.0)),
+                    ]),
+                ),
+            ]);
+            // 128 cols over 16 beats -> 8 cols/beat, grid_step = 1.0 beat.
+            TimelineView::from_props(
+                &props,
+                Rect {
+                    row: 0.0,
+                    col: 0.0,
+                    width: 128.0,
+                    height: 8.0,
+                },
+            )
+        };
+
+        // 1) On-grid note (4.0..6.0): grows/shrinks to gridlines, Cmd drags freely.
+        let view = make_view(4.0, 6.0);
         assert_eq!(view.effective_resize_snap(), 1.0);
-        // End of note is at beat 6.0 -> col 48.0.
         let gesture = view.begin_gesture(48.0, 2.0).expect("resize-end gesture");
-        // Growing without Cmd snaps duration to nearest grid multiple.
-        assert_eq!(drag_resize_time(&view, 53.6, &gesture), 7.0); // raw end 6.7 -> dur 2.7 -> 3.0
-        // Shrinking without Cmd snaps duration to grid (min 1 grid cell).
-        assert_eq!(drag_resize_time(&view, 42.4, &gesture), 5.0); // raw end 5.3 -> dur 1.3 -> 1.0
-        assert_eq!(drag_resize_time(&view, 33.6, &gesture), 5.0); // raw end 4.2 -> clamped to 1 grid cell
+        // Micro-jitter inside click deadzone (< 0.25 cols) emits nothing.
+        assert!(view.handle_pointer_drag(48.1, 2.0, Some(&gesture)).is_none());
+        // Growing without Cmd snaps end point to nearest gridline.
+        assert_eq!(drag_resize_time(&view, 53.6, &gesture), 7.0); // raw end 6.7 -> 7.0
+        // Shrinking without Cmd snaps end point to gridline (min gridline > start).
+        assert_eq!(drag_resize_time(&view, 42.4, &gesture), 5.0); // raw end 5.3 -> 5.0
+        // Dragging further left stays clamped at 5.0 (deduplicated -> None).
+        assert!(view.handle_pointer_drag(33.6, 2.0, Some(&gesture)).is_none());
 
         // Holding Cmd bypasses snapping completely (free resize down to min-duration).
         let free = view
@@ -9888,6 +10437,95 @@ mod tests {
             panic!("expected resize time");
         };
         assert!((tiny_time - 4.2).abs() < 1e-4, "Cmd drag should allow sub-grid duration: {tiny_time}");
+        // Releasing Cmd resumes snapping cleanly to gridlines.
+        assert_eq!(drag_resize_time(&view, 48.0, &gesture), 6.0);
+
+        // 2) Tiny note (4.0..4.25): clicking or slight drag never instantly snaps.
+        let tiny_view = make_view(4.0, 4.25);
+        let tiny_gesture = tiny_view.begin_gesture(34.0, 2.0).expect("tiny resize gesture");
+        assert!(tiny_view.handle_pointer_drag(34.1, 2.0, Some(&tiny_gesture)).is_none());
+        // Small drag right (raw end 4.4) still hasn't reached 5.0's capture zone.
+        assert!(tiny_view.handle_pointer_drag(35.2, 2.0, Some(&tiny_gesture)).is_none());
+        // Dragging left never jumps right to 5.0.
+        assert!(tiny_view.handle_pointer_drag(32.8, 2.0, Some(&tiny_gesture)).is_none());
+        // Dragging right into 5.0's capture zone (raw end 4.6) snaps to gridline 5.0.
+        assert_eq!(drag_resize_time(&tiny_view, 36.8, &tiny_gesture), 5.0);
+
+        // 3) Off-grid start note (3.7..4.2): end point quantizes to gridlines 4.0 and 5.0,
+        // NOT to start + k * grid (4.7, 5.7).
+        let off_grid = make_view(3.7, 4.2);
+        // End is at beat 4.2 -> col 33.6.
+        let left_gesture = off_grid.begin_gesture(33.6, 2.0).expect("off-grid left gesture");
+        assert!(off_grid.handle_pointer_drag(33.5, 2.0, Some(&left_gesture)).is_none());
+        // Dragging left past deadzone snaps end point onto gridline 4.0.
+        assert_eq!(drag_resize_time(&off_grid, 32.8, &left_gesture), 4.0);
+
+        let right_gesture = off_grid.begin_gesture(33.6, 2.0).expect("off-grid right gesture");
+        // Dragging slightly right (raw end 4.3) does NOT jump backward to 4.0.
+        assert!(off_grid.handle_pointer_drag(34.4, 2.0, Some(&right_gesture)).is_none());
+        // Dragging right into 5.0's capture zone (raw end 4.6) snaps onto gridline 5.0.
+        assert_eq!(drag_resize_time(&off_grid, 36.8, &right_gesture), 5.0);
+        // And next gridline is 6.0 (never 5.7).
+        assert_eq!(drag_resize_time(&off_grid, 44.8, &right_gesture), 6.0);
+    }
+
+    #[test]
+    fn snap_subdivide_refines_snapping_past_drawn_gridlines() {
+        let props = HashMap::from([
+            ("tool".to_string(), keyword_value("pointer")),
+            (
+                "lanes".to_string(),
+                list_value_raw(vec![map_value_raw(vec![
+                    ("id", number_value(0.0)),
+                    ("label", Value::String("C4".to_string())),
+                ])]),
+            ),
+            ("view-start".to_string(), number_value(0.0)),
+            ("view-duration".to_string(), number_value(16.0)),
+            ("snap".to_string(), number_value(1.0)),
+            ("grid-subdivide".to_string(), number_value(4.0)),
+            ("snap-subdivide".to_string(), number_value(2.0)),
+            ("resize-snap".to_string(), keyword_value("grid")),
+            ("resize-snap-mode".to_string(), keyword_value("endpoint")),
+            ("move-snap-mode".to_string(), keyword_value("mouse-delta")),
+            (
+                "time-ruler".to_string(),
+                map_value_raw(vec![
+                    ("mode", keyword_value("bars-beats")),
+                    ("beats-per-bar", number_value(4.0)),
+                ]),
+            ),
+        ]);
+        // 128 cols over 16 beats -> readable grid is 1.0 beat.
+        // :grid-subdivide 4 draws lines every 0.25 beats.
+        // :snap-subdivide 2 snaps every 0.125 beats (2x drawn gridline resolution).
+        let view = TimelineView::from_props(
+            &props,
+            Rect {
+                row: 0.0,
+                col: 0.0,
+                width: 128.0,
+                height: 8.0,
+            },
+        );
+        assert_eq!(view.drawn_grid_step(), 0.25);
+        assert_eq!(view.alignment_helper_grid_step(), 0.125);
+        assert_eq!(view.effective_resize_snap(), 0.125);
+        // Cursor clicks snap to the visible drawn 0.25 gridlines (NOT 0.125).
+        assert_eq!(view.cursor_snap_time(1.13), 1.25);
+        assert_eq!(view.cursor_snap_time(1.10), 1.0);
+        // Double-click note insert floors to the visible drawn gridline cell
+        // (0.25), NOT the 2x subdivided 0.125 snap grid: time 1.2 -> col 9.6 -> 1.0.
+        let created = view
+            .handle_double_click(9.6, 2.0)
+            .expect("double click should create note");
+        let Value::Map(created_map) = created else {
+            panic!("expected action map");
+        };
+        assert_eq!(
+            created_map.get("start").map(|value| value.borrow().clone()),
+            Some(Value::Number(1.0))
+        );
     }
 
     #[test]
@@ -10990,6 +11628,517 @@ mod tests {
     }
 
     #[test]
+    fn arrow_nudge_follows_zoomed_drawn_grid_step() {
+        let make_view = |view_duration: f64| {
+            let props = HashMap::from([
+                (
+                    "items".to_string(),
+                    list_value_raw(vec![map_value_raw(vec![
+                        ("id", number_value(10.0)),
+                        ("lane", number_value(0.0)),
+                        ("start", number_value(4.0)),
+                        ("end", number_value(5.0)),
+                        ("selected", bool_value(true)),
+                    ])]),
+                ),
+                ("snap".to_string(), number_value(1.0)),
+                ("grid-subdivide".to_string(), number_value(4.0)),
+                ("snap-subdivide".to_string(), number_value(2.0)),
+                ("view-start".to_string(), number_value(0.0)),
+                ("view-duration".to_string(), number_value(view_duration)),
+                (
+                    "time-ruler".to_string(),
+                    map_value_raw(vec![
+                        ("mode", keyword_value("bars-beats")),
+                        ("beats-per-bar", number_value(4.0)),
+                    ]),
+                ),
+            ]);
+            TimelineView::from_props(
+                &props,
+                Rect {
+                    row: 0.0,
+                    col: 0.0,
+                    width: 128.0,
+                    height: 8.0,
+                },
+            )
+        };
+        let delta_of = |view: &TimelineView, code: KeyCode, modifiers: KeyModifiers| -> f64 {
+            let action = view
+                .handle_key(WidgetKeyEvent { code, modifiers })
+                .expect("nudge action");
+            let Value::Map(map) = action else {
+                panic!("expected action map");
+            };
+            as_number(&map.get("delta-time").unwrap().borrow()).unwrap()
+        };
+
+        // 128 cols / 16 beats -> readable 1.0, drawn grid = 0.25.
+        let zoomed_in = make_view(16.0);
+        assert_eq!(delta_of(&zoomed_in, KeyCode::Right, KeyModifiers::NONE), 0.25);
+        assert_eq!(delta_of(&zoomed_in, KeyCode::Left, KeyModifiers::NONE), -0.25);
+        assert_eq!(delta_of(&zoomed_in, KeyCode::Right, KeyModifiers::SHIFT), 1.0);
+
+        // 128 cols / 64 beats -> readable 4.0, drawn grid = 1.0.
+        let zoomed_out = make_view(64.0);
+        assert_eq!(delta_of(&zoomed_out, KeyCode::Right, KeyModifiers::NONE), 1.0);
+        assert_eq!(delta_of(&zoomed_out, KeyCode::Left, KeyModifiers::NONE), -1.0);
+        assert_eq!(delta_of(&zoomed_out, KeyCode::Right, KeyModifiers::SHIFT), 4.0);
+    }
+
+    #[test]
+    fn resizing_one_of_multiple_selected_notes_preserves_multi_selection() {
+        let props = HashMap::from([
+            ("tool".to_string(), keyword_value("pointer")),
+            (
+                "lanes".to_string(),
+                list_value_raw(vec![map_value_raw(vec![
+                    ("id", number_value(0.0)),
+                    ("label", Value::String("C4".to_string())),
+                ])]),
+            ),
+            (
+                "items".to_string(),
+                list_value_raw(vec![
+                    map_value_raw(vec![
+                        ("id", number_value(1.0)),
+                        ("lane", number_value(0.0)),
+                        ("start", number_value(2.0)),
+                        ("end", number_value(4.0)),
+                        ("selected", bool_value(true)),
+                    ]),
+                    map_value_raw(vec![
+                        ("id", number_value(2.0)),
+                        ("lane", number_value(0.0)),
+                        ("start", number_value(6.0)),
+                        ("end", number_value(8.0)),
+                        ("selected", bool_value(true)),
+                    ]),
+                ]),
+            ),
+            ("view-start".to_string(), number_value(0.0)),
+            ("view-duration".to_string(), number_value(16.0)),
+        ]);
+        let view = TimelineView::from_props(
+            &props,
+            Rect {
+                row: 0.0,
+                col: 0.0,
+                width: 128.0,
+                height: 8.0,
+            },
+        );
+        // Pressing on the resize edge of selected note 1 (end = beat 4 -> col 32)
+        // must NOT replace the multi-selection with [1].
+        let down = view
+            .handle_pointer_down(32.0, 2.0)
+            .expect("pointer down action");
+        let Value::Map(down_map) = down else {
+            panic!("expected action map");
+        };
+        assert_eq!(
+            down_map.get("type").map(|v| v.borrow().clone()),
+            Some(Value::Keyword("set-cursor".to_string()))
+        );
+        // Resize gesture captures both selected ids and finishing does not narrow selection.
+        let resize_gesture = view.begin_gesture(32.0, 2.0).expect("resize gesture");
+        let up = view
+            .handle_pointer_up(32.0, 2.0, Some(&resize_gesture))
+            .expect("finish resize");
+        let Value::Map(up_map) = up else {
+            panic!("expected action map");
+        };
+        assert_eq!(
+            up_map.get("type").map(|v| v.borrow().clone()),
+            Some(Value::Keyword("finish-resize-items".to_string()))
+        );
+
+        // Plain click without dragging on a multi-selected note body narrows selection on release.
+        let body_down = view
+            .handle_pointer_down(20.0, 2.0)
+            .expect("body down action");
+        let Value::Map(body_down_map) = body_down else {
+            panic!("expected action map");
+        };
+        assert_eq!(
+            body_down_map.get("type").map(|v| v.borrow().clone()),
+            Some(Value::Keyword("set-cursor".to_string()))
+        );
+        let move_gesture = view.begin_gesture(20.0, 2.0).expect("move gesture");
+        let body_up = view
+            .handle_pointer_up(20.0, 2.0, Some(&move_gesture))
+            .expect("click narrows selection");
+        let Value::Map(body_up_map) = body_up else {
+            panic!("expected action map");
+        };
+        assert_eq!(
+            body_up_map.get("type").map(|v| v.borrow().clone()),
+            Some(Value::Keyword("select".to_string()))
+        );
+    }
+
+    #[test]
+    fn ruler_draws_tall_ticks_for_every_numbered_label() {
+        let props = HashMap::from([
+            ("header-height".to_string(), number_value(2.0)),
+            ("sidebar-width".to_string(), number_value(0.0)),
+            ("view-start".to_string(), number_value(0.0)),
+            ("view-duration".to_string(), number_value(16.0)),
+            ("grid-subdivide".to_string(), number_value(4.0)),
+            ("content-length".to_string(), number_value(16.0)),
+            (
+                "time-ruler".to_string(),
+                map_value_raw(vec![
+                    ("mode", keyword_value("bars-beats")),
+                    ("beats-per-bar", number_value(4.0)),
+                ]),
+            ),
+        ]);
+        let node = LayoutNode {
+            widget_id: 99,
+            stable_widget_id: None,
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: None,
+            widget_type: "timeline".to_string(),
+            rect: Rect {
+                row: 0.0,
+                col: 0.0,
+                width: 96.0,
+                height: 10.0,
+            },
+            props,
+            children: Vec::new(),
+            focusable: false,
+            animation: crate::layout::LayoutAnimationHints::default(),
+        };
+        let viewport = WidgetViewport {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            vp_w: 1200.0,
+            vp_h: 600.0,
+            time_seconds: 0.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            overlay_viewport_bottom: 30.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            inherited_hover: false,
+        };
+        let view = TimelineView::from_node(&node);
+        let labels = view.metal_time_ruler_labels();
+        // At 96 cols / 16 beats (6 cols/beat), beat labels like "1.3" appear alongside bars.
+        let beat_label = labels
+            .iter()
+            .find(|(_, text)| text.contains('.'))
+            .expect("expected a numbered beat label like 1.2 or 1.3");
+        let prims = TIMELINE_WIDGET.build_primitives("timeline", &node, viewport);
+        let ruler_ticks: Vec<&GpuQuadPrimitive> = prims
+            .iter()
+            .filter_map(|p| match p {
+                GpuPrimitive::Quad(q) if q.y < 2.0 && q.width < 0.5 && q.height > 0.05 => Some(q),
+                _ => None,
+            })
+            .collect();
+        let (expected_x, _) = viewport.snap_vline(beat_label.0, 1.0);
+        let beat_tick = ruler_ticks
+            .iter()
+            .find(|q| (q.x - expected_x).abs() < 0.02)
+            .expect("tick at numbered beat label");
+        let bar_x = viewport.snap_vline(labels[0].0, 1.0).0;
+        let bar_tick = ruler_ticks
+            .iter()
+            .find(|q| (q.x - bar_x).abs() < 0.02)
+            .expect("tick at bar label");
+        assert!(
+            (beat_tick.height - bar_tick.height).abs() < 1e-5,
+            "numbered beat tick height ({}) should match bar tick height ({})",
+            beat_tick.height,
+            bar_tick.height
+        );
+        assert_eq!(beat_tick.color, bar_tick.color);
+        // Unlabelled subdivision ticks remain shorter.
+        let short_tick = ruler_ticks
+            .iter()
+            .find(|q| q.height < bar_tick.height * 0.5)
+            .expect("expected shorter unlabelled subdivision ticks");
+        assert!(short_tick.height < beat_tick.height * 0.5);
+    }
+
+    #[test]
+    fn selection_stretch_markers_appear_for_multi_select_and_emit_stretch_actions() {
+        let props = HashMap::from([
+            ("tool".to_string(), keyword_value("pointer")),
+            ("header-height".to_string(), number_value(2.9)),
+            ("header-bottom-gutter".to_string(), number_value(0.9)),
+            ("selection-stretch".to_string(), bool_value(true)),
+            ("view-start".to_string(), number_value(0.0)),
+            ("view-duration".to_string(), number_value(16.0)),
+            ("resize-snap".to_string(), keyword_value("grid")),
+            (
+                "time-ruler".to_string(),
+                map_value_raw(vec![
+                    ("mode", keyword_value("bars-beats")),
+                    ("beats-per-bar", number_value(4.0)),
+                ]),
+            ),
+            (
+                "items".to_string(),
+                list_value_raw(vec![
+                    map_value_raw(vec![
+                        ("id", number_value(1.0)),
+                        ("lane", number_value(0.0)),
+                        ("start", number_value(2.0)),
+                        ("end", number_value(3.0)),
+                        ("selected", bool_value(true)),
+                    ]),
+                    map_value_raw(vec![
+                        ("id", number_value(2.0)),
+                        ("lane", number_value(0.0)),
+                        ("start", number_value(4.0)),
+                        ("end", number_value(5.0)),
+                        ("selected", bool_value(true)),
+                    ]),
+                    map_value_raw(vec![
+                        ("id", number_value(3.0)),
+                        ("lane", number_value(0.0)),
+                        ("start", number_value(6.0)),
+                        ("end", number_value(7.0)),
+                        ("selected", bool_value(true)),
+                    ]),
+                ]),
+            ),
+        ]);
+        // 128 cols / 16 beats -> 8 cols/beat, grid_step = 1.0 beat.
+        let view = TimelineView::from_props(
+            &props,
+            Rect {
+                row: 0.0,
+                col: 0.0,
+                width: 128.0,
+                height: 10.0,
+            },
+        );
+        // Strip spans rows [2.0, 2.9); markers sit at min_start=2.0 (col 16) and max_start=6.0 (col 48).
+        let span = view.selection_stretch_span().expect("stretch span");
+        assert_eq!(span.bar_start, 2.0);
+        assert_eq!(span.bar_end, 7.0);
+        assert_eq!(span.left_marker, 2.0);
+        assert_eq!(span.right_marker, 6.0);
+
+        assert!(matches!(
+            view.hit_test(16.0, 2.4),
+            Some(HitRegion::StretchMarker { edge: HoverEdge::Start })
+        ));
+        assert!(matches!(
+            view.hit_test(48.0, 2.4),
+            Some(HitRegion::StretchMarker { edge: HoverEdge::End })
+        ));
+        // Grabbing a stretch marker must NOT clear selection.
+        assert!(view.handle_pointer_down(48.0, 2.4).is_none());
+
+        // Drag right marker from beat 6.0 (col 48) to beat 10.0 (col 80) -> anchor 2.0, scale = 2.0.
+        let right_gesture = view.begin_gesture(48.0, 2.4).expect("stretch right gesture");
+        let action = view
+            .handle_pointer_drag(80.0, 2.4, Some(&right_gesture))
+            .expect("stretch action");
+        let Value::Map(map) = action else {
+            panic!("expected action map");
+        };
+        assert_eq!(
+            map.get("type").map(|v| v.borrow().clone()),
+            Some(Value::Keyword("stretch-items".to_string()))
+        );
+        assert_eq!(
+            map.get("anchor").map(|v| v.borrow().clone()),
+            Some(Value::Number(2.0))
+        );
+        assert_eq!(
+            map.get("scale").map(|v| v.borrow().clone()),
+            Some(Value::Number(2.0))
+        );
+        let finish = view
+            .handle_pointer_up(80.0, 2.4, Some(&right_gesture))
+            .expect("finish stretch");
+        let Value::Map(finish_map) = finish else {
+            panic!("expected action map");
+        };
+        assert_eq!(
+            finish_map.get("type").map(|v| v.borrow().clone()),
+            Some(Value::Keyword("finish-stretch-items".to_string()))
+        );
+
+        // Drag left marker from beat 2.0 (col 16) to beat 4.0 (col 32) -> anchor 6.0, scale = 0.5.
+        let left_gesture = view.begin_gesture(16.0, 2.4).expect("stretch left gesture");
+        let action = view
+            .handle_pointer_drag(32.0, 2.4, Some(&left_gesture))
+            .expect("stretch left action");
+        let Value::Map(map) = action else {
+            panic!("expected action map");
+        };
+        assert_eq!(
+            map.get("anchor").map(|v| v.borrow().clone()),
+            Some(Value::Number(6.0))
+        );
+        assert_eq!(
+            map.get("scale").map(|v| v.borrow().clone()),
+            Some(Value::Number(0.5))
+        );
+    }
+
+    #[test]
+    fn cursor_blink_pulses_between_base_color_and_white_without_disappearing() {
+        let mut props = HashMap::from([
+            ("header-height".to_string(), number_value(2.0)),
+            ("sidebar-width".to_string(), number_value(0.0)),
+            ("view-start".to_string(), number_value(0.0)),
+            ("view-duration".to_string(), number_value(16.0)),
+            ("cursor-time".to_string(), number_value(4.0)),
+            ("cursor-blink".to_string(), bool_value(true)),
+            ("cursor-marker-width-scale".to_string(), number_value(1.5)),
+        ]);
+        let make_node = |props: HashMap<String, Value>| LayoutNode {
+            widget_id: 777,
+            stable_widget_id: None,
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: None,
+            widget_type: "timeline".to_string(),
+            rect: Rect {
+                row: 0.0,
+                col: 0.0,
+                width: 64.0,
+                height: 10.0,
+            },
+            props,
+            children: Vec::new(),
+            focusable: false,
+            animation: crate::layout::LayoutAnimationHints::default(),
+        };
+        let make_vp = |t: f32| WidgetViewport {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            vp_w: 800.0,
+            vp_h: 600.0,
+            time_seconds: t,
+            focused_widget_id: None,
+            focused_branch: false,
+            overlay_viewport_bottom: 30.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            inherited_hover: false,
+        };
+        let cursor_marker = |prims: &[GpuPrimitive]| {
+            prims.iter().find_map(|p| match p {
+                GpuPrimitive::WidgetInstance {
+                    widget_type,
+                    instance,
+                    ..
+                } if widget_type == "timeline-cursor-marker" => {
+                    Some((instance.uniform_a[2], instance.color_a))
+                }
+                _ => None,
+            })
+        };
+        let cursor_line_color = |prims: &[GpuPrimitive], expected_x: f32| {
+            prims.iter().rev().find_map(|p| match p {
+                GpuPrimitive::Quad(q)
+                    if (q.width - 0.125).abs() < 0.01
+                        && q.height > 1.0
+                        && ((q.x + q.width * 0.5) - expected_x).abs() < 0.1 =>
+                {
+                    Some(q.color)
+                }
+                _ => None,
+            })
+        };
+        let base = theme::CURSOR();
+        let approx_eq = |a: [f32; 4], b: [f32; 4]| {
+            (0..4).all(|i| (a[i] - b[i]).abs() < 1e-3)
+        };
+
+        let node = make_node(props.clone());
+        assert!(TIMELINE_WIDGET.wants_animation_frames(&node));
+
+        // t = 0.0 -> starts at base color (bright blue), widened 12px triangle.
+        let p_start = TIMELINE_WIDGET.build_primitives("timeline", &node, make_vp(0.0));
+        let (w0, c0) = cursor_marker(&p_start).expect("marker at start");
+        assert_eq!(w0, 12.0);
+        assert!(approx_eq(c0, base.to_rgba()));
+        assert!(approx_eq(
+            cursor_line_color(&p_start, 16.0).expect("line at start").to_rgba(),
+            base.to_rgba()
+        ));
+
+        // t = period / 4 -> halfway blend between base color and white.
+        let p_mid = TIMELINE_WIDGET.build_primitives(
+            "timeline",
+            &node,
+            make_vp(CURSOR_BLINK_PERIOD_SECS * 0.25),
+        );
+        let mid_expected = [
+            base.r + (1.0 - base.r) * 0.5,
+            base.g + (1.0 - base.g) * 0.5,
+            base.b + (1.0 - base.b) * 0.5,
+            base.a,
+        ];
+        assert!(approx_eq(
+            cursor_line_color(&p_mid, 16.0).expect("line at quarter").to_rgba(),
+            mid_expected
+        ));
+
+        // t = period / 2 -> reaches pure white (never disappears).
+        let p_white = TIMELINE_WIDGET.build_primitives(
+            "timeline",
+            &node,
+            make_vp(CURSOR_BLINK_PERIOD_SECS * 0.5),
+        );
+        let white = [1.0, 1.0, 1.0, base.a];
+        assert!(approx_eq(cursor_marker(&p_white).expect("marker at half").1, white));
+        assert!(approx_eq(
+            cursor_line_color(&p_white, 16.0).expect("line at half").to_rgba(),
+            white
+        ));
+
+        // t = period -> returns smoothly to base color.
+        let p_back = TIMELINE_WIDGET.build_primitives(
+            "timeline",
+            &node,
+            make_vp(CURSOR_BLINK_PERIOD_SECS),
+        );
+        assert!(approx_eq(
+            cursor_line_color(&p_back, 16.0).expect("line at full").to_rgba(),
+            base.to_rgba()
+        ));
+
+        // Moving the cursor at peak white resets phase immediately back to base color.
+        props.insert("cursor-time".to_string(), number_value(8.0));
+        let moved_node = make_node(props);
+        let p_moved = TIMELINE_WIDGET.build_primitives(
+            "timeline",
+            &moved_node,
+            make_vp(CURSOR_BLINK_PERIOD_SECS * 0.5),
+        );
+        assert!(approx_eq(
+            cursor_line_color(&p_moved, 32.0).expect("line after move").to_rgba(),
+            base.to_rgba()
+        ));
+
+        // Past the blink window an idle cursor rests on its base color, even
+        // mid-period where it would otherwise be white.
+        let p_idle = TIMELINE_WIDGET.build_primitives(
+            "timeline",
+            &moved_node,
+            make_vp(CURSOR_BLINK_PERIOD_SECS * (CURSOR_BLINK_PERIODS + 1.0)),
+        );
+        assert!(approx_eq(
+            cursor_line_color(&p_idle, 32.0).expect("line when idle").to_rgba(),
+            base.to_rgba()
+        ));
+    }
+
+    #[test]
     fn move_action_clamps_group_start_at_zero() {
         let props = HashMap::from([
             ("tool".to_string(), keyword_value("pointer")),
@@ -11192,6 +12341,7 @@ mod tests {
             Some(HitRegion::Sidebar { .. }) => "sidebar",
             Some(HitRegion::ContentLengthEnd) => "content-length-end",
             Some(HitRegion::LoopBrace(_)) => "loop-brace",
+            Some(HitRegion::StretchMarker { .. }) => "stretch-marker",
             None => "none",
         }
     }
@@ -11292,34 +12442,59 @@ mod tests {
         }
     }
 
-    /// Bar-less hosts keep the forgiving grips they always had: the narrow
-    /// Ableton-style clamp is a title-bar affordance only. The 8-cell item's
-    /// end handle is `8 * 0.24 = 1.92` cells wide here; with the clip clamp it
-    /// would be 1.25 and col 10.5 would read as body.
+    /// Bar-less notes devote at most 20% of their interior (capped at 2.0
+    /// cells) to the end resize handle, while title-barred clips tighten to
+    /// 1.25 cells on the title bar.
     #[test]
-    fn hit_test_without_a_title_bar_keeps_the_wide_end_grip() {
+    fn hit_test_without_a_title_bar_caps_interior_grip_at_twenty_percent() {
         let view = title_bar_view(None);
+        // 8-cell note spanning cols 4..12 -> handle_width = 8 * 0.20 = 1.6 (cols 10.4..12).
+        assert_eq!(hit_name(&view, 10.3, 4.0), "body");
         assert_eq!(hit_name(&view, 10.5, 4.0), "edge-end");
+        assert_eq!(hit_name(&view, 12.5, 4.0), "edge-end");
         // The title-barred variant of the same item tightens to 1.25 cells.
         let clip_view = title_bar_view(Some(2.0));
         assert_eq!(hit_name(&clip_view, 10.5, 0.5), "title-bar");
         assert_eq!(hit_name(&clip_view, 11.5, 0.5), "edge-end");
     }
 
-    /// A bar-less note narrower than two grips is resize-only (Ableton): the
-    /// whole sliver and the slop just outside it read as the end handle, so a
-    /// note accidentally shrunk to a hair can still be dragged back out.
+    /// Even a small or tiny bar-less note keeps at least 80% of its width as
+    /// move/select body (max 20% interior resize), while the space just to its
+    /// right acts as the forgiving resize hit zone (unless an adjacent note
+    /// occupies that space).
     #[test]
-    fn hit_test_tiny_note_without_a_title_bar_is_resize_only() {
+    fn hit_test_tiny_note_without_a_title_bar_keeps_body_and_uses_right_slop() {
         let props = HashMap::from([
             (
                 "items".to_string(),
-                list_value_raw(vec![map_value_raw(vec![
-                    ("id", number_value(1.0)),
-                    ("lane", number_value(0.0)),
-                    ("start", number_value(4.0)),
-                    ("end", number_value(4.25)),
-                ])]),
+                list_value_raw(vec![
+                    map_value_raw(vec![
+                        ("id", number_value(1.0)),
+                        ("lane", number_value(0.0)),
+                        ("start", number_value(4.0)),
+                        ("end", number_value(6.0)),
+                    ]),
+                    map_value_raw(vec![
+                        ("id", number_value(2.0)),
+                        ("lane", number_value(0.0)),
+                        ("start", number_value(10.0)),
+                        ("end", number_value(10.25)),
+                    ]),
+                    // Immediately abutting note right of a third note: its body
+                    // must beat the previous note's outside-right slop.
+                    map_value_raw(vec![
+                        ("id", number_value(3.0)),
+                        ("lane", number_value(0.0)),
+                        ("start", number_value(12.0)),
+                        ("end", number_value(13.0)),
+                    ]),
+                    map_value_raw(vec![
+                        ("id", number_value(4.0)),
+                        ("lane", number_value(0.0)),
+                        ("start", number_value(13.0)),
+                        ("end", number_value(15.0)),
+                    ]),
+                ]),
             ),
             ("view-start".to_string(), number_value(0.0)),
             ("view-duration".to_string(), number_value(16.0)),
@@ -11334,19 +12509,27 @@ mod tests {
                 height: 8.0,
             },
         );
-        // A quarter-beat note; `item_rect` widens it to the 1-cell minimum,
-        // so it spans cols 4..5 with 0.75 cells of slop past that.
+        // 2-cell note (cols 4..6): interior resize is only the right 20% (5.6..6.0).
         for row in [0.1_f32, 4.0, 7.9] {
-            assert_eq!(hit_name(&view, 4.05, row), "edge-end", "row {row}");
-            assert_eq!(hit_name(&view, 4.5, row), "edge-end", "row {row}");
-            assert_eq!(hit_name(&view, 4.95, row), "edge-end", "row {row}");
-            // Outside slop still lands on the grip.
-            assert_eq!(hit_name(&view, 5.5, row), "edge-end", "row {row}");
-            assert_eq!(hit_name(&view, 6.0, row), "background", "row {row}");
+            assert_eq!(hit_name(&view, 4.1, row), "body", "row {row}");
+            assert_eq!(hit_name(&view, 5.0, row), "body", "row {row}");
+            assert_eq!(hit_name(&view, 5.55, row), "body", "row {row}");
+            assert_eq!(hit_name(&view, 5.65, row), "edge-end", "row {row}");
+            assert_eq!(hit_name(&view, 5.95, row), "edge-end", "row {row}");
+            // Space just to the right (6.0..6.75) catches resize.
+            assert_eq!(hit_name(&view, 6.4, row), "edge-end", "row {row}");
+            assert_eq!(hit_name(&view, 6.9, row), "background", "row {row}");
         }
-        // A note wide enough for a grip and a move zone keeps its body.
-        let wide = title_bar_view(None);
-        assert_eq!(hit_name(&wide, 4.2, 4.0), "body");
+        // Tiny 0.25-cell note (cols 10.0..10.25): left 80% (10.0..10.20) stays body;
+        // right 20% (10.20..10.25) and outside-right slop (10.25..11.0) are resize.
+        assert_eq!(hit_name(&view, 10.05, 4.0), "body");
+        assert_eq!(hit_name(&view, 10.18, 4.0), "body");
+        assert_eq!(hit_name(&view, 10.22, 4.0), "edge-end");
+        assert_eq!(hit_name(&view, 10.6, 4.0), "edge-end");
+        assert_eq!(hit_name(&view, 11.1, 4.0), "background");
+        // Abutting note 4 (cols 13..15) wins over note 3's outside-right slop.
+        assert_eq!(hit_name(&view, 12.9, 4.0), "edge-end");
+        assert_eq!(hit_name(&view, 13.1, 4.0), "body");
     }
 
     /// A clip that begins left of the view has its rect clamped to the

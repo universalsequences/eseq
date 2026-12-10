@@ -1267,6 +1267,7 @@ impl App {
         // switch is the one boundary it must never cross.
         self.state.clear_song_manual_latch();
         self.song_clip_selection = None;
+        self.session_clip_edit_focus.clear();
         self.song_region_selection = None;
         self.song_edit_error = None;
         // In-flight capture/take state is keyed by the OUTGOING project's
@@ -3329,6 +3330,28 @@ impl ProjectCapture {
         } else {
             scene_cell_presence
         };
+        let mut pattern_clip_meta = Vec::new();
+        for track in 0..num_tracks {
+            let resolved_slots = scenes_for_takes.resolved_pattern_slots(track);
+            let Some(pool) = scenes_for_takes.track_pools.get(track) else {
+                continue;
+            };
+            for (scene_idx, scene) in scenes_for_takes.scenes.iter().enumerate() {
+                let Some(pid) = scene.cells.get(track).copied().flatten() else {
+                    continue;
+                };
+                let slot = resolved_slots.get(&pid).copied().flatten();
+                let name = pool.name(pid);
+                if slot != Some(scene_idx) || !name.is_empty() {
+                    pattern_clip_meta.push(crate::project::ProjectPatternClipMeta {
+                        track,
+                        scene: scene_idx,
+                        slot,
+                        name: name.to_string(),
+                    });
+                }
+            }
+        }
         let mut take_pools = Vec::new();
         for (track, takes) in scenes_for_takes.take_pools.iter().enumerate() {
             let mut file_takes = Vec::new();
@@ -3598,6 +3621,7 @@ impl ProjectCapture {
             track_order: self.track_order,
             audio_inputs: self.audio_inputs,
             audio_clips: self.audio_clips,
+            pattern_clip_meta,
         })
     }
 
@@ -5094,6 +5118,7 @@ impl App {
             track_order,
             audio_inputs,
             audio_clips,
+            pattern_clip_meta,
             instances,
             grooves,
             views,
@@ -5162,6 +5187,52 @@ impl App {
         }
         self.state
             .install_project_arrangement(&scene_cell_presence, loaded_take_pools);
+        if !pattern_clip_meta.is_empty() {
+            self.state.with_project_scenes_mut(|scenes| {
+                // Load pins every per-scene copy to its own scene row, so a
+                // saved slot can land on a row another copy still claims
+                // (one pattern shared by several scenes saves only the moved
+                // copy). Saved slots win; colliding default pins are dropped
+                // so `resolved_pattern_slots` picks a free row for them.
+                let mut claimed: std::collections::HashMap<
+                    usize,
+                    std::collections::HashMap<usize, crate::sequencer::PatternId>,
+                > = std::collections::HashMap::new();
+                for entry in &pattern_clip_meta {
+                    let Some(pid) = scenes
+                        .scenes
+                        .get(entry.scene)
+                        .and_then(|scene| scene.cells.get(entry.track).copied().flatten())
+                    else {
+                        continue;
+                    };
+                    if let Some(pool) = scenes.track_pools.get_mut(entry.track) {
+                        let rows = claimed.entry(entry.track).or_default();
+                        match entry.slot {
+                            Some(row) if rows.get(&row).is_some_and(|&owner| owner != pid) => {
+                                pool.slots.remove(&pid);
+                            }
+                            slot => {
+                                if let Some(row) = slot {
+                                    rows.insert(row, pid);
+                                }
+                                pool.slots.insert(pid, slot);
+                            }
+                        }
+                        pool.set_name(pid, entry.name.clone());
+                    }
+                }
+                for (track, rows) in &claimed {
+                    let Some(pool) = scenes.track_pools.get_mut(*track) else {
+                        continue;
+                    };
+                    pool.slots.retain(|pid, slot| match slot {
+                        Some(row) => rows.get(row).is_none_or(|owner| owner == pid),
+                        None => true,
+                    });
+                }
+            });
+        }
         // v7 sound ref structure (takes spec 18.1 step 5): re-link referents
         // that shared an entity when the file was saved. Legacy files carry
         // no structure — the canonical migration above (private entities per
@@ -7520,6 +7591,7 @@ mod tests {
             track_order: Vec::new(),
             audio_inputs: Vec::new(),
             audio_clips: Vec::new(),
+            pattern_clip_meta: Vec::new(),
         }
     }
 

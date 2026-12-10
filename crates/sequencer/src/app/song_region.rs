@@ -1731,7 +1731,7 @@ mod tests {
         assert_eq!(rebuilds, 1, "one region commit sends one Rebuild");
 
         let mut capture = app_with_song();
-        capture.set_arrangement_view_visible(true);
+        capture.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
         capture
             .song_transport_play(true)
             .expect("arrangement capture starts");

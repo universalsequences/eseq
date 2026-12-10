@@ -1151,3 +1151,149 @@ fn stamp_to_new_track_splits_paste_mix_and_lift_with_sample_exact_sum_and_phase_
     );
 }
 
+#[test]
+fn audio_clip_dry_resample_bakes_crazy_warp_markers_transpose_and_gain() {
+    use crate::instruments::sample_core::decode_stereo;
+    use crate::instruments::warp_map::WarpMarker;
+    use crate::sequencer::WarpMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    // 1.0 s at 48 kHz = 2 beats at 120 BPM, amplitude 0.6.
+    let wav = write_stereo_tone_wav(dir.path(), "loop.wav", 48_000, 0.6);
+
+    let (mut rig, track) = audio_rig();
+    let app = rig.app();
+    app.set_audio_store_dir(store_dir);
+
+    let clip_id = app.audio_clip_create(track, &wav, "Crazy Loop", Some(0), None).unwrap();
+    // Apply crazy warp markers: stretch the first 0.25 s (12k frames) across 3 beats (1.5 s)
+    // and compress the remaining 0.75 s into 1 beat (0.5 s) => 4 beats = 2.0 s = 96,000 frames!
+    // Also set -6 dB gain (~0.5x amplitude) and Repitch mode.
+    // Deliberately do NOT preload or select the clip first to prove on-demand decode works.
+    app.audio_clip_edit(track, clip_id, |c| {
+        c.warp.enabled = true;
+        c.warp.mode = WarpMode::Repitch;
+        c.warp.sample_bpm = Some(120.0);
+        c.warp.markers = vec![
+            WarpMarker { frame: 0.0, beat: 0.0 },
+            WarpMarker { frame: 12_000.0, beat: 3.0 },
+            WarpMarker { frame: 48_000.0, beat: 4.0 },
+        ];
+        c.gain_db = -6.0;
+        c.looping = true;
+        c.loop_start = 0;
+        c.loop_end = 48_000;
+    })
+    .unwrap();
+
+    let (path, title) = app
+        .audio_clip_dry_resample_to_path(track, clip_id)
+        .expect("dry resample session clip");
+    assert_eq!(title, "Crazy Loop [dry]");
+    assert!(path.is_file(), "dry resampled WAV should exist on disk: {}", path.display());
+    assert_ne!(path.to_string_lossy(), wav, "should be a newly rendered WAV, not the raw source");
+
+    let decoded = decode_stereo(&path).expect("decode resampled wav");
+    let frames = decoded.samples.len() / 2;
+    assert!(
+        (frames as i64 - 96_000).abs() <= 64,
+        "warped 4-beat dry resample should be ~96,000 frames (got {frames})"
+    );
+    let peak = decoded.samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    // 0.6 * 10^(-6/20) ~= 0.3007
+    assert!(
+        (peak - 0.3007).abs() < 0.03,
+        "-6 dB gain should be baked into dry resample (peak={peak})"
+    );
+
+    // Also verify Beats and Complex modes with transpose produce the same 4-beat warped length.
+    for mode in [WarpMode::Beats, WarpMode::Complex] {
+        app.audio_clip_edit(track, clip_id, |c| {
+            c.warp.mode = mode;
+            c.transpose = 5.0;
+        })
+        .unwrap();
+        let (mode_path, _) = app
+            .audio_clip_dry_resample_to_path(track, clip_id)
+            .expect("dry resample in Beats/Complex mode");
+        let mode_decoded = decode_stereo(&mode_path).expect("decode Beats/Complex wav");
+        let mode_frames = mode_decoded.samples.len() / 2;
+        assert!(
+            (mode_frames as i64 - 96_000).abs() <= 64,
+            "{mode:?} warped 4-beat dry resample should be ~96,000 frames (got {mode_frames})"
+        );
+    }
+
+    // Source clip itself stays completely untouched.
+    let tid = app.audio_clip_track_id(track).unwrap();
+    let stored = app.audio_clip_store().get(tid, clip_id).unwrap();
+    assert_eq!(stored.warp.markers.len(), 3);
+    assert_eq!(stored.name, "Crazy Loop");
+}
+
+#[test]
+fn audio_region_dry_resample_bakes_warp_markers_reverse_and_gain() {
+    use crate::instruments::sample_core::decode_stereo;
+    use crate::instruments::warp_map::WarpMarker;
+    use crate::sequencer::WarpMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    let wav = write_stereo_tone_wav(dir.path(), "region.wav", 48_000, 0.8);
+
+    let (mut rig, track) = audio_rig();
+    let app = rig.app();
+    app.set_audio_store_dir(store_dir);
+
+    let region_id = app
+        .audio_regions_drop(track, 0.0, &[std::path::PathBuf::from(&wav)])
+        .expect("drop audio region")[0];
+    app.audio_region_update(
+        region_id,
+        crate::app::audio_tracks::AudioRegionPatch {
+            name: Some("Warped Region".into()),
+            gain_db: Some(-6.0),
+            warp_enabled: Some(true),
+            warp_mode: Some(WarpMode::Repitch),
+            sample_bpm: Some(120.0),
+            warp_markers: Some(vec![
+                WarpMarker { frame: 0.0, beat: 0.0 },
+                WarpMarker { frame: 12_000.0, beat: 3.0 },
+                WarpMarker { frame: 48_000.0, beat: 4.0 },
+            ]),
+            ..Default::default()
+        },
+        false,
+    )
+    .expect("edit audio region");
+    // Extend region end to 4 beats so all 4 warped beats play, then reverse it.
+    app.audio_region_resize(region_id, 0.0, 4.0).expect("resize audio region");
+    app.audio_region_update(
+        region_id,
+        crate::app::audio_tracks::AudioRegionPatch {
+            reversed: Some(true),
+            ..Default::default()
+        },
+        false,
+    )
+    .expect("reverse audio region");
+
+    let (path, title) = app
+        .audio_region_dry_resample_to_path(region_id)
+        .expect("dry resample arrangement region");
+    assert_eq!(title, "Warped Region [dry]");
+    assert!(path.is_file());
+    let decoded = decode_stereo(&path).expect("decode resampled region wav");
+    let frames = decoded.samples.len() / 2;
+    assert!(
+        (frames as i64 - 96_000).abs() <= 64,
+        "4-beat arrangement region dry resample should be ~96,000 frames (got {frames})"
+    );
+    let peak = decoded.samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    // 0.8 * 10^(-6/20) ~= 0.4009
+    assert!(
+        (peak - 0.4009).abs() < 0.04,
+        "-6 dB gain should be baked into dry resampled region (peak={peak})"
+    );
+}

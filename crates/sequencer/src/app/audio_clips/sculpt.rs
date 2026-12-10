@@ -344,6 +344,9 @@ impl ClipEvalWorker {
             .is_some_and(|&(k, _)| k == eval_key)
     }
 
+    pub(super) fn has_submitted(&self, clip_id: AudioClipId) -> bool {
+        self.submitted.contains_key(&clip_id)
+    }
 
     fn is_live_slice_submitted(&self, key: PreparedSliceKey) -> bool {
         self.submitted_slice.is_some_and(|(k, _)| k == key)

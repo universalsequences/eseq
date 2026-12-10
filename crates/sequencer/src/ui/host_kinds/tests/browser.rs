@@ -897,3 +897,124 @@ fn large_listings_reconcile_by_key() {
     assert_eq!(h.cell(after[0], "index"), Value::Number(0.0));
     assert_eq!(h.cell(after[0], "name"), s("s2999"));
 }
+
+#[test]
+fn sidebar_collection_preset_rename_updates_file_collection_and_surfaces_errors() {
+    let mut h = Harness::with_root(UiRoot::Distro);
+    let sounds_dir = sequencer::app_paths::app_paths().sounds_dir();
+    std::fs::create_dir_all(&sounds_dir).unwrap();
+    let base = format!("zz-rename-test-{}", std::process::id());
+    let old_path = sounds_dir.join(format!("{base}.sound"));
+    let renamed_path = sounds_dir.join(format!("{base}-2.sound"));
+    let recased_name = format!("{} 2", base.to_uppercase());
+    let recased_path = sounds_dir.join(format!("{}-2.sound", base.to_uppercase()));
+    let colliding_name = format!("{base}-taken");
+    let colliding_path = sounds_dir.join(format!("{colliding_name}.sound"));
+
+    struct Cleanup(Vec<std::path::PathBuf>, Vec<String>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+            for k in &self.1 {
+                crate::collections::set_color(k, None);
+            }
+        }
+    }
+    let _cleanup = Cleanup(
+        vec![
+            old_path.clone(),
+            renamed_path.clone(),
+            recased_path.clone(),
+            colliding_path.clone(),
+        ],
+        vec![
+            format!("sound:{}", old_path.to_string_lossy()),
+            format!("sound:{}", renamed_path.to_string_lossy()),
+            format!("sound:{}", recased_path.to_string_lossy()),
+            format!("sound:{}", colliding_path.to_string_lossy()),
+        ],
+    );
+
+    let sample_sound = std::fs::read_to_string(
+        sequencer::app_paths::app_paths()
+            .factory_sounds_dir()
+            .join("Ambient-Cello-Plucks.sound"),
+    )
+    .expect("factory sound fixture");
+    let write_sound = |path: &std::path::Path, name: &str| {
+        let mut json: serde_json::Value = serde_json::from_str(&sample_sound).unwrap();
+        json["metadata"]["name"] = serde_json::Value::String(name.to_string());
+        std::fs::write(path, json.to_string()).unwrap();
+    };
+    write_sound(&old_path, &base);
+    write_sound(&colliding_path, &colliding_name);
+    crate::collections::set_color(&format!("sound:{}", old_path.to_string_lossy()), Some(11));
+
+    crate::state_values::record_preset_listings();
+    h.sync();
+    h.eval("(eseq.browser/select-collection 11)");
+    h.editor.refresh_runtime_side_effects();
+
+    let submit_rename = |h: &mut Harness, current_name: &str, new_name: &str| {
+        h.eval(&format!(
+            r#"(let ((row (eseq.view-kit/find (lambda (r) (= (get r :name) "{current_name}")) (eseq.browser/visible-sounds))))
+                 (eseq.browser/open-preset-menu (dict :item row :at nil)))"#
+        ));
+        h.eval("(eseq.browser/rename-menu-preset)");
+        h.editor.refresh_runtime_side_effects();
+        let frame = h.editor.palette_frame().expect("rename palette should open");
+        assert_eq!(frame.badge.as_deref(), Some("Rename"));
+        assert_eq!(frame.placeholder, current_name);
+
+        h.editor.drain_host_commands();
+        for ch in new_name.chars() {
+            h.editor.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(ch),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        h.editor.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(!h.editor.palette_is_open(), "Enter should close the rename palette");
+        h.drain();
+        h.sync();
+    };
+
+    // 1. Standard rename moves the file, preserves collection membership, and updates visible-sounds.
+    let target_name = format!("{base} 2");
+    submit_rename(&mut h, &base, &target_name);
+    assert!(!old_path.exists());
+    assert!(renamed_path.exists());
+    assert_eq!(
+        crate::collections::color_of(&format!("sound:{}", renamed_path.to_string_lossy())),
+        Some(11)
+    );
+    let found = h.eval(&format!(
+        r#"(eseq.view-kit/find (lambda (r) (= (get r :name) "{target_name}")) (eseq.browser/visible-sounds))"#
+    ));
+    assert!(!matches!(found, Value::Nil), "renamed sound should stay in collection 11");
+
+    // 2. Case-only rename succeeds on macOS APFS too, preserving collection membership.
+    submit_rename(&mut h, &target_name, &recased_name);
+    assert!(recased_path.exists());
+    assert_eq!(
+        crate::collections::color_of(&format!("sound:{}", recased_path.to_string_lossy())),
+        Some(11)
+    );
+    let found_recased = h.eval(&format!(
+        r#"(eseq.view-kit/find (lambda (r) (= (get r :name) "{recased_name}")) (eseq.browser/visible-sounds))"#
+    ));
+    assert!(!matches!(found_recased, Value::Nil), "recased sound should stay in collection 11");
+
+    // 3. Refused rename (colliding with an existing Sound) surfaces an error toast.
+    submit_rename(&mut h, &recased_name, &colliding_name);
+    let toast = h.editor.toast().expect("refused rename should show an error toast");
+    assert_eq!(toast.kind, eseqlisp::ToastKind::Error);
+    assert!(toast.message.starts_with("Could not rename: "), "{}", toast.message);
+    assert!(recased_path.exists());
+    assert!(colliding_path.exists());
+}

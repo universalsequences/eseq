@@ -22,6 +22,7 @@
 (import eseq.seq-core-state)
 (import eseq.step-grid-interactions :as sgi)
 (import eseq.seqv-track-params :as tp)
+(import eseq.view-kit :refer (prop-if))
 (import eseq.kinds :refer (selection transport take-governed track))
 
 (export step-param-view
@@ -374,34 +375,38 @@
 ;; own size, so pressing a param in never moves the layout), showing param
 ;; `mode`. The focus cursor ring and live readout (drag or keyboard typing)
 ;; sit over the cell, the readout in its own subtree.
-(def param-step-cell (t s mode width height cursor)
-  (box
-    :key (str "param-step-" t.index "-" s.index)
-    :width width :height height
-    :background "seqv-param-step"
-    :part "sequencer/step"
-    :step s
-    :track t
-    :slot (cell-slot s.index mode)
-    :selected #'s.selected
-    :value (cell-value s mode)
-    :off-fill (if (alt-beat? s.index)
-                :sequencer-step-off-fill-alt
-                :sequencer-step-off-fill)
-    :h-align :center :v-align :center
-    :on-mouse-down (lambda (evt) (cell-down s mode evt))
-    :on-drag (lambda (evt) (cell-drag s mode evt))
-    :on-mouse-up (lambda (evt) (cell-up s evt))
-    :on-double-click (lambda (evt) (cell-double-click s evt))
-    (box
-      :key (str "param-step-cursor-" t.index "-" s.index)
-      :width width :height height
-      :background "seqv-param-step-cursor"
-      :index s.index
-      :track t
-      :cursor cursor
-      :h-align :center :v-align :center
-      (subtree :key (str "param-step-readout-" t.tid "-" s.index)
-        (label (let ((r (readout-of s))) r.text)
-          :font-size 9 :color '(rgba 1 1 1 1) :bg :transparent
-          :h-align :center)))))
+(def param-step-cell (t s mode width height cursor &key (on-right-click nil))
+  (apply box
+    (append
+      (list
+        :key (str "param-step-" t.index "-" s.index)
+        :width width :height height
+        :background "seqv-param-step"
+        :part "sequencer/step"
+        :step s
+        :track t
+        :slot (cell-slot s.index mode)
+        :selected #'s.selected
+        :value (cell-value s mode)
+        :off-fill (if (alt-beat? s.index)
+                    :sequencer-step-off-fill-alt
+                    :sequencer-step-off-fill)
+        :h-align :center :v-align :center
+        :on-mouse-down (lambda (evt) (cell-down s mode evt))
+        :on-drag (lambda (evt) (cell-drag s mode evt))
+        :on-mouse-up (lambda (evt) (cell-up s evt))
+        :on-double-click (lambda (evt) (cell-double-click s evt)))
+      (prop-if :on-right-click on-right-click)
+      (list
+        (box
+          :key (str "param-step-cursor-" t.index "-" s.index)
+          :width width :height height
+          :background "seqv-param-step-cursor"
+          :index s.index
+          :track t
+          :cursor cursor
+          :h-align :center :v-align :center
+          (subtree :key (str "param-step-readout-" t.tid "-" s.index)
+            (label (let ((r (readout-of s))) r.text)
+              :font-size 9 :color '(rgba 1 1 1 1) :bg :transparent
+              :h-align :center)))))))

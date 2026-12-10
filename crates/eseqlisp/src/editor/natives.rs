@@ -2110,6 +2110,46 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
     );
 
     runtime.register_native_with_docs(
+        "scroll-group-reveal-keys!",
+        "(scroll-group-reveal-keys! buffer group keys)",
+        "Scroll every mounted `scroll` widget in :scroll-group GROUP within BUFFER\n\
+         by the minimum distance needed to maximize the number of descendant\n\
+         widgets whose :key is in KEYS that are fully visible in their own scroll\n\
+         viewport. Defers until BUFFER's next layout pass if its layout is dirty.\n\
+         Does nothing when all visible targets are already fully viewable.",
+        |args, ctx| {
+            let Some(Value::String(buffer)) = args.first() else {
+                return Err(
+                    "scroll-group-reveal-keys!: expected a buffer name string".to_string(),
+                );
+            };
+            let Some(Value::String(group)) = args.get(1) else {
+                return Err(
+                    "scroll-group-reveal-keys!: expected a scroll-group name string".to_string(),
+                );
+            };
+            let Some(Value::List(items)) = args.get(2) else {
+                return Err(
+                    "scroll-group-reveal-keys!: expected a list of widget key strings".to_string(),
+                );
+            };
+            let mut keys = Vec::with_capacity(items.len());
+            for item in items {
+                if let Value::String(k) = &*item.borrow()
+                    && !k.is_empty()
+                {
+                    keys.push(k.clone());
+                }
+            }
+            if keys.is_empty() {
+                return Ok(Value::Bool(false));
+            }
+            ctx.scroll_group_reveal_keys(buffer.clone(), group.clone(), keys);
+            Ok(Value::Bool(true))
+        },
+    );
+
+    runtime.register_native_with_docs(
         "set-layout",
         "(set-layout spec)",
         "Set the window layout declaratively. Spec is a nested list:\n\
