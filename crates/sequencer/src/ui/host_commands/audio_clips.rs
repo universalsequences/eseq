@@ -41,7 +41,7 @@ use eseqlisp::{Editor, HostEvent, NativeContext, Runtime};
 use sequencer::app::{self, audio_clips::ClipLaunchOptions};
 use sequencer::instruments::warp_map::{normalize_markers, WarpMarker};
 use sequencer::quantized_launch::LaunchQuantize;
-use sequencer::sequencer::{AudioClip, AudioClipId, EdgeMode, FadeDirection, SequencerState, WarpMode};
+use sequencer::sequencer::{AudioClip, AudioClipId, EdgeMode, FadeDirection, SequencerState, SliceWarpMode, WarpMode};
 
 use super::{map_number, map_string, map_usize};
 use crate::LoopCtx;
@@ -79,6 +79,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "audio-clip-stamp-copy",
     "audio-clip-stamp-commit",
     "audio-clip-stamp-cancel",
+    "audio-clip-stamp-to-track",
     "audio-clip-audition-range",
     "audio-clip-bake",
     "group-resample-into-clip",
@@ -182,6 +183,7 @@ fn edit_fields(map: &Map, edit: &mut AudioClip) {
     match map_string(map, "warp").as_deref() {
         Some("off") => edit.warp.enabled = false,
         Some("beats") => (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::Beats),
+        Some("complex") => (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::Complex),
         Some("repitch" | "re-pitch") => (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::Repitch),
         _ => {}
     }
@@ -244,7 +246,12 @@ fn parse_edge_mode(map: &Map) -> EdgeMode {
     }
 }
 
-fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<Option<String>, String> {
+fn apply(
+    name: &str,
+    map: &Map,
+    app: &mut app::App,
+    paste_cursor: &mut Option<(AudioClipId, f64)>,
+) -> Result<Option<String>, String> {
     // Commands that do not require `:track`.
     match name {
         "audio-clip-undo" => {
@@ -262,26 +269,29 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<Option<String>, St
             };
         }
         "audio-clip-stamp-update" => {
-            app.audio_clip_stamp_update_ext(
-                map_number(map, "at"),
-                map_number(map, "gain-db").map(|v| v as f32),
-                map_number(map, "transpose").map(|v| v as f32),
-                map_flag(map, "reversed"),
-                map_number(map, "fade-ms").map(|v| v as f32),
-                map_number(map, "trim-start-sec"),
-                map_number(map, "trim-end-sec"),
-                map_number(map, "in-sec"),
-                map_number(map, "length-sec"),
-            )?;
+            app.audio_clip_stamp_apply(app::audio_clips::StampUpdate {
+                at_sec: map_number(map, "at"),
+                gain_db: map_number(map, "gain-db").map(|v| v as f32),
+                pan: map_number(map, "pan").map(|v| v as f32),
+                transpose: map_number(map, "transpose").map(|v| v as f32),
+                reversed: map_flag(map, "reversed"),
+                fade_ms: map_number(map, "fade-ms").map(|v| v as f32),
+                trim_start_sec: map_number(map, "trim-start-sec"),
+                trim_end_sec: map_number(map, "trim-end-sec"),
+                slip_in_sec: map_number(map, "in-sec"),
+                length_sec: map_number(map, "length-sec"),
+                warp_mode: map_string(map, "warp-mode").and_then(|s| SliceWarpMode::from_name(&s)),
+                slice_bpm: map_number(map, "slice-bpm").map(|v| v as f32),
+            })?;
             return Ok(None);
         }
         "audio-clip-stamp-copy" => {
             let (dur, label) = app.audio_clip_stamp_copy()?;
-            return Ok(Some(format!("Copied stamp '{label}' ({dur:.2}s)")));
+            return Ok(Some(format!("Copied edit '{label}' ({dur:.2}s)")));
         }
         "audio-clip-stamp-commit" => {
-            app.audio_clip_stamp_commit()?;
-            return Ok(Some("Stamped Paste-Mix".into()));
+            *paste_cursor = app.audio_clip_stamp_commit()?;
+            return Ok(Some("Committed edit".into()));
         }
         "audio-clip-stamp-cancel" => {
             app.audio_clip_stamp_cancel();
@@ -366,6 +376,7 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<Option<String>, St
                 quantize,
                 legato: map_flag(map, "legato").unwrap_or(false),
                 issued_beat: map_number(map, "issued-beat"),
+                sync_anchor: None,
                 start_frame: map_number(map, "start"),
                 loop_window: map_pair(map, "loop"),
                 sample_bpm: map_number(map, "sample-bpm"),
@@ -443,7 +454,8 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<Option<String>, St
         "audio-clip-paste-overwrite" => {
             let clip = clip.ok_or("expected a clip id")?;
             let at = map_number(map, "at").unwrap_or(0.0);
-            app.audio_clip_paste_overwrite(track, clip, at)?;
+            let end_sec = app.audio_clip_paste_overwrite(track, clip, at)?;
+            *paste_cursor = Some((clip, end_sec));
             Ok(Some("Pasted slice (overwrite)".into()))
         }
         "audio-clip-edit-bypass" => {
@@ -463,6 +475,7 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<Option<String>, St
             let edit_id = map_number(map, "edit-id").ok_or("expected :edit-id")? as u64;
             let mode = match map_string(map, "warp").as_deref() {
                 Some("beats") => Some(WarpMode::Beats),
+                Some("complex") => Some(WarpMode::Complex),
                 Some("repitch" | "re-pitch") => Some(WarpMode::Repitch),
                 _ => None,
             };
@@ -506,8 +519,8 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<Option<String>, St
             let with_fx = map_flag(map, "with-fx").unwrap_or(true);
             let preroll = map_flag(map, "preroll").unwrap_or(true);
             match app.audio_clip_bake(track, clip, with_fx, preroll)? {
-                Some(_) => Ok(Some("Baked dry clip to next slot".into())),
-                None => Ok(Some("Baking clip with FX to next slot…".into())),
+                Some(_) => Ok(Some("Resampled dry clip to next slot".into())),
+                None => Ok(Some("Resampling clip with FX to next slot…".into())),
             }
         }
         "audio-clip-audition-range" => {
@@ -535,6 +548,9 @@ fn apply(name: &str, map: &Map, app: &mut app::App) -> Result<Option<String>, St
     }
 }
 
+/// Dry-resample a dragged session audio clip or arrangement audio region (with
+/// warp markers, stretch, edits, pitch, and gain baked in) and load the
+/// resulting WAV into the requested sampler target.
 pub(super) fn handle(name: &str, payload: Value, app: &mut app::App, editor: &mut Editor, ctx: &mut LoopCtx<'_>) {
     let Value::Map(map) = &payload else {
         return;
@@ -545,10 +561,53 @@ pub(super) fn handle(name: &str, payload: Value, app: &mut app::App, editor: &mu
         }
         return;
     }
-    match apply(name, map, app) {
+    if name == "audio-clip-stamp-to-track" {
+        match app.audio_clip_stamp_to_new_track() {
+            Ok(result) => {
+                *ctx.track_names = app.tracks.clone();
+                *ctx.shared.track_pan_ids.lock().unwrap() =
+                    app.graph.track_node_ids.iter().map(|n| n.pan_id).collect();
+                crate::sync_after_instrument_track_apply(
+                    app,
+                    editor,
+                    ctx.shared,
+                    result.new_track,
+                    ctx.track_names,
+                );
+                let _ = crate::edit_sessions::refresh_sample_browser_buffer(editor);
+                editor.handle_host_event(HostEvent::Status(format!(
+                    "Sent '{}' to track {}: {}",
+                    result.track_name,
+                    result.new_track + 1,
+                    app.tracks[result.new_track]
+                )));
+            }
+            Err(err) => {
+                editor.handle_host_event(HostEvent::Status(format!("Send to track failed: {err}")));
+            }
+        }
+        return;
+    }
+    let mut paste_cursor = None;
+    match apply(name, map, app, &mut paste_cursor) {
         Ok(msg) => {
+            if let Some((clip_id, end_sec)) = paste_cursor {
+                let _ = editor.runtime_mut().invoke_global(
+                    "eseq.audio-clip/set-paste-cursor!",
+                    vec![Value::Number(clip_id.0 as f64), Value::Number(end_sec)],
+                );
+            }
             if let Some(msg) = msg {
                 editor.handle_host_event(HostEvent::Status(msg));
+            }
+            if matches!(
+                name,
+                "audio-clip-stamp-commit"
+                    | "audio-clip-extract-selection"
+                    | "audio-clip-paste-overwrite"
+                    | "audio-clip-bake"
+            ) {
+                let _ = crate::edit_sessions::refresh_sample_browser_buffer(editor);
             }
             // Entering Wet-Stamp mode (including via a sample dragged from the
             // browser sidebar) activates the Clip View tile and focuses the
@@ -682,7 +741,8 @@ pub(crate) fn apply_capture_command(name: &str, payload: &Value, app: &mut app::
     let result = if name == "audio-clip-preload" {
         map_string(map, "source").map(|source| app.audio_clip_preload(&source)).ok_or_else(|| "expected a source".into())
     } else {
-        apply(name, map, app).map(|_| ())
+        let mut paste_cursor = None;
+        apply(name, map, app, &mut paste_cursor).map(|_| ())
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     app.sync_audio_clips();
@@ -700,8 +760,13 @@ pub(crate) fn poll(app: &mut app::App, editor: &mut Editor) {
     for error in app.take_audio_clip_errors() {
         editor.handle_host_event(HostEvent::Status(format!("audio clip: {error}")));
     }
-    for notice in app.take_audio_clip_bake_notices() {
+    let notices = app.take_audio_clip_bake_notices();
+    let had_notices = !notices.is_empty();
+    for notice in notices {
         editor.handle_host_event(HostEvent::Status(notice));
+    }
+    if had_notices {
+        let _ = crate::edit_sessions::refresh_sample_browser_buffer(editor);
     }
 }
 

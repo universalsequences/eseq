@@ -19,8 +19,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use super::{read_looped_stereo_at, BeatsVoiceSlot, SourcePcm, DECLICK_FRAMES};
+use super::{read_looped_stereo_at, BeatsVoiceSlot, ComplexVoiceMeta, SourcePcm, DECLICK_FRAMES};
 use crate::instruments::beats_warp::{one_pole_coeff, BeatsBlock, BeatsFrame, RATIO_SMOOTH_SECONDS};
+use crate::instruments::complex_warp::{ComplexBlock, ComplexWarp};
 use crate::instruments::warp_map::{WarpMap, WarpMarker};
 use crate::instruments::{sample_core, warp_grid};
 use crate::quantized_launch::{launch_deadline, LaunchQuantize};
@@ -92,9 +93,11 @@ impl ClockReading {
 pub enum SessionWarp {
     /// The source's own rate (times pitch), whatever the tempo.
     Off,
-    /// Pitch-independent time stretch ([`crate::instruments::beats_warp`]).
+    /// Pitch-independent transient/beat time stretch ([`crate::instruments::beats_warp`]).
     #[default]
     Beats,
+    /// Pitch-independent harmonic/polyphonic phase-vocoder stretch ([`crate::instruments::complex_warp`]).
+    Complex,
     /// Tempo-locked varispeed: pitch follows tempo.
     Repitch,
 }
@@ -113,6 +116,11 @@ pub struct SessionLaunch {
     /// Render-timeline beat the boundary counts from (clamped to the beat
     /// the node sees the launch at); `None` counts from then.
     pub issued_beat: Option<f64>,
+    /// Optional `(play_serial, anchor_beat)` to join an already-playing
+    /// transport pass in exact phase lock (e.g. splitting a live Wet-Stamp
+    /// onto a newly spawned audio track mid-playback). Ignored on any
+    /// subsequent Play pass so Stop + Play starts cleanly from beat 0.
+    pub sync_anchor: Option<(u64, f64)>,
     /// Source frame the launch plays from.
     pub start_frame: f64,
     /// Loop region `[start, end)` in source frames (end 0 or past the
@@ -140,6 +148,7 @@ impl Default for SessionLaunch {
             quantize: LaunchQuantize::Off,
             legato: false,
             issued_beat: None,
+            sync_anchor: None,
             start_frame: 0.0,
             loop_window: (0.0, 0.0),
             looping: true,
@@ -153,6 +162,192 @@ impl Default for SessionLaunch {
             gain: 1.0,
         }
     }
+}
+
+/// Non-destructive live overlay evaluated inline on the audio thread while an
+/// Edit Selection / Paste-Mix stamp is staged on a clip. Keeps playback
+/// sample-accurate across Off, Repitch, Beats, and Complex warp modes without
+/// cloning or rewriting the underlying clip PCM on every interactive tweak.
+#[derive(Clone)]
+pub struct SessionLiveOverlay {
+    /// Prepared interleaved stereo slice PCM (already resampled/warped/trimmed/
+    /// reversed into the canvas sample rate).
+    pub samples: Arc<[f32]>,
+    /// Start frame on the canvas where `samples` lands.
+    pub at_frame: usize,
+    /// Nominal trimmed slice length in canvas frames (for fade-out alignment
+    /// even when truncated by canvas end).
+    pub nominal_frames: usize,
+    /// Optional silenced cut hole `(start_frame, end_frame, xfade_frames)` for
+    /// Lift / Edit Selection.
+    pub cut_range: Option<(usize, usize, usize)>,
+    /// True for `PasteOverwrite` (equal-power crossfade replacing canvas audio),
+    /// false for `PasteMix` (additive mix with linear fade-in / fade-out).
+    pub overwrite: bool,
+    /// Pre-multiplied linear channel gains (`linear_gain * pan_l`, `linear_gain * pan_r`).
+    pub gain_l: f32,
+    pub gain_r: f32,
+    /// Fade-in and fade-out (or overwrite edge crossfade) lengths in canvas frames.
+    pub fade_in_frames: usize,
+    pub fade_out_frames: usize,
+}
+
+impl SessionLiveOverlay {
+    /// Evaluate one integer canvas `frame` of `base_samples` with this live
+    /// overlay applied. Zero allocations; O(1).
+    #[inline]
+    pub fn sample_at(&self, base_samples: &[f32], frame: usize) -> (f32, f32) {
+        let mut l = base_samples[frame * 2];
+        let mut r = base_samples[frame * 2 + 1];
+
+        if let Some((cut_s, cut_e, cut_xfade)) = self.cut_range {
+            if frame >= cut_s && frame < cut_e {
+                let i = frame - cut_s;
+                let len = cut_e - cut_s;
+                let env = if cut_xfade > 0 && i < cut_xfade {
+                    1.0 - (i as f32 / cut_xfade as f32)
+                } else if cut_xfade > 0 && i >= len - cut_xfade {
+                    1.0 - ((len - 1 - i) as f32 / cut_xfade as f32)
+                } else {
+                    0.0
+                };
+                l *= env;
+                r *= env;
+            }
+        }
+
+        if frame >= self.at_frame {
+            let i = frame - self.at_frame;
+            let slice_frames = self.samples.len() / 2;
+            if i < slice_frames {
+                let sl = self.samples[i * 2] * self.gain_l;
+                let sr = self.samples[i * 2 + 1] * self.gain_r;
+                if self.overwrite {
+                    let xfade = self.fade_in_frames.min(slice_frames / 2);
+                    if xfade > 0 && i < xfade {
+                        let (out_g, in_g) = crate::sequencer::crossfade_gains(i as f64 / xfade as f64);
+                        l = l * out_g + sl * in_g;
+                        r = r * out_g + sr * in_g;
+                    } else if xfade > 0 && i >= slice_frames - xfade {
+                        let (out_g, in_g) =
+                            crate::sequencer::crossfade_gains((slice_frames - 1 - i) as f64 / xfade as f64);
+                        l = l * out_g + sl * in_g;
+                        r = r * out_g + sr * in_g;
+                    } else {
+                        l = sl;
+                        r = sr;
+                    }
+                } else {
+                    let mut env = 1.0f32;
+                    if self.fade_in_frames > 0 && i < self.fade_in_frames {
+                        env *= i as f32 / self.fade_in_frames as f32;
+                    }
+                    if self.fade_out_frames > 0
+                        && i >= self.nominal_frames.saturating_sub(self.fade_out_frames)
+                    {
+                        let rem = self.nominal_frames.saturating_sub(1).saturating_sub(i);
+                        env *= rem as f32 / self.fade_out_frames as f32;
+                    }
+                    l += sl * env;
+                    r += sr * env;
+                }
+            }
+        }
+
+        (l, r)
+    }
+
+    /// Flatten this overlay onto `base` into a standalone [`SourcePcm`]. Only
+    /// called on demand (e.g. Bake / Capture / tests), never during interactive
+    /// dragging.
+    pub fn apply_to_pcm(&self, base: &SourcePcm) -> SourcePcm {
+        let total = base.frames();
+        let mut out = base.samples.to_vec();
+        if let Some((cut_s, cut_e, _)) = self.cut_range {
+            let lo = cut_s.min(total);
+            let hi = cut_e.min(total);
+            for f in lo..hi {
+                let (l, r) = self.sample_at(&base.samples, f);
+                out[f * 2] = l;
+                out[f * 2 + 1] = r;
+            }
+        }
+        let slice_frames = self.samples.len() / 2;
+        if slice_frames > 0 && self.at_frame < total {
+            let lo = self.at_frame;
+            let hi = (self.at_frame + slice_frames).min(total);
+            for f in lo..hi {
+                let (l, r) = self.sample_at(&base.samples, f);
+                out[f * 2] = l;
+                out[f * 2 + 1] = r;
+            }
+        }
+        SourcePcm {
+            samples: out.into_boxed_slice(),
+            sample_rate: base.sample_rate,
+        }
+    }
+}
+
+/// Linear-interpolated unlooped stereo read matching [`sample_core::read_stereo_at`]
+/// with an inline [`SessionLiveOverlay`].
+#[inline]
+fn read_stereo_with_overlay(samples: &[f32], overlay: &SessionLiveOverlay, position: f64) -> (f32, f32) {
+    if !(position >= 0.0) {
+        return (0.0, 0.0);
+    }
+    let frames = samples.len() / 2;
+    let idx = position as usize;
+    if idx >= frames {
+        return (0.0, 0.0);
+    }
+    let frac = (position - idx as f64) as f32;
+    let (s0_l, s0_r) = overlay.sample_at(samples, idx);
+    let (s1_l, s1_r) = if idx + 1 < frames {
+        overlay.sample_at(samples, idx + 1)
+    } else {
+        (0.0, 0.0)
+    };
+    (s0_l + frac * (s1_l - s0_l), s0_r + frac * (s1_r - s0_r))
+}
+
+/// Linear-interpolated looped stereo read matching [`read_looped_stereo_at`]
+/// with an inline [`SessionLiveOverlay`].
+#[inline]
+fn read_looped_stereo_with_overlay(
+    samples: &[f32],
+    overlay: &SessionLiveOverlay,
+    position: f64,
+    start: f64,
+    end: f64,
+) -> (f32, f32) {
+    let total_frames = samples.len() / 2;
+    let len = end - start;
+    if total_frames == 0 || !(len > 0.0) {
+        return (0.0, 0.0);
+    }
+    let pos = if position >= end {
+        start + (position - end).rem_euclid(len)
+    } else {
+        position
+    };
+    if pos < 0.0 {
+        return (0.0, 0.0);
+    }
+    let start_idx = (start.max(0.0) as usize).min(total_frames - 1);
+    let end_idx = (end.max(0.0) as usize).min(total_frames);
+    if end_idx <= start_idx {
+        return (0.0, 0.0);
+    }
+    let idx0 = pos.floor() as usize;
+    if idx0 >= total_frames {
+        return (0.0, 0.0);
+    }
+    let frac = (pos - idx0 as f64) as f32;
+    let idx1 = if idx0 + 1 >= end_idx { start_idx } else { idx0 + 1 };
+    let (l0, r0) = overlay.sample_at(samples, idx0);
+    let (l1, r1) = overlay.sample_at(samples, idx1);
+    (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
 }
 
 /// A clip's decoded source.
@@ -172,6 +367,9 @@ pub struct SessionSource {
     /// Monotonic revision of the clip's evaluated waveform sculpting stack
     /// (`0` for unedited clips); forces republish when `pcm` changes in place.
     pub edit_rev: u64,
+    /// Optional live Edit Selection / Paste-Mix overlay evaluated inline on the
+    /// audio thread without cloning `pcm`.
+    pub live_overlay: Option<Arc<SessionLiveOverlay>>,
 }
 
 impl SessionSource {
@@ -263,17 +461,40 @@ impl SessionStatusCell {
     }
 }
 
+/// Pre-allocated Complex warp engines for the session clip player's active and
+/// outgoing crossfade voices (owned by `ComplexTrackEngines` on `AudioTrackSlot`).
+pub(super) struct SessionComplexEngines {
+    pub voice: ComplexWarp,
+    pub fading: ComplexWarp,
+}
+
+impl SessionComplexEngines {
+    pub fn new() -> Self {
+        Self {
+            voice: ComplexWarp::new(),
+            fading: ComplexWarp::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SessionVoice {
     active: bool,
     launch: SessionLaunch,
     anchor_beat: f64,
     beats: BeatsVoiceSlot,
+    complex: ComplexVoiceMeta,
 }
 
 impl Default for SessionVoice {
     fn default() -> Self {
-        Self { active: false, launch: SessionLaunch::default(), anchor_beat: 0.0, beats: BeatsVoiceSlot::default() }
+        Self {
+            active: false,
+            launch: SessionLaunch::default(),
+            anchor_beat: 0.0,
+            beats: BeatsVoiceSlot::default(),
+            complex: ComplexVoiceMeta::default(),
+        }
     }
 }
 
@@ -313,22 +534,29 @@ impl SessionState {
     }
 
     /// The voice moves out under a crossfade of `frames`.
-    fn fade_out_voice(&mut self, frames: f32) {
+    fn fade_out_voice(&mut self, frames: f32, engines: &mut SessionComplexEngines) {
         if self.voice.active {
             self.fading = self.voice;
+            std::mem::swap(&mut engines.voice, &mut engines.fading);
             self.voice.active = false;
             self.start_xfade(frames);
         }
     }
 
-    fn fire(&mut self, launch: SessionLaunch, deadline: f64) {
+    fn fire(&mut self, launch: SessionLaunch, deadline: f64, engines: &mut SessionComplexEngines) {
         self.applied = launch.token;
         self.boundary_beat = deadline;
         let outgoing = self.voice.active;
         let anchor = if launch.legato && outgoing { self.voice.anchor_beat } else { deadline };
-        self.fade_out_voice(SWAP_XFADE_FRAMES);
+        self.fade_out_voice(SWAP_XFADE_FRAMES, engines);
         if launch.clip != 0 {
-            self.voice = SessionVoice { active: true, launch, anchor_beat: anchor, beats: BeatsVoiceSlot::default() };
+            self.voice = SessionVoice {
+                active: true,
+                launch,
+                anchor_beat: anchor,
+                beats: BeatsVoiceSlot::default(),
+                complex: ComplexVoiceMeta::default(),
+            };
             if !outgoing {
                 // From silence: the declick ramp every edge gets.
                 self.fading.active = false;
@@ -446,8 +674,10 @@ fn expected_position(
 }
 
 /// One frame of `voice` at `beat`: `None` when it has ended.
+#[allow(clippy::too_many_arguments)]
 fn voice_frame(
     voice: &mut SessionVoice,
+    complex_engine: &mut ComplexWarp,
     source: &SessionSource,
     beat: f64,
     beats_per_frame: f64,
@@ -467,12 +697,12 @@ fn voice_frame(
     let (position, map_beat) = expected_position(voice, &map, beat, beats_per_frame, src_rate, host, speed, total)?;
     let (ls, le) = window(&launch, total);
     let looping = launch.looping && le - ls >= 1.0;
-    let read = |pos: f64| {
-        if looping {
-            read_looped_stereo_at(&pcm.samples, pos, ls, le, false)
-        } else {
-            sample_core::read_stereo_at(&pcm.samples, pos)
-        }
+    let live_overlay = source.live_overlay.as_deref();
+    let read = |pos: f64| match (live_overlay, looping) {
+        (Some(ov), true) => read_looped_stereo_with_overlay(&pcm.samples, ov, pos, ls, le),
+        (Some(ov), false) => read_stereo_with_overlay(&pcm.samples, ov, pos),
+        (None, true) => read_looped_stereo_at(&pcm.samples, pos, ls, le, false),
+        (None, false) => sample_core::read_stereo_at(&pcm.samples, pos),
     };
     let (left, right) = match launch.warp {
         SessionWarp::Off | SessionWarp::Repitch => read(position),
@@ -513,6 +743,53 @@ fn voice_frame(
             let out = slot.warp.tick(&block, &frame, &next_boundary, &read);
             (out.left, out.right)
         }
+        SessionWarp::Complex => {
+            let sample_bpm = map.bpm_at(map_beat, src_rate);
+            let live_bpm = (beats_per_frame * host * 60.0).clamp(1.0, 999.0);
+            let target_ratio = (live_bpm / sample_bpm).clamp(0.05, 16.0) as f32;
+            let src_per_host = src_rate / host;
+            let b_start = if looping { ls } else { 0.0 };
+            let block = ComplexBlock {
+                start: b_start,
+                end: le,
+                src_sample_rate: src_rate as f32,
+                host_sample_rate: host_rate.max(1.0),
+                src_per_host: src_per_host as f32,
+                target_ratio,
+                ratio_coeff: one_pole_coeff(host_rate.max(1.0), RATIO_SMOOTH_SECONDS),
+                pitch_ratio: speed as f32,
+                region_loop: looping,
+            };
+            let source_at = |delta_host: f64| -> f64 {
+                let b = beat + delta_host * beats_per_frame;
+                let elapsed = b - voice.anchor_beat;
+                let mb = if looping {
+                    let (begin, end) = (map.beat_at(ls), map.beat_at(le));
+                    let start = map.beat_at(launch.start_frame.clamp(ls, le - 1.0));
+                    begin + (start - begin + elapsed).rem_euclid(end - begin)
+                } else {
+                    map.beat_at(launch.start_frame.clamp(0.0, total)) + elapsed
+                };
+                map.frame_at(mb)
+            };
+            let read_complex = |pos: f64| {
+                if !looping && (pos < 0.0 || pos >= le) {
+                    (0.0, 0.0)
+                } else {
+                    read(pos)
+                }
+            };
+            let meta = &mut voice.complex;
+            let jumped = (beat - meta.last_beat).abs() > 2.5 * beats_per_frame.max(1e-12);
+            if !meta.active || jumped || !complex_engine.is_primed() || meta.config_tag != source.markers_key {
+                complex_engine.reset_mapped(position, &block, &source_at, &read_complex);
+                meta.active = true;
+                meta.config_tag = source.markers_key;
+            }
+            meta.last_beat = beat;
+            let out = complex_engine.tick_mapped(&block, position, &source_at, &read_complex);
+            (out.left, out.right)
+        }
     };
     Some((left * launch.gain, right * launch.gain))
 }
@@ -523,6 +800,7 @@ fn voice_frame(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_session(
     state: &mut SessionState,
+    engines: &mut SessionComplexEngines,
     playback: Option<&AudioSessionPlayback>,
     clock: ClockReading,
     block_start: u64,
@@ -538,24 +816,38 @@ pub(super) fn render_session(
     if playing {
         if clock.play_serial != state.seen_serial {
             // A fresh Play: the current launch starts on its first frame.
+            // If the launch carries a `sync_anchor` for this exact play pass,
+            // anchor to that beat so a newly created track joins an
+            // already-playing clip in sample-exact phase lock.
             state.seen_serial = clock.play_serial;
             state.voice.active = false;
             state.fading.active = false;
             state.armed = launch
                 .filter(|launch| launch.clip != 0)
-                .map(|launch| (SessionLaunch { legato: false, ..launch }, now));
+                .map(|launch| {
+                    let deadline = match launch.sync_anchor {
+                        Some((serial, anchor)) if serial == clock.play_serial => anchor,
+                        _ => now,
+                    };
+                    (SessionLaunch { legato: false, ..launch }, deadline)
+                });
             state.seen_token = launch.map_or(state.seen_token, |launch| launch.token);
         } else if let Some(launch) = launch.filter(|launch| launch.token != state.seen_token) {
             state.seen_token = launch.token;
-            let from = launch.issued_beat.map_or(now, |issued| issued.clamp(0.0, now.max(0.0)));
-            let deadline = launch_deadline(from, true, launch.quantize).max(from);
+            let deadline = match launch.sync_anchor {
+                Some((serial, anchor)) if serial == clock.play_serial => anchor,
+                _ => {
+                    let from = launch.issued_beat.map_or(now, |issued| issued.clamp(0.0, now.max(0.0)));
+                    launch_deadline(from, true, launch.quantize).max(from)
+                }
+            };
             state.armed = Some((launch, deadline));
         }
     } else {
         // Stopped: what was armed never fires; what plays ramps out. A
         // launch made now is current for the next Play.
         state.armed = None;
-        state.fade_out_voice(DECLICK_FRAMES as f32);
+        state.fade_out_voice(DECLICK_FRAMES as f32, engines);
         if let Some(launch) = launch {
             state.seen_token = launch.token;
         }
@@ -571,7 +863,7 @@ pub(super) fn render_session(
             let due = beat >= deadline - 1e-6 * beats_per_frame;
             if due && (launch.clip == 0 || source(launch.clip).is_some()) {
                 state.armed = None;
-                state.fire(launch, deadline);
+                state.fire(launch, deadline, engines);
             }
         }
         let (mut out_l, mut out_r) = (0.0, 0.0);
@@ -584,9 +876,9 @@ pub(super) fn render_session(
                 (1.0, 0.0)
             };
             if state.voice.active {
-                match source(state.voice.launch.clip)
-                    .and_then(|source| voice_frame(&mut state.voice, source, beat, beats_per_frame, host_rate, pitch))
-                {
+                match source(state.voice.launch.clip).and_then(|source| {
+                    voice_frame(&mut state.voice, &mut engines.voice, source, beat, beats_per_frame, host_rate, pitch)
+                }) {
                     Some((l, r)) => {
                         out_l += l * gain_in;
                         out_r += r * gain_in;
@@ -597,9 +889,9 @@ pub(super) fn render_session(
             if state.fading.active {
                 if t >= 1.0 {
                     state.fading.active = false;
-                } else if let Some((l, r)) = source(state.fading.launch.clip)
-                    .and_then(|source| voice_frame(&mut state.fading, source, beat, beats_per_frame, host_rate, pitch))
-                {
+                } else if let Some((l, r)) = source(state.fading.launch.clip).and_then(|source| {
+                    voice_frame(&mut state.fading, &mut engines.fading, source, beat, beats_per_frame, host_rate, pitch)
+                }) {
                     out_l += l * gain_out;
                     out_r += r * gain_out;
                 }

@@ -2,10 +2,14 @@
 
 use crate::audiograph::*;
 use crate::instruments::beats_warp::{one_pole_coeff, BeatsBlock, BeatsFrame, BeatsWarp, FadeVoice};
+use crate::instruments::complex_warp::{ComplexBlock, ComplexWarp};
 use crate::instruments::sample_core::{self, playback_step as sampler_playback_step, read_interpolated};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 // State layout indices (f32 slots)
 const STATE_BUFFER_ID: usize = 0;
@@ -163,7 +167,9 @@ const STATE_RT_REGION_END_LO: usize = STATE_RT_BASE + 8;
 const STATE_RT_ANCHOR: usize = STATE_RT_BASE + 9;
 const STATE_RT_ANCHOR_LO: usize = STATE_RT_BASE + 10;
 const STATE_RT_PREV_BUFFER: usize = STATE_RT_BASE + 11; // -1 = none
-const STATE_TIMELINE_COUNT: usize = STATE_RT_BASE + 12;
+const STATE_COMPLEX_WARP_PTR_LO: usize = STATE_RT_BASE + 12; // low 32 bits of *mut ComplexWarp
+const STATE_COMPLEX_WARP_PTR_HI: usize = STATE_RT_BASE + 13; // high 32 bits of *mut ComplexWarp
+const STATE_TIMELINE_COUNT: usize = STATE_RT_BASE + 14;
 const STATE_TIMELINE_BASE: usize = STATE_TIMELINE_COUNT + 1;
 const TIMELINE_EVENT_WIDTH: usize = 3 + GBE_AUX_CAP;
 const TIMELINE_FRAME: usize = 0;
@@ -289,9 +295,8 @@ const WARP_BPM_MIN: f32 = 20.0;
 const WARP_BPM_MAX: f32 = 400.0;
 // Warp mode enum (matches the "mode" param labels in builtin_sampler()).
 pub const WARP_MODE_BEATS: i32 = 0;
-pub const WARP_MODE_TONES: i32 = 1;
-pub const WARP_MODE_TEXTURE: i32 = 2;
-pub const WARP_MODE_REPITCH: i32 = 3;
+pub const WARP_MODE_COMPLEX: i32 = 1;
+pub const WARP_MODE_REPITCH: i32 = 2;
 // Beats-mode tail fill when the segment runs out of natural content before
 // the next boundary is due (project slower than sample).
 pub const SEG_LOOP_OFF: i32 = crate::instruments::beats_warp::FILL_OFF;
@@ -948,6 +953,88 @@ pub struct LoadedSample {
     pub frames: usize,
 }
 
+/// Control-thread ownership of per-node heap [`ComplexWarp`] engines.
+///
+/// Mirrors `converb::REGISTRY`: allocated on `create_sampler_node`, accessed
+/// exclusively by the audio thread via its bit-split raw pointer in sampler
+/// state (zero RT allocations), and retired with a grace window before being
+/// dropped on the control thread.
+struct RetiredComplexWarp {
+    ptr: *mut ComplexWarp,
+    retired_at: Instant,
+}
+
+unsafe impl Send for RetiredComplexWarp {}
+
+struct ComplexWarpRegistry {
+    live: HashMap<i32, *mut ComplexWarp>,
+    retired: VecDeque<RetiredComplexWarp>,
+}
+
+unsafe impl Send for ComplexWarpRegistry {}
+
+static COMPLEX_REGISTRY: LazyLock<Mutex<ComplexWarpRegistry>> = LazyLock::new(|| {
+    Mutex::new(ComplexWarpRegistry {
+        live: HashMap::new(),
+        retired: VecDeque::new(),
+    })
+});
+
+const COMPLEX_RETIRE_GRACE: Duration = Duration::from_millis(500);
+
+fn reclaim_retired_complex_locked(reg: &mut ComplexWarpRegistry) {
+    let now = Instant::now();
+    while let Some(front) = reg.retired.front() {
+        if now.duration_since(front.retired_at) >= COMPLEX_RETIRE_GRACE {
+            let item = reg.retired.pop_front().unwrap();
+            unsafe {
+                drop(Box::from_raw(item.ptr));
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn register_complex_warp(node_id: i32, ptr: *mut ComplexWarp) {
+    if let Ok(mut reg) = COMPLEX_REGISTRY.lock() {
+        reclaim_retired_complex_locked(&mut reg);
+        if let Some(old) = reg.live.insert(node_id, ptr) {
+            reg.retired.push_back(RetiredComplexWarp {
+                ptr: old,
+                retired_at: Instant::now(),
+            });
+        }
+    }
+}
+
+/// Retire a deleted sampler node's [`ComplexWarp`] engine. Safe to call for
+/// any `node_id` (no-op if not a live sampler node).
+pub fn clear_sampler_instance(node_id: i32) {
+    if let Ok(mut reg) = COMPLEX_REGISTRY.lock() {
+        reclaim_retired_complex_locked(&mut reg);
+        if let Some(old) = reg.live.remove(&node_id) {
+            reg.retired.push_back(RetiredComplexWarp {
+                ptr: old,
+                retired_at: Instant::now(),
+            });
+        }
+    }
+}
+
+#[inline]
+fn encode_complex_warp_ptr(ptr: *mut ComplexWarp) -> [f32; 2] {
+    let raw = ptr as usize as u64;
+    [f32::from_bits(raw as u32), f32::from_bits((raw >> 32) as u32)]
+}
+
+#[inline]
+unsafe fn load_complex_warp_ptr(s: *const f32) -> *mut ComplexWarp {
+    let lo = (*s.add(STATE_COMPLEX_WARP_PTR_LO)).to_bits() as u64;
+    let hi = (*s.add(STATE_COMPLEX_WARP_PTR_HI)).to_bits() as u64;
+    ((hi << 32) | lo) as usize as *mut ComplexWarp
+}
+
 /// extern "C" init — called by audiograph when node is created.
 unsafe extern "C" fn sampler_init(
     state: *mut c_void,
@@ -1028,6 +1115,8 @@ unsafe extern "C" fn sampler_init(
         *s.add(idx) = 0.0;
     }
     *s.add(STATE_RT_PREV_BUFFER) = -1.0;
+    *s.add(STATE_COMPLEX_WARP_PTR_LO) = 0.0;
+    *s.add(STATE_COMPLEX_WARP_PTR_HI) = 0.0;
     for (source_idx, depth_idx) in ALL_MOD_LANES {
         *s.add(source_idx) = 0.0;
         *s.add(depth_idx) = 0.0;
@@ -1189,12 +1278,14 @@ unsafe fn sampler_process_segment(
     };
 
     let region_len = (end_sample.saturating_sub(start_sample)).max(1) as f32;
+    let complex_ptr = load_complex_warp_ptr(s);
     // Beats runs off the uniform beat grid (bpm + anchor); the onset table is
     // only consulted for Preserve=Transients boundary snapping, so warp no
     // longer requires analysis to have finished.
-    let warp_active = warp_enabled && warp_mode == WARP_MODE_BEATS;
-    // Tones/Texture fall back to re-pitch until their granular engine lands.
-    let warp_repitch = warp_enabled && warp_mode != WARP_MODE_BEATS;
+    let warp_beats = warp_enabled && warp_mode == WARP_MODE_BEATS;
+    let warp_complex = warp_enabled && warp_mode == WARP_MODE_COMPLEX && !complex_ptr.is_null();
+    let warp_active = warp_beats || warp_complex;
+    let warp_repitch = warp_enabled && !warp_active;
     let reverse = reverse_param && !warp_active;
     let loop_mode = loop_mode_param;
     let loop_xfade = loop_xfade_samples.min(region_len * 0.5);
@@ -1264,6 +1355,29 @@ unsafe fn sampler_process_segment(
         decay: seg_envelope,
         region_loop: loop_mode == 2 || loop_mode == 3,
     };
+    let complex_mirror_sum = start_f + end_f - 1.0;
+    let mut complex_block = ComplexBlock {
+        start: start_f,
+        end: end_f,
+        src_sample_rate: source_sample_rate.max(1.0),
+        host_sample_rate: sample_rate.max(1.0),
+        src_per_host,
+        target_ratio: warp_target_ratio,
+        ratio_coeff: one_pole_coeff(
+            sample_rate,
+            crate::instruments::complex_warp::RATIO_SMOOTH_SECONDS,
+        ),
+        pitch_ratio: rate_smooth.max(0.01),
+        region_loop: loop_mode == 2 || loop_mode == 3,
+    };
+    let read_complex_src = |pos: f64| -> (f32, f32) {
+        let src_pos = if reverse_param {
+            complex_mirror_sum - pos
+        } else {
+            pos
+        };
+        read_interpolated(sample_data, sample_len, channel_count, src_pos)
+    };
 
     // ── Trigger detection ──
     // playhead==0 means params just reset it. Distinguish fresh vs retrigger:
@@ -1276,7 +1390,7 @@ unsafe fn sampler_process_segment(
     // swapped) and musical time restarts at the new start, with no attack
     // dip and no stolen-tail click (spores-spec §5.3).
     let rt_continues = rt_trigger
-        && warp_active
+        && warp_beats
         && (env_phase == ENV_ATTACK || env_phase == ENV_SUSTAIN)
         && env_level > 0.001
         && beats.timeline.is_finite()
@@ -1305,11 +1419,17 @@ unsafe fn sampler_process_segment(
         if rt_trigger {
             playhead = load_frames(s, STATE_RT_START, STATE_RT_START_LO).clamp(start_f, last_f);
         }
-        if warp_active {
+        if warp_beats {
             if !rt_trigger {
                 playhead = start_f;
             }
             beats.reset(playhead, warp_target_ratio, next_seg_boundary);
+        } else if warp_complex {
+            if !rt_trigger {
+                playhead = start_f;
+            }
+            complex_block.pitch_ratio = step_rate.max(0.01);
+            (*complex_ptr).reset(playhead, &complex_block, &read_complex_src);
         }
         // A new note starts at its own pitch, not gliding from the last one.
         rate_smooth = step_rate;
@@ -1344,7 +1464,7 @@ unsafe fn sampler_process_segment(
         release_level = 0.0;
     }
 
-    if warp_active {
+    if warp_beats {
         // Warp switched on mid-note (or the region moved out from under the
         // timeline): pick up from where the voice is, with no jump.
         if beats.is_stale(&beats_block) {
@@ -1354,6 +1474,9 @@ unsafe fn sampler_process_segment(
         // Sample BPM / preserve may have moved the grid. The ratio itself is
         // integrated per frame, so modulating it never moves the voice.
         beats.refresh_grid(next_seg_boundary);
+    } else if warp_complex && (*complex_ptr).is_stale(&complex_block) {
+        let from = playhead.clamp(start_f, last_f);
+        (*complex_ptr).reset(from, &complex_block, &read_complex_src);
     }
 
     // ── Pre-loop gate-off check (gate may have changed between blocks) ──
@@ -1438,8 +1561,14 @@ unsafe fn sampler_process_segment(
         }
 
         if env_phase == ENV_SUSTAIN {
-            // Beats: the musical position decides when the one-shot ends.
-            let env_position = if warp_active { beats.timeline } else { playhead };
+            // Beats / Complex: the musical position decides when the one-shot ends.
+            let env_position = if warp_beats {
+                beats.timeline
+            } else if warp_complex {
+                (*complex_ptr).timeline
+            } else {
+                playhead
+            };
             if gate_samples <= 0.0 && loop_mode != 0 {
                 // Explicit note-off (keyboard release)
                 env_phase = ENV_RELEASE;
@@ -1498,7 +1627,7 @@ unsafe fn sampler_process_segment(
 
         let read_head;
         let (mut sample_l, mut sample_r);
-        if warp_active {
+        if warp_beats {
             let frame = BeatsFrame {
                 read_step: playback_step * scrub_rate,
                 timeline_mul: scrub_rate,
@@ -1512,6 +1641,31 @@ unsafe fn sampler_process_segment(
                 &read_prev,
             );
             playhead = beats.pos;
+            if out.finished {
+                *out0.add(i) = 0.0;
+                *out1.add(i) = 0.0;
+                env_phase = ENV_IDLE;
+                env_level = 0.0;
+                last_env_amp = 0.0;
+                *s.add(STATE_PLAYING) = 0.0;
+                for j in (i + 1)..nf {
+                    *out0.add(j) = 0.0;
+                    *out1.add(j) = 0.0;
+                }
+                break;
+            }
+            read_head = out.read_head;
+            sample_l = out.left;
+            sample_r = out.right;
+        } else if warp_complex {
+            complex_block.pitch_ratio = rate_smooth.max(0.01);
+            let out = (*complex_ptr).tick_sampler(
+                &complex_block,
+                scrub_rate,
+                scrub_frames,
+                &read_complex_src,
+            );
+            playhead = (*complex_ptr).timeline;
             if out.finished {
                 *out0.add(i) = 0.0;
                 *out1.add(i) = 0.0;
@@ -1675,18 +1829,21 @@ unsafe fn sampler_process_segment(
     *s.add(STATE_SR_HELD_R) = sr_held_r;
     *s.add(STATE_WARP_RATIO) = warp_ratio;
     *s.add(STATE_RATE_SMOOTH) = rate_smooth;
-    if warp_active {
+    if warp_beats {
         store_beats_warp(s, &beats);
     } else {
         // Beats state goes stale the moment Beats stops driving the voice.
         *s.add(STATE_WARP_BEATS_RATIO) = 0.0;
+    }
+    if !warp_complex && !complex_ptr.is_null() && (*complex_ptr).is_primed() {
+        (*complex_ptr).clear();
     }
     scrub.store(s);
     store_frames(s, STATE_LAST_READ_HEAD, STATE_LAST_READ_HEAD_LO, last_read_head);
     // The old buffer is released once nothing reads it any more.
     if prev_buffer >= 0.0
         && retrigger_fade_remaining <= 0.0
-        && !(warp_active && beats.reads_prev())
+        && !(warp_beats && beats.reads_prev())
     {
         *s.add(STATE_RT_PREV_BUFFER) = -1.0;
     }
@@ -2101,6 +2258,27 @@ pub fn create_sampler_node(
         return Err("Failed to add sampler node".to_string());
     }
 
+    // Pre-allocate the per-voice ComplexWarp engine on the control thread so
+    // switching to Complex mode performs zero RT allocations.
+    let complex_ptr = Box::into_raw(Box::new(ComplexWarp::new()));
+    let encoded = encode_complex_warp_ptr(complex_ptr);
+    let wrote = unsafe {
+        crate::audiograph::write_node_state(
+            lg,
+            node_id,
+            STATE_COMPLEX_WARP_PTR_LO,
+            encoded.as_ptr(),
+            2,
+        )
+    };
+    if wrote {
+        register_complex_warp(node_id, complex_ptr);
+    } else {
+        unsafe {
+            drop(Box::from_raw(complex_ptr));
+        }
+    }
+
     Ok(SamplerTrack {
         name: name.to_string(),
         node_id,
@@ -2127,9 +2305,9 @@ pub fn create_sampler_track(lg: *mut LiveGraph, wav_path: &Path) -> Result<Sampl
 #[cfg(test)]
 mod tests {
     use super::{
-        advance_retrigger_playhead, modulation_lane_sum,
+        advance_retrigger_playhead, encode_complex_warp_ptr, modulation_lane_sum,
         retrigger_fade_samples, sampler_begin_event_slice, sampler_init, sampler_playback_step,
-        sampler_process, sampler_schedule_event, BufferDesc,
+        sampler_process, sampler_schedule_event, BufferDesc, ComplexWarp,
         SAMPLER_EVENT_AUX_ATTACK_SAMPLES, SAMPLER_EVENT_AUX_ENABLED, SAMPLER_EVENT_AUX_END_POINT,
         SAMPLER_EVENT_AUX_GATE_MODE, SAMPLER_EVENT_AUX_GATE_SAMPLES, SAMPLER_EVENT_AUX_LOOP_MODE,
         SAMPLER_EVENT_AUX_LOOP_XFADE_SAMPLES, SAMPLER_EVENT_AUX_NOTE_ON_COUNT,
@@ -2142,14 +2320,16 @@ mod tests {
         SAMPLER_EVENT_AUX_WARP_SAMPLE_BPM, SAMPLER_EVENT_AUX_WARP_SEG_ENVELOPE,
         SAMPLER_EVENT_AUX_WARP_SEG_LOOP_MODE, SAMPLER_MOD_LANES_PER_PARAM, SAMPLER_STATE_SIZE,
         SCRUB_CATCH_MS_DEFAULT, SCRUB_SETTLE_MS_DEFAULT, SCRUB_SMOOTH_TIME_MS_DEFAULT, SEG_LOOP_FORWARD, SEG_LOOP_OFF, SEG_LOOP_PINGPONG,
-        STATE_ATTACK_SAMPLES, STATE_BUFFER_ID, STATE_END_POINT, STATE_GAIN, STATE_GATE_SAMPLES,
+        STATE_ATTACK_SAMPLES, STATE_BUFFER_ID, STATE_COMPLEX_WARP_PTR_HI,
+        STATE_COMPLEX_WARP_PTR_LO, STATE_END_POINT, STATE_GAIN, STATE_GATE_SAMPLES,
         STATE_MOD_SPEED_DEPTH, STATE_MOD_SPEED_LANE2_DEPTH, STATE_MOD_SPEED_LANE2_SOURCE,
         STATE_MOD_SPEED_SOURCE, STATE_PLAYHEAD, STATE_PLAYING, STATE_SAMPLE_RATE,
         STATE_SOURCE_SAMPLE_RATE, STATE_START_POINT, STATE_VELOCITY, STATE_WARP_ENABLED,
         STATE_LOOP_MODE, STATE_WARP_MODE,
         STATE_WARP_NEXT_BOUNDARY, STATE_WARP_PRESERVE, STATE_WARP_PROJECT_BPM, STATE_WARP_RATIO,
         STATE_WARP_SAMPLE_BPM, STATE_WARP_SEG_ENVELOPE, STATE_WARP_SEG_LOOP_MODE,
-        STATE_WARP_SEG_START, TapeScrub, TapeScrubCoeffs, WARP_MODE_BEATS, WARP_MODE_REPITCH,
+        STATE_WARP_SEG_START, TapeScrub, TapeScrubCoeffs, WARP_MODE_BEATS, WARP_MODE_COMPLEX,
+        WARP_MODE_REPITCH,
     };
     use crate::audiograph::{GraphBlockEvent, GBE_AUX_CAP, GBE_NOTE_ON};
     use std::ffi::c_void;
@@ -2828,6 +3008,69 @@ mod tests {
         }
         // Read head landed halfway through the rendered block's frame count.
         assert!((state[STATE_PLAYHEAD] - 32.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn complex_warp_preserves_pitch_when_stretching_tempo() {
+        let mut state = [0.0_f32; SAMPLER_STATE_SIZE];
+        let sr = 44_100.0_f32;
+        let initial = [0.0_f32, sr];
+        unsafe {
+            sampler_init(
+                state.as_mut_ptr() as *mut c_void,
+                sr as i32,
+                256,
+                initial.as_ptr() as *const c_void,
+            );
+        }
+        let mut engine = Box::new(ComplexWarp::new());
+        let encoded = encode_complex_warp_ptr(&mut *engine as *mut ComplexWarp);
+        state[STATE_COMPLEX_WARP_PTR_LO] = encoded[0];
+        state[STATE_COMPLEX_WARP_PTR_HI] = encoded[1];
+        state[STATE_PLAYING] = 1.0;
+        state[STATE_PLAYHEAD] = 0.0;
+        state[STATE_GAIN] = 1.0;
+        state[STATE_VELOCITY] = 1.0;
+        state[STATE_ATTACK_SAMPLES] = 0.0;
+        state[STATE_GATE_SAMPLES] = f32::MAX;
+        state[STATE_LOOP_MODE] = 2.0; // loop
+        state[STATE_END_POINT] = 1.0;
+        state[STATE_WARP_ENABLED] = 1.0;
+        state[STATE_WARP_MODE] = WARP_MODE_COMPLEX as f32;
+        // 180 BPM sample played in a 120 BPM project (0.667x tempo slowdown).
+        state[STATE_WARP_SAMPLE_BPM] = 180.0;
+        state[STATE_WARP_PROJECT_BPM] = 120.0;
+
+        let len = 44_100usize;
+        let mut sample: Vec<f32> = (0..len)
+            .map(|i| (std::f32::consts::TAU * 440.0 * i as f32 / sr).sin() * 0.6)
+            .collect();
+        let desc = [BufferDesc {
+            buffer: sample.as_mut_ptr(),
+            size: len as i32,
+            channel_count: 1,
+        }];
+        let mut rendered = Vec::with_capacity(24_576);
+        let mut left = [0.0_f32; 256];
+        let mut right = [0.0_f32; 256];
+        let outputs = [left.as_mut_ptr(), right.as_mut_ptr()];
+        let inputs: [*mut f32; 0] = [];
+        for _ in 0..96 {
+            unsafe {
+                sampler_process(
+                    inputs.as_ptr(),
+                    outputs.as_ptr(),
+                    256,
+                    state.as_mut_ptr() as *mut c_void,
+                    desc.as_ptr() as *mut c_void,
+                );
+            }
+            rendered.extend_from_slice(&left);
+        }
+        let seg = &rendered[4096..20_480];
+        let crossings = seg.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        let hz = crossings as f32 * sr / seg.len() as f32;
+        assert!((hz - 440.0).abs() < 15.0, "sampler Complex warp pitch drifted: {hz:.1} Hz");
     }
 
     #[test]

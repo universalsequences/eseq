@@ -400,6 +400,20 @@ pub struct RegionInfo {
 /// The `sample_derivations.method` of a region, and the browser's origin
 /// facet that filters to them.
 pub const REGION_METHOD: &str = "region";
+/// The `sample_derivations.method` of a clip sculpting slice (Paste-Mix,
+/// Lift Selection, Extract to Next Slot).
+pub const SLICE_METHOD: &str = "slice";
+/// The `sample_derivations.method` of a resampled / baked clip or group.
+pub const RESAMPLE_METHOD: &str = "resample";
+
+/// Category counts for the Samples browser Type filter (`Sample`, `Slices`,
+/// `Resamples`). Saved sampler regions are merged into `slices`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SampleCategoryCounts {
+    pub library: usize,
+    pub slices: usize,
+    pub resamples: usize,
+}
 
 /// A filter `source/<wire id>` keeps the samples that resolve to that source.
 pub const SOURCE_FILTER_PREFIX: &str = "source/";
@@ -514,6 +528,11 @@ enum UserFact {
     Forget {
         hashes: Vec<String>,
     },
+    /// Promote a derived sample (slice / resample) into the main library by
+    /// clearing its derivation record.
+    ClearDerivation {
+        hash: String,
+    },
     /// A fact written by a newer build; replay skips it.
     #[serde(other)]
     Unknown,
@@ -563,6 +582,7 @@ impl SampleDb {
             |row| row.get(0),
         )?;
         db.replay_user_facts(&journal_path)?;
+        db.migrate_clip_sculpt_derivations()?;
         db.load_packs()?;
         if unprojected {
             db.reproject_all_analysis()?;
@@ -778,7 +798,7 @@ impl SampleDb {
         let mut values = Vec::new();
         append_browser_sample_filter(&mut sql, &mut values, include_tags, text);
         append_origin_filter(&mut sql, &mut values, origins);
-        append_stem_visibility(&mut sql, origins);
+        append_derivation_visibility(&mut sql, origins);
         sql.push_str(sort.order_by());
         sql.push_str(" LIMIT ");
         sql.push_str(&max_samples.to_string());
@@ -882,7 +902,8 @@ impl SampleDb {
             "SELECT t.name, COUNT(*) AS sample_count \
              FROM tags t \
              JOIN sample_tags st ON st.tag_id = t.id \
-             WHERE t.name IN ({placeholders}) \
+             JOIN samples s ON s.id = st.sample_id \
+             WHERE t.name IN ({placeholders}){HIDDEN_DERIVATIONS_SQL} \
              GROUP BY t.id"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -929,20 +950,21 @@ impl SampleDb {
             );
             append_browser_sample_filter(&mut sql, &mut values, include_tags, text);
             append_origin_filter(&mut sql, &mut values, origins);
+            append_derivation_visibility(&mut sql, origins);
             sql.push_str(
                 " GROUP BY t.id \
                  ORDER BY sample_count DESC, LOWER(t.name), t.name",
             );
             sql
         } else {
-            // `sample_tags.sample_id` references `samples(id) ON DELETE CASCADE`,
-            // so unfiltered global counts need not join `samples`.
-            String::from(
+            format!(
                 "SELECT t.name, COUNT(*) AS sample_count \
                  FROM sample_tags st \
                  JOIN tags t ON t.id = st.tag_id \
+                 JOIN samples s ON s.id = st.sample_id \
+                 WHERE 1 = 1{HIDDEN_DERIVATIONS_SQL} \
                  GROUP BY st.tag_id \
-                 ORDER BY sample_count DESC, LOWER(t.name), t.name",
+                 ORDER BY sample_count DESC, LOWER(t.name), t.name"
             )
         };
         if !has_filter && max_tags > 0 {
@@ -1046,6 +1068,170 @@ impl SampleDb {
         region: &RegionOrigin,
     ) -> Result<bool> {
         self.insert_user_sample(hash, title, tags, Some(region))
+    }
+
+    /// Store a generated sample (clip sculpting slice, clip/group resample,
+    /// etc.) with a first-class `sample_derivations` record so it stays out of
+    /// the main Library list and appears under its dedicated category instead.
+    /// If identical audio is already in the library, its existing row is kept
+    /// untouched and `Ok(false)` is returned.
+    pub fn insert_derived_sample(
+        &mut self,
+        hash: &str,
+        title: Option<&str>,
+        tags: &[String],
+        method: &str,
+        parent_hash: Option<&str>,
+        parent_title: Option<&str>,
+    ) -> Result<bool> {
+        let hash = hash.trim();
+        let method = method.trim();
+        if hash.is_empty() || method.is_empty() {
+            return Ok(false);
+        }
+        let inserted = self.insert_sample_with_tags(hash, title, tags)?;
+        if !inserted {
+            return Ok(false);
+        }
+        let parent = parent_hash.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+        let resolved_parent_title = match parent.as_deref() {
+            Some(p) => self
+                .title_for_hash(p)?
+                .or_else(|| parent_title.and_then(clean_display_title_str)),
+            None => parent_title.and_then(clean_display_title_str),
+        };
+        let fact = UserFact::Derivation {
+            hash: hash.to_string(),
+            method: method.to_string(),
+            parent,
+            parent_title: resolved_parent_title,
+            role: None,
+            recipe: None,
+        };
+        self.append_user_fact(&fact)?;
+        self.apply_user_fact(fact)?;
+        provenance::refresh_effective(&self.conn)?;
+        Ok(true)
+    }
+
+    /// Promote a derived sample (e.g. a clip slice or resample) into the main
+    /// Library by clearing its `sample_derivations` row. Journaled.
+    pub fn promote_to_library(&mut self, hash: &str) -> Result<bool> {
+        let hash = hash.trim();
+        if hash.is_empty() {
+            return Ok(false);
+        }
+        let Some(sample_id) = self.sample_id(hash)? else {
+            return Ok(false);
+        };
+        let has_derivation: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sample_derivations WHERE sample_id = ?)",
+            params![sample_id],
+            |row| row.get(0),
+        )?;
+        if !has_derivation {
+            return Ok(false);
+        }
+        let fact = UserFact::ClearDerivation { hash: hash.to_string() };
+        self.append_user_fact(&fact)?;
+        self.apply_user_fact(fact)?;
+        provenance::refresh_effective(&self.conn)?;
+        Ok(true)
+    }
+
+    /// Counts for the Samples browser types (`Sample`, `Slices`, `Resamples`).
+    /// Both clip slices (`slice`) and saved sampler regions (`region`) count as
+    /// `slices`.
+    pub fn category_counts(&self) -> Result<SampleCategoryCounts> {
+        let library: i64 = self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM samples s WHERE 1 = 1{HIDDEN_DERIVATIONS_SQL}"),
+            [],
+            |row| row.get(0),
+        )?;
+        let slices: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT sample_id) FROM sample_derivations WHERE method IN (?, ?)",
+            params![SLICE_METHOD, REGION_METHOD],
+            |row| row.get(0),
+        )?;
+        let resamples: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sample_derivations WHERE method = ?",
+            params![RESAMPLE_METHOD],
+            |row| row.get(0),
+        )?;
+        Ok(SampleCategoryCounts {
+            library: library.max(0) as usize,
+            slices: slices.max(0) as usize,
+            resamples: resamples.max(0) as usize,
+        })
+    }
+
+    /// One-time migration (version 5) that converts legacy clip-sculpting
+    /// slices and clip/group resamples (which were previously saved with
+    /// synthetic `"Slice"` / `"Resampled"` tags and no `sample_derivations`
+    /// row) into first-class `slice` / `resample` derivations.
+    fn migrate_clip_sculpt_derivations(&mut self) -> Result<()> {
+        let migrated: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 5)",
+            [],
+            |row| row.get(0),
+        )?;
+        if migrated {
+            return Ok(());
+        }
+        let legacy_rows: Vec<(String, String, &'static str)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT s.hash, t.name, LOWER(COALESCE(s.title, '')) \
+                 FROM samples s \
+                 JOIN sample_tags st ON st.sample_id = s.id \
+                 JOIN tags t ON t.id = st.tag_id \
+                 WHERE NOT EXISTS (SELECT 1 FROM sample_derivations d WHERE d.sample_id = s.id) \
+                   AND EXISTS (SELECT 1 FROM sample_provenance sp WHERE sp.sample_id = s.id AND sp.origin = 'user') \
+                   AND NOT EXISTS (SELECT 1 FROM sample_provenance sp2 WHERE sp2.sample_id = s.id AND sp2.origin != 'user') \
+                   AND (SELECT COUNT(*) FROM sample_tags st2 WHERE st2.sample_id = s.id) = 1 \
+                   AND LOWER(t.name) IN ('slice', 'resampled')",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                let hash: String = row.get(0)?;
+                let tag: String = row.get(1)?;
+                let title_lower: String = row.get(2)?;
+                Ok((hash, tag, title_lower))
+            })?;
+            let mut out = Vec::new();
+            for row in mapped {
+                let (hash, tag, title_lower) = row?;
+                if tag.eq_ignore_ascii_case("slice") && title_lower.ends_with(" slice") {
+                    out.push((hash, tag, SLICE_METHOD));
+                } else if tag.eq_ignore_ascii_case("resampled")
+                    && (title_lower.ends_with(" (fx)")
+                        || title_lower.ends_with(" (dry)")
+                        || title_lower.ends_with(" resample")
+                        || title_lower.ends_with(" (resampled)"))
+                {
+                    out.push((hash, tag, RESAMPLE_METHOD));
+                }
+            }
+            out
+        };
+        for (hash, tag, method) in &legacy_rows {
+            let deriv = UserFact::Derivation {
+                hash: hash.clone(),
+                method: (*method).to_string(),
+                parent: None,
+                parent_title: None,
+                role: None,
+                recipe: None,
+            };
+            self.append_user_fact(&deriv)?;
+            self.apply_user_fact(deriv)?;
+            let rm_tag = UserFact::RemoveTag { hash: hash.clone(), tag: tag.clone() };
+            self.append_user_fact(&rm_tag)?;
+            self.apply_user_fact(rm_tag)?;
+        }
+        if !legacy_rows.is_empty() {
+            provenance::refresh_effective(&self.conn)?;
+        }
+        self.conn.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES (5)", [])?;
+        Ok(())
     }
 
     fn insert_user_sample(
@@ -1719,6 +1905,11 @@ impl SampleDb {
             UserFact::Forget { hashes } => {
                 stems::apply_forget(&self.conn, &hashes)?;
             }
+            UserFact::ClearDerivation { hash } => {
+                if let Some(id) = self.sample_id(&hash)? {
+                    self.conn.execute("DELETE FROM sample_derivations WHERE sample_id = ?", params![id])?;
+                }
+            }
             UserFact::Unknown => {}
         }
         Ok(())
@@ -1952,8 +2143,14 @@ pub(crate) fn append_origin_filter(sql: &mut String, values: &mut Vec<String>, o
             values.push(kind.to_string());
             continue;
         } else if let Some(method) = origin.strip_prefix(MADE_FILTER_PREFIX) {
-            sql.push_str(" AND EXISTS (SELECT 1 FROM sample_derivations sd_filter WHERE sd_filter.sample_id = s.id AND sd_filter.method = ?)");
-            values.push(method.to_string());
+            if method == SLICE_METHOD {
+                sql.push_str(" AND EXISTS (SELECT 1 FROM sample_derivations sd_filter WHERE sd_filter.sample_id = s.id AND sd_filter.method IN (?, ?))");
+                values.push(SLICE_METHOD.to_string());
+                values.push(REGION_METHOD.to_string());
+            } else {
+                sql.push_str(" AND EXISTS (SELECT 1 FROM sample_derivations sd_filter WHERE sd_filter.sample_id = s.id AND sd_filter.method = ?)");
+                values.push(method.to_string());
+            }
             continue;
         } else if let Some(pack) = origin.strip_prefix(PACK_FILTER_PREFIX) {
             sql.push_str(" AND EXISTS (SELECT 1 FROM pack_members pm_filter JOIN packs p_filter ON p_filter.id = pm_filter.pack_id WHERE pm_filter.hash = s.hash AND p_filter.name = ?)");
@@ -1966,18 +2163,26 @@ pub(crate) fn append_origin_filter(sql: &mut String, values: &mut Vec<String>, o
     }
 }
 
-/// The flat list hides stems (they nest under their song) unless the
-/// `made/stem` filter asks for them or a filter names one sample
-/// (spores-spec §3.7).
-pub(crate) fn append_stem_visibility(sql: &mut String, origins: &[&str]) {
+/// SQL predicate excluding derived working audio (`stem`, `slice`, `resample`,
+/// `region`) from the default Sample view so slices (including saved regions)
+/// and resamples stay in their own types rather than flooding the main library.
+const HIDDEN_DERIVATIONS_SQL: &str =
+    " AND NOT EXISTS (SELECT 1 FROM sample_derivations sd_hidden WHERE sd_hidden.sample_id = s.id \
+      AND sd_hidden.method IN ('stem', 'slice', 'resample', 'region'))";
+
+/// The default Sample list hides stems (they nest under their song), slices
+/// (`made/slice`, including saved regions), and resamples (`made/resample`)
+/// unless a type/origin filter explicitly asks for them, a pack lists them, or
+/// a filter names one sample.
+pub(crate) fn append_derivation_visibility(sql: &mut String, origins: &[&str]) {
     let shown = origins.iter().map(|origin| origin.trim()).any(|origin| {
-        origin.strip_prefix(MADE_FILTER_PREFIX) == Some(stems::STEM_METHOD) || origin.starts_with(SAMPLE_FILTER_PREFIX)
+        origin == REGION_METHOD
+            || origin.starts_with(MADE_FILTER_PREFIX)
+            || origin.starts_with(SAMPLE_FILTER_PREFIX)
+            || origin.starts_with(PACK_FILTER_PREFIX)
     });
     if !shown {
-        sql.push_str(
-            " AND NOT EXISTS (SELECT 1 FROM sample_derivations sd_stem WHERE sd_stem.sample_id = s.id \
-             AND sd_stem.method = 'stem')",
-        );
+        sql.push_str(HIDDEN_DERIVATIONS_SQL);
     }
 }
 
@@ -2546,5 +2751,141 @@ mod tests {
         assert_eq!(global.len(), 2);
         assert_eq!(global[0].count, 2);
         assert_eq!(global[1].count, 1);
+    }
+
+    #[test]
+    fn derived_slices_and_resamples_stay_out_of_library_and_promote_cleanly() {
+        let root = std::env::temp_dir().join(format!(
+            "eseq-sample-db-derived-categories-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("samples.db");
+        {
+            let mut db = SampleDb::open(&db_path).unwrap();
+            db.insert_sample_with_tags("lib1", Some("Kick 909"), &["kick".into()]).unwrap();
+            db.insert_derived_sample("slc1", Some("Vocal slice"), &["kick".into()], SLICE_METHOD, Some("lib1"), None)
+                .unwrap();
+            db.insert_derived_sample("res1", Some("Drums (fx)"), &[], RESAMPLE_METHOD, Some("lib1"), None)
+                .unwrap();
+
+            // Default Library query excludes slices and resamples (and their tags).
+            let lib_rows = db.query_browser_rows_sorted(&[], &[], None, 100, SampleSort::NameAscending).unwrap();
+            assert_eq!(lib_rows.iter().map(|r| r.hash.as_str()).collect::<Vec<_>>(), vec!["lib1"]);
+            let kick_facets = db.tag_facets_for_names(&["kick"]).unwrap();
+            assert_eq!(kick_facets[0].count, 1, "hidden slice must not inflate Library tag counts");
+            assert_eq!(db.adjacent_tags(&[], None, 16).unwrap()[0].count, 1);
+
+            // Category filters return each derived category cleanly.
+            let slice_rows = db
+                .query_browser_rows_sorted(&[], &["made/slice"], None, 100, SampleSort::NameAscending)
+                .unwrap();
+            assert_eq!(slice_rows.iter().map(|r| r.hash.as_str()).collect::<Vec<_>>(), vec!["slc1"]);
+            let res_rows = db
+                .query_browser_rows_sorted(&[], &["made/resample"], None, 100, SampleSort::NameAscending)
+                .unwrap();
+            assert_eq!(res_rows.iter().map(|r| r.hash.as_str()).collect::<Vec<_>>(), vec!["res1"]);
+
+            // Packs still surface slices added to them explicitly.
+            db.add_to_pack("Burial Chops", "slc1").unwrap();
+            let pack_rows = db
+                .query_browser_rows_sorted(&[], &["pack/Burial Chops"], None, 100, SampleSort::NameAscending)
+                .unwrap();
+            assert_eq!(pack_rows.iter().map(|r| r.hash.as_str()).collect::<Vec<_>>(), vec!["slc1"]);
+
+            assert_eq!(
+                db.category_counts().unwrap(),
+                SampleCategoryCounts { library: 1, slices: 1, resamples: 1 }
+            );
+
+            // Saved sampler regions merge into Slices (excluded from Sample library).
+            db.insert_region_sample("reg1", Some("Kick region"), &[], &region_of("lib1")).unwrap();
+            assert_eq!(
+                db.category_counts().unwrap(),
+                SampleCategoryCounts { library: 1, slices: 2, resamples: 1 }
+            );
+            let slice_with_region: Vec<String> = db
+                .query_browser_rows_sorted(&[], &["made/slice"], None, 100, SampleSort::NameAscending)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.hash)
+                .collect();
+            assert_eq!(slice_with_region, vec!["reg1", "slc1"]);
+
+            // Promoting a slice moves it into Library durably across journal replay.
+            assert!(db.promote_to_library("slc1").unwrap());
+            assert_eq!(
+                db.category_counts().unwrap(),
+                SampleCategoryCounts { library: 2, slices: 1, resamples: 1 }
+            );
+        }
+        // Rebuild SQLite index from journal -> promotion & remaining derivation replay cleanly.
+        fs::remove_file(&db_path).unwrap();
+        let rebuilt = SampleDb::open(&db_path).unwrap();
+        assert_eq!(
+            rebuilt.category_counts().unwrap(),
+            SampleCategoryCounts { library: 2, slices: 1, resamples: 1 }
+        );
+        let lib_hashes: Vec<String> = rebuilt
+            .query_browser_rows_sorted(&[], &[], None, 100, SampleSort::NameAscending)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.hash)
+            .collect();
+        assert_eq!(lib_hashes, vec!["lib1", "slc1"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn legacy_slice_and_resample_migration_converts_only_generated_clip_rows() {
+        let root = std::env::temp_dir().join(format!(
+            "eseq-sample-db-legacy-slice-mig-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("samples.db");
+        {
+            let mut db = SampleDb::open(&db_path).unwrap();
+            db.insert_sample_with_tags("old_slc", Some("Vocal slice"), &["Slice".into()]).unwrap();
+            db.insert_sample_with_tags("old_res", Some("Loop (fx)"), &["Resampled".into()]).unwrap();
+            // User-imported sample that happens to carry a "Slice" tag + other tags stays in Library.
+            db.insert_sample_with_tags("real_loop", Some("Breakbeat slice"), &["Slice".into(), "drums".into()])
+                .unwrap();
+            db.insert_sample_with_tags("real_hit", Some("My Pad"), &["Slice".into()]).unwrap();
+            // Simulate a pre-v5 database before reopening.
+            db.conn.execute("DELETE FROM schema_migrations WHERE version = 5", []).unwrap();
+        }
+        let migrated = SampleDb::open(&db_path).unwrap();
+        assert_eq!(
+            migrated.category_counts().unwrap(),
+            SampleCategoryCounts { library: 2, slices: 1, resamples: 1 }
+        );
+        assert!(migrated.tags_for("old_slc").unwrap().is_empty(), "synthetic Slice tag removed");
+        assert!(migrated.tags_for("old_res").unwrap().is_empty(), "synthetic Resampled tag removed");
+        assert_eq!(
+            migrated
+                .query_browser_rows_sorted(&[], &["made/slice"], None, 100, SampleSort::NameAscending)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.hash)
+                .collect::<Vec<_>>(),
+            vec!["old_slc"]
+        );
+        assert_eq!(
+            migrated
+                .query_browser_rows_sorted(&[], &["made/resample"], None, 100, SampleSort::NameAscending)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.hash)
+                .collect::<Vec<_>>(),
+            vec!["old_res"]
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }

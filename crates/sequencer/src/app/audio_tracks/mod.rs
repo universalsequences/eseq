@@ -16,10 +16,11 @@ use std::sync::Arc;
 
 use crate::analysis::{AnalysisEntry, AnalysisJob, AnalysisResult};
 use crate::instruments::warp_map::{markers_key, normalize_markers, WarpMarker};
-use crate::audio_track::{AudioTrackPlayback, BeatsWarpConfig, LockParam, PlaybackRegion, RegionWarpMap, SourcePcm};
+use crate::audio_track::{AudioTrackPlayback, BeatsWarpConfig, ComplexWarpConfig, LockParam, PlaybackRegion, RegionWarpMap, SourcePcm};
 use crate::instruments::beats_warp::{
     one_pole_coeff, BeatsBlock, BeatsFrame, BeatsWarp, FILL_PINGPONG, RATIO_SMOOTH_SECONDS,
 };
+use crate::instruments::complex_warp::{ComplexBlock, ComplexWarp};
 use crate::instruments::{sample_core, warp_grid};
 pub use crate::sequencer::FadeHandle;
 use crate::sequencer::{
@@ -1307,6 +1308,61 @@ impl App {
             );
             return Ok(true);
         }
+        if region.warp.enabled && region.warp.mode == WarpMode::Complex {
+            let host_rate = self.graph.sample_rate.max(1) as f32;
+            let sample_bpm = region.warp.effective_sample_bpm(project_bpm);
+            let target_ratio = (project_bpm / sample_bpm).clamp(0.05, 16.0) as f32;
+            let src_rate = pcm.sample_rate.max(1) as f64;
+            let src_per_host = (src_rate / host_rate as f64) as f32;
+            let out_frames = ((count as f64) / (target_ratio as f64 * src_per_host as f64))
+                .round()
+                .clamp(1.0, (host_rate as f64) * 120.0) as usize;
+            let b_start = start_frame as f64;
+            let b_end = end_frame as f64;
+            let b_len = (b_end - b_start).max(1.0);
+            let mirror_sum = b_start + b_end - 1.0;
+            let block = ComplexBlock {
+                start: b_start,
+                end: b_end,
+                src_sample_rate: src_rate as f32,
+                host_sample_rate: host_rate,
+                src_per_host,
+                target_ratio,
+                ratio_coeff: one_pole_coeff(host_rate, RATIO_SMOOTH_SECONDS),
+                pitch_ratio: region.speed() as f32,
+                region_loop: looping,
+            };
+            let step = f64::from(target_ratio) * f64::from(src_per_host);
+            let read = |pos: f64| -> (f32, f32) {
+                let p = if looping {
+                    b_start + (pos - b_start).rem_euclid(b_len)
+                } else if pos < b_start || pos >= b_end {
+                    return (0.0, 0.0);
+                } else {
+                    pos
+                };
+                let src_pos = if region.reversed { mirror_sum - p } else { p };
+                sample_core::read_stereo_at(&pcm.samples, src_pos)
+            };
+            let mut warp = ComplexWarp::new();
+            warp.reset_mapped(b_start, &block, &|d| b_start + d * step, &read);
+            let mut rendered = Vec::with_capacity(out_frames * 2);
+            for i in 0..out_frames {
+                let cur = b_start + i as f64 * step;
+                let out = warp.tick_mapped(&block, cur, &|d| cur + d * step, &read);
+                let (l, r) = region.channel_mode.apply(out.left, out.right);
+                rendered.push(l * gain);
+                rendered.push(r * gain);
+            }
+            crate::audio::preview::play_region(
+                Arc::new(rendered),
+                host_rate as u32,
+                0,
+                out_frames,
+                looping,
+            );
+            return Ok(true);
+        }
         let mut rendered = Vec::with_capacity(count * 2);
         if region.reversed {
             for frame in (start_frame..end_frame).rev() {
@@ -2571,6 +2627,26 @@ fn playback_region(
                 ^ markers_key(&region.warp.markers),
         }
     });
+    let complex_warp = (region.warp.enabled && region.warp.mode == WarpMode::Complex).then(|| {
+        let sample_bpm = region.warp.effective_sample_bpm(project_bpm);
+        let bounds = loop_window.unwrap_or((0.0, pcm.frames() as f64));
+        let (b_start, b_end) = bounds;
+        let mirror_sum = b_start + b_end - 1.0;
+        let start_pos = if region.reversed {
+            mirror_sum - reverse_anchor
+        } else {
+            region.source_offset as f64
+        };
+        ComplexWarpConfig {
+            sample_bpm,
+            pitch_ratio: region.speed() as f32,
+            start_pos,
+            bounds,
+            mirror_sum,
+            config_tag: beats_config_tag(region.source_offset, region.reversed, loop_window, pcm.frames())
+                ^ markers_key(&region.warp.markers),
+        }
+    });
     let warp_map = region.marker_map(spb, pcm.sample_rate).map(|map| RegionWarpMap {
         markers: Arc::from(region.warp.markers.as_slice()),
         source_rate: pcm.sample_rate.max(1) as f64,
@@ -2587,6 +2663,7 @@ fn playback_region(
         step: sample_core::playback_ratio(pcm.sample_rate, host_rate) * region.speed(),
         repitch_frames_per_beat,
         beats_warp,
+        complex_warp,
         warp_map,
         loop_window,
         reversed: region.reversed,

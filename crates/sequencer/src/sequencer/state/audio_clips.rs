@@ -54,6 +54,52 @@ pub enum FadeDirection {
     Out,
 }
 
+/// Independent per-slice warp mode on an imported / pasted audio slice
+/// (`ClipEditOp::PasteMix` / `PasteOverwrite`), separate from the host clip's
+/// own `clip.warp` settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SliceWarpMode {
+    /// Natural 1:1 playback speed (untouched by tempo).
+    #[default]
+    Off,
+    /// Pitch-independent transient/beat time-stretch from `slice_bpm` to canvas tempo.
+    Beats,
+    /// Pitch-independent harmonic/polyphonic phase-vocoder time-stretch from `slice_bpm` to canvas tempo.
+    Complex,
+    /// Varispeed tempo fit from `slice_bpm` to canvas tempo (pitch follows tempo).
+    Repitch,
+}
+
+impl SliceWarpMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Beats => "beats",
+            Self::Complex => "complex",
+            Self::Repitch => "repitch",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "beats" => Some(Self::Beats),
+            "complex" => Some(Self::Complex),
+            "repitch" | "re-pitch" => Some(Self::Repitch),
+            _ => None,
+        }
+    }
+
+    pub fn is_off(self) -> bool {
+        matches!(self, Self::Off)
+    }
+}
+
+fn is_slice_warp_off(mode: &SliceWarpMode) -> bool {
+    mode.is_off()
+}
+
 fn default_xfade_ms() -> f32 {
     3.0
 }
@@ -139,6 +185,8 @@ pub enum ClipEditOp {
         #[serde(default)]
         gain_db: f32,
         #[serde(default)]
+        pan: f32,
+        #[serde(default)]
         transpose: f32,
         #[serde(default, skip_serializing_if = "is_false")]
         reversed: bool,
@@ -156,6 +204,12 @@ pub enum ClipEditOp {
         trim_start: f32,
         #[serde(default = "default_trim_end")]
         trim_end: f32,
+        /// Per-slice warp mode, independent of the host clip's warp.
+        #[serde(default, skip_serializing_if = "is_slice_warp_off")]
+        warp_mode: SliceWarpMode,
+        /// Native BPM of this slice when `warp_mode != Off` (stretched to canvas tempo).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slice_bpm: Option<f32>,
     },
     /// Replace `[at, at + slice_len)` with the snapshot (with edge crossfade).
     PasteOverwrite {
@@ -165,6 +219,8 @@ pub enum ClipEditOp {
         label: String,
         #[serde(default)]
         gain_db: f32,
+        #[serde(default)]
+        pan: f32,
         #[serde(default)]
         transpose: f32,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -177,6 +233,10 @@ pub enum ClipEditOp {
         trim_start: f32,
         #[serde(default = "default_trim_end")]
         trim_end: f32,
+        #[serde(default, skip_serializing_if = "is_slice_warp_off")]
+        warp_mode: SliceWarpMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slice_bpm: Option<f32>,
     },
     /// Insert a copy of `[range.start, range.end)` immediately after `range.end`,
     /// growing the clip by that span (for doubling a loop or duplicating a beat).
@@ -215,15 +275,26 @@ impl ClipEditOp {
             Self::Gain { gain_db, .. } => format!("Gain {gain_db:+.1} dB"),
             Self::Fade { direction: FadeDirection::In, .. } => "Fade In".into(),
             Self::Fade { direction: FadeDirection::Out, .. } => "Fade Out".into(),
-            Self::PasteMix { label, cut_range, transpose, reversed, .. } => {
-                let prefix = if cut_range.is_some() { "Lift" } else { "Mix" };
+            Self::PasteMix { label, cut_range, pan, transpose, reversed, warp_mode, slice_bpm, .. } => {
+                let prefix = if cut_range.is_some() { "Edit" } else { "Mix" };
                 let mut text = if label.is_empty() {
-                    if cut_range.is_some() { "Lift Selection".into() } else { "Paste Mix".into() }
+                    if cut_range.is_some() { "Edit Selection".into() } else { "Paste Mix".into() }
                 } else {
                     format!("{prefix} · {label}")
                 };
+                if !warp_mode.is_off() {
+                    if let Some(bpm) = slice_bpm {
+                        text.push_str(&format!(" {} {:.0}", warp_mode.name(), bpm));
+                    } else {
+                        text.push_str(&format!(" {}", warp_mode.name()));
+                    }
+                }
                 if transpose.abs() > 0.05 {
                     text.push_str(&format!(" {:+.0}st", transpose));
+                }
+                if pan.abs() > 0.01 {
+                    let pct = (pan.abs() * 100.0).round() as i32;
+                    text.push_str(&format!(" {}{pct}", if *pan < 0.0 { "L" } else { "R" }));
                 }
                 if *reversed {
                     text.push_str(" Rev");
@@ -640,6 +711,7 @@ mod tests {
                 slice_source: "samples/kick.wav".into(),
                 label: "kick".into(),
                 gain_db: -2.5,
+                pan: -0.5,
                 transpose: -3.0,
                 reversed: true,
                 fade_in_ms: 3.0,
@@ -648,6 +720,8 @@ mod tests {
                 cut_edge: Some(EdgeMode::MicroFade),
                 trim_start: 0.1,
                 trim_end: 0.75,
+                warp_mode: SliceWarpMode::Beats,
+                slice_bpm: Some(138.0),
             });
             clip
         });

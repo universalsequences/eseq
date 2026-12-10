@@ -24,7 +24,7 @@
         audio-track? audition-toggle! toggle-reverse! toggle-warp! song-region-copy
         song-region-paste song-region-duplicate song-region-key region-copy-key
         region-paste-key region-paste-mix-key region-lift-key region-duplicate-key
-        drop-sample-on-waveform focus-key
+        drop-sample-on-waveform set-paste-cursor! focus-key
         clip-beat beat-seconds clip-sixteenths sixteenths-seconds moved-loop-end
         clip-view-duration clip-view-start shown-markers adopt-clip-view!)
 
@@ -378,7 +378,10 @@
         true)))))
 
 (def warp-mode-label (mode)
-  (if (= mode "repitch") "Re-Pitch" "Beats"))
+  (match mode
+    "complex" "Complex"
+    "repitch" "Re-Pitch"
+    _ "Beats"))
 
 (def warp-preserve-label (p)
   (match (round p)
@@ -398,10 +401,13 @@
 
 ;; The warp controls' dropdowns: their options (labels) in menu order, and
 ;; each label back to the value it stands for.
-(def warp-mode-options '("Beats" "Re-Pitch"))
+(def warp-mode-options '("Beats" "Complex" "Re-Pitch"))
 
 (def warp-mode-for-label (l)
-  (if (= l "Re-Pitch") "repitch" "beats"))
+  (match l
+    "Complex" "complex"
+    "Re-Pitch" "repitch"
+    _ "beats"))
 
 ;; Transients first, then 1 Bar down to 1/32 (values 6, 0 … 5).
 (def warp-preserve-values '(6 0 1 2 3 4 5))
@@ -556,7 +562,10 @@
   (box :key "audio-clip-panel" :width panel-width :height :fill :padding 0.8
     :background-color :mixer-strip-bg
     (v-stack :width :fill :gap 0.45
-      (label (region-label r) :truncate true :key "audio-clip-name" :font-size 11 :bg :transparent)
+      (box :key "audio-clip-name-drag" :width :fill :bg :transparent
+        :drag-type "audio-region" :drag-modifier :none
+        :drag-payload (dict :region r.cid :label (region-label r))
+        (label (region-label r) :truncate true :key "audio-clip-name" :font-size 11 :bg :transparent))
       (h-stack :width :fill :gap 1.0
         (clip-section r)
         (audio-section r))
@@ -706,7 +715,7 @@
         (set! audio-clip.pending nil)
         (set! audio-clip.range nil))
       (audio-clip-select! t.index c.pid)
-      (unless (or (not open) (= eseq.seq-step-tabs/lower-panel-buffer "*piano-roll*"))
+      (when (and open (not (eseq.seq-panels/clip-editor-lower-visible?)))
         (eseq.seq-panels/seq-open-piano-roll-bottom-for-track t.index)))))
 
 ;; Source seconds of clip c as frames.
@@ -762,6 +771,20 @@
 ;; Unwarped, they are source seconds.
 
 (def warped? (c) (and c.warp (number? c.warp-anchor) (> c.sample-bpm 0)))
+
+;; Musical grid tempo for clip c: the clip's own sample BPM when warped, or the
+;; project tempo when unwarped so disabling Warp keeps the in-time bar/beat
+;; ruler and grid snapping without stretching any audio.
+(def grid-bpm (c)
+  (if (warped? c)
+    c.sample-bpm
+    (let ((pb (get c :project-bpm)))
+      (if (and (number? pb) (> pb 0)) pb (if (and (number? c.sample-bpm) (> c.sample-bpm 0)) c.sample-bpm 0)))))
+
+(def grid-origin (c)
+  (if (warped? c) (clip-origin c) 0.0))
+
+(def has-grid? (c) (> (grid-bpm c) 0))
 
 ;; Warped clip c's warp markers ((sec beat) ...) when there are enough
 ;; to bend its beats (two or more), else nil (docs/warp-markers-spec.md).
@@ -821,14 +844,15 @@
       (+ (nth a v)
          (* (- x (nth a k)) (/ (- (nth b v) (nth a v)) (- (nth b k) (nth a k))))))))
 
-;; Warped clip c's beat (0 = 1.1.1) at source second `sec`, and back:
-;; through its markers, else its sample BPM from its anchor.
+;; Clip c's beat (0 = 1.1.1) at source second `sec`, and back:
+;; through its warp markers when warped, else its musical grid BPM from its
+;; grid origin (sample BPM when warped, project BPM when unwarped).
 (def clip-beat (c sec)
   (let ((ms (clip-markers c)))
-    (if ms (marker-lookup ms sec false c.sample-bpm) (/ (* (- sec (clip-origin c)) c.sample-bpm) 60))))
+    (if ms (marker-lookup ms sec false c.sample-bpm) (/ (* (- sec (grid-origin c)) (grid-bpm c)) 60))))
 (def beat-seconds (c beat)
   (let ((ms (clip-markers c)))
-    (if ms (marker-lookup ms beat true c.sample-bpm) (+ (clip-origin c) (/ (* beat 60) c.sample-bpm)))))
+    (if ms (marker-lookup ms beat true c.sample-bpm) (+ (grid-origin c) (/ (* beat 60) (grid-bpm c))))))
 
 ;; ── Warp marker edits (the strip under the loop bar) ───────────────────
 ;; Markers are ((sec beat) ...) sorted by beat. A drag previews in
@@ -1012,7 +1036,7 @@
 ;; new source second, kept in lo..hi.
 (def clip-position-field (c key sec lo hi on-set)
   (let ((set (lambda (s) (on-set (max lo (min hi s))))))
-    (if (warped? c)
+    (if (has-grid? c)
       (bbs-field key (clip-sixteenths c sec) false (off-sixteenth? (* 4 (clip-beat c sec)))
         (lambda (n) (set (sixteenths-seconds c n))))
       (seconds-field key sec lo hi set))))
@@ -1026,12 +1050,12 @@
     (+ sec (- end start))))
 
 ;; Clip c's length field for `len` seconds from source second `from`, at
-;; most hi; (on-set len') gets seconds. Warped, it counts the beats the
-;; span plays (the markers can make them uneven), and a length set is that
+;; most hi; (on-set len') gets seconds. With a musical grid, it counts the beats
+;; the span plays (even when unwarped, at project BPM), and a length set is that
 ;; many whole sixteenths from `from` itself, so it is never red after, even
 ;; from a start between sixteenths.
 (def clip-length-field (c key from len hi on-set)
-  (if (warped? c)
+  (if (has-grid? c)
     (let ((b0 (clip-beat c from))
           (exact (* 4 (- (clip-beat c (+ from len)) (clip-beat c from)))))
       (bbs-field key (round exact) true (off-sixteenth? exact)
@@ -1151,17 +1175,19 @@
   (when (and c audio-clip.range (= audio-clip.view-clip c.id))
     audio-clip.range))
 
-(def next-snap-mode (mode)
-  (match mode
-    "grid" "transients"
-    "transients" "free"
-    _ "grid"))
+(def snap-mode-options '("Grid" "Transients" "Free"))
 
 (def snap-mode-label (mode)
   (match mode
     "transients" "Transients"
     "free" "Free"
     _ "Grid"))
+
+(def snap-mode-for-label (label)
+  (match label
+    "Transients" "transients"
+    "Free" "free"
+    _ "grid"))
 
 (def next-edge-mode (mode)
   (match mode
@@ -1203,6 +1229,7 @@
             :on-click (lambda (ev)
               (cond
                 ((or (= kind "paste-mix") (= kind "paste-overwrite"))
+                  (set! audio-clip.edit-hover-id -1)
                   (host-command "audio-clip-stamp-begin"
                     (dict :track c.track :id c.id :at (or (get e :start) 0.0) :edit-id eid)))
                 ((= kind "warp")
@@ -1261,9 +1288,9 @@
                 (each edits |e| (session-edit-row c e))))
             (when (> n 0)
               (h-stack :width :fill :gap 0.3
-                (button "Undo" :key "audio-clip-edits-undo" :width 5.0 :height 1.0 :font-size 9.5
+                (button "Undo" :key "audio-clip-edits-undo" :width 3.9 :height 1.0 :font-size 9.0
                   :on-click (lambda (ev) (host-command "audio-clip-undo" (dict))))
-                (button "Bake → Next" :key "audio-clip-edits-bake" :width 8.0 :height 1.0 :font-size 9.5
+                (button "Resample → Next" :key "audio-clip-edits-bake" :width 9.2 :height 1.0 :font-size 8.5
                   :on-click (lambda (ev)
                     (host-command "audio-clip-bake" (dict :track c.track :id c.id :with-fx true))))))))))))
 
@@ -1283,20 +1310,124 @@
         :width 6.1 :height 3.25 :knob-size 2.85
         :on-change (lambda (v) (audio-clip-set! c.track c.id :transpose (round v))))))))
 
+(def stamp-section-header (key text)
+  (box :key key :width :fill :height 0.85
+    :background-color '(rgba 1 1 1 0.06)
+    (h-stack :width :fill :height :fill :gap 0 :align :center
+      (box :width 0.8 :height 0)
+      (label text :font-size 9.5 :color :dim :bg :transparent))))
+
+;; Conditional left-panel inspector shown while a Wet-Stamp Paste-Mix or Edit
+;; Selection is active, keeping all slice parameters tidy in the 16-col sidebar
+;; instead of overflowing the waveform toolbar.
+(def session-stamp-panel (c st)
+  (let ((is-lift (= (get st :is-lift) true))
+        (st-warp (or (get st :warp-mode) "off"))
+        (st-bpm (or (get st :slice-bpm) (grid-bpm c) 120.0))
+        (full-dur (max 0.02 (or (get st :full-dur-sec) 1.0)))
+        (in-s (max 0.0 (or (get st :in-sec) 0.0)))
+        (len-s (max 0.01 (or (get st :length-sec) 0.25)))
+        (field-col (lambda (key text field)
+                     (v-stack :gap 0.06 (section-label key text) field))))
+    (box :key "audio-clip-panel" :width session-panel-width :height :fill
+      :background-color :mixer-strip-bg
+      (v-stack :key "audio-clip-stamp-panel" :width :fill :height :fill :gap 0
+        ;; Aligns flush with the 1.55-row waveform toolbar.
+        (box :key "audio-clip-stamp-header" :width :fill :height 1.55
+          :background-color '(rgba 0.10 0.30 0.36 0.65)
+          (h-stack :width :fill :height :fill :gap 0 :align :center
+            (box :width 0.8 :height 0)
+            (label (if is-lift "EDIT SELECTION" "PASTE MIX")
+              :key "audio-clip-stamp-mode-label" :font-size 9.5
+              :color '(rgba 0.35 0.92 1.0 1) :bg :transparent)))
+        (scroll :key "audio-clip-stamp-scroll" :width :fill :flex 1 :edge-fade false :scrollbar :auto
+          (v-stack :width :fill :gap 0.28
+            (v-stack :width :fill :gap 0
+              (box :width :fill :height 0.16)
+              (section-body
+                (label (or (get st :label) "Slice")
+                  :key "audio-clip-stamp-label" :truncate true :width 14
+                  :font-size 10 :color :fg :bg :transparent)))
+            (v-stack :width :fill :gap 0.2
+              (stamp-section-header "audio-clip-stamp-slice-header" "Slice")
+              (section-body
+                (v-stack :width :fill :gap 0.2
+                  (h-stack :width :fill :gap 0.4
+                    (field-col "audio-clip-stamp-gain-label" "Gain"
+                      (number-picker :key "audio-clip-stamp-gain" :width 7.2 :height 1.05 :font-size 9.5
+                        :value (or (get st :gain-db) 0.0) :min -36 :max 12 :decimals 1 :unit " dB"
+                        :on-change (lambda (v) (host-command "audio-clip-stamp-update" (dict :gain-db v)))))
+                    (field-col "audio-clip-stamp-pan-label" "Pan"
+                      (number-picker :key "audio-clip-stamp-pan" :width 5.8 :height 1.05 :font-size 9.5
+                        :value (or (get st :pan) 0.0) :min -1 :max 1 :decimals 0
+                        :value-scale 100 :value-labels '((0 "C")) :unit "%"
+                        :on-change (lambda (v) (host-command "audio-clip-stamp-update" (dict :pan v))))))
+                  (h-stack :width :fill :gap 0.4
+                    (field-col "audio-clip-stamp-pitch-label" "Pitch"
+                      (number-picker :key "audio-clip-stamp-pitch" :width 6.5 :height 1.05 :font-size 9.5
+                        :value (or (get st :transpose) 0.0) :min -24 :max 24 :decimals 0 :unit " st"
+                        :on-change (lambda (v) (host-command "audio-clip-stamp-update" (dict :transpose (round v))))))
+                    (field-col "audio-clip-stamp-fade-label" "Fade"
+                      (number-picker :key "audio-clip-stamp-fade" :width 6.5 :height 1.05 :font-size 9.5
+                        :value (or (get st :fade-ms) 3.0) :min 0 :max 50 :decimals 0 :unit " ms"
+                        :on-change (lambda (v) (host-command "audio-clip-stamp-update" (dict :fade-ms v))))))
+                  (h-stack :width :fill :gap 0.4
+                    (field-col "audio-clip-stamp-in-label" "In"
+                      (number-picker :key "audio-clip-stamp-in" :width 6.5 :height 1.05 :font-size 9.5
+                        :value in-s :min 0 :max (max 0 (- full-dur len-s)) :decimals 2 :unit " s"
+                        :drag :relative :drag-step 0.2
+                        :on-change (lambda (v) (host-command "audio-clip-stamp-update" (dict :in-sec v)))))
+                    (field-col "audio-clip-stamp-len-label" "Length"
+                      (number-picker :key "audio-clip-stamp-len" :width 6.5 :height 1.05 :font-size 9.5
+                        :value len-s :min 0.01 :max (max 0.01 (- full-dur in-s)) :decimals 2 :unit " s"
+                        :drag :relative :drag-step 0.1
+                        :on-change (lambda (v) (host-command "audio-clip-stamp-update" (dict :length-sec v)))))))))
+            (v-stack :width :fill :gap 0.2
+              (stamp-section-header "audio-clip-stamp-warp-header" "Warp")
+              (section-body
+                (v-stack :width :fill :gap 0.2
+                  (warp-dropdown "audio-clip-stamp-warp" "Mode" session-column
+                    (slice-warp-label st-warp) slice-warp-options
+                    (lambda (l)
+                      (host-command "audio-clip-stamp-update" (dict :warp-mode (slice-warp-for-label l)))))
+                  (when (not (= st-warp "off"))
+                    (v-stack :key "audio-clip-stamp-bpm-group" :width :fill :gap 0.06
+                      (section-label "audio-clip-stamp-bpm-label" "BPM")
+                      (h-stack :width :fill :gap 0.3
+                        (number-picker :key "audio-clip-stamp-bpm"
+                          :width 6.8 :height 1.05 :font-size 9.5
+                          :value st-bpm :min 20 :max 400 :decimals 1
+                          :on-change (lambda (v) (host-command "audio-clip-stamp-update" (dict :slice-bpm v))))
+                        (button "÷2" :key "audio-clip-stamp-bpm-half" :width 3.0 :height 1.05 :font-size 9.5
+                          :on-click (lambda (ev)
+                            (host-command "audio-clip-stamp-update" (dict :slice-bpm (max 20 (* st-bpm 0.5))))))
+                        (button "×2" :key "audio-clip-stamp-bpm-double" :width 3.0 :height 1.05 :font-size 9.5
+                          :on-click (lambda (ev)
+                            (host-command "audio-clip-stamp-update" (dict :slice-bpm (min 400 (* st-bpm 2.0))))))))))))
+            (box :width :fill :height 0.25)))))))
+
 (def session-clip-panel (c)
-  (box :key "audio-clip-panel" :width session-panel-width :height :fill
-    :background-color :mixer-strip-bg
-    (v-stack :width :fill :height :fill :gap 0.15
-      (v-stack :width :fill :gap 0
-        (box :width :fill :height 0.16)
-        (section-body
-          (label (clip-label c) :truncate true :key "audio-clip-name" :font-size 11 :bg :transparent)))
-      (scroll :key "audio-clip-panel-scroll" :width :fill :flex 1 :edge-fade false :scrollbar :auto
-        (v-stack :width :fill :gap 0.5
-          (session-clip-section c)
-          (session-warp-section c)
-          (session-edits-section c)
-          (session-audio-section c))))))
+  (let ((st c.stamp))
+    (if st
+      (session-stamp-panel c st)
+      (box :key "audio-clip-panel" :width session-panel-width :height :fill
+        :background-color :mixer-strip-bg
+        (v-stack :width :fill :height :fill :gap 0.15
+          (v-stack :width :fill :gap 0
+            (box :width :fill :height 0.16)
+            (section-body
+              (box :key "audio-clip-name-drag" :width 14 :bg :transparent
+                :drag-type "audio-clip" :drag-modifier :none
+                :drag-payload (dict :track c.track :id c.id :label (clip-label c))
+                (label (clip-label c) :truncate true
+                  :width 14
+                  :key "audio-clip-name" :font-size 11 :bg :transparent))))
+          (scroll :key "audio-clip-panel-scroll" :width :fill :flex 1 :edge-fade false :scrollbar :auto
+            (v-stack :width :fill :gap 0.5
+              (session-clip-section c)
+              (session-warp-section c)
+              (session-edits-section c)
+              (session-audio-section c))))))))
 
 (def dropped-sample-label (payload path)
   (let ((lbl (or (get payload :label) (get payload :name))))
@@ -1333,99 +1464,94 @@
       (host-command "audio-clip-lift-range"
         (dict :track c.track :id c.id :start s :end e :edge audio-clip.edge-mode)))))
 
+(def slice-warp-options '("Off" "Beats" "Complex" "Repitch"))
+
+(def slice-warp-label (mode)
+  (match mode
+    "beats" "Beats"
+    "complex" "Complex"
+    "repitch" "Repitch"
+    _ "Off"))
+
+(def slice-warp-for-label (label)
+  (match label
+    "Beats" "beats"
+    "Complex" "complex"
+    "Repitch" "repitch"
+    _ "off"))
+
+(def session-snap-control ()
+  (h-stack :gap 0.3 :align :center
+    (label "Snap" :font-size 9.5 :color :dim :bg :transparent)
+    (dropdown :key "audio-clip-snap-mode" :width 9.6 :height 1.05 :font-size 9.5
+      :value (snap-mode-label audio-clip.snap-mode)
+      :options snap-mode-options
+      :on-change (lambda (l) (set! audio-clip.snap-mode (snap-mode-for-label l))))))
+
 ;; Always-reserved 1-row toolbar above the waveform (zero layout shift):
-;; minimal by default (Snap mode + contextual range actions + Bake),
-;; transforming into the Wet-Stamp bar whenever Paste Mix or Lift is active.
+;; quiet by default (contextual range actions on the left when a range is
+;; selected, Snap dropdown on the right). While a slice edit / Paste Mix is
+;; active, all numeric parameters live in the left side panel and this toolbar
+;; stays compact: Commit / Cancel, icon-based quick toggles, truncated slice
+;; label, and Snap on the right.
 (def session-waveform-toolbar (c)
   (let ((st c.stamp)
         (range (active-session-range c)))
     (box :key "audio-clip-toolbar" :width :fill :height 1.55
       :background-color (if st '(rgba 0.10 0.30 0.36 0.65) '(rgba 1 1 1 0.03))
       (if st
-        (h-stack :key "audio-clip-stamp-bar" :width :fill :height :fill :gap 0.55 :align :center
+        (let ((rev? (= (get st :reversed) true)))
+          (h-stack :key "audio-clip-stamp-bar" :width :fill :height :fill :gap 0.35 :align :center
+            (box :width 0.3 :height 0)
+            (button "Commit" :icon :check :key "audio-clip-stamp-commit" :width 8.8 :height 1.05 :font-size 9.5
+              :active true
+              :active-background-color '(rgba 0.22 0.82 0.95 1)
+              :active-color :black
+              :on-click (lambda (ev) (host-command "audio-clip-stamp-commit" (dict))))
+            (button "Cancel" :key "audio-clip-stamp-cancel" :width 5.4 :height 1.05 :font-size 9.5
+              :on-click (lambda (ev) (host-command "audio-clip-stamp-cancel" (dict))))
+            (box :width 0.35 :height 0)
+            (button "" :icon :reverse :key "audio-clip-stamp-rev" :width 2.4 :height 1.05
+              :active rev?
+              :active-background-color '(rgba 0.20 0.78 0.92 1)
+              :active-color :black
+              :on-click (lambda (ev)
+                (host-command "audio-clip-stamp-update" (dict :reversed (not rev?)))))
+            (button "" :icon :duplicate :key "audio-clip-stamp-copy" :width 2.4 :height 1.05
+              :on-click (lambda (ev)
+                (host-command "audio-clip-stamp-copy" (dict))))
+            (box :width 0.35 :height 0)
+            (button "To Track" :icon :export :key "audio-clip-stamp-to-track" :width 9.4 :height 1.05 :font-size 9.5
+              :on-click (lambda (ev)
+                (host-command "audio-clip-stamp-to-track" (dict))))
+            (box :flex 1 :height 0)
+            (session-snap-control)
+            (box :width 0.3 :height 0)))
+        (h-stack :key "audio-clip-default-bar" :width :fill :height :fill :gap 0.45 :align :center
           (box :width 0.3 :height 0)
-          (label (str (if (= (get st :is-lift) true) "LIFT · " "PASTE MIX · ")
-                      (truncate-text (or (get st :label) "slice") 18))
-            :key "audio-clip-stamp-label" :font-size 9.5
-            :color '(rgba 0.35 0.92 1.0 1) :bg :transparent)
-          (h-stack :gap 0.25 :align :center
-            (label "Gain" :font-size 9.5 :color :dim :bg :transparent)
-            (number-picker :key "audio-clip-stamp-gain" :width 6.8 :height 1.05 :font-size 9.5
-              :value (or (get st :gain-db) 0.0) :min -36 :max 12 :decimals 1 :unit " dB"
-              :on-change (lambda (v) (host-command "audio-clip-stamp-update" (dict :gain-db v)))))
-          (h-stack :gap 0.25 :align :center
-            (label "Pitch" :font-size 9.5 :color :dim :bg :transparent)
-            (number-picker :key "audio-clip-stamp-pitch" :width 5.6 :height 1.05 :font-size 9.5
-              :value (or (get st :transpose) 0.0) :min -24 :max 24 :decimals 0 :unit " st"
-              :on-change (lambda (v) (host-command "audio-clip-stamp-update" (dict :transpose (round v))))))
-          (button "Rev" :key "audio-clip-stamp-rev" :width 3.8 :height 1.05 :font-size 9.5
-            :active (= (get st :reversed) true)
-            :active-background-color '(rgba 0.20 0.78 0.92 1)
-            :active-color :black
-            :on-click (lambda (ev)
-              (host-command "audio-clip-stamp-update" (dict :reversed (not (= (get st :reversed) true))))))
-          (h-stack :gap 0.25 :align :center
-            (label "Fade" :font-size 9.5 :color :dim :bg :transparent)
-            (number-picker :key "audio-clip-stamp-fade" :width 5.8 :height 1.05 :font-size 9.5
-              :value (or (get st :fade-ms) 3.0) :min 0 :max 50 :decimals 0 :unit " ms"
-              :on-change (lambda (v) (host-command "audio-clip-stamp-update" (dict :fade-ms v)))))
-          (let ((full-dur (max 0.02 (or (get st :full-dur-sec) 1.0)))
-                (in-s (max 0.0 (or (get st :in-sec) 0.0)))
-                (len-s (max 0.01 (or (get st :length-sec) 0.25))))
-            (h-stack :gap 0.5 :align :center
-              (h-stack :gap 0.25 :align :center
-                (label "In" :font-size 9.5 :color :dim :bg :transparent)
-                (number-picker :key "audio-clip-stamp-in" :width 6.8 :height 1.05 :font-size 9.5
-                  :value in-s :min 0 :max (max 0 (- full-dur len-s)) :decimals 2 :unit " s"
-                  :drag :relative :drag-step 0.2
-                  :on-change (lambda (v) (host-command "audio-clip-stamp-update" (dict :in-sec v)))))
-              (h-stack :gap 0.25 :align :center
-                (label "Len" :font-size 9.5 :color :dim :bg :transparent)
-                (number-picker :key "audio-clip-stamp-len" :width 6.8 :height 1.05 :font-size 9.5
-                  :value len-s :min 0.01 :max (max 0.01 (- full-dur in-s)) :decimals 2 :unit " s"
-                  :drag :relative :drag-step 0.1
-                  :on-change (lambda (v) (host-command "audio-clip-stamp-update" (dict :length-sec v)))))))
-          (box :flex 1 :height 0)
-          (button "Stamp" :key "audio-clip-stamp-commit" :width 6.0 :height 1.05 :font-size 9.5
-            :active true
-            :active-background-color '(rgba 0.22 0.82 0.95 1)
-            :active-color :black
-            :on-click (lambda (ev) (host-command "audio-clip-stamp-commit" (dict))))
-          (button "Cancel" :key "audio-clip-stamp-cancel" :width 5.4 :height 1.05 :font-size 9.5
-            :on-click (lambda (ev) (host-command "audio-clip-stamp-cancel" (dict))))
-          (box :width 0.3 :height 0))
-        (h-stack :key "audio-clip-default-bar" :width :fill :height :fill :gap 0.5 :align :center
-          (box :width 0.3 :height 0)
-          (button (str "Snap: " (snap-mode-label audio-clip.snap-mode))
-            :key "audio-clip-snap-mode" :width 9.8 :height 1.05 :font-size 9.5
-            :on-click (lambda (ev) (set! audio-clip.snap-mode (next-snap-mode audio-clip.snap-mode))))
-          (if range
-            (h-stack :key "audio-clip-range-actions" :gap 0.4 :align :center
-              (button "Lift / Move" :key "audio-clip-range-lift" :width 8.4 :height 1.05 :font-size 9.5
+          (when range
+            (h-stack :key "audio-clip-range-actions" :gap 0.35 :align :center
+              (button "Edit Selection" :key "audio-clip-range-lift" :width 9.8 :height 1.05 :font-size 9.5
                 :active true
                 :active-background-color '(rgba 0.20 0.78 0.92 0.85)
                 :active-color :black
                 :on-click (lambda (ev) (lift-session-range! c range)))
-              (button "Duplicate" :key "audio-clip-range-dup" :width 7.2 :height 1.05 :font-size 9.5
-                :on-click (lambda (ev) (duplicate-session-clip! c range)))
-              (button "Reverse" :key "audio-clip-range-rev" :width 6.2 :height 1.05 :font-size 9.5
+              (button "" :icon :reverse :key "audio-clip-range-rev" :width 2.4 :height 1.05
                 :on-click (lambda (ev)
                   (host-command "audio-clip-reverse-range"
                     (dict :track c.track :id c.id
                           :start (get range :start) :end (get range :end)
                           :edge audio-clip.edge-mode))))
-              (button "Silence" :key "audio-clip-range-silence" :width 5.8 :height 1.05 :font-size 9.5
+              (button "" :icon :silence :key "audio-clip-range-silence" :width 2.4 :height 1.05
                 :on-click (lambda (ev)
                   (host-command "audio-clip-silence-range"
                     (dict :track c.track :id c.id
                           :start (get range :start) :end (get range :end)
-                          :edge audio-clip.edge-mode)))))
-            (button "×2 Loop" :key "audio-clip-double-loop" :width 6.6 :height 1.05 :font-size 9.5
-              :on-click (lambda (ev) (duplicate-session-clip! c nil))))
+                          :edge audio-clip.edge-mode))))
+              (button "" :icon :duplicate :key "audio-clip-range-dup" :width 2.4 :height 1.05
+                :on-click (lambda (ev) (duplicate-session-clip! c range)))))
           (box :flex 1 :height 0)
-          (button "Bake → Next" :key "audio-clip-bake-next" :width 8.8 :height 1.05 :font-size 9.5
-            :on-click (lambda (ev)
-              (host-command "audio-clip-bake" (dict :track c.track :id c.id :with-fx true))))
+          (session-snap-control)
           (box :width 0.3 :height 0))))))
 
 ;; Right-click context menu on the session clip waveform body.
@@ -1447,7 +1573,7 @@
             (if range
               (let ((s (get range :start)) (e (get range :end)))
                 (list
-                  (menu-item "Lift / Move / Pitch…" :key "ac-menu-lift"
+                  (menu-item "Edit Selection…" :key "ac-menu-lift"
                     :on-select (close-then (lambda () (lift-session-range! c range))))
                   (menu-item "Duplicate Selection" :key "ac-menu-duplicate"
                     :on-select (close-then (lambda () (duplicate-session-clip! c range))))
@@ -1510,11 +1636,11 @@
                 (menu-separator :key "ac-menu-sep-cursor")
                 (menu-item "Duplicate Loop (×2)" :key "ac-menu-double-loop"
                   :on-select (close-then (lambda () (duplicate-session-clip! c nil))))
-                (menu-item "Bake to Next Slot" :key "ac-menu-bake-fx"
+                (menu-item "Resample to Next Slot" :key "ac-menu-bake-fx"
                   :on-select (close-then (lambda ()
                     (host-command "audio-clip-bake"
                       (dict :track c.track :id c.id :with-fx true)))))
-                (menu-item "Bake Dry to Next Slot" :key "ac-menu-bake-dry"
+                (menu-item "Resample Dry to Next Slot" :key "ac-menu-bake-dry"
                   :on-select (close-then (lambda ()
                     (host-command "audio-clip-bake"
                       (dict :track c.track :id c.id :with-fx false)))))))))))))
@@ -1582,13 +1708,14 @@
             ;; The source's onsets as ticks in the strip under the loop
             ;; bar (always reserved, so the body never moves when they land).
             :transients (or c.onsets (list))
-            :grid-subdivide (if (warped? c) 4 1)
-            :snap-to-grid (and (warped? c) (= audio-clip.snap-mode "grid"))
-            :snap-mode (if (warped? c) audio-clip.snap-mode (if (= audio-clip.snap-mode "transients") "transients" "free"))
-            ;; Warped, the ruler counts the clip's own bars and beats from
-            ;; its downbeat anchor (Ableton's warped clip view); unwarped, time.
-            :time-ruler (if (warped? c)
-                          (dict :mode :tempo :bpm c.sample-bpm :origin (clip-origin c))
+            :grid-subdivide (if (has-grid? c) 4 1)
+            :snap-to-grid (and (has-grid? c) (= audio-clip.snap-mode "grid"))
+            :snap-mode (if (has-grid? c) audio-clip.snap-mode (if (= audio-clip.snap-mode "transients") "transients" "free"))
+            ;; Musical bar/beat ruler stays available even with Warp off (using
+            ;; project BPM) so unwarped clips keep full in-time grid & snapping
+            ;; without stretching audio; warped clips count their own sample BPM.
+            :time-ruler (if (has-grid? c)
+                          (dict :mode :tempo :bpm (grid-bpm c) :origin (grid-origin c))
                           (dict :mode :seconds))
             ;; Warped, the strip edits warp markers; two or more stretch the
             ;; audio onto the even beat grid.
@@ -1653,6 +1780,14 @@
          true))
       (else (song-region-copy)))))
 
+(def set-paste-cursor! (clip-id sec)
+  (set! audio-clip.range nil)
+  (set! audio-clip.view-clip clip-id)
+  (set! audio-clip.cursor sec)
+  (when (and (> audio-clip.view-duration 0)
+             (> sec (+ audio-clip.view-start audio-clip.view-duration)))
+    (set! audio-clip.view-start (max 0.0 (- sec (* 0.75 audio-clip.view-duration))))))
+
 (def session-paste-at (c)
   (let ((range (active-session-range c))
         (vs (clip-view-start c))
@@ -1662,7 +1797,7 @@
       ((and (number? audio-clip.cursor)
             (= audio-clip.view-clip c.id)
             (>= audio-clip.cursor vs)
-            (<= audio-clip.cursor (+ vs vd)))
+            (<= audio-clip.cursor (+ vs vd 1e-6)))
        audio-clip.cursor)
       ((and (= audio-clip.view-clip c.id) (> audio-clip.view-duration 0))
        (+ vs (* 0.25 vd)))

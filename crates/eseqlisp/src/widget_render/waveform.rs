@@ -171,9 +171,14 @@ struct StampOverlay {
     end: f64,
     buffer: Option<WaveformBuffer>,
     gain: f32,
+    gain_l: f32,
+    gain_r: f32,
     reversed: bool,
     trim_start: f64,
     trim_end: f64,
+    cut_range: Option<(f64, f64)>,
+    overwrite: bool,
+    live_preview: bool,
 }
 
 /// The gap between a stereo waveform's two lanes, in cells.
@@ -1250,13 +1255,34 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
     let playhead = view.normalized_playhead();
     let lane_count = lanes.len().max(1) as f32;
     let lane_height = ((waveform_rect.height - WAVEFORM_LANE_GAP * (lane_count - 1.0)) / lane_count).max(0.0);
+    let mask_range = view.stamp.as_ref().filter(|s| s.live_preview).and_then(|s| {
+        if let Some((lo, hi)) = s.cut_range {
+            Some((lo, hi))
+        } else if s.overwrite {
+            Some((s.start, s.end))
+        } else {
+            None
+        }
+    });
     for (lane, buffer) in lanes.iter().enumerate() {
         let waveform_rect = Rect {
             row: waveform_rect.row + lane as f32 * (lane_height + WAVEFORM_LANE_GAP),
             height: lane_height,
             ..waveform_rect
         };
-        let pieces = if view.warp.is_empty() { Vec::new() } else { view.waveform_pieces(buffer) };
+        let mut pieces = if view.warp.is_empty() {
+            if mask_range.is_some() {
+                vec![(0.0, 1.0, view.view_start, view.view_start + view.view_duration)]
+            } else {
+                Vec::new()
+            }
+        } else {
+            view.waveform_pieces(buffer)
+        };
+        if let Some((mlo, mhi)) = mask_range {
+            pieces = exclude_source_range(pieces, mlo, mhi);
+        }
+        let use_pieces = !view.warp.is_empty() || mask_range.is_some();
         let Some(level) = view.best_level_for_px(
             buffer,
             view.view_duration,
@@ -1293,15 +1319,19 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
             gain: view.gain,
             open_edges: 0,
         };
-        // Warped, each marker segment is its own linear stretch of audio:
-        // one draw per piece, with the selection and playhead moved into
-        // the piece's own 0..1 (shown only by the piece that holds them).
+        // Warped (or live-masked), each contiguous segment draws with its own
+        // linear stretch of audio, with selection and playhead mapped into the
+        // segment's own 0..1.
         let duration = buffer.sample.duration_seconds.max(1e-9);
-        let last = pieces.len().saturating_sub(1);
-        for (index, (x0, x1, source_start, source_end)) in pieces.into_iter().enumerate() {
-            let open_left = if index > 0 { super::WAVEFORM_OPEN_LEFT } else { 0 };
-            let open_right = if index < last { super::WAVEFORM_OPEN_RIGHT } else { 0 };
+        for (index, &(x0, x1, source_start, source_end)) in pieces.iter().enumerate() {
+            let touches_prev = index > 0 && (x0 - pieces[index - 1].1).abs() < 1e-5;
+            let touches_next = index + 1 < pieces.len() && (pieces[index + 1].0 - x1).abs() < 1e-5;
+            let open_left = if touches_prev { super::WAVEFORM_OPEN_LEFT } else { 0 };
+            let open_right = if touches_next { super::WAVEFORM_OPEN_RIGHT } else { 0 };
             let span = (x1 - x0) as f32;
+            if !(span > 1e-6) {
+                continue;
+            }
             let local = |n: f32| (n - x0 as f32) / span;
             let holds = |n: f32| n >= x0 as f32 && n <= x1 as f32;
             // Each piece reads the peaks its own stretch needs: one shared
@@ -1309,7 +1339,7 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
             // coarse buckets (blocky).
             let Some(level) = view.best_level_for_px(
                 buffer,
-                source_end - source_start,
+                (source_end - source_start).max(1e-9),
                 waveform_rect.width * span * viewport.cell_w,
             ) else {
                 continue;
@@ -1320,8 +1350,8 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
                     width: waveform_rect.width * span,
                     ..waveform_rect
                 },
-                sample_start: (source_start / duration) as f32,
-                sample_end: (source_end / duration) as f32,
+                sample_start: (source_start / duration).clamp(0.0, 1.0) as f32,
+                sample_end: (source_end / duration).clamp(0.0, 1.0) as f32,
                 samples_per_bucket: level.samples_per_bucket as u32,
                 bucket_count: level.buckets.len() as u32,
                 selection_start: local(whole.selection_start),
@@ -1334,13 +1364,14 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
                 ..whole.clone()
             }));
         }
-        if view.warp.is_empty() {
+        if !use_pieces {
             primitives.push(GpuPrimitive::Waveform(whole));
         }
     }
 
-    // Faint cyan ghost silhouette of the pasted slice drawn gently over the
-    // combined waveform so the user can see what they are positioning.
+    // Live cyan waveform of the staged Edit Selection / Paste-Mix slice drawn
+    // directly on the GPU so Gain/Pan/Position/Trim drags stay 120 FPS with
+    // zero full-clip PCM cloning or peak pyramid rebuilds.
     if let Some(stamp) = &view.stamp {
         if let Some(ghost_buf) = &stamp.buffer {
             let view_end = view.view_start + view.view_duration;
@@ -1356,7 +1387,11 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
                 let t0 = (stamp.trim_start + u0 * trim_span).clamp(0.0, 1.0);
                 let t1 = (stamp.trim_start + u1 * trim_span).clamp(0.0, 1.0);
                 let (s0, s1) = if stamp.reversed { (1.0 - t1, 1.0 - t0) } else { (t0, t1) };
-                let ghost_color = crate::backend::Color::rgba(0.24, 0.88, 1.0, 0.36);
+                let ghost_color = if stamp.live_preview {
+                    crate::backend::Color::rgba(0.45, 0.92, 1.0, 0.92)
+                } else {
+                    crate::backend::Color::rgba(0.24, 0.88, 1.0, 0.36)
+                };
                 let ghost_lanes = ghost_buf.lanes(stereo);
                 let g_lane_count = ghost_lanes.len().max(1) as f32;
                 let g_lane_height = ((waveform_rect.height - WAVEFORM_LANE_GAP * (g_lane_count - 1.0)) / g_lane_count).max(0.0);
@@ -1368,6 +1403,11 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
                         ((x1 - x0) * viewport.cell_w).max(1.0),
                     ) else {
                         continue;
+                    };
+                    let lane_gain = if ghost_lanes.len() == 2 {
+                        if lane == 0 { stamp.gain_l } else { stamp.gain_r }
+                    } else {
+                        stamp.gain
                     };
                     primitives.push(GpuPrimitive::Waveform(GpuWaveformPrimitive {
                         rect: Rect {
@@ -1394,7 +1434,7 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
                         active_selection_start: false,
                         active_selection_end: false,
                         selection_color: ghost_color,
-                        gain: (view.gain * stamp.gain).max(0.0),
+                        gain: (view.gain * lane_gain).max(0.0),
                         open_edges: 0,
                     }));
                 }
@@ -3071,6 +3111,42 @@ fn parse_time_span(value: &Value) -> Option<(f64, f64)> {
     (end > start).then_some((start, end))
 }
 
+/// Remove the source-second interval `[mask_lo, mask_hi)` from a list of
+/// `(x0, x1, source_start, source_end)` waveform pieces, preserving exact
+/// beat-grid and shading visibility inside the cut hole.
+fn exclude_source_range(
+    pieces: Vec<(f64, f64, f64, f64)>,
+    mask_lo: f64,
+    mask_hi: f64,
+) -> Vec<(f64, f64, f64, f64)> {
+    if !(mask_hi > mask_lo) {
+        return pieces;
+    }
+    let mut out = Vec::with_capacity(pieces.len() + 1);
+    for (x0, x1, s0, s1) in pieces {
+        let span_s = s1 - s0;
+        if !(span_s > 1e-12) || s1 <= mask_lo || s0 >= mask_hi {
+            out.push((x0, x1, s0, s1));
+            continue;
+        }
+        if mask_lo > s0 {
+            let frac = ((mask_lo - s0) / span_s).clamp(0.0, 1.0);
+            let xm = x0 + (x1 - x0) * frac;
+            if xm > x0 + 1e-6 {
+                out.push((x0, xm, s0, mask_lo));
+            }
+        }
+        if mask_hi < s1 {
+            let frac = ((mask_hi - s0) / span_s).clamp(0.0, 1.0);
+            let xm = x0 + (x1 - x0) * frac;
+            if x1 > xm + 1e-6 {
+                out.push((xm, x1, mask_hi, s1));
+            }
+        }
+    }
+    out
+}
+
 fn parse_stamp_overlay(value: &Value) -> Option<StampOverlay> {
     let map = get_map(value)?;
     let start = map.get("start").and_then(as_number).filter(|n| n.is_finite())?;
@@ -3080,6 +3156,8 @@ fn parse_stamp_overlay(value: &Value) -> Option<StampOverlay> {
     }
     let buffer = map.get("buffer").and_then(parse_waveform_buffer);
     let gain = map.get("gain").and_then(as_number).map(|n| n as f32).unwrap_or(1.0);
+    let gain_l = map.get("gain-l").and_then(as_number).map(|n| n as f32).unwrap_or(gain);
+    let gain_r = map.get("gain-r").and_then(as_number).map(|n| n as f32).unwrap_or(gain);
     let reversed = matches!(map.get("reversed"), Some(Value::Bool(true)));
     let trim_start = map
         .get("trim-start")
@@ -3093,7 +3171,29 @@ fn parse_stamp_overlay(value: &Value) -> Option<StampOverlay> {
         .filter(|n| n.is_finite())
         .unwrap_or(1.0)
         .clamp(trim_start + 1e-4, 1.0);
-    Some(StampOverlay { start, end, buffer, gain, reversed, trim_start, trim_end })
+    let cut_range = match (
+        map.get("cut-start").and_then(as_number).filter(|n| n.is_finite()),
+        map.get("cut-end").and_then(as_number).filter(|n| n.is_finite()),
+    ) {
+        (Some(lo), Some(hi)) if hi > lo => Some((lo, hi)),
+        _ => None,
+    };
+    let overwrite = matches!(map.get("overwrite"), Some(Value::Bool(true)));
+    let live_preview = matches!(map.get("live-preview"), Some(Value::Bool(true)));
+    Some(StampOverlay {
+        start,
+        end,
+        buffer,
+        gain,
+        gain_l,
+        gain_r,
+        reversed,
+        trim_start,
+        trim_end,
+        cut_range,
+        overwrite,
+        live_preview,
+    })
 }
 
 fn parse_waveform_buffer(value: &Value) -> Option<WaveformBuffer> {
@@ -4346,5 +4446,20 @@ mod tests {
                 "grid line left edge must snap to an integer pixel, got {screen_left_px}"
             );
         }
+    }
+
+    #[test]
+    fn live_stamp_cut_range_splits_base_waveform_around_lifted_hole() {
+        let pieces = exclude_source_range(vec![(0.0, 1.0, 0.0, 10.0)], 2.5, 5.0);
+        assert_eq!(pieces.len(), 2, "expected left and right segments around hole: {pieces:?}");
+        assert!((pieces[0].0 - 0.0).abs() < 1e-9 && (pieces[0].1 - 0.25).abs() < 1e-9);
+        assert!((pieces[0].2 - 0.0).abs() < 1e-9 && (pieces[0].3 - 2.5).abs() < 1e-9);
+        assert!((pieces[1].0 - 0.5).abs() < 1e-9 && (pieces[1].1 - 1.0).abs() < 1e-9);
+        assert!((pieces[1].2 - 5.0).abs() < 1e-9 && (pieces[1].3 - 10.0).abs() < 1e-9);
+
+        // Hole covering the entire view removes the base waveform cleanly.
+        assert!(exclude_source_range(vec![(0.0, 1.0, 2.5, 5.0)], 2.0, 6.0).is_empty());
+        // Hole outside the view leaves the piece untouched.
+        assert_eq!(exclude_source_range(vec![(0.0, 1.0, 0.0, 2.0)], 5.0, 6.0), vec![(0.0, 1.0, 0.0, 2.0)]);
     }
 }

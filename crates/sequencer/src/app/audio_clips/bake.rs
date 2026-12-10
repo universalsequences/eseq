@@ -600,7 +600,7 @@ impl App {
             };
             let gain = gain_from_db(clip.gain_db);
             let samples: Vec<f32> = rendered.samples.iter().map(|&v| v * gain).collect();
-            let source_ref = self.store_clip_pcm(samples, rendered.sample_rate, &new_name, &["Resampled".into()])?;
+            let source_ref = self.store_clip_pcm(samples, rendered.sample_rate, &new_name, &[], Some(crate::sample_db::RESAMPLE_METHOD), Some(&clip.source))?;
             let new_id = self.audio_clip_create(track, &source_ref, &new_name, Some(target_slot), None)?;
             self.audio_clip_edit(track, new_id, |c| {
                 c.warp.enabled = clip.warp.enabled;
@@ -754,7 +754,7 @@ impl App {
         let Some(track) = self.track_registry.index_of(target_track) else {
             return Err("target audio track no longer exists".into());
         };
-        let source_ref = self.store_clip_pcm(samples, sample_rate, name, &["Resampled".into()])?;
+        let source_ref = self.store_clip_pcm(samples, sample_rate, name, &[], Some(crate::sample_db::RESAMPLE_METHOD), None)?;
         if replace_existing {
             if let Some(slot) = target_slot {
                 for old in self.audio_clips.store.ids_in_slot(target_track, slot) {

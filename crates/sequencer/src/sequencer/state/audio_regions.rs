@@ -95,6 +95,7 @@ impl ChannelMode {
 pub enum WarpMode {
     #[default]
     Beats,
+    Complex,
     Repitch,
 }
 
@@ -102,6 +103,7 @@ impl WarpMode {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "beats" => Some(Self::Beats),
+            "complex" => Some(Self::Complex),
             "repitch" | "re-pitch" => Some(Self::Repitch),
             _ => None,
         }
@@ -110,6 +112,7 @@ impl WarpMode {
     pub fn name(self) -> &'static str {
         match self {
             Self::Beats => "beats",
+            Self::Complex => "complex",
             Self::Repitch => "repitch",
         }
     }
@@ -418,7 +421,7 @@ impl AudioRegion {
             let sample_bpm = self.warp.effective_sample_bpm(project_bpm);
             let base = (60.0 / sample_bpm) * rate;
             match self.warp.mode {
-                WarpMode::Beats => base,
+                WarpMode::Beats | WarpMode::Complex => base,
                 WarpMode::Repitch => base * self.speed(),
             }
         } else {

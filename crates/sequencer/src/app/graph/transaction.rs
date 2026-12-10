@@ -154,6 +154,7 @@ impl Drop for GraphNodeBuildTransaction {
             }
         }
         for &node_id in self.node_ids.iter().rev() {
+            crate::instruments::sampler::clear_sampler_instance(node_id);
             let queued = unsafe { crate::audiograph::delete_node(self.lg, node_id) };
             rollback_succeeded &= queued;
             #[cfg(test)]

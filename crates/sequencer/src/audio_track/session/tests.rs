@@ -41,6 +41,7 @@ fn launch(token: u64, clip: u64) -> SessionLaunch {
 /// A node's session half driven block by block, with the callback's clock.
 struct Rig {
     state: SessionState,
+    engines: SessionComplexEngines,
     playback: AudioSessionPlayback,
     status: SessionStatusCell,
     rendered: u64,
@@ -57,6 +58,7 @@ impl Rig {
     fn new() -> Self {
         Self {
             state: SessionState::new(),
+            engines: SessionComplexEngines::new(),
             playback: AudioSessionPlayback::default(),
             status: SessionStatusCell::default(),
             rendered: 0,
@@ -70,7 +72,15 @@ impl Rig {
     }
 
     fn source(&mut self, clip: u64, pcm: Arc<SourcePcm>) {
-        self.playback.sources.push(SessionSource { clip, pcm, onsets: Arc::from([]), markers: Arc::from([]), markers_key: markers_key(&[]), edit_rev: 0 });
+        self.playback.sources.push(SessionSource {
+            clip,
+            pcm,
+            onsets: Arc::from([]),
+            markers: Arc::from([]),
+            markers_key: markers_key(&[]),
+            edit_rev: 0,
+            live_overlay: None,
+        });
     }
 
     fn set_markers(&mut self, markers: Arc<[WarpMarker]>) {
@@ -96,6 +106,7 @@ impl Rig {
         let mut right = vec![self.arrangement; BLOCK];
         render_session(
             &mut self.state,
+            &mut self.engines,
             Some(&self.playback),
             clock,
             self.rendered,
@@ -477,4 +488,203 @@ fn the_status_counts_loop_passes_and_a_one_shots_progress() {
         close(status.progress.cycle_beats, 2.0) && close(status.progress.cycles, 0.5),
         "{status:?}"
     );
+}
+
+#[test]
+fn complex_warp_session_clip_holds_pitch_across_stretch_and_crossfade() {
+    let mut rig = Rig::new();
+    rig.source(1, sine_pcm(96_000, 330.0, 0.0));
+    rig.source(2, sine_pcm(96_000, 660.0, 0.0));
+    // Launch clip 1 at 160 BPM sample tempo in a 120 BPM session (0.75x slowdown).
+    rig.playback.launch = Some(SessionLaunch {
+        warp: SessionWarp::Complex,
+        sample_bpm: 160.0,
+        looping: true,
+        loop_window: (0.0, 96_000.0),
+        ..launch(1, 1)
+    });
+    rig.play(0.0);
+    rig.run_until_beat(1.0);
+    // Count rising zero-crossings in steady state (frames 4000..20000 at 48 kHz).
+    let seg = &rig.out[4000..20_000];
+    let crossings = seg.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+    let hz = crossings as f32 * HOST / seg.len() as f32;
+    assert!((hz - 330.0).abs() < 15.0, "session complex clip 1 pitch drifted: {hz:.1} Hz");
+
+    // Swap to clip 2 (660 Hz): must crossfade cleanly without NaNs or clicks and land on 660 Hz.
+    let swap_idx = rig.out.len();
+    rig.playback.launch = Some(SessionLaunch {
+        warp: SessionWarp::Complex,
+        sample_bpm: 90.0,
+        looping: true,
+        loop_window: (0.0, 96_000.0),
+        ..launch(2, 2)
+    });
+    rig.run_until_beat(2.0);
+    let seg2 = &rig.out[swap_idx + 4000..swap_idx + 20_000];
+    assert!(seg2.iter().all(|v| v.is_finite()), "non-finite output after complex clip swap");
+    let crossings2 = seg2.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+    let hz2 = crossings2 as f32 * HOST / seg2.len() as f32;
+    assert!((hz2 - 660.0).abs() < 20.0, "session complex clip 2 pitch drifted: {hz2:.1} Hz");
+}
+
+#[test]
+fn sync_anchor_joins_active_play_pass_in_exact_phase_and_resets_on_next_play() {
+    let pcm = ramp_pcm(96_000); // 4 beats at 120 BPM
+    // Track A starts playing at beat 0 (play_serial = 1) and advances to beat 1.75.
+    let mut track_a = Rig::new();
+    track_a.source(1, Arc::clone(&pcm));
+    track_a.playback.launch = Some(SessionLaunch {
+        looping: true,
+        loop_window: (0.0, 96_000.0),
+        ..launch(1, 1)
+    });
+    track_a.play(0.0);
+    track_a.run_until_beat(1.75);
+    let anchor = track_a.status.read().anchor_beat;
+    let serial = track_a.serial;
+    let join_beat = track_a.beat;
+    let join_rendered = track_a.rendered;
+
+    // Track B is spawned brand-new mid-playback (seen_serial = 0) with sync_anchor
+    // targeting Track A's play_serial and anchor_beat.
+    let mut track_b = Rig::new();
+    track_b.source(1, Arc::clone(&pcm));
+    track_b.playback.launch = Some(SessionLaunch {
+        looping: true,
+        loop_window: (0.0, 96_000.0),
+        sync_anchor: Some((serial, anchor)),
+        ..launch(2, 1)
+    });
+    track_b.rendered = join_rendered;
+    track_b.beat = join_beat;
+    track_b.playing = true;
+    track_b.serial = serial;
+
+    // Advance both tracks together past the 128-frame declick ramp and across a loop wrap.
+    let a_before = track_a.out.len();
+    for _ in 0..800 {
+        track_a.block();
+        track_b.block();
+    }
+    let a_tail = &track_a.out[a_before + 256..];
+    let b_tail = &track_b.out[256..];
+    assert_eq!(a_tail.len(), b_tail.len());
+    let max_diff = a_tail
+        .iter()
+        .zip(b_tail.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff < 1e-3,
+        "newly spawned track with sync_anchor must match source phase sample-for-sample, max_diff={max_diff}"
+    );
+    assert!((track_b.status.read().anchor_beat - anchor).abs() < 1e-9);
+
+    // Stop and press Play again (play_serial increments): sync_anchor from the old
+    // play pass is ignored so both tracks restart together from beat 0.
+    track_a.playing = false;
+    track_b.playing = false;
+    track_a.block();
+    track_b.block();
+    track_a.play(0.0);
+    track_b.play(0.0);
+    let a_start2 = track_a.out.len();
+    let b_start2 = track_b.out.len();
+    for _ in 0..200 {
+        track_a.block();
+        track_b.block();
+    }
+    let max_diff2 = track_a.out[a_start2 + 256..]
+        .iter()
+        .zip(track_b.out[b_start2 + 256..].iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff2 < 1e-3,
+        "after Stop+Play both tracks restart in phase at beat 0, max_diff={max_diff2}"
+    );
+    assert!((track_b.status.read().anchor_beat - 0.0).abs() < 1e-9);
+}
+
+#[test]
+fn live_overlay_matches_flattened_pcm_across_all_warp_modes() {
+    let frames = 48_000usize;
+    let mut base_samples = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f32 / 48_000.0;
+        base_samples.push(0.4 * (2.0 * std::f32::consts::PI * 220.0 * t).sin());
+        base_samples.push(0.4 * (2.0 * std::f32::consts::PI * 330.0 * t).sin());
+    }
+    let base_pcm = Arc::new(SourcePcm {
+        samples: base_samples.into_boxed_slice(),
+        sample_rate: 48_000,
+    });
+
+    let slice_frames = 12_000usize;
+    let mut slice_samples = Vec::with_capacity(slice_frames * 2);
+    for i in 0..slice_frames {
+        let t = i as f32 / 48_000.0;
+        slice_samples.push(0.6 * (2.0 * std::f32::consts::PI * 550.0 * t).sin());
+        slice_samples.push(0.6 * (2.0 * std::f32::consts::PI * 660.0 * t).sin());
+    }
+    let overlay = Arc::new(SessionLiveOverlay {
+        samples: Arc::from(slice_samples.into_boxed_slice()),
+        at_frame: 18_000,
+        nominal_frames: slice_frames,
+        cut_range: Some((4_000, 14_000, 144)),
+        overwrite: false,
+        gain_l: 0.75,
+        gain_r: 0.35,
+        fade_in_frames: 144,
+        fade_out_frames: 144,
+    });
+    let flattened = Arc::new(overlay.apply_to_pcm(&base_pcm));
+
+    for warp in [SessionWarp::Off, SessionWarp::Repitch, SessionWarp::Beats, SessionWarp::Complex] {
+        let mut rig_live = Rig::new();
+        rig_live.playback.sources.push(SessionSource {
+            clip: 1,
+            pcm: Arc::clone(&base_pcm),
+            onsets: Arc::from([]),
+            markers: Arc::from([]),
+            markers_key: markers_key(&[]),
+            edit_rev: 0,
+            live_overlay: Some(Arc::clone(&overlay)),
+        });
+        rig_live.playback.launch = Some(SessionLaunch {
+            warp,
+            sample_bpm: 120.0,
+            looping: true,
+            loop_window: (0.0, frames as f64),
+            ..launch(1, 1)
+        });
+
+        let mut rig_flat = Rig::new();
+        rig_flat.source(1, Arc::clone(&flattened));
+        rig_flat.playback.launch = Some(SessionLaunch {
+            warp,
+            sample_bpm: 120.0,
+            looping: true,
+            loop_window: (0.0, frames as f64),
+            ..launch(1, 1)
+        });
+
+        rig_live.play(0.0);
+        rig_flat.play(0.0);
+        for _ in 0..400 {
+            rig_live.block();
+            rig_flat.block();
+        }
+        let max_diff = rig_live
+            .out
+            .iter()
+            .zip(rig_flat.out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "SessionLiveOverlay must match flattened PCM bit-accurately in {warp:?} mode, max_diff={max_diff}"
+        );
+    }
 }

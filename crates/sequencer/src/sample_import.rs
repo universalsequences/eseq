@@ -252,6 +252,35 @@ pub fn import_pcm_sample(
     })
 }
 
+/// Store generated PCM (a clip sculpting slice, clip/group resample, etc.) as
+/// a first-class derived sample (`sample_derivations.method = method`),
+/// keeping it out of the main Library list and placing it in its dedicated
+/// browser category (`Slices`, `Resamples`).
+#[allow(clippy::too_many_arguments)]
+pub fn import_derived_pcm_sample(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    channels: u16,
+    title: &str,
+    tags: &[String],
+    method: &str,
+    parent_hash: Option<&str>,
+    parent_title: Option<&str>,
+    sample_dir: &Path,
+    db: &mut SampleDb,
+) -> Result<ImportedPcm, String> {
+    store_pcm(samples, sample_rate, channels, sample_dir, |hash| {
+        db.insert_derived_sample(
+            hash,
+            Some(title),
+            &normalize_tags(tags),
+            method,
+            parent_hash,
+            parent_title,
+        )
+    })
+}
+
 /// Write interleaved PCM into the store under its content hash and add its
 /// library row with `insert` (false when the audio was already there).
 fn store_pcm(

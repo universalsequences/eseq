@@ -29,6 +29,7 @@ fn player() -> RegionPlayerState {
         monitor_cursor: 0,
         monitor_ramp: 0.0,
         beats_voices: [BeatsVoiceSlot::default(); 2],
+        complex_voices: [ComplexVoiceMeta::default(); 2],
         session: SessionState::new(),
     }
 }
@@ -49,6 +50,7 @@ fn region(start: f64, end: f64, offset: f64, pcm: Arc<SourcePcm>) -> PlaybackReg
         step: sample_core::playback_ratio(pcm.sample_rate, HOST_RATE),
         repitch_frames_per_beat: None,
         beats_warp: None,
+        complex_warp: None,
         warp_map: None,
         loop_window: None,
         reversed: false,
@@ -74,8 +76,20 @@ fn render(
     block_start: u64,
     frames: usize,
 ) -> (Vec<f32>, Vec<f32>) {
+    let mut engines = [ComplexWarp::new(), ComplexWarp::new()];
+    render_with_engines(player, &mut engines, playback, mapping, block_start, frames)
+}
+
+fn render_with_engines(
+    player: &mut RegionPlayerState,
+    engines: &mut [ComplexWarp; 2],
+    playback: &AudioTrackPlayback,
+    mapping: Option<SongRenderMapping>,
+    block_start: u64,
+    frames: usize,
+) -> (Vec<f32>, Vec<f32>) {
     let (mut left, mut right) = (vec![9.0; frames], vec![9.0; frames]);
-    render_block(player, Some(playback), mapping, block_start, &mut left, &mut right);
+    render_block(player, engines, Some(playback), mapping, block_start, &mut left, &mut right);
     (left, right)
 }
 
@@ -223,6 +237,7 @@ fn retired_snapshots_wait_for_the_audio_thread_to_finish_a_block() {
         session_status: SessionStatusCell::default(),
         clock: std::ptr::null(),
         rendered: rendered as *const AtomicU64,
+        complex_engines: UnsafeCell::new(Box::new(ComplexTrackEngines::new())),
     }));
     players.publish(0, AudioTrackPlayback::default());
     assert_eq!(players.retired_len(), 0, "nothing to retire on the first publish");
@@ -269,6 +284,7 @@ fn lock_slot() -> AudioTrackSlot {
         clock: std::ptr::null(),
         song: song as *const SongPositionShared,
         rendered: rendered as *const AtomicU64,
+        complex_engines: UnsafeCell::new(Box::new(ComplexTrackEngines::new())),
     }
 }
 
@@ -335,7 +351,19 @@ fn ones() -> Arc<SourcePcm> {
 fn level_at(playback: &AudioTrackPlayback, beat: f64) -> f32 {
     let mut hint = 0;
     let mut voices = [BeatsVoiceSlot::default(); 2];
-    playback.frame_at(beat, 1.0 / SAMPLES_PER_BEAT, HOST_RATE, &mut hint, &mut voices).0
+    let mut complex_meta = [ComplexVoiceMeta::default(); 2];
+    let mut complex_engines = [ComplexWarp::new(), ComplexWarp::new()];
+    playback
+        .frame_at(
+            beat,
+            1.0 / SAMPLES_PER_BEAT,
+            HOST_RATE,
+            &mut hint,
+            &mut voices,
+            &mut complex_meta,
+            &mut complex_engines,
+        )
+        .0
 }
 
 #[test]
@@ -661,4 +689,69 @@ fn a_looping_warped_region_wraps_in_map_beats() {
     let mut player = player();
     let (left, _) = render(&mut player, &playback, Some(mapping(14.0)), 0, 1);
     assert!((left[0] - 168_000.0).abs() < 1e-1, "beat 14 is the loop's beat 6: {}", left[0]);
+}
+
+#[test]
+fn complex_warp_preserves_pitch_across_tempo_stretch_and_transpose() {
+    // 48 kHz 440 Hz stereo sine at 120 BPM played at 80 BPM (0.667x slowdown).
+    // Pitch must stay at ~440 Hz; with +7 st transpose it must shift to ~659.25 Hz.
+    let len = 96_000usize;
+    let sr = 48_000.0_f32;
+    let freq = 440.0_f32;
+    let samples: Box<[f32]> = (0..len)
+        .flat_map(|i| {
+            let v = (std::f32::consts::TAU * freq * i as f32 / sr).sin() * 0.6;
+            [v, v]
+        })
+        .collect();
+    let pcm = Arc::new(SourcePcm { samples, sample_rate: 48_000 });
+
+    let measure_zero_cross_hz = |buf: &[f32]| -> f32 {
+        let mut crossings = 0usize;
+        for w in buf.windows(2) {
+            if w[0] <= 0.0 && w[1] > 0.0 {
+                crossings += 1;
+            }
+        }
+        crossings as f32 * sr / buf.len() as f32
+    };
+
+    // Stretch only (pitch 1.0, 80 BPM project on 120 BPM sample).
+    let mut r = region(0.0, 4.0, 0.0, Arc::clone(&pcm));
+    r.id = 91;
+    r.complex_warp = Some(ComplexWarpConfig {
+        sample_bpm: 120.0,
+        pitch_ratio: 1.0,
+        start_pos: 0.0,
+        bounds: (0.0, len as f64),
+        mirror_sum: (len - 1) as f64,
+        config_tag: 1,
+    });
+    let playback = AudioTrackPlayback { regions: vec![r], ..Default::default() };
+    let mut p = player();
+    let mut engines = [ComplexWarp::new(), ComplexWarp::new()];
+    let mut slow_map = mapping(0.0);
+    slow_map.beats_per_sample = 80.0 / (60.0 * sr as f64);
+    let (left, _) = render_with_engines(&mut p, &mut engines, &playback, Some(slow_map), 0, 24_000);
+    let hz = measure_zero_cross_hz(&left[4000..20_000]);
+    assert!((hz - 440.0).abs() < 15.0, "complex stretch pitch drifted: {hz:.1} Hz");
+
+    // Stretch + transpose +7 st (~659.25 Hz).
+    let mut r2 = region(0.0, 4.0, 0.0, pcm);
+    r2.id = 92;
+    r2.complex_warp = Some(ComplexWarpConfig {
+        sample_bpm: 120.0,
+        pitch_ratio: 2.0_f32.powf(7.0 / 12.0),
+        start_pos: 0.0,
+        bounds: (0.0, len as f64),
+        mirror_sum: (len - 1) as f64,
+        config_tag: 2,
+    });
+    let playback2 = AudioTrackPlayback { regions: vec![r2], ..Default::default() };
+    let mut p2 = player();
+    let mut engines2 = [ComplexWarp::new(), ComplexWarp::new()];
+    let (left2, _) = render_with_engines(&mut p2, &mut engines2, &playback2, Some(slow_map), 0, 24_000);
+    let hz2 = measure_zero_cross_hz(&left2[4000..20_000]);
+    let expected2 = 440.0 * 2.0_f32.powf(7.0 / 12.0);
+    assert!((hz2 - expected2).abs() < 20.0, "complex +7st pitch drifted: {hz2:.1} Hz vs {expected2:.1} Hz");
 }

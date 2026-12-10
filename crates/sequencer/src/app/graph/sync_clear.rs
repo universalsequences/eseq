@@ -207,6 +207,7 @@ impl GraphController<'_> {
                 self.delete_rack_slot_nodes(rack_slot);
             }
             for &sampler_id in &track.sampler_ids {
+                crate::instruments::sampler::clear_sampler_instance(sampler_id);
                 unsafe {
                     crate::audiograph::delete_node(self.app.graph.lg.0, sampler_id);
                 }

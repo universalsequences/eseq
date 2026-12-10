@@ -986,6 +986,9 @@ impl GraphController<'_> {
     }
 
     pub(super) fn delete_sampler_voice_nodes(&self, track: &TrackNodeIds) {
+        for &sampler_id in &track.sampler_ids {
+            crate::instruments::sampler::clear_sampler_instance(sampler_id);
+        }
         for node_id in track
             .sampler_ids
             .iter()

@@ -9636,13 +9636,12 @@ impl EffectDescriptor {
             ParamDescriptor {
                 name: "mode".to_string(),
                 min: 0.0,
-                max: 3.0,
+                max: 2.0,
                 default: 0.0,
                 kind: ParamKind::Enum {
                     labels: vec![
                         "beats".to_string(),
-                        "tones".to_string(),
-                        "texture".to_string(),
+                        "complex".to_string(),
                         "re-pitch".to_string(),
                     ],
                 },

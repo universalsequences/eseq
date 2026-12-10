@@ -275,10 +275,7 @@ impl App {
             self.wait_for_audio_clip_decodes();
             self.sync_audio_clips();
             let rendered = self
-                .audio_clips
-                .rendered
-                .get(&clip.id)
-                .map(|r| std::sync::Arc::clone(&r.pcm))
+                .audio_clip_effective_pcm(clip)
                 .ok_or_else(|| "clip edits are not decoded yet".to_string())?;
             let display_name = if !clip.name.is_empty() {
                 clip.name.clone()

@@ -149,9 +149,10 @@ impl SampleBuffer {
     /// (a mono source folded to two equal channels draws as one).
     pub fn register_stereo(path: &Path, sample_rate: u32, source_channels: u16, stereo: Vec<f32>) {
         if source_channels >= 2 {
-            Self::register_channels(path, sample_rate, 2, &stereo);
+            Self::register_stereo_coarse(path, sample_rate, &stereo, 1, CHANNEL_FIRST_BUCKET);
+        } else {
+            Self::from_pcm(path.to_path_buf(), sample_rate, 2, stereo).register();
         }
-        Self::from_pcm(path.to_path_buf(), sample_rate, 2, stereo).register();
     }
 
     /// Register the mixed waveform of interleaved `samples` under `path`,
@@ -161,11 +162,28 @@ impl SampleBuffer {
     /// memory of [`Self::from_pcm`]'s one-frame finest level.
     pub fn register_coarse(path: &Path, sample_rate: u32, channels: u16, samples: &[f32], first_bucket: usize) {
         let channels_n = usize::from(channels.max(1));
-        let mono: Vec<f32> = samples
-            .chunks_exact(channels_n)
-            .map(|frame| (frame.iter().copied().sum::<f32>() / channels_n as f32).clamp(-1.0, 1.0))
-            .collect();
-        let frames = mono.len();
+        let frames = samples.len() / channels_n;
+        let spb = first_bucket.max(1);
+        let max_bucket = 65536usize.min(frames.max(1));
+        let peaks = if spb > max_bucket {
+            Vec::new()
+        } else {
+            let inv_ch = 1.0 / channels_n as f32;
+            let mut base = Vec::with_capacity(frames.div_ceil(spb));
+            let frame_stride = channels_n * spb;
+            for chunk in samples[..frames * channels_n].chunks(frame_stride) {
+                let mut min = f32::INFINITY;
+                let mut max = f32::NEG_INFINITY;
+                for frame in chunk.chunks_exact(channels_n) {
+                    let sum: f32 = frame.iter().copied().sum();
+                    let m = (sum * inv_ch).clamp(-1.0, 1.0);
+                    min = min.min(m);
+                    max = max.max(m);
+                }
+                base.push(MinMaxPair { min, max });
+            }
+            build_pyramid_from_base(base, spb, frames)
+        };
         Self {
             id: path.file_name().and_then(|name| name.to_str()).unwrap_or("sample").to_string(),
             path: path.to_path_buf(),
@@ -173,9 +191,125 @@ impl SampleBuffer {
             channels: channels.max(1),
             frames,
             duration_seconds: frames as f64 / sample_rate.max(1) as f64,
-            peaks: build_peak_pyramid_from(&mono, first_bucket),
+            peaks,
         }
         .register();
+    }
+
+    /// Register mixed + L/R channel waveforms for interleaved stereo `stereo`
+    /// in a single sequential pass with zero temporary mono allocations and
+    /// hierarchical bottom-up mip reduction.
+    pub fn register_stereo_coarse(
+        path: &Path,
+        sample_rate: u32,
+        stereo: &[f32],
+        mixed_first_bucket: usize,
+        channel_first_bucket: usize,
+    ) {
+        let frames = stereo.len() / 2;
+        let mix_spb = mixed_first_bucket.max(1);
+        let ch_spb = channel_first_bucket.max(1);
+        let max_bucket = 65536usize.min(frames.max(1));
+
+        let (mix_base, ch0_base, ch1_base) = scan_stereo_buckets(stereo, 0, frames, mix_spb, ch_spb);
+        let mix_peaks = if mix_spb > max_bucket {
+            Vec::new()
+        } else {
+            build_pyramid_from_base(mix_base, mix_spb, frames)
+        };
+        let ch0_peaks = if ch_spb > max_bucket {
+            Vec::new()
+        } else {
+            build_pyramid_from_base(ch0_base, ch_spb, frames)
+        };
+        let ch1_peaks = if ch_spb > max_bucket {
+            Vec::new()
+        } else {
+            build_pyramid_from_base(ch1_base, ch_spb, frames)
+        };
+
+        register_stereo_pyramids(path, sample_rate, frames, mix_peaks, ch0_peaks, ch1_peaks);
+    }
+
+    /// Incrementally update mixed + L/R channel pyramids from `prev_key` into
+    /// `new_key`, recomputing only buckets overlapping `[dirty_start_frame,
+    /// dirty_end_frame)` and propagating those buckets up each mip level.
+    /// Returns `false` if `prev_key` is missing or incompatible (caller should
+    /// fall back to [`Self::register_stereo_coarse`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn patch_stereo_coarse(
+        prev_key: &str,
+        new_key: &str,
+        sample_rate: u32,
+        stereo: &[f32],
+        mixed_first_bucket: usize,
+        channel_first_bucket: usize,
+        dirty_start_frame: usize,
+        dirty_end_frame: usize,
+    ) -> bool {
+        let frames = stereo.len() / 2;
+        let mix_spb = mixed_first_bucket.max(1);
+        let ch_spb = channel_first_bucket.max(1);
+        if !mix_spb.is_power_of_two() || !ch_spb.is_power_of_two() {
+            return false;
+        }
+        let ch0_prev_key = channel_key(prev_key, 0);
+        let ch1_prev_key = channel_key(prev_key, 1);
+        let (prev_mix, prev_ch0, prev_ch1) = {
+            let registry = SAMPLE_REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+            let Ok(guard) = registry.lock() else {
+                return false;
+            };
+            let Some(m) = guard.get(prev_key).cloned() else {
+                return false;
+            };
+            let Some(c0) = guard.get(&ch0_prev_key).cloned() else {
+                return false;
+            };
+            let Some(c1) = guard.get(&ch1_prev_key).cloned() else {
+                return false;
+            };
+            (m, c0, c1)
+        };
+        if prev_mix.frames != frames
+            || prev_ch0.frames != frames
+            || prev_ch1.frames != frames
+            || prev_mix.sample_rate != sample_rate
+            || prev_ch0.sample_rate != sample_rate
+            || prev_ch1.sample_rate != sample_rate
+            || prev_mix.peaks.first().map(|l| l.samples_per_bucket) != Some(mix_spb)
+            || prev_ch0.peaks.first().map(|l| l.samples_per_bucket) != Some(ch_spb)
+            || prev_ch1.peaks.first().map(|l| l.samples_per_bucket) != Some(ch_spb)
+        {
+            return false;
+        }
+
+        let mut mix_peaks = prev_mix.peaks.clone();
+        let mut ch0_peaks = prev_ch0.peaks.clone();
+        let mut ch1_peaks = prev_ch1.peaks.clone();
+
+        let d0 = dirty_start_frame.min(frames);
+        let d1 = dirty_end_frame.min(frames);
+        if d1 > d0 {
+            let align = mix_spb.max(ch_spb);
+            let aligned_lo = (d0 / align) * align;
+            let aligned_hi = d1.div_ceil(align).saturating_mul(align).min(frames);
+            let (mix_patch, ch0_patch, ch1_patch) =
+                scan_stereo_buckets(stereo, aligned_lo, aligned_hi, mix_spb, ch_spb);
+            patch_pyramid_range(&mut mix_peaks, aligned_lo / mix_spb, &mix_patch);
+            patch_pyramid_range(&mut ch0_peaks, aligned_lo / ch_spb, &ch0_patch);
+            patch_pyramid_range(&mut ch1_peaks, aligned_lo / ch_spb, &ch1_patch);
+        }
+
+        register_stereo_pyramids(
+            Path::new(new_key),
+            sample_rate,
+            frames,
+            mix_peaks,
+            ch0_peaks,
+            ch1_peaks,
+        );
+        true
     }
 
     /// Drop the sample registered under `key` and its channel waveforms.
@@ -204,19 +338,87 @@ impl SampleBuffer {
     pub fn register_channels_from(path: &Path, sample_rate: u32, channels: u16, samples: &[f32], first_bucket: usize) {
         let channels = usize::from(channels.max(1));
         let frames = samples.len() / channels;
-        for channel in 0..channels {
-            let mono: Vec<f32> = samples.iter().skip(channel).step_by(channels).copied().collect();
-            let key = channel_key(&path.display().to_string(), channel);
-            Self {
-                id: key.clone(),
-                path: PathBuf::from(&key),
-                sample_rate,
-                channels: 1,
-                frames,
-                duration_seconds: frames as f64 / sample_rate.max(1) as f64,
-                peaks: build_peak_pyramid_from(&mono, first_bucket),
+        let spb = first_bucket.max(1);
+        let max_bucket = 65536usize.min(frames.max(1));
+        let duration_seconds = frames as f64 / sample_rate.max(1) as f64;
+        let path_str = path.display().to_string();
+        let mut built = Vec::with_capacity(channels);
+        if channels == 2 {
+            let mut b0 = Vec::with_capacity(frames.div_ceil(spb));
+            let mut b1 = Vec::with_capacity(frames.div_ceil(spb));
+            if spb <= max_bucket {
+                for chunk in samples[..frames * 2].chunks(spb * 2) {
+                    let (mut lmin, mut lmax) = (f32::INFINITY, f32::NEG_INFINITY);
+                    let (mut rmin, mut rmax) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for pair in chunk.chunks_exact(2) {
+                        let l = pair[0];
+                        let r = pair[1];
+                        lmin = lmin.min(l);
+                        lmax = lmax.max(l);
+                        rmin = rmin.min(r);
+                        rmax = rmax.max(r);
+                    }
+                    b0.push(MinMaxPair { min: lmin, max: lmax });
+                    b1.push(MinMaxPair { min: rmin, max: rmax });
+                }
             }
-            .register();
+            for (channel, base) in [b0, b1].into_iter().enumerate() {
+                let key = channel_key(&path_str, channel);
+                let peaks = if spb > max_bucket {
+                    Vec::new()
+                } else {
+                    build_pyramid_from_base(base, spb, frames)
+                };
+                built.push((
+                    key.clone(),
+                    Arc::new(Self {
+                        id: key.clone(),
+                        path: PathBuf::from(&key),
+                        sample_rate,
+                        channels: 1,
+                        frames,
+                        duration_seconds,
+                        peaks,
+                    }),
+                ));
+            }
+        } else {
+            for channel in 0..channels {
+                let peaks = if spb > max_bucket {
+                    Vec::new()
+                } else {
+                    let mut base = Vec::with_capacity(frames.div_ceil(spb));
+                    for chunk in samples[..frames * channels].chunks(spb * channels) {
+                        let (mut min, mut max) = (f32::INFINITY, f32::NEG_INFINITY);
+                        for frame in chunk.chunks_exact(channels) {
+                            let v = frame[channel];
+                            min = min.min(v);
+                            max = max.max(v);
+                        }
+                        base.push(MinMaxPair { min, max });
+                    }
+                    build_pyramid_from_base(base, spb, frames)
+                };
+                let key = channel_key(&path_str, channel);
+                built.push((
+                    key.clone(),
+                    Arc::new(Self {
+                        id: key.clone(),
+                        path: PathBuf::from(&key),
+                        sample_rate,
+                        channels: 1,
+                        frames,
+                        duration_seconds,
+                        peaks,
+                    }),
+                ));
+            }
+        }
+        let registry = SAMPLE_REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut registry) = registry.lock() {
+            for (key, sample) in built {
+                registry.insert(key, sample);
+            }
         }
     }
 }
@@ -604,6 +806,235 @@ fn decoded_mono_samples(decoded: &DecodedWav) -> Vec<f32> {
         .collect()
 }
 
+fn register_stereo_pyramids(
+    path: &Path,
+    sample_rate: u32,
+    frames: usize,
+    mix_peaks: Vec<WaveformMipLevel>,
+    ch0_peaks: Vec<WaveformMipLevel>,
+    ch1_peaks: Vec<WaveformMipLevel>,
+) {
+    let duration_seconds = frames as f64 / sample_rate.max(1) as f64;
+    let key = path.display().to_string();
+    let ch0_key = channel_key(&key, 0);
+    let ch1_key = channel_key(&key, 1);
+    let mixed = Arc::new(SampleBuffer {
+        id: path.file_name().and_then(|name| name.to_str()).unwrap_or("sample").to_string(),
+        path: path.to_path_buf(),
+        sample_rate,
+        channels: 2,
+        frames,
+        duration_seconds,
+        peaks: mix_peaks,
+    });
+    let ch0 = Arc::new(SampleBuffer {
+        id: ch0_key.clone(),
+        path: PathBuf::from(&ch0_key),
+        sample_rate,
+        channels: 1,
+        frames,
+        duration_seconds,
+        peaks: ch0_peaks,
+    });
+    let ch1 = Arc::new(SampleBuffer {
+        id: ch1_key.clone(),
+        path: PathBuf::from(&ch1_key),
+        sample_rate,
+        channels: 1,
+        frames,
+        duration_seconds,
+        peaks: ch1_peaks,
+    });
+    let registry = SAMPLE_REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut registry) = registry.lock() {
+        registry.insert(key, mixed);
+        registry.insert(ch0_key, ch0);
+        registry.insert(ch1_key, ch1);
+    }
+}
+
+/// Single-pass stereo min/max scan over `stereo[frame_lo * 2 .. frame_hi * 2]`
+/// producing finest-level buckets for `(mixed, ch0, ch1)` with zero temporary
+/// mono allocations. `frame_lo` must be aligned to `max(mix_spb, ch_spb)`.
+fn scan_stereo_buckets(
+    stereo: &[f32],
+    frame_lo: usize,
+    frame_hi: usize,
+    mix_spb: usize,
+    ch_spb: usize,
+) -> (Vec<MinMaxPair>, Vec<MinMaxPair>, Vec<MinMaxPair>) {
+    let total = stereo.len() / 2;
+    let lo = frame_lo.min(total);
+    let hi = frame_hi.min(total);
+    if hi <= lo {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let span = hi - lo;
+    let mix_spb = mix_spb.max(1);
+    let ch_spb = ch_spb.max(1);
+    let mut mix_out = Vec::with_capacity(span.div_ceil(mix_spb));
+    let mut ch0_out = Vec::with_capacity(span.div_ceil(ch_spb));
+    let mut ch1_out = Vec::with_capacity(span.div_ceil(ch_spb));
+    let slice = &stereo[lo * 2..hi * 2];
+
+    if mix_spb == ch_spb {
+        for chunk in slice.chunks(mix_spb * 2) {
+            let (mut mmin, mut mmax) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut lmin, mut lmax) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut rmin, mut rmax) = (f32::INFINITY, f32::NEG_INFINITY);
+            for pair in chunk.chunks_exact(2) {
+                let l = pair[0];
+                let r = pair[1];
+                let m = (0.5 * (l + r)).clamp(-1.0, 1.0);
+                mmin = mmin.min(m);
+                mmax = mmax.max(m);
+                lmin = lmin.min(l);
+                lmax = lmax.max(l);
+                rmin = rmin.min(r);
+                rmax = rmax.max(r);
+            }
+            mix_out.push(MinMaxPair { min: mmin, max: mmax });
+            ch0_out.push(MinMaxPair { min: lmin, max: lmax });
+            ch1_out.push(MinMaxPair { min: rmin, max: rmax });
+        }
+        return (mix_out, ch0_out, ch1_out);
+    }
+
+    let step = mix_spb.min(ch_spb);
+    let mut mix_acc = MinMaxPair { min: f32::INFINITY, max: f32::NEG_INFINITY };
+    let mut ch0_acc = MinMaxPair { min: f32::INFINITY, max: f32::NEG_INFINITY };
+    let mut ch1_acc = MinMaxPair { min: f32::INFINITY, max: f32::NEG_INFINITY };
+    let mut mix_count = 0usize;
+    let mut ch_count = 0usize;
+
+    for chunk in slice.chunks(step * 2) {
+        let frames_in_chunk = chunk.len() / 2;
+        let (mut mmin, mut mmax) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut lmin, mut lmax) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut rmin, mut rmax) = (f32::INFINITY, f32::NEG_INFINITY);
+        for pair in chunk.chunks_exact(2) {
+            let l = pair[0];
+            let r = pair[1];
+            let m = (0.5 * (l + r)).clamp(-1.0, 1.0);
+            mmin = mmin.min(m);
+            mmax = mmax.max(m);
+            lmin = lmin.min(l);
+            lmax = lmax.max(l);
+            rmin = rmin.min(r);
+            rmax = rmax.max(r);
+        }
+        mix_acc.min = mix_acc.min.min(mmin);
+        mix_acc.max = mix_acc.max.max(mmax);
+        mix_count += frames_in_chunk;
+        if mix_count >= mix_spb {
+            mix_out.push(mix_acc);
+            mix_acc = MinMaxPair { min: f32::INFINITY, max: f32::NEG_INFINITY };
+            mix_count = 0;
+        }
+        ch0_acc.min = ch0_acc.min.min(lmin);
+        ch0_acc.max = ch0_acc.max.max(lmax);
+        ch1_acc.min = ch1_acc.min.min(rmin);
+        ch1_acc.max = ch1_acc.max.max(rmax);
+        ch_count += frames_in_chunk;
+        if ch_count >= ch_spb {
+            ch0_out.push(ch0_acc);
+            ch1_out.push(ch1_acc);
+            ch0_acc = MinMaxPair { min: f32::INFINITY, max: f32::NEG_INFINITY };
+            ch1_acc = MinMaxPair { min: f32::INFINITY, max: f32::NEG_INFINITY };
+            ch_count = 0;
+        }
+    }
+    if mix_count > 0 {
+        mix_out.push(mix_acc);
+    }
+    if ch_count > 0 {
+        ch0_out.push(ch0_acc);
+        ch1_out.push(ch1_acc);
+    }
+    (mix_out, ch0_out, ch1_out)
+}
+
+/// Build all coarser mip levels bottom-up from the finest level `base`,
+/// reducing each level from `prev.chunks(2)` instead of rescanning raw audio.
+fn build_pyramid_from_base(
+    base: Vec<MinMaxPair>,
+    first: usize,
+    total_frames: usize,
+) -> Vec<WaveformMipLevel> {
+    let first = first.max(1);
+    let max_bucket = 65536usize.min(total_frames.max(1));
+    if first > max_bucket {
+        return Vec::new();
+    }
+    let mut levels = Vec::with_capacity(17);
+    levels.push(WaveformMipLevel {
+        samples_per_bucket: first,
+        buckets: base,
+    });
+    let mut samples_per_bucket = first.saturating_mul(2);
+    while samples_per_bucket != 0 && samples_per_bucket <= max_bucket {
+        let prev = &levels[levels.len() - 1].buckets;
+        let mut buckets = Vec::with_capacity(prev.len().div_ceil(2));
+        for pair in prev.chunks(2) {
+            if pair.len() == 2 {
+                buckets.push(MinMaxPair {
+                    min: pair[0].min.min(pair[1].min),
+                    max: pair[0].max.max(pair[1].max),
+                });
+            } else {
+                buckets.push(pair[0]);
+            }
+        }
+        levels.push(WaveformMipLevel {
+            samples_per_bucket,
+            buckets,
+        });
+        samples_per_bucket = samples_per_bucket.saturating_mul(2);
+    }
+    levels
+}
+
+/// Overwrite `levels[0].buckets[base_lo .. base_lo + patch.len()]` and
+/// propagate only the affected bucket range up every coarser mip level.
+fn patch_pyramid_range(
+    levels: &mut [WaveformMipLevel],
+    base_lo: usize,
+    patch: &[MinMaxPair],
+) {
+    if levels.is_empty() || patch.is_empty() {
+        return;
+    }
+    let base_len = levels[0].buckets.len();
+    let end = (base_lo + patch.len()).min(base_len);
+    if end <= base_lo {
+        return;
+    }
+    levels[0].buckets[base_lo..end].copy_from_slice(&patch[..end - base_lo]);
+    let mut lo = base_lo;
+    let mut hi = end;
+    for lvl in 1..levels.len() {
+        let (prev_slice, cur_slice) = levels.split_at_mut(lvl);
+        let prev = &prev_slice[lvl - 1].buckets;
+        let cur = &mut cur_slice[0].buckets;
+        let p_lo = lo / 2;
+        let p_hi = hi.div_ceil(2).min(cur.len());
+        for p in p_lo..p_hi {
+            let c0 = prev[p * 2];
+            cur[p] = if p * 2 + 1 < prev.len() {
+                let c1 = prev[p * 2 + 1];
+                MinMaxPair {
+                    min: c0.min.min(c1.min),
+                    max: c0.max.max(c1.max),
+                }
+            } else {
+                c0
+            };
+        }
+        lo = p_lo;
+        hi = p_hi;
+    }
+}
+
 fn build_peak_pyramid(samples: &[f32]) -> Vec<WaveformMipLevel> {
     build_peak_pyramid_from(samples, 1)
 }
@@ -611,30 +1042,22 @@ fn build_peak_pyramid(samples: &[f32]) -> Vec<WaveformMipLevel> {
 /// [`build_peak_pyramid`] whose finest level holds `first` frames per
 /// bucket (a power of two).
 fn build_peak_pyramid_from(samples: &[f32], first: usize) -> Vec<WaveformMipLevel> {
-    let mut levels = Vec::new();
-    let mut samples_per_bucket = first.max(1);
+    let spb = first.max(1);
     let max_bucket = 65536usize.min(samples.len().max(1));
-    while samples_per_bucket <= max_bucket {
-        let mut buckets = Vec::new();
-        for chunk in samples.chunks(samples_per_bucket) {
-            let mut min = 1.0f32;
-            let mut max = -1.0f32;
-            for sample in chunk {
-                min = min.min(*sample);
-                max = max.max(*sample);
-            }
-            buckets.push(MinMaxPair { min, max });
-        }
-        levels.push(WaveformMipLevel {
-            samples_per_bucket,
-            buckets,
-        });
-        samples_per_bucket = samples_per_bucket.saturating_mul(2);
-        if samples_per_bucket == 0 {
-            break;
-        }
+    if spb > max_bucket {
+        return Vec::new();
     }
-    levels
+    let mut base = Vec::with_capacity(samples.len().div_ceil(spb));
+    for chunk in samples.chunks(spb) {
+        let mut min = f32::INFINITY;
+        let mut max = f32::NEG_INFINITY;
+        for &sample in chunk {
+            min = min.min(sample);
+            max = max.max(sample);
+        }
+        base.push(MinMaxPair { min, max });
+    }
+    build_pyramid_from_base(base, spb, samples.len())
 }
 
 /// Whether a peak buffer of `kept_buckets` buckets, built for the level of
@@ -990,5 +1413,109 @@ mod tests {
         // Very zoomed out: 262_144 frames across 16 pixels -> 16384 frames/px -> 8192 spb.
         let coarse = sample.best_peak_level(262_144.0, 16.0).expect("coarse level");
         assert_eq!(coarse.samples_per_bucket, 8192);
+    }
+
+    fn assert_pyramids_equal(a: &[WaveformMipLevel], b: &[WaveformMipLevel], label: &str) {
+        assert_eq!(a.len(), b.len(), "{label}: level count mismatch");
+        for (lvl_idx, (la, lb)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(
+                la.samples_per_bucket, lb.samples_per_bucket,
+                "{label}: level {lvl_idx} spb mismatch"
+            );
+            assert_eq!(
+                la.buckets.len(),
+                lb.buckets.len(),
+                "{label}: level {lvl_idx} bucket count mismatch"
+            );
+            for (bi, (ba, bb)) in la.buckets.iter().zip(lb.buckets.iter()).enumerate() {
+                assert_eq!(
+                    (ba.min.to_bits(), ba.max.to_bits()),
+                    (bb.min.to_bits(), bb.max.to_bits()),
+                    "{label}: level {lvl_idx} bucket {bi} mismatch: {ba:?} vs {bb:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn register_stereo_coarse_matches_separate_registration_bit_for_bit() {
+        let frames = 13_579usize; // intentionally non-power-of-two
+        let mut stereo = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 * 0.013;
+            stereo.push((t.sin() * 0.85).clamp(-1.0, 1.0));
+            stereo.push(((t * 1.7 + 0.4).cos() * 0.65).clamp(-1.0, 1.0));
+        }
+
+        for &(mix_spb, ch_spb) in &[(128, 128), (128, 16), (16, 64), (1, 8)] {
+            let k_ref = format!("test-stereo-ref-{mix_spb}-{ch_spb}");
+            let k_fast = format!("test-stereo-fast-{mix_spb}-{ch_spb}");
+            SampleBuffer::register_coarse(Path::new(&k_ref), 48_000, 2, &stereo, mix_spb);
+            SampleBuffer::register_channels_from(Path::new(&k_ref), 48_000, 2, &stereo, ch_spb);
+            SampleBuffer::register_stereo_coarse(Path::new(&k_fast), 48_000, &stereo, mix_spb, ch_spb);
+
+            let ref_m = get_registered_sample(&k_ref).unwrap();
+            let fast_m = get_registered_sample(&k_fast).unwrap();
+            assert_pyramids_equal(&ref_m.peaks, &fast_m.peaks, &format!("mix {mix_spb}/{ch_spb}"));
+
+            let ref_c = get_registered_channels(&k_ref).unwrap();
+            let fast_c = get_registered_channels(&k_fast).unwrap();
+            assert_pyramids_equal(&ref_c[0].peaks, &fast_c[0].peaks, &format!("ch0 {mix_spb}/{ch_spb}"));
+            assert_pyramids_equal(&ref_c[1].peaks, &fast_c[1].peaks, &format!("ch1 {mix_spb}/{ch_spb}"));
+
+            SampleBuffer::unregister(&k_ref);
+            SampleBuffer::unregister(&k_fast);
+        }
+    }
+
+    #[test]
+    fn patch_stereo_coarse_matches_full_rebuild_bit_for_bit() {
+        let frames = 20_113usize;
+        let mut stereo = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 * 0.009;
+            stereo.push(t.sin() * 0.5);
+            stereo.push((t * 0.7).cos() * 0.4);
+        }
+
+        for &(mix_spb, ch_spb) in &[(128, 128), (128, 32), (32, 128)] {
+            let prev = format!("test-patch-prev-{mix_spb}-{ch_spb}");
+            let patched = format!("test-patch-out-{mix_spb}-{ch_spb}");
+            let expected = format!("test-patch-exp-{mix_spb}-{ch_spb}");
+            SampleBuffer::register_stereo_coarse(Path::new(&prev), 48_000, &stereo, mix_spb, ch_spb);
+
+            let mut edited = stereo.clone();
+            let dirty_lo = 3_117usize;
+            let dirty_hi = 6_903usize;
+            for f in dirty_lo..dirty_hi {
+                edited[f * 2] = 0.92 * ((f as f32 * 0.05).sin());
+                edited[f * 2 + 1] = -0.88 * ((f as f32 * 0.03).cos());
+            }
+
+            assert!(SampleBuffer::patch_stereo_coarse(
+                &prev,
+                &patched,
+                48_000,
+                &edited,
+                mix_spb,
+                ch_spb,
+                dirty_lo,
+                dirty_hi,
+            ));
+            SampleBuffer::register_stereo_coarse(Path::new(&expected), 48_000, &edited, mix_spb, ch_spb);
+
+            let p_m = get_registered_sample(&patched).unwrap();
+            let e_m = get_registered_sample(&expected).unwrap();
+            assert_pyramids_equal(&p_m.peaks, &e_m.peaks, &format!("patch mix {mix_spb}/{ch_spb}"));
+
+            let p_c = get_registered_channels(&patched).unwrap();
+            let e_c = get_registered_channels(&expected).unwrap();
+            assert_pyramids_equal(&p_c[0].peaks, &e_c[0].peaks, &format!("patch ch0 {mix_spb}/{ch_spb}"));
+            assert_pyramids_equal(&p_c[1].peaks, &e_c[1].peaks, &format!("patch ch1 {mix_spb}/{ch_spb}"));
+
+            SampleBuffer::unregister(&prev);
+            SampleBuffer::unregister(&patched);
+            SampleBuffer::unregister(&expected);
+        }
     }
 }

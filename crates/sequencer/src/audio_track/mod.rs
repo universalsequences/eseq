@@ -30,6 +30,7 @@
 //! pointer carries the track's latest clip launch, which the node arms and
 //! fires against the render timeline, ducking the regions while it plays.
 
+use std::cell::UnsafeCell;
 use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -40,15 +41,17 @@ use crate::audiograph::NodeVTable;
 use crate::instruments::beats_warp::{
     one_pole_coeff, BeatsBlock, BeatsFrame, BeatsWarp, RATIO_SMOOTH_SECONDS,
 };
+use crate::instruments::complex_warp::{ComplexBlock, ComplexWarp};
 use crate::instruments::warp_map::{fold_past_end, WarpMap, WarpMarker};
 use crate::instruments::{sample_core, warp_grid};
 use crate::sequencer::{crossfade_gains, fade_shape, ChannelMode, SongPositionShared, SongRenderMapping};
 
 pub mod session;
 pub use session::{
-    AudioClipBoard, BoardStatus, ClipIndexEntry, ClipProgress, AudioSessionPlayback, ClockReading, SessionClock, SessionLaunch, SessionSource, SessionStatus, SessionWarp,
+    AudioClipBoard, AudioSessionPlayback, BoardStatus, ClipIndexEntry, ClipProgress, ClockReading,
+    SessionClock, SessionLaunch, SessionLiveOverlay, SessionSource, SessionStatus, SessionWarp,
 };
-use session::{SessionState, SessionStatusCell};
+use session::{SessionComplexEngines, SessionState, SessionStatusCell};
 
 /// Shortest fade at every region edge and on transport start/stop, so no
 /// edge ever clicks (about 1.5 ms at 44.1 kHz).
@@ -93,6 +96,43 @@ pub struct BeatsWarpConfig {
     /// decay edits leave it unchanged so ratio smoothing and `refresh_grid`
     /// transition without clicking.
     pub config_tag: u64,
+}
+
+/// Complex-mode warp parameters precomputed on the control thread for one
+/// [`PlaybackRegion`]. Coordinates match [`BeatsWarpConfig`] (virtual forward
+/// coordinates, mirrored when `PlaybackRegion::reversed` is true).
+#[derive(Clone)]
+pub struct ComplexWarpConfig {
+    pub sample_bpm: f64,
+    /// Pitch multiplier (`2^(transpose / 12)`).
+    pub pitch_ratio: f32,
+    /// Virtual forward position at `start_beat`.
+    pub start_pos: f64,
+    /// Virtual forward bounds `[start, end)`: loop window when looping, else
+    /// `[0, pcm.frames())`.
+    pub bounds: (f64, f64),
+    /// When `reversed`, real source frame = `mirror_sum - virtual_pos`.
+    pub mirror_sum: f64,
+    /// Structural fingerprint (`source_offset`, `reversed`, `loop_window`,
+    /// `pcm` length, markers). Changes reset the Complex engine.
+    pub config_tag: u64,
+}
+
+/// Heap-allocated Complex warp engines for one audio track (owned by
+/// [`AudioTrackSlot`] on the control thread, touched exclusively by the
+/// track's region player audio node with zero RT allocations).
+pub(super) struct ComplexTrackEngines {
+    pub regions: [ComplexWarp; 2],
+    pub session: SessionComplexEngines,
+}
+
+impl ComplexTrackEngines {
+    pub fn new() -> Self {
+        Self {
+            regions: [ComplexWarp::new(), ComplexWarp::new()],
+            session: SessionComplexEngines::new(),
+        }
+    }
 }
 
 /// A warped region's warp markers as its player maps through them
@@ -141,9 +181,11 @@ pub struct PlaybackRegion {
     /// musical beat (`(60 / sample_bpm) * src_sr * speed`). Tempo-locked
     /// directly to `beat`, even across live BPM changes.
     pub repitch_frames_per_beat: Option<f64>,
-    /// When `Some`, plays through [`BeatsWarp`] (pitch-independent time stretch).
+    /// When `Some`, plays through [`BeatsWarp`] (pitch-independent beat stretch).
     pub beats_warp: Option<BeatsWarpConfig>,
-    /// Warped (Beats or Re-Pitch) with two or more markers, forward: where
+    /// When `Some`, plays through [`ComplexWarp`] (pitch-independent harmonic phase vocoder).
+    pub complex_warp: Option<ComplexWarpConfig>,
+    /// Warped (Beats, Complex, or Re-Pitch) with two or more markers, forward: where
     /// it reads comes from the markers instead of `sample_bpm`.
     pub warp_map: Option<RegionWarpMap>,
     /// `[start, end)` source frames the region loops over, if it loops.
@@ -218,6 +260,7 @@ impl AudioTrackPlayback {
 
     /// The stereo frame heard at `beat`. `beats_per_sample` converts song
     /// time to host frames.
+    #[allow(clippy::too_many_arguments)]
     fn frame_at(
         &self,
         beat: f64,
@@ -225,6 +268,8 @@ impl AudioTrackPlayback {
         host_rate: f32,
         hint: &mut usize,
         voices: &mut [BeatsVoiceSlot; 2],
+        complex_meta: &mut [ComplexVoiceMeta; 2],
+        complex_engines: &mut [ComplexWarp; 2],
     ) -> (f32, f32) {
         let Some(index) = self.region_at(beat, *hint) else {
             return (0.0, 0.0);
@@ -244,7 +289,15 @@ impl AudioTrackPlayback {
             envelope *= incoming;
             let prev = &self.regions[index - 1];
             partner_id = Some(prev.id);
-            let (l, r) = prev.voice_at(beat, beats_per_sample, host_rate, voices, Some(region.id));
+            let (l, r) = prev.voice_at(
+                beat,
+                beats_per_sample,
+                host_rate,
+                voices,
+                complex_meta,
+                complex_engines,
+                Some(region.id),
+            );
             left += l * outgoing;
             right += r * outgoing;
         } else if !crossfade_in {
@@ -258,14 +311,30 @@ impl AudioTrackPlayback {
                         crossfade_gains((next.xfade_pre - until_end) / next.crossfade_frames());
                     envelope *= outgoing;
                     partner_id = Some(next.id);
-                    let (l, r) = next.voice_at(beat, beats_per_sample, host_rate, voices, Some(region.id));
+                    let (l, r) = next.voice_at(
+                        beat,
+                        beats_per_sample,
+                        host_rate,
+                        voices,
+                        complex_meta,
+                        complex_engines,
+                        Some(region.id),
+                    );
                     left += l * incoming;
                     right += r * incoming;
                 }
             }
             None => envelope *= edge_gain(until_end, region.fade_out, region.fade_out_power),
         }
-        let (l, r) = region.voice_at(beat, beats_per_sample, host_rate, voices, partner_id);
+        let (l, r) = region.voice_at(
+            beat,
+            beats_per_sample,
+            host_rate,
+            voices,
+            complex_meta,
+            complex_engines,
+            partner_id,
+        );
         (left + l * envelope, right + r * envelope)
     }
     /// Render `[start_beat, end_beat)` offline at `bpm` and `host_rate` through
@@ -290,6 +359,7 @@ impl AudioTrackPlayback {
         let mut left = vec![0.0_f32; block_cap];
         let mut right = vec![0.0_f32; block_cap];
         let mut out = Vec::with_capacity(total_frames * 2);
+        let mut complex_engines = ComplexTrackEngines::new();
         let mut player = RegionPlayerState {
             slot: std::ptr::null(),
             host_rate: rate as f32,
@@ -301,6 +371,7 @@ impl AudioTrackPlayback {
             monitor_cursor: 0,
             monitor_ramp: 0.0,
             beats_voices: [BeatsVoiceSlot::default(); 2],
+            complex_voices: [ComplexVoiceMeta::default(); 2],
             session: SessionState::new(),
         };
         let mut rendered = 0usize;
@@ -319,6 +390,7 @@ impl AudioTrackPlayback {
             };
             render_block(
                 &mut player,
+                &mut complex_engines.regions,
                 Some(self),
                 Some(mapping),
                 rendered as u64,
@@ -379,6 +451,37 @@ fn acquire_beats_voice<'a>(
     &mut voices[0]
 }
 
+/// Copy-able metadata for one [`ComplexWarp`] engine slot (whose heavy FFT
+/// buffers live on [`ComplexTrackEngines`]).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct ComplexVoiceMeta {
+    pub active: bool,
+    pub region_id: u64,
+    pub config_tag: u64,
+    pub last_beat: f64,
+}
+
+fn acquire_complex_voice(
+    voices: &[ComplexVoiceMeta; 2],
+    region_id: u64,
+    avoid_id: Option<u64>,
+) -> usize {
+    if voices[0].active && voices[0].region_id == region_id {
+        return 0;
+    }
+    if voices[1].active && voices[1].region_id == region_id {
+        return 1;
+    }
+    if !voices[0].active || (avoid_id.is_some_and(|id| voices[1].active && voices[1].region_id == id)) {
+        return 0;
+    }
+    if !voices[1].active || (avoid_id.is_some_and(|id| voices[0].active && voices[0].region_id == id)) {
+        return 1;
+    }
+    0
+}
+
 /// The level `distance` host frames into an edge fade of `length` frames
 /// shaped by `power`, always under a [`DECLICK_FRAMES`] ramp.
 fn edge_gain(distance: f64, length: f64, power: f32) -> f32 {
@@ -400,17 +503,31 @@ impl PlaybackRegion {
     /// What the region's source plays at `beat` at its clip gain, before
     /// any envelope. A crossfade reads it past either edge; there is
     /// silence where the source has no audio.
+    #[allow(clippy::too_many_arguments)]
     fn voice_at(
         &self,
         beat: f64,
         beats_per_sample: f64,
         host_rate: f32,
         voices: &mut [BeatsVoiceSlot; 2],
+        complex_meta: &mut [ComplexVoiceMeta; 2],
+        complex_engines: &mut [ComplexWarp; 2],
         avoid_partner: Option<u64>,
     ) -> (f32, f32) {
         if let Some(cfg) = self.beats_warp.as_ref() {
             let slot = acquire_beats_voice(voices, self.id, avoid_partner);
             return self.voice_at_beats(cfg, beat, beats_per_sample, host_rate, slot);
+        }
+        if let Some(cfg) = self.complex_warp.as_ref() {
+            let idx = acquire_complex_voice(complex_meta, self.id, avoid_partner);
+            return self.voice_at_complex(
+                cfg,
+                beat,
+                beats_per_sample,
+                host_rate,
+                &mut complex_meta[idx],
+                &mut complex_engines[idx],
+            );
         }
         let elapsed = || match self.repitch_frames_per_beat {
             Some(fpb) => (beat - self.start_beat) * fpb,
@@ -538,6 +655,106 @@ impl PlaybackRegion {
         let gain = if self.polarity_invert { -self.gain } else { self.gain };
         (left * gain, right * gain)
     }
+
+    fn voice_at_complex(
+        &self,
+        cfg: &ComplexWarpConfig,
+        beat: f64,
+        beats_per_sample: f64,
+        host_rate: f32,
+        meta: &mut ComplexVoiceMeta,
+        engine: &mut ComplexWarp,
+    ) -> (f32, f32) {
+        let total_frames = self.pcm.frames();
+        if total_frames == 0 {
+            return (0.0, 0.0);
+        }
+        let (b_start, b_end) = cfg.bounds;
+        let b_len = b_end - b_start;
+        if !(b_len > 0.0) {
+            return (0.0, 0.0);
+        }
+        let src_rate = self.pcm.sample_rate.max(1) as f64;
+        let map = self.warp_map.as_ref().map(|warp| (warp.map(), warp.beat_after(beat - self.start_beat)));
+        let sample_bpm = match &map {
+            Some((map, map_beat)) => map.bpm_at(*map_beat, src_rate),
+            None => cfg.sample_bpm.clamp(20.0, 400.0),
+        };
+        let raw_tl = match &map {
+            Some((map, map_beat)) => map.frame_at(*map_beat),
+            None => cfg.start_pos + (beat - self.start_beat) * (60.0 / sample_bpm) * src_rate,
+        };
+        let expected_tl = if self.loop_window.is_some() {
+            b_start + (raw_tl - b_start).rem_euclid(b_len)
+        } else {
+            if raw_tl < b_start || raw_tl >= b_end {
+                return (0.0, 0.0);
+            }
+            raw_tl
+        };
+
+        let safe_host_rate = host_rate.max(1.0);
+        let live_project_bpm = (beats_per_sample * safe_host_rate as f64 * 60.0).clamp(1.0, 999.0);
+        let target_ratio = (live_project_bpm / sample_bpm).clamp(0.05, 16.0) as f32;
+        let src_per_host = (src_rate / safe_host_rate as f64) as f32;
+        let block = ComplexBlock {
+            start: b_start,
+            end: b_end,
+            src_sample_rate: src_rate as f32,
+            host_sample_rate: safe_host_rate,
+            src_per_host,
+            target_ratio,
+            ratio_coeff: one_pole_coeff(safe_host_rate, RATIO_SMOOTH_SECONDS),
+            pitch_ratio: cfg.pitch_ratio,
+            region_loop: self.loop_window.is_some(),
+        };
+
+        let source_at = |delta_host: f64| -> f64 {
+            let b = beat + delta_host * beats_per_sample;
+            let raw = match self.warp_map.as_ref() {
+                Some(warp) => warp.map().frame_at(warp.beat_after(b - self.start_beat)),
+                None => cfg.start_pos + (b - self.start_beat) * (60.0 / cfg.sample_bpm.clamp(20.0, 400.0)) * src_rate,
+            };
+            if self.loop_window.is_some() {
+                b_start + (raw - b_start).rem_euclid(b_len)
+            } else {
+                raw
+            }
+        };
+        let read = |pos: f64| -> (f32, f32) {
+            if self.loop_window.is_none() && (pos < b_start || pos >= b_end) {
+                return (0.0, 0.0);
+            }
+            let src_pos = if self.reversed {
+                cfg.mirror_sum - pos
+            } else {
+                pos
+            };
+            match self.loop_window {
+                Some((ls, le)) => read_looped_stereo_at(&self.pcm.samples, src_pos, ls, le, self.reversed),
+                None => sample_core::read_stereo_at(&self.pcm.samples, src_pos),
+            }
+        };
+
+        let jumped = (beat - meta.last_beat).abs() > 2.5 * beats_per_sample.max(1e-9);
+        let needs_reset = !meta.active
+            || meta.region_id != self.id
+            || meta.config_tag != cfg.config_tag
+            || jumped
+            || !engine.is_primed();
+        if needs_reset {
+            engine.reset_mapped(expected_tl, &block, &source_at, &read);
+            meta.active = true;
+            meta.region_id = self.id;
+            meta.config_tag = cfg.config_tag;
+        }
+        meta.last_beat = beat;
+
+        let out = engine.tick_mapped(&block, expected_tl, &source_at, &read);
+        let (left, right) = self.channel_mode.apply(out.left, out.right);
+        let gain = if self.polarity_invert { -self.gain } else { self.gain };
+        (left * gain, right * gain)
+    }
 }
 
 /// Linear-interpolated stereo read inside a loop window `[start, end)`.
@@ -619,6 +836,10 @@ pub struct AudioTrackSlot {
     /// `SequencerState::audio_rendered_sample`: while the graph renders a
     /// block it still holds that block's first sample.
     rendered: *const AtomicU64,
+    /// Pre-allocated Complex warp engines for this track's region player node
+    /// (audio-thread exclusive during `region_player_process`; owned & dropped
+    /// on the control thread with `AudioTrackSlot`).
+    complex_engines: UnsafeCell<Box<ComplexTrackEngines>>,
 }
 
 // SAFETY: the raw pointers address `SequencerState` fields behind the App's
@@ -648,6 +869,8 @@ struct RegionPlayerState {
     monitor_ramp: f32,
     /// Two inline Beats-mode warp voices (active region + crossfade partner).
     beats_voices: [BeatsVoiceSlot; 2],
+    /// Metadata for two Complex-mode warp voices (engines live on `AudioTrackSlot`).
+    complex_voices: [ComplexVoiceMeta; 2],
     /// The session clip voice.
     session: SessionState,
 }
@@ -677,6 +900,7 @@ unsafe extern "C" fn region_player_init(
             monitor_cursor: 0,
             monitor_ramp: 0.0,
             beats_voices: [BeatsVoiceSlot::default(); 2],
+            complex_voices: [ComplexVoiceMeta::default(); 2],
             session: SessionState::new(),
         },
     );
@@ -704,13 +928,17 @@ unsafe extern "C" fn region_player_process(
     let playback = slot.playback.load(Ordering::Acquire).as_ref();
     let block_start = (*slot.rendered).load(Ordering::Acquire);
     let mapping = (*slot.song).render_mapping(block_start);
-    render_block(&mut player, playback, mapping, block_start, left, right);
+    // SAFETY: Each AudioTrackSlot belongs to exactly one region player node,
+    // and audiograph executes a node on at most one worker thread per block.
+    let engines = &mut **slot.complex_engines.get();
+    render_block(&mut player, &mut engines.regions, playback, mapping, block_start, left, right);
     let session = slot.session.load(Ordering::Acquire).as_ref();
     let clock = slot.clock.as_ref().map(SessionClock::read).unwrap_or_default();
     let pitch = f32::from_bits(slot.session_pitch.load(Ordering::Relaxed));
     let host_rate = player.host_rate;
     session::render_session(
         &mut player.session,
+        &mut engines.session,
         session,
         clock,
         block_start,
@@ -784,6 +1012,7 @@ fn mix_monitor(
 /// The node's block body, separate from the FFI shell so tests drive it.
 fn render_block(
     player: &mut RegionPlayerState,
+    complex_engines: &mut [ComplexWarp; 2],
     playback: Option<&AudioTrackPlayback>,
     mapping: Option<SongRenderMapping>,
     block_start: u64,
@@ -814,6 +1043,7 @@ fn render_block(
                 {
                     player.ramp = 0.0;
                     player.beats_voices = [BeatsVoiceSlot::default(); 2];
+                    player.complex_voices = [ComplexVoiceMeta::default(); 2];
                 }
                 player.ramp = (player.ramp + ramp_step).min(1.0);
                 (beat, beats_per_sample)
@@ -826,6 +1056,7 @@ fn render_block(
             None => {
                 player.ramp = 0.0;
                 player.beats_voices = [BeatsVoiceSlot::default(); 2];
+                player.complex_voices = [ComplexVoiceMeta::default(); 2];
                 *left = 0.0;
                 *right = 0.0;
                 continue;
@@ -839,6 +1070,8 @@ fn render_block(
             player.host_rate,
             &mut hint,
             &mut player.beats_voices,
+            &mut player.complex_voices,
+            complex_engines,
         );
         *left = l * player.ramp;
         *right = r * player.ramp;
@@ -910,6 +1143,7 @@ impl AudioTrackPlayers {
             clock: &registry.clock as *const SessionClock,
             song: song as *const SongPositionShared,
             rendered: rendered as *const AtomicU64,
+            complex_engines: UnsafeCell::new(Box::new(ComplexTrackEngines::new())),
         });
         self.rendered = Some(rendered as *const AtomicU64);
         let slot_ptr: *const AudioTrackSlot = &*slot;

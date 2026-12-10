@@ -130,6 +130,10 @@ pub(super) struct SongState {
     /// What the tracks' `audio-session` was last pushed under
     /// ([`audio_session_key`]).
     audio_session_key: Option<AudioSessionKey>,
+    /// Cached Lisp onset list for the currently shown clip, keyed by
+    /// `(clip_id, slice_ptr, len, rate)` so interactive stamp drags avoid
+    /// allocating thousands of `Value::Number` cells on long stems.
+    shown_onsets_cache: Option<(u64, usize, usize, u32, Value)>,
     /// Each track's `session-position` as last pushed (`None`: nil).
     session_positions: Vec<Option<f64>>,
     /// Each track's `session-progress` as last pushed (`None`: nil).
@@ -945,18 +949,54 @@ impl HostKinds {
                                         ("buffer", crate::values::map_value([("registry-key", text(&st.buffer_key))])),
                                         ("gain-db", number(f64::from(st.gain_db))),
                                         ("gain", number(linear_gain)),
+                                        ("gain-l", number(f64::from(st.gain_l))),
+                                        ("gain-r", number(f64::from(st.gain_r))),
+                                        ("pan", number(f64::from(st.pan))),
                                         ("transpose", number(f64::from(st.transpose))),
                                         ("reversed", Value::Bool(st.reversed)),
                                         ("fade-ms", number(f64::from(st.fade_ms))),
                                         ("label", text(&st.label)),
                                         ("is-lift", Value::Bool(st.is_lift)),
+                                        ("cut-start", st.cut_start.map_or(Value::Nil, number)),
+                                        ("cut-end", st.cut_end.map_or(Value::Nil, number)),
+                                        ("overwrite", Value::Bool(st.overwrite)),
+                                        ("live-preview", Value::Bool(st.live_preview)),
                                         ("trim-start", number(f64::from(st.trim_start))),
                                         ("trim-end", number(f64::from(st.trim_end))),
                                         ("in-sec", number(st.in_sec)),
                                         ("length-sec", number(st.length_sec)),
                                         ("full-dur-sec", number(st.full_dur_sec)),
+                                        ("warp-mode", text(st.warp_mode.name())),
+                                        ("slice-bpm", number(f64::from(st.slice_bpm))),
                                     ])
                                 })
+                            } else {
+                                Value::Nil
+                            };
+                            let onsets_value = if is_shown {
+                                let (onsets, rate_u32) = app.audio_clip_effective_onsets(clip).unwrap_or_default();
+                                let cache_key = (clip.id.0, onsets.as_ptr() as usize, onsets.len(), rate_u32);
+                                match self.song.shown_onsets_cache {
+                                    Some((c_id, c_ptr, c_len, c_rate, ref cached))
+                                        if (c_id, c_ptr, c_len, c_rate) == cache_key =>
+                                    {
+                                        cached.clone()
+                                    }
+                                    _ => {
+                                        let rate = f64::from(rate_u32.max(1));
+                                        let built = crate::values::list_value(
+                                            onsets.iter().map(|&frame| number(f64::from(frame) / rate)),
+                                        );
+                                        self.song.shown_onsets_cache = Some((
+                                            cache_key.0,
+                                            cache_key.1,
+                                            cache_key.2,
+                                            cache_key.3,
+                                            built.clone(),
+                                        ));
+                                        built
+                                    }
+                                }
                             } else {
                                 Value::Nil
                             };
@@ -988,18 +1028,7 @@ impl HostKinds {
                                 // Its effective onsets (seconds; empty until
                                 // analysed): the Clip View's transients, so
                                 // only the shown clip carries them.
-                                (
-                                    "onsets",
-                                    if is_shown {
-                                        let (onsets, rate) = app.audio_clip_effective_onsets(clip).unwrap_or_default();
-                                        let rate = f64::from(rate.max(1));
-                                        crate::values::list_value(
-                                            onsets.iter().map(|&frame| number(f64::from(frame) / rate)),
-                                        )
-                                    } else {
-                                        Value::Nil
-                                    },
-                                ),
+                                ("onsets", onsets_value),
                                 ("transpose", number(f64::from(clip.transpose))),
                                 ("gain", number(f64::from(clip.gain_db))),
                                 ("playing", Value::Bool(clip.id.0 == playing)),
