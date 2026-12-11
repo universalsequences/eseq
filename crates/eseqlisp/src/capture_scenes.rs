@@ -500,6 +500,7 @@ pub fn waveform_instance() -> WaveformInstance {
         // The alpha is the open-edges bitfield (none open).
         border_color: [0.35, 0.40, 0.50, 0.0],
         gain: 1.0,
+        px_scale: 1.0,
     }
 }
 

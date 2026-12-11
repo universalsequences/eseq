@@ -1040,7 +1040,8 @@ struct WaveformInstance {
     @location(12) selection_color: vec4<f32>,
     @location(13) bg_color: vec4<f32>,
     @location(14) border_color: vec4<f32>,
-    @location(15) gain: f32,
+    // gain, px_scale
+    @location(15) gain_and_scale: vec2<f32>,
 };
 
 struct WaveformVaryings {
@@ -1048,8 +1049,8 @@ struct WaveformVaryings {
     @location(0) uv: vec2<f32>,
     // sample_start, sample_end, selection_start, selection_end
     @location(1) @interpolate(flat) ranges: vec4<f32>,
-    // aspect_ratio, playhead_position, gain
-    @location(2) @interpolate(flat) misc: vec3<f32>,
+    // aspect_ratio, playhead_position, gain, px_scale
+    @location(2) @interpolate(flat) misc: vec4<f32>,
     @location(3) @interpolate(flat) bucket_count: u32,
     // show_selection_start, show_selection_end, show_playhead, active_selection_start
     @location(4) @interpolate(flat) flags: vec4<i32>,
@@ -1085,7 +1086,11 @@ fn waveform_vert(
         inst.sample_range.y,
         inst.aspect_and_selection.y,
         inst.aspect_and_selection.z);
-    out.misc = vec3<f32>(inst.aspect_and_selection.x, inst.playhead_position, inst.gain);
+    out.misc = vec4<f32>(
+        inst.aspect_and_selection.x,
+        inst.playhead_position,
+        inst.gain_and_scale.x,
+        inst.gain_and_scale.y);
     out.bucket_count = inst.bucket_count;
     out.flags = vec4<i32>(
         inst.show_selection.x,
@@ -1137,6 +1142,27 @@ fn wf_sample_envelope(last_bucket: i32, idx: f32) -> vec2<f32> {
         waveform_data[i3 * 2 + 1],
         t);
     return vec2<f32>(min(mn, mx), max(mn, mx));
+}
+
+fn wf_bin_minmax(last_bucket: i32, bin_idx: i32, stride: i32) -> vec2<f32> {
+    let lo_i = clamp(bin_idx * stride, 0, last_bucket);
+    let hi_i = clamp((bin_idx + 1) * stride - 1, 0, last_bucket);
+    let count = hi_i - lo_i + 1;
+    let step = max(1, (count + 15) / 16);
+    var mn = waveform_data[lo_i * 2];
+    var mx = waveform_data[lo_i * 2 + 1];
+    var i = lo_i + step;
+    loop {
+        if (i > hi_i) {
+            break;
+        }
+        mn = min(mn, waveform_data[i * 2]);
+        mx = max(mx, waveform_data[i * 2 + 1]);
+        i = i + step;
+    }
+    mn = min(mn, waveform_data[hi_i * 2]);
+    mx = max(mx, waveform_data[hi_i * 2 + 1]);
+    return vec2<f32>(mn, mx);
 }
 
 fn wf_to_rel_px(val: f32, gain: f32, frag_uv_y: f32, inv_px_y: f32) -> f32 {
@@ -1266,7 +1292,8 @@ fn waveform_frag(input: WaveformVaryings) -> @location(0) vec4<f32> {
     acc = wf_over(acc, start_marker_rgb, start_flag);
     acc = wf_over(acc, end_marker_rgb, end_flag);
 
-    // Crisp 2D Euclidean SDF vector waveform (matches MSL waveform_frag).
+    // Logical-pixel min/max envelope with 2D Euclidean round-join stroke
+    // (matches MSL waveform_frag).
     let last_bucket = i32(bucket_count - 1u);
     let last_idx = f32(last_bucket);
     let sample_t = clamp(mix(sample_start, sample_end, content_uv.x), 0.0, 1.0);
@@ -1274,48 +1301,22 @@ fn waveform_frag(input: WaveformVaryings) -> @location(0) vec4<f32> {
     let idx_dx = (sample_end - sample_start) * last_idx * d_uv_x;
     let d_idx = abs(idx_dx);
     let gain = max(input.misc.z, 0.0);
+    let scale = max(input.misc.w, 0.5);
 
-    let reach_px = 1.25;
+    let bin_width_lpx = 1.15;
+    let stroke_radius_lpx = 0.52;
+    let bin_px = bin_width_lpx * scale;
+    let stroke_r = stroke_radius_lpx * scale;
+    let reach_px = stroke_r + 1.0;
+
+    let desired_stride = bin_px * d_idx;
     var sdf_state = vec2<f32>(0.0, 1e6);
 
-    if (d_idx >= 0.5 && d_idx <= 5.0) {
-        let inv_idx_dx = 1.0 / idx_dx;
-        let i_start = clamp(i32(floor(exact_idx - reach_px * d_idx)), 0, last_bucket);
-        let i_end = clamp(i32(ceil(exact_idx + reach_px * d_idx)), 0, last_bucket);
-
-        var x_prev = (f32(i_start) - exact_idx) * inv_idx_dx;
-        var y_prev = vec2<f32>(
-            wf_to_rel_px(waveform_data[i_start * 2], gain, content_uv.y, inv_px_y),
-            wf_to_rel_px(waveform_data[i_start * 2 + 1], gain, content_uv.y, inv_px_y));
-        if (i_start == 0) {
-            sdf_state.y = min(
-                sdf_state.y,
-                wf_dist_to_seg(vec2<f32>(x_prev, y_prev.x), vec2<f32>(x_prev, y_prev.y)));
-        }
-        var i = i_start + 1;
-        loop {
-            if (i > i_end) {
-                break;
-            }
-            let x_curr = (f32(i) - exact_idx) * inv_idx_dx;
-            let y_curr = vec2<f32>(
-                wf_to_rel_px(waveform_data[i * 2], gain, content_uv.y, inv_px_y),
-                wf_to_rel_px(waveform_data[i * 2 + 1], gain, content_uv.y, inv_px_y));
-            sdf_state = wf_update_sdf_seg(x_prev, y_prev, x_curr, y_curr, sdf_state);
-            x_prev = x_curr;
-            y_prev = y_curr;
-            i = i + 1;
-        }
-        if (i_end == last_bucket) {
-            sdf_state.y = min(
-                sdf_state.y,
-                wf_dist_to_seg(vec2<f32>(x_prev, y_prev.x), vec2<f32>(x_prev, y_prev.y)));
-        }
-    } else {
+    if (desired_stride <= 1.0 || d_idx < 1e-6) {
         let du = (2.0 * reach_px) / 10.0;
         var u_prev = -reach_px;
-        var idx_prev = exact_idx + u_prev * idx_dx;
-        var env_prev = wf_sample_envelope(last_bucket, idx_prev);
+        let idx_prev = exact_idx + u_prev * idx_dx;
+        let env_prev = wf_sample_envelope(last_bucket, idx_prev);
         var y_prev = vec2<f32>(
             wf_to_rel_px(env_prev.x, gain, content_uv.y, inv_px_y),
             wf_to_rel_px(env_prev.y, gain, content_uv.y, inv_px_y));
@@ -1327,43 +1328,104 @@ fn waveform_frag(input: WaveformVaryings) -> @location(0) vec4<f32> {
             let y_curr = vec2<f32>(
                 wf_to_rel_px(env_curr.x, gain, content_uv.y, inv_px_y),
                 wf_to_rel_px(env_curr.y, gain, content_uv.y, inv_px_y));
-
-            var seg_y0 = y_prev;
-            var seg_y1 = y_curr;
-            if (abs(idx_curr - idx_prev) > 1.0) {
-                let lo_i = clamp(i32(ceil(min(idx_prev, idx_curr))), 0, last_bucket);
-                let hi_i = clamp(i32(floor(max(idx_prev, idx_curr))), 0, last_bucket);
-                if (lo_i <= hi_i) {
-                    let count = hi_i - lo_i + 1;
-                    let step = max(1, (count + 3) / 4);
-                    var p_min = min(env_prev.x, env_curr.x);
-                    var p_max = max(env_prev.y, env_curr.y);
-                    var b = lo_i;
-                    loop {
-                        if (b > hi_i) {
-                            break;
-                        }
-                        p_min = min(p_min, waveform_data[b * 2]);
-                        p_max = max(p_max, waveform_data[b * 2 + 1]);
-                        b = b + step;
-                    }
-                    let py_min = wf_to_rel_px(p_min, gain, content_uv.y, inv_px_y);
-                    let py_max = wf_to_rel_px(p_max, gain, content_uv.y, inv_px_y);
-                    seg_y0 = vec2<f32>(min(seg_y0.x, py_min), max(seg_y0.y, py_max));
-                    seg_y1 = vec2<f32>(min(seg_y1.x, py_min), max(seg_y1.y, py_max));
-                }
-            }
-
-            sdf_state = wf_update_sdf_seg(u_prev, seg_y0, u_curr, seg_y1, sdf_state);
+            sdf_state = wf_update_sdf_seg(u_prev, y_prev, u_curr, y_curr, sdf_state);
             u_prev = u_curr;
-            idx_prev = idx_curr;
-            env_prev = env_curr;
             y_prev = y_curr;
+        }
+    } else {
+        let lod = log2(desired_stride);
+        let lod_lo = clamp(i32(floor(lod)), 0, 20);
+        let lod_frac = clamp(lod - f32(lod_lo), 0.0, 1.0);
+        let stride_lo = 1i << u32(lod_lo);
+        let stride_hi = stride_lo * 2;
+        let max_lo = last_bucket / stride_lo;
+        let max_hi = last_bucket / stride_hi;
+        let inv_idx_dx = select(1.0 / min(idx_dx, -1e-6), 1.0 / idx_dx, idx_dx >= 0.0);
+
+        let idx_l = exact_idx - reach_px * d_idx;
+        let idx_r = exact_idx + reach_px * d_idx;
+        let m_start = clamp(i32(floor(idx_l / f32(stride_hi))) - 1, 0, max_hi);
+        let m_end = clamp(i32(floor(idx_r / f32(stride_hi))) + 1, m_start, min(max_hi, m_start + 8));
+
+        let prev_m = max(m_start - 1, 0);
+        let p_lo0 = wf_bin_minmax(last_bucket, min(2 * prev_m, max_lo), stride_lo);
+        let p_lo1 = wf_bin_minmax(last_bucket, min(2 * prev_m + 1, max_lo), stride_lo);
+        var hi_prev = vec2<f32>(min(p_lo0.x, p_lo1.x), max(p_lo0.y, p_lo1.y));
+
+        var lo0 = wf_bin_minmax(last_bucket, min(2 * m_start, max_lo), stride_lo);
+        var lo1 = wf_bin_minmax(last_bucket, min(2 * m_start + 1, max_lo), stride_lo);
+        var hi_curr = vec2<f32>(min(lo0.x, lo1.x), max(lo0.y, lo1.y));
+
+        var has_prev = false;
+        var x_prev = 0.0;
+        var y_prev = vec2<f32>(0.0);
+
+        var m = m_start;
+        loop {
+            if (m > m_end) {
+                break;
+            }
+            let next_m = min(m + 1, max_hi);
+            let next_lo0 = wf_bin_minmax(last_bucket, min(2 * next_m, max_lo), stride_lo);
+            let next_lo1 = wf_bin_minmax(last_bucket, min(2 * next_m + 1, max_lo), stride_lo);
+            let hi_next = vec2<f32>(min(next_lo0.x, next_lo1.x), max(next_lo0.y, next_lo1.y));
+
+            let x_2m = min(f32(2 * m * stride_lo) + 0.5 * f32(stride_lo - 1), last_idx);
+            let x_m = min(f32(m * stride_hi) + 0.5 * f32(stride_hi - 1), last_idx);
+            let x_2m1 = min(f32((2 * m + 1) * stride_lo) + 0.5 * f32(stride_lo - 1), last_idx);
+
+            let hi_at_2m = mix(hi_curr, hi_prev, 0.25);
+            let lo_at_m = 0.5 * (lo0 + lo1);
+            let hi_at_2m1 = mix(hi_curr, hi_next, 0.25);
+
+            let env0 = mix(lo0, hi_at_2m, lod_frac);
+            let env1 = mix(lo_at_m, hi_curr, lod_frac);
+            let env2 = mix(lo1, hi_at_2m1, lod_frac);
+
+            let rx0 = (x_2m - exact_idx) * inv_idx_dx;
+            let rx1 = (x_m - exact_idx) * inv_idx_dx;
+            let rx2 = (x_2m1 - exact_idx) * inv_idx_dx;
+
+            let py0 = vec2<f32>(
+                wf_to_rel_px(env0.x, gain, content_uv.y, inv_px_y),
+                wf_to_rel_px(env0.y, gain, content_uv.y, inv_px_y));
+            let py1 = vec2<f32>(
+                wf_to_rel_px(env1.x, gain, content_uv.y, inv_px_y),
+                wf_to_rel_px(env1.y, gain, content_uv.y, inv_px_y));
+            let py2 = vec2<f32>(
+                wf_to_rel_px(env2.x, gain, content_uv.y, inv_px_y),
+                wf_to_rel_px(env2.y, gain, content_uv.y, inv_px_y));
+
+            if (!has_prev) {
+                if (m == 0) {
+                    sdf_state.y = min(
+                        sdf_state.y,
+                        wf_dist_to_seg(vec2<f32>(rx0, py0.x), vec2<f32>(rx0, py0.y)));
+                }
+                has_prev = true;
+            } else {
+                sdf_state = wf_update_sdf_seg(x_prev, y_prev, rx0, py0, sdf_state);
+            }
+            sdf_state = wf_update_sdf_seg(rx0, py0, rx1, py1, sdf_state);
+            sdf_state = wf_update_sdf_seg(rx1, py1, rx2, py2, sdf_state);
+            x_prev = rx2;
+            y_prev = py2;
+
+            hi_prev = hi_curr;
+            hi_curr = hi_next;
+            lo0 = next_lo0;
+            lo1 = next_lo1;
+            m = m + 1;
+        }
+        if (has_prev && m_end == max_hi) {
+            sdf_state.y = min(
+                sdf_state.y,
+                wf_dist_to_seg(vec2<f32>(x_prev, y_prev.x), vec2<f32>(x_prev, y_prev.y)));
         }
     }
 
-    let sd = select(sdf_state.y, -sdf_state.y, sdf_state.x > 0.5);
-    let wave_cov = clamp(1.0 - sd, 0.0, 1.0);
+    let sd = select(sdf_state.y, -sdf_state.y, sdf_state.x > 0.5) - stroke_r;
+    let wave_cov = clamp(0.5 - sd, 0.0, 1.0);
 
     let in_selection = has_selection &&
         content_uv.x >= selection_start &&

@@ -1456,6 +1456,7 @@ struct WaveformInstance {
     packed_float4 bg_color;
     packed_float4 border_color;
     float gain;
+    float px_scale;
 };
 
 struct WaveformVaryings {
@@ -1481,6 +1482,7 @@ struct WaveformVaryings {
     float4 bg_color [[flat]];
     float4 border_color [[flat]];
     float gain [[flat]];
+    float px_scale [[flat]];
 };
 
 vertex WaveformVaryings waveform_vert(
@@ -1518,6 +1520,7 @@ vertex WaveformVaryings waveform_vert(
     out.bg_color = inst.bg_color;
     out.border_color = inst.border_color;
     out.gain = inst.gain;
+    out.px_scale = inst.px_scale;
     return out;
 }
 
@@ -1559,6 +1562,27 @@ inline float2 wf_sample_envelope(
         waveform_data[i3 * 2 + 1],
         t);
     return float2(min(mn, mx), max(mn, mx));
+}
+
+inline float2 wf_bin_minmax(
+    device const float* waveform_data,
+    int last_bucket,
+    int bin_idx,
+    int stride)
+{
+    int lo_i = clamp(bin_idx * stride, 0, last_bucket);
+    int hi_i = clamp((bin_idx + 1) * stride - 1, 0, last_bucket);
+    int count = hi_i - lo_i + 1;
+    int step = max(1, (count + 15) / 16);
+    float mn = waveform_data[lo_i * 2];
+    float mx = waveform_data[lo_i * 2 + 1];
+    for (int i = lo_i + step; i <= hi_i; i += step) {
+        mn = min(mn, waveform_data[i * 2]);
+        mx = max(mx, waveform_data[i * 2 + 1]);
+    }
+    mn = min(mn, waveform_data[hi_i * 2]);
+    mx = max(mx, waveform_data[hi_i * 2 + 1]);
+    return float2(mn, mx);
 }
 
 inline float wf_to_rel_px(float val, float gain, float frag_uv_y, float inv_px_y) {
@@ -1674,9 +1698,11 @@ fragment float4 waveform_frag(
     wf_over(acc_rgb, acc_a, start_marker_rgb, start_flag);
     wf_over(acc_rgb, acc_a, end_marker_rgb, end_flag);
 
-    // Crisp 2D Euclidean SDF vector waveform (SVG-style filled + 1px stroked
-    // path): solid opaque ink on every peak/coil/feather with exact 1px
-    // perpendicular linear anti-aliasing and zero area-average blur.
+    // Logical-pixel min/max envelope with 2D Euclidean round-join stroke:
+    // sparse/low-frequency coils resolve individually, while dense
+    // high-frequency content naturally coalesces into a smooth, solid fill.
+    // Sample-anchored power-of-2 trilinear blending keeps scrolling swim-free
+    // and zooming C^0-continuous across mip boundaries.
     int last_bucket = int(in.bucket_count - 1u);
     float last_idx = float(last_bucket);
     float sample_t = clamp(mix(in.sample_start, in.sample_end, content_uv.x), 0.0, 1.0);
@@ -1684,44 +1710,23 @@ fragment float4 waveform_frag(
     float idx_dx = (in.sample_end - in.sample_start) * last_idx * d_uv_x;
     float d_idx = abs(idx_dx);
     float gain = max(in.gain, 0.0);
+    float scale = max(in.px_scale, 0.5);
 
-    const float REACH_PX = 1.25;
+    const float BIN_WIDTH_LPX = 1.15;
+    const float STROKE_RADIUS_LPX = 0.52;
+    float bin_px = BIN_WIDTH_LPX * scale;
+    float stroke_r = STROKE_RADIUS_LPX * scale;
+    float reach_px = stroke_r + 1.0;
+
+    float desired_stride = bin_px * d_idx;
     bool inside = false;
     float min_d = 1e6;
 
-    if (d_idx >= 0.5 && d_idx <= 5.0) {
-        // Direct bucket-vertex polygon within +-REACH_PX horizontal pixels:
-        // preserves every individual cycle/coil and feathered peak at full
-        // solid ink opacity.
-        float inv_idx_dx = 1.0 / idx_dx;
-        int i_start = clamp(int(floor(exact_idx - REACH_PX * d_idx)), 0, last_bucket);
-        int i_end = clamp(int(ceil(exact_idx + REACH_PX * d_idx)), 0, last_bucket);
-
-        float x_prev = (float(i_start) - exact_idx) * inv_idx_dx;
-        float2 y_prev = float2(
-            wf_to_rel_px(waveform_data[i_start * 2], gain, content_uv.y, inv_px_y),
-            wf_to_rel_px(waveform_data[i_start * 2 + 1], gain, content_uv.y, inv_px_y));
-        if (i_start == 0) {
-            min_d = min(min_d, wf_dist_to_seg(float2(x_prev, y_prev.x), float2(x_prev, y_prev.y)));
-        }
-        for (int i = i_start + 1; i <= i_end; ++i) {
-            float x_curr = (float(i) - exact_idx) * inv_idx_dx;
-            float2 y_curr = float2(
-                wf_to_rel_px(waveform_data[i * 2], gain, content_uv.y, inv_px_y),
-                wf_to_rel_px(waveform_data[i * 2 + 1], gain, content_uv.y, inv_px_y));
-            wf_update_sdf_seg(x_prev, y_prev, x_curr, y_curr, inside, min_d);
-            x_prev = x_curr;
-            y_prev = y_curr;
-        }
-        if (i_end == last_bucket) {
-            min_d = min(min_d, wf_dist_to_seg(float2(x_prev, y_prev.x), float2(x_prev, y_prev.y)));
-        }
-    } else {
-        // Zoomed in (<0.5 buckets/px -> monotone cubic spline) or extreme
-        // zoom-out (>5 buckets/px -> peak-preserving bins): 10 segments across
-        // [-REACH_PX, +REACH_PX].
-        float du = (2.0 * REACH_PX) / 10.0;
-        float u_prev = -REACH_PX;
+    if (desired_stride <= 1.0 || d_idx < 1e-6) {
+        // Zoomed in: individual buckets are already wider than one envelope
+        // bin, so trace the smooth monotone cubic curve across [-reach_px, +reach_px].
+        float du = (2.0 * reach_px) / 10.0;
+        float u_prev = -reach_px;
         float idx_prev = exact_idx + u_prev * idx_dx;
         float2 env_prev = wf_sample_envelope(waveform_data, last_bucket, idx_prev);
         float2 y_prev = float2(
@@ -1729,44 +1734,101 @@ fragment float4 waveform_frag(
             wf_to_rel_px(env_prev.y, gain, content_uv.y, inv_px_y));
 
         for (int k = 0; k < 10; ++k) {
-            float u_curr = -REACH_PX + float(k + 1) * du;
+            float u_curr = -reach_px + float(k + 1) * du;
             float idx_curr = exact_idx + u_curr * idx_dx;
             float2 env_curr = wf_sample_envelope(waveform_data, last_bucket, idx_curr);
             float2 y_curr = float2(
                 wf_to_rel_px(env_curr.x, gain, content_uv.y, inv_px_y),
                 wf_to_rel_px(env_curr.y, gain, content_uv.y, inv_px_y));
-
-            float2 seg_y0 = y_prev;
-            float2 seg_y1 = y_curr;
-            if (abs(idx_curr - idx_prev) > 1.0) {
-                int lo_i = clamp(int(ceil(min(idx_prev, idx_curr))), 0, last_bucket);
-                int hi_i = clamp(int(floor(max(idx_prev, idx_curr))), 0, last_bucket);
-                if (lo_i <= hi_i) {
-                    int count = hi_i - lo_i + 1;
-                    int step = max(1, (count + 3) / 4);
-                    float p_min = min(env_prev.x, env_curr.x);
-                    float p_max = max(env_prev.y, env_curr.y);
-                    for (int b = lo_i; b <= hi_i; b += step) {
-                        p_min = min(p_min, waveform_data[b * 2]);
-                        p_max = max(p_max, waveform_data[b * 2 + 1]);
-                    }
-                    float py_min = wf_to_rel_px(p_min, gain, content_uv.y, inv_px_y);
-                    float py_max = wf_to_rel_px(p_max, gain, content_uv.y, inv_px_y);
-                    seg_y0 = float2(min(seg_y0.x, py_min), max(seg_y0.y, py_max));
-                    seg_y1 = float2(min(seg_y1.x, py_min), max(seg_y1.y, py_max));
-                }
-            }
-
-            wf_update_sdf_seg(u_prev, seg_y0, u_curr, seg_y1, inside, min_d);
+            wf_update_sdf_seg(u_prev, y_prev, u_curr, y_curr, inside, min_d);
             u_prev = u_curr;
-            idx_prev = idx_curr;
-            env_prev = env_curr;
             y_prev = y_curr;
+        }
+    } else {
+        float lod = log2(desired_stride);
+        int lod_lo = clamp(int(floor(lod)), 0, 20);
+        float lod_frac = clamp(lod - float(lod_lo), 0.0, 1.0);
+        int stride_lo = 1 << lod_lo;
+        int stride_hi = stride_lo * 2;
+        int max_lo = last_bucket / stride_lo;
+        int max_hi = last_bucket / stride_hi;
+        float inv_idx_dx = idx_dx >= 0.0 ? (1.0 / idx_dx) : (1.0 / min(idx_dx, -1e-6));
+
+        float idx_l = exact_idx - reach_px * d_idx;
+        float idx_r = exact_idx + reach_px * d_idx;
+        int m_start = clamp(int(floor(idx_l / float(stride_hi))) - 1, 0, max_hi);
+        int m_end = clamp(int(floor(idx_r / float(stride_hi))) + 1, m_start, min(max_hi, m_start + 8));
+
+        int prev_m = max(m_start - 1, 0);
+        float2 p_lo0 = wf_bin_minmax(waveform_data, last_bucket, min(2 * prev_m, max_lo), stride_lo);
+        float2 p_lo1 = wf_bin_minmax(waveform_data, last_bucket, min(2 * prev_m + 1, max_lo), stride_lo);
+        float2 hi_prev = float2(min(p_lo0.x, p_lo1.x), max(p_lo0.y, p_lo1.y));
+
+        float2 lo0 = wf_bin_minmax(waveform_data, last_bucket, min(2 * m_start, max_lo), stride_lo);
+        float2 lo1 = wf_bin_minmax(waveform_data, last_bucket, min(2 * m_start + 1, max_lo), stride_lo);
+        float2 hi_curr = float2(min(lo0.x, lo1.x), max(lo0.y, lo1.y));
+
+        bool has_prev = false;
+        float x_prev = 0.0;
+        float2 y_prev = float2(0.0);
+
+        for (int m = m_start; m <= m_end; ++m) {
+            int next_m = min(m + 1, max_hi);
+            float2 next_lo0 = wf_bin_minmax(waveform_data, last_bucket, min(2 * next_m, max_lo), stride_lo);
+            float2 next_lo1 = wf_bin_minmax(waveform_data, last_bucket, min(2 * next_m + 1, max_lo), stride_lo);
+            float2 hi_next = float2(min(next_lo0.x, next_lo1.x), max(next_lo0.y, next_lo1.y));
+
+            float x_2m = min(float(2 * m * stride_lo) + 0.5 * float(stride_lo - 1), last_idx);
+            float x_m = min(float(m * stride_hi) + 0.5 * float(stride_hi - 1), last_idx);
+            float x_2m1 = min(float((2 * m + 1) * stride_lo) + 0.5 * float(stride_lo - 1), last_idx);
+
+            float2 hi_at_2m = mix(hi_curr, hi_prev, 0.25);
+            float2 lo_at_m = 0.5 * (lo0 + lo1);
+            float2 hi_at_2m1 = mix(hi_curr, hi_next, 0.25);
+
+            float2 env0 = mix(lo0, hi_at_2m, lod_frac);
+            float2 env1 = mix(lo_at_m, hi_curr, lod_frac);
+            float2 env2 = mix(lo1, hi_at_2m1, lod_frac);
+
+            float rx0 = (x_2m - exact_idx) * inv_idx_dx;
+            float rx1 = (x_m - exact_idx) * inv_idx_dx;
+            float rx2 = (x_2m1 - exact_idx) * inv_idx_dx;
+
+            float2 py0 = float2(
+                wf_to_rel_px(env0.x, gain, content_uv.y, inv_px_y),
+                wf_to_rel_px(env0.y, gain, content_uv.y, inv_px_y));
+            float2 py1 = float2(
+                wf_to_rel_px(env1.x, gain, content_uv.y, inv_px_y),
+                wf_to_rel_px(env1.y, gain, content_uv.y, inv_px_y));
+            float2 py2 = float2(
+                wf_to_rel_px(env2.x, gain, content_uv.y, inv_px_y),
+                wf_to_rel_px(env2.y, gain, content_uv.y, inv_px_y));
+
+            if (!has_prev) {
+                if (m == 0) {
+                    min_d = min(min_d, wf_dist_to_seg(float2(rx0, py0.x), float2(rx0, py0.y)));
+                }
+                has_prev = true;
+            } else {
+                wf_update_sdf_seg(x_prev, y_prev, rx0, py0, inside, min_d);
+            }
+            wf_update_sdf_seg(rx0, py0, rx1, py1, inside, min_d);
+            wf_update_sdf_seg(rx1, py1, rx2, py2, inside, min_d);
+            x_prev = rx2;
+            y_prev = py2;
+
+            hi_prev = hi_curr;
+            hi_curr = hi_next;
+            lo0 = next_lo0;
+            lo1 = next_lo1;
+        }
+        if (has_prev && m_end == max_hi) {
+            min_d = min(min_d, wf_dist_to_seg(float2(x_prev, y_prev.x), float2(x_prev, y_prev.y)));
         }
     }
 
-    float sd = inside ? -min_d : min_d;
-    float wave_cov = clamp(1.0 - sd, 0.0, 1.0);
+    float sd = (inside ? -min_d : min_d) - stroke_r;
+    float wave_cov = clamp(0.5 - sd, 0.0, 1.0);
 
     bool in_selection = has_selection &&
         content_uv.x >= in.selection_start &&

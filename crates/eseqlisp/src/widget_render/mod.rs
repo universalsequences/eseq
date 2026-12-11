@@ -776,11 +776,16 @@ pub fn set_ui_scale_factor(scale_factor: f32) {
     }
 }
 
+/// Current effective UI scale factor (physical framebuffer pixels per
+/// logical point, e.g. `2.0` on Retina at 100% zoom, `1.0` on 1x displays).
+pub fn ui_scale_factor() -> f32 {
+    f32::from_bits(UI_WINDOW_SCALE_FACTOR_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Multiplier converting design pixels (authored at the 2x reference scale)
 /// into framebuffer pixels for the current window.
 pub fn ui_px_scale() -> f32 {
-    f32::from_bits(UI_WINDOW_SCALE_FACTOR_BITS.load(std::sync::atomic::Ordering::Relaxed))
-        / UI_DESIGN_REFERENCE_SCALE
+    ui_scale_factor() / UI_DESIGN_REFERENCE_SCALE
 }
 
 /// Convert a raw UI value authored in the macOS 2x design-pixel space into

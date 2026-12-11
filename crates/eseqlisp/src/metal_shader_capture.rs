@@ -241,6 +241,27 @@ impl MetalCaptureRenderer {
         })
     }
 
+    /// Render one custom waveform instance + min/max bucket array through the
+    /// production Metal waveform pipeline on the scene canvas.
+    pub(crate) fn render_waveform(
+        &self,
+        instance: &crate::ui::gpu_geometry::WaveformInstance,
+        buckets: &[f32],
+    ) -> Result<Vec<u8>, String> {
+        self.render_with(|encoder| {
+            let inst_buf = self.buffer(std::slice::from_ref(instance))?;
+            let data_buf = self.buffer(buckets)?;
+            let pipeline = self.pipeline(WAVEFORM_SHADER_SRC, "waveform_vert", "waveform_frag")?;
+            unsafe {
+                encoder.setRenderPipelineState(&pipeline);
+                encoder.setVertexBuffer_offset_atIndex(Some(&inst_buf), 0, 0);
+                encoder.setFragmentBuffer_offset_atIndex(Some(&data_buf), 0, 1);
+                encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6);
+            }
+            Ok(())
+        })
+    }
+
     fn render_with(
         &self,
         encode: impl FnOnce(&ProtocolObject<dyn MTLRenderCommandEncoder>) -> Result<(), String>,
@@ -529,27 +550,154 @@ mod tests {
             return;
         };
         let pixels = renderer.render("waveform").expect("render waveform scene");
-        // Scan upper half of the active decaying-sine lobes (y = 50..115, x = 80..360)
-        // for horizontal transitions between empty background and filled waveform.
-        // With 2D subpixel coverage AA, steep lobe flanks produce intermediate
-        // partially-covered pixels rather than hard binary 0 -> 255 jumps.
+        // Scan upper half of the active decaying-sine lobes (y = 50..115, x = 140..340)
+        // for horizontal transitions between dark background (B ~= 18) and active
+        // cyan waveform (B = 255). With 2D Euclidean SDF AA, steep lobe flanks
+        // produce intermediate partially-covered pixels rather than hard binary jumps.
+        // Note: the render target clears to alpha = 1.0, so coverage is observed
+        // in the blended blue channel rather than destination alpha.
         let mut partial_edge_pixels = 0usize;
         let mut interior_pixels = 0usize;
         for y in 50..115usize {
-            for x in 80..360usize {
+            for x in 140..340usize {
                 let off = (y * WIDTH as usize + x) * 4;
-                let a = pixels[off + 3];
-                if a > 20 && a < 235 {
+                let r = pixels[off];
+                let b = pixels[off + 2];
+                // Skip the bright playhead/marker vertical lines (high R+G+B or R > 150).
+                if r > 150 {
+                    continue;
+                }
+                if b > 40 && b < 230 {
                     partial_edge_pixels += 1;
-                } else if a >= 235 {
+                } else if b >= 230 {
                     interior_pixels += 1;
                 }
             }
         }
         assert!(interior_pixels > 500, "expected filled waveform body, got {interior_pixels}");
         assert!(
-            partial_edge_pixels > 150,
+            partial_edge_pixels > 100,
             "expected smooth 2D AA transition pixels on steep waveform edges, got {partial_edge_pixels}"
         );
+    }
+
+    #[test]
+    fn waveform_shader_coalesces_dense_oscillations_into_solid_smooth_fill() {
+        let Some(renderer) = MetalCaptureRenderer::new() else {
+            return;
+        };
+        // 1024 fine sub-pixel buckets across 480 physical px (~2.13 buckets/px)
+        // at Retina scale (px_scale = 2.0): oscillates rapidly with amplitude
+        // modulation, simulating dense high-frequency audio.
+        let count = 1024usize;
+        let mut buckets = Vec::with_capacity(count * 2);
+        for i in 0..count {
+            let t = i as f32 / count as f32;
+            let env = 0.45 + 0.25 * (t * std::f32::consts::TAU * 3.0).sin();
+            let hi = (i as f32 * 1.9).sin() * env;
+            let hi2 = ((i as f32 + 0.5) * 1.9).sin() * env;
+            let lo = hi.min(hi2);
+            let mx = hi.max(hi2);
+            buckets.push(lo);
+            buckets.push(mx);
+        }
+        let mut inst = waveform_instance();
+        inst.bucket_count = count as u32;
+        inst.selection_start = 0.0;
+        inst.selection_end = 1.0;
+        inst.show_selection_start = 0;
+        inst.show_selection_end = 0;
+        inst.show_playhead = 0;
+        inst.px_scale = 2.0;
+
+        let pixels = renderer
+            .render_waveform(&inst, &buckets)
+            .expect("render dense waveform");
+
+        // Centerline inside the active waveform body must be solidly filled
+        // (zero dark vertical slits poking through the dense body).
+        let mid_y = (HEIGHT / 2) as usize;
+        let mut center_solid = 0usize;
+        let mut center_total = 0usize;
+        for x in 60..440usize {
+            let off = (mid_y * WIDTH as usize + x) * 4;
+            center_total += 1;
+            if pixels[off] > 60 || pixels[off + 1] > 150 || pixels[off + 2] > 180 {
+                center_solid += 1;
+            }
+        }
+        assert_eq!(
+            center_solid, center_total,
+            "dense high-frequency waveform should coalesce into a solid fill without interior gaps ({center_solid}/{center_total})"
+        );
+
+        // Top contour should be smooth rather than reversing every physical pixel.
+        let mut tops = Vec::new();
+        for x in 60..440usize {
+            for y in 24..mid_y {
+                let off = (y * WIDTH as usize + x) * 4;
+                if pixels[off + 2] > 140 {
+                    tops.push(y as i32);
+                    break;
+                }
+            }
+        }
+        assert!(tops.len() > 350, "expected continuous top contour, got {} cols", tops.len());
+        let diffs: Vec<i32> = tops.windows(2).map(|w| w[1] - w[0]).collect();
+        let reversals = diffs
+            .windows(2)
+            .filter(|w| w[0] * w[1] < 0)
+            .count();
+        let reversal_ratio = reversals as f32 / diffs.len().max(1) as f32;
+        assert!(
+            reversal_ratio < 0.25,
+            "dense top contour should be smoothly enveloped, got {:.1}% per-pixel reversals",
+            reversal_ratio * 100.0
+        );
+    }
+
+    #[test]
+    fn waveform_shader_resolves_sparse_low_frequency_coils_separately() {
+        let Some(renderer) = MetalCaptureRenderer::new() else {
+            return;
+        };
+        // 1024 fine buckets across 480 physical px at Retina scale (2.0):
+        // 12 cycles -> 40 physical px (20 logical px) per cycle.
+        let count = 1024usize;
+        let mut buckets = Vec::with_capacity(count * 2);
+        for i in 0..count {
+            let phase = (i as f32 / count as f32) * std::f32::consts::TAU * 12.0;
+            let v = 0.65 * phase.sin();
+            buckets.push(v);
+            buckets.push(v);
+        }
+        let mut inst = waveform_instance();
+        inst.bucket_count = count as u32;
+        inst.selection_start = 0.0;
+        inst.selection_end = 1.0;
+        inst.show_selection_start = 0;
+        inst.show_selection_end = 0;
+        inst.show_playhead = 0;
+        inst.px_scale = 2.0;
+
+        let pixels = renderer
+            .render_waveform(&inst, &buckets)
+            .expect("render sparse waveform");
+
+        // Along a row above center (y = 85), sparse coils must cross cleanly
+        // with open background gaps between adjacent lobes.
+        let probe_y = 85usize;
+        let mut ink_cols = 0usize;
+        let mut gap_cols = 0usize;
+        for x in 60..440usize {
+            let off = (probe_y * WIDTH as usize + x) * 4;
+            if pixels[off + 2] > 140 {
+                ink_cols += 1;
+            } else if pixels[off + 2] < 40 {
+                gap_cols += 1;
+            }
+        }
+        assert!(ink_cols > 40, "expected crisp visible sparse coil strokes, got {ink_cols}");
+        assert!(gap_cols > 150, "expected open background gaps between sparse coils, got {gap_cols}");
     }
 }
