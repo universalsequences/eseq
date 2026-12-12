@@ -733,7 +733,7 @@
             :debug-name "fx-add-rack-slot-button"
             :target target)
           (box :debug-name "rack-slot-fx-drop-panel" :part "fx/drop-zone"
-               :background-color :buffer-bg
+               :background-color :fx-panel-bg
                :corner-radius 10
                :border-color :mixer-strip-border
                :border-width 2
@@ -746,7 +746,7 @@
                :drop-hover-background-color :mixer-control-bg
                :on-drop (lambda (event) (rack-slot-drop-fx slot event))
                :height st/fx-fixed-panel-height
-               :width 24
+               :width 18
                :padding 0
                :h-align :center
                :v-align :center

@@ -2411,8 +2411,17 @@ unsafe extern "C" fn dgenlisp_instrument_wrapper_process(
         if stale {
             return;
         }
+        let memory_len = (*s.add(1)).max(0.0) as usize;
         record_dgen_voice_amp(slot_id, amp_channel, output_count, out, nframes);
-        super::probe_capture::record_dgen_voice_probes(engine_id, voice_idx, fn_ptr, out, nframes);
+        super::probe_capture::record_dgen_voice_probes(
+            engine_id,
+            voice_idx,
+            fn_ptr,
+            out,
+            nframes,
+            memory as *const f32,
+            memory_len,
+        );
     } else {
         let nf = nframes as usize;
         if !out.is_null() {

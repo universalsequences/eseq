@@ -574,6 +574,9 @@ pub struct ComplexWarp {
     pub ratio: f32,
     /// Whether the engine has been primed since last clear/reset.
     primed: bool,
+    /// [`Self::begin_prime`] ran and [`Self::prime_step`] has not yet
+    /// finalized the samples sample 0 interpolates from.
+    prime_pending: bool,
     /// End-of-region fade state (non-looping).
     ending: bool,
     end_fade_remaining: f32,
@@ -607,6 +610,7 @@ impl ComplexWarp {
             timeline: 0.0,
             ratio: 1.0,
             primed: false,
+            prime_pending: false,
             ending: false,
             end_fade_remaining: 0.0,
             end_fade_total: 0.0,
@@ -638,13 +642,16 @@ impl ComplexWarp {
         self.hop_hi = BASE_HOP_HI;
         self.hop_lo = BASE_HOP_HI * BAND_RATIO;
         self.primed = false;
+        self.prime_pending = false;
         self.ending = false;
         self.end_fade_remaining = 0.0;
         self.end_fade_total = 0.0;
     }
 
+    /// Primed and ready to tick: a [`Self::begin_prime`] still being
+    /// stepped does not count.
     pub fn is_primed(&self) -> bool {
-        self.primed
+        self.primed && !self.prime_pending
     }
 
     /// State that cannot belong to a running Complex note (warp toggled on
@@ -669,14 +676,21 @@ impl ComplexWarp {
         source_at_host_offset: &impl Fn(f64) -> f64,
         read: &impl Fn(f64) -> (f32, f32),
     ) {
+        self.begin_prime(start_pos, block);
+        self.prime_step(usize::MAX, block, source_at_host_offset, read);
+    }
+
+    /// Start a [`Self::reset_mapped`] without synthesizing anything: priming
+    /// is ~15 audio blocks of FFT work, too much for one callback when
+    /// several voices start together. Call [`Self::prime_step`] until it
+    /// returns `true`, with `source_at_host_offset` counted from the moment
+    /// sample 0 is to play (the same mapping every call), then tick from
+    /// that moment.
+    pub fn begin_prime(&mut self, start_pos: f64, block: &ComplexBlock) {
         self.clear();
         self.ensure_masks(block.src_sample_rate);
         let ratio = block.target_ratio.clamp(0.05, 16.0);
-        // Synthesis OLA frames live at `src_sample_rate`, so reading them out
-        // on a host at `host_sample_rate` requires stepping by `pitch_ratio * src_per_host`.
-        let resample_step = (block.pitch_ratio * block.src_per_host).clamp(0.0625, 16.0);
-        let stretch_speed =
-            (f64::from(ratio) * f64::from(block.src_per_host)) / f64::from(resample_step);
+        let (_, stretch_speed) = Self::prime_speeds(ratio, block);
         let hop_hi = choose_hop_hi(stretch_speed);
         let hop_lo = hop_hi * BAND_RATIO;
 
@@ -686,6 +700,7 @@ impl ComplexWarp {
         self.hop_lo = hop_lo;
         self.read_pos = 0.0;
         self.primed = true;
+        self.prime_pending = true;
 
         // First low-band center covering sample s = -1 (needed for 4-point Hermite at read_pos = 0).
         let k_lo = (HALF_LO + hop_lo - 1) / hop_lo;
@@ -698,9 +713,37 @@ impl ComplexWarp {
         self.next_hi_center = first_hi;
         self.sub_hop = 0;
         self.finalized_until = -2;
+    }
 
+    /// Synthesize at most `max_frames` analysis frames (one band frame
+    /// each) of a [`Self::begin_prime`]; `true` once the engine is ready to
+    /// tick (also when no priming is pending).
+    pub fn prime_step(
+        &mut self,
+        max_frames: usize,
+        block: &ComplexBlock,
+        source_at_host_offset: &impl Fn(f64) -> f64,
+        read: &impl Fn(f64) -> (f32, f32),
+    ) -> bool {
+        if !self.prime_pending {
+            return true;
+        }
+        let (resample_step, stretch_speed) = Self::prime_speeds(self.ratio, block);
         // Prime enough frames so samples [-1, 0, 1, 2] are 100% finalized.
-        self.ensure_ready(2, block, resample_step, stretch_speed, source_at_host_offset, read);
+        self.ensure_ready(2, max_frames, block, resample_step, stretch_speed, source_at_host_offset, read);
+        if self.finalized_until > 2 {
+            self.prime_pending = false;
+        }
+        !self.prime_pending
+    }
+
+    /// `(resample_step, stretch_speed)` a prime at tempo `ratio` runs at.
+    fn prime_speeds(ratio: f32, block: &ComplexBlock) -> (f32, f64) {
+        // Synthesis OLA frames live at `src_sample_rate`, so reading them out
+        // on a host at `host_sample_rate` requires stepping by `pitch_ratio * src_per_host`.
+        let resample_step = (block.pitch_ratio * block.src_per_host).clamp(0.0625, 16.0);
+        let stretch_speed = (f64::from(ratio) * f64::from(block.src_per_host)) / f64::from(resample_step);
+        (resample_step, stretch_speed)
     }
 
     /// Reset for a free-running linear timeline (used by Sampler).
@@ -738,9 +781,11 @@ impl ComplexWarp {
 
     /// Synthesize hops as needed until every sample `<= target_syn_pos` is
     /// finalized in `out_l / out_r`.
+    #[allow(clippy::too_many_arguments)]
     fn ensure_ready(
         &mut self,
         target_syn_pos: i64,
+        max_frames: usize,
         block: &ComplexBlock,
         resample_step: f32,
         stretch_speed: f64,
@@ -751,7 +796,8 @@ impl ComplexWarp {
         let inv_resample = 1.0 / f64::from(resample_step);
         let mut guard = 0usize;
 
-        while self.finalized_until <= target_syn_pos && guard < 128 {
+        let limit = max_frames.min(128);
+        while self.finalized_until <= target_syn_pos && guard < limit {
             guard += 1;
 
             // Process whichever band needs to advance next, running low-band
@@ -893,7 +939,7 @@ impl ComplexWarp {
 
         let base = self.read_pos.floor() as i64;
         let frac = (self.read_pos - base as f64) as f32;
-        self.ensure_ready(base + 2, block, resample_step, stretch_speed, source_at_host_offset, read);
+        self.ensure_ready(base + 2, 128, block, resample_step, stretch_speed, source_at_host_offset, read);
 
         let i0 = (base - 1).rem_euclid(OLA_CAP as i64) as usize;
         let i1 = base.rem_euclid(OLA_CAP as i64) as usize;
@@ -969,7 +1015,7 @@ impl ComplexWarp {
 
         let base = self.read_pos.floor() as i64;
         let frac = (self.read_pos - base as f64) as f32;
-        self.ensure_ready(base + 2, block, resample_step, stretch_speed, &source_at, &read_bounded);
+        self.ensure_ready(base + 2, 128, block, resample_step, stretch_speed, &source_at, &read_bounded);
 
         let i0 = (base - 1).rem_euclid(OLA_CAP as i64) as usize;
         let i1 = base.rem_euclid(OLA_CAP as i64) as usize;
@@ -1318,6 +1364,54 @@ mod tests {
                     cents.abs() < 10.0,
                     "src={src_sr}Hz host={host_sr}Hz ratio={ratio}: expected {freq}Hz, got {measured:.2}Hz ({cents:+.1} cents)"
                 );
+            }
+        }
+    }
+
+    /// A prime sliced one analysis frame at a time (eseq-my0n0) leaves the
+    /// engine exactly where a one-shot reset does.
+    #[test]
+    fn sliced_prime_matches_one_shot_reset() {
+        let sr = 48_000.0_f32;
+        let len = 96_000usize;
+        let src: Vec<f32> = (0..len)
+            .map(|i| (2.0 * PI_F32 * 220.0 * i as f32 / sr).sin() * 0.5 + ((i * 7919) % 101) as f32 / 1000.0)
+            .collect();
+        let read = |pos: f64| -> (f32, f32) {
+            let i = (pos.rem_euclid(len as f64) as usize) % len;
+            (src[i], -src[i])
+        };
+        for &ratio in &[0.8_f32, 1.0, 2.5] {
+            let block = ComplexBlock {
+                start: 0.0,
+                end: len as f64,
+                src_sample_rate: sr,
+                host_sample_rate: sr,
+                src_per_host: 1.0,
+                target_ratio: ratio,
+                ratio_coeff: one_pole_coeff(sr, RATIO_SMOOTH_SECONDS),
+                pitch_ratio: 1.0,
+                region_loop: true,
+            };
+            let step = f64::from(ratio);
+            let start = 5_000.0;
+            let at = |d: f64| start + d * step;
+            let mut whole = ComplexWarp::new();
+            whole.reset_mapped(start, &block, &at, &read);
+            let mut sliced = ComplexWarp::new();
+            sliced.begin_prime(start, &block);
+            let mut slices = 0;
+            while !sliced.prime_step(1, &block, &at, &read) {
+                assert!(!sliced.is_primed(), "a pending prime is not primed");
+                slices += 1;
+                assert!(slices < 128, "prime never finished at ratio {ratio}");
+            }
+            assert!(slices > 4, "ratio {ratio}: a prime is many slices, got {slices}");
+            for i in 0..8_192 {
+                let cur = start + i as f64 * step;
+                let a = whole.tick_mapped(&block, cur, &|d| cur + d * step, &read);
+                let b = sliced.tick_mapped(&block, cur, &|d| cur + d * step, &read);
+                assert_eq!((a.left.to_bits(), a.right.to_bits()), (b.left.to_bits(), b.right.to_bits()), "ratio {ratio} frame {i}");
             }
         }
     }

@@ -59,6 +59,8 @@ fn record_voice(engine_id: usize, voice_idx: usize, process_fn: usize, outputs: 
             process_fn,
             outputs.pointers.as_ptr(),
             outputs.frames(),
+            std::ptr::null(),
+            0,
         )
     };
 }
@@ -121,9 +123,9 @@ fn summary_tracks_last_min_max_and_sequence_per_block() {
             ))
             .collect::<Vec<_>>(),
         vec![
-            ("cut", 0, 1, "scope"),
-            ("env", 0, 2, "number"),
-            ("env", 1, 3, "number")
+            ("cut", 0, Some(1), "scope"),
+            ("env", 0, Some(2), "number"),
+            ("env", 1, Some(3), "number")
         ]
     );
 }
@@ -311,9 +313,9 @@ fn effect_probe_tokens_follow_node_lifetime() {
     let _watch = ProbeWatchGuard::new();
     let outputs = block(&[0.25, -0.5], 1.0, 2.0);
     unsafe {
-        record_dgen_effect_probes(header, FN_A, outputs.pointers.as_ptr(), outputs.frames());
+        record_dgen_effect_probes(header, FN_A, outputs.pointers.as_ptr(), outputs.frames(), std::ptr::null(), 0);
         // A header without a token never captures.
-        record_dgen_effect_probes(3.0, FN_A, outputs.pointers.as_ptr(), outputs.frames());
+        record_dgen_effect_probes(3.0, FN_A, outputs.pointers.as_ptr(), outputs.frames(), std::ptr::null(), 0);
     }
     assert_eq!(
         probe_snapshot(instance, "cut", 0),
@@ -335,7 +337,7 @@ fn effect_probe_tokens_follow_node_lifetime() {
     assert_eq!(probe_snapshot(instance, "cut", 0), None);
     // A late block from the deleted node is dropped.
     unsafe {
-        record_dgen_effect_probes(header, FN_A, outputs.pointers.as_ptr(), outputs.frames());
+        record_dgen_effect_probes(header, FN_A, outputs.pointers.as_ptr(), outputs.frames(), std::ptr::null(), 0);
     }
     assert_eq!(registry().effects.len(), 0);
 
@@ -478,13 +480,13 @@ fn reused_effect_probe_token_ignores_the_stale_node() {
     let live = block(&[0.5, 0.25], 1.0, 2.0);
     unsafe {
         // The old node renders one more block before its delete applies.
-        record_dgen_effect_probes(old.header_code(), FN_A, stale.pointers.as_ptr(), stale.frames());
+        record_dgen_effect_probes(old.header_code(), FN_A, stale.pointers.as_ptr(), stale.frames(), std::ptr::null(), 0);
     }
     let instance = ProbeInstance::Effect { node_id: new_node };
     assert_eq!(probe_snapshot(instance, "cut", 0), None, "stale node captured nothing");
     unsafe {
-        record_dgen_effect_probes(new.header_code(), FN_A, live.pointers.as_ptr(), live.frames());
-        record_dgen_effect_probes(old.header_code(), FN_A, stale.pointers.as_ptr(), stale.frames());
+        record_dgen_effect_probes(new.header_code(), FN_A, live.pointers.as_ptr(), live.frames(), std::ptr::null(), 0);
+        record_dgen_effect_probes(old.header_code(), FN_A, stale.pointers.as_ptr(), stale.frames(), std::ptr::null(), 0);
     }
     assert_eq!(
         probe_snapshot(instance, "cut", 0),
@@ -632,4 +634,45 @@ fn spectrum_ring_wraps_and_never_returns_samples_being_rewritten() {
     ring.push_block(&long);
     ring.read_recent(1, &mut out);
     assert_eq!(out, vec![-((PROBE_SPECTRUM_MAX_BLOCK + 9) as f32)]);
+}
+
+#[test]
+fn tensor_probe_captures_memory_vector_lock_free() {
+    let engine = 11;
+    let manifest = parse_manifest(
+        r#"{"processAbi": "dgen-host-abi-v1",
+            "totalMemorySlots": 64,
+            "outputs": [{"channel": 0}],
+            "probes": [
+              {"id": "kv_attn", "occurrence": 0, "cellId": 8, "shape": [4], "view": "bars"}
+            ]}"#,
+    )
+    .expect("manifest parses");
+    assert_eq!(manifest.probes[0].channel, None);
+    assert_eq!(manifest.probes[0].cell_id, Some(8));
+    assert_eq!(manifest.probes[0].len, 4);
+    assert_eq!(manifest.probes[0].view, ProbeView::Bars);
+    assert!(manifest.non_audio_output_channels().is_empty());
+
+    publish_dgen_instrument_probes(engine, &manifest, FN_A);
+    let _watch = ProbeWatchGuard::new();
+    let outputs = Outputs::new(vec![vec![0.0; 4]]);
+    let mut mem = vec![0.0f32; 64];
+    mem[8..12].copy_from_slice(&[0.5, 0.25, 0.15, 0.10]);
+    unsafe {
+        record_dgen_voice_probes(
+            engine,
+            0,
+            FN_A,
+            outputs.pointers.as_ptr(),
+            outputs.frames(),
+            mem.as_ptr(),
+            mem.len(),
+        );
+    }
+    let set = probe_set(instrument(engine)).expect("live set");
+    let mut out = Vec::new();
+    assert!(set.read_bars(0, &mut out));
+    assert_eq!(out, vec![0.5, 0.25, 0.15, 0.10]);
+    clear_dgen_instrument_probes(engine);
 }

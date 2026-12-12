@@ -432,6 +432,7 @@
   (v-stack :gap 0.1
     (section-label (str key "-label") text)
     (dropdown :key key :width width :height 1.05 :font-size 10
+      :badge-color :transparent
       :value value :options options
       :on-change on-pick)))
 
@@ -1411,7 +1412,7 @@
     (if st
       (session-stamp-panel c st)
       (box :key "audio-clip-panel" :width session-panel-width :height :fill
-        :background-color :mixer-strip-bg
+        :background-color :fx-panel-bg
         (v-stack :width :fill :height :fill :gap 0.15
           (v-stack :width :fill :gap 0
             (box :width :fill :height 0.16)
@@ -1483,9 +1484,10 @@
 (def session-snap-control ()
   (h-stack :gap 0.3 :align :center
     (label "Snap" :font-size 9.5 :color :dim :bg :transparent)
-    (dropdown :key "audio-clip-snap-mode" :width 9.6 :height 1.05 :font-size 9.5
+    (dropdown :key "audio-clip-snap-mode" :width 9.3 :height 1.05 :font-size 9.5
       :value (snap-mode-label audio-clip.snap-mode)
       :options snap-mode-options
+      :badge-color :transparent
       :on-change (lambda (l) (set! audio-clip.snap-mode (snap-mode-for-label l))))))
 
 ;; Always-reserved 1-row toolbar above the waveform (zero layout shift):
@@ -1653,7 +1655,7 @@
     ;; The view keeps the committed markers' axis, so a drag's preview never
     ;; rezooms it under the pointer.
     (let ((committed (session-clip t))
-          (c (shown-markers (session-clip t))))
+        (c (shown-markers (session-clip t))))
       (v-stack :flex 1 :width 0 :height :fill :gap 0
         (session-waveform-toolbar committed)
         (box :key "audio-clip-waveform-drop"
@@ -1687,6 +1689,7 @@
             :start-flag (if (number? audio-clip.start-pending) audio-clip.start-pending c.start)
             ;; A clip that does not loop ends at the brace's end.
             :end-flag (when (not c.looping) (window-end c))
+            :bg :buffer-bg
             :waveform-color :fg
             :inactive-waveform-color '(rgba 0.32 0.32 0.32 1)
             :buffer (dict :registry-key c.sample)
@@ -1715,8 +1718,8 @@
             ;; project BPM) so unwarped clips keep full in-time grid & snapping
             ;; without stretching audio; warped clips count their own sample BPM.
             :time-ruler (if (has-grid? c)
-                          (dict :mode :tempo :bpm (grid-bpm c) :origin (grid-origin c))
-                          (dict :mode :seconds))
+              (dict :mode :tempo :bpm (grid-bpm c) :origin (grid-origin c))
+              (dict :mode :seconds))
             ;; Warped, the strip edits warp markers; two or more stretch the
             ;; audio onto the even beat grid.
             :warp-markers (all-markers c)

@@ -1306,6 +1306,51 @@ impl SampleDb {
             .collect()
     }
 
+    /// Every pack, by name, with its member samples as browser rows (in no
+    /// particular order) — one query for all packs, where filtering the
+    /// browser by each pack in turn scans the whole library once per pack.
+    /// A pack whose members are all gone from the library still appears,
+    /// with no rows.
+    pub fn pack_browser_rows(&self) -> Result<Vec<(String, Vec<BrowserSampleRow>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.name, s.hash, s.title, \
+             (SELECT GROUP_CONCAT(sp.origin, char(31)) \
+              FROM sample_provenance sp \
+              WHERE sp.sample_id = s.id) \
+             FROM packs p \
+             LEFT JOIN pack_members pm ON pm.pack_id = p.id \
+             LEFT JOIN samples s ON s.hash = pm.hash \
+             ORDER BY p.name COLLATE NOCASE, p.id",
+        )?;
+        let raw: Vec<(String, Option<String>, Option<String>, Option<String>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+            .collect::<Result<_>>()?;
+        let hashes: Vec<&str> = raw.iter().filter_map(|(_, hash, _, _)| hash.as_deref()).collect();
+        let mut available = self.check_samples_available(&hashes).into_iter();
+
+        let mut packs: Vec<(String, Vec<BrowserSampleRow>)> = Vec::new();
+        for (name, hash, title, origins_raw) in raw {
+            if packs.last().is_none_or(|(last, _)| *last != name) {
+                packs.push((name, Vec::new()));
+            }
+            let Some(hash) = hash else { continue };
+            let mut origins: Vec<String> = origins_raw
+                .map(|raw| raw.split('\x1f').map(str::to_string).collect())
+                .unwrap_or_default();
+            if origins.len() > 1 {
+                origins.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+            }
+            let row = BrowserSampleRow {
+                hash,
+                title: title.and_then(clean_display_title),
+                origins,
+                available: available.next().unwrap_or(false),
+            };
+            packs.last_mut().expect("pack pushed above").1.push(row);
+        }
+        Ok(packs)
+    }
+
     /// The packs holding the sample `hash`.
     pub fn packs_for(&self, hash: &str) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(

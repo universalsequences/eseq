@@ -8,6 +8,7 @@ mod custom_ui;
 mod collections;
 mod drag_preview;
 mod editor_setup;
+mod external_drag;
 mod host_commands;
 mod host_kinds;
 mod input;

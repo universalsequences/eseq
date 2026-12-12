@@ -473,6 +473,232 @@ pub fn trigger_alignment_haptic() {
 #[cfg(not(target_os = "macos"))]
 pub fn trigger_alignment_haptic() {}
 
+/// Start a native OS file drag session for `paths` (for dragging samples or
+/// other local files out of the app window into DAWs like Ableton Live, Finder,
+/// etc.). Returns `true` when the platform accepted the drag handoff.
+///
+/// The AppKit call is deferred to the next run-loop pass with
+/// `performSelector:withObject:afterDelay:` so it never re-enters winit's
+/// `run_on_demand` callback (same constraint as [`titlebar_mouse_down`]).
+#[cfg(target_os = "macos")]
+pub fn begin_file_drag(window: &Window, paths: &[std::path::PathBuf]) -> bool {
+    macos_file_drag::begin_file_drag(window, paths)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn begin_file_drag(_window: &Window, _paths: &[std::path::PathBuf]) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+mod macos_file_drag {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_app_kit::{
+        NSApplication, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
+        NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWorkspace,
+    };
+    use objc2_foundation::{
+        MainThreadMarker, NSArray, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect,
+        NSSize, NSString, NSURL,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+
+    const DRAG_ICON_POINTS: f64 = 48.0;
+
+    struct PendingFileDrag {
+        view: Retained<NSView>,
+        paths: Vec<PathBuf>,
+    }
+
+    struct FileDragSourceIvars {
+        pending: RefCell<Option<PendingFileDrag>>,
+        active_session: RefCell<Option<Retained<NSDraggingSession>>>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "EseqFileDragSource"]
+        #[ivars = FileDragSourceIvars]
+        struct FileDragSource;
+
+        unsafe impl NSObjectProtocol for FileDragSource {}
+
+        unsafe impl NSDraggingSource for FileDragSource {
+            #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+            fn source_operation_mask(
+                &self,
+                _session: &NSDraggingSession,
+                context: NSDraggingContext,
+            ) -> NSDragOperation {
+                // Only advertise Copy outside our own app: the sample store
+                // stays immutable (Finder/DAWs never move it), and dragging
+                // back over our own window won't trigger external re-import.
+                match context {
+                    NSDraggingContext::OutsideApplication => NSDragOperation::Copy,
+                    _ => NSDragOperation::None,
+                }
+            }
+
+            #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+            fn dragging_session_ended(
+                &self,
+                _session: &NSDraggingSession,
+                _screen_point: NSPoint,
+                _operation: NSDragOperation,
+            ) {
+                self.ivars().active_session.borrow_mut().take();
+            }
+        }
+
+        impl FileDragSource {
+            #[unsafe(method(startPendingDrag))]
+            fn start_pending_drag(&self) {
+                self.run_pending_drag();
+            }
+        }
+    );
+
+    impl FileDragSource {
+        fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(FileDragSourceIvars {
+                pending: RefCell::new(None),
+                active_session: RefCell::new(None),
+            });
+            unsafe { msg_send![super(this), init] }
+        }
+
+        fn run_pending_drag(&self) {
+            let Some(pending) = self.ivars().pending.borrow_mut().take() else {
+                return;
+            };
+            // If the user already released the primary mouse button before the
+            // deferred selector ran, never start a phantom dragging session.
+            if (NSEvent::pressedMouseButtons() & 1) == 0 {
+                return;
+            }
+            let Some(ns_window) = pending.view.window() else {
+                return;
+            };
+            let window_point = ns_window.mouseLocationOutsideOfEventStream();
+            let view_point = pending.view.convertPoint_fromView(window_point, None);
+            let workspace = NSWorkspace::sharedWorkspace();
+            let mut items = Vec::with_capacity(pending.paths.len());
+            for (index, path) in pending.paths.iter().enumerate() {
+                let Some(path_str) = path.to_str() else {
+                    continue;
+                };
+                let ns_path = NSString::from_str(path_str);
+                let url = NSURL::fileURLWithPath(&ns_path);
+                let writer = ProtocolObject::from_ref(&*url);
+                let item =
+                    NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
+                let icon = workspace.iconForFile(&ns_path);
+                icon.setSize(NSSize::new(DRAG_ICON_POINTS, DRAG_ICON_POINTS));
+                let cascade = (index as f64) * 4.0;
+                let frame = NSRect::new(
+                    NSPoint::new(
+                        view_point.x - DRAG_ICON_POINTS / 2.0 + cascade,
+                        view_point.y - DRAG_ICON_POINTS / 2.0 + cascade,
+                    ),
+                    NSSize::new(DRAG_ICON_POINTS, DRAG_ICON_POINTS),
+                );
+                unsafe {
+                    item.setDraggingFrame_contents(frame, Some(&*icon));
+                }
+                items.push(item);
+            }
+            if items.is_empty() {
+                return;
+            }
+            let items = NSArray::from_retained_slice(&items);
+            let mtm = MainThreadMarker::from(self);
+            let event_number = NSApplication::sharedApplication(mtm)
+                .currentEvent()
+                .filter(|ev| {
+                    matches!(
+                        ev.r#type(),
+                        NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged
+                    )
+                })
+                .map(|ev| ev.eventNumber())
+                .unwrap_or(0);
+            let Some(event) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                NSEventType::LeftMouseDragged,
+                window_point,
+                NSEventModifierFlags::empty(),
+                NSProcessInfo::processInfo().systemUptime(),
+                ns_window.windowNumber(),
+                None,
+                event_number,
+                1,
+                1.0,
+            ) else {
+                return;
+            };
+            let source_proto: &ProtocolObject<dyn NSDraggingSource> = ProtocolObject::from_ref(self);
+            let session = pending
+                .view
+                .beginDraggingSessionWithItems_event_source(&items, &event, source_proto);
+            *self.ivars().active_session.borrow_mut() = Some(session);
+        }
+    }
+
+    thread_local! {
+        // Keep one main-thread dragging source alive for the process lifetime
+        // so AppKit's reference to `source` stays valid through session end.
+        static DRAG_SOURCE: RefCell<Option<Retained<FileDragSource>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn begin_file_drag(window: &Window, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() || !paths.iter().all(|path| path.is_file()) {
+            return false;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        if (NSEvent::pressedMouseButtons() & 1) == 0 {
+            return false;
+        }
+        let Ok(handle) = window.window_handle() else {
+            return false;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return false;
+        };
+        let Some(ns_view) = (unsafe { Retained::retain(appkit.ns_view.as_ptr() as *mut NSView) })
+        else {
+            return false;
+        };
+        if ns_view.window().is_none() {
+            return false;
+        }
+        let source = DRAG_SOURCE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            slot.get_or_insert_with(|| FileDragSource::new(mtm)).clone()
+        });
+        *source.ivars().pending.borrow_mut() = Some(PendingFileDrag {
+            view: ns_view,
+            paths: paths.to_vec(),
+        });
+        unsafe {
+            let _: () = msg_send![
+                &*source,
+                performSelector: sel!(startPendingDrag),
+                withObject: Option::<&AnyObject>::None,
+                afterDelay: 0.0f64
+            ];
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

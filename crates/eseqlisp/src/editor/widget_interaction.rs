@@ -2452,6 +2452,25 @@ impl Editor {
         Some(gesture)
     }
 
+    /// The live widget drag's `(drag_type, payload)`, if any draggable widget
+    /// gesture is currently in progress. Used by the host shell to hand off
+    /// file-backed drags to the OS when the pointer leaves the window.
+    pub fn active_widget_drag(&self) -> Option<(String, Value)> {
+        let gesture = self.active_leaf().active_widget_gesture.as_ref()?;
+        active_widget_drag(gesture)
+    }
+
+    /// Tear down an active widget drag without firing an in-app drop (e.g.
+    /// after handing the drag off to a native OS dragging session).
+    pub fn cancel_active_widget_drag(&mut self) {
+        self.active_leaf_mut().active_widget_gesture = None;
+        self.last_mouse_precise = None;
+        self.tile_drag_ghost = None;
+        widget_render::set_drop_hover_target(None);
+        self.widget_cursor = WidgetCursor::Default;
+        self.mark_needs_redraw();
+    }
+
     pub(super) fn active_widget_drag_gesture_for_drag(
         &mut self,
         precise_col: f32,

@@ -47,6 +47,7 @@ pub enum ProbeViewMode {
     Meter,
     Scope,
     Spectrogram,
+    Bars,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +102,7 @@ fn view_mode_from_props(props: &HashMap<String, Value>) -> ProbeViewMode {
         Some("meter") => ProbeViewMode::Meter,
         Some("scope") => ProbeViewMode::Scope,
         Some("spectrogram") => ProbeViewMode::Spectrogram,
+        Some("bars") => ProbeViewMode::Bars,
         _ => ProbeViewMode::Number,
     }
 }
@@ -139,7 +141,7 @@ pub fn collect_probe_view_requests(layout: &LayoutNode) -> Vec<ProbeViewRequest>
                         needs_history,
                     });
                 }
-                if view == ProbeViewMode::Scope
+                if matches!(view, ProbeViewMode::Scope | ProbeViewMode::Bars)
                     && let Some(overlay_id) =
                         prop_keyword(&node.props, "overlay-probe").filter(|s| !s.is_empty())
                 {
@@ -152,6 +154,20 @@ pub fn collect_probe_view_requests(layout: &LayoutNode) -> Vec<ProbeViewRequest>
                     });
                 }
             }
+        } else if node.widget_type == "curve-editor"
+            && node.rect.width > 0.0
+            && node.rect.height > 0.0
+            && let Some(source) = optional_source_from_props(&node.props)
+            && let Some(probe_id) = prop_keyword(&node.props, "phase-probe").filter(|s| !s.is_empty())
+        {
+            let source_key = source.key_fragment();
+            out.push(ProbeViewRequest {
+                source,
+                source_key,
+                probe_id,
+                occurrence: prop_u32(&node.props, "phase-occurrence", 0),
+                needs_history: false,
+            });
         }
         for child in &node.children {
             collect(child, out);
@@ -561,10 +577,12 @@ impl WidgetDefinition for ProbeViewWidget {
         "Live view of a DGen `(probe …)` tap from a custom instrument or effect. \
 :source is the device selector dict (use `(custom-ui-current-source)` inside custom UIs); \
 :probe names the `@id` declared in `dsp.lisp` (optional :occurrence, default 0). \
-:view picks :number (default), :meter, :scope, or :spectrogram. \
+:view picks :number (default), :meter, :scope, :spectrogram, or :bars (for tensor probes). \
 For :meter: :orientation (:vertical|:horizontal), :min, :max, :origin (e.g. 0 for downward GR), :peak-hold. \
 For :scope: :timebase (:scroll|:fast), :window-seconds (3.0), :min, :max, :fill (:none|:top|:bottom|:zero), \
 :fill-alpha, :grid, :show-range, :guide (bindable ReactiveRef), :guide-color, :overlay-probe, :overlay-color. \
+For :bars: :split-at, :split-color, :split-label, :tail-label, :show-split-percent, :min-max, :max, \
+:placeholder-bins, :overlay-probe, :overlay-color. \
 For :number: :decimals, :unit, :font-size, :align. \
 Example: (probe-view :source (custom-ui-current-source) :probe \"gr\" :view :scope :min -18 :max 0 :fill :top :width 16 :height 4.5)"
     }
@@ -579,6 +597,7 @@ Example: (probe-view :source (custom-ui-current-source) :probe \"gr\" :view :sco
             "window-seconds",
             "min",
             "max",
+            "min-max",
             "origin",
             "orientation",
             "peak-hold",
@@ -591,6 +610,12 @@ Example: (probe-view :source (custom-ui-current-source) :probe \"gr\" :view :sco
             "overlay-probe",
             "overlay-occurrence",
             "overlay-color",
+            "split-at",
+            "split-color",
+            "split-label",
+            "tail-label",
+            "show-split-percent",
+            "placeholder-bins",
             "decimals",
             "unit",
             "font-size",
@@ -630,6 +655,7 @@ Example: (probe-view :source (custom-ui-current-source) :probe \"gr\" :view :sco
             }
         } else if crate::layout::prop_is_keyword(node, "view", "scope")
             || crate::layout::prop_is_keyword(node, "view", "spectrogram")
+            || crate::layout::prop_is_keyword(node, "view", "bars")
         {
             (16.0, 4.5)
         } else {
@@ -1044,6 +1070,230 @@ Example: (probe-view :source (custom-ui-current-source) :probe \"gr\" :view :sco
                     }));
                 }
             }
+
+            ProbeViewMode::Bars => {
+                push_frame_chrome(&mut prims, rect, &node.props, theme::COMPRESSOR_BG(), viewport);
+                let split_at = prop_u32(&node.props, "split-at", 0) as usize;
+                let split_color = resolve_named_color(&node.props, "split-color", color);
+                let split_label = prop_keyword(&node.props, "split-label");
+                let tail_label = prop_keyword(&node.props, "tail-label");
+                let show_split_pct = get_bool_prop(&node.props, "show-split-percent", false);
+                let has_top_labels = split_label.is_some() || tail_label.is_some();
+
+                let pad_x = (rect.width * 0.02).clamp(0.14, 0.30);
+                let pad_top = if has_top_labels { 0.85 } else { 0.22 };
+                let pad_bottom = 0.22;
+                let plot = Rect {
+                    row: rect.row + pad_top,
+                    col: rect.col + pad_x,
+                    width: (rect.width - pad_x * 2.0).max(0.5),
+                    height: (rect.height - pad_top - pad_bottom).max(0.5),
+                };
+
+                let bars_slice = frame.as_deref().and_then(|f| f.bars.as_deref());
+                let stale = frame.as_deref().is_none_or(|f| f.stale);
+                let placeholder_bins = prop_u32(&node.props, "placeholder-bins", 0) as usize;
+                let n_bins = bars_slice
+                    .map(|b| b.len())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(placeholder_bins);
+
+                let mut mesh = ShadedMesh::default();
+                let grid_color = Color::rgba(dim.r, dim.g, dim.b, 0.24);
+                let base_y = plot.row + plot.height;
+
+                // Baseline hairline.
+                mesh.push_polyline(
+                    &[[plot.col, base_y], [plot.col + plot.width, base_y]],
+                    grid_color,
+                    viewport,
+                    GRID_HALF_WIDTH_PX,
+                );
+
+                let mut split_pct_text: Option<String> = None;
+
+                if n_bins > 0 {
+                    let slot_w = plot.width / n_bins as f32;
+                    let gap = (slot_w * 0.22).min(0.10);
+
+                    // Highlight the first `split_at` bins (e.g. pinned Attack Sinks).
+                    if split_at > 0 && split_at < n_bins {
+                        let split_w = slot_w * split_at as f32;
+                        prims.push(GpuPrimitive::Rect(GpuRectPrimitive {
+                            rect: Rect {
+                                row: plot.row,
+                                col: plot.col,
+                                width: split_w,
+                                height: plot.height,
+                            },
+                            color: Color::rgba(split_color.r, split_color.g, split_color.b, 0.11),
+                        }));
+                        let div_x = plot.col + split_w;
+                        let div_color = Color::rgba(split_color.r, split_color.g, split_color.b, 0.42);
+                        let dashes = 8usize;
+                        let step = plot.height / dashes as f32;
+                        for d in 0..dashes {
+                            let y0 = plot.row + d as f32 * step;
+                            let y1 = (y0 + step * 0.55).min(base_y);
+                            mesh.push_polyline(
+                                &[[div_x, y0], [div_x, y1]],
+                                div_color,
+                                viewport,
+                                GRID_HALF_WIDTH_PX,
+                            );
+                        }
+                    }
+
+                    if let Some(bars) = bars_slice {
+                        let min_max_floor = get_f32_prop(&node.props, "min-max", 0.32).max(1e-4);
+                        let explicit_max = prop_optional_f32(&node.props, "max").filter(|&m| m > 0.0);
+                        let mut observed_max = 0.0f32;
+                        let mut total_sum = 0.0f32;
+                        let mut split_sum = 0.0f32;
+                        for (i, &raw) in bars.iter().enumerate() {
+                            let v = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
+                            observed_max = observed_max.max(v);
+                            total_sum += v;
+                            if i < split_at {
+                                split_sum += v;
+                            }
+                        }
+                        if show_split_pct && split_at > 0 && total_sum > 1e-4 {
+                            let pct = ((split_sum / total_sum) * 100.0).round().clamp(0.0, 100.0) as u32;
+                            split_pct_text = Some(format!("{pct}%"));
+                        }
+
+                        let y_scale = explicit_max
+                            .unwrap_or_else(|| (observed_max * 1.08).max(min_max_floor));
+                        let stale_mul = if stale { 0.40 } else { 1.0 };
+
+                        for (i, &raw) in bars.iter().enumerate() {
+                            let v = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
+                            let norm = (v / y_scale).clamp(0.0, 1.0);
+                            let bar_h = if v > 1e-4 {
+                                (norm * plot.height).max(0.07)
+                            } else {
+                                0.0
+                            };
+                            if bar_h <= 0.0 {
+                                continue;
+                            }
+                            let is_split = split_at > 0 && i < split_at;
+                            let base_c = if is_split { split_color } else { color };
+                            let alpha = if is_split {
+                                0.92 * stale_mul
+                            } else {
+                                (0.48 + 0.52 * (norm * 1.35).min(1.0)) * stale_mul
+                            };
+                            prims.push(GpuPrimitive::Rect(GpuRectPrimitive {
+                                rect: Rect {
+                                    row: base_y - bar_h,
+                                    col: plot.col + i as f32 * slot_w + gap * 0.5,
+                                    width: (slot_w - gap).max(0.07),
+                                    height: bar_h,
+                                },
+                                color: Color::rgba(base_c.r, base_c.g, base_c.b, alpha),
+                            }));
+                        }
+                    }
+
+                    // Optional secondary vector overlay (e.g. Recall bias spotlight curve).
+                    if node.props.contains_key("overlay-probe") {
+                        let (_, ov_frame) =
+                            read_probe_for_props(&node.props, "overlay-probe", "overlay-occurrence");
+                        if let Some(ov) = ov_frame.as_deref()
+                            && let Some(ov_bars) = ov.bars.as_deref()
+                            && ov_bars.len() >= 2
+                        {
+                            let mut b_min = f32::INFINITY;
+                            let mut b_max = f32::NEG_INFINITY;
+                            for &v in ov_bars.iter() {
+                                if v.is_finite() {
+                                    b_min = b_min.min(v);
+                                    b_max = b_max.max(v);
+                                }
+                            }
+                            let span = b_max - b_min;
+                            if b_min.is_finite() && b_max.is_finite() && span > 0.05 {
+                                let ov_color = resolve_named_color(
+                                    &node.props,
+                                    "overlay-color",
+                                    theme::COMPRESSOR_THRESHOLD(),
+                                );
+                                let ov_alpha = if ov.stale || stale { 0.42 } else { 0.92 };
+                                let ov_stroke =
+                                    Color::rgba(ov_color.r, ov_color.g, ov_color.b, ov_alpha);
+                                let ov_slot_w = plot.width / ov_bars.len() as f32;
+                                let pts: Vec<[f32; 2]> = ov_bars
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, &v)| {
+                                        let norm = if v.is_finite() {
+                                            ((v - b_min) / span).clamp(0.0, 1.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        let x = plot.col + (i as f32 + 0.5) * ov_slot_w;
+                                        let y = base_y - (0.08 + 0.84 * norm) * plot.height;
+                                        [x, y]
+                                    })
+                                    .collect();
+                                // Dashed polyline across bin centers so bars remain crisp underneath.
+                                for pair in pts.windows(2).step_by(2) {
+                                    mesh.push_polyline(
+                                        pair,
+                                        ov_stroke,
+                                        viewport,
+                                        TRACE_HALF_WIDTH_PX,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                mesh.push_into(&mut prims);
+
+                if let Some(lbl) = split_label {
+                    let text = match split_pct_text {
+                        Some(pct) => format!("{lbl} {pct}"),
+                        None => lbl,
+                    };
+                    let fg = if stale {
+                        Color::rgba(dim.r, dim.g, dim.b, 0.78)
+                    } else {
+                        split_color
+                    };
+                    prims.push(GpuPrimitive::ProportionalText(GpuProportionalTextPrimitive {
+                        row: rect.row + 0.08,
+                        col: plot.col,
+                        align_width: plot.width * 0.65,
+                        h_align: 0.0,
+                        text,
+                        font_size: 7.4,
+                        scale: 1.0,
+                        fg,
+                        bg: Color::rgba(0.0, 0.0, 0.0, 0.0),
+                        face: TextFace::Regular,
+                        fade_width: 0.0,
+                    }));
+                }
+                if let Some(lbl) = tail_label {
+                    prims.push(GpuPrimitive::ProportionalText(GpuProportionalTextPrimitive {
+                        row: rect.row + 0.08,
+                        col: plot.col,
+                        align_width: plot.width,
+                        h_align: 1.0,
+                        text: lbl,
+                        font_size: 7.4,
+                        scale: 1.0,
+                        fg: Color::rgba(dim.r, dim.g, dim.b, 0.75),
+                        bg: Color::rgba(0.0, 0.0, 0.0, 0.0),
+                        face: TextFace::Regular,
+                        fade_width: 0.0,
+                    }));
+                }
+            }
         }
 
         prims
@@ -1254,6 +1504,67 @@ mod tests {
             .iter()
             .any(|p| matches!(p, GpuPrimitive::ForegroundMesh(m) if !m.vertices.is_empty()));
         assert!(has_mesh, "scope should emit shaded mesh geometry for trace, fill, and guide");
+        retain_source_probe_instances(&HashSet::new());
+        clear_probe_frames();
+    }
+
+    #[test]
+    fn probe_view_bars_renders_split_bars_percent_and_overlay() {
+        clear_probe_frames();
+        publish_source_probe_instance("track:0", Some("eng9"));
+        publish_probe_frame(
+            probe_frame_key("eng9", "kv_attn", 0),
+            ProbeFrame {
+                revision: 1,
+                seq: 1,
+                stale: false,
+                bars: Some(Arc::new(vec![0.25, 0.15, 0.05, 0.05, 0.10, 0.10, 0.15, 0.15])),
+                ..ProbeFrame::default()
+            },
+        );
+        publish_probe_frame(
+            probe_frame_key("eng9", "kv_bias", 0),
+            ProbeFrame {
+                revision: 1,
+                seq: 1,
+                stale: false,
+                bars: Some(Arc::new(vec![4.0, 4.0, 3.0, 2.0, -1.0, -3.0, -2.0, 0.0])),
+                ..ProbeFrame::default()
+            },
+        );
+
+        let mut source_map = HashMap::new();
+        source_map.insert("kind".to_string(), Rc::new(RefCell::new(Value::Keyword("track".to_string()))));
+        source_map.insert("index".to_string(), Rc::new(RefCell::new(Value::Number(0.0))));
+
+        let mut props = HashMap::new();
+        props.insert("source".to_string(), Value::Map(source_map));
+        props.insert("probe".to_string(), Value::String("kv_attn".to_string()));
+        props.insert("overlay-probe".to_string(), Value::String("kv_bias".to_string()));
+        props.insert("view".to_string(), Value::Keyword("bars".to_string()));
+        props.insert("split-at".to_string(), Value::Number(4.0));
+        props.insert("split-label".to_string(), Value::String("Sinks".to_string()));
+        props.insert("show-split-percent".to_string(), Value::Bool(true));
+        let node = make_layout_node(props, 22.0, 7.0);
+
+        let requests = collect_probe_view_requests(&node);
+        assert_eq!(requests.len(), 2, "bars view should collect primary and overlay probes");
+        assert!(!requests[0].needs_history);
+        assert!(!requests[1].needs_history);
+
+        let prims = PROBE_VIEW_WIDGET.build_primitives("probe-view", &node, test_viewport());
+        let rect_count = prims.iter().filter(|p| matches!(p, GpuPrimitive::Rect(_))).count();
+        // Background + split backdrop + 8 bars = 10 rects.
+        assert_eq!(rect_count, 10, "expected bg + split zone + 8 bars");
+        let has_mesh = prims
+            .iter()
+            .any(|p| matches!(p, GpuPrimitive::ForegroundMesh(m) if !m.vertices.is_empty()));
+        assert!(has_mesh, "bars view should emit divider/baseline and dashed overlay mesh");
+        let has_pct = prims.iter().any(|p| {
+            matches!(p, GpuPrimitive::ProportionalText(t) if t.text == "Sinks 50%")
+        });
+        assert!(has_pct, "expected live split percent text 'Sinks 50%'");
+
         retain_source_probe_instances(&HashSet::new());
         clear_probe_frames();
     }

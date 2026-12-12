@@ -2696,6 +2696,7 @@ fn playback_region(
         } else {
             region.source_offset as f64
         };
+        let line_anchor = region.warp.map(project_bpm, pcm.sample_rate.max(1) as f64).line().map_or(0.0, |(anchor, _)| anchor);
         ComplexWarpConfig {
             sample_bpm,
             pitch_ratio: region.speed() as f32,
@@ -2704,6 +2705,11 @@ fn playback_region(
             mirror_sum,
             config_tag: beats_config_tag(region.source_offset, region.reversed, loop_window, pcm.frames())
                 ^ markers_key(&region.warp.markers),
+            anchor_frame: if region.reversed { mirror_sum - line_anchor } else { line_anchor },
+            preserve: region.warp.preserve,
+            fill: region.warp.fill,
+            decay: region.warp.decay,
+            voice_step: (sample_core::playback_ratio(pcm.sample_rate, host_rate) * region.speed()) as f32,
         }
     });
     let warp_map = region.marker_map(spb, pcm.sample_rate).map(|map| RegionWarpMap {

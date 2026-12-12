@@ -505,7 +505,7 @@ fn the_mixer_divider_stops_before_the_meters_leave_the_strips() {
     let up_h = num(h.eval("(eseq.seq-core-state/effective-meter-section-height)"));
     let room_max = num(h.eval("(eseq.mixer/meter-section-room-max)"));
     assert!((up_h - room_max).abs() < 0.05, "dragging far up stops at room max {room_max}, got {up_h}");
-    assert!(up_h < 16.0 && up_h >= 10.0, "leaves room for clips + badge inside 16-row mixer: {up_h}");
+    assert!(up_h < 16.0 && up_h >= 8.5, "leaves room for two clip rows + chrome inside 16-row mixer: {up_h}");
 }
 
 /// An audio track's slot rows are not the project's scenes: with one scene

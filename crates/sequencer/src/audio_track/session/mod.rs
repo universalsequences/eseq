@@ -19,8 +19,11 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use super::{read_looped_stereo_at, BeatsVoiceSlot, ComplexVoiceMeta, SourcePcm, DECLICK_FRAMES};
-use crate::instruments::beats_warp::{one_pole_coeff, BeatsBlock, BeatsFrame, RATIO_SMOOTH_SECONDS};
+use super::{
+    complex_voice_frame, read_looped_stereo_at, BeatsVoiceSlot, ComplexStart, ComplexVoiceMeta, SourcePcm,
+    COMPLEX_PRIME_STRIDE, DECLICK_FRAMES,
+};
+use crate::instruments::beats_warp::{one_pole_coeff, BeatsBlock, BeatsFrame, BeatsWarp, RATIO_SMOOTH_SECONDS};
 use crate::instruments::complex_warp::{ComplexBlock, ComplexWarp};
 use crate::instruments::warp_map::{WarpMap, WarpMarker};
 use crate::instruments::{sample_core, warp_grid};
@@ -462,10 +465,12 @@ impl SessionStatusCell {
 }
 
 /// Pre-allocated Complex warp engines for the session clip player's active and
-/// outgoing crossfade voices (owned by `ComplexTrackEngines` on `AudioTrackSlot`).
+/// outgoing crossfade voices, and the armed launch's engine priming ahead of
+/// its boundary (owned by `ComplexTrackEngines` on `AudioTrackSlot`).
 pub(super) struct SessionComplexEngines {
     pub voice: ComplexWarp,
     pub fading: ComplexWarp,
+    pub next: ComplexWarp,
 }
 
 impl SessionComplexEngines {
@@ -473,8 +478,20 @@ impl SessionComplexEngines {
         Self {
             voice: ComplexWarp::new(),
             fading: ComplexWarp::new(),
+            next: ComplexWarp::new(),
         }
     }
+}
+
+/// The armed Complex launch `engines.next` is priming for, sliced across
+/// the wait for its boundary so it starts primed (no bridge).
+#[derive(Clone, Copy, Default, PartialEq)]
+struct AheadPrime {
+    /// `(token, boundary beat bits, markers_key)`; `None`: nothing primes.
+    key: Option<(u64, u64, u64)>,
+    /// Too little lead to finish: the voice bridges instead.
+    skipped: bool,
+    countdown: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -516,6 +533,7 @@ pub(super) struct SessionState {
     boundary_beat: f64,
     last_beat: f64,
     last_beats_per_frame: f64,
+    ahead: AheadPrime,
 }
 
 impl SessionState {
@@ -744,54 +762,224 @@ fn voice_frame(
             (out.left, out.right)
         }
         SessionWarp::Complex => {
-            let sample_bpm = map.bpm_at(map_beat, src_rate);
-            let live_bpm = (beats_per_frame * host * 60.0).clamp(1.0, 999.0);
-            let target_ratio = (live_bpm / sample_bpm).clamp(0.05, 16.0) as f32;
+            let ctx = ComplexContext::new(voice, source, &map, map_beat, beats_per_frame, host_rate, speed);
             let src_per_host = src_rate / host;
-            let b_start = if looping { ls } else { 0.0 };
-            let block = ComplexBlock {
-                start: b_start,
+            let beats_block = BeatsBlock {
+                start: ctx.block.start,
                 end: le,
-                src_sample_rate: src_rate as f32,
                 host_sample_rate: host_rate.max(1.0),
                 src_per_host: src_per_host as f32,
-                target_ratio,
-                ratio_coeff: one_pole_coeff(host_rate.max(1.0), RATIO_SMOOTH_SECONDS),
-                pitch_ratio: speed as f32,
+                target_ratio: ctx.block.target_ratio,
+                ratio_coeff: ctx.block.ratio_coeff,
+                fill: launch.fill,
+                decay: launch.decay,
                 region_loop: looping,
             };
-            let source_at = |delta_host: f64| -> f64 {
-                let b = beat + delta_host * beats_per_frame;
-                let elapsed = b - voice.anchor_beat;
-                let mb = if looping {
-                    let (begin, end) = (map.beat_at(ls), map.beat_at(le));
-                    let start = map.beat_at(launch.start_frame.clamp(ls, le - 1.0));
-                    begin + (start - begin + elapsed).rem_euclid(end - begin)
+            let next_boundary = |after: f64| map.next_segment_boundary(after, src_rate, launch.preserve, onsets);
+            let bridge = |warp: &mut BeatsWarp, reset: bool| {
+                if reset {
+                    warp.reset(position, ctx.block.target_ratio, next_boundary);
                 } else {
-                    map.beat_at(launch.start_frame.clamp(0.0, total)) + elapsed
-                };
-                map.frame_at(mb)
-            };
-            let read_complex = |pos: f64| {
-                if !looping && (pos < 0.0 || pos >= le) {
-                    (0.0, 0.0)
-                } else {
-                    read(pos)
+                    warp.refresh_grid(next_boundary);
+                    if (position - warp.timeline).abs() < 0.25 * (le - ls) {
+                        warp.timeline = position;
+                    }
                 }
+                let frame = BeatsFrame { read_step: (src_per_host * speed) as f32, timeline_mul: 1.0, scrub_frames: 0.0 };
+                let out = warp.tick(&beats_block, &frame, &next_boundary, &read);
+                (out.left, out.right)
             };
             let meta = &mut voice.complex;
             let jumped = (beat - meta.last_beat).abs() > 2.5 * beats_per_frame.max(1e-12);
-            if !meta.active || jumped || !complex_engine.is_primed() || meta.config_tag != source.markers_key {
-                complex_engine.reset_mapped(position, &block, &source_at, &read_complex);
-                meta.active = true;
-                meta.config_tag = source.markers_key;
-            }
+            let restart = !meta.active || jumped || meta.config_tag != source.markers_key;
+            meta.active = true;
+            meta.config_tag = source.markers_key;
             meta.last_beat = beat;
-            let out = complex_engine.tick_mapped(&block, position, &source_at, &read_complex);
-            (out.left, out.right)
+            complex_voice_frame(
+                meta,
+                complex_engine,
+                restart,
+                beat,
+                beats_per_frame,
+                position,
+                &ctx.block,
+                &|from_beat, delta_host| ctx.source_at(from_beat, delta_host),
+                &|pos| ctx.read(pos),
+                bridge,
+            )
         }
     };
     Some((left * launch.gain, right * launch.gain))
+}
+
+/// What a Complex voice reads and how its source maps to the timeline,
+/// shared by the playing voice and the armed launch priming ahead.
+struct ComplexContext<'a> {
+    block: ComplexBlock,
+    map: &'a WarpMap<'a>,
+    anchor_beat: f64,
+    beats_per_frame: f64,
+    start_frame: f64,
+    window: (f64, f64),
+    looping: bool,
+    total: f64,
+    samples: &'a [f32],
+    overlay: Option<&'a SessionLiveOverlay>,
+}
+
+impl<'a> ComplexContext<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        voice: &SessionVoice,
+        source: &'a SessionSource,
+        map: &'a WarpMap<'a>,
+        map_beat: f64,
+        beats_per_frame: f64,
+        host_rate: f32,
+        speed: f64,
+    ) -> Self {
+        let launch = &voice.launch;
+        let pcm = &*source.pcm;
+        let total = pcm.frames() as f64;
+        let src_rate = pcm.sample_rate.max(1) as f64;
+        let host = host_rate.max(1.0) as f64;
+        let (ls, le) = window(launch, total);
+        let looping = launch.looping && le - ls >= 1.0;
+        let sample_bpm = map.bpm_at(map_beat, src_rate);
+        let live_bpm = (beats_per_frame * host * 60.0).clamp(1.0, 999.0);
+        let target_ratio = (live_bpm / sample_bpm).clamp(0.05, 16.0) as f32;
+        let block = ComplexBlock {
+            start: if looping { ls } else { 0.0 },
+            end: le,
+            src_sample_rate: src_rate as f32,
+            host_sample_rate: host_rate.max(1.0),
+            src_per_host: (src_rate / host) as f32,
+            target_ratio,
+            ratio_coeff: one_pole_coeff(host_rate.max(1.0), RATIO_SMOOTH_SECONDS),
+            pitch_ratio: speed as f32,
+            region_loop: looping,
+        };
+        Self {
+            block,
+            map,
+            anchor_beat: voice.anchor_beat,
+            beats_per_frame,
+            start_frame: launch.start_frame,
+            window: (ls, le),
+            looping,
+            total,
+            samples: &pcm.samples,
+            overlay: source.live_overlay.as_deref(),
+        }
+    }
+
+    /// The source frame `delta_host` host frames from `from_beat`.
+    fn source_at(&self, from_beat: f64, delta_host: f64) -> f64 {
+        let (ls, le) = self.window;
+        let elapsed = from_beat + delta_host * self.beats_per_frame - self.anchor_beat;
+        let map_beat = if self.looping {
+            let (begin, end) = (self.map.beat_at(ls), self.map.beat_at(le));
+            let start = self.map.beat_at(self.start_frame.clamp(ls, le - 1.0));
+            begin + (start - begin + elapsed).rem_euclid(end - begin)
+        } else {
+            self.map.beat_at(self.start_frame.clamp(0.0, self.total)) + elapsed
+        };
+        self.map.frame_at(map_beat)
+    }
+
+    fn read(&self, pos: f64) -> (f32, f32) {
+        let (ls, le) = self.window;
+        match (self.overlay, self.looping) {
+            (_, false) if pos < 0.0 || pos >= le => (0.0, 0.0),
+            (Some(overlay), true) => read_looped_stereo_with_overlay(self.samples, overlay, pos, ls, le),
+            (Some(overlay), false) => read_stereo_with_overlay(self.samples, overlay, pos),
+            (None, true) => read_looped_stereo_at(self.samples, pos, ls, le, false),
+            (None, false) => sample_core::read_stereo_at(self.samples, pos),
+        }
+    }
+}
+
+/// Hand the engine [`prime_ahead`] finished to the voice `launch` just
+/// fired, so it plays primed from its first frame.
+fn adopt_ahead_prime(
+    state: &mut SessionState,
+    engines: &mut SessionComplexEngines,
+    launch: SessionLaunch,
+    deadline: f64,
+    source: Option<&SessionSource>,
+    beat: f64,
+    beats_per_frame: f64,
+) {
+    let ahead = std::mem::take(&mut state.ahead);
+    let Some(source) = source else {
+        return;
+    };
+    let primed = !ahead.skipped
+        && ahead.key == Some((launch.token, deadline.to_bits(), source.markers_key))
+        && engines.next.is_primed();
+    if primed && state.voice.active && state.voice.launch.token == launch.token {
+        std::mem::swap(&mut engines.voice, &mut engines.next);
+        let meta = &mut state.voice.complex;
+        meta.active = true;
+        meta.config_tag = source.markers_key;
+        meta.last_beat = beat - beats_per_frame;
+        meta.start = ComplexStart::Engine;
+    }
+}
+
+/// Slice the armed Complex `launch`'s prime into `engines.next` while it
+/// waits for `deadline`, so it fires primed instead of bridging. Starts only
+/// with lead enough to finish (a launch on Play's first frame has none).
+#[allow(clippy::too_many_arguments)]
+fn prime_ahead(
+    state: &mut SessionState,
+    engines: &mut SessionComplexEngines,
+    launch: SessionLaunch,
+    deadline: f64,
+    source: &SessionSource,
+    beat: f64,
+    beats_per_frame: f64,
+    host_rate: f32,
+    pitch: f32,
+) {
+    let key = Some((launch.token, deadline.to_bits(), source.markers_key));
+    let fresh = state.ahead.key != key;
+    if fresh {
+        let lead_frames = (deadline - beat) / beats_per_frame.max(1e-12);
+        state.ahead = AheadPrime {
+            key,
+            skipped: lead_frames < f64::from(COMPLEX_PRIME_STRIDE) * 48.0,
+            countdown: 0,
+        };
+    }
+    if state.ahead.skipped {
+        return;
+    }
+    if state.ahead.countdown > 0 {
+        state.ahead.countdown -= 1;
+        return;
+    }
+    state.ahead.countdown = COMPLEX_PRIME_STRIDE - 1;
+    // The voice as `fire` will start it.
+    let anchor_beat = if launch.legato && state.voice.active { state.voice.anchor_beat } else { deadline };
+    let voice = SessionVoice { active: true, launch, anchor_beat, ..SessionVoice::default() };
+    let pcm = &*source.pcm;
+    let (src_rate, total) = (pcm.sample_rate.max(1) as f64, pcm.frames() as f64);
+    let host = host_rate.max(1.0) as f64;
+    let speed = 2f64.powf(f64::from(launch.transpose + pitch) / 12.0);
+    let map = source.map(&launch);
+    let Some((position, map_beat)) =
+        expected_position(&voice, &map, deadline, beats_per_frame, src_rate, host, speed, total)
+    else {
+        state.ahead.skipped = true;
+        return;
+    };
+    let ctx = ComplexContext::new(&voice, source, &map, map_beat, beats_per_frame, host_rate, speed);
+    if fresh {
+        engines.next.begin_prime(position, &ctx.block);
+    }
+    let from_deadline = |delta_host: f64| ctx.source_at(deadline, delta_host);
+    engines.next.prime_step(1, &ctx.block, &from_deadline, &|pos| ctx.read(pos));
 }
 
 /// Mix the track's session voice into a block the arrangement already
@@ -864,6 +1052,11 @@ pub(super) fn render_session(
             if due && (launch.clip == 0 || source(launch.clip).is_some()) {
                 state.armed = None;
                 state.fire(launch, deadline, engines);
+                adopt_ahead_prime(state, engines, launch, deadline, source(launch.clip), beat, beats_per_frame);
+            } else if playing && launch.clip != 0 && launch.warp == SessionWarp::Complex {
+                if let Some(source) = source(launch.clip) {
+                    prime_ahead(state, engines, launch, deadline, source, beat, beats_per_frame, host_rate, pitch);
+                }
             }
         }
         let (mut out_l, mut out_r) = (0.0, 0.0);

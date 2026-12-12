@@ -130,11 +130,11 @@
         select-package-menu-action)
 
 ;; ── The lists' look ──
-;; Every tree of the browser: tight rows, no alternating stripe, and names
+;; Every tree of the browser: tight rows, the theme's zebra stripe, and names
 ;; a step down from the brightest text so a selected row stands out.
 (def browser-row-height 1.25)
 (def browser-row-font 12)
-(def browser-row-alt '(rgba 0 0 0 0))
+(def browser-row-alt :tree-row-alt-bg)
 (def browser-row-fg :widget-label-fg)
 
 ;; ── State ──
@@ -145,7 +145,7 @@
 ;; trees read from disk (packages, saved instruments) list again.
 (def-kind browser-view
   :key ()
-  :state ((tab "samples")
+  :state ((tab "instruments")
           (mode "audition")
           (search "")
           (preset-search "")
@@ -940,15 +940,15 @@
       (set! sample-pick.tags (list)))))
 
 (def next-tab-name ()
-  (if (= browser-view.tab "samples") "packs"
-    (if (= browser-view.tab "packs") "sounds"
-      (if (= browser-view.tab "sounds") "instruments"
-        (if (= browser-view.tab "instruments") "audio-fx"
-          (if (= browser-view.tab "audio-fx") "midi-fx"
-            (if (= browser-view.tab "midi-fx") "presets"
-              (if (= browser-view.tab "presets") "packages"
-                (if (= browser-view.tab "packages") "projects"
-                  "samples")))))))))
+  (if (= browser-view.tab "instruments") "samples"
+    (if (= browser-view.tab "samples") "sounds"
+      (if (= browser-view.tab "sounds") "audio-fx"
+        (if (= browser-view.tab "audio-fx") "midi-fx"
+          (if (= browser-view.tab "midi-fx") "presets"
+            (if (= browser-view.tab "presets") "projects"
+              (if (= browser-view.tab "projects") "packages"
+                (if (= browser-view.tab "packages") "packs"
+                  "instruments")))))))))
 
 (def next-tab ()
   (select-tab (next-tab-name)))
@@ -1824,16 +1824,16 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 
 (def tab-items ()
   (list
+    (dict :name "instruments" :label "Instruments" :icon :piano)
     (dict :name "samples" :label "Samples" :icon :waveform)
-    (dict :name "packs" :label "Packs" :icon :packs)
     ;; Sounds lists the kits too (its filter row).
     (dict :name "sounds" :label "Sounds" :icon :sine)
-    (dict :name "instruments" :label "Instruments" :icon :piano)
     (dict :name "audio-fx" :label "Audio FX" :icon :drop)
     (dict :name "midi-fx" :label "MIDI FX" :icon :note-arrow)
     (dict :name "presets" :label "Presets" :icon :dial)
+    (dict :name "projects" :label "Projects" :icon :folder)
     (dict :name "packages" :label "Packages" :icon :package)
-    (dict :name "projects" :label "Projects" :icon :folder)))
+    (dict :name "packs" :label "Packs" :icon :packs)))
 
 ;; A saved Sound or kit (preset-file) as a tree row; a dragged row carries
 ;; its :path.
@@ -3699,7 +3699,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 ;; in the wide browser: presets are also on the instrument panel and in the
 ;; command menu.
 (def rail-tab-names
-  (list "samples" "packs" "instruments" "sounds" "audio-fx" "projects" "packages"))
+  (list "instruments" "samples" "sounds" "audio-fx" "projects" "packages" "packs"))
 
 (def rail-tabs ()
   (let ((all (tab-items)))

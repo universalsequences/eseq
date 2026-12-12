@@ -343,3 +343,19 @@ fn sample_search_local_library_latency() {
         }
     }
 }
+
+/// Time the Packs tab's tree build against the local sample library.
+#[test]
+#[ignore = "local sample library timing probe; run in release with --no-capture"]
+fn sample_pack_tree_local_library_latency() {
+    let path = std::env::var_os("ESEQ_PROBE_SAMPLE_DB")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| sequencer::app_paths::app_paths().sample_db_path());
+    let db = sequencer::sample_db::SampleDb::open_read_only(&path).unwrap();
+    for _ in 0..5 {
+        let start = Instant::now();
+        let value = build_sample_pack_tree_value(&db, "").unwrap();
+        let Value::List(folders) = &value else { panic!("folders") };
+        eprintln!("pack tree: {} packs in {:?}", folders.len(), start.elapsed());
+    }
+}

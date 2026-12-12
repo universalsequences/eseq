@@ -229,6 +229,10 @@ pub(crate) fn run_offline_bake_isolated(
         app.set_audio_store_dir(dir.clone());
     }
     app.sample_analysis = AnalysisService::synchronous();
+    // Clip layer edit stacks evaluate off-thread in the live app; here they
+    // must land before capture, or the clip plays its raw source (silent
+    // when its loop brace sits past the unedited audio).
+    app.audio_clips.eval_worker.synchronous = true;
     let project_name = project.name.clone();
     app.queue_bounce_project(&project_name, project)?;
     while app.has_pending_project_load() {

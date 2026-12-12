@@ -688,3 +688,70 @@ fn live_overlay_matches_flattened_pcm_across_all_warp_modes() {
         );
     }
 }
+
+/// Play starts a Complex clip without priming its engine in one callback
+/// (eseq-my0n0): a Beats bridge sounds at once while the prime is sliced,
+/// then hands over to the engine.
+#[test]
+fn complex_clip_on_play_bridges_while_its_engine_primes() {
+    let mut rig = Rig::new();
+    rig.source(1, sine_pcm(96_000, 330.0, 0.0));
+    rig.playback.launch = Some(SessionLaunch {
+        warp: SessionWarp::Complex,
+        sample_bpm: 160.0,
+        looping: true,
+        loop_window: (0.0, 96_000.0),
+        ..launch(1, 1)
+    });
+    rig.play(0.0);
+    rig.block();
+    assert!(matches!(rig.state.voice.complex.start, ComplexStart::Priming { .. }));
+    assert!(!rig.engines.voice.is_primed(), "one block must not finish the prime");
+    rig.frames(2_048);
+    let early = &rig.out[256..2_048];
+    assert!(early.iter().any(|v| v.abs() > 0.1), "the bridge sounds while the engine primes");
+    rig.frames(4_096);
+    assert_eq!(rig.state.voice.complex.start, ComplexStart::Engine);
+    assert!(rig.engines.voice.is_primed());
+    assert!(rig.out.iter().all(|v| v.is_finite()));
+}
+
+/// A quantized Complex launch primes during its wait and fires primed: no
+/// bridge, no prime in the boundary's callback.
+#[test]
+fn quantized_complex_launch_fires_primed_without_bridging() {
+    let mut rig = Rig::new();
+    rig.source(1, sine_pcm(96_000, 330.0, 0.0));
+    rig.source(2, sine_pcm(96_000, 660.0, 0.0));
+    let complex = |token, clip| SessionLaunch {
+        warp: SessionWarp::Complex,
+        sample_bpm: 100.0,
+        looping: true,
+        loop_window: (0.0, 96_000.0),
+        quantize: LaunchQuantize::Bar,
+        ..launch(token, clip)
+    };
+    rig.playback.launch = Some(complex(1, 1));
+    rig.play(0.0);
+    rig.run_until_beat(1.0);
+    rig.playback.launch = Some(complex(2, 2));
+    // Up to the frame before the bar the new clip waits, primed ahead.
+    rig.run_until_beat(4.0 - 2.0 * BLOCK as f64 * BPF);
+    assert_eq!(rig.status.read().armed, 2);
+    for _ in 0..4 {
+        rig.block();
+        if rig.state.voice.launch.clip == 2 {
+            break;
+        }
+    }
+    let voice = &rig.state.voice;
+    assert_eq!(voice.launch.clip, 2, "the launch fired on the bar");
+    assert_eq!(voice.complex.start, ComplexStart::Engine, "a primed launch does not bridge");
+    assert!(rig.engines.voice.is_primed());
+    let fire_idx = rig.out.len();
+    rig.frames(20_000);
+    let seg = &rig.out[fire_idx + 2_000..fire_idx + 18_000];
+    let crossings = seg.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+    let hz = crossings as f32 * HOST / seg.len() as f32;
+    assert!((hz - 660.0).abs() < 20.0, "pre-primed clip plays its pitch: {hz:.1} Hz");
+}

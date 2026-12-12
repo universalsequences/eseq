@@ -144,7 +144,7 @@
       :track-tint     '(0.0 0.0 0.0 0.0)
       :variant-tint    '(0.0 0.0 0.0 0.0)
       ;; Main editor
-      :bg             '(0.10 0.10 0.12)     ; #1c1c1e — System dark bg
+      :bg             '(0.1 0.1 0.12 1.0)     ; #1c1c1e — System dark bg
       :text-buffer-bg :transparent
       :fg             '(0.88 0.88 0.89)     ; #e0e0e3
       :fg-muted       '(0.56 0.56 0.58)     ; #8e8e93 — System gray
@@ -357,8 +357,11 @@
       :patcher-back-button-hover-border '(0.00 0.48 0.95)
       :patcher-back-button-text '(0.62 0.63 0.66)
       :patcher-back-button-hover-text '(0.88 0.93 1.00)
-      :sampler-grid                   '(0.181 0.181 0.181 1.0)
+      :sampler-grid                   '(0.182 0.182 0.182 1.0)
       :timeline-ruler-bg              '(0.098 0.098 0.107 1.0)
+      :clip-beat-shade                '(0.65 0.65 0.65 0.035)
+      :clip-loop-bar                  '(0.997 0.584 0.098 1.0)
+      :clip-flag                      '(0.641 0.641 0.703 1.0)
       )))
 
 (mac-osx-theme)

@@ -202,6 +202,7 @@ fn probe_view_name(view: ProbeView) -> &'static str {
         ProbeView::Meter => "meter",
         ProbeView::Scope => "scope",
         ProbeView::Spectrogram => "spectrogram",
+        ProbeView::Bars => "bars",
     }
 }
 
@@ -672,6 +673,7 @@ pub(crate) fn extract_probes_from_dsp_source(source: &str) -> Vec<DGenProbe> {
                             "meter" => ProbeView::Meter,
                             "scope" => ProbeView::Scope,
                             "spectrogram" => ProbeView::Spectrogram,
+                            "bars" => ProbeView::Bars,
                             _ => ProbeView::Number,
                         };
                         idx += 2;
@@ -687,7 +689,9 @@ pub(crate) fn extract_probes_from_dsp_source(source: &str) -> Vec<DGenProbe> {
                 out.push(DGenProbe {
                     id,
                     occurrence,
-                    channel: 0,
+                    channel: Some(0),
+                    cell_id: None,
+                    len: 0,
                     view,
                 });
             }
@@ -710,7 +714,9 @@ mod tests {
         DGenProbe {
             id: id.to_string(),
             occurrence: 0,
-            channel: 0,
+            channel: Some(0),
+            cell_id: None,
+            len: 0,
             view,
         }
     }

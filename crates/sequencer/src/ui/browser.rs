@@ -748,19 +748,12 @@ struct SampleBrowserWork {
 pub(crate) fn build_sample_pack_tree_value(db: &SampleDb, query: &str) -> rusqlite::Result<Value> {
     let query_lower = query.trim().to_lowercase();
     let palette = current_track_palette_rgb();
-    let packs = db.packs()?;
+    let packs = db.pack_browser_rows()?;
     let mut folders = Vec::with_capacity(packs.len());
-    for pack in packs {
-        let origin = format!("{}{}", sequencer::sample_db::PACK_FILTER_PREFIX, pack.name);
-        let rows = db.query_browser_rows_sorted(
-            &[],
-            &[origin.as_str()],
-            None,
-            SAMPLE_BROWSER_MAX_RESULTS,
-            SampleSort::NameAscending,
-        )?;
+    for (name, rows) in packs {
         let mut children = browser_rows_to_flat_nodes(rows, SampleSort::NameAscending);
-        if !query_lower.is_empty() && !pack.name.to_lowercase().contains(&query_lower) {
+        children.truncate(SAMPLE_BROWSER_MAX_RESULTS);
+        if !query_lower.is_empty() && !name.to_lowercase().contains(&query_lower) {
             children.retain(|node| node.label_lower.contains(&query_lower));
             if children.is_empty() {
                 continue;
@@ -771,8 +764,8 @@ pub(crate) fn build_sample_pack_tree_value(db: &SampleDb, query: &str) -> rusqli
         });
         folders.push(map_value([
             ("kind", Value::String("pack".into())),
-            ("label", Value::String(pack.name.clone())),
-            ("folder", Value::String(pack.name)),
+            ("label", Value::String(name.clone())),
+            ("folder", Value::String(name)),
             ("icon", Value::Keyword("folder".into())),
             ("children", child_values),
         ]));

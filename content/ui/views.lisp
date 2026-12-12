@@ -1541,6 +1541,33 @@
   (lambda () eseq.seq-core-state/mixer-project-meter-height)
   (lambda (h) (set! eseq.seq-core-state/mixer-project-meter-height (if (number? h) h nil))))
 
+;; What the *mixer* shows (its right-click menu, eseq.mixer); nil: the
+;; project set nothing, so clips follow the customize knob and devices are off.
+;; Kept as 1 / 0: the views state is printed into the project and read back
+;; as a quoted literal, where true and false come back as plain symbols
+;; (which is how the first files that saved these hold them: still read).
+(def saved-flag (v)
+  (cond ((= v 1) true)
+        ((= v 0) false)
+        ((= (str v) "'true") true)
+        ((= (str v) "'false") false)
+        (else nil)))
+
+(def-saved-state "eseq.mixer.show-clips"
+  (lambda () (let ((v eseq.seq-core-state/mixer-project-show-clips))
+               (cond ((= v nil) nil) (v 1) (else 0))))
+  (lambda (v) (set! eseq.seq-core-state/mixer-project-show-clips (saved-flag v))))
+
+(def-saved-state "eseq.mixer.show-devices"
+  (lambda () (if eseq.seq-core-state/mixer-project-show-devices 1 0))
+  (lambda (v) (set! eseq.seq-core-state/mixer-project-show-devices (= (saved-flag v) true))))
+
+;; The *mixer* strips' device-list height under their clips (eseq.mixer's
+;; draggable line); nil: the customize knob's.
+(def-saved-state "eseq.mixer.devices-height"
+  (lambda () eseq.seq-core-state/mixer-project-devices-height)
+  (lambda (h) (set! eseq.seq-core-state/mixer-project-devices-height (if (number? h) h nil))))
+
 (def gather-extras ()
   (do
     (set! gathered-extras (list))

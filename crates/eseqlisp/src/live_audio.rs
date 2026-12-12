@@ -395,6 +395,7 @@ pub enum ProbeView {
     Scope,
     Spectrogram,
     Meter,
+    Bars,
 }
 
 impl ProbeView {
@@ -404,6 +405,7 @@ impl ProbeView {
             ProbeView::Scope => "scope",
             ProbeView::Spectrogram => "spectrogram",
             ProbeView::Meter => "meter",
+            ProbeView::Bars => "bars",
         }
     }
 
@@ -414,6 +416,7 @@ impl ProbeView {
             "scope" => Some(ProbeView::Scope),
             "spectrogram" => Some(ProbeView::Spectrogram),
             "meter" => Some(ProbeView::Meter),
+            "bars" => Some(ProbeView::Bars),
             _ => None,
         }
     }
@@ -450,6 +453,8 @@ pub struct ProbeFrame {
     /// Approximate seconds per entry in [`Self::history`] (the analyzer's poll
     /// interval). Zero when [`Self::history`] is absent.
     pub history_step_seconds: f32,
+    /// For tensor/vector probes: latest captured element snapshot.
+    pub bars: Option<Arc<Vec<f32>>>,
 }
 
 /// Instance-key fragment for a custom instrument engine's probes.
@@ -701,6 +706,7 @@ mod tests {
             display_range: None,
             history: None,
             history_step_seconds: 0.0,
+            bars: None,
         };
         publish_probe_frame(probe_frame_key("fx5", "cut", 0), frame.clone());
         publish_probe_frame(
@@ -774,7 +780,13 @@ mod tests {
 
     #[test]
     fn probe_view_round_trips_and_rejects_unknown_views() {
-        for view in [ProbeView::Number, ProbeView::Scope, ProbeView::Spectrogram, ProbeView::Meter] {
+        for view in [
+            ProbeView::Number,
+            ProbeView::Scope,
+            ProbeView::Spectrogram,
+            ProbeView::Meter,
+            ProbeView::Bars,
+        ] {
             assert_eq!(ProbeView::parse(view.as_str()), Some(view));
         }
         assert_eq!(ProbeView::parse("spectrum"), None);

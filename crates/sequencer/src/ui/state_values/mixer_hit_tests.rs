@@ -748,9 +748,10 @@ fn mixer_progressive_hiding_internal_separator_and_three_pane_resize() {
     );
 
     // 3b. Continue the same drag UP far enough to collapse *sequencer* and then
-    //     shrink *mixer* down to a tiny clip sliver (~3.8 rows; +0.5 accounts
-    //     for half the 1-row divider gap below *mixer*).
-    let sliver_y = seq_t.rect.row + 4.3;
+    //     shrink *mixer* down to its minimum pure-clips stage (~5.1 rows: 2 full
+    //     clip rows + clip-stop bar + track badge; +0.5 accounts for half the
+    //     1-row divider gap below *mixer*).
+    let sliver_y = seq_t.rect.row + 5.7;
     pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (div_x, sliver_y));
     let tiny_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
     assert!(
@@ -765,24 +766,28 @@ fn mixer_progressive_hiding_internal_separator_and_three_pane_resize() {
         tall_clip.rect.height
     );
     assert!(
-        tiny_mix.rect.height < 4.5,
-        "mixer should shrink to a tiny clip sliver once sequencer is gone: {}",
+        tiny_mix.rect.height <= 6.0,
+        "mixer should shrink to its 2-clip-row minimum once sequencer is gone: {}",
         tiny_mix.rect.height
     );
     let tiny_layout = tiny_mix.frame.widget_layout.as_deref().expect("tiny mixer layout");
-    assert!(find_layout_node_by_stable_key_suffix(tiny_layout, "/track-0-send-1").is_none(), "sends hidden in sliver");
-    assert!(find_layout_node_by_stable_key_suffix(tiny_layout, "/track-pan-0").is_none(), "pan hidden in sliver");
-    assert!(find_layout_node_by_stable_key(tiny_layout, "mixer-v2-track-meter-0").is_none(), "meter hidden in sliver");
+    assert!(find_layout_node_by_stable_key_suffix(tiny_layout, "/track-0-send-1").is_none(), "sends hidden in pure-clips min");
+    assert!(find_layout_node_by_stable_key_suffix(tiny_layout, "/track-pan-0").is_none(), "pan hidden in pure-clips min");
+    assert!(find_layout_node_by_stable_key(tiny_layout, "mixer-v2-track-meter-0").is_none(), "meter hidden in pure-clips min");
     let sliver_clips = find_layout_node_by_stable_key(tiny_layout, "mixer-v2-track-pattern-grid-0")
-        .expect("clips sliver remains visible");
+        .expect("clips area remains visible");
     let sliver_stop = find_layout_node_by_stable_key(tiny_layout, "mixer-v2-track-clip-stop-0")
-        .expect("clip-stop bar remains visible alongside minimal clips");
+        .expect("clip-stop bar remains visible alongside 2 clip rows");
     let sliver_badge = find_layout_node_by_stable_key(tiny_layout, "mixer-v2-strip-label-0")
         .expect("track badge remains visible");
     assert!(
-        sliver_clips.rect.height >= 0.8
+        sliver_clips.rect.height >= 2.25
             && sliver_stop.rect.height >= 0.8
-            && sliver_badge.rect.height >= 0.8
+            && sliver_badge.rect.height >= 0.8,
+        "minimum pure-clips stage keeps 2 full clip rows + clip-stop + badge: clips={:?}, stop={:?}, badge={:?}",
+        sliver_clips.rect,
+        sliver_stop.rect,
+        sliver_badge.rect
     );
 
     // 3c. Continue the same drag all the way to the top edge: *mixer* collapses
@@ -1070,9 +1075,10 @@ fn grouped_mixer_strips_never_overflow_headers_when_shrunk() {
         }
     }
 
-    // Verify early lockstep transition to the no-meters stage when groups exist:
-    // at h=7.4 both grouped and loose strips show meters; at h=6.4 (where grouped
-    // strips previously overflowed) both have switched cleanly to no-meters.
+    // Verify lockstep transition from the smallest meter stage (2 full clip rows
+    // + clip-stop + compact meter + mod ports + output + badge) to pure clips
+    // when groups exist: at h=9.6 both grouped and loose strips show meters; at
+    // h=8.8 both have switched cleanly in lockstep to no-meters (pure clips).
     editor
         .runtime_mut()
         .eval_str(
@@ -1082,7 +1088,7 @@ fn grouped_mixer_strips_never_overflow_headers_when_shrunk() {
         .unwrap();
     editor.refresh_runtime_side_effects();
 
-    set_mixer_height(&mut editor, 7.4);
+    set_mixer_height(&mut editor, 9.6);
     let tall_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 40);
     let tall_layout = tall_frame
         .tiles
@@ -1095,14 +1101,14 @@ fn grouped_mixer_strips_never_overflow_headers_when_shrunk() {
         .unwrap();
     assert!(
         find_layout_node_by_stable_key(tall_layout, "mixer-v2-track-meter-0").is_some(),
-        "grouped track meter visible at h=7.4"
+        "grouped track meter visible at h=9.6"
     );
     assert!(
         find_layout_node_by_stable_key(tall_layout, "mixer-v2-track-meter-2").is_some(),
-        "loose track meter visible at h=7.4"
+        "loose track meter visible at h=9.6"
     );
 
-    set_mixer_height(&mut editor, 6.4);
+    set_mixer_height(&mut editor, 8.8);
     let short_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 40);
     let short_layout = short_frame
         .tiles
@@ -1115,10 +1121,280 @@ fn grouped_mixer_strips_never_overflow_headers_when_shrunk() {
         .unwrap();
     assert!(
         find_layout_node_by_stable_key(short_layout, "mixer-v2-track-meter-0").is_none(),
-        "grouped track meter hides before overflowing at h=6.4"
+        "grouped track meter hides cleanly into pure clips at h=8.8"
     );
     assert!(
         find_layout_node_by_stable_key(short_layout, "mixer-v2-track-meter-2").is_none(),
-        "loose track meter hides in lockstep with grouped tracks at h=6.4"
+        "loose track meter hides in lockstep with grouped tracks at h=8.8"
     );
+}
+
+#[test]
+fn mixer_shrinking_stages_keep_two_clip_rows_shrink_meter_then_pure_clips() {
+    let mut editor = full_grid_editor_for_scroll_tests();
+    editor.set_layout_aspect(2.0);
+    set_full_grid_track_count(&mut editor, 3, 16);
+    editor
+        .runtime_mut()
+        .eval_str(
+            "(do (setopt eseq.seq-core-state/mixer-show-clip-grid true) \
+                 (set! eseq.seq-core-state/mixer-project-meter-height nil))",
+        )
+        .unwrap();
+    editor.refresh_runtime_side_effects();
+
+    let two_clips_min: f32 = match editor
+        .runtime_mut()
+        .eval_str("(eseq.mixer/two-clip-rows-height)")
+        .unwrap()
+        .unwrap()
+    {
+        Value::Number(n) => n as f32,
+        other => panic!("expected number, got {other:?}"),
+    };
+
+    let layout_at = |editor: &mut Editor, h: f32| -> eseqlisp::layout::LayoutNode {
+        editor
+            .runtime_mut()
+            .eval_str(&format!(
+                "(set-layout (list :rows :gap 0 \
+                   0.5 (list :buf \"*mixer*\" :hide-status true :borderless true :min-height {h:.2} :max-height {h:.2}) \
+                   0.5 (list :buf \"*fx*\" :hide-status true :borderless true)))"
+            ))
+            .unwrap();
+        editor.refresh_runtime_side_effects();
+        let frame = eseqlisp::frame::build_tiled_render_frame_borderless(editor, 160, 40);
+        frame
+            .tiles
+            .iter()
+            .find(|t| t.frame.buffer_name == "*mixer*")
+            .expect("mixer tile")
+            .frame
+            .widget_layout
+            .as_deref()
+            .cloned()
+            .expect("mixer layout")
+    };
+
+    // 1. Tall (16.0): sends, pan, full buttons, meter, mod ports, output, >= 2 clip rows.
+    let tall = layout_at(&mut editor, 16.0);
+    assert!(find_layout_node_by_stable_key_suffix(&tall, "/track-0-send-1").is_some());
+    assert!(find_layout_node_by_stable_key_suffix(&tall, "/track-pan-0").is_some());
+    assert!(find_layout_node_by_stable_key(&tall, "mixer-v2-strip-buttons-0").is_some());
+    let tall_clips = find_layout_node_by_stable_key(&tall, "mixer-v2-track-pattern-grid-0").unwrap();
+    assert!(tall_clips.rect.height >= two_clips_min - 0.02);
+
+    // 2. Medium (11.2): sends and pan are hidden while meter shrinks, yet 2 full
+    //    clip rows + clip-stop + output + mod ports remain visible.
+    let med = layout_at(&mut editor, 11.2);
+    assert!(find_layout_node_by_stable_key_suffix(&med, "/track-0-send-1").is_none(), "sends hidden at 11.2");
+    assert!(find_layout_node_by_stable_key_suffix(&med, "/track-pan-0").is_none(), "pan hidden early at 11.2");
+    assert!(find_layout_node_by_stable_key(&med, "mixer-v2-strip-buttons-0").is_some(), "full M/S/R still fits at 11.2");
+    assert!(find_layout_node_by_stable_key(&med, "mixer-v2-track-meter-0").is_some(), "meter visible at 11.2");
+    assert!(find_layout_node_by_stable_key_suffix(&med, "/track-output-0").is_some(), "output stays visible at 11.2");
+    assert!(find_layout_node_by_stable_key_suffix(&med, "/mod-ports-0").is_some(), "mod ports stay visible at 11.2");
+    let med_clips = find_layout_node_by_stable_key(&med, "mixer-v2-track-pattern-grid-0").unwrap();
+    assert!(
+        med_clips.rect.height >= two_clips_min - 0.02,
+        "2 full clip rows kept while meter shrinks: {} < {}",
+        med_clips.rect.height,
+        two_clips_min
+    );
+
+    // 3. Smallest meter configuration (9.3): compact M/S/R + tiny meter + output +
+    //    mod ports + 2 full clip rows + clip-stop + badge.
+    let compact_meter = layout_at(&mut editor, 9.3);
+    assert!(find_layout_node_by_stable_key_suffix(&compact_meter, "/track-pan-0").is_none());
+    assert!(find_layout_node_by_stable_key(&compact_meter, "mixer-v2-strip-buttons-compact-0").is_some(), "compact M/S/R at 9.3");
+    assert!(find_layout_node_by_stable_key(&compact_meter, "mixer-v2-track-meter-0").is_some(), "tiny meter visible at 9.3");
+    assert!(find_layout_node_by_stable_key_suffix(&compact_meter, "/track-output-0").is_some(), "output visible at smallest meter stage");
+    assert!(find_layout_node_by_stable_key_suffix(&compact_meter, "/mod-ports-0").is_some(), "mod ports visible at smallest meter stage");
+    let compact_clips = find_layout_node_by_stable_key(&compact_meter, "mixer-v2-track-pattern-grid-0").unwrap();
+    assert!(
+        compact_clips.rect.height >= two_clips_min - 0.02,
+        "2 full clip rows kept at smallest meter stage: {} < {}",
+        compact_clips.rect.height,
+        two_clips_min
+    );
+    assert!(find_layout_node_by_stable_key(&compact_meter, "mixer-v2-track-clip-stop-0").is_some());
+
+    // 4. Just below smallest meter stage (8.9): meters, mod ports, and output
+    //    disappear -> pure clips mode showing significantly MORE clips!
+    let pure_clips_tall = layout_at(&mut editor, 8.9);
+    assert!(find_layout_node_by_stable_key(&pure_clips_tall, "mixer-v2-track-meter-0").is_none(), "meter hides below smallest meter stage");
+    assert!(find_layout_node_by_stable_key_suffix(&pure_clips_tall, "/mod-ports-0").is_none(), "mod ports hide in pure-clips mode");
+    assert!(find_layout_node_by_stable_key_suffix(&pure_clips_tall, "/track-output-0").is_none(), "output hides in pure-clips mode");
+    let expanded_clips = find_layout_node_by_stable_key(&pure_clips_tall, "mixer-v2-track-pattern-grid-0").unwrap();
+    assert!(
+        expanded_clips.rect.height > compact_clips.rect.height + 3.0,
+        "hiding meters expands clips area: compact={}, pure_clips={}",
+        compact_clips.rect.height,
+        expanded_clips.rect.height
+    );
+    assert!(find_layout_node_by_stable_key(&pure_clips_tall, "mixer-v2-track-clip-stop-0").is_some());
+
+    // 5. Minimum pure-clips stage (4.8): 2 full clip rows + clip-stop + track badge.
+    let pure_clips_min = layout_at(&mut editor, 4.8);
+    assert!(find_layout_node_by_stable_key(&pure_clips_min, "mixer-v2-track-meter-0").is_none());
+    let min_clips = find_layout_node_by_stable_key(&pure_clips_min, "mixer-v2-track-pattern-grid-0").unwrap();
+    let min_stop = find_layout_node_by_stable_key(&pure_clips_min, "mixer-v2-track-clip-stop-0").unwrap();
+    let min_label = find_layout_node_by_stable_key(&pure_clips_min, "mixer-v2-strip-label-0").unwrap();
+    assert!(
+        min_clips.rect.height >= two_clips_min - 0.02,
+        "2 full clip rows remain visible at mixer-min-height: {} < {}",
+        min_clips.rect.height,
+        two_clips_min
+    );
+    assert_finite_nonzero_rect(min_stop, "min pure-clips stop row");
+    assert_finite_nonzero_rect(min_label, "min pure-clips label");
+    assert!(min_stop.rect.row + min_stop.rect.height <= min_label.rect.row + 0.05);
+}
+
+/// The *mixer*'s Clips / Devices flags survive a save and reopen. The views
+/// state is printed into the project and read back quoted, where `true`
+/// would come back a symbol: the flags are kept as 1 / 0, and the symbol
+/// form the first files saved still reads.
+#[test]
+fn mixer_show_flags_survive_a_project_round_trip() {
+    let mut editor = full_grid_editor_for_scroll_tests();
+    let rt = editor.runtime_mut();
+    let read = |rt: &mut eseqlisp::runtime::Runtime, src: &str| {
+        rt.eval_str(src).unwrap().map(|v| eseqlisp::vm::format_lisp_value(&v)).unwrap_or_default()
+    };
+    rt.eval_str(
+        "(do (set! eseq.seq-core-state/mixer-project-show-devices true) \
+             (set! eseq.seq-core-state/mixer-project-show-clips false))",
+    )
+    .unwrap();
+    let state = rt.eval_str("(eseq.views/saved-state)").unwrap().unwrap();
+    let printed = eseqlisp::vm::format_lisp_value(&state);
+    rt.eval_str(
+        "(do (set! eseq.seq-core-state/mixer-project-show-devices false) \
+             (set! eseq.seq-core-state/mixer-project-show-clips nil))",
+    )
+    .unwrap();
+    rt.eval_str(&format!("(eseq.views/restore-state '{printed})")).unwrap();
+    assert_eq!(read(rt, "eseq.seq-core-state/mixer-project-show-devices"), "true");
+    assert_eq!(read(rt, "eseq.seq-core-state/mixer-project-show-clips"), "false");
+
+    let legacy = printed.replace("\"eseq.mixer.show-devices\" 1", "\"eseq.mixer.show-devices\" true");
+    assert_ne!(legacy, printed, "the state carries the devices flag");
+    rt.eval_str("(set! eseq.seq-core-state/mixer-project-show-devices false)").unwrap();
+    rt.eval_str(&format!("(eseq.views/restore-state '{legacy})")).unwrap();
+    assert_eq!(read(rt, "eseq.seq-core-state/mixer-project-show-devices"), "true");
+}
+
+/// At no *mixer* height do a track strip's mute/solo/arm buttons run off
+/// its meter section onto its badge: with pan shown the column needs
+/// pan-min-meter-h, with devices shown or not, at any committed meter height.
+#[test]
+fn strip_buttons_never_overlap_the_badge_at_any_mixer_height() {
+    let mut editor = full_grid_editor_for_scroll_tests();
+    editor.set_layout_aspect(2.0);
+    set_full_grid_track_count(&mut editor, 4, 16);
+    let mut group = rack_group_fixture(false);
+    group.rack = None;
+    group.members = vec![0, 1];
+    apply_group_bindings(&mut editor, group);
+    for devices in [false, true] {
+        for meter in ["nil", "6.2", "eseq.mixer/meter-section-min"] {
+            editor
+                .runtime_mut()
+                .eval_str(&format!(
+                    "(do (setopt eseq.seq-core-state/mixer-show-clip-grid true) \
+                         (set! eseq.seq-core-state/mixer-project-show-devices {devices}) \
+                         (set! eseq.seq-core-state/mixer-project-meter-height {meter}))"
+                ))
+                .unwrap();
+            editor.refresh_runtime_side_effects();
+            for step in 0..100 {
+                let h = 20.0 - step as f32 * 0.125;
+                editor
+                    .runtime_mut()
+                    .eval_str(&format!(
+                        "(set-layout (list :rows :gap 0 \
+                           0.5 (list :buf \"*mixer*\" :hide-status true :borderless true :min-height {h:.3} :max-height {h:.3}) \
+                           0.5 (list :buf \"*fx*\" :hide-status true :borderless true)))"
+                    ))
+                    .unwrap();
+                editor.refresh_runtime_side_effects();
+                let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 40);
+                let mix = frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mixer tile");
+                let layout = mix.frame.widget_layout.as_deref().expect("mixer layout");
+                for i in [0usize, 3] {
+                    let buttons = find_layout_node_by_stable_key(layout, &format!("mixer-v2-strip-buttons-{i}"));
+                    let label = find_layout_node_by_stable_key(layout, &format!("mixer-v2-strip-label-{i}"));
+                    if let (Some(b), Some(l)) = (buttons, label) {
+                        assert!(
+                            b.rect.row + b.rect.height <= l.rect.row + 0.01,
+                            "track {i} buttons {:?} overlap its badge at row {} (h={h}, devices={devices}, meter={meter})",
+                            b.rect,
+                            l.rect.row
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A group header, its member tracks, loose tracks and buses put their meters
+/// and separators on the same rows, whether clips and devices show or not,
+/// at more than one cell aspect (the frames' paddings scale with it).
+#[test]
+fn group_member_loose_and_bus_meters_share_their_rows() {
+    for aspect in [2.0f32, 2.4] {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        editor.set_layout_aspect(aspect);
+        set_full_grid_track_count(&mut editor, 4, 16);
+        let mut group = rack_group_fixture(false);
+        group.rack = None;
+        group.members = vec![0, 1];
+        apply_group_bindings(&mut editor, group);
+        for (clips, devices) in [(true, false), (true, true), (false, true), (false, false)] {
+            editor
+                .runtime_mut()
+                .eval_str(&format!(
+                    "(do (setopt eseq.seq-core-state/mixer-show-clip-grid true) \
+                         (set! eseq.seq-core-state/mixer-project-show-clips {clips}) \
+                         (set! eseq.seq-core-state/mixer-project-show-devices {devices}) \
+                         (set! eseq.seq-core-state/mixer-project-meter-height 6.2) \
+                         (set-layout (list :rows :gap 0 \
+                           0.6 (list :buf \"*mixer*\" :hide-status true :borderless true) \
+                           0.4 (list :buf \"*fx*\" :hide-status true :borderless true))))"
+                ))
+                .unwrap();
+            editor.refresh_runtime_side_effects();
+            let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
+            let mix = frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mixer tile");
+            let layout = mix.frame.widget_layout.as_deref().expect("mixer layout");
+            fn find_suffix<'a>(n: &'a eseqlisp::layout::LayoutNode, prefix: &str) -> Option<&'a eseqlisp::layout::LayoutNode> {
+                if n.stable_key.as_deref().is_some_and(|k| k.starts_with(prefix)) {
+                    return Some(n);
+                }
+                n.children.iter().find_map(|c| find_suffix(c, prefix))
+            }
+            let mut meters: Vec<(String, f32, f32)> = Vec::new();
+            for key in [
+                "mixer-v2-group-meter-section-",
+                "mixer-v2-meter-section-0",
+                "mixer-v2-meter-section-1",
+                "mixer-v2-meter-section-2",
+                "mixer-v2-meter-section-3",
+                "mixer-v2-bus-meter-section-0",
+                "mixer-v2-bus-meter-section-1",
+            ] {
+                let n = find_suffix(layout, key).unwrap_or_else(|| panic!("{key} drawn"));
+                meters.push((key.to_string(), n.rect.row, n.rect.row + n.rect.height));
+            }
+            let (_, top, bottom) = meters[0].clone();
+            for (key, t, b) in &meters {
+                assert!(
+                    (t - top).abs() < 0.005 && (b - bottom).abs() < 0.005,
+                    "{key} spans {t}..{b}, the group header's meter {top}..{bottom} \
+                     (aspect {aspect}, clips {clips}, devices {devices})"
+                );
+            }
+        }
+    }
 }

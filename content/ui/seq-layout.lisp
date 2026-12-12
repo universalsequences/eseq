@@ -655,7 +655,7 @@
 (def buffer-tile-spec (buffer)
   (let ((fx-h eseq.seq-step-tabs/lower-fx-layout-height))
     (if (= buffer "*mixer*")
-      (panel-tile-spec buffer nil nil eseq.seq-core-state/mixer-min-height nil)
+      (panel-tile-spec buffer nil nil (eseq.seq-core-state/effective-mixer-min-height) nil)
       (if (= buffer "*fx*")
         (panel-tile-spec buffer nil nil fx-h fx-h)
         (if (= buffer "*piano-roll*")
@@ -780,13 +780,13 @@
 ;; to `mixer-min-height`.
 (def default-mixer-share ()
   (if eseq.seq-core-state/lower-panel-visible
-    (if eseq.seq-core-state/mixer-show-clip-grid 0.62 0.50)
-    (if eseq.seq-core-state/mixer-show-clip-grid 0.45 0.35)))
+    (if (eseq.seq-core-state/mixer-clips-shown?) 0.66 0.50)
+    (if (eseq.seq-core-state/mixer-clips-shown?) 0.45 0.35)))
 
 (def main-and-mixer-layout-spec ()
   (let ((show-main (main-panel-visible?))
         (show-mixer eseq.seq-core-state/mixer-panel-visible)
-        (min-h eseq.seq-core-state/mixer-min-height)
+        (min-h (eseq.seq-core-state/effective-mixer-min-height))
         (mixer-share (default-mixer-share)))
     (if (and show-main show-mixer)
       (list :rows :gap tile-gap :remember "sequencer-mixer-split"

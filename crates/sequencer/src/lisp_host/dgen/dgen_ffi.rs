@@ -307,9 +307,17 @@ pub(in crate::lisp_host) unsafe extern "C" fn dgenlisp_wrapper_process(
             &context,
             dgen_host_services_v1(),
         );
+        let memory_len = (*s.add(1)).max(0.0) as usize;
         // A negative `state[0]` is a probe code (see `probe_capture`); an
         // effect without probes skips capture on this plain state read.
-        super::probe_capture::record_dgen_effect_probes(*s, process_fn as usize, out, nframes);
+        super::probe_capture::record_dgen_effect_probes(
+            *s,
+            process_fn as usize,
+            out,
+            nframes,
+            memory as *const f32,
+            memory_len,
+        );
         if counts_quiet {
             // Only a silent-input block can extend the run, so only then is
             // the output peak worth reading.

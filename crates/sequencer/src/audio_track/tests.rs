@@ -726,6 +726,11 @@ fn complex_warp_preserves_pitch_across_tempo_stretch_and_transpose() {
         bounds: (0.0, len as f64),
         mirror_sum: (len - 1) as f64,
         config_tag: 1,
+        anchor_frame: 0.0,
+        preserve: crate::instruments::warp_grid::PRESERVE_TRANSIENTS,
+        fill: crate::instruments::beats_warp::FILL_LOOP,
+        decay: 0.0,
+        voice_step: 1.0,
     });
     let playback = AudioTrackPlayback { regions: vec![r], ..Default::default() };
     let mut p = player();
@@ -746,6 +751,11 @@ fn complex_warp_preserves_pitch_across_tempo_stretch_and_transpose() {
         bounds: (0.0, len as f64),
         mirror_sum: (len - 1) as f64,
         config_tag: 2,
+        anchor_frame: 0.0,
+        preserve: crate::instruments::warp_grid::PRESERVE_TRANSIENTS,
+        fill: crate::instruments::beats_warp::FILL_LOOP,
+        decay: 0.0,
+        voice_step: 1.0,
     });
     let playback2 = AudioTrackPlayback { regions: vec![r2], ..Default::default() };
     let mut p2 = player();

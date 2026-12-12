@@ -99,7 +99,7 @@ impl DGenManifest {
             .iter()
             .map(|output| output.channel)
             .chain(self.amp_output_channel)
-            .chain(self.probes.iter().map(|probe| probe.channel))
+            .chain(self.probes.iter().filter_map(|probe| probe.channel))
             .filter(|&channel| channel < output_count)
             .collect();
         channels.sort_unstable();
@@ -308,7 +308,12 @@ pub struct DGenModOutput {
 pub struct DGenProbe {
     pub id: String,
     pub occurrence: u32,
-    pub channel: usize,
+    /// Output channel for scalar probes; `None` for tensor probes stored in memory.
+    pub channel: Option<usize>,
+    /// Physical memory cell offset for tensor probes; `None` for scalar probes.
+    pub cell_id: Option<usize>,
+    /// Element count for tensor probes (0 for scalar probes).
+    pub len: usize,
     pub view: ProbeView,
 }
 
@@ -554,14 +559,34 @@ pub fn parse_manifest_with_base(json: &str, base_dir: &Path) -> Result<DGenManif
         .map(|arr| {
             arr.iter()
                 .filter_map(|probe| {
+                    let channel = probe["channel"].as_u64().map(|channel| channel as usize);
+                    let cell_id = probe["cellId"].as_u64().map(|cell| cell as usize);
+                    let len = probe["shape"]
+                        .as_array()
+                        .map(|dims| {
+                            dims.iter()
+                                .filter_map(|d| d.as_u64())
+                                .fold(1usize, |acc, d| acc.saturating_mul(d as usize))
+                        })
+                        .unwrap_or(0);
+                    if channel.is_none() && !(cell_id.is_some() && len > 0) {
+                        return None;
+                    }
+                    let default_view = if cell_id.is_some() {
+                        ProbeView::Bars
+                    } else {
+                        ProbeView::Number
+                    };
                     Some(DGenProbe {
                         id: probe["id"].as_str().unwrap_or("").to_string(),
                         occurrence: probe["occurrence"].as_u64().unwrap_or(0) as u32,
-                        channel: probe["channel"].as_u64()? as usize,
+                        channel,
+                        cell_id,
+                        len,
                         view: probe["view"]
                             .as_str()
                             .and_then(ProbeView::parse)
-                            .unwrap_or_default(),
+                            .unwrap_or(default_view),
                     })
                 })
                 .collect()
@@ -615,7 +640,7 @@ pub fn parse_manifest_with_base(json: &str, base_dir: &Path) -> Result<DGenManif
                 .unwrap_or(0)
         })
         .unwrap_or(0)
-        .max(probes.iter().map(|probe| probe.channel + 1).max().unwrap_or(0))
+        .max(probes.iter().filter_map(|probe| probe.channel.map(|ch| ch + 1)).max().unwrap_or(0))
         .max(1);
 
     let tensor_init_data = v["tensorInitData"]

@@ -3263,8 +3263,8 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
         assert_eq!(
             manifest.probes,
             vec![
-                crate::lisp_host::DGenProbe { id: "cut".into(), occurrence: 0, channel: 1, view: crate::lisp_host::ProbeView::Scope },
-                crate::lisp_host::DGenProbe { id: "env".into(), occurrence: 0, channel: 2, view: crate::lisp_host::ProbeView::Number },
+                crate::lisp_host::DGenProbe { id: "cut".into(), occurrence: 0, channel: Some(1), cell_id: None, len: 0, view: crate::lisp_host::ProbeView::Scope },
+                crate::lisp_host::DGenProbe { id: "env".into(), occurrence: 0, channel: Some(2), cell_id: None, len: 0, view: crate::lisp_host::ProbeView::Number },
             ]
         );
         // A mono effect with a probe tap stays mono to its chain neighbours.

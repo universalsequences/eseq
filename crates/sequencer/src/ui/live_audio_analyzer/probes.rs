@@ -400,13 +400,14 @@ impl ProbeTrack {
         scope: Option<&[(f32, f32)]>,
         now: Instant,
     ) -> Option<ProbeFrame> {
-        self.observe_with_history(reading, scope, false, 0.0, now)
+        self.observe_with_history(reading, scope, None, false, 0.0, now)
     }
 
     pub(crate) fn observe_with_history(
         &mut self,
         reading: ProbeReading,
         scope: Option<&[(f32, f32)]>,
+        bars: Option<&[f32]>,
         record_history: bool,
         history_step_seconds: f32,
         now: Instant,
@@ -461,6 +462,21 @@ impl ProbeTrack {
             0.0
         };
 
+        let previous_bars = self.published.as_ref().and_then(|frame| frame.bars.as_ref());
+        let bars = match (bars, previous_bars) {
+            (Some(next), Some(previous))
+                if previous.len() == next.len()
+                    && previous
+                        .iter()
+                        .zip(next.iter())
+                        .all(|(&a, &b)| !value_moved(a, b)) =>
+            {
+                Some(previous.clone())
+            }
+            (Some(next), _) => Some(Arc::new(next.to_vec())),
+            (None, previous) => previous.cloned(),
+        };
+
         let previous_range = self.published.as_ref().and_then(|frame| frame.display_range);
         let display_range = match (previous_range, self.scope_target) {
             (Some(previous), Some(target)) => Some(relax_scope_range(previous, target)),
@@ -485,6 +501,11 @@ impl ProbeTrack {
                         (None, None) => false,
                         _ => true,
                     }
+                    || match (&previous.bars, &bars) {
+                        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                        (None, None) => false,
+                        _ => true,
+                    }
             }
         };
         if !moved {
@@ -501,6 +522,7 @@ impl ProbeTrack {
             display_range,
             history,
             history_step_seconds,
+            bars,
         };
         self.published = Some(frame.clone());
         Some(frame)
@@ -526,6 +548,7 @@ pub(crate) struct ProbePublisher {
     bound: bool,
     scope_scratch: Vec<(f32, f32)>,
     spectrum_scratch: Vec<f32>,
+    bars_scratch: Vec<f32>,
     /// Engine sample rate, for the spectrogram's frequency axis.
     sample_rate: f32,
 }
@@ -538,6 +561,7 @@ impl ProbePublisher {
             bound: false,
             scope_scratch: Vec::new(),
             spectrum_scratch: Vec::new(),
+            bars_scratch: Vec::new(),
             sample_rate: 48_000.0,
         }
     }
@@ -675,6 +699,7 @@ impl ProbePublisher {
         lisp_host::reclaim_retired_probe_sets();
         let scratch = &mut self.scope_scratch;
         let spectrum_scratch = &mut self.spectrum_scratch;
+        let bars_scratch = &mut self.bars_scratch;
         let history_step = LIVE_AUDIO_ANALYZER_POLL_INTERVAL.as_secs_f32();
         for (&instance, entry) in &mut self.instances {
             for (index, (probe, track)) in entry.set.probes().zip(&mut entry.tracks).enumerate() {
@@ -694,11 +719,15 @@ impl ProbePublisher {
                 let scope = (scope_changed
                     && entry.set.read_scope(index, PROBE_SCOPE_PUBLISH_PAIRS, scratch))
                 .then_some(scratch.as_slice());
+                let bars = (probe.cell_id.is_some()
+                    && advanced
+                    && entry.set.read_bars(index, bars_scratch))
+                .then_some(bars_scratch.as_slice());
                 // Empty for most instances: no key to build for them.
                 let record_history = !history_targets.is_empty()
                     && history_targets.contains(&(instance, probe.id.clone(), probe.occurrence));
                 if let Some(frame) =
-                    track.observe_with_history(reading, scope, record_history, history_step, now)
+                    track.observe_with_history(reading, scope, bars, record_history, history_step, now)
                 {
                     live_audio::publish_probe_frame(track.frame_key.clone(), frame);
                     changed = true;

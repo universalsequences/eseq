@@ -20,6 +20,7 @@ use std::rc::Rc;
 
 use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
 
+use super::live_audio::{optional_source_from_props, prop_keyword};
 use super::stroke::ShadedMesh;
 use super::{
     get_f32_prop, resolve_named_color, styled_cell, CellBuffer, EventOutput, GpuPrimitive,
@@ -27,6 +28,7 @@ use super::{
 };
 use crate::backend::Color;
 use crate::layout::{f64_to_f32, get_prop_num, Constraints, LayoutNode, MeasureCtx, Rect, Size};
+use crate::live_audio::source_probe_frame;
 use crate::theme;
 use crate::vm::Value;
 
@@ -94,6 +96,28 @@ pub fn curve_value(points: &[CurvePoint], x: f32) -> f32 {
         }
     }
     last.y
+}
+
+fn resolve_phase(props: &HashMap<String, Value>) -> f32 {
+    if let (Some(source), Some(probe_id)) = (
+        optional_source_from_props(props),
+        prop_keyword(props, "phase-probe").filter(|s| !s.is_empty()),
+    ) {
+        let occurrence = props
+            .get("phase-occurrence")
+            .and_then(value_num)
+            .filter(|v| *v >= 0.0)
+            .map(|v| v.round() as u32)
+            .unwrap_or(0);
+        if let Some(frame) = source_probe_frame(&source.key_fragment(), &probe_id, occurrence)
+            && !frame.stale
+            && frame.last.is_finite()
+        {
+            return frame.last;
+        }
+        return -1.0;
+    }
+    get_f32_prop(props, "phase", -1.0)
 }
 
 fn value_num(value: &Value) -> Option<f32> {
@@ -360,7 +384,9 @@ of it follows as :move), :remove (point :index removed by double-click or alt-cl
 :bend (segment leaving point :index bent by shift-drag) or :commit on release. Drag a \
 point to move it between its neighbours. :max-points caps the count (default 16); at \
 least two points always remain. :phase (bindable, 0..1) draws a playhead with a dot on \
-the curve; a negative value hides it. Colours: :curve-color, :fill-color, :grid-color, \
+the curve; a negative value hides it. Alternatively, :source + :phase-probe (optional \
+:phase-occurrence, default 0) reads a live DGen `(probe ...)` scalar directly from the \
+device's display voice without re-running Lisp. Colours: :curve-color, :fill-color, :grid-color, \
 :handle-color, :background-color. Example: (curve-editor :width 14 :height 6 \
 :points (list (list 0 0 0) (list 0.2 1 0) (list 1 0 0)) :phase #'d.modulator-phase \
 :on-change (lambda (ev) (save-points (get ev :points))))"
@@ -379,6 +405,9 @@ the curve; a negative value hides it. Colours: :curve-color, :fill-color, :grid-
             "points",
             "max-points",
             "phase",
+            "source",
+            "phase-probe",
+            "phase-occurrence",
             "width",
             "height",
             "curve-color",
@@ -628,7 +657,7 @@ the curve; a negative value hides it. Colours: :curve-color, :fill-color, :grid-
             mesh.push_polyline(&line, curve_color, viewport, CURVE_HALF_WIDTH);
         }
 
-        let phase = get_f32_prop(&node.props, "phase", -1.0);
+        let phase = resolve_phase(&node.props);
         if (0.0..=1.0).contains(&phase) && !points.is_empty() {
             let x = plot.col + plot.width * phase;
             primitives.push(GpuPrimitive::Rect(GpuRectPrimitive {
@@ -882,5 +911,85 @@ mod tests {
         assert_eq!(rects(&with), rects(&without) + 1, "the playhead adds one line");
         node.props.insert("phase".to_string(), Value::Number(-1.0));
         assert_eq!(rects(&CURVE_EDITOR_WIDGET.build_primitives("curve-editor", &node, viewport)), rects(&without));
+    }
+
+    #[test]
+    fn phase_probe_reads_live_display_voice_and_hides_when_stale() {
+        use std::collections::HashSet;
+        use crate::live_audio::{
+            ProbeFrame, clear_probe_frames, probe_frame_key, publish_probe_frame,
+            publish_source_probe_instance, retain_source_probe_instances,
+        };
+        use super::super::probe_view::collect_probe_view_requests;
+
+        let mut node = node(108, &RAMP);
+        let source_map = Value::Map(HashMap::from([
+            ("kind".to_string(), Rc::new(RefCell::new(Value::Keyword("track".to_string())))),
+            ("index".to_string(), Rc::new(RefCell::new(Value::Number(3.0)))),
+        ]));
+        node.props.insert("source".to_string(), source_map);
+        node.props.insert("phase-probe".to_string(), Value::String("grain_phase".to_string()));
+
+        let reqs = collect_probe_view_requests(&node);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].source_key, "track:3");
+        assert_eq!(reqs[0].probe_id, "grain_phase");
+        assert!(!reqs[0].needs_history);
+
+        let viewport = WidgetViewport {
+            cell_w: CELL_W,
+            cell_h: CELL_H,
+            vp_w: 800.0,
+            vp_h: 600.0,
+            time_seconds: 0.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            overlay_viewport_bottom: 30.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            inherited_hover: false,
+        };
+        let rects = |prims: &[GpuPrimitive]| prims.iter().filter(|p| matches!(p, GpuPrimitive::Rect(_))).count();
+
+        clear_probe_frames();
+        retain_source_probe_instances(&HashSet::new());
+        let idle = CURVE_EDITOR_WIDGET.build_primitives("curve-editor", &node, viewport);
+
+        publish_source_probe_instance("track:3", Some("eng7"));
+        let key = probe_frame_key("eng7", "grain_phase", 0);
+        publish_probe_frame(&key, ProbeFrame {
+            revision: 1,
+            last: 0.42,
+            min: 0.42,
+            max: 0.42,
+            seq: 1,
+            stale: false,
+            scope: None,
+            display_range: None,
+            history: None,
+            history_step_seconds: 0.0,
+            bars: None,
+        });
+        let active = CURVE_EDITOR_WIDGET.build_primitives("curve-editor", &node, viewport);
+        assert_eq!(rects(&active), rects(&idle) + 1, "active live probe draws playhead");
+
+        publish_probe_frame(&key, ProbeFrame {
+            revision: 2,
+            last: 0.42,
+            min: 0.42,
+            max: 0.42,
+            seq: 1,
+            stale: true,
+            scope: None,
+            display_range: None,
+            history: None,
+            history_step_seconds: 0.0,
+            bars: None,
+        });
+        let stale = CURVE_EDITOR_WIDGET.build_primitives("curve-editor", &node, viewport);
+        assert_eq!(rects(&stale), rects(&idle), "stale probe hides playhead");
+
+        clear_probe_frames();
+        retain_source_probe_instances(&HashSet::new());
     }
 }

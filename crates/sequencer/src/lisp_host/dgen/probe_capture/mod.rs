@@ -109,6 +109,8 @@ pub const PROBE_SPECTRUM_MAX_READ: usize = PROBE_SPECTRUM_RING_SAMPLES - PROBE_S
 /// Live effects with probes at once. Beyond this an effect still renders but
 /// captures nothing.
 pub const MAX_EFFECT_PROBE_INSTANCES: usize = 256;
+/// Safety cap on elements captured per tensor probe on the audio thread.
+pub const MAX_TENSOR_PROBE_LEN: usize = 4096;
 
 /// Number of open probe watchers; capture runs only while it is nonzero.
 static PROBES_WATCHED: AtomicUsize = AtomicUsize::new(0);
@@ -317,6 +319,8 @@ struct ProbeSlot {
     seq: AtomicU64,
     scope: Option<ScopeRing>,
     spectrum: Option<SampleRing>,
+    /// Latest tensor probe vector snapshot (preallocated once from manifest).
+    bars: Option<Box<[AtomicU32]>>,
 }
 
 impl ProbeSlot {
@@ -340,6 +344,27 @@ impl ProbeSlot {
         let seq = self.seq.load(Ordering::Relaxed);
         self.seq.store(seq + 1, Ordering::Release);
     }
+
+    /// Snapshot one tensor probe cell from DGen persistent memory. Allocation-free.
+    fn capture_memory(&self, values: &[f32]) {
+        let Some(bars) = &self.bars else {
+            return;
+        };
+        let n = bars.len().min(values.len());
+        if n == 0 {
+            return;
+        }
+        let slice = &values[..n];
+        for (dst, &val) in bars.iter().zip(slice.iter()) {
+            dst.store(val.to_bits(), Ordering::Relaxed);
+        }
+        let (min, max) = min_max(slice);
+        self.last.store(slice[n - 1].to_bits(), Ordering::Relaxed);
+        self.min.store(min.to_bits(), Ordering::Relaxed);
+        self.max.store(max.to_bits(), Ordering::Relaxed);
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq + 1, Ordering::Release);
+    }
 }
 
 /// The probe slots of one live DGen instance, built from its manifest.
@@ -359,40 +384,79 @@ impl ProbeSet {
     /// routes, but nothing could look its value up.
     fn from_manifest(manifest: &DGenManifest, process_fn: usize, generation: u32) -> Option<Arc<Self>> {
         let output_count = manifest.n_outputs.max(1);
+        let memory_slots = manifest.total_memory_slots;
         let slots: Box<[ProbeSlot]> = manifest
             .probes
             .iter()
-            .filter(|probe| probe.channel < output_count && !probe.id.is_empty())
-            .map(|probe| ProbeSlot {
-                meta: probe.clone(),
-                last: AtomicU32::new(0),
-                min: AtomicU32::new(0),
-                max: AtomicU32::new(0),
-                seq: AtomicU64::new(0),
-                scope: (probe.view == ProbeView::Scope).then(ScopeRing::new),
-                spectrum: (probe.view == ProbeView::Spectrogram).then(SampleRing::new),
+            .filter(|probe| {
+                if probe.id.is_empty() {
+                    return false;
+                }
+                let valid_scalar = probe.channel.is_some_and(|channel| channel < output_count);
+                let valid_tensor = probe.cell_id.is_some_and(|cell| {
+                    probe.len > 0
+                        && probe.len <= MAX_TENSOR_PROBE_LEN
+                        && cell.saturating_add(probe.len) <= memory_slots
+                });
+                valid_scalar || valid_tensor
+            })
+            .map(|probe| {
+                let is_tensor = probe.cell_id.is_some() && probe.len > 0;
+                let bars = is_tensor.then(|| {
+                    (0..probe.len)
+                        .map(|_| AtomicU32::new(0))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
+                });
+                ProbeSlot {
+                    meta: probe.clone(),
+                    last: AtomicU32::new(0),
+                    min: AtomicU32::new(0),
+                    max: AtomicU32::new(0),
+                    seq: AtomicU64::new(0),
+                    scope: (!is_tensor && probe.view == ProbeView::Scope).then(ScopeRing::new),
+                    spectrum: (!is_tensor && probe.view == ProbeView::Spectrogram)
+                        .then(SampleRing::new),
+                    bars,
+                }
             })
             .collect();
         (!slots.is_empty()).then(|| Arc::new(Self { process_fn, generation, slots }))
     }
 
     /// Reduce one rendered block. `out` holds the instance's output buffers;
-    /// every probe channel is below the manifest's output count, which sized
-    /// them.
+    /// `memory` holds the instance's persistent DGen memory span of length
+    /// `memory_len` for tensor probes.
     ///
     /// # Safety
     /// `out` must point at the output buffers of an instance compiled from the
-    /// library this set was built for, each valid for `nframes` floats.
-    unsafe fn capture(&self, out: *const *mut f32, nframes: usize) {
+    /// library this set was built for, each valid for `nframes` floats. When
+    /// non-null, `memory` must be valid for `memory_len` floats.
+    unsafe fn capture(
+        &self,
+        out: *const *mut f32,
+        nframes: usize,
+        memory: *const f32,
+        memory_len: usize,
+    ) {
         if out.is_null() || nframes == 0 {
             return;
         }
         for slot in self.slots.iter() {
-            let channel = *out.add(slot.meta.channel);
-            if channel.is_null() {
+            if let Some(cell_id) = slot.meta.cell_id {
+                let len = slot.meta.len;
+                if !memory.is_null() && len > 0 && cell_id.saturating_add(len) <= memory_len {
+                    slot.capture_memory(std::slice::from_raw_parts(memory.add(cell_id), len));
+                }
                 continue;
             }
-            slot.capture(std::slice::from_raw_parts(channel, nframes));
+            if let Some(ch) = slot.meta.channel {
+                let channel = *out.add(ch);
+                if channel.is_null() {
+                    continue;
+                }
+                slot.capture(std::slice::from_raw_parts(channel, nframes));
+            }
         }
     }
 
@@ -429,6 +493,8 @@ unsafe fn capture_published(
     generation: Option<u32>,
     out: *const *mut f32,
     nframes: usize,
+    memory: *const f32,
+    memory_len: usize,
 ) {
     // Cheap miss first: an instance without probes never touches the
     // reader count.
@@ -442,7 +508,7 @@ unsafe fn capture_published(
     }
     let set = &*set;
     if set.process_fn == process_fn && generation.is_none_or(|generation| generation == set.generation) {
-        set.capture(out, nframes);
+        set.capture(out, nframes, memory, memory_len);
     }
 }
 
@@ -451,7 +517,8 @@ unsafe fn capture_published(
 ///
 /// # Safety
 /// `out` must be the voice node's output buffers, valid for `nframes`, as
-/// rendered by `process_fn`.
+/// rendered by `process_fn`. When non-null, `memory` must be valid for
+/// `memory_len` floats.
 #[inline]
 pub(in crate::lisp_host) unsafe fn record_dgen_voice_probes(
     engine_id: usize,
@@ -459,6 +526,8 @@ pub(in crate::lisp_host) unsafe fn record_dgen_voice_probes(
     process_fn: usize,
     out: *const *mut f32,
     nframes: i32,
+    memory: *const f32,
+    memory_len: usize,
 ) {
     if PROBES_WATCHED.load(Ordering::Relaxed) == 0 {
         return;
@@ -475,6 +544,8 @@ pub(in crate::lisp_host) unsafe fn record_dgen_voice_probes(
         None,
         out,
         nframes as usize,
+        memory,
+        memory_len,
     );
 }
 
@@ -519,6 +590,8 @@ pub(in crate::lisp_host) unsafe fn record_dgen_effect_probes(
     process_fn: usize,
     out: *const *mut f32,
     nframes: i32,
+    memory: *const f32,
+    memory_len: usize,
 ) {
     let Some((token, generation)) = decode_effect_probe_token(header) else {
         return;
@@ -527,7 +600,15 @@ pub(in crate::lisp_host) unsafe fn record_dgen_effect_probes(
         return;
     }
     if let Some(cell) = EFFECT_PROBE_SETS.get(token) {
-        capture_published(cell, process_fn, Some(generation), out, nframes as usize);
+        capture_published(
+            cell,
+            process_fn,
+            Some(generation),
+            out,
+            nframes as usize,
+            memory,
+            memory_len,
+        );
     }
 }
 
@@ -780,6 +861,27 @@ impl ProbeSetHandle {
             return false;
         };
         ring.read_recent(max_samples, out);
+        true
+    }
+
+    /// Fill `out` with the latest tensor snapshot of slot `index`. Returns
+    /// `false` (and leaves `out` empty) when the slot is out of range or not a
+    /// tensor probe.
+    pub fn read_bars(&self, index: usize, out: &mut Vec<f32>) -> bool {
+        out.clear();
+        let Some(slot) = self.0.slots.get(index) else {
+            return false;
+        };
+        let Some(bars) = slot.bars.as_ref() else {
+            return false;
+        };
+        if slot.seq.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        out.reserve(bars.len());
+        for atom in bars.iter() {
+            out.push(f32::from_bits(atom.load(Ordering::Relaxed)));
+        }
         true
     }
 }

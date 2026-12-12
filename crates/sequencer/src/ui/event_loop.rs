@@ -368,6 +368,9 @@ pub(crate) fn run_event_loop(
     // Edge-tracked so the un-hide fires even when the gesture is dropped for a
     // reason other than mouse-up (editor reload, tile close, focus loss).
     let mut hidden_drag_started = false;
+    // Attempt native OS drag-out handoff at most once per press when the
+    // pointer exits the window with a file-backed widget drag active.
+    let mut external_drag_attempted = false;
     let mut scroll_accum_y: f32 = 0.0;
     let mut scroll_accum_x: f32 = 0.0;
     let mut soft_step_param_edit = SoftStepParamEdit::default();
@@ -1221,6 +1224,7 @@ pub(crate) fn run_event_loop(
                     if matches!(mouse.kind, crossterm::event::MouseEventKind::Down(_)) {
                         pointer_is_down = true;
                         gesture.pointer_down = true;
+                        external_drag_attempted = false;
                         gesture.scroll_inertia.cancel();
                         if soft_step_param_edit.is_active() {
                             soft_step_param_edit.clear_with_editor(&mut editor);
@@ -1260,6 +1264,7 @@ pub(crate) fn run_event_loop(
                             pointer_released_this_loop = true;
                             pointer_is_down = false;
                             gesture.pointer_down = false;
+                            external_drag_attempted = false;
                         }
                         editor.handle_tiled_mouse_precise(mouse, precise_col, precise_row, 0);
                         backend.set_widget_cursor(editor.widget_cursor());
@@ -1452,6 +1457,31 @@ pub(crate) fn run_event_loop(
             editor.handle_tiled_mouse_precise(mouse, precise_col, precise_row, 0);
         }) {
             backend.set_widget_cursor(editor.widget_cursor());
+        }
+        // Native OS drag-out handoff: once a sample drag leaves the window,
+        // hand it to AppKit so the user can drop it into Ableton Live, Finder,
+        // or any other app while keeping internal drop targets untouched inside
+        // the window.
+        if pointer_is_down && !external_drag_attempted && backend.cursor_outside_window() {
+            if let Some((drag_type, payload)) = editor.active_widget_drag() {
+                if drag_type == "sample" {
+                    external_drag_attempted = true;
+                    match external_drag::prepare_sample_drag_file(&payload) {
+                        Ok(staged_path) => {
+                            if backend.begin_external_file_drag(&[staged_path]) {
+                                editor.cancel_active_widget_drag();
+                                backend.set_widget_cursor(editor.widget_cursor());
+                                pending_drag = None;
+                                pointer_is_down = false;
+                                gesture.pointer_down = false;
+                            }
+                        }
+                        Err(error) => {
+                            editor.handle_host_event(HostEvent::Status(error));
+                        }
+                    }
+                }
+            }
         }
         // Hidden-cursor infinite drag: hide/lock the pointer while a gesture
         // on an opted-in widget is live, restore it the moment it is not.

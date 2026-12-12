@@ -51,8 +51,15 @@
         mixer-project-meter-height
         effective-meter-section-height
         mixer-min-height
+        effective-mixer-min-height
         mixer-panel-height
         effective-clip-stop-row-height
+        mixer-project-show-clips
+        mixer-project-show-devices
+        mixer-clips-shown?
+        mixer-devices-height
+        mixer-project-devices-height
+        effective-devices-height
         corner-radius-scale
         radius)
 
@@ -259,6 +266,28 @@
 ;; it (eseq.views saves it with the project).
 (defstate mixer-project-clip-area-height nil)
 
+;; What the open project's *mixer* shows above its strips' controls, from its
+;; right-click menu (eseq.views saves both with the project). Clips: nil
+;; means the project set nothing and the knob above holds. Devices: each
+;; strip's device chain (under the clips, with both).
+(defstate mixer-project-show-clips nil)
+(defstate mixer-project-show-devices false)
+
+;; With clips and devices both shown, the devices' share of each strip
+;; (cells) under the clips; dragging the line between them sets the
+;; project's own (nil: it set none, the knob holds).
+(defcustom mixer-devices-height 5.6
+  :type :number :min 1.4 :max 40 :step 0.1
+  :doc "Height (cells) of the device list under the clips in the mixer when both are shown.")
+
+(defstate mixer-project-devices-height nil)
+
+(def effective-devices-height ()
+  (or mixer-project-devices-height mixer-devices-height))
+
+(def mixer-clips-shown? ()
+  (if (= mixer-project-show-clips nil) mixer-show-clip-grid mixer-project-show-clips))
+
 ;; Preferred height (cells) of the mixer's bottom meter/controls section below
 ;; the internal clips+sends / meter separator. Dragging the internal separator
 ;; updates `mixer-project-meter-height` without ever resizing the outer *mixer*
@@ -272,20 +301,23 @@
 (def effective-meter-section-height ()
   (or mixer-project-meter-height mixer-meter-section-height))
 
-;; Minimum height (cells) of the *mixer* tile itself: just enough to show a
-;; tiny sliver of clips, the clip-stop bar, and the track badge (Ableton-style
-;; progressive hiding collapses sends, pan, and finally the meter as the pane shrinks).
-(def mixer-min-height 3.2)
+;; Minimum height (cells) of the *mixer* tile itself: enough to show two full
+;; clip rows, the clip-stop bar, and the track badge when clips are shown
+;; (including tile/frame border + padding; 3.2 in compact mode without clips).
+(def mixer-min-height 5.1)
+
+(def effective-mixer-min-height ()
+  (if (mixer-clips-shown?) mixer-min-height 3.2))
 
 (def effective-clip-area-height ()
-  (if mixer-show-clip-grid
+  (if (mixer-clips-shown?)
     (or mixer-project-clip-area-height mixer-clip-area-height)
     0))
 
 ;; The clip-stop bar under the clip area (one clip-grid row, the Ableton
 ;; clip-stop row): shown with the grid, nothing in compact mode.
 (def effective-clip-stop-row-height ()
-  (if mixer-show-clip-grid 1.0 0))
+  (if (mixer-clips-shown?) 1.0 0))
 
 ;; Read by the host's file watcher each frame (eseq-aj2t). Changes made
 ;; while it is off are not replayed: switching it back on rescans

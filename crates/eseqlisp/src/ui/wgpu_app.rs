@@ -595,6 +595,7 @@ pub struct WgpuAppBackend {
     /// `cursor_pos` (cells) because the hidden-drag warp-back needs the exact
     /// press pixel.
     cursor_physical: PhysicalPosition<f64>,
+    cursor_outside_window: bool,
     /// Physical-pixel position captured at the most recent button press.
     press_physical: Option<PhysicalPosition<f64>>,
     hidden_drag: Option<HiddenDrag>,
@@ -700,6 +701,7 @@ impl WgpuAppBackend {
             cursor_cell: (0, 0),
             cursor_pos: (0.0, 0.0),
             cursor_physical: PhysicalPosition::new(0.0, 0.0),
+            cursor_outside_window: false,
             press_physical: None,
             hidden_drag: None,
             last_precise_mouse: None,
@@ -836,6 +838,23 @@ impl WgpuAppBackend {
 
     pub fn hidden_drag_active(&self) -> bool {
         self.hidden_drag.is_some()
+    }
+
+    pub fn cursor_outside_window(&self) -> bool {
+        self.cursor_outside_window
+    }
+
+    pub fn begin_external_file_drag(&mut self, paths: &[PathBuf]) -> bool {
+        let Some(window) = self.window.as_ref() else {
+            return false;
+        };
+        if !crate::ui::platform::begin_file_drag(window, paths) {
+            return false;
+        }
+        self.pressed_mouse_button = None;
+        self.press_physical = None;
+        self.pending_drag = None;
+        true
     }
 
     /// Create a TextMeasurer for the proportional font. Called once after
@@ -4060,6 +4079,7 @@ impl Backend for WgpuAppBackend {
         let cursor_cell = &mut self.cursor_cell;
         let cursor_pos = &mut self.cursor_pos;
         let cursor_physical = &mut self.cursor_physical;
+        let cursor_outside_window = &mut self.cursor_outside_window;
         let press_physical = &mut self.press_physical;
         let hidden_drag = &mut self.hidden_drag;
         let window_ref = self.window.as_deref();
@@ -4179,6 +4199,12 @@ impl Backend for WgpuAppBackend {
                         pending.push_back(ev);
                     }
                 }
+                WindowEvent::CursorEntered { .. } => {
+                    *cursor_outside_window = false;
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    *cursor_outside_window = true;
+                }
                 WindowEvent::CursorMoved { position, .. } => {
                     // While the pointer is locked the OS keeps sending
                     // CursorMoved with a frozen position (macOS does this for
@@ -4187,6 +4213,13 @@ impl Backend for WgpuAppBackend {
                     if hidden_drag.is_some() {
                         return;
                     }
+                    *cursor_outside_window = window_ref.is_some_and(|w| {
+                        let size = w.inner_size();
+                        position.x < 0.0
+                            || position.y < 0.0
+                            || position.x >= size.width as f64
+                            || position.y >= size.height as f64
+                    });
                     let exact_col = (position.x / cell_size.0).max(0.0) as f32;
                     let exact_row = (position.y / cell_size.1).max(0.0) as f32;
                     let col = exact_col.floor() as u16;
@@ -4218,6 +4251,7 @@ impl Backend for WgpuAppBackend {
                     };
                     match state {
                         ElementState::Pressed => {
+                            *cursor_outside_window = false;
                             *pressed_mouse_button = Some(button);
                             *press_physical = Some(*cursor_physical);
                             // A coalesced move goes out ahead of the press it
@@ -4250,6 +4284,7 @@ impl Backend for WgpuAppBackend {
                             if pressed_mouse_button.as_ref() == Some(&button) {
                                 *pressed_mouse_button = None;
                             }
+                            *cursor_outside_window = false;
                         }
                     }
                 }

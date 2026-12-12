@@ -157,7 +157,7 @@
 ;; and the bus/group strips drop the spacers that kept them level with the
 ;; taller track strips.
 (def compact? ()
-  (not eseq.seq-core-state/mixer-show-clip-grid))
+  (not (eseq.seq-core-state/mixer-clips-shown?)))
 
 ;; Strip widths (cells), customize-tier knobs.
 (defcustom track-strip-width 11
@@ -798,75 +798,71 @@
 ;; ── A panel strip's filling slot ──
 ;; See "A mixer panel's own style". With :clips, the same pad grid the
 ;; factory strip has, as tall as the slot, over the clip-stop bar; with
-;; neither, empty. With :devices: the channel's chain, a pill
-;; each, the instrument first. A click selects
-;; the channel and turns the device panel to that device.
-(def device-row-chars 13)
-(def device-row-height 1.08)
+;; neither, empty. With :devices: the channel's chain, Ableton's way: one
+;; flat row per device, as tall as a clip slot, the instrument first, each a
+;; power dot (a click bypasses the effect) and the name. A click on a row
+;; selects the channel and turns the device panel to that device.
 
-;; A device's slot, after a channel strip's inserts: a low rounded tile in
-;; the theme's :button-primary-bg, a touch lighter at the top; kind 3
-;; (bypassed) is :button-secondary-bg. Instruments and effects look alike:
-;; the instrument is told apart by its own slot above the effects.
-(defwidget device-pill-bg
+;; The dot that says a device is on (lit) or bypassed (dim).
+(defwidget device-power-dot
   :width 1 :height 1
-  :state (kind)
-  :paint-margin 0.08
+  :state (on)
+  :paint-margin 0.05
   :shader
-  (let ((__base (if (= kind 3) :button-secondary-bg :button-primary-bg))
-        (__deep (mix __base (rgba 0.0 0.0 0.0 1.0) (if (= kind 3) 0.10 0.30)))
-        (__lit (mix __base (rgba 0.0 0.0 0.0 1.0) (if (= kind 3) 0.0 0.16)))
-        (__up (- 1.0 (/ (+ y height) (* 2.0 height)))))
-    (sdf/paint (sdf/rounded-rect width height 0.38) (mix __deep __lit __up))))
+  (sdf/fill (sdf/circle (* height 0.37))
+    (material :color (if (> on 0.5) :device-enabled :device-disabled))))
 
-(def device-pill-kind (d)
-  (if (not d.enabled) 3 (if (= d.role "instrument") 1 2)))
+;; d's on/off param, nil when it has none (an instrument usually).
+(def device-enabled-param (d)
+  (find (lambda (p) (= p.name "enabled")) d.params))
 
-(def device-pill (key d on-open on-pop &optional (drag-payload nil))
+;; Bypass or re-enable d from its dot: its own value, never a p-lock.
+(def toggle-device-enabled! (d)
+  (let ((p (device-enabled-param d)))
+    (cond
+      (p (set! p.base (if (> p.base 0.5) 0 1)))
+      ((= d.role "rack-slot") (set! d.enabled (not d.enabled)))
+      (else nil))))
+
+(def device-row (key d on-open on-pop &optional (drag-payload nil))
   (let ((base (list
                 :key (str key "-dev-" d.did)
                 :debug-name "mixer-device-row"
-                :width :fill :height device-row-height :padding 0.07
+                :width :fill :height (* audio-slot-height (clip-cell-scale))
+                :corner-radius 16
+                :background-color '(rgba 1 1 1 0.09)
+                :style mixer-slot-style
                 :on-click (lambda (event) (on-open d))
                 :on-double-click (lambda (event) (when on-pop (on-pop d)))))
         (drag (if drag-payload
                 (list :drag-type "effect-instance" :drag-payload drag-payload)
-                (list)))
-        (child (box :width :fill :height (- device-row-height 0.14)
-                 :background "device-pill-bg" :kind (device-pill-kind d)
-                 (apply label (substring (if (= d.role "instrument") d.name d.display-name) 0 (name-chars device-row-chars))
-                   :key (str key "-dev-label-" d.did)
-                   :width :fill :font-size 9 :h-align :center :v-align :center
-                   :color (if d.enabled :button-primary-fg :dim)
-                   bare-text))))
-    (apply box (append base drag (list child)))))
+                (list))))
+    (apply box
+      (append base drag
+        (list
+          (h-stack :width :fill :height :fill :gap 0 :align :center
+            (box :key (str key "-dev-power-" d.did)
+              :width 2.6 :height :fill
+              :background "device-power-dot" :on (if d.enabled 1 0)
+              :on-click (lambda (event) (toggle-device-enabled! d)))
+            (label (if (and d.display-name (not (= d.display-name ""))) d.display-name d.name)
+              :key (str key "-dev-label-" d.did)
+              :truncate true :width 0 :flex 1 :height :fill :v-align :center
+              :font-size (* 10.5 (clip-cell-scale)) :bg :transparent
+              :color (if d.enabled :fg :dim))))))))
 
-;; The recessed well a strip's slots sit in.
-(def device-well-color '(rgba 0 0 0 0.2))
-
-;; The instrument in a slot of its own, then the effects in a well that
-;; takes the rest of the height (and scrolls past it).
-;; `on-pop` (nil: nothing) is called with the device a row is double-clicked
-;; on: the style's :pop-device, a panel giving the device a tile of its own.
+;; The chain, scrolling past its height. `on-pop` (nil: nothing) is called
+;; with the device a row is double-clicked on.
 (def device-list (key devices on-open on-pop &optional (drag-for nil))
-  (let ((instruments (filter (lambda (d) (= d.role "instrument")) devices))
-        (effects (filter (lambda (d) (not (= d.role "instrument"))) devices)))
-    (v-stack :key (str key "-devices") :gap 0.3 :width :fill :height :fill
-      (box :height 0.05)
-      (if (> (len instruments) 0)
-        (box :key (str key "-instrument-well") :width :fill :padding 0.14
-          :corner-radius (eseq.seq-core-state/radius 10) :background-color device-well-color
-          (v-stack :gap 0 :width :fill
-            (each instruments |d| (device-pill key d on-open on-pop))))
-        nil)
-      (box :key (str key "-effect-well") :width :fill :flex 1 :shrink 1 :padding 0.14
-        :align :top
-        :corner-radius (eseq.seq-core-state/radius 10) :background-color device-well-color
-        (scroll :key (str key "-device-scroll") :width :fill :height :fill
-          (v-stack :gap 0 :width :fill
-            (each effects |d|
-              (device-pill key d on-open on-pop
-                (if drag-for (drag-for d) nil)))))))))
+  (let ((ordered (append (filter (lambda (d) (= d.role "midi-fx")) devices)
+                         (filter (lambda (d) (= d.role "instrument")) devices)
+                         (filter (lambda (d) (not (or (= d.role "instrument") (= d.role "midi-fx")))) devices))))
+    (scroll :key (str key "-device-scroll") :width :fill :height :fill
+      :edge-fade false :scrollbar :auto
+      (v-stack :key (str key "-devices") :gap (* audio-slot-gap (clip-cell-scale)) :width :fill
+        (each ordered |d|
+          (device-row key d on-open on-pop
+            (if (and drag-for (not (= d.role "instrument"))) (drag-for d) nil)))))))
 
 (def track-device-drag-payload (t d)
   (cond
@@ -886,47 +882,165 @@
 
 (def open-track-device (t d)
   (select-track t)
-  (reveal-widget "*fx*" (if (>= d.slot 0) (str "audio-fx-panel-" d.slot "-") "")))
+  (reveal-widget "*fx*"
+    (cond ((< d.slot 0) "")
+          ((= d.role "midi-fx") (str "midi-fx-panel-" d.slot "-"))
+          (else (str "audio-fx-panel-" d.slot "-")))))
 
 (def open-bus-device (b d)
   (select-bus b)
   (reveal-widget "*fx*" (str "bus-fx-panel-" b.index "-" d.slot "-")))
 
+;; A double-click with no :pop-device in the style (the *mixer*'s own):
+;; the devices panel opens (if hidden) and scrolls to the device.
+(def show-track-device (t d)
+  (eseq.seq-panels/seq-show-fx-lower-panel)
+  (open-track-device t d))
+
+(def show-bus-device (b d)
+  (eseq.seq-panels/seq-show-fx-lower-panel)
+  (open-bus-device b d))
+
 (def track-device-list (t mx)
   (subtree :key (str "mixer-track-devices-" t.index)
-    (device-list (str "mixer-track-" t.index) t.devices
+    ;; The chain as Ableton lists it: MIDI effects, the instrument, then
+    ;; the audio effects. A panel's :pop-device tiles only the latter two.
+    (device-list (str "mixer-track-" t.index) (append t.midi-devices t.devices)
       (lambda (d) (open-track-device t d))
-      (get mx :pop-device)
+      (let ((pop (get mx :pop-device)))
+        (lambda (d)
+          (if (and pop (not (= d.role "midi-fx")))
+            (pop d)
+            (show-track-device t d))))
       (lambda (d) (track-device-drag-payload t d)))))
 
 (def bus-device-list (b mx)
   (subtree :key (str "mixer-bus-devices-" b.index)
     (device-list (str "mixer-bus-" b.index) b.devices
       (lambda (d) (open-bus-device b d))
-      (get mx :pop-device)
+      (or (get mx :pop-device) (lambda (d) (show-bus-device b d)))
       (lambda (d) (bus-device-drag-payload b d)))))
 
-;; The clip pads' height where a slot holds the devices under them.
-(def stacked-clips-height 4.0)
+;; ── Clips over devices ──
+;; With both shown, the clips take what is left and the devices a fixed
+;; height under them, the same on every strip so device rows stay level
+;; across tracks, groups and buses. Dragging the line between them moves
+;; it; the project keeps the height (eseq.seq-core-state/mixer-project-devices-height).
+(def-kind devices-section-view
+  :key ()
+  :state ((drag :number :default nil)))
 
-;; With both, the clips stand over the devices: the pads at a fixed height,
-;; the chain taking the rest. With neither, nothing is inserted so the meter
-;; row below takes the strip's full added height.
+(def devices-section-min 1.4)
+(def devices-section-max 40)
+
+(def devices-section-height ()
+  (or devices-section-view.drag (eseq.seq-core-state/effective-devices-height)))
+
+;; The least the clips keep over the devices: two full clip rows and the
+;; clip-stop bar.
+(def clips-over-devices-min ()
+  (clips-with-stop-min))
+
+;; The most the devices may take in the *mixer* tile and still leave the
+;; clips their row: the strip's height less its fixed rows (output, sends,
+;; separator, meter section, mod ports, label: about 5.7 with the gaps and
+;; padding), the clips' floor and this divider. The clips' :min-height
+;; holds the floor where this estimate is off.
+(def devices-section-room-max ()
+  (let ((mixer (tile-rows "*mixer*")))
+    (if (= mixer nil)
+      devices-section-max
+      (clamp (/ (floor (* 10 (- mixer (meter-section-height) 5.7 (clips-over-devices-min) 0.4))) 10)
+        devices-section-min devices-section-max))))
+
+(def devices-divider (key)
+  (apply box
+    (append
+      (list :key key :width :fill :height 0.4 :v-align :center :cursor :ns-resize)
+      (drag-gesture
+        :begin (lambda (e) (min (devices-section-height) (devices-section-room-max)))
+        :move (lambda (e start rows cols)
+                (let ((h (clamp (/ (round (* (- start rows) 10)) 10)
+                                devices-section-min (devices-section-room-max))))
+                  (unless (= h (devices-section-height))
+                    (set! devices-section-view.drag h))))
+        :end (lambda (e start)
+               (let ((h devices-section-view.drag))
+                 (set! devices-section-view.drag nil)
+                 (when h (set! eseq.seq-core-state/mixer-project-devices-height h)))))
+      (list (box :width :fill :height 0.06 :background-color '(rgba 1 1 1 0.06))))))
+
+;; `top` (a strip's clips; nil, an empty space) over the divider and
+;; `devices` (nil: empty, holding the level), for a strip at nesting `depth`
+;; (`has-output?`: it shows an output dropdown). Three children of the
+;; strip's own v-stack, so they take part in its progressive hiding:
+;;   - As the *mixer* gets shorter, the clips give first, down to two full
+;;     clip rows plus the clip-stop bar (`clips-with-stop-min`); then the
+;;     devices and the meter section shrink together, the devices faster.
+;;   - The devices hide once the strip reaches its minimum meter height plus
+;;     the devices' own floor (`devices-min-strip-h`), leaving two full clip
+;;     rows + stop + compact meter; below that, meters hide into pure clips.
+(def two-clip-rows-height ()
+  (+ (* (+ (* 2 audio-slot-height) audio-slot-gap) (clip-cell-scale)) 0.02))
+
+(def clips-with-stop-min ()
+  (+ (two-clip-rows-height) 1.0))
+
+(def clips-fill-slot (depth max-depth &rest body)
+  (apply box
+    (append
+      (list :width :fill :flex 1.3 :shrink 1
+            :min-height (clips-with-stop-min)
+            :min-container-height (clip-stop-min-strip-h depth max-depth)
+            :bg :transparent)
+      body)))
+
+(def devices-min-strip-h (depth max-depth has-output?)
+  (+ (meter-section-min-strip-h true depth max-depth has-output?)
+     0.4 devices-section-min 0.16))
+
+(def stacked-slot (key top devices depth max-depth &optional (has-output? true))
+  (let ((devices-at (devices-min-strip-h depth max-depth has-output?)))
+    (list
+      (box :width :fill :flex 1.3 :shrink 1 :min-height (clips-with-stop-min) :bg :transparent
+        :min-container-height (clip-stop-min-strip-h depth max-depth)
+        (or top (nothing)))
+      (box :width :fill :height 0.4 :min-container-height devices-at
+        (devices-divider key))
+      ;; The height in a subtree of its own: a drag of the divider re-renders
+      ;; this box alone (the list in it is its own subtree, kept), never the
+      ;; strip with its clip grid. Nothing outside it may read the drag.
+      (subtree :key (str key "-devices-box")
+        (box :width :fill :height (devices-section-height) :shrink 3
+          :min-height devices-section-min :min-container-height devices-at
+          :bg :transparent
+          (or devices (nothing)))))))
+
+;; With neither, nothing is inserted so the meter row below takes the
+;; strip's full added height.
 (def track-fill-slot (t mx)
   (let ((clips (mx-clips? mx))
-        (devices (mx-devices? mx)))
+        (devices (mx-devices? mx))
+        (depth (track-nesting-depth t))
+        (max-depth (mixer-max-group-depth)))
     (if clips
-      (v-stack :gap 0 :width :fill :flex 1.3 :shrink 1
-        (if devices
-          (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
-            (track-pattern-cell-grid t stacked-clips-height))
-          (box :width :fill :flex 1 :shrink 1 :bg :transparent
-            (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
-              (track-pattern-cell-grid t :fill))))
-        (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
-          (track-clip-stop-bar t 1.0))
-        (if devices (box :width :fill :height 0.2) nil)
-        (if devices (box :width :fill :flex 1 :shrink 1 :bg :transparent (track-device-list t mx)) nil))
+      (if devices
+        (stacked-slot (str "mixer-devices-split-" t.index)
+          (v-stack :gap 0 :width :fill :height :fill
+            (box :width :fill :flex 1 :shrink 1 :bg :transparent
+              (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
+                (track-pattern-cell-grid t :fill)))
+            (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
+              (track-clip-stop-bar t 1.0)))
+          (track-device-list t mx)
+          depth max-depth (not t.group))
+        (clips-fill-slot depth max-depth
+          (v-stack :gap 0 :width :fill :height :fill
+            (box :width :fill :flex 1 :shrink 1 :bg :transparent
+              (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
+                (track-pattern-cell-grid t :fill)))
+            (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
+              (track-clip-stop-bar t 1.0)))))
       (if devices
         (fill-slot (track-device-list t mx))
         nil))))
@@ -1506,6 +1620,8 @@
 
 (def start-group-resample-pick! (g)
   (set! eseq.seq-core-state/mixer-show-clip-grid true)
+  (when (not (eseq.seq-core-state/mixer-clips-shown?))
+    (set! eseq.seq-core-state/mixer-project-show-clips true))
   (set! resample-pick.group-id g.gid)
   (set! resample-pick.group-name (or g.name (str "Group " g.gid)))
   (set! resample-pick.cycles 1)
@@ -1605,7 +1721,7 @@
       (append
         (list :key (audio-slot-key t row nil)
           :width :fill :height (* audio-slot-height k)
-          :background-color (if picking '(rgba 0.18 0.78 0.92 0.24) '(rgba 1 1 1 0.07))
+          :background-color (if picking '(rgba 0.18 0.78 0.92 0.24) :mixer-strip-bg )
           :border-width (if (or picking selected) 1 0)
           :border-color (cond (picking '(rgba 0.30 0.88 1.0 0.85))
                           (selected :fx-panel-header-selected-bg)
@@ -1734,6 +1850,7 @@
       (k (clip-cell-scale)))
     (let ((rows (clip-slot-rows rows-h k local-used)))
       (box :width :fill :height h :align :top
+        :background-color :buffer-bg
         ;; Shared scroll group across all tracks (audio + MIDI/instrument).
         (scroll :key (str "audio-clip-slots-" t.index) :scroll-group clip-slots-scroll-group
           :width :fill :height :fill :edge-fade false :scrollbar :auto
@@ -1900,8 +2017,8 @@
       (append
         (list :key (pattern-slot-key t row nil)
           :width :fill :height (* audio-slot-height k)
-          :background-color '(rgba 1 1 1 0.07)
           :border-width (if selected 1 0)
+          :background-color :mixer-strip-bg
           :border-color (if selected :fx-panel-header-selected-bg :none)
           :style mixer-slot-style
           :on-click (lambda (event)
@@ -1935,14 +2052,15 @@
 
 (def pattern-clip-slot-list (t height)
   (let ((cells (viewed-bank-track-pattern-cells t))
-        (pairs (pattern-cell-resolved-pairs cells))
-        (local-used (reduce |m pair| (max m (+ (nth pair 0) 1)) 0 pairs))
-        (h (if height height (clip-area-height)))
-        (rows-h (clip-list-rows-height h))
-        (k (clip-cell-scale)))
+      (pairs (pattern-cell-resolved-pairs cells))
+      (local-used (reduce |m pair| (max m (+ (nth pair 0) 1)) 0 pairs))
+      (h (if height height (clip-area-height)))
+      (rows-h (clip-list-rows-height h))
+      (k (clip-cell-scale)))
     (let ((rows (clip-slot-rows rows-h k local-used)))
       (let ((loose (filter |pair| (not (listed? (nth pair 0) rows)) pairs)))
         (box :width :fill :height h :align :top
+          :background-color :buffer-bg
           ;; Shares `clip-slots-scroll-group` with audio tracks so row N stays
           ;; level across audio and MIDI/instrument tracks as you scroll.
           (scroll :key (str "pattern-clip-slots-" t.index) :scroll-group clip-slots-scroll-group
@@ -2056,8 +2174,8 @@
 ;; Minimum meter height in rows: a fader's compact travel. When a mixer tile
 ;; grows taller, the meter and fader grow with it via :height :fill.
 (def fader-rows 4.55)
-(def fader-width 5.10)
-(def compact-fader-width 3.75)
+(def fader-width 6.10)
+(def compact-fader-width 4.75)
 
 ;; NOTE: never branch on `value` (e.g. `(if value ...)` or `prop-if`): `value`
 ;; is a reactive binding (`#'t.volume`), and testing a binding in `if` reads
@@ -2335,21 +2453,28 @@
 ;; *mixer* tile.
 ;;
 ;; As either the internal separator or the outer *mixer* pane shrinks,
-;; elements hide progressively (Ableton Live style):
-;;   1. Visible clip rows reduce (via scroll inside the flex clip area)
+;; elements hide progressively while keeping at least two full clip rows + the
+;; clip-stop row viewable:
+;;   1. Visible clip rows reduce (via scroll inside the flex clip area) down
+;;      to two full clip rows (`two-clip-rows-height`) + clip-stop bar
 ;;   2. Sends band disappears
-;;   3. Output routing dropdown disappears
-;;   4. Mod input/output ports disappear
-;;   5. Inside the meter section:
+;;   3. With clips pinned at two full rows + clip-stop, the meter section
+;;      shrinks smoothly from its preferred height down to `meter-section-min`:
 ;;        a. Pan knob disappears (< `pan-min-meter-h`)
 ;;        b. Mute/Solo/Arm buttons shrink & meter switches to 0/24/48
 ;;           (< `full-buttons-min-meter-h`)
-;;   6. Meter section and divider disappear (< `meter-section-min-strip-h`),
-;;      leaving a tiny sliver of clips + clip-stop bar + track badge.
+;;   4. Below that smallest meter configuration (output + 2 clips + clip-stop +
+;;      divider + compact meter + mod ports + badge), the meter section,
+;;      divider, mod ports, and output dropdown disappear together, turning the
+;;      strip into pure clips (showing more clip rows) which then shrink down
+;;      to two full clip rows + clip-stop bar + track badge.
 
 (def meter-section-min 2.15)
 (def meter-section-max 24.0)
-(def pan-min-meter-h 4.85)
+;; The pan knob (2.05) over the full button stack (1.2 + 0.8 + 0.8 and two
+;; 0.08 gaps = 2.96) with the column's 0.08 gap: 5.09. Any less and the
+;; stack runs off the meter section onto the track badge.
+(def pan-min-meter-h 5.12)
 (def full-buttons-min-meter-h 3.05)
 
 ;; Grouped member strips sit inside `live-group-container`'s vertical padding
@@ -2379,6 +2504,55 @@
 (def mixer-max-group-depth ()
   (reduce (lambda (m g) (if g.parent m (max m (expanded-group-depth g)))) 0 (groups)))
 
+;; ── Cross-strip alignment ──
+;;
+;; Every strip packs its content against its bottom, but a group member's
+;; bottom sits above the mixer's: under its own frame padding, the group
+;; container's 0.16 floor spacer and the container's padding. The meter,
+;; separators and mod ports of every other strip are lifted to the deepest
+;; member's rows by a spacer under the mod ports. With the meter filling the
+;; height (no fixed meter), its top depends on what is above it too, so a
+;; spacer over the Sends band brings every meter top down to the lowest one
+;; (a group header's, under its output picker).
+;;
+;; Box padding is in columns and scales by the cell aspect vertically, like
+;; the frames' own, so each spacer pairs a padding with a fixed height and
+;; matches them at any aspect: a strip frame's padding (0.20) is one 0.1
+;; spacer padding, a group container's (0.22) one of 0.11.
+(def align-pad (pad h)
+  (box :width :fill :padding pad :shrink 1 :min-height 0 :bg :transparent
+    (box :width :fill :height h :bg :transparent)))
+
+;; Under the mod ports of a strip at `depth` (a group header: `header?`).
+(def strip-bottom-spacer (depth max-depth &optional (header? false))
+  (let ((n (- max-depth depth (if header? 1 0))))
+    (cond ((< n 0) nil)
+          (header? (align-pad (+ 0.1 (* n 0.11)) (+ 0.16 (* n 0.16))))
+          ((> n 0) (align-pad (* n 0.11) (* n 0.16)))
+          (else nil))))
+
+;; Over the Sends band, while the meter fills the height.
+(def strip-top-spacer (mx depth max-depth has-output? &optional (header? false))
+  (if (or (< max-depth 1) (meter-resizable? mx))
+    nil
+    (let ((m (- max-depth depth)))
+      (cond (header? (if (< m 1) nil (align-pad (+ 0.1 (* (- m 1) 0.11)) (* (- m 1) 0.44))))
+            (has-output? (align-pad (* m 0.11) (* (- m 1) 0.44)))
+            (else (align-pad (* m 0.11) (+ (* m 0.44) 0.62)))))))
+
+;; A band `h` tall shown above `min-show`, holding `content` with the
+;; spacers `above` and `below` around it. The spacers give way first when
+;; the strip runs short, so a stage that fits without them still fits.
+;; Nil without a spacer: the caller draws its plain band.
+(def spaced-band (min-show h above below content)
+  (if (or above below)
+    (box :width :fill :min-container-height min-show :shrink 1000 :min-height h :bg :transparent
+      (v-stack :gap 0 :width :fill :height :fill :align :center
+        (or above (nothing))
+        content
+        (or below (nothing))))
+    nil))
+
 ;; Compute a section's `:min-container-height` for a strip at nesting `depth`
 ;; when the deepest strip showing that section sits at `max-depth`:
 ;;   - `floor` is the hard minimum v-stack height that fits this stage without
@@ -2393,6 +2567,19 @@
         (outer (max pref (+ floor (* d group-strip-inset)))))
     (max floor (- outer (* depth group-strip-inset)))))
 
+;; Variant of `strip-stage-thresh` for stages that include the output dropdown
+;; on loose tracks, buses, and group headers (`has-output? = true`) and omit it
+;; on grouped member tracks (`has-output? = false`). Keeps every nesting depth
+;; transitioning in lockstep before any outer or grouped strip can overflow.
+(def strip-output-stage-thresh (pref outer-floor grouped-floor depth max-depth has-output?)
+  (let ((own-floor (if has-output? outer-floor grouped-floor))
+        (d (max max-depth depth))
+        (out-d (if has-output? (max depth (max 0 (- d 1))) (max 0 (- d 1))))
+        (outer (max pref
+                    (+ outer-floor (* out-d group-strip-inset))
+                    (+ grouped-floor (* d group-strip-inset)))))
+    (max own-floor (- outer (* depth group-strip-inset)))))
+
 ;; Effective baseline meter height used to compute when outer-pane chrome hides:
 ;; reads the committed meter height (not the live drag preview) so dragging the
 ;; internal separator only re-renders each strip's meter-section subtree instead
@@ -2400,49 +2587,74 @@
 (def effective-meter-budget ()
   (clamp (eseq.seq-core-state/effective-meter-section-height) meter-section-min 5.4))
 
-;; Exact physical minimum v-stack heights (v-stack :gap 0.08):
+;; Exact physical minimum v-stack heights (v-stack :gap 0.08, C2 = two-clip-rows-height):
 ;;   label (0.88)
-;;   + clips (0.85 + 0.08)                 = 1.81
-;;   + clip-stop (0.95 + 0.08)             = 2.84
-;;   + divider (0.30) + meter (2.15) + 2g  = 5.45  (compact: 0.88 + 2.15 + 0.08 = 3.11)
-;;   + mod-ports (0.72 + 0.08)             = 6.25  (compact: 3.91)
-;;   + output (0.98 + 0.08) [outer only]   = 7.31  (compact: 4.97)
-;;   + sends (1.98 + 0.08)                 = 9.37 outer / 8.31 grouped
-;;     (compact + divider 0.06 + gap:        7.17 outer / 6.11 grouped)
+;;   + clips (C2 + 0.08)                          = 0.96 + C2
+;;   + clip-stop (0.95 + 0.08)                    = 1.99 + C2
+;;   + divider (0.30) + meter (2.15) + mod-ports (0.72)
+;;     + output (0.98) [outer] + 4g (0.32)        = 6.46 + C2 outer / 5.40 + C2 grouped
+;;   + sends (1.98 + 0.08)                        = 8.52 + C2 outer / 7.46 + C2 grouped
+;;   (compact, no clips:
+;;     label 0.88 + meter 2.15 + g = 3.11 (+ divider 0.38 = 3.49);
+;;     + mod-ports = 3.91; + output = 4.97;
+;;     + divider 0.06 + sends = 7.17 outer / 6.11 grouped)
 
 (def clip-grid-min-strip-h (depth max-depth)
-  (strip-stage-thresh 1.82 1.82 depth max-depth))
+  (let ((floor (+ 0.98 (two-clip-rows-height))))
+    (strip-stage-thresh floor floor depth max-depth)))
 
 (def clip-stop-min-strip-h (depth max-depth)
-  (strip-stage-thresh 2.85 2.85 depth max-depth))
+  (let ((floor (+ 2.01 (two-clip-rows-height))))
+    (strip-stage-thresh floor floor depth max-depth)))
 
-(def meter-section-min-strip-h (clips? &optional (depth 0) (max-depth 0))
-  (let ((floor (if clips? 5.60 3.15))
-        (pref (if clips? 5.60 3.4)))
-    (strip-stage-thresh pref floor depth max-depth)))
+(def meter-section-min-strip-h (clips? &optional (depth 0) (max-depth 0) (has-output? true) (has-divider? false))
+  (if clips?
+    (let ((c2 (two-clip-rows-height))
+          (outer-floor (+ 6.48 c2))
+          (grouped-floor (+ 5.42 c2)))
+      (strip-output-stage-thresh outer-floor outer-floor grouped-floor depth max-depth has-output?))
+    (let ((floor (if has-divider? 3.55 3.15))
+          (pref (if has-divider? 3.55 3.4)))
+      (strip-stage-thresh pref floor depth max-depth))))
 
-(def mod-ports-min-strip-h (clips? &optional (depth 0) (max-depth 0))
-  (let ((floor (if clips? 6.30 3.95))
-        (pref (+ (if clips? 4.1 1.6) (effective-meter-budget))))
-    (strip-stage-thresh pref floor depth max-depth)))
+(def mod-ports-min-strip-h (clips? &optional (depth 0) (max-depth 0) (has-output? true))
+  (if clips?
+    (meter-section-min-strip-h true depth max-depth has-output?)
+    (strip-stage-thresh (+ 1.6 (effective-meter-budget)) 3.95 depth max-depth)))
 
 ;; Output dropdown appears on loose tracks, buses, and group headers (never on
 ;; grouped member tracks), so its deepest strip is at most `(- max-depth 1)`.
 (def output-min-strip-h (clips? &optional (depth 0) (max-depth 0))
-  (let ((floor (if clips? 7.35 5.00))
-        (pref (+ (if clips? 5.1 2.6) (effective-meter-budget))))
-    (strip-stage-thresh pref floor depth (max 0 (- max-depth 1)))))
+  (if clips?
+    (meter-section-min-strip-h true depth max-depth true)
+    (strip-stage-thresh (+ 2.6 (effective-meter-budget)) 5.00 depth (max 0 (- max-depth 1)))))
 
 ;; Grouped member tracks omit the output dropdown, so their sends floor is
 ;; lower by `output + gap` (1.06), which keeps them level with outer strips.
+;; The sends band's threshold in a strip styled `mx`. With the *mixer*'s
+;; devices under its clips, the band also leaves the devices their whole
+;; height (the committed one: a drag of their divider re-renders no strip):
+;; as the mixer gets shorter the sends go before the devices start to
+;; shrink, so the devices and meter then shrink steadily with no jump back.
+(def sends-min-strip-h-in (mx clips? &optional (depth 0) (max-depth 0) (has-output? true))
+  (+ (sends-min-strip-h clips? depth max-depth has-output?)
+     (if (and (mx-clips? mx) (mx-devices? mx))
+       (+ 0.4 0.16 (eseq.seq-core-state/effective-devices-height))
+       0)))
+
 (def sends-min-strip-h (clips? &optional (depth 0) (max-depth 0) (has-output? true))
-  (let ((outer-floor (if clips? 9.42 7.20))
-        (grouped-floor (if clips? 8.36 6.15))
-        (own-floor (if has-output? outer-floor grouped-floor))
-        (pref (+ (if clips? 7.2 4.6) (effective-meter-budget)))
-        (d (max max-depth depth))
-        (outer (max pref outer-floor (+ grouped-floor (* d group-strip-inset)))))
-    (max own-floor (- outer (* depth group-strip-inset)))))
+  (if clips?
+    (let ((c2 (two-clip-rows-height))
+          (outer-floor (+ 8.54 c2))
+          (grouped-floor (+ 7.48 c2))
+          ;; Hide sends just before pan would hide (`pan-min-meter-h` = 5.12),
+          ;; so pan never disappears and pops back when sends drop out.
+          (pref (+ 6.39 c2 (min (effective-meter-budget) 5.14))))
+      (strip-output-stage-thresh pref outer-floor grouped-floor depth max-depth has-output?))
+    (let ((outer-floor 7.20)
+          (grouped-floor 6.15)
+          (pref (+ 4.6 (effective-meter-budget))))
+      (strip-output-stage-thresh pref outer-floor grouped-floor depth max-depth has-output?))))
 
 ;; A tile's visible height in rows, nil while it is not shown.
 (def tile-rows (buffer)
@@ -2450,12 +2662,15 @@
     (if (and info (get info :mounted)) (get info :viewport-height) nil)))
 
 ;; Maximum meter-section height that still leaves room inside the *mixer* tile
-;; for the minimal clip sliver, clip-stop bar, divider, and track badge.
+;; for two full clip rows, clip-stop bar, output, divider, mod ports, and track badge.
 (def meter-section-room-max ()
   (let ((mixer (tile-rows "*mixer*")))
     (if (= mixer nil)
       meter-section-max
-      (let ((reserve (if (compact?) 2.2 4.0)))
+      (let ((reserve (+ (if (compact?) 2.2 (+ 4.7 (two-clip-rows-height)))
+                        ;; The *mixer*'s devices keep at least a row too.
+                        (if eseq.seq-core-state/mixer-project-show-devices
+                          (+ devices-section-min 0.4) 0))))
         (clamp (/ (floor (* 10 (- mixer reserve))) 10) meter-section-min meter-section-max)))))
 
 (def preview-meter-section! (h)
@@ -2474,16 +2689,25 @@
 ;; and dragging it down shrinks the meter section all the way down to a tiny
 ;; meter + shrunken mute/solo/arm (growing clips), without ever resizing the
 ;; *mixer* tile.
+;; Whether strips styled `mx` keep the meter section at the dragged height,
+;; under a separator that drags it: the factory look with clips, and the
+;; *mixer*'s own style (:fixed-meter) whenever it shows clips or devices. A
+;; mixer panel's meters take a share of the height instead.
+(def meter-resizable? (mx)
+  (if mx
+    (if (and (get mx :fixed-meter) (mx-has-slot? mx)) true false)
+    (not (compact?))))
+
 (def strip-resize-divider (key mx &optional (depth 0) (max-depth 0) (has-output? true))
   (let ((clips? (if mx (mx-clips? mx) (not (compact?)))))
-    (if (or mx (compact?))
+    (if (not (meter-resizable? mx))
       (box :width :fill :height 0.06
-        :min-container-height (sends-min-strip-h clips? depth max-depth has-output?)
+        :min-container-height (sends-min-strip-h-in mx clips? depth max-depth has-output?)
         (strip-section-divider))
       (apply box
         (append
           (list :key key :width :fill :height 0.3 :v-align :center :cursor :ns-resize
-                :min-container-height (meter-section-min-strip-h true depth max-depth))
+                :min-container-height (meter-section-min-strip-h clips? depth max-depth has-output? true))
           (drag-gesture
             :begin (lambda (e)
                      (clamp (min (meter-section-height) (meter-section-room-max))
@@ -2492,9 +2716,10 @@
             :end (lambda (e start) (commit-meter-section!)))
           (list (strip-section-divider)))))))
 
-(def meter-section-props (mx clips? depth max-depth)
-  (let ((min-show (meter-section-min-strip-h clips? depth max-depth)))
-    (if (and (not mx) clips?)
+(def meter-section-props (mx clips? depth max-depth &optional (has-output? true))
+  (let ((resizable? (meter-resizable? mx))
+        (min-show (meter-section-min-strip-h clips? depth max-depth has-output? resizable?)))
+    (if resizable?
       (list :width :fill :height (meter-section-height) :shrink 1 :min-height meter-section-min
             :min-container-height min-show)
       (list :width :fill :flex 1 :shrink 1 :min-height meter-section-min
@@ -2508,11 +2733,14 @@
 (def track-sends-section (t &optional (min-h 0))
   (box :width :fill :height sends-section-height :h-align :center :v-align :center
     :min-container-height min-h
+    (track-sends-row t)))
+
+(def track-sends-row (t)
     (h-stack :gap 0.2 :align :center
       ;; Stable identities keep only Bus A / Bus B here even when
       ;; other buses are created or the bus list is reordered.
       (each (filter (lambda (s) (or (= s.bus.bid 1) (= s.bus.bid 2))) t.sends) |s|
-        (send-knob t s)))))
+        (send-knob t s))))
 
 ;; A track strip: output + optional clips, dedicated Sends section, then the
 ;; Ableton-style Mixer section (bottom-anchored pan / # / S / R on the left,
@@ -2538,7 +2766,7 @@
           (track-fill-slot t mx)
           (if (compact?)
             nil
-            (box :width :fill :flex 1 :shrink 1 :min-height 0.85 :bg :transparent
+            (box :width :fill :flex 1 :shrink 1 :min-height (two-clip-rows-height) :bg :transparent
               :min-container-height (clip-grid-min-strip-h depth max-depth)
               (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
                 (track-pattern-cell-grid t :fill)))))
@@ -2547,12 +2775,16 @@
           (box :width :fill :min-container-height (clip-stop-min-strip-h depth max-depth)
             (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
               (track-clip-stop-bar t 0.95))))
-        (track-sends-section t (sends-min-strip-h clips? depth max-depth has-output?))
+        (or (spaced-band (sends-min-strip-h-in mx clips? depth max-depth has-output?) sends-section-height
+              (strip-top-spacer mx depth max-depth has-output?) nil
+              (box :width :fill :height sends-section-height :h-align :center :v-align :center
+                (track-sends-row t)))
+            (track-sends-section t (sends-min-strip-h-in mx clips? depth max-depth has-output?)))
         (strip-resize-divider (str "mixer-clip-split-" t.index) mx depth max-depth has-output?)
         (subtree :key (str "mixer-v2-meter-section-" t.index)
           (apply box
             (append
-              (meter-section-props mx clips? depth max-depth)
+              (meter-section-props mx clips? depth max-depth has-output?)
               (list
                 (h-stack :gap 0 :align :stretch :width :fill :height :fill
                   (v-stack :gap 0.08 :align :left :justify :end :height :fill :width 5.4
@@ -2579,8 +2811,10 @@
                           (strip-buttons-compact t)))))
                   (box :flex 1 :height 1)
                   (track-meter-control t))))))
-        (box :width :fill :min-container-height (mod-ports-min-strip-h clips? depth max-depth)
-          (mod-port-row t))
+        (or (spaced-band (mod-ports-min-strip-h clips? depth max-depth has-output?) mod-port-row-height
+              nil (strip-bottom-spacer depth max-depth) (mod-port-row t))
+            (box :width :fill :min-container-height (mod-ports-min-strip-h clips? depth max-depth has-output?)
+              (mod-port-row t)))
         (subtree :key (str "mixer-v2-strip-label-" t.index)
           (strip-label t))))))
 
@@ -2792,7 +3026,7 @@
           (or (track-fill-slot t mx) (fill-slot))
           (if (compact?)
             nil
-            (box :width :fill :flex 1 :shrink 1 :min-height 0.85 :bg :transparent
+            (box :width :fill :flex 1 :shrink 1 :min-height (two-clip-rows-height) :bg :transparent
               :min-container-height (clip-grid-min-strip-h depth max-depth)
               (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
                 (track-pattern-cell-grid t :fill)))))
@@ -2803,13 +3037,16 @@
               (track-clip-stop-bar t 0.95))))
         ;; Matches the Sends band + internal separator so modulator strips align
         ;; level with audio/MIDI tracks and resize cleanly via the separator too.
-        (box :width :fill :height sends-section-height :bg :transparent
-          :min-container-height (sends-min-strip-h clips? depth max-depth has-output?))
+        (or (spaced-band (sends-min-strip-h-in mx clips? depth max-depth has-output?) sends-section-height
+              (strip-top-spacer mx depth max-depth has-output?) nil
+              (box :width :fill :height sends-section-height :bg :transparent))
+            (box :width :fill :height sends-section-height :bg :transparent
+              :min-container-height (sends-min-strip-h-in mx clips? depth max-depth has-output?)))
         (strip-resize-divider (str "mixer-clip-split-" t.index) mx depth max-depth has-output?)
         (subtree :key (str "mixer-v2-meter-section-" t.index)
           (apply box
             (append
-              (meter-section-props mx clips? depth max-depth)
+              (meter-section-props mx clips? depth max-depth has-output?)
               (list
                 (v-stack :gap 0.14 :align :center :justify :end :width :fill :height :fill
                   ;; Full labeled jacks + buttons when the body has room (>= 4.35 rows).
@@ -2831,8 +3068,10 @@
                     (subtree :key (str "mixer-v2-strip-buttons-compact-" t.index)
                       (module-strip-buttons-compact t))
                     (module-jacks-tiny t)))))))
-        (box :width :fill :height mod-port-row-height
-          :min-container-height (mod-ports-min-strip-h clips? depth max-depth))
+        (or (spaced-band (mod-ports-min-strip-h clips? depth max-depth has-output?) mod-port-row-height
+              nil (strip-bottom-spacer depth max-depth) (box :width :fill :height mod-port-row-height))
+            (box :width :fill :height mod-port-row-height
+              :min-container-height (mod-ports-min-strip-h clips? depth max-depth has-output?)))
         (subtree :key (str "mixer-v2-strip-label-" t.index)
           (strip-label t))))))
 
@@ -3094,30 +3333,41 @@
           (box :width :fill :height 0.98 :bg :transparent
             :min-container-height (output-min-strip-h clips? depth max-depth)))
         (if mx
-          (if (mx-has-slot? mx) (fill-slot) nil)
+          (if (mx-clips? mx)
+            (clips-fill-slot depth max-depth)
+            (if (mx-has-slot? mx) (fill-slot) nil))
           (if (compact?)
             nil
-            (box :width :fill :flex 1 :shrink 1 :min-height 0.85 :bg :transparent
+            (box :width :fill :flex 1 :shrink 1 :min-height (two-clip-rows-height) :bg :transparent
               :min-container-height (clip-grid-min-strip-h depth max-depth))))
         (if (or mx (compact?))
           nil
           (box :width :fill :height 0.95 :bg :transparent
             :min-container-height (clip-stop-min-strip-h depth max-depth)))
-        (box :width :fill :height sends-section-height :bg :transparent
-          :min-container-height (sends-min-strip-h clips? depth max-depth has-output?))
+        (or (spaced-band (sends-min-strip-h-in mx clips? depth max-depth has-output?) sends-section-height
+              (strip-top-spacer mx depth max-depth has-output?) nil
+              (box :width :fill :height sends-section-height :bg :transparent))
+            (box :width :fill :height sends-section-height :bg :transparent
+              :min-container-height (sends-min-strip-h-in mx clips? depth max-depth has-output?)))
         (strip-resize-divider (str "mixer-clip-split-" t.index) mx depth max-depth has-output?)
         (apply box
           (append
-            (if (and (not mx) clips?)
-              (list :width compact-fader-width :height (meter-section-height) :shrink 1 :min-height meter-section-min
-                    :min-container-height (meter-section-min-strip-h true depth max-depth))
-              (list :width compact-fader-width :flex 1 :shrink 1 :min-height meter-section-min
-                    :min-container-height (meter-section-min-strip-h clips? depth max-depth)))
+            (let ((resizable? (meter-resizable? mx))
+                  (min-show (meter-section-min-strip-h clips? depth max-depth has-output? resizable?)))
+              (if resizable?
+                (list :width compact-fader-width :height (meter-section-height) :shrink 1 :min-height meter-section-min
+                      :min-container-height min-show)
+                (list :width compact-fader-width :flex 1 :shrink 1 :min-height meter-section-min
+                      :min-container-height min-show)))
             (list (track-meter-control t :fill compact-fader-width))))
-        (box :width 3.65 :height mod-port-row-height :h-align :center :v-align :center
-          :min-container-height (mod-ports-min-strip-h clips? depth max-depth)
-          (strip-button "M" #'t.muted :key (str "track-collapsed-mute-" t.index) :width 3.65 :height 0.62 :font-size 8.5
-            :on-click (lambda (event) (activate-track-control) (toggle! t.muted))))
+        (let ((mute (box :width 3.65 :height mod-port-row-height :h-align :center :v-align :center
+                      (strip-button "M" #'t.muted :key (str "track-collapsed-mute-" t.index) :width 3.65 :height 0.62 :font-size 8.5
+                        :on-click (lambda (event) (activate-track-control) (toggle! t.muted))))))
+          (or (spaced-band (mod-ports-min-strip-h clips? depth max-depth has-output?) mod-port-row-height
+                nil (strip-bottom-spacer depth max-depth) mute)
+              (box :width 3.65 :height mod-port-row-height :h-align :center :v-align :center
+                :min-container-height (mod-ports-min-strip-h clips? depth max-depth has-output?)
+                mute)))
         (track-label-box t (str "track-collapsed-label-" t.index) 3.65
           :drag-type "track-badge"
           :drag-payload (dict :track t.index)
@@ -3229,24 +3479,31 @@
           (bus-output-dropdown b))
         (if mx
           (if (mx-devices? mx)
-            (fill-slot (bus-device-list b mx))
-            (if (mx-has-slot? mx) (fill-slot) nil))
+            (if (mx-clips? mx)
+              (stacked-slot (str "mixer-devices-split-bus-" b.index) nil (bus-device-list b mx) 0 max-depth)
+              (fill-slot (bus-device-list b mx)))
+            (if (mx-clips? mx)
+              (clips-fill-slot 0 max-depth)
+              (if (mx-has-slot? mx) (fill-slot) nil)))
           (if (compact?)
             nil
-            (box :width :fill :flex 1 :shrink 1 :min-height 0.85 :bg :transparent
+            (box :width :fill :flex 1 :shrink 1 :min-height (two-clip-rows-height) :bg :transparent
               :min-container-height (clip-grid-min-strip-h 0 max-depth))))
         (if (or mx (compact?))
           nil
           (box :width :fill :height 0.95 :bg :transparent
             :min-container-height (clip-stop-min-strip-h 0 max-depth)))
         ;; Matches the track strips' Sends band so bus meters align level with tracks.
-        (box :width :fill :height sends-section-height :bg :transparent
-          :min-container-height (sends-min-strip-h clips? 0 max-depth true))
+        (or (spaced-band (sends-min-strip-h-in mx clips? 0 max-depth true) sends-section-height
+              (strip-top-spacer mx 0 max-depth true) nil
+              (box :width :fill :height sends-section-height :bg :transparent))
+            (box :width :fill :height sends-section-height :bg :transparent
+              :min-container-height (sends-min-strip-h-in mx clips? 0 max-depth true)))
         (strip-resize-divider (str "mixer-clip-split-bus-" b.index) mx 0 max-depth true)
         (subtree :key (str "mixer-v2-bus-meter-section-" b.index)
           (apply box
             (append
-              (meter-section-props mx clips? 0 max-depth)
+              (meter-section-props mx clips? 0 max-depth true)
               (list
                 (h-stack :gap 0 :width :fill :height :fill :align :stretch
                   (v-stack :gap 0.08 :align :center :justify :end :height :fill :width 3.0
@@ -3258,10 +3515,13 @@
                   (bus-meter-control b false mx))))))
         ;; Mix/Main is the graph output and has no external modulation inputs.
         ;; Every other bus has the same four backend inputs used by group buses.
-        (box :width :fill :min-container-height (mod-ports-min-strip-h clips? 0 max-depth)
-          (if (main-bus? b)
-            (box :height mod-port-row-height)
-            (bus-mod-port-row b)))
+        (let ((ports (if (main-bus? b)
+                       (box :height mod-port-row-height)
+                       (bus-mod-port-row b))))
+          (or (spaced-band (mod-ports-min-strip-h clips? 0 max-depth true) mod-port-row-height
+                nil (strip-bottom-spacer 0 max-depth) ports)
+              (box :width :fill :min-container-height (mod-ports-min-strip-h clips? 0 max-depth true)
+                ports)))
         (button (bus-label b)
           :part "mixer/bus-name" :bus b
           :width :fill :height 0.88 :padding 0 :font-size 10
@@ -3388,26 +3648,28 @@
             (silence-rack! g)))
         (if mx 1.0 nil)))))
 
-(def rack-clip-cols 4)
+(def rack-clip-cols 5)
 
 ;; The rack's clips, as pads the size of its members' clip pads.
 (def rack-clip-column (g &optional (mx nil))
   (subtree :key (str "rack-clip-column-sub-" g.gid)
     (let ((playing g.rack-clip)
-          (k (clip-cell-scale)))
+        (k (clip-cell-scale)))
       (box :key (str "rack-clip-column-" g.gid)
+        :background-color :mixer-strip-bg
         :width :fill :height (if mx :fill (- (clip-area-height) 0.1)) :align :top :padding 0.15
         (scroll :key (str "rack-clip-scroll-" g.gid) :width :fill :height :fill
           :center-row (if playing (* (floor (/ playing.index rack-clip-cols)) k) -1)
           :center-span k
-          (grid :cols rack-clip-cols :col-width (* 2.0 k) :row-height (* 1.0 k) :align :center
+          (grid :cols rack-clip-cols :col-width (* 2.3 k) :row-height (* 1.1 k) :align :center
+            :row-gap 0
             (each g.clips |rc|
               (apply box
                 (append
                   (list
                     :key (str "mixer-rack-clip-" g.gid "-" rc.cid)
                     :debug-name "mixer-rack-clip-cell"
-                    :width (* 1.90 k) :height (* 0.95 k)
+                    :width (* 2.29 k) :height (* 1.25 k)
                     :on-click (lambda (event) (launch-rack-clip! rc))
                     :on-right-click (lambda (event) (open-clip-pad-menu event nil rc)))
                   (clip-pad-props g.color #'rc.active false))))))))))
@@ -3451,21 +3713,24 @@
         ;; flexible spacer that levels the meters.
         (if mx
           (if (and b (mx-devices? mx))
-            (if show-clips
-              (v-stack :gap 0.2 :width :fill :flex 1.3 :shrink 1
-                (rack-clip-area g mx stacked-clips-height)
-                (box :width :fill :flex 1 :shrink 1 :bg :transparent (bus-device-list b mx)))
+            (if (mx-clips? mx)
+              (stacked-slot (str "mixer-devices-split-group-" g.gid)
+                (if show-clips (rack-clip-area g mx) nil)
+                (bus-device-list b mx)
+                depth max-depth)
               (fill-slot (bus-device-list b mx)))
             (if show-clips
-              (fill-slot (rack-clip-area g mx))
-              (if (mx-has-slot? mx) (fill-slot) nil)))
+              (clips-fill-slot depth max-depth (rack-clip-area g mx))
+              (if (mx-clips? mx)
+                (clips-fill-slot depth max-depth)
+                (if (mx-has-slot? mx) (fill-slot) nil))))
           (if show-clips
-            (box :width :fill :flex 1 :shrink 1 :min-height 0.85 :bg :transparent
+            (box :width :fill :flex 1 :shrink 1 :min-height (two-clip-rows-height) :bg :transparent
               :min-container-height (clip-grid-min-strip-h depth max-depth)
               (rack-clip-column g true))
             (if (compact?)
               nil
-              (box :width :fill :flex 1 :shrink 1 :min-height 0.85 :bg :transparent
+              (box :width :fill :flex 1 :shrink 1 :min-height (two-clip-rows-height) :bg :transparent
                 :min-container-height (clip-grid-min-strip-h depth max-depth)))))
         (if (or mx (compact?))
           nil
@@ -3480,14 +3745,17 @@
                   0.95)))
             (box :width :fill :height 0.95 :bg :transparent
               :min-container-height (clip-stop-min-strip-h depth max-depth))))
-        (box :width :fill :height sends-section-height :bg :transparent
-          :min-container-height (sends-min-strip-h clips? depth max-depth true))
+        (or (spaced-band (sends-min-strip-h-in mx clips? depth max-depth true) sends-section-height
+              (strip-top-spacer mx depth max-depth true true) nil
+              (box :width :fill :height sends-section-height :bg :transparent))
+            (box :width :fill :height sends-section-height :bg :transparent
+              :min-container-height (sends-min-strip-h-in mx clips? depth max-depth true)))
         (strip-resize-divider (str "mixer-clip-split-group-" g.gid) mx depth max-depth true)
         (subtree :key (str "mixer-v2-group-meter-section-" g.gid)
           (if b
             (apply box
               (append
-                (meter-section-props mx clips? depth max-depth)
+                (meter-section-props mx clips? depth max-depth true)
                 (list
                   (h-stack :gap 0 :width :fill :height :fill :align :stretch
                     (v-stack :gap 0.08 :align :center :justify :end :height :fill :width 3.0
@@ -3497,9 +3765,12 @@
                         (bus-buttons-compact b g)))
                     (box :flex 1 :height 1)
                     (bus-meter-control b true mx)))))
-            (apply box (meter-section-props mx clips? depth max-depth))))
-        (box :width :fill :min-container-height (mod-ports-min-strip-h clips? depth max-depth)
-          (if b (bus-mod-port-row b) (box :height mod-port-row-height)))
+            (apply box (meter-section-props mx clips? depth max-depth true))))
+        (let ((ports (if b (bus-mod-port-row b) (box :height mod-port-row-height))))
+          (or (spaced-band (mod-ports-min-strip-h clips? depth max-depth true) mod-port-row-height
+                nil (strip-bottom-spacer depth max-depth true) ports)
+              (box :width :fill :min-container-height (mod-ports-min-strip-h clips? depth max-depth true)
+                ports)))
         (box :width :fill :height 0.88 :padding 0
           :background-color :transparent
           :key (str "group-badge-" g.gid)
@@ -3762,29 +4033,79 @@
         (when t (patch-mixer-strip t))))
     (track-context-menu)))
 
+;; ── The *mixer*'s own settings ──
+;; Clips and devices, each on or off, saved with the project
+;; (eseq.seq-core-state/mixer-project-show-clips / -show-devices). A
+;; right-click on the mixer's ground opens them; every strip's menu ends with
+;; them too. Clips alone is the factory look (its resizable clip area);
+;; neither is compact mode. With devices it draws its strips in a mixer
+;; panel's style (see "A mixer panel's own style"), as the `mixer` kind does.
+(def-kind mixer-settings-menu
+  :key ()
+  :state ((open false)
+          (at :point :default nil)))
+
+(def mixer-devices-shown? ()
+  (if eseq.seq-core-state/mixer-project-show-devices true false))
+
+(def toggle-mixer-clips! ()
+  (set! eseq.seq-core-state/mixer-project-show-clips
+    (not (eseq.seq-core-state/mixer-clips-shown?))))
+
+(def toggle-mixer-devices! ()
+  (set! eseq.seq-core-state/mixer-project-show-devices (not (mixer-devices-shown?))))
+
+;; The style the *mixer* passes its strips: nil (the factory look) unless
+;; devices are shown.
+(def mixer-style ()
+  (if (mixer-devices-shown?)
+    (dict :clips (eseq.seq-core-state/mixer-clips-shown?) :devices true :fixed-meter true)
+    nil))
+
+;; `close`: run before a choice acts (the menu the items sit in).
+(def mixer-settings-items (close)
+  (let ((pick (lambda (act) (lambda (event) (close) (act)))))
+    (list
+      (menu-item "Clips" :key "main-mixer-menu-clips"
+        :checked (eseq.seq-core-state/mixer-clips-shown?)
+        :on-select (pick toggle-mixer-clips!))
+      (menu-item "Devices" :key "main-mixer-menu-devices"
+        :checked (mixer-devices-shown?)
+        :on-select (pick toggle-mixer-devices!)))))
+
+(def mixer-settings-context-menu ()
+  (apply menu-of mixer-settings-menu
+    (if mixer-settings-menu.open
+      (mixer-settings-items (lambda () (set! mixer-settings-menu.open false)))
+      (list))))
+
 ;; The *mixer* buffer keeps its name (the host keys delete-target routing on
 ;; it) but its whole body is one overridable
 ;; function, so a package can replace the strip-per-track view with its own
 ;; (e.g. a grid of compact channels) via (override eseq.mixer/mixer-body …).
 (def mixer-body ()
-  (v-stack :width :fill :height :fill :gap 0
+  (let ((mx (mixer-style)))
+  (v-stack :key "main-mixer-root" :width :fill :height :fill :gap 0
+    :on-right-click (lambda (event) (open-menu! mixer-settings-menu event))
     (when resample-pick.active
       (group-resample-pick-banner))
     (h-stack :padding 0.2 :gap 1.5 :flex 1 :shrink 1 :width :fill :height :fill :align :stretch
       (h-stack :gap 0.2 :height :fill :align :stretch
         (each (render-order) |item|
-          (render-item item)))
+          (render-item item mx)))
       (sample-drop-zone)
       (h-stack :gap 0.5 :height :fill :align :stretch
         (each (display-buses) |b|
           (subtree :key (str "mixer-v2-bus-" b.index)
             (if (group-bus? b)
               (nothing)
-              (bus-strip b))))
-        (track-context-menu)
+              (bus-strip b mx))))
+        (track-context-menu
+          (lambda () (mixer-settings-items (lambda () (set! strip-menu.open false)))))
+        (subtree :key "main-mixer-settings-menu" (mixer-settings-context-menu))
         (clip-pad-context-menu)
         (audio-clip-context-menu)
-        (subtree :key "mixer-param-plock-menu" (pc/param-plock-context-menu "mixer"))))))
+        (subtree :key "mixer-param-plock-menu" (pc/param-plock-context-menu "mixer")))))))
 
 (effect-buffer "*mixer*"
   (mixer-body))

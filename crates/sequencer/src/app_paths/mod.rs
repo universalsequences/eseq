@@ -699,6 +699,12 @@ impl AppPaths {
     pub fn sample_assets_dir(&self) -> PathBuf {
         self.sample_library_root().join("sample-assets")
     }
+    /// Persistent staging directory for named copies handed to external apps
+    /// during OS drag-and-drop (keeps content-addressed `samples/` and factory
+    /// content clean of DAW sidecar files such as Ableton `.asd` files).
+    pub fn drag_exports_dir(&self) -> PathBuf {
+        self.user_data_root().join("drag-exports")
+    }
     pub fn user_filter_tables_dir(&self) -> PathBuf {
         self.user_data_root().join("filter-tables")
     }
@@ -1132,6 +1138,11 @@ fn dev_toolchain_override_from_env() -> Option<PathBuf> {
 /// the process-wide filesystem layout.
 pub fn resolve_sample_ref(path: &std::path::Path) -> PathBuf {
     app_paths().resolve_sample_ref(path)
+}
+
+/// Directory holding named copies staged for drag-out to external apps.
+pub fn drag_exports_dir() -> PathBuf {
+    app_paths().drag_exports_dir()
 }
 
 static APP_PATHS: OnceLock<AppPaths> = OnceLock::new();

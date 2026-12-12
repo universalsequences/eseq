@@ -116,6 +116,13 @@ pub struct ComplexWarpConfig {
     /// Structural fingerprint (`source_offset`, `reversed`, `loop_window`,
     /// `pcm` length, markers). Changes reset the Complex engine.
     pub config_tag: u64,
+    /// The Beats bridge's grid while the engine primes (see
+    /// [`complex_voice_frame`]): as [`BeatsWarpConfig`]'s, minus onsets.
+    pub anchor_frame: f64,
+    pub preserve: i32,
+    pub fill: i32,
+    pub decay: f32,
+    pub voice_step: f32,
 }
 
 /// Heap-allocated Complex warp engines for one audio track (owned by
@@ -460,6 +467,91 @@ pub(super) struct ComplexVoiceMeta {
     pub region_id: u64,
     pub config_tag: u64,
     pub last_beat: f64,
+    pub start: ComplexStart,
+    /// Frames until the next prime slice.
+    pub prime_countdown: u32,
+    /// What sounds while the engine primes.
+    pub bridge: BeatsWarp,
+}
+
+/// Host frames a Complex voice that starts cold plays through a Beats
+/// bridge while its engine primes in slices (~85 ms at 48 kHz). A
+/// synchronous prime is ~15 blocks of FFT work; every Complex track starting
+/// on the same Play paid it in one callback and dropped out (eseq-my0n0).
+const COMPLEX_BRIDGE_FRAMES: f64 = 4096.0;
+/// Host frames between two prime slices of one analysis frame each: 64
+/// slices across the bridge, more than the deepest prime needs (~36).
+pub(super) const COMPLEX_PRIME_STRIDE: u32 = 64;
+/// Host frames of the equal-power handoff from the bridge to the engine.
+const COMPLEX_HANDOFF_FRAMES: f32 = 512.0;
+
+/// How a Complex voice is starting.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum ComplexStart {
+    /// The engine plays (once primed).
+    #[default]
+    Engine,
+    /// The bridge plays while the engine primes for its sample 0 to land on
+    /// `target_beat`.
+    Priming { target_beat: f64 },
+    /// Equal-power handoff from the bridge into the engine, `t` 0..1.
+    Handoff { t: f32 },
+}
+
+/// One frame of a Complex voice at `beat`, where the source reads
+/// `position`. `restart` (a new voice, a jump, a config change) or an
+/// unprimed engine starts it again: the bridge sounds (`bridge(warp, reset)`
+/// renders one Beats frame, reset first when asked) while the engine primes a
+/// slice every [`COMPLEX_PRIME_STRIDE`] frames for sample 0 at a beat
+/// [`COMPLEX_BRIDGE_FRAMES`] ahead, then hands over. `source_at(b, d)` is the
+/// source frame `d` host frames from beat `b`. A voice whose engine was
+/// primed ahead (`ComplexStart::Engine`, primed, no restart) plays at once.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn complex_voice_frame(
+    meta: &mut ComplexVoiceMeta,
+    engine: &mut ComplexWarp,
+    restart: bool,
+    beat: f64,
+    beats_per_frame: f64,
+    position: f64,
+    block: &ComplexBlock,
+    source_at: &impl Fn(f64, f64) -> f64,
+    read: &impl Fn(f64) -> (f32, f32),
+    mut bridge: impl FnMut(&mut BeatsWarp, bool) -> (f32, f32),
+) -> (f32, f32) {
+    let unprimed = !matches!(meta.start, ComplexStart::Priming { .. }) && !engine.is_primed();
+    let mut bridge_reset = false;
+    if restart || unprimed {
+        let target_beat = beat + COMPLEX_BRIDGE_FRAMES * beats_per_frame;
+        engine.begin_prime(source_at(target_beat, 0.0), block);
+        meta.start = ComplexStart::Priming { target_beat };
+        meta.prime_countdown = 0;
+        bridge_reset = true;
+    }
+    if let ComplexStart::Priming { target_beat } = meta.start {
+        let from_target = |delta_host: f64| source_at(target_beat, delta_host);
+        if beat + 0.5 * beats_per_frame < target_beat {
+            if meta.prime_countdown == 0 {
+                engine.prime_step(1, block, &from_target, read);
+                meta.prime_countdown = COMPLEX_PRIME_STRIDE;
+            }
+            meta.prime_countdown -= 1;
+            return bridge(&mut meta.bridge, bridge_reset);
+        }
+        // Any slices still owed (a tempo change mid-bridge) finish now.
+        engine.prime_step(usize::MAX, block, &from_target, read);
+        meta.start = ComplexStart::Handoff { t: 0.0 };
+    }
+    let out = engine.tick_mapped(block, position, &|delta_host| source_at(beat, delta_host), read);
+    if let ComplexStart::Handoff { t } = meta.start {
+        let (bridge_l, bridge_r) = bridge(&mut meta.bridge, false);
+        let angle = t * std::f32::consts::FRAC_PI_2;
+        let (gain_in, gain_out) = (angle.sin(), angle.cos());
+        let next = t + 1.0 / COMPLEX_HANDOFF_FRAMES;
+        meta.start = if next >= 1.0 { ComplexStart::Engine } else { ComplexStart::Handoff { t: next } };
+        return (out.left * gain_in + bridge_l * gain_out, out.right * gain_in + bridge_r * gain_out);
+    }
+    (out.left, out.right)
 }
 
 fn acquire_complex_voice(
@@ -709,8 +801,8 @@ impl PlaybackRegion {
             region_loop: self.loop_window.is_some(),
         };
 
-        let source_at = |delta_host: f64| -> f64 {
-            let b = beat + delta_host * beats_per_sample;
+        let source_at = |from_beat: f64, delta_host: f64| -> f64 {
+            let b = from_beat + delta_host * beats_per_sample;
             let raw = match self.warp_map.as_ref() {
                 Some(warp) => warp.map().frame_at(warp.beat_after(b - self.start_beat)),
                 None => cfg.start_pos + (b - self.start_beat) * (60.0 / cfg.sample_bpm.clamp(20.0, 400.0)) * src_rate,
@@ -737,21 +829,50 @@ impl PlaybackRegion {
         };
 
         let jumped = (beat - meta.last_beat).abs() > 2.5 * beats_per_sample.max(1e-9);
-        let needs_reset = !meta.active
-            || meta.region_id != self.id
-            || meta.config_tag != cfg.config_tag
-            || jumped
-            || !engine.is_primed();
-        if needs_reset {
-            engine.reset_mapped(expected_tl, &block, &source_at, &read);
-            meta.active = true;
-            meta.region_id = self.id;
-            meta.config_tag = cfg.config_tag;
-        }
+        let restart = !meta.active || meta.region_id != self.id || meta.config_tag != cfg.config_tag || jumped;
+        meta.active = true;
+        meta.region_id = self.id;
+        meta.config_tag = cfg.config_tag;
         meta.last_beat = beat;
 
-        let out = engine.tick_mapped(&block, expected_tl, &source_at, &read);
-        let (left, right) = self.channel_mode.apply(out.left, out.right);
+        let beats_block = BeatsBlock {
+            start: b_start,
+            end: b_end,
+            host_sample_rate: safe_host_rate,
+            src_per_host,
+            target_ratio,
+            ratio_coeff: block.ratio_coeff,
+            fill: cfg.fill,
+            decay: cfg.decay,
+            region_loop: self.loop_window.is_some(),
+        };
+        let next_boundary = |after: f64| match &map {
+            Some((map, _)) => map.next_segment_boundary(after, src_rate, cfg.preserve, &[]),
+            None => warp_grid::next_segment_boundary(after, cfg.anchor_frame, sample_bpm, src_rate, cfg.preserve, &[]),
+        };
+        let bridge = |warp: &mut BeatsWarp, reset: bool| {
+            if reset {
+                warp.reset(expected_tl, target_ratio, next_boundary);
+            } else {
+                warp.refresh_grid(next_boundary);
+            }
+            let frame = BeatsFrame { read_step: cfg.voice_step, timeline_mul: 1.0, scrub_frames: 0.0 };
+            let out = warp.tick(&beats_block, &frame, &next_boundary, &read);
+            (out.left, out.right)
+        };
+        let (left, right) = complex_voice_frame(
+            meta,
+            engine,
+            restart,
+            beat,
+            beats_per_sample,
+            expected_tl,
+            &block,
+            &source_at,
+            &read,
+            bridge,
+        );
+        let (left, right) = self.channel_mode.apply(left, right);
         let gain = if self.polarity_invert { -self.gain } else { self.gain };
         (left * gain, right * gain)
     }

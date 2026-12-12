@@ -7543,6 +7543,82 @@ fn scrolled_tree_double_click_and_drag_use_visible_row() {
 }
 
 #[test]
+fn active_widget_drag_exposes_sample_payload_and_cancels_cleanly() {
+    let source = r#"
+        (def dropped (state ""))
+        (effect
+          (h-stack :width 48 :height 4
+            (tree
+              :key "sample-tree"
+              :width 20
+              :row-height 1.0
+              :drag-type "sample"
+              :items '((:label "808 Kick" :path "samples/kick.wav")))
+            (box
+              :key "drop-target"
+              :width 20
+              :height 4
+              :drop-types (list "sample")
+              :on-drop (lambda (event)
+                (set! dropped (get (get event :payload) :path))))))
+    "#;
+
+    let runtime = Runtime::new();
+    let mut editor = Editor::new(runtime, EditorConfig::default());
+    editor.set_layout_viewport(60, 8);
+    editor.runtime.eval_str(source).unwrap();
+    editor.set_layout_viewport(60, 8);
+
+    assert!(editor.active_widget_drag().is_none());
+
+    editor.handle_mouse_precise(
+        mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 0),
+        0,
+        0,
+        60,
+        8,
+        2.0,
+        0.5,
+    );
+    let (drag_type, payload) = editor
+        .active_widget_drag()
+        .expect("pressing a draggable sample row arms active_widget_drag");
+    assert_eq!(drag_type, "sample");
+    let Value::Map(map) = payload else {
+        panic!("expected map payload, got {payload:?}");
+    };
+    assert_eq!(
+        map.get("path").map(|v| v.borrow().clone()),
+        Some(Value::String("samples/kick.wav".to_string()))
+    );
+    assert_eq!(
+        map.get("label").map(|v| v.borrow().clone()),
+        Some(Value::String("808 Kick".to_string()))
+    );
+
+    // Drag over the drop target to arm hover state and DragCopy cursor.
+    editor.handle_mouse_precise(
+        mouse_event(MouseEventKind::Drag(MouseButton::Left), 26, 1),
+        0,
+        0,
+        60,
+        8,
+        26.0,
+        1.5,
+    );
+    assert_eq!(editor.widget_cursor(), crate::widget_render::WidgetCursor::DragCopy);
+
+    // Handing the drag off to the OS cancels the in-app drag without firing on-drop.
+    editor.cancel_active_widget_drag();
+    assert!(editor.active_widget_drag().is_none());
+    assert_eq!(editor.widget_cursor(), crate::widget_render::WidgetCursor::Default);
+    assert_eq!(
+        editor.runtime.eval_str("dropped").unwrap().unwrap(),
+        Value::String(String::new())
+    );
+}
+
+#[test]
 fn tiled_mouse_hit_testing_uses_fractional_tile_origin() {
     let runtime = Runtime::new();
     let mut editor = Editor::new(runtime, EditorConfig::default());
