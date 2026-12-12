@@ -3,10 +3,12 @@
 
 (import eseq.effects.builtin.filter-core :refer
   (builtin-fx-param
+   builtin-fx-param-subtree-key
    builtin-fx-set-effect-option))
 (import eseq.effects.param-controls :refer
   (fx-param-value
    fx-set-effect-value
+   param-mod-wrapper
    param-plock-color-b
    param-plock-color-g
    param-plock-color-r
@@ -19,34 +21,36 @@
         dynamics-ui)
 
 (def percent-knob (fx label-text p)
-  (knob-number :label label-text
-    :value (eseq.effects.param-controls/fx-param-value-for fx p)
-    :min (get p :min) :max (get p :max) :value-scale (eseq.effects.param-controls/percent-scale fx p) :decimals 0
-    :font-size 9.5 :label-font-size 9.5
-    :text-color :dim :label-color :dim
-    :plock-active (eseq.effects.param-controls/param-plock-active-prop fx p)
-    :plock-default (eseq.effects.param-controls/param-plock-default fx p)
-    :plock-color-r (eseq.effects.param-controls/param-plock-color-r)
-    :plock-color-g (eseq.effects.param-controls/param-plock-color-g)
-    :plock-color-b (eseq.effects.param-controls/param-plock-color-b)
-    :width 6.4 :height 3.2 :knob-size 2.0
-	    :track-color '(rgba 0.4, 0.4, 0.4, 1)
-    :on-change (lambda (v) (eseq.effects.param-controls/fx-set-effect-value fx p v))))
+  (param-mod-wrapper fx p (builtin-fx-param-subtree-key fx p "dynamics-mod")
+    (knob-number :label label-text
+      :value (eseq.effects.param-controls/fx-param-value-for fx p)
+      :min (get p :min) :max (get p :max) :value-scale (eseq.effects.param-controls/percent-scale fx p) :decimals 0
+      :font-size 9.5 :label-font-size 9.5
+      :text-color :dim :label-color :dim
+      :plock-active (eseq.effects.param-controls/param-plock-active-prop fx p)
+      :plock-default (eseq.effects.param-controls/param-plock-default fx p)
+      :plock-color-r (eseq.effects.param-controls/param-plock-color-r)
+      :plock-color-g (eseq.effects.param-controls/param-plock-color-g)
+      :plock-color-b (eseq.effects.param-controls/param-plock-color-b)
+      :width 6.4 :height 3.2 :knob-size 2.0
+       :track-color '(rgba 0.4, 0.4, 0.4, 1)
+      :on-change (lambda (v) (eseq.effects.param-controls/fx-set-effect-value fx p v)))))
 
 (def number-knob (fx label-text p decimals)
-  (knob-number :label label-text
-    :value (eseq.effects.param-controls/fx-param-value-for fx p)
-    :min (get p :min) :max (get p :max) :decimals decimals
-    :font-size 9.5 :label-font-size 9.5
-    :text-color :dim :label-color :dim
-    :plock-active (eseq.effects.param-controls/param-plock-active-prop fx p)
-    :plock-default (eseq.effects.param-controls/param-plock-default fx p)
-    :plock-color-r (eseq.effects.param-controls/param-plock-color-r)
-    :plock-color-g (eseq.effects.param-controls/param-plock-color-g)
-    :plock-color-b (eseq.effects.param-controls/param-plock-color-b)
-    :width 6.8 :height 3.2 :knob-size 2.0
-	    :track-color '(rgba 0.4, 0.4, 0.4, 1)
-    :on-change (lambda (v) (eseq.effects.param-controls/fx-set-effect-value fx p v))))
+  (param-mod-wrapper fx p (builtin-fx-param-subtree-key fx p "dynamics-mod")
+    (knob-number :label label-text
+      :value (eseq.effects.param-controls/fx-param-value-for fx p)
+      :min (get p :min) :max (get p :max) :decimals decimals
+      :font-size 9.5 :label-font-size 9.5
+      :text-color :dim :label-color :dim
+      :plock-active (eseq.effects.param-controls/param-plock-active-prop fx p)
+      :plock-default (eseq.effects.param-controls/param-plock-default fx p)
+      :plock-color-r (eseq.effects.param-controls/param-plock-color-r)
+      :plock-color-g (eseq.effects.param-controls/param-plock-color-g)
+      :plock-color-b (eseq.effects.param-controls/param-plock-color-b)
+      :width 6.8 :height 3.2 :knob-size 2.0
+       :track-color '(rgba 0.4, 0.4, 0.4, 1)
+      :on-change (lambda (v) (eseq.effects.param-controls/fx-set-effect-value fx p v)))))
 
 (def option-row (fx label-text p width)
   (h-stack :gap 0.22 :align :center

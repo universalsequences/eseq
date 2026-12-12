@@ -24,6 +24,7 @@
    param-effective-value
    param-mod-offset
    param-mod-scale
+   param-mod-wrapper
    param-plock-active-prop
    param-plock-color-b
    param-plock-color-g
@@ -31,7 +32,7 @@
    param-plock-default
    param-set-control-value
    percent-scale))
-(import eseq.effects.builtin.filter-core :refer (builtin-fx-param))
+(import eseq.effects.builtin.filter-core :refer (builtin-fx-param builtin-fx-param-subtree-key))
 (import eseq.effects.param-grid :refer (fx-param-grid))
 
 (export panel)
@@ -69,7 +70,8 @@
     (let ((with-origin (if (= origin nil) base (append base (list :origin origin)))))
       (let ((with-taper (if (= taper nil) with-origin (append with-origin (list :taper taper)))))
         (let ((final (if (= arc-color nil) with-taper (append with-taper (list :arc-color arc-color)))))
-          (apply knob-number final))))))
+          (param-mod-wrapper fx p (builtin-fx-param-subtree-key fx p "limiter-mod")
+            (apply knob-number final)))))))
 
 (def lim-toggle (fx p label-text w)
   (let ((on (fx-param-on-for? fx p)))
@@ -186,20 +188,21 @@
         (lookahead-step-label fx look-p 1 "3")
         (h-stack :gap 0.04 :align :end
           (lookahead-step-label fx look-p 0 "1.5")
-          (knob-number
-            :label ""
-            :show-value false
-            :value (fx-param-value-for fx look-p)
-            :min 0 :max 2 :step 1 :drag-cells 3
-            :width 2.5 :height 1.42 :knob-size 1.55
-            :track-color :dynamics-knob-track
-            :arc-color :compressor-threshold
-            :plock-active (param-plock-active-prop fx look-p)
-            :plock-default (param-plock-default fx look-p)
-            :plock-color-r (param-plock-color-r)
-            :plock-color-g (param-plock-color-g)
-            :plock-color-b (param-plock-color-b)
-            :on-change (lambda (v) (fx-set-effect-value fx look-p (round v))))
+          (param-mod-wrapper fx look-p (builtin-fx-param-subtree-key fx look-p "limiter-mod")
+            (knob-number
+              :label ""
+              :show-value false
+              :value (fx-param-value-for fx look-p)
+              :min 0 :max 2 :step 1 :drag-cells 3
+              :width 2.5 :height 1.42 :knob-size 1.55
+              :track-color :dynamics-knob-track
+              :arc-color :compressor-threshold
+              :plock-active (param-plock-active-prop fx look-p)
+              :plock-default (param-plock-default fx look-p)
+              :plock-color-r (param-plock-color-r)
+              :plock-color-g (param-plock-color-g)
+              :plock-color-b (param-plock-color-b)
+              :on-change (lambda (v) (fx-set-effect-value fx look-p (round v)))))
           (lookahead-step-label fx look-p 2 "6")))
       (label "Mode" :font-size 8.8 :color :dim :bg :transparent :h-align :center)
       (v-stack :gap 0.10 :align :center

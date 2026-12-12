@@ -18,13 +18,14 @@
    param-effective-value
    param-mod-offset
    param-mod-scale
+   param-mod-wrapper
    param-plock-active-prop
    param-plock-color-b
    param-plock-color-g
    param-plock-color-r
    param-plock-default
    percent-scale))
-(import eseq.effects.builtin.filter-core :refer (builtin-fx-param))
+(import eseq.effects.builtin.filter-core :refer (builtin-fx-param builtin-fx-param-subtree-key))
 (import eseq.effects.param-grid :refer (fx-param-grid))
 
 (export panel)
@@ -96,7 +97,8 @@
                 :on-change (lambda (v) (fx-set-effect-value fx p v)))))
     (let ((with-origin (if (= origin nil) base (append base (list :origin origin)))))
       (let ((final (if (= scale nil) with-origin (append with-origin (list :value-scale scale)))))
-        (apply knob-number final)))))
+        (param-mod-wrapper fx p (builtin-fx-param-subtree-key fx p "clipper-mod")
+          (apply knob-number final))))))
 
 (def mode-dock (fx mode-p)
   (let ((hard-on (= (fx-param-text-value-for fx mode-p) "Hard")))

@@ -17,6 +17,7 @@
    instrument-param-base-value
    param-control-max
    param-control-min
+   param-mod-wrapper
    param-plock-color-b
    param-plock-color-g
    param-plock-color-r
@@ -24,6 +25,7 @@
    param-set-control-value))
 (import eseq.effects.builtin.filter-core :refer
   (builtin-fx-param
+   builtin-fx-param-subtree-key
    builtin-fx-set-effect-option))
 (import eseq.effects.param-grid :refer (fx-param-grid))
 
@@ -37,37 +39,39 @@
     (dict :kind :track-effect :index (get fx :track-idx) :slot (get fx :slot-idx))))
 
 (def parameter-knob (fx label-text p decimals)
-  (knob-number :label label-text
-    :value (eseq.effects.param-controls/fx-param-value-for fx p)
-    :min (get p :min) :max (get p :max) :decimals decimals
-    :mod-offset (eseq.effects.param-controls/param-mod-offset p)
-    :mod-scale (eseq.effects.param-controls/param-mod-scale p)
-    :unit (eseq.effects.param-controls/param-control-unit fx p)
-    :font-size 9.5 :label-font-size 9.5
-    :text-color :dim :label-color :dim
-    :plock-active (eseq.effects.param-controls/param-plock-active-prop fx p)
-    :plock-default (eseq.effects.param-controls/param-plock-default fx p)
-    :plock-color-r (eseq.effects.param-controls/param-plock-color-r)
-    :plock-color-g (eseq.effects.param-controls/param-plock-color-g)
-    :plock-color-b (eseq.effects.param-controls/param-plock-color-b)
-    :width 6.4 :height 2.6 :knob-size 2.0
-    :track-color :dynamics-knob-track
-    :on-change (lambda (v) (eseq.effects.param-controls/fx-set-effect-value fx p v))))
+  (param-mod-wrapper fx p (builtin-fx-param-subtree-key fx p "compressor-mod")
+    (knob-number :label label-text
+      :value (eseq.effects.param-controls/fx-param-value-for fx p)
+      :min (get p :min) :max (get p :max) :decimals decimals
+      :mod-offset (eseq.effects.param-controls/param-mod-offset p)
+      :mod-scale (eseq.effects.param-controls/param-mod-scale p)
+      :unit (eseq.effects.param-controls/param-control-unit fx p)
+      :font-size 9.5 :label-font-size 9.5
+      :text-color :dim :label-color :dim
+      :plock-active (eseq.effects.param-controls/param-plock-active-prop fx p)
+      :plock-default (eseq.effects.param-controls/param-plock-default fx p)
+      :plock-color-r (eseq.effects.param-controls/param-plock-color-r)
+      :plock-color-g (eseq.effects.param-controls/param-plock-color-g)
+      :plock-color-b (eseq.effects.param-controls/param-plock-color-b)
+      :width 6.4 :height 2.6 :knob-size 2.0
+      :track-color :dynamics-knob-track
+      :on-change (lambda (v) (eseq.effects.param-controls/fx-set-effect-value fx p v)))))
 
 (def percent-knob (fx label-text p)
-  (knob-number :label label-text
-    :value (eseq.effects.param-controls/fx-param-value-for fx p)
-    :min (get p :min) :max (get p :max) :value-scale (eseq.effects.param-controls/percent-scale fx p) :decimals 0
-    :font-size 9.5 :label-font-size 9.5
-    :text-color :dim :label-color :dim
-    :plock-active (eseq.effects.param-controls/param-plock-active-prop fx p)
-    :plock-default (eseq.effects.param-controls/param-plock-default fx p)
-    :plock-color-r (eseq.effects.param-controls/param-plock-color-r)
-    :plock-color-g (eseq.effects.param-controls/param-plock-color-g)
-    :plock-color-b (eseq.effects.param-controls/param-plock-color-b)
-    :width 6.4 :height 3.2 :knob-size 2.0
-    :track-color :dynamics-knob-track
-    :on-change (lambda (v) (eseq.effects.param-controls/fx-set-effect-value fx p v))))
+  (param-mod-wrapper fx p (builtin-fx-param-subtree-key fx p "compressor-mod")
+    (knob-number :label label-text
+      :value (eseq.effects.param-controls/fx-param-value-for fx p)
+      :min (get p :min) :max (get p :max) :value-scale (eseq.effects.param-controls/percent-scale fx p) :decimals 0
+      :font-size 9.5 :label-font-size 9.5
+      :text-color :dim :label-color :dim
+      :plock-active (eseq.effects.param-controls/param-plock-active-prop fx p)
+      :plock-default (eseq.effects.param-controls/param-plock-default fx p)
+      :plock-color-r (eseq.effects.param-controls/param-plock-color-r)
+      :plock-color-g (eseq.effects.param-controls/param-plock-color-g)
+      :plock-color-b (eseq.effects.param-controls/param-plock-color-b)
+      :width 6.4 :height 3.2 :knob-size 2.0
+      :track-color :dynamics-knob-track
+      :on-change (lambda (v) (eseq.effects.param-controls/fx-set-effect-value fx p v)))))
 
 (def mini-number (fx label-text p decimals w)
   (mini-number-in fx label-text p decimals w :dim))

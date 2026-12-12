@@ -3,7 +3,7 @@
 ;; ratio/attack/release, makeup and detector high-pass. No private study assets.
 (module eseq.effects.builtin.es-compressor)
 
-(import eseq.effects.builtin.filter-core :refer (builtin-fx-param))
+(import eseq.effects.builtin.filter-core :refer (builtin-fx-param builtin-fx-param-subtree-key))
 (import eseq.effects.param-controls :as pc)
 (import eseq.effects.param-grid :refer (fx-param-grid))
 
@@ -20,44 +20,46 @@
 ;; Large knob with full p-lock contract. `taper` is "log" for the ms pair so
 ;; the arc spends equal travel per doubling instead of crowding the fast end.
 (def es-compressor-knob (fx label-text p decimals taper)
-  (subtree :key (str "es-compressor-knob-" (get p :idx) (pc/param-control-key-mode fx p))
-    (knob-number :label label-text
-      :debug-name (str "es-compressor-control-" (get p :name))
-      :taper taper
-      :step (if (= decimals 0) 1 nil)
-      :value (pc/fx-param-value-for fx p)
-      :min (pc/param-control-min fx p) :max (pc/param-control-max fx p) :decimals decimals
-      :font-size 10.8 :label-font-size 9.6
-      :text-color :dim :label-color :dim
-      :plock-active (pc/param-plock-active-prop fx p)
-      :plock-default (pc/param-plock-default fx p)
-      :plock-color-r (pc/param-plock-color-r)
-      :plock-color-g (pc/param-plock-color-g)
-      :plock-color-b (pc/param-plock-color-b)
-      :track-color :widget-knob-track
-      :arc-color (es-compressor-accent)
-      :width 7.4 :height 4.5 :knob-size 5.4
-      :on-change (lambda (v) (pc/param-set-control-value fx p v)))))
+  (pc/param-mod-wrapper fx p (builtin-fx-param-subtree-key fx p "es-compressor-mod")
+    (subtree :key (str "es-compressor-knob-" (get p :idx) (pc/param-control-key-mode fx p))
+      (knob-number :label label-text
+        :debug-name (str "es-compressor-control-" (get p :name))
+        :taper taper
+        :step (if (= decimals 0) 1 nil)
+        :value (pc/fx-param-value-for fx p)
+        :min (pc/param-control-min fx p) :max (pc/param-control-max fx p) :decimals decimals
+        :font-size 10.8 :label-font-size 9.6
+        :text-color :dim :label-color :dim
+        :plock-active (pc/param-plock-active-prop fx p)
+        :plock-default (pc/param-plock-default fx p)
+        :plock-color-r (pc/param-plock-color-r)
+        :plock-color-g (pc/param-plock-color-g)
+        :plock-color-b (pc/param-plock-color-b)
+        :track-color :widget-knob-track
+        :arc-color (es-compressor-accent)
+        :width 7.4 :height 4.5 :knob-size 5.4
+        :on-change (lambda (v) (pc/param-set-control-value fx p v))))))
 
 ;; Percent knob: mix is stored 0..1 and shown 0..100.
 (def es-compressor-percent-knob (fx label-text p)
-  (subtree :key (str "es-compressor-knob-" (get p :idx) (pc/param-control-key-mode fx p))
-    (knob-number :label label-text
-      :debug-name (str "es-compressor-control-" (get p :name))
-      :value (pc/fx-param-value-for fx p)
-      :min (pc/param-control-min fx p) :max (pc/param-control-max fx p)
-      :value-scale (eseq.effects.param-controls/percent-scale fx p) :decimals 0
-      :font-size 10.8 :label-font-size 9.6
-      :text-color :dim :label-color :dim
-      :plock-active (pc/param-plock-active-prop fx p)
-      :plock-default (pc/param-plock-default fx p)
-      :plock-color-r (pc/param-plock-color-r)
-      :plock-color-g (pc/param-plock-color-g)
-      :plock-color-b (pc/param-plock-color-b)
-      :track-color :widget-knob-track
-      :arc-color (es-compressor-accent)
-      :width 7.4 :height 4.5 :knob-size 5.4
-      :on-change (lambda (v) (pc/param-set-control-value fx p v)))))
+  (pc/param-mod-wrapper fx p (builtin-fx-param-subtree-key fx p "es-compressor-mod")
+    (subtree :key (str "es-compressor-knob-" (get p :idx) (pc/param-control-key-mode fx p))
+      (knob-number :label label-text
+        :debug-name (str "es-compressor-control-" (get p :name))
+        :value (pc/fx-param-value-for fx p)
+        :min (pc/param-control-min fx p) :max (pc/param-control-max fx p)
+        :value-scale (eseq.effects.param-controls/percent-scale fx p) :decimals 0
+        :font-size 10.8 :label-font-size 9.6
+        :text-color :dim :label-color :dim
+        :plock-active (pc/param-plock-active-prop fx p)
+        :plock-default (pc/param-plock-default fx p)
+        :plock-color-r (pc/param-plock-color-r)
+        :plock-color-g (pc/param-plock-color-g)
+        :plock-color-b (pc/param-plock-color-b)
+        :track-color :widget-knob-track
+        :arc-color (es-compressor-accent)
+        :width 7.4 :height 4.5 :knob-size 5.4
+        :on-change (lambda (v) (pc/param-set-control-value fx p v))))))
 
 ;; Slider-style dB trim for the gain strip.
 (def es-compressor-trim (fx label-text p)
