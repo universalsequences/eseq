@@ -3019,7 +3019,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
       :border-color (if selected :dim :none)
       :height 0.88
       :padding 0.55
-      :font-size 11.0
+      :font-size 12.0
       :corner-radius 10
       :on-click |x y r| (toggle-instrument-tag name))))
 

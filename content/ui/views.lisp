@@ -1232,12 +1232,12 @@
         (o (if (= expanded 1) 0.12 0.62))
         (i (if (= expanded 1) 0.62 0.12)))
     (sdf/layer
-      (sdf/fill (- (sdf/line (- 0 o) (- 0 o) (- 0 i) (- 0 i)) 0.07) fg)
-      (sdf/fill (- (sdf/line (- 0 o) (- 0 o) (- 0 o) (- 0 0.25)) 0.07) fg)
-      (sdf/fill (- (sdf/line (- 0 o) (- 0 o) (- 0 0.25) (- 0 o)) 0.07) fg)
-      (sdf/fill (- (sdf/line o o i i) 0.07) fg)
-      (sdf/fill (- (sdf/line o o o 0.25) 0.07) fg)
-      (sdf/fill (- (sdf/line o o 0.25 o) 0.07) fg))))
+      (sdf/fill (- (sdf/line (- 0 o) (- 0 o) (- 0 i) (- 0 i)) 0.13) fg)
+      (sdf/fill (- (sdf/line (- 0 o) (- 0 o) (- 0 o) (- 0 0.25)) 0.13) fg)
+      (sdf/fill (- (sdf/line (- 0 o) (- 0 o) (- 0 0.25) (- 0 o)) 0.13) fg)
+      (sdf/fill (- (sdf/line o o i i) 0.13) fg)
+      (sdf/fill (- (sdf/line o o o 0.25) 0.13) fg)
+      (sdf/fill (- (sdf/line o o 0.25 o) 0.13) fg))))
 
 (defwidget header-close-icon
   :width 1 :height 1
@@ -1245,8 +1245,8 @@
   :shader
   (let ((fg (rgba 0.62 0.63 0.67 1)))
     (sdf/layer
-      (sdf/fill (- (sdf/line -0.5 -0.5 0.5 0.5) 0.07) fg)
-      (sdf/fill (- (sdf/line -0.5 0.5 0.5 -0.5) 0.07) fg))))
+      (sdf/fill (- (sdf/line -0.5 -0.5 0.5 0.5) 0.13) fg)
+      (sdf/fill (- (sdf/line -0.5 0.5 0.5 -0.5) 0.13) fg))))
 
 (def tile-expanded? (buffer)
   (and expanded-tile (= (first expanded-tile) current-view-name) (= (nth expanded-tile 1) buffer)))

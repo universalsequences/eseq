@@ -1071,11 +1071,11 @@
 ;; that points down while open; a click folds or opens it.
 (def fold-header (key text folded? on-toggle)
   (box :key key :width :fill :height 1.0
-    :background-color '(rgba 1 1 1 0.06)
+    :background-color '(rgba 1 1 1 0.16)
     :on-click |x y r| (on-toggle)
     (h-stack :width :fill :height :fill :gap 0 :align :center
       (box :width 0.8 :height 0)
-      (label text :font-size 10 :color :dim :bg :transparent)
+      (label text :font-size 10 :color :fg :bg :transparent)
       (box :flex 1 :height 0)
       (label (if folded? "▶" "▼") :font-size 8 :color :dim :bg :transparent)
       (box :width 0.8 :height 0))))
