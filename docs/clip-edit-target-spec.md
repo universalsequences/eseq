@@ -380,6 +380,57 @@ Gesture continuity: band-edge drag = resize window (v1: right edge only,
 Users retrain nothing when windows arrive; the same gestures acquire the
 finer meaning.
 
+### 5.2 Loop windows — decided (2026-12-12)
+
+Supersedes the "per-clip only, decided later" stance of §5.1 point 3 and
+the per-clip-length rejection in §5. The window lives in two places with
+copy-on-place semantics, Ableton-style:
+
+- **Pattern owns a window.** `loop_start` and `loop_end` (built
+  2026-12-15), separate from the length: `num_steps` is what the pattern
+  holds (steps past it are hidden, as ever), the window `[loop_start,
+  loop_end)` what plays of it. `loop_end` 0 follows the length; a stored
+  end past the length plays to it; a loop edit reaching past the length
+  lengthens the pattern. Every step index stays absolute — triggers,
+  playheads, p-locks, piano-roll item ids — because the steps outside the
+  window take no time in the boundary builders
+  (`PatternStepGeometry::with_loop_window`, `precompute_boundaries_for`,
+  `track_step_boundaries`). Defaults 0/0 are identical to today and are
+  omitted from saved files. A pinned pattern's clip offset is an absolute
+  step too: one before `loop_start` plays from it. The piano roll draws the
+  window with the audio clip editor's loop bar (timeline
+  `:loop-brace-style :bar`).
+- **Placing copies it.** Every path that creates an `ArrClip` from a
+  pattern (drag from session, arrangement record / record-as-heard, paint,
+  duplicate) snapshots the pattern's current window into
+  `ArrClip.loop_window: Option<(start_steps, len_steps)>`.
+- **Then independent.** Editing a clip's window (panel, brace handles)
+  never touches the pattern; editing the pattern's window never moves
+  placed clips. `None` = follow the pattern — only legacy files load as
+  `None`; new placements always write `Some`. This gives per-clip length
+  for free: two clips of one pattern may be 8 and 16 steps, or different
+  slices of it.
+- **Notes stay shared.** The window is how a clip *uses* the material;
+  the notes are the material. Note edits through any focus reach every
+  clip on that pattern.
+- **Storage is never truncated by a window.** Steps outside any window
+  keep their notes and stay visible and editable in the piano roll
+  (Ableton draws notes past the loop brace normally). `set_num_steps`
+  already only stores the number; window edits must keep that property.
+- **Crop is the one destructive op.** It deletes outside the window and
+  rebases to step 0; when other clips' windows address the deleted range,
+  it warns with the count.
+- **Clip focus tell.** When the panel edits a clip window that differs
+  from its pattern's, it shows the pattern's window and offers *Revert to
+  pattern* (pattern → clip) and *Apply to pattern* (clip → pattern, the
+  default for future placements).
+- **Offset stays window-relative** (§5.1 point 1). A record-as-heard
+  placement takes the playhead's phase within the window.
+- **Gestures:** brace left edge = Position, right edge = Length, body =
+  slide (§5.1 continuity). One coalesced undo entry per drag.
+- **Loop off on a pattern = play the window once** (then stop / follow
+  action); takes stay loop-off. Open: confirm with the Launch section.
+
 ## 6. Slice D — clip panel
 
 A fixed-width column composed *inside* the `*piano-roll*` buffer, left of

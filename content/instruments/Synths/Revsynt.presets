@@ -6,6 +6,7 @@
     {
       "id": "Cut The Rev",
       "name": "Cut The Rev",
+      "tags": ["role:chord", "character:punchy"],
       "base_note_offset": -12.0,
       "params": {
         "fm_rate": 1.06,
@@ -28,6 +29,7 @@
     {
       "id": "Ahh Choir",
       "name": "Ahh Choir",
+      "tags": ["role:voice", "role:pad", "character:airy"],
       "base_note_offset": -12.0,
       "params": {
         "fm_rate": 1.06,
@@ -50,6 +52,7 @@
     {
       "id": "Sub Tank",
       "name": "Sub Tank",
+      "tags": ["role:bass", "character:dark"],
       "base_note_offset": -12.0,
       "params": {
         "fm_rate": 1.06,
@@ -72,6 +75,7 @@
     {
       "id": "Phase Wash",
       "name": "Phase Wash",
+      "tags": ["role:texture", "character:evolving", "character:airy"],
       "base_note_offset": -12.0,
       "params": {
         "fm_rate": 1.06,

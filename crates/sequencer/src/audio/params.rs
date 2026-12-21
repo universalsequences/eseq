@@ -771,7 +771,7 @@ pub(super) fn resolve_snapshot_instrument_defaults(
     };
     let mut params = ScheduledInstrumentParams::new();
     let num_params = (slot.num_params as usize).min(slot.defaults.len());
-    for param_idx in 0..num_params {
+    for param_idx in 0..num_params.min(params.capacity()) {
         let Some((target, idx, span)) = snapshot_param_route(slot, param_idx) else {
             continue;
         };

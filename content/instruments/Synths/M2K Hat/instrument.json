@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K DRM-HATS hi-hat: carrier phase-modulated by a sine and noise, with closed/open decay (cdec, open). Key knobs: carr, m1/m2, cdec, open.",
+  "tags": ["synthesis:fm", "synthesis:noise", "unpitched", "role:hat"]
+}

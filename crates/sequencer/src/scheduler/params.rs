@@ -830,7 +830,7 @@ pub(super) fn resolve_instrument_params(
     let slot = &snapshot.tracks[track_idx].instrument_slot;
     let num_params = slot.num_params as usize;
     let mut params = ScheduledInstrumentParams::new();
-    for param_idx in 0..num_params {
+    for param_idx in 0..num_params.min(params.capacity()) {
         let Some(raw_idx) = slot.node_param_idx(param_idx) else {
             continue;
         };
@@ -877,7 +877,7 @@ pub(super) fn resolve_instrument_defaults(
     let slot = &snapshot.tracks[track_idx].instrument_slot;
     let num_params = slot.num_params as usize;
     let mut params = ScheduledInstrumentParams::new();
-    for param_idx in 0..num_params {
+    for param_idx in 0..num_params.min(params.capacity()) {
         let Some(raw_idx) = slot.node_param_idx(param_idx) else {
             continue;
         };
@@ -1111,7 +1111,7 @@ pub(super) fn resolve_instrument_plocks(
     let num_params = slot.num_params as usize;
     let step_plocks = slot.plocks.get(step_idx);
     let mut params = ScheduledInstrumentParams::new();
-    for param_idx in 0..num_params {
+    for param_idx in 0..num_params.min(params.capacity()) {
         let printed = device_print_value(
             print_overrides,
             crate::sequencer::DeviceParamPrintTarget::Instrument { param_idx },

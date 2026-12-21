@@ -155,8 +155,8 @@ fn map_flag(map: &Map, key: &str) -> Option<bool> {
     })
 }
 
-/// `audio-clip-set!`'s fields but the scene, on `edit`: the App applies
-/// them to its store, the native to the board's index at call time.
+/// `audio-clip-set!`'s fields on `edit`: the App applies them to its store,
+/// the native to the board's index at call time.
 fn edit_fields(map: &Map, edit: &mut AudioClip) {
     if let Some(start) = map_number(map, "start") {
         edit.start_frame = start.max(0.0) as u64;
@@ -169,8 +169,29 @@ fn edit_fields(map: &Map, edit: &mut AudioClip) {
     if let Some(looping) = map_flag(map, "looping") {
         edit.looping = looping;
     }
+    let explicit_markers = map_warp_markers(map, "warp-marker-frames");
+    let prev_bpm = edit.warp.sample_bpm.filter(|b| b.is_finite() && *b > 0.0);
     match map.get("sample-bpm").map(|cell| cell.borrow().clone()) {
-        Some(Value::Number(bpm)) if bpm > 0.0 => edit.warp.sample_bpm = Some(bpm.clamp(20.0, 400.0) as f32),
+        Some(Value::Number(bpm)) if bpm > 0.0 => {
+            let next_bpm = bpm.clamp(20.0, 400.0) as f32;
+            edit.warp.sample_bpm = Some(next_bpm);
+            // Ableton behaviour (docs/warp-markers-spec.md §3): changing
+            // sample BPM without explicit markers rescales every marker's
+            // beat around the first marker so ÷2 / ×2 / BPM edits move the
+            // audio between markers too.
+            if explicit_markers.is_none() && edit.warp.markers.len() >= 2 {
+                if let Some(old_bpm) = prev_bpm {
+                    let scale = f64::from(next_bpm) / f64::from(old_bpm);
+                    if (scale - 1.0).abs() > 1e-9 {
+                        let pivot = edit.warp.markers[0].beat;
+                        for marker in &mut edit.warp.markers {
+                            marker.beat = pivot + (marker.beat - pivot) * scale;
+                        }
+                        normalize_markers(&mut edit.warp.markers);
+                    }
+                }
+            }
+        }
         // nil: back to the project tempo.
         Some(Value::Nil) => edit.warp.sample_bpm = None,
         _ => {}
@@ -178,7 +199,7 @@ fn edit_fields(map: &Map, edit: &mut AudioClip) {
     if let Some(anchor) = map_number(map, "anchor") {
         edit.warp.anchor_frame = anchor.max(0.0) as u64;
     }
-    if let Some(markers) = map_warp_markers(map, "warp-marker-frames") {
+    if let Some(markers) = explicit_markers {
         edit.warp.markers = markers;
     }
     match map_string(map, "warp").as_deref() {
@@ -209,6 +230,11 @@ fn edit_fields(map: &Map, edit: &mut AudioClip) {
     if let Some(name) = map_string(map, "name") {
         edit.name = name;
     }
+    match map.get("scene").map(|cell| cell.borrow().clone()) {
+        Some(Value::Number(index)) => edit.slot = Some(index.max(0.0) as usize),
+        Some(Value::Nil) => edit.slot = None,
+        _ => {}
+    }
 }
 
 /// A clip's stored settings as `audio-clips` lists them.
@@ -218,6 +244,10 @@ fn clip_value(clip: &AudioClip) -> Value {
     map.insert("id".into(), num(clip.id.0 as f64));
     map.insert("source".into(), cell(Value::String(clip.source.clone())));
     map.insert("name".into(), cell(Value::String(clip.name.clone())));
+    map.insert(
+        "scene".into(),
+        cell(clip.slot.map_or(Value::Nil, |slot| Value::Number(slot as f64))),
+    );
     let bpm = clip.warp.sample_bpm.filter(|bpm| bpm.is_finite() && *bpm > 0.0);
     map.insert("sample-bpm".into(), cell(bpm.map_or(Value::Nil, |bpm| Value::Number(f64::from(bpm)))));
     let warp = if clip.warp.enabled { clip.warp.mode.name() } else { "off" };
@@ -336,17 +366,9 @@ fn apply(
         }
         "audio-clip-set" => {
             let clip = clip.ok_or("expected a clip id")?;
-            let slot = match map.get("scene").map(|cell| cell.borrow().clone()) {
-                Some(Value::Number(index)) => Some(Some(index.max(0.0) as usize)),
-                Some(Value::Nil) => Some(None),
-                _ => None,
-            };
             let sounding = SOUND_KEYS.iter().any(|key| map.contains_key(*key));
             let edited = app.audio_clip_edit(track, clip, |edit| {
                 edit_fields(map, edit);
-                if let Some(slot) = slot {
-                    edit.slot = slot;
-                }
             });
             if edited.is_ok() && sounding {
                 app.audio_clip_refresh_playing(track, clip)?;
@@ -914,25 +936,6 @@ fn enqueue(ctx: &mut NativeContext, name: &str, payload: Map) {
     ctx.enqueue_command(HostCommand::Custom { name: name.to_string(), payload: Value::Map(payload) });
 }
 
-/// The beat a launch's boundary counts from: `:from-beat`, else where the
-/// next audio block starts; `None` while stopped. `:in-phase` counts from
-/// one bar earlier, so a bar-quantized launch lands on the bar just gone:
-/// it fires at once, playing where it would be had it started on that bar.
-fn issued_beat(state: &SequencerState, kw: &Map) -> Option<f64> {
-    if !state.is_playing() {
-        return None;
-    }
-    let issued = map_number(kw, "from-beat")
-        .or_else(|| state.record_frontier_beats_at_instant(std::time::Instant::now()))
-        .unwrap_or(0.0);
-    let back = if map_flag(kw, "in-phase").unwrap_or(false) {
-        sequencer::quantized_launch::QUARTER_NOTES_PER_BAR
-    } else {
-        0.0
-    };
-    Some((issued - back).max(0.0))
-}
-
 /// Queue a launch (`clip` 0: a stop) and return its token.
 fn launch(
     state: &SequencerState,
@@ -941,16 +944,35 @@ fn launch(
     clip: u64,
     mut kw: Map,
 ) -> Result<Value, String> {
-    if let Some(q) = map_string(&kw, "quantize") {
-        if parse_quantize(&q).is_none() {
-            return Err(format!("audio-clip-launch: unknown :quantize {q}"));
-        }
-    }
+    let quantize = match map_string(&kw, "quantize") {
+        Some(q) => Some(parse_quantize(&q).ok_or_else(|| format!("audio-clip-launch: unknown :quantize {q}"))?),
+        None => None,
+    };
     let board = &state.audio_player_slots().board;
     let token = board.next_token();
     board.note_requested(track, token);
-    if let Some(issued) = issued_beat(state, &kw) {
-        kw.insert("issued-beat".into(), cell(Value::Number(issued)));
+    if state.is_playing() {
+        let issued = map_number(&kw, "from-beat")
+            .or_else(|| state.record_frontier_beats_at_instant(std::time::Instant::now()))
+            .unwrap_or(0.0)
+            .max(0.0);
+        if map_flag(&kw, "in-phase").unwrap_or(false) {
+            let grid = match quantize.unwrap_or(LaunchQuantize::Bar) {
+                LaunchQuantize::Off => None,
+                LaunchQuantize::Sixteenth => Some(0.25),
+                LaunchQuantize::Eighth => Some(0.5),
+                LaunchQuantize::Quarter => Some(1.0),
+                LaunchQuantize::Half => Some(2.0),
+                LaunchQuantize::Bar => Some(sequencer::quantized_launch::QUARTER_NOTES_PER_BAR),
+            };
+            let phase_beat = grid.map_or(issued, |g| (issued / g).floor() * g);
+            kw.insert("issued-beat".into(), cell(Value::Number(phase_beat)));
+            // Fire at once anchored to `phase_beat` (including bar 1, where
+            // `phase_beat == 0.0` would otherwise wait for bar 2).
+            kw.insert("quantize".into(), cell(Value::String("off".into())));
+        } else {
+            kw.insert("issued-beat".into(), cell(Value::Number(issued)));
+        }
     }
     kw.insert("track".into(), cell(Value::Number(track as f64)));
     kw.insert("token".into(), cell(Value::Number(token as f64)));
@@ -972,7 +994,8 @@ fn create(
     let board = &state.audio_player_slots().board;
     let id = board.next_clip_id();
     let name = map_string(&kw, "name").unwrap_or_default();
-    board.add_pending(track, id, &source, &name);
+    let slot = map_usize(&kw, "scene");
+    board.add_pending(track, id, &source, &name, slot);
     kw.insert("track".into(), cell(Value::Number(track as f64)));
     kw.insert("id".into(), cell(Value::Number(id as f64)));
     kw.insert("source".into(), cell(Value::String(source)));
@@ -1092,11 +1115,11 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
     runtime.register_native_with_docs(
         "audio-clips",
         "(audio-clips track)",
-        "Audio track `track`'s clips: a list of {:id :source :name \
-         :sample-bpm (nil: the project tempo) :warp (\"beats\" \"repitch\" \
-         \"off\") :transpose :gain-db :start :loop (start end) :looping \
-         :anchor} (frames are source frames). An `audio-clip-set!` reads \
-         back at once.",
+        "Audio track `track`'s clips: a list of {:id :source :name :scene \
+         :sample-bpm (nil: the project tempo) :warp (\"beats\" \"complex\" \
+         \"repitch\" \"off\") :transpose :gain-db :start :loop (start end) \
+         :looping :anchor} (frames are source frames). An `audio-clip-set!` \
+         reads back at once.",
         move |args, _ctx| {
             let track = arg_track("audio-clips", &args)?;
             let clips = s
@@ -1168,6 +1191,24 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
             };
             s.audio_player_slots().board.set_pitch(track, semitones.clamp(-48.0, 48.0) as f32);
             Ok(Value::Bool(true))
+        },
+    );
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "audio-clip-clock-beat",
+        "(audio-clip-clock-beat)",
+        "The transport's current rendered beat while playing (else nil), for \
+         passing one shared :from-beat to several simultaneous \
+         audio-clip-launch calls so they never straddle a quantize boundary.",
+        move |_args, _ctx| {
+            if !s.is_playing() {
+                return Ok(Value::Nil);
+            }
+            let beat = s
+                .record_frontier_beats_at_instant(std::time::Instant::now())
+                .unwrap_or(0.0)
+                .max(0.0);
+            Ok(Value::Number(beat))
         },
     );
     runtime.register_native_with_docs(

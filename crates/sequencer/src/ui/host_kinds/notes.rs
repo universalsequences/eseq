@@ -487,6 +487,7 @@ struct FocusKey {
     scenes: u64,
     epoch: u64,
     num_steps: usize,
+    loop_window: (usize, usize),
     structure: u64,
 }
 
@@ -654,6 +655,7 @@ impl HostKinds {
             scenes: state.project_scenes_revision(),
             epoch: state.transport.pattern_epoch.load(Ordering::Relaxed),
             num_steps: track.map_or(0, |track| pusher.sources.num_steps(track)),
+            loop_window: track.map_or((0, 0), |track| app.focus_loop_window(track)),
             structure: self.song.generation(),
         };
         let state = &mut self.piano_roll;
@@ -685,6 +687,16 @@ impl HostKinds {
             roll,
             f::PIANO_ROLL_FOCUS_NUM_STEPS,
             number(num_steps as f64),
+        );
+        pusher.push(
+            roll,
+            f::PIANO_ROLL_FOCUS_LOOP_START,
+            number(key.loop_window.0 as f64),
+        );
+        pusher.push(
+            roll,
+            f::PIANO_ROLL_FOCUS_LOOP_END,
+            number(key.loop_window.1 as f64),
         );
         // The loop window: sentinel-shaped as the legacy fields.
         let span = match span {

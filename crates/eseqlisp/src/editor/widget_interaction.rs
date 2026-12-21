@@ -1888,12 +1888,11 @@ impl Editor {
             return true;
         };
         // The overlay entry's widget id can go stale when a relayout (e.g. a
-        // click handler growing an `each` list) reassigns ids before the next
-        // render re-registers the entry. Fall back to the open modal node in
-        // the current layout — there is at most one — so a stale id can never
-        // strand the modal with every click consumed.
-        let Some(modal_node) = super::widget_focus::find_node_by_id(&layout, modal_widget_id)
-            .or_else(|| super::widget_focus::find_open_modal_node(&layout).cloned())
+        // click handler growing an `each` list, or the window overlay becoming
+        // the active tile) reassigns ids before the next render re-registers
+        // the entry; a stale id can name another node, so it must still name
+        // an overlay panel. Otherwise the open modal is the one.
+        let Some(modal_node) = super::widget_focus::resolve_modal_node(&layout, modal_widget_id)
         else {
             return true;
         };
@@ -1925,6 +1924,36 @@ impl Editor {
             // The normal focus-click and gesture-begin steps are skipped for
             // intercepted events; run their modal-rooted equivalents.
             self.focus_modal_child_at(&modal_node, layout_row, layout_col);
+            // Double-click detection is part of the skipped normal path too:
+            // without it a text field in a modal never saw a double-click.
+            // Scoped to text inputs (select-all): other modal widgets with
+            // double-click actions (a tree's folder rows) have never had
+            // them in a modal and keep treating fast clicks as two clicks.
+            if let Some(hit) = hit.as_ref().filter(|hit| hit.widget_type == "text-input") {
+                if self.is_double_click_candidate(hit, precise_col, precise_row)
+                    && let Some(event) = crate::widget_render::map_double_click_event(
+                        hit,
+                        layout_col,
+                        layout_row,
+                        mouse.modifiers,
+                    )
+                {
+                    self.active_leaf_mut().last_widget_click = None;
+                    let output = crate::widget_render::handle_event(hit, event);
+                    let _ = self.apply_widget_output(output);
+                    self.mark_needs_redraw();
+                    return true;
+                }
+                self.active_leaf_mut().last_widget_click = Some(crate::tile::WidgetClick {
+                    widget_id: hit.widget_id,
+                    stable_widget_id: hit.stable_widget_id,
+                    identity_widget_id: None,
+                    identity_stable_widget_id: None,
+                    precise_col,
+                    precise_row,
+                    at: std::time::Instant::now(),
+                });
+            }
             if let Some(hit) = hit.clone() {
                 self.begin_widget_gesture_for_hit(
                     hit,
@@ -2003,8 +2032,7 @@ impl Editor {
                 return None;
             }
             let layout = self.runtime.current_layout.clone()?;
-            let modal_node = super::widget_focus::find_node_by_id(&layout, entry.widget_id)
-                .or_else(|| super::widget_focus::find_open_modal_node(&layout).cloned())?;
+            let modal_node = super::widget_focus::resolve_modal_node(&layout, entry.widget_id)?;
             let layout_col = local_col + self.widget_layout_scroll_left();
             let layout_row = local_row + self.total_scroll_top();
             return hit_test_layout(&modal_node, layout_row, layout_col).cloned();
@@ -2572,8 +2600,7 @@ impl Editor {
                 let Some(layout) = self.runtime.current_layout.as_deref() else {
                     return;
                 };
-                find_node_by_id(layout, entry.widget_id)
-                    .or_else(|| super::widget_focus::find_open_modal_node(layout).cloned())
+                super::widget_focus::resolve_modal_node(layout, entry.widget_id)
                     .and_then(|modal| {
                         hit_test_layout(&modal, scrolled_row, scrolled_col).cloned()
                     })
@@ -2636,8 +2663,7 @@ impl Editor {
                         return true;
                     }
                     modal_root = self.runtime.current_layout.as_deref().and_then(|layout| {
-                        super::widget_focus::find_node_by_id(layout, entry.widget_id)
-                            .or_else(|| super::widget_focus::find_open_modal_node(layout).cloned())
+                        super::widget_focus::resolve_modal_node(layout, entry.widget_id)
                     });
                     if modal_root.is_none() {
                         return true;

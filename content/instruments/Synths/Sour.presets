@@ -6,6 +6,7 @@
     {
       "id": "Init (Digi + Bank)",
       "name": "Init (Digi + Bank)",
+      "tags": ["role:bass", "role:lead", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "octave": 0.0,
@@ -75,6 +76,7 @@
     {
       "id": "Voice Only",
       "name": "Voice Only",
+      "tags": ["role:bass", "character:clean"],
       "base_note_offset": 0,
       "params": {
         "octave": 0.0,
@@ -144,6 +146,7 @@
     {
       "id": "Bank Scream",
       "name": "Bank Scream",
+      "tags": ["role:lead", "character:gritty", "character:bright"],
       "base_note_offset": 0,
       "params": {
         "octave": 0.0,
@@ -213,6 +216,7 @@
     {
       "id": "Harmonic Bank",
       "name": "Harmonic Bank",
+      "tags": ["role:lead", "character:metallic", "character:evolving"],
       "base_note_offset": 0,
       "params": {
         "octave": 0.0,
@@ -282,6 +286,7 @@
     {
       "id": "Osc A FM Bank",
       "name": "Osc A FM Bank",
+      "tags": ["role:lead", "character:metallic", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "octave": 0.0,
@@ -351,6 +356,7 @@
     {
       "id": "Saw Acid + Light Bank",
       "name": "Saw Acid + Light Bank",
+      "tags": ["role:bass", "character:electronic"],
       "base_note_offset": 0,
       "params": {
         "octave": 0.0,
@@ -420,6 +426,7 @@
     {
       "id": "Octave Counter",
       "name": "Octave Counter",
+      "tags": ["role:sequence", "role:bass", "character:electronic"],
       "base_note_offset": 0,
       "params": {
         "octave": 0.0,
@@ -489,6 +496,7 @@
     {
       "id": "Jitter Bank",
       "name": "Jitter Bank",
+      "tags": ["role:texture", "character:gritty", "character:evolving"],
       "base_note_offset": 0,
       "params": {
         "octave": 0.0,

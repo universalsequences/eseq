@@ -6,6 +6,7 @@
     {
       "id": "init",
       "name": "init",
+      "tags": ["role:lead", "character:clean"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -26,6 +27,7 @@
     {
       "id": "detuned-saws",
       "name": "Detuned Saws",
+      "tags": ["role:lead", "role:pad", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -46,6 +48,7 @@
     {
       "id": "fold-lead",
       "name": "Fold Lead",
+      "tags": ["role:lead", "character:gritty"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -66,6 +69,7 @@
     {
       "id": "fm-bell",
       "name": "FM Bell",
+      "tags": ["role:mallet", "character:metallic", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -86,6 +90,7 @@
     {
       "id": "formant-voice",
       "name": "Formant Voice",
+      "tags": ["role:voice", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -106,6 +111,7 @@
     {
       "id": "drawbars",
       "name": "Drawbars",
+      "tags": ["role:keys", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 1.0,
@@ -126,6 +132,7 @@
     {
       "id": "wave-scan",
       "name": "Wave Scan",
+      "tags": ["role:pad", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -146,6 +153,7 @@
     {
       "id": "chord-stab",
       "name": "Chord Stab",
+      "tags": ["role:chord", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -166,6 +174,7 @@
     {
       "id": "robot-words",
       "name": "Robot Words",
+      "tags": ["role:voice", "character:electronic"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -186,6 +195,7 @@
     {
       "id": "vowel-pad",
       "name": "Vowel Pad",
+      "tags": ["role:pad", "role:voice", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -206,6 +216,7 @@
     {
       "id": "swarm-pad",
       "name": "Swarm Pad",
+      "tags": ["role:pad", "character:evolving", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -226,6 +237,7 @@
     {
       "id": "wind",
       "name": "Wind",
+      "tags": ["role:texture", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -246,6 +258,7 @@
     {
       "id": "dust",
       "name": "Dust",
+      "tags": ["role:texture", "character:gritty"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -266,6 +279,7 @@
     {
       "id": "plucked-string",
       "name": "Plucked String",
+      "tags": ["role:pluck", "character:acoustic"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -286,6 +300,7 @@
     {
       "id": "modal-mallet",
       "name": "Modal Mallet",
+      "tags": ["role:mallet", "character:wooden"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -306,6 +321,7 @@
     {
       "id": "deep-kick",
       "name": "Deep Kick",
+      "tags": ["role:kick", "character:dark"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -326,6 +342,7 @@
     {
       "id": "snare",
       "name": "Snare",
+      "tags": ["role:snare", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -346,6 +363,7 @@
     {
       "id": "closed-hat",
       "name": "Closed Hat",
+      "tags": ["role:hat", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -366,6 +384,7 @@
     {
       "id": "acid-vcf",
       "name": "Acid VCF",
+      "tags": ["role:bass", "character:gritty", "character:electronic"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -386,6 +405,7 @@
     {
       "id": "pd-brass",
       "name": "PD Brass",
+      "tags": ["role:brass", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -406,6 +426,7 @@
     {
       "id": "dx-bass",
       "name": "DX Solid Bass",
+      "tags": ["role:bass", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -426,6 +447,7 @@
     {
       "id": "dx-epiano",
       "name": "DX E.Piano",
+      "tags": ["role:keys", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -446,6 +468,7 @@
     {
       "id": "dx-tubular",
       "name": "DX Tubular Bells",
+      "tags": ["role:mallet", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -466,6 +489,7 @@
     {
       "id": "dx-strings",
       "name": "DX Strings",
+      "tags": ["role:strings", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -486,6 +510,7 @@
     {
       "id": "dx-brass",
       "name": "DX Brass",
+      "tags": ["role:brass", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -506,6 +531,7 @@
     {
       "id": "terrain-drone",
       "name": "Terrain Drone",
+      "tags": ["role:drone", "character:dark", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -526,6 +552,7 @@
     {
       "id": "string-machine",
       "name": "String Machine",
+      "tags": ["role:strings", "role:pad", "character:warm", "character:lofi"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,
@@ -546,6 +573,7 @@
     {
       "id": "chip-arp",
       "name": "Chip Arp",
+      "tags": ["role:arp", "character:electronic", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "aux_mix": 0.0,

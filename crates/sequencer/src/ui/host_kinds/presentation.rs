@@ -533,6 +533,7 @@ impl PresentedState {
             pusher.push(editor, f::EDITOR_TITLE, text(&view.title));
             pusher.push(editor, f::EDITOR_RELEASE, Value::Number(view.release as f64));
             pusher.push(editor, f::EDITOR_DIRTY, Value::Bool(view.dirty));
+            pusher.push(editor, f::EDITOR_SAVE_ACCESS, text(view.save_access.label()));
             pusher.push(editor, f::EDITOR_SELECTED_NODE_IDS, strings(&view.selected_node_ids));
             pusher.push(editor, f::EDITOR_SELECTED_NODE_TEXTS, strings(&view.selected_node_texts));
             pusher.push(editor, f::EDITOR_SELECTED_NODE_SHAPES, strings(&view.selected_node_shapes));

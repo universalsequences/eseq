@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Logistic-map chaos engine; sweeping r morphs locked grooves into edge-of-chaos melodies. Key knobs: r and chaos modulation outputs.",
+  "tags": ["synthesis:chaotic", "unpitched", "generative"]
+}

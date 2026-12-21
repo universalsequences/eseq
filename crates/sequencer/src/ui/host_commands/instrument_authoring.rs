@@ -424,6 +424,9 @@ pub(super) fn handle(
                 Some(CustomInstrumentRunMode::Instrument),
                 surface,
             );
+            if let Some(session) = ctx.sessions.instrument_edit_session.as_ref() {
+                present_editor_save_access(rt, session.save_target());
+            }
             present_editor_saved(
                 rt,
                 &display_instrument_name(&seq_name),
@@ -1208,6 +1211,9 @@ pub(super) fn handle(
                             Some(run_mode),
                             surface,
                         );
+                        if let Some(session) = ctx.sessions.instrument_edit_session.as_ref() {
+                            present_editor_save_access(rt, session.save_target());
+                        }
                         present_editor_saved(
                             rt,
                             &display_instrument_name(&inst_name),
@@ -1230,6 +1236,14 @@ pub(super) fn handle(
                     if let Value::String(inst_name) = &*cell.borrow() {
                         let inst_name = inst_name.clone();
                         if let Some(session) = ctx.sessions.instrument_edit_session.as_ref() {
+                            if let Err(error) = check_in_place_save(
+                                &session.name,
+                                session.save_target(),
+                                extract_bool_from_payload(&payload, "to-factory"),
+                            ) {
+                                editor_error(editor, error);
+                                return;
+                            }
                             let code_surface =
                                 session.surface == EditorSurface::Code;
                             if !code_surface && !session.visible_revision_valid {
@@ -3070,6 +3084,9 @@ pub(super) fn handle(
                             ));
                         let rt = editor.runtime_mut();
                         present_editor_open(rt, "edit-effect", &buf_name, None, surface);
+                        if let Some(session) = ctx.sessions.effect_edit_session.as_ref() {
+                            present_editor_save_access(rt, session.save_target());
+                        }
                         present_editor_saved(rt, &effect_name, 0, false);
                         rt.run_reactive_cycle();
                         editor.refresh_runtime_side_effects();
@@ -3086,6 +3103,14 @@ pub(super) fn handle(
                 ));
                 return;
             };
+            if let Err(error) = check_in_place_save(
+                &session.name,
+                session.save_target(),
+                extract_bool_from_payload(&payload, "to-factory"),
+            ) {
+                editor_error(editor, error);
+                return;
+            }
             let code_surface = session.surface == EditorSurface::Code;
             if !code_surface && !session.visible_revision_valid {
                 editor_error(editor, "Cannot save: the current patch has errors");
@@ -3875,6 +3900,7 @@ pub(super) fn handle(
         // asks first while there are unsaved changes).
         "editor-save" => {
             let done = extract_bool_from_payload(&payload, "done");
+            let to_factory = extract_bool_from_payload(&payload, "to-factory");
             let name = extract_string_from_payload(&payload, "name").unwrap_or_default();
             let (command, name) = if let Some(session) =
                 ctx.sessions.instrument_edit_session.as_ref()
@@ -3900,6 +3926,7 @@ pub(super) fn handle(
             let payload = payload_map(&[
                 ("name", Value::String(name)),
                 ("stay", Value::Bool(!done)),
+                ("to-factory", Value::Bool(to_factory)),
             ]);
             handle(command, payload, app, editor, ctx);
         }

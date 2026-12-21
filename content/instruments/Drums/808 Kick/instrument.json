@@ -1,6 +1,8 @@
 {
   "version": 1,
   "run_mode": "instrument",
+  "description": "TR-808 bass drum identified from a sample: sine body with pitch drop, click and noise layers. Great for sub kicks and long slides; key knobs are tune, release (decay) and drive.",
+  "tags": ["synthesis:virtual-analog", "unpitched", "role:kick"],
   "current": 2,
   "releases": {
     "1": { "path": "versions/1", "name": "Drums/808 Kick" },

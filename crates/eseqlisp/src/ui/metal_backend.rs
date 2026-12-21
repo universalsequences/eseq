@@ -5114,6 +5114,36 @@ fragment float4 live_spectrogram_frag(
             true
         }
 
+        /// Whether the native file drag handed off by
+        /// [`Self::begin_external_file_drag`] is still queued or in flight.
+        /// Whether the last native file drag was taken by some destination.
+        pub fn external_file_drag_accepted(&self) -> bool {
+            crate::ui::platform::last_file_drag_accepted()
+        }
+
+        pub fn external_file_drag_in_progress(&self) -> bool {
+            crate::ui::platform::file_drag_in_progress()
+        }
+
+        /// The pointer's precise cell position, asked of AppKit directly
+        /// (no `CursorMoved` arrives during a native drag), or `None` when
+        /// it is outside the window's content view.
+        pub fn pointer_cell_position_in_window(&self) -> Option<(f32, f32)> {
+            let cell_size = self
+                .atlas
+                .as_ref()
+                .map(|a| (a.cell_w.max(1) as f64, a.cell_h.max(1) as f64))
+                .unwrap_or((8.0, 16.0));
+            let window = self.window.as_ref()?;
+            let size = window.inner_size();
+            let (col, row) = self.pointer_cell_position_unclamped(cell_size)?;
+            let inside = col >= 0.0
+                && row >= 0.0
+                && (col as f64) * cell_size.0 < size.width as f64
+                && (row as f64) * cell_size.1 < size.height as f64;
+            inside.then_some((col, row))
+        }
+
         /// Create a TextMeasurer for the proportional font. Called once after
         /// atlas initialization to hand off to the layout engine.
         pub fn create_text_measurer(&self) -> Option<Box<dyn TextMeasurer>> {
@@ -8103,6 +8133,11 @@ tab_icon_glyphs.push((widget, glyph));
         /// AppKit rather than from tracked CursorMoved events. Needed at OS
         /// file-drop time, when no CursorMoved has fired since the drag began.
         fn pointer_cell_position(&self, cell_size: (f64, f64)) -> Option<(f32, f32)> {
+            let (col, row) = self.pointer_cell_position_unclamped(cell_size)?;
+            Some((col.max(0.0), row.max(0.0)))
+        }
+
+        fn pointer_cell_position_unclamped(&self, cell_size: (f64, f64)) -> Option<(f32, f32)> {
             let window = self.window.as_ref()?;
             let handle = window.window_handle().ok()?;
             let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
@@ -8119,10 +8154,7 @@ tab_icon_glyphs.push((widget, glyph));
                 let local = ns_view.convertPoint_fromView(point, None);
                 let x = local.x * scale;
                 let y = local.y * scale;
-                Some((
-                    (x / cell_size.0).max(0.0) as f32,
-                    (y / cell_size.1).max(0.0) as f32,
-                ))
+                Some(((x / cell_size.0) as f32, (y / cell_size.1) as f32))
             }
         }
 

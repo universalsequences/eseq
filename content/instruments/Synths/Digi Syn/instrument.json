@@ -1,6 +1,8 @@
 {
   "version": 1,
   "run_mode": "instrument",
+  "description": "Drift-inspired subtractive synth with mono/stereo/unison voice modes, modulation matrix and huge preset bank (pads, basses, bells, brass, leads). Good general-purpose analog-style synth; key knobs: cutoff, voice_mode, oscillator mix and envelope.",
+  "tags": ["synthesis:subtractive", "synthesis:virtual-analog", "pitched"],
   "voice_controls": {
     "mode": "voice_mode"
   },

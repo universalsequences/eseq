@@ -1,0 +1,69 @@
+{
+  "n_layers": 2,
+  "d_model": 48,
+  "n_heads": 4,
+  "d_head": 12,
+  "d_ff": 96,
+  "c_emb": 32,
+  "t_cache": 32,
+  "n_sinks": 4,
+  "hop": 512,
+  "out_dim": 24,
+  "fb_dim": 3,
+  "in_dim": 27,
+  "cond_dim": 23,
+  "exp_periods": [
+    0.05,
+    0.22,
+    0.8,
+    2.5
+  ],
+  "sin_periods": [
+    0.14,
+    0.42,
+    1.15,
+    3.1
+  ],
+  "regimes": [
+    {
+      "id": 0,
+      "slug": "strike_bloom",
+      "label": "Strike Bloom"
+    },
+    {
+      "id": 1,
+      "slug": "gong_roll",
+      "label": "Gong Roll"
+    },
+    {
+      "id": 2,
+      "slug": "bowed_halo",
+      "label": "Bowed Halo"
+    },
+    {
+      "id": 3,
+      "slug": "cymbal_swell",
+      "label": "Cymbal Swell"
+    },
+    {
+      "id": 4,
+      "slug": "edge_scrape",
+      "label": "Edge Scrape"
+    },
+    {
+      "id": 5,
+      "slug": "chime_drift",
+      "label": "Chime Drift"
+    },
+    {
+      "id": 6,
+      "slug": "bell_cascade",
+      "label": "Bell Cascade"
+    },
+    {
+      "id": 7,
+      "slug": "triangle_trill",
+      "label": "Triangle Trill"
+    }
+  ]
+}

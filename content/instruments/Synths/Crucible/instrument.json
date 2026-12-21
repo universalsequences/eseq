@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "128-mode modal bronze synth with overtone evolution and a KV-cache gesture layer: studio-clean struck metals plus frozen, reversed, bowed and rolled variants. Key knobs: body/body_b morph, solid_x, gesture mode.",
+  "tags": ["synthesis:modal", "synthesis:neural", "pitched"]
+}

@@ -1,4 +1,6 @@
 {
   "version": 1,
-  "run_mode": "instrument"
+  "run_mode": "instrument",
+  "description": "Struck stiff-string modal piano calibrated across the Salamander grand, with hammer, string, body and tuning sections. Realistic and prepared pianos; key knobs are hammer.hardness, string.decay and body.color.",
+  "tags": ["synthesis:modal", "pitched", "role:keys"]
 }

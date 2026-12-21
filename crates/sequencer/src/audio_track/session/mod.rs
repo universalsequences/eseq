@@ -28,6 +28,7 @@ use crate::instruments::complex_warp::{ComplexBlock, ComplexWarp};
 use crate::instruments::warp_map::{WarpMap, WarpMarker};
 use crate::instruments::{sample_core, warp_grid};
 use crate::quantized_launch::{launch_deadline, LaunchQuantize};
+use crate::sequencer::SongRenderMapping;
 
 /// Host frames of the equal-power crossfade between an outgoing and an
 /// incoming clip (about 5.8 ms at 44.1 kHz).
@@ -534,6 +535,14 @@ pub(super) struct SessionState {
     last_beat: f64,
     last_beats_per_frame: f64,
     ahead: AheadPrime,
+    /// Beats the song transport has jumped back (net) this pass: a loop
+    /// wrap or a seek. Voices read at `render beat - song_shift`, so a
+    /// session clip follows the song's loop brace the way latched MIDI
+    /// lanes (anchored to song beat 0) do, while launch deadlines and
+    /// reported beats stay on the render timeline.
+    song_shift: f64,
+    /// The song beat heard on the previous frame (`None`: no song pass).
+    last_song_beat: Option<f64>,
 }
 
 impl SessionState {
@@ -561,11 +570,36 @@ impl SessionState {
         }
     }
 
+    /// Follow the song transport at one frame: a discontinuity in the song
+    /// beat (a loop wrap, a seek) shifts every voice's phase by the jump.
+    /// `render_beat` is this frame's render-timeline beat.
+    fn follow_song(&mut self, song_beat: Option<f64>, beats_per_frame: f64, render_beat: f64) {
+        if let (Some(previous), Some(beat)) = (self.last_song_beat, song_beat) {
+            let expected = previous + beats_per_frame;
+            let tolerance = 4.0 * beats_per_frame.max(1e-12);
+            if (beat - expected).abs() > tolerance {
+                let jump = expected - beat;
+                // A launch quantized onto the loop end can fire a rounding
+                // frame before the wrap shows: it belongs after the wrap.
+                for voice in [&mut self.voice, &mut self.fading] {
+                    if voice.active && voice.anchor_beat + self.song_shift > render_beat - tolerance {
+                        voice.anchor_beat -= jump;
+                    }
+                }
+                self.song_shift += jump;
+            }
+        }
+        if song_beat.is_some() {
+            self.last_song_beat = song_beat;
+        }
+    }
+
     fn fire(&mut self, launch: SessionLaunch, deadline: f64, engines: &mut SessionComplexEngines) {
         self.applied = launch.token;
         self.boundary_beat = deadline;
         let outgoing = self.voice.active;
-        let anchor = if launch.legato && outgoing { self.voice.anchor_beat } else { deadline };
+        // Voice anchors live on the shifted (song-following) timeline.
+        let anchor = if launch.legato && outgoing { self.voice.anchor_beat } else { deadline - self.song_shift };
         self.fade_out_voice(SWAP_XFADE_FRAMES, engines);
         if launch.clip != 0 {
             self.voice = SessionVoice {
@@ -622,8 +656,8 @@ fn clip_progress(
 ) -> ClipProgress {
     let launch = &voice.launch;
     let (ls, le) = window(launch, total);
-    let elapsed = (beat - voice.anchor_beat).max(0.0);
     let looped = launch.looping && le - ls >= 1.0;
+    let elapsed = if looped { beat - voice.anchor_beat } else { (beat - voice.anchor_beat).max(0.0) };
     // From where the pass is counted to where it ends, in timeline beats.
     let (from, to, start) = if looped {
         (ls, le, launch.start_frame.clamp(ls, le - 1.0))
@@ -647,7 +681,8 @@ fn clip_progress(
         return ClipProgress::default();
     }
     let cycles = (beats_to(start) + elapsed) / cycle_beats;
-    ClipProgress { cycles: if looped { cycles } else { cycles.min(1.0) }, cycle_beats, looping: looped }
+    let cycles = if looped { if cycles < 0.0 { cycles.rem_euclid(1.0) } else { cycles } } else { cycles.min(1.0) };
+    ClipProgress { cycles, cycle_beats, looping: looped }
 }
 
 /// Where the voice reads at `beat`, before any warp engine, and (warped)
@@ -666,8 +701,9 @@ fn expected_position(
 ) -> Option<(f64, f64)> {
     let launch = &voice.launch;
     let (ls, le) = window(launch, total);
-    let elapsed_beats = (beat - voice.anchor_beat).max(0.0);
     let looped = launch.looping && le - ls >= 1.0;
+    // Looped, a song wrap back past the anchor keeps the clip's phase.
+    let elapsed_beats = if looped { beat - voice.anchor_beat } else { (beat - voice.anchor_beat).max(0.0) };
     if launch.warp != SessionWarp::Off {
         // Warped, the clip's beats advance with the transport's and the map
         // turns them into frames; a loop wraps in beats.
@@ -914,15 +950,16 @@ fn adopt_ahead_prime(
     let Some(source) = source else {
         return;
     };
+    let shifted = deadline - state.song_shift;
     let primed = !ahead.skipped
-        && ahead.key == Some((launch.token, deadline.to_bits(), source.markers_key))
+        && ahead.key == Some((launch.token, shifted.to_bits(), source.markers_key))
         && engines.next.is_primed();
     if primed && state.voice.active && state.voice.launch.token == launch.token {
         std::mem::swap(&mut engines.voice, &mut engines.next);
         let meta = &mut state.voice.complex;
         meta.active = true;
         meta.config_tag = source.markers_key;
-        meta.last_beat = beat - beats_per_frame;
+        meta.last_beat = beat - state.song_shift - beats_per_frame;
         meta.start = ComplexStart::Engine;
     }
 }
@@ -942,7 +979,10 @@ fn prime_ahead(
     host_rate: f32,
     pitch: f32,
 ) {
-    let key = Some((launch.token, deadline.to_bits(), source.markers_key));
+    // The voice reads on the song-following timeline (see `song_shift`);
+    // a wrap while priming changes the key and restarts the prime.
+    let shifted = deadline - state.song_shift;
+    let key = Some((launch.token, shifted.to_bits(), source.markers_key));
     let fresh = state.ahead.key != key;
     if fresh {
         let lead_frames = (deadline - beat) / beats_per_frame.max(1e-12);
@@ -961,7 +1001,7 @@ fn prime_ahead(
     }
     state.ahead.countdown = COMPLEX_PRIME_STRIDE - 1;
     // The voice as `fire` will start it.
-    let anchor_beat = if launch.legato && state.voice.active { state.voice.anchor_beat } else { deadline };
+    let anchor_beat = if launch.legato && state.voice.active { state.voice.anchor_beat } else { shifted };
     let voice = SessionVoice { active: true, launch, anchor_beat, ..SessionVoice::default() };
     let pcm = &*source.pcm;
     let (src_rate, total) = (pcm.sample_rate.max(1) as f64, pcm.frames() as f64);
@@ -969,7 +1009,7 @@ fn prime_ahead(
     let speed = 2f64.powf(f64::from(launch.transpose + pitch) / 12.0);
     let map = source.map(&launch);
     let Some((position, map_beat)) =
-        expected_position(&voice, &map, deadline, beats_per_frame, src_rate, host, speed, total)
+        expected_position(&voice, &map, shifted, beats_per_frame, src_rate, host, speed, total)
     else {
         state.ahead.skipped = true;
         return;
@@ -978,7 +1018,7 @@ fn prime_ahead(
     if fresh {
         engines.next.begin_prime(position, &ctx.block);
     }
-    let from_deadline = |delta_host: f64| ctx.source_at(deadline, delta_host);
+    let from_deadline = |delta_host: f64| ctx.source_at(shifted, delta_host);
     engines.next.prime_step(1, &ctx.block, &from_deadline, &|pos| ctx.read(pos));
 }
 
@@ -991,6 +1031,7 @@ pub(super) fn render_session(
     engines: &mut SessionComplexEngines,
     playback: Option<&AudioSessionPlayback>,
     clock: ClockReading,
+    song: Option<SongRenderMapping>,
     block_start: u64,
     host_rate: f32,
     pitch: f32,
@@ -1008,6 +1049,8 @@ pub(super) fn render_session(
             // anchor to that beat so a newly created track joins an
             // already-playing clip in sample-exact phase lock.
             state.seen_serial = clock.play_serial;
+            state.song_shift = 0.0;
+            state.last_song_beat = None;
             state.voice.active = false;
             state.fading.active = false;
             state.armed = launch
@@ -1047,6 +1090,12 @@ pub(super) fn render_session(
         } else {
             (state.last_beat + state.last_beats_per_frame, state.last_beats_per_frame)
         };
+        if playing {
+            let song_beat = song.and_then(|song| song.song_beat(block_start + offset as u64, offset));
+            state.follow_song(song_beat, beats_per_frame, beat);
+        }
+        // Where voices read: the render beat, minus the song's net jumps.
+        let voice_beat = beat - state.song_shift;
         if let Some((launch, deadline)) = state.armed {
             let due = beat >= deadline - 1e-6 * beats_per_frame;
             if due && (launch.clip == 0 || source(launch.clip).is_some()) {
@@ -1070,7 +1119,7 @@ pub(super) fn render_session(
             };
             if state.voice.active {
                 match source(state.voice.launch.clip).and_then(|source| {
-                    voice_frame(&mut state.voice, &mut engines.voice, source, beat, beats_per_frame, host_rate, pitch)
+                    voice_frame(&mut state.voice, &mut engines.voice, source, voice_beat, beats_per_frame, host_rate, pitch)
                 }) {
                     Some((l, r)) => {
                         out_l += l * gain_in;
@@ -1083,7 +1132,7 @@ pub(super) fn render_session(
                 if t >= 1.0 {
                     state.fading.active = false;
                 } else if let Some((l, r)) = source(state.fading.launch.clip).and_then(|source| {
-                    voice_frame(&mut state.fading, &mut engines.fading, source, beat, beats_per_frame, host_rate, pitch)
+                    voice_frame(&mut state.fading, &mut engines.fading, source, voice_beat, beats_per_frame, host_rate, pitch)
                 }) {
                     out_l += l * gain_out;
                     out_r += r * gain_out;
@@ -1109,7 +1158,7 @@ pub(super) fn render_session(
                 let host = host_rate.max(1.0) as f64;
                 let speed = 2f64.powf(f64::from(voice.launch.transpose + pitch) / 12.0);
                 let map = source.map(&voice.launch);
-                let (beat, bpf) = (state.last_beat, state.last_beats_per_frame);
+                let (beat, bpf) = (state.last_beat - state.song_shift, state.last_beats_per_frame);
                 let (src, total) = (pcm.sample_rate.max(1) as f64, pcm.frames() as f64);
                 let position = expected_position(voice, &map, beat, bpf, src, host, speed, total);
                 let progress = clip_progress(voice, &map, beat, bpf, src, host, speed, total);
@@ -1122,7 +1171,9 @@ pub(super) fn render_session(
             armed: state.armed.map_or(0, |(launch, _)| launch.token),
             playing_clip: if voice.active { voice.launch.clip } else { 0 },
             boundary_beat: state.boundary_beat,
-            anchor_beat: voice.anchor_beat,
+            // Back on the render timeline, so a `sync_anchor` built from it
+            // (and capture) lines up with launches.
+            anchor_beat: voice.anchor_beat + state.song_shift,
             position_frame,
             source_rate,
             progress,

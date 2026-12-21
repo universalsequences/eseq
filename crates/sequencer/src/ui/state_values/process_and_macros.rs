@@ -165,13 +165,17 @@ pub(crate) fn macro_mapping_display_metadata(
                 .map(|bus| bus.name.clone())
                 .unwrap_or_else(|| format!("Bus {}", bus_id.0)),
         };
+        let (lo, hi) = match mapping.target {
+            sequencer::process::ParamTarget::BusSend { .. } => (0.0, 1.0),
+            _ => (mapping.range_min, mapping.range_max),
+        };
         return (
             scope_label,
             process_param_target_label(&mapping.target),
             mapping.range_min,
             mapping.range_max,
-            mapping.range_min,
-            mapping.range_max,
+            lo,
+            hi,
             1.0,
             2,
             String::new(),

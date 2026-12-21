@@ -51,6 +51,9 @@ struct Rig {
     serial: u64,
     /// What the arrangement renders under the session (a constant).
     arrangement: f32,
+    /// The song transport's loop brace (song beat = render beat until it
+    /// wraps); `None`: no song pass.
+    song_loop: Option<(f64, f64)>,
     out: Vec<f32>,
 }
 
@@ -67,6 +70,7 @@ impl Rig {
             playing: false,
             serial: 0,
             arrangement: 0.0,
+            song_loop: None,
             out: Vec::new(),
         }
     }
@@ -109,6 +113,16 @@ impl Rig {
             &mut self.engines,
             Some(&self.playback),
             clock,
+            self.song_loop.map(|window| crate::sequencer::SongRenderMapping {
+                beat: self.beat,
+                beats_per_sample: self.bpf,
+                pass_start_sample: 0,
+                end_beat: 1e9,
+                anchor_beat: 0.0,
+                anchor_wrapped: false,
+                loop_window: Some(window),
+                open_ended: false,
+            }),
             self.rendered,
             HOST,
             0.0,
@@ -754,4 +768,32 @@ fn quantized_complex_launch_fires_primed_without_bridging() {
     let crossings = seg.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
     let hz = crossings as f32 * HOST / seg.len() as f32;
     assert!((hz - 660.0).abs() < 20.0, "pre-primed clip plays its pitch: {hz:.1} Hz");
+}
+
+#[test]
+fn a_looping_clip_follows_the_song_transports_loop_wrap() {
+    // The transport loop brace [4, 8): latched MIDI lanes wrap with the
+    // song beat, so a session clip must too, not run on past it.
+    let mut rig = Rig::new();
+    rig.source(1, ramp_pcm(2_000_000));
+    rig.playback.launch = Some(SessionLaunch { looping: true, ..launch(1, 1) });
+    rig.song_loop = Some((4.0, 8.0));
+    rig.play(0.0);
+    rig.run_until_beat(9.0);
+    // Render beat 9 is song beat 5: the clip reads where it was at beat 5.
+    let at = rig.index_at(9.0, 0);
+    let expected = 5.0 / BPF;
+    assert!((rig.out[at] - expected as f32).abs() < 2.0, "{} vs {expected}", rig.out[at]);
+    // Before the wrap it ran straight (render beat 7 = song beat 7).
+    let before = rig.index_at(7.0, 0);
+    assert!((rig.out[before] - (7.0 / BPF) as f32).abs() < 2.0, "{}", rig.out[before]);
+    // Reported on the render timeline still: the anchor shifted by the wrap.
+    let status = rig.status.read();
+    assert_eq!(status.anchor_beat, 4.0);
+    assert!((status.position_frame - (rig.beat - 4.0) / BPF).abs() < 1.5, "{}", status.position_frame);
+    // A launch made after the wrap starts from its own start on its bar.
+    rig.playback.launch = Some(SessionLaunch { quantize: LaunchQuantize::Bar, looping: true, start_frame: 100.0, ..launch(2, 1) });
+    rig.run_until_beat(13.0);
+    let bar = rig.index_at(12.0, 0);
+    assert!((rig.out[bar + 300] - 400.0).abs() < 1e-2, "{}", rig.out[bar + 300]);
 }

@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K SWAV-SAW supersaw: two unison pairs, square sub and two sine subs. Leads, basses, pads, brass and risers; key knobs: unil, uniw, unix, sub1/2, filter.",
+  "tags": ["synthesis:virtual-analog", "synthesis:subtractive", "pitched"]
+}

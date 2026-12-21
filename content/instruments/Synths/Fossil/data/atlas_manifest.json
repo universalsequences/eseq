@@ -1,0 +1,322 @@
+{
+  "instrument": "Fossil",
+  "version": 1,
+  "architecture": "Corpus-Extracted 64-Mode Physical Bodies + @hop 512 (86.1Hz) 24-dim Latent KV-Cache Neural Exciter",
+  "datasets": [
+    "VSCO-2-CE v1.1.0 (CC0 Public Domain)",
+    "ESC-50 (CC-BY)"
+  ],
+  "n_recordings": 236,
+  "n_train": 220,
+  "n_val": 16,
+  "final_128step_kv_rollout_mae": 0.0746,
+  "held_out_family_rollout_mae": 0.1037,
+  "mean_archetype_pairwise_l1": 0.0832,
+  "elapsed_sec": 222.5,
+  "landmarks": [
+    {
+      "id": 0,
+      "short_name": "Cello Arco",
+      "full_name": "Bowed Cello & Bass",
+      "count": 16,
+      "medoid_title": "VSCO-2-CE-1.1.0/Strings/Cello Section/susvib/susvib_D4_v1_1.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -1.3761,
+        -0.8819,
+        0.0309
+      ],
+      "mean_mss": 7.7582,
+      "mean_env_corr": 0.8907,
+      "xy": [
+        0.1874,
+        0.249
+      ]
+    },
+    {
+      "id": 1,
+      "short_name": "Violin Trem",
+      "full_name": "Bowed Violin & Tremolo",
+      "count": 16,
+      "medoid_title": "VSCO-2-CE-1.1.0/Strings/Violin Section/Spic/VlnEns_Spic_D5_v2_rr2.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -0.3615,
+        0.2749,
+        1.5211
+      ],
+      "mean_mss": 10.4587,
+      "mean_env_corr": 0.9218,
+      "xy": [
+        0.419,
+        0.5347
+      ]
+    },
+    {
+      "id": 2,
+      "short_name": "Church Bell",
+      "full_name": "Church & Tubular Bells",
+      "count": 10,
+      "medoid_title": "church_bells/1-56907-A-46.wav",
+      "medoid_source": "ESC-50",
+      "z": [
+        1.4618,
+        -1.0896,
+        -1.3685
+      ],
+      "mean_mss": 8.8815,
+      "mean_env_corr": 0.8087,
+      "xy": [
+        0.8608,
+        0.1993
+      ]
+    },
+    {
+      "id": 3,
+      "short_name": "Tam-Tam Gong",
+      "full_name": "Gongs & Cymbal Swells",
+      "count": 16,
+      "medoid_title": "VSCO-2-CE-1.1.0/VSCO 1 Percussion/varMetal/Cymbals/susp/susp_hit_softmall_roll3_ff.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -0.5567,
+        -1.0087,
+        0.9916
+      ],
+      "mean_mss": 8.9511,
+      "mean_env_corr": 0.9375,
+      "xy": [
+        0.3533,
+        0.2535
+      ]
+    },
+    {
+      "id": 4,
+      "short_name": "Wind Chimes",
+      "full_name": "Metal Chimes & Shimmer",
+      "count": 12,
+      "medoid_title": "VSCO-2-CE-1.1.0/Percussion/Triangle6-HitFM_v2_rr1_Sum.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -1.6599,
+        0.6928,
+        0.5648
+      ],
+      "mean_mss": 11.0737,
+      "mean_env_corr": 0.9234,
+      "xy": [
+        0.1193,
+        0.6254
+      ]
+    },
+    {
+      "id": 5,
+      "short_name": "Marimba Wood",
+      "full_name": "Marimba & Xylophone",
+      "count": 10,
+      "medoid_title": "VSCO-2-CE-1.1.0/Percussion/Marimba/Marimba_hit_Outrigger_C6_loud_01.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        0.5402,
+        1.6421,
+        -1.4242
+      ],
+      "mean_mss": 7.3261,
+      "mean_env_corr": 0.9733,
+      "xy": [
+        0.6421,
+        0.852
+      ]
+    },
+    {
+      "id": 6,
+      "short_name": "Snare Wire",
+      "full_name": "Snare & Wire Rattle",
+      "count": 16,
+      "medoid_title": "VSCO-2-CE-1.1.0/VSCO 1 Percussion/drums/snare/drum1/snare1_mp_snare2.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        0.9043,
+        1.0527,
+        0.4925
+      ],
+      "mean_mss": 6.0076,
+      "mean_env_corr": 0.9882,
+      "xy": [
+        0.7285,
+        0.7112
+      ]
+    },
+    {
+      "id": 7,
+      "short_name": "Timpani Skin",
+      "full_name": "Timpani & Membranes",
+      "count": 16,
+      "medoid_title": "VSCO-2-CE-1.1.0/Percussion/Timpani/Timpani2_Hit_v3_rr2_Sum.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -1.0984,
+        0.472,
+        -1.0933
+      ],
+      "mean_mss": 7.8107,
+      "mean_env_corr": 0.8837,
+      "xy": [
+        0.2539,
+        0.5721
+      ]
+    },
+    {
+      "id": 8,
+      "short_name": "Wood Claves",
+      "full_name": "Wood Claves & Blocks",
+      "count": 12,
+      "medoid_title": "VSCO-2-CE-1.1.0/VSCO 1 Percussion/varWood/claves_mf_2.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -0.134,
+        1.7594,
+        0.9657
+      ],
+      "mean_mss": 8.1606,
+      "mean_env_corr": 0.9552,
+      "xy": [
+        0.4821,
+        0.88
+      ]
+    },
+    {
+      "id": 9,
+      "short_name": "Concert Harp",
+      "full_name": "Harp & Plucked Strings",
+      "count": 16,
+      "medoid_title": "VSCO-2-CE-1.1.0/Strings/Violin Section/Pizz/VlnEns_Pizz_B4_v2_rr1.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -0.4371,
+        1.2229,
+        -0.3461
+      ],
+      "mean_mss": 6.2743,
+      "mean_env_corr": 0.9834,
+      "xy": [
+        0.4102,
+        0.7518
+      ]
+    },
+    {
+      "id": 10,
+      "short_name": "Glass Shatter",
+      "full_name": "Shattering Glass Foley",
+      "count": 16,
+      "medoid_title": "glass_breaking/2-173607-A-39.wav",
+      "medoid_source": "ESC-50",
+      "z": [
+        0.6731,
+        -0.5039,
+        1.4148
+      ],
+      "mean_mss": 8.3598,
+      "mean_env_corr": 0.9799,
+      "xy": [
+        0.6737,
+        0.3393
+      ]
+    },
+    {
+      "id": 11,
+      "short_name": "Pouring Water",
+      "full_name": "Pouring Water Stream",
+      "count": 16,
+      "medoid_title": "pouring_water/3-142349-A-17.wav",
+      "medoid_source": "ESC-50",
+      "z": [
+        -0.441,
+        -1.1488,
+        -0.9997
+      ],
+      "mean_mss": 9.2698,
+      "mean_env_corr": 0.9122,
+      "xy": [
+        0.4378,
+        0.1504
+      ]
+    },
+    {
+      "id": 12,
+      "short_name": "Water Drops",
+      "full_name": "Water Droplets & Plinks",
+      "count": 16,
+      "medoid_title": "water_drops/5-241846-A-15.wav",
+      "medoid_source": "ESC-50",
+      "z": [
+        1.1478,
+        0.3982,
+        -0.7322
+      ],
+      "mean_mss": 8.7152,
+      "mean_env_corr": 0.9133,
+      "xy": [
+        0.7863,
+        0.5548
+      ]
+    },
+    {
+      "id": 13,
+      "short_name": "Fire Crackle",
+      "full_name": "Crackling Fire Embers",
+      "count": 16,
+      "medoid_title": "crackling_fire/4-182369-A-12.wav",
+      "medoid_source": "ESC-50",
+      "z": [
+        -0.0211,
+        -0.071,
+        -1.5193
+      ],
+      "mean_mss": 9.056,
+      "mean_env_corr": 0.8924,
+      "xy": [
+        0.518,
+        0.4334
+      ]
+    },
+    {
+      "id": 14,
+      "short_name": "Hand Saw",
+      "full_name": "Hand Saw & Friction",
+      "count": 16,
+      "medoid_title": "hand_saw/4-198360-A-49.wav",
+      "medoid_source": "ESC-50",
+      "z": [
+        0.4001,
+        -1.4216,
+        0.0305
+      ],
+      "mean_mss": 7.4717,
+      "mean_env_corr": 0.9728,
+      "xy": [
+        0.6089,
+        0.12
+      ]
+    },
+    {
+      "id": 15,
+      "short_name": "Metal Clang",
+      "full_name": "Metal Can & Clanks",
+      "count": 16,
+      "medoid_title": "VSCO-2-CE-1.1.0/Miscellania Raw/Misc 1/metal_hit1.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        1.5425,
+        -0.2152,
+        0.4898
+      ],
+      "mean_mss": 9.3186,
+      "mean_env_corr": 0.9612,
+      "xy": [
+        0.88,
+        0.4082
+      ]
+    }
+  ]
+}

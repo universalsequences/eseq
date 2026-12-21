@@ -287,7 +287,7 @@ fn spores_live_audio_plays_real_stems_in_time_through_the_rig() {
     }
     live.run(0.2);
     tap_rig(&mut live);
-    let session = live.eval_str("(str \"bpm \" (let ((tr eseq.kinds/transport)) tr.bpm) \" songs \" (map |x| (list x.title x.bpm x.key) (get s.session :songs)) \" options \" (map |c| (map |o| (list o.song o.stems) c.options) (get s.session :cards)))");
+    let session = live.eval_str("(str \"bpm \" (let ((tr eseq.kinds/transport)) tr.bpm) \" songs \" (map |x| (list x.title x.bpm x.key) (get s.session :songs)) \" options \" (map |c| (map |o| (if o (list o.song o.stems) nil) c.options) (get s.session :cards)))");
     eprintln!("session: {session}");
 
     // Adding the songs launched every base slot (stopped: current for Play).

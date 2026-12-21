@@ -1,0 +1,104 @@
+{
+  "instrument": "Bronze",
+  "n_bodies": 8,
+  "n_modes": 128,
+  "n_cont": 16,
+  "bodies": [
+    {
+      "id": 0,
+      "slug": "bronze_bell",
+      "short_name": "Bronze Bell",
+      "anchor_midi": 72,
+      "anchor_hz": 523.25,
+      "mode": "discrete",
+      "train_files": [
+        "fx2_short_r02_main.wav",
+        "fx2_short_r04_main.wav"
+      ]
+    },
+    {
+      "id": 1,
+      "slug": "tam_tam_gong",
+      "short_name": "Tam-Tam Gong",
+      "anchor_midi": 38,
+      "anchor_hz": 73.42,
+      "mode": "gong_vk",
+      "train_files": [
+        "gong_hit_ff.wav",
+        "gong_hit_mf.wav"
+      ]
+    },
+    {
+      "id": 2,
+      "slug": "crash_cymbal",
+      "short_name": "Crash Cymbal",
+      "anchor_midi": 55,
+      "anchor_hz": 196.0,
+      "mode": "cymbal_plate",
+      "train_files": [
+        "crash_hit_fff_loose.wav",
+        "crash_hit_ff_tight.wav",
+        "crash_hit_mp_loose.wav"
+      ]
+    },
+    {
+      "id": 3,
+      "slug": "wind_chimes",
+      "short_name": "Wind Chimes",
+      "anchor_midi": 60,
+      "anchor_hz": 261.63,
+      "mode": "chimes",
+      "train_files": [
+        "windchimes_asc1.wav",
+        "windchimes_desc1.wav",
+        "windchimes_slowAsc1.wav"
+      ]
+    },
+    {
+      "id": 4,
+      "slug": "glockenspiel",
+      "short_name": "Glockenspiel",
+      "anchor_midi": 84,
+      "anchor_hz": 1046.5,
+      "mode": "discrete",
+      "train_files": [
+        "glock_medium_G5.wav",
+        "glock_medium_G4.wav"
+      ]
+    },
+    {
+      "id": 5,
+      "slug": "marimba_bar",
+      "short_name": "Marimba Bar",
+      "anchor_midi": 72,
+      "anchor_hz": 523.25,
+      "mode": "discrete",
+      "train_files": [
+        "Marimba_hit_Outrigger_F3_loud_01.wav"
+      ]
+    },
+    {
+      "id": 6,
+      "slug": "triangle_ring",
+      "short_name": "Steel Triangle",
+      "anchor_midi": 79,
+      "anchor_hz": 783.99,
+      "mode": "discrete",
+      "train_files": [
+        "triangle1_hit_mp.wav"
+      ]
+    },
+    {
+      "id": 7,
+      "slug": "anvil_clang",
+      "short_name": "Anvil & Brake",
+      "anchor_midi": 60,
+      "anchor_hz": 261.63,
+      "mode": "discrete",
+      "train_files": [
+        "BrakeDrum1_Hammer_v3_Sum.wav",
+        "BrakeDrum1_Hammer_v1_Sum.wav"
+      ]
+    }
+  ]
+}

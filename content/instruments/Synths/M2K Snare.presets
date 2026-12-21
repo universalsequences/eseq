@@ -6,6 +6,7 @@
     {
       "id": "Snare",
       "name": "Snare",
+      "tags": ["character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "tone": 0.0,
@@ -79,6 +80,7 @@
     {
       "id": "Clap",
       "name": "Clap",
+      "tags": ["role:clap"],
       "base_note_offset": 0.0,
       "params": {
         "tone": 0.0,
@@ -152,6 +154,7 @@
     {
       "id": "Dark Snare",
       "name": "Dark Snare",
+      "tags": ["character:dark"],
       "base_note_offset": 0.0,
       "params": {
         "tone": 0.0,
@@ -225,6 +228,7 @@
     {
       "id": "CRACK",
       "name": "CRACK",
+      "tags": ["character:bright", "character:punchy"],
       "base_note_offset": -5.0,
       "params": {
         "tone": 1.0,
@@ -298,6 +302,7 @@
     {
       "id": "TIGHT",
       "name": "TIGHT",
+      "tags": ["character:clean", "character:punchy"],
       "base_note_offset": 2.0,
       "params": {
         "tone": 0.0,
@@ -371,6 +376,7 @@
     {
       "id": "CLAP",
       "name": "CLAP",
+      "tags": ["role:clap", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "tone": 0.0,
@@ -444,6 +450,7 @@
     {
       "id": "ROOMSNR",
       "name": "ROOMSNR",
+      "tags": ["character:airy"],
       "base_note_offset": -3.0,
       "params": {
         "tone": 1.0,
@@ -517,6 +524,7 @@
     {
       "id": "LOFISNR",
       "name": "LOFISNR",
+      "tags": ["character:lofi", "character:gritty"],
       "base_note_offset": -4.0,
       "params": {
         "tone": 0.0,
@@ -590,6 +598,7 @@
     {
       "id": "BRUSH",
       "name": "BRUSH",
+      "tags": ["character:soft", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "tone": 0.0,
@@ -663,6 +672,7 @@
     {
       "id": "FAT808",
       "name": "FAT808",
+      "tags": ["character:dark", "character:electronic"],
       "base_note_offset": -10.0,
       "params": {
         "tone": 0.0,
@@ -736,6 +746,7 @@
     {
       "id": "DIRTY",
       "name": "DIRTY",
+      "tags": ["character:gritty"],
       "base_note_offset": -2.0,
       "params": {
         "tone": 3.0,
@@ -809,6 +820,7 @@
     {
       "id": "FLAM",
       "name": "FLAM",
+      "tags": ["role:clap", "character:electronic"],
       "base_note_offset": -3.0,
       "params": {
         "tone": 1.0,

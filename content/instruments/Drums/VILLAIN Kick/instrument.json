@@ -1,5 +1,7 @@
 {
   "version": 1,
   "run_mode": "instrument",
+  "description": "Learned kick family: 33 refitted kicks sharing one slot layout, with A/B blend and principal-component macros. Wide range of modern kicks; key knobs are kick_a, kick_b, blend and drive.",
+  "tags": ["synthesis:neural", "unpitched", "role:kick"],
   "deprecated": false
 }

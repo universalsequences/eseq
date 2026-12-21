@@ -1,0 +1,6 @@
+{
+  "name": "alez/fx",
+  "version": "0.1.0",
+  "entry": "alez.fx.catalog",
+  "tags": ["effects", "performance", "library"]
+}

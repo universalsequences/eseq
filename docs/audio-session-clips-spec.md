@@ -296,11 +296,14 @@ evaluation. `:sample-bpm nil` clears the clip's own tempo.
 
 - The rig's eight tracks are **audio tracks** (`instance-add-owned-track
   :type "audio"`), each with its Utility insert and gain macro as before.
-- `play-slot!` ensures one clip per (track, stem) (`audio-clip-ensure`, clip
-  sample BPM = song BPM, anchor = first downbeat, loop = the song span) and
-  launches it with the slot's start/loop/sample-BPM overrides; it remembers
-  each track's last launch and skips an identical one, so choosing an option
-  no longer restarts the other slot (eseq-j4q6.39).
+- `play-slot!` eagerly populates one bar-aligned, looping clip per playable
+  segment in consecutive clip slots (`audio-clip-create ... :scene <row>`)
+  with `:start`, `:loop`, `:anchor`, `:sample-bpm`, and per-downbeat
+  `:warp-marker-frames` stored directly on each clip, then launches the
+  active segment clip with no timing overrides (sharing one `:from-beat`
+  from `audio-clip-clock-beat` across simultaneous stem launches). Identical
+  launches are skipped so choosing an option never restarts the other slot
+  (eseq-j4q6.39).
 - Launches are made whether or not the transport plays: stopped, they become
   current and Play starts them all on its first frame. `on-play-edge!` only
   reapplies gains and pitch.

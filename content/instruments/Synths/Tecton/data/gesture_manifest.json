@@ -1,0 +1,199 @@
+{
+  "version": 2,
+  "training_method": "End-to-end Differentiable Inverse-Modalys (DiffTecton Multi-Res STFT) + Joint Latent KV-Cache Transformer",
+  "datasets": [
+    "VSCO-2-CE (CC0 Public Domain)",
+    "ESC-50 (CC-BY)"
+  ],
+  "n_real_recordings": 226,
+  "n_train": 214,
+  "n_val": 12,
+  "final_64step_kv_rollout_mae": 0.1386,
+  "held_out_family_rollout_mae": 0.2173,
+  "latent_interp_finite": true,
+  "latent_interp_span_cello_vs_snare": 0.1978,
+  "mean_archetype_pairwise_l1": 0.198,
+  "elapsed_sec": 115.1,
+  "archetypes": [
+    {
+      "id": 0,
+      "short_name": "Cello Arco",
+      "family": "Bowed Cello & Bass",
+      "count": 20,
+      "medoid_title": "VSCO-2-CE-1.1.0/Strings/Cello Section/trem/trem_G1_v1_1.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        1.683,
+        -0.4734,
+        -0.6866
+      ],
+      "mean_mss": 2.4771,
+      "mean_env_corr": 0.8793
+    },
+    {
+      "id": 1,
+      "short_name": "Violin Trem",
+      "family": "Bowed Violin & Tremolo",
+      "count": 20,
+      "medoid_title": "VSCO-2-CE-1.1.0/Strings/Solo Violin/Trem/LLVln_trem_G2_v2_rr1.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        0.491,
+        -0.9167,
+        0.2441
+      ],
+      "mean_mss": 2.959,
+      "mean_env_corr": 0.9063
+    },
+    {
+      "id": 2,
+      "short_name": "Gong Bloom",
+      "family": "Gongs & Cymbal Swells",
+      "count": 19,
+      "medoid_title": "VSCO-2-CE-1.1.0/Miscellania Raw/Misc 2/tamb3_6.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        0.9946,
+        -0.1813,
+        1.0599
+      ],
+      "mean_mss": 3.1217,
+      "mean_env_corr": 0.8881
+    },
+    {
+      "id": 3,
+      "short_name": "Church Bell",
+      "family": "Tubular & Church Bells",
+      "count": 20,
+      "medoid_title": "VSCO-2-CE-1.1.0/Miscellania Raw/Misc 2/NepaleseBells/fx1_short_r07_main.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -0.5224,
+        1.4535,
+        -0.1131
+      ],
+      "mean_mss": 3.4658,
+      "mean_env_corr": 0.9
+    },
+    {
+      "id": 4,
+      "short_name": "Chime Wash",
+      "family": "Chimes & Metal Shimmer",
+      "count": 19,
+      "medoid_title": "VSCO-2-CE-1.1.0/Percussion/Triangle3-Hit_v1_rr2_Sum.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -0.267,
+        0.2659,
+        -1.951
+      ],
+      "mean_mss": 3.4854,
+      "mean_env_corr": 0.9375
+    },
+    {
+      "id": 5,
+      "short_name": "Marimba Wood",
+      "family": "Marimba & Wood Bars",
+      "count": 18,
+      "medoid_title": "VSCO-2-CE-1.1.0/Percussion/Xylo/Xylo_Medium_G3_ff_01_far.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -1.6141,
+        0.6246,
+        -0.0696
+      ],
+      "mean_mss": 3.1738,
+      "mean_env_corr": 0.8645
+    },
+    {
+      "id": 6,
+      "short_name": "Snare Buzz",
+      "family": "Snare & Wire Rattle",
+      "count": 19,
+      "medoid_title": "VSCO-2-CE-1.1.0/Percussion/Snare2-HitSN_v7_rr1_Sum.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -1.1654,
+        -0.3453,
+        -0.2828
+      ],
+      "mean_mss": 3.1089,
+      "mean_env_corr": 0.9172
+    },
+    {
+      "id": 7,
+      "short_name": "Timpani Roll",
+      "family": "Timpani & Membranes",
+      "count": 20,
+      "medoid_title": "VSCO-2-CE-1.1.0/Percussion/Timpani/Timpani2_Hit_v4_rr2_Sum.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -0.1052,
+        -1.259,
+        0.105
+      ],
+      "mean_mss": 2.6741,
+      "mean_env_corr": 0.8086
+    },
+    {
+      "id": 8,
+      "short_name": "Wood Clacks",
+      "family": "Clacks & Wood Pulses",
+      "count": 20,
+      "medoid_title": "VSCO-2-CE-1.1.0/VSCO 1 Percussion/varWood/slapstick3.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -0.3924,
+        0.4459,
+        1.5448
+      ],
+      "mean_mss": 3.081,
+      "mean_env_corr": 0.8602
+    },
+    {
+      "id": 9,
+      "short_name": "Harp Pluck",
+      "family": "Plucked Harp & Pizz",
+      "count": 20,
+      "medoid_title": "VSCO-2-CE-1.1.0/Strings/Solo Contrabass/Pizz/BKCtbss_Pizz_F#0_v1_rr2.wav",
+      "medoid_source": "VSCO-2-CE",
+      "z": [
+        -0.8814,
+        -1.3501,
+        0.1898
+      ],
+      "mean_mss": 2.8588,
+      "mean_env_corr": 0.7917
+    },
+    {
+      "id": 10,
+      "short_name": "Glass Water",
+      "family": "Glass & Water Foley",
+      "count": 17,
+      "medoid_title": "glass_breaking/2-173618-A-39.wav",
+      "medoid_source": "ESC-50",
+      "z": [
+        0.892,
+        1.5203,
+        0.8208
+      ],
+      "mean_mss": 3.2099,
+      "mean_env_corr": 0.8895
+    },
+    {
+      "id": 11,
+      "short_name": "Crackle Saw",
+      "family": "Crackle & Scrape Foley",
+      "count": 14,
+      "medoid_title": "crackling_fire/1-17742-A-12.wav",
+      "medoid_source": "ESC-50",
+      "z": [
+        0.9233,
+        1.0267,
+        -1.5294
+      ],
+      "mean_mss": 3.1192,
+      "mean_env_corr": 0.841
+    }
+  ]
+}

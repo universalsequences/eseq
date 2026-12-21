@@ -6046,6 +6046,8 @@ fn encode_track_params(snapshot: &TrackParamsSnapshot) -> Vec<u8> {
         swing,
         swing_resolution,
         num_steps,
+        loop_start,
+        loop_end,
         volume,
         pan,
         mute,
@@ -6076,6 +6078,8 @@ fn encode_track_params(snapshot: &TrackParamsSnapshot) -> Vec<u8> {
     bytes.f32(*swing);
     bytes.u32(*swing_resolution as u32);
     bytes.usize(*num_steps);
+    bytes.usize(*loop_start);
+    bytes.usize(*loop_end);
     bytes.f32(*volume);
     bytes.f32(*pan);
     bytes.bool(*mute);
@@ -6607,6 +6611,7 @@ fn validate_device_command_target(app: &App, cmd: &AppCommand) -> Result<(), Edi
         | AppCommand::NextTrackSwingResolution { .. }
         | AppCommand::PrevTrackSwingResolution { .. }
         | AppCommand::SetTrackNumSteps { .. }
+        | AppCommand::SetTrackLoopWindow { .. }
         | AppCommand::AdjustTrackNumSteps { .. }
         | AppCommand::SetTrackVolume { .. }
         | AppCommand::AdjustTrackVolume { .. }
@@ -6710,6 +6715,7 @@ fn capture_barrier_witness(app: &App, cmd: &AppCommand) -> Result<BarrierWitness
         | AppCommand::NextTrackSwingResolution { track }
         | AppCommand::PrevTrackSwingResolution { track }
         | AppCommand::SetTrackNumSteps { track, .. }
+        | AppCommand::SetTrackLoopWindow { track, .. }
         | AppCommand::AdjustTrackNumSteps { track, .. }
         | AppCommand::SetTrackVolume { track, .. }
         | AppCommand::AdjustTrackVolume { track, .. }
@@ -7331,6 +7337,7 @@ fn is_pattern_geometry_command(cmd: &AppCommand) -> bool {
         AppCommand::DuplicateTrackPattern { .. }
             | AppCommand::HalveTrackPattern { .. }
             | AppCommand::SetTrackNumSteps { .. }
+            | AppCommand::SetTrackLoopWindow { .. }
             | AppCommand::AdjustTrackNumSteps { .. }
     )
 }
@@ -7413,6 +7420,34 @@ fn apply_recorded_device_plock_command(
     let label = device_plock_label(cmd);
     apply_recorded_step_mutation(app, track, &steps, label, |app| {
         super::command::execute_command(app, cmd.clone());
+        Ok(())
+    })
+}
+
+/// Execute multiple device p-lock commands on the same track as a single
+/// undoable step mutation (e.g. clearing a dynamic modulation lane's depth
+/// and source p-locks together).
+pub fn apply_recorded_device_plock_commands(
+    app: &mut App,
+    cmds: &[AppCommand],
+    label: &'static str,
+) -> Result<EditOutcome, EditError> {
+    let first = cmds.first().ok_or(EditError::UnsupportedCommand)?;
+    let (track, mut steps) =
+        device_plock_command_target(first).ok_or(EditError::UnsupportedCommand)?;
+    for cmd in &cmds[1..] {
+        let (cmd_track, cmd_steps) =
+            device_plock_command_target(cmd).ok_or(EditError::UnsupportedCommand)?;
+        if cmd_track != track {
+            return Err(EditError::UnsupportedCommand);
+        }
+        steps.extend(cmd_steps);
+    }
+    let steps = normalized_steps(&steps);
+    apply_recorded_step_mutation(app, track, &steps, label, |app| {
+        for cmd in cmds {
+            super::command::execute_command(app, cmd.clone());
+        }
         Ok(())
     })
 }
@@ -10461,6 +10496,7 @@ fn pattern_geometry_track(cmd: &AppCommand) -> Option<usize> {
         AppCommand::DuplicateTrackPattern { track }
         | AppCommand::HalveTrackPattern { track }
         | AppCommand::SetTrackNumSteps { track, .. }
+        | AppCommand::SetTrackLoopWindow { track, .. }
         | AppCommand::AdjustTrackNumSteps { track, .. } => Some(*track),
         _ => None,
     }
@@ -10473,6 +10509,7 @@ fn pattern_geometry_label(cmd: &AppCommand) -> &'static str {
         AppCommand::SetTrackNumSteps { .. } | AppCommand::AdjustTrackNumSteps { .. } => {
             "Set track pattern length"
         }
+        AppCommand::SetTrackLoopWindow { .. } => "Set pattern loop",
         _ => "Edit track pattern geometry",
     }
 }
@@ -10505,6 +10542,7 @@ pub fn apply_recorded_pattern_geometry_commands(
         before: Vec<StepCellSnapshot>,
         registry_before: PlockVariantRegistry,
         num_steps_before: usize,
+        loop_before: (usize, usize),
     }
 
     let mut seen_tracks = HashSet::new();
@@ -10537,6 +10575,10 @@ pub fn apply_recorded_pattern_geometry_commands(
             .state
             .capture_pattern_num_steps(track, pattern_id)
             .map_err(EditError::ReplayFailed)?;
+        let loop_before = app
+            .state
+            .capture_pattern_loop(track, pattern_id)
+            .map_err(EditError::ReplayFailed)?;
         pending.push(PendingGeometry {
             command: command.clone(),
             track,
@@ -10546,6 +10588,7 @@ pub fn apply_recorded_pattern_geometry_commands(
             before,
             registry_before,
             num_steps_before,
+            loop_before,
         });
     }
 
@@ -10562,6 +10605,10 @@ pub fn apply_recorded_pattern_geometry_commands(
             .state
             .capture_pattern_num_steps(pending.track, pending.pattern_id)
             .map_err(EditError::ReplayFailed)?;
+        let loop_after = app
+            .state
+            .capture_pattern_loop(pending.track, pending.pattern_id)
+            .map_err(EditError::ReplayFailed)?;
         let cells = pending
             .steps
             .into_iter()
@@ -10575,13 +10622,18 @@ pub fn apply_recorded_pattern_geometry_commands(
                 })
             })
             .collect::<Vec<_>>();
-        if cells.is_empty() && pending.num_steps_before == num_steps_after {
+        if cells.is_empty()
+            && pending.num_steps_before == num_steps_after
+            && pending.loop_before == loop_after
+        {
             continue;
         }
         patches.push(PatternGeometryPatch {
             target: pending.target,
             num_steps_before: pending.num_steps_before,
             num_steps_after,
+            loop_before: pending.loop_before,
+            loop_after,
             cells: StepCellsPatch {
                 target: pending.target,
                 cells,
@@ -11147,9 +11199,9 @@ fn replay_pattern_geometry_patch(
         .ok_or(EditError::MissingStableTrack {
             track: patch.target.track,
         })?;
-    let num_steps = match mode {
-        ApplyMode::Undo => patch.num_steps_before,
-        ApplyMode::Redo => patch.num_steps_after,
+    let (loop_window, num_steps) = match mode {
+        ApplyMode::Undo => (patch.loop_before, patch.num_steps_before),
+        ApplyMode::Redo => (patch.loop_after, patch.num_steps_after),
         ApplyMode::UserEdit | ApplyMode::ProjectLoad => {
             return Err(EditError::ReplayFailed(
                 "pattern geometry replay requires undo or redo mode".to_string(),
@@ -11159,7 +11211,7 @@ fn replay_pattern_geometry_patch(
     let (_, step_effects) = replay_step_patch_cells(app, &patch.cells, mode)?;
     let geometry_publish = match app
         .state
-        .restore_pattern_num_steps_no_publish(track, patch.target.pattern, num_steps)
+        .restore_pattern_loop_window_no_publish(track, patch.target.pattern, loop_window, num_steps)
     {
         Ok(publish) => publish,
         Err(error) => {

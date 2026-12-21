@@ -16,7 +16,7 @@
 ;;
 ;; "A" is a card's base slot (the base song's stem), "B" its alt slot (a stem
 ;; from another song). Every track is an audio track playing its stems as
-;; session clips (Beats warp) with a Utility insert: Utility `gain` is driven by the track's own gain macro (the base ↔
+;; session clips (Complex warp) with a Utility insert: Utility `gain` is driven by the track's own gain macro (the base ↔
 ;; alt crossfade, which is a performance control and so never an undo
 ;; entry), `trim` holds the LUFS match, and the track fader stays the user's.
 ;;
@@ -34,9 +34,9 @@
 
 (export track-roles track-count slot-track card-group-name
         fx-quadrants quadrant-names gain-macro-key fx-macro-key
-        rig-tracks rig-track rig-bus rig-ready? owned-row
-        start! advance! stage-label gain-macro fx-macro set-gain! set-fx!
-        device-of bus-device set-param! set-param-live!)
+        rig-tracks rig-track rig-track-index rig-bus rig-ready? owned-row
+        start! advance! stage-label gain-macro fx-macro set-gain! set-fx! set-fx-all!
+        device-of bus-device set-param! set-param-live! chain-of)
 
 ;; ── The tracks ────────────────────────────────────────────────────────────
 
@@ -108,22 +108,27 @@
 
 ;; ── The quadrant macros (spec §1.4, §7.3) ─────────────────────────────────
 
-(def quadrant-names (list "Throw" "Filter" "Halftime" "Gate"))
+;; Q2 was "Filter" until the Color FX knobs took filtering over (it keeps
+;; the vocal cut, triplet delay and reverse-halftime flanger).
+(def quadrant-names (list "Throw" "Reverse" "Halftime" "Gate"))
 
-;; Quadrant n's targets: (card fx param min max curve). Q4 (gate) is fed
-;; the raw |x|·|y| amount: Spore Gate and Spore Roll pick their rate and
-;; interval from it with the original thresholds (0.2 / 0.6 / 0.85).
+;; Quadrant n's targets:
+;;   bus effect param: (card effect-name param-name min max curve)
+;;   track send A:     (card :send-a slot min max curve)
+;; Values are in display units (e.g. Space Echo `intensity` is 0..100%).
 (def fx-quadrants
   (list
     (list (list :vocals "Space Echo" "echo volume" 0 0.85 "linear")
           (list :vocals "Space Echo" "intensity" 10 60 "linear")
+          (list :vocals :send-a :base 0 0.7 "exp")
+          (list :vocals :send-a :alt 0 0.7 "exp")
           (list :synths "Spore Halftime" "granular" 0 0.7 "log"))
-    (list (list :synths "Filter" "cutoff" 20000 300 "log-domain")
-          (list :vocals "Filter" "cutoff" 49 826 "log-domain")
-          (list :vocals "Utility" "gain" 0 -70 "exp")
+    ;; Q2 no longer sweeps the instrumental LP / vocal HP filters: each
+    ;; card's Color FX knob owns filtering (docs/spores-dj-fx-spec.md §3.1).
+    (list (list :vocals "Utility" "gain" 0 -70 "exp")
           (list :vocals "Space Echo" "sync div" 3 4 "linear")
           (list :synths "Spore Halftime" "reverse" 0 1 "linear")
-          (list :synths "Spore Halftime" "reverse_wet" 0 1 "log")
+          (list :synths "Spore Halftime" "reverse_wet" 0 1 "linear")
           (list :synths "Spore Halftime" "flanger" 0 1 "linear"))
     (list (list :synths "Spore Halftime" "halftime" 0 1 "linear")
           (list :synths "EQ8" "b5 gain" 0 -3.2 "linear")
@@ -164,6 +169,16 @@
     (when (and m (> (abs (- m.value v)) 0.0005))
       (set! m.value v))))
 
+;; Drive all four quadrant macros in a single `(owned-macros self)` pass.
+(def set-fx-all! (self amounts)
+  (let ((ms (owned-macros self)))
+    (for-each |n| (let ((key (fx-macro-key self.id n))
+                        (m (first (filter |x| (= x.script-key key) ms)))
+                        (v (nth amounts (- n 1))))
+                    (when (and m (> (abs (- m.value v)) 0.0005))
+                      (set! m.value v)))
+              (list 1 2 3 4))))
+
 ;; ── Finding the rig ───────────────────────────────────────────────────────
 
 ;; The instance's project.instances row: :owned-tracks (indices, creation
@@ -182,6 +197,12 @@
 (def rig-track (self k)
   (let ((ts (rig-tracks self)))
     (if (and (>= k 0) (< k (len ts))) (nth ts k) nil)))
+
+;; Project track index of rig track k, or -1 (reads `:owned-tracks` directly
+;; without materialising `(tracks)`).
+(def rig-track-index (self k)
+  (let ((idx (get (owned-row self) :owned-tracks)))
+    (if (and (list? idx) (>= k 0) (< k (len idx))) (nth idx k) -1)))
 
 ;; A card's group bus, found by its group's members (the group may be
 ;; renamed): the bus of the group holding the card's base track.
@@ -322,20 +343,52 @@
             :effect d.type :param-idx p.index :param pname)
       nil)))
 
-;; Stage 3 → 4: starting params, then every mapping.
+;; The macro-map-param target dict for one fx-quadrants spec.
+(def spec-target (self spec)
+  (if (= (nth spec 1) :send-a)
+    (let ((t (rig-track self (slot-track (nth spec 0) (nth spec 2) 0))))
+      (if t (dict :kind "bus-send" :track t.index :bus-id 1) nil))
+    (bus-target (target-device self (nth spec 0) (nth spec 1)) (nth spec 2))))
+
+;; Does mapping `mm` realise `spec`?
+(def mapping-matches-spec? (self mm spec)
+  (if (= (nth spec 1) :send-a)
+    (let ((t (rig-track self (slot-track (nth spec 0) (nth spec 2) 0))))
+      (and t (= mm.target nil) (= mm.param-label "send:A")
+           (= mm.path (str "Track " (+ t.index 1)))))
+    (let ((p mm.target))
+      (and (not (= p nil))
+           (= (nth spec 2) p.name)
+           (= (nth spec 1) p.device.type)
+           (let ((b (rig-bus self (nth spec 0))))
+             (and b p.device.bus (= b.bid p.device.bus.bid)))))))
+
+;; Mappings a quadrant macro carries that its spec no longer lists (a
+;; project saved before a spec change), as indices.
+(def stray-mappings (self n)
+  (let ((ms (mappings-of (fx-macro self n))))
+    (filter |k| (empty? (filter |spec| (mapping-matches-spec? self (nth ms k) spec)
+                                (nth fx-quadrants (- n 1))))
+            (range (len ms)))))
+
+;; Stage 3 → 4: starting params, strays unmapped, then every missing mapping.
 (def map-macros! (self)
   (do
+    (for-each |n| (let ((m (fx-macro self n)))
+                    (for-each |k| (host-command "macro-unmap" (dict :id m.mid :mapping-idx k))
+                              (reverse (stray-mappings self n))))
+              (list 1 2 3 4))
     (chain-params! (rig-bus self :rhythm) (chain-of :rhythm))
     (chain-params! (rig-bus self :vocals) (chain-of :vocals))
     (chain-params! (rig-bus self :synths) (chain-of :synths))
     (chain-params! (mix-bus) master-chain)
-    (for-each |n| (let ((m (fx-macro self n)))
-                    (when (= (len m.mappings) 0)
-                      (for-each |spec| (let ((target (bus-target (target-device self (nth spec 0) (nth spec 1))
-                                                                 (nth spec 2))))
+    (for-each |n| (let ((m (fx-macro self n))
+                        (ms (mappings-of m)))
+                    (for-each |spec| (when (empty? (filter |mm| (mapping-matches-spec? self mm spec) ms))
+                                       (let ((target (spec-target self spec)))
                                          (when target
-                                           (host-command "macro-map-param" (merge target :id m.mid))))
-                                (nth fx-quadrants (- n 1)))))
+                                           (host-command "macro-map-param" (merge target :id m.mid)))))
+                              (nth fx-quadrants (- n 1))))
               (list 1 2 3 4))
     (for-each |k| (let ((m (gain-macro self k)) (t (rig-track self k)))
                     (when (= (len m.mappings) 0)
@@ -343,23 +396,17 @@
                         (when target (host-command "macro-map-param" (merge target :id m.mid))))))
               (range track-count))))
 
-;; The spec entry a mapping realises: same param name on the same effect.
+;; The spec entry a mapping realises.
 (def spec-for (self n mm)
-  (let ((p mm.target))
-    (if (= p nil)
-      nil
-      (first (filter |spec| (and (= (nth spec 2) p.name)
-                                 (= (nth spec 1) p.device.type)
-                                 (let ((b (rig-bus self (nth spec 0))))
-                                   (and b p.device.bus (= b.bid p.device.bus.bid))))
-                     (nth fx-quadrants (- n 1)))))))
+  (first (filter |spec| (mapping-matches-spec? self mm spec) (nth fx-quadrants (- n 1)))))
 
-;; Stage 4 → 5: ranges and curves (a fresh mapping spans the param's range).
+;; Stage 4 → 5: ranges and curves via the macro-mapping kind setters so
+;; display-unit bounds (such as Space Echo's 0..100% intensity) convert
+;; cleanly to stored parameter units and validate against the descriptor.
 (def set-range! (m mm lo hi curve)
-  (do (when (or (not (= mm.min lo)) (not (= mm.max hi)))
-        (host-command "macro-set-range" (dict :id m.mid :mapping-idx mm.index :min lo :max hi)))
-      (when (not (= mm.curve curve))
-        (host-command "macro-set-curve" (dict :id m.mid :mapping-idx mm.index :curve curve)))))
+  (do (when (> (abs (- mm.min lo)) 0.0001) (set! mm.min lo))
+      (when (> (abs (- mm.max hi)) 0.0001) (set! mm.max hi))
+      (when (not (= mm.curve curve)) (set! mm.curve curve))))
 
 (def set-ranges! (self)
   (do
@@ -385,13 +432,22 @@
     (cond
       ((= stage 5) false)
       ;; A reopened project: the rig is there once the host publishes it.
-      ;; Its macro ranges are brought up to the current spec (a range the
-      ;; package has since changed), sending only what differs.
+      ;; Any newly added mappings (such as Vocals Send A) are mapped and
+      ;; ranges brought up to the current spec, sending only what differs.
       ((= stage 0)
        (if (tracks-ready? self)
-         (do (when (all-mapped? self) (set-ranges! self))
-             (set! self.rig-stage 5)
-             false)
+         (cond
+           ((all-mapped? self)
+            (do (set-ranges! self)
+                (set! self.rig-stage 5)
+                false))
+           ((and (macros-ready? self) (bus-effects-ready? self))
+            (do (map-macros! self)
+                (set! self.rig-stage 4)
+                (set! self.rig-wait 0)
+                true))
+           (else
+            (do (set! self.rig-stage 5) false)))
          (do (set! self.rig-wait (+ self.rig-wait 1)) (< self.rig-wait 120))))
       ((and (= stage 1) (tracks-ready? self) (macros-ready? self))
        (do (group-and-insert! self) (set! self.rig-stage 2) (set! self.rig-wait 0) true))

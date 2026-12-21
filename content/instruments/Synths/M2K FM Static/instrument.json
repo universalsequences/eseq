@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K FM+STAT: sine carrier with two side-by-side operators, the first with feedback; DX-style keys, bells and basses. Key knobs: frq1, fb1, frq2/vol2, tone.",
+  "tags": ["synthesis:fm", "pitched"]
+}

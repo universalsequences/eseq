@@ -1,6 +1,8 @@
 {
   "version": 1,
   "run_mode": "instrument",
+  "description": "Access Virus B bass drum identified from a sample; sine-like body with pitch sweep and click. Deep digital kicks; key knobs are tune, decay and drive.",
+  "tags": ["synthesis:virtual-analog", "unpitched", "role:kick"],
   "current": 2,
   "releases": {
     "1": { "path": "versions/1", "name": "Drums/Virus B BassDrum 23" },

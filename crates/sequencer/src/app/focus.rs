@@ -163,6 +163,27 @@ impl App {
         }
     }
 
+    /// The focused pattern's loop `[start, end)` (clip-edit-target spec
+    /// §5.2), inside its length: a take (which plays once) is its whole
+    /// length. Published as `piano-roll.focus-loop-start` / `-loop-end`.
+    pub fn focus_loop_window(&self, track: usize) -> (usize, usize) {
+        let num_steps = self.focus_num_steps(track);
+        let (start, end) = match self.track_edit_focus(track) {
+            EditFocus::Live { track } => self
+                .state
+                .pattern
+                .track_params
+                .get(track)
+                .map_or((0, 0), |params| (params.get_loop_start(), params.get_loop_end())),
+            EditFocus::Pattern { track, pattern } => self
+                .state
+                .capture_pattern_track_params(track, pattern)
+                .map_or((0, 0), |params| (params.loop_start, params.loop_end)),
+            EditFocus::Take { .. } => (0, 0),
+        };
+        crate::sequencer::effective_loop_window(start, end, num_steps)
+    }
+
     /// Human-readable focus label for the editor header (spec 3.5):
     /// `"Pattern 3 — 4 clips"` / `"Take 2"` / `"Pattern 5 (scene)"`. The
     /// clip-use count is a lane scan at publish time, not a new index.
@@ -316,6 +337,28 @@ impl App {
         track: usize,
         num_steps: usize,
     ) -> Result<bool, String> {
+        self.set_pinned_pattern_grid(track, Some(num_steps), None)
+    }
+
+    /// The pinned pattern's loop `[start, end)` (clip-edit-target spec §5.2),
+    /// separate from its length: a loop reaching past the length lengthens
+    /// the pattern to hold it. Frames of one drag coalesce into one undo
+    /// entry, as the length drag's do.
+    pub fn set_pinned_pattern_loop(
+        &mut self,
+        track: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<bool, String> {
+        self.set_pinned_pattern_grid(track, None, Some((start, end)))
+    }
+
+    fn set_pinned_pattern_grid(
+        &mut self,
+        track: usize,
+        num_steps: Option<usize>,
+        window: Option<(usize, usize)>,
+    ) -> Result<bool, String> {
         let EditFocus::Pattern { pattern, .. } = self.track_edit_focus(track) else {
             return Err(
                 "The loop bar only resizes a pinned pattern; takes are read-only and the \
@@ -331,7 +374,6 @@ impl App {
             track: track_id,
             pattern,
         };
-        let num_steps = num_steps.clamp(1, MAX_STEPS);
         let merge_key = crate::app::history::MergeKey::new(format!(
             "focus-num-steps:{}:{}",
             target.track.0, target.pattern.0
@@ -361,11 +403,24 @@ impl App {
                 _ => None,
             });
         let gesture_before = original_before.clone().unwrap_or(current_before.clone());
-        if current_before.num_steps == num_steps {
+        let (loop_start, loop_end, num_steps) = match window {
+            Some((start, end)) => {
+                let end = end.clamp(1, MAX_STEPS);
+                (start.min(end - 1), end, current_before.num_steps.max(end))
+            }
+            None => (
+                current_before.loop_start,
+                current_before.loop_end,
+                num_steps.unwrap_or(current_before.num_steps).clamp(1, MAX_STEPS),
+            ),
+        };
+        let wanted = (loop_start, loop_end, num_steps);
+        let window = |p: &crate::sequencer::TrackParamsSnapshot| (p.loop_start, p.loop_end, p.num_steps);
+        if window(&current_before) == wanted {
             // The frame changes nothing; if the whole DRAG is back at its
             // starting length, drop the staged entry so releasing commits no
             // no-op undo step (which would also have cleared the redo stack).
-            if gesture_before.num_steps == num_steps {
+            if window(&gesture_before) == wanted {
                 self.history.discard_active_gesture_entry(&merge_key);
             }
             return Ok(false);
@@ -373,10 +428,12 @@ impl App {
         self.state
             .with_pool_pattern_mut(track, pattern, |data| {
                 data.track_params.num_steps = num_steps;
+                data.track_params.loop_start = loop_start;
+                data.track_params.loop_end = loop_end;
             })
             .ok_or_else(|| "The pinned pattern no longer exists".to_string())?;
         let after = self.state.capture_pattern_track_params(track, pattern)?;
-        if gesture_before.num_steps == after.num_steps {
+        if window(&gesture_before) == window(&after) {
             // Dragged back to the start: the value moved this frame but the
             // gesture as a whole is a no-op.
             self.history.discard_active_gesture_entry(&merge_key);
@@ -546,14 +603,17 @@ impl App {
         self.state.with_project_scenes(|scenes| {
             use crate::sequencer::SongCompileContext;
             let is_pattern = matches!(selection.source, BoundSource::Pattern(_));
+            let mut loop_start = 0.0;
             let (steps_per_beat, source_len) = match selection.source {
                 BoundSource::Pattern(pattern) => {
                     // Average steps-per-beat over the pattern's REAL cycle
                     // (timebase/sync plocks included): the overlay's span and
-                    // repeat count then reflect the audible loop length.
+                    // repeat count then reflect the audible loop length, the
+                    // pattern's loop window (spec §5.2).
                     let geometry = scenes.song_track_pattern_geometry(track, pattern.0)?;
-                    let num_steps = geometry.num_steps() as f64;
-                    (num_steps / geometry.cycle_beats(), num_steps)
+                    loop_start = geometry.loop_start() as f64;
+                    let loop_len = geometry.loop_len() as f64;
+                    (loop_len / geometry.cycle_beats(), loop_len)
                 }
                 BoundSource::Take(take) => {
                     scenes.song_track_take_step_mapping(track, take.0)?
@@ -562,8 +622,14 @@ impl App {
             let span_steps = span_beats * steps_per_beat;
             // Normalize into the source: a loop-bar shrink can leave a clip
             // offset beyond the new length until playback re-stamps it.
+            // A pattern offset is an absolute step; one before the loop
+            // start plays from it (those steps take no time).
             let marker = if is_pattern {
-                crate::sequencer::pattern_play_step(clip.offset_steps, 0.0, (0.0, source_len))
+                crate::sequencer::pattern_play_step(
+                    clip.offset_steps.max(loop_start) - loop_start,
+                    0.0,
+                    (loop_start, source_len),
+                )
             } else {
                 clip.offset_steps.clamp(0.0, (source_len - 1.0).max(0.0))
             };

@@ -261,7 +261,11 @@ pub(super) fn sync_steps(
                         StepParam::Variant,
                         print_step,
                     );
-                    f64::from(u8::from(diff.held[step])) + 2.0 * variant.round().max(0.0)
+                    super::live::pack_held_pad(
+                        diff.held[step],
+                        pusher.sources.outside_loop(track, step),
+                        variant,
+                    )
                 }
                 None => f64::from(u8::from(diff.held[step])),
             };

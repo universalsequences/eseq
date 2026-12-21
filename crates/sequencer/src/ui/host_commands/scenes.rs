@@ -70,6 +70,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "paste-track-pattern",
     "insert-empty-track-pattern",
     "delete-track-pattern",
+    "delete-track-patterns",
     "set-scene-cell",
     "clear-scene-cell",
     "launch-track-pattern",
@@ -821,6 +822,101 @@ pub(super) fn handle(
                 app.track_number(track),
                 pattern_id
             )));
+        }
+        // Several mixer clips (the `TrackPatterns` delete target): every one
+        // in one recorded mutation, so one undo restores them all. A clip
+        // that cannot go (a song row uses it, it is gone already) is skipped
+        // and named in the status; the rest still go.
+        "delete-track-patterns" => {
+            let cells = match &payload {
+                Value::Map(map) => map.get("cells").map(|cells| {
+                    crate::natives::parse_track_pattern_cells(&cells.borrow())
+                }),
+                _ => None,
+            };
+            let Some(Ok(cells)) = cells else {
+                editor.handle_host_event(HostEvent::Status(
+                    "Clip delete failed: expects :cells ((track pattern-id) ...)".to_string(),
+                ));
+                return;
+            };
+            let cells: Vec<(usize, PatternId)> = cells
+                .into_iter()
+                .filter(|(track, _)| !app.is_audio_track(*track))
+                .collect();
+            let num_tracks = app.tracks.len();
+            let mut skipped: Vec<String> = Vec::new();
+            let deleted = app.apply_recorded_scene_structure_mutation(
+                "Delete clips",
+                |app| {
+                    let mut deleted = Vec::new();
+                    for &(track, pattern_id) in &cells {
+                        match app.state.delete_track_pattern(
+                            track,
+                            pattern_id,
+                            num_tracks,
+                            &app.graph.track_buffer_ids,
+                            &app.graph.track_sample_rates,
+                            &app.tracks,
+                            &app.graph.track_instrument_types,
+                        ) {
+                            Ok(()) => deleted.push((track, pattern_id)),
+                            Err(error) => skipped.push(error),
+                        }
+                    }
+                    if deleted.is_empty() {
+                        return Err(skipped.first().cloned().unwrap_or_else(|| "no clips".to_string()));
+                    }
+                    // As the single delete: the live sample arrays must
+                    // match the replacement patterns before the wrapper
+                    // re-snapshots live state.
+                    let sample_ids = app.state.effective_pattern_sample_ids(num_tracks);
+                    app.graph_controller().apply_sample_ids(&sample_ids);
+                    Ok(deleted)
+                },
+            );
+            let deleted = match deleted {
+                Ok(deleted) => deleted,
+                Err(error) => {
+                    editor.handle_host_event(HostEvent::Status(format!(
+                        "Clip delete failed: {error}"
+                    )));
+                    return;
+                }
+            };
+            if let Err(error) = app
+                .graph_controller()
+                .sync_track_instrument_run_modes_from_live_state()
+            {
+                app.editor.status_message = Some((
+                    format!("Clip delete failed: {error}"),
+                    Instant::now(),
+                ));
+            }
+            app.push_all_restored_defaults();
+            for &(track, pattern_id) in &deleted {
+                app.clear_session_clip_edit_focus_if_pattern(track, pattern_id);
+            }
+            {
+                let mut guard = active_delete_target.lock().unwrap();
+                if matches!(
+                    guard.as_ref(),
+                    Some(ActiveDeleteTarget::TrackPatterns { .. })
+                        | Some(ActiveDeleteTarget::TrackPattern { .. })
+                ) {
+                    *guard = None;
+                    active_delete_target_version.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let message = match skipped.first() {
+                None => format!("Deleted {} clips", deleted.len()),
+                Some(first) => format!(
+                    "Deleted {} clips; kept {} ({first})",
+                    deleted.len(),
+                    skipped.len()
+                ),
+            };
+            editor.handle_host_event(HostEvent::Status(message));
         }
         "set-scene-cell" => {
             let Value::Map(ref map) = payload else {

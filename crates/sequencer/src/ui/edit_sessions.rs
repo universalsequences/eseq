@@ -22,6 +22,11 @@ pub(crate) enum ActiveDeleteTarget {
         track: usize,
         pattern_id: PatternId,
     },
+    /// Several mixer clips (Shift/Cmd-click), across tracks: Backspace
+    /// deletes every one as one undo step. Always two or more, sorted.
+    TrackPatterns {
+        cells: Vec<(usize, PatternId)>,
+    },
     /// A step selection that spans several tracks (rack-wide / multi-track
     /// Cmd+A). `selected_steps` still holds the step indexes; this names the
     /// tracks they apply to, so Backspace clears every one of them at once.
@@ -74,6 +79,70 @@ pub(super) fn editor_surface_for_existing(
         EditorSurface::Patch
     } else {
         EditorSurface::Code
+    }
+}
+
+/// Whether the patch editor's Save may write an existing session's files in
+/// place. Factory and package content is read-only: it is forked instead.
+/// A dev run's factory tree is the checkout's `content/`, which is how
+/// factory instruments get authored, so there Save may write it, but only on
+/// the explicit "Save to Factory" action (never the default Save / Cmd+S).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SaveAccess {
+    Writable,
+    /// Factory content in a dev run: writable, on request.
+    DevFactory,
+    ReadOnly,
+}
+
+impl SaveAccess {
+    pub(super) fn of(path: &Path) -> Self {
+        let paths = sequencer::app_paths::app_paths();
+        let dev = matches!(paths, sequencer::app_paths::AppPaths::Dev { .. });
+        Self::classify(path, &paths.factory_root(), &paths.packages_dir(), dev)
+    }
+
+    fn classify(path: &Path, factory_root: &Path, packages_dir: &Path, dev: bool) -> Self {
+        // Through symlinks (macOS's /var is /private/var), also for a file
+        // not written yet: resolve its folder instead.
+        let canonical = |p: &Path| {
+            p.canonicalize()
+                .ok()
+                .or_else(|| {
+                    let parent = p.parent()?.canonicalize().ok()?;
+                    Some(parent.join(p.file_name()?))
+                })
+                .unwrap_or_else(|| p.to_path_buf())
+        };
+        let path = canonical(path);
+        if path.starts_with(canonical(packages_dir)) {
+            SaveAccess::ReadOnly
+        } else if path.starts_with(canonical(factory_root)) {
+            if dev { SaveAccess::DevFactory } else { SaveAccess::ReadOnly }
+        } else {
+            SaveAccess::Writable
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            SaveAccess::Writable => "writable",
+            SaveAccess::DevFactory => "dev-factory",
+            SaveAccess::ReadOnly => "read-only",
+        }
+    }
+}
+
+/// The in-place save backstop behind the toolbar: `Err` names why `path`
+/// must be forked instead. `to_factory` is the explicit dev "Save to
+/// Factory" action.
+pub(super) fn check_in_place_save(name: &str, path: &Path, to_factory: bool) -> Result<(), String> {
+    match (SaveAccess::of(path), to_factory) {
+        (SaveAccess::Writable, _) | (SaveAccess::DevFactory, true) => Ok(()),
+        (SaveAccess::DevFactory, false) | (SaveAccess::ReadOnly, _) => Err(format!(
+            "{} is read-only: Fork it to keep your changes",
+            display_instrument_name(name)
+        )),
     }
 }
 
@@ -1745,6 +1814,7 @@ impl ActiveDeleteTarget {
             | ActiveDeleteTarget::MixerTracks { .. }
             | ActiveDeleteTarget::MixerGroup { .. }
             | ActiveDeleteTarget::TrackPattern { .. }
+            | ActiveDeleteTarget::TrackPatterns { .. }
             | ActiveDeleteTarget::ModRoute { .. } => "*mixer*",
             ActiveDeleteTarget::TrackSteps { .. } => "*sequencer*",
             ActiveDeleteTarget::FxEffect { .. }
@@ -2258,5 +2328,32 @@ mod agent_pane_view_tests {
         assert!(view.about.contains(&"selected: box lfo `phasor rate` (signal-tensor [8], 8 lanes)".to_string()), "{:?}", view.about);
         assert!(view.about.contains(&"selected cable: phasor · outlet 1 -> * · inlet 2 (signal scalar)".to_string()), "{:?}", view.about);
         assert!(view.about.iter().any(|fact| fact.contains("read_patch") && fact.contains("edit_patch")), "{:?}", view.about);
+    }
+}
+
+#[cfg(test)]
+mod save_access_tests {
+    use super::SaveAccess;
+
+    #[test]
+    fn factory_and_package_files_are_read_only_and_factory_is_writable_in_dev() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let factory = root.path().join("content");
+        let packages = root.path().join("eseq.d/packages");
+        let user = root.path().join("user/instruments/mine");
+        for dir in [factory.join("instruments/Synths/Mnemosyne"), packages.join("a.b/instruments"), user.clone()] {
+            std::fs::create_dir_all(&dir).expect("mkdir");
+        }
+        let factory_dsp = factory.join("instruments/Synths/Mnemosyne/dsp.lisp");
+        let package_dsp = packages.join("a.b/instruments/dsp.lisp");
+        let user_dsp = user.join("dsp.lisp");
+        let classify = |path: &std::path::Path, dev| SaveAccess::classify(path, &factory, &packages, dev);
+
+        assert_eq!(classify(&factory_dsp, false), SaveAccess::ReadOnly);
+        assert_eq!(classify(&factory_dsp, true), SaveAccess::DevFactory);
+        assert_eq!(classify(&package_dsp, false), SaveAccess::ReadOnly);
+        assert_eq!(classify(&package_dsp, true), SaveAccess::ReadOnly, "installed packages stay read-only in dev");
+        assert_eq!(classify(&user_dsp, false), SaveAccess::Writable);
+        assert_eq!(classify(&user_dsp, true), SaveAccess::Writable);
     }
 }

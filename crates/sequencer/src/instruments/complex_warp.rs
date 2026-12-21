@@ -120,12 +120,14 @@ fn make_sqrt_hann(n: usize) -> Box<[f32]> {
 /// Principal argument wrapped to `(-pi, pi]`.
 #[inline]
 fn princarg(phase: f64) -> f64 {
-    let p = (phase + PI).rem_euclid(TAU) - PI;
+    const INV_TAU: f64 = 1.0 / TAU;
+    let mut p = phase - TAU * (phase * INV_TAU).round();
     if p <= -PI {
-        PI
-    } else {
-        p
+        p += TAU;
+    } else if p > PI {
+        p -= TAU;
     }
+    p
 }
 
 /// 4-point Catmull-Rom / cubic Hermite interpolation (`t in [0, 1)`).
@@ -186,6 +188,12 @@ struct BandState {
     mask: Box<[f32]>,
     /// Complement mask (used in high band to check crossover overlap).
     lo_overlap_mask: Box<[f32]>,
+    /// Highest bin in `1..N/2` with nonzero crossover `mask` (skips the ~95%
+    /// zeroed upper bins of the 4096-pt low band during phase propagation).
+    active_hi: usize,
+    /// Upper bound (inclusive, `< N/2`) for unpacking & peak picking so the
+    /// last active peak still sees its neighboring spectral valley.
+    peak_hi: usize,
     /// Overlap-add ring accumulators (`OLA_CAP`).
     ola_l: Box<[f32]>,
     ola_r: Box<[f32]>,
@@ -213,6 +221,8 @@ impl BandState {
             peaks: vec![0; bins].into_boxed_slice(),
             mask: vec![1.0; bins].into_boxed_slice(),
             lo_overlap_mask: vec![0.0; bins].into_boxed_slice(),
+            active_hi: (n / 2).saturating_sub(1),
+            peak_hi: (n / 2).saturating_sub(1),
             ola_l: vec![0.0; OLA_CAP].into_boxed_slice(),
             ola_r: vec![0.0; OLA_CAP].into_boxed_slice(),
             ola_norm: vec![0.0; OLA_CAP].into_boxed_slice(),
@@ -241,6 +251,8 @@ impl BandState {
         let sr = src_rate.max(1000.0);
         let bin_hz = sr / self.n as f32;
         let span = (CROSSOVER_HI_HZ - CROSSOVER_LO_HZ).max(1.0);
+        let half = self.n / 2;
+        let mut active_hi = 0usize;
         for k in 0..self.bins {
             let f = k as f32 * bin_hz;
             let hi_gain = if f <= CROSSOVER_LO_HZ {
@@ -252,9 +264,19 @@ impl BandState {
                 0.5 * (1.0 - (PI_F32 * t).cos())
             };
             let lo_gain = 1.0 - hi_gain;
-            self.mask[k] = if is_low_band { lo_gain } else { hi_gain };
+            let g = if is_low_band { lo_gain } else { hi_gain };
+            self.mask[k] = g;
             self.lo_overlap_mask[k] = lo_gain;
+            if k >= 1 && k < half && g > 0.0 {
+                active_hi = k;
+            }
         }
+        self.active_hi = active_hi;
+        self.peak_hi = if active_hi == 0 {
+            0
+        } else {
+            (active_hi + 16).min(half - 1)
+        };
     }
 
     /// Analyze one stereo frame at `ana_center`, propagate valley-locked
@@ -297,15 +319,32 @@ impl BandState {
         fwd.process_with_scratch(buf, fft_scratch);
 
         // 3. Unpack L and R spectra via Hermitian symmetry and compute stereo power.
+        //    Only unpack through `unpack_end` (on the 4096-pt low band, ~95% of
+        //    upper bins are zeroed by the crossover mask and never synthesized).
+        let active_hi = self.active_hi;
+        let peak_hi = self.peak_hi;
+        let unpack_hi = if is_high_band {
+            half - 1
+        } else {
+            (peak_hi + 1).min(half - 1)
+        };
+        let state_len = (unpack_hi + 2).min(self.bins);
+
         self.cur_l[0] = Complex32::new(buf[0].re, 0.0);
         self.cur_r[0] = Complex32::new(buf[0].im, 0.0);
         self.cur_power[0] = buf[0].re * buf[0].re + buf[0].im * buf[0].im;
 
-        self.cur_l[half] = Complex32::new(buf[half].re, 0.0);
-        self.cur_r[half] = Complex32::new(buf[half].im, 0.0);
-        self.cur_power[half] = buf[half].re * buf[half].re + buf[half].im * buf[half].im;
+        if is_high_band || self.mask[half] > 0.0 {
+            self.cur_l[half] = Complex32::new(buf[half].re, 0.0);
+            self.cur_r[half] = Complex32::new(buf[half].im, 0.0);
+            self.cur_power[half] = buf[half].re * buf[half].re + buf[half].im * buf[half].im;
+        } else {
+            self.cur_l[half] = Complex32::new(0.0, 0.0);
+            self.cur_r[half] = Complex32::new(0.0, 0.0);
+            self.cur_power[half] = 0.0;
+        }
 
-        for k in 1..half {
+        for k in 1..=unpack_hi {
             let a = buf[k];
             let b = buf[n - k].conj();
             let xl = Complex32::new(0.5 * (a.re + b.re), 0.5 * (a.im + b.im));
@@ -314,10 +353,13 @@ impl BandState {
             self.cur_r[k] = xr;
             self.cur_power[k] = xl.norm_sqr() + xr.norm_sqr();
         }
+        if unpack_hi + 1 < half {
+            self.cur_power[unpack_hi + 1] = 0.0;
+        }
 
         // 4. Phase propagation with valley-partitioned Identity Phase Locking.
         if !self.has_prev {
-            self.new_rot.fill(0.0);
+            self.new_rot[..state_len].fill(0.0);
             if is_high_band {
                 let k_trans = ((CROSSOVER_HI_HZ / src_rate.max(1000.0)) * n as f32)
                     .ceil()
@@ -354,9 +396,9 @@ impl BandState {
                 self.prev_hi_energy = e_hi;
             }
 
-            // Pick local magnitude peaks in 1..half.
+            // Pick local magnitude peaks in `1..=peak_hi`.
             let mut n_peaks = 0usize;
-            for k in 1..half {
+            for k in 1..=peak_hi {
                 let p = self.cur_power[k];
                 if p > 1e-14 && p > self.cur_power[k - 1] && p >= self.cur_power[k + 1] {
                     self.peaks[n_peaks] = k;
@@ -365,7 +407,7 @@ impl BandState {
             }
 
             if n_peaks == 0 {
-                self.new_rot.fill(0.0);
+                self.new_rot[..state_len].fill(0.0);
             } else {
                 let unity = (syn_hop - ana_hop).abs() < 1e-4;
                 let n_f64 = n as f64;
@@ -387,7 +429,7 @@ impl BandState {
                         }
                         valley
                     } else {
-                        half - 1
+                        peak_hi
                     };
 
                     // Selective per-peak transient / new-onset phase reset.
@@ -450,10 +492,10 @@ impl BandState {
         }
 
         // Persist analysis state & rotations for the next hop.
-        self.prev_l.copy_from_slice(&self.cur_l);
-        self.prev_r.copy_from_slice(&self.cur_r);
-        self.prev_power.copy_from_slice(&self.cur_power);
-        self.rot.copy_from_slice(&self.new_rot);
+        self.prev_l[..state_len].copy_from_slice(&self.cur_l[..state_len]);
+        self.prev_r[..state_len].copy_from_slice(&self.cur_r[..state_len]);
+        self.prev_power[..state_len].copy_from_slice(&self.cur_power[..state_len]);
+        self.rot[..state_len].copy_from_slice(&self.new_rot[..state_len]);
         self.has_prev = true;
         self.prev_ana_center = ana_center;
         self.prev_syn_center = syn_center;
@@ -463,23 +505,35 @@ impl BandState {
         let m0 = self.mask[0];
         buf[0] = Complex32::new(self.cur_l[0].re * m0, self.cur_r[0].re * m0);
 
-        let mh = self.mask[half] * anti_alias_gain(half, half, pitch_ratio);
-        buf[half] = Complex32::new(self.cur_l[half].re * mh, self.cur_r[half].re * mh);
-
-        for k in 1..half {
+        let mut last_rot = f32::NAN;
+        let mut last_s = 0.0_f32;
+        let mut last_c = 1.0_f32;
+        for k in 1..=active_hi {
             let gain = self.mask[k] * anti_alias_gain(k, half, pitch_ratio);
             if gain <= 0.0 {
                 buf[k] = Complex32::new(0.0, 0.0);
                 buf[n - k] = Complex32::new(0.0, 0.0);
                 continue;
             }
-            let (s, c) = self.rot[k].sin_cos();
-            let rot = Complex32::new(c * gain, s * gain);
+            let r = self.rot[k];
+            if r != last_rot {
+                let (s, c) = r.sin_cos();
+                last_rot = r;
+                last_s = s;
+                last_c = c;
+            }
+            let rot = Complex32::new(last_c * gain, last_s * gain);
             let yl = self.cur_l[k] * rot;
             let yr = self.cur_r[k] * rot;
             buf[k] = Complex32::new(yl.re - yr.im, yl.im + yr.re);
             buf[n - k] = Complex32::new(yl.re + yr.im, -yl.im + yr.re);
         }
+        if active_hi + 1 < half {
+            buf[active_hi + 1..n - active_hi].fill(Complex32::new(0.0, 0.0));
+        }
+
+        let mh = self.mask[half] * anti_alias_gain(half, half, pitch_ratio);
+        buf[half] = Complex32::new(self.cur_l[half].re * mh, self.cur_r[half].re * mh);
 
         // 6. Inverse complex FFT (both channels at once).
         inv.process_with_scratch(buf, fft_scratch);

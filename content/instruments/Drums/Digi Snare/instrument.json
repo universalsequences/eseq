@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Machinedrum-style synthesised snares (TRX-SD, EFM-SD, EFM-RS rim) with snap and tone controls. Electronic snares and zaps; key knobs are engine, decay and snap.",
+  "tags": ["synthesis:fm", "synthesis:noise", "unpitched", "role:snare"]
+}

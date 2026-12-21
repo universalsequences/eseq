@@ -114,13 +114,16 @@ pub(crate) fn track_pattern_cell_selected(
     track: usize,
     pattern_id: u64,
 ) -> bool {
-    matches!(
-        active_delete_target,
+    match active_delete_target {
         Some(ActiveDeleteTarget::TrackPattern {
             track: selected_track,
             pattern_id: selected_pattern_id,
-        }) if *selected_track == track && selected_pattern_id.0 == pattern_id
-    )
+        }) => *selected_track == track && selected_pattern_id.0 == pattern_id,
+        Some(ActiveDeleteTarget::TrackPatterns { cells }) => cells
+            .iter()
+            .any(|(selected_track, id)| *selected_track == track && id.0 == pattern_id),
+        _ => false,
+    }
 }
 
 pub(crate) fn mixer_track_delete_target_selected(

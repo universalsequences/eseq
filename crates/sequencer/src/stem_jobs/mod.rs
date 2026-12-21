@@ -2,9 +2,16 @@
 //!
 //! One job per `(song hash, recipe)`, in `<library>/stem-jobs/<hash>-<recipe
 //! slug>/`: `request.json`, `state.json`, the tool's NDJSON in
-//! `events.jsonl`, its stderr in `stderr.log`, and its output in `out/`. Jobs
-//! run one at a time on a worker thread (separation is GPU-bound); a job that
-//! was queued or running when the app quit runs again on the next start.
+//! `events.jsonl`, its stderr in `stderr.log`, and its output in `out/`.
+//!
+//! Jobs run in the stem server ([`server`]), a process of its own that
+//! outlives the app: the app and the `eseq` CLI only write jobs to disk,
+//! start the server when none is running, and read the jobs' state back.
+//! The server runs one job at a time (separation is GPU-bound); a job that
+//! was running when the server stopped runs again when it next starts, up
+//! to [`MAX_INTERRUPTED_RUNS`] times. A running tool is killed when it
+//! endangers the machine's memory, and over-long songs are refused up front
+//! (see [`memory`]).
 //!
 //! The tool (`eseq-stems`, see [`tool`]) gets a JSON request on stdin
 //! (`{"input", "out_dir", "recipe"}`) and answers with NDJSON on stdout:
@@ -14,6 +21,8 @@
 //! document is written beside the store, and its scalars are projected into
 //! the song's attributes.
 
+pub mod memory;
+pub mod server;
 pub mod tool;
 
 use std::collections::BTreeMap;
@@ -22,7 +31,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -79,11 +88,31 @@ pub struct JobState {
     /// The recipe the stems were recorded under, once done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_recipe: Option<String>,
+    /// How many runs of this job died with the server (found "running" on
+    /// open). A job that takes the server (or the machine) down with it
+    /// would otherwise rerun forever; see [`MAX_INTERRUPTED_RUNS`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub interrupted: u32,
 }
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Runs a job may lose to a dying server before it is failed rather than
+/// queued again. Asking for the job again starts the count over.
+pub const MAX_INTERRUPTED_RUNS: u32 = 2;
 
 impl JobState {
     fn queued() -> Self {
-        Self { status: JobStatus::Queued, progress: 0.0, stage: String::new(), error: None, result_recipe: None }
+        Self {
+            status: JobStatus::Queued,
+            progress: 0.0,
+            stage: String::new(),
+            error: None,
+            result_recipe: None,
+            interrupted: 0,
+        }
     }
 }
 
@@ -109,7 +138,24 @@ pub struct StemJobHost {
     inner: Arc<Mutex<HostState>>,
 }
 
+/// How a host gets its jobs run.
+#[derive(Debug, Clone)]
+enum HostMode {
+    /// Jobs run on a worker thread in this process: the stem server, and
+    /// tests.
+    InProcess,
+    /// Jobs run in the stem server; this host reads their state from disk.
+    /// `server` is the command that starts one (none: never start it).
+    Client { server: Option<(PathBuf, Vec<String>)> },
+}
+
+/// How stale a client's view of the jobs may get before it reads them again.
+const CLIENT_RESCAN: Duration = Duration::from_millis(750);
+
 struct HostState {
+    mode: HostMode,
+    /// When a client last read the jobs from disk.
+    scanned: Option<Instant>,
     library_root: PathBuf,
     /// `None` resolves the tool when a job starts (so installing it while
     /// the app runs works); tests name a fake one.
@@ -118,42 +164,119 @@ struct HostState {
     worker_running: bool,
     /// Bumped on every change, so the UI knows when to redraw.
     generation: u64,
+    /// The hard memory ceiling for a running tool ([`memory::limit_bytes`]
+    /// unless a test sets it); see [`memory::verdict`].
+    memory_limit: Option<u64>,
+    /// Longest song a job may split ([`memory::max_song_seconds`] unless a
+    /// test sets it).
+    max_song_seconds: f64,
 }
 
 impl StemJobHost {
     /// A host over `<library_root>/stem-jobs`, with the jobs left there by an
     /// earlier run: queued and interrupted ones are queued again (call
-    /// [`Self::resume`] to start them).
+    /// [`Self::resume`] to start them), except that a job interrupted
+    /// [`MAX_INTERRUPTED_RUNS`] times fails instead.
+    ///
+    /// Only the process that runs the jobs may open one this way: the stem
+    /// server, holding its lock (or a test).
     pub fn open(library_root: &Path, tool: Option<PathBuf>) -> Self {
-        let mut jobs = Vec::new();
-        if let Ok(entries) = fs::read_dir(library_root.join(JOBS_DIR)) {
-            for entry in entries.flatten() {
-                let dir = entry.path();
-                let Ok(request) = read_json::<JobRequest>(&dir.join("request.json")) else {
-                    continue;
-                };
-                let mut state = read_json::<JobState>(&dir.join("state.json")).unwrap_or_else(|_| JobState::queued());
-                if state.status == JobStatus::Running {
-                    state = JobState::queued();
-                    let _ = write_json(&dir.join("state.json"), &state);
+        let mut jobs = scan_jobs(library_root, &[]);
+        for (dir, job) in &mut jobs {
+            if job.state.status == JobStatus::Running {
+                let interrupted = job.state.interrupted + 1;
+                let stage = std::mem::take(&mut job.state.stage);
+                job.state = JobState { interrupted, ..JobState::queued() };
+                if interrupted >= MAX_INTERRUPTED_RUNS {
+                    job.state.status = JobStatus::Failed;
+                    job.state.error = Some(format!(
+                        "stopped {interrupted} times while running (last in \"{stage}\"), so it is not run again \
+                         automatically: it may be crashing the stem server or the machine"
+                    ));
                 }
-                jobs.push((dir, JobView { request, state }));
+                let _ = write_json(&dir.join("state.json"), &job.state);
             }
         }
-        jobs.sort_by_key(|(_, job)| job.request.created_unix_ms);
+        Self::with(HostMode::InProcess, library_root, tool, jobs)
+    }
+
+    /// A host that leaves running jobs to the stem server: enqueuing writes
+    /// the job and starts the server with `server` (program and arguments)
+    /// when none is running, and the jobs are read back from disk.
+    pub fn open_client(library_root: &Path, server: Option<(PathBuf, Vec<String>)>) -> Self {
+        let jobs = scan_jobs(library_root, &[]);
+        let host = Self::with(HostMode::Client { server }, library_root, None, jobs);
+        host.inner.lock().unwrap().scanned = Some(Instant::now());
+        host
+    }
+
+    fn with(mode: HostMode, library_root: &Path, tool: Option<PathBuf>, jobs: Vec<(PathBuf, JobView)>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HostState {
+                mode,
+                scanned: None,
                 library_root: library_root.to_path_buf(),
                 tool,
                 jobs,
                 worker_running: false,
                 generation: 0,
+                memory_limit: memory::limit_bytes(),
+                max_song_seconds: memory::max_song_seconds(),
             })),
         }
     }
 
-    /// Start the worker when jobs are waiting.
+    fn is_client(&self) -> bool {
+        matches!(self.inner.lock().unwrap().mode, HostMode::Client { .. })
+    }
+
+    /// Read the jobs from disk again (another process may have queued,
+    /// run or finished some); bumps the generation when anything moved.
+    pub fn reload(&self) {
+        let (root, known) = {
+            let state = self.inner.lock().unwrap();
+            (state.library_root.clone(), state.jobs.clone())
+        };
+        let jobs = scan_jobs(&root, &known);
+        let mut state = self.inner.lock().unwrap();
+        state.scanned = Some(Instant::now());
+        if state.jobs != jobs {
+            state.jobs = jobs;
+            state.generation += 1;
+        }
+    }
+
+    /// A client reads the jobs again once its view is stale.
+    fn refresh_client(&self) {
+        let stale = {
+            let state = self.inner.lock().unwrap();
+            matches!(state.mode, HostMode::Client { .. })
+                && state.scanned.is_none_or(|scanned| scanned.elapsed() >= CLIENT_RESCAN)
+        };
+        if stale {
+            self.reload();
+        }
+    }
+
+    /// Get waiting jobs going: a client starts the stem server when none is
+    /// running, an in-process host its worker thread.
     pub fn resume(&self) {
+        let (client_server, root, waiting) = {
+            let state = self.inner.lock().unwrap();
+            let waiting = state.jobs.iter().any(|(_, job)| job.state.status == JobStatus::Queued);
+            match &state.mode {
+                HostMode::Client { server } => (Some(server.clone()), state.library_root.clone(), waiting),
+                HostMode::InProcess => (None, state.library_root.clone(), waiting),
+            }
+        };
+        if let Some(server) = client_server {
+            if let (true, Some((program, args))) = (waiting, server) {
+                if let Err(error) = server::ensure_running(&root, &program, &args) {
+                    eprintln!("stem jobs: {error}");
+                }
+            }
+            return;
+        }
         let start = {
             let mut state = self.inner.lock().unwrap();
             let waiting = state.jobs.iter().any(|(_, job)| job.state.status == JobStatus::Queued);
@@ -167,7 +290,12 @@ impl StemJobHost {
             let host = self.clone();
             std::thread::Builder::new()
                 .name("stem-jobs".into())
-                .spawn(move || host.work())
+                .spawn(move || {
+                    host.run_pending();
+                    let mut state = host.inner.lock().unwrap();
+                    state.worker_running = false;
+                    state.generation += 1;
+                })
                 .expect("spawn stem job worker");
         }
     }
@@ -181,6 +309,9 @@ impl StemJobHost {
             return Err(format!("not a sample hash: {song}"));
         }
         let recipe = recipe.map(str::trim).filter(|recipe| !recipe.is_empty()).unwrap_or(DEFAULT_RECIPE).to_string();
+        if self.is_client() {
+            self.reload();
+        }
         let queued = {
             let mut state = self.inner.lock().unwrap();
             let dir = state
@@ -216,16 +347,27 @@ impl StemJobHost {
 
     /// Every job, oldest first.
     pub fn jobs(&self) -> Vec<JobView> {
+        self.refresh_client();
         self.inner.lock().unwrap().jobs.iter().map(|(_, job)| job.clone()).collect()
     }
 
     pub fn generation(&self) -> u64 {
+        self.refresh_client();
         self.inner.lock().unwrap().generation
     }
 
-    /// Whether the worker is busy (a job running or about to).
+    /// Whether work is outstanding: for an in-process host, its worker is
+    /// busy; for a client, some job is queued or running.
     pub fn is_working(&self) -> bool {
-        self.inner.lock().unwrap().worker_running
+        self.refresh_client();
+        let state = self.inner.lock().unwrap();
+        match state.mode {
+            HostMode::InProcess => state.worker_running,
+            HostMode::Client { .. } => state
+                .jobs
+                .iter()
+                .any(|(_, job)| matches!(job.state.status, JobStatus::Queued | JobStatus::Running)),
+        }
     }
 
     fn update(&self, dir: &Path, change: impl FnOnce(&mut JobState)) {
@@ -237,26 +379,46 @@ impl StemJobHost {
         }
     }
 
-    fn work(&self) {
+    /// Replace the memory budget for tools started after this.
+    pub fn set_memory_limit(&self, limit: Option<u64>) {
+        self.inner.lock().unwrap().memory_limit = limit;
+    }
+
+    /// Replace the longest song a job may split.
+    pub fn set_max_song_seconds(&self, seconds: f64) {
+        self.inner.lock().unwrap().max_song_seconds = seconds;
+    }
+
+    fn stage_of(&self, dir: &Path) -> Option<String> {
+        let state = self.inner.lock().unwrap();
+        state.jobs.iter().find(|(job_dir, _)| job_dir == dir).map(|(_, job)| job.state.stage.clone())
+    }
+
+    /// Run queued jobs, oldest first, until none is left; reads the jobs
+    /// from disk before each one, so jobs other processes queued run too.
+    pub fn run_pending(&self) {
         loop {
+            self.reload();
             let next = {
-                let mut state = self.inner.lock().unwrap();
+                let state = self.inner.lock().unwrap();
                 let next = state
                     .jobs
                     .iter()
                     .find(|(_, job)| job.state.status == JobStatus::Queued)
                     .map(|(dir, job)| (dir.clone(), job.request.clone()));
-                if next.is_none() {
-                    state.worker_running = false;
-                    state.generation += 1;
-                }
                 next.map(|next| (next, state.library_root.clone(), state.tool.clone()))
             };
             let Some(((dir, request), library_root, configured)) = next else {
                 return;
             };
+            if server::is_paused(&library_root) {
+                return;
+            }
+            let title = request.title.clone().unwrap_or_else(|| request.song.clone());
+            eprintln!("stem job {title}: started ({})", request.recipe);
+            let started = Instant::now();
             self.update(&dir, |state| {
-                *state = JobState::queued();
+                *state = JobState { interrupted: state.interrupted, ..JobState::queued() };
                 state.status = JobStatus::Running;
                 state.stage = "starting".into();
             });
@@ -264,6 +426,10 @@ impl StemJobHost {
                 .map(Ok)
                 .unwrap_or_else(tool::resolve_tool)
                 .and_then(|tool| self.run_job(&tool, &library_root, &dir, &request));
+            match &outcome {
+                Ok(_) => eprintln!("stem job {title}: done in {}s", started.elapsed().as_secs()),
+                Err(_) => eprintln!("stem job {title}: failed after {}s", started.elapsed().as_secs()),
+            }
             self.update(&dir, |state| match outcome {
                 Ok(report) => {
                     state.status = JobStatus::Done;
@@ -285,6 +451,20 @@ impl StemJobHost {
         let store = library_root.join("samples");
         let input = crate::sample_db::store::stored_sample_path(&store, &request.song)
             .ok_or_else(|| format!("the song {} is not in the sample store", request.song))?;
+        // Some stages hold the whole song at once and grow with its length;
+        // refuse a song too long for them before spending minutes on it.
+        let max_seconds = self.inner.lock().unwrap().max_song_seconds;
+        if let Ok(info) = eseqlisp::audio::sample::wav_info(&input) {
+            if info.seconds() > max_seconds {
+                return Err(format!(
+                    "the song is {:.1} minutes long; songs over {:.0} minutes are not split yet, because \
+                     analysing one would exhaust memory (set {} to change the limit)",
+                    info.seconds() / 60.0,
+                    max_seconds / 60.0,
+                    memory::MAX_SONG_MINUTES_ENV,
+                ));
+            }
+        }
         let out_dir = dir.join("out");
         let _ = fs::remove_dir_all(&out_dir);
         fs::create_dir_all(&out_dir).map_err(|error| format!("failed to create {}: {error}", out_dir.display()))?;
@@ -297,13 +477,13 @@ impl StemJobHost {
             .truncate(true)
             .open(dir.join("stderr.log"))
             .map_err(|error| format!("failed to create stderr log: {error}"))?;
-        let mut child = Command::new(tool)
-            .args(["--eseq-tool-protocol", "1"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .map_err(|error| format!("failed to launch {}: {error}", tool.display()))?;
+        let mut command = Command::new(tool);
+        command.args(["--eseq-tool-protocol", "1"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(stderr));
+        // Its own process group, so a pause stops the tool and anything it spawns.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command.spawn().map_err(|error| format!("failed to launch {}: {error}", tool.display()))?;
+        let watch = ToolWatch::start(library_root, dir, child.id(), self.clone());
         let message = serde_json::json!({
             "input": input,
             "out_dir": out_dir,
@@ -348,6 +528,13 @@ impl StemJobHost {
             }
         }
         let status = child.wait().map_err(|error| format!("failed waiting for the stem tool: {error}"))?;
+        let (killed, peak) = watch.finish();
+        if let Some(peak) = peak {
+            eprintln!("stem job {}: peak memory {:.1} GiB", dir.display(), peak as f64 / memory::GIB);
+        }
+        if let Some(killed) = killed {
+            return Err(killed);
+        }
         if let Some(failure) = failure {
             return Err(failure);
         }
@@ -358,6 +545,106 @@ impl StemJobHost {
         let mut db = SampleDb::open(&library_root.join("samples.db"))
             .map_err(|error| format!("failed to open the sample library: {error}"))?;
         finalize_job(&mut db, library_root, &request.song, &request.recipe, &out_dir, &done)
+    }
+}
+
+/// Watches a running tool's process group: holds it stopped while the
+/// library is paused, and kills it when [`memory::verdict`] says it is
+/// endangering the machine. Ended by [`Self::finish`] (or dropping it),
+/// which resumes the tool if it was stopped.
+struct ToolWatch {
+    finished: Arc<std::sync::atomic::AtomicBool>,
+    outcome: Arc<Mutex<WatchOutcome>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct WatchOutcome {
+    killed: Option<String>,
+    peak: Option<u64>,
+}
+
+impl ToolWatch {
+    fn start(library_root: &Path, dir: &Path, pid: u32, host: StemJobHost) -> Self {
+        use std::sync::atomic::Ordering;
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let outcome = Arc::new(Mutex::new(WatchOutcome::default()));
+        let (root, dir, done, report) = (library_root.to_path_buf(), dir.to_path_buf(), finished.clone(), outcome.clone());
+        let limit = host.inner.lock().unwrap().memory_limit;
+        let physical = memory::physical_bytes();
+        let thread = std::thread::spawn(move || {
+            let mut stopped = false;
+            while !done.load(Ordering::Relaxed) {
+                if let Some(used) = memory::group_bytes(pid) {
+                    let mut report = report.lock().unwrap();
+                    report.peak = Some(report.peak.unwrap_or(0).max(used));
+                    if report.killed.is_none() {
+                        if let Some(reason) = memory::verdict(used, limit, physical, memory::pressure()) {
+                            kill_group(pid);
+                            let stage = host.stage_of(&dir).unwrap_or_default();
+                            let message = format!("stopped in \"{stage}\" to keep the machine responsive: {reason}");
+                            eprintln!("stem job {}: {message}", dir.display());
+                            report.killed = Some(message);
+                        }
+                    }
+                }
+                let paused = server::is_paused(&root);
+                if paused != stopped {
+                    signal_group(pid, paused);
+                    stopped = paused;
+                    eprintln!("stem job {}: {}", dir.display(), if paused { "paused" } else { "resumed" });
+                    host.update(&dir, |state| {
+                        if paused {
+                            state.stage = format!("paused ({})", state.stage);
+                        } else if let Some(stage) = state.stage.strip_prefix("paused (").and_then(|s| s.strip_suffix(')')) {
+                            state.stage = stage.to_string();
+                        }
+                    });
+                }
+                std::thread::sleep(server::PAUSE_POLL);
+            }
+            if stopped {
+                signal_group(pid, false);
+            }
+        });
+        Self { finished, outcome, thread: Some(thread) }
+    }
+
+    /// End the watch: why it killed the tool, if it did, and the most
+    /// memory the tool was seen using.
+    fn finish(mut self) -> (Option<String>, Option<u64>) {
+        self.stop();
+        let mut outcome = self.outcome.lock().unwrap();
+        (outcome.killed.take(), outcome.peak)
+    }
+
+    fn stop(&mut self) {
+        self.finished.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ToolWatch {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// SIGKILL the process group led by `pid` (a stopped group dies too).
+fn kill_group(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+}
+
+/// SIGSTOP (`stop`) or SIGCONT the process group led by `pid`.
+fn signal_group(pid: u32, stop: bool) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), if stop { libc::SIGSTOP } else { libc::SIGCONT });
     }
 }
 
@@ -480,15 +767,62 @@ pub fn finalize_job(
 
 static HOST: OnceLock<StemJobHost> = OnceLock::new();
 
-/// The app's job host over the configured library, resumed on first use.
+/// The configured library's root (the folder holding `samples.db`).
+pub fn library_root() -> PathBuf {
+    let db_path = crate::app_paths::app_paths().sample_db_path();
+    db_path.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+/// This process's client of the stem server over the configured library;
+/// on first use it starts the server when jobs are waiting. The server is
+/// this same executable run as `<exe> stem-server --library <root>` (both
+/// `metal_seq` and `eseq` answer to it).
 pub fn host() -> &'static StemJobHost {
     HOST.get_or_init(|| {
-        let db_path = crate::app_paths::app_paths().sample_db_path();
-        let root = db_path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let host = StemJobHost::open(&root, None);
+        let root = library_root();
+        // `ESEQ_STEM_SERVER=manual`: queue only; whoever set it runs the server.
+        let manual = std::env::var("ESEQ_STEM_SERVER").is_ok_and(|mode| mode == "manual");
+        let server = std::env::current_exe().ok().filter(|_| !manual).map(|exe| {
+            (exe, vec![server::SUBCOMMAND.to_string(), "--library".to_string(), root.display().to_string()])
+        });
+        let host = StemJobHost::open_client(&root, server);
         host.resume();
         host
     })
+}
+
+/// Returns the global stem job host if it has already been started, without
+/// opening or resuming on-disk jobs.
+pub fn try_host() -> Option<&'static StemJobHost> {
+    HOST.get()
+}
+
+/// The jobs under `<library_root>/stem-jobs`, oldest first. Requests never
+/// change, so those already in `known` are not read again.
+fn scan_jobs(library_root: &Path, known: &[(PathBuf, JobView)]) -> Vec<(PathBuf, JobView)> {
+    let mut jobs = Vec::new();
+    let Ok(entries) = fs::read_dir(library_root.join(JOBS_DIR)) else {
+        return jobs;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let request = match known.iter().find(|(known_dir, _)| *known_dir == dir) {
+            Some((_, job)) => job.request.clone(),
+            None => match read_json::<JobRequest>(&dir.join("request.json")) {
+                Ok(request) => request,
+                Err(_) => continue,
+            },
+        };
+        let state = read_json::<JobState>(&dir.join("state.json")).unwrap_or_else(|_| JobState::queued());
+        jobs.push((dir, JobView { request, state }));
+    }
+    jobs.sort_by(|(a_dir, a), (b_dir, b)| {
+        a.request.created_unix_ms.cmp(&b.request.created_unix_ms).then_with(|| a_dir.cmp(b_dir))
+    });
+    jobs
 }
 
 fn unix_ms() -> u128 {

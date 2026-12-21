@@ -6,6 +6,7 @@
     {
       "id": "villain-kickpca-51",
       "name": "Kick 51 (0)",
+      "tags": ["character:electronic", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 0,
@@ -17,6 +18,7 @@
     {
       "id": "villain-kickpca-52",
       "name": "Kick 52 (1)",
+      "tags": ["character:dark", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 1,
@@ -28,6 +30,7 @@
     {
       "id": "villain-kickpca-54",
       "name": "Kick 54 (2)",
+      "tags": ["character:clean", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 2,
@@ -39,6 +42,7 @@
     {
       "id": "villain-kickpca-55",
       "name": "Kick 55 (3)",
+      "tags": ["character:electronic", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 3,
@@ -50,6 +54,7 @@
     {
       "id": "villain-kickpca-56",
       "name": "Kick 56 (4)",
+      "tags": ["character:dark", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 4,
@@ -61,6 +66,7 @@
     {
       "id": "villain-kickpca-57",
       "name": "Kick 57 (5)",
+      "tags": ["character:clean", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 5,
@@ -72,6 +78,7 @@
     {
       "id": "villain-kickpca-58",
       "name": "Kick 58 (6)",
+      "tags": ["character:electronic", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 6,
@@ -83,6 +90,7 @@
     {
       "id": "villain-kickpca-59",
       "name": "Kick 59 (7)",
+      "tags": ["character:dark", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 7,
@@ -94,6 +102,7 @@
     {
       "id": "villain-kickpca-60",
       "name": "Kick 60 (8)",
+      "tags": ["character:clean", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 8,
@@ -105,6 +114,7 @@
     {
       "id": "villain-kickpca-61",
       "name": "Kick 61 (9)",
+      "tags": ["character:electronic", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 9,
@@ -116,6 +126,7 @@
     {
       "id": "villain-kickpca-62",
       "name": "Kick 62 (10)",
+      "tags": ["character:dark", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 10,
@@ -127,6 +138,7 @@
     {
       "id": "villain-kickpca-63",
       "name": "Kick 63 (11)",
+      "tags": ["character:clean", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 11,
@@ -138,6 +150,7 @@
     {
       "id": "villain-kickpca-64",
       "name": "Kick 64 (12)",
+      "tags": ["character:electronic", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 12,
@@ -149,6 +162,7 @@
     {
       "id": "villain-kickpca-65",
       "name": "Kick 65 (13)",
+      "tags": ["character:dark", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 13,
@@ -160,6 +174,7 @@
     {
       "id": "villain-kickpca-66",
       "name": "Kick 66 (14)",
+      "tags": ["character:clean", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 14,
@@ -171,6 +186,7 @@
     {
       "id": "villain-kickpca-67",
       "name": "Kick 67 (15)",
+      "tags": ["character:electronic", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 15,
@@ -182,6 +198,7 @@
     {
       "id": "villain-kickpca-68",
       "name": "Kick 68 (16)",
+      "tags": ["character:dark", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 16,
@@ -193,6 +210,7 @@
     {
       "id": "villain-kickpca-69",
       "name": "Kick 69 (17)",
+      "tags": ["character:clean", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 17,
@@ -204,6 +222,7 @@
     {
       "id": "villain-kickpca-70",
       "name": "Kick 70 (18)",
+      "tags": ["character:electronic", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 18,
@@ -215,6 +234,7 @@
     {
       "id": "villain-kickpca-71",
       "name": "Kick 71 (19)",
+      "tags": ["character:dark", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 19,
@@ -226,6 +246,7 @@
     {
       "id": "villain-kickpca-72",
       "name": "Kick 72 (20)",
+      "tags": ["character:clean", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 20,
@@ -237,6 +258,7 @@
     {
       "id": "villain-kickpca-73",
       "name": "Kick 73 (21)",
+      "tags": ["character:electronic", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 21,
@@ -248,6 +270,7 @@
     {
       "id": "villain-kickpca-74",
       "name": "Kick 74 (22)",
+      "tags": ["character:dark", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 22,
@@ -259,6 +282,7 @@
     {
       "id": "villain-kickpca-75",
       "name": "Kick 75 (23)",
+      "tags": ["character:clean", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 23,
@@ -270,6 +294,7 @@
     {
       "id": "villain-kickpca-76",
       "name": "Kick 76 (24)",
+      "tags": ["character:electronic", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 24,
@@ -281,6 +306,7 @@
     {
       "id": "villain-kickpca-77",
       "name": "Kick 77 (25)",
+      "tags": ["character:dark", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 25,
@@ -292,6 +318,7 @@
     {
       "id": "villain-kickpca-78",
       "name": "Kick 78 (26)",
+      "tags": ["character:clean", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 26,
@@ -303,6 +330,7 @@
     {
       "id": "villain-kickpca-79",
       "name": "Kick 79 (27)",
+      "tags": ["character:electronic", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 27,
@@ -314,6 +342,7 @@
     {
       "id": "villain-kickpca-81",
       "name": "Kick 81 (28)",
+      "tags": ["character:dark", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 28,
@@ -325,6 +354,7 @@
     {
       "id": "villain-kickpca-85",
       "name": "Kick 85 (29)",
+      "tags": ["character:clean", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 29,
@@ -336,6 +366,7 @@
     {
       "id": "villain-kickpca-86",
       "name": "Kick 86 (30)",
+      "tags": ["character:electronic", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 30,
@@ -347,6 +378,7 @@
     {
       "id": "villain-kickpca-98",
       "name": "Kick 98 (31)",
+      "tags": ["character:dark", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 31,
@@ -358,6 +390,7 @@
     {
       "id": "villain-kickpca-99",
       "name": "Kick 99 (32)",
+      "tags": ["character:clean", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "kick_a": 32,

@@ -1,1 +1,6 @@
-{"version":1,"run_mode":"instrument"}
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Learned hi-hat family: morph between closed/open hat models with metal, ring, sizzle, grit and a gate-driven release. Modern hats; key knobs are hat_a/hat_b/blend, decay and metal.",
+  "tags": ["synthesis:neural", "unpitched", "role:hat"]
+}

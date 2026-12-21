@@ -197,14 +197,15 @@ impl Editor {
             .as_deref()
             .and_then(find_open_modal_node)
             .cloned();
-        match (modal, self.modal_focus_return.is_some()) {
+        match (modal, self.active_leaf().modal_focus_return.is_some()) {
             (Some(modal), false) => {
-                self.modal_focus_return = Some(self.active_focused_widget_node());
+                let previous = self.active_focused_widget_node();
+                self.active_leaf_mut().modal_focus_return = Some(previous);
                 self.focus_first_focusable_in(&modal);
                 self.mark_needs_redraw();
             }
             (None, true) => {
-                let previous = self.modal_focus_return.take().flatten();
+                let previous = self.active_leaf_mut().modal_focus_return.take().flatten();
                 let restored = previous.as_ref().and_then(|previous| {
                     let layout = self.runtime.current_layout.as_deref()?;
                     previous
@@ -231,12 +232,35 @@ impl Editor {
                 self.mark_needs_redraw();
             }
             (Some(modal), true) => {
-                if let Some(focused_id) = self.active_leaf().focused_widget_id
-                    && !crate::layout::layout_contains_widget_id(&modal, focused_id)
-                {
+                // Nothing focused while the modal is open is focus that
+                // escaped (another tile's click cleared this one's): trap it.
+                let Some(focused_id) = self.active_leaf().focused_widget_id else {
                     self.focus_first_focusable_in(&modal);
                     self.mark_needs_redraw();
+                    return;
+                };
+                let previous = self.active_leaf().focused_widget_node.clone();
+                let still_focused = find_node_by_id(&modal, focused_id).is_some_and(|node| {
+                    previous
+                        .as_ref()
+                        .is_none_or(|previous| same_focus_identity(previous, &node))
+                });
+                if still_focused {
+                    return;
                 }
+                // Widget ids follow layout order, so the same modal laid out
+                // another way (the window overlay leaf relaid as the active
+                // tile for an event, then as an inactive tile for the next
+                // frame) numbers them differently. A stale id is not focus
+                // that escaped: follow the focused widget by identity, and
+                // only fall back to the first focusable child when it is
+                // really gone. Otherwise a click into a text field inside an
+                // overlay modal lost its focus to the first button.
+                match previous.and_then(|previous| remapped_focus_node(&modal, &previous, None)) {
+                    Some(node) => self.set_focused_widget(node),
+                    None => self.focus_first_focusable_in(&modal),
+                }
+                self.mark_needs_redraw();
             }
             (None, false) => {}
         }
@@ -268,9 +292,7 @@ impl Editor {
         // next render refreshes the overlay entry. There is at most one open
         // modal, so fall back to it by type; only a layout with no open modal
         // at all means the entry is truly dead and gets dropped.
-        let Some(node) = find_node_by_id(&layout, modal_widget_id)
-            .or_else(|| find_open_modal_node(&layout).cloned())
-        else {
+        let Some(node) = resolve_modal_node(&layout, modal_widget_id) else {
             crate::widget_render::remove_overlay(modal_widget_id);
             // No `:on-close` runs for a dead entry; a matrix stock menu that
             // detached (its matrix moved) would otherwise stay latched.
@@ -1298,14 +1320,32 @@ fn find_focusable_node_by_subtree_root_and_type(
     None
 }
 
+/// An overlay panel (modal, popover, context menu) that is open: a closed
+/// one lays out with no children.
+fn is_open_overlay_panel(node: &LayoutNode) -> bool {
+    crate::widget_render::is_overlay_panel_widget(&node.widget_type) && !node.children.is_empty()
+}
+
 /// The open modal-family overlay node (modal or context menu) in a layout,
 /// if any (open = it laid out children).
 pub(super) fn find_open_modal_node(node: &LayoutNode) -> Option<&LayoutNode> {
-    if crate::widget_render::is_overlay_panel_widget(&node.widget_type) && !node.children.is_empty()
-    {
+    if is_open_overlay_panel(node) {
         return Some(node);
     }
     node.children.iter().find_map(find_open_modal_node)
+}
+
+/// The modal an overlay entry names, in `layout`. The entry's widget id can
+/// be stale: ids follow layout order, and the same tree laid out another way
+/// (an inactive tile's incremental refresh, then a full relayout once a click
+/// makes the tile active) is numbered differently, so the id may now name an
+/// unrelated node, or a different, closed modal mounted beside it. Trust the
+/// id only while it still names an open overlay panel; otherwise take the
+/// open modal (at most one).
+pub(super) fn resolve_modal_node(layout: &LayoutNode, id: u64) -> Option<LayoutNode> {
+    find_node_by_id(layout, id)
+        .filter(is_open_overlay_panel)
+        .or_else(|| find_open_modal_node(layout).cloned())
 }
 
 pub(super) fn has_focusable_node(node: &LayoutNode) -> bool {

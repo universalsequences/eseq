@@ -237,6 +237,9 @@
 
 (def BAND-PAN (tensor @shape [1 16] @data [
   -0.18 0.24 -0.34 0.44 -0.54 0.64 -0.74 0.80 -0.84 0.84 -0.88 0.88 -0.94 0.94 -0.98 0.98]))
+;; Gentle low-band leakage guard (100..350 Hz) trims harmonic-subtraction mud while keeping mid/high air crisp
+(def BAND-CLEAN (tensor @shape [1 16] @data [
+  0.18 0.28 0.44 0.65 0.85 0.95 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0]))
 
 ;; ============================================================================
 ;; Helpers & FiLM-Conditioned StreamingLLM Transformer Layer Macro
@@ -556,8 +559,9 @@
 (def agc-scale (/ agc-ceil (+ agc-ceil (* 0.90 (max 0.0 (- spec-rms agc-ceil))))))
 (def grain-mean-y (* 0.25 (sum grain-y)))
 (def grain-env (- 1.0 (* 0.52 (* mod-depth (- 1.0 grain-mean-y)))))
+(def nz-grain-env (- 1.0 (* 0.15 (* mod-depth (- 1.0 grain-mean-y)))))
 (def hop-harm-amps (* raw-harm (* agc-scale grain-env)))
-(def hop-noise-envs (* raw-noise (* agc-scale grain-env)))
+(def hop-noise-envs (* raw-noise (* agc-scale nz-grain-env)))
 
 (def hop-pdev (sum out-pdev))
 (def hop-inharm (sum (shrink out-phys @ranges [0:1,0:1])))
@@ -610,6 +614,8 @@
 ;; + 4.2 ms silky decay (zero hop-rate zipper noise!)
 (def atk-sm-a (- 1.0 (exp (/ -1.0 (* 0.0005 samplerate)))))
 (def rel-sm-a (- 1.0 (exp (/ -1.0 (* 0.0042 samplerate)))))
+(def nz-atk-a (- 1.0 (exp (/ -1.0 (* 0.0018 samplerate)))))
+(def nz-rel-a (- 1.0 (exp (/ -1.0 (* 0.0100 samplerate)))))
 (def phys-sm-a (- 1.0 (exp (/ -1.0 (* 0.006 samplerate)))))
 
 (make-history ha-sm-h @shape [1 48])
@@ -625,7 +631,7 @@
 
 (def ne-prev (read-history ne-sm-h))
 (def ne-diff (- target-noise ne-prev))
-(def ne-a (+ rel-sm-a (* (gt ne-diff 0.0) (- atk-sm-a rel-sm-a))))
+(def ne-a (+ nz-rel-a (* (gt ne-diff 0.0) (- nz-atk-a nz-rel-a))))
 (def ne-sm (+ ne-prev (* ne-a ne-diff)))
 (write-history ne-sm-h ne-sm)
 
@@ -663,27 +669,31 @@
 (def harm-l (* 1.41421356 (+ (* (+ 0.5 uni-bias) sum-a-l) (* (- 0.5 uni-bias) sum-b-l))))
 (def harm-r (* 1.41421356 (+ (* (- 0.5 uni-bias) sum-a-r) (* (+ 0.5 uni-bias) sum-b-r))))
 
-;; ---- 16-Band Energy-Calibrated Constant-Q RBJ Filtered Noise Bank ----
+;; ---- 16-Band Independent-Source PRE-FILTER Constant-Q RBJ Filtered Noise Bank (Q=1.3) ----
+;; 16 independent unit-variance white channels eliminate 40.5 dB comb-filter phasing;
+;; envelopes modulate excitation BEFORE the 4th-order bandpass filters (zero post-filter AM splatter!).
 (def band-fc (tensor @shape [1 16] @data [
   100 141.368126 199.84947 282.52345 399.398106 564.621617 798.194998 1128.39331
   1595.18847 2255.08805 3187.97571 4506.78151 6371.15255 9006.77896 12732.7146 18000]))
 (def band-w0 (/ (* twopi band-fc) samplerate))
-(def band-alpha (/ (sin band-w0) 3.6))
+(def band-alpha (/ (sin band-w0) 2.6))
 (def band-b0 (/ band-alpha (+ 1.0 band-alpha)))
 (def band-a1 (/ (* -2.0 (cos band-w0)) (+ 1.0 band-alpha)))
 (def band-a2 (/ (- 1.0 band-alpha) (+ 1.0 band-alpha)))
 (def band-norm (gswitch (lt samplerate 46050)
-  (tensor @shape [1 16] @data [22.4805188 18.9078114 15.9032842 13.3768402 11.2528452 9.46792182 7.96915446 6.71267328 5.66261445 4.79048807 4.07506516 3.50314163 3.07250248 2.80282877 2.78725866 3.66478377])
+  (tensor @shape [1 16] @data [19.105194 16.069021 13.515776 11.368928 9.564260 8.048009 6.775347 5.709200 4.819365 4.081945 3.479152 2.999745 2.641153 2.418125 2.405293 3.134936])
   (gswitch (lt samplerate 68100)
-    (tensor @shape [1 16] @data [23.4534094 19.7260102 16.5913414 13.9553787 11.7391681 9.87651332 8.31208291 6.99990359 5.90222694 4.98879155 4.23656462 3.63022883 3.16436225 2.85124948 2.7548739 3.23486918])
-    (tensor @shape [1 16] @data [31.7916662 26.7386956 22.4889827 18.9149295 15.90927 13.3818732 11.2570757 9.47147584 7.97213679 6.71517034 5.66469609 4.79220845 4.07646226 3.50423402 3.07327805 2.8032005]))))
+    (tensor @shape [1 16] @data [19.931989 16.764340 14.100477 11.860525 9.977442 8.395057 7.066477 5.952823 5.022275 4.249426 3.614986 3.106013 2.717421 2.458065 2.378620 2.776049])
+    (tensor @shape [1 16] @data [28.187522 23.707407 19.939493 16.770651 14.105784 11.864988 9.981193 8.398207 7.069120 5.955036 5.024120 4.250951 3.616227 3.106989 2.718133 2.458467]))))
 
-(def white (* 3.4641016 (- (noise) 0.5)))
-(make-history nx1)
-(make-history nx2)
-(def white-x2 (read-history nx2))
-(write-history nx2 (read-history nx1))
-(write-history nx1 white)
+(def wn16 (* 1.7320508 (reshape (noise @size 16) @shape [1 16])))
+(def nz-exc (* (* wn16 (* band-norm BAND-CLEAN)) ne-sm))
+(make-tensor-history nx1 @shape [1 16])
+(make-tensor-history nx2 @shape [1 16])
+(def wx1 (read-tensor-history nx1))
+(def wx2 (read-tensor-history nx2))
+(write-tensor-history nx2 wx1)
+(write-tensor-history nx1 nz-exc)
 (make-tensor-history s1y1 @shape [1 16])
 (make-tensor-history s1y2 @shape [1 16])
 (make-tensor-history s2y1 @shape [1 16])
@@ -692,13 +702,13 @@
 (def s1-2 (read-tensor-history s1y2))
 (def s2-1 (read-tensor-history s2y1))
 (def s2-2 (read-tensor-history s2y2))
-(def stage1 (- (* band-b0 (- white white-x2)) (+ (* band-a1 s1-1) (* band-a2 s1-2))))
+(def stage1 (- (* band-b0 (- nz-exc wx2)) (+ (* band-a1 s1-1) (* band-a2 s1-2))))
 (def stage2 (- (* band-b0 (- stage1 s1-2)) (+ (* band-a1 s2-1) (* band-a2 s2-2))))
 (write-tensor-history s1y2 s1-1)
 (write-tensor-history s1y1 stage1)
 (write-tensor-history s2y2 s2-1)
 (write-tensor-history s2y1 stage2)
-(def noise-bands (* band-norm stage2 ne-sm))
+(def noise-bands stage2)
 
 (def b-pan-l (+ 0.5 (* -0.44 b-amt BAND-PAN)))
 (def b-pan-r (+ 0.5 (* 0.44 b-amt BAND-PAN)))

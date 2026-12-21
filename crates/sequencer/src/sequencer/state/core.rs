@@ -1244,6 +1244,8 @@ pub(super) fn capture_track_params_snapshot(track_params: &TrackParams) -> Track
         swing: track_params.get_swing(),
         swing_resolution: track_params.get_swing_resolution(),
         num_steps: track_params.get_num_steps(),
+        loop_start: track_params.get_loop_start(),
+        loop_end: track_params.get_loop_end(),
         volume: track_params.get_volume(),
         pan: track_params.get_pan(),
         mute: track_params.is_muted(),
@@ -1276,6 +1278,8 @@ pub(super) fn restore_track_params_snapshot(track_params: &TrackParams, snapshot
     track_params.set_swing(snapshot.swing);
     track_params.set_swing_resolution(snapshot.swing_resolution);
     track_params.set_num_steps(snapshot.num_steps);
+    track_params.set_loop_start(snapshot.loop_start);
+    track_params.set_loop_end(snapshot.loop_end);
     track_params.set_volume(snapshot.volume);
     track_params.set_pan(snapshot.pan);
     track_params.set_mute(snapshot.mute);

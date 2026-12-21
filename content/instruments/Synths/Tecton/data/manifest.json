@@ -1,0 +1,189 @@
+{
+  "name": "Tecton",
+  "n_bodies_a": 12,
+  "n_modes_a": 64,
+  "n_pts_a": 16,
+  "n_bodies_b": 5,
+  "n_modes_b": 32,
+  "n_pts_b": 8,
+  "bodies_a": [
+    {
+      "idx": 0,
+      "name": "Bronze Bell",
+      "family": "metal",
+      "r6": [
+        1.0,
+        1.0,
+        2.55,
+        2.55,
+        2.67,
+        2.67
+      ]
+    },
+    {
+      "idx": 1,
+      "name": "Ride Gong",
+      "family": "metal",
+      "r6": [
+        1.0,
+        1.0,
+        1.73,
+        1.73,
+        1.79,
+        1.79
+      ]
+    },
+    {
+      "idx": 2,
+      "name": "Ceramic Bowl",
+      "family": "glass",
+      "r6": [
+        1.0,
+        1.0,
+        2.62,
+        2.62,
+        4.78,
+        4.78
+      ]
+    },
+    {
+      "idx": 3,
+      "name": "Drilled Bar",
+      "family": "metal",
+      "r6": [
+        1.0,
+        2.67,
+        3.81,
+        3.91,
+        5.39,
+        7.51
+      ]
+    },
+    {
+      "idx": 4,
+      "name": "Glass Plate",
+      "family": "glass",
+      "r6": [
+        1.0,
+        1.11,
+        1.91,
+        2.3,
+        2.91,
+        3.23
+      ]
+    },
+    {
+      "idx": 5,
+      "name": "Steel Tube",
+      "family": "metal",
+      "r6": [
+        1.0,
+        1.0,
+        2.48,
+        2.48,
+        2.5,
+        4.12
+      ]
+    },
+    {
+      "idx": 6,
+      "name": "Cast Slab",
+      "family": "metal",
+      "r6": [
+        1.0,
+        2.86,
+        2.91,
+        5.66,
+        8.43,
+        13.52
+      ]
+    },
+    {
+      "idx": 7,
+      "name": "Steel Fork",
+      "family": "metal",
+      "r6": [
+        1.0,
+        1.34,
+        3.09,
+        3.34,
+        6.24,
+        6.98
+      ]
+    },
+    {
+      "idx": 8,
+      "name": "Spider Web",
+      "family": "web",
+      "r6": [
+        1.0,
+        4.64,
+        4.67,
+        4.85,
+        5.33,
+        5.49
+      ]
+    },
+    {
+      "idx": 9,
+      "name": "Water Skin",
+      "family": "skin",
+      "r6": [
+        1.0,
+        1.76,
+        1.77,
+        2.61,
+        2.63,
+        2.9
+      ]
+    },
+    {
+      "idx": 10,
+      "name": "Steel String",
+      "family": "string",
+      "r6": [
+        1.0,
+        2.0,
+        3.0,
+        4.01,
+        5.01,
+        6.02
+      ]
+    },
+    {
+      "idx": 11,
+      "name": "Rosewood Bar",
+      "family": "wood",
+      "r6": [
+        1.0,
+        4.0,
+        10.0,
+        9.0,
+        13.44,
+        18.78
+      ]
+    }
+  ],
+  "bodies_b": [
+    {
+      "idx": 0,
+      "name": "Water Snare"
+    },
+    {
+      "idx": 1,
+      "name": "Silk Wire"
+    },
+    {
+      "idx": 2,
+      "name": "Symp String"
+    },
+    {
+      "idx": 3,
+      "name": "Sub Skin"
+    },
+    {
+      "idx": 4,
+      "name": "Bronze Plate"
+    }
+  ]
+}

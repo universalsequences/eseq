@@ -332,6 +332,7 @@ impl HostKinds {
             let ids = pusher.reconcile_children(group_id, RACK_CLIP, &wanted);
             let first = all.len();
             let mut playing = None;
+            let mut playing_number: usize = 0;
             for (index, (row, id)) in rows.iter().zip(ids).enumerate() {
                 let Some(id) = id else { continue };
                 pusher.push(id, f::RACK_CLIP_GROUP, Value::Instance(group_id));
@@ -348,12 +349,14 @@ impl HostKinds {
                 pusher.push(id, f::RACK_CLIP_SCENES, instance_list(scenes));
                 if active {
                     playing = Some(id);
+                    playing_number = index + 1;
                 }
                 all.push(id);
             }
             let clips = instance_list(all[first..].iter().copied());
             pusher.push(group_id, f::GROUP_CLIPS, clips);
             pusher.push(group_id, f::GROUP_RACK_CLIP, instance_or_nil(playing));
+            pusher.push(group_id, f::GROUP_RACK_CLIP_NUMBER, number(playing_number as f64));
             let legacy = matches!(bank, RackBank::Legacy);
             pusher.push(group_id, f::GROUP_LEGACY, Value::Bool(legacy));
         }

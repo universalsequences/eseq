@@ -58,13 +58,16 @@ impl TimeRuler {
             .filter(|n| n.is_finite())
         };
         let beats_per_bar = number("beats-per-bar").unwrap_or(4.0).max(1.0) as i64;
+        // How many time units make one beat: 1 when the axis is in beats
+        // (the arrangement), 4 for a piano roll whose axis is 1/16 steps.
+        let units_per_beat = number("steps-per-beat").filter(|n| *n > 0.0).unwrap_or(1.0);
         let mode = match map.get("mode") {
             Some(Value::Keyword(mode) | Value::String(mode)) => mode.as_str(),
             _ => return None,
         };
         let mode = match mode {
             "seconds" => TimeRulerMode::Seconds,
-            "bars-beats" => TimeRulerMode::BarsBeats { beats_per_bar },
+            "bars-beats" => TimeRulerMode::BarsBeats { beats_per_bar, units_per_beat },
             "tempo" => {
                 let bpm = number("bpm").filter(|bpm| *bpm > 0.0)?;
                 TimeRulerMode::Tempo { origin: number("origin").unwrap_or(0.0), beat: 60.0 / bpm, beats_per_bar }
@@ -77,7 +80,9 @@ impl TimeRuler {
 
 #[derive(Clone)]
 pub enum TimeRulerMode {
-    BarsBeats { beats_per_bar: i64 },
+    /// Bars and beats over an axis of `units_per_beat` time units a beat (1
+    /// for a beats axis; a step axis passes its steps per beat).
+    BarsBeats { beats_per_bar: i64, units_per_beat: f64 },
     Seconds,
     /// A seconds axis gridded on a tempo instead of round seconds: a line
     /// every `beat` seconds counted from `origin` (which need not be a round
@@ -379,8 +384,10 @@ impl TimeViewport {
     fn grid_step_candidate(&self, ruler: Option<&TimeRuler>) -> f64 {
         let content = self.content_rect();
         match ruler.map(|r| &r.mode) {
-            Some(TimeRulerMode::BarsBeats { .. }) => {
-                let cells_per_beat = content.width as f64 / self.view_duration.max(0.0001);
+            Some(TimeRulerMode::BarsBeats { units_per_beat, .. }) => {
+                let units_per_beat = *units_per_beat;
+                let cells_per_beat =
+                    content.width as f64 / self.view_duration.max(0.0001) * units_per_beat;
                 // Deep zoom keeps halving, so grid-quantized moves and trims
                 // can make micro edits (Ableton zooms to a few ms).
                 let step = if cells_per_beat >= 1536.0 {
@@ -413,7 +420,7 @@ impl TimeViewport {
                 } else {
                     1.0
                 };
-                step / self.grid_density.clamp(1.0, 8.0) / zoomed
+                step * units_per_beat / self.grid_density.clamp(1.0, 8.0) / zoomed
             }
             // The finest step; the readability floor doubles it back up to
             // what the zoom can show.
@@ -453,8 +460,12 @@ impl TimeViewport {
         let content = self.content_rect();
         let cells_per_time = content.width as f64 / self.view_duration.max(0.0001);
         let mut step = self.grid_step_candidate(ruler);
-        let zoomed_bars = matches!(ruler.map(|r| &r.mode), Some(TimeRulerMode::BarsBeats { .. }))
-            && (self.fine_grid || cells_per_time >= ZOOMED_CELLS_PER_BEAT);
+        let zoomed_bars = match ruler.map(|r| &r.mode) {
+            Some(TimeRulerMode::BarsBeats { units_per_beat, .. }) => {
+                self.fine_grid || cells_per_time * units_per_beat >= ZOOMED_CELLS_PER_BEAT
+            }
+            _ => false,
+        };
         let min_spacing = if zoomed_bars {
             ZOOMED_MIN_GRID_SPACING_CELLS
         } else if matches!(ruler.map(|r| &r.mode), Some(TimeRulerMode::Tempo { .. })) {
@@ -471,8 +482,8 @@ impl TimeViewport {
         step /= subdivide;
 
         let major_every = match ruler.map(|ruler| &ruler.mode) {
-            Some(TimeRulerMode::BarsBeats { beats_per_bar }) => {
-                ((*beats_per_bar).max(1) as f64 / step).round().max(1.0) as i64
+            Some(TimeRulerMode::BarsBeats { beats_per_bar, units_per_beat }) => {
+                ((*beats_per_bar).max(1) as f64 * units_per_beat / step).round().max(1.0) as i64
             }
             // Past one bar per line every line is a bar line.
             Some(TimeRulerMode::Tempo { beat, beats_per_bar, .. }) => {
@@ -533,7 +544,8 @@ impl TimeViewport {
 impl TimeRuler {
     pub fn label_for_mark(&self, mark: f64, is_major: bool) -> Option<String> {
         match self.mode {
-            TimeRulerMode::BarsBeats { beats_per_bar } => {
+            TimeRulerMode::BarsBeats { beats_per_bar, units_per_beat } => {
+                let mark = mark / units_per_beat;
                 if (mark - mark.round()).abs() > 1e-6 {
                     return None;
                 }
@@ -602,7 +614,7 @@ mod tests {
             grid_subdivide: 1.0,
         };
         let ruler = TimeRuler {
-            mode: TimeRulerMode::BarsBeats { beats_per_bar: 4 },
+            mode: TimeRulerMode::BarsBeats { beats_per_bar: 4, units_per_beat: 1.0 },
         };
         let labels: Vec<String> = viewport
             .time_ruler_labels(Some(&ruler))
@@ -615,9 +627,35 @@ mod tests {
     }
 
     #[test]
+    fn bars_beats_on_a_step_axis_counts_four_steps_a_beat() {
+        let ruler = TimeRuler {
+            mode: TimeRulerMode::BarsBeats { beats_per_bar: 4, units_per_beat: 4.0 },
+        };
+        assert_eq!(ruler.label_for_mark(0.0, true).as_deref(), Some("1"));
+        assert_eq!(ruler.label_for_mark(4.0, false).as_deref(), Some("1.2"));
+        assert_eq!(ruler.label_for_mark(16.0, true).as_deref(), Some("2"));
+        assert_eq!(ruler.label_for_mark(2.0, false), None);
+        let viewport = TimeViewport {
+            rect: Rect { row: 0.0, col: 0.0, width: 129.0, height: 8.0 },
+            header_height: 1.0,
+            sidebar_width: 0.0,
+            view_start: 0.0,
+            view_duration: 64.0,
+            zoom_min_duration: 8.0,
+            zoom_max_duration: 256.0,
+            grid_density: 1.0,
+            fine_grid: false,
+            grid_subdivide: 1.0,
+        };
+        let (step, major_every) = viewport.grid_spec(Some(&ruler));
+        // A bar is 16 steps: major lines land on bar lines.
+        assert_eq!((step * major_every as f64).round() as i64 % 16, 0);
+    }
+
+    #[test]
     fn bars_beats_grid_gets_finer_when_zoomed_in() {
         let ruler = TimeRuler {
-            mode: TimeRulerMode::BarsBeats { beats_per_bar: 4 },
+            mode: TimeRulerMode::BarsBeats { beats_per_bar: 4, units_per_beat: 1.0 },
         };
         let wide = TimeViewport {
             rect: Rect {
@@ -667,7 +705,7 @@ mod tests {
             grid_subdivide: 1.0,
         };
         let ruler = TimeRuler {
-            mode: TimeRulerMode::BarsBeats { beats_per_bar: 4 },
+            mode: TimeRulerMode::BarsBeats { beats_per_bar: 4, units_per_beat: 1.0 },
         };
 
         assert_eq!(
@@ -714,7 +752,7 @@ mod tests {
             grid_subdivide: 1.0,
         };
         let ruler = TimeRuler {
-            mode: TimeRulerMode::BarsBeats { beats_per_bar: 4 },
+            mode: TimeRulerMode::BarsBeats { beats_per_bar: 4, units_per_beat: 1.0 },
         };
 
         assert_eq!(
@@ -754,7 +792,7 @@ mod tests {
             ..coarse
         };
         let ruler = TimeRuler {
-            mode: TimeRulerMode::BarsBeats { beats_per_bar: 4 },
+            mode: TimeRulerMode::BarsBeats { beats_per_bar: 4, units_per_beat: 1.0 },
         };
 
         assert_eq!(coarse.grid_step(Some(&ruler)), 4.0);
@@ -779,7 +817,7 @@ mod tests {
     #[test]
     fn grid_subdivide_doubles_the_resolved_grid_at_every_zoom() {
         let ruler = TimeRuler {
-            mode: TimeRulerMode::BarsBeats { beats_per_bar: 4 },
+            mode: TimeRulerMode::BarsBeats { beats_per_bar: 4, units_per_beat: 1.0 },
         };
         for view_duration in [8.0, 16.0, 64.0, 256.0] {
             let readable = TimeViewport {

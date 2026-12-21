@@ -56,6 +56,7 @@ pub const BUILTIN_WIDGET_NAMES: &[&str] = &[
     "image",
     "preview",
     "clip-overview",
+    "clip-status",
     "tab",
     "tabs",
     "timeline",

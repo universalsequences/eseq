@@ -1,0 +1,487 @@
+{
+  "name": "Anima",
+  "n_objects": 36,
+  "n_modes": 48,
+  "z_dim": 4,
+  "dec_h1": 64,
+  "dec_h2": 64,
+  "dec_out": 154,
+  "tf_layers": 2,
+  "tf_d_model": 48,
+  "tf_heads": 4,
+  "tf_d_head": 12,
+  "tf_d_ff": 96,
+  "tf_c_emb": 32,
+  "tf_t_cache": 32,
+  "tf_hop": 1024,
+  "objects": [
+    {
+      "idx": 0,
+      "name": "Grand C3 f",
+      "family": "keys",
+      "mode_type": "harmonic",
+      "exc_kind": "felt_strike",
+      "code": [
+        0.10544,
+        -1.57551,
+        0.92471,
+        0.64608
+      ]
+    },
+    {
+      "idx": 1,
+      "name": "Grand C3 p",
+      "family": "keys",
+      "mode_type": "harmonic",
+      "exc_kind": "felt_strike",
+      "code": [
+        -0.13349,
+        -1.3839,
+        1.00967,
+        0.40039
+      ]
+    },
+    {
+      "idx": 2,
+      "name": "Grand C2 f",
+      "family": "keys",
+      "mode_type": "harmonic",
+      "exc_kind": "felt_strike",
+      "code": [
+        -0.30367,
+        -1.22776,
+        3.01633,
+        0.35162
+      ]
+    },
+    {
+      "idx": 3,
+      "name": "Una Corda",
+      "family": "keys",
+      "mode_type": "harmonic",
+      "exc_kind": "felt_strike",
+      "code": [
+        -0.92147,
+        -0.25356,
+        0.84044,
+        2.23831
+      ]
+    },
+    {
+      "idx": 4,
+      "name": "Rhodes Mk2",
+      "family": "keys",
+      "mode_type": "harmonic",
+      "exc_kind": "felt_strike",
+      "code": [
+        -0.78182,
+        1.12286,
+        1.90424,
+        1.27193
+      ]
+    },
+    {
+      "idx": 5,
+      "name": "Wing Key",
+      "family": "keys",
+      "mode_type": "harmonic",
+      "exc_kind": "felt_strike",
+      "code": [
+        -1.09153,
+        0.33744,
+        0.08935,
+        0.73259
+      ]
+    },
+    {
+      "idx": 6,
+      "name": "Shakuhachi 1",
+      "family": "wind",
+      "mode_type": "harmonic",
+      "exc_kind": "breath",
+      "code": [
+        -0.55127,
+        -0.01157,
+        -2.43599,
+        -0.36306
+      ]
+    },
+    {
+      "idx": 7,
+      "name": "Shakuhachi 2",
+      "family": "wind",
+      "mode_type": "harmonic",
+      "exc_kind": "breath",
+      "code": [
+        -0.31561,
+        1.23422,
+        -1.59808,
+        0.58924
+      ]
+    },
+    {
+      "idx": 8,
+      "name": "Bamboo Flute",
+      "family": "wind",
+      "mode_type": "harmonic",
+      "exc_kind": "breath",
+      "code": [
+        -0.32068,
+        1.21348,
+        -1.58848,
+        0.63581
+      ]
+    },
+    {
+      "idx": 9,
+      "name": "Air Flute",
+      "family": "wind",
+      "mode_type": "harmonic",
+      "exc_kind": "breath",
+      "code": [
+        -0.80772,
+        0.15793,
+        -1.6973,
+        1.8715
+      ]
+    },
+    {
+      "idx": 10,
+      "name": "Alto Sax",
+      "family": "wind",
+      "mode_type": "harmonic",
+      "exc_kind": "breath",
+      "code": [
+        0.71498,
+        -1.31225,
+        -2.15943,
+        2.05682
+      ]
+    },
+    {
+      "idx": 11,
+      "name": "Choir Improv",
+      "family": "wind",
+      "mode_type": "harmonic",
+      "exc_kind": "breath",
+      "code": [
+        0.49754,
+        -0.76453,
+        -2.90374,
+        -0.73451
+      ]
+    },
+    {
+      "idx": 12,
+      "name": "Solo Cello 1",
+      "family": "string",
+      "mode_type": "harmonic",
+      "exc_kind": "bow",
+      "code": [
+        -1.63029,
+        -0.59413,
+        -0.8549,
+        -0.93091
+      ]
+    },
+    {
+      "idx": 13,
+      "name": "Mell Violin",
+      "family": "string",
+      "mode_type": "harmonic",
+      "exc_kind": "bow",
+      "code": [
+        -0.71685,
+        -1.18426,
+        -1.70442,
+        -1.7878
+      ]
+    },
+    {
+      "idx": 14,
+      "name": "Bowed Bass",
+      "family": "string",
+      "mode_type": "harmonic",
+      "exc_kind": "bow",
+      "code": [
+        -1.01441,
+        -1.43602,
+        -1.4283,
+        0.42798
+      ]
+    },
+    {
+      "idx": 15,
+      "name": "Acoust Gtr",
+      "family": "string",
+      "mode_type": "harmonic",
+      "exc_kind": "pluck",
+      "code": [
+        -0.80315,
+        -0.59006,
+        0.69919,
+        -0.06213
+      ]
+    },
+    {
+      "idx": 16,
+      "name": "Classic Gtr",
+      "family": "string",
+      "mode_type": "harmonic",
+      "exc_kind": "pluck",
+      "code": [
+        -1.24348,
+        0.49807,
+        0.95525,
+        -0.97379
+      ]
+    },
+    {
+      "idx": 17,
+      "name": "Sitar",
+      "family": "string",
+      "mode_type": "harmonic",
+      "exc_kind": "pluck",
+      "code": [
+        -0.54763,
+        -0.79784,
+        1.36381,
+        -1.46072
+      ]
+    },
+    {
+      "idx": 18,
+      "name": "Marimba",
+      "family": "wood",
+      "mode_type": "harmonic",
+      "exc_kind": "felt_strike",
+      "code": [
+        -0.59153,
+        0.5129,
+        -0.33584,
+        -0.28212
+      ]
+    },
+    {
+      "idx": 19,
+      "name": "Marimba 4",
+      "family": "wood",
+      "mode_type": "harmonic",
+      "exc_kind": "felt_strike",
+      "code": [
+        -0.45202,
+        0.85153,
+        0.82357,
+        -0.22549
+      ]
+    },
+    {
+      "idx": 20,
+      "name": "Vibraphone",
+      "family": "wood",
+      "mode_type": "harmonic",
+      "exc_kind": "felt_strike",
+      "code": [
+        -0.34707,
+        0.38007,
+        -0.46679,
+        0.08437
+      ]
+    },
+    {
+      "idx": 21,
+      "name": "Atonia Vib",
+      "family": "wood",
+      "mode_type": "harmonic",
+      "exc_kind": "felt_strike",
+      "code": [
+        -0.00544,
+        -0.10884,
+        -0.58463,
+        1.10432
+      ]
+    },
+    {
+      "idx": 22,
+      "name": "Kalimba 2",
+      "family": "wood",
+      "mode_type": "inharmonic",
+      "exc_kind": "pluck",
+      "code": [
+        0.60344,
+        -0.1049,
+        1.6807,
+        -0.46344
+      ]
+    },
+    {
+      "idx": 23,
+      "name": "Kalimba 4",
+      "family": "wood",
+      "mode_type": "inharmonic",
+      "exc_kind": "pluck",
+      "code": [
+        0.81404,
+        1.02665,
+        -0.8145,
+        1.04877
+      ]
+    },
+    {
+      "idx": 24,
+      "name": "Celeste",
+      "family": "bell",
+      "mode_type": "inharmonic",
+      "exc_kind": "hard_strike",
+      "code": [
+        0.12173,
+        0.78152,
+        -0.47711,
+        -1.12495
+      ]
+    },
+    {
+      "idx": 25,
+      "name": "Glockensp",
+      "family": "bell",
+      "mode_type": "inharmonic",
+      "exc_kind": "hard_strike",
+      "code": [
+        0.25526,
+        -0.52168,
+        -0.64328,
+        -2.1523
+      ]
+    },
+    {
+      "idx": 26,
+      "name": "Agogos",
+      "family": "bell",
+      "mode_type": "inharmonic",
+      "exc_kind": "hard_strike",
+      "code": [
+        1.33306,
+        -0.47948,
+        -1.14209,
+        -0.90263
+      ]
+    },
+    {
+      "idx": 27,
+      "name": "Gamelan Gong",
+      "family": "bell",
+      "mode_type": "inharmonic",
+      "exc_kind": "felt_strike",
+      "code": [
+        0.73476,
+        0.54078,
+        1.39858,
+        3.20727
+      ]
+    },
+    {
+      "idx": 28,
+      "name": "Windchimes",
+      "family": "bell",
+      "mode_type": "inharmonic",
+      "exc_kind": "hard_strike",
+      "code": [
+        2.05,
+        -1.36146,
+        0.57994,
+        1.35585
+      ]
+    },
+    {
+      "idx": 29,
+      "name": "Goblin Bell",
+      "family": "bell",
+      "mode_type": "inharmonic",
+      "exc_kind": "hard_strike",
+      "code": [
+        -0.05594,
+        0.38149,
+        1.37468,
+        -2.95272
+      ]
+    },
+    {
+      "idx": 30,
+      "name": "Tabla Ge",
+      "family": "plate",
+      "mode_type": "inharmonic",
+      "exc_kind": "membrane",
+      "code": [
+        0.1701,
+        1.61769,
+        1.46016,
+        -1.02497
+      ]
+    },
+    {
+      "idx": 31,
+      "name": "Conga",
+      "family": "plate",
+      "mode_type": "inharmonic",
+      "exc_kind": "membrane",
+      "code": [
+        0.35758,
+        1.83102,
+        0.72153,
+        0.27602
+      ]
+    },
+    {
+      "idx": 32,
+      "name": "Lo Bongo",
+      "family": "plate",
+      "mode_type": "inharmonic",
+      "exc_kind": "membrane",
+      "code": [
+        1.14181,
+        1.48308,
+        0.95568,
+        0.62192
+      ]
+    },
+    {
+      "idx": 33,
+      "name": "Pop Ride",
+      "family": "plate",
+      "mode_type": "inharmonic",
+      "exc_kind": "plate",
+      "code": [
+        0.74477,
+        -2.05,
+        0.6153,
+        -1.51117
+      ]
+    },
+    {
+      "idx": 34,
+      "name": "Metal Ring",
+      "family": "plate",
+      "mode_type": "inharmonic",
+      "exc_kind": "plate",
+      "code": [
+        1.51692,
+        1.14567,
+        0.642,
+        -1.58882
+      ]
+    },
+    {
+      "idx": 35,
+      "name": "Metal Hit",
+      "family": "plate",
+      "mode_type": "inharmonic",
+      "exc_kind": "plate",
+      "code": [
+        1.79043,
+        0.37222,
+        0.06574,
+        -0.44218
+      ]
+    }
+  ]
+}

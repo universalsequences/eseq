@@ -100,8 +100,12 @@
     (first (filter (lambda (g) (= g.gid (scope-of self))) (groups)))
     nil))
 
+(def scroll-group-of (self)
+  (str "mixer-clip-slots-" self.id))
+
 (def style (self)
   (dict :clips (clips? self) :devices (devices? self)
+        :scroll-group (scroll-group-of self)
         :pop-device (lambda (d) (pop-device self d))))
 
 ;; ── Device tiles ──
@@ -305,6 +309,23 @@
     (when (and g (not (in-scope? g)))
       (mixer/select-group g))))
 
+;; All tracks inside group g (and any nested racks), in order.
+(def group-tracks (g)
+  (append g.tracks
+    (reduce (lambda (acc child) (append acc (group-tracks child))) (list) g.racks)))
+
+(def scope-tracks (self)
+  (let ((g (scoped-group self)))
+    (if g (group-tracks g) nil)))
+
+;; Reveal the current scene's active clips inside mixer panel `self`'s own
+;; scroll group (no-op when its clips are hidden or its buffer is unmounted).
+(def reveal-clips! (self &optional (buffer nil))
+  (when (and self (clips? self))
+    (let ((buf (or buffer (views/instance-buffer self.id))))
+      (when buf
+        (mixer/reveal-scene-clips! buf (scroll-group-of self) (scope-tracks self))))))
+
 (def mixer-buffer? (name)
   (string-starts-with? name "*mixer · "))
 
@@ -313,13 +334,27 @@
     (for-each
       (lambda (entry)
         (when (mixer-buffer? (get entry :buffer))
-          (focus-scope (instance-ref (get entry :instance)))))
+          (let ((inst (instance-ref (get entry :instance))))
+            (when inst
+              (focus-scope inst)
+              (reveal-clips! inst (get entry :buffer))))))
       shown)))
+
+(add-hook mixer/scene-scroll-hook "alez.mixer"
+  (lambda (scene bank)
+    (for-each
+      (lambda (v)
+        (when (mixer-buffer? v.body)
+          (let ((inst (instance-ref v.instance)))
+            (when inst
+              (reveal-clips! inst v.body)))))
+      (views/all-instance-views))))
 
 ;; Show group gid alone (0: every track).
 (def set-scope! (self gid)
   (set-settings! self gid (show-of self) (if (buses? self) 1 0))
-  (focus-scope self))
+  (focus-scope self)
+  (reveal-clips! self))
 
 ;; ── Settings menu ──
 ;; The panel has no toolbar: its settings are a context menu, on a right-click
@@ -331,7 +366,9 @@
         (devices (if (= what "devices") (not (devices? self)) (devices? self))))
     (set-settings! self (scope-of self)
       (if clips (if devices "both" "clips") (if devices "devices" "none"))
-      (if (buses? self) 1 0))))
+      (if (buses? self) 1 0))
+    (when clips
+      (reveal-clips! self))))
 
 (def toggle-buses! (self)
   (set-settings! self (scope-of self) (show-of self) (if (buses? self) 0 1)))

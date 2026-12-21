@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Identified saron metallophone: modal bronze bars, mallet strike and damper. Gamelan melodies; key knobs are mallet.hardness, bar.decay and damper.touch.",
+  "tags": ["synthesis:modal", "pitched"]
+}

@@ -10,11 +10,12 @@
 
 (module alez.spores.session)
 
-(export cards card-roles card-label card-names silent-lufs
-        fold12 parse-key transpose-diff fold-bpm lufs-trim
+(export cards card-roles card-label card-names role-card type-card silent-lufs
+        fold12 parse-key transpose-diff fold-bpm effective-bpm lufs-trim
         role-loudness stem-loudness song-stem
         sections default-section section-at next-section
-        card-options option-for-song
+        segment-downbeats segment-warp-spec
+        card-options option-for-song adapt-option-for-card option-badge
         warp-ladder warp-for-y warp-label warp-ratio
         xfade-gains tape-speed-bpm tape-speed-detune
         quadrant-amounts fx-curves curved-amount
@@ -37,6 +38,16 @@
         (else "Synths")))
 
 (def card-names (list "Rhythm" "Vocals" "Synths"))
+
+(def role-card (role)
+  (cond ((or (= role "drums") (= role "bass")) :rhythm)
+        ((= role "vocals") :vocals)
+        (else :synths)))
+
+(def type-card (t)
+  (cond ((or (= t "Rhythm") (= t "Drums") (= t "Bass")) :rhythm)
+        ((= t "Vocals") :vocals)
+        (else :synths)))
 
 ;; A stem quieter than this (LUFS) counts as silent (spec §1.2).
 (def silent-lufs -40)
@@ -121,6 +132,30 @@
 (def fold-bpm-down (b base)
   (if (> b (* (sqrt 2) base)) (fold-bpm-down (/ b 2) base) b))
 
+;; A song's unrounded native tempo from its analysed beats when available
+;; (allin1's top-level :bpm is often integer-rounded; averaging inlier
+;; beat intervals recovers sub-BPM precision without recursion). Falls back
+;; to doc.bpm or 120.
+(def mean-of (xs)
+  (if (empty? xs) 0 (/ (reduce |a x| (+ a x) 0 xs) (len xs))))
+
+(def effective-bpm (doc)
+  (let ((raw (if doc (get doc :bpm) nil))
+        (has-raw (and (number? raw) (> raw 0)))
+        (beats (num-list (if doc (get doc :beats) (list)))))
+    (if (< (len beats) 5)
+      (if has-raw raw 120)
+      (let ((dts (filter |d| (and (> d 0.2) (< d 2.0))
+                   (map |i| (- (nth beats (+ i 1)) (nth beats i))
+                        (range (- (len beats) 1))))))
+        (if (< (len dts) 4)
+          (if has-raw raw 120)
+          (let ((ref (if has-raw (/ 60 raw) (mean-of dts)))
+                (inliers (filter |d| (<= (abs (- d ref)) (* 0.15 ref)) dts)))
+            (if (>= (len inliers) 4)
+              (/ 60 (mean-of inliers))
+              (if has-raw raw (/ 60 (mean-of dts))))))))))
+
 ;; ── Loudness ──────────────────────────────────────────────────────────────
 
 (def num-or (v d) (if (number? v) v d))
@@ -162,43 +197,147 @@
 
 ;; ── Sections ──────────────────────────────────────────────────────────────
 
-;; The first downbeat in [start, end), or nil.
-(def downbeat-in (downbeats start end)
-  (first (filter |d| (and (>= d start) (< d end)) downbeats)))
+;; Quarter-beat tolerance (max 250 ms) for snapping allin1 segment edges to
+;; their nearest downbeat so tiny boundary jitter never skips or doubles a bar.
+(def bar-snap-tol (doc)
+  (let ((bpm (effective-bpm doc)))
+    (min 0.25 (* 0.25 (/ 60 (max 20 bpm))))))
 
-;; A song's playable sections for a card (spec §1.2; useSporeLoader.ts:74-99,
-;; useSegments.ts:55-72): segments made contiguous, shorter than 4 s or
-;; without a downbeat dropped, then only those louder than -40 LUFS in the
-;; card's stems, subsampled to at most 10. Each is
-;;   (dict :n i :seg segment-index :start s :end e :downbeat d :label l :lufs x)
-;; with times in seconds and :downbeat the first downbeat inside it (where
-;; playback starts, on the bar).
+;; The first downbeat inside [start - tol, end - tol), or nil.
+(def downbeat-in (downbeats start end tol)
+  (first (filter |d| (and (>= d (- start tol)) (< d (- end tol))) downbeats)))
+
+;; Bar-aligned loop end for a segment starting at `down` with raw end `end`:
+;; the last downbeat in (down, end + tol], else the next downbeat after
+;; `down`, else `end`.
+(def loop-end-for (downbeats down end tol)
+  (let ((within (filter |d| (and (> d (+ down 0.01)) (<= d (+ end tol))) downbeats)))
+    (if (not (empty? within))
+      (nth within (- (len within) 1))
+      (let ((after (first (filter |d| (> d (+ down 0.01)) downbeats))))
+        (if after after end)))))
+
+;; A song's playable sections for a card: every contiguous segment (at least
+;; 2 s) that contains a downbeat, keeping all segments so the waveform has no
+;; unclickable dead gaps. Loudness is still kept on each section so
+;; `default-section` opens on the loudest part and `option-for-song` still
+;; applies the silence rule when an entire stem is silent. Each is
+;;   (dict :n i :seg segment-index :start s :end e :downbeat d :loop-end le :label l :lufs x)
+;; with times in seconds, :downbeat the bar start, and :loop-end the
+;; bar-aligned end of the segment.
 (def sections (doc roles)
   (if (= doc nil)
     (list)
     (let ((segs (get doc :segments))
           (downs (num-list (get doc :downbeats)))
+          (tol (bar-snap-tol doc))
           (count (len segs))
           (louds (map |r| (role-loudness doc r) roles))
           (all (filter |s| (not (= s nil))
-                 (map |i| (section-of doc segs downs louds i count) (range count))))
-          (loud (filter |s| (> s.lufs silent-lufs) all))
-          (picked (subsample (if (empty? loud) all loud) 10)))
-      (map |s| (merge s :n (index-in picked s)) picked))))
+                 (map |i| (section-of doc segs downs tol louds i count) (range count)))))
+      (map |i| (merge (nth all i) :n i) (range (len all))))))
 
 (def num-list (xs) (if (list? xs) (filter number? xs) (list)))
 
-(def section-of (doc segs downs louds i count)
+(def section-of (doc segs downs tol louds i count)
   (let ((seg (nth segs i))
         (start (num-or (get seg :start) 0))
         (end (if (< (+ i 1) count) (num-or (get (nth segs (+ i 1)) :start) start) (num-or (get seg :end) start)))
-        (down (downbeat-in downs start end))
+        (down (downbeat-in downs start end tol))
         (lufs (list-max (map |row| (if (< i (len row)) (nth row i) -70) louds) -70)))
-    (if (or (< (- end start) 4) (= down nil))
+    (if (or (< (- end start) 2) (= down nil))
       nil
       (dict :seg i :start start :end end :downbeat down
+            :loop-end (loop-end-for downs down end tol)
             :label (let ((l (get seg :label))) (if (string? l) l ""))
             :lufs lufs))))
+
+;; Downbeats spanning segment `sec` from `sec.downbeat` through `sec.loop-end`.
+(def segment-downbeats (doc sec)
+  (let ((downs (num-list (if doc (get doc :downbeats) (list))))
+        (d0 sec.downbeat)
+        (d1 sec.loop-end)
+        (inside (filter |d| (and (>= d (- d0 0.001)) (<= d (+ d1 0.001))) downs))
+        (with-start (if (or (empty? inside) (> (abs (- (first inside) d0)) 0.005))
+                      (cons d0 inside)
+                      inside))
+        (last-d (nth with-start (- (len with-start) 1))))
+    (if (> d1 (+ last-d 0.005))
+      (append with-start (list d1))
+      with-start)))
+
+;; Native beats in one bar [a, b): counted from analysed `beats` when
+;; consistent with the song's tempo (handling 2-beat turnarounds, 3/4 bars,
+;; and skipped downbeats without stretching them to double/half speed),
+;; otherwise rounded from `(b - a) * native-bpm / 60`.
+(def bar-beats (beats a b native-bpm)
+  (let ((dt (- b a))
+        (expected (if (> native-bpm 0) (* dt (/ native-bpm 60)) 4))
+        (tol (min 0.06 (* 0.25 (if (> native-bpm 0) (/ 60 native-bpm) 0.5))))
+        (in-bar (if (empty? beats)
+                  0
+                  (len (filter |t| (and (>= t (- a tol)) (< t (- b tol))) beats)))))
+    (if (and (> in-bar 0) (<= (abs (- in-bar expected)) (max 0.6 (* 0.35 expected))))
+      in-bar
+      (max 1 (round expected)))))
+
+(def whole-bar? (beat)
+  (and (> beat 0.5) (< (abs (- beat (* 4 (round (/ beat 4))))) 0.01)))
+
+;; Warp markers ((frame beat) ...) and bar-aligned loop bounds for one
+;; segment clip. Beat 0 (1.1.1) sits at `sec.downbeat`, and every downbeat
+;; in the segment pins its exact source frame to its cumulative clip beat
+;; (scaled by `folded-bpm / native-bpm`), eliminating bar-to-bar drift.
+;; When a segment spans >= 1 bar and ends off a 4/4 bar boundary, the loop
+;; end snaps to the last whole-bar marker so looping never wraps half a bar
+;; out of phase while keeping all segment markers on the clip.
+(def segment-warp-spec (doc sec native-bpm folded-bpm &optional (sr-override nil))
+  (let ((sr (if (and (number? sr-override) (> sr-override 0))
+              sr-override
+              (let ((r (if doc (get doc :sample-rate) nil))) (if (number? r) r 44100))))
+        (beats (num-list (if doc (get doc :beats) (list))))
+        (downs (segment-downbeats doc sec))
+        (fold (if (and (number? native-bpm) (> native-bpm 0) (number? folded-bpm) (> folded-bpm 0))
+                (/ folded-bpm native-bpm)
+                1))
+        (start-frame (round (* sec.downbeat sr))))
+    (if (< (len downs) 2)
+      (let ((end-s (max (+ sec.downbeat 0.25) sec.loop-end)))
+        (dict :start start-frame
+              :loop-start start-frame
+              :loop-end (round (* end-s sr))
+              :anchor start-frame
+              :sample-bpm (max 20 (min 400 (if (and (number? folded-bpm) (> folded-bpm 0)) folded-bpm 120)))
+              :markers (list)
+              :beats 4))
+      (let ((acc (reduce |st i|
+                   (let ((a (nth downs i))
+                         (b (nth downs (+ i 1)))
+                         (prev-beat (nth st 0))
+                         (ms (nth st 1))
+                         (step (* (bar-beats beats a b native-bpm) fold))
+                         (next-beat (+ prev-beat step)))
+                     (list next-beat (append ms (list (list (round (* b sr)) next-beat)))))
+                   (list 0 (list (list (round (* (first downs) sr)) 0)))
+                   (range (- (len downs) 1))))
+            (total-beats (nth acc 0))
+            (markers (nth acc 1))
+            (d0 (first downs))
+            (d-last (nth downs (- (len downs) 1)))
+            (whole-bars (filter |m| (whole-bar? (nth m 1)) markers))
+            (loop-m (if (and (> total-beats 4) (not (empty? whole-bars)))
+                      (nth whole-bars (- (len whole-bars) 1))
+                      (nth markers (- (len markers) 1))))
+            (seg-bpm (if (and (> (- d-last d0) 0.01) (> total-beats 0))
+                       (max 20 (min 400 (/ (* 60 total-beats) (- d-last d0))))
+                       (max 20 (min 400 (if (and (number? folded-bpm) (> folded-bpm 0)) folded-bpm 120))))))
+        (dict :start (nth (first markers) 0)
+              :loop-start (nth (first markers) 0)
+              :loop-end (nth loop-m 0)
+              :anchor (nth (first markers) 0)
+              :sample-bpm seg-bpm
+              :markers markers
+              :beats (nth loop-m 1))))))
 
 ;; At most n items of xs, evenly spread, in order.
 (def subsample (xs n)
@@ -212,9 +351,17 @@
 (def default-section (secs)
   (reduce |best s| (if (or (= best nil) (> s.lufs best.lufs)) s best) nil secs))
 
-;; The section playing at `t` seconds into the stem, or nil.
+;; The section playing at `t` seconds into the stem, falling back to the
+;; nearest section if `t` lands in a short lead-in or tail outside the bars.
 (def section-at (secs t)
-  (first (filter |s| (and (>= t s.start) (< t s.end)) secs)))
+  (if (empty? secs)
+    nil
+    (or (first (filter |s| (and (>= t s.downbeat) (< t s.loop-end)) secs))
+        (first (filter |s| (and (>= t s.start) (< t s.end)) secs))
+        (let ((before (filter |s| (<= s.downbeat t) secs)))
+          (if (not (empty? before))
+            (nth before (- (len before) 1))
+            (first secs))))))
 
 ;; The section after `s` (wrapping to the first).
 (def next-section (secs s)
@@ -229,14 +376,15 @@
 ;; nil when the song has no usable stem.
 (def option-for-song (songs i card)
   (let ((song (nth songs i))
+        (hash (get song :hash))
         (doc (get song :analysis))
         (roles (card-roles card))
         (present (filter |r| (not (= (song-stem song r) nil)) roles))
         (loud (list-max (map |r| (stem-loudness doc r) present) -70))
         (quiet (and doc (<= loud silent-lufs))))
     (if (and (not (empty? present)) (not quiet))
-      (dict :song i :roles roles :stems (map |r| (song-stem song r) roles)
-            :type (card-label card) :borrowed false)
+      (dict :song i :song-hash hash :roles roles :stems (map |r| (song-stem song r) roles)
+            :type (card-label card) :source-card card :borrowed false)
       (let ((others (filter |r| (and (not (= (song-stem song r) nil))
                                      (not (str-contains? (str roles) r))
                                      (> (stem-loudness doc r) silent-lufs))
@@ -246,10 +394,38 @@
         (if (= best nil)
           (if (empty? present)
             nil
-            (dict :song i :roles roles :stems (map |r| (song-stem song r) roles)
-                  :type (card-label card) :borrowed false))
-          (dict :song i :roles (list best) :stems (list (song-stem song best))
-                :type (role-label best) :borrowed true))))))
+            (dict :song i :song-hash hash :roles roles :stems (map |r| (song-stem song r) roles)
+                  :type (card-label card) :source-card card :borrowed false))
+          (dict :song i :song-hash hash :roles (list best) :stems (list (song-stem song best))
+                :type (role-label best) :source-card (role-card best) :borrowed true))))))
+
+;; Adapt an option moved into `target-card`: `:rhythm` has two tracks (drums +
+;; bass) and handles both 1-stem and 2-stem options natively; `:vocals` and
+;; `:synths` have one audio track per deck, so a 2-stem Rhythm option maps
+;; honestly to its primary stem (e.g. "Drums") so audio, waveform, and badge
+;; always match.
+(def adapt-option-for-card (o target-card)
+  (if (or (not (map? o)) (= target-card :rhythm) (<= (len (get o :stems)) 1))
+    o
+    (let ((roles (get o :roles))
+          (stems (get o :stems))
+          (idx (first (filter |k| (not (= (nth stems k) nil)) (range (len stems))))))
+      (if (= idx nil)
+        o
+        (let ((r (if (< idx (len roles)) (nth roles idx) "drums"))
+              (h (nth stems idx)))
+          (merge o :roles (list r) :stems (list h)
+                   :type (role-label r) :source-card (role-card r)))))))
+
+;; Stem-type badge label for an option inside `card`: shown whenever the
+;; option's stem type differs from `card`'s native stem type (e.g. Vocals
+;; dragged into Synths, Synths dragged into Vocals, Drums in Synths, or a
+;; silence-borrowed stem).
+(def option-badge (o card)
+  (let ((t (if (map? o) (get o :type) nil)))
+    (if (and (string? t) (> (len t) 0) (not (= t (card-label card))))
+      t
+      nil)))
 
 (def role-label (role)
   (cond ((= role "vocals") "Vocals") ((= role "other") "Synths")
@@ -315,8 +491,14 @@
           ((and (<= x 0) (< y 0)) (list 0 0 a 0))
           (else (list 0 0 0 a)))))
 
-;; The per-quadrant power curves (2, 0.125, 0.5, 0.08).
-(def fx-curves (list 2 0.125 0.5 0.08))
+;; Per-quadrant power curves on `a = |ax|·|ay|` (along the 45° diagonal,
+;; a = u² in radial reach u ∈ [0, 1], so power 0.5 is linear in reach and
+;; power 1 is quadratic):
+;;   Q1 throw:    1.0 (u² — gentle echo volume / intensity build; granular's log curve becomes linear in u)
+;;   Q2 filter:   0.5 (u  — even octave sweep through Filter's log-domain cutoff and smooth Utility fade)
+;;   Q3 halftime: 0.5 (u  — linear halftime wet and EQ8 tilt)
+;;   Q4 gate:     0.5 (u  — linear sweep across every Spore Roll 0.2/0.6/0.85 and Spore Gate 0.7/0.95 stage)
+(def fx-curves (list 1 0.5 0.5 0.5))
 
 (def curved-amount (q a)
   (if (<= a 0) 0 (pow a (nth fx-curves (- q 1)))))

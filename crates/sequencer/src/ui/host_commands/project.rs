@@ -432,6 +432,13 @@ pub(super) fn handle(
             }
             push_project_scratch_to_named_buffer(&mut editor, &app);
             push_project_views_to_ui(&mut editor, &app);
+            // Drop the outgoing project's VM instance records and view buffers
+            // immediately so a follow-up `instance-create` cannot collide with
+            // a stale same-numbered instance before the next reactive tick.
+            sequencer::lisp_host::drop_all_instance_records(editor.runtime_mut());
+            sequencer::lisp_host::sync_instance_records(editor.runtime_mut(), &app.instances);
+            super::instances::sync_instance_views(&mut editor, &app.instances, true);
+            ctx.frame.prev_instance_key.3 = app.instances.generation;
             if let Err(error) =
                 evaluate_project_scratch_on_ui_runtime(&mut editor, &app)
             {
@@ -490,6 +497,7 @@ pub(super) fn handle(
             rt.run_reactive_cycle();
             editor.refresh_runtime_side_effects();
             refresh_visible_track_topology_layouts(&mut editor);
+            super::packages::refresh_package_listings(&mut editor, ctx);
 
             ctx.frame.prev_current_track = 0;
             ctx.frame.prev_playhead = 0;

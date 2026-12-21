@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Port of the Mutable Instruments Rings resonator: modal, sympathetic string, inharmonic string, FM voice and string-synth (Disastrous Peace) models with reverb. Excellent plucked, struck and bowed resonances; structure, brightness, damping and model matter most.",
+  "tags": ["synthesis:modal", "synthesis:waveguide", "pitched"]
+}

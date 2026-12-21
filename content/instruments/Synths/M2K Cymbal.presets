@@ -6,6 +6,7 @@
     {
       "id": "Crash",
       "name": "Crash",
+      "tags": ["character:bright", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "carr": 94.0,
@@ -79,6 +80,7 @@
     {
       "id": "Ride",
       "name": "Ride",
+      "tags": ["character:metallic", "character:clean"],
       "base_note_offset": 0.0,
       "params": {
         "carr": 88.0,
@@ -152,6 +154,7 @@
     {
       "id": "Swell",
       "name": "Swell",
+      "tags": ["role:fx", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "carr": 94.0,
@@ -225,6 +228,7 @@
     {
       "id": "SIZZLE",
       "name": "SIZZLE",
+      "tags": ["character:bright", "character:gritty"],
       "base_note_offset": 0.0,
       "params": {
         "carr": 100.0,
@@ -298,6 +302,7 @@
     {
       "id": "RIDE",
       "name": "RIDE",
+      "tags": ["character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "carr": 88.0,
@@ -371,6 +376,7 @@
     {
       "id": "CRASH",
       "name": "CRASH",
+      "tags": ["character:bright", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "carr": 94.0,

@@ -1,6 +1,8 @@
 {
   "version": 1,
   "run_mode": "instrument",
+  "description": "Acoustic bass drum from modal synthesis: Bessel-tuned resonators on both heads, felt beater, port and muffling, plus a factory kick post chain. Good for acoustic kits; key knobs are tune, release and bend.",
+  "tags": ["synthesis:modal", "unpitched", "role:kick"],
   "current": 2,
   "releases": {
     "1": { "path": "versions/1", "name": "Drums/Modal Kick" },

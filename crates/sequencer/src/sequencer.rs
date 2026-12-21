@@ -17,7 +17,7 @@ pub use clock::{SequencerClock, TrackClockState};
 pub use data::{
     bar_of_step, ceil_to_grid, rack_slot_pool_index, sync_beats, BarTransposeData, BusId,
     ChordData, ChordSnapshot, NoteId, new_note_id, note_id_or_new,
-    CustomInstrumentRunMode, PatternStepGeometry,
+    CustomInstrumentRunMode, PatternStepGeometry, effective_loop_window,
     InstrumentType, KeyboardTrigger, LiveNoteSource, LiveNoteOrigin, LiveInputEvent, MidiFxPosition, MonoTrigger, VoicePriority, ModInputRole, ModInputRoles, ModSteps, ModConnection, ModDestination,
     LiveTriggerStamp, LiveTriggerStampRing, RollCommand, RollHitRecorded, SequenceRollSource,
     StepData, StepParam, SwingResolution, Timebase, TimebasePLockData, TrackOutput, TrackParams,

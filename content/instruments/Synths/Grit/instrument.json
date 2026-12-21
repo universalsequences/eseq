@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Monomachine SID-spirit machine: C64-style oscillators with ring mod, sync, LFSR noise and interlace gritty character. Good for lo-fi leads, stabby arps and harsh bells. Key knobs: oscillator waveform/pulse width, ring/sync, filter.",
+  "tags": ["synthesis:virtual-analog", "synthesis:subtractive", "pitched"]
+}

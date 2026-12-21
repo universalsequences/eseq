@@ -161,6 +161,14 @@ pub struct TileLeaf {
     /// `:auto-focus` is a one-shot per appearance of the widget; this records
     /// the target already honoured so a deliberate focus-clear stays cleared.
     pub consumed_auto_focus: Option<AutoFocusMark>,
+    /// `Some` while an open modal in this tile traps focus; the inner value
+    /// is the widget focused before the modal opened (restored on close,
+    /// `None` = nothing). Per tile, not per editor: a modal in the window
+    /// overlay leaf is routed into for each event while another tile stays
+    /// active, and a shared slot read every routed event as the modal
+    /// opening and every switch back as it closing, resetting focus to the
+    /// modal's first focusable child.
+    pub modal_focus_return: Option<Option<LayoutNode>>,
     pub widget_scroll_top: f32,
     pub widget_viewport_width: f32,
     pub widget_viewport_height: f32,
@@ -501,6 +509,7 @@ impl TileLeaf {
             focused_widget_id: None,
             focused_widget_node: None,
             consumed_auto_focus: None,
+            modal_focus_return: None,
             footer_rows: 0.0,
             header_rows: 0.0,
             widget_scroll_top: 0.0,

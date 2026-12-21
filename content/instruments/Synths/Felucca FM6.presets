@@ -6,6 +6,7 @@
     {
       "id": "Init Voice",
       "name": "Init Voice",
+      "tags": ["role:keys", "character:clean"],
       "base_note_offset": 0.0,
       "params": {
         "op1_rate1": 99.0,
@@ -163,6 +164,7 @@
     {
       "id": "Tine EP",
       "name": "Tine EP",
+      "tags": ["role:keys", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "op1_rate1": 96.0,
@@ -320,6 +322,7 @@
     {
       "id": "Bell",
       "name": "Bell",
+      "tags": ["role:mallet", "character:metallic", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "op1_rate1": 99.0,
@@ -477,6 +480,7 @@
     {
       "id": "FM Bass",
       "name": "FM Bass",
+      "tags": ["role:bass", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "op1_rate1": 99.0,
@@ -634,6 +638,7 @@
     {
       "id": "Brass",
       "name": "Brass",
+      "tags": ["role:brass", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "op1_rate1": 65.0,
@@ -791,6 +796,7 @@
     {
       "id": "Pad",
       "name": "Pad",
+      "tags": ["role:pad", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "op1_rate1": 40.0,
@@ -948,6 +954,7 @@
     {
       "id": "Marimba",
       "name": "Marimba",
+      "tags": ["role:mallet", "character:wooden"],
       "base_note_offset": 0.0,
       "params": {
         "op1_rate1": 99.0,
@@ -1105,6 +1112,7 @@
     {
       "id": "Organ",
       "name": "Organ",
+      "tags": ["role:keys"],
       "base_note_offset": 0.0,
       "params": {
         "op1_rate1": 99.0,
@@ -1262,6 +1270,7 @@
     {
       "id": "Pluck",
       "name": "Pluck",
+      "tags": ["role:pluck", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "op1_rate1": 99.0,

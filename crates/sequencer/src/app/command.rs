@@ -515,6 +515,14 @@ pub enum AppCommand {
         track: usize,
         n: usize,
     },
+    /// The pattern's loop `[start, end)` (clip-edit-target spec §5.2): end
+    /// is `num_steps`, start the steps before it that keep their content
+    /// and do not play. One edit, so moving the loop keeps its length.
+    SetTrackLoopWindow {
+        track: usize,
+        start: usize,
+        end: usize,
+    },
     AdjustTrackNumSteps {
         track: usize,
         delta: isize,
@@ -1138,6 +1146,7 @@ pub fn history_policy(cmd: &AppCommand) -> super::history::HistoryPolicy {
         AppCommand::DuplicateTrackPattern { .. }
         | AppCommand::HalveTrackPattern { .. }
         | AppCommand::SetTrackNumSteps { .. }
+        | AppCommand::SetTrackLoopWindow { .. }
         | AppCommand::AdjustTrackNumSteps { .. } => HistoryPolicy::Record,
 
         AppCommand::ToggleTrackGate { .. }
@@ -3627,6 +3636,18 @@ pub(crate) fn execute_command(app: &mut App, cmd: AppCommand) {
 
         AppCommand::SetTrackNumSteps { track, n } => {
             app.state.pattern.track_params[track].set_num_steps(n);
+        }
+
+        AppCommand::SetTrackLoopWindow { track, start, end } => {
+            // The loop is separate from the length; one reaching past it
+            // lengthens the pattern to hold it.
+            let end = end.clamp(1, crate::sequencer::MAX_STEPS);
+            let params = &app.state.pattern.track_params[track];
+            if params.get_num_steps() < end {
+                params.set_num_steps(end);
+            }
+            params.set_loop_start(start.min(end - 1));
+            params.set_loop_end(end);
         }
 
         AppCommand::AdjustTrackNumSteps { track, delta } => {

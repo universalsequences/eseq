@@ -463,7 +463,7 @@ pub enum EditorExit {
 }
 
 type LispBindings = HashMap<String, String>;
-type VisibleBindingLayoutSignature = Vec<(TileId, u64, usize)>;
+type VisibleBindingLayoutSignature = Vec<(TileId, u64, u64, usize)>;
 
 struct SavePrompt {
     input: String,
@@ -787,9 +787,6 @@ pub struct Editor {
     mark: Option<Mark>,
     jump_stack: Vec<Mark>,
     active_text_drag_anchor: Option<Mark>,
-    /// `Some` while an open modal traps focus; the inner value is the widget
-    /// focused before the modal opened (restored on close, `None` = nothing).
-    modal_focus_return: Option<Option<LayoutNode>>,
     kill_ring: Vec<String>,
     minibuffer_input: Option<MinibufferMode>,
     mode_registry: HashMap<String, MajorMode>,
@@ -851,10 +848,11 @@ pub struct Editor {
     visible_binding_sync_deferred: bool,
     visible_binding_sync_pending: bool,
     /// Per-tile extracted widget-binding entries, keyed by the layout Arc
-    /// pointer + layout revision that produced them. Rebuilding the binding
-    /// table only rescans tiles whose layout actually changed.
+    /// pointer + layout revision + widget tree revision that produced them.
+    /// Rebuilding the binding table only rescans tiles whose layout actually
+    /// changed.
     visible_binding_tile_entries:
-        HashMap<TileId, (usize, u64, Arc<Vec<(crate::vm::ReactiveBindingKey, u64)>>)>,
+        HashMap<TileId, (usize, u64, u64, Arc<Vec<(crate::vm::ReactiveBindingKey, u64)>>)>,
     widget_cursor: WidgetCursor,
     suppress_mouse_until_left_up: bool,
     active_tab_mouse_capture: Option<TileId>,
@@ -1058,7 +1056,6 @@ impl Editor {
             mark: None,
             jump_stack: vec![],
             active_text_drag_anchor: None,
-            modal_focus_return: None,
             kill_ring: vec![],
             minibuffer_input: None,
             mode_registry: HashMap::new(),
@@ -3484,8 +3481,7 @@ impl Editor {
         let mut branch_changes = false;
         let hit = self.tile_root.find_leaf(tile_id).and_then(|leaf| {
             let layout = leaf.cached_layout.as_deref()?;
-            let modal = widget_focus::find_node_by_id(layout, entry.widget_id)
-                .or_else(|| widget_focus::find_open_modal_node(layout).cloned())?;
+            let modal = widget_focus::resolve_modal_node(layout, entry.widget_id)?;
             let layout_col = local_col + leaf.widget_scroll_left;
             let layout_row = local_row + leaf.widget_scroll_top;
             let hit = crate::ui::layout::hit_test_layout(&modal, layout_row, layout_col)?;
@@ -6735,12 +6731,19 @@ impl Editor {
             .filter_map(|id| {
                 let leaf = self.tile_root.find_leaf(id)?;
                 let layout = leaf.cached_layout.clone()?;
-                Some((id, leaf.layout_revision, layout))
+                Some((
+                    id,
+                    leaf.layout_revision,
+                    leaf.cached_layout_widget_tree_revision,
+                    layout,
+                ))
             })
             .collect::<Vec<_>>();
         let signature = visible_layouts
             .iter()
-            .map(|(id, revision, layout)| (*id, *revision, Arc::as_ptr(layout) as usize))
+            .map(|(id, revision, tree_rev, layout)| {
+                (*id, *revision, *tree_rev, Arc::as_ptr(layout) as usize)
+            })
             .collect::<Vec<_>>();
         let registry_revision = self.runtime.widget_bindings_revision();
         if self
@@ -6760,20 +6763,23 @@ impl Editor {
         let can_apply_delta = self.visible_binding_layout_signature.is_some()
             && self.visible_binding_registry_revision == registry_revision;
         // Rescan only tiles whose layout changed; unchanged tiles reuse their
-        // cached entry list (keyed like `signature`: layout Arc + revision).
+        // cached entry list (keyed like `signature`: layout Arc + revision +
+        // widget tree revision).
         let mut entry_lists = Vec::with_capacity(visible_layouts.len());
         let mut removed_entries = Vec::<Arc<Vec<(crate::vm::ReactiveBindingKey, u64)>>>::new();
         let mut added_entries = Vec::<Arc<Vec<(crate::vm::ReactiveBindingKey, u64)>>>::new();
-        for (tile_id, revision, layout) in &visible_layouts {
+        for (tile_id, revision, tree_rev, layout) in &visible_layouts {
             let layout_ptr = Arc::as_ptr(layout) as usize;
             let entries = match self.visible_binding_tile_entries.get(tile_id) {
-                Some((cached_ptr, cached_revision, cached_entries))
-                    if *cached_ptr == layout_ptr && *cached_revision == *revision =>
+                Some((cached_ptr, cached_revision, cached_tree_rev, cached_entries))
+                    if *cached_ptr == layout_ptr
+                        && *cached_revision == *revision
+                        && *cached_tree_rev == *tree_rev =>
                 {
                     cached_entries.clone()
                 }
                 previous => {
-                    if let Some((_, _, previous_entries)) = previous {
+                    if let Some((_, _, _, previous_entries)) = previous {
                         removed_entries.push(previous_entries.clone());
                     }
                     let mut out = Vec::new();
@@ -6783,17 +6789,19 @@ impl Editor {
                     );
                     let entries = Arc::new(out);
                     added_entries.push(entries.clone());
-                    self.visible_binding_tile_entries
-                        .insert(*tile_id, (layout_ptr, *revision, entries.clone()));
+                    self.visible_binding_tile_entries.insert(
+                        *tile_id,
+                        (layout_ptr, *revision, *tree_rev, entries.clone()),
+                    );
                     entries
                 }
             };
             entry_lists.push(entries);
         }
         self.visible_binding_tile_entries.retain(|tile_id, entry| {
-            let still_visible = visible_layouts.iter().any(|(id, _, _)| id == tile_id);
+            let still_visible = visible_layouts.iter().any(|(id, _, _, _)| id == tile_id);
             if !still_visible {
-                removed_entries.push(entry.2.clone());
+                removed_entries.push(entry.3.clone());
             }
             still_visible
         });
@@ -10399,6 +10407,7 @@ impl Editor {
                 Some((layout, current_tree, current_viewport))
             });
             let mut mode = "none";
+            let mut geometry_changed = true;
             let mut reconciled: Option<(std::sync::Arc<crate::layout::LayoutNode>, Vec<u64>)> =
                 None;
             if let Some((layout, current_tree, current_viewport)) = existing_layout {
@@ -10427,10 +10436,15 @@ impl Editor {
                         content_scroll,
                         &mut dirty_widget_ids,
                     ) {
-                        Ok((layout, rebuilds)) => {
+                        Ok((new_layout, rebuilds)) => {
                             mode = if rebuilds == 0 { "reuse" } else { "reconcile" };
+                            geometry_changed = rebuilds > 0
+                                && !crate::layout::same_normal_flow_layout_geometry(
+                                    &layout,
+                                    &new_layout,
+                                );
                             reconciled =
-                                Some((std::sync::Arc::new(layout), dirty_widget_ids));
+                                Some((std::sync::Arc::new(new_layout), dirty_widget_ids));
                         }
                         Err(reason) => {
                             if trace_ui_invalidation_enabled() {
@@ -10477,7 +10491,9 @@ impl Editor {
                 leaf.widget_viewport_height = rows;
                 leaf.layout_frame_viewport = frame_viewport;
                 leaf.dirty_widget_ids = dirty_widget_ids;
-                leaf.layout_revision = leaf.layout_revision.wrapping_add(1);
+                if geometry_changed {
+                    leaf.layout_revision = leaf.layout_revision.wrapping_add(1);
+                }
                 widget_focus::remap_leaf_focus_to_layout(leaf);
                 leaf.cached_inactive_frame = None;
             }
@@ -10584,6 +10600,8 @@ impl Editor {
             // preserves the targeted-relayout and full-relayout fallbacks (and
             // their diagnostics) unchanged.
             let mut batched_applied = false;
+            let mut in_place_viewport_preserved = false;
+            let mut geometry_changed = false;
             if let (Some(existing), Some(paths_by_root)) = (layout.as_mut(), subtree_paths.as_ref())
             {
                 let batched_paths: Option<Vec<&[usize]>> = subtree_roots
@@ -10600,6 +10618,24 @@ impl Editor {
                     .is_ok()
                     {
                         batched_applied = true;
+                        in_place_viewport_preserved = true;
+                        geometry_changed = false;
+                    } else if let Ok(geom_changed) = self
+                        .runtime
+                        .relayout_fixed_rect_subtree_paths_in_place_for_tree_with_viewport(
+                            existing,
+                            tree,
+                            &batched_paths,
+                            Some((cols, rows)),
+                            frame_viewport,
+                            content_scroll,
+                            &mut dirty_widget_ids,
+                        )
+                    {
+                        reuse_mode = "targeted-relayout";
+                        batched_applied = true;
+                        in_place_viewport_preserved = true;
+                        geometry_changed = geom_changed;
                     } else if batched_paths.len() > 1 {
                         dirty_widget_ids.clear();
                         if let Ok(updated) =
@@ -10613,6 +10649,10 @@ impl Editor {
                                 &mut dirty_widget_ids,
                             )
                         {
+                            geometry_changed = !crate::layout::same_normal_flow_layout_geometry(
+                                existing.as_ref(),
+                                &updated,
+                            );
                             *existing = std::sync::Arc::new(updated);
                             reuse_mode = "targeted-relayout";
                             batched_applied = true;
@@ -10651,8 +10691,9 @@ impl Editor {
                 );
                 if let Err(reuse_reason) = reuse_result {
                     reuse_mode = "targeted-relayout";
+                    let existing_ref = layout.as_ref().expect("layout checked above");
                     let relayout_result = self.runtime.relayout_subtree_for_tree_with_viewport(
-                        layout.as_ref().expect("layout checked above").as_ref(),
+                        existing_ref.as_ref(),
                         tree,
                         child_path,
                         Some((cols, rows)),
@@ -10662,6 +10703,12 @@ impl Editor {
                     );
                     match relayout_result {
                         Ok(updated) => {
+                            if !crate::layout::same_normal_flow_layout_geometry(
+                                existing_ref.as_ref(),
+                                &updated,
+                            ) {
+                                geometry_changed = true;
+                            }
                             layout = Some(std::sync::Arc::new(updated));
                         }
                         Err(relayout_reason) => {
@@ -10678,6 +10725,7 @@ impl Editor {
                 (layout, dirty_widget_ids)
             } else {
                 reuse_mode = "full";
+                geometry_changed = true;
                 let layout = self
                     .runtime
                     .layout_snapshot_for_tree_with_geometry_and_offset(
@@ -10705,11 +10753,15 @@ impl Editor {
                 } else {
                     0
                 };
-                leaf.widget_viewport_width = cols;
-                leaf.widget_viewport_height = rows;
-                leaf.layout_frame_viewport = frame_viewport;
+                if !in_place_viewport_preserved {
+                    leaf.widget_viewport_width = cols;
+                    leaf.widget_viewport_height = rows;
+                    leaf.layout_frame_viewport = frame_viewport;
+                }
                 leaf.dirty_widget_ids = dirty_widget_ids;
-                leaf.layout_revision = leaf.layout_revision.wrapping_add(1);
+                if geometry_changed {
+                    leaf.layout_revision = leaf.layout_revision.wrapping_add(1);
+                }
                 widget_focus::remap_leaf_focus_to_layout(leaf);
                 leaf.cached_inactive_frame = None;
             }

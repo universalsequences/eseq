@@ -202,10 +202,12 @@ fn the_clip_view_keeps_its_waveform_while_the_clip_plays() {
             rendered += block;
         }
     }
-    let playing = h.eval(&format!("(get (eseq.audio-clip/session-clip (eseq.kinds/track {t})) :playing)"));
+    let playing = h.eval(&format!("(let ((x (eseq.kinds/track {t}))) x.clip-playing)"));
+    let shown_pos = h.eval(&format!("(let ((x (eseq.kinds/track {t}))) x.shown-session-position)"));
     let keys: Vec<_> = h.clip_view_widgets().iter().filter_map(|w| w.get("key").cloned()).collect();
-    eprintln!("CLIPVIEW playing {playing:?} position {:?} keys {keys:?}", h.eval(&format!("(let ((x (eseq.kinds/track {t}))) x.session-position)")));
+    eprintln!("CLIPVIEW playing {playing:?} shown_pos {shown_pos:?} position {:?} keys {keys:?}", h.eval(&format!("(let ((x (eseq.kinds/track {t}))) x.session-position)")));
     assert_eq!(playing, Value::Bool(true), "the clip plays");
+    assert!(matches!(shown_pos, Value::Number(n) if n >= 0.0), "shown-session-position tracks the playing shown clip: {shown_pos:?}");
     assert!(h.clip_view_has("audio-clip-waveform"), "playing: the waveform still draws");
 
     // Beats' grain, fill and decay are the clip's: set, read back, shown.
@@ -1927,21 +1929,51 @@ fn clip_stop_row_shows_mini_arrangement_timeline_or_session_pie() {
         .find(|t| t.frame.buffer_name == "*mixer*")
         .expect("*mixer* tile");
     let layout = mixer_tile.frame.widget_layout.as_deref().expect("mixer layout");
-    fn find_rect(node: &eseqlisp::layout::LayoutNode, key: &str) -> Option<eseqlisp::layout::Rect> {
+    fn find_node<'a>(
+        node: &'a eseqlisp::layout::LayoutNode,
+        key: &str,
+    ) -> Option<&'a eseqlisp::layout::LayoutNode> {
         if node.props.get("key") == Some(&Value::String(key.to_string())) {
-            return Some(node.rect);
+            return Some(node);
         }
-        node.children.iter().find_map(|c| find_rect(c, key))
+        node.children.iter().find_map(|c| find_node(c, key))
     }
-    let mini_tl = find_rect(layout, "mixer-clip-arrangement-0")
-        .expect("unlatched track with arrangement clip must show mini arrangement timeline");
+    let status_vp = eseqlisp::widget_render::WidgetViewport {
+        cell_w: 8.0,
+        cell_h: 16.0,
+        vp_w: 1440.0,
+        vp_h: 800.0,
+        time_seconds: 0.0,
+        focused_widget_id: None,
+        focused_branch: false,
+        scroll_top: 0.0,
+        overlay_viewport_bottom: 800.0,
+        scroll_left: 0.0,
+        inherited_hover: false,
+    };
+    use eseqlisp::widget_render::WidgetDefinition;
+    let status_stopped = find_node(layout, "mixer-clip-status-0")
+        .expect("track must render mixer-clip-status-0");
     assert!(
-        mini_tl.width > 0.0 && mini_tl.height > 0.0,
-        "mini arrangement timeline must have finite nonzero rect: {mini_tl:?}"
+        status_stopped.rect.width > 0.0 && status_stopped.rect.height > 0.0,
+        "clip status must have finite nonzero rect: {:?}",
+        status_stopped.rect
+    );
+    let stopped_prims = eseqlisp::widget_render::clip_status::CLIP_STATUS_WIDGET
+        .build_primitives("clip-status", status_stopped, status_vp);
+    assert!(
+        stopped_prims.iter().any(|p| matches!(p, eseqlisp::widget_render::GpuPrimitive::Rect(_))),
+        "unlatched track with arrangement clip must draw mini arrangement timeline while stopped"
+    );
+    assert!(
+        !stopped_prims.iter().any(|p| matches!(p, eseqlisp::widget_render::GpuPrimitive::ForegroundMesh(_))),
+        "stopped track must not draw session pie progress"
     );
 
     // When playing a session clip (transport playing without song authority),
-    // session-progress populates and the pie progress replaces the mini timeline.
+    // session-progress populates and the pie progress replaces the mini timeline
+    // purely via bound props with ZERO mixer relayout.
+    let layout_rev_before = mixer_tile.frame.widget_layout_cache_key;
     h.app
         .state
         .transport
@@ -1961,14 +1993,436 @@ fn clip_stop_row_shows_mini_arrangement_timeline_or_session_pie() {
         .iter()
         .find(|t| t.frame.buffer_name == "*mixer*")
         .expect("*mixer* tile while playing");
+    assert_eq!(
+        mixer_playing.frame.widget_layout_cache_key, layout_rev_before,
+        "starting playback must not bump *mixer* layout revision"
+    );
     let layout_playing = mixer_playing
         .frame
         .widget_layout
         .as_deref()
         .expect("mixer layout while playing");
+    let status_playing = find_node(layout_playing, "mixer-clip-status-0")
+        .expect("track must keep mixer-clip-status-0 while playing");
+    let playing_prims = eseqlisp::widget_render::clip_status::CLIP_STATUS_WIDGET
+        .build_primitives("clip-status", status_playing, status_vp);
     assert!(
-        find_rect(layout_playing, "mixer-clip-arrangement-0").is_none(),
-        "playing a session clip must replace the mini arrangement timeline with session pie progress"
+        playing_prims.iter().any(|p| matches!(p, eseqlisp::widget_render::GpuPrimitive::ForegroundMesh(_))),
+        "playing a session clip must draw the session pie progress"
+    );
+    assert!(
+        !playing_prims.iter().any(|p| matches!(p, eseqlisp::widget_render::GpuPrimitive::Rect(_))),
+        "playing a session clip must replace the mini arrangement timeline"
+    );
+}
+
+#[test]
+fn mixer_play_stop_loop_wrap_and_context_menus_trigger_zero_relayouts() {
+    let mut h = distro();
+    while h.app.tracks.len() < 14 {
+        h.app.graph_controller().add_empty_track().expect("add");
+    }
+    let num_tracks = h.app.tracks.len();
+    for ti in 0..num_tracks {
+        let base_pid = h
+            .app
+            .state
+            .track_pattern_cells(ti)
+            .first()
+            .expect("base pattern")
+            .pattern_id;
+        for _ in 0..9 {
+            h.app
+                .state
+                .duplicate_track_pattern_to_next_slot(
+                    ti,
+                    base_pid,
+                    num_tracks,
+                    &h.app.graph.track_buffer_ids,
+                    &h.app.graph.track_sample_rates,
+                    &h.app.tracks,
+                    &h.app.graph.track_instrument_types,
+                )
+                .expect("duplicate pattern");
+        }
+    }
+    // Enable both clips AND devices in the mixer (the heavy DOM configuration).
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.eval("(set! eseq.seq-core-state/mixer-project-show-clips true)");
+    h.eval("(set! eseq.seq-core-state/mixer-project-show-devices true)");
+    h.eval("(set! eseq.seq-core-state/mixer-panel-visible true)");
+    h.eval("(set! eseq.seq-core-state/sequencer-panel-visible false)");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+
+    let frame0 = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+    let mixer0 = frame0
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .expect("*mixer* tile");
+    let mixer_layout0 = mixer0.frame.widget_layout.as_deref().expect("mixer layout");
+    let mut retained = eseqlisp::widget_render::retained_scene::RetainedScene::default();
+    let vp = eseqlisp::widget_render::WidgetViewport {
+        cell_w: 8.0,
+        cell_h: 16.0,
+        vp_w: 1600.0,
+        vp_h: 960.0,
+        time_seconds: 0.0,
+        focused_widget_id: None,
+        focused_branch: false,
+        scroll_top: 0.0,
+        overlay_viewport_bottom: 960.0,
+        scroll_left: 0.0,
+        inherited_hover: false,
+    };
+    let visible = eseqlisp::layout::Rect {
+        col: 0.0,
+        row: 0.0,
+        width: 200.0,
+        height: 60.0,
+    };
+    let _cold = retained.prepare(
+        mixer_layout0,
+        mixer0.frame.widget_layout_cache_key,
+        mixer0.frame.widget_content_cache_key,
+        &mixer0.frame.dirty_widget_ids,
+        vp,
+        visible,
+    );
+    let base_layout_rev = mixer0.frame.widget_layout_cache_key;
+
+    // 1. Stopped -> Playing transition: zero relayouts, zero subtree reruns, zero RetainedScene reindex.
+    let before_play = h.editor.runtime().ui_work_counters();
+    h.app
+        .state
+        .transport
+        .playing
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let frame_play = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+    let after_play = h.editor.runtime().ui_work_counters();
+    let mixer_play = frame_play
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .expect("*mixer* tile on play");
+    let prep_play = retained.prepare(
+        mixer_play.frame.widget_layout.as_deref().expect("mixer layout"),
+        mixer_play.frame.widget_layout_cache_key,
+        mixer_play.frame.widget_content_cache_key,
+        &mixer_play.frame.dirty_widget_ids,
+        vp,
+        visible,
+    );
+    assert_eq!(after_play.full_buffer_reruns - before_play.full_buffer_reruns, 0, "play must not rerun any full buffer");
+    assert_eq!(after_play.subtree_reruns - before_play.subtree_reruns, 0, "play must not rerun any subtree");
+    assert_eq!(after_play.relayout_full - before_play.relayout_full, 0, "play must not full-relayout");
+    assert_eq!(mixer_play.frame.widget_layout_cache_key, base_layout_rev, "play must not bump *mixer* layout revision");
+    assert_eq!(prep_play.reindexed_nodes, 0, "play must not reindex *mixer* RetainedScene");
+
+    // 2. Steady-state loop pass wraps (pass 0 -> pass 1 -> pass 10): zero relayouts, zero subtree reruns.
+    let before_wrap = h.editor.runtime().ui_work_counters();
+    for beat in [4.5_f64, 40.5_f64] {
+        h.app.state.audio_player_slots().clock.publish(0, beat, 0.0, true);
+        h.sync();
+        h.show_all();
+        h.editor.refresh_runtime_side_effects();
+        let frame_wrap = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+        let mixer_wrap = frame_wrap
+            .tiles
+            .iter()
+            .find(|t| t.frame.buffer_name == "*mixer*")
+            .expect("*mixer* tile on wrap");
+        let prep_wrap = retained.prepare(
+            mixer_wrap.frame.widget_layout.as_deref().expect("mixer layout"),
+            mixer_wrap.frame.widget_layout_cache_key,
+            mixer_wrap.frame.widget_content_cache_key,
+            &mixer_wrap.frame.dirty_widget_ids,
+            vp,
+            visible,
+        );
+        assert_eq!(mixer_wrap.frame.widget_layout_cache_key, base_layout_rev, "loop wrap must not bump layout revision");
+        assert_eq!(prep_wrap.reindexed_nodes, 0, "loop wrap must not reindex *mixer* RetainedScene");
+    }
+    let after_wrap = h.editor.runtime().ui_work_counters();
+    assert_eq!(after_wrap.full_buffer_reruns - before_wrap.full_buffer_reruns, 0, "loop wrap must not rerun any full buffer");
+    assert_eq!(after_wrap.subtree_reruns - before_wrap.subtree_reruns, 0, "loop wrap must not rerun any subtree");
+
+    // 3. Playing -> Stopped transition: zero relayouts, zero subtree reruns, zero RetainedScene reindex.
+    let before_stop = h.editor.runtime().ui_work_counters();
+    h.app
+        .state
+        .transport
+        .playing
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let frame_stop = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+    let after_stop = h.editor.runtime().ui_work_counters();
+    let mixer_stop = frame_stop
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .expect("*mixer* tile on stop");
+    let prep_stop = retained.prepare(
+        mixer_stop.frame.widget_layout.as_deref().expect("mixer layout"),
+        mixer_stop.frame.widget_layout_cache_key,
+        mixer_stop.frame.widget_content_cache_key,
+        &mixer_stop.frame.dirty_widget_ids,
+        vp,
+        visible,
+    );
+    assert_eq!(after_stop.full_buffer_reruns - before_stop.full_buffer_reruns, 0, "stop must not rerun any full buffer");
+    assert_eq!(after_stop.subtree_reruns - before_stop.subtree_reruns, 0, "stop must not rerun any subtree");
+    assert_eq!(mixer_stop.frame.widget_layout_cache_key, base_layout_rev, "stop must not bump *mixer* layout revision");
+    assert_eq!(prep_stop.reindexed_nodes, 0, "stop must not reindex *mixer* RetainedScene");
+
+    // 4. Right-clicking a track strip (opens `track-context-menu` with Clips/Devices checkmarks):
+    // must NOT re-evaluate `mixer-body`, must NOT bump layout revision, and must NOT reindex RetainedScene.
+    let before_strip_menu = h.editor.runtime().ui_work_counters();
+    h.eval("(eseq.mixer/open-strip-menu (dict :at (dict :col 10 :row 10)) (eseq.kinds/track 0) nil)");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let frame_menu = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+    let after_strip_menu = h.editor.runtime().ui_work_counters();
+    let mixer_menu = frame_menu
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .expect("*mixer* tile with strip menu");
+    let prep_menu = retained.prepare(
+        mixer_menu.frame.widget_layout.as_deref().expect("mixer layout"),
+        mixer_menu.frame.widget_layout_cache_key,
+        mixer_menu.frame.widget_content_cache_key,
+        &mixer_menu.frame.dirty_widget_ids,
+        vp,
+        visible,
+    );
+    assert_eq!(after_strip_menu.full_buffer_reruns - before_strip_menu.full_buffer_reruns, 0, "strip right-click must not rerun mixer-body");
+    assert_eq!(mixer_menu.frame.widget_layout_cache_key, base_layout_rev, "strip right-click must not bump *mixer* layout revision");
+    assert_eq!(prep_menu.reindexed_nodes, 0, "strip right-click must not reindex *mixer* RetainedScene");
+    assert!(!prep_menu.overlay.is_empty(), "strip right-click must paint the context menu overlay");
+    h.eval("(set! eseq.mixer/strip-menu.open false)");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let frame_close = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+    let mixer_close = frame_close.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").unwrap();
+    let _ = retained.prepare(
+        mixer_close.frame.widget_layout.as_deref().unwrap(),
+        mixer_close.frame.widget_layout_cache_key,
+        mixer_close.frame.widget_content_cache_key,
+        &mixer_close.frame.dirty_widget_ids,
+        vp,
+        visible,
+    );
+
+    // 5. Right-clicking mixer ground (opens `mixer-settings-menu` with Clips/Devices checkmarks):
+    let before_settings_menu = h.editor.runtime().ui_work_counters();
+    h.eval("(eseq.view-kit/open-menu! eseq.mixer/mixer-settings-menu (dict :at (dict :col 12 :row 12)))");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let frame_settings = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+    let after_settings_menu = h.editor.runtime().ui_work_counters();
+    let mixer_settings = frame_settings
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == "*mixer*")
+        .expect("*mixer* tile with settings menu");
+    let prep_settings = retained.prepare(
+        mixer_settings.frame.widget_layout.as_deref().expect("mixer layout"),
+        mixer_settings.frame.widget_layout_cache_key,
+        mixer_settings.frame.widget_content_cache_key,
+        &mixer_settings.frame.dirty_widget_ids,
+        vp,
+        visible,
+    );
+    assert_eq!(after_settings_menu.full_buffer_reruns - before_settings_menu.full_buffer_reruns, 0, "mixer settings right-click must not rerun mixer-body");
+    assert_eq!(mixer_settings.frame.widget_layout_cache_key, base_layout_rev, "mixer settings right-click must not bump *mixer* layout revision");
+    assert_eq!(prep_settings.reindexed_nodes, 0, "mixer settings right-click must not reindex *mixer* RetainedScene");
+    assert!(!prep_settings.overlay.is_empty(), "mixer settings right-click must paint the context menu overlay");
+}
+
+#[test]
+fn clip_stop_row_shows_active_pattern_and_rack_clip_numbers_without_relayout() {
+    let mut h = distro();
+    let (gid, _) = h.app.create_drum_rack_recorded(Some("Kit".into())).expect("add drum rack");
+    let pad_track = h.app.graph_controller().add_blank_sampler_track().expect("pad track");
+    h.app
+        .assign_rack_pad_track_recorded(gid, sequencer::sequencer::DRUM_RACK_FIRST_PAD_NOTE, pad_track)
+        .expect("assign rack pad");
+    h.app
+        .convert_rack_to_clips_recorded(gid)
+        .expect("convert rack to clips");
+    h.share_buses_and_groups();
+    h.drain();
+    h.sync();
+    // Clone 2 more scenes so Bank A has 3 scenes (clips 1..3 on the drum rack),
+    // give track 0 distinct patterns (1, 2, 3) on scenes 0..2, and switch back to scene 0.
+    for _ in 0..2 {
+        h.command("clone-pattern", Value::Nil);
+    }
+    let base_pid = h
+        .app
+        .state
+        .track_pattern_cells(0)
+        .first()
+        .expect("base pattern")
+        .pattern_id;
+    let num_tracks = h.app.tracks.len();
+    let mut scene_pids = vec![base_pid];
+    for _ in 0..2 {
+        let pid = h
+            .app
+            .state
+            .duplicate_track_pattern_to_next_slot(
+                0,
+                base_pid,
+                num_tracks,
+                &h.app.graph.track_buffer_ids,
+                &h.app.graph.track_sample_rates,
+                &h.app.tracks,
+                &h.app.graph.track_instrument_types,
+            )
+            .expect("duplicate pattern");
+        scene_pids.push(pid);
+    }
+    h.app.state.with_scenes_mut(|scenes| {
+        scenes.set_cell(1, 0, scene_pids[1]);
+        scenes.set_cell(2, 0, scene_pids[2]);
+    });
+    let expected_scene2_pid = scene_pids[2].0.to_string();
+    h.share_buses_and_groups();
+    h.eval("(host-command \"switch-pattern\" (dict :idx 0 :quantize \"off\"))");
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.eval("(set! eseq.seq-core-state/mixer-project-show-clips true)");
+    h.eval("(set! eseq.seq-core-state/mixer-project-show-devices true)");
+    h.eval("(set! eseq.seq-core-state/mixer-panel-visible true)");
+    h.eval("(set! eseq.seq-core-state/sequencer-panel-visible false)");
+    h.eval("(set! eseq.seq-core-state/lower-panel-visible false)");
+    h.eval("(eseq.seq-layout/refresh-current-layout)");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+
+    fn find_node<'a>(
+        node: &'a eseqlisp::layout::LayoutNode,
+        key: &str,
+    ) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        if node.props.get("key") == Some(&Value::String(key.to_string())) {
+            return Some(node);
+        }
+        node.children.iter().find_map(|c| find_node(c, key))
+    }
+    let vp = eseqlisp::widget_render::WidgetViewport {
+        cell_w: 8.0,
+        cell_h: 16.0,
+        vp_w: 1600.0,
+        vp_h: 960.0,
+        time_seconds: 0.0,
+        focused_widget_id: None,
+        focused_branch: false,
+        scroll_top: 0.0,
+        overlay_viewport_bottom: 960.0,
+        scroll_left: 0.0,
+        inherited_hover: false,
+    };
+    use eseqlisp::widget_render::WidgetDefinition;
+    let status_texts = |layout: &eseqlisp::layout::LayoutNode, key: &str| -> Vec<String> {
+        let node = find_node(layout, key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            node.rect.width > 0.0 && node.rect.height > 0.0,
+            "{key} must have finite nonzero rect: {:?}",
+            node.rect
+        );
+        eseqlisp::widget_render::clip_status::CLIP_STATUS_WIDGET
+            .build_primitives("clip-status", node, vp)
+            .into_iter()
+            .filter_map(|p| match p {
+                eseqlisp::widget_render::GpuPrimitive::ProportionalText(t) => Some(t.text),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Stopped on scene 0: track 0 shows pattern "1" and drum rack shows clip "1".
+    let frame0 = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+    let mixer0 = frame0.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").unwrap();
+    let layout0 = mixer0.frame.widget_layout.as_deref().unwrap();
+    let base_layout_rev = mixer0.frame.widget_layout_cache_key;
+    assert_eq!(status_texts(layout0, "mixer-clip-status-0"), vec!["1"]);
+    let rack_key = format!("mixer-rack-clip-status-{gid}");
+    assert_eq!(status_texts(layout0, &rack_key), vec!["1"]);
+
+    // Switch to scene 2 (distinct pattern on track 0, clip 3 on drum rack) and play:
+    // track 0 shows dimmed pattern id left of pie pass & length, drum rack shows "3",
+    // with ZERO *mixer* layout revision bump.
+    h.eval("(host-command \"switch-pattern\" (dict :idx 2 :quantize \"off\" :now true))");
+    h.app
+        .state
+        .transport
+        .playing
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let frame1 = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+    let mixer1 = frame1.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").unwrap();
+    let layout1 = mixer1.frame.widget_layout.as_deref().unwrap();
+    assert_eq!(
+        mixer1.frame.widget_layout_cache_key, base_layout_rev,
+        "switching scene/pattern and playing must not bump *mixer* layout revision"
+    );
+    let t0_playing = status_texts(layout1, "mixer-clip-status-0");
+    assert_eq!(
+        t0_playing.first().map(String::as_str),
+        Some(expected_scene2_pid.as_str()),
+        "track 0 should show scene 2's pattern id left of pie: {t0_playing:?}"
+    );
+    assert_eq!(t0_playing.len(), 3, "playing track 0 should show [pattern, passes, length]: {t0_playing:?}");
+    assert_eq!(status_texts(layout1, &rack_key), vec!["3"]);
+
+    // Launch rack clip 2 -> rack status updates to "2"; silence rack -> hides number.
+    h.eval(&format!(
+        "(let ((g (first (filter (lambda (x) (= x.gid {gid})) (eseq.kinds/groups)))))
+           (eseq.kinds/launch-rack-clip! (nth g.clips 1)))"
+    ));
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let frame2 = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+    let mixer2 = frame2.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").unwrap();
+    let layout2 = mixer2.frame.widget_layout.as_deref().unwrap();
+    assert_eq!(status_texts(layout2, &rack_key), vec!["2"]);
+
+    h.eval(&format!(
+        "(let ((g (first (filter (lambda (x) (= x.gid {gid})) (eseq.kinds/groups)))))
+           (eseq.kinds/silence-rack! g))"
+    ));
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+    let frame3 = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 200, 60);
+    let mixer3 = frame3.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").unwrap();
+    let layout3 = mixer3.frame.widget_layout.as_deref().unwrap();
+    assert!(
+        status_texts(layout3, &rack_key).is_empty(),
+        "silenced rack must hide clip number"
     );
 }
 
@@ -2833,6 +3287,160 @@ fn dragging_audio_clip_into_sampler_dry_resamples_warp_markers_across_targets() 
         "sampler should hear the warped 3-beat arrangement region (~1.5s, got {region_seconds:.4}s / {region_frames} frames @ {}Hz)",
         region_decoded.sample_rate
     );
+}
+
+#[test]
+fn typing_in_sample_browser_with_many_audio_clips_does_not_rebuild_mixer_or_full_browser() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    h.app.set_audio_store_dir(dir.path().join("store"));
+    let wav = write_wav(dir.path(), "loop.wav", 48_000);
+
+    let mut db = sequencer::sample_db::SampleDb::open_in_memory().unwrap();
+    let song_hash = "0000000000000000000000000000000000000000000000000000000000000001";
+    let drums_hash = "0000000000000000000000000000000000000000000000000000000000000002";
+    let vocals_hash = "0000000000000000000000000000000000000000000000000000000000000003";
+    db.insert_sample_with_tags(song_hash, Some("Kick Split Song"), &[]).unwrap();
+    db.insert_stem_sample(drums_hash, Some("Kick Split Song (drums)"), &[], song_hash, "drums", "htdemucs").unwrap();
+    db.insert_stem_sample(vocals_hash, Some("Kick Split Song (vocals)"), &[], song_hash, "vocals", "htdemucs").unwrap();
+    for i in 0..500 {
+        db.insert_sample_with_tags(&format!("hash{i:04}"), Some(&format!("Kick Sample {i}")), &[]).unwrap();
+    }
+    let browser = std::rc::Rc::new(std::cell::RefCell::new(
+        crate::browser::DebouncedSampleBrowser::new(db, std::time::Duration::ZERO),
+    ));
+    crate::browser::register_sample_browser_native(h.editor.runtime_mut(), browser.clone());
+
+    for ti in 0..8 {
+        let track = h.app.add_audio_track().unwrap();
+        for slot in 0..32 {
+            h.app.audio_clip_create(
+                track,
+                &wav,
+                &format!("Amaarae - Big Steppa · Seg {slot} Track {ti}"),
+                Some(slot),
+                None,
+            ).unwrap();
+        }
+    }
+
+    h.eval("(set! eseq.seq-core-state/mixer-show-clip-grid true)");
+    h.eval("(set! eseq.seq-core-state/mixer-project-show-clips true)");
+    h.eval("(set! eseq.seq-core-state/mixer-project-show-devices false)");
+    h.eval("(set! eseq.seq-core-state/mixer-panel-visible true)");
+    h.eval("(set! eseq.seq-core-state/sequencer-panel-visible false)");
+    h.eval("(set! eseq.seq-core-state/browser-visible true)");
+    h.eval("(eseq.browser/select-tab \"samples\")");
+    h.eval("(eseq.seq-layout/refresh-current-layout)");
+    h.drain();
+    h.sync();
+    h.show_all();
+    h.editor.refresh_runtime_side_effects();
+
+    while browser.borrow().is_pending() {
+        crate::browser::publish_sample_browser_results(&mut h.editor, &browser).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    let frame0 = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 220, 65);
+    let tile_names: Vec<_> = frame0.tiles.iter().map(|t| t.frame.buffer_name.as_str()).collect();
+    let browser_tile = frame0.tiles.iter().find(|t| t.frame.buffer_name == "*samples*")
+        .unwrap_or_else(|| panic!("*samples* tile missing; tiles={tile_names:?}"));
+    let browser_tile_id = browser_tile.tile_id;
+    let browser_layout = browser_tile.frame.widget_layout.as_deref().expect("browser layout");
+    fn find_key_suffix<'a>(n: &'a eseqlisp::layout::LayoutNode, suffix: &str) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        if n.stable_key.as_deref().is_some_and(|k| k.ends_with(suffix)) {
+            return Some(n);
+        }
+        n.children.iter().find_map(|c| find_key_suffix(c, suffix))
+    }
+    // Verify split-song stem nesting happens directly inside DebouncedSampleBrowser
+    // without Lisp-side nest-song-stems mapping over all rows.
+    let samples_tree = find_key_suffix(browser_layout, "/samples-tab-tree").expect("samples-tab-tree");
+    let Value::List(tree_items) = &samples_tree.props["items"] else { panic!("items list"); };
+    let song_item = tree_items
+        .iter()
+        .find(|item| matches!(&*item.borrow(), Value::Map(m) if m.get("label").is_some_and(|v| *v.borrow() == Value::String("Kick Split Song".into()))))
+        .expect("split song row");
+    let Value::Map(song_map) = &*song_item.borrow() else { panic!("song map"); };
+    let Value::List(stem_kids) = &*song_map["children"].borrow() else { panic!("nested stem children"); };
+    assert_eq!(stem_kids.len(), 2, "split song should nest its 2 stems in canonical order");
+    assert_eq!(*song_map["activate-parent"].borrow(), Value::Bool(true));
+    assert_eq!(*song_map["auto-expand"].borrow(), Value::Bool(false));
+
+    let search_node = find_key_suffix(browser_layout, "/search-input").expect("search-input");
+    let search_key = search_node.stable_key.clone().expect("stable key");
+    h.editor.switch_active_tile(browser_tile_id);
+    assert!(h.editor.focus_widget_by_stable_key(&search_key, Some("text-input")));
+
+    let vp = eseqlisp::widget_render::WidgetViewport {
+        cell_w: 8.0, cell_h: 16.0, vp_w: 1760.0, vp_h: 1040.0,
+        time_seconds: 0.0, focused_widget_id: h.editor.focused_widget_id(),
+        focused_branch: false, scroll_top: 0.0, overlay_viewport_bottom: 1040.0,
+        scroll_left: 0.0, inherited_hover: false,
+    };
+    let visible = eseqlisp::layout::Rect { col: 0.0, row: 0.0, width: 220.0, height: 65.0 };
+
+    let mut scenes: HashMap<u32, eseqlisp::widget_render::retained_scene::RetainedScene> = HashMap::new();
+    let frame_warm = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 220, 65);
+    for t in &frame_warm.tiles {
+        if let Some(layout) = t.frame.widget_layout.as_deref() {
+            let _ = scenes.entry(t.tile_id).or_default().prepare(
+                layout, t.frame.widget_layout_cache_key, t.frame.widget_content_cache_key,
+                &t.frame.dirty_widget_ids, vp, visible,
+            );
+        }
+    }
+
+    let mixer_rev0 = frame_warm.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*")
+        .map(|t| (t.frame.widget_layout_cache_key, t.frame.widget_content_cache_key));
+    for ch in "kick".chars() {
+        let work0 = h.editor.runtime().ui_work_counters();
+        h.editor.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        let work_after_key = h.editor.runtime().ui_work_counters();
+        assert_eq!(
+            work_after_key.full_buffer_reruns - work0.full_buffer_reruns,
+            0,
+            "typing '{ch}' must never rerun the full *samples* buffer"
+        );
+        assert_eq!(
+            work_after_key.subtree_reruns - work0.subtree_reruns,
+            1,
+            "typing '{ch}' must only rerun browser-search-header while debouncing, not browser-active-tab-panel"
+        );
+
+        while browser.borrow().is_pending() {
+            crate::browser::publish_sample_browser_results(&mut h.editor, &browser).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 220, 65);
+        let work1 = h.editor.runtime().ui_work_counters();
+
+        assert_eq!(
+            work1.full_buffer_reruns - work0.full_buffer_reruns,
+            0,
+            "publishing results for '{ch}' must update browser subtrees, never rerun the full *samples* buffer"
+        );
+        let mixer_tile = frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("*mixer*");
+        assert_eq!(
+            Some((mixer_tile.frame.widget_layout_cache_key, mixer_tile.frame.widget_content_cache_key)),
+            mixer_rev0,
+            "typing '{ch}' in sample search must not invalidate *mixer*"
+        );
+        let mixer_prep = scenes.entry(mixer_tile.tile_id).or_default().prepare(
+            mixer_tile.frame.widget_layout.as_deref().expect("mixer layout"),
+            mixer_tile.frame.widget_layout_cache_key,
+            mixer_tile.frame.widget_content_cache_key,
+            &mixer_tile.frame.dirty_widget_ids,
+            vp,
+            visible,
+        );
+        assert_eq!(mixer_prep.rebuilt_nodes, 0, "typing '{ch}' must not repaint any *mixer* nodes");
+        assert_eq!(mixer_prep.reindexed_nodes, 0, "typing '{ch}' must not reindex *mixer*");
+    }
 }
 
 

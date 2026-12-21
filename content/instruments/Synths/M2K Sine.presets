@@ -6,6 +6,7 @@
     {
       "id": "Sine Bass",
       "name": "Sine Bass",
+      "tags": ["role:bass", "character:clean", "character:warm"],
       "base_note_offset": -12.0,
       "params": {
         "fold": 18.0,
@@ -79,6 +80,7 @@
     {
       "id": "Sub Organ",
       "name": "Sub Organ",
+      "tags": ["role:bass", "role:keys", "character:soft"],
       "base_note_offset": -12.0,
       "params": {
         "fold": 0.0,
@@ -152,6 +154,7 @@
     {
       "id": "Fold Pluck",
       "name": "Fold Pluck",
+      "tags": ["role:pluck", "character:bright"],
       "base_note_offset": -12.0,
       "params": {
         "fold": 56.0,
@@ -225,6 +228,7 @@
     {
       "id": "SINEKIK",
       "name": "SINEKIK",
+      "tags": ["role:kick", "character:clean"],
       "base_note_offset": -27.0,
       "params": {
         "fold": 20.0,
@@ -298,6 +302,7 @@
     {
       "id": "RIM",
       "name": "RIM",
+      "tags": ["role:perc", "character:punchy"],
       "base_note_offset": 16.0,
       "params": {
         "fold": 40.0,
@@ -371,6 +376,7 @@
     {
       "id": "CLAVE",
       "name": "CLAVE",
+      "tags": ["role:perc", "character:wooden"],
       "base_note_offset": 31.0,
       "params": {
         "fold": 0.0,
@@ -444,6 +450,7 @@
     {
       "id": "SUB",
       "name": "SUB",
+      "tags": ["role:bass", "character:dark", "character:clean"],
       "base_note_offset": -24.0,
       "params": {
         "fold": 0.0,
@@ -517,6 +524,7 @@
     {
       "id": "FOLDBS",
       "name": "FOLDBS",
+      "tags": ["role:bass", "character:gritty"],
       "base_note_offset": -24.0,
       "params": {
         "fold": 60.0,
@@ -590,6 +598,7 @@
     {
       "id": "HALO",
       "name": "HALO",
+      "tags": ["role:pad", "character:glassy", "character:airy"],
       "base_note_offset": 12.0,
       "params": {
         "fold": 24.0,
@@ -663,6 +672,7 @@
     {
       "id": "LASER",
       "name": "LASER",
+      "tags": ["role:fx", "character:bright"],
       "base_note_offset": 12.0,
       "params": {
         "fold": 20.0,

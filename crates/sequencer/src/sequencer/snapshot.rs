@@ -218,7 +218,8 @@ impl SequencerSnapshot {
                 MacroParamKey::Node { track, .. }
                 | MacroParamKey::Instrument { track, .. }
                 | MacroParamKey::Effect { track, .. }
-                | MacroParamKey::RackMacro { track, .. } => *track,
+                | MacroParamKey::RackMacro { track, .. }
+                | MacroParamKey::BusSend { track, .. } => *track,
                 _ => continue,
             };
             if let Some(slot) = touched.get_mut(track) {
@@ -602,6 +603,8 @@ fn capture_live_track(
         swing: tp.get_swing(),
         swing_resolution: tp.get_swing_resolution(),
         num_steps: tp.get_num_steps(),
+        loop_start: tp.get_loop_start(),
+        loop_end: tp.get_loop_end(),
         volume: tp.get_volume(),
         pan: tp.get_pan(),
         mute: tp.is_muted(),

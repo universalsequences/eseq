@@ -226,6 +226,7 @@ struct WaveformView {
     /// marker chosen by wherever the transport happened to be.
     selected_slice: Option<usize>,
     slice_select: bool,
+    slices_editable: bool,
     /// `:grid-subdivide N`: draw the grid N times finer than the stock
     /// ladder (a tempo grid stops at sixteenths divided by N).
     grid_subdivide: f64,
@@ -348,7 +349,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
             "zoom-max-duration", "selection-start", "selection-end", "marker-selection", "marker-style", "range-start",
             "range-end", "playhead-beat", "playhead-map",
             "active-marker", "playhead-time", "cursor-time", "slices", "slice-active", "playhead-slice", "stereo-lanes",
-            "active-slice", "slice-select", "transients", "warp-markers", "selected-warp-marker", "grid-subdivide", "snap-to-grid", "snap-mode", "stamp-overlay", "edit-highlight", "header-height", "sidebar-width", "time-ruler",
+            "active-slice", "slice-select", "slices-editable", "transients", "warp-markers", "selected-warp-marker", "grid-subdivide", "snap-to-grid", "snap-mode", "stamp-overlay", "edit-highlight", "header-height", "sidebar-width", "time-ruler",
             "ruler-font-size", "ruler-color", "ruler-bg", "grid-major-color",
             "grid-minor-color", "bg", "background-color", "waveform-color",
             "inactive-waveform-color", "marker-color", "active-marker-color",
@@ -1660,6 +1661,7 @@ impl WaveformView {
         let playhead_time = props
             .get("playhead-time")
             .and_then(as_number)
+            .filter(|t| t.is_finite() && *t >= 0.0)
             .or_else(|| mapped_playhead(props));
         let selected_slice = props
             .get("active-slice")
@@ -1709,6 +1711,7 @@ impl WaveformView {
             active_slice,
             selected_slice,
             slice_select: get_bool(props, "slice-select", false),
+            slices_editable: get_bool(props, "slices-editable", true),
             grid_subdivide: get_num(props, "grid-subdivide", 1.0),
             snap_to_grid: get_bool(props, "snap-to-grid", false),
             snap_mode: match props.get("snap-mode").and_then(as_name).as_deref() {
@@ -2209,11 +2212,17 @@ impl WaveformView {
         // — the obvious thing to grab — lands in a band the body hit test
         // rejects. Claim slice markers there first.
         let content = self.content_rect();
-        if local_row >= content.row
-            && local_row < waveform.row
-            && let Some((index, time)) = self.slice_marker_hit_test(local_col)
-        {
-            return Some(HitRegion::SliceMarker { index, time });
+        if local_row >= content.row && local_row < waveform.row {
+            if self.slices_editable
+                && let Some((index, time)) = self.slice_marker_hit_test(local_col)
+            {
+                return Some(HitRegion::SliceMarker { index, time });
+            }
+            if !self.slices_editable && self.slice_select {
+                return Some(HitRegion::Content {
+                    time: self.time_at_col(local_col),
+                });
+            }
         }
         // With warp markers the transient strip is theirs; else it acts like
         // the body.
@@ -2238,8 +2247,10 @@ impl WaveformView {
                 return Some(marker);
             }
         }
-        if let Some((index, time)) = self.slice_marker_hit_test(local_col) {
-            return Some(HitRegion::SliceMarker { index, time });
+        if self.slices_editable {
+            if let Some((index, time)) = self.slice_marker_hit_test(local_col) {
+                return Some(HitRegion::SliceMarker { index, time });
+            }
         }
         let time = self.time_at_col(local_col);
         if let Some(stamp) = &self.stamp {
@@ -2487,7 +2498,9 @@ impl WaveformView {
     ) -> Option<Value> {
         match self.hit_test(local_col, local_row)? {
             HitRegion::Content { time }
-                if self.slice_select && modifiers.contains(KeyModifiers::SHIFT) =>
+                if self.slice_select
+                    && self.slices_editable
+                    && modifiers.contains(KeyModifiers::SHIFT) =>
             {
                 Some(action_map(vec![
                     ("type", keyword(":add-slice")),
@@ -4461,5 +4474,47 @@ mod tests {
         assert!(exclude_source_range(vec![(0.0, 1.0, 2.5, 5.0)], 2.0, 6.0).is_empty());
         // Hole outside the view leaves the piece untouched.
         assert_eq!(exclude_source_range(vec![(0.0, 1.0, 0.0, 2.0)], 5.0, 6.0), vec![(0.0, 1.0, 0.0, 2.0)]);
+    }
+
+    #[test]
+    fn non_editable_slices_keep_default_cursor_and_exact_boundary_clicks() {
+        let props = HashMap::from([
+            ("view-start".to_string(), number_value(0.0)),
+            ("view-duration".to_string(), number_value(10.0)),
+            ("header-height".to_string(), number_value(0.0)),
+            ("slice-select".to_string(), Value::Bool(true)),
+            ("slices-editable".to_string(), Value::Bool(false)),
+            (
+                "slices".to_string(),
+                list_value_raw(vec![number_value(0.0), number_value(5.0)]),
+            ),
+        ]);
+        let rect = Rect { row: 0.0, col: 0.0, width: 20.0, height: 4.0 };
+        let node = LayoutNode {
+            widget_id: 1,
+            stable_widget_id: None,
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: None,
+            widget_type: "waveform".to_string(),
+            rect,
+            props: props.clone(),
+            children: Vec::new(),
+            focusable: false,
+            animation: Default::default(),
+        };
+        let view = WaveformView::from_props(&props, rect);
+        // Hovering directly over slice 1's boundary (col 10.0) must NOT show EwResize.
+        assert_eq!(WAVEFORM_WIDGET.cursor(&node, 10.0, 2.0), super::super::WidgetCursor::Default);
+        // Clicking just left of slice 1's boundary (col 9.8, well within marker slop)
+        // must select slice 0, not jump to the next slice.
+        let action = view
+            .handle_pointer_down(9.8, 2.0, KeyModifiers::NONE)
+            .expect("select slice 0");
+        let Value::Map(map) = action else {
+            panic!("expected action map");
+        };
+        assert_eq!(*map["type"].borrow(), Value::Keyword("select-slice".to_string()));
+        assert_eq!(*map["index"].borrow(), Value::Number(0.0));
     }
 }

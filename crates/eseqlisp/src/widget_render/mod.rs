@@ -4,6 +4,7 @@ pub mod button;
 pub mod button_press;
 pub mod cable;
 pub mod clip_overview;
+pub mod clip_status;
 pub mod clipper_display;
 pub mod compressor_display;
 pub mod command_palette;
@@ -1526,6 +1527,7 @@ static WIDGET_DEFINITIONS: &[&dyn WidgetDefinition] = &[
     &image::IMAGE_WIDGET,
     &preview::PREVIEW_WIDGET,
     &clip_overview::CLIP_OVERVIEW_WIDGET,
+    &clip_status::CLIP_STATUS_WIDGET,
     &dropdown::DROPDOWN_WIDGET,
     &number_picker::NUMBER_PICKER_WIDGET,
     &sexp_slot::SEXP_SLOT_WIDGET,

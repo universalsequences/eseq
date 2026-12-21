@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Port of Mutable Instruments Plaits 808-style kick, snare and hi-hat models; the drum knob picks the voice. Quick analog drum kit; key knobs are drum, tone, decay and character.",
+  "tags": ["synthesis:virtual-analog", "unpitched", "role:kit"]
+}

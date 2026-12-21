@@ -198,9 +198,10 @@ impl AudioClipBoard {
     }
 
     /// A native made clip `id`: index it at once (pending).
-    pub fn add_pending(&self, track: usize, id: u64, source: &str, name: &str) {
+    pub fn add_pending(&self, track: usize, id: u64, source: &str, name: &str, slot: Option<usize>) {
         let mut clip = AudioClip::new(AudioClipId(id), source);
         clip.name = name.to_string();
+        clip.slot = slot;
         self.index.lock().unwrap().push(ClipIndexEntry {
             track,
             id,
@@ -248,8 +249,9 @@ mod tests {
     fn the_board_indexes_pending_clips_until_the_app_holds_them() {
         let board = AudioClipBoard::default();
         let id = board.next_clip_id();
-        board.add_pending(2, id, "samples/a.wav", "A");
+        board.add_pending(2, id, "samples/a.wav", "A", Some(3));
         assert_eq!(board.find(2, "samples/a.wav"), Some(id));
+        assert_eq!(board.clips(2)[0].clip.slot, Some(3));
         assert_eq!(board.find(3, "samples/a.wav"), None);
         // An App rebuild that does not hold it yet keeps it.
         board.replace_index(Vec::new());

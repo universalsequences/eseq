@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Monomachine DDRW-style dual wavetable synth: two oscillators scan 64-wave AKWF banks with slew, bit crush, ring/AM, dual-mode filter, SRR and EQ. Great for digital basses, leads and metallic pads. Key knobs: wave position (wave1/wave2), bank1/bank2, filter cutoff.",
+  "tags": ["synthesis:wavetable", "synthesis:subtractive", "pitched"]
+}

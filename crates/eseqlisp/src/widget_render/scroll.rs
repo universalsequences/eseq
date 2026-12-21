@@ -776,6 +776,62 @@ fn sync_selected_child_into_view(node: &LayoutNode, state: &mut ScrollState) {
     clamp_offset(state);
 }
 
+/// A tree child's cursor row as last seen on screen: its identity, its row
+/// index, and the tree's `:expand-all` then.
+#[derive(Clone, Debug, PartialEq)]
+struct TreeAnchor {
+    id: Vec<String>,
+    row: usize,
+    expand_all: bool,
+}
+
+thread_local! {
+    static TREE_ANCHORS: RefCell<HashMap<u64, TreeAnchor>> = RefCell::new(HashMap::new());
+}
+
+/// Scroll anchoring for a tree child: when rows appear or vanish above the
+/// row the user last clicked (an instrument's first load adds it to the
+/// browser's "Engines" section above the library), move the view by as many
+/// rows so that row stays under the pointer instead of the list sliding and
+/// the next click landing on a different row. Only a row that was on screen
+/// anchors, and only while the cursor stays on it: a click elsewhere or a
+/// folder toggle re-anchors without moving, and a search (`:expand-all`
+/// flipping) rebuilds the list rather than shifting it.
+/// Returns whether the offset moved.
+fn anchor_tree_child(node: &LayoutNode, key: u64, state: &mut ScrollState) -> bool {
+    let Some(child) = node.children.first() else {
+        return false;
+    };
+    let Some((id, row, row_height, expand_all)) = super::tree::scroll_anchor(child) else {
+        TREE_ANCHORS.with(|anchors| anchors.borrow_mut().remove(&key));
+        return false;
+    };
+    let previous = TREE_ANCHORS.with(|anchors| anchors.borrow().get(&key).cloned());
+    let mut moved = false;
+    if let Some(previous) = previous
+        && previous.id == id
+        && previous.expand_all == expand_all
+        && previous.row != row
+        && row_height > 0.0
+    {
+        let before = state.offset_y;
+        state.offset_y += (row as f32 - previous.row as f32) * row_height;
+        clamp_offset(state);
+        moved = (state.offset_y - before).abs() > 1e-4;
+    }
+    let row_top = row as f32 * row_height;
+    let visible = row_top + row_height > state.offset_y && row_top < state.offset_y + state.viewport_height;
+    TREE_ANCHORS.with(|anchors| {
+        let mut anchors = anchors.borrow_mut();
+        if visible {
+            anchors.insert(key, TreeAnchor { id, row, expand_all });
+        } else {
+            anchors.remove(&key);
+        }
+    });
+    moved
+}
+
 pub(crate) fn sync_node_state(node: &LayoutNode) -> ScrollState {
     let content_height = current_content_height(node);
     let viewport_height = node.rect.height;
@@ -791,6 +847,9 @@ pub(crate) fn sync_node_state(node: &LayoutNode) -> ScrollState {
     let was_at_bottom = state.offset_y >= old_max_scroll - 0.001;
     state.content_height = content_height;
     state.viewport_height = viewport_height;
+    if anchor_tree_child(node, key, &mut state) {
+        note_scrolled(key);
+    }
     sync_selected_child_into_view(node, &mut state);
     if stick_to_bottom_enabled(node) && (old_content_height <= 0.0 || was_at_bottom) {
         state.offset_y = (state.content_height - state.viewport_height).max(0.0);

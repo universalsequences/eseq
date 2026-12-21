@@ -717,6 +717,12 @@ impl<'a> LayoutEngine<'a> {
             self.build_layout_node(tree, rect, inherited_font_size, layout_ctx, in_tree)
         });
         preserve_layout_internal_props(&existing.props, &mut layout.props);
+        if existing.subtree_root_id.is_some()
+            && existing.subtree_root_id == layout.subtree_root_id
+        {
+            layout.stable_widget_id = existing.stable_widget_id;
+            layout.parent_subtree_root_id = existing.parent_subtree_root_id;
+        }
         let mut reusable_widget_ids = HashMap::new();
         collect_stable_widget_ids(existing, &mut reusable_widget_ids);
         let mut used_widget_ids = HashSet::new();
@@ -1800,39 +1806,48 @@ fn rebuild_layout_node_at_rect(
             }
         }
     }
-    // Measure UNCLAMPED: with max_width = rect.width the measurement of any
-    // non-explicit-width node clamps to exactly rect.width
-    // (clamp_size_for_node), so grown or shrunk content passed the guard and
-    // was rebuilt confined to a stale rect — content painted over the next
-    // sibling, and a panel dropped into a wider predecessor's rect kept its
-    // giant width. Only the honest natural size can prove the parent would
-    // assign the same rect.
-    let measured = ctx
-        .engine
-        .measure_layout_child(
-            tree,
-            Constraints {
-                min_width: 0.0,
-                max_width: f32::INFINITY,
-                min_height: 0.0,
-                max_height: f32::INFINITY,
-                aspect: 1.0,
-            },
-            inherited_font_size,
-            true,
-        )
-        .ok_or_else(|| "measure-failed".to_string())?;
-    // A `:fill` axis is exempt once proven unchanged above: both the previous
-    // and new nodes fill that axis, so the assigned extent comes from the
-    // parent rect and siblings' measures (already proven unchanged by the
-    // reconcile walk) and is content-independent.
-    let width_ok = new_fills_width || (measured.width - rect.width).abs() <= SIZE_EPSILON;
-    let height_ok = new_fills_height || (measured.height - rect.height).abs() <= SIZE_EPSILON;
-    if !width_ok || !height_ok {
-        return Err(format!(
-            "size-changed:{:.2}x{:.2}->{:.2}x{:.2}",
-            rect.width, rect.height, measured.width, measured.height
-        ));
+    // Overlay panel widgets (`context-menu`, `modal`, `popover`) always
+    // measure 0x0 regardless of open state or children; a parent with
+    // `:align :stretch` may stretch their rect along the cross axis, and the
+    // parent will assign the exact same rect again once parent-sizing props
+    // matched above.
+    let same_overlay_panel = widget_render::is_overlay_panel_widget(&existing.widget_type)
+        && get_widget_type(tree).as_deref() == Some(existing.widget_type.as_str());
+    if !same_overlay_panel {
+        // Measure UNCLAMPED: with max_width = rect.width the measurement of any
+        // non-explicit-width node clamps to exactly rect.width
+        // (clamp_size_for_node), so grown or shrunk content passed the guard and
+        // was rebuilt confined to a stale rect — content painted over the next
+        // sibling, and a panel dropped into a wider predecessor's rect kept its
+        // giant width. Only the honest natural size can prove the parent would
+        // assign the same rect.
+        let measured = ctx
+            .engine
+            .measure_layout_child(
+                tree,
+                Constraints {
+                    min_width: 0.0,
+                    max_width: f32::INFINITY,
+                    min_height: 0.0,
+                    max_height: f32::INFINITY,
+                    aspect: 1.0,
+                },
+                inherited_font_size,
+                true,
+            )
+            .ok_or_else(|| "measure-failed".to_string())?;
+        // A `:fill` axis is exempt once proven unchanged above: both the previous
+        // and new nodes fill that axis, so the assigned extent comes from the
+        // parent rect and siblings' measures (already proven unchanged by the
+        // reconcile walk) and is content-independent.
+        let width_ok = new_fills_width || (measured.width - rect.width).abs() <= SIZE_EPSILON;
+        let height_ok = new_fills_height || (measured.height - rect.height).abs() <= SIZE_EPSILON;
+        if !width_ok || !height_ok {
+            return Err(format!(
+                "size-changed:{:.2}x{:.2}->{:.2}x{:.2}",
+                rect.width, rect.height, measured.width, measured.height
+            ));
+        }
     }
     let mut built = with_faces_of(existing, || {
         ctx.engine.build_layout_node(tree, rect, inherited_font_size, layout_ctx, true)
@@ -1849,6 +1864,12 @@ fn rebuild_layout_node_at_rect(
         );
     }
     preserve_layout_internal_props(&existing.props, &mut built.props);
+    if existing.subtree_root_id.is_some()
+        && existing.subtree_root_id == built.subtree_root_id
+    {
+        built.stable_widget_id = existing.stable_widget_id;
+        built.parent_subtree_root_id = existing.parent_subtree_root_id;
+    }
     collect_layout_widget_ids(existing, dirty_widget_ids);
     let mut reusable_widget_ids = HashMap::new();
     collect_stable_widget_ids(existing, &mut reusable_widget_ids);
@@ -2123,6 +2144,126 @@ fn apply_layout_reuse_plan(node: &mut LayoutNode, plan: SubtreeReusePlan) {
             widget_render::cache_layout_animation_hints(node);
         }
     }
+}
+
+/// Rebuild one or more changed subtrees in place when every replaced subtree
+/// root keeps its exact predecessor rect and parent-sizing props (for example
+/// a `context-menu`, `modal`, or `popover` opening/closing at its `0x0` anchor,
+/// or a fixed-size slot changing its internal children).
+///
+/// Unlike [`relayout_subtree_paths_result`], this never walks ancestor
+/// `layout_children` or clones sibling subtrees. Returns `Ok(geometry_changed)`
+/// where `geometry_changed` is `false` whenever the normal-flow geometry of
+/// every replaced subtree is unchanged (such as an overlay panel opening).
+/// Any size or parent-prop change returns `Err` without mutating `existing` so
+/// the caller can escalate to the full ancestor relayout path.
+pub fn relayout_fixed_rect_subtree_paths_in_place(
+    existing: &mut Arc<LayoutNode>,
+    tree: &Value,
+    child_paths: &[&[usize]],
+    dirty_widget_ids: &mut Vec<u64>,
+    engine: &LayoutEngine<'_>,
+) -> Result<bool, String> {
+    if child_paths.is_empty() {
+        return Ok(false);
+    }
+    let _layout_geometry = engine.begin_pass();
+    let mut ctx = ReconcileCtx {
+        engine,
+        next_widget_id: max_layout_widget_id(existing).wrapping_add(1),
+        rebuilds: 0,
+    };
+    let mut planned_dirty = Vec::new();
+    let mut geometry_changed = false;
+    let plan = plan_fixed_rect_subtree_at_paths(
+        &mut ctx,
+        existing.as_ref(),
+        tree,
+        DEFAULT_FONT_SIZE,
+        LayoutCtx::default(),
+        child_paths,
+        &mut planned_dirty,
+        &mut geometry_changed,
+    )?;
+    apply_layout_reuse_plan(Arc::make_mut(existing), plan);
+    dirty_widget_ids.append(&mut planned_dirty);
+    Ok(geometry_changed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_fixed_rect_subtree_at_paths(
+    ctx: &mut ReconcileCtx<'_, '_>,
+    existing: &LayoutNode,
+    tree: &Value,
+    inherited_font_size: f32,
+    layout_ctx: LayoutCtx,
+    child_paths: &[&[usize]],
+    dirty_widget_ids: &mut Vec<u64>,
+    geometry_changed: &mut bool,
+) -> Result<SubtreeReusePlan, String> {
+    if child_paths.is_empty() {
+        return Ok(SubtreeReusePlan::Keep);
+    }
+    if child_paths.iter().any(|path| path.is_empty()) {
+        validate_replacement_root_identity(existing, tree)?;
+        let rebuilt = rebuild_layout_node_at_rect(
+            ctx,
+            existing,
+            tree,
+            inherited_font_size,
+            layout_ctx,
+            dirty_widget_ids,
+        )?;
+        if !same_normal_flow_layout_geometry(existing, &rebuilt) {
+            *geometry_changed = true;
+        }
+        return Ok(SubtreeReusePlan::Replace(Box::new(rebuilt)));
+    }
+
+    let (props, effective_children_values) =
+        plan_layout_reuse_node(existing, tree, dirty_widget_ids)?;
+
+    let font_size = get_prop_num(tree, "font-size")
+        .map(f64_to_f32)
+        .unwrap_or(inherited_font_size);
+    let child_layout_ctx = if existing.widget_type == "scroll" {
+        let state = widget_render::scroll::get_scroll_state(
+            widget_render::scroll::scroll_state_key(existing),
+        );
+        LayoutCtx::with_scroll(state.offset_y, existing.rect.height)
+    } else {
+        layout_ctx
+    };
+
+    let mut groups: std::collections::BTreeMap<usize, Vec<&[usize]>> =
+        std::collections::BTreeMap::new();
+    for path in child_paths {
+        groups.entry(path[0]).or_default().push(&path[1..]);
+    }
+
+    let mut children = Vec::with_capacity(groups.len());
+    for (child_idx, tails) in groups {
+        let child_layout = existing
+            .children
+            .get(child_idx)
+            .ok_or_else(|| format!("missing-layout-child:{}[{child_idx}]", existing.widget_type))?;
+        let child_tree = effective_children_values
+            .get(child_idx)
+            .ok_or_else(|| format!("missing-tree-child:{}[{child_idx}]", existing.widget_type))?;
+        let plan = plan_fixed_rect_subtree_at_paths(
+            ctx,
+            child_layout,
+            &child_tree.borrow(),
+            font_size,
+            child_layout_ctx,
+            &tails,
+            dirty_widget_ids,
+            geometry_changed,
+        )?;
+        children.push((child_idx, plan));
+    }
+
+    Ok(SubtreeReusePlan::Descend { props, children })
 }
 
 pub fn relayout_subtree_path_result(
@@ -2467,6 +2608,33 @@ pub fn same_layout_geometry(left: &LayoutNode, right: &LayoutNode) -> bool {
             .iter()
             .zip(right.children.iter())
             .all(|(left_child, right_child)| same_layout_geometry(left_child, right_child))
+}
+
+/// Like [`same_layout_geometry`], but stops at overlay panel roots
+/// (`context-menu`, `modal`, `popover`) whose children live in the overlay pass
+/// and are never stored in a tile's normal-flow `RetainedScene`. Opening or
+/// closing a context menu therefore preserves the tile's `layout_revision`.
+pub fn same_normal_flow_layout_geometry(left: &LayoutNode, right: &LayoutNode) -> bool {
+    if left.widget_type != right.widget_type
+        || left.stable_widget_id != right.stable_widget_id
+        || left.subtree_root_id != right.subtree_root_id
+        || left.parent_subtree_root_id != right.parent_subtree_root_id
+        || left.stable_key != right.stable_key
+        || left.rect != right.rect
+    {
+        return false;
+    }
+    if widget_render::is_overlay_panel_widget(&left.widget_type) {
+        return true;
+    }
+    left.children.len() == right.children.len()
+        && left
+            .children
+            .iter()
+            .zip(right.children.iter())
+            .all(|(left_child, right_child)| {
+                same_normal_flow_layout_geometry(left_child, right_child)
+            })
 }
 
 fn rect_contains(rect: Rect, row: f32, col: f32) -> bool {

@@ -6,6 +6,7 @@
     {
       "id": "909 Tight",
       "name": "909 Tight",
+      "tags": ["character:electronic", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 1,
@@ -21,6 +22,7 @@
     {
       "id": "808 Snappy",
       "name": "808 Snappy",
+      "tags": ["character:electronic", "character:bright"],
       "base_note_offset": -2.0,
       "params": {
         "engine": 1,
@@ -36,6 +38,7 @@
     {
       "id": "EFM Zap",
       "name": "EFM Zap",
+      "tags": ["character:metallic", "character:gritty"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 2,
@@ -52,6 +55,7 @@
     {
       "id": "EFM Clank",
       "name": "EFM Clank",
+      "tags": ["character:metallic", "character:dark"],
       "base_note_offset": -5.0,
       "params": {
         "engine": 2,
@@ -69,6 +73,7 @@
     {
       "id": "EFM Rim",
       "name": "EFM Rim",
+      "tags": ["character:metallic", "character:punchy"],
       "base_note_offset": 2.0,
       "params": {
         "engine": 3,

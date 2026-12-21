@@ -6,6 +6,7 @@
     {
       "id": "808 CH",
       "name": "808 CH",
+      "tags": ["character:electronic", "character:clean", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 1,
@@ -19,6 +20,7 @@
     {
       "id": "808 OH",
       "name": "808 OH",
+      "tags": ["character:electronic", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 1,
@@ -32,6 +34,7 @@
     {
       "id": "606 Crisp",
       "name": "606 Crisp",
+      "tags": ["character:bright", "character:clean"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 1,
@@ -46,6 +49,7 @@
     {
       "id": "EFM Sizzle",
       "name": "EFM Sizzle",
+      "tags": ["character:metallic", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 2,
@@ -61,6 +65,7 @@
     {
       "id": "PI Tight CH",
       "name": "PI Tight CH",
+      "tags": ["character:punchy", "character:clean"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 3,
@@ -75,6 +80,7 @@
     {
       "id": "PI Loose Pair",
       "name": "PI Loose Pair",
+      "tags": ["character:airy", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 3,

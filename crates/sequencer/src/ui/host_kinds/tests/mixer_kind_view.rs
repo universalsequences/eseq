@@ -858,3 +858,154 @@ fn empty_slot_context_menu_omits_insert_empty_clip_for_audio_tracks() {
         "host rejects inserting an empty pattern clip on an audio track"
     );
 }
+
+#[test]
+fn scoped_mixer_panel_auto_scrolls_on_scene_and_tab_switch_and_rack_scroll_autohides() {
+    let mut h = distro();
+    let (gid, _) = h
+        .app
+        .create_drum_rack_recorded(Some("Synths".into()))
+        .expect("create drum rack");
+    let pad_track = h
+        .app
+        .graph_controller()
+        .add_blank_sampler_track()
+        .expect("pad track");
+    h.app
+        .assign_rack_pad_track_recorded(
+            gid,
+            sequencer::sequencer::DRUM_RACK_FIRST_PAD_NOTE,
+            pad_track,
+        )
+        .expect("assign rack pad");
+    h.app
+        .convert_rack_to_clips_recorded(gid)
+        .expect("convert rack to clips");
+    h.share_buses_and_groups();
+    render(&mut h);
+
+    // Clone 18 more scenes (19 scenes total: rows 0..18) so the clip list overflows.
+    for _ in 0..18 {
+        h.command("clone-pattern", Value::Nil);
+    }
+    h.share_buses_and_groups();
+    h.eval("(host-command \"switch-pattern\" (dict :idx 0 :quantize \"off\" :now true))");
+    render(&mut h);
+
+    // Create an added mixer panel scoped to the drum rack, with clips shown,
+    // mounted in its own custom tab.
+    let (id, buffer) = create(&mut h);
+    h.eval(&format!("(alez.mixer.kind/set-scope! (instance-ref {id}) {gid})"));
+    h.eval("(setopt eseq.seq-layout/views-rail true)");
+    h.eval(&format!(
+        "(eseq.views/add-view \"synths-tab\" \"Synths\" (list :rows 0.4 \"*sequencer*\" 0.6 \"{buffer}\"))"
+    ));
+    h.eval("(eseq.views/show-view \"synths-tab\")");
+    render(&mut h);
+    h.editor.refresh_runtime_side_effects();
+
+    // Build a frame where the mixer panel tile has realistic height (~20 rows)
+    // so the 19-row clip list overflows and requires scrolling.
+    h.editor.runtime_mut().set_layout_aspect(2.0);
+    let frame0 = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 60);
+    let panel0 = frame0
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == buffer)
+        .expect("mixer panel tile in custom tab");
+    let layout0 = panel0.frame.widget_layout.as_deref().expect("panel layout");
+
+    // 1. Rack clip scroll uses `:scrollbar :auto` (not always visible) and `:edge-fade false`.
+    let rack_scroll = keyed(layout0, &format!("/rack-clip-scroll-{gid}")).unwrap_or_else(|| {
+        panic!(
+            "missing /rack-clip-scroll-{gid} in tile.rect={:?} layout.rect={:?}",
+            panel0.rect, layout0.rect
+        );
+    });
+    assert_eq!(
+        rack_scroll.props.get("scrollbar"),
+        Some(&Value::Keyword("auto".into())),
+        "rack clip scroll must auto-hide scrollbar"
+    );
+    assert_eq!(
+        rack_scroll.props.get("edge-fade"),
+        Some(&Value::Bool(false)),
+        "rack clip scroll should disable edge fade like clip slot lists"
+    );
+
+    // 2. Member track clip scroll uses this mixer panel's own per-instance scroll group.
+    let member_scroll = keyed(layout0, &format!("/pattern-clip-slots-{pad_track}"))
+        .expect("member track pattern-clip-slots scroll");
+    let expected_group = format!("mixer-clip-slots-{id}");
+    assert_eq!(
+        member_scroll.props.get("scroll-group"),
+        Some(&Value::String(expected_group)),
+        "added mixer panel must use its own scroll group rather than colliding with *mixer*"
+    );
+
+    // 3. Switching to scene 17 while on the custom tab auto-scrolls the scoped mixer panel
+    //    so row 17's active clip is fully inside the member track's scroll viewport.
+    h.eval("(host-command \"switch-pattern\" (dict :idx 17 :quantize \"off\" :now true))");
+    render(&mut h);
+    h.editor.refresh_runtime_side_effects();
+    let frame17 = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 60);
+    let panel17 = frame17
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == buffer)
+        .expect("mixer panel tile after scene 17");
+    let layout17 = panel17.frame.widget_layout.as_deref().expect("panel layout 17");
+    let scroll17 = keyed(layout17, &format!("/pattern-clip-slots-{pad_track}")).unwrap();
+    let state17 = eseqlisp::widget_render::scroll::get_scroll_state(
+        eseqlisp::widget_render::scroll::scroll_state_key(scroll17),
+    );
+    let slot17 = keyed(layout17, &format!("/pattern-clip-slot-{pad_track}-17"))
+        .expect("row 17 clip slot");
+    let top17 = slot17.rect.row - scroll17.rect.row;
+    let bot17 = top17 + slot17.rect.height;
+    assert!(
+        state17.offset_y > 0.0,
+        "scoped mixer panel must scroll down to reveal row 17: {state17:?}"
+    );
+    assert!(
+        top17 >= state17.offset_y - 0.05
+            && bot17 <= state17.offset_y + state17.viewport_height + 0.05,
+        "row 17 [{top17}, {bot17}] must be fully visible in scoped panel [{}, {}]",
+        state17.offset_y,
+        state17.offset_y + state17.viewport_height
+    );
+
+    // 4. Switch to Main, switch back to scene 0 there, then switch back to the custom tab:
+    //    the custom tab's view-shown hook must reveal row 0 on return!
+    h.eval("(eseq.views/show-view \"main\")");
+    render(&mut h);
+    h.eval("(host-command \"switch-pattern\" (dict :idx 0 :quantize \"off\" :now true))");
+    render(&mut h);
+    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 60);
+
+    h.eval("(eseq.views/show-view \"synths-tab\")");
+    render(&mut h);
+    h.editor.refresh_runtime_side_effects();
+    let frame_back = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 60);
+    let panel_back = frame_back
+        .tiles
+        .iter()
+        .find(|t| t.frame.buffer_name == buffer)
+        .expect("mixer panel tile on return to custom tab");
+    let layout_back = panel_back.frame.widget_layout.as_deref().unwrap();
+    let scroll_back = keyed(layout_back, &format!("/pattern-clip-slots-{pad_track}")).unwrap();
+    let state_back = eseqlisp::widget_render::scroll::get_scroll_state(
+        eseqlisp::widget_render::scroll::scroll_state_key(scroll_back),
+    );
+    let slot0 = keyed(layout_back, &format!("/pattern-clip-slot-{pad_track}-0"))
+        .expect("row 0 clip slot");
+    let top0 = slot0.rect.row - scroll_back.rect.row;
+    let bot0 = top0 + slot0.rect.height;
+    assert!(
+        top0 >= state_back.offset_y - 0.05
+            && bot0 <= state_back.offset_y + state_back.viewport_height + 0.05,
+        "returning to custom tab after scene 0 switch must reveal row 0 [{top0}, {bot0}] in [{}, {}]",
+        state_back.offset_y,
+        state_back.offset_y + state_back.viewport_height
+    );
+}

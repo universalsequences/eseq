@@ -199,6 +199,79 @@ fn interrupted_jobs_are_queued_again_and_failures_are_reported() {
     wait_idle(&host);
 }
 
+/// A job that keeps dying with the server (say it exhausts the machine's
+/// memory and the Mac panics) is failed after its second interrupted run
+/// instead of being queued again on every start; asking again resets it.
+#[test]
+fn a_job_interrupted_twice_fails_instead_of_looping() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    fs::create_dir_all(&root).unwrap();
+    let song = library_with_song(&root);
+    let job_dir = root.join(JOBS_DIR).join(format!("{song}-{DEFAULT_RECIPE}"));
+    fs::create_dir_all(&job_dir).unwrap();
+    write_json(&job_dir.join("request.json"), &JobRequest {
+        song: song.clone(),
+        recipe: DEFAULT_RECIPE.into(),
+        title: None,
+        created_unix_ms: 1,
+    })
+    .unwrap();
+    let running = |interrupted| JobState { status: JobStatus::Running, stage: "structure".into(), interrupted, ..JobState::queued() };
+
+    write_json(&job_dir.join("state.json"), &running(0)).unwrap();
+    let host = StemJobHost::open(&root, None);
+    assert_eq!(host.jobs()[0].state.status, JobStatus::Queued);
+    assert_eq!(host.jobs()[0].state.interrupted, 1);
+
+    // The rerun dies the same way: the count survived the restart.
+    write_json(&job_dir.join("state.json"), &running(1)).unwrap();
+    let host = StemJobHost::open(&root, None);
+    let job = &host.jobs()[0];
+    assert_eq!(job.state.status, JobStatus::Failed);
+    assert!(job.state.error.as_deref().unwrap().contains("structure"), "{:?}", job.state.error);
+
+    let failing = dir.path().join("eseq-stems");
+    fs::write(&failing, "#!/bin/sh\nexit 3\n").unwrap();
+    fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).unwrap();
+    let host = StemJobHost::open(&root, Some(failing));
+    assert!(host.enqueue(&song, None, None, false).unwrap());
+    assert_eq!(host.jobs()[0].state.interrupted, 0, "asking again starts the count over");
+    wait_idle(&host);
+}
+
+/// A tool that outgrows its memory budget is killed and its job fails with
+/// the reason, rather than running the machine out of memory.
+#[test]
+fn a_tool_over_its_memory_budget_is_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    fs::create_dir_all(&root).unwrap();
+    let song = library_with_song(&root);
+    // Touches 256 MiB (in a child, so the whole process group is counted)
+    // and would then sit for a minute.
+    let hog = dir.path().join("eseq-stems");
+    fs::write(
+        &hog,
+        "#!/bin/sh\nread -r request\necho '{\"event\":\"progress\",\"stage\":\"structure\",\"fraction\":0.6}'\n\
+         python3 -c 'import time; b = bytearray(b\"x\" * (256 << 20)); time.sleep(60)'\n\
+         echo '{\"event\":\"error\",\"message\":\"not killed\"}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hog, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let host = StemJobHost::open(&root, Some(hog));
+    host.set_memory_limit(Some(64 << 20));
+    let started = Instant::now();
+    assert!(host.enqueue(&song, None, None, false).unwrap());
+    wait_idle(&host);
+    assert!(started.elapsed() < Duration::from_secs(30), "killed well before the tool's minute was up");
+    let job = &host.jobs()[0];
+    assert_eq!(job.state.status, JobStatus::Failed);
+    let error = job.state.error.as_deref().unwrap();
+    assert!(error.contains("ceiling") && error.contains("structure"), "{error}");
+}
+
 /// The real `eseq-stems` on a song named by `ESEQ_STEM_E2E_SONG` (minutes of
 /// work and ~16 GB of memory, so ignored):
 /// `ESEQ_STEM_E2E_SONG=/abs/song.wav cargo nextest run -p sequencer --lib
@@ -256,4 +329,139 @@ fn real_stem_tool_end_to_end() {
         doc.beats.len(),
         doc.segments.len(),
     );
+}
+
+/// A client only writes the job; the server (another host over the same
+/// library, holding the lock) runs it, and the client reads the result back.
+#[test]
+fn client_queues_and_the_server_runs_its_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    fs::create_dir_all(&root).unwrap();
+    let song = library_with_song(&root);
+    let tool = fake_tool(dir.path());
+
+    let client = StemJobHost::open_client(&root, None);
+    assert!(client.enqueue(&song, Some("Think"), None, false).unwrap());
+    assert!(client.is_working(), "a queued job is outstanding");
+    assert!(!client.enqueue(&song, None, None, false).unwrap(), "idempotent across the client too");
+    assert_eq!(server::running_pid(&root), None);
+
+    server::serve(&root, Some(tool.clone()), true).unwrap();
+    assert_eq!(server::running_pid(&root), None, "the lock goes with the server");
+
+    client.reload();
+    let job = client.jobs().pop().unwrap();
+    assert_eq!(job.state.status, JobStatus::Done, "{:?}", job.state.error);
+    assert!(!client.is_working());
+    assert_eq!(SampleDb::open(&root.join("samples.db")).unwrap().song_stems(&song, None).unwrap().len(), 4);
+}
+
+/// One server per library: a second one refuses while the first holds the
+/// lock, and a client leaves a job another process has running alone.
+#[test]
+fn a_second_server_refuses_and_clients_keep_running_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    fs::create_dir_all(root.join(JOBS_DIR)).unwrap();
+    let lock = fs::OpenOptions::new().create(true).write(true).open(server::lock_path(&root)).unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    let error = server::serve(&root, None, true).unwrap_err();
+    assert!(error.contains("already running"), "{error}");
+    assert!(server::running_pid(&root).is_some());
+
+    let job_dir = root.join(JOBS_DIR).join(format!("{}-{DEFAULT_RECIPE}", "a".repeat(64)));
+    fs::create_dir_all(&job_dir).unwrap();
+    write_json(&job_dir.join("request.json"), &JobRequest {
+        song: "a".repeat(64),
+        recipe: DEFAULT_RECIPE.into(),
+        title: None,
+        created_unix_ms: 1,
+    })
+    .unwrap();
+    write_json(&job_dir.join("state.json"), &JobState { status: JobStatus::Running, ..JobState::queued() }).unwrap();
+    let client = StemJobHost::open_client(&root, None);
+    assert_eq!(client.jobs()[0].state.status, JobStatus::Running, "only the server requeues interrupted jobs");
+}
+
+/// A paused library starts no job, holds a running one stopped, and finishes
+/// it once resumed.
+#[test]
+fn pause_stops_the_running_tool_and_holds_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    fs::create_dir_all(&root).unwrap();
+    let song = library_with_song(&root);
+    let inner = fake_tool(dir.path());
+    let (pid_file, go) = (dir.path().join("tool.pid"), dir.path().join("go"));
+    let tool = dir.path().join("gated-stems");
+    fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\necho $$ > \"{pid}\"\nwhile [ ! -e \"{go}\" ]; do sleep 0.02; done\nexec \"{inner}\" \"$@\"\n",
+            pid = pid_file.display(),
+            go = go.display(),
+            inner = inner.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+    server::set_paused(&root, true).unwrap();
+    let host = StemJobHost::open(&root, Some(tool));
+    host.enqueue(&song, None, None, true).unwrap();
+    host.run_pending();
+    assert_eq!(host.jobs()[0].state.status, JobStatus::Queued, "a paused library starts nothing");
+
+    server::set_paused(&root, false).unwrap();
+    let worker = {
+        let host = host.clone();
+        std::thread::spawn(move || host.run_pending())
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !pid_file.exists() {
+        assert!(Instant::now() < deadline, "the tool never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+    let process_state = || {
+        let out = Command::new("ps").args(["-o", "stat=", "-p", &pid]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    server::set_paused(&root, true).unwrap();
+    while !process_state().starts_with('T') {
+        assert!(Instant::now() < deadline, "the tool was not stopped: {}", process_state());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    host.reload();
+    assert!(host.jobs()[0].state.stage.starts_with("paused"), "{}", host.jobs()[0].state.stage);
+
+    fs::write(&go, b"").unwrap();
+    server::set_paused(&root, false).unwrap();
+    worker.join().unwrap();
+    let job = host.jobs().pop().unwrap();
+    assert_eq!(job.state.status, JobStatus::Done, "{:?}", job.state.error);
+}
+
+/// A song longer than the limit fails at once, before the tool starts.
+#[test]
+fn a_song_over_the_length_limit_fails_before_the_tool_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    fs::create_dir_all(&root).unwrap();
+    let song = library_with_song(&root);
+    let started = dir.path().join("started");
+    let tool = dir.path().join("eseq-stems");
+    fs::write(&tool, format!("#!/bin/sh\ntouch \"{}\"\nexit 3\n", started.display())).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let host = StemJobHost::open(&root, Some(tool));
+    host.set_max_song_seconds(0.5);
+    assert!(host.enqueue(&song, None, None, false).unwrap());
+    wait_idle(&host);
+    let job = &host.jobs()[0];
+    assert_eq!(job.state.status, JobStatus::Failed);
+    assert!(job.state.error.as_deref().unwrap().contains("minutes long"), "{:?}", job.state.error);
+    assert!(!started.exists(), "the tool never ran");
 }

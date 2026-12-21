@@ -1,6 +1,8 @@
 {
   "version": 1,
   "run_mode": "instrument",
+  "description": "Waveguide flute built in the patch editor with breath, jet and bore controls. Mellow solo wind lines; use the mod1-mod4 macros for expression.",
+  "tags": ["synthesis:waveguide", "pitched", "role:wind"],
   "current": 2,
   "releases": {
     "1": {

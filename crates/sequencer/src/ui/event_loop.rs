@@ -182,6 +182,33 @@ fn flush_pending_pointer_drag(
     true
 }
 
+/// Resolve a widget drag that was handed to the OS (sample drag-out) and came
+/// back: release it at `position` exactly like an in-window mouse-up, so it
+/// hits the same drop targets and never reaches the external-file importer.
+/// With no position the drag is just dropped.
+fn finish_handed_off_widget_drag(editor: &mut Editor, position: Option<(f32, f32)>) {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let Some((col, row)) = position else {
+        editor.cancel_active_widget_drag();
+        return;
+    };
+    if editor.active_widget_drag().is_none() {
+        return;
+    }
+    for kind in [
+        MouseEventKind::Drag(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        let mouse = MouseEvent {
+            kind,
+            column: col as u16,
+            row: row as u16,
+            modifiers: KeyModifiers::NONE,
+        };
+        editor.handle_tiled_mouse_precise(mouse, col, row, 0);
+    }
+}
+
 /// Route one touchpad scroll delta (pixels, at a precise cursor position) to
 /// the editor: widgets first, then smooth sub-cell UI scrolling, then
 /// accumulated line-scroll events. Shared by real input and the synthetic
@@ -371,6 +398,10 @@ pub(crate) fn run_event_loop(
     // Attempt native OS drag-out handoff at most once per press when the
     // pointer exits the window with a file-backed widget drag active.
     let mut external_drag_attempted = false;
+    // The staged file of a sample drag handed to AppKit. The in-app widget
+    // drag stays alive meanwhile: if the OS drag ends back over our own
+    // window it lands as an ordinary internal drop, never as a sample import.
+    let mut external_drag_handoff: Option<std::path::PathBuf> = None;
     let mut scroll_accum_y: f32 = 0.0;
     let mut scroll_accum_x: f32 = 0.0;
     let mut soft_step_param_edit = SoftStepParamEdit::default();
@@ -792,7 +823,18 @@ pub(crate) fn run_event_loop(
             match event {
                 BackendEvent::Quit => editor.request_quit(),
                 BackendEvent::FileDrop(paths, drop_position) => {
-                    if let Some(message) = agent_pane::attach_dropped(&mut editor, &paths, drop_position) {
+                    if external_drag_handoff
+                        .as_ref()
+                        .is_some_and(|staged| paths.iter().all(|path| path == staged))
+                    {
+                        // Our own drag-out came back and was dropped on the
+                        // window: finish the original in-app drag there.
+                        external_drag_handoff = None;
+                        let position =
+                            drop_position.or_else(|| backend.pointer_cell_position_in_window());
+                        finish_handed_off_widget_drag(&mut editor, position);
+                        backend.set_widget_cursor(editor.widget_cursor());
+                    } else if let Some(message) = agent_pane::attach_dropped(&mut editor, &paths, drop_position) {
                         editor.show_transient_message(message);
                     } else if editor.handle_widget_sample_file_drop(&paths, drop_position, 0) {
                         // Consumed by a sample drop target (e.g. ConVerb IR waveform).
@@ -1462,14 +1504,30 @@ pub(crate) fn run_event_loop(
         // hand it to AppKit so the user can drop it into Ableton Live, Finder,
         // or any other app while keeping internal drop targets untouched inside
         // the window.
+        if external_drag_handoff.is_some() && !backend.external_file_drag_in_progress() {
+            // The OS drag ended without our window's file-drop handler taking
+            // it (that path clears the handoff above). Released over the
+            // window with nobody accepting: still an in-app drop. Otherwise
+            // it went to another app or was cancelled.
+            external_drag_handoff = None;
+            match backend.pointer_cell_position_in_window() {
+                Some(position) if !backend.external_file_drag_accepted() => {
+                    finish_handed_off_widget_drag(&mut editor, Some(position));
+                }
+                _ => editor.cancel_active_widget_drag(),
+            }
+            backend.set_widget_cursor(editor.widget_cursor());
+        }
         if pointer_is_down && !external_drag_attempted && backend.cursor_outside_window() {
             if let Some((drag_type, payload)) = editor.active_widget_drag() {
                 if drag_type == "sample" {
                     external_drag_attempted = true;
                     match external_drag::prepare_sample_drag_file(&payload) {
                         Ok(staged_path) => {
-                            if backend.begin_external_file_drag(&[staged_path]) {
-                                editor.cancel_active_widget_drag();
+                            if backend.begin_external_file_drag(std::slice::from_ref(&staged_path)) {
+                                // Keep the widget drag: AppKit owns the pointer
+                                // until the session ends, then it resolves.
+                                external_drag_handoff = Some(staged_path);
                                 backend.set_widget_cursor(editor.widget_cursor());
                                 pending_drag = None;
                                 pointer_is_down = false;
@@ -1744,6 +1802,8 @@ pub(crate) fn run_event_loop(
                                 "Scratch UI eval error: {error}"
                             )));
                         }
+                        let _ = editor.runtime_mut().eval_str("(eseq.browser/refresh-buffer)");
+                        editor.refresh_runtime_side_effects();
                         shared.ui_invalidations.clear();
 
                         frame.prev_current_track = ct;

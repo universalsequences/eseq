@@ -234,8 +234,8 @@ impl SequencerState {
                 .get(track)
                 .ok_or_else(|| format!("Track {} has no pattern pool", track + 1))?;
             let effective_id = scenes
-                .effective_pattern_id(track)
-                .ok_or_else(|| format!("Track {} has no effective pattern", track + 1))?;
+            .live_device_pattern_id(track)
+            .ok_or_else(|| format!("Track {} has no effective pattern or track sound", track + 1))?;
             let live = pool
                 .patch(effective_id)
                 .zip(pool.seq(effective_id))

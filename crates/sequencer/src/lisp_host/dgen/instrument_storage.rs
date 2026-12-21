@@ -24,6 +24,9 @@ const _: () = assert!(MAX_VOICES <= u32::BITS as usize);
 pub struct InstrumentPreset {
     pub id: String,
     pub name: String,
+    /// Sound tags (`role:bass`, `character:dark`; docs/instrument-tags-spec.md).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     pub base_note_offset: f32,
     pub params: std::collections::BTreeMap<String, f32>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -34,6 +37,13 @@ pub struct InstrumentPreset {
 pub(in crate::lisp_host) struct InstrumentMetadataFile {
     version: u32,
     run_mode: String,
+    /// One sentence for a person or agent choosing sounds
+    /// (docs/instrument-tags-spec.md §4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    /// Engine tags, constant across presets (`synthesis:fm`, `pitched`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voice_controls: Option<InstrumentVoiceControlNames>,
     /// Release manifest (instrument-versioning spec §Manifest). Carried here
@@ -1105,6 +1115,48 @@ pub fn instrument_metadata_path(name: &str) -> io::Result<PathBuf> {
     instrument_metadata_path_for_source_path(&source)
 }
 
+/// An instrument's own description and engine tags from its
+/// `instrument.json` (docs/instrument-tags-spec.md §4). A missing manifest
+/// reads as neither.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstrumentTagInfo {
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+}
+
+/// The description and tags in an `instrument.json` at `path`.
+pub fn read_instrument_tag_info(path: &Path) -> io::Result<InstrumentTagInfo> {
+    #[derive(Deserialize)]
+    struct TagView {
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+    }
+    let source = match std::fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(InstrumentTagInfo::default());
+        }
+        Err(error) => return Err(error),
+    };
+    let view: TagView = serde_json::from_str(&source).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to parse instrument metadata '{}': {error}", path.display()),
+        )
+    })?;
+    Ok(InstrumentTagInfo {
+        description: view.description.filter(|text| !text.trim().is_empty()),
+        tags: view.tags,
+    })
+}
+
+/// [`read_instrument_tag_info`] for a resolvable instrument name.
+pub fn load_instrument_tag_info(name: &str) -> io::Result<InstrumentTagInfo> {
+    read_instrument_tag_info(&instrument_metadata_path(name)?)
+}
+
 pub fn load_instrument_run_mode(name: &str) -> io::Result<CustomInstrumentRunMode> {
     let path = instrument_metadata_path(name)?;
     let source = match std::fs::read_to_string(&path) {
@@ -1141,7 +1193,8 @@ pub fn save_instrument_run_mode(name: &str, run_mode: CustomInstrumentRunMode) -
         Ok(source) => serde_json::from_str::<InstrumentMetadataFile>(&source)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => InstrumentMetadataFile {
-            version: 1, run_mode: run_mode.as_str().to_string(), voice_controls: None,
+            version: 1, run_mode: run_mode.as_str().to_string(), description: None,
+            tags: Vec::new(), voice_controls: None,
             current: None, releases: None, deprecated: false, replaced_by: None,
         },
         Err(error) => return Err(error),
@@ -2079,7 +2132,13 @@ fn promote_instrument_preset_to_factory_with_paths(
         Err(e) => return Err(e),
     };
     match bank.presets.iter_mut().find(|existing| existing.name == preset.name) {
-        Some(existing) => *existing = preset.clone(),
+        Some(existing) => {
+            let tags = std::mem::take(&mut existing.tags);
+            *existing = preset.clone();
+            if existing.tags.is_empty() {
+                existing.tags = tags;
+            }
+        }
         None => bank.presets.push(preset.clone()),
     }
     // Factory banks are written with one-space indentation; match it so a
@@ -2682,6 +2741,8 @@ fn cut_user_release_with_paths(
         Err(error) if error.kind() == io::ErrorKind::NotFound => InstrumentMetadataFile {
             version: 1,
             run_mode: CustomInstrumentRunMode::Instrument.as_str().to_string(),
+            description: None,
+            tags: Vec::new(),
             voice_controls: None,
             current: None,
             releases: None,
@@ -2745,6 +2806,8 @@ fn cut_user_release_with_paths(
         let release_metadata = InstrumentMetadataFile {
             version: metadata.version,
             run_mode: metadata.run_mode.clone(),
+            description: metadata.description.clone(),
+            tags: metadata.tags.clone(),
             voice_controls: metadata.voice_controls.clone(),
             current: None,
             releases: None,
@@ -2902,6 +2965,12 @@ pub fn load_instrument_ui_source(name: &str) -> io::Result<String> {
 
 pub fn list_saved_instruments() -> Vec<String> {
     list_saved_instruments_in(crate::app_paths::app_paths().instrument_dirs())
+}
+
+/// Non-deprecated instruments under one content root, as logical paths
+/// (`Drums/808 Kick/` for folder instruments).
+pub fn list_saved_instruments_under(root: &Path) -> Vec<String> {
+    list_saved_instruments_in(vec![root.to_path_buf()])
 }
 
 fn list_saved_instruments_in(dirs: Vec<PathBuf>) -> Vec<String> {
@@ -3206,6 +3275,7 @@ mod tier_id_tests {
         InstrumentPreset {
             id: name.to_lowercase(),
             name: name.to_string(),
+            tags: Vec::new(),
             base_note_offset: 0.0,
             params: std::collections::BTreeMap::new(),
             key_locks: std::collections::BTreeMap::new(),

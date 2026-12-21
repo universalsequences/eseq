@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Classic DX7-style six-operator FM (msfa core) with 32 algorithms, DX envelopes and Felucca macro edits. Good for electric pianos, bells, FM bass and brass. Key knobs: algorithm, Mod Level, Mod Ratio.",
+  "tags": ["synthesis:fm", "pitched"]
+}

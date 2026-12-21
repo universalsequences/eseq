@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Phase-coherent neural resynthesis transformer trained on 106 sounds (sub basses, 808s, Reeces, Rhodes, guitars, sitars, kalimbas, pads, leads) with a live KV-cache deck (freeze, scatter, speed, wander). Realistic sampled-style tones plus glitchy morphs; the instrument embedding and Scatter/Speed/Freeze matter most.",
+  "tags": ["synthesis:neural", "pitched"]
+}

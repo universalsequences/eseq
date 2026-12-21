@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "8-bit shift register with XOR feedback and gate mask; syncopated bytebeat-style rhythm and melody. Key knobs: seed, xor_mask, gate_mask.",
+  "tags": ["synthesis:chaotic", "unpitched", "generative"]
+}

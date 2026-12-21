@@ -151,7 +151,6 @@
         :h-align :center
         :v-align :center
         (v-stack :gap 0.35 :align :center :width :fill
-          (label "Track FX" :font-size 9 :color :blue :bg :transparent)
           (label "Drop Audio or MIDI Effect Here"
             :wrap true :font-size 12 :h-align :center
             :color :dim :bg :transparent))))))

@@ -6,6 +6,7 @@
     {
       "id": "Closed Hat",
       "name": "Closed Hat",
+      "tags": ["character:clean", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "carr": 127.0,
@@ -79,6 +80,7 @@
     {
       "id": "Open Hat",
       "name": "Open Hat",
+      "tags": ["character:bright", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "carr": 127.0,
@@ -152,6 +154,7 @@
     {
       "id": "Metal Hat",
       "name": "Metal Hat",
+      "tags": ["character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "carr": 100.0,
@@ -225,6 +228,7 @@
     {
       "id": "CLOSED",
       "name": "CLOSED",
+      "tags": ["character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "carr": 120.0,
@@ -298,6 +302,7 @@
     {
       "id": "OPENHAT",
       "name": "OPENHAT",
+      "tags": ["character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "carr": 120.0,
@@ -371,6 +376,7 @@
     {
       "id": "CRUSHHT",
       "name": "CRUSHHT",
+      "tags": ["character:gritty", "character:lofi"],
       "base_note_offset": 0.0,
       "params": {
         "carr": 110.0,
@@ -444,6 +450,7 @@
     {
       "id": "PEDAL",
       "name": "PEDAL",
+      "tags": ["character:soft"],
       "base_note_offset": -5.0,
       "params": {
         "carr": 100.0,
@@ -517,6 +524,7 @@
     {
       "id": "LOOSE",
       "name": "LOOSE",
+      "tags": ["character:airy"],
       "base_note_offset": 2.0,
       "params": {
         "carr": 116.0,

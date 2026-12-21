@@ -6,6 +6,7 @@
     {
       "id": "init",
       "name": "init",
+      "tags": ["role:lead", "character:clean"],
       "base_note_offset": 0.0,
       "params": {
         "amp_attack": 5.0,
@@ -30,6 +31,7 @@
     {
       "id": "glass-cloud",
       "name": "Glass Cloud",
+      "tags": ["role:texture", "character:glassy", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "amp_attack": 5.0,
@@ -54,6 +56,7 @@
     {
       "id": "drawbar-haze",
       "name": "Drawbar Haze",
+      "tags": ["role:pad", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "amp_attack": 120.0,
@@ -78,6 +81,7 @@
     {
       "id": "formant-swarm",
       "name": "Formant Swarm",
+      "tags": ["role:texture", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "amp_attack": 5.0,
@@ -102,6 +106,7 @@
     {
       "id": "octave-scatter",
       "name": "Octave Scatter",
+      "tags": ["role:texture", "role:arp", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "amp_attack": 5.0,
@@ -126,6 +131,7 @@
     {
       "id": "bit-crunch",
       "name": "Bit Crunch",
+      "tags": ["role:lead", "character:gritty", "character:lofi"],
       "base_note_offset": 0.0,
       "params": {
         "amp_attack": 5.0,
@@ -150,6 +156,7 @@
     {
       "id": "fm-rain",
       "name": "FM Rain",
+      "tags": ["role:texture", "character:bright", "character:glassy"],
       "base_note_offset": 0.0,
       "params": {
         "amp_attack": 5.0,
@@ -174,6 +181,7 @@
     {
       "id": "metal-bell",
       "name": "Metal Bell",
+      "tags": ["role:mallet", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "amp_attack": 5.0,
@@ -198,6 +206,7 @@
     {
       "id": "drone-walk",
       "name": "Drone Walk",
+      "tags": ["role:drone", "character:evolving", "character:dark"],
       "base_note_offset": 0.0,
       "params": {
         "amp_attack": 800.0,
@@ -222,6 +231,7 @@
     {
       "id": "reverse-swells",
       "name": "Reverse Swells",
+      "tags": ["role:fx", "role:pad", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "amp_attack": 5.0,
@@ -246,6 +256,7 @@
     {
       "id": "vintage-choir",
       "name": "Vintage Choir",
+      "tags": ["role:voice", "role:pad", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "amp_attack": 60.0,
@@ -270,6 +281,7 @@
     {
       "id": "frozen-ice",
       "name": "Frozen Ice",
+      "tags": ["role:pad", "character:glassy", "character:static"],
       "base_note_offset": 0.0,
       "params": {
         "amp_attack": 5.0,

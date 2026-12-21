@@ -58,6 +58,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
         let preset = super::InstrumentPreset {
             id: "afx".to_string(),
             name: "AFX".to_string(),
+            tags: Vec::new(),
             base_note_offset: 0.0,
             params: std::collections::BTreeMap::from([("cutoff".to_string(), 1200.0)]),
             key_locks,
@@ -86,6 +87,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
         let preset = super::InstrumentPreset {
             id: "keyed-vox".to_string(),
             name: "Keyed Vox".to_string(),
+            tags: Vec::new(),
             base_note_offset: 0.0,
             params: std::collections::BTreeMap::new(),
             key_locks: crate::effects::capture_key_locks_by_param_name(&source_slot, &desc),

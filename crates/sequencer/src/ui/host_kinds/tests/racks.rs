@@ -844,7 +844,7 @@ fn a_steps_pad_variant_reads_sets_and_packs_with_held() {
         2.0
     );
     assert_eq!(h.eval_7h("s.pad-variant"), Value::Number(2.0));
-    assert_eq!(h.eval_7h("s.held-pad"), Value::Number(5.0), "held 1 + 2 x variant 2");
+    assert_eq!(h.eval_7h("s.held-pad"), Value::Number(9.0), "held 1 + 2 x inside the loop 0 + 4 x variant 2");
     assert_eq!(h.app.history.undo_len(), undo + 1);
     app::edit::undo(&mut h.app);
     h.sync();

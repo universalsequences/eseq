@@ -522,6 +522,24 @@ fn widget_frag(input: WidgetVaryings) -> @location(0) vec4<f32>
         } else {
             d = min(abs(drop) - stroke, glint);
         }
+    } else if (input.value_t > 31.5) {
+        // star: Inigo Quilez's exact 5-point star SDF, pointing up (-y is up).
+        var sq: vec2<f32> = vec2<f32>(p.x, -(p.y - 0.04));
+        let k1 = vec2<f32>(0.809016994375, -0.587785252292);
+        let k2 = vec2<f32>(-k1.x, k1.y);
+        sq.x = abs(sq.x);
+        sq = sq - 2.0 * max(dot(k1, sq), 0.0) * k1;
+        sq = sq - 2.0 * max(dot(k2, sq), 0.0) * k2;
+        sq.x = abs(sq.x);
+        sq.y = sq.y - 0.48;
+        let ba = 0.45 * vec2<f32>(-k1.y, k1.x) - vec2<f32>(0.0, 1.0);
+        let h = clamp(dot(sq, ba) / dot(ba, ba), 0.0, 0.48);
+        let star = length(sq - ba * h) * sign(sq.y * ba.x - sq.x * ba.y);
+        if (filled) {
+            d = star;
+        } else {
+            d = abs(star) - stroke;
+        }
     } else if (input.value_t > 30.5) {
         // packs: Ableton-style stack of three offset landscape cards (front
         // card with top title bar, two cards stepping back toward top-right).

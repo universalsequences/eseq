@@ -6,6 +6,7 @@
     {
       "id": "Identified 909",
       "name": "Identified 909",
+      "tags": ["character:electronic", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "tune": 0.0,
@@ -49,6 +50,7 @@
     {
       "id": "Spinz Slide",
       "name": "Spinz Slide",
+      "tags": ["character:electronic", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "tune": 0.0,
@@ -92,6 +94,7 @@
     {
       "id": "Sherman Kick",
       "name": "Sherman Kick",
+      "tags": ["character:gritty", "character:electronic"],
       "base_note_offset": 0.0,
       "params": {
         "tune": 0.0,

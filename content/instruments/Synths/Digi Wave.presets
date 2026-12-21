@@ -6,6 +6,7 @@
     {
       "id": "init",
       "name": "init",
+      "tags": ["role:lead", "character:clean"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0,
@@ -48,6 +49,7 @@
     {
       "id": "8ther",
       "name": "8ther",
+      "tags": ["role:lead", "character:electronic"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.0,
@@ -90,6 +92,7 @@
     {
       "id": "9002 bass",
       "name": "9002 bass",
+      "tags": ["role:bass", "character:electronic"],
       "base_note_offset": -24.0,
       "params": {
         "am_depth": 0.0,
@@ -132,6 +135,7 @@
     {
       "id": "alien keys",
       "name": "alien keys",
+      "tags": ["role:keys", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.0,
@@ -174,6 +178,7 @@
     {
       "id": "cooler",
       "name": "cooler",
+      "tags": ["role:lead", "character:clean"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.0,
@@ -216,6 +221,7 @@
     {
       "id": "dirtbass",
       "name": "dirtbass",
+      "tags": ["role:bass", "character:gritty"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.0,
@@ -258,6 +264,7 @@
     {
       "id": "dreamchord",
       "name": "dreamchord",
+      "tags": ["role:chord", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.0,
@@ -300,6 +307,7 @@
     {
       "id": "god modum",
       "name": "god modum",
+      "tags": ["role:lead", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.0,
@@ -342,6 +350,7 @@
     {
       "id": "near-spec",
       "name": "near-spec",
+      "tags": ["role:texture", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.0,
@@ -384,6 +393,7 @@
     {
       "id": "pluck of god",
       "name": "pluck of god",
+      "tags": ["role:pluck", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.0,
@@ -426,6 +436,7 @@
     {
       "id": "prime",
       "name": "prime",
+      "tags": ["role:lead", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.0,
@@ -468,6 +479,7 @@
     {
       "id": "prometheseus",
       "name": "prometheseus",
+      "tags": ["role:lead", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.0,
@@ -510,6 +522,7 @@
     {
       "id": "stratic",
       "name": "stratic",
+      "tags": ["role:keys", "character:clean"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.0,
@@ -552,6 +565,7 @@
     {
       "id": "underwater",
       "name": "underwater",
+      "tags": ["role:pad", "character:dark", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.0,
@@ -594,6 +608,7 @@
     {
       "id": "vaporlead",
       "name": "vaporlead",
+      "tags": ["role:lead", "character:lofi"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.0,
@@ -636,6 +651,7 @@
     {
       "id": "gulp srr",
       "name": "gulp srr",
+      "tags": ["role:bass", "character:gritty", "character:lofi"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0,
@@ -678,6 +694,7 @@
     {
       "id": "ring metal",
       "name": "ring metal",
+      "tags": ["role:fx", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "am_depth": 0.85,
@@ -720,6 +737,7 @@
     {
       "id": "crushed pad",
       "name": "crushed pad",
+      "tags": ["role:pad", "character:gritty", "character:lofi"],
       "base_note_offset": -12.0,
       "params": {
         "am_depth": 0,

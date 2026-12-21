@@ -2731,6 +2731,13 @@ pub struct ProjectTrackParams {
     #[serde(default = "default_swing_resolution")]
     pub swing_resolution: u8,
     pub num_steps: usize,
+    /// The pattern's loop start (clip-edit-target spec §5.2); absent = 0.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub loop_start: usize,
+    /// The pattern's loop end, separate from its length; absent = 0 (the
+    /// loop runs to the length).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub loop_end: usize,
     #[serde(default = "default_track_volume")]
     pub volume: f32,
     #[serde(default)]
@@ -3425,6 +3432,8 @@ impl From<TrackParamsSnapshot> for ProjectTrackParams {
             swing: value.swing,
             swing_resolution: value.swing_resolution as u8,
             num_steps: value.num_steps,
+            loop_start: value.loop_start,
+            loop_end: value.loop_end,
             volume: value.volume,
             pan: value.pan,
             mute: value.mute,
@@ -3466,6 +3475,8 @@ impl From<ProjectTrackParams> for TrackParamsSnapshot {
             swing: value.swing,
             swing_resolution: SwingResolution::from_index(value.swing_resolution as u32),
             num_steps: value.num_steps,
+            loop_start: value.loop_start,
+            loop_end: value.loop_end,
             volume: value.volume,
             pan: value.pan,
             mute: value.mute,
@@ -5441,6 +5452,33 @@ mod tests {
         assert_eq!(TrackParamsSnapshot::from(restored).mono_trigger, MonoTrigger::Retrig);
     }
 
+    /// The pattern loop start (clip-edit-target spec §5.2) saves and loads,
+    /// is omitted while 0, and older files without it load 0 (play from 1).
+    #[test]
+    fn loop_start_roundtrips_and_is_omitted_while_zero() {
+        use crate::sequencer::TrackParamsSnapshot;
+        let snapshot = TrackParamsSnapshot {
+            num_steps: 32,
+            loop_start: 8,
+            loop_end: 24,
+            ..TrackParamsSnapshot::default()
+        };
+        let value = serde_json::to_value(super::ProjectTrackParams::from(snapshot)).unwrap();
+        assert_eq!(value["loop_start"], serde_json::json!(8));
+        assert_eq!(value["loop_end"], serde_json::json!(24));
+        let restored: super::ProjectTrackParams = serde_json::from_value(value).unwrap();
+        let restored = TrackParamsSnapshot::from(restored);
+        assert_eq!((restored.loop_start, restored.loop_end, restored.num_steps), (8, 24, 32));
+
+        let value =
+            serde_json::to_value(super::ProjectTrackParams::from(TrackParamsSnapshot::default()))
+                .unwrap();
+        assert!(value.get("loop_start").is_none(), "omitted while 0");
+        assert!(value.get("loop_end").is_none(), "omitted while 0");
+        let restored: super::ProjectTrackParams = serde_json::from_value(value).unwrap();
+        assert_eq!(TrackParamsSnapshot::from(restored).loop_start, 0);
+    }
+
     use super::*;
 
     #[test]
@@ -5708,6 +5746,7 @@ mod tests {
                         swing: 50.0,
                         swing_resolution: SwingResolution::Sixteenth as u8,
                         num_steps: 64,
+                        loop_start: 0, loop_end: 0,
                         volume: 0.8,
                         pan: -0.25,
                         mute: false,
@@ -5744,6 +5783,7 @@ mod tests {
                         swing: 55.0,
                         swing_resolution: SwingResolution::Quarter as u8,
                         num_steps: 128,
+                        loop_start: 0, loop_end: 0,
                         volume: 1.1,
                         pan: 0.4,
                         mute: true,

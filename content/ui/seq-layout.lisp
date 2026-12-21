@@ -1082,8 +1082,18 @@
 ;; gets the pane's base keys: without them `/` on the Patch tab opens no
 ;; command palette. A key the patcher wants (its own bindings, an open text
 ;; edit) still reaches the patcher first.
+;;
+;; A code-surface session puts its editable DGenLisp buffer in the same slot
+;; (`*instrument-code:…*` / `*effect-code:…*`). The view-keys mode is
+;; read-only and would also drop the buffer's DGenLisp mode, so those keep
+;; their own.
+(def code-surface-buffer? (buffer)
+  (or (string-starts-with? buffer "*instrument-code:")
+      (string-starts-with? buffer "*effect-code:")))
+
 (def claim-pane-keys (buffer)
-  (set-buffer-mode-for buffer eseq.sequencer-keys/view-mode-name))
+  (when (not (code-surface-buffer? buffer))
+    (set-buffer-mode-for buffer eseq.sequencer-keys/view-mode-name)))
 
 (def apply-instrument-patcher-layout (patcher-buffer)
   (do

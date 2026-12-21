@@ -2029,6 +2029,19 @@ fn parse_delete_target(kind: &Value, payload: &Value) -> Result<ActiveDeleteTarg
             }
             Ok(ActiveDeleteTarget::MixerTracks { tracks: parsed })
         }
+        Some("track-patterns") | Some("patterns") => {
+            let Value::Map(fields) = payload else {
+                return Err("track-patterns delete target expects a :cells list".to_string());
+            };
+            let cells = fields
+                .get("cells")
+                .ok_or_else(|| "track-patterns delete target expects :cells".to_string())?;
+            let parsed = parse_track_pattern_cells(&cells.borrow())?;
+            if parsed.len() < 2 {
+                return Err("track-patterns delete target expects at least two cells".to_string());
+            }
+            Ok(ActiveDeleteTarget::TrackPatterns { cells: parsed })
+        }
         Some("mixer-group") | Some("group") => {
             let group_id = value_number_field(payload, "group-id")
                 .ok_or_else(|| "mixer-group delete target expects :group-id".to_string())?;
@@ -2133,12 +2146,39 @@ fn effect_param_target(
     }
 }
 
+/// `((track pattern-id) ...)` as sorted, deduplicated (track, pattern) cells.
+pub(crate) fn parse_track_pattern_cells(value: &Value) -> Result<Vec<(usize, PatternId)>, String> {
+    let Value::List(items) = value else {
+        return Err("track pattern cells must be a list of (track pattern-id)".to_string());
+    };
+    let mut cells = Vec::with_capacity(items.len());
+    for item in items {
+        let item = item.borrow();
+        let Value::List(pair) = &*item else {
+            return Err("each track pattern cell is (track pattern-id)".to_string());
+        };
+        let number = |index: usize| match pair.get(index).map(|cell| cell.borrow().clone()) {
+            Some(Value::Number(n)) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => Ok(n),
+            _ => Err("track pattern cell fields must be non-negative integers".to_string()),
+        };
+        let (track, pattern) = (number(0)?, number(1)?);
+        if pattern < 1.0 {
+            return Err("track pattern cell pattern id must be positive".to_string());
+        }
+        cells.push((track as usize, PatternId(pattern as u64)));
+    }
+    cells.sort_unstable_by_key(|(track, id)| (*track, id.0));
+    cells.dedup();
+    Ok(cells)
+}
+
 fn active_delete_target_kind(target: Option<&ActiveDeleteTarget>) -> Value {
     match target {
         Some(ActiveDeleteTarget::MixerTrack { .. }) => Value::String("mixer-track".to_string()),
         Some(ActiveDeleteTarget::MixerTracks { .. }) => Value::String("mixer-tracks".to_string()),
         Some(ActiveDeleteTarget::MixerGroup { .. }) => Value::String("mixer-group".to_string()),
         Some(ActiveDeleteTarget::TrackPattern { .. }) => Value::String("track-pattern".to_string()),
+        Some(ActiveDeleteTarget::TrackPatterns { .. }) => Value::String("track-patterns".to_string()),
         Some(ActiveDeleteTarget::TrackSteps { .. }) => Value::String("track-steps".to_string()),
         Some(ActiveDeleteTarget::ModRoute { .. }) => Value::String("mod-route".to_string()),
         Some(ActiveDeleteTarget::FxEffect { .. }) => Value::String("fx-effect".to_string()),
@@ -2771,6 +2811,114 @@ fn register_track_selection_natives(
     });
 }
 
+struct AsyncWaveformState {
+    in_flight: HashSet<std::path::PathBuf>,
+    failed: HashMap<std::path::PathBuf, Option<std::time::SystemTime>>,
+}
+
+struct AsyncWaveformLoader {
+    state: Arc<Mutex<AsyncWaveformState>>,
+    tx: std::sync::mpsc::Sender<std::path::PathBuf>,
+}
+
+fn async_waveform_loader() -> &'static AsyncWaveformLoader {
+    static LOADER: std::sync::OnceLock<AsyncWaveformLoader> = std::sync::OnceLock::new();
+    LOADER.get_or_init(|| {
+        let state = Arc::new(Mutex::new(AsyncWaveformState {
+            in_flight: HashSet::new(),
+            failed: HashMap::new(),
+        }));
+        let (tx, rx) = std::sync::mpsc::channel::<std::path::PathBuf>();
+        let worker_state = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("waveform-loader".to_string())
+            .spawn(move || {
+                while let Ok(resolved) = rx.recv() {
+                    let key = resolved.to_string_lossy().to_string();
+                    if eseqlisp::audio::sample::get_registered_sample(&key).is_none() {
+                        match sequencer::instruments::sample_core::decode_stereo(&resolved) {
+                            Ok(decoded) => {
+                                let sample_rate = decoded.sample_rate.max(1);
+                                if decoded.source_channels >= 2 {
+                                    eseqlisp::audio::sample::SampleBuffer::register_stereo_coarse(
+                                        &resolved,
+                                        sample_rate,
+                                        &decoded.samples,
+                                        16,
+                                        16,
+                                    );
+                                } else {
+                                    eseqlisp::audio::sample::SampleBuffer::register_coarse(
+                                        &resolved,
+                                        sample_rate,
+                                        2,
+                                        &decoded.samples,
+                                        16,
+                                    );
+                                }
+                                if let Ok(mut guard) = worker_state.lock() {
+                                    guard.failed.remove(&resolved);
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("waveform async load {}: {error}", resolved.display());
+                                let mtime = std::fs::metadata(&resolved)
+                                    .ok()
+                                    .and_then(|m| m.modified().ok());
+                                if let Ok(mut guard) = worker_state.lock() {
+                                    guard.failed.insert(resolved.clone(), mtime);
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut guard) = worker_state.lock() {
+                        guard.in_flight.remove(&resolved);
+                    }
+                }
+            });
+        AsyncWaveformLoader { state, tx }
+    })
+}
+
+fn load_browser_sample_waveform_async(
+    path: &std::path::Path,
+    paths: &sequencer::app_paths::AppPaths,
+) -> Value {
+    if let Some(sample) =
+        eseqlisp::audio::sample::get_registered_sample(&path.to_string_lossy())
+    {
+        return sample.to_value();
+    }
+
+    let resolved = paths.resolve_sample_ref(path);
+    if resolved != path {
+        if let Some(sample) =
+            eseqlisp::audio::sample::get_registered_sample(&resolved.to_string_lossy())
+        {
+            return sample.to_value();
+        }
+    }
+
+    let Ok(meta) = std::fs::metadata(&resolved) else {
+        return Value::Bool(false);
+    };
+    if !meta.is_file() {
+        return Value::Bool(false);
+    }
+    let mtime = meta.modified().ok();
+    let loader = async_waveform_loader();
+    if let Ok(mut guard) = loader.state.lock() {
+        if guard.failed.get(&resolved) == Some(&mtime) {
+            return Value::Bool(false);
+        }
+        if guard.in_flight.insert(resolved.clone()) && loader.tx.send(resolved.clone()).is_err() {
+            guard.in_flight.remove(&resolved);
+            return Value::Bool(false);
+        }
+    }
+    Value::Keyword("loading".to_string())
+}
+
 fn load_browser_sample_waveform(
     path: &std::path::Path,
     paths: &sequencer::app_paths::AppPaths,
@@ -3392,6 +3540,28 @@ pub(crate) fn init_runtime(
                 );
                 ctx.enqueue_command(HostCommand::Custom {
                     name: "delete-track-pattern".to_string(),
+                    payload: Value::Map(map),
+                });
+            }
+            ActiveDeleteTarget::TrackPatterns { cells } => {
+                if current_buffer != "*mixer*" {
+                    return Ok(Value::Bool(false));
+                }
+                let list = Value::List(
+                    cells
+                        .into_iter()
+                        .map(|(track, id)| {
+                            Rc::new(RefCell::new(Value::List(vec![
+                                Rc::new(RefCell::new(Value::Number(track as f64))),
+                                Rc::new(RefCell::new(Value::Number(id.0 as f64))),
+                            ])))
+                        })
+                        .collect(),
+                );
+                let mut map = std::collections::HashMap::new();
+                map.insert("cells".to_string(), Rc::new(RefCell::new(list)));
+                ctx.enqueue_command(HostCommand::Custom {
+                    name: "delete-track-patterns".to_string(),
                     payload: Value::Map(map),
                 });
             }
@@ -6898,14 +7068,31 @@ pub(crate) fn init_runtime(
             .map_err(|error| format!("failed to query sample tags for {hash}: {error}"))?;
         Ok(build_string_list(&tags))
     });
-    // Tolerant waveform loader for the browser preview strip: resolve the
-    // same portable sample identity as audio preview, reuse a registered
-    // sample when possible, and answer `false` instead of aborting a cursor
-    // handler when the configured-store file is missing or corrupt.
+    // Tolerant waveform loader for the browser preview strip and Spores cards:
+    // resolve the same portable sample identity as audio preview, reuse a
+    // registered sample when possible, and answer `false` instead of aborting
+    // when the file is missing or corrupt. Passing `:async true` never blocks
+    // the UI thread: it kicks off a coarse background decode and returns
+    // `:loading` until registered.
     runtime.register_native("seq-sample-waveform", move |args, _ctx| {
         let Some(Value::String(path)) = args.first() else {
             return Ok(Value::Bool(false));
         };
+        let mut async_mode = false;
+        let mut idx = 1;
+        while idx + 1 < args.len() {
+            if matches!(&args[idx], Value::Keyword(k) if k == "async") {
+                async_mode = matches!(&args[idx + 1], Value::Bool(true));
+                break;
+            }
+            idx += 2;
+        }
+        if async_mode {
+            return Ok(load_browser_sample_waveform_async(
+                std::path::Path::new(path),
+                sequencer::app_paths::app_paths(),
+            ));
+        }
         match load_browser_sample_waveform(
             std::path::Path::new(path),
             sequencer::app_paths::app_paths(),
@@ -6923,6 +7110,64 @@ pub(crate) fn init_runtime(
             _ => String::new(),
         };
         Ok(build_project_tree(&query))
+    });
+    runtime.register_native("seq-project-browser", move |args, _ctx| {
+        let query = match args.first() {
+            Some(Value::String(s)) => s.as_str(),
+            _ => "",
+        };
+        let starred_only = matches!(args.get(1), Some(Value::Bool(true)));
+        let tags = value_string_list(args.get(2));
+        Ok(build_project_browser(query, starred_only, &tags))
+    });
+    runtime.register_native("seq-project-toggle-star", move |args, _ctx| {
+        let Some(Value::String(name)) = args.first() else {
+            return Err("seq-project-toggle-star expects a project name".to_string());
+        };
+        Ok(Value::Bool(crate::project_meta::toggle_star(name)))
+    });
+    runtime.register_native("seq-project-starred?", move |args, _ctx| {
+        let Some(Value::String(name)) = args.first() else {
+            return Ok(Value::Bool(false));
+        };
+        Ok(Value::Bool(crate::project_meta::is_starred(name)))
+    });
+    runtime.register_native("seq-project-tags", move |args, _ctx| {
+        let Some(Value::String(name)) = args.first() else {
+            return Ok(Value::List(Vec::new()));
+        };
+        Ok(list_value(
+            crate::project_meta::tags_of(name)
+                .into_iter()
+                .map(Value::String),
+        ))
+    });
+    runtime.register_native("seq-project-add-tags", move |args, _ctx| {
+        let (Some(Value::String(name)), Some(Value::String(input))) =
+            (args.first(), args.get(1))
+        else {
+            return Err("seq-project-add-tags expects a project name and tags string".to_string());
+        };
+        Ok(list_value(
+            crate::project_meta::add_tags(name, input)
+                .into_iter()
+                .map(Value::String),
+        ))
+    });
+    runtime.register_native("seq-project-remove-tag", move |args, _ctx| {
+        let (Some(Value::String(name)), Some(Value::String(tag))) =
+            (args.first(), args.get(1))
+        else {
+            return Err("seq-project-remove-tag expects a project name and tag string".to_string());
+        };
+        Ok(Value::Bool(crate::project_meta::remove_tag(name, tag)))
+    });
+    runtime.register_native("seq-project-all-tags", move |_args, _ctx| {
+        Ok(list_value(
+            crate::project_meta::all_tags()
+                .into_iter()
+                .map(Value::String),
+        ))
     });
     runtime.register_native("seq-script-tree", move |args, _ctx| {
         let query = match args.first() {
@@ -6989,7 +7234,91 @@ pub(crate) fn init_runtime(
             &super::instrument_favorites::favorite_instruments(),
             favorites_only,
             lisp_epoch,
+            &value_string_list(args.get(6)),
         )
+    });
+    runtime.register_native("seq-instrument-tag-facets", move |args, _ctx| {
+        let selected = value_string_list(args.first());
+        let origin_filter = match args.get(1) {
+            Some(Value::String(s)) => s.as_str(),
+            _ => "",
+        };
+        let lisp_epoch = match (args.get(2), args.get(3)) {
+            (Some(Value::Number(lib)), Some(Value::Number(rev))) => Some((*lib as u64, *rev as u64)),
+            (Some(Value::Number(lib)), _) => Some((*lib as u64, 0)),
+            _ => None,
+        };
+        crate::browser::instrument_tag_facets_value(&selected, origin_filter, lisp_epoch)
+    });
+    runtime.register_native("seq-instrument-tags", move |args, _ctx| {
+        let Some(Value::String(instrument)) = args.first() else {
+            return Err("seq-instrument-tags expects an instrument id".to_string());
+        };
+        let preset = match args.get(1) {
+            Some(Value::String(preset)) if !preset.is_empty() => Some(preset.as_str()),
+            _ => None,
+        };
+        Ok(crate::browser::instrument_tag_editor_value(instrument, preset))
+    });
+    runtime.register_native("seq-edit-instrument-tag", move |args, _ctx| {
+        let (Some(Value::String(instrument)), Some(Value::String(tag))) = (args.first(), args.get(2))
+        else {
+            return Err("seq-edit-instrument-tag expects instrument, preset, tag, add?".to_string());
+        };
+        let preset = match args.get(1) {
+            Some(Value::String(preset)) if !preset.is_empty() => Some(preset.as_str()),
+            _ => None,
+        };
+        let add = !matches!(args.get(3), Some(Value::Bool(false)) | Some(Value::Nil));
+        crate::browser::edit_instrument_tag(instrument, preset, tag, add)?;
+        Ok(Value::Bool(true))
+    });
+    runtime.register_native("seq-find-sounds", move |args, _ctx| {
+        use sequencer::instrument_tags as tags;
+        let text = |index: usize| match args.get(index) {
+            Some(Value::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        // Tags arrive as a list or as one comma/space separated string (what
+        // an agent tool passes).
+        let tag_list = |index: usize| match args.get(index) {
+            Some(Value::String(s)) => s
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_string)
+                .collect(),
+            other => value_string_list(other),
+        };
+        let query = tags::TagQuery { all: tag_list(0), any: tag_list(1), exclude: tag_list(2), text: text(3) }
+            .normalized();
+        let limit = match args.get(4) {
+            Some(Value::Number(n)) if *n >= 1.0 => *n as usize,
+            _ => 40,
+        };
+        let unknown: Vec<String> = query
+            .all
+            .iter()
+            .chain(&query.any)
+            .chain(&query.exclude)
+            .filter(|tag| tags::validate_factory_tag(tag).is_err() && !tag.starts_with("folder:"))
+            .cloned()
+            .collect();
+        let catalog = tags::catalog();
+        let mut out = tags::format_hits(&tags::find(&catalog, &query), limit);
+        if !unknown.is_empty() {
+            out.push_str(&format!(
+                "\nNote: not in the shared vocabulary (only user tags can match): {}\nVocabulary:\n{}",
+                unknown.join(", "),
+                tags::vocabulary::describe()
+            ));
+        }
+        Ok(Value::String(out))
+    });
+    runtime.register_native("seq-sound-tag-vocabulary", move |_args, _ctx| {
+        Ok(Value::String(sequencer::instrument_tags::vocabulary::describe()))
+    });
+    runtime.register_native("seq-instrument-tag-epoch", move |_args, _ctx| {
+        Ok(Value::Number(sequencer::instrument_tags::overlay_epoch() as f64))
     });
     runtime.register_native("seq-toggle-favorite-instrument", move |args, _ctx| {
         match args.first() {
@@ -8254,6 +8583,41 @@ fn document_metal_seq_natives(runtime: &mut Runtime) {
             "Return the project browser tree filtered by query.",
         ),
         (
+            "seq-project-browser",
+            "(seq-project-browser query [starred-only] [tags])",
+            "Return structured data for the Projects tab: :items (annotated with :starred, :status-icon :star when starred, and :tags), :tags facets, :all-tags, and :starred-count.",
+        ),
+        (
+            "seq-project-toggle-star",
+            "(seq-project-toggle-star name)",
+            "Flip a project's starred state (persisted in project_meta.json) and return the new state.",
+        ),
+        (
+            "seq-project-starred?",
+            "(seq-project-starred? name)",
+            "True when the named project is starred.",
+        ),
+        (
+            "seq-project-tags",
+            "(seq-project-tags name)",
+            "Return the normalized list of tags on the named project.",
+        ),
+        (
+            "seq-project-add-tags",
+            "(seq-project-add-tags name tags)",
+            "Add one or more comma-separated tags to the named project (persisted in project_meta.json). Returns newly added normalized tags.",
+        ),
+        (
+            "seq-project-remove-tag",
+            "(seq-project-remove-tag name tag)",
+            "Remove a tag from the named project (persisted in project_meta.json). Returns whether anything changed.",
+        ),
+        (
+            "seq-project-all-tags",
+            "(seq-project-all-tags)",
+            "Return the sorted list of all unique tags across stored project metadata.",
+        ),
+        (
             "seq-script-tree",
             "(seq-script-tree query)",
             "Return the script browser tree filtered by query.",
@@ -8270,8 +8634,38 @@ fn document_metal_seq_natives(runtime: &mut Runtime) {
         ),
         (
             "seq-saved-instrument-tree",
-            "(seq-saved-instrument-tree query [project-engines] [origin] [favorites-only])",
-            "Return the saved instrument browser tree filtered by query. `origin` is \"factory\", \"user\", \"pkg\", or \"\" for every tier. Favorited rows carry `:status-icon :heart`; `favorites-only` true keeps only them.",
+            "(seq-saved-instrument-tree query [project-engines] [origin] [favorites-only] [library-epoch] [revision] [tags])",
+            "Return the saved instrument browser tree filtered by query. `origin` is \"factory\", \"user\", \"pkg\", or \"\" for every tier. Favorited rows carry `:status-icon :heart`; `favorites-only` true keeps only them. `tags` (all-of, implications expanded) narrows instruments to the presets carrying every tag (docs/instrument-tags-spec.md).",
+        ),
+        (
+            "seq-instrument-tag-facets",
+            "(seq-instrument-tag-facets selected [origin] [library-epoch] [revision])",
+            "Tag accordions for the Instruments tab: {:facets [{:name :label :tags}...] :matches n}, Role/Synthesis/Character then Tags; each tag {:name :label :count :selected}, counted as presets matching `selected` plus that tag.",
+        ),
+        (
+            "seq-instrument-tags",
+            "(seq-instrument-tags instrument-id [preset])",
+            "An instrument's (or preset's) tags for editing: {:key :shipped :tags :inherited :description}.",
+        ),
+        (
+            "seq-edit-instrument-tag",
+            "(seq-edit-instrument-tag instrument-id preset tag add?)",
+            "Add (add? true) or remove a user tag on an instrument (preset \"\") or preset; persisted to instrument_tags.json.",
+        ),
+        (
+            "seq-find-sounds",
+            "(seq-find-sounds all [any] [exclude] [text] [limit])",
+            "Search instrument presets by tag (docs/instrument-tags-spec.md): `all` every tag, `any` at least one, `exclude` none; tags as a list or a comma-separated string. Returns agent-readable text grouped by instrument, with each instrument's load name.",
+        ),
+        (
+            "seq-sound-tag-vocabulary",
+            "(seq-sound-tag-vocabulary)",
+            "The closed instrument/preset tag vocabulary as text.",
+        ),
+        (
+            "seq-instrument-tag-epoch",
+            "(seq-instrument-tag-epoch)",
+            "Moves whenever the user's instrument tags change.",
         ),
         (
             "seq-toggle-favorite-instrument",

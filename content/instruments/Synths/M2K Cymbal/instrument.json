@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K DRM-CYMB cymbal voice: FM-modulated metallic carrier with a swell and long fall. Key knobs: carr, m1/m2 (FM depths), dec.",
+  "tags": ["synthesis:fm", "synthesis:noise", "unpitched", "role:cymbal"]
+}

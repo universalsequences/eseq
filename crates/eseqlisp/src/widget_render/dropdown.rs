@@ -134,8 +134,12 @@ struct DropdownState {
     /// Height of the pinned filter row above the list (0 without one); set
     /// at render time for hit-testing.
     list_top: f32,
-    /// Rows the open menu shows after filtering (set at render time).
-    row_count: usize,
+    /// Height of the pinned footer area below the list (0 without one); set
+    /// at render time for hit-testing and scroll bounds.
+    footer_height: f32,
+    /// Scrollable rows the open menu shows after filtering (excluding the
+    /// pinned footer); set at render time.
+    list_row_count: usize,
     /// The `:on-cancel` callback, armed once `:on-highlight` has fired:
     /// closing the menu without a pick queues it (see [`take_pending_cancels`]).
     cancel: Option<Value>,
@@ -337,23 +341,21 @@ pub fn hover_overlay(widget_id: u64, local_row: f32) -> bool {
             return false;
         }
 
-        let overlay_rect = super::overlay_rect_for_widget(widget_id);
-        let menu_row = if let Some(rect) = overlay_rect {
-            let r = local_row - rect.row;
-            if r >= 0.0 && r < rect.height { r } else { -1.0 }
-        } else {
+        let Some(rect) = super::overlay_rect_for_widget(widget_id) else {
             return false;
         };
+        let menu_row = local_row - rect.row;
 
-        let new_idx = if menu_row >= state.list_top + MENU_PADDING_V {
-            let idx = list_row_index(menu_row, state.list_top, state.scroll_offset);
-            if idx >= 0 && (idx as usize) < state.row_count {
-                Some(idx as usize)
-            } else {
-                state.hovered_idx
-            }
-        } else {
-            state.hovered_idx
+        let new_idx = match hit_test_menu_row(
+            menu_row,
+            rect.height,
+            state.list_top,
+            state.footer_height,
+            state.scroll_offset,
+            state.list_row_count,
+        ) {
+            MenuHit::Row(idx) => Some(idx),
+            MenuHit::Chrome | MenuHit::Outside => state.hovered_idx,
         };
 
         if new_idx != state.hovered_idx {
@@ -375,11 +377,13 @@ pub fn scroll_overlay(widget_id: u64, delta_y: f32) -> bool {
         let Some(state) = states.get_mut(&state_key) else {
             return false;
         };
-        if !state.open || state.content_height <= state.visible_height {
+        let list_visible = (state.visible_height - state.list_top - state.footer_height).max(0.0);
+        let list_content = (state.content_height - state.list_top - state.footer_height).max(0.0);
+        if !state.open || list_visible <= 0.0 || list_content <= list_visible {
             return false;
         }
 
-        let max_scroll = (state.content_height - state.visible_height).max(0.0);
+        let max_scroll = (list_content - list_visible).max(0.0);
         let scroll_speed = 0.05;
         state.scroll_offset = (state.scroll_offset - delta_y * scroll_speed).clamp(0.0, max_scroll);
         super::bump_widget_state_generation();
@@ -440,8 +444,9 @@ fn string_prop(props: &HashMap<String, Value>, key: &str) -> Option<String> {
     }
 }
 
-/// `:footer "Extract…"`: an action row under the options; picking it calls
-/// `:on-change` with the footer's own text. Never filtered away.
+/// `:footer "Extract…"`: an action row pinned at the bottom of the menu
+/// below the scrollable options; picking it calls `:on-change` with the
+/// footer's own text. Never filtered away and never scrolled out of view.
 fn get_footer(props: &HashMap<String, Value>) -> Option<String> {
     string_prop(props, "footer")
 }
@@ -464,8 +469,35 @@ fn get_details(props: &HashMap<String, Value>) -> Vec<String> {
 /// Height of the filter row pinned above a `:filterable` list.
 const FILTER_ROW_HEIGHT: f32 = MENU_ROW_HEIGHT + 0.35;
 
+/// Height of the pinned `:footer` action area below the scrollable list:
+/// top padding below the separator, one menu row, and bottom panel padding
+/// (matching [`MENU_PADDING_V`] so a hovered footer pill shares the panel's
+/// concentric bottom corners).
+const FOOTER_ROW_HEIGHT: f32 = MENU_ROW_HEIGHT + MENU_PADDING_V * 2.0;
+
 fn list_top(props: &HashMap<String, Value>) -> f32 {
     if is_filterable(props) { FILTER_ROW_HEIGHT } else { 0.0 }
+}
+
+fn footer_height(props: &HashMap<String, Value>) -> f32 {
+    if get_footer(props).is_some() { FOOTER_ROW_HEIGHT } else { 0.0 }
+}
+
+/// Number of scrollable rows (options and section headers), excluding the
+/// pinned `:footer` row at the end of `rows`.
+fn list_row_count(rows: &[MenuRow]) -> usize {
+    match rows.last() {
+        Some(MenuRow::Footer) => rows.len() - 1,
+        _ => rows.len(),
+    }
+}
+
+fn list_content_height(list_count: usize, has_footer: bool) -> f32 {
+    if list_count == 0 && has_footer {
+        0.0
+    } else {
+        list_count as f32 * MENU_ROW_HEIGHT + MENU_PADDING_V * 2.0
+    }
 }
 
 /// List rows a `:filterable` menu shows before it scrolls. Those menus hold
@@ -562,6 +594,44 @@ fn step_row(rows: &[MenuRow], from: Option<usize>, forward: bool) -> Option<usiz
 /// pinned filter row and shifted by the list's scroll.
 fn list_row_index(menu_row: f32, list_top: f32, scroll: f32) -> isize {
     ((menu_row - list_top + scroll - MENU_PADDING_V) / MENU_ROW_HEIGHT).floor() as isize
+}
+
+/// What a pointer at `menu_row` (rows from the overlay's top) lands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuHit {
+    /// Inside non-pickable menu chrome (filter row or vertical padding).
+    Chrome,
+    /// On a menu row (index into `menu_rows`: `0..list_row_count` for list
+    /// items/headers, `list_row_count` for the pinned `:footer`).
+    Row(usize),
+    /// Outside the overlay rect.
+    Outside,
+}
+
+fn hit_test_menu_row(
+    menu_row: f32,
+    menu_height: f32,
+    list_top: f32,
+    footer_height: f32,
+    scroll_offset: f32,
+    list_row_count: usize,
+) -> MenuHit {
+    if menu_row < 0.0 || menu_row >= menu_height {
+        return MenuHit::Outside;
+    }
+    let list_bottom = (menu_height - footer_height).max(list_top);
+    if footer_height > 0.0 && menu_row >= list_bottom {
+        return MenuHit::Row(list_row_count);
+    }
+    if menu_row < list_top + MENU_PADDING_V {
+        return MenuHit::Chrome;
+    }
+    let idx = list_row_index(menu_row, list_top, scroll_offset);
+    if idx >= 0 && (idx as usize) < list_row_count {
+        MenuHit::Row(idx as usize)
+    } else {
+        MenuHit::Chrome
+    }
 }
 
 /// The row index of the selected option in `rows`, if it is shown.
@@ -781,10 +851,11 @@ fn compute_menu_geometry(
     viewport_top: f32,
     viewport_bottom: f32,
 ) -> MenuGeometry {
-    compute_menu_geometry_with_top(
+    compute_menu_geometry_with_chrome(
         trigger_row,
         trigger_height,
         option_count,
+        0.0,
         0.0,
         f32::INFINITY,
         viewport_top,
@@ -793,43 +864,55 @@ fn compute_menu_geometry(
 }
 
 /// [`compute_menu_geometry`] with a pinned filter row of `list_top` rows
-/// above the list, showing at most `max_rows` list rows (the rest scroll).
-fn compute_menu_geometry_with_top(
+/// above the list and an optional pinned footer of `footer_height` rows below
+/// it, showing at most `max_rows` scrollable list rows (the rest scroll).
+fn compute_menu_geometry_with_chrome(
     trigger_row: f32,
     trigger_height: f32,
-    option_count: usize,
+    list_count: usize,
     list_top: f32,
+    footer_height: f32,
     max_rows: f32,
     viewport_top: f32,
     viewport_bottom: f32,
 ) -> MenuGeometry {
-    let full_height =
-        list_top + option_count as f32 * MENU_ROW_HEIGHT + MENU_PADDING_V * 2.0;
-    // Placement works on the capped height; `full_height` is what scrolls.
-    let content_height =
-        full_height.min(list_top + max_rows * MENU_ROW_HEIGHT + MENU_PADDING_V * 2.0);
+    let has_footer = footer_height > 0.0;
+    let list_full = list_content_height(list_count, has_footer);
+    let full_height = list_top + list_full + footer_height;
+    // Placement works on the capped height; `list_full` is what scrolls.
+    let list_capped = if list_count == 0 && has_footer {
+        0.0
+    } else {
+        list_full.min(max_rows * MENU_ROW_HEIGHT + MENU_PADDING_V * 2.0)
+    };
+    let capped_height = list_top + list_capped + footer_height;
     let gap = 0.15;
     // Reserve space for the border so it isn't clipped by the frame edge.
     let border_inset = 0.1;
     let below_top = trigger_row + trigger_height + gap;
 
-    let (menu_top, visible_height) = if below_top + content_height + border_inset <= viewport_bottom
+    let (menu_top, visible_height) = if below_top + capped_height + border_inset <= viewport_bottom
     {
         // Fits below trigger
-        (below_top, content_height)
-    } else if trigger_row - content_height - gap >= viewport_top + border_inset {
+        (below_top, capped_height)
+    } else if trigger_row - capped_height - gap >= viewport_top + border_inset {
         // Fits above trigger
-        (trigger_row - content_height - gap, content_height)
+        (trigger_row - capped_height - gap, capped_height)
     } else {
         // Doesn't fit either way — fill viewport minus border insets
         let viewport_height = (viewport_bottom - viewport_top).max(0.0);
         let h = (viewport_height - border_inset * 2.0)
             .max(0.0)
-            .min(content_height);
+            .min(capped_height);
         (viewport_top + border_inset, h)
     };
 
-    let max_scroll = (full_height - visible_height).max(0.0);
+    let list_visible = (visible_height - list_top - footer_height).max(0.0);
+    let max_scroll = if list_visible > 0.0 {
+        (list_full - list_visible).max(0.0)
+    } else {
+        0.0
+    };
 
     MenuGeometry {
         menu_top,
@@ -839,24 +922,27 @@ fn compute_menu_geometry_with_top(
     }
 }
 
-/// Ensure scroll offset keeps `hovered_idx` visible within the menu viewport.
-fn ensure_visible(state: &mut DropdownState, option_count: usize) {
+/// Ensure scroll offset keeps `hovered_idx` visible within the scrollable list
+/// window. Hovering the pinned `:footer` (`idx >= list_count`) leaves scroll
+/// alone so pointing at the footer does not jump the list.
+fn ensure_visible(state: &mut DropdownState, list_count: usize) {
     let Some(idx) = state.hovered_idx else { return };
-    if state.visible_height <= 0.0 {
+    if state.visible_height <= 0.0 || idx >= list_count {
         return;
     }
-    let content_height =
-        state.list_top + option_count as f32 * MENU_ROW_HEIGHT + MENU_PADDING_V * 2.0;
-    let max_scroll = (content_height - state.visible_height).max(0.0);
-    // In list space: the pinned filter row takes `list_top` of the window.
+    let window = (state.visible_height - state.list_top - state.footer_height).max(0.0);
+    if window <= 0.0 {
+        return;
+    }
+    let list_full = list_content_height(list_count, state.footer_height > 0.0);
+    let max_scroll = (list_full - window).max(0.0);
     let item_top = MENU_PADDING_V + idx as f32 * MENU_ROW_HEIGHT;
     let item_bottom = item_top + MENU_ROW_HEIGHT;
-    let window = state.visible_height - state.list_top;
 
-    if item_top < state.scroll_offset {
-        state.scroll_offset = item_top;
-    } else if item_bottom > state.scroll_offset + window {
-        state.scroll_offset = item_bottom - window;
+    if item_top - MENU_PADDING_V < state.scroll_offset {
+        state.scroll_offset = item_top - MENU_PADDING_V;
+    } else if item_bottom + MENU_PADDING_V > state.scroll_offset + window {
+        state.scroll_offset = item_bottom + MENU_PADDING_V - window;
     }
     state.scroll_offset = state.scroll_offset.clamp(0.0, max_scroll);
 }
@@ -913,8 +999,8 @@ number, :value-index picks option number (:value-index - :value-index-offset). A
 click or Enter opens the menu; Up/Down move, Enter or a click picks, Esc closes. \
 :on-change receives ONE string, the picked option's text, even when you display \
 with :value-index, so map it back to a number yourself. :headers '(0 4) marks \
-option indices as dimmed, unpickable section titles; :footer \"More...\" adds an \
-action row whose own text is sent to :on-change; :details (parallel to :options) \
+option indices as dimmed, unpickable section titles; :footer \"More...\" pins an \
+action row at the bottom of the menu whose own text is sent to :on-change; :details (parallel to :options) \
 adds dim right-hand text per row, :detail dim text on the trigger; :filterable \
 true lets typing narrow an open menu (:filter-placeholder) and caps it at about \
 ten rows, the rest scrolling; :menu-max-rows sets that cap on any menu (0 = no \
@@ -1032,44 +1118,49 @@ draw passes. Example: \
             // Use the overlay rect (registered at render time) for hit-testing.
             // The overlay rect is in screen-space; local_row is in layout-space.
             let overlay_rect = super::overlay_rect_for_widget(node.widget_id);
-            let menu_row = if let Some(rect) = overlay_rect {
-                let r = local_row - rect.row;
-                if r >= 0.0 && r < rect.height { r } else { -1.0 }
-            } else {
-                -1.0
-            };
+            let hit = overlay_rect.map_or(MenuHit::Outside, |rect| {
+                hit_test_menu_row(
+                    local_row - rect.row,
+                    rect.height,
+                    list_top(&node.props),
+                    footer_height(&node.props),
+                    state.scroll_offset,
+                    list_row_count(&rows),
+                )
+            });
 
-            if menu_row >= 0.0 && menu_row < state.list_top + MENU_PADDING_V {
-                // The pinned filter row: typing edits it, a click keeps the
-                // menu open.
-                return MouseEventOutcome::Consume;
-            }
-            if menu_row >= 0.0 {
-                let item_idx = list_row_index(menu_row, state.list_top, state.scroll_offset);
-                if item_idx >= 0 && (item_idx as usize) < rows.len() {
-                    let item_idx = item_idx as usize;
-                    let Some(value) = row_value(&node.props, rows[item_idx]) else {
-                        // A section header is not an option: the menu stays open.
-                        return MouseEventOutcome::Consume;
-                    };
-                    state.hovered_idx = Some(item_idx);
-                    set_state(node.widget_id, state);
-                    if matches!(mouse_kind, MouseEventKind::Down(MouseButton::Left)) {
-                        let mut state = get_state(node.widget_id);
-                        state.cancel = None;
-                        state.open = false;
-                        state.hovered_idx = None;
-                        state.ignore_opening_mouse_up = false;
-                        state.scroll_offset = 0.0;
-                        state.filter.clear();
-                        set_state(node.widget_id, state);
-                        super::remove_overlay(node.widget_id);
-                        return MouseEventOutcome::Dispatch(WidgetEvent::Custom(Value::String(
-                            value,
-                        )));
-                    }
+            match hit {
+                MenuHit::Chrome => {
+                    // The pinned filter row or menu padding: typing edits the
+                    // filter, a click keeps the menu open.
                     return MouseEventOutcome::Consume;
                 }
+                MenuHit::Row(item_idx) => {
+                    if let Some(row) = rows.get(item_idx).copied() {
+                        let Some(value) = row_value(&node.props, row) else {
+                            // A section header is not an option: the menu stays open.
+                            return MouseEventOutcome::Consume;
+                        };
+                        state.hovered_idx = Some(item_idx);
+                        set_state(node.widget_id, state);
+                        if matches!(mouse_kind, MouseEventKind::Down(MouseButton::Left)) {
+                            let mut state = get_state(node.widget_id);
+                            state.cancel = None;
+                            state.open = false;
+                            state.hovered_idx = None;
+                            state.ignore_opening_mouse_up = false;
+                            state.scroll_offset = 0.0;
+                            state.filter.clear();
+                            set_state(node.widget_id, state);
+                            super::remove_overlay(node.widget_id);
+                            return MouseEventOutcome::Dispatch(WidgetEvent::Custom(Value::String(
+                                value,
+                            )));
+                        }
+                        return MouseEventOutcome::Consume;
+                    }
+                }
+                MenuHit::Outside => {}
             }
 
             if matches!(mouse_kind, MouseEventKind::Up(MouseButton::Left)) {
@@ -1142,6 +1233,7 @@ draw passes. Example: \
             KeyCode::Char(ch) if typing => {
                 state.filter.push(ch);
                 let rows = menu_rows(&node.props, &state.filter);
+                state.list_row_count = list_row_count(&rows);
                 state.hovered_idx = first_filtered_hover(&rows, &state.filter);
                 state.scroll_offset = 0.0;
                 set_state(node.widget_id, state);
@@ -1150,6 +1242,7 @@ draw passes. Example: \
             KeyCode::Backspace if typing => {
                 state.filter.pop();
                 let rows = menu_rows(&node.props, &state.filter);
+                state.list_row_count = list_row_count(&rows);
                 state.hovered_idx = first_filtered_hover(&rows, &state.filter);
                 state.scroll_offset = 0.0;
                 set_state(node.widget_id, state);
@@ -1157,7 +1250,7 @@ draw passes. Example: \
             }
             KeyCode::Down => {
                 state.hovered_idx = step_row(&rows, state.hovered_idx, true);
-                ensure_visible(&mut state, rows.len());
+                ensure_visible(&mut state, list_row_count(&rows));
                 let event = highlight_event(node, &mut state, &rows);
                 set_state(node.widget_id, state);
                 Some(event)
@@ -1167,7 +1260,7 @@ draw passes. Example: \
                     None => step_row(&rows, None, true),
                     from => step_row(&rows, from, false),
                 };
-                ensure_visible(&mut state, rows.len());
+                ensure_visible(&mut state, list_row_count(&rows));
                 let event = highlight_event(node, &mut state, &rows);
                 set_state(node.widget_id, state);
                 Some(event)
@@ -1545,6 +1638,8 @@ draw passes. Example: \
 
         // ── Menu overlay (when open) ──
         let rows = menu_rows(&node.props, &state.filter);
+        let list_count = list_row_count(&rows);
+        let list_rows = &rows[..list_count];
         let filterable = is_filterable(&node.props);
         if state.open && (!rows.is_empty() || filterable) {
             let screen_col = node.rect.col - viewport.scroll_left;
@@ -1553,12 +1648,14 @@ draw passes. Example: \
             let viewport_bottom = viewport.overlay_viewport_bottom;
             let viewport_top = viewport_bottom - viewport_rows;
             let list_top = list_top(&node.props);
+            let footer_h = footer_height(&node.props);
 
-            let geo = compute_menu_geometry_with_top(
+            let geo = compute_menu_geometry_with_chrome(
                 screen_row,
                 node.rect.height,
-                rows.len(),
+                list_count,
                 list_top,
+                footer_h,
                 max_rows(&node.props),
                 viewport_top,
                 viewport_bottom,
@@ -1568,14 +1665,15 @@ draw passes. Example: \
             state.visible_height = geo.visible_height;
             state.content_height = geo.content_height;
             state.list_top = list_top;
-            state.row_count = rows.len();
+            state.footer_height = footer_h;
+            state.list_row_count = list_count;
             state.scroll_offset = state.scroll_offset.clamp(0.0, geo.max_scroll);
             // Ensure the hovered item is visible (e.g. when opening with a far-down selection)
-            ensure_visible(&mut state, rows.len());
+            ensure_visible(&mut state, list_count);
             set_state(node.widget_id, state.clone());
 
             // Menu width: at least trigger width, expanded to fit longest row
-            let needs_scrollbar = geo.content_height > geo.visible_height;
+            let needs_scrollbar = geo.max_scroll > 0.0;
             let check_col_width = if action_menu { 0.0 } else { 1.5 }; // selected-item mark
             let text_left_pad = PADDING_H + check_col_width;
             let scrollbar_pad = if needs_scrollbar {
@@ -1672,124 +1770,112 @@ draw passes. Example: \
                 row: geo.menu_top + list_top,
                 col: menu_col,
                 width: menu_width,
-                height: (geo.visible_height - list_top).max(0.0),
+                height: (geo.visible_height - list_top - footer_h).max(0.0),
             };
-            super::push_overlay_primitive(GpuPrimitive::PushClipRect(list_rect));
-
-            // Rows — only emit those within the visible scroll window
             let sel_idx = selected_index(&options, &selected);
             let scroll_off = state.scroll_offset;
             let label_col = menu_col + PADDING_H;
             let item_text_col = label_col + check_col_width;
             let item_right = menu_col + menu_width - PADDING_H - scrollbar_pad;
-            let footer_color = resolve_named_color(
-                &node.props,
-                "footer-color",
-                Color { r: 0.45, g: 0.63, b: 1.0, a: 1.0 },
-            );
-            for (i, row) in rows.iter().enumerate() {
-                let content_y = MENU_PADDING_V + i as f32 * MENU_ROW_HEIGHT;
-                let visible_y = content_y - scroll_off;
-                if visible_y + MENU_ROW_HEIGHT < 0.0 || visible_y >= list_rect.height {
-                    continue;
-                }
-                let item_y = list_rect.row + visible_y;
-                let row_rect = Rect { row: item_y, col: menu_col, width: menu_width, height: MENU_ROW_HEIGHT };
-                let is_header = matches!(row, MenuRow::Header(_));
-                let is_footer = matches!(row, MenuRow::Footer);
-                let is_hovered = state.hovered_idx == Some(i) && !is_header;
-                if is_footer {
-                    // A hairline separates the action from the options.
-                    super::push_overlay_primitive(GpuPrimitive::Rect(super::GpuRectPrimitive {
-                        rect: Rect { row: item_y, col: menu_col + 0.35, width: menu_width - 0.7, height: 0.04 },
-                        color: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 },
-                    }));
-                }
-                if is_hovered {
-                    super::menu_style::emit_row_highlight(row_rect, hover_bg, viewport);
-                }
 
-                let (text, text_col, fg) = match *row {
-                    MenuRow::Option(idx) => {
-                        if !action_menu && sel_idx == Some(idx) {
-                            super::push_overlay_primitive(super::menu_style::checkmark_primitive(
-                                row_rect,
-                                menu_font_size,
-                                check_color,
-                                viewport,
-                            ));
-                        }
-                        // Detail, right-aligned and dim (white on the hover).
-                        if let Some(detail) = details.get(idx).filter(|d| !d.is_empty()) {
-                            super::push_overlay_primitive(GpuPrimitive::ProportionalText(
-                                GpuProportionalTextPrimitive {
-                                    row: item_y + (MENU_ROW_HEIGHT - 1.0) * 0.5,
-                                    col: item_text_col,
-                                    align_width: (item_right - item_text_col).max(0.0),
-                                    h_align: 1.0,
-                                    text: detail.clone(),
-                                    font_size: detail_font_size,
-                                    scale: 1.0,
-                                    fg: if is_hovered { theme::FG() } else { theme::DIM() },
-                                    bg: transparent,
-                                    face: crate::ui::glyph_atlas::TextFace::Regular,
-                                    fade_width: 0.0,
-                                },
-                            ));
-                        }
-                        (options[idx].clone(), item_text_col, theme::FG())
+            if !list_rows.is_empty() && list_rect.height > 0.0 {
+                super::push_overlay_primitive(GpuPrimitive::PushClipRect(list_rect));
+
+                // Scrollable rows — only emit those within the visible scroll window
+                for (i, row) in list_rows.iter().enumerate() {
+                    let content_y = MENU_PADDING_V + i as f32 * MENU_ROW_HEIGHT;
+                    let visible_y = content_y - scroll_off;
+                    if visible_y + MENU_ROW_HEIGHT < 0.0 || visible_y >= list_rect.height {
+                        continue;
                     }
-                    // A header starts at the check column, dimmed, so the
-                    // options under it read as its members.
-                    MenuRow::Header(idx) => (options[idx].clone(), label_col, theme::DIM()),
-                    MenuRow::Footer => (
-                        footer.clone().unwrap_or_default(),
-                        item_text_col,
-                        if is_hovered { theme::FG() } else { footer_color },
-                    ),
-                };
-                let detail_room = match *row {
-                    MenuRow::Option(idx) => details.get(idx).map_or(0.0, |detail| {
-                        if detail.is_empty() { 0.0 } else { text_w(detail, detail_font_size) + 1.0 }
-                    }),
-                    _ => 0.0,
-                };
-                let option_display = truncate_text_to_width(
-                    &text,
-                    (item_right - text_col - detail_room).max(0.0),
-                    menu_font_size,
-                    viewport.cell_w,
-                );
-                if option_display.is_empty() {
-                    continue;
-                }
-                super::push_overlay_primitive(GpuPrimitive::ProportionalText(
-                    GpuProportionalTextPrimitive {
-                        row: item_y + (MENU_ROW_HEIGHT - 1.0) * 0.5,
-                        col: text_col,
-                        align_width: 0.0,
-                        h_align: 0.0,
-                        text: option_display,
-                        font_size: menu_font_size,
-                        scale: 1.0,
-                        // Popup labels are chrome, not the trigger's colored value.
-                        fg,
-                        bg: transparent,
-                        face: crate::ui::glyph_atlas::TextFace::Regular,
-                        fade_width: 0.0,
-                    },
-                ));
-            }
-            super::push_overlay_primitive(GpuPrimitive::PopClipRect);
+                    let item_y = list_rect.row + visible_y;
+                    let row_rect = Rect { row: item_y, col: menu_col, width: menu_width, height: MENU_ROW_HEIGHT };
+                    let is_header = matches!(row, MenuRow::Header(_));
+                    let is_hovered = state.hovered_idx == Some(i) && !is_header;
+                    if is_hovered {
+                        super::menu_style::emit_row_highlight(row_rect, hover_bg, viewport);
+                    }
 
-            // Scrollbar indicator (when content is taller than visible area)
+                    let (text, text_col, fg) = match *row {
+                        MenuRow::Option(idx) => {
+                            if !action_menu && sel_idx == Some(idx) {
+                                super::push_overlay_primitive(super::menu_style::checkmark_primitive(
+                                    row_rect,
+                                    menu_font_size,
+                                    check_color,
+                                    viewport,
+                                ));
+                            }
+                            // Detail, right-aligned and dim (white on the hover).
+                            if let Some(detail) = details.get(idx).filter(|d| !d.is_empty()) {
+                                super::push_overlay_primitive(GpuPrimitive::ProportionalText(
+                                    GpuProportionalTextPrimitive {
+                                        row: item_y + (MENU_ROW_HEIGHT - 1.0) * 0.5,
+                                        col: item_text_col,
+                                        align_width: (item_right - item_text_col).max(0.0),
+                                        h_align: 1.0,
+                                        text: detail.clone(),
+                                        font_size: detail_font_size,
+                                        scale: 1.0,
+                                        fg: if is_hovered { theme::FG() } else { theme::DIM() },
+                                        bg: transparent,
+                                        face: crate::ui::glyph_atlas::TextFace::Regular,
+                                        fade_width: 0.0,
+                                    },
+                                ));
+                            }
+                            (options[idx].clone(), item_text_col, theme::FG())
+                        }
+                        // A header starts at the check column, dimmed, so the
+                        // options under it read as its members.
+                        MenuRow::Header(idx) => (options[idx].clone(), label_col, theme::DIM()),
+                        MenuRow::Footer => unreachable!("footer is pinned below list_rect"),
+                    };
+                    let detail_room = match *row {
+                        MenuRow::Option(idx) => details.get(idx).map_or(0.0, |detail| {
+                            if detail.is_empty() { 0.0 } else { text_w(detail, detail_font_size) + 1.0 }
+                        }),
+                        _ => 0.0,
+                    };
+                    let option_display = truncate_text_to_width(
+                        &text,
+                        (item_right - text_col - detail_room).max(0.0),
+                        menu_font_size,
+                        viewport.cell_w,
+                    );
+                    if option_display.is_empty() {
+                        continue;
+                    }
+                    super::push_overlay_primitive(GpuPrimitive::ProportionalText(
+                        GpuProportionalTextPrimitive {
+                            row: item_y + (MENU_ROW_HEIGHT - 1.0) * 0.5,
+                            col: text_col,
+                            align_width: 0.0,
+                            h_align: 0.0,
+                            text: option_display,
+                            font_size: menu_font_size,
+                            scale: 1.0,
+                            // Popup labels are chrome, not the trigger's colored value.
+                            fg,
+                            bg: transparent,
+                            face: crate::ui::glyph_atlas::TextFace::Regular,
+                            fade_width: 0.0,
+                        },
+                    ));
+                }
+                super::push_overlay_primitive(GpuPrimitive::PopClipRect);
+            }
+
+            // Scrollbar indicator (when scrollable list is taller than its visible window)
             if needs_scrollbar {
                 let track_margin = SCROLLBAR_MARGIN;
                 let bar_col = menu_col + menu_width - SCROLLBAR_WIDTH - track_margin;
                 let track_top = list_rect.row + track_margin;
-                let track_height = list_rect.height - track_margin * 2.0;
-                let thumb_ratio = (list_rect.height / (geo.content_height - list_top)).clamp(0.05, 1.0);
-                let thumb_height = (track_height * thumb_ratio).max(1.0);
+                let track_height = (list_rect.height - track_margin * 2.0).max(0.0);
+                let list_full = (geo.content_height - list_top - footer_h).max(0.001);
+                let thumb_ratio = (list_rect.height / list_full).clamp(0.05, 1.0);
+                let thumb_height = (track_height * thumb_ratio)
+                    .clamp(1.0_f32.min(track_height), track_height);
                 let scroll_ratio = if geo.max_scroll > 0.0 {
                     scroll_off / geo.max_scroll
                 } else {
@@ -1813,6 +1899,63 @@ draw passes. Example: \
                     3.0,
                     viewport,
                 );
+            }
+
+            // ── Pinned footer action (always visible at the bottom of the menu) ──
+            if let Some(footer_text) = footer {
+                let footer_top = geo.menu_top + geo.visible_height - footer_h;
+                if !list_rows.is_empty() || filterable {
+                    // A hairline separates the pinned action from the options/filter above.
+                    super::push_overlay_primitive(GpuPrimitive::Rect(super::GpuRectPrimitive {
+                        rect: Rect {
+                            row: footer_top,
+                            col: menu_col + 0.35,
+                            width: (menu_width - 0.7).max(0.0),
+                            height: 0.04,
+                        },
+                        color: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 },
+                    }));
+                }
+                let footer_row_y = footer_top + MENU_PADDING_V;
+                let footer_row_rect = Rect {
+                    row: footer_row_y,
+                    col: menu_col,
+                    width: menu_width,
+                    height: MENU_ROW_HEIGHT,
+                };
+                let is_hovered = state.hovered_idx == Some(list_count);
+                if is_hovered {
+                    super::menu_style::emit_row_highlight(footer_row_rect, hover_bg, viewport);
+                }
+                let footer_color = resolve_named_color(
+                    &node.props,
+                    "footer-color",
+                    Color { r: 0.45, g: 0.63, b: 1.0, a: 1.0 },
+                );
+                let footer_right = menu_col + menu_width - PADDING_H;
+                let footer_display = truncate_text_to_width(
+                    &footer_text,
+                    (footer_right - item_text_col).max(0.0),
+                    menu_font_size,
+                    viewport.cell_w,
+                );
+                if !footer_display.is_empty() {
+                    super::push_overlay_primitive(GpuPrimitive::ProportionalText(
+                        GpuProportionalTextPrimitive {
+                            row: footer_row_y + (MENU_ROW_HEIGHT - 1.0) * 0.5,
+                            col: item_text_col,
+                            align_width: 0.0,
+                            h_align: 0.0,
+                            text: footer_display,
+                            font_size: menu_font_size,
+                            scale: 1.0,
+                            fg: if is_hovered { theme::FG() } else { footer_color },
+                            bg: transparent,
+                            face: crate::ui::glyph_atlas::TextFace::Regular,
+                            fade_width: 0.0,
+                        },
+                    ));
+                }
             }
         } else if !state.open {
             // Ensure this dropdown's overlay entry is removed when closed
@@ -2411,7 +2554,8 @@ mod tests {
     #[test]
     fn row_cap_keeps_a_long_menu_compact_and_scrollable() {
         // Plenty of frame below the trigger, but only six rows may show.
-        let geometry = compute_menu_geometry_with_top(2.0, 1.0, 30, 1.75, 6.0, 0.0, 100.0);
+        let geometry =
+            compute_menu_geometry_with_chrome(2.0, 1.0, 30, 1.75, 0.0, 6.0, 0.0, 100.0);
 
         let capped = 1.75 + 6.0 * MENU_ROW_HEIGHT + MENU_PADDING_V * 2.0;
         assert_eq!(geometry.visible_height, capped);
@@ -2421,9 +2565,247 @@ mod tests {
         assert!(geometry.menu_top > 3.0);
 
         // A list shorter than the cap is unaffected.
-        let short = compute_menu_geometry_with_top(2.0, 1.0, 4, 1.75, 6.0, 0.0, 100.0);
+        let short =
+            compute_menu_geometry_with_chrome(2.0, 1.0, 4, 1.75, 0.0, 6.0, 0.0, 100.0);
         assert_eq!(short.visible_height, short.content_height);
         assert_eq!(short.max_scroll, 0.0);
+    }
+
+    #[test]
+    fn footer_stays_pinned_at_bottom_of_long_scrollable_menu() {
+        let widget_id = 91_349;
+        let options: Vec<String> = (1..=25).map(|i| format!("Preset {i:02}")).collect();
+        let mut props = HashMap::new();
+        props.insert(
+            "options".to_string(),
+            Value::List(
+                options
+                    .iter()
+                    .map(|s| Rc::new(RefCell::new(Value::String(s.clone()))))
+                    .collect(),
+            ),
+        );
+        props.insert("action-menu".to_string(), Value::Bool(true));
+        props.insert("filterable".to_string(), Value::Bool(true));
+        props.insert("footer".to_string(), Value::String("Save Preset…".to_string()));
+        let node = LayoutNode {
+            widget_id,
+            stable_widget_id: None,
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: None,
+            widget_type: "menu-button".to_string(),
+            rect: Rect {
+                row: 24.0,
+                col: 10.0,
+                width: 2.2,
+                height: 0.9,
+            },
+            props,
+            children: Vec::new(),
+            focusable: true,
+            animation: Default::default(),
+        };
+        let viewport = WidgetViewport {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            vp_w: 800.0,
+            vp_h: 600.0,
+            time_seconds: 0.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            overlay_viewport_bottom: 30.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            inherited_hover: false,
+        };
+
+        super::super::clear_overlay();
+        set_state(widget_id, DropdownState::default());
+
+        // Open the menu at scroll offset 0 (top of the list).
+        DROPDOWN_WIDGET.mouse_event(
+            &node,
+            MouseEventKind::Down(MouseButton::Left),
+            node.rect.col,
+            node.rect.row,
+            None,
+            None,
+            KeyModifiers::NONE,
+            viewport.cell_w,
+            viewport.cell_h,
+        );
+        DROPDOWN_WIDGET.mouse_event(
+            &node,
+            MouseEventKind::Up(MouseButton::Left),
+            node.rect.col,
+            node.rect.row,
+            None,
+            None,
+            KeyModifiers::NONE,
+            viewport.cell_w,
+            viewport.cell_h,
+        );
+
+        let (_tile, overlay) =
+            crate::widget_render::collect_gpu_primitives(&node, viewport, 0.0, 30);
+        let menu_rect = super::super::get_overlay_rect().expect("open menu bounds");
+        let list_bottom = menu_rect.row + menu_rect.height - FOOTER_ROW_HEIGHT;
+
+        // "Save Preset…" must render pinned at the bottom even at scroll = 0,
+        // while the last option ("Preset 25") is scrolled off.
+        let text_row = |overlay: &[GpuPrimitive], label: &str| {
+            overlay.iter().find_map(|p| match p {
+                GpuPrimitive::ProportionalText(t) if t.text == label => Some(t.row),
+                _ => None,
+            })
+        };
+        let footer_y = text_row(&overlay, "Save Preset…")
+            .expect("pinned footer must render without scrolling");
+        assert!(
+            footer_y > list_bottom && footer_y < menu_rect.row + menu_rect.height,
+            "footer text row {footer_y} must sit in pinned footer band [{list_bottom}, {})",
+            menu_rect.row + menu_rect.height
+        );
+        assert!(text_row(&overlay, "Preset 01").is_some(), "top preset visible");
+        assert!(text_row(&overlay, "Preset 25").is_none(), "bottom preset scrolled off");
+
+        // The scrollable list clip rect must end at `list_bottom`, above the footer.
+        let clip = overlay
+            .iter()
+            .find_map(|p| match p {
+                GpuPrimitive::PushClipRect(r) => Some(*r),
+                _ => None,
+            })
+            .expect("list clip rect");
+        assert!(
+            (clip.row + clip.height - list_bottom).abs() < 0.001,
+            "list clip bottom {} must meet pinned footer top {list_bottom}",
+            clip.row + clip.height
+        );
+
+        // Hovering the pinned footer must highlight it WITHOUT jumping scroll_offset.
+        let footer_click_row = list_bottom + MENU_PADDING_V + MENU_ROW_HEIGHT * 0.5;
+        assert!(hover_overlay(widget_id, footer_click_row));
+        assert_eq!(get_state(widget_id).hovered_idx, Some(25));
+        let (_tile, _overlay_after_hover) =
+            crate::widget_render::collect_gpu_primitives(&node, viewport, 0.0, 30);
+        assert_eq!(
+            get_state(widget_id).scroll_offset,
+            0.0,
+            "hovering the pinned footer must not jump list scroll"
+        );
+
+        // Scrolling down keeps the footer pinned at the exact same bottom position
+        // while bringing "Preset 25" into view.
+        assert!(scroll_overlay(widget_id, -10_000.0));
+        let scrolled_offset = get_state(widget_id).scroll_offset;
+        assert!(scrolled_offset > 0.0);
+        let (_tile, overlay_scrolled) =
+            crate::widget_render::collect_gpu_primitives(&node, viewport, 0.0, 30);
+        let footer_y_scrolled = text_row(&overlay_scrolled, "Save Preset…")
+            .expect("pinned footer must stay visible after scrolling");
+        assert!(
+            (footer_y_scrolled - footer_y).abs() < 0.001,
+            "pinned footer must not move when scrolling"
+        );
+        assert!(
+            text_row(&overlay_scrolled, "Preset 25").is_some(),
+            "last preset visible after scrolling to bottom"
+        );
+
+        // Clicking the pinned footer dispatches its label and closes the menu.
+        match DROPDOWN_WIDGET.mouse_event(
+            &node,
+            MouseEventKind::Down(MouseButton::Left),
+            menu_rect.col + 2.0,
+            footer_click_row,
+            None,
+            None,
+            KeyModifiers::NONE,
+            viewport.cell_w,
+            viewport.cell_h,
+        ) {
+            MouseEventOutcome::Dispatch(WidgetEvent::Custom(Value::String(picked))) => {
+                assert_eq!(picked, "Save Preset…");
+            }
+            _ => panic!("clicking pinned footer should dispatch its label"),
+        }
+        assert!(!get_state(widget_id).open);
+
+        // When a filter matches nothing, the pinned footer remains clickable and
+        // list bottom padding never aliases the footer index.
+        assert_eq!(
+            hit_test_menu_row(
+                list_bottom - 0.01 - menu_rect.row,
+                menu_rect.height,
+                FILTER_ROW_HEIGHT,
+                FOOTER_ROW_HEIGHT,
+                scrolled_offset,
+                25,
+            ),
+            MenuHit::Chrome,
+            "bottom list padding above the footer hairline must not alias the footer"
+        );
+        assert_eq!(
+            hit_test_menu_row(
+                list_bottom + 0.01 - menu_rect.row,
+                menu_rect.height,
+                FILTER_ROW_HEIGHT,
+                FOOTER_ROW_HEIGHT,
+                scrolled_offset,
+                25,
+            ),
+            MenuHit::Row(25),
+            "points below the footer hairline hit the pinned footer"
+        );
+
+        // Empty list (filter matches nothing) still renders the pinned footer cleanly.
+        DROPDOWN_WIDGET.key_event(
+            &node,
+            WidgetKeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        DROPDOWN_WIDGET.key_event(
+            &node,
+            WidgetKeyEvent {
+                code: KeyCode::Char('z'),
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        let (_tile, overlay_empty) =
+            crate::widget_render::collect_gpu_primitives(&node, viewport, 0.0, 30);
+        let empty_rect = super::super::get_overlay_rect().expect("filtered menu bounds");
+        assert!(
+            (empty_rect.height - (FILTER_ROW_HEIGHT + FOOTER_ROW_HEIGHT)).abs() < 0.001,
+            "no-match menu height {} should be filter + pinned footer",
+            empty_rect.height
+        );
+        assert!(
+            text_row(&overlay_empty, "Save Preset…").is_some(),
+            "pinned footer must render when filter matches nothing"
+        );
+        match DROPDOWN_WIDGET.mouse_event(
+            &node,
+            MouseEventKind::Down(MouseButton::Left),
+            empty_rect.col + 2.0,
+            empty_rect.row + FILTER_ROW_HEIGHT + MENU_PADDING_V + MENU_ROW_HEIGHT * 0.5,
+            None,
+            None,
+            KeyModifiers::NONE,
+            viewport.cell_w,
+            viewport.cell_h,
+        ) {
+            MouseEventOutcome::Dispatch(WidgetEvent::Custom(Value::String(picked))) => {
+                assert_eq!(picked, "Save Preset…");
+            }
+            _ => panic!("clicking pinned footer with no filter matches should dispatch its label"),
+        }
+
+        set_state(widget_id, DropdownState::default());
+        super::super::clear_overlay();
     }
 
     #[test]

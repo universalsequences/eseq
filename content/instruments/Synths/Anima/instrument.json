@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Neural-material physical-control synth that morphs between two of 36 sampled acoustic bodies (pianos, flutes, strings, mallets, bells, drums) via a 4D latent space. Best for realistic or hybrid acoustic sounds; key knobs are body_a/body_b, blend and z1-z3.",
+  "tags": ["synthesis:neural", "synthesis:physical-model", "pitched"]
+}

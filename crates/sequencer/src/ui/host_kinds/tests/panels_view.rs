@@ -971,3 +971,177 @@ fn audio_track_and_bus_effects_never_step_plock_or_freeze_knobs() {
     assert_eq!(h.eval_all("bus-p.locked"), Value::Bool(false));
     assert_eq!(h.eval_all("bus-p.has-locks"), Value::Bool(false));
 }
+
+/// P-locking a knob while modulation mode is open writes onto the active lane's
+/// depth param (not the base param). The knob must bind `:plock-active`,
+/// `:plock-default`, and the wrapper box's `:plock-any` to that depth param so
+/// both the corner dot and active-step p-lock highlight work in mods mode, and
+/// right-clicking must open and run the "Clear p-locks" menu against that depth
+/// param without disturbing base-param p-locks.
+#[test]
+fn mod_mode_knob_shows_depth_plock_indicators_and_clears_via_right_click() {
+    let mut h = sampler_with_filter();
+    bind_effect_param(&mut h, "Filter", "cutoff");
+    // Lock the base cutoff on step 1 to prove base locks do not leak into mods
+    // mode and clearing a mod-depth lock does not disturb base locks. Activate
+    // step 0 so step 1's lock does not wrap around to step 0 via off-step hold.
+    h.shared.state.pattern.patterns[2].set_step_active(0, true);
+    h.eval_all(
+        "(def t2 (nth (eseq.kinds/tracks) 2)) \
+         (lock-param! prm (list (nth t2.steps 1)) 900)",
+    );
+    h.drain_and_sync();
+
+    set_effect_mods(&mut h, true);
+    // Select step 0 and drag cutoff in mods mode (slot 1) -> p-locks slot 1 depth.
+    h.shared.selected_steps.lock().unwrap().insert(0);
+    h.drain_and_sync();
+    h.eval_all("(eseq.effects.param-controls/param-set-control-value fx p 2.0)");
+    h.drain_and_sync();
+
+    assert_eq!(h.eval_all("depth.locked"), Value::Bool(true));
+    assert_eq!(h.eval_all("depth.has-locks"), Value::Bool(true));
+    assert_eq!(h.eval_all("prm.locked"), Value::Bool(false));
+    assert_eq!(h.eval_all("prm.has-locks"), Value::Bool(true));
+
+    // Render *fx* and verify the bound props target slot 1's depth param.
+    h.show_all();
+    let depth_id = h.panel_instance("depth");
+    let (active_slot, _) = h.bound_slot("plock-active", depth_id, "locked");
+    let (any_slot, _) = h.bound_slot("plock-any", depth_id, "has-locks");
+    let _ = h.bound_slot("plock-default", depth_id, "base");
+    assert_eq!(read_float_slot(&active_slot), 1.0, "slot 1 depth is locked on step 0");
+    assert_eq!(read_float_slot(&any_slot), 1.0, "slot 1 depth carries a pattern lock");
+
+    // Moving selection off step 0 drops :plock-active while keeping :plock-any,
+    // without re-rendering on lock state.
+    h.eval_all("(rerender-log! true)");
+    h.rerender_reasons();
+    h.shared.selected_steps.lock().unwrap().clear();
+    h.drain_and_sync();
+    assert_eq!(read_float_slot(&active_slot), 0.0, "base view is not locked");
+    assert_eq!(read_float_slot(&any_slot), 1.0, "corner dot stays on");
+    let fx_reasons: Vec<String> = h
+        .rerender_reasons()
+        .into_iter()
+        .filter(|line| line.contains("(*fx*)"))
+        .collect();
+    assert!(
+        !fx_reasons
+            .iter()
+            .any(|line| line.contains(".locked") || line.contains(".has-locks")),
+        "mod-depth lock updates should repaint rather than re-render: {fx_reasons:?}"
+    );
+
+    // Switching to mod slot 2 (unlocked) shows no indicator and opens no menu,
+    // even though the base param has a lock on step 1.
+    h.eval_all("(let ((v eseq.effects.state/effect-mods)) (set! v.mod-slot 2))");
+    h.drain_and_sync();
+    h.show_all();
+    assert_eq!(
+        h.eval_all("(eseq.effects.param-controls/param-plock-active? fx p)"),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        h.eval_all(
+            "(eseq.effects.param-controls/open-param-plock-menu \
+               (dict :col 10 :row 4 :at (dict :col 10 :row 4)) fx p)"
+        ),
+        Value::Bool(false),
+        "an unlocked mod slot must not open the clear menu (base lock must not leak)"
+    );
+
+    // Back on mod slot 1 with step 0 selected: right-click opens the clear menu
+    // and clearing selected removes only slot 1's depth lock, preserving the
+    // base cutoff lock on step 1.
+    h.eval_all("(let ((v eseq.effects.state/effect-mods)) (set! v.mod-slot 1))");
+    h.shared.selected_steps.lock().unwrap().insert(0);
+    h.drain_and_sync();
+    h.show_all();
+    assert_eq!(
+        h.eval_all(
+            "(eseq.effects.param-controls/open-param-plock-menu \
+               (dict :col 10 :row 4 :at (dict :col 10 :row 4)) fx p)"
+        ),
+        Value::Bool(true),
+        "right-clicking a p-locked mod knob must open the clear menu"
+    );
+    assert_eq!(
+        h.eval_all("(len (eseq.effects.param-controls/param-plock-menu-actions))"),
+        Value::Number(2.0)
+    );
+    h.eval_all("(eseq.effects.param-controls/clear-param-plocks \"selected\")");
+    h.drain_and_sync();
+    assert_eq!(h.eval_all("depth.locked"), Value::Bool(false));
+    assert_eq!(h.eval_all("depth.has-locks"), Value::Bool(false));
+    assert_eq!(
+        h.eval_all("prm.has-locks"),
+        Value::Bool(true),
+        "clearing a mod-depth lock must not clear the base param's p-locks"
+    );
+}
+
+/// Sampler uses dynamic modulation lanes (`mt.source != nil`): p-locking a
+/// modulated knob on an unassigned lane p-locks both its `source` and `depth`
+/// params. Right-click "Clear p-locks" must clear both atomically so no ghost
+/// source lock remains and a single undo restores both.
+#[test]
+fn sampler_mod_mode_right_click_clears_dynamic_lane_depth_and_source_atomically() {
+    let mut h = sampler_with_filter();
+    h.eval_all(
+        "(def inst (eseq.effects.panel-data/current-instrument-panel)) \
+         (def sp (first (filter (lambda (p) (= (get p :name) \"speed\")) (get inst :synth)))) \
+         (def sprm (eseq.effects.devices/param-of false sp)) \
+         (def slane (first sprm.mod-targets)) \
+         (def ssrc slane.source) \
+         (def sdepth slane.depth)",
+    );
+    h.eval_all(
+        "(let ((v eseq.effects.state/instrument-view)) \
+           (do (set! v.tab 0) (set! v.mods-open true) (set! v.mod-slot 2)))",
+    );
+    h.shared.selected_steps.lock().unwrap().insert(3);
+    h.drain_and_sync();
+
+    // Drag speed in mods mode on step 3 -> locks both lane 1 source (= 2) and depth (= 1.5).
+    h.eval_all("(eseq.effects.param-controls/param-set-control-value false sp 1.5)");
+    h.drain_and_sync();
+    assert_eq!(h.eval_all("sdepth.locked"), Value::Bool(true));
+    assert_eq!(h.eval_all("sdepth.has-locks"), Value::Bool(true));
+    assert_eq!(h.eval_all("ssrc.locked"), Value::Bool(true));
+    assert_eq!(h.eval_all("ssrc.has-locks"), Value::Bool(true));
+    assert_eq!(h.eval_all("sprm.has-locks"), Value::Bool(false));
+    assert_eq!(
+        h.eval_all("(eseq.effects.param-controls/param-plock-active? false sp)"),
+        Value::Bool(true)
+    );
+
+    // Right-click opens menu and clears both depth and source p-locks together.
+    assert_eq!(
+        h.eval_all(
+            "(eseq.effects.param-controls/open-param-plock-menu \
+               (dict :col 8 :row 4 :at (dict :col 8 :row 4)) false sp)"
+        ),
+        Value::Bool(true)
+    );
+    h.eval_all("(eseq.effects.param-controls/clear-param-plocks \"all\")");
+    h.drain_and_sync();
+    assert_eq!(h.eval_all("sdepth.has-locks"), Value::Bool(false));
+    assert_eq!(
+        h.eval_all("ssrc.has-locks"),
+        Value::Bool(false),
+        "dynamic lane source p-lock must be cleared alongside depth"
+    );
+
+    // One undo restores both p-locks atomically.
+    assert!(
+        matches!(
+            sequencer::app::edit::undo(&mut h.app),
+            sequencer::app::history::HistoryReplay::Applied(_)
+        ),
+        "atomic modulation p-lock clear should be undoable"
+    );
+    h.drain_and_sync();
+    assert_eq!(h.eval_all("sdepth.has-locks"), Value::Bool(true));
+    assert_eq!(h.eval_all("ssrc.has-locks"), Value::Bool(true));
+}

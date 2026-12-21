@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Machinedrum-style cymbal: TRX metal cluster and EFM feedback-FM engines. Good for crashes, trashy and bell-like rides; key knobs are engine, decay and richness.",
+  "tags": ["synthesis:fm", "synthesis:noise", "unpitched", "role:cymbal"]
+}

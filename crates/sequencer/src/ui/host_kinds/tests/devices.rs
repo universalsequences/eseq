@@ -347,6 +347,29 @@ fn bus_devices_read_after_sync_and_set_through_history() {
 }
 
 #[test]
+fn a_bus_effects_bypass_shows_in_its_device_enabled() {
+    // The mixer's group devices dot reads `bd.enabled`; a bypass from that
+    // dot moves no epoch, so the bus device pass must still see it.
+    let mut h = Harness::new();
+    let (bus, slot) = h.bus_with_filter();
+    h.sync();
+    h.eval_all(&format!(
+        r#"(def b (nth (buses) {bus})) (def bd (first b.devices))
+           (def be (device-param bd "enabled"))"#
+    ));
+    assert_eq!(h.eval_all("bd.enabled"), Value::Bool(true));
+    h.eval_all("(set! be.base 0)");
+    h.drain_and_sync();
+    let desc = &h.app.buses[bus].effect_descriptors[slot];
+    let idx = desc.params.iter().position(|p| p.name == "enabled").expect("enabled");
+    assert_eq!(h.app.buses[bus].effect_slots[slot].defaults[idx], 0.0);
+    assert_eq!(h.eval_all("bd.enabled"), Value::Bool(false));
+    h.eval_all("(set! be.base 1)");
+    h.drain_and_sync();
+    assert_eq!(h.eval_all("bd.enabled"), Value::Bool(true));
+}
+
+#[test]
 fn rack_slot_devices_hold_the_slot_instrument_its_voices_and_effects() {
     let mut h = Harness::new();
     h.rack_track();

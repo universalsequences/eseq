@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "TR-909 open hi-hat identified from a sample: filtered noise wash over a metallic tone cluster. Good for house/techno offbeat hats; swish and decay shape the ring.",
+  "tags": ["synthesis:noise", "synthesis:virtual-analog", "unpitched", "role:hat"]
+}

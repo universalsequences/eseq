@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Rossler attractor with wavefolded orbital triggers and chaotic spikes that fire pitch-climbing flam clusters. Key knobs: orbit speed and spike outputs.",
+  "tags": ["synthesis:chaotic", "unpitched", "generative"]
+}

@@ -6,6 +6,7 @@
     {
       "id": "FM Bass",
       "name": "FM Bass",
+      "tags": ["role:bass", "character:electronic"],
       "base_note_offset": -12.0,
       "params": {
         "frq1": 64.0,
@@ -79,6 +80,7 @@
     {
       "id": "Feedback Bass",
       "name": "Feedback Bass",
+      "tags": ["role:bass", "character:gritty"],
       "base_note_offset": -12.0,
       "params": {
         "frq1": 64.0,
@@ -152,6 +154,7 @@
     {
       "id": "Warm Pluck",
       "name": "Warm Pluck",
+      "tags": ["role:pluck", "character:warm"],
       "base_note_offset": -12.0,
       "params": {
         "frq1": 127.0,
@@ -225,6 +228,7 @@
     {
       "id": "FMKICK",
       "name": "FMKICK",
+      "tags": ["role:kick", "character:punchy"],
       "base_note_offset": -24.0,
       "params": {
         "frq1": 64.0,
@@ -298,6 +302,7 @@
     {
       "id": "ZAP",
       "name": "ZAP",
+      "tags": ["role:fx", "character:bright"],
       "base_note_offset": 12.0,
       "params": {
         "frq1": 96.0,
@@ -371,6 +376,7 @@
     {
       "id": "CONGA",
       "name": "CONGA",
+      "tags": ["role:perc", "character:wooden"],
       "base_note_offset": -3.0,
       "params": {
         "frq1": 64.0,
@@ -444,6 +450,7 @@
     {
       "id": "GROWL",
       "name": "GROWL",
+      "tags": ["role:bass", "character:gritty", "character:dark"],
       "base_note_offset": -24.0,
       "params": {
         "frq1": 64.0,
@@ -517,6 +524,7 @@
     {
       "id": "EPIANO",
       "name": "EPIANO",
+      "tags": ["role:keys", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "frq1": 64.0,
@@ -590,6 +598,7 @@
     {
       "id": "DRONE",
       "name": "DRONE",
+      "tags": ["role:drone", "character:dark", "character:evolving"],
       "base_note_offset": -24.0,
       "params": {
         "frq1": 64.0,
@@ -663,6 +672,7 @@
     {
       "id": "BUBBLES",
       "name": "BUBBLES",
+      "tags": ["role:fx", "character:glassy"],
       "base_note_offset": 12.0,
       "params": {
         "frq1": 64.0,

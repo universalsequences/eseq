@@ -6,6 +6,7 @@
     {
       "id": "Identified Tom",
       "name": "Identified Tom",
+      "tags": ["character:electronic", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "tune": 0.0,
@@ -48,6 +49,7 @@
     {
       "id": "Sherman Tom",
       "name": "Sherman Tom",
+      "tags": ["character:gritty", "character:electronic"],
       "base_note_offset": 0.0,
       "params": {
         "tune": 0.0,
@@ -90,6 +92,7 @@
     {
       "id": "Tom Slide",
       "name": "Tom Slide",
+      "tags": ["character:electronic", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "tune": 0.0,
@@ -132,6 +135,7 @@
     {
       "id": "Noisy Floor Tom",
       "name": "Noisy Floor Tom",
+      "tags": ["character:gritty", "character:dark"],
       "base_note_offset": 0.0,
       "params": {
         "tune": -5.0,

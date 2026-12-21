@@ -6,6 +6,7 @@
     {
       "id": "villain-hat-00",
       "name": "Hat 81 (0)",
+      "tags": ["character:bright", "character:clean"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 0.0,
@@ -35,6 +36,7 @@
     {
       "id": "villain-hat-01",
       "name": "Hat 93 (1)",
+      "tags": ["character:bright", "character:clean"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 1.0,
@@ -64,6 +66,7 @@
     {
       "id": "villain-hat-02",
       "name": "Hat 94 (2)",
+      "tags": ["character:bright", "character:clean"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 2.0,
@@ -93,6 +96,7 @@
     {
       "id": "villain-hat-03",
       "name": "Hat 95 (3)",
+      "tags": ["character:bright", "character:clean"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 3.0,
@@ -122,6 +126,7 @@
     {
       "id": "villain-hat-04",
       "name": "Hat 96 (4)",
+      "tags": ["character:bright", "character:clean"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 4.0,
@@ -151,6 +156,7 @@
     {
       "id": "villain-hat-05",
       "name": "OHat 54 (5)",
+      "tags": ["character:airy", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 5.0,
@@ -180,6 +186,7 @@
     {
       "id": "villain-hat-06",
       "name": "OHat 78 (6)",
+      "tags": ["character:airy", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 6.0,
@@ -209,6 +216,7 @@
     {
       "id": "villain-hat-07",
       "name": "OHat 83 (7)",
+      "tags": ["character:airy", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 7.0,
@@ -238,6 +246,7 @@
     {
       "id": "villain-hat-08",
       "name": "OHat 85 (8)",
+      "tags": ["character:airy", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 8.0,
@@ -267,6 +276,7 @@
     {
       "id": "villain-hat-09",
       "name": "OHat 89 (9)",
+      "tags": ["character:airy", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 9.0,
@@ -296,6 +306,7 @@
     {
       "id": "villain-hat-10",
       "name": "OHat100 (10)",
+      "tags": ["character:airy", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 10.0,
@@ -325,6 +336,7 @@
     {
       "id": "villain-hat-11",
       "name": "OHat104 (11)",
+      "tags": ["character:airy", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 11.0,
@@ -354,6 +366,7 @@
     {
       "id": "villain-hat-hat81-x-ohat100",
       "name": "Hat81 x OHat100",
+      "tags": ["character:evolving", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 0.0,
@@ -383,6 +396,7 @@
     {
       "id": "villain-hat-ohat100-x-ohat85",
       "name": "OHat100 x OHat85",
+      "tags": ["character:evolving", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 10.0,
@@ -412,6 +426,7 @@
     {
       "id": "villain-hat-hat93-x-ohat104",
       "name": "Hat93 x OHat104",
+      "tags": ["character:evolving", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 1.0,
@@ -441,6 +456,7 @@
     {
       "id": "villain-hat-ohat78-x-ohat89",
       "name": "OHat78 x OHat89",
+      "tags": ["character:evolving", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 6.0,
@@ -470,6 +486,7 @@
     {
       "id": "villain-hat-hat95-x-hat96",
       "name": "Hat95 x Hat96",
+      "tags": ["character:evolving", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 3.0,
@@ -499,6 +516,7 @@
     {
       "id": "villain-hat-metal-push",
       "name": "Metal Push",
+      "tags": ["character:metallic", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 0.0,
@@ -528,6 +546,7 @@
     {
       "id": "villain-hat-dusty",
       "name": "Dusty",
+      "tags": ["character:lofi", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 1.0,
@@ -557,6 +576,7 @@
     {
       "id": "villain-hat-half-closed",
       "name": "Half Closed",
+      "tags": ["character:soft", "character:clean"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 10.0,
@@ -586,6 +606,7 @@
     {
       "id": "villain-hat-ring-out",
       "name": "Ring Out",
+      "tags": ["character:airy", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 10.0,
@@ -615,6 +636,7 @@
     {
       "id": "villain-hat-tight",
       "name": "Tight",
+      "tags": ["character:punchy", "character:clean"],
       "base_note_offset": 0,
       "params": {
         "hat_a": 1.0,

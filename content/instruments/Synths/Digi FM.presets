@@ -6,6 +6,7 @@
     {
       "id": "Glass Keys",
       "name": "Glass Keys",
+      "tags": ["role:keys", "character:glassy", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "algorithm": 2,
@@ -67,6 +68,7 @@
     {
       "id": "Reed Bass",
       "name": "Reed Bass",
+      "tags": ["role:bass", "character:warm"],
       "base_note_offset": -12.0,
       "params": {
         "algorithm": 1,
@@ -128,6 +130,7 @@
     {
       "id": "Held Bell",
       "name": "Held Bell",
+      "tags": ["role:mallet", "character:metallic", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "algorithm": 4,
@@ -189,6 +192,7 @@
     {
       "id": "Spectral Pad",
       "name": "Spectral Pad",
+      "tags": ["role:pad", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "algorithm": 3,
@@ -250,6 +254,7 @@
     {
       "id": "Folded Lead",
       "name": "Folded Lead",
+      "tags": ["role:lead", "character:gritty"],
       "base_note_offset": 0.0,
       "params": {
         "algorithm": 5,
@@ -311,6 +316,7 @@
     {
       "id": "Wire Pluck",
       "name": "Wire Pluck",
+      "tags": ["role:pluck", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "algorithm": 7,

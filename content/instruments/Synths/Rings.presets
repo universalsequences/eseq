@@ -6,6 +6,7 @@
     {
       "id": "init",
       "name": "init",
+      "tags": ["role:mallet", "character:clean"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.5,
@@ -21,6 +22,7 @@
     {
       "id": "glass-bowl",
       "name": "Glass Bowl",
+      "tags": ["role:mallet", "character:glassy", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.65,
@@ -36,6 +38,7 @@
     {
       "id": "wood-mallet",
       "name": "Wood Mallet",
+      "tags": ["role:mallet", "character:wooden"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.35,
@@ -51,6 +54,7 @@
     {
       "id": "tuned-bars",
       "name": "Tuned Bars",
+      "tags": ["role:mallet", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.55,
@@ -66,6 +70,7 @@
     {
       "id": "gong",
       "name": "Gong",
+      "tags": ["role:perc", "character:metallic", "character:dark"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.8,
@@ -81,6 +86,7 @@
     {
       "id": "sitar-drone",
       "name": "Sitar Drone",
+      "tags": ["role:drone", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.7,
@@ -96,6 +102,7 @@
     {
       "id": "harp-strings",
       "name": "Harp Strings",
+      "tags": ["role:pluck", "role:strings", "character:acoustic"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.5,
@@ -111,6 +118,7 @@
     {
       "id": "tanpura",
       "name": "Tanpura",
+      "tags": ["role:drone", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.6,
@@ -126,6 +134,7 @@
     {
       "id": "nylon-pluck",
       "name": "Nylon Pluck",
+      "tags": ["role:pluck", "character:warm", "character:acoustic"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.45,
@@ -141,6 +150,7 @@
     {
       "id": "steel-pluck",
       "name": "Steel Pluck",
+      "tags": ["role:pluck", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.75,
@@ -156,6 +166,7 @@
     {
       "id": "piano-wire",
       "name": "Piano Wire",
+      "tags": ["role:keys", "character:acoustic"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.65,
@@ -171,6 +182,7 @@
     {
       "id": "bent-bridge",
       "name": "Bent Bridge",
+      "tags": ["role:pluck", "character:metallic", "character:gritty"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.6,
@@ -186,6 +198,7 @@
     {
       "id": "fm-bell",
       "name": "FM Bell",
+      "tags": ["role:mallet", "character:bright", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.6,
@@ -201,6 +214,7 @@
     {
       "id": "fm-organ",
       "name": "FM Organ",
+      "tags": ["role:keys", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.35,
@@ -216,6 +230,7 @@
     {
       "id": "fm-growl",
       "name": "FM Growl",
+      "tags": ["role:bass", "character:gritty"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.75,
@@ -231,6 +246,7 @@
     {
       "id": "minor-harp",
       "name": "Minor Harp",
+      "tags": ["role:chord", "role:pluck", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.55,
@@ -246,6 +262,7 @@
     {
       "id": "maj7-shimmer",
       "name": "Maj7 Shimmer",
+      "tags": ["role:chord", "character:glassy", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.7,
@@ -261,6 +278,7 @@
     {
       "id": "ambient-pluck",
       "name": "Ambient Pluck",
+      "tags": ["role:pluck", "character:airy", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.5,
@@ -276,6 +294,7 @@
     {
       "id": "cathedral-wire",
       "name": "Cathedral Wire",
+      "tags": ["role:texture", "character:airy", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.6,
@@ -291,6 +310,7 @@
     {
       "id": "peace-vowels",
       "name": "Peace Vowels",
+      "tags": ["role:voice", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.4,
@@ -306,6 +326,7 @@
     {
       "id": "peace-drone",
       "name": "Peace Drone",
+      "tags": ["role:drone", "character:dark"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.6,
@@ -321,6 +342,7 @@
     {
       "id": "peace-hall",
       "name": "Peace Hall",
+      "tags": ["role:pad", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.5,
@@ -336,6 +358,7 @@
     {
       "id": "peace-choir",
       "name": "Peace Choir",
+      "tags": ["role:voice", "role:pad", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.25,
@@ -351,6 +374,7 @@
     {
       "id": "peace-strings",
       "name": "Peace Strings",
+      "tags": ["role:strings", "role:pad", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "brightness": 0.65,

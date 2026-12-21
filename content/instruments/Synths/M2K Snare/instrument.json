@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K DRM-SNAR: swept tone against held noise with clap-style repeats (clap, cspc). Snares and claps; key knobs: tone, nois, mix, clap.",
+  "tags": ["synthesis:fm", "synthesis:noise", "unpitched", "role:snare"]
+}

@@ -424,13 +424,19 @@ fn the_clip_panel_shows_the_pinned_clip() {
         .expect("select");
     h.open_piano_roll(0);
     let (tree, _) = h.buffer_tree("*piano-roll*");
-    let value_of = |suffix: &str| {
-        let picker = widget_keyed(&tree, suffix).unwrap_or_else(|| panic!("{suffix}"));
-        picker["value"].clone()
+    // A bar.beat.sixteenth field's three segments.
+    let bbs = |key: &str| {
+        ["bar", "beat", "sixteenth"].map(|part| {
+            let segment = format!("{key}-{part}");
+            let picker = widget_keyed(&tree, &segment).unwrap_or_else(|| panic!("{segment}"));
+            picker["value"].clone()
+        })
     };
-    assert_eq!(value_of("panel-start"), h.eval_pr("piano-roll.clip.start"));
-    assert_eq!(value_of("panel-end"), h.eval_pr("piano-roll.clip.end"));
-    assert_eq!(value_of("panel-offset"), number(2.0));
+    // The clip sits at song beats 4..6: 2.1.1 to 2.3.1.
+    assert_eq!(bbs("panel-song-start"), [number(2.0), number(1.0), number(1.0)]);
+    assert_eq!(bbs("panel-song-end"), [number(2.0), number(3.0), number(1.0)]);
+    // It starts 2 sixteenth steps into its loop: Start 1.1.3.
+    assert_eq!(bbs("panel-start"), [number(1.0), number(1.0), number(3.0)]);
     let timeline = h.piano_roll_timeline();
     assert_eq!(timeline["band-slide"], Value::Bool(true));
     assert_eq!(
@@ -686,4 +692,209 @@ fn a_focused_note_grid_keeps_musical_typing() {
     let held = Arc::new(Mutex::new(Vec::new()));
     let key = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
     assert!(crate::input::should_route_to_live_keyboard(&h.editor, &key, &held, false));
+}
+
+/// The clip panel's Notes section: each button is one transform of every
+/// note (none selected), through the real click handler and the piano
+/// roll's history, so one undo restores the notes. Every section's fields
+/// lay out finite and nonzero.
+#[test]
+fn the_clip_panel_notes_buttons_transform_the_notes_in_one_undo_each() {
+    fn find<'a>(node: &'a eseqlisp::layout::LayoutNode, suffix: &str) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        if node.stable_key.as_deref().is_some_and(|key| key.ends_with(suffix)) {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find(child, suffix))
+    }
+    let notes = |h: &Harness| -> Vec<(usize, (f32, f32, f32))> {
+        (0..16)
+            .flat_map(|step| h.live_notes(0, step).into_iter().map(move |n| (step, n)))
+            .collect()
+    };
+    let mut h = distro();
+    h.write_notes(0, 0, &[(0.0, 1.0, 0.0)]);
+    h.write_notes(0, 4, &[(7.0, 2.0, 0.0)]);
+    h.open_piano_roll(0);
+    assert!(h.editor.switch_active_tile_to_buffer_named("*piano-roll*"));
+    let before = notes(&h);
+    assert_eq!(before, vec![(0, (0.0, 1.0, 0.0)), (4, (7.0, 2.0, 0.0))]);
+
+    let mut click = |h: &mut Harness, key: &str| {
+        let layout = h.editor.widget_layout().expect("piano roll layout");
+        let button = find(&layout, key).unwrap_or_else(|| panic!("{key}"));
+        let rect = button.rect;
+        assert!(rect.width > 0.0 && rect.height > 0.0 && rect.width.is_finite(), "{key}: {rect:?}");
+        let on_click = button.props["on-click"].clone();
+        h.editor.runtime_mut().invoke(on_click, vec![Value::Nil]).expect(key);
+        h.drain();
+        h.sync();
+    };
+    for key in ["/panel-length", "/panel-start", "/panel-loop", "/panel-speed", "/panel-swing"] {
+        let layout = h.editor.widget_layout().expect("piano roll layout");
+        let node = find(&layout, key).unwrap_or_else(|| panic!("{key}"));
+        assert!(node.rect.width > 0.0 && node.rect.height > 0.0, "{key}: {:?}", node.rect);
+    }
+
+    click(&mut h, "/panel-transpose-up-12");
+    assert_eq!(notes(&h), vec![(0, (12.0, 1.0, 0.0)), (4, (19.0, 2.0, 0.0))]);
+    h.undo();
+    assert_eq!(notes(&h), before);
+
+    // The span 0..6 mirrored: the second note's end becomes the first onset.
+    click(&mut h, "/panel-reverse");
+    assert_eq!(notes(&h), vec![(0, (7.0, 2.0, 0.0)), (5, (0.0, 1.0, 0.0))]);
+    h.undo();
+    assert_eq!(notes(&h), before);
+
+    click(&mut h, "/panel-legato");
+    assert_eq!(notes(&h), vec![(0, (0.0, 4.0, 0.0)), (4, (7.0, 12.0, 0.0))]);
+    h.undo();
+    assert_eq!(notes(&h), before);
+}
+
+/// The loop window (clip-edit-target spec §5.2) on the session pattern: the
+/// sidebar's loop edit moves the live pattern's loop start and end in one
+/// undo entry and leaves its length alone; the loop bar shows the loop, the
+/// notes outside it draw dimmed, and Position / Length read the loop.
+#[test]
+fn the_loop_position_and_length_set_the_session_patterns_loop_window() {
+    let mut h = distro();
+    h.write_notes(0, 0, &[(0.0, 1.0, 0.0)]);
+    h.write_notes(0, 4, &[(7.0, 1.0, 0.0)]);
+    h.write_notes(0, 13, &[(5.0, 1.0, 0.0)]);
+    h.open_piano_roll(0);
+    let params = |h: &Harness| {
+        let p = &h.shared.state.pattern.track_params[0];
+        (p.get_loop_start(), p.get_loop_end(), p.get_num_steps())
+    };
+    assert_eq!(params(&h), (0, 0, 16));
+
+    h.eval_pr("(eseq.piano-roll/set-focus-loop 4 12)");
+    h.drain();
+    h.sync();
+    h.show_all();
+    assert_eq!(params(&h), (4, 12, 16), "the length stays");
+    assert_eq!(h.eval_pr("piano-roll.focus-loop-start"), number(4.0));
+
+    let (tree, _) = h.buffer_tree("*piano-roll*");
+    let bbs = |key: &str| {
+        ["bar", "beat", "sixteenth"].map(|part| {
+            let segment = format!("{key}-{part}");
+            let picker = widget_keyed(&tree, &segment).unwrap_or_else(|| panic!("{segment}"));
+            picker["value"].clone()
+        })
+    };
+    // Steps 4..12 of 1/16 steps: Position 1.2.1, Length 0.2.0 (two beats).
+    assert_eq!(bbs("panel-position"), [number(1.0), number(2.0), number(1.0)]);
+    assert_eq!(bbs("panel-length"), [number(0.0), number(2.0), number(0.0)]);
+    let timeline = h.piano_roll_timeline();
+    assert_eq!(timeline["loop-brace"], Value::Bool(true));
+    assert_eq!(timeline["loop-start"], number(4.0));
+    assert_eq!(timeline["loop-end"], number(12.0));
+    assert_eq!(timeline["content-length"], number(16.0));
+    let Value::List(items) = &timeline["items"] else { panic!("items") };
+    let colored = |item: &Rc<RefCell<Value>>| {
+        let Value::Map(map) = &*item.borrow() else { panic!("item") };
+        map.contains_key("color")
+    };
+    let dimmed: Vec<bool> = items.iter().map(colored).collect();
+    assert_eq!(dimmed, vec![true, false, true], "the notes outside the loop are dimmed");
+
+    // Typing beat 3 into Position (as a user does, through the field's
+    // own on-change) moves the loop to 1.3.1 and keeps its length.
+    let beat = widget_keyed(&tree, "panel-position-beat").expect("position beat");
+    let on_change = beat.get("on-change").cloned().expect("on-change");
+    h.editor.runtime_mut().invoke(on_change, vec![number(3.0)]).expect("type 3");
+    h.drain();
+    h.sync();
+    assert_eq!(params(&h), (8, 16, 16));
+
+    // A loop bar drag commits once, on release.
+    h.eval_pr("(eseq.piano-roll/commit-loop-bar 2 6)");
+    h.drain();
+    h.sync();
+    assert_eq!(params(&h), (2, 6, 16));
+
+    h.undo();
+    assert_eq!(params(&h), (8, 16, 16));
+    h.undo();
+    assert_eq!(params(&h), (4, 12, 16));
+    h.undo();
+    assert_eq!(params(&h), (0, 0, 16));
+}
+
+/// A pinned pattern's loop (clip-edit-target spec §5.2): the loop edit
+/// writes the POOL pattern every clip of it plays, as one undo entry, and
+/// the clip's window overlay counts from the loop start.
+#[test]
+fn the_loop_edit_on_a_pinned_pattern_writes_the_pool_pattern() {
+    let mut h = distro();
+    h.command("clone-pattern", Value::Nil);
+    h.sync();
+    let source = LaneSource::Pattern(PatternId(1));
+    // Two beats of a sixteenth-step pattern: 8 steps, offset 0.
+    let clip = (h.app)
+        .arr_clip_create(0, 4.0, 6.0, source, 0.0)
+        .expect("clip");
+    h.app.set_arrangement_view_visible(true);
+    (h.app)
+        .select_song_clip_span(0, clip, Some((4.0, 6.0)))
+        .expect("select");
+    h.open_piano_roll(0);
+    let pool = |h: &Harness| {
+        h.app.state.with_project_scenes(|scenes| {
+            let data = scenes.track_pools[0].get(PatternId(1)).expect("pattern");
+            (data.track_params.loop_start, data.track_params.num_steps)
+        })
+    };
+    assert_eq!(pool(&h), (0, 16));
+
+    h.eval_pr("(eseq.piano-roll/set-focus-loop 4 16)");
+    h.drain();
+    h.sync();
+    assert_eq!(pool(&h), (4, 16));
+    assert_eq!(h.eval_pr("piano-roll.focus-loop-start"), number(4.0));
+    // The clip plays from the loop start: steps 4..12 of the 12-step loop.
+    assert_eq!(h.eval_pr("piano-roll.window-marker"), number(4.0));
+    assert_eq!(
+        h.eval_pr("piano-roll.window-span"),
+        Value::List(vec![
+            Rc::new(RefCell::new(number(4.0))),
+            Rc::new(RefCell::new(number(12.0))),
+        ])
+    );
+
+    h.undo();
+    assert_eq!(pool(&h), (0, 16));
+}
+
+/// A loop bar drag through the timeline's own on-action: the frames preview,
+/// the release commits the loop (it must not snap back to the old one).
+#[test]
+fn a_loop_bar_drag_release_keeps_the_new_loop() {
+    let mut h = distro();
+    h.write_notes(0, 0, &[(0.0, 1.0, 0.0)]);
+    h.open_piano_roll(0);
+    h.show_all();
+    let params = |h: &Harness| {
+        let p = &h.shared.state.pattern.track_params[0];
+        (p.get_loop_start(), p.get_loop_end(), p.get_num_steps())
+    };
+    let act = |h: &mut Harness, kind: &str, start: f64, end: f64| {
+        let timeline = h.piano_roll_timeline();
+        let on_action = timeline.get("on-action").cloned().expect("on-action");
+        let event = h
+            .eval_pr(&format!("(dict :type :{kind} :start {start} :end {end})"));
+        h.editor.runtime_mut().invoke(on_action, vec![event]).expect("action");
+        h.drain();
+        h.sync();
+        h.show_all();
+    };
+    act(&mut h, "loop-brace", 4.0, 16.0);
+    assert_eq!(h.piano_roll_timeline()["loop-start"], number(4.0), "previewed");
+    act(&mut h, "finish-loop-brace", 4.0, 16.0);
+    assert_eq!(params(&h), (4, 16, 16));
+    let timeline = h.piano_roll_timeline();
+    assert_eq!(timeline["loop-start"], number(4.0), "kept after release");
+    assert_eq!(timeline["loop-end"], number(16.0));
 }

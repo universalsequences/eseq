@@ -6,6 +6,7 @@
     {
       "id": "Scan Pluck",
       "name": "Scan Pluck",
+      "tags": ["role:pluck", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "wave": 13.0,
@@ -80,6 +81,7 @@
     {
       "id": "Moving Pad",
       "name": "Moving Pad",
+      "tags": ["role:pad", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "wave": 16.0,
@@ -154,6 +156,7 @@
     {
       "id": "Organ",
       "name": "Organ",
+      "tags": ["role:keys", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "wave": 16.0,
@@ -228,6 +231,7 @@
     {
       "id": "KALIMBA",
       "name": "KALIMBA",
+      "tags": ["role:mallet", "character:bright"],
       "base_note_offset": 12.0,
       "params": {
         "wave": 26.0,
@@ -302,6 +306,7 @@
     {
       "id": "PLUCKBS",
       "name": "PLUCKBS",
+      "tags": ["role:bass", "role:pluck"],
       "base_note_offset": -12.0,
       "params": {
         "wave": 80.0,
@@ -376,6 +381,7 @@
     {
       "id": "ARPLUCK",
       "name": "ARPLUCK",
+      "tags": ["role:pluck", "role:arp", "character:bright"],
       "base_note_offset": 12.0,
       "params": {
         "wave": 82.0,
@@ -450,6 +456,7 @@
     {
       "id": "ORGAN",
       "name": "ORGAN",
+      "tags": ["role:keys", "character:electronic"],
       "base_note_offset": 0.0,
       "params": {
         "wave": 76.0,
@@ -524,6 +531,7 @@
     {
       "id": "WAVEPAD",
       "name": "WAVEPAD",
+      "tags": ["role:pad", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "wave": 72.0,
@@ -598,6 +606,7 @@
     {
       "id": "WARBLE",
       "name": "WARBLE",
+      "tags": ["role:lead", "character:lofi"],
       "base_note_offset": 0.0,
       "params": {
         "wave": 36.0,

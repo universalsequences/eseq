@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Each step triggers a burst of hits whose spacing warps exponentially, from buzzing to tape-drag, with pitch bend and velocity ramps. Key knobs: count, warp.",
+  "tags": ["unpitched", "generative"]
+}

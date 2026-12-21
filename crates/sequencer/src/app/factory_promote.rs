@@ -241,6 +241,7 @@ impl App {
         let preset = crate::lisp_host::InstrumentPreset {
             id: name.to_string(),
             name: name.to_string(),
+            tags: Vec::new(),
             base_note_offset: self.instrument_base_note_offset(track),
             params,
             key_locks: crate::effects::capture_key_locks_by_param_name(slot, &descriptor),

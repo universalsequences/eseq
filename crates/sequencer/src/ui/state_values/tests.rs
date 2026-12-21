@@ -2149,6 +2149,34 @@ use panel_kinds_seed::*;
             .register_native("seq-project-tree", |_args, _ctx| Ok(test_list(vec![])));
         editor
             .runtime_mut()
+            .register_native("seq-project-browser", |_args, _ctx| {
+                Ok(crate::values::map_value([
+                    ("items", test_list(vec![])),
+                    ("tags", test_list(vec![])),
+                    ("all-tags", test_list(vec![])),
+                    ("starred-count", Value::Number(0.0)),
+                ]))
+            });
+        editor
+            .runtime_mut()
+            .register_native("seq-project-toggle-star", |_args, _ctx| Ok(Value::Bool(false)));
+        editor
+            .runtime_mut()
+            .register_native("seq-project-starred?", |_args, _ctx| Ok(Value::Bool(false)));
+        editor
+            .runtime_mut()
+            .register_native("seq-project-tags", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-project-add-tags", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-project-remove-tag", |_args, _ctx| Ok(Value::Bool(false)));
+        editor
+            .runtime_mut()
+            .register_native("seq-project-all-tags", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
             .register_native("seq-script-tree", |args, _ctx| {
                 let query = match args.first() {
                     Some(Value::String(s)) => s.as_str(),
@@ -2232,6 +2260,14 @@ use panel_kinds_seed::*;
             .register_native("seq-midi-effect-tree", |_args, _ctx| Ok(test_list(vec![])));
         editor
             .runtime_mut()
+            .register_native("seq-instrument-tag-facets", |_args, _ctx| {
+                let mut map = std::collections::HashMap::new();
+                map.insert("facets".to_string(), std::rc::Rc::new(std::cell::RefCell::new(test_list(vec![]))));
+                map.insert("matches".to_string(), std::rc::Rc::new(std::cell::RefCell::new(Value::Number(0.0))));
+                Ok(Value::Map(map))
+            });
+        editor
+            .runtime_mut()
             .register_native("seq-saved-instrument-tree", |args, _ctx| {
                 let query = match args.first() {
                     Some(Value::String(s)) => s.as_str(),
@@ -2261,6 +2297,7 @@ use panel_kinds_seed::*;
                     &std::collections::BTreeSet::new(),
                     false,
                     lisp_epoch,
+                    &[],
                 )
             });
         // selected-bus and seq-has-selected-bus? used to be stubbed flat here;
@@ -3870,6 +3907,66 @@ use panel_kinds_seed::*;
             assert!(value_contains_string(&tree, text), "existing toolbar should show {text}");
         }
         assert!(!value_contains_string(&tree, "Fork"), "Save as… replaces Fork");
+    }
+
+    /// Factory and package content is read-only: Save forks (asking the
+    /// name) instead of writing; a dev run's factory content is written only
+    /// by the explicit Save to Factory.
+    #[test]
+    fn metal_seq_patch_toolbar_read_only_instrument_forks_on_save() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        let commands = |editor: &mut Editor, source: &str| -> Vec<(String, Option<bool>)> {
+            editor.drain_host_commands();
+            editor.runtime_mut().eval_str(source).expect("toolbar action");
+            editor
+                .drain_host_commands()
+                .into_iter()
+                .filter_map(|command| match command {
+                    eseqlisp::host::HostCommand::Custom { name, payload, .. } => {
+                        let to_factory = match &payload {
+                            Value::Map(map) => map.get("to-factory").map(|v| matches!(&*v.borrow(), Value::Bool(true))),
+                            _ => None,
+                        };
+                        Some((name, to_factory))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let labels = |editor: &mut Editor| {
+            editor.runtime_mut().eval_str("(eseq.patch-toolbar/actions)").expect("actions").expect("tree")
+        };
+        patch_toolbar_tree(
+            &mut editor,
+            &[
+                ("mode", Value::String("edit-instrument".into())),
+                ("buffer", Value::String("*instrument-code:factory/mnemosyne*".into())),
+                ("title", Value::String("Mnemosyne".into())),
+                ("save-access", Value::String("read-only".into())),
+            ],
+        );
+        let tree = labels(&mut editor);
+        assert!(value_contains_string(&tree, "Fork…"), "{tree:?}");
+        for text in ["Save as…", "Save to Factory"] {
+            assert!(!value_contains_string(&tree, text), "read-only toolbar has no {text}");
+        }
+        let sent = commands(&mut editor, "(eseq.patch-toolbar/save!)");
+        assert!(sent.iter().any(|(name, _)| name == "editor-save-as"), "{sent:?}");
+        assert!(!sent.iter().any(|(name, _)| name == "editor-save"), "{sent:?}");
+
+        patch_toolbar_tree(&mut editor, &[("save-access", Value::String("dev-factory".into()))]);
+        let tree = labels(&mut editor);
+        for text in ["Fork…", "Save to Factory"] {
+            assert!(value_contains_string(&tree, text), "dev factory toolbar should show {text}");
+        }
+        let sent = commands(&mut editor, "(eseq.patch-toolbar/save!)");
+        assert!(sent.iter().any(|(name, _)| name == "editor-save-as"), "Cmd+S still forks in dev: {sent:?}");
+        let sent = commands(&mut editor, "(eseq.patch-toolbar/save-to-factory!)");
+        assert_eq!(sent, vec![("editor-save".to_string(), Some(true))]);
+
+        patch_toolbar_tree(&mut editor, &[("save-access", Value::String("writable".into()))]);
+        let tree = labels(&mut editor);
+        assert!(value_contains_string(&tree, "Save as…") && !value_contains_string(&tree, "Fork…"));
     }
 
     #[test]
@@ -13677,6 +13774,34 @@ use panel_kinds_seed::*;
             .register_native("seq-project-tree", |_args, _ctx| Ok(test_list(vec![])));
         editor
             .runtime_mut()
+            .register_native("seq-project-browser", |_args, _ctx| {
+                Ok(crate::values::map_value([
+                    ("items", test_list(vec![])),
+                    ("tags", test_list(vec![])),
+                    ("all-tags", test_list(vec![])),
+                    ("starred-count", Value::Number(0.0)),
+                ]))
+            });
+        editor
+            .runtime_mut()
+            .register_native("seq-project-toggle-star", |_args, _ctx| Ok(Value::Bool(false)));
+        editor
+            .runtime_mut()
+            .register_native("seq-project-starred?", |_args, _ctx| Ok(Value::Bool(false)));
+        editor
+            .runtime_mut()
+            .register_native("seq-project-tags", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-project-add-tags", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-project-remove-tag", |_args, _ctx| Ok(Value::Bool(false)));
+        editor
+            .runtime_mut()
+            .register_native("seq-project-all-tags", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
             .register_native("seq-script-tree", |args, _ctx| {
                 let query = match args.first() {
                     Some(Value::String(s)) => s.as_str(),
@@ -13755,6 +13880,14 @@ use panel_kinds_seed::*;
         editor
             .runtime_mut()
             .register_native("seq-midi-effect-tree", |_args, _ctx| Ok(test_list(vec![])));
+        editor
+            .runtime_mut()
+            .register_native("seq-instrument-tag-facets", |_args, _ctx| {
+                let mut map = std::collections::HashMap::new();
+                map.insert("facets".to_string(), std::rc::Rc::new(std::cell::RefCell::new(test_list(vec![]))));
+                map.insert("matches".to_string(), std::rc::Rc::new(std::cell::RefCell::new(Value::Number(0.0))));
+                Ok(Value::Map(map))
+            });
         editor
             .runtime_mut()
             .register_native("seq-saved-instrument-tree", |args, _ctx| {
@@ -16256,6 +16389,103 @@ use panel_kinds_seed::*;
         assert_eq!(draft.len(), 3);
     }
 
+    /// Clicking a tag field in the drag-and-drop import modal must leave it
+    /// focused for typing across the frames that follow. The modal lives in
+    /// the window-level `*modals*` overlay, which is never the active tile:
+    /// the click focuses the field while the overlay is temporarily active,
+    /// then the overlay is laid out again as an inactive tile, numbering its
+    /// widget ids differently. The modal focus trap saw the stale focused id
+    /// as "outside the modal" and moved focus to the first focusable child,
+    /// so the field focused for one frame and typing went nowhere.
+    #[test]
+    fn metal_seq_sample_import_tag_input_keeps_focus_after_click() {
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use sequencer::sample_import::{StagedSample, StagedSampleStatus};
+
+        let mut editor = full_grid_editor_for_scroll_tests();
+        crate::sample_import_ui::register_sample_import_natives(editor.runtime_mut());
+        let files = [("a", "one"), ("a", "two")];
+        let staged = files
+            .iter()
+            .map(|(dir, name)| StagedSample {
+                source_path: std::path::PathBuf::from(format!("/drop/pack/{dir}/{name}.wav")),
+                hash: Some(format!("hash-{name}")),
+                title: name.to_string(),
+                tags: Vec::new(),
+                status: StagedSampleStatus::Ready,
+            })
+            .collect();
+        let node_paths = files
+            .iter()
+            .map(|(dir, name)| format!("pack/{dir}/{name}.wav"))
+            .collect();
+        crate::sample_import_ui::install_draft(crate::sample_import_ui::SampleImportDraft::new(
+            staged,
+            node_paths,
+            Vec::new(),
+            vec!["pack".to_string()],
+        ));
+        // Frames drawn with the modal closed, so the overlay's layout then
+        // refreshes incrementally when it opens, as in the app.
+        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
+        crate::sample_import_ui::open_sample_import_modal(&mut editor);
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
+
+        let modals = editor.layout_for_buffer_named("*modals*").expect("modals overlay layout");
+        let input = find_layout_node_by_stable_key_suffix(&modals, "/batch-input")
+            .expect("batch tag input renders in the open modal");
+        let tile = frame.tiles.iter().find(|tile| tile.frame.buffer_name == "*modals*").unwrap();
+        let col = tile.rect.col + input.rect.col + input.rect.width * 0.5;
+        let row = tile.rect.row + tile.header_rows + input.rect.row + input.rect.height * 0.5;
+
+        let paint_overlay = |editor: &mut eseqlisp::Editor| {
+            let modals = editor.layout_for_buffer_named("*modals*").expect("modals layout");
+            eseqlisp::widget_render::clear_overlay();
+            let _ = eseqlisp::widget_render::collect_gpu_primitives(&modals,
+                eseqlisp::widget_render::WidgetViewport {
+                    cell_w: 8.0, cell_h: 16.0, vp_w: 1280.0, vp_h: 960.0,
+                    time_seconds: 0.0, focused_widget_id: None, focused_branch: false,
+                    overlay_viewport_bottom: 60.0, scroll_top: 0.0, scroll_left: 0.0,
+                    inherited_hover: false,
+                }, 0.0, 60);
+        };
+        paint_overlay(&mut editor);
+        for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+            editor.handle_tiled_mouse_precise(
+                MouseEvent { kind, column: col as u16, row: row as u16, modifiers: KeyModifiers::NONE },
+                col,
+                row,
+                0,
+            );
+        }
+        editor.refresh_runtime_side_effects();
+
+        // Frames between the click and the first keystroke relay the overlay
+        // out as an inactive tile.
+        for _ in 0..3 {
+            let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
+            paint_overlay(&mut editor);
+        }
+        for ch in "drum".chars() {
+            editor.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            editor.refresh_runtime_side_effects();
+            let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
+            paint_overlay(&mut editor);
+        }
+        assert_eq!(
+            editor
+                .runtime_mut()
+                .eval_str("(let ((v eseq.sample-import/import-view)) v.batch-draft)")
+                .unwrap(),
+            Some(Value::String("drum".to_string())),
+            "typing after one click lands in the clicked tag field"
+        );
+    }
+
     #[test]
     fn metal_seq_open_learn_patch_creates_a_separate_visible_sibling_buffer() {
         std::thread::Builder::new()
@@ -16808,6 +17038,73 @@ use panel_kinds_seed::*;
             ],
             "reapplying the layout should keep the registered tabs without selecting the custom tab"
         );
+    }
+
+    /// One click on the unsaved-quit prompt's Don't Save confirms the quit.
+    /// The prompt lives in the `*modals*` overlay, which is never the active
+    /// tile: the overlay entry is registered from the overlay's inactive
+    /// layout, and the click's own routing relays the overlay out as the
+    /// active tile, numbering its widget ids differently. The entry's stale id
+    /// then named some other node inside the dialog and the press hit-tested
+    /// against that instead of the modal, so Don't Save took two or three
+    /// clicks.
+    #[test]
+    fn metal_seq_unsaved_quit_dont_save_confirms_on_one_click() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        let id = editor.buffers.iter().find(|b| b.name == "*sequencer*").unwrap().id;
+        editor.set_active_buffer(id);
+        // Frames drawn with the prompt closed: the overlay's layout then
+        // refreshes incrementally when the prompt opens, as in the app.
+        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
+        editor.runtime_mut().eval_str("(eseq.file-dialogs/open-unsaved-quit-prompt)").unwrap();
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
+
+        let sequencer = editor.layout_for_buffer_named("*sequencer*").expect("sequencer layout");
+        assert!(
+            find_layout_node_by_stable_key_suffix(&sequencer, "/unsaved-prompt-discard").is_none(),
+            "the step grid must not mount its own copy of the global modals"
+        );
+        let modals = editor.layout_for_buffer_named("*modals*").expect("modals overlay layout");
+        let message = find_layout_node_by_stable_key_suffix(&modals, "/unsaved-prompt-message").unwrap();
+        assert_eq!(message.props.get("text"), Some(&Value::String("Quitting discards unsaved changes.".into())));
+        let discard = find_layout_node_by_stable_key_suffix(&modals, "/unsaved-prompt-discard").unwrap();
+        assert_finite_nonzero_rect(discard, "Don't Save");
+        let tile = frame.tiles.iter().find(|tile| tile.frame.buffer_name == "*modals*").unwrap();
+        let col = tile.rect.col + discard.rect.col + discard.rect.width * 0.5;
+        let row = tile.rect.row + tile.header_rows + discard.rect.row + discard.rect.height * 0.5;
+
+        // The overlay stack is render-derived: paint the overlay's layout as
+        // the GPU pass does so the click routes through its entry.
+        eseqlisp::widget_render::clear_overlay();
+        let _ = eseqlisp::widget_render::collect_gpu_primitives(&modals,
+            eseqlisp::widget_render::WidgetViewport {
+                cell_w: 8.0, cell_h: 16.0, vp_w: 1280.0, vp_h: 960.0,
+                time_seconds: 0.0, focused_widget_id: None, focused_branch: false,
+                overlay_viewport_bottom: 60.0, scroll_top: 0.0, scroll_left: 0.0,
+                inherited_hover: false,
+            }, 0.0, 60);
+        editor.drain_host_commands();
+        for kind in [
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+        ] {
+            editor.handle_tiled_mouse_precise(
+                crossterm::event::MouseEvent {
+                    kind,
+                    column: col as u16,
+                    row: row as u16,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                },
+                col,
+                row,
+                0,
+            );
+        }
+        assert!(editor.drain_host_commands().iter().any(|command| matches!(command,
+            HostCommand::Custom { name, .. } if name == "project-quit-confirmed")),
+            "one click on Don't Save confirms the quit");
     }
 
     /// Global modals live in the window-level `*modals*` overlay buffer, so
@@ -21274,6 +21571,23 @@ use panel_kinds_seed::*;
             Some(1),
             "the visible selected tab should remain the clicked step tab"
         );
+    }
+
+    #[test]
+    fn instrument_code_surface_layout_keeps_source_buffer_editable() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        let name = "*instrument-code:factory/test*";
+        editor.create_scratch_buffer(name, "(def x 1)\n", eseqlisp::BufferMode::DGenLisp);
+
+        editor
+            .runtime_mut()
+            .eval_str(&format!(r#"(eseq.seq-layout/apply-instrument-patcher-layout "{name}")"#))
+            .expect("apply instrument patcher layout");
+        editor.refresh_runtime_side_effects();
+
+        let buffer = editor.buffers.iter().find(|buffer| buffer.name == name).unwrap();
+        assert!(!buffer.read_only, "the code surface must stay editable");
+        assert_eq!(buffer.mode, eseqlisp::BufferMode::DGenLisp);
     }
 
     #[test]

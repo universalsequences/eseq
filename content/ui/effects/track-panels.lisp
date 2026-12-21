@@ -490,7 +490,7 @@
     (eseq.seqv-track-params/seqv-param-keyword mode)))
 
 (def step-duration-print-context? (mode)
-  (and (= mode 1) transport.playing transport.recording))
+  (and (= mode 1) transport.recording transport.playing))
 
 (def step-param-min (mode)
   (if (step-duration-print-context? mode) 0.125
@@ -954,7 +954,7 @@
   (h-stack :align :center :gap 0.1
     (strip-divider)
     (box :width 0.35)
-    (label name :font-size 9 :color :dim :bg :transparent :v-align :center)
+    (label name :font-size 10 :color :dim :bg :transparent :v-align :center)
     (box :width 0.2)
     control
     (box :width 0.85)))
@@ -980,11 +980,10 @@
           :badge false
           :border-color :transparent
           :corner-radius 12
-          :chevron-color :gray
           :plock-color-r (pc/param-plock-color-r)
           :plock-color-g (pc/param-plock-color-g)
           :plock-color-b (pc/param-plock-color-b)
-          :width 4.6 :height 0.9 :font-size 9)))))
+          :width 4.6 :height 0.9 :font-size 10)))))
 
 (def strip-swing-control (t)
   (subtree :key (list "strip-pattern-swing" t.tid)
@@ -1015,6 +1014,13 @@
   (if (and t (not (= t.instrument-type "audio")))
     (h-stack :gap 0.0 :align :start
       (strip-item (strip-setting "Steps" (strip-steps-control t)))
+      ;; The pattern's loop (clip-edit-target spec §5.2), shown only while
+      ;; it is not the whole pattern; set from the piano roll.
+      (when (or (> t.loop-start 0) (< t.loop-end t.num-steps))
+        (strip-item (strip-setting "Loop"
+          (label (str (+ t.loop-start 1) "–" t.loop-end)
+            :key "strip-pattern-loop" :font-size 10 :color :fg :bg :transparent
+            :v-align :center))))
       (strip-item (strip-setting "Timebase" (strip-timebase-control t)))
       (strip-item (strip-setting "Swing" (strip-swing-control t))))
     (box :width 0 :height 0)))

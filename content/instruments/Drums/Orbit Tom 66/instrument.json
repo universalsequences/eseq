@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "E-mu Orbit-9090 tom identified from a sample. Electronic tom with sweepable pitch; key knobs are tune, decay and sweep.",
+  "tags": ["synthesis:virtual-analog", "unpitched", "role:tom"]
+}

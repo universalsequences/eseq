@@ -6,6 +6,7 @@
     {
       "id": "Kick",
       "name": "Kick",
+      "tags": ["character:punchy"],
       "base_note_offset": -24.0,
       "params": {
         "wave": 0.0,
@@ -79,6 +80,7 @@
     {
       "id": "Long Kick",
       "name": "Long Kick",
+      "tags": ["character:dark"],
       "base_note_offset": -24.0,
       "params": {
         "wave": 0.0,
@@ -152,6 +154,7 @@
     {
       "id": "Tight Kick",
       "name": "Tight Kick",
+      "tags": ["character:punchy", "character:clean"],
       "base_note_offset": -24.0,
       "params": {
         "wave": 1.0,
@@ -225,6 +228,7 @@
     {
       "id": "BOOM808",
       "name": "BOOM808",
+      "tags": ["character:dark", "character:warm"],
       "base_note_offset": -27.0,
       "params": {
         "wave": 0.0,
@@ -298,6 +302,7 @@
     {
       "id": "PUNCH",
       "name": "PUNCH",
+      "tags": ["character:punchy"],
       "base_note_offset": -24.0,
       "params": {
         "wave": 0.0,
@@ -371,6 +376,7 @@
     {
       "id": "CLIPPED",
       "name": "CLIPPED",
+      "tags": ["character:gritty", "character:punchy"],
       "base_note_offset": -24.0,
       "params": {
         "wave": 0.0,
@@ -444,6 +450,7 @@
     {
       "id": "CLICKY",
       "name": "CLICKY",
+      "tags": ["character:bright", "character:punchy"],
       "base_note_offset": -20.0,
       "params": {
         "wave": 1.0,
@@ -517,6 +524,7 @@
     {
       "id": "CRUSHED",
       "name": "CRUSHED",
+      "tags": ["character:gritty", "character:lofi"],
       "base_note_offset": -27.0,
       "params": {
         "wave": 0.0,
@@ -590,6 +598,7 @@
     {
       "id": "TOMKIK",
       "name": "TOMKIK",
+      "tags": ["role:tom"],
       "base_note_offset": -15.0,
       "params": {
         "wave": 1.0,
@@ -663,6 +672,7 @@
     {
       "id": "THUD",
       "name": "THUD",
+      "tags": ["character:dark", "character:soft"],
       "base_note_offset": -32.0,
       "params": {
         "wave": 0.0,
@@ -736,6 +746,7 @@
     {
       "id": "GABBER",
       "name": "GABBER",
+      "tags": ["character:gritty", "character:punchy"],
       "base_note_offset": -24.0,
       "params": {
         "wave": 0.0,
@@ -809,6 +820,7 @@
     {
       "id": "DUSTY",
       "name": "DUSTY",
+      "tags": ["character:lofi", "character:warm"],
       "base_note_offset": -24.0,
       "params": {
         "wave": 0.0,
@@ -882,6 +894,7 @@
     {
       "id": "RESOKIK",
       "name": "RESOKIK",
+      "tags": ["character:electronic"],
       "base_note_offset": -27.0,
       "params": {
         "wave": 0.0,
@@ -955,6 +968,7 @@
     {
       "id": "TOM",
       "name": "TOM",
+      "tags": ["role:tom"],
       "base_note_offset": -12.0,
       "params": {
         "wave": 0.0,
@@ -1028,6 +1042,7 @@
     {
       "id": "IMPACT",
       "name": "IMPACT",
+      "tags": ["role:fx", "character:dark"],
       "base_note_offset": -36.0,
       "params": {
         "wave": 0.0,

@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "TB-303 acid bass voice ported from ReBirth RB-338 (saw/square into a resonant 2-pole low-pass, with accent and slide). Use for acid basslines; cutoff, resonance, env mod and decay matter most.",
+  "tags": ["synthesis:virtual-analog", "pitched", "role:bass"]
+}

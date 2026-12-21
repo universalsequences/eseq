@@ -780,3 +780,247 @@ fn sample_preview_shows_sample_tags_above_waveform() {
         );
     }
 }
+
+#[test]
+fn projects_tab_stars_tags_context_menu_and_edit_tags_palette() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::{Duration, SystemTime};
+
+    fn find_key<'a>(
+        node: &'a eseqlisp::layout::LayoutNode,
+        key: &str,
+    ) -> Option<&'a eseqlisp::layout::LayoutNode> {
+        if node
+            .stable_key
+            .as_deref()
+            .is_some_and(|k| k == key || k.ends_with(&format!("/{key}")))
+        {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find_key(child, key))
+    }
+
+    fn assert_nonzero(node: &eseqlisp::layout::LayoutNode, name: &str) {
+        assert!(
+            node.rect.width.is_finite()
+                && node.rect.width > 0.5
+                && node.rect.height.is_finite()
+                && node.rect.height > 0.4,
+            "{name} must have finite nonzero rect, got {:?}",
+            node.rect
+        );
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    let mut h = distro();
+    let now = SystemTime::now();
+    let entries = vec![
+        sequencer::project::ProjectListEntry {
+            name: "jam-01".to_string(),
+            modified_at: Some(now - Duration::from_secs(60)),
+        },
+        sequencer::project::ProjectListEntry {
+            name: "untitled-42".to_string(),
+            modified_at: Some(now - Duration::from_secs(300)),
+        },
+    ];
+    let store = Rc::new(RefCell::new(crate::project_meta::ProjectMetaStore::default()));
+    {
+        let mut s = store.borrow_mut();
+        s.toggle_star("jam-01");
+        s.add_tags_from_input("jam-01", "techno, live");
+        s.add_tags_from_input("untitled-42", "ambient");
+    }
+
+    let entries_rc = Rc::new(entries);
+    {
+        let entries_rc = Rc::clone(&entries_rc);
+        let store = Rc::clone(&store);
+        h.editor.runtime_mut().register_native("seq-project-browser", move |args, _ctx| {
+            let query = match args.first() {
+                Some(Value::String(s)) => s.as_str(),
+                _ => "",
+            };
+            let starred_only = matches!(args.get(1), Some(Value::Bool(true)));
+            let tags = crate::natives::value_string_list(args.get(2));
+            Ok(crate::browser::build_project_browser_from_entries(
+                (*entries_rc).clone(),
+                &store.borrow(),
+                query,
+                starred_only,
+                &tags,
+            ))
+        });
+    }
+    {
+        let store = Rc::clone(&store);
+        h.editor.runtime_mut().register_native("seq-project-toggle-star", move |args, _ctx| {
+            let Some(Value::String(name)) = args.first() else {
+                return Err("expected name".into());
+            };
+            Ok(Value::Bool(store.borrow_mut().toggle_star(name)))
+        });
+    }
+    {
+        let store = Rc::clone(&store);
+        h.editor.runtime_mut().register_native("seq-project-starred?", move |args, _ctx| {
+            let Some(Value::String(name)) = args.first() else {
+                return Ok(Value::Bool(false));
+            };
+            Ok(Value::Bool(store.borrow().is_starred(name)))
+        });
+    }
+    {
+        let store = Rc::clone(&store);
+        h.editor.runtime_mut().register_native("seq-project-tags", move |args, _ctx| {
+            let Some(Value::String(name)) = args.first() else {
+                return Ok(Value::List(vec![]));
+            };
+            Ok(crate::values::list_value(
+                store.borrow().tags_of(name).into_iter().map(Value::String),
+            ))
+        });
+    }
+    {
+        let store = Rc::clone(&store);
+        h.editor.runtime_mut().register_native("seq-project-add-tags", move |args, _ctx| {
+            let (Some(Value::String(name)), Some(Value::String(input))) =
+                (args.first(), args.get(1))
+            else {
+                return Err("expected name and tags".into());
+            };
+            Ok(crate::values::list_value(
+                store
+                    .borrow_mut()
+                    .add_tags_from_input(name, input)
+                    .into_iter()
+                    .map(Value::String),
+            ))
+        });
+    }
+    {
+        let store = Rc::clone(&store);
+        h.editor.runtime_mut().register_native("seq-project-remove-tag", move |args, _ctx| {
+            let (Some(Value::String(name)), Some(Value::String(tag))) =
+                (args.first(), args.get(1))
+            else {
+                return Err("expected name and tag".into());
+            };
+            Ok(Value::Bool(store.borrow_mut().remove_tag(name, tag)))
+        });
+    }
+    {
+        let store = Rc::clone(&store);
+        h.editor.runtime_mut().register_native("seq-project-all-tags", move |_args, _ctx| {
+            Ok(crate::values::list_value(
+                store.borrow().all_tags().into_iter().map(Value::String),
+            ))
+        });
+    }
+
+    let layout_of = |h: &mut Harness| {
+        let (tree, _) = h.buffer_tree("*samples*");
+        h.editor
+            .runtime_mut()
+            .layout_snapshot_for_tree_with_viewport(&tree, Some((34.0, 44.0)))
+            .expect("projects tab lays out")
+    };
+
+    h.eval("(eseq.browser/select-tab \"projects\")");
+    h.sync();
+    h.show_all();
+
+    // 1. Layout check: filter bar, tag chips, and project tree all measure finite & nonzero.
+    let layout = layout_of(&mut h);
+    for key_name in [
+        "project-filter-row",
+        "project-filter-all",
+        "project-filter-starred",
+        "project-tag-filter",
+        "project-tag-techno",
+        "project-tag-live",
+        "project-tag-ambient",
+        "projects-tab-tree",
+    ] {
+        let node = find_key(&layout, key_name).unwrap_or_else(|| panic!("missing {key_name}"));
+        assert_nonzero(node, key_name);
+    }
+
+    // Tree rows carry star status-icon and tag badges.
+    let tree_node = find_key(&layout, "projects-tab-tree").unwrap();
+    let Value::List(rows) = tree_node.props.get("items").expect("items") else {
+        panic!("items list");
+    };
+    assert_eq!(rows.len(), 2);
+    let Value::Map(first_row) = &*rows[0].borrow() else { panic!("first row") };
+    assert_eq!(first_row["label"].borrow().clone(), Value::String("jam-01".into()));
+    assert_eq!(first_row["status-icon"].borrow().clone(), Value::Keyword("star".into()));
+    assert_eq!(
+        first_row["tags"].borrow().clone(),
+        crate::values::list_value([Value::String("techno".into()), Value::String("live".into())])
+    );
+
+    // 2. Filter by Starred narrows to starred projects only.
+    h.eval("(eseq.browser/set-project-filter \"starred\")");
+    h.sync();
+    h.show_all();
+    let layout = layout_of(&mut h);
+    let tree_node = find_key(&layout, "projects-tab-tree").unwrap();
+    let Value::List(starred_rows) = tree_node.props.get("items").expect("items") else {
+        panic!("items list");
+    };
+    assert_eq!(starred_rows.len(), 1);
+    let Value::Map(only_row) = &*starred_rows[0].borrow() else { panic!("row") };
+    assert_eq!(only_row["label"].borrow().clone(), Value::String("jam-01".into()));
+
+    // 3. Right-click opens project context menu with Star/Unstar + Edit Tags.
+    h.eval("(eseq.browser/set-project-filter \"all\")");
+    h.eval("(eseq.browser/open-project-menu (dict :at (dict :col 5 :row 5) :item (dict :label \"untitled-42\")))");
+    h.sync();
+    h.show_all();
+    let (tree, _) = h.buffer_tree("*samples*");
+    assert!(super::views::widget_keyed(&tree, "project-menu-star").is_some());
+    assert!(super::views::widget_keyed(&tree, "project-menu-edit-tags").is_some());
+
+    // 4. Starring from menu updates store and row star icon.
+    h.eval("(eseq.browser/toggle-project-star \"untitled-42\")");
+    assert!(store.borrow().is_starred("untitled-42"));
+
+    // 5. Edit Tags command palette lets you add and delete tags in one flow.
+    h.eval("(eseq.browser/open-project-tags-palette \"untitled-42\")");
+    h.editor.refresh_runtime_side_effects();
+    let frame = h.editor.palette_frame().expect("Edit Tags palette open");
+    assert_eq!(frame.badge.as_deref(), Some("Edit Tags"));
+    let row_labels: Vec<String> = frame.rows.iter().map(|r| r.label.clone()).collect();
+    assert_eq!(row_labels, vec!["Add Tag", "ambient", "live", "techno"]);
+    assert!(frame.rows[1].checked, "existing tag is checked");
+    assert_eq!(frame.rows[1].detail.as_deref(), Some("Remove"));
+    assert!(!frame.rows[2].checked, "suggested tag is unchecked");
+    assert_eq!(frame.rows[2].detail.as_deref(), Some("Add"));
+
+    // Type a brand-new tag and press Enter: adds it and refreshes the palette.
+    for ch in "bass".chars() {
+        h.editor.handle_key(key(KeyCode::Char(ch)));
+    }
+    h.editor.handle_key(key(KeyCode::Enter));
+    assert_eq!(store.borrow().tags_of("untitled-42"), vec!["ambient", "bass"]);
+    let frame = h.editor.palette_frame().expect("palette remains open");
+    assert_eq!(frame.input, "");
+    assert!(frame.rows.iter().any(|r| r.label == "bass" && r.checked));
+
+    // Arrow down to "ambient" (row 1) and press Enter: deletes "ambient" and refreshes.
+    h.editor.handle_key(key(KeyCode::Down));
+    h.editor.handle_key(key(KeyCode::Enter));
+    assert_eq!(store.borrow().tags_of("untitled-42"), vec!["bass"]);
+    let frame = h.editor.palette_frame().expect("palette remains open after remove");
+    assert!(!frame.rows.iter().any(|r| r.label == "ambient" && r.checked));
+
+    // Press Enter on empty field: closes palette cleanly.
+    h.editor.handle_key(key(KeyCode::Enter));
+    assert!(h.editor.palette_frame().is_none());
+}

@@ -815,6 +815,16 @@
                 0.85))))))
 
 
+;; 1 while a step is outside its pattern's loop (clip-edit-target spec
+;; §5.2), else 0 — never while the loop is the whole pattern — from its
+;; packed `step.held-pad` (held + 2 x outside + 4 x pad variant). Shaders
+;; spell these `eseq.sequencer/…` (hazard h).
+(defmacro outside-loop (held-pad)
+  `(let ((hp2 (floor (/ ,held-pad 2.0))))
+     (- hp2 (* 2.0 (floor (/ hp2 2.0))))))
+(defmacro packed-pad-variant (held-pad)
+  `(floor (/ ,held-pad 4.0)))
+
 ;; One grid row's playhead bar (row `row`, steps 16·row onward, of `track`):
 ;; the playing step's column, and an amber underline beneath the step a
 ;; length lane (`length!`) last set the pattern length to, drawn first so
@@ -827,8 +837,40 @@
   (let ((col (if (= (floor (/ track.playhead 16.0)) row) (- track.playhead (* row 16.0)) -1.0))
         (len-col (if (= (floor (/ track.length-step 16.0)) row)
                    (- track.length-step (* row 16.0))
-                   -1.0)))
+                   -1.0))
+        ;; The pattern's loop (clip-edit-target spec §5.2) in this row, in
+        ;; columns: drawn only while it is not the whole pattern.
+        (looped (if (> track.loop-start 0) 1.0 (if (< track.loop-end track.num-steps) 1.0 0.0)))
+        (loop-a (clamp (- track.loop-start (* row 16.0)) 0.0 16.0))
+        (loop-b (clamp (- track.loop-end (* row 16.0)) 0.0 16.0)))
     (sdf/layer
+      ;; The loop line: the loop bar's orange, thin, with a cap at each of
+      ;; the loop's own ends that falls in this row.
+      (if (= (* looped (if (> loop-b loop-a) 1.0 0.0)) 0.0)
+        (rgba 0 0 0 0)
+        (let ((ls (/ (+ loop-a 0.1) 16.0))
+              (le (/ (- loop-b 0.1) 16.0))
+              (lx (+ (* 0.5 x) (* 0.5 aspect (- 1.0 (+ ls le)))))
+              (ly (* 0.5 y))
+              (cap-w (* 0.5 aspect (/ 0.08 16.0)))
+              (cap-a (if (= loop-a (- track.loop-start (* row 16.0))) 1.0 0.0))
+              (cap-b (if (= loop-b (- track.loop-end (* row 16.0))) 1.0 0.0))
+              (orange (rgba 0.997 0.584 0.098 0.9)))
+          (sdf/layer
+            (sdf/fill
+              (let ((x lx) (y ly))
+                (sdf/rounded-rect (* 0.5 aspect (- le ls)) 0.07 0.03))
+              (material :color orange))
+            (sdf/fill
+              (let ((x (+ (* 0.5 x) (* 0.5 aspect (- 1.0 (* 2.0 ls)))))
+                    (y (* 0.5 y)))
+                (sdf/rounded-rect cap-w 0.3 0.02))
+              (material :color (rgba 0.997 0.584 0.098 (* 0.9 cap-a))))
+            (sdf/fill
+              (let ((x (+ (* 0.5 x) (* 0.5 aspect (- 1.0 (* 2.0 le)))))
+                    (y (* 0.5 y)))
+                (sdf/rounded-rect cap-w 0.3 0.02))
+              (material :color (rgba 0.997 0.584 0.098 (* 0.9 cap-b)))))))
       (if (< len-col 0)
         (rgba 0 0 0 0)
         (let ((len-start (/ (+ len-col 0.08) 16.0))
@@ -918,14 +960,17 @@
 ;; `lock` (0 none, 1 a lock, 2 a p-lock variant) with the variant's color
 ;; `variant` (a vec3), `toggled` when the gate last flipped (`itime` clock,
 ;; `step.toggled-at`) and `under`, layers drawn first (the grid's duration
-;; span). The widget declares `track`, `selected` and `off-fill-r/-g/-b`.
+;; span). `outside` is 1 for a step outside the pattern's loop (clip-edit-
+;; target spec §5.2): it keeps its notes and does not play, so it is drawn
+;; like the steps of a track that is not heard. The widget declares `track`,
+;; `selected` and `off-fill-r/-g/-b`.
 ;; A flip pops the fill in (a quick overshoot) or shrinks it away, and eases
 ;; the rim between its on and off sizes, over `toggle-k`'s 0.14s.
 ;; Shaders spell it `eseq.sequencer/step-shell-shader` (hazard h).
-(defmacro step-shell-shader (active lock variant toggled &rest under)
+(defmacro step-shell-shader (active lock variant toggled outside &rest under)
   `(let ((active ,active)
          (plock-kind ,lock)
-         (muted (- 1.0 track.audible))
+         (muted (max (- 1.0 track.audible) ,outside))
          (tc (if (= track.governed 1) (eseq.sequencer/silenced track.color) track.color))
          (vcol (rgba ,variant 1.0))
          (seqcol (rgba 0.545 0.545 0.588 0.95))
@@ -1002,6 +1047,7 @@
   :shader
   (eseq.sequencer/step-shell-shader step.active step.lock-kind step.variant-color
     step.toggled-at
+    (eseq.sequencer/outside-loop step.held-pad)
     ;; duration span
     (sdf/fill
       (sdf/translate 0.0 0.0
@@ -1016,9 +1062,9 @@
                             (mix border (rgba (* tc 0.85) 0.5) (if (= selected 1) 0.8 0.6))
                             (if (= selected 1) border (rgba tc 0.6))))
                         (rgba 0 0 0 0)))))
-    ;; the pad variant square, over the span; `held-pad` packs held (0/1)
-    ;; and the pad variant: one shader float
-    (eseq.sequencer/pad-variant-tick (floor (/ step.held-pad 2.0)))))
+    ;; the pad variant square, over the span; `held-pad` packs held (0/1),
+    ;; outside the loop (0/1) and the pad variant: one shader float
+    (eseq.sequencer/pad-variant-tick (eseq.sequencer/packed-pad-variant step.held-pad))))
 
 ;; The copy flash over the copied track's step grid box (`grid-box`): a
 ;; bright band sweeping left to right along its frame for 0.45s once
@@ -1614,7 +1660,8 @@
   :shader
   (eseq.sequencer/step-shell-shader step.active step.lock-kind step.variant-color
     step.toggled-at
-    (eseq.sequencer/pad-variant-tick step.pad-variant)))
+    (eseq.sequencer/outside-loop step.held-pad)
+    (eseq.sequencer/pad-variant-tick (eseq.sequencer/packed-pad-variant step.held-pad))))
 
 ;; A slot past the pattern's end: an off step's shell.
 (defwidget seqv-slot-shell-off
@@ -1623,7 +1670,7 @@
   :state (track selected off-fill-r off-fill-g off-fill-b)
   :shader
   ;; -100: never toggled (the host's STEP_NEVER_TOGGLED), so no shrink at boot.
-  (eseq.sequencer/step-shell-shader 0 0 (vec3 0 0 0) -100))
+  (eseq.sequencer/step-shell-shader 0 0 (vec3 0 0 0) -100 0))
 
 ;; Expanded view twin of the grid's length underline: amber bar beneath the
 ;; number of step `index`, while a length lane last set `track`'s pattern
@@ -1641,7 +1688,7 @@
 ;; The page t's editor shows: the playhead's while the transport plays and
 ;; the editor follows it (no step selection), else its cursor's.
 (def shown-page (t)
-  (if (and transport.playing selection.auto-follow (empty? selection.steps)
+  (if (and (> (track-pages t) 1) transport.playing selection.auto-follow (empty? selection.steps)
            (>= t.playhead-page 0))
     (min t.playhead-page (- (track-pages t) 1))
     t.page))

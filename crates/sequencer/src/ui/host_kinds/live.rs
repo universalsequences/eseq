@@ -372,6 +372,23 @@ impl KindsHandles {
             .min(MAX_STEPS)
     }
 
+    /// Step `step` lies outside the live pattern's loop (clip-edit-target
+    /// spec §5.2): it keeps its notes and does not play.
+    pub(super) fn outside_loop(&self, track: usize, step: usize) -> bool {
+        let (start, end) = self.loop_window(track);
+        step < start || step >= end
+    }
+
+    /// The live pattern's loop `[start, end)` inside its length.
+    pub(super) fn loop_window(&self, track: usize) -> (usize, usize) {
+        let params = &self.state.pattern.track_params[track];
+        sequencer::sequencer::effective_loop_window(
+            params.get_loop_start(),
+            params.get_loop_end(),
+            self.num_steps(track),
+        )
+    }
+
     /// A step's parameter (`held` has none: see [`track_held_steps`]).
     pub(super) fn step_param(&self, track: usize, step: usize, param: StepParam) -> f64 {
         self.state.pattern.step_data[track].get(step, param) as f64
@@ -654,6 +671,10 @@ pub(super) fn live_value<S: KindStore>(
                 // The selection highlight, like the legacy `track-selected-N`.
                 f::TRACK_IN_SELECTION => Value::Bool(in_selection(sources, shared, track)),
                 f::TRACK_NUM_STEPS => number(sources.num_steps(track) as f64),
+                // The pattern's loop (clip-edit-target spec §5.2), inside
+                // its length: the window that plays.
+                f::TRACK_LOOP_START => number(sources.loop_window(track).0 as f64),
+                f::TRACK_LOOP_END => number(sources.loop_window(track).1 as f64),
                 f::TRACK_STEPS => {
                     let num_steps = sources.num_steps(track);
                     track_steps(store, id, num_steps)
@@ -775,7 +796,7 @@ pub(super) fn live_value<S: KindStore>(
                     let print_step = sources.print_step(&*store, track);
                     let variant =
                         sources.shown_step_param(track, step, StepParam::Variant, print_step);
-                    number(f64::from(u8::from(held)) + 2.0 * variant.round().max(0.0))
+                    number(pack_held_pad(held, sources.outside_loop(track, step), variant))
                 }
                 f::STEP_PLOCKED | f::STEP_LOCK_KIND | f::STEP_VARIANT_COLOR => {
                     track_plock_render(sources, shared, track)
@@ -811,7 +832,16 @@ pub(super) fn live_value<S: KindStore>(
             let (state, bus) = (&sources.state, BusId(bus));
             let shown = || {
                 let step = display_step(sources, shared, track);
-                displayed_track_send_amount(state, track, bus, step)
+                if let Some(locked) = track_send_lock(state, track, bus, step) {
+                    return locked;
+                }
+                let key = sequencer::macro_engine::MacroParamKey::for_bus_send(track, bus);
+                shared
+                    .borrow()
+                    .macro_overrides
+                    .get(&key)
+                    .copied()
+                    .unwrap_or_else(|| track_send_base(state, track, bus))
             };
             match key {
                 f::SEND_AMOUNT => number(track_send_base(state, track, bus)),
@@ -1227,4 +1257,10 @@ pub(super) fn install_reader(
         live_value(vm, &sources, &shared, id, field)
     });
     rt.set_host_field_reader(Some(reader));
+}
+
+/// `step.held-pad`, one shader float for the step grid: held (0/1) + 2 x
+/// outside the loop (0/1) + 4 x the pad variant.
+pub(super) fn pack_held_pad(held: bool, outside_loop: bool, variant: f64) -> f64 {
+    f64::from(u8::from(held)) + 2.0 * f64::from(u8::from(outside_loop)) + 4.0 * variant.round().max(0.0)
 }

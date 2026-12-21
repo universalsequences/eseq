@@ -688,6 +688,7 @@ pub(crate) fn open_instance_view(editor: &mut Editor, id: u64) -> Result<(), Str
             crate::edit_sessions::escape_lisp_string(&buffer),
         ),
     );
+    editor.runtime_mut().run_reactive_cycle();
     editor.refresh_runtime_side_effects();
     editor.mark_needs_redraw();
     Ok(())

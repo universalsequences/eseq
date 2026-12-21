@@ -6,12 +6,14 @@
   {
    "id": "Orbit Tom 66",
    "name": "Orbit Tom 66",
+   "tags": ["character:electronic"],
    "base_note_offset": 0.0,
    "params": {}
   },
   {
    "id": "Dry",
    "name": "Dry",
+   "tags": ["character:clean", "character:punchy"],
    "base_note_offset": 0.0,
    "params": {
     "noise": 0.0
@@ -20,6 +22,7 @@
   {
    "id": "Pure Sweep",
    "name": "Pure Sweep",
+   "tags": ["character:clean", "character:evolving"],
    "base_note_offset": 0.0,
    "params": {
     "harm": 0.0,
@@ -29,6 +32,7 @@
   {
    "id": "Low Tom",
    "name": "Low Tom",
+   "tags": ["character:dark"],
    "base_note_offset": -5.0,
    "params": {
     "tune": -5.0,
@@ -38,6 +42,7 @@
   {
    "id": "High Tom",
    "name": "High Tom",
+   "tags": ["character:bright"],
    "base_note_offset": 5.0,
    "params": {
     "tune": 5.0,
@@ -48,6 +53,7 @@
   {
    "id": "Metal Tom",
    "name": "Metal Tom",
+   "tags": ["character:metallic"],
    "base_note_offset": 0.0,
    "params": {
     "ratio": 1.41,
@@ -58,6 +64,7 @@
   {
    "id": "Sub Tom",
    "name": "Sub Tom",
+   "tags": ["character:dark", "character:soft"],
    "base_note_offset": -12.0,
    "params": {
     "tune": -12.0,
@@ -69,6 +76,7 @@
   {
    "id": "Hard Orbit",
    "name": "Hard Orbit",
+   "tags": ["character:punchy", "character:gritty"],
    "base_note_offset": 0.0,
    "params": {
     "drive": 2.5,
@@ -80,6 +88,7 @@
   {
    "id": "Snappy",
    "name": "Snappy",
+   "tags": ["character:bright", "character:punchy"],
    "base_note_offset": 0.0,
    "params": {
     "sweep": 0.5,

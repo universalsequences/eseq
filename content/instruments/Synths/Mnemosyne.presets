@@ -6,6 +6,7 @@
     {
       "id": "init",
       "name": "Flamenco Nylon",
+      "tags": ["role:pluck", "character:acoustic", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "timbre.inst_a": 14.0,
@@ -51,6 +52,7 @@
     {
       "id": "solo-violin",
       "name": "Solo Violin",
+      "tags": ["role:strings", "character:acoustic"],
       "base_note_offset": 0.0,
       "params": {
         "timbre.inst_a": 0.0,
@@ -96,6 +98,7 @@
     {
       "id": "velvet-french-horn",
       "name": "Velvet French Horn",
+      "tags": ["role:brass", "character:warm", "character:soft"],
       "base_note_offset": -12.0,
       "params": {
         "timbre.inst_a": 10.0,
@@ -141,6 +144,7 @@
     {
       "id": "brass-tuba",
       "name": "Orchestral Tuba",
+      "tags": ["role:brass", "character:dark", "character:acoustic"],
       "base_note_offset": -24.0,
       "params": {
         "timbre.inst_a": 12.0,
@@ -186,6 +190,7 @@
     {
       "id": "silver-flute",
       "name": "Silver Flute",
+      "tags": ["role:wind", "character:airy", "character:acoustic"],
       "base_note_offset": 12.0,
       "params": {
         "timbre.inst_a": 4.0,
@@ -231,6 +236,7 @@
     {
       "id": "glockenspiel-chimes",
       "name": "Glockenspiel Chimes",
+      "tags": ["role:mallet", "character:bright", "character:metallic"],
       "base_note_offset": 12.0,
       "params": {
         "timbre.inst_a": 18.0,
@@ -276,6 +282,7 @@
     {
       "id": "water-marimba",
       "name": "Water Marimba",
+      "tags": ["role:mallet", "character:wooden", "character:soft"],
       "base_note_offset": -12.0,
       "params": {
         "timbre.inst_a": 20.0,
@@ -321,6 +328,7 @@
     {
       "id": "rhodes-beads",
       "name": "Rhodes Beads",
+      "tags": ["role:keys", "character:warm", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "timbre.inst_a": 23.0,
@@ -366,6 +374,7 @@
     {
       "id": "agape-warmth",
       "name": "Agape Warmth Pad",
+      "tags": ["role:pad", "character:warm"],
       "base_note_offset": -12.0,
       "params": {
         "timbre.inst_a": 28.0,
@@ -411,6 +420,7 @@
     {
       "id": "cmi-pizzicato",
       "name": "Fairlight CMI Pizzicato",
+      "tags": ["role:pluck", "character:lofi"],
       "base_note_offset": 0.0,
       "params": {
         "timbre.inst_a": 30.0,
@@ -456,6 +466,7 @@
     {
       "id": "cmi-clav-keys",
       "name": "Fairlight Dirt Clav",
+      "tags": ["role:keys", "character:gritty", "character:lofi"],
       "base_note_offset": 0.0,
       "params": {
         "timbre.inst_a": 32.0,
@@ -501,6 +512,7 @@
     {
       "id": "cmi-vintage-strings",
       "name": "Fairlight 1982 Strings",
+      "tags": ["role:strings", "character:lofi"],
       "base_note_offset": 0.0,
       "params": {
         "timbre.inst_a": 29.0,
@@ -546,6 +558,7 @@
     {
       "id": "frozen-flamenco-drone",
       "name": "Frozen Flamenco Halo",
+      "tags": ["role:pad", "character:evolving", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "timbre.inst_a": 14.0,
@@ -591,6 +604,7 @@
     {
       "id": "glock-horn-morph",
       "name": "Glockenspiel x Horn",
+      "tags": ["role:texture", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "timbre.inst_a": 18.0,
@@ -636,6 +650,7 @@
     {
       "id": "cmi-clav-agape",
       "name": "CMI Clav x Agape Dream",
+      "tags": ["role:texture", "character:lofi", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "timbre.inst_a": 32.0,
@@ -681,6 +696,7 @@
     {
       "id": "stretched-pizz-glass",
       "name": "Time-Warp CMI Glass",
+      "tags": ["role:texture", "character:glassy", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "timbre.inst_a": 30.0,
@@ -726,6 +742,7 @@
     {
       "id": "fm-memory-pad",
       "name": "FM Memory Pad",
+      "tags": ["role:pad", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "timbre.inst_a": 28.0,
@@ -771,6 +788,7 @@
     {
       "id": "sh-glitch-cloud",
       "name": "4-Head S&H Glitch Cloud",
+      "tags": ["role:texture", "character:gritty", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "timbre.inst_a": 32.0,

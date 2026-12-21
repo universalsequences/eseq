@@ -1393,10 +1393,12 @@
         (transport-clock
           ;; One transport (docs/unified-transport-spec.md 4/8): the
           ;; parked arrangement cursor while stopped, the live absolute
-          ;; arrangement clock during playback/capture.
+          ;; arrangement clock during playback/capture. All bound so Play/Stop
+          ;; never re-renders the transport.
           :playhead #'transport.position
-          :song-position-beats
-          (if (= song.mode "stopped") #'song.cursor #'song.position)
+          :song-position-beats #'song.position
+          :cursor-beats #'song.cursor
+          :playing #'transport.playing
           :use-song-position true
           :font-size 17 :width 11 :height 1.2
           :color :clock-fg
@@ -2517,9 +2519,9 @@
       :key "rail-launch-quantize-dropdown"
       :debug-name "rail-launch-quantize"
       :bg-color :mixer-strip-bg
-      :badge-color :mixer-strip-bg
+      :badge-color :transparent
       :border-color :transparent
-      :text-color :fg-muted
+      :text-color :fg
       :chevron-color :fg-muted
       :value (launch-quantize)
       :options launch-quantize-options

@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Monomachine-style vocal/formant synth with vowel and vowel_morph, glottis, breath, growl and consonant (sibilance) generation. Good for choirs, talking robots, whispers and vocal basses; vowel, vowel_morph, formant_shift and growl matter most.",
+  "tags": ["synthesis:subtractive", "pitched"]
+}

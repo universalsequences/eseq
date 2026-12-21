@@ -99,7 +99,7 @@ fn last_render_cell_w() -> f32 {
     LAST_RENDER_CELL_W.with(std::cell::Cell::get)
 }
 
-fn get_state(widget_id: u64) -> TextInputState {
+pub(crate) fn get_state(widget_id: u64) -> TextInputState {
     STATES.with(|s| s.borrow().get(&widget_id).cloned().unwrap_or_default())
 }
 
@@ -279,6 +279,10 @@ pub(crate) fn apply_text_entry_key(
     let char_count = text.chars().count();
     state.cursor_pos = state.cursor_pos.min(char_count);
 
+    if let Some(outcome) = apply_emacs_line_key(text, state, key, CURRENT_EMACS_LINE_KEYS) {
+        return Some(outcome);
+    }
+
     match key.code {
         KeyCode::Char('a') | KeyCode::Char('A') if clipboard_modifier(key.modifiers) => {
             state.cursor_pos = char_count;
@@ -376,6 +380,57 @@ pub(crate) fn apply_text_entry_key(
             state.cursor_pos = char_count;
             clear_selection(state);
             Some(TextEditOutcome::StateOnly)
+        }
+        _ => None,
+    }
+}
+
+/// Whether plain Ctrl chords are the macOS/Emacs line-editing keys (Ctrl-A
+/// start, Ctrl-E end, Ctrl-K kill to end). On macOS Cmd is the primary
+/// modifier, so Cmd-A keeps select-all and Ctrl is free; elsewhere Ctrl is the
+/// primary modifier and Ctrl-A stays select-all.
+const CURRENT_EMACS_LINE_KEYS: bool = matches!(
+    crate::ui::platform::CURRENT_SHORTCUT_PLATFORM,
+    crate::ui::platform::ShortcutPlatform::MacOS
+);
+
+fn apply_emacs_line_key(
+    text: &str,
+    state: &mut TextInputState,
+    key: WidgetKeyEvent,
+    enabled: bool,
+) -> Option<TextEditOutcome> {
+    if !enabled || key.modifiers != KeyModifiers::CONTROL {
+        return None;
+    }
+    let char_count = text.chars().count();
+    match key.code {
+        KeyCode::Char('a') | KeyCode::Char('A') => {
+            state.cursor_pos = 0;
+            clear_selection(state);
+            Some(TextEditOutcome::StateOnly)
+        }
+        KeyCode::Char('e') | KeyCode::Char('E') => {
+            state.cursor_pos = char_count;
+            clear_selection(state);
+            Some(TextEditOutcome::StateOnly)
+        }
+        KeyCode::Char('k') | KeyCode::Char('K') => {
+            // Kill to the end of the line the caret is on (a textbox can
+            // hold several); at a line end, join the next line, as in Emacs.
+            let cursor = state.cursor_pos.min(char_count);
+            let chars = text.chars().collect::<Vec<_>>();
+            let line_end = chars[cursor..]
+                .iter()
+                .position(|c| *c == '\n')
+                .map_or(char_count, |offset| cursor + offset);
+            let end = if line_end == cursor && cursor < char_count { cursor + 1 } else { line_end };
+            clear_selection(state);
+            state.cursor_pos = cursor;
+            if end == cursor {
+                return Some(TextEditOutcome::StateOnly);
+            }
+            Some(TextEditOutcome::Changed(replace_range(text, (cursor, end), "")))
         }
         _ => None,
     }
@@ -979,6 +1034,12 @@ widget (e.g. an icon label) is drawn as a leading icon. Colours: :text-color, \
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 let mut state = get_state(node.widget_id);
+                // Only a press that began a caret placement or drag ends
+                // one: the release after a double-click select-all must not
+                // collapse the selection back to the click point.
+                if !state.selecting {
+                    return MouseEventOutcome::Consume;
+                }
                 state.cursor_pos = cursor_pos;
                 state.selecting = false;
                 if selection_range(&state).is_none() {
@@ -989,6 +1050,19 @@ widget (e.g. an icon label) is drawn as a leading icon. Colours: :text-color, \
             _ => {}
         }
         MouseEventOutcome::Consume
+    }
+
+    /// Double-click selects the whole value, like a native single-line
+    /// field.
+    fn double_click_event(
+        &self,
+        node: &LayoutNode,
+        _local_col: f32,
+        _local_row: f32,
+        _modifiers: KeyModifiers,
+    ) -> Option<WidgetEvent> {
+        select_all(node.widget_id, &get_text(&node.props));
+        Some(WidgetEvent::Custom(Value::Nil))
     }
 
     fn key_event(&self, node: &LayoutNode, key: WidgetKeyEvent) -> Option<WidgetEvent> {
@@ -1725,6 +1799,55 @@ when unconstrained). Example: \
 
 #[cfg(test)]
 mod tests {
+
+    fn ctrl(c: char) -> WidgetKeyEvent {
+        WidgetKeyEvent { code: KeyCode::Char(c), modifiers: KeyModifiers::CONTROL }
+    }
+
+    #[test]
+    fn emacs_line_keys_move_to_start_and_end() {
+        let mut state = TextInputState { cursor_pos: 3, selection_anchor: Some(1), selecting: false };
+        assert!(matches!(
+            apply_emacs_line_key("hello", &mut state, ctrl('a'), true),
+            Some(TextEditOutcome::StateOnly)
+        ));
+        assert_eq!((state.cursor_pos, state.selection_anchor), (0, None));
+        apply_emacs_line_key("hello", &mut state, ctrl('e'), true);
+        assert_eq!(state.cursor_pos, 5);
+    }
+
+    #[test]
+    fn emacs_ctrl_k_kills_to_end_of_line() {
+        let mut state = TextInputState { cursor_pos: 4, ..Default::default() };
+        let Some(TextEditOutcome::Changed(new)) =
+            apply_emacs_line_key("kick drum", &mut state, ctrl('k'), true)
+        else {
+            panic!("ctrl-k should edit");
+        };
+        assert_eq!((new.as_str(), state.cursor_pos), ("kick", 4));
+        // At the end there is nothing to kill.
+        assert!(matches!(
+            apply_emacs_line_key("kick", &mut state, ctrl('k'), true),
+            Some(TextEditOutcome::StateOnly)
+        ));
+        // Multi-line: kill stops at the newline, then a second kill joins.
+        let mut state = TextInputState { cursor_pos: 1, ..Default::default() };
+        let Some(TextEditOutcome::Changed(new)) = apply_emacs_line_key("ab\ncd", &mut state, ctrl('k'), true) else { panic!() };
+        assert_eq!(new, "a\ncd");
+        let Some(TextEditOutcome::Changed(new)) = apply_emacs_line_key(&new, &mut state, ctrl('k'), true) else { panic!() };
+        assert_eq!(new, "acd");
+    }
+
+    #[test]
+    fn emacs_line_keys_off_platform_leave_ctrl_a_to_select_all() {
+        let mut state = TextInputState { cursor_pos: 2, ..Default::default() };
+        assert!(apply_emacs_line_key("hello", &mut state, ctrl('a'), false).is_none());
+        // Cmd-A is never an Emacs key.
+        let cmd_a = WidgetKeyEvent { modifiers: KeyModifiers::SUPER, ..ctrl('a') };
+        assert!(apply_emacs_line_key("hello", &mut state, cmd_a, true).is_none());
+        apply_text_entry_key("hello", &mut state, cmd_a, false, None);
+        assert_eq!(selection_range(&state), Some((0, 5)));
+    }
     use super::*;
 
     #[test]

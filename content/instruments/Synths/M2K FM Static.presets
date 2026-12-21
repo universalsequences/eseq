@@ -6,6 +6,7 @@
     {
       "id": "E-Piano",
       "name": "E-Piano",
+      "tags": ["role:keys", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "frq1": 18.0,
@@ -79,6 +80,7 @@
     {
       "id": "Soft Bell",
       "name": "Soft Bell",
+      "tags": ["role:mallet", "character:soft", "character:glassy"],
       "base_note_offset": 0.0,
       "params": {
         "frq1": 23.0,
@@ -152,6 +154,7 @@
     {
       "id": "Mallet",
       "name": "Mallet",
+      "tags": ["role:mallet", "character:wooden"],
       "base_note_offset": 0.0,
       "params": {
         "frq1": 21.0,
@@ -225,6 +228,7 @@
     {
       "id": "FMSNARE",
       "name": "FMSNARE",
+      "tags": ["role:snare", "character:electronic"],
       "base_note_offset": -3.0,
       "params": {
         "frq1": 21.0,
@@ -298,6 +302,7 @@
     {
       "id": "WOODBLK",
       "name": "WOODBLK",
+      "tags": ["role:perc", "character:wooden"],
       "base_note_offset": 9.0,
       "params": {
         "frq1": 21.0,
@@ -371,6 +376,7 @@
     {
       "id": "DXBASS",
       "name": "DXBASS",
+      "tags": ["role:bass", "character:electronic"],
       "base_note_offset": -24.0,
       "params": {
         "frq1": 15.0,
@@ -444,6 +450,7 @@
     {
       "id": "FMBELL",
       "name": "FMBELL",
+      "tags": ["role:mallet", "character:metallic"],
       "base_note_offset": 12.0,
       "params": {
         "frq1": 22.0,
@@ -517,6 +524,7 @@
     {
       "id": "FMPAD",
       "name": "FMPAD",
+      "tags": ["role:pad", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "frq1": 19.0,

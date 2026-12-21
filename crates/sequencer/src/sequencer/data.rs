@@ -535,6 +535,11 @@ pub fn ceil_to_grid(value: f64, grid: f64) -> f64 {
 #[derive(Clone, Debug)]
 pub struct PatternStepGeometry {
     num_steps: usize,
+    /// The loop's first step (clip-edit-target §5.2): the steps before it
+    /// take no time.
+    loop_start: usize,
+    /// The step after the loop's last one.
+    loop_end: usize,
     /// `num_steps + 1` entries; `boundaries[s]` is where step `s` fires,
     /// `boundaries[num_steps]` the unpadded pattern end.
     boundaries: Vec<f64>,
@@ -551,33 +556,59 @@ impl PatternStepGeometry {
     pub fn new(
         num_steps: usize,
         base_timebase: Timebase,
+        step_info: impl FnMut(usize) -> (Option<Timebase>, f32),
+    ) -> Self {
+        Self::with_loop_window(num_steps, 0, 0, base_timebase, step_info)
+    }
+
+    /// As [`Self::new`] for a pattern looping `[loop_start, loop_end)` of
+    /// its `num_steps` (clip-edit-target §5.2; `loop_end` 0 = the pattern's
+    /// end): the steps outside the loop take no time, so positions before it
+    /// collapse onto its start and positions after it onto its end.
+    pub fn with_loop_window(
+        num_steps: usize,
+        loop_start: usize,
+        loop_end: usize,
+        base_timebase: Timebase,
         mut step_info: impl FnMut(usize) -> (Option<Timebase>, f32),
     ) -> Self {
         let ns = num_steps.max(1);
+        let (loop_start, loop_end) = effective_loop_window(loop_start, loop_end, ns);
+        let loop_len = loop_end - loop_start;
         let mut boundaries = vec![0.0_f64; ns + 1];
         let mut accum = 0.0_f64;
         let mut sync0 = 0.0_f64;
-        for s in 0..ns {
+        for s in 0..loop_end {
+            if s < loop_start {
+                continue;
+            }
             let (tb_override, sync_val) = step_info(s);
             let tb = tb_override.unwrap_or(base_timebase);
             let sync_b = sync_beats(sync_val);
-            if s == 0 {
+            if s == loop_start {
                 sync0 = sync_b;
             }
             if sync_b > Self::EPS {
                 accum = ceil_to_grid(accum, sync_b);
             }
             boundaries[s] = accum;
-            accum += tb.step_beats(ns);
+            accum += tb.step_beats(loop_len);
         }
-        boundaries[ns] = accum;
         let cycle_beats = if sync0 > Self::EPS {
             ceil_to_grid(accum, sync0).max(Self::EPS)
         } else {
             accum.max(Self::EPS)
         };
+        // The steps after the loop sit at the (padded) cycle end, so the
+        // loop's last step spans its padding and nothing maps past it.
+        boundaries[ns] = accum;
+        for boundary in &mut boundaries[loop_end..ns] {
+            *boundary = cycle_beats;
+        }
         Self {
             num_steps: ns,
+            loop_start,
+            loop_end,
             boundaries,
             cycle_beats,
         }
@@ -585,6 +616,15 @@ impl PatternStepGeometry {
 
     pub fn num_steps(&self) -> usize {
         self.num_steps
+    }
+
+    pub fn loop_start(&self) -> usize {
+        self.loop_start
+    }
+
+    /// Steps in one loop pass.
+    pub fn loop_len(&self) -> usize {
+        self.loop_end - self.loop_start
     }
 
     pub fn cycle_beats(&self) -> f64 {
@@ -1343,7 +1383,19 @@ pub struct TrackParams {
     pub release_ms: AtomicU32,
     pub swing: AtomicU32,
     pub swing_resolution: AtomicU32,
+    /// The pattern's loop END (its extent in steps): playback wraps here.
     pub num_steps: AtomicU32,
+    /// The pattern's loop START (docs/clip-edit-target-spec.md §5.2): the
+    /// loop plays steps `[loop_start, num_steps)`; the steps before it keep
+    /// their content and take no time. 0 — every pattern until a loop
+    /// Position is set — is the whole pattern.
+    pub loop_start: AtomicU32,
+    /// The pattern's loop END: the loop plays `[loop_start, loop_end)`.
+    /// 0 follows the pattern's length (`num_steps`); a stored end past the
+    /// length plays to the length. The loop is separate from the length: the
+    /// length is what the pattern holds (steps past it are hidden), the loop
+    /// is what plays of it.
+    pub loop_end: AtomicU32,
     pub volume: AtomicU32,
     pub pan: AtomicU32,
     pub mute: AtomicBool,
@@ -1385,6 +1437,8 @@ impl TrackParams {
             swing: AtomicU32::new(50.0_f32.to_bits()),
             swing_resolution: AtomicU32::new(SwingResolution::Sixteenth as u32),
             num_steps: AtomicU32::new(STEPS_PER_PAGE as u32),
+            loop_start: AtomicU32::new(0),
+            loop_end: AtomicU32::new(0),
             volume: AtomicU32::new(crate::mixer_volume::default_fader().to_bits()),
             pan: AtomicU32::new(0.0_f32.to_bits()),
             mute: AtomicBool::new(false),
@@ -1458,6 +1512,19 @@ impl TrackParams {
     pub fn set_num_steps(&self, val: usize) {
         self.num_steps
             .store(val.clamp(1, MAX_STEPS) as u32, Ordering::Relaxed);
+    }
+    pub fn get_loop_start(&self) -> usize {
+        self.loop_start.load(Ordering::Relaxed) as usize
+    }
+    pub fn set_loop_start(&self, val: usize) {
+        self.loop_start
+            .store(val.min(MAX_STEPS - 1) as u32, Ordering::Relaxed);
+    }
+    pub fn get_loop_end(&self) -> usize {
+        self.loop_end.load(Ordering::Relaxed) as usize
+    }
+    pub fn set_loop_end(&self, val: usize) {
+        self.loop_end.store(val.min(MAX_STEPS) as u32, Ordering::Relaxed);
     }
     pub fn get_volume(&self) -> f32 {
         f32::from_bits(self.volume.load(Ordering::Relaxed))
@@ -1690,7 +1757,12 @@ pub struct TrackParamsSnapshot {
     pub release_ms: f32,
     pub swing: f32,
     pub swing_resolution: SwingResolution,
+    /// The pattern's length; see [`TrackParams::num_steps`].
     pub num_steps: usize,
+    /// Loop start; see [`TrackParams::loop_start`].
+    pub loop_start: usize,
+    /// Loop end, 0 = the length; see [`TrackParams::loop_end`].
+    pub loop_end: usize,
     pub volume: f32,
     pub pan: f32,
     pub mute: bool,
@@ -1715,13 +1787,36 @@ pub struct TrackParamsSnapshot {
     pub mod_roles: ModInputRoles,
 }
 
+/// The loop `[start, end)` a pattern of length `num_steps` plays: `loop_end`
+/// 0 or past the length plays to the length, and a start that leaves no step
+/// to play falls back to 0 (a `length!` override or a shrink below it).
+pub fn effective_loop_window(loop_start: usize, loop_end: usize, num_steps: usize) -> (usize, usize) {
+    let num_steps = num_steps.max(1);
+    let end = if loop_end == 0 || loop_end > num_steps { num_steps } else { loop_end };
+    let start = if loop_start < end { loop_start } else { 0 };
+    (start, end)
+}
+
 impl TrackParamsSnapshot {
+    /// The loop `[start, end)` this pattern plays.
+    pub fn loop_window(&self) -> (usize, usize) {
+        effective_loop_window(self.loop_start, self.loop_end, self.num_steps)
+    }
+
+    /// Steps in one loop pass.
+    pub fn loop_len(&self) -> usize {
+        let (start, end) = self.loop_window();
+        end.saturating_sub(start).max(1)
+    }
+
     /// Take the step-grid fields (`num_steps`, `timebase`, `swing`,
     /// `swing_resolution`) from `other`, keeping every sound/mixer field.
     /// They belong to the sequence, so a sound written through a different
     /// pattern (a bound take, the track's active sound) must not move them.
     pub fn keep_step_grid_of(&mut self, other: &TrackParamsSnapshot) {
         self.num_steps = other.num_steps;
+        self.loop_start = other.loop_start;
+        self.loop_end = other.loop_end;
         self.timebase = other.timebase.clone();
         self.swing = other.swing;
         self.swing_resolution = other.swing_resolution;
@@ -1737,6 +1832,8 @@ impl Default for TrackParamsSnapshot {
             swing: 50.0,
             swing_resolution: SwingResolution::Sixteenth,
             num_steps: STEPS_PER_PAGE,
+            loop_start: 0,
+            loop_end: 0,
             volume: crate::mixer_volume::default_fader(),
             pan: 0.0,
             mute: false,

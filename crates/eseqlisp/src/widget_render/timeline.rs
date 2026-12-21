@@ -280,6 +280,10 @@ struct TimelineView {
     /// grid).
     snap_subdivide: f64,
     content_length: Option<f64>,
+    /// `:content-start`: where the loop band starts (a pattern's loop start,
+    /// clip-edit-target spec §5.2). Given, its edge drags like the end's
+    /// (:resize-content-start); the time before it is shaded as outside.
+    content_start: Option<f64>,
     content_length_min: f64,
     content_length_max: f64,
     /// `:selection-stretch true`: uses `:header-bottom-gutter` as an Ableton-style
@@ -435,6 +439,7 @@ struct SelectionStretchSpan {
 enum HitRegion {
     Header,
     ContentLengthEnd,
+    ContentLengthStart,
     LoopBrace(loop_brace::BracePart),
     StretchMarker {
         edge: HoverEdge,
@@ -747,7 +752,7 @@ the labels, :sidebar-style :piano draws keys). :items is a list of maps {:id \
 waveform, {:curve ({:offset :value})} an automation curve, both 0..1). The visible window is :view-start/:view-duration (default 0/16, \
 zoom clamped to :zoom-min-duration..:zoom-max-duration); bind them to reactive \
 fields to scroll several lanes together. :playhead-time and :cursor-time draw \
-lines; :time-ruler (dict :mode :bars-beats :beats-per-bar 4) or :seconds labels \
+lines; :time-ruler (dict :mode :bars-beats :beats-per-bar 4 [:steps-per-beat 4]: a step axis) or :seconds labels \
 (:mode :tempo :origin T :bpm N grids a seconds axis on that tempo from T) \
 the header (:header-height, default 1). :content-length draws a draggable loop \
 end. :tool is :pointer (default), :draw, :erase, :marquee, :pan or :scrub; :snap \
@@ -760,7 +765,8 @@ overrides :lane-scroll, centering that lane in the widget's real height; \
 :mode :time), :set-cursor (:time), :create-item/:finish-create-item (:lane \
 :start :end), :move-items-absolute (:ids :anchor-id :start :lane) then \
 :finish-move-items, :resize-item-absolute (:id :ids :edge :time :duration) then \
-:finish-resize-items, :resize-content-length (:length), :marquee-select (:time-a \
+:finish-resize-items, :resize-content-length (:length), :resize-content-start (:start; \
+with :content-start, the loop band's draggable start edge), :marquee-select (:time-a \
 :time-b :lane-a :lane-b), :delete-items (:ids), :delete-range (:time-a :time-b, \
 Backspace with no items selected but a :selection-rect-style :region rect), :scroll-view (:view-start \
 :delta-time :delta-lanes), :zoom-view (:anchor-time :factor), :zoom-lanes, \
@@ -781,13 +787,13 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
             "zoom-max-duration", "playhead-time", "cursor-time", "pressed-lane", "time-ruler", "header-height",
             "header-bottom-gutter", "sidebar-width", "sidebar-style", "tool", "snap", "snap-mode",
             "resize-snap", "resize-snap-mode", "resize-direction-lock", "move-snap-mode", "marquee-snap", "min-duration",
-            "create-duration", "grid-density", "grid-subdivide", "snap-subdivide", "fine-grid", "content-length", "content-length-min",
+            "create-duration", "grid-density", "grid-subdivide", "snap-subdivide", "fine-grid", "content-length", "content-start", "content-length-min",
             "content-length-max", "selection", "selection-rect", "selection-rect-style", "selection-stretch",
             "double-click-items", "band-slide", "window-marker", "window-span", "window-repeat",
             "lane-scroll", "lane-center", "lane-height", "scroll-viewport-height", "scroll-mode",
             "scroll-passthrough", "title-bar-height", "collapsed", "item-corner-radius", "item-color",
             "item-label-color", "item-label-font-size", "item-content-color", "loop-color",
-            "loop-visible", "loop-brace", "loop-start", "loop-end", "loop-on",
+            "loop-visible", "loop-brace", "loop-brace-style", "loop-start", "loop-end", "loop-on",
             "open-ended", "cursor-color", "cursor-marker-visible", "cursor-line-visible", "cursor-blink",
             "cursor-marker-scale", "cursor-marker-width-scale", "cursor-marker-height-scale",
             "background-color", "border-top-color", "border-bottom-color", "border-width",
@@ -821,6 +827,7 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
             "view-start",
             "view-duration",
             "content-length",
+            "content-start",
             // Live gesture ghost for THIS lane's items (move/resize/region
             // move) and the live/committed region highlight — per-lane float
             // channels so one drag tick dirties only the affected widgets.
@@ -1209,6 +1216,7 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
             | Some(HitRegion::ItemEdgeStart { .. })
             | Some(HitRegion::StretchMarker { .. })
             | Some(HitRegion::ContentLengthEnd)
+            | Some(HitRegion::ContentLengthStart)
             | Some(HitRegion::LoopBrace(loop_brace::BracePart::Start | loop_brace::BracePart::End)) => {
                 super::WidgetCursor::EwResize
             }
@@ -1587,10 +1595,23 @@ fn build_primitives(
                 },
             ));
         }
+        if let (Some(brace), Some(row)) = (view.loop_brace, brace_row) {
+            loop_brace::push_loop_brace(&mut primitives, &view, brace, row, viewport);
+        }
         // Loop-window overlay (clip-edit-target spec 5): the played window
-        // and its start marker over the band, or a repeat-count badge when
-        // the clip span covers several passes of the source.
-        if let Some((_, y, _, height)) = loop_band {
+        // and its start marker over the band (or over the brace), or a
+        // repeat-count badge when the clip span covers several passes.
+        if let Some((y, height)) = loop_band
+            .map(|(_, y, _, height)| (y, height))
+            .or(brace_row.filter(|_| view.loop_brace.is_some()))
+        {
+            // Over the brace's bar (in loop-color) the overlay needs its
+            // own color.
+            let overlay_color = if view.loop_brace.is_some() {
+                theme::TIMELINE_RULER_FG()
+            } else {
+                view.loop_color
+            };
             let content_len = view.content_length.unwrap_or(0.0);
             let view_end = view.view_start + view.view_duration;
             let mut band_segment = |seg_start: f64, seg_end: f64, alpha: f32| {
@@ -1611,7 +1632,7 @@ fn build_primitives(
                     height,
                     color: crate::backend::Color {
                         a: alpha,
-                        ..view.loop_color
+                        ..overlay_color
                     },
                 }));
             };
@@ -1620,7 +1641,9 @@ fn build_primitives(
                 // slid it): draw the tail from 0.
                 band_segment(span_start, span_end.min(content_len), 0.34);
                 if span_end > content_len {
-                    band_segment(0.0, span_end - content_len, 0.34);
+                    // ...back to the loop's start (`:content-start`).
+                    let wrap = view.content_start.unwrap_or(0.0);
+                    band_segment(wrap, wrap + span_end - content_len, 0.34);
                 }
             }
             if let Some(marker) = view.window_marker {
@@ -1634,7 +1657,7 @@ fn build_primitives(
                             height,
                             color: crate::backend::Color {
                                 a: 1.0,
-                                ..view.loop_color
+                                ..overlay_color
                             },
                         }));
                     }
@@ -1697,9 +1720,6 @@ fn build_primitives(
                 height,
                 color: border_color,
             }));
-        }
-        if let (Some(brace), Some(row)) = (view.loop_brace, brace_row) {
-            loop_brace::push_loop_brace(&mut primitives, &view, brace, row, viewport);
         }
         if let Some((strip_top, strip_bottom)) = view.selection_stretch_strip_rows() {
             let strip_height = (strip_bottom - strip_top).max(0.0);
@@ -1934,6 +1954,15 @@ fn build_primitives(
         }));
     }
 
+    for (x, y, width, height) in view.outside_loop_rects() {
+        primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+            x,
+            y,
+            width,
+            height,
+            color: crate::backend::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.36 },
+        }));
+    }
     if let Some((x, y, width, height)) = view.unavailable_rect() {
         primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
             x,
@@ -3340,6 +3369,10 @@ impl TimelineView {
                 .get("content-length")
                 .and_then(as_number)
                 .map(|length| length.max(0.0)),
+            content_start: props
+                .get("content-start")
+                .and_then(as_number)
+                .map(|start| start.max(0.0)),
             content_length_min: get_num(props, "content-length-min", 1.0).max(0.0),
             content_length_max: get_num(props, "content-length-max", 256.0).max(1.0),
             selection_stretch: props
@@ -3748,6 +3781,39 @@ impl TimelineView {
         Some((x, self.rect.row, width, self.rect.height))
     }
 
+    /// The time outside the loop, shaded like the time past the end: before
+    /// `:content-start`, or with a `:loop-brace-style :bar` brace, before
+    /// its start and from its end to `:content-length`.
+    fn outside_loop_rects(&self) -> Vec<(f32, f32, f32, f32)> {
+        let content = self.content_rect();
+        if content.width <= 0.0 || self.rect.height <= 0.0 {
+            return Vec::new();
+        }
+        let mut spans = Vec::new();
+        match self.loop_brace.filter(|brace| brace.bar) {
+            Some(brace) => {
+                spans.push((0.0, brace.start));
+                if let Some(length) = self.content_length {
+                    spans.push((brace.end, length));
+                }
+            }
+            None => spans.extend(self.content_start.map(|start| (0.0, start))),
+        }
+        let view_end = self.view_start + self.view_duration;
+        spans
+            .into_iter()
+            .filter_map(|(from, to)| {
+                let (from, to) = (from.max(self.view_start), to.min(view_end));
+                if to <= from {
+                    return None;
+                }
+                let x0 = self.x_for_time(from).max(content.col);
+                let x1 = self.x_for_time(to).min(content.col + content.width);
+                (x1 > x0).then_some((x0, self.rect.row, x1 - x0, self.rect.height))
+            })
+            .collect()
+    }
+
     /// The loop band's vertical extent inside the header — the SAME geometry
     /// the metal renderer draws (clip-edit-target spec 5.1: band-BODY drag =
     /// slide window; the ruler rows above the band must keep scrubbing).
@@ -3776,8 +3842,12 @@ impl TimelineView {
             return None;
         }
         let content = self.content_rect();
+        let band_start = self.content_start.unwrap_or(0.0).min(content_length);
+        if band_start >= view_end {
+            return None;
+        }
         let start = self
-            .x_for_time(0.0_f64.max(self.view_start))
+            .x_for_time(band_start.max(self.view_start))
             .max(content.col);
         let end = self
             .x_for_time(content_length.min(view_end))
@@ -3786,6 +3856,12 @@ impl TimelineView {
             return None;
         }
         Some((start, end - start))
+    }
+
+    /// A start-edge drag at `time`: whole steps, at least one before the end.
+    fn content_start_at(&self, time: f64) -> f64 {
+        let end = self.content_length.unwrap_or(1.0).max(1.0);
+        time.round().clamp(0.0, end - 1.0)
     }
 
     fn minimum_duration(&self) -> f64 {
@@ -4529,6 +4605,16 @@ impl TimelineView {
                 {
                     return Some(HitRegion::ContentLengthEnd);
                 }
+                if let Some(start) = self.content_start {
+                    let start_x = self.x_for_time(start);
+                    if start_x >= content.col
+                        && start_x <= content.col + content.width
+                        && local_col >= start_x - edge_slop
+                        && local_col <= start_x + edge_slop
+                    {
+                        return Some(HitRegion::ContentLengthStart);
+                    }
+                }
             }
             return Some(HitRegion::Header);
         }
@@ -4771,6 +4857,9 @@ impl TimelineView {
                 HitRegion::ContentLengthEnd => {
                     Some(map_value(vec![("kind", keyword(":resize-content-length"))]))
                 }
+                HitRegion::ContentLengthStart => {
+                    Some(map_value(vec![("kind", keyword(":resize-content-start"))]))
+                }
                 HitRegion::LoopBrace(part) => {
                     self.loop_brace_gesture(part, self.time_at_col(local_col))
                 }
@@ -4813,7 +4902,9 @@ impl TimelineView {
                     let raw_time = self.time_at_col(local_col);
                     let in_band = self
                         .content_length
-                        .is_some_and(|length| raw_time >= 0.0 && raw_time < length)
+                        .is_some_and(|length| {
+                            raw_time >= self.content_start.unwrap_or(0.0) && raw_time < length
+                        })
                         && self
                             .loop_band_rows()
                             .is_some_and(|(top, bottom)| local_row >= top && local_row < bottom);
@@ -4941,6 +5032,7 @@ impl TimelineView {
                     }
                 }
                 HitRegion::ContentLengthEnd
+                | HitRegion::ContentLengthStart
                 | HitRegion::LoopBrace(_)
                 | HitRegion::StretchMarker { .. } => None,
                 HitRegion::Background { time, .. } => Some(action_map(vec![
@@ -5323,6 +5415,12 @@ impl TimelineView {
                 Some(action_map(vec![
                     ("type", keyword(":resize-content-length")),
                     ("length", Value::Number(length)),
+                ]))
+            }
+            Some(Value::Keyword(kind)) if kind == "resize-content-start" => {
+                Some(action_map(vec![
+                    ("type", keyword(":resize-content-start")),
+                    ("start", Value::Number(self.content_start_at(current_resize_time))),
                 ]))
             }
             Some(Value::Keyword(kind)) if kind == "loop-brace" => {
@@ -5714,6 +5812,13 @@ impl TimelineView {
                 Some(action_map(vec![
                     ("type", keyword(":finish-resize-content-length")),
                     ("length", Value::Number(length)),
+                ]))
+            }
+            Some(Value::Keyword(kind)) if kind == "resize-content-start" => {
+                let start = self.content_start_at(self.time_at_col(local_col));
+                Some(action_map(vec![
+                    ("type", keyword(":finish-resize-content-start")),
+                    ("start", Value::Number(start)),
                 ]))
             }
             Some(Value::Keyword(kind)) if kind == "loop-brace" => {
@@ -7587,6 +7692,45 @@ mod tests {
             Some(Value::Number(12.0)),
             "24 of 32 cols over a 16-duration view is time 12"
         );
+    }
+
+    /// `:content-start` (a pattern's loop start): the band starts there, its
+    /// edge is a resize handle, the drag emits :resize-content-start and its
+    /// release :finish-resize-content-start, kept a step short of the end.
+    #[test]
+    fn content_start_edge_drags_the_loop_start() {
+        let props = HashMap::from([
+            ("tool".to_string(), keyword_value("pointer")),
+            ("lanes".to_string(), lanes_value(1)),
+            ("view-start".to_string(), number_value(0.0)),
+            ("view-duration".to_string(), number_value(16.0)),
+            ("content-length".to_string(), number_value(12.0)),
+            ("content-start".to_string(), number_value(4.0)),
+            ("header-height".to_string(), number_value(2.0)),
+        ]);
+        let view = TimelineView::from_props(
+            &props,
+            Rect { row: 0.0, col: 0.0, width: 32.0, height: 8.0 },
+        );
+        let (band_x, band_width) = view.loop_band_rect().expect("band");
+        assert_eq!((band_x, band_width), (8.0, 16.0), "steps 4..12 at 2 cols a step");
+        assert!(matches!(view.hit_test(8.0, 1.5), Some(HitRegion::ContentLengthStart)));
+        assert_eq!(view.outside_loop_rects().len(), 1, "the time before the loop is shaded");
+
+        let gesture = map_value_raw(vec![("kind", keyword_value("resize-content-start"))]);
+        let field = |action: Value, key: &str| {
+            let Value::Map(map) = action else { panic!("expected action map") };
+            map.get(key).map(|value| value.borrow().clone())
+        };
+        let release = view.handle_pointer_up(12.0, 1.5, Some(&gesture)).expect("release");
+        assert_eq!(
+            field(release.clone(), "type"),
+            Some(Value::Keyword("finish-resize-content-start".to_string()))
+        );
+        assert_eq!(field(release, "start"), Some(Value::Number(6.0)));
+        // Past the end it stops one step short of it.
+        let release = view.handle_pointer_up(31.0, 1.5, Some(&gesture)).expect("release");
+        assert_eq!(field(release, "start"), Some(Value::Number(11.0)));
     }
 
     #[test]
@@ -12340,6 +12484,7 @@ mod tests {
             Some(HitRegion::Header) => "header",
             Some(HitRegion::Sidebar { .. }) => "sidebar",
             Some(HitRegion::ContentLengthEnd) => "content-length-end",
+            Some(HitRegion::ContentLengthStart) => "content-length-start",
             Some(HitRegion::LoopBrace(_)) => "loop-brace",
             Some(HitRegion::StretchMarker { .. }) => "stretch-marker",
             None => "none",

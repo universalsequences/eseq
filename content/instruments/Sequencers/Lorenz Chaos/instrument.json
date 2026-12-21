@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Lorenz attractor perturbed by triggers; emits threshold-crossing hits, pitch and two chaos mod lanes. Key knobs: range and attractor rate.",
+  "tags": ["synthesis:chaotic", "unpitched", "generative"]
+}

@@ -178,7 +178,6 @@
       :height 0.9
       :padding 0.55
       :font-size 11
-      :shape :tab
       :active (if active 1 0)
       :background-color :mixer-strip-bg
       :active-background-color :mixer-strip-selected-bg

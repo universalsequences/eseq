@@ -369,7 +369,7 @@ def run(request: dict) -> dict:
             "stem_gain": round(stem_gain, 6),
             "sample_rate": audio.SAMPLE_RATE,
             "duration_frames": int(mix.shape[0]),
-            "bpm": float(st.bpm),
+            "bpm": float(st.bpm) if st.bpm is not None else None,
             "beats": [round(float(b), 3) for b in st.beats],
             "downbeats": [round(float(b), 3) for b in st.downbeats],
             "beat_positions": [int(p) for p in st.beat_positions],

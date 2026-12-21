@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Machinedrum-style clap with 808, 909 and LinnDrum engines built from a burst-retrigger plus exponential tail. Pick the engine, then shape bursts, spread and decay.",
+  "tags": ["synthesis:noise", "synthesis:virtual-analog", "unpitched", "role:clap"]
+}

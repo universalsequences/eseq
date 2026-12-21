@@ -80,6 +80,8 @@ impl SequencerState {
         params.set_swing(defaults.swing);
         params.set_swing_resolution(defaults.swing_resolution);
         params.set_num_steps(defaults.num_steps);
+        params.set_loop_start(defaults.loop_start);
+        params.set_loop_end(defaults.loop_end);
         params.set_volume(defaults.volume);
         params.set_pan(defaults.pan);
         params.set_mute(defaults.mute);

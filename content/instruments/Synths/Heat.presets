@@ -6,6 +6,7 @@
     {
       "id": "Init",
       "name": "Init",
+      "tags": ["role:lead", "character:clean"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -18.0,
@@ -164,6 +165,7 @@
     {
       "id": "Warm Bass",
       "name": "Warm Bass",
+      "tags": ["role:bass", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -18.0,
@@ -322,6 +324,7 @@
     {
       "id": "Open Pad",
       "name": "Open Pad",
+      "tags": ["role:pad", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -18.0,
@@ -480,6 +483,7 @@
     {
       "id": "Moving Pulse",
       "name": "Moving Pulse",
+      "tags": ["role:sequence", "character:evolving"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -18.0,
@@ -638,6 +642,7 @@
     {
       "id": "Pressure Bloom",
       "name": "Pressure Bloom",
+      "tags": ["role:pad", "character:evolving"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -18.0,
@@ -796,6 +801,7 @@
     {
       "id": "Sync Brass",
       "name": "Sync Brass",
+      "tags": ["role:brass", "character:bright"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -18.0,
@@ -954,6 +960,7 @@
     {
       "id": "Wide Unison",
       "name": "Wide Unison",
+      "tags": ["role:lead", "character:bright"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -22,
@@ -1112,6 +1119,7 @@
     {
       "id": "Gliding Bass",
       "name": "Gliding Bass",
+      "tags": ["role:bass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -18.0,
@@ -1270,6 +1278,7 @@
     {
       "id": "Wheel Lead",
       "name": "Wheel Lead",
+      "tags": ["role:lead"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -22,
@@ -1428,6 +1437,7 @@
     {
       "id": "Aquarium Strings Pad",
       "name": "Aquarium Strings Pad",
+      "tags": ["role:pad", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 0.0,
@@ -1586,6 +1596,7 @@
     {
       "id": "Attic Tape Strings",
       "name": "Attic Tape Strings",
+      "tags": ["role:strings", "character:lofi", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -2.2,
@@ -1744,6 +1755,7 @@
     {
       "id": "Baton Slide Orchestrator",
       "name": "Baton Slide Orchestrator",
+      "tags": ["role:brass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -9.0,
@@ -1902,6 +1914,7 @@
     {
       "id": "Bed Head Keys",
       "name": "Bed Head Keys",
+      "tags": ["role:keys"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -13.0,
@@ -2060,6 +2073,7 @@
     {
       "id": "Behind Closed Doors Lead",
       "name": "Behind Closed Doors Lead",
+      "tags": ["role:lead"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -10.0,
@@ -2218,6 +2232,7 @@
     {
       "id": "Blink Contest",
       "name": "Blink Contest",
+      "tags": ["role:sequence", "character:electronic"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -6.9446331730405015,
@@ -2376,6 +2391,7 @@
     {
       "id": "Bug Lamp",
       "name": "Bug Lamp",
+      "tags": ["role:texture", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 1.7,
@@ -2534,6 +2550,7 @@
     {
       "id": "Bunker Square Bass",
       "name": "Bunker Square Bass",
+      "tags": ["role:bass", "character:dark"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -5.3,
@@ -2692,6 +2709,7 @@
     {
       "id": "Butter Knife Square Bass",
       "name": "Butter Knife Square Bass",
+      "tags": ["role:bass", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -2.1,
@@ -2850,6 +2868,7 @@
     {
       "id": "Campfire Ash Pad",
       "name": "Campfire Ash Pad",
+      "tags": ["role:pad", "character:warm", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 0.0,
@@ -3008,6 +3027,7 @@
     {
       "id": "Cellar Door Bass",
       "name": "Cellar Door Bass",
+      "tags": ["role:bass", "character:dark"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -9.118648308643046,
@@ -3166,6 +3186,7 @@
     {
       "id": "Chandelier Strings Pad",
       "name": "Chandelier Strings Pad",
+      "tags": ["role:pad", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -5.0,
@@ -3324,6 +3345,7 @@
     {
       "id": "Coffee Grinder Bass",
       "name": "Coffee Grinder Bass",
+      "tags": ["role:bass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -9.18308433774069,
@@ -3482,6 +3504,7 @@
     {
       "id": "Colony Ship Strings",
       "name": "Colony Ship Strings",
+      "tags": ["role:strings", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -16.0,
@@ -3640,6 +3663,7 @@
     {
       "id": "Crypt Stairs Organ",
       "name": "Crypt Stairs Organ",
+      "tags": ["role:keys", "character:dark"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -2.2,
@@ -3798,6 +3822,7 @@
     {
       "id": "Dice Roll S&H Bass",
       "name": "Dice Roll S&H Bass",
+      "tags": ["role:bass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -2.9111423538820187,
@@ -3956,6 +3981,7 @@
     {
       "id": "Door Slam Perc",
       "name": "Door Slam Perc",
+      "tags": ["role:perc", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -12.0,
@@ -4114,6 +4140,7 @@
     {
       "id": "Dropped Jaw Bass",
       "name": "Dropped Jaw Bass",
+      "tags": ["role:bass", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -10.545799019442557,
@@ -4272,6 +4299,7 @@
     {
       "id": "Empty Theater Brass",
       "name": "Empty Theater Brass",
+      "tags": ["role:brass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -15.363785294017664,
@@ -4430,6 +4458,7 @@
     {
       "id": "Felt Hammer Bass",
       "name": "Felt Hammer Bass",
+      "tags": ["role:bass", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 5.0,
@@ -4588,6 +4617,7 @@
     {
       "id": "Flashbulb Sync Lead",
       "name": "Flashbulb Sync Lead",
+      "tags": ["role:lead", "character:bright"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -15.0,
@@ -4746,6 +4776,7 @@
     {
       "id": "Flicker Bulb Tremolo Pad",
       "name": "Flicker Bulb Tremolo Pad",
+      "tags": ["role:pad", "character:evolving", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -6.0,
@@ -4904,6 +4935,7 @@
     {
       "id": "Fog Bank Chord Pad",
       "name": "Fog Bank Chord Pad",
+      "tags": ["role:pad", "character:dark", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 0.2,
@@ -5062,6 +5094,7 @@
     {
       "id": "Foundry Lead",
       "name": "Foundry Lead",
+      "tags": ["role:lead", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -9.24144733360353,
@@ -5220,6 +5253,7 @@
     {
       "id": "Funhouse Mirror Sync Lead",
       "name": "Funhouse Mirror Sync Lead",
+      "tags": ["role:lead", "character:bright"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -7.0,
@@ -5378,6 +5412,7 @@
     {
       "id": "Galoshes Bass",
       "name": "Galoshes Bass",
+      "tags": ["role:bass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -9.8,
@@ -5536,6 +5571,7 @@
     {
       "id": "Garage Workbench Bass",
       "name": "Garage Workbench Bass",
+      "tags": ["role:bass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -4.8,
@@ -5694,6 +5730,7 @@
     {
       "id": "Head Cold Lead",
       "name": "Head Cold Lead",
+      "tags": ["role:lead"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -2.0,
@@ -5852,6 +5889,7 @@
     {
       "id": "Heatwave Bass",
       "name": "Heatwave Bass",
+      "tags": ["role:bass", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 2.4,
@@ -6010,6 +6048,7 @@
     {
       "id": "Helipad Lead",
       "name": "Helipad Lead",
+      "tags": ["role:lead"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -16.0,
@@ -6168,6 +6207,7 @@
     {
       "id": "Hornet Ladder Bass",
       "name": "Hornet Ladder Bass",
+      "tags": ["role:bass", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -15.0,
@@ -6326,6 +6366,7 @@
     {
       "id": "Jump Rope Bass",
       "name": "Jump Rope Bass",
+      "tags": ["role:bass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -1.6,
@@ -6484,6 +6525,7 @@
     {
       "id": "Kimono Horns",
       "name": "Kimono Horns",
+      "tags": ["role:brass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -6.7,
@@ -6642,6 +6684,7 @@
     {
       "id": "Kyoto Morning Arp",
       "name": "Kyoto Morning Arp",
+      "tags": ["role:arp", "character:bright"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -4.1,
@@ -6800,6 +6843,7 @@
     {
       "id": "Last Call Organ",
       "name": "Last Call Organ",
+      "tags": ["role:keys"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -4.6,
@@ -6958,6 +7002,7 @@
     {
       "id": "Leather Jacket Lead",
       "name": "Leather Jacket Lead",
+      "tags": ["role:lead"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -1.9,
@@ -7116,6 +7161,7 @@
     {
       "id": "Lighthouse Keys",
       "name": "Lighthouse Keys",
+      "tags": ["role:keys", "character:bright"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 0.6,
@@ -7274,6 +7320,7 @@
     {
       "id": "Lumberyard Bass",
       "name": "Lumberyard Bass",
+      "tags": ["role:bass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 4.3,
@@ -7432,6 +7479,7 @@
     {
       "id": "Lunchbox Bass",
       "name": "Lunchbox Bass",
+      "tags": ["role:bass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -15.0,
@@ -7590,6 +7638,7 @@
     {
       "id": "McCoy Fourths Lead",
       "name": "McCoy Fourths Lead",
+      "tags": ["role:lead"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -11.364071250889978,
@@ -7748,6 +7797,7 @@
     {
       "id": "Motel Pool Tines",
       "name": "Motel Pool Tines",
+      "tags": ["role:keys", "character:glassy"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 3.0,
@@ -7906,6 +7956,7 @@
     {
       "id": "Nervous Laugh Bass",
       "name": "Nervous Laugh Bass",
+      "tags": ["role:bass", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -14.646805602781038,
@@ -8064,6 +8115,7 @@
     {
       "id": "Opening Credits Pad",
       "name": "Opening Credits Pad",
+      "tags": ["role:pad", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -5.1,
@@ -8222,6 +8274,7 @@
     {
       "id": "Opera Coat Keys",
       "name": "Opera Coat Keys",
+      "tags": ["role:keys"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -5.0,
@@ -8380,6 +8433,7 @@
     {
       "id": "Pachinko S&H",
       "name": "Pachinko S&H",
+      "tags": ["role:sequence", "character:electronic"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -3.4,
@@ -8538,6 +8592,7 @@
     {
       "id": "Parade Ground Brass",
       "name": "Parade Ground Brass",
+      "tags": ["role:brass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -7.0,
@@ -8696,6 +8751,7 @@
     {
       "id": "Paris Metro Accordion Pad",
       "name": "Paris Metro Accordion Pad",
+      "tags": ["role:pad", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -12.0,
@@ -8854,6 +8910,7 @@
     {
       "id": "Ping Pong Square Bass",
       "name": "Ping Pong Square Bass",
+      "tags": ["role:bass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -2.0,
@@ -9012,6 +9069,7 @@
     {
       "id": "Popped Balloon Perc",
       "name": "Popped Balloon Perc",
+      "tags": ["role:perc", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -9.0,
@@ -9170,6 +9228,7 @@
     {
       "id": "Railyard Shunt",
       "name": "Railyard Shunt",
+      "tags": ["role:texture", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -2.796293543204003,
@@ -9328,6 +9387,7 @@
     {
       "id": "Raindrop Roulette S&H Keys",
       "name": "Raindrop Roulette S&H Keys",
+      "tags": ["role:keys", "character:evolving"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -3.1,
@@ -9486,6 +9546,7 @@
     {
       "id": "Roller Rink Organ",
       "name": "Roller Rink Organ",
+      "tags": ["role:keys"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -1.0,
@@ -9644,6 +9705,7 @@
     {
       "id": "Saddlebag Bass",
       "name": "Saddlebag Bass",
+      "tags": ["role:bass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -14.0,
@@ -9802,6 +9864,7 @@
     {
       "id": "Searchlight Pad",
       "name": "Searchlight Pad",
+      "tags": ["role:pad", "character:bright", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 0.0,
@@ -9960,6 +10023,7 @@
     {
       "id": "Seaside Pier Organ",
       "name": "Seaside Pier Organ",
+      "tags": ["role:keys"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -4.6,
@@ -10118,6 +10182,7 @@
     {
       "id": "Shoulder Pad Brass",
       "name": "Shoulder Pad Brass",
+      "tags": ["role:brass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -8.0,
@@ -10276,6 +10341,7 @@
     {
       "id": "Snowed-In Cabin Keys",
       "name": "Snowed-In Cabin Keys",
+      "tags": ["role:keys"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -6.0,
@@ -10434,6 +10500,7 @@
     {
       "id": "Stadium Anthem Brass",
       "name": "Stadium Anthem Brass",
+      "tags": ["role:brass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -21.0,
@@ -10592,6 +10659,7 @@
     {
       "id": "Static Shock Bass",
       "name": "Static Shock Bass",
+      "tags": ["role:bass", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -4.5,
@@ -10750,6 +10818,7 @@
     {
       "id": "Stonehenge Fifth Pad",
       "name": "Stonehenge Fifth Pad",
+      "tags": ["role:pad", "character:dark"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -6.0,
@@ -10908,6 +10977,7 @@
     {
       "id": "Sugar Cube Square Bass",
       "name": "Sugar Cube Square Bass",
+      "tags": ["role:bass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -2.5360196752253312,
@@ -11066,6 +11136,7 @@
     {
       "id": "Sunburnt Bass",
       "name": "Sunburnt Bass",
+      "tags": ["role:bass", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 2.4,
@@ -11224,6 +11295,7 @@
     {
       "id": "Sunday Brunch E-Piano",
       "name": "Sunday Brunch E-Piano",
+      "tags": ["role:keys"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -15.0,
@@ -11382,6 +11454,7 @@
     {
       "id": "Sunday Pew Organ",
       "name": "Sunday Pew Organ",
+      "tags": ["role:keys"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 0.0,
@@ -11540,6 +11613,7 @@
     {
       "id": "Tectonic Bass",
       "name": "Tectonic Bass",
+      "tags": ["role:bass", "character:dark"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -2.7,
@@ -11698,6 +11772,7 @@
     {
       "id": "Throat Singer",
       "name": "Throat Singer",
+      "tags": ["role:voice", "character:dark"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -14.0,
@@ -11856,6 +11931,7 @@
     {
       "id": "Traffic Light Sync Lead",
       "name": "Traffic Light Sync Lead",
+      "tags": ["role:lead", "character:bright"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -3.0,
@@ -12014,6 +12090,7 @@
     {
       "id": "Velvet Mute Brass",
       "name": "Velvet Mute Brass",
+      "tags": ["role:brass", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -3.4,
@@ -12172,6 +12249,7 @@
     {
       "id": "Victory Lap Brass",
       "name": "Victory Lap Brass",
+      "tags": ["role:brass"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 0.0,
@@ -12330,6 +12408,7 @@
     {
       "id": "Warped Record Strings Pad",
       "name": "Warped Record Strings Pad",
+      "tags": ["role:pad", "character:evolving", "character:lofi"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -5.0,
@@ -12488,6 +12567,7 @@
     {
       "id": "Wasp Nest Lead",
       "name": "Wasp Nest Lead",
+      "tags": ["role:lead", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -8.0,
@@ -12646,6 +12726,7 @@
     {
       "id": "Wind-Up Toy S&H Pluck Lead",
       "name": "Wind-Up Toy S&H Pluck Lead",
+      "tags": ["role:lead", "character:evolving"],
       "base_note_offset": 0,
       "params": {
         "volume_db": -16.868054763568274,
@@ -12804,6 +12885,7 @@
     {
       "id": "Wool Sweater Keys - Poly 1",
       "name": "Wool Sweater Keys - Poly 1",
+      "tags": ["role:keys", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 0.0,
@@ -12962,6 +13044,7 @@
     {
       "id": "Wool Sweater Keys - Poly 2",
       "name": "Wool Sweater Keys - Poly 2",
+      "tags": ["role:keys", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "volume_db": 0.0,

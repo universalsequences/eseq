@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Machinedrum-style hi-hat machines (TRX-HH, EFM-HH, PI-HH) with filter and metal controls. Closed and open hats; key knobs are engine, decay, gap and hpf/lpf.",
+  "tags": ["synthesis:fm", "synthesis:noise", "unpitched", "role:hat"]
+}

@@ -20,6 +20,8 @@ const USAGE: &str = "usage: eseq run
        eseq authoring seed [DIR]
        eseq authoring skill
        eseq instrument check DIR_OR_NAME [--no-render]
+       eseq instruments find [--all TAGS] [--any TAGS] [--exclude TAGS] [--text WORDS] [--limit N] [--json]
+       eseq instruments tags
        eseq effect check DIR_OR_NAME [--no-render]
        eseq sequencer check MODULE [--no-render] [--eval FORM]
        eseq package index [PACKAGE_DIR]
@@ -27,9 +29,13 @@ const USAGE: &str = "usage: eseq run
        eseq package import PATH_OR_ARCHIVE
        eseq package export AUTHOR/NAME VERSION OUT_DIR (instrument:<name>|effect:<name>|presets:<factory-instrument>)...
        eseq samples sync [DB_PATH]
-       eseq samples import [--stems] [--recipe RECIPE] [--tag TAG]... FILE_OR_DIR...
+       eseq samples import [--stems [--no-wait]] [--recipe RECIPE] [--tag TAG]... FILE_OR_DIR...
+       eseq stems serve [--once] [--library DIR]
+       eseq stems status
+       eseq stems pause|resume
        eseq samples songs [QUERY]
-       eseq samples title HASH TITLE";
+       eseq samples title HASH TITLE
+       eseq samples delete HASH...";
 
 /// A core VM (no app, no UI) whose imports resolve like the app's: local
 /// modules, installed packages, then factory content (`eseq.modal`).
@@ -174,6 +180,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
             run_app(true, file.first())
         }
         [paths] if paths == "paths" => print_paths(),
+        [instruments, find, flags @ ..] if instruments == "instruments" && find == "find" => {
+            find_sounds(flags)
+        }
+        [instruments, tags] if instruments == "instruments" && tags == "tags" => list_sound_tags(),
         [lisp, run, files @ ..] if lisp == "lisp" && run == "run" && !files.is_empty() => {
             run_lisp(files)
         }
@@ -344,6 +354,22 @@ fn run(args: Vec<String>) -> Result<(), String> {
         [samples, title_cmd, hash, title] if samples == "samples" && title_cmd == "title" => {
             set_sample_title(hash, title)
         }
+        [stems, serve, rest @ ..] if stems == "stems" && serve == "serve" => {
+            sequencer::stem_jobs::server::run_cli(rest.iter().cloned(), sequencer::stem_jobs::library_root)
+        }
+        [server, rest @ ..] if server == sequencer::stem_jobs::server::SUBCOMMAND => {
+            sequencer::stem_jobs::server::run_cli(rest.iter().cloned(), sequencer::stem_jobs::library_root)
+        }
+        [stems, status] if stems == "stems" && status == "status" => stem_status(),
+        [stems, verb] if stems == "stems" && (verb == "pause" || verb == "resume") => {
+            let root = sequencer::stem_jobs::library_root();
+            sequencer::stem_jobs::server::set_paused(&root, verb == "pause")?;
+            println!("stem jobs {}", if verb == "pause" { "paused" } else { "resumed" });
+            Ok(())
+        }
+        [samples, delete, hashes @ ..] if samples == "samples" && delete == "delete" && !hashes.is_empty() => {
+            delete_samples(hashes)
+        }
         _ => Err(USAGE.to_string()),
     }
 }
@@ -501,10 +527,117 @@ fn check_artifact(kind: ArtifactKind, target: &str, render: bool) -> Result<(), 
     for warning in &report.warnings {
         println!("warn  {}", warning.replace('\n', "\n      "));
     }
+    if matches!(kind, ArtifactKind::Instrument) {
+        check_instrument_tags(&sources.dsp_path, &sources.label)?;
+    }
     if render {
         render_panel(kind, &sources)?;
     }
     println!("PASS {}", sources.label);
+    Ok(())
+}
+
+/// Tags in `instrument.json` and the sibling preset bank must come from the
+/// shared vocabulary (docs/instrument-tags-spec.md); gaps only warn.
+fn check_instrument_tags(dsp_path: &Path, label: &str) -> Result<(), String> {
+    use sequencer::instrument_tags as tags;
+    let folder = dsp_path.parent().unwrap_or(Path::new("."));
+    let folder_style = dsp_path.file_name().is_some_and(|name| name == "dsp.lisp");
+    let (metadata, bank) = if folder_style {
+        (folder.join("instrument.json"), folder.with_extension("presets"))
+    } else {
+        (dsp_path.with_extension("instrument.json"), dsp_path.with_extension("presets"))
+    };
+    let info = sequencer::lisp_host::read_instrument_tag_info(&metadata)
+        .map_err(|error| format!("FAIL {label} (tags)\n{error}"))?;
+    let presets: Vec<(String, Vec<String>)> = match std::fs::read_to_string(&bank) {
+        Ok(text) => {
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|error| format!("FAIL {label} (tags)\n{}: {error}", bank.display()))?;
+            value
+                .get("presets")
+                .and_then(|presets| presets.as_array())
+                .into_iter()
+                .flatten()
+                .map(|preset| {
+                    let name = preset.get("name").and_then(|v| v.as_str()).unwrap_or("?").to_string();
+                    let list = preset
+                        .get("tags")
+                        .and_then(|v| v.as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|tag| tag.as_str().map(str::to_string))
+                        .collect();
+                    (name, list)
+                })
+                .collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    let report = tags::check_instrument_tags(&info.tags, info.description.as_deref(), &presets);
+    if !report.errors.is_empty() {
+        return Err(format!(
+            "FAIL {label} (tags)\n{}\nVocabulary:\n{}",
+            report.errors.join("\n"),
+            tags::vocabulary::describe()
+        ));
+    }
+    let tagged = presets.iter().filter(|(_, list)| !list.is_empty()).count();
+    println!(
+        "ok    tags      {} instrument tag(s), {tagged}/{} preset(s) tagged",
+        info.tags.len(),
+        presets.len()
+    );
+    for warning in &report.warnings {
+        println!("warn  {warning}");
+    }
+    Ok(())
+}
+
+/// `eseq instruments find [--all T]… [--any T]… [--exclude T]… [--text W] [--limit N] [--json]`
+fn find_sounds(flags: &[String]) -> Result<(), String> {
+    use sequencer::instrument_tags as tags;
+    let mut query = tags::TagQuery::default();
+    let mut limit = 40usize;
+    let mut as_json = false;
+    let mut rest = flags.iter();
+    let split = |value: &String| -> Vec<String> {
+        value.split(',').map(str::trim).filter(|tag| !tag.is_empty()).map(str::to_string).collect()
+    };
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--all" | "--tag" => query.all.extend(split(rest.next().ok_or(USAGE)?)),
+            "--any" => query.any.extend(split(rest.next().ok_or(USAGE)?)),
+            "--exclude" => query.exclude.extend(split(rest.next().ok_or(USAGE)?)),
+            "--text" => query.text = rest.next().ok_or(USAGE)?.clone(),
+            "--limit" => {
+                limit = rest.next().ok_or(USAGE)?.parse().map_err(|_| "--limit takes a number".to_string())?
+            }
+            "--json" => as_json = true,
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    let query = query.normalized();
+    let hits = tags::find(&tags::catalog(), &query);
+    if as_json {
+        let shown: Vec<_> = hits.iter().take(limit).collect();
+        println!("{}", serde_json::to_string_pretty(&shown).map_err(|error| error.to_string())?);
+    } else {
+        print!("{}", tags::format_hits(&hits, limit));
+    }
+    Ok(())
+}
+
+/// `eseq instruments tags`: the vocabulary and how many sounds carry each tag.
+fn list_sound_tags() -> Result<(), String> {
+    use sequencer::instrument_tags as tags;
+    print!("{}", tags::vocabulary::describe());
+    println!("\ncounts (presets, plus preset-less instruments):");
+    for (tag, count) in tags::tag_counts(&tags::catalog()) {
+        if !tag.starts_with("folder:") {
+            println!("  {count:>5}  {tag}");
+        }
+    }
     Ok(())
 }
 
@@ -881,10 +1014,12 @@ fn sync_sample_db(db_path: Option<PathBuf>) -> Result<(), String> {
 /// modal commits it (stage, then `import_staged_samples`), titled
 /// "Artist - Title" and tagged with artist and album from the file's own
 /// tags when it has them. `--stems` then queues a stem job per file
-/// ("Split stems & analyse") on the app's job host and waits for the queue
-/// to drain, printing progress.
+/// ("Split stems & analyse") with the stem server, starting it when none is
+/// running, and (unless `--no-wait`) waits for those jobs, printing
+/// progress. The server keeps running either way.
 fn import_samples(args: &[String]) -> Result<(), String> {
     let mut stems = false;
+    let mut wait = true;
     let mut recipe: Option<String> = None;
     let mut batch_tags = Vec::new();
     let mut files = Vec::new();
@@ -892,6 +1027,7 @@ fn import_samples(args: &[String]) -> Result<(), String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--stems" => stems = true,
+            "--no-wait" => wait = false,
             "--recipe" => recipe = Some(args.next().ok_or("--recipe needs a value")?.clone()),
             "--tag" => batch_tags.push(args.next().ok_or("--tag needs a value")?.clone()),
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}\n{USAGE}")),
@@ -906,10 +1042,25 @@ fn import_samples(args: &[String]) -> Result<(), String> {
     let mut db = sequencer::sample_db::SampleDb::open(&db_path)
         .map_err(|error| format!("failed to open {}: {error}", db_path.display()))?;
     let mut staged = sequencer::sample_import::stage_paths(&files, &db);
+    // (artist, album, folder) per file, for the album's record and cover.
+    let mut albums: Vec<(PathBuf, AlbumKey, Option<(String, Vec<u8>)>)> = Vec::new();
     for sample in &mut staged {
         let mut meta = audio_file_tags(&sample.source_path);
         if meta.title.is_none() {
+            let art = meta.art.take();
             meta = folder_tags(&sample.source_path);
+            meta.art = art;
+        }
+        if let Some(folder) = sample.source_path.parent() {
+            let fallback = folder_tags(&sample.source_path);
+            let key = AlbumKey {
+                artist: meta.artist.clone().or(fallback.artist),
+                album: meta.album.clone().or(fallback.album).or_else(|| {
+                    folder.file_name().and_then(|name| name.to_str()).map(str::to_string)
+                }),
+                folder: folder.to_path_buf(),
+            };
+            albums.push((sample.source_path.clone(), key, meta.art.take()));
         }
         if let Some(title) = &meta.title {
             sample.title = match &meta.artist {
@@ -934,6 +1085,15 @@ fn import_samples(args: &[String]) -> Result<(), String> {
         .filter(|sample| db.contains_sample(sample.hash.as_deref().unwrap_or("")).unwrap_or(false))
         .filter_map(|sample| Some((sample.hash.clone()?, sample.title.clone())))
         .collect();
+    let in_library: Vec<(PathBuf, String)> = staged
+        .iter()
+        .filter(|sample| db.contains_sample(sample.hash.as_deref().unwrap_or("")).unwrap_or(false))
+        .filter_map(|sample| Some((sample.source_path.clone(), sample.hash.clone()?)))
+        .collect();
+    let covered = link_album_sources(&mut db, &paths.samples_dir(), albums, &in_library)?;
+    if covered.0 > 0 {
+        println!("linked {} album(s) as sources, {} with cover art", covered.0, covered.1);
+    }
     drop(db);
     if !stems {
         return Ok(());
@@ -943,9 +1103,28 @@ fn import_samples(args: &[String]) -> Result<(), String> {
         let queued = host.enqueue(hash, Some(title), recipe.as_deref(), false)?;
         println!("{} {title} ({hash})", if queued { "queued" } else { "already queued or done:" });
     }
+    host.resume();
+    if !wait {
+        let root = sequencer::stem_jobs::library_root();
+        match sequencer::stem_jobs::server::running_pid(&root) {
+            Some(pid) => println!("the stem server (pid {pid}) is working through the queue"),
+            None => println!("the stem server is starting; see eseq stems status"),
+        }
+        return Ok(());
+    }
+    let wanted: std::collections::HashSet<&str> = candidates.iter().map(|(hash, _)| hash.as_str()).collect();
+    let pending = |host: &sequencer::stem_jobs::StemJobHost| {
+        host.jobs().iter().any(|job| {
+            wanted.contains(job.request.song.as_str())
+                && matches!(
+                    job.state.status,
+                    sequencer::stem_jobs::JobStatus::Queued | sequencer::stem_jobs::JobStatus::Running
+                )
+        })
+    };
     let started = std::time::Instant::now();
     let mut last = String::new();
-    while host.is_working() {
+    while pending(host) {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let line = host
             .jobs()
@@ -965,7 +1144,6 @@ fn import_samples(args: &[String]) -> Result<(), String> {
             last = line;
         }
     }
-    let wanted: std::collections::HashSet<&str> = candidates.iter().map(|(hash, _)| hash.as_str()).collect();
     let mut failed = 0;
     for job in host.jobs().iter().filter(|job| wanted.contains(job.request.song.as_str())) {
         let title = job.request.title.as_deref().unwrap_or(&job.request.song);
@@ -981,6 +1159,53 @@ fn import_samples(args: &[String]) -> Result<(), String> {
     if failed > 0 {
         return Err(format!("{failed} stem job(s) failed"));
     }
+    Ok(())
+}
+
+/// Delete songs, with any stems made from them, from the library and the
+/// store, the way the browser's delete does (journaled).
+fn delete_samples(hashes: &[String]) -> Result<(), String> {
+    let db_path = sequencer::app_paths::app_paths().sample_db_path();
+    let mut db = sequencer::sample_db::SampleDb::open(&db_path)
+        .map_err(|error| format!("failed to open {}: {error}", db_path.display()))?;
+    let mut removed = 0;
+    for hash in hashes {
+        removed += db.delete_song_and_stems(hash).map_err(|error| format!("failed to delete {hash}: {error}"))?.len();
+    }
+    println!("deleted {removed} sample(s)");
+    Ok(())
+}
+
+/// The stem server and its queue.
+fn stem_status() -> Result<(), String> {
+    use sequencer::stem_jobs::JobStatus;
+    let root = sequencer::stem_jobs::library_root();
+    match sequencer::stem_jobs::server::running_pid(&root) {
+        Some(pid) => println!("stem server: running (pid {pid})"),
+        None => println!("stem server: not running (start it with eseq stems serve)"),
+    }
+    if sequencer::stem_jobs::server::is_paused(&root) {
+        println!("paused (eseq stems resume to continue)");
+    }
+    let host = sequencer::stem_jobs::StemJobHost::open_client(&root, None);
+    let jobs = host.jobs();
+    for job in jobs.iter().filter(|job| matches!(job.state.status, JobStatus::Running | JobStatus::Failed)) {
+        let title = job.request.title.as_deref().unwrap_or(&job.request.song);
+        match job.state.status {
+            JobStatus::Running => {
+                println!("running  {title} - {} {:.0}%", job.state.stage, job.state.progress * 100.0)
+            }
+            _ => println!("failed   {title}: {}", job.state.error.as_deref().unwrap_or("")),
+        }
+    }
+    let count = |status| jobs.iter().filter(|job| job.state.status == status).count();
+    println!(
+        "{} queued, {} running, {} done, {} failed",
+        count(JobStatus::Queued),
+        count(JobStatus::Running),
+        count(JobStatus::Done),
+        count(JobStatus::Failed)
+    );
     Ok(())
 }
 
@@ -1037,11 +1262,123 @@ fn folder_tags(path: &Path) -> AudioFileTags {
     out
 }
 
+struct AlbumKey {
+    artist: Option<String>,
+    album: Option<String>,
+    folder: PathBuf,
+}
+
+/// Link each imported song to a `record` source for its album, with the
+/// album's cover as the source's front image; stems inherit it through
+/// their derivation. The record's wire id comes from artist and album, so
+/// importing an album again finds the same record. The cover is an image in
+/// the album's folder (`cover`, `folder`, `front`, …), else the art embedded
+/// in one of its files. Returns (albums linked, albums with a cover).
+fn link_album_sources(
+    db: &mut sequencer::sample_db::SampleDb,
+    samples_dir: &Path,
+    albums: Vec<(PathBuf, AlbumKey, Option<(String, Vec<u8>)>)>,
+    in_library: &[(PathBuf, String)],
+) -> Result<(usize, usize), String> {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    let hash_of = |path: &Path| in_library.iter().find(|(file, _)| file == path).map(|(_, hash)| hash.clone());
+    // (artist, album) -> (folder, hashes, embedded art)
+    let mut groups: BTreeMap<(String, String), (PathBuf, Vec<String>, Option<(String, Vec<u8>)>)> = BTreeMap::new();
+    for (path, key, art) in albums {
+        let (Some(album), Some(hash)) = (key.album.clone(), hash_of(&path)) else { continue };
+        let artist = key.artist.clone().unwrap_or_default();
+        let entry = groups.entry((artist, album)).or_insert_with(|| (key.folder.clone(), Vec::new(), None));
+        entry.1.push(hash);
+        if entry.2.is_none() {
+            entry.2 = art;
+        }
+    }
+    let assets_dir = samples_dir
+        .parent()
+        .map(|root| root.join(sequencer::sample_db::ASSETS_DIR))
+        .ok_or("the sample store has no parent folder")?;
+    let mut covers = 0;
+    let linked = groups.len();
+    for ((artist, album), (folder, hashes, embedded)) in groups {
+        let cover = folder_cover(&folder)
+            .and_then(|path| {
+                let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+                Some((ext, std::fs::read(&path).ok()?))
+            })
+            .or_else(|| {
+                embedded.map(|(mime, bytes)| (if mime.contains("png") { "png" } else { "jpg" }.to_string(), bytes))
+            });
+        let image = match cover {
+            Some((ext, bytes)) => {
+                let ext = if ext == "jpeg" { "jpg".to_string() } else { ext };
+                let hash: String = Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+                let target = assets_dir.join(format!("{hash}.{ext}"));
+                if !target.is_file() {
+                    std::fs::create_dir_all(&assets_dir).map_err(|error| error.to_string())?;
+                    std::fs::write(&target, &bytes).map_err(|error| format!("{}: {error}", target.display()))?;
+                }
+                covers += 1;
+                Some(sequencer::sample_db::SourceImage { role: "front".into(), hash, ext: Some(ext), mime_type: None })
+            }
+            None => None,
+        };
+        let digest = Sha256::digest(format!("album\0{}\0{}", artist.to_lowercase(), album.to_lowercase()).as_bytes());
+        let id = format!("user:{}", digest.iter().take(16).map(|byte| format!("{byte:02x}")).collect::<String>());
+        let mut fields = serde_json::Map::new();
+        if !artist.is_empty() {
+            fields.insert("creator".into(), serde_json::Value::String(artist.clone()));
+        }
+        fields.insert("title".into(), serde_json::Value::String(album.clone()));
+        let uid = db
+            .put_source(sequencer::sample_db::SourceFact {
+                id,
+                layer: Some("file".into()),
+                source_kind: Some("record".into()),
+                fields,
+                assets: image.into_iter().collect(),
+                ..Default::default()
+            })
+            .map_err(|error| format!("failed to record {album}: {error}"))?;
+        let refs: Vec<&str> = hashes.iter().map(String::as_str).collect();
+        db.set_sample_source(&refs, Some("record"), Some(&uid))
+            .map_err(|error| format!("failed to link {album}'s songs: {error}"))?;
+    }
+    Ok((linked, covers))
+}
+
+/// An album folder's cover image: a conventionally named one, else the
+/// largest image in the folder.
+fn folder_cover(folder: &Path) -> Option<PathBuf> {
+    let images: Vec<PathBuf> = std::fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png"))
+        })
+        .collect();
+    let named = |names: &[&str]| {
+        images.iter().find(|path| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| names.iter().any(|name| stem.to_ascii_lowercase().starts_with(name)))
+        })
+    };
+    named(&["cover", "folder", "front", "album"])
+        .cloned()
+        .or_else(|| images.iter().max_by_key(|path| path.metadata().map(|meta| meta.len()).unwrap_or(0)).cloned())
+}
+
 #[derive(Default)]
 struct AudioFileTags {
     title: Option<String>,
     artist: Option<String>,
     album: Option<String>,
+    /// Embedded front cover (or the first picture): media type and bytes.
+    art: Option<(String, Vec<u8>)>,
 }
 
 /// Title, artist and album from a file's own tags (ID3, Vorbis comments,
@@ -1066,12 +1403,20 @@ fn audio_file_tags(path: &Path) -> AudioFileTags {
         return out;
     };
     let mut tags = Vec::new();
+    let mut visuals = Vec::new();
     if let Some(revision) = probed.metadata.get().as_ref().and_then(|metadata| metadata.current()) {
         tags.extend(revision.tags().iter().cloned());
+        visuals.extend(revision.visuals().iter().cloned());
     }
     if let Some(revision) = probed.format.metadata().current() {
         tags.extend(revision.tags().iter().cloned());
+        visuals.extend(revision.visuals().iter().cloned());
     }
+    let front = visuals
+        .iter()
+        .find(|visual| visual.usage == Some(symphonia::core::meta::StandardVisualKey::FrontCover))
+        .or_else(|| visuals.first());
+    out.art = front.filter(|visual| !visual.data.is_empty()).map(|visual| (visual.media_type.clone(), visual.data.to_vec()));
     for tag in tags {
         let value = tag.value.to_string().trim().to_string();
         if value.is_empty() {

@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K SWAV-ENS chord machine: root plus three pitched voices (pch2-4) through a chorus. Good for one-key chord stabs and pads; key knobs: pch2-4, chrl/chrw, wave.",
+  "tags": ["synthesis:virtual-analog", "synthesis:subtractive", "pitched"]
+}

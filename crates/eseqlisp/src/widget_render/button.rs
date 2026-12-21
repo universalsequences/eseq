@@ -366,6 +366,7 @@ pub(super) fn icon_name_value(value: &str) -> Option<f32> {
         "silence" | "mute" => Some(29.0),
         "duplicate" | "copy" => Some(30.0),
         "packs" => Some(31.0),
+        "star" => Some(32.0),
         _ => None,
     }
 }
@@ -691,6 +692,24 @@ fragment float4 widget_frag(WidgetVaryings in [[stage_in]])
             detail_d = glint;
         } else {
             d = min(abs(drop) - stroke, glint);
+        }
+    } else if (in.value_t > 31.5) {
+        // star: Inigo Quilez's exact 5-point star SDF, pointing up (-y is up).
+        float2 sq = float2(p.x, -(p.y - 0.04));
+        const float2 k1 = float2(0.809016994375, -0.587785252292);
+        const float2 k2 = float2(-k1.x, k1.y);
+        sq.x = abs(sq.x);
+        sq -= 2.0 * max(dot(k1, sq), 0.0) * k1;
+        sq -= 2.0 * max(dot(k2, sq), 0.0) * k2;
+        sq.x = abs(sq.x);
+        sq.y -= 0.48;
+        float2 ba = 0.45 * float2(-k1.y, k1.x) - float2(0.0, 1.0);
+        float h = clamp(dot(sq, ba) / dot(ba, ba), 0.0, 0.48);
+        float star = length(sq - ba * h) * sign(sq.y * ba.x - sq.x * ba.y);
+        if (filled) {
+            d = star;
+        } else {
+            d = abs(star) - stroke;
         }
     } else if (in.value_t > 30.5) {
         // packs: Ableton-style stack of three offset landscape cards (front
@@ -1748,6 +1767,7 @@ mod tests {
             "silence",
             "duplicate",
             "packs",
+            "star",
         ] {
             let props = HashMap::from([("icon".to_string(), Value::Keyword(icon.to_string()))]);
             assert!(icon_value(&props).is_some(), "{icon} should resolve");

@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Four-operator-style FM synth with 8 algorithms, per-operator ratio/level/keyscale and a drift filter. Good for bells, electric keys, plucks and folded leads; key knobs: algorithm, operator ratios/levels, modulation depth.",
+  "tags": ["synthesis:fm", "pitched"]
+}

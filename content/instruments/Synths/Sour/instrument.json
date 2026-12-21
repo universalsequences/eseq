@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Acid mono voice (pulse/saw + square osc, Digi Syn-style 4-pole low-pass, wobble LFO) feeding a built-in switched-capacitor filterbank with drive, FM and note-triggered envelopes. Aggressive Autechre-style acid and screaming bass; cutoff, wobble and bank drive/crunch matter most.",
+  "tags": ["synthesis:subtractive", "synthesis:virtual-analog", "pitched"]
+}

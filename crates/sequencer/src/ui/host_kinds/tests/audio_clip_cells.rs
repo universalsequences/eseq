@@ -134,17 +134,31 @@ fn audio_clips_list_each_clips_stored_settings_read_back_at_once() {
     assert_eq!(h.clips_eval(&fresh), yes);
     // An edit reads back in the same evaluation, before the App applies it.
     let same_call = format!(
-        r#"(do (audio-clip-set! {t} {id} :sample-bpm 87 :warp :repitch :transpose -2 :gain-db -3 :start 100 :loop (list 100 4100))
+        r#"(do (audio-clip-set! {t} {id} :scene 2 :sample-bpm 87 :warp :repitch :transpose -2 :gain-db -3 :start 100 :loop (list 100 4100))
              (let ((c (first (audio-clips {t}))))
-               (and (= c.sample-bpm 87) (= c.warp "repitch") (= c.transpose -2) (= c.gain-db -3)
+               (and (= c.scene 2) (= c.sample-bpm 87) (= c.warp "repitch") (= c.transpose -2) (= c.gain-db -3)
                     (= c.start 100) (= (first c.loop) 100) (= (nth c.loop 1) 4100) c.looping)))"#
     );
     assert_eq!(h.clips_eval(&same_call), yes);
     // The App's store agrees once it applied the edit (and the index it
     // rebuilds from it); nil clears the sample BPM.
     let stable = h.app.audio_clip_track_id(t).unwrap();
-    assert_eq!(h.app.audio_clip_store().get(stable, sequencer::sequencer::AudioClipId(id)).unwrap().warp.sample_bpm, Some(87.0));
+    let stored = h.app.audio_clip_store().get(stable, sequencer::sequencer::AudioClipId(id)).unwrap();
+    assert_eq!(stored.slot, Some(2));
+    assert_eq!(stored.warp.sample_bpm, Some(87.0));
+    assert_eq!(h.clips_eval(&format!("(= (get (first (audio-clips {t})) :scene) 2)")), yes);
     assert_eq!(h.clips_eval(&format!("(= (get (first (audio-clips {t})) :sample-bpm) 87)")), yes);
+    // Changing :sample-bpm without explicit :warp-marker-frames rescales existing
+    // warp markers proportionally around the first marker (Ableton behaviour).
+    h.clips_eval(&format!(
+        r#"(audio-clip-set! {t} {id} :sample-bpm 120 :warp-marker-frames '((0 0) (96000 4) (192000 8)))"#
+    ));
+    h.clips_eval(&format!(r#"(audio-clip-set! {t} {id} :sample-bpm 240)"#));
+    let scaled = &h.app.audio_clip_store().get(stable, sequencer::sequencer::AudioClipId(id)).unwrap().warp.markers;
+    assert_eq!(
+        scaled.iter().map(|m| (m.frame, m.beat)).collect::<Vec<_>>(),
+        vec![(0.0, 0.0), (96_000.0, 8.0), (192_000.0, 16.0)]
+    );
     h.clips_eval(&format!("(audio-clip-set! {t} {id} :sample-bpm nil :warp :off)"));
     let cleared = format!(r#"(let ((c (first (audio-clips {t})))) (and (= c.sample-bpm nil) (= c.warp "off")))"#);
     assert_eq!(h.clips_eval(&cleared), yes);
@@ -241,4 +255,30 @@ fn a_scene_plays_the_clip_launched_in_it_and_nothing_once_stopped() {
     assert_eq!(playing(&h), Some(b));
     scene(&mut h, 2);
     assert_eq!(playing(&h), Some(0));
+}
+
+#[test]
+fn in_phase_bar_launch_anchors_to_the_current_bar_even_during_bar_one() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(dir.path(), "loop.wav", 48_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    let id = num(h.clips_eval(&format!(r#"(audio-clip-create {t} "{wav}" :name "Seg" :scene 0)"#))) as u64;
+    h.app.state.transport.playing.store(true, std::sync::atomic::Ordering::Relaxed);
+    // In bar 1 (beat 1.5): :in-phase true anchors to beat 0.0 and fires immediately (quantize Off).
+    h.clips_eval(&format!("(audio-clip-launch {t} {id} :quantize :bar :in-phase true :from-beat 1.5)"));
+    let launch = h.app.audio_clip_current_launch(t).unwrap();
+    assert_eq!(launch.quantize, sequencer::quantized_launch::LaunchQuantize::Off);
+    assert_eq!(launch.issued_beat, Some(0.0));
+    // In bar 3 (beat 10.3): :in-phase true anchors to beat 8.0 and fires immediately.
+    h.clips_eval(&format!("(audio-clip-launch {t} {id} :quantize :bar :in-phase true :from-beat 10.3)"));
+    let launch = h.app.audio_clip_current_launch(t).unwrap();
+    assert_eq!(launch.quantize, sequencer::quantized_launch::LaunchQuantize::Off);
+    assert_eq!(launch.issued_beat, Some(8.0));
+    // Without :in-phase, :quantize :bar keeps Bar quantization from beat 1.5.
+    h.clips_eval(&format!("(audio-clip-launch {t} {id} :quantize :bar :in-phase false :from-beat 1.5)"));
+    let launch = h.app.audio_clip_current_launch(t).unwrap();
+    assert_eq!(launch.quantize, sequencer::quantized_launch::LaunchQuantize::Bar);
+    assert_eq!(launch.issued_beat, Some(1.5));
 }

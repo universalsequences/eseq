@@ -9,6 +9,17 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static STEM_LIBRARY_VERSION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn stem_library_version() -> u64 {
+    STEM_LIBRARY_VERSION.load(Ordering::Relaxed)
+}
+
+pub(crate) fn bump_stem_library_version() {
+    STEM_LIBRARY_VERSION.fetch_add(1, Ordering::Relaxed);
+}
 
 use eseqlisp::vm::Value;
 use eseqlisp::Runtime;
@@ -134,19 +145,6 @@ fn stem_pair(role: String, hash: String) -> Value {
     list_value([Value::String(role), Value::String(hash)])
 }
 
-/// A song with stems as a browser tree item's children: one row per role.
-fn stem_items(db: &SampleDb, song: &str) -> Result<Value, String> {
-    let stems = db.song_stems(song, None).map_err(|error| error.to_string())?;
-    Ok(list_value(stems.into_iter().map(|stem| {
-        map_value([
-            ("label", Value::String(stem.role.clone())),
-            ("path", Value::String(sample_ref(&stem.hash))),
-            ("role", Value::String(stem.role)),
-            ("icon", Value::Keyword("waveform".into())),
-        ])
-    })))
-}
-
 fn job_value(job: &stem_jobs::JobView) -> Value {
     map_value([
         ("song", Value::String(job.request.song.clone())),
@@ -171,7 +169,140 @@ pub(crate) fn enqueue_stem_job(song: &str, title: Option<&str>, force: bool) -> 
 
 // ── Natives ─────────────────────────────────────────────────────────────
 
+// ── Starred segments (Spores) ───────────────────────────────────────────
+//
+// A segment of a stem the performer starred, kept across sessions and
+// projects beside the preferences: the song, which card (stem) it plays on,
+// the section's span in seconds and, when it was starred while looping, the
+// loop inside it. Toggling the same (song, card, section start, loop start)
+// again un-stars it.
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StarredSegment {
+    pub song: String,
+    #[serde(default)]
+    pub title: String,
+    pub card: String,
+    #[serde(default)]
+    pub label: String,
+    pub start: f64,
+    #[serde(default)]
+    pub end: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_start: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_len: Option<f64>,
+    /// Seconds since the Unix epoch.
+    #[serde(default)]
+    pub starred_at: u64,
+}
+
+impl StarredSegment {
+    /// What makes two stars the same: millisecond-rounded times.
+    fn key(&self) -> (String, String, i64, Option<i64>) {
+        let ms = |s: f64| (s * 1000.0).round() as i64;
+        (self.song.clone(), self.card.clone(), ms(self.start), self.loop_start.map(ms))
+    }
+}
+
+thread_local! {
+    /// Tests point the star store at a scratch file.
+    static STARS_PATH_OVERRIDE: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_stars_path_for_tests(path: Option<std::path::PathBuf>) {
+    STARS_PATH_OVERRIDE.with(|slot| *slot.borrow_mut() = path);
+}
+
+fn stars_path() -> std::path::PathBuf {
+    STARS_PATH_OVERRIDE
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| sequencer::app_paths::app_paths().preferences_path().with_file_name("spores-stars.json"))
+}
+
+pub(crate) fn read_stars() -> Vec<StarredSegment> {
+    std::fs::read(stars_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<StarredSegment>>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn write_stars(stars: &[StarredSegment]) -> Result<(), String> {
+    let path = stars_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let json = serde_json::to_vec_pretty(stars).map_err(|error| error.to_string())?;
+    // Write-then-rename: a crash mid-write never loses the stars.
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|error| error.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|error| error.to_string())
+}
+
+/// Add `star`, or remove the star it matches. Returns whether it is starred now.
+pub(crate) fn toggle_star(star: StarredSegment) -> Result<bool, String> {
+    let mut stars = read_stars();
+    let key = star.key();
+    let before = stars.len();
+    stars.retain(|existing| existing.key() != key);
+    let starred = stars.len() == before;
+    if starred {
+        stars.push(star);
+    }
+    write_stars(&stars)?;
+    Ok(starred)
+}
+
+fn star_value(star: &StarredSegment) -> Value {
+    json_to_value(&serde_json::to_value(star).unwrap_or_default())
+}
+
+fn register_star_natives(runtime: &mut Runtime) {
+    runtime.register_native_with_docs(
+        "song-stars",
+        "(song-stars)",
+        "Starred song segments, oldest first: maps of :song (hash) :title :card :label :start :end (seconds) and, when starred while looping, :loop-start :loop-len (seconds), plus :starred-at.",
+        |_args, _ctx| Ok(list_value(read_stars().iter().map(star_value))),
+    );
+    runtime.register_native_with_docs(
+        "song-star-toggle!",
+        "(song-star-toggle! star)",
+        "Star a song segment, or un-star the matching one (same :song, :card, :start and :loop-start). star is a map of :song :card :start and optionally :title :label :end :loop-start :loop-len. Returns whether it is starred now.",
+        |args, _ctx| {
+            let star = args.first().cloned().unwrap_or(Value::Nil);
+            let field = |key: &str| text_arg(&[map_get(&star, key).unwrap_or(Value::Nil)], 0);
+            let song_arg = [map_get(&star, "song").unwrap_or(Value::Nil)];
+            let Some(song) = hash_arg(&song_arg, 0).or_else(|| text_arg(&song_arg, 0)) else {
+                return Err("song-star-toggle!: :song is required".to_string());
+            };
+            let Some(card) = field("card") else {
+                return Err("song-star-toggle!: :card is required".to_string());
+            };
+            let Some(start) = map_num(&star, "start") else {
+                return Err("song-star-toggle!: :start is required".to_string());
+            };
+            let starred_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            let starred = toggle_star(StarredSegment {
+                song,
+                title: field("title").unwrap_or_default(),
+                card,
+                label: field("label").unwrap_or_default(),
+                start,
+                end: map_num(&star, "end").unwrap_or(start),
+                loop_start: map_num(&star, "loop-start"),
+                loop_len: map_num(&star, "loop-len"),
+                starred_at,
+            })?;
+            Ok(Value::Bool(starred))
+        },
+    );
+}
+
 pub(crate) fn register_stem_natives(runtime: &mut Runtime) {
+    register_star_natives(runtime);
     runtime.register_native_with_docs(
         "song-stems",
         "(song-stems song [recipe])",
@@ -294,11 +425,21 @@ pub(crate) fn register_stem_natives(runtime: &mut Runtime) {
         "Every song with stems, keyed by its sample path: a map of path -> (dict :stems (tree items, one per role) :recipes (current first)). The browser nests a song's stems under it with this.",
         |_args, _ctx| {
             with_reader(|db| {
+                let mut stems_by_song = db.all_current_song_stems().map_err(|error| error.to_string())?;
                 let songs = db.songs_with_stems(None).map_err(|error| error.to_string())?;
                 let mut index = HashMap::new();
                 for song in songs {
+                    let stems = stems_by_song.remove(&song.hash).unwrap_or_default();
+                    let stem_values = list_value(stems.into_iter().map(|stem| {
+                        map_value([
+                            ("label", Value::String(stem.role.clone())),
+                            ("path", Value::String(sample_ref(&stem.hash))),
+                            ("role", Value::String(stem.role)),
+                            ("icon", Value::Keyword("waveform".into())),
+                        ])
+                    }));
                     let entry = map_value([
-                        ("stems", stem_items(db, &song.hash)?),
+                        ("stems", stem_values),
                         ("recipes", list_value(song.recipes.into_iter().map(Value::String))),
                     ]);
                     index.insert(sample_ref(&song.hash), Rc::new(RefCell::new(entry)));
@@ -331,6 +472,7 @@ pub(crate) fn register_stem_natives(runtime: &mut Runtime) {
             let Some(song) = hash_arg(&args, 0) else { return Ok(Value::Bool(false)) };
             let recipe = text_arg(&args, 1);
             with_writer(|db| db.choose_stem_set(&song, recipe.as_deref()))?;
+            bump_stem_library_version();
             Ok(Value::Bool(true))
         },
     );
@@ -341,6 +483,9 @@ pub(crate) fn register_stem_natives(runtime: &mut Runtime) {
         |args, _ctx| {
             let Some(song) = hash_arg(&args, 0) else { return Ok(Value::Number(0.0)) };
             let removed = with_writer(|db| db.delete_song_and_stems(&song))?;
+            if !removed.is_empty() {
+                bump_stem_library_version();
+            }
             Ok(Value::Number(removed.len() as f64))
         },
     );
@@ -369,6 +514,7 @@ pub(crate) fn poll_stem_jobs(editor: &mut eseqlisp::Editor) {
     let _ = editor.runtime_mut().eval_str("(eseq.browser/stem-jobs-changed)");
     editor.runtime_mut().run_reactive_cycle();
     if finished {
+        bump_stem_library_version();
         let _ = crate::edit_sessions::refresh_sample_browser_buffer(editor);
     }
     editor.refresh_runtime_side_effects();

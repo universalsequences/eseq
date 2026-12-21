@@ -6,6 +6,7 @@
     {
       "id": "Metal Hit",
       "name": "Metal Hit",
+      "tags": ["character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "colr": 64.0,
@@ -78,6 +79,7 @@
     {
       "id": "Shaker",
       "name": "Shaker",
+      "tags": ["character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "colr": 80.0,
@@ -150,6 +152,7 @@
     {
       "id": "Wood Tok",
       "name": "Wood Tok",
+      "tags": ["character:wooden"],
       "base_note_offset": 0.0,
       "params": {
         "colr": 40.0,
@@ -222,6 +225,7 @@
     {
       "id": "TRASH",
       "name": "TRASH",
+      "tags": ["character:gritty", "character:lofi"],
       "base_note_offset": 0.0,
       "params": {
         "colr": 64.0,
@@ -294,6 +298,7 @@
     {
       "id": "808HAT",
       "name": "808HAT",
+      "tags": ["role:hat", "character:electronic"],
       "base_note_offset": 0.0,
       "params": {
         "colr": 64.0,
@@ -366,6 +371,7 @@
     {
       "id": "METAL",
       "name": "METAL",
+      "tags": ["character:metallic", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "colr": 64.0,
@@ -438,6 +444,7 @@
     {
       "id": "STATIC",
       "name": "STATIC",
+      "tags": ["character:gritty"],
       "base_note_offset": 0.0,
       "params": {
         "colr": 80.0,
@@ -510,6 +517,7 @@
     {
       "id": "SCRAPE",
       "name": "SCRAPE",
+      "tags": ["role:fx", "character:gritty"],
       "base_note_offset": 0.0,
       "params": {
         "colr": 64.0,

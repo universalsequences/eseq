@@ -1257,6 +1257,44 @@ fn a_duplicated_track_keeps_every_scenes_lane_its_links_and_its_group() {
     assert_eq!(app.tracks.len(), tracks_before);
 }
 
+/// A duplicate's clips are the source's, one for one: the empty pattern
+/// per scene the new track was made with does not stay behind next to the
+/// copies (N scenes made 2N clips, the first N empty).
+#[test]
+fn a_duplicated_track_has_exactly_the_sources_clips() {
+    let mut rig = Rig::new();
+    let app = rig.app();
+    let bank = app.state.scene_banks()[0].id;
+    new_scene_in(app, bank);
+    new_scene_in(app, bank);
+    launch(app, 0);
+    let track = app.graph_controller().add_track(Path::new(PLATE)).expect("track");
+    launch(app, 2);
+    set_steps(app, track, &[2]);
+    launch(app, 1);
+    set_steps(app, track, &[4]);
+    launch(app, 0);
+    set_steps(app, track, &[0, 8]);
+    let source_clips = app.state.with_project_scenes(|s| s.track_pools[track].patterns.len());
+
+    let copy = app.duplicate_track_then(track, |_, _| Vec::new()).expect("duplicate");
+
+    let copy_clips = app.state.with_project_scenes(|s| s.track_pools[copy].patterns.len());
+    assert_eq!(copy_clips, source_clips, "the copy holds the source's clips and no others");
+    assert_eq!(
+        cell_bits(app, copy, 0..3),
+        vec![Some((1 << 0) | (1 << 8)), Some(1 << 4), Some(1 << 2)],
+        "each scene keeps its own lane"
+    );
+    let undo_before = app.history.undo_len();
+    assert!(undo_before > 0);
+    match crate::app::edit::undo(app) {
+        crate::app::history::HistoryReplay::Applied(step) => assert_eq!(step.label, "Duplicate track"),
+        other => panic!("undo: {:?}", matches!(other, crate::app::history::HistoryReplay::Unavailable)),
+    }
+    assert_eq!(app.tracks.len(), copy, "one undo removes the copy");
+}
+
 /// A group made after an import must get its own bus: the imported kit's
 /// bus is still in the project, so the new group cannot take its id.
 #[test]

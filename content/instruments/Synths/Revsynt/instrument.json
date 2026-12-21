@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "FM stab fed into a per-voice pitch-tuned reverb tank, so notes ring with tonal, chord-like tails that survive retriggers. Good for washy FM stabs, pads and sub tails; key knobs are fm_rate, stab_decay_ms and size.",
+  "tags": ["synthesis:fm", "pitched"]
+}

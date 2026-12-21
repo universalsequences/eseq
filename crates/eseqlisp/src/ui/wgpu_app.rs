@@ -857,6 +857,21 @@ impl WgpuAppBackend {
         true
     }
 
+    /// Whether the last native file drag was taken by some destination.
+    pub fn external_file_drag_accepted(&self) -> bool {
+        crate::ui::platform::last_file_drag_accepted()
+    }
+
+    pub fn external_file_drag_in_progress(&self) -> bool {
+        crate::ui::platform::file_drag_in_progress()
+    }
+
+    /// Native file drags never start off macOS, so there is nothing to
+    /// resolve a drop position for.
+    pub fn pointer_cell_position_in_window(&self) -> Option<(f32, f32)> {
+        None
+    }
+
     /// Create a TextMeasurer for the proportional font. Called once after
     /// atlas initialization to hand off to the layout engine.
     pub fn create_text_measurer(&self) -> Option<Box<dyn TextMeasurer>> {

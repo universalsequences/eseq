@@ -490,6 +490,31 @@ pub fn begin_file_drag(_window: &Window, _paths: &[std::path::PathBuf]) -> bool 
     false
 }
 
+/// Whether a native file drag started by [`begin_file_drag`] is still queued
+/// or in flight. Clears when AppKit ends the session (dropped anywhere,
+/// including back on our own window, or cancelled).
+#[cfg(target_os = "macos")]
+pub fn file_drag_in_progress() -> bool {
+    macos_file_drag::file_drag_in_progress()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn file_drag_in_progress() -> bool {
+    false
+}
+
+/// Whether the last native file drag ended with some destination taking the
+/// drop (Finder, a DAW, or our own window's file-drop handler).
+#[cfg(target_os = "macos")]
+pub fn last_file_drag_accepted() -> bool {
+    macos_file_drag::last_file_drag_accepted()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn last_file_drag_accepted() -> bool {
+    false
+}
+
 #[cfg(target_os = "macos")]
 mod macos_file_drag {
     use std::cell::RefCell;
@@ -519,6 +544,9 @@ mod macos_file_drag {
     struct FileDragSourceIvars {
         pending: RefCell<Option<PendingFileDrag>>,
         active_session: RefCell<Option<Retained<NSDraggingSession>>>,
+        /// Whether the most recent session ended with a destination taking
+        /// the drop (any operation other than `None`).
+        last_accepted: std::cell::Cell<bool>,
     }
 
     define_class!(
@@ -551,8 +579,9 @@ mod macos_file_drag {
                 &self,
                 _session: &NSDraggingSession,
                 _screen_point: NSPoint,
-                _operation: NSDragOperation,
+                operation: NSDragOperation,
             ) {
+                self.ivars().last_accepted.set(operation != NSDragOperation::None);
                 self.ivars().active_session.borrow_mut().take();
             }
         }
@@ -570,6 +599,7 @@ mod macos_file_drag {
             let this = Self::alloc(mtm).set_ivars(FileDragSourceIvars {
                 pending: RefCell::new(None),
                 active_session: RefCell::new(None),
+                last_accepted: std::cell::Cell::new(false),
             });
             unsafe { msg_send![super(this), init] }
         }
@@ -683,6 +713,7 @@ mod macos_file_drag {
             let mut slot = slot.borrow_mut();
             slot.get_or_insert_with(|| FileDragSource::new(mtm)).clone()
         });
+        source.ivars().last_accepted.set(false);
         *source.ivars().pending.borrow_mut() = Some(PendingFileDrag {
             view: ns_view,
             paths: paths.to_vec(),
@@ -696,6 +727,21 @@ mod macos_file_drag {
             ];
         }
         true
+    }
+
+    pub(super) fn last_file_drag_accepted() -> bool {
+        DRAG_SOURCE.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|source| source.ivars().last_accepted.get())
+        })
+    }
+
+    pub(super) fn file_drag_in_progress() -> bool {
+        DRAG_SOURCE.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|source| {
+                source.ivars().pending.borrow().is_some()
+                    || source.ivars().active_session.borrow().is_some()
+            })
+        })
     }
 }
 

@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Dual-lane subtractive synth with per-voice unison, sync, glide, pitch envelope, LFOs and drive, responsive to pressure and mod wheel. Versatile for basses, pads, brass and leads. Key knobs: filter cutoff/resonance, unison spread, drive.",
+  "tags": ["synthesis:subtractive", "pitched"]
+}

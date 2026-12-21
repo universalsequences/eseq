@@ -1812,7 +1812,7 @@ pub(super) fn run_track_chain_on_foreign_trigger(
     };
     // The track's own step, not the hit's: an emission carries no step
     // length of its own, and `(step-length)` must mean the grid it lands on.
-    let num_steps = track_snapshot.params.num_steps.max(1);
+    let num_steps = track_snapshot.params.loop_len();
     let step_beats = track_snapshot.params.timebase.step_beats(num_steps) as f32;
     let cycle_beats = num_steps as f64 * step_beats as f64;
     let cycle = if cycle_beats > 0.0 { (beat / cycle_beats).floor().max(0.0) as u64 } else { 0 };

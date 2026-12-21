@@ -440,6 +440,7 @@ fn list_icon_fill(icon: f32) -> [f32; 4] {
         14 => theme::RED(),
         27 => theme::LIST_ICON_MIDI_FX(),
         31 => theme::LIST_ICON_FOLDER(),
+        32 => theme::LIST_ICON_PRESET(),
         _ => theme::LIST_ICON_MISC(),
     };
     color.to_rgba()
@@ -1112,6 +1113,28 @@ pub(crate) fn selection_view_hint(node: &LayoutNode) -> Option<(String, usize, f
         selected_row
     );
     Some((view_key, selected_row, row_height_from_props(&node.props)))
+}
+
+/// The row a scroll container keeps still when the tree's rows change: the
+/// cursor row (the one the user last clicked or moved to), by identity and
+/// current index, with the row height and whether `:expand-all` is on.
+pub(crate) fn scroll_anchor(node: &LayoutNode) -> Option<(Vec<String>, usize, f32, bool)> {
+    if node.widget_type != "tree" {
+        return None;
+    }
+    let items = get_items_from_props(&node.props);
+    let expand_all = get_expand_all_prop(&node.props);
+    let widget_key = tree_state_key(node);
+    let mut state = get_tree_state(widget_key);
+    sync_state_with_external_selection(widget_key, &items, &node.props, expand_all, &mut state);
+    let rows = cached_rows(widget_key, &items, &state.expanded, expand_all);
+    if rows.is_empty() {
+        return None;
+    }
+    // Follows the cursor's identity to its new index when rows moved.
+    normalize_state_for_visible_rows(widget_key, &mut state, &rows);
+    let id = state.cursor_id.clone()?;
+    Some((id, state.cursor_row, row_height_from_props(&node.props), expand_all))
 }
 
 pub(crate) fn current_content_height(node: &LayoutNode) -> Option<f32> {

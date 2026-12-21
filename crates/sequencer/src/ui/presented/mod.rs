@@ -291,6 +291,9 @@ pub(crate) struct EditorView {
     /// Unsaved changes: always for a draft, else the patch differs from
     /// what was last saved.
     pub(crate) dirty: bool,
+    /// Whether Save may write the edited files in place (see
+    /// [`SaveAccess`]); the toolbar offers Fork… when it may not.
+    pub(crate) save_access: SaveAccess,
     /// The patcher's selected boxes for the inspector, in patch order: ids
     /// and their editable text, index-aligned.
     pub(crate) selected_node_ids: Vec<String>,
@@ -321,6 +324,7 @@ impl Default for EditorView {
             title: String::new(),
             release: 0,
             dirty: false,
+            save_access: SaveAccess::Writable,
             selected_node_ids: Vec::new(),
             selected_node_texts: Vec::new(),
             selected_node_shapes: Vec::new(),
@@ -349,6 +353,9 @@ pub(crate) fn present_editor_open(
         e.dirty = mode.starts_with("new-");
         e.title.clear();
         e.release = 0;
+        // Sessions editing a saved file present theirs next
+        // (`present_editor_save_access`); drafts save to the user tier.
+        e.save_access = SaveAccess::Writable;
         if let Some(run_mode) = run_mode {
             instrument_run_mode_label(run_mode).clone_into(&mut e.run_mode);
         }
@@ -365,6 +372,12 @@ pub(crate) fn present_editor_saved(rt: &mut Runtime, title: &str, release: u32, 
         e.release = i64::from(release);
         e.dirty = dirty;
     });
+}
+
+/// Present whether Save may write `path`, the edited session's file.
+pub(crate) fn present_editor_save_access(rt: &mut Runtime, path: &std::path::Path) {
+    let access = SaveAccess::of(path);
+    present_editor(rt, |e| e.save_access = access);
 }
 
 /// Present the edited instrument's release list (see
@@ -386,6 +399,7 @@ pub(crate) fn present_editor_closed(rt: &mut Runtime) {
         e.title.clear();
         e.release = 0;
         e.dirty = false;
+        e.save_access = SaveAccess::Writable;
         e.releases.clear();
         e.release_tracks.clear();
         instrument_run_mode_label(CustomInstrumentRunMode::Instrument).clone_into(&mut e.run_mode);

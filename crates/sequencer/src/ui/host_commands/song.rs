@@ -84,6 +84,7 @@ pub(super) const COMMANDS: &[&str] = &[
     // Edit-focus loop bar (clip-edit-target spec 5): pinned-pattern length,
     // its gesture seal, and the band-body loop-window slide.
     "focus-set-num-steps",
+    "focus-set-loop",
     "focus-finish-num-steps",
     "focus-slide-band",
     // Clip panel (clip-edit-target spec 6): Start/End + Start-offset fields,
@@ -603,6 +604,16 @@ fn run(name: &str, payload: &Value, app: &mut app::App) -> Result<String, String
             let length = require_number(map, "length")?;
             app.set_pinned_pattern_num_steps(track, length.round().max(1.0) as usize)?;
             Ok(format!("Pattern loop: {} steps", length.round()))
+        }
+        // The pinned pattern's loop window (clip-edit-target spec §5.2):
+        // staged like the length drag, sealed by focus-finish-num-steps.
+        "focus-set-loop" => {
+            let map = payload_map(payload)?;
+            let track = require_track(map)?;
+            let start = require_number(map, "start")?.round().max(0.0) as usize;
+            let end = require_number(map, "end")?.round().max(1.0) as usize;
+            app.set_pinned_pattern_loop(track, start, end)?;
+            Ok(format!("Pattern loop: steps {start}-{end}"))
         }
         "focus-finish-num-steps" => {
             let map = payload_map(payload)?;

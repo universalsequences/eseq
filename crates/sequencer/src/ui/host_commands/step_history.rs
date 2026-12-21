@@ -1580,6 +1580,12 @@ pub(super) fn handle(
             let Some(param_idx) = map_usize(map, "param-idx") else {
                 return;
             };
+            let mut param_indices = vec![param_idx];
+            if let Some(extra_param_idx) = map_usize(map, "extra-param-idx") {
+                if extra_param_idx != param_idx {
+                    param_indices.push(extra_param_idx);
+                }
+            }
             let steps: Vec<usize> = if map_string(map, "scope").as_deref() == Some("selected") {
                 step_list(selected_steps.lock().unwrap().iter().copied())
             } else {
@@ -1598,38 +1604,55 @@ pub(super) fn handle(
             // project's audio track knob can never stay stuck.
             let region_slot = slot_idx.filter(|_| target == "effect" && app.is_audio_track(track));
             let changed = if let Some(slot_idx) = region_slot {
-                let region_cleared = match app.audio_track_clear_effect_locks(track, slot_idx, param_idx) {
-                    Ok(()) => {
-                        app.sync_audio_track_playback();
-                        true
-                    }
-                    Err(error) => {
-                        editor.handle_host_event(HostEvent::Error(error));
-                        false
-                    }
-                };
-                let step_cleared = clear_plocks_command(
-                    &app,
-                    &target,
-                    track,
-                    (0..MAX_STEPS).collect(),
-                    param_idx,
-                    Some(slot_idx),
-                    rack_slot,
-                )
-                .is_some_and(|command| {
-                    app::try_apply_command(&mut app, command)
-                        .is_ok_and(|outcome| outcome != app::edit::EditOutcome::NoOp)
-                });
-                region_cleared || step_cleared
+                let mut any_changed = false;
+                for &idx in &param_indices {
+                    let region_cleared = match app.audio_track_clear_effect_locks(track, slot_idx, idx) {
+                        Ok(()) => {
+                            app.sync_audio_track_playback();
+                            true
+                        }
+                        Err(error) => {
+                            editor.handle_host_event(HostEvent::Error(error));
+                            false
+                        }
+                    };
+                    let step_cleared = clear_plocks_command(
+                        &app,
+                        &target,
+                        track,
+                        (0..MAX_STEPS).collect(),
+                        idx,
+                        Some(slot_idx),
+                        rack_slot,
+                    )
+                    .is_some_and(|command| {
+                        app::try_apply_command(&mut app, command)
+                            .is_ok_and(|outcome| outcome != app::edit::EditOutcome::NoOp)
+                    });
+                    any_changed |= region_cleared || step_cleared;
+                }
+                any_changed
             } else {
-                let command =
-                    clear_plocks_command(&app, &target, track, steps, param_idx, slot_idx, rack_slot);
-                let Some(command) = command else {
+                let commands: Vec<_> = param_indices
+                    .iter()
+                    .filter_map(|&idx| {
+                        clear_plocks_command(&app, &target, track, steps.clone(), idx, slot_idx, rack_slot)
+                    })
+                    .collect();
+                if commands.is_empty() {
                     return;
-                };
-                app::try_apply_command(&mut app, command)
+                }
+                if commands.len() == 1 {
+                    app::try_apply_command(&mut app, commands.into_iter().next().unwrap())
+                        .is_ok_and(|outcome| outcome != app::edit::EditOutcome::NoOp)
+                } else {
+                    app::edit::apply_recorded_device_plock_commands(
+                        &mut app,
+                        &commands,
+                        "Clear modulation p-lock",
+                    )
                     .is_ok_and(|outcome| outcome != app::edit::EditOutcome::NoOp)
+                }
             };
             if !changed {
                 return;

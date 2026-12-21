@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K GND-PERC noise percussion: coloured noise (colr), pitch drop, metal (meta) and 8-bit grit. Good for metallic hits, shakers, glitch percs; key knobs: colr, meta, pdep, grit.",
+  "tags": ["synthesis:noise", "unpitched", "role:perc"]
+}

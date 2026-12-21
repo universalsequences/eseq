@@ -54,6 +54,13 @@
 (def instrument? ()
   (or (= editor.mode "new-instrument") (= editor.mode "edit-instrument")))
 
+;; A factory or package instrument / effect: Save forks it rather than
+;; writing it (a dev run may still write factory content, on request).
+(def forks-on-save? ()
+  (and (editing-existing?)
+       (or (= editor.save-access "read-only")
+           (= editor.save-access "dev-factory"))))
+
 (def macro-action? ()
   (or (= editor.active-macro-action "save-to-library")
       (= editor.active-macro-action "fork")))
@@ -87,12 +94,18 @@
 ;; ── Actions ──
 
 (def save! ()
-  :doc "Save the patch being edited, staying in the editor. A draft asks for its name first; a saved patch saves at once and a toast says what it did."
+  :doc "Save the patch being edited, staying in the editor. A draft asks for its name first; a saved patch saves at once and a toast says what it did; a factory or package one forks, asking the new name."
   (if (macro-action?)
     (host-command "save-active-editor-macro" (dict))
     (if (draft?)
       (open-naming! false)
-      (host-command "editor-save" (dict)))))
+      (if (forks-on-save?)
+        (save-as!)
+        (host-command "editor-save" (dict))))))
+
+(def save-to-factory! ()
+  :doc "Dev runs only: write the factory instrument or effect being edited in place, in the checkout's content/."
+  (host-command "editor-save" (dict :to-factory true)))
 
 ;; A draft's name, asked in the command palette: type it, Enter (or the Save
 ;; row) saves; Esc leaves the draft unsaved. `done` also leaves the editor.
@@ -316,10 +329,14 @@
     (h-stack :gap 0.5 :align :center
       (action-button (if (macro-action?)
                        (if (= editor.active-macro-action "fork") "Fork Macro" "Save Macro to Library")
-                       "Save")
+                       (if (forks-on-save?) "Fork…" "Save"))
         :primary |x y r| (save!))
       (if (and (editing-existing?) (not (macro-action?)))
-        (action-button "Save as…" :secondary |x y r| (save-as!))
+        (if (forks-on-save?)
+          (if (= editor.save-access "dev-factory")
+            (action-button "Save to Factory" :secondary |x y r| (save-to-factory!))
+            (box :width 0 :height 0))
+          (action-button "Save as…" :secondary |x y r| (save-as!)))
         (box :width 0 :height 0))
       (action-button "Done" :secondary |x y r| (done!)))))
 

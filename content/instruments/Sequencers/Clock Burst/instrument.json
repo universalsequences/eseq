@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Multiplies the bar clock and jumps to a faster division while a trigger's burst window is open; rhythmic fills and bursts. Key knobs: base_div, burst_div.",
+  "tags": ["unpitched", "generative"]
+}

@@ -252,7 +252,8 @@ impl App {
         let duration = self.state.with_project_scenes(|scenes| {
             let data = scenes.track_pools.get(track).and_then(|pool| pool.get(pattern))
                 .ok_or_else(|| "The pattern is no longer available on this track".to_string())?;
-            let steps = data.track_params.num_steps.max(1);
+            // A placed pattern runs its loop (clip-edit-target spec §5.2).
+            let steps = data.track_params.loop_len();
             Ok::<_, String>(data.track_params.timebase.cycle_beats(steps))
         })?;
         let end = start + duration;
@@ -920,7 +921,8 @@ impl App {
                 .zip(&clip.cells)
                 .filter_map(|(track, cell)| {
                     let data = scenes.track_pools.get(*track)?.get((*cell)?)?;
-                    let steps = data.track_params.num_steps.max(1);
+                    // A placed pattern runs its loop (clip-edit-target spec §5.2).
+            let steps = data.track_params.loop_len();
                     Some(data.track_params.timebase.cycle_beats(steps))
                 })
                 .fold(0.0f64, f64::max);

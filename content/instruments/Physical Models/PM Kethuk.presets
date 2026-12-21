@@ -6,6 +6,7 @@
     {
       "id": "reference",
       "name": "Kethuk Reference",
+      "tags": ["role:mallet", "character:acoustic", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "mallet.hardness": 0.5,
@@ -31,6 +32,7 @@
     {
       "id": "open",
       "name": "Open Ring",
+      "tags": ["role:mallet", "character:acoustic", "character:airy"],
       "base_note_offset": 0,
       "params": {
         "mallet.hardness": 0.5,
@@ -56,6 +58,7 @@
     {
       "id": "felt",
       "name": "Soft Contact",
+      "tags": ["role:mallet", "character:soft", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "mallet.hardness": 0.2,
@@ -81,6 +84,7 @@
     {
       "id": "muted",
       "name": "Hand Muted",
+      "tags": ["role:mallet", "character:punchy", "character:static"],
       "base_note_offset": 0,
       "params": {
         "mallet.hardness": 0.65,
@@ -106,6 +110,7 @@
     {
       "id": "harmonic",
       "name": "Harmonic Metal",
+      "tags": ["role:mallet", "character:metallic", "character:bright"],
       "base_note_offset": 0,
       "params": {
         "mallet.hardness": 0.5,
@@ -131,6 +136,7 @@
     {
       "id": "bloom",
       "name": "Long Bloom",
+      "tags": ["role:mallet", "character:evolving", "character:airy"],
       "base_note_offset": 0,
       "params": {
         "mallet.hardness": 0.5,

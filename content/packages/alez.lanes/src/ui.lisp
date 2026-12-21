@@ -46,14 +46,6 @@
 (import eseq.effects.param-controls :as pc)
 (import eseq.drum-rack-v2)
 (import eseq.track-collapse)
-(import eseq.export-song)
-(import eseq.file-dialogs)
-(import eseq.sample-import)
-(import eseq.retrospective)
-(import eseq.resample)
-(import eseq.sample-region)
-(import eseq.chop-to-pads)
-(import eseq.factory-promote)
 (import eseq.view-kit :refer (nothing color-rgba))
 (import eseq.kinds :refer (selection transport timebase-options take-governed))
 
@@ -902,16 +894,6 @@
 ;; under them) scroll between the two.
 (def body ()
   (v-stack :key "sequencer-grid" :width :fill :height :fill :padding 0 :gap 0
-    ;; The factory body's overlays: each is a closed modal with no footprint.
-    (subtree :key "seq-export-song" (eseq.export-song/panel))
-    (subtree :key "seq-file-dialogs" (eseq.file-dialogs/panel))
-    (subtree :key "seq-sample-import" (eseq.sample-import/panel))
-    (subtree :key "seq-retrospective" (eseq.retrospective/panel))
-    (subtree :key "seq-resample" (eseq.resample/panel))
-    (subtree :key "seq-sample-region" (eseq.sample-region/panel))
-    (subtree :key "seq-chop-to-pads" (eseq.chop-to-pads/panel))
-    (subtree :key "seq-sample-new-pack" (eseq.sample-region/new-pack-panel))
-    (subtree :key "seq-factory-promote" (eseq.factory-promote/panel))
     (subtree :key "lanes-ruler-run" (ruler))
     (scroll :key "lanes-scroll" :width :fill :flex 1
       (v-stack :width :fill :gap 0

@@ -56,3 +56,27 @@
   :run (lambda (args)
          (let ((names (map |track| track.name (tracks))))
            (reduce |acc i| (str acc i "  " (nth names i) "\n") "" (range (len names))))))
+
+;; Sounds by tag (docs/instrument-tags-spec.md): find presets by what they
+;; are (synthesis:) and what they are for (role:, character:), then load one.
+(define-agent-tool "find_sounds"
+  :doc (str "Find instrument presets by tag. Instruments carry engine tags (synthesis:*, pitched/unpitched, generative); presets carry role:* and character:*; a preset has its instrument's tags too. Drum roles imply role:perc and synthesis:modal/waveguide imply synthesis:physical-model, so `all: synthesis:physical-model, role:perc` finds modal snares and bongos alike. Results group presets under their instrument with a one-line description and the name `add_sound_track` loads it by.\nVocabulary:\n"
+            (seq-sound-tag-vocabulary))
+  :params '((all :string "Tags every result must have, comma-separated, e.g. `role:bass, character:dark`")
+            (any :string "Tags of which a result needs at least one" :optional true)
+            (exclude :string "Tags no result may have" :optional true)
+            (text :string "Words that must appear in the instrument name, its description or the preset name" :optional true)
+            (limit :integer "Most presets to list (default 40)" :optional true))
+  :run (lambda (args)
+         (seq-find-sounds (or args.all "") (or args.any "") (or args.exclude "")
+                          (or args.text "") (or args.limit 40))))
+
+(define-agent-tool "add_sound_track"
+  :doc "Add a new track playing an instrument, optionally at one of its presets. Pass `instrument` as the load name `find_sounds` printed (e.g. `Drums/PM Bongos/`) and `preset` as the quoted preset name."
+  :params '((instrument :string "The instrument's load name from find_sounds")
+            (preset :string "Preset name; leave out for the instrument's default" :optional true))
+  :run (lambda (args)
+         (let ((preset (or args.preset "")))
+           (host-command "add-track-instrument"
+             (if (= preset "") (dict :name args.instrument) (dict :name args.instrument :preset preset)))
+           (str "Adding a track: " args.instrument (if (= preset "") "" (str " at preset " preset))))))

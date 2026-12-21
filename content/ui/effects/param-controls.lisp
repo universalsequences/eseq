@@ -1062,10 +1062,32 @@
 
 ;; ── P-locks ──
 
-;; A p-lock supplies the value p's param shows at the displayed step.
+;; Active modulation lane while mods are open on a modulatable param, else nil.
+(def param-edited-mod-target (fx p)
+  (if (and (param-mods-open? fx) (get p :modulatable))
+    (param-control-mod-target fx p)
+    nil))
+
+;; The eseq.kinds param this control currently displays and edits: in mods mode
+;; on a modulatable param, its active lane's depth param (nil if no lane exists
+;; so base locks never leak into a mod-depth knob); otherwise the base param.
+(def param-edited-prm (fx p)
+  (if (and (param-mods-open? fx) (get p :modulatable))
+    (let ((mt (param-control-mod-target fx p)))
+      (if mt mt.depth nil))
+    (dv/param-of fx p)))
+
+;; A p-lock supplies the value p's control shows at the displayed step.
 (def param-locked? (fx p)
-  (let ((prm (dv/param-of fx p)))
-    (if prm prm.locked false)))
+  (let ((mt (param-edited-mod-target fx p)))
+    (if mt
+      (let ((depth mt.depth) (source mt.source))
+        (if (or (and depth depth.locked)
+                (and source source.locked))
+          true
+          false))
+      (let ((prm (param-edited-prm fx p)))
+        (if prm prm.locked false)))))
 
 (def param-plock-active? (fx p)
   (if (and (not fx) (instrument-keys-active?))
@@ -1073,23 +1095,35 @@
   (let ((pad (if fx nil (pv/pads-authoring-pad))))
   (if pad
     (not (= (pv/pad-variant-value-of pad (get p :name)) nil))
-    (and (not (param-mods-open? fx))
-         (param-locked? fx p))))))
+    (param-locked? fx p)))))
 
-;; Automation presence (bead eseq-yr6w): this param carries a p-lock on SOME
-;; step of the pattern, not necessarily the selected one. Drives the corner dot,
-;; never the value readout.
+;; Automation presence (bead eseq-yr6w): the param this control edits carries
+;; a p-lock on SOME step of the pattern, not necessarily the selected one.
+;; Drives the corner dot and right-click clear menu, never the value readout.
 (def param-plock-any? (fx p)
-  (let ((prm (dv/param-of fx p)))
-    (if prm prm.has-locks false)))
+  (let ((mt (param-edited-mod-target fx p)))
+    (if mt
+      (let ((depth mt.depth) (source mt.source))
+        (if (or (and depth depth.has-locks)
+                (and source source.has-locks))
+          true
+          false))
+      (let ((prm (param-edited-prm fx p)))
+        (if prm prm.has-locks false)))))
 
 ;; The dot as a box's `:plock-any` binding. A wrapper evaluates outside the
 ;; knob's subtree (an instrument's in the *fx* root itself), so reading
 ;; has-locks there by value re-rendered and relaid out the whole buffer on a
 ;; param's first p-lock; bound, the dot only repaints.
 (def param-plock-any-binding (fx p)
-  (let ((prm (dv/param-of fx p)))
-    (if prm #'prm.has-locks false)))
+  (let ((mt (param-edited-mod-target fx p)))
+    (if mt
+      (let ((depth mt.depth) (source mt.source))
+        (if (and source source.has-locks)
+          1
+          (if depth #'depth.has-locks false)))
+      (let ((prm (param-edited-prm fx p)))
+        (if prm #'prm.has-locks false)))))
 
 ;; --- Right-click "clear p-locks" menu (bead eseq-1gy6) ---------------------
 ;; One menu shared by every param control: open at the right-click's grid
@@ -1125,17 +1159,32 @@
       (dv/current-track-index))))
 
 (def param-plock-menu-target (fx p)
-  (if (and (not fx) (instrument-rack-target? p))
-    (dict :track (get p :rack-track) :target "rack-slot-instrument"
-          :slot-idx (get p :rack-slot) :rack-slot 0
-          :param-idx (get p :idx))
-    (dict :track (param-track-index fx p) :target (param-plock-row-target fx)
-          :slot-idx (if fx (get fx :slot-idx) 0)
-          :rack-slot (if (and fx (get fx :rack-fx)) (get fx :rack-slot) 0)
-          :param-idx (get p :idx))))
+  (let ((mt (param-edited-mod-target fx p))
+        (mod-mode (and (param-mods-open? fx) (get p :modulatable)))
+        (param-idx (if mod-mode
+                     (if mt (mod-target-depth-idx mt) nil)
+                     (get p :idx)))
+        (extra-param-idx (if (and mt mt.source) (mod-target-source-idx mt) nil)))
+    (if (= param-idx nil)
+      nil
+      (let ((base
+              (if (and (not fx) (instrument-rack-target? p))
+                (dict :track (get p :rack-track) :target "rack-slot-instrument"
+                      :slot-idx (get p :rack-slot) :rack-slot 0
+                      :param-idx param-idx)
+                (dict :track (param-track-index fx p) :target (param-plock-row-target fx)
+                      :slot-idx (if fx (get fx :slot-idx) 0)
+                      :rack-slot (if (and fx (get fx :rack-fx)) (get fx :rack-slot) 0)
+                      :param-idx param-idx))))
+        (if (= extra-param-idx nil)
+          base
+          (merge base :extra-param-idx extra-param-idx))))))
 
 (def open-param-plock-menu (event fx p)
-  (open-target-plock-menu event (param-plock-menu-target fx p) (param-plock-any? fx p)))
+  (let ((target (param-plock-menu-target fx p)))
+    (if target
+      (open-target-plock-menu event target (param-plock-any? fx p))
+      false)))
 
 (def open-target-plock-menu (event target has-locks)
   (open-host-plock-menu event (panel-plock-menu-host) target has-locks))
@@ -1189,13 +1238,17 @@
     (do
       (close-param-plock-menu)
       (if target
-        (host-command "clear-param-plocks"
-          (dict :track (get target :track)
-                :target (get target :target)
-                :slot-idx (get target :slot-idx)
-                :rack-slot (get target :rack-slot)
-                :param-idx (get target :param-idx)
-                :scope scope))
+        (let ((payload (dict :track (get target :track)
+                             :target (get target :target)
+                             :slot-idx (get target :slot-idx)
+                             :rack-slot (get target :rack-slot)
+                             :param-idx (get target :param-idx)
+                             :scope scope))
+              (extra (get target :extra-param-idx)))
+          (host-command "clear-param-plocks"
+            (if (= extra nil)
+              payload
+              (merge payload :extra-param-idx extra))))
         false))))
 
 (def param-plock-menu-open-in? (host)
@@ -1217,28 +1270,34 @@
 ;; the knob's subtree) re-ran the *fx* root when a drag started printing and
 ;; again when it stopped.
 (def param-print-binding (fx p)
-  (let ((prm (dv/param-of fx p)))
+  (let ((prm (param-edited-prm fx p)))
     (if prm #'prm.printing false)))
 
 (def param-print-bg (rgba 0.04 0.20 0.26 0.92))
 
-;; The value a locked control shows as its unlocked one: the param's own
-;; value, bound. A control draws it only while its lock shows, so it needs
-;; no by-value read of `locked` (which re-rendered the control each time the
-;; playhead crossed into or out of a locked step).
+;; The value a locked control shows as its unlocked one: the displayed param's
+;; own base value, bound. A control draws it only while its lock shows, so it
+;; needs no by-value read of `locked` (which re-rendered the control each time
+;; the playhead crossed into or out of a locked step).
 (def param-plock-default (fx p)
-  (let ((prm (dv/param-of fx p)))
+  (let ((prm (param-edited-prm fx p)))
     (if prm #'prm.base (fx-param-value-for fx p))))
 
-;; A knob's `:plock-active`, bound to param.locked so playing over locked
-;; steps repaints the knob instead of re-rendering it. The keys and mods
-;; tabs decide it by value (a key lock, or no lock shown), as before; those
-;; are view switches, not per-step changes.
+;; A knob's `:plock-active`, bound to the displayed param's `.locked` so
+;; playing over locked steps repaints the knob instead of re-rendering it.
+;; The keys tab decides it by value (a key lock); that is a view switch, not
+;; a per-step change.
 (def param-plock-active-prop (fx p)
-  (if (or (and (not fx) (instrument-keys-active?)) (param-mods-open? fx))
+  (if (and (not fx) (instrument-keys-active?))
     (if (param-plock-active? fx p) 1 0)
-    (let ((prm (dv/param-of fx p)))
-      (if prm #'prm.locked 0))))
+    (let ((mt (param-edited-mod-target fx p)))
+      (if mt
+        (let ((depth mt.depth) (source mt.source))
+          (if (and source source.has-locks)
+            (if (or (and depth depth.locked) source.locked) 1 0)
+            (if depth #'depth.locked 0)))
+        (let ((prm (param-edited-prm fx p)))
+          (if prm #'prm.locked 0))))))
 
 ;; A knob's value text color when no lock shows: a knob draws its text in
 ;; the p-lock color itself while `:plock-active` is set, so this reads no

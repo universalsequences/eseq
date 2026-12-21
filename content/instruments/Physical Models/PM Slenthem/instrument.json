@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Identified slenthem low metallophone (pelog) with modal bars, mallet and damper. Deep gamelan bass tones; key knobs are mallet.hardness, bar decay and body.bloom.",
+  "tags": ["synthesis:modal", "pitched"]
+}

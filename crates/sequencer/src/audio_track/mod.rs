@@ -1062,6 +1062,7 @@ unsafe extern "C" fn region_player_process(
         &mut engines.session,
         session,
         clock,
+        mapping,
         block_start,
         host_rate,
         pitch,

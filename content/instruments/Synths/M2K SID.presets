@@ -6,6 +6,7 @@
     {
       "id": "Sync Lead",
       "name": "Sync Lead",
+      "tags": ["role:lead", "character:bright", "character:electronic"],
       "base_note_offset": 0.0,
       "params": {
         "pw": 0.0,
@@ -78,6 +79,7 @@
     {
       "id": "PWM Bass",
       "name": "PWM Bass",
+      "tags": ["role:bass", "character:electronic"],
       "base_note_offset": -12.0,
       "params": {
         "pw": 32.0,
@@ -150,6 +152,7 @@
     {
       "id": "Nasal Mix",
       "name": "Nasal Mix",
+      "tags": ["role:lead", "character:gritty"],
       "base_note_offset": 0.0,
       "params": {
         "pw": 0.0,
@@ -222,6 +225,7 @@
     {
       "id": "CHIPHAT",
       "name": "CHIPHAT",
+      "tags": ["role:hat", "character:lofi"],
       "base_note_offset": 12.0,
       "params": {
         "pw": 0.0,
@@ -294,6 +298,7 @@
     {
       "id": "BLIP",
       "name": "BLIP",
+      "tags": ["role:pluck", "character:electronic"],
       "base_note_offset": 12.0,
       "params": {
         "pw": 16.0,
@@ -366,6 +371,7 @@
     {
       "id": "CHIPSQR",
       "name": "CHIPSQR",
+      "tags": ["role:lead", "character:lofi"],
       "base_note_offset": -24.0,
       "params": {
         "pw": 16.0,
@@ -438,6 +444,7 @@
     {
       "id": "DUBTRI",
       "name": "DUBTRI",
+      "tags": ["role:bass", "character:dark"],
       "base_note_offset": -24.0,
       "params": {
         "pw": 0.0,
@@ -510,6 +517,7 @@
     {
       "id": "SYNCBS",
       "name": "SYNCBS",
+      "tags": ["role:bass", "character:gritty"],
       "base_note_offset": -24.0,
       "params": {
         "pw": 0.0,
@@ -582,6 +590,7 @@
     {
       "id": "SIDLEAD",
       "name": "SIDLEAD",
+      "tags": ["role:lead", "character:lofi"],
       "base_note_offset": 12.0,
       "params": {
         "pw": 20.0,
@@ -654,6 +663,7 @@
     {
       "id": "SYNCLD",
       "name": "SYNCLD",
+      "tags": ["role:lead", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "pw": 0.0,
@@ -726,6 +736,7 @@
     {
       "id": "WHISTLE",
       "name": "WHISTLE",
+      "tags": ["role:lead", "character:airy"],
       "base_note_offset": 24.0,
       "params": {
         "pw": 0.0,
@@ -798,6 +809,7 @@
     {
       "id": "RINGHIT",
       "name": "RINGHIT",
+      "tags": ["role:perc", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "pw": 0.0,
@@ -870,6 +882,7 @@
     {
       "id": "GLITCH",
       "name": "GLITCH",
+      "tags": ["role:fx", "character:gritty"],
       "base_note_offset": 12.0,
       "params": {
         "pw": 30.0,

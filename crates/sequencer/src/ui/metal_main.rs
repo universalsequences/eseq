@@ -28,6 +28,7 @@ mod explorer;
 mod patch_learn;
 mod profile;
 mod project_import_ui;
+mod project_meta;
 mod ui_benchmark;
 mod frame_pacer;
 mod roll_record;
@@ -52,7 +53,7 @@ use natives::*;
 use piano_roll::*;
 use presented::{
     editor_error, present_agent, present_editor, present_editor_closed, present_editor_open,
-    present_editor_releases, present_editor_saved,
+    present_editor_releases, present_editor_save_access, present_editor_saved,
     present_editor_sidebar, present_export, present_learn, present_learn_error, present_retro,
     present_settings,
 };
@@ -133,6 +134,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::args().nth(1).as_deref() == Some("export-worker") {
         return sequencer::bounce::command::run(std::env::args().skip(2));
+    }
+    if std::env::args().nth(1).as_deref() == Some(sequencer::stem_jobs::server::SUBCOMMAND) {
+        let app_paths = sequencer::app_paths::init()?;
+        if !app_paths.is_release() {
+            let _ = sequencer::paths::enter_sequencer_dir();
+        }
+        return sequencer::stem_jobs::server::run_cli(std::env::args().skip(2), sequencer::stem_jobs::library_root)
+            .map_err(|error| std::io::Error::other(error).into());
     }
     if std::env::args().nth(1).as_deref() == Some("clip-bake-worker") {
         return sequencer::app::audio_clips::run_clip_bake_worker(std::env::args().skip(2));

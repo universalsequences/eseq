@@ -1180,6 +1180,10 @@ pub struct PatternGeometryPatch {
     pub target: TrackPatternId,
     pub num_steps_before: usize,
     pub num_steps_after: usize,
+    /// The loop start around the edit (clip-edit-target spec §5.2): the
+    /// loop window is `[loop_start, num_steps)`.
+    pub loop_before: (usize, usize),
+    pub loop_after: (usize, usize),
     pub cells: StepCellsPatch,
 }
 
@@ -2029,7 +2033,7 @@ fn slot_plocks_heap_bytes(plocks: &StepSlotPlocks) -> usize {
 fn track_params_heap_bytes(snapshot: &TrackParamsSnapshot) -> usize {
     let TrackParamsSnapshot {
         gate: _, attack_ms: _, release_ms: _, swing: _, swing_resolution: _, num_steps: _,
-        volume: _, pan: _, mute: _, send: _, output: _, sends, polyphonic: _,
+        loop_start: _, loop_end: _, volume: _, pan: _, mute: _, send: _, output: _, sends, polyphonic: _,
         max_polyphony: _, mono_trigger: _, voice_priority: _, timebase: _, accumulator_idx: _, script_accumulator_name,
         midi_fx_chain, midi_fx_position: _, accum_limit: _, accum_mode: _, fts_scale: _, tuning,
         mute_group: _, global_transpose: _, mod_roles: _,

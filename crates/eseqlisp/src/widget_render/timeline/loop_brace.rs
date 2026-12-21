@@ -14,6 +14,10 @@ pub(super) struct LoopBrace {
     pub start: f64,
     pub end: f64,
     pub on: bool,
+    /// `:loop-brace-style :bar`: drawn as the waveform's `:marker-style :bar`
+    /// (the audio clip editor's loop bar) in `:loop-color`, with a line down
+    /// through the body at each end.
+    pub bar: bool,
 }
 
 /// Which part of the brace a press grabbed.
@@ -57,6 +61,10 @@ pub(super) fn parse(props: &HashMap<String, Value>) -> Option<LoopBrace> {
         start,
         end,
         on: get_num(props, "loop-on", 0.0) > 0.5,
+        bar: matches!(
+            props.get("loop-brace-style"),
+            Some(Value::Keyword(style) | Value::String(style)) if style.trim_start_matches(':') == "bar"
+        ),
     })
 }
 
@@ -166,6 +174,10 @@ pub(super) fn push_loop_brace(
     (y, height): (f32, f32),
     viewport: super::super::WidgetViewport,
 ) {
+    if brace.bar {
+        push_loop_bar(primitives, view, brace, (y, height), viewport);
+        return;
+    }
     let Some((x, width)) = view.loop_brace_span(brace) else {
         return;
     };
@@ -229,6 +241,47 @@ pub(super) fn push_loop_brace(
     }
 }
 
+/// `:loop-brace-style :bar`: the waveform's `:marker-style :bar` (see
+/// `waveform::push_marker_bar`) — a faint strip across the row, the bar
+/// inset in it, a darker triangle at each end pointing in, and a line from
+/// each end down through the body.
+fn push_loop_bar(
+    primitives: &mut Vec<GpuPrimitive>,
+    view: &TimelineView,
+    brace: LoopBrace,
+    (y, height): (f32, f32),
+    viewport: super::super::WidgetViewport,
+) {
+    let color = view.loop_color;
+    let content = view.content_rect();
+    let quad = |primitives: &mut Vec<GpuPrimitive>, x: f32, y: f32, w: f32, h: f32, color| {
+        primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive { x, y, width: w, height: h, color }));
+    };
+    quad(primitives, content.col, y, content.width, height, crate::backend::Color { a: color.a * 0.12, ..color });
+    let Some((x, width)) = view.loop_brace_span(brace) else {
+        return;
+    };
+    let inset = height * 0.18;
+    let (top, bottom) = (y + inset, y + height - inset);
+    quad(primitives, x, top, width, bottom - top, color);
+    let (x0, x1) = (view.x_for_time(brace.start), view.x_for_time(brace.end));
+    let visible = |edge: f32| edge >= content.col - 0.01 && edge <= content.col + content.width + 0.01;
+    let handle = HANDLE_WIDTH.min(((x1 - x0) / 2.0).max(0.2));
+    let darker = crate::backend::Color { r: color.r * 0.35, g: color.g * 0.35, b: color.b * 0.35, ..color };
+    let px_w = 1.0 / viewport.cell_w.max(1.0);
+    let body_bottom = view.rect.row + view.rect.height;
+    for (edge, tip) in [(x0, x0 + handle), (x1, x1 - handle)] {
+        if !visible(edge) {
+            continue;
+        }
+        primitives.push(GpuPrimitive::Triangle(GpuTrianglePrimitive {
+            points: [[edge, top], [edge, bottom], [tip, (top + bottom) / 2.0]],
+            color: darker,
+        }));
+        quad(primitives, edge - px_w / 2.0, y, px_w, (body_bottom - y).max(0.0), color);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,7 +308,7 @@ mod tests {
 
     #[test]
     fn the_brace_parses_off_by_default_and_needs_a_span() {
-        assert_eq!(view(vec![]).loop_brace, Some(LoopBrace { start: 8.0, end: 24.0, on: false }));
+        assert_eq!(view(vec![]).loop_brace, Some(LoopBrace { start: 8.0, end: 24.0, on: false, bar: false }));
         assert!(view(vec![("loop-on", Value::Number(1.0))]).loop_brace.unwrap().on);
         assert_eq!(view(vec![("loop-end", Value::Number(8.0))]).loop_brace, None);
     }

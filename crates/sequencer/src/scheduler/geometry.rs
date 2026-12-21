@@ -56,7 +56,17 @@ pub(super) fn track_step_boundaries(track: &crate::sequencer::SequencerTrackSnap
     let ns = track.params.num_steps;
     let mut boundaries = vec![0.0_f32; ns + 1];
     let mut accum = 0.0_f64;
+    // Steps outside the loop take no time (clip-edit-target §5.2).
+    let (loop_start, loop_end) = track.params.loop_window();
+    let loop_len = track.params.loop_len();
     for step in 0..ns {
+        if step < loop_start {
+            continue;
+        }
+        if step >= loop_end {
+            boundaries[step] = accum as f32;
+            continue;
+        }
         let tb = track.steps[step]
             .timebase_override
             .unwrap_or(track.params.timebase);
@@ -65,7 +75,7 @@ pub(super) fn track_step_boundaries(track: &crate::sequencer::SequencerTrackSnap
             accum = ceil_to_grid(accum, sync_b);
         }
         boundaries[step] = accum as f32;
-        accum += tb.step_beats(ns);
+        accum += tb.step_beats(loop_len);
     }
     boundaries[ns] = accum as f32;
     boundaries
@@ -79,7 +89,7 @@ pub(super) fn delayed_step_start_beats(
     let step_beats = track.steps[step]
         .timebase_override
         .unwrap_or(track.params.timebase)
-        .step_beats(track.params.num_steps) as f32;
+        .step_beats(track.params.loop_len()) as f32;
     let delay = track.steps[step].params[StepParam::Delay.index()]
         .clamp(StepParam::Delay.min(), StepParam::Delay.max());
     boundaries[step] + delay * step_beats.max(0.0)

@@ -6,6 +6,7 @@
     {
       "id": "pelog-saron",
       "name": "Pelog Saron",
+      "tags": ["role:mallet", "character:acoustic", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "mallet.hardness": 0.5,
@@ -32,6 +33,7 @@
     {
       "id": "open-bronze",
       "name": "Open Bronze",
+      "tags": ["role:mallet", "character:acoustic", "character:airy"],
       "base_note_offset": 0,
       "params": {
         "mallet.hardness": 0.5,
@@ -58,6 +60,7 @@
     {
       "id": "soft-mallet",
       "name": "Soft Mallet",
+      "tags": ["role:mallet", "character:soft", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "mallet.hardness": 0.25,
@@ -84,6 +87,7 @@
     {
       "id": "muted-bronze",
       "name": "Muted Bronze",
+      "tags": ["role:mallet", "character:punchy", "character:static"],
       "base_note_offset": 0,
       "params": {
         "mallet.hardness": 0.65,
@@ -110,6 +114,7 @@
     {
       "id": "harmonic-metal",
       "name": "Harmonic Metal",
+      "tags": ["role:mallet", "character:metallic", "character:bright"],
       "base_note_offset": 0,
       "params": {
         "mallet.hardness": 0.5,
@@ -136,6 +141,7 @@
     {
       "id": "low-bars",
       "name": "Low Bars",
+      "tags": ["role:mallet", "character:dark", "character:warm"],
       "base_note_offset": -24,
       "params": {
         "mallet.hardness": 0.5,

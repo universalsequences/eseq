@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Neural modal synthesizer with corpus-trained resonator models and KV-cache exciters; hybrids cross natural sources (bells, cello, water, fire) with modal bodies. Strong for evolving resonant textures, bells, bowed and glitchy percussive sounds. Key knobs: source/corpus morph, exciter, damping.",
+  "tags": ["synthesis:neural", "synthesis:modal", "pitched"]
+}

@@ -272,6 +272,7 @@
             swing: 0.1 * id as f32,
             swing_resolution: SwingResolution::Quarter,
             num_steps: 8 + id,
+            loop_start: 0, loop_end: 0,
             volume: 0.2 * id as f32,
             pan: -1.0 + id as f32,
             mute: id % 2 == 0,

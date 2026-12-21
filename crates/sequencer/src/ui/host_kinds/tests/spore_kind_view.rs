@@ -165,7 +165,7 @@ fn dragging_the_orb_drives_only_its_quadrant_and_release_springs_back_to_zero() 
 #[test]
 fn a_spore_added_after_new_project_gets_its_macros_and_its_view() {
     let mut h = distro();
-    let (first, _) = create_spore(&mut h);
+    let (_first, _) = create_spore(&mut h);
     h.command("new-project", Value::Nil);
     // What the app's reactive tick does when the instance list is replaced
     // (crates/sequencer/src/ui/reactive_tick.rs): fresh records and views.
@@ -175,9 +175,9 @@ fn a_spore_added_after_new_project_gets_its_macros_and_its_view() {
     render(&mut h);
     render(&mut h);
     assert!(
-        h.app.macro_engine.macros().iter().all(|m| m.owner_instance_id != Some(first)
-            || !crate::host_commands::instances::instance_ids(&h.app).contains(&first)),
-        "the old spore's macros outlive the project"
+        h.app.macro_engine.macros().is_empty(),
+        "new-project must clear the old project's macros, left {:?}",
+        h.app.macro_engine.macros().iter().map(|m| &m.name).collect::<Vec<_>>()
     );
 
     let before = crate::host_commands::instances::instance_ids(&h.app);

@@ -203,11 +203,11 @@
 
 (def ht (clip halftime 0 1))
 (def gd (clip granular 0 0.7))
-(def rv (gt reverse 0.5))
 (def rvw (clip reverse_wet 0 1))
 (def fl (clip flanger 0 1))
 (def ht_on (gt ht 0))
 (def gd_on (gt gd 0))
+(def rv (or (gt reverse 0.5) (and (not ht_on) (not gd_on) (gt rvw 0))))
 (def gd_only (and gd_on (not ht_on)))
 
 (def bpm (max host_bpm 1))

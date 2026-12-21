@@ -309,22 +309,40 @@ fn sample_search_local_library_latency() {
             // Preserve the previous browser's exact-request cache. The only
             // difference being measured is executing a matured query inline.
             let cached: RefCell<Option<(String, Value)>> = RefCell::new(None);
-            editor.runtime_mut().register_native("seq-sample-browser", move |args, _ctx| {
-                let query = match args.first() { Some(Value::String(s)) => s.as_str(), _ => "" };
-                if let Some((key, value)) = &*cached.borrow() {
-                    if key == query { return Ok(value.deep_clone()); }
+            let requested: RefCell<String> = RefCell::new(String::new());
+            editor.runtime_mut().register_reactive("SAMPLE_BROWSER", vec![("generation", Value::Number(0.0))], false);
+            editor.runtime_mut().register_native("seq-sample-browser", move |args, ctx| {
+                if matches!(args.first(), Some(Value::Keyword(k)) if k == "request") {
+                    let query = match args.get(1) { Some(Value::String(s)) => s.as_str(), _ => "" };
+                    *requested.borrow_mut() = query.to_string();
+                    let next = build_sample_browser_value_from_db(&db, query, &[]).map_err(|e| e.to_string())?;
+                    *cached.borrow_mut() = Some((query.to_string(), next));
+                    return Ok(Value::Nil);
                 }
-                let value = build_sample_browser_value_from_db(&db, query, &[]).map_err(|e| e.to_string())?;
-                *cached.borrow_mut() = Some((query.to_string(), value.deep_clone()));
+                ctx.track_reactive_read("SAMPLE_BROWSER", "generation");
+                let query = if args.is_empty() {
+                    requested.borrow().clone()
+                } else {
+                    match args.first() { Some(Value::String(s)) => s.clone(), _ => String::new() }
+                };
+                if let Some((key, value)) = &*cached.borrow() {
+                    if key == &query { return Ok(value.deep_clone()); }
+                }
+                let value = build_sample_browser_value_from_db(&db, &query, &[]).map_err(|e| e.to_string())?;
+                *cached.borrow_mut() = Some((query, value.deep_clone()));
                 Ok(value)
             });
             None
         } else { Some(install_browser(&mut editor, db)) };
         focus_search(&mut editor);
         if let Some(browser) = &browser { settle_browser(&mut editor, browser); }
-        for ch in "kick".chars() {
+        for (i, ch) in "kick".chars().enumerate() {
             let start = Instant::now();
             editor.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            if synchronous {
+                editor.runtime_mut().set_reactive("SAMPLE_BROWSER", "generation", Value::Number((i + 1) as f64));
+                editor.runtime_mut().run_reactive_cycle();
+            }
             let input = start.elapsed();
             let publish = browser.as_ref().map(|b| settle_browser(&mut editor, b)).unwrap_or_default();
             let start = Instant::now();

@@ -6,6 +6,7 @@
     {
       "id": "reference-grand",
       "name": "Salamander Grand",
+      "tags": ["character:acoustic", "character:clean"],
       "base_note_offset": 0,
       "params": {
         "hammer.hardness": 0.5,
@@ -50,6 +51,7 @@
     {
       "id": "soft-felt",
       "name": "Soft Felt",
+      "tags": ["character:soft", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "hammer.hardness": 0.2,
@@ -94,6 +96,7 @@
     {
       "id": "bright-studio",
       "name": "Bright Studio",
+      "tags": ["character:bright", "character:clean"],
       "base_note_offset": 0,
       "params": {
         "hammer.hardness": 0.7,
@@ -138,6 +141,7 @@
     {
       "id": "compact-wood",
       "name": "Compact Wood",
+      "tags": ["character:wooden", "character:acoustic"],
       "base_note_offset": 0,
       "params": {
         "hammer.hardness": 0.6,
@@ -182,6 +186,7 @@
     {
       "id": "loose-strings",
       "name": "Loose Strings",
+      "tags": ["character:lofi", "character:acoustic"],
       "base_note_offset": 0,
       "params": {
         "hammer.hardness": 0.6,
@@ -226,6 +231,7 @@
     {
       "id": "dusk-tremolo",
       "name": "Dusk Tremolo",
+      "tags": ["character:dark", "character:evolving"],
       "base_note_offset": 0,
       "params": {
         "hammer.hardness": 0.3,
@@ -270,6 +276,7 @@
     {
       "id": "prepared-wire",
       "name": "Prepared Wire",
+      "tags": ["character:metallic", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "hammer.hardness": 0.7,
@@ -314,6 +321,7 @@
     {
       "id": "reverse-dust",
       "name": "Reverse Dust",
+      "tags": ["character:lofi", "character:evolving"],
       "base_note_offset": 0,
       "params": {
         "hammer.hardness": 0.4,
@@ -358,6 +366,7 @@
     {
       "id": "blooming-felt",
       "name": "Blooming Felt",
+      "tags": ["character:soft", "character:evolving"],
       "base_note_offset": 0,
       "params": {
         "hammer.hardness": 0.2,
@@ -402,6 +411,7 @@
     {
       "id": "reverse-shadow",
       "name": "Reverse Shadow",
+      "tags": ["character:dark", "character:evolving"],
       "base_note_offset": 0,
       "params": {
         "hammer.hardness": 0.3,

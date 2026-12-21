@@ -1465,6 +1465,15 @@ impl ProjectScenes {
             .or_else(|| self.composed_scene_cell(self.current_scene, track))
     }
 
+    /// The pool pattern the live mirror's device half belongs to: the
+    /// effective pattern, else (no clip plays on the lane: none in the
+    /// current scene, or every clip deleted) the track-sound carrier, which
+    /// then owns the live devices (track-sound spec §2.3, §2.10).
+    pub fn live_device_pattern_id(&self, track: usize) -> Option<PatternId> {
+        self.effective_pattern_id(track)
+            .or_else(|| self.track_sound_pattern(track))
+    }
+
     /// Composed working form of the track's effective pattern. Owned: the
     /// split storage (§17.2) has no contiguous `TrackPatternData` to lend.
     pub fn effective_track_pattern(&self, track: usize) -> Option<TrackPatternData> {

@@ -6,6 +6,7 @@
     {
       "id": "Lush Pad",
       "name": "Lush Pad",
+      "tags": ["role:pad", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "unil": 100.0,
@@ -79,6 +80,7 @@
     {
       "id": "Big Bass",
       "name": "Big Bass",
+      "tags": ["role:bass", "character:dark"],
       "base_note_offset": -12.0,
       "params": {
         "unil": 90.0,
@@ -152,6 +154,7 @@
     {
       "id": "Filter Lead",
       "name": "Filter Lead",
+      "tags": ["role:lead", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "unil": 100.0,
@@ -225,6 +228,7 @@
     {
       "id": "ACID",
       "name": "ACID",
+      "tags": ["role:bass", "role:lead", "character:gritty"],
       "base_note_offset": -24.0,
       "params": {
         "unil": 0.0,
@@ -298,6 +302,7 @@
     {
       "id": "REESE",
       "name": "REESE",
+      "tags": ["role:bass", "character:dark", "character:gritty"],
       "base_note_offset": -24.0,
       "params": {
         "unil": 127.0,
@@ -371,6 +376,7 @@
     {
       "id": "MOOG",
       "name": "MOOG",
+      "tags": ["role:bass", "character:warm"],
       "base_note_offset": -24.0,
       "params": {
         "unil": 0.0,
@@ -444,6 +450,7 @@
     {
       "id": "SUPERLD",
       "name": "SUPERLD",
+      "tags": ["role:lead", "character:bright"],
       "base_note_offset": 12.0,
       "params": {
         "unil": 90.0,
@@ -517,6 +524,7 @@
     {
       "id": "BRASS",
       "name": "BRASS",
+      "tags": ["role:brass", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "unil": 70.0,
@@ -590,6 +598,7 @@
     {
       "id": "STRINGS",
       "name": "STRINGS",
+      "tags": ["role:strings", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "unil": 100.0,
@@ -663,6 +672,7 @@
     {
       "id": "RISER",
       "name": "RISER",
+      "tags": ["role:fx", "character:evolving"],
       "base_note_offset": -12.0,
       "params": {
         "unil": 90.0,

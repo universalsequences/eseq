@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Wavetable oscillator plus a 32-grain wavetable scatterer with reverb (Mutable Instruments Beads port). Good for textures, clouds and evolving pads from held notes; key knobs are bank, size/density and dry/wet.",
+  "tags": ["synthesis:wavetable", "synthesis:granular", "pitched"]
+}

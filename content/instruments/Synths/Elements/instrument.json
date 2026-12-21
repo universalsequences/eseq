@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Port of Mutable Instruments Elements modal voice: bow/blow/strike exciters into a 52-mode resonator or string models plus reverb. Excels at bells, mallets, bowed and blown resonances and drones. Key knobs: geometry, damping, strike/bow/blow levels.",
+  "tags": ["synthesis:modal", "synthesis:waveguide", "pitched"]
+}

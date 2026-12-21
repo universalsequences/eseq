@@ -3209,12 +3209,12 @@ fn source_print_width(arg: Option<&Value>) -> usize {
 
 /// Register built-in functions available in all contexts.
 pub fn register_core_natives(vm: &mut VM) {
-    // (dict :key val :key val ...) → Map
+    // (dict :key val :key val ...) → Map (accepts both keyword and string keys, matching `get`)
     vm.register_native("dict", |args| {
         let mut map = HashMap::new();
         let mut i = 0;
         while i + 1 < args.len() {
-            if let Value::Keyword(k) = &args[i] {
+            if let Value::Keyword(k) | Value::String(k) = &args[i] {
                 map.insert(k.clone(), Rc::new(RefCell::new(args[i + 1].clone())));
             }
             i += 2;
@@ -4687,7 +4687,7 @@ fn core_merge(args: &[&Value]) -> Value {
     };
     let mut i = 1;
     while i + 1 < args.len() {
-        if let Value::Keyword(k) = args[i] {
+        if let Value::Keyword(k) | Value::String(k) = args[i] {
             map.insert(k.clone(), Rc::new(RefCell::new(args[i + 1].clone())));
         }
         i += 2;

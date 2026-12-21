@@ -12,8 +12,10 @@ use crate::host::{BufferId, HostCommand};
 use crate::hot_reload::{ReloadReport, SourceOverlay};
 use crate::layout::{
     LayoutEngine, LayoutNode, TextMeasurer, layout_contains_widget_id,
-    relayout_subtree_paths_result, reuse_layout_failure_reason, reuse_layout_node,
-    reuse_layout_node_for_subtree_paths_in_place, same_layout_geometry, subtree_root_paths,
+    relayout_fixed_rect_subtree_paths_in_place, relayout_subtree_paths_result,
+    reuse_layout_failure_reason, reuse_layout_node,
+    reuse_layout_node_for_subtree_paths_in_place, same_normal_flow_layout_geometry,
+    subtree_root_paths,
 };
 use crate::reactive::ReactiveRegistry;
 use crate::vm::{
@@ -1336,14 +1338,25 @@ pub struct PalettePrompt {
     /// Shown in the empty field (the current name, for a rename).
     pub placeholder: String,
     pub on_submit: Value,
-    /// Rows under the field: a label and a zero-argument callable.
-    pub actions: Vec<(String, Value)>,
+    /// Rows under the field: each has a label, zero-argument callable, and
+    /// optional row metadata (`detail`, `icon`, `checked`).
+    pub actions: Vec<PaletteAction>,
     /// Rows above the actions, one of which goes with the text.
     pub choices: Vec<PaletteChoice>,
     /// A first row with this label that submits the field (`Save  ⏎`): the
     /// prompt's button. Enter on it calls `on_submit` with the text, empty
     /// or not.
     pub submit_label: Option<String>,
+}
+
+/// A `palette-prompt` action row.
+#[derive(Clone, Debug)]
+pub struct PaletteAction {
+    pub label: String,
+    pub on_select: Value,
+    pub detail: Option<String>,
+    pub icon: Option<String>,
+    pub checked: bool,
 }
 
 /// A `palette-prompt` choice row.
@@ -5613,6 +5626,40 @@ impl Runtime {
         relayout_subtree_paths_result(existing, tree, child_paths, dirty_widget_ids, &engine)
     }
 
+    pub(crate) fn relayout_fixed_rect_subtree_paths_in_place_for_tree_with_viewport(
+        &self,
+        existing: &mut Arc<LayoutNode>,
+        tree: &Value,
+        child_paths: &[&[usize]],
+        viewport: Option<(f32, f32)>,
+        frame_viewport: Option<crate::layout::Rect>,
+        content_scroll: (f32, f32),
+        dirty_widget_ids: &mut Vec<u64>,
+    ) -> Result<bool, String> {
+        let (cols, rows) = viewport.unwrap_or((self.layout_cols, self.layout_rows));
+        let mut engine = if let Some(measurer) = self.text_measurer.as_deref() {
+            LayoutEngine::with_text_measurer_exact(
+                cols,
+                rows,
+                self.layout_aspect,
+                measurer,
+                self.layout_cell_w,
+                self.layout_cell_h,
+            )
+        } else {
+            LayoutEngine::new_exact(cols, rows, self.layout_aspect)
+        };
+        engine.frame_viewport = frame_viewport;
+        engine.content_scroll = content_scroll;
+        relayout_fixed_rect_subtree_paths_in_place(
+            existing,
+            tree,
+            child_paths,
+            dirty_widget_ids,
+            &engine,
+        )
+    }
+
     /// Lay `tree` out from scratch with this runtime's text measurer and cell
     /// metrics, touching no runtime state. Perf probes use it to time the
     /// cold full-layout pass in isolation from reuse and reconciliation.
@@ -5927,21 +5974,41 @@ impl Runtime {
                 Ok(()) => (false, false),
                 Err(reuse_reason) => {
                     dirty_widget_ids.clear();
-                    let updated = self.relayout_subtree_paths_for_tree_with_viewport(
-                        previous_layout.as_ref(),
+                    match self.relayout_fixed_rect_subtree_paths_in_place_for_tree_with_viewport(
+                        &mut layout,
                         tree,
                         &child_paths,
                         None,
                         self.layout_frame_viewport,
                         self.layout_content_scroll,
                         &mut dirty_widget_ids,
-                    )
-                    .map_err(|relayout_reason| {
-                        format!("batched-reuse:{reuse_reason}; partial-relayout:{relayout_reason}")
-                    })?;
-                    let geom_changed = !same_layout_geometry(previous_layout.as_ref(), &updated);
-                    layout = Arc::new(updated);
-                    (true, geom_changed)
+                    ) {
+                        Ok(geom_changed) => (true, geom_changed),
+                        Err(_) => {
+                            dirty_widget_ids.clear();
+                            let updated = self
+                                .relayout_subtree_paths_for_tree_with_viewport(
+                                    previous_layout.as_ref(),
+                                    tree,
+                                    &child_paths,
+                                    None,
+                                    self.layout_frame_viewport,
+                                    self.layout_content_scroll,
+                                    &mut dirty_widget_ids,
+                                )
+                                .map_err(|relayout_reason| {
+                                    format!(
+                                        "batched-reuse:{reuse_reason}; partial-relayout:{relayout_reason}"
+                                    )
+                                })?;
+                            let geom_changed = !same_normal_flow_layout_geometry(
+                                previous_layout.as_ref(),
+                                &updated,
+                            );
+                            layout = Arc::new(updated);
+                            (true, geom_changed)
+                        }
+                    }
                 }
             };
         for child_path in &child_paths {
@@ -6353,7 +6420,7 @@ impl Runtime {
         if let Some(existing) = previous_layout.as_ref()
             && let Some(updated) = reuse_layout_node(existing.as_ref(), tree, &mut dirty_widget_ids)
         {
-            let geometry_changed = !same_layout_geometry(existing.as_ref(), &updated);
+            let geometry_changed = !same_normal_flow_layout_geometry(existing.as_ref(), &updated);
             #[cfg(test)]
             self.rendered_layouts
                 .push(crate::layout::format_layout_tree_lines(&updated, 0));
@@ -6392,7 +6459,7 @@ impl Runtime {
         if let Some(layout) = engine.layout_with_id_offset(tree, self.widget_id_offset) {
             let geometry_changed = previous_layout
                 .as_ref()
-                .is_none_or(|existing| !same_layout_geometry(existing.as_ref(), &layout));
+                .is_none_or(|existing| !same_normal_flow_layout_geometry(existing.as_ref(), &layout));
             #[cfg(test)]
             self.rendered_layouts
                 .push(crate::layout::format_layout_tree_lines(&layout, 0));

@@ -6,6 +6,7 @@
     {
       "id": "init",
       "name": "init",
+      "tags": ["role:mallet"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -33,6 +34,7 @@
     {
       "id": "marimba",
       "name": "Marimba",
+      "tags": ["role:mallet", "character:wooden", "character:acoustic"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -60,6 +62,7 @@
     {
       "id": "glass-bell",
       "name": "Glass Bell",
+      "tags": ["role:mallet", "character:glassy", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -87,6 +90,7 @@
     {
       "id": "gamelan",
       "name": "Gamelan",
+      "tags": ["role:mallet", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -114,6 +118,7 @@
     {
       "id": "gong",
       "name": "Gong",
+      "tags": ["role:cymbal", "character:metallic", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -141,6 +146,7 @@
     {
       "id": "wood-block",
       "name": "Wood Block",
+      "tags": ["role:perc", "character:wooden", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -168,6 +174,7 @@
     {
       "id": "tine",
       "name": "Tine",
+      "tags": ["role:keys", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -195,6 +202,7 @@
     {
       "id": "sampled-hit",
       "name": "Sampled Hit",
+      "tags": ["role:perc", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -222,6 +230,7 @@
     {
       "id": "bowed-string",
       "name": "Bowed String",
+      "tags": ["role:strings", "character:acoustic"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -249,6 +258,7 @@
     {
       "id": "bowed-glass",
       "name": "Bowed Glass",
+      "tags": ["role:strings", "character:glassy"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -276,6 +286,7 @@
     {
       "id": "bowed-plate",
       "name": "Bowed Plate",
+      "tags": ["role:strings", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -303,6 +314,7 @@
     {
       "id": "breath-tube",
       "name": "Breath Tube",
+      "tags": ["role:wind", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.9,
@@ -330,6 +342,7 @@
     {
       "id": "breathy-pad",
       "name": "Breathy Pad",
+      "tags": ["role:pad", "character:airy", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.6,
@@ -357,6 +370,7 @@
     {
       "id": "chimes",
       "name": "Wind Chimes",
+      "tags": ["role:mallet", "character:bright", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -384,6 +398,7 @@
     {
       "id": "plucked-string",
       "name": "Plucked String",
+      "tags": ["role:pluck", "character:acoustic"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -411,6 +426,7 @@
     {
       "id": "sitar",
       "name": "Sitar",
+      "tags": ["role:pluck", "character:metallic", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -438,6 +454,7 @@
     {
       "id": "bowed-cello",
       "name": "Bowed Cello",
+      "tags": ["role:strings", "character:warm", "character:acoustic"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -465,6 +482,7 @@
     {
       "id": "harp-chord",
       "name": "Harp Chord",
+      "tags": ["role:chord", "role:pluck", "character:acoustic"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -492,6 +510,7 @@
     {
       "id": "string-drone",
       "name": "String Drone",
+      "tags": ["role:drone", "character:dark"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,
@@ -519,6 +538,7 @@
     {
       "id": "sus-pad",
       "name": "Sus Pad",
+      "tags": ["role:pad", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.65,
@@ -546,6 +566,7 @@
     {
       "id": "ominous-drone",
       "name": "Ominous Drone",
+      "tags": ["role:drone", "character:dark"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.8,
@@ -573,6 +594,7 @@
     {
       "id": "ominous-bass",
       "name": "Ominous Bass",
+      "tags": ["role:bass", "character:dark"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.9,
@@ -600,6 +622,7 @@
     {
       "id": "ominous-bell",
       "name": "Ominous FM Bell",
+      "tags": ["role:mallet", "character:metallic", "character:dark"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.7,
@@ -627,6 +650,7 @@
     {
       "id": "cathedral",
       "name": "Cathedral",
+      "tags": ["role:pad", "role:texture", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "blow": 0.0,

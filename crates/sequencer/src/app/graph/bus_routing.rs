@@ -576,6 +576,32 @@ impl GraphController<'_> {
                 }
             }
         }
+        // Keep a persistent send graph edge for any destination mapped by a
+        // project macro on this track so real-time macro sweeps push live gains
+        // without rewiring the graph mid-performance.
+        for macro_def in self.app.macro_engine.macros() {
+            for mapping in &macro_def.mappings {
+                if mapping.scope == crate::macro_engine::ParamScope::Track(track_idx) {
+                    if let crate::process::ParamTarget::BusSend { bus } = mapping.target {
+                        let destination = crate::sequencer::BusId(bus);
+                        if !requested_sends.iter().any(|send| send.destination == destination) {
+                            requested_sends.push(crate::sequencer::TrackSendSnapshot {
+                                destination,
+                                amount: 0.0,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for send in &mut requested_sends {
+            let key = crate::macro_engine::MacroParamKey::for_bus_send(track_idx, send.destination);
+            send.amount = self
+                .app
+                .macro_engine
+                .effective_value(&key, send.amount)
+                .clamp(0.0, 1.0);
+        }
         let bus_nodes = self.app.graph.bus_node_ids.clone();
         let lg = self.app.graph.lg.0;
 

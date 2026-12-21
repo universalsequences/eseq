@@ -1,1 +1,9 @@
-{"version": 1, "run_mode": "instrument", "voice_controls": {"mode": "voice_mode"}}
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Identified ride cymbal: one shared modal plate with twelve measured strokes across keys. Realistic ride patterns, bell and grabs; key knobs are cymbal.decay, stick.hardness and cymbal.wash.",
+  "tags": ["synthesis:modal", "unpitched", "role:cymbal"],
+  "voice_controls": {
+    "mode": "voice_mode"
+  }
+}

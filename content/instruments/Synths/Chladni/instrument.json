@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Neural-physical instrument: latent material decoder feeding strike/bow/blow/swarm exciters into a 48-mode nonlinear modal bank and waveguide chamber. Versatile for keys, mallets, bowed glass and chaotic metal; key knobs: latent z axes, exciter regime, geometry warp.",
+  "tags": ["synthesis:modal", "synthesis:waveguide", "synthesis:neural", "pitched"]
+}

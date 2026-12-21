@@ -4197,6 +4197,7 @@ impl App {
             let preset = crate::lisp_host::InstrumentPreset {
                 id: draft.name.clone(),
                 name: draft.name.clone(),
+                tags: Vec::new(),
                 base_note_offset: draft
                     .base_note_offset
                     .unwrap_or_else(|| self.instrument_base_note_offset(track)),

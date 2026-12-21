@@ -294,6 +294,8 @@ pub(crate) mod f {
     pub(crate) const TRACK_IN_SELECTION: FieldKey = (TRACK, "in-selection");
     pub(crate) const TRACK_PRESET: FieldKey = (TRACK, "preset");
     pub(crate) const TRACK_NUM_STEPS: FieldKey = (TRACK, "num-steps");
+    pub(crate) const TRACK_LOOP_START: FieldKey = (TRACK, "loop-start");
+    pub(crate) const TRACK_LOOP_END: FieldKey = (TRACK, "loop-end");
     pub(crate) const TRACK_STEPS: FieldKey = (TRACK, "steps");
     pub(crate) const TRACK_DEVICES: FieldKey = (TRACK, "devices");
     pub(crate) const TRACK_PAN: FieldKey = (TRACK, "pan");
@@ -372,11 +374,18 @@ pub(crate) mod f {
     pub(crate) const TRACK_AUDIO_SESSION: FieldKey = (TRACK, "audio-session");
     /// The source second an audio track's playing session clip is at, or nil.
     pub(crate) const TRACK_SESSION_POSITION: FieldKey = (TRACK, "session-position");
+    /// Source second of the shown audio session clip while playing, else -1.
+    pub(crate) const TRACK_SHOWN_SESSION_POSITION: FieldKey = (TRACK, "shown-session-position");
     pub(crate) const TRACK_SESSION_PROGRESS: FieldKey = (TRACK, "session-progress");
     pub(crate) const TRACK_SESSION_PHASE: FieldKey = (TRACK, "session-phase");
+    pub(crate) const TRACK_SESSION_BEATS: FieldKey = (TRACK, "session-beats");
+    pub(crate) const TRACK_SESSION_PASSES: FieldKey = (TRACK, "session-passes");
+    pub(crate) const TRACK_SESSION_LOOPING: FieldKey = (TRACK, "session-looping");
     pub(crate) const TRACK_CELLS: FieldKey = (TRACK, "cells");
     /// Whether one of the track's cells plays (the mixer's clip stop).
     pub(crate) const TRACK_CLIP_PLAYING: FieldKey = (TRACK, "clip-playing");
+    /// 1-based pattern/clip id of the active cell (`cell.pid`), or 0 while none plays.
+    pub(crate) const TRACK_ACTIVE_PATTERN: FieldKey = (TRACK, "active-pattern");
     /// The banks with a scene that uses the track (docs/rig-spec.md §9).
     pub(crate) const TRACK_USED_BANKS: FieldKey = (TRACK, "used-banks");
     pub(crate) const TRACK_GOVERNED: FieldKey = (TRACK, "governed");
@@ -560,6 +569,7 @@ pub(crate) mod f {
     pub(crate) const EDITOR_TITLE: FieldKey = (EDITOR, "title");
     pub(crate) const EDITOR_RELEASE: FieldKey = (EDITOR, "release");
     pub(crate) const EDITOR_DIRTY: FieldKey = (EDITOR, "dirty");
+    pub(crate) const EDITOR_SAVE_ACCESS: FieldKey = (EDITOR, "save-access");
     pub(crate) const EDITOR_SELECTED_NODE_IDS: FieldKey = (EDITOR, "selected-node-ids");
     pub(crate) const EDITOR_SELECTED_NODE_TEXTS: FieldKey = (EDITOR, "selected-node-texts");
     pub(crate) const EDITOR_SELECTED_NODE_SHAPES: FieldKey = (EDITOR, "selected-node-shapes");
@@ -760,6 +770,8 @@ pub(crate) mod f {
     pub(crate) const PIANO_ROLL_CLIP: FieldKey = (PIANO_ROLL, "clip");
     pub(crate) const PIANO_ROLL_FOCUS_LABEL: FieldKey = (PIANO_ROLL, "focus-label");
     pub(crate) const PIANO_ROLL_FOCUS_NUM_STEPS: FieldKey = (PIANO_ROLL, "focus-num-steps");
+    pub(crate) const PIANO_ROLL_FOCUS_LOOP_START: FieldKey = (PIANO_ROLL, "focus-loop-start");
+    pub(crate) const PIANO_ROLL_FOCUS_LOOP_END: FieldKey = (PIANO_ROLL, "focus-loop-end");
     pub(crate) const PIANO_ROLL_WINDOW_MARKER: FieldKey = (PIANO_ROLL, "window-marker");
     pub(crate) const PIANO_ROLL_WINDOW_SPAN: FieldKey = (PIANO_ROLL, "window-span");
     pub(crate) const PIANO_ROLL_WINDOW_REPEAT: FieldKey = (PIANO_ROLL, "window-repeat");
@@ -963,6 +975,7 @@ pub(crate) mod f {
     pub(crate) const CELL_BANKS: FieldKey = (CELL, "banks");
     pub(crate) const CELL_SLOT: FieldKey = (CELL, "slot");
     pub(crate) const CELL_NAME: FieldKey = (CELL, "name");
+    pub(crate) const CELL_NOTE_DOTS: FieldKey = (CELL, "note-dots");
 
     pub(crate) const SCENE_SPAN_INDEX: FieldKey = (SCENE_SPAN, "index");
     pub(crate) const SCENE_SPAN_SCENE: FieldKey = (SCENE_SPAN, "scene");
@@ -1118,6 +1131,8 @@ pub(crate) mod f {
     pub(crate) const GROUP_PADS: FieldKey = (GROUP, "pads");
     pub(crate) const GROUP_CLIPS: FieldKey = (GROUP, "clips");
     pub(crate) const GROUP_RACK_CLIP: FieldKey = (GROUP, "rack-clip");
+    /// 1-based position of `rack-clip` in the rack's clip bank, or 0 while silent.
+    pub(crate) const GROUP_RACK_CLIP_NUMBER: FieldKey = (GROUP, "rack-clip-number");
     pub(crate) const GROUP_LEGACY: FieldKey = (GROUP, "legacy");
     pub(crate) const GROUP_GROOVE: FieldKey = (GROUP, "groove");
     pub(crate) const GROUP_ARR_CLIPS: FieldKey = (GROUP, "arr-clips");
@@ -1454,6 +1469,8 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRACK_IN_SELECTION, ":bool", Live),
     (f::TRACK_PRESET, ":string", Model),
     (f::TRACK_NUM_STEPS, ":int", Live),
+    (f::TRACK_LOOP_START, ":int", Live),
+    (f::TRACK_LOOP_END, ":int", Live),
     (f::TRACK_STEPS, "(list-of step)", Live),
     (f::TRACK_DEVICES, "(list-of device)", Model),
     // The device sync (`devices`): MIDI effects, bus effects, drum rack
@@ -1525,10 +1542,15 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRACK_AUDIO_RECORDING, ":any", Model),
     (f::TRACK_AUDIO_SESSION, ":any", Model),
     (f::TRACK_SESSION_POSITION, ":any", Model),
+    (f::TRACK_SHOWN_SESSION_POSITION, ":number", Model),
     (f::TRACK_SESSION_PROGRESS, ":any", Model),
     (f::TRACK_SESSION_PHASE, ":number", Model),
+    (f::TRACK_SESSION_BEATS, ":number", Model),
+    (f::TRACK_SESSION_PASSES, ":number", Model),
+    (f::TRACK_SESSION_LOOPING, ":bool", Model),
     (f::TRACK_CELLS, "(list-of cell)", Model),
     (f::TRACK_CLIP_PLAYING, ":bool", Model),
+    (f::TRACK_ACTIVE_PATTERN, ":int", Model),
     // Bank-scoped display (`bank_usage`), when the scenes moved.
     (f::TRACK_USED_BANKS, "(list-of bank)", Model),
     (f::TRACK_GOVERNED, ":int", Model),
@@ -1616,6 +1638,9 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::CELL_BANKS, "(list-of bank)", Model),
     (f::CELL_SLOT, ":any", Model),
     (f::CELL_NAME, ":string", Model),
+    // A pattern cell's notes, flat [offset value width ...]: with the pool
+    // content (`sync_cell_notes`). Audio cells leave it empty.
+    (f::CELL_NOTE_DOTS, "(list-of :number)", Model),
     (f::SCENE_SPAN_INDEX, ":int", Model),
     (f::SCENE_SPAN_SCENE, "scene", Model),
     (f::SCENE_SPAN_START, ":number", Model),
@@ -2022,6 +2047,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::GROUP_PADS, "(list-of pad)", Model),
     (f::GROUP_CLIPS, "(list-of rack-clip)", Model),
     (f::GROUP_RACK_CLIP, "rack-clip", Model),
+    (f::GROUP_RACK_CLIP_NUMBER, ":int", Model),
     (f::GROUP_LEGACY, ":bool", Model),
     (f::GROUP_GROOVE, "groove", Model),
     (f::GROUP_ARR_CLIPS, "(list-of :any)", Model),
@@ -2277,6 +2303,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::EDITOR_TITLE, ":string", Model),
     (f::EDITOR_RELEASE, ":int", Model),
     (f::EDITOR_DIRTY, ":bool", Model),
+    (f::EDITOR_SAVE_ACCESS, ":string", Model),
     (f::EDITOR_SELECTED_NODE_IDS, "(list-of :string)", Model),
     (f::EDITOR_SELECTED_NODE_TEXTS, "(list-of :string)", Model),
     (f::EDITOR_SELECTED_NODE_SHAPES, "(list-of :string)", Model),
@@ -2455,6 +2482,8 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::PIANO_ROLL_CLIP, "clip", Model),
     (f::PIANO_ROLL_FOCUS_LABEL, ":string", Model),
     (f::PIANO_ROLL_FOCUS_NUM_STEPS, ":int", Model),
+    (f::PIANO_ROLL_FOCUS_LOOP_START, ":int", Model),
+    (f::PIANO_ROLL_FOCUS_LOOP_END, ":int", Model),
     (f::PIANO_ROLL_WINDOW_MARKER, ":number", Model),
     (f::PIANO_ROLL_WINDOW_SPAN, "(list-of :number)", Model),
     (f::PIANO_ROLL_WINDOW_REPEAT, ":number", Model),
@@ -3266,6 +3295,7 @@ impl HostKinds {
         sync_phase("sync-macro-model", || self.sync_macro_model(&mut pusher, app));
         sync_phase("sync-lane-model", || self.sync_lane_model(&mut pusher));
         sync_phase("sync-cell-model", || self.sync_cell_model(&mut pusher, app));
+        sync_phase("sync-cell-notes", || self.sync_cell_notes(&mut pusher, app));
         sync_phase("sync-rack-clips", || self.sync_rack_clips(&mut pusher, app));
         sync_phase("sync-kit-parking", || self.sync_kit_parking(&mut pusher, app));
         sync_phase("sync-bank-usage", || self.sync_bank_usage(&mut pusher, app));

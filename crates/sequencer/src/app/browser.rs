@@ -130,6 +130,7 @@ impl App {
         let preset = lisp_host::InstrumentPreset {
             id: preset_name.to_string(),
             name: preset_name.to_string(),
+            tags: Vec::new(),
             base_note_offset: f32::from_bits(
                 self.state.pattern.instrument_base_note_offsets[track]
                     .load(std::sync::atomic::Ordering::Relaxed),
@@ -177,6 +178,7 @@ impl App {
         let preset = lisp_host::InstrumentPreset {
             id: preset_name.to_string(),
             name: preset_name.to_string(),
+            tags: Vec::new(),
             base_note_offset: slot.instrument_base_note_offset,
             params,
             key_locks: crate::effects::capture_key_locks_by_param_name(&key_lock_state, &desc),
@@ -222,6 +224,11 @@ impl App {
             }
         };
         if let Some(existing_idx) = presets.iter().position(|p| p.name == preset_name) {
+            // Re-saving a preset's sound keeps the tags it was given.
+            let mut preset = preset;
+            if preset.tags.is_empty() {
+                preset.tags = std::mem::take(&mut presets[existing_idx].tags);
+            }
             presets[existing_idx] = preset;
         } else {
             presets.push(preset);

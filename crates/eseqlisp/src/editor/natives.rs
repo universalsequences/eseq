@@ -1783,7 +1783,7 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
     runtime.register_native_with_docs(
         "palette-prompt",
         "(palette-prompt title &key placeholder on-submit actions choices submit-label)",
-        "Open the command palette as a text prompt titled `title` (the badge in the field). Enter with text calls `on-submit` with it; Enter on an empty field runs the highlighted entry of `actions`, a list of (dict :label \"…\" :on-select (lambda () …)). `placeholder` is shown in the empty field, e.g. the current name for a rename. With `choices`, a list of (dict :label \"…\" :value v) shown above the actions (an optional :swatch color draws a chip before the label), the highlighted row decides instead: Enter on a choice calls `on-submit` with the text (\"\" when empty) and that choice's value, Enter on an action runs it. `submit-label` (e.g. \"Save\") adds a first row with that label, the prompt's button: Enter or a click on it calls `on-submit` with the text, empty or not, and the actions run only from their own rows. Esc closes it. Example: (palette-prompt \"Rename\" :placeholder name :on-submit (lambda (text) (rename! text)) :actions (list (dict :label \"Restore Default Title\" :on-select reset!)))",
+        "Open the command palette as a text prompt titled `title` (the badge in the field). Enter with text calls `on-submit` with it; Enter on an empty field runs the highlighted entry of `actions`, a list of (dict :label \"…\" :on-select (lambda () …) [:detail \"…\"] [:icon :name] [:checked bool]). `placeholder` is shown in the empty field, e.g. the current name for a rename. With `choices`, a list of (dict :label \"…\" :value v) shown above the actions (an optional :swatch color draws a chip before the label), the highlighted row decides instead: Enter on a choice calls `on-submit` with the text (\"\" when empty) and that choice's value, Enter on an action runs it. `submit-label` (e.g. \"Save\") adds a first row with that label, the prompt's button: Enter or a click on it calls `on-submit` with the text, empty or not, and the actions run only from their own rows. Esc closes it. Example: (palette-prompt \"Rename\" :placeholder name :on-submit (lambda (text) (rename! text)) :actions (list (dict :label \"Restore Default Title\" :on-select reset!)))",
         |args, ctx| {
             let Some(Value::String(title)) = args.first() else {
                 return Err("palette-prompt expects a title string".to_string());
@@ -1810,8 +1810,26 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
                                 Some(Value::String(label)) => label,
                                 _ => continue,
                             };
-                            let action = map.get("on-select").map(|v| v.borrow().clone()).unwrap_or(Value::Nil);
-                            prompt.actions.push((label, action));
+                            let on_select = map.get("on-select").map(|v| v.borrow().clone()).unwrap_or(Value::Nil);
+                            let detail = match map.get("detail").map(|v| v.borrow().clone()) {
+                                Some(Value::String(s)) if !s.is_empty() => Some(s),
+                                _ => None,
+                            };
+                            let icon = match map.get("icon").map(|v| v.borrow().clone()) {
+                                Some(Value::String(s)) | Some(Value::Keyword(s)) if !s.is_empty() => Some(s),
+                                _ => None,
+                            };
+                            let checked = matches!(
+                                map.get("checked").map(|v| v.borrow().clone()),
+                                Some(Value::Bool(true))
+                            );
+                            prompt.actions.push(crate::runtime::PaletteAction {
+                                label,
+                                on_select,
+                                detail,
+                                icon,
+                                checked,
+                            });
                         }
                     }
                     (Value::Keyword(key), Value::List(items)) if key == "choices" => {

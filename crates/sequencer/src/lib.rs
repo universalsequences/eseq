@@ -73,6 +73,7 @@ pub mod groove;
 pub mod effects;
 pub mod explorer;
 pub mod factory_promote;
+pub mod instrument_tags;
 pub mod instruments;
 pub mod learn_job;
 #[allow(dead_code)]

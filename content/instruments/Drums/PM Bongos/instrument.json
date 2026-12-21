@@ -1,1 +1,6 @@
-{"version":1,"run_mode":"instrument"}
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Identified bongo/hand-drum model: twelve measured strokes mapped across keys, one octave per set. Latin hand percussion; key knobs are hand.hardness, head.tune and head.decay.",
+  "tags": ["synthesis:modal", "unpitched", "role:perc"]
+}

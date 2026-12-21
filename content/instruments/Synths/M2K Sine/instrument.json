@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K GND-SIN: a sine with wavefolder (fold), sub, noise, pitch drop and click. Sine basses, sub kicks, rims, claves, lasers; key knobs: fold, sub, pdep, harm.",
+  "tags": ["synthesis:subtractive", "synthesis:phase-distortion", "pitched"]
+}

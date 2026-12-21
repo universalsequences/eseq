@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Bouncing-ball sequencer: each step fires a hit then accelerating (or decelerating) rebounds with pitch climb and shrinking duration. Key knob: bounce.",
+  "tags": ["synthesis:physical-model", "unpitched", "generative"]
+}

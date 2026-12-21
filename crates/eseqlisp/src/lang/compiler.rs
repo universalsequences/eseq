@@ -1341,43 +1341,50 @@ impl<'a> Compiler<'a> {
         }
         match expr {
             Expression::List(items) if !items.is_empty() => {
-                if let Expression::Symbol(name) = &items[0]
-                    && let Some(mac) = self.lookup_macro(name).cloned()
-                {
-                    let args = &items[1..];
-                    let arity_matches = match &mac.rest_param {
-                        Some(_) => args.len() >= mac.params.len(),
-                        None => args.len() == mac.params.len(),
-                    };
-                    if arity_matches {
-                        let site = MacroExpansionSite {
-                            ordinal: self.next_macro_expansion_ordinal,
-                            explicit_key: args.windows(2).find_map(|pair| match pair {
-                                [Expression::Keyword(key), value] if key == "key" => {
-                                    Some(crate::parser::format_expression(value))
-                                }
-                                _ => None,
-                            }),
+                if let Expression::Symbol(name) = &items[0] {
+                    // Module directives and `quote` carry syntactic symbol
+                    // lists (e.g. `:refer (widget-a macro-b)`), never macro
+                    // invocations; expanding them breaks module reloads once
+                    // any referred widget or macro is already defined.
+                    if matches!(name.as_str(), "module" | "export" | "import" | "quote") {
+                        return Ok(expr.clone());
+                    }
+                    if let Some(mac) = self.lookup_macro(name).cloned() {
+                        let args = &items[1..];
+                        let arity_matches = match &mac.rest_param {
+                            Some(_) => args.len() >= mac.params.len(),
+                            None => args.len() == mac.params.len(),
                         };
-                        self.next_macro_expansion_ordinal += 1;
-                        let mut state = MacroCompilerState {
-                            chunks: std::mem::take(&mut self.chunks),
-                            global_symbols: std::mem::take(&mut self.global_symbols),
-                        };
-                        let expansion = match self.macro_evaluator.as_mut() {
-                            Some(evaluator) => evaluator(&mac, args.to_vec(), &site, &mut state)
-                                .map_err(|message| {
-                                    CompilerError::Message(format!(
-                                        "error expanding macro `{name}`: {message}"
-                                    ))
+                        if arity_matches {
+                            let site = MacroExpansionSite {
+                                ordinal: self.next_macro_expansion_ordinal,
+                                explicit_key: args.windows(2).find_map(|pair| match pair {
+                                    [Expression::Keyword(key), value] if key == "key" => {
+                                        Some(crate::parser::format_expression(value))
+                                    }
+                                    _ => None,
                                 }),
-                            None => Err(CompilerError::Message(format!(
-                                "cannot expand procedural macro `{name}` without a VM evaluator"
-                            ))),
-                        };
-                        self.chunks = state.chunks;
-                        self.global_symbols = state.global_symbols;
-                        return self.expand_macros(&expansion?, depth + 1);
+                            };
+                            self.next_macro_expansion_ordinal += 1;
+                            let mut state = MacroCompilerState {
+                                chunks: std::mem::take(&mut self.chunks),
+                                global_symbols: std::mem::take(&mut self.global_symbols),
+                            };
+                            let expansion = match self.macro_evaluator.as_mut() {
+                                Some(evaluator) => evaluator(&mac, args.to_vec(), &site, &mut state)
+                                    .map_err(|message| {
+                                        CompilerError::Message(format!(
+                                            "error expanding macro `{name}`: {message}"
+                                        ))
+                                    }),
+                                None => Err(CompilerError::Message(format!(
+                                    "cannot expand procedural macro `{name}` without a VM evaluator"
+                                ))),
+                            };
+                            self.chunks = state.chunks;
+                            self.global_symbols = state.global_symbols;
+                            return self.expand_macros(&expansion?, depth + 1);
+                        }
                     }
                 }
                 let mut expanded = Vec::with_capacity(items.len());

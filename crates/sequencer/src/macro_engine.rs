@@ -269,6 +269,10 @@ pub enum MacroParamKey {
         track: usize,
         macro_id: u8,
     },
+    BusSend {
+        track: usize,
+        bus: BusId,
+    },
     BusNode {
         bus: BusId,
         param_id: ParamNodeId,
@@ -326,6 +330,10 @@ impl MacroParamKey {
 
     pub fn for_rack_macro(track: usize, macro_id: u8) -> Self {
         Self::RackMacro { track, macro_id }
+    }
+
+    pub fn for_bus_send(track: usize, bus: BusId) -> Self {
+        Self::BusSend { track, bus }
     }
 
     pub fn for_bus_effect(
@@ -407,9 +415,8 @@ impl MacroParamKey {
             ParamTarget::RackMacroParam { macro_id } => {
                 Some(Self::for_rack_macro(track, *macro_id))
             }
-            ParamTarget::StepParam { .. }
-            | ParamTarget::ProcessInlet { .. }
-            | ParamTarget::BusSend { .. } => None,
+            ParamTarget::BusSend { bus } => Some(Self::for_bus_send(track, BusId(*bus))),
+            ParamTarget::StepParam { .. } | ParamTarget::ProcessInlet { .. } => None,
         }
     }
 }

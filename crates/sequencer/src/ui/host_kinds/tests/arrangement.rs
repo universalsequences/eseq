@@ -14,11 +14,14 @@ const REFER_7D: &str =
 impl Harness {
     fn eval_7d(&mut self, code: &str) -> Value {
         let source = format!("{REFER_7D}\n{code}");
-        self.editor
-            .runtime_mut()
-            .eval_str(&source)
-            .unwrap_or_else(|error| panic!("{code}: {error:?}"))
-            .unwrap_or(Value::Nil)
+        let result = self.editor.runtime_mut().eval_str(&source);
+        match result {
+            Ok(value) => value.unwrap_or(Value::Nil),
+            Err(error) => {
+                let detail = self.editor.runtime_mut().take_source_load_errors();
+                panic!("{code}: {error:?} {detail:?}")
+            }
+        }
     }
 
     /// Run `code`'s commands, then sync.
@@ -451,6 +454,167 @@ fn a_step_edit_refreshes_clip_events_without_a_song_edit() {
         before,
         "the edited note reaches the clip"
     );
+}
+
+#[test]
+fn a_step_edit_refreshes_the_cells_note_preview() {
+    let mut h = Harness::new();
+    h.sync();
+    h.eval_7d("(def c (first (track-cells 0)))");
+    let before = h.eval_7d("(len c.note-dots)");
+    app::edit::try_apply_command(
+        &mut h.app,
+        app::AppCommand::ToggleStep { track: 0, step: 3 },
+    )
+    .expect("step edit applies");
+    h.sync();
+    let Value::Number(before) = before else { panic!("note-dots is a list") };
+    // Three floats a note: [offset value width].
+    assert_eq!(
+        h.eval_7d("(len c.note-dots)"),
+        Value::Number(before + 3.0),
+        "the toggled step reaches the clip slot's preview"
+    );
+    assert_eq!(
+        h.eval_7d("(nth c.note-dots (- (len c.note-dots) 3))"),
+        Value::Number(3.0 / 16.0),
+        "offset is the step's fraction of the cycle"
+    );
+}
+
+#[test]
+fn a_recorded_note_reaches_the_playing_cells_preview_before_the_save_back() {
+    let mut h = Harness::new();
+    h.sync();
+    h.eval_7d("(def c (first (track-cells 0)))");
+    assert_eq!(h.eval_7d("c.active"), Value::Bool(true), "the cell plays");
+    let Value::Number(before) = h.eval_7d("(len c.note-dots)") else {
+        panic!("note-dots is a list")
+    };
+    h.app.ui.recording = true;
+    h.sync();
+    // What live recording does: the live mirror only, no pool write.
+    let pool = h.app.state.pool_content_revision();
+    let live = &h.app.state.pattern;
+    if !live.patterns[0].is_active(5) {
+        live.patterns[0].toggle_step(5);
+    }
+    live.chord_data[0].add_note_with_timing(5, 7.0, 1.0, 0.0);
+    h.sync();
+    assert_eq!(h.app.state.pool_content_revision(), pool, "no pool write");
+    assert_eq!(
+        h.eval_7d("(len c.note-dots)"),
+        Value::Number(before + 3.0),
+        "the recorded note shows while recording"
+    );
+}
+
+#[test]
+fn shift_and_cmd_selected_clips_delete_together_as_one_undo_step() {
+    let mut h = Harness::new();
+    let second = h.second_pattern();
+    let third = h.second_pattern();
+    let count = |h: &Harness| h.shared.state.track_pattern_cells(0).len();
+    let before = count(&h);
+    // What the mixer's Cmd/Shift-click sets: a two-clip `:track-patterns`
+    // delete target.
+    h.eval_7d(&format!(
+        "(seq-set-delete-target :track-patterns (dict :cells (list (list 0 {second}) (list 0 {third}))))"
+    ));
+    h.sync();
+    assert_eq!(
+        h.eval_7d("(len (filter (lambda (c) c.selected) (track-cells 0)))"),
+        Value::Number(2.0),
+        "both cells light as selected"
+    );
+    h.run_7d(&format!(
+        "(host-command \"delete-track-patterns\" (dict :cells (list (list 0 {second}) (list 0 {third}))))"
+    ));
+    assert_eq!(count(&h), before - 2, "both clips are gone");
+    assert_eq!(
+        h.eval_7d("(len (filter (lambda (c) c.selected) (track-cells 0)))"),
+        Value::Number(0.0),
+        "the delete clears the selection"
+    );
+    app::edit::undo(&mut h.app);
+    h.sync();
+    assert_eq!(count(&h), before, "one undo restores both");
+}
+
+#[test]
+fn clip_name_clicks_select_one_a_shift_range_or_cmd_toggled_clips() {
+    let mut h = Harness::new();
+    h.second_pattern();
+    h.second_pattern();
+    h.eval_7d(
+        "(import eseq.mixer :refer (pattern-clip-click)) \
+         (def click (lambda (mods c) (pattern-clip-click mods (track 0) c.slot c))) \
+         (def by-slot (lambda (row) (first (filter (lambda (c) (= c.slot row)) (track-cells 0))))) \
+         (def selected-slots (lambda () \
+           (map (lambda (c) c.slot) (filter (lambda (c) c.selected) (track-cells 0)))))",
+    );
+    let slots = |h: &mut Harness| h.eval_7d("(selected-slots)");
+    let list = |rows: &[f64]| {
+        Value::List(rows.iter().map(|row| Rc::new(RefCell::new(Value::Number(*row)))).collect())
+    };
+    h.run_7d("(click (dict) (by-slot 0))");
+    assert_eq!(slots(&mut h), list(&[0.0]), "a plain click selects the one clip");
+    h.run_7d("(click (dict :shift true) (by-slot 2))");
+    assert_eq!(slots(&mut h), list(&[0.0, 1.0, 2.0]), "shift selects the rows between");
+    h.run_7d("(click (dict :additive-selection true) (by-slot 1))");
+    assert_eq!(slots(&mut h), list(&[0.0, 2.0]), "cmd takes one out");
+    h.run_7d("(click (dict :additive-selection true) (by-slot 1))");
+    assert_eq!(slots(&mut h), list(&[0.0, 1.0, 2.0]), "and puts it back");
+    h.run_7d("(click (dict) (by-slot 2))");
+    assert_eq!(slots(&mut h), list(&[2.0]), "a plain click replaces the selection");
+    h.run_7d("(click (dict :shift true) (by-slot 0))");
+    assert_eq!(slots(&mut h), list(&[0.0, 1.0, 2.0]));
+    assert_eq!(
+        h.eval_7d("(eseq.mixer/handle-key \"ESC\" \"\")"),
+        Value::Bool(true),
+        "Escape takes the key while clips are selected"
+    );
+    h.sync();
+    assert_eq!(slots(&mut h), list(&[]), "Escape deselects every clip");
+    assert_eq!(
+        h.eval_7d("(eseq.mixer/handle-key \"ESC\" \"\")"),
+        Value::Bool(false),
+        "with nothing selected Escape passes on"
+    );
+}
+
+#[test]
+fn a_track_emptied_of_every_clip_still_deletes() {
+    const PLATE: &str = "../../content/impulses/lexicon-300-rich-plate.wav";
+    let mut h = Harness::new();
+    for _ in 0..2 {
+        h.app.graph_controller().add_track(std::path::Path::new(PLATE)).expect("track");
+    }
+    h.sync();
+    let before = h.app.tracks.len();
+    assert!(before >= 3, "three tracks: {before}");
+    let empty = 1usize;
+    let cells: Vec<String> = h.shared.state.track_pattern_cells(empty).iter()
+        .map(|cell| format!("(list {empty} {})", cell.pattern_id.0)).collect();
+    assert!(!cells.is_empty(), "the track has clips");
+    let delete = if cells.len() == 1 {
+        let id = h.shared.state.track_pattern_cells(empty)[0].pattern_id.0;
+        format!("(host-command \"delete-track-pattern\" (dict :track {empty} :pattern-id {id}))")
+    } else {
+        format!("(host-command \"delete-track-patterns\" (dict :cells (list {})))", cells.join(" "))
+    };
+    h.run_7d(&delete);
+    assert!(h.shared.state.track_pattern_cells(empty).is_empty(), "no clips left");
+    h.run_7d(&format!("(host-command \"delete-tracks\" (dict :tracks (list {empty} 2)))"));
+    assert_eq!(
+        h.app.tracks.len(),
+        before - 2,
+        "both tracks are deleted: {:?}",
+        h.editor.minibuffer
+    );
+    app::edit::undo(&mut h.app);
+    h.sync();
+    assert_eq!(h.app.tracks.len(), before, "one undo brings both back");
 }
 
 #[test]

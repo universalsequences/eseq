@@ -37,6 +37,7 @@
         pop-out-beside
         close-current-tile
         instance-buffer
+        all-instance-views
         showing-buffers
         pop-in
         popped-out?
@@ -968,7 +969,10 @@
     (do
       (set! rail-revision (+ rail-revision 1))
       (if (or (= name "main") (not v))
-        (do (set! current-view-name "main") (select-view "main"))
+        (do
+          (set! current-view-name "main")
+          (select-view "main")
+          (run-hook view-shown-hook (list)))
         (do
           (set! current-view-name name)
           (if (= (built-rail name) (layout/rail-signature))

@@ -6,6 +6,7 @@
     {
       "id": "Minor 7 Pad",
       "name": "Minor 7 Pad",
+      "tags": ["role:pad", "role:chord", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "pch2": 19.0,
@@ -79,6 +80,7 @@
     {
       "id": "Dub Stab",
       "name": "Dub Stab",
+      "tags": ["role:chord", "character:warm", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "pch2": 19.0,
@@ -152,6 +154,7 @@
     {
       "id": "Open Fifths",
       "name": "Open Fifths",
+      "tags": ["role:pad", "role:chord", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "pch2": 26.0,
@@ -225,6 +228,7 @@
     {
       "id": "WARMENS",
       "name": "WARMENS",
+      "tags": ["role:pad", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "pch2": 19.0,
@@ -298,6 +302,7 @@
     {
       "id": "FIFTHS",
       "name": "FIFTHS",
+      "tags": ["role:chord", "character:clean"],
       "base_note_offset": 0.0,
       "params": {
         "pch2": 26.0,
@@ -371,6 +376,7 @@
     {
       "id": "ADD9PAD",
       "name": "ADD9PAD",
+      "tags": ["role:pad", "role:chord", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "pch2": 18.0,
@@ -444,6 +450,7 @@
     {
       "id": "DUBSTAB",
       "name": "DUBSTAB",
+      "tags": ["role:chord", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "pch2": 19.0,

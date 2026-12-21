@@ -276,9 +276,21 @@ impl RetainedScene {
 
     fn same_topology(&self, layout: &LayoutNode, index: usize) -> bool {
         let Some(node) = self.nodes.get(index) else { return false; };
-        node.widget_id == layout.widget_id && node.stable_widget_id == layout.stable_widget_id
-            && node.children.len() == layout.children.len()
-            && node.widget_type == layout.widget_type && node.layout_rect == layout.rect
+        if node.widget_id != layout.widget_id
+            || node.stable_widget_id != layout.stable_widget_id
+            || node.widget_type != layout.widget_type
+            || node.layout_rect != layout.rect
+        {
+            return false;
+        }
+        // Overlay panels (`context-menu`, `modal`, `popover`) paint their
+        // children fresh through `collect_modal_overlay` and never store them
+        // in `self.nodes`; opening/closing an overlay does not alter the
+        // retained normal-flow topology of the tile beneath it.
+        if is_overlay_panel_widget(&layout.widget_type) {
+            return true;
+        }
+        node.children.len() == layout.children.len()
             && node.children.iter().zip(&layout.children)
                 .all(|(&index, child)| self.same_topology(child, index))
     }
@@ -348,8 +360,12 @@ impl RetainedScene {
             scroll_state: None, head: Rc::new(Vec::new()),
             tail: Rc::new(Vec::new()), head_revision: 0, tail_revision: 0,
         });
-        let children: Vec<_> = layout.children.iter().enumerate().map(|(offset, child)|
-            self.index(child, viewport, Some(index), offset)).collect();
+        let children: Vec<_> = if is_overlay_panel_widget(&layout.widget_type) {
+            Vec::new()
+        } else {
+            layout.children.iter().enumerate().map(|(offset, child)|
+                self.index(child, viewport, Some(index), offset)).collect()
+        };
         let has_overlay = self.nodes[index].has_overlay
             || children.iter().any(|&child| self.nodes[child].has_overlay);
         let bounds = conservative_bounds(layout, &children, &self.nodes, viewport, box_background_rect);
@@ -1317,6 +1333,56 @@ mod tests {
         std::sync::Arc::make_mut(&mut wave.data)[0] = 0.5;
         retain_paint(&mut paint, &mut revision, vec![GpuPrimitive::Wavetable(wave)]);
         assert_ne!(revision, revised, "copy-on-write bank replacement changes the paint");
+    }
+
+    #[test]
+    fn opening_context_menu_preserves_retained_scene_of_siblings() {
+        let sibling_a = node(91001, "box", rect(0.0, 0.0, 10.0, 10.0), vec![]);
+        let sibling_b = node(91002, "box", rect(10.0, 0.0, 10.0, 10.0), vec![]);
+        let mut closed_menu = node(91003, "context-menu", rect(0.0, 0.0, 0.0, 0.0), vec![]);
+        closed_menu.props.insert("is-open".into(), Value::Bool(false));
+        let closed_root = node(
+            91000,
+            "h-stack",
+            rect(0.0, 0.0, 20.0, 10.0),
+            vec![sibling_a.clone(), sibling_b.clone(), closed_menu],
+        );
+
+        let mut cache = RetainedScene::default();
+        let first = cache.prepare(&closed_root, 1, 1, &[], viewport(), closed_root.rect);
+        assert_eq!(first.reindexed_nodes, 4);
+
+        // Open the context-menu with two menu items: same layout_revision,
+        // dirty_ids contains the context-menu root. Sibling boxes must neither
+        // reindex nor repaint.
+        let mut item1 = node(91004, "menu-item", rect(2.0, 2.0, 8.0, 1.0), vec![]);
+        item1.props.insert("label".into(), Value::String("Clips".into()));
+        let mut item2 = node(91005, "menu-item", rect(2.0, 3.0, 8.0, 1.0), vec![]);
+        item2.props.insert("label".into(), Value::String("Devices".into()));
+        let mut open_menu = node(91003, "context-menu", rect(0.0, 0.0, 0.0, 0.0), vec![item1, item2]);
+        open_menu.props.insert("is-open".into(), Value::Bool(true));
+        open_menu.props.insert("anchor-col".into(), Value::Number(2.0));
+        open_menu.props.insert("anchor-row".into(), Value::Number(2.0));
+        open_menu.props.extend(modal::injected_layout_props(
+            rect(0.0, 0.0, 20.0, 10.0),
+            rect(2.0, 2.0, 8.0, 2.0),
+        ));
+        let open_root = node(
+            91000,
+            "h-stack",
+            rect(0.0, 0.0, 20.0, 10.0),
+            vec![sibling_a, sibling_b, open_menu],
+        );
+
+        let opened = cache.prepare(&open_root, 1, 2, &[91003], viewport(), open_root.rect);
+        assert_eq!(opened.reindexed_nodes, 0, "opening context-menu must not reindex tile");
+        assert_eq!(opened.rebuilt_nodes, 0, "opening context-menu must not repaint sibling widgets");
+        assert!(!opened.overlay.is_empty(), "open context-menu must emit overlay primitives");
+
+        let closed_again = cache.prepare(&closed_root, 1, 3, &[91003], viewport(), closed_root.rect);
+        assert_eq!(closed_again.reindexed_nodes, 0, "closing context-menu must not reindex tile");
+        assert_eq!(closed_again.rebuilt_nodes, 0, "closing context-menu must not repaint sibling widgets");
+        assert!(closed_again.overlay.is_empty(), "closed context-menu must emit no overlay primitives");
     }
 
 }

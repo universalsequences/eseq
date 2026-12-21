@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K VOX-6 formant voice: pulse plus whisper through four resonators, morphing between two vowels (voc1, voc2, voic). Choirs, oohs, robot voices; key knobs: voc1, voc2, voic.",
+  "tags": ["synthesis:subtractive", "synthesis:additive", "pitched"]
+}

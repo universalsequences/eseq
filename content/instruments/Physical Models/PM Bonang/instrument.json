@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Identified bonang pot-gong model: mallet strikes excite a modal resonator with damper control. Gamelan melodies and ornaments; key knobs are mallet.hardness, body.decay and body.bloom.",
+  "tags": ["synthesis:modal", "pitched"]
+}

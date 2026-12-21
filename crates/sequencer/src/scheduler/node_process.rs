@@ -104,15 +104,16 @@ pub(super) fn run_node_process_patch(
     debug_accum: bool,
 ) -> NodePatchOutcome {
     let track = ctx.route.unwrap_or(0);
-    let num_steps = snapshot
+    // The track's loop: its length, and the step it starts on (§5.2).
+    let (loop_start, num_steps) = snapshot
         .tracks
         .get(track)
-        .map(|track| track.params.num_steps)
-        .unwrap_or(16)
-        .max(1);
+        .map(|track| (track.params.loop_window().0, track.params.loop_len()))
+        .unwrap_or((0, 16));
+    let num_steps = num_steps.max(1);
     let step_beats = ctx.step_beats.max(1e-6);
     let step_index = (ctx.beat / step_beats as f64).floor().max(0.0) as u64;
-    let step = (step_index % num_steps as u64) as usize;
+    let step = loop_start + (step_index % num_steps as u64) as usize;
     let cycle = step_index / num_steps as u64;
     let samples_per_step = step_beats * 48_000.0 * 60.0 / (snapshot.transport.bpm.max(1) as f32);
 

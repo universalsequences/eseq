@@ -334,6 +334,33 @@ mod tests {
         assert!((snap_value(&props, 0.35, -24.0, 24.0, quantize_step(&props, 1)) - 0.35).abs() < 1e-6);
     }
 
+    /// `:drag-snap-origin` offsets the `:drag-snap` grid to `origin + k * snap`
+    /// so e.g. an octave-snapping transpose picker on a -4 st key-matched stem
+    /// lands on ..., -28, -16, -4, +8, +20, ... instead of jumping to 0.
+    #[test]
+    fn drag_snap_origin_quantizes_relative_to_base_offset() {
+        let mut props = HashMap::new();
+        props.insert("drag".to_string(), Value::Keyword("relative".to_string()));
+        props.insert("min".to_string(), Value::Number(-48.0));
+        props.insert("max".to_string(), Value::Number(48.0));
+        props.insert("decimals".to_string(), Value::Number(0.0));
+        props.insert("step".to_string(), Value::Number(1.0));
+        props.insert("drag-step".to_string(), Value::Number(12.0));
+        props.insert("drag-snap".to_string(), Value::Number(12.0));
+        props.insert("drag-snap-origin".to_string(), Value::Number(-4.0));
+
+        // Slight nudge stays at -4 (does not jump to 0).
+        assert_eq!(drag_to(props.clone(), -4.0, 10.0, 9.8), -4.0);
+        // Dragging up 1 row steps one octave relative to -4 -> +8.
+        assert_eq!(drag_to(props.clone(), -4.0, 10.0, 9.0), 8.0);
+        // Dragging down 1 row steps one octave down -> -16.
+        assert_eq!(drag_to(props.clone(), -4.0, 10.0, 11.0), -16.0);
+        // Dragging past max stays on the offset octave grid (+44 <= 48, not 48).
+        assert_eq!(drag_to(props.clone(), -4.0, 10.0, 0.0), 44.0);
+        // Dragging past min stays on the offset octave grid (-40 >= -48, not -48).
+        assert_eq!(drag_to(props, -4.0, 10.0, 20.0), -40.0);
+    }
+
     /// A log picker walks normalized position, and `:drag-rows` pins the
     /// full-travel distance regardless of where in the strip the drag began.
     #[test]
@@ -773,6 +800,33 @@ fn picker_bounds(props: &HashMap<String, Value>) -> (f32, f32) {
     }
 }
 
+/// Snap `value` onto the grid `origin + k * step` within `[min, max]`.
+/// When `origin` is `Some(o)`, the snapped value stays on the offset grid
+/// `o + k * step` even at the bounds (when at least one grid point lies in
+/// `[min, max]`), so e.g. `:drag-snap 12 :drag-snap-origin -4` in `[-48, 48]`
+/// stays on `..., -40, -28, -16, -4, +8, +20, +32, +44`.
+fn snap_value_with_origin(
+    props: &HashMap<String, Value>,
+    value: f32,
+    min: f32,
+    max: f32,
+    step: Option<f32>,
+    snap_origin: Option<f32>,
+) -> f32 {
+    if let (Some(origin), Some(step)) = (snap_origin, step.filter(|s| *s > 0.0)) {
+        let mut k = ((value - origin) / step).round();
+        if min.is_finite() && max.is_finite() {
+            let k_min = ((min - origin) / step).ceil();
+            let k_max = ((max - origin) / step).floor();
+            if k_min <= k_max {
+                k = k.clamp(k_min, k_max);
+            }
+        }
+        return (origin + k * step).clamp(min, max);
+    }
+    snap_value(props, value, min, max, step)
+}
+
 /// Snap `value` for this picker. A relative picker snaps to multiples of the
 /// step from zero: its bounds may be open or huge, and stepping from a huge
 /// `min` in f32 would lose the step itself.
@@ -1004,7 +1058,9 @@ dragging up toward the top of the view reaches :max (:drag-rows N pins the \
 travel instead, and :taper \"log\"/\"square\"/\"cube\" bends it); :drag :relative \
 moves :drag-step per row instead (Shift is 10x) with :min/:max open unless given. \
 :drag-snap N snaps a drag to multiples of N while a typed value keeps the picker's \
-own precision (a semitone-snapped tuning that still takes cents); Shift drags freely. \
+own precision (a semitone-snapped tuning that still takes cents); :drag-snap-origin O \
+offsets the snap grid to O + k*N (e.g. octave snapping around a key-matched offset); \
+Shift drags freely. \
 When focused, typing digits starts an edit, Enter commits, Esc \
 cancels. :on-change receives one number, already clamped and snapped; \
 :on-release receives no arguments when a drag ends; :on-press \
@@ -1033,6 +1089,7 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
             "drag",
             "drag-step",
             "drag-snap",
+            "drag-snap-origin",
             "width",
             "height",
             "font-size",
@@ -1208,13 +1265,20 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
                 let (min, max) = picker_bounds(&node.props);
                 let decimals = get_f32_prop(&node.props, "decimals", 2.0) as u32;
                 // `:drag-snap` snaps a drag (not a typed value) to its own,
-                // coarser grid; Shift drags freely.
+                // coarser grid (optionally offset by `:drag-snap-origin`); Shift drags freely.
                 let step = quantize_step(&node.props, decimals);
                 let drag_snap = get_f32_prop(&node.props, "drag-snap", 0.0);
-                let snap = if drag_snap > 0.0 && !modifiers.contains(KeyModifiers::SHIFT) {
+                let using_drag_snap = drag_snap > 0.0 && !modifiers.contains(KeyModifiers::SHIFT);
+                let snap = if using_drag_snap {
                     Some(drag_snap)
                 } else {
                     step
+                };
+                let snap_origin = if using_drag_snap && node.props.contains_key("drag-snap-origin")
+                {
+                    Some(get_f32_prop(&node.props, "drag-snap-origin", 0.0))
+                } else {
+                    None
                 };
                 let delta_rows = start_row - local_row; // positive = dragging up
 
@@ -1239,7 +1303,8 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
                         *gesture_list[1].borrow_mut() = Value::Number(local_row as f64);
                         *gesture_list[2].borrow_mut() = Value::Number(rate as f64);
                     }
-                    let new_value = snap_value(&node.props, new_value, min, max, snap);
+                    let new_value =
+                        snap_value_with_origin(&node.props, new_value, min, max, snap, snap_origin);
                     return MouseEventOutcome::Dispatch(WidgetEvent::Custom(Value::Number(
                         new_value as f64,
                     )));
@@ -1276,7 +1341,11 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
                     start_t - frac * start_t
                 };
                 let new_value = taper_denormalize(taper, min, max, new_t);
-                let new_value = quantize_value(new_value, min, max, snap);
+                let new_value = if snap_origin.is_some() {
+                    snap_value_with_origin(&node.props, new_value, min, max, snap, snap_origin)
+                } else {
+                    quantize_value(new_value, min, max, snap)
+                };
 
                 MouseEventOutcome::Dispatch(WidgetEvent::Custom(Value::Number(new_value as f64)))
             }

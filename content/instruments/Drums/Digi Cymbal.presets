@@ -6,6 +6,7 @@
     {
       "id": "808 Cymbal",
       "name": "808 Cymbal",
+      "tags": ["character:electronic", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 1,
@@ -20,6 +21,7 @@
     {
       "id": "EFM Trash",
       "name": "EFM Trash",
+      "tags": ["character:gritty", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 2,
@@ -35,6 +37,7 @@
     {
       "id": "EFM Bell Ride",
       "name": "EFM Bell Ride",
+      "tags": ["character:metallic", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 2,

@@ -16,7 +16,15 @@ fn clock_sixteenth_position(props: &HashMap<String, Value>) -> f32 {
     if get_bool_prop(props, "use-song-position", false) {
         // Song position is expressed in quarter-note beats; the legacy
         // session transport playhead is already an absolute sixteenth count.
-        get_f32_prop(props, "song-position-beats", 0.0) * 4.0
+        // When `:cursor-beats` is bound alongside `:playing`, show the parked
+        // cursor while stopped and the live song position while playing — so
+        // Play/Stop transitions repaint without re-rendering the transport.
+        let beats = if props.contains_key("cursor-beats") && !get_bool_prop(props, "playing", true) {
+            get_f32_prop(props, "cursor-beats", 0.0)
+        } else {
+            get_f32_prop(props, "song-position-beats", 0.0)
+        };
+        beats * 4.0
     } else {
         get_f32_prop(props, "playhead", 0.0)
     }
@@ -53,8 +61,8 @@ and :bg :transparent drops the background fill. Without :width/:height it is \
 
     fn completion_props(&self) -> &'static [&'static str] {
         &[
-            "playhead", "song-position-beats", "use-song-position", "font-size", "color", "bg",
-            "width", "height",
+            "playhead", "song-position-beats", "cursor-beats", "playing", "use-song-position",
+            "font-size", "color", "bg", "width", "height",
         ]
     }
 
@@ -63,7 +71,7 @@ and :bg :transparent drops the background fill. Without :width/:height it is \
     }
 
     fn bindable_props(&self) -> &'static [&'static str] {
-        &["playhead", "song-position-beats"]
+        &["playhead", "song-position-beats", "cursor-beats", "playing"]
     }
 
     fn measure(
@@ -174,7 +182,21 @@ mod tests {
     fn song_position_is_a_supported_reactive_binding() {
         assert_eq!(
             TRANSPORT_CLOCK_WIDGET.bindable_props(),
-            &["playhead", "song-position-beats"]
+            &["playhead", "song-position-beats", "cursor-beats", "playing"]
         );
+    }
+
+    #[test]
+    fn cursor_beats_and_playing_switch_readout_purely_via_props() {
+        let mut props = HashMap::from([
+            ("song-position-beats".to_string(), Value::Number(16.0)),
+            ("cursor-beats".to_string(), Value::Number(4.0)),
+            ("playing".to_string(), Value::Bool(false)),
+            ("use-song-position".to_string(), Value::Bool(true)),
+        ]);
+        assert_eq!(clock_parts(clock_sixteenth_position(&props)), ("  2".into(), "  1".into(), "  1".into()));
+
+        props.insert("playing".to_string(), Value::Bool(true));
+        assert_eq!(clock_parts(clock_sixteenth_position(&props)), ("  5".into(), "  1".into(), "  1".into()));
     }
 }

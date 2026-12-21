@@ -1,4 +1,6 @@
 {
   "version": 1,
-  "run_mode": "instrument"
+  "run_mode": "instrument",
+  "description": "Neural FiLM-transformer synth with a live KV cache, trained on orchestral, mallet and Fairlight recordings; plays realistic-ish acoustic timbres plus glitchy freeze/scatter textures. Instrument/embedding choice and the KV-cache performance controls matter most.",
+  "tags": ["synthesis:neural", "pitched"]
 }

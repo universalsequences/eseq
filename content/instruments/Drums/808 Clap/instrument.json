@@ -1,6 +1,8 @@
 {
   "version": 1,
   "run_mode": "instrument",
+  "description": "TR-808-style clap identified by optimisation: noise bursts plus a decaying tail. Good for classic 808/dub backbeats; key knobs are the burst spread, tail decay and filter tone.",
+  "tags": ["synthesis:noise", "synthesis:virtual-analog", "unpitched", "role:clap"],
   "current": 2,
   "releases": {
     "1": { "path": "versions/1", "name": "Drums/808 Clap" },

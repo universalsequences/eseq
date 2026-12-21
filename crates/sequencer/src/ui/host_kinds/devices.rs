@@ -61,7 +61,7 @@ pub(crate) struct DeviceState {
     midi_key: Option<FamilyKey<(usize, usize, u64, u64, u64)>>,
     rack_key: Option<FamilyKey<u64>>,
     rack_revision: Option<(u64, u64)>,
-    bus_key: Option<FamilyKey<(usize, usize, u64)>>,
+    bus_key: Option<FamilyKey<(usize, usize, u64, u64)>>,
     /// Each family's device instances, for the live loop.
     midi_ids: Vec<InstanceId>,
     /// By track position: the rack's layout fingerprint and devices as of
@@ -541,6 +541,19 @@ fn rack_layout(
     hasher.finish()
 }
 
+/// Every bus effect's on/off, hashed: what `b.devices`' `enabled` shows
+/// that no epoch announces.
+fn bus_switches(app: &app::App) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for bus in &app.buses {
+        for (slot, desc) in bus.effect_descriptors.iter().enumerate() {
+            let values = bus.effect_slots.get(slot).map(DeviceValues::Snapshot);
+            effect_enabled(desc, values).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 /// What one family pass did: whether params were replaced, whether its
 /// instance list changed, whether it did any device work.
 #[derive(Default)]
@@ -600,7 +613,9 @@ impl HostKinds {
             devices.rack_revision = Some(rack_revision);
             outcome.merge(devices.sync_racks(pusher, app, &self.track_ids, &self.bank_ids, all_racks));
         }
-        let bus = (fx_epoch, ui_epoch, registry);
+        // A bus effect's bypass goes through the bus effect value mutation,
+        // which moves neither epoch: its switches gate the pass too.
+        let bus = (fx_epoch, ui_epoch, registry, bus_switches(app));
         if FamilyKey::moved(&mut devices.bus_key, bus, &self.bus_ids, &[]) {
             outcome.merge(devices.sync_buses(pusher, app, &self.bus_ids));
         }

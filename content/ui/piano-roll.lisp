@@ -27,8 +27,9 @@
 (import eseq.audio-clip)
 (import eseq.effects.pad-variants)
 (import eseq.quantize)
-(import eseq.view-kit :refer (nothing listed? color-rgba open-menu! menu-of))
+(import eseq.view-kit :refer (nothing listed? color-rgba open-menu! menu-of track-color-part))
 (import eseq.kinds :refer (track piano-roll pitch-min pitch-max focus-step-params
+                           timebase-options swing-resolution-options
                            focus-step-value set-focus-step! lock-param! unlock-param!
                            lock-rack-macro! unlock-rack-macro!))
 
@@ -72,7 +73,10 @@
           (create-duration 1)
           (arrangement false)
           (fit track :default nil)
-          (pressed-lane -1)))
+          (pressed-lane -1)
+          ;; The loop (start end) a drag of the loop bar is previewing
+          ;; (committed on release), nil when none.
+          (loop-preview :any :default nil)))
 
 ;; The automation lane's parameter: a step param by name (`step`), or a
 ;; device param (`param`) or rack macro (`macro`) of the piano roll's track,
@@ -309,6 +313,50 @@
   (when (= piano-roll.focus-kind "pattern")
     (focus-command "focus-finish-num-steps" (dict))))
 
+;; ── The loop (clip-edit-target spec §5.2) ────────────────────────────────
+;; A pattern loops steps [loop-start, loop-end), inside its length: the loop
+;; is what plays, the length what the pattern holds (steps past it are
+;; hidden). Notes outside the loop are kept and drawn dimmed. A take plays
+;; once: its "loop" is its whole length.
+(def loop-start () (if (take-focus?) 0 (or piano-roll.focus-loop-start 0)))
+(def loop-end ()
+  (let ((end piano-roll.focus-loop-end))
+    (if (or (take-focus?) (not (number? end)) (< end 1)) (num-steps) end)))
+(def loop-length () (max 1 (- (loop-end) (loop-start))))
+
+;; Set the focused pattern's loop to [start, end): one undo entry. A
+;; pinned pattern goes through its pattern-addressed write (every clip of it
+;; hears it), the live one through the track.
+;; A loop reaching past the length lengthens the pattern to hold it.
+(def set-focus-loop (start end)
+  (let ((end (clamp end 1 256))
+        (start (clamp start 0 (- end 1))))
+    (match piano-roll.focus-kind
+      "pattern" (do (focus-command "focus-set-loop" (dict :start start :end end))
+                    (focus-command "focus-finish-num-steps" (dict)))
+      "live" (do (eseq.seq-core-state/cool-off-follow)
+                 (host-command "slice2-history-action"
+                   (dict :op :set-loop :track piano-roll.track.index :start start :end end))))))
+
+;; Move the loop to start at `start`, keeping its length (within 256 steps).
+(def move-loop (start)
+  (let ((len (loop-length))
+        (end (min 256 (+ (max 0 start) len))))
+    (set-focus-loop (- end len) end)))
+
+;; The loop bar's (start end): the drag's preview while one runs.
+(def shown-loop ()
+  (let ((preview piano-roll-view.loop-preview))
+    (if (= preview nil) (list (loop-start) (loop-end)) preview)))
+
+;; Release of a loop-bar drag: one edit. A take's bar sets its length only.
+(def commit-loop-bar (start end)
+  (let ((start (round start)) (end (min 256 (round end))))
+    (if (take-focus?)
+      (unless (= end (num-steps)) (set-focus-length end))
+      (unless (and (= start (loop-start)) (= end (loop-end)))
+        (set-focus-loop start end)))))
+
 ;; ── Keyboard gutter audition ──────────────────────────────────────────────
 ;; Pressing a piano key sounds the track at that pitch until the release;
 ;; gliding along the keys moves the held note, like a keyboard glissando.
@@ -356,6 +404,15 @@
     :release-sidebar (release-audition)
     ;; A take's band is read-only here (its Length picker edits it).
     :resize-content-length (unless (take-focus?) (set-focus-length event.length))
+    ;; The loop bar (the audio clip editor's): an end resizes the loop, the
+    ;; body moves it. Previewed while dragged, one edit on release. A take
+    ;; plays once from 1.1.1, so only its end moves.
+    :loop-brace
+    (set! piano-roll-view.loop-preview
+      (list (if (take-focus?) 0 event.start) (min 256 event.end)))
+    :finish-loop-brace
+    (do (set! piano-roll-view.loop-preview nil)
+        (commit-loop-bar (if (take-focus?) 0 event.start) event.end))
     :finish-resize-content-length (unless (take-focus?) (finish-focus-length))
     ;; Band-body slide (spec 5): live frames are preview-only; the release
     ;; carries the TOTAL delta and lowers to one undoable phase edit.
@@ -443,14 +500,18 @@
 ;; on a step that plays a drum-rack pad variant takes the variant's colour
 ;; and names it (docs/rack-pad-variants-spec.md §6.3).
 (def note-item (n)
+  (if (and (not (take-focus?)) (or (< n.start (loop-start)) (>= n.start (loop-end))))
+    ;; Outside the loop: kept, and drawn dimmed, as it does not play.
+    (dict :id n.item :lane (note-lane n) :start n.start :end (note-end n)
+          :selected n.selected :label n.label
+          :color (map |i| (track-color-part piano-roll.track i true) (list 0 1 2)))
   (if (> n.pad-variant 0)
     (dict :id n.item :lane (note-lane n) :start n.start :end (note-end n)
           :selected n.selected :label (str n.label " v" n.pad-variant)
           :color (eseq.effects.pad-variants/pad-variant-rgb n.pad-variant))
     (dict :id n.item :lane (note-lane n) :start n.start :end (note-end n)
-          :selected n.selected :label n.label)))
+          :selected n.selected :label n.label))))
 
-(def piano-roll-time-ruler (dict :mode :bars-beats :beats-per-bar 4))
 (def piano-roll-grid-subdivide 4)
 
 (def piano-roll-timeline (t)
@@ -470,9 +531,15 @@
         :header-height header-height
         :header-bottom-gutter stretch-gutter-height
         :selection-stretch true
-        :time-ruler piano-roll-time-ruler
+        :time-ruler (piano-roll-time-ruler t)
         :item-color t.color
-        :loop-color t.color
+        ;; The loop bar: the audio clip editor's, in its color.
+        :loop-brace true
+        :loop-brace-style :bar
+        :loop-start (first (shown-loop))
+        :loop-end (nth (shown-loop) 1)
+        :loop-on true
+        :loop-color :clip-loop-bar
         :tool :pointer
         :playhead-time #'piano-roll.playhead
         :cursor-time #'piano-roll-view.cursor
@@ -486,6 +553,7 @@
         :view-duration #'piano-roll-view.duration
         :zoom-min-duration min-view-duration
         :zoom-max-duration max-view-duration
+        ;; The pattern's length: the time past it is shaded unavailable.
         :content-length (num-steps)
         :content-length-min 1
         :content-length-max 256
@@ -516,28 +584,69 @@
         :on-action piano-roll-action))))
 
 ;; ── Clip panel (clip-edit-target spec 6) ───────────────────────────────────
-;; Ableton-style numeric column left of the piano roll: source identity,
-;; Start/End (beats), signed start offset, length, loop duality. Start/End/
-;; Offset only exist for a pinned clip; in follow mode the column shows the
-;; session identity, the live length and the loop row.
+;; Ableton's MIDI clip sidebar, in the audio clip editor's look (its kit is
+;; eseq.audio-clip's: fold headers, labels over fields, bar.beat.sixteenth
+;; fields): the track and source, then folding sections.
+;;   Clip   — Start (a pinned clip's signed start offset), the Loop state,
+;;            Position and Length of the loop, Duplicate; a pinned clip's
+;;            place in the song.
+;;   Notes  — one-shot transforms of the selected notes (all when none is
+;;            selected): transpose, ÷2 / ×2, reverse, invert, legato, quantize.
+;;   Groove — the playing pattern's speed and swing (pattern settings: they
+;;            swap with the scene).
 ;;
 ;; Widget `:key`s auto-qualify inside a module (hazard a), so the hand-rolled
 ;; "piano-roll-" prefix is dropped: "panel-start" renders as
 ;; "eseq.piano-roll/panel-start".
 
-(def clip-panel-width 17)
+;; The sidebar's folded sections (Ableton's accordions), kept across
+;; re-evaluation like the view.
+(def-kind clip-panel-view
+  :key ()
+  :state ((clip-folded false)
+          (notes-folded false)
+          (groove-folded false)))
 
-;; A dim caption left of its control.
-(def panel-row (name body &key (gap 0.3))
-  (h-stack :gap gap :align :center
-    (box :width 4.6 :height 1.0
-      (label name :font-size 10 :color :dim :bg :transparent))
-    body))
+(def clip-panel-width eseq.audio-clip/session-panel-width)
+(def column eseq.audio-clip/session-column)
+(def half-column 6.4)
+(def accent '(rgba 0.95 0.62 0.25 1))
 
-(def panel-static (name text key)
-  (panel-row name
-    (box :width 5 :height 1.0 :h-align :left
-      (label text :key key :font-size 10 :color :white :bg :transparent))))
+;; Steps a beat at a track timebase (track.timebase, timebase-options): the
+;; ruler counts bars and beats over the step axis with it, and the fields
+;; read in sixteenths through it. Prh (no fixed grid) reads as 1/16.
+(def timebase-steps-per-beat
+  (dict "1" 0.25 "2" 0.5 "4" 1 "8" 2 "16" 4 "32" 8 "64" 16
+        "2T" 0.75 "4T" 1.5 "8T" 3 "16T" 6 "32T" 12 "64T" 24))
+
+(def steps-per-beat (t)
+  (or (and t (get timebase-steps-per-beat t.timebase)) 4))
+
+(def timebase-label (o) (if (= o "Prh") o (str "1/" o)))
+
+(def piano-roll-time-ruler (t)
+  (dict :mode :bars-beats :beats-per-bar 4 :steps-per-beat (steps-per-beat t)))
+
+;; Steps as sixteenths for the bar.beat.sixteenth fields, and back (whole
+;; steps: the pattern's grid).
+(def steps->sixteenths (t steps) (round (/ (* steps 4) (steps-per-beat t))))
+(def sixteenths->steps (t n) (round (/ (* n (steps-per-beat t)) 4)))
+
+;; A caption over a field, Ableton's.
+(def field-col (key text field)
+  (v-stack :gap 0.1 (eseq.audio-clip/section-label key text) field))
+
+;; A step position / length field in bar.beat.sixteenth: (on-set steps).
+(def step-position-field (t key steps on-set)
+  (eseq.audio-clip/bbs-field key (steps->sixteenths t steps) false false
+    |n| (on-set (sixteenths->steps t n))))
+(def step-length-field (t key steps on-set)
+  (eseq.audio-clip/bbs-field key (steps->sixteenths t steps) true false
+    |n| (on-set (max 1 (sixteenths->steps t n)))))
+;; Song beats (a pinned clip's place) in bar.beat.sixteenth.
+(def beat-position-field (key beats on-set)
+  (eseq.audio-clip/bbs-field key (round (* beats 4)) false false
+    |n| (on-set (/ n 4))))
 
 ;; Signed display (spec 6): an offset in the top half of the pattern reads as
 ;; a negative pickup — offset L−1 shows as −1, exactly Ableton's start = −1
@@ -549,81 +658,179 @@
       (- offset steps)
       offset)))
 
-(def clip-picker (key value lo hi on-change &key (noui false))
-  (number-picker :key key
-    :value value
-    :min lo :max hi :decimals 0
-    :noui noui
-    :background-color :buffer-bg
-    :on-change on-change
-    :width 5 :height 1.0 :font-size 8))
-
 (def resize-clip (start end)
   (focus-command "focus-clip-resize" (dict :start-beat start :end-beat end)))
 
-(def clip-panel-rows (c)
-  (v-stack :gap 0.2
-      (panel-row "Start"
-        (clip-picker "panel-start" c.start 0 512
-          |v| (unless (= v c.start) (resize-clip v c.end))))
-      (panel-row "End"
-        (clip-picker "panel-end" c.end 0 512
-          |v| (unless (= v c.end) (resize-clip c.start v))))
-    (panel-row "Offset"
-      (clip-picker "panel-offset" (shown-offset c.offset)
-        (if (pinned-pattern?) -256 0) 256
-        |v| (unless (= v (shown-offset c.offset))
-              (focus-command "focus-set-offset" (dict :offset-steps v)))))))
+(def set-offset (c steps)
+  (unless (= steps (shown-offset c.offset))
+    (focus-command "focus-set-offset" (dict :offset-steps steps))))
 
-(def panel-length-row ()
-  (panel-row "Length"
-    (clip-picker "panel-length" (num-steps) 1 (if (take-focus?) 4096 256)
-      |v| (unless (= v (num-steps)) (set-focus-length v))
-      :noui true)))
+(def panel-button (text key width on-click &key (active false) (disabled false))
+  (button text :key key :width width :height 1.05 :font-size 10
+    :active active
+    :disabled disabled
+    :focusable false
+    :active-background-color accent
+    :active-color :black
+    :on-click on-click))
+
+;; A section: its fold header, then its fields inset from the panel's sides.
+(def panel-section (key title folded? on-toggle body)
+  (v-stack :key key :width :fill :gap 0.3
+    (eseq.audio-clip/fold-header (str key "-header") title folded? on-toggle)
+    (unless folded? (eseq.audio-clip/section-body body))))
+
+;; Duplicate (Ableton's): double the playing pattern, its steps repeated.
+;; The live pattern only: a pinned one is shared by its clips.
+(def duplicate-loop ()
+  (eseq.seq-core-state/cool-off-follow)
+  (host-command "menu-pattern-double" (dict)))
+
+(def clip-section (t)
+  (let ((c piano-roll.clip)
+        (take (take-focus?))
+        (steps (num-steps)))
+    (panel-section "panel-clip" "Clip" clip-panel-view.clip-folded
+      (lambda () (set! clip-panel-view.clip-folded (not clip-panel-view.clip-folded)))
+      (v-stack :width column :gap 0.3
+        ;; Start: where the clip starts playing in its loop (the signed
+        ;; offset); a pattern played live starts at its loop.
+        (h-stack :width :fill :gap 0.4
+          (field-col "panel-start-label" "Start"
+            (if c
+              (step-position-field t "panel-start" (shown-offset c.offset) |v| (set-offset c v))
+              ;; The session pattern starts where its loop does.
+              (step-position-field t "panel-start" (loop-start) |v| (unless (= v (loop-start)) (move-loop v)))))
+          (when (and (not take) (live-focus?))
+            (v-stack :gap 0.1
+              (box :height 1.0 :width half-column)
+              ;; Duplicate repeats the whole pattern, so a loop that starts
+              ;; later than its first step has nothing it can double.
+              (panel-button "Duplicate" "panel-duplicate" half-column
+                |e| (duplicate-loop)
+                :disabled (or (> (* steps 2) 256) (> (loop-start) 0))))))
+        ;; A pattern loops, a take plays once (spec 6's duality).
+        (panel-button "↺  Loop" "panel-loop" column |e| nil :active (not take))
+        ;; The loop: where it starts and how long it runs (a take: its length).
+        (h-stack :width :fill :gap 0.4
+          (field-col "panel-position-label" "Position"
+            (step-position-field t "panel-position" (loop-start)
+              |v| (unless (or take (= v (loop-start))) (move-loop v))))
+          (field-col "panel-length-label" "Length"
+            (step-length-field t "panel-length" (if take steps (loop-length))
+              |v| (if take
+                    (let ((v (min v 4096))) (unless (= v steps) (set-focus-length v)))
+                    (unless (= v (loop-length))
+                      (set-focus-loop (loop-start) (+ (loop-start) v)))))))
+        ;; The pattern's length, separate from its loop: what it holds. The
+        ;; steps past it are hidden (kept, and back when it grows).
+        (unless take
+          (field-col "panel-pattern-length-label" "Pattern Length"
+            (step-length-field t "panel-pattern-length" steps
+              |v| (let ((v (min v 256)))
+                    (unless (= v steps)
+                      (set-focus-length v)
+                      (finish-focus-length))))))
+        ;; A pinned clip's place in the song (beats).
+        (when c
+          (h-stack :width :fill :gap 0.4
+            (field-col "panel-song-start-label" "Song Start"
+              (beat-position-field "panel-song-start" c.start
+                |v| (unless (= v c.start) (resize-clip v c.end))))
+            (field-col "panel-song-end-label" "Song End"
+              (beat-position-field "panel-song-end" c.end
+                |v| (unless (= v c.end) (resize-clip c.start v))))))))))
+
+;; The ids a transform acts on: the selected notes, or none for all.
+(def selected-note-ids ()
+  (map |n| n.item (filter |n| n.selected piano-roll.notes)))
+
+(def transform! (op &key (amount 0) (factor 1))
+  (unless (empty? piano-roll.notes)
+    (seq-piano-roll-action
+      (dict :type :transform-items :op op :ids (selected-note-ids)
+            :amount amount :factor factor))))
+
+(def notes-section (t)
+  (let ((n (len (selected-note-ids)))
+        (none (empty? piano-roll.notes)))
+    (panel-section "panel-notes"
+      (if (> n 0) (str "Notes (" n " selected)") "Notes (all)")
+      clip-panel-view.notes-folded
+      (lambda () (set! clip-panel-view.notes-folded (not clip-panel-view.notes-folded)))
+      (v-stack :width column :gap 0.3
+        (eseq.audio-clip/section-label "panel-transpose-label" "Transpose")
+        (h-stack :width :fill :gap 0.3
+          (panel-button "-12" "panel-transpose-down-12" 3.05 |e| (transform! :transpose :amount -12) :disabled none)
+          (panel-button "-1" "panel-transpose-down" 3.05 |e| (transform! :transpose :amount -1) :disabled none)
+          (panel-button "+1" "panel-transpose-up" 3.05 |e| (transform! :transpose :amount 1) :disabled none)
+          (panel-button "+12" "panel-transpose-up-12" 3.05 |e| (transform! :transpose :amount 12) :disabled none))
+        (eseq.audio-clip/section-label "panel-time-label" "Time")
+        (h-stack :width :fill :gap 0.4
+          (panel-button "÷2" "panel-time-half" half-column |e| (transform! :scale-time :factor 0.5) :disabled none)
+          (panel-button "×2" "panel-time-double" half-column |e| (transform! :scale-time :factor 2) :disabled none))
+        (h-stack :width :fill :gap 0.4
+          (panel-button "Reverse" "panel-reverse" half-column |e| (transform! :reverse) :disabled none)
+          (panel-button "Invert" "panel-invert" half-column |e| (transform! :invert) :disabled none))
+        (h-stack :width :fill :gap 0.4
+          (panel-button "Legato" "panel-legato" half-column |e| (transform! :legato) :disabled none)
+          (panel-button "Quantize" "panel-quantize" half-column
+            |e| (eseq.quantize/quantize-piano-roll) :disabled none))))))
+
+;; Speed and swing are the PATTERN's (they swap with the scene), read and
+;; written through the track's live pattern: shown while the piano roll
+;; follows it.
+(def groove-section (t)
+  (panel-section "panel-groove" "Groove" clip-panel-view.groove-folded
+    (lambda () (set! clip-panel-view.groove-folded (not clip-panel-view.groove-folded)))
+    (v-stack :width column :gap 0.3
+      (h-stack :width :fill :gap 0.4
+        (eseq.audio-clip/warp-dropdown "panel-speed" "Speed" half-column
+          (timebase-label t.timebase) (map timebase-label timebase-options)
+          |label| (let ((o (first (filter |o| (= (timebase-label o) label) timebase-options))))
+                    (when o (set! t.timebase o))))
+        (v-stack :gap 0.1
+          (eseq.audio-clip/section-label "panel-swing-label" "Swing")
+          (number-picker :key "panel-swing" :width half-column :height 1.05 :font-size 10
+            :value t.swing :min 50 :max 75 :decimals 0 :unit "%"
+            :on-change |v| (set! t.swing v))))
+      (eseq.audio-clip/warp-dropdown "panel-swing-resolution" "Swing On" half-column
+        t.swing-resolution swing-resolution-options
+        |label| (set! t.swing-resolution label)))))
 
 (def clip-panel (t)
-  (box :height :fill
-    (v-stack
-      :height :fill
-      :width clip-panel-width
-      (box
-        :height 1.2
-        :width :fill
-        (h-stack
-          :gap 0
-          (badge (substring t.name 0 15)
-            :key (str "pianoroll-label-content-" t.index)
-            :icon (eseq.track-collapse/instrument-icon t.instrument-type)
-            :width clip-panel-width
-            :height 1.2
-            :padding 0
-            :corner-radius 0
-            :font-size 10
-            :h-align :left
-            :background-color (color-rgba t.color 1.0)
-            :border-color :transparent
-            :highlight-color :transparent
-            :shadow-color :transparent
-            :color :black
-            :bg :transparent)))
-      (box :width :fill :height 1.2
-        :background-color :mixer-strip-selected-bg
-        (h-stack :height 1.2 (box :width 0.5)
-          (label piano-roll.focus-label
-            :key "panel-source"
-            :height 1.2
-            :v-align :center
-            :font-size 10 :color :white :bg :transparent)))
-      (box :padding 1 :height 6
+  (box :key "clip-panel-box" :width clip-panel-width :height :fill
+    :background-color :fx-panel-bg
+    (v-stack :width :fill :height :fill :gap 0.15
+      ;; The track (its colour) and the source the edits land in.
+      (badge (substring t.name 0 15)
+        :key (str "pianoroll-label-content-" t.index)
+        :icon (eseq.track-collapse/instrument-icon t.instrument-type)
         :width clip-panel-width
-        (v-stack :gap 0.25
-          (let ((c piano-roll.clip))
-            (if c (clip-panel-rows c) (nothing)))
-          (panel-length-row)
-          ;; Informational in v1 (spec 6): states the pattern/take duality;
-          ;; layout leaves room for Position/Length when sub-pattern windows
-          ;; land (5.1).
-          (panel-static "Loop" (if (take-focus?) "off" "on") "panel-loop"))))))
+        :height 1.2
+        :padding 0
+        :corner-radius 0
+        :font-size 10
+        :h-align :left
+        :background-color (color-rgba t.color 1.0)
+        :border-color :transparent
+        :highlight-color :transparent
+        :shadow-color :transparent
+        :color :black
+        :bg :transparent)
+      (eseq.audio-clip/section-body
+        (label piano-roll.focus-label
+          :key "panel-source"
+          :truncate true
+          :width column
+          :height 1.1
+          :v-align :center
+          :font-size 11 :color :white :bg :transparent))
+      (scroll :key "panel-scroll" :width :fill :flex 1 :edge-fade false :scrollbar :auto
+        (v-stack :width :fill :gap 0.5
+          (clip-section t)
+          (notes-section t)
+          (if (live-focus?) (groove-section t) (nothing)))))))
 
 ;; ── Automation lane (bead eseq-2k9p.21) ───────────────────────────────────
 ;; One parameter across the focus axis, Ableton velocity-lane style: a dot at
@@ -846,7 +1053,7 @@
           :max (get lane :max)
           :default (get lane :default)
           :increment (get lane :increment)
-          :time-ruler piano-roll-time-ruler
+          :time-ruler (piano-roll-time-ruler t)
           :background :piano-white-lane
           :grid-subdivide piano-roll-grid-subdivide
           :view-start #'piano-roll-view.start

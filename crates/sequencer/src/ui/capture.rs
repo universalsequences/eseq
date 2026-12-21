@@ -264,6 +264,10 @@ struct CaptureTrackSpec {
     display_name: Option<String>,
     solo: bool,
     num_steps: Option<usize>,
+    /// `:loop-start`: the pattern's loop start (clip-edit-target §5.2).
+    loop_start: Option<usize>,
+    /// `:loop-end`: the pattern's loop end, inside its length.
+    loop_end: Option<usize>,
     /// `(step, transpose)` pairs authored via `:steps (0 (4 12) 8 ...)`;
     /// applied to the live pattern and persisted into the scene's pattern
     /// pool so pool-derived read surfaces (song lane previews) see them.
@@ -543,6 +547,8 @@ fn parse_capture_track(expression: &Expression) -> Result<CaptureTrackSpec, Stri
     let mut display_name = None;
     let mut solo = false;
     let mut num_steps = None;
+    let mut loop_start = None;
+    let mut loop_end = None;
     let mut steps = Vec::new();
     let mut step_params = Vec::new();
     let mut instrument_locks = Vec::new();
@@ -583,6 +589,22 @@ fn parse_capture_track(expression: &Expression) -> Result<CaptureTrackSpec, Stri
                     ));
                 }
                 num_steps = Some(steps);
+            }
+            "loop-start" => {
+                let start = expression_usize(value)
+                    .ok_or_else(|| ":loop-start expects a step index".to_string())?;
+                if start >= MAX_STEPS {
+                    return Err(format!(":loop-start must be below {MAX_STEPS}, got {start}"));
+                }
+                loop_start = Some(start);
+            }
+            "loop-end" => {
+                let end = expression_usize(value)
+                    .ok_or_else(|| ":loop-end expects a step count".to_string())?;
+                if !(1..=MAX_STEPS).contains(&end) {
+                    return Err(format!(":loop-end must be between 1 and {MAX_STEPS}, got {end}"));
+                }
+                loop_end = Some(end);
             }
             "steps" => steps = parse_capture_steps(value)?,
             "step-params" => {
@@ -654,6 +676,8 @@ fn parse_capture_track(expression: &Expression) -> Result<CaptureTrackSpec, Stri
         display_name,
         solo,
         num_steps,
+        loop_start,
+        loop_end,
         steps,
         step_params,
         instrument_locks,
@@ -824,6 +848,12 @@ fn apply_capture_project(app: &mut app::App, project: &CaptureProjectSpec) -> Re
         app.state.pattern.track_params[track].set_solo(spec.solo);
         if let Some(num_steps) = spec.num_steps {
             app.state.pattern.track_params[track].set_num_steps(num_steps);
+        }
+        if let Some(loop_start) = spec.loop_start {
+            app.state.pattern.track_params[track].set_loop_start(loop_start);
+        }
+        if let Some(loop_end) = spec.loop_end {
+            app.state.pattern.track_params[track].set_loop_end(loop_end);
         }
         if let Some(scale_idx) = spec.scale {
             let params = &app.state.pattern.track_params[track];
@@ -1124,6 +1154,7 @@ fn open_capture_editor_session(
     {
         let rt = editor.runtime_mut();
         present_editor_open(rt, mode, &buffer, run_mode, surface);
+        present_editor_save_access(rt, &path);
         if instrument {
             present_editor_saved(rt, &display_instrument_name(&name), crate::host_commands::editor_release_of(&name), false);
             present_editor_releases(rt, crate::host_commands::instrument_release_listing(app, &name));
@@ -2328,6 +2359,8 @@ mod tests {
                 display_name: Some("Drums".to_string()),
                 solo: true,
                 num_steps: Some(8),
+                loop_start: None,
+                loop_end: None,
                 steps: vec![],
                 step_params: vec![],
                 instrument_locks: vec![],

@@ -42,7 +42,7 @@ mod source;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(crate) use assets::ImportSampleCache;
 pub use links::Lines;
@@ -54,7 +54,7 @@ pub use source::{
 use super::App;
 use crate::effects::HostControl;
 use crate::project::ProjectTrackKind;
-use crate::sequencer::SceneBankId;
+use crate::sequencer::{PatternId, SceneBankId};
 use links::IdMap;
 use place::ImportContext;
 
@@ -591,6 +591,18 @@ impl App {
             sequencers,
             target: request.target,
         };
+        // What each new plain track's pool held before its lanes came in: the
+        // empty pattern per scene it was made with, and its track sound.
+        let made_with: Vec<(usize, Vec<PatternId>)> = self.state.with_project_scenes(|scenes| {
+            context
+                .plain
+                .iter()
+                .filter_map(|(_, new)| {
+                    let pool = scenes.track_pools.get(*new)?;
+                    Some((*new, pool.patterns.keys().copied().collect()))
+                })
+                .collect()
+        });
         let placement =
             self.apply_recorded_scene_structure_mutation("Import scenes", |app| app.place_import(&context))?;
         summary.bank = Some(placement.bank);
@@ -604,8 +616,45 @@ impl App {
         debug_assert_eq!(self.state.current_scene_index(), current, "an import never moves the playing scene");
         self.apply_pattern_launch(&crate::quantized_launch::PatternLaunchTarget::Scene { scene: current })
             .map_err(|error| format!("Could not relaunch the playing scene: {error:?}"))?;
+        self.drop_unplaced_made_with_patterns(&made_with)?;
         self.state.publish_scheduler_snapshot();
         Ok(summary)
+    }
+
+    /// The patterns a new plain track was made with that no scene, pin,
+    /// take or track sound holds once its lanes are placed: without this a
+    /// track imported over N scenes shows N empty clips before its own.
+    /// After the relaunch, which releases the pins that kept the playing
+    /// scene's save-back on one of them.
+    fn drop_unplaced_made_with_patterns(&mut self, made_with: &[(usize, Vec<PatternId>)]) -> Result<(), String> {
+        let unplaced = |scenes: &crate::sequencer::ProjectScenes| -> Vec<(usize, PatternId)> {
+            made_with
+                .iter()
+                .flat_map(|(track, ids)| {
+                    let track = *track;
+                    let held: HashSet<PatternId> = scenes
+                        .scenes
+                        .iter()
+                        .filter_map(|scene| scene.cells.get(track).copied().flatten())
+                        .chain(scenes.track_overrides.get(track).copied().flatten())
+                        .chain(scenes.track_sounds.get(track).copied().flatten())
+                        .chain(scenes.take_pools.get(track).into_iter().flat_map(|takes| takes.claimed()))
+                        .collect();
+                    ids.iter().filter(move |id| !held.contains(id)).map(move |id| (track, *id))
+                })
+                .collect()
+        };
+        if self.state.with_project_scenes(|scenes| unplaced(scenes).is_empty()) {
+            return Ok(());
+        }
+        self.apply_recorded_scene_structure_mutation("Import scenes", |app| {
+            app.state.with_scenes_mut(|scenes| {
+                for (track, id) in unplaced(scenes) {
+                    scenes.track_pools[track].remove(id);
+                }
+            });
+            Ok(())
+        })
     }
 
     /// Step 2: one source kit through the kit loader.

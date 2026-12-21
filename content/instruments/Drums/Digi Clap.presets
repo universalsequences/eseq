@@ -6,6 +6,7 @@
     {
       "id": "808 Classic",
       "name": "808 Classic",
+      "tags": ["character:electronic", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 1,
@@ -23,6 +24,7 @@
     {
       "id": "808 Dub",
       "name": "808 Dub",
+      "tags": ["character:airy", "character:dark"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 1,
@@ -44,6 +46,7 @@
     {
       "id": "808 Tight",
       "name": "808 Tight",
+      "tags": ["character:punchy", "character:clean"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 1,
@@ -61,6 +64,7 @@
     {
       "id": "909 Clap",
       "name": "909 Clap",
+      "tags": ["character:electronic", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 2,
@@ -79,6 +83,7 @@
     {
       "id": "909 Big Room",
       "name": "909 Big Room",
+      "tags": ["character:airy", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 2,
@@ -98,6 +103,7 @@
     {
       "id": "Linn Clap",
       "name": "Linn Clap",
+      "tags": ["character:lofi", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "engine": 3,
@@ -118,6 +124,7 @@
     {
       "id": "Linn Crushed",
       "name": "Linn Crushed",
+      "tags": ["character:lofi", "character:gritty"],
       "base_note_offset": -3.0,
       "params": {
         "engine": 3,

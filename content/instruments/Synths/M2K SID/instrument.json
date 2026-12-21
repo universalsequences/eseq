@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K SID-6581 chip voice: five waves with ring mod and sync, PWM. Chiptune leads, basses, blips and glitches; key knobs: wave, pw/pwad, mod, mfrq.",
+  "tags": ["synthesis:virtual-analog", "synthesis:phase-distortion", "pitched"]
+}

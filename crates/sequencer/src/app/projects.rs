@@ -317,9 +317,17 @@ pub(super) fn resolve_live_macro_target(
                 key: MacroParamKey::for_instrument(track, param_idx, param_id),
             })
         }
-        ParamTarget::StepParam { .. }
-            | ParamTarget::ProcessInlet { .. }
-            | ParamTarget::BusSend { .. } => None,
+        ParamTarget::BusSend { bus } => {
+            let dest = BusId(*bus);
+            if track >= state.active_track_count() || !buses.iter().any(|b| b.id == dest) {
+                return None;
+            }
+            Some(ResolvedMacroTarget {
+                target: target.clone(),
+                key: MacroParamKey::for_bus_send(track, dest),
+            })
+        }
+        ParamTarget::StepParam { .. } | ParamTarget::ProcessInlet { .. } => None,
         _ => Some(ResolvedMacroTarget {
             target: target.clone(),
             key: MacroParamKey::from_target(scope, target, None)?,
@@ -1340,6 +1348,9 @@ impl App {
         self.groups.clear();
         self.track_order.clear();
         self.grooves.clear();
+        self.macro_engine = crate::macro_engine::MacroEngine::default();
+        self.state
+            .publish_macro_overrides(self.macro_engine.override_snapshot());
         self.replace_instances(crate::project::ProjectInstances::default());
         self.publish_rack_choke_runtime();
         self.clear_project_arrangement_state();
@@ -5839,25 +5850,48 @@ impl App {
                         }
                         InstrumentType::Custom => {
                             slot.instrument_run_mode = graph_slot.instrument_run_mode;
-                            slot.instrument_slot.node_id = graph_slot.instrument_slot.node_id;
-                            slot.instrument_slot.modulator_node_id =
-                                graph_slot.instrument_slot.modulator_node_id;
-                            slot.instrument_slot.param_node_indices =
-                                graph_slot.instrument_slot.param_node_indices.clone();
-                            slot.instrument_slot.param_node_spans =
-                                graph_slot.instrument_slot.param_node_spans.clone();
-                            slot.instrument_slot.transport_phase_param_idx =
-                                graph_slot.instrument_slot.transport_phase_param_idx;
-                            slot.instrument_slot.num_params = graph_slot.instrument_slot.num_params;
-                            if slot.instrument_slot.defaults.len()
-                                != graph_slot.instrument_slot.defaults.len()
+                            // Restore this pattern's own saved values against the
+                            // live descriptor, exactly as a plain instrument track
+                            // does. A saved layout that differs from the live one
+                            // (params appended since, e.g. the keytrack settings)
+                            // must still keep its per-scene values: replacing them
+                            // with the live slot's gave every scene the one sound.
+                            let saved_instrument = rack_tracks
+                                .get(track_idx)
+                                .and_then(Option::as_ref)
+                                .and_then(|rack| rack.slots.get(slot_idx))
+                                .map(|saved| &saved.instrument_slot)
+                                .filter(|saved| saved.num_params > 0);
+                            if let (Some(saved), Some(desc)) =
+                                (saved_instrument, self.rack_slot_descriptor(graph_slot))
                             {
-                                slot.instrument_slot.defaults =
-                                    graph_slot.instrument_slot.defaults.clone();
+                                slot.instrument_slot = project_custom_instrument_slot_into_synced_snapshot(
+                                    saved.clone(),
+                                    desc,
+                                    graph_slot.instrument_slot.node_id,
+                                    graph_slot.instrument_slot.modulator_node_id,
+                                );
+                            } else {
+                                slot.instrument_slot.node_id = graph_slot.instrument_slot.node_id;
+                                slot.instrument_slot.modulator_node_id =
+                                    graph_slot.instrument_slot.modulator_node_id;
+                                slot.instrument_slot.param_node_indices =
+                                    graph_slot.instrument_slot.param_node_indices.clone();
+                                slot.instrument_slot.param_node_spans =
+                                    graph_slot.instrument_slot.param_node_spans.clone();
+                                slot.instrument_slot.transport_phase_param_idx =
+                                    graph_slot.instrument_slot.transport_phase_param_idx;
+                                slot.instrument_slot.num_params = graph_slot.instrument_slot.num_params;
+                                if slot.instrument_slot.defaults.len()
+                                    != graph_slot.instrument_slot.defaults.len()
+                                {
+                                    slot.instrument_slot.defaults =
+                                        graph_slot.instrument_slot.defaults.clone();
+                                }
+                                let num_params = slot.instrument_slot.num_params as usize;
+                                slot.instrument_slot.plocks.truncate_params(num_params);
+                                slot.instrument_slot.rebuild_lock_param_ids();
                             }
-                            let num_params = slot.instrument_slot.num_params as usize;
-                            slot.instrument_slot.plocks.truncate_params(num_params);
-                            slot.instrument_slot.rebuild_lock_param_ids();
                         }
                         InstrumentType::Empty | InstrumentType::Audio | InstrumentType::Modulator | InstrumentType::Rack => {}
                     }
@@ -7152,6 +7186,7 @@ mod tests {
         let preset = crate::lisp_host::InstrumentPreset {
             id: "legacy".to_string(),
             name: "Legacy".to_string(),
+            tags: Vec::new(),
             base_note_offset: 0.0,
             params: std::collections::BTreeMap::from([
                 ("attack".to_string(), 0.2),
@@ -7191,6 +7226,7 @@ mod tests {
         let preset = crate::lisp_host::InstrumentPreset {
             id: "saved".to_string(),
             name: "Saved".to_string(),
+            tags: Vec::new(),
             base_note_offset: 7.0,
             params,
             key_locks,
@@ -8913,5 +8949,64 @@ mod kit_parking_tests {
             assert!(scenes.scenes.iter().all(|scene| scene.parked_kits.is_empty()));
         });
         assert_eq!(sounding(app, group_id, pad), vec![true, true, true, false]);
+    }
+}
+
+/// A rack slot's per-scene instrument values survive a reopen when the saved
+/// layout is shorter than the live one (eseq: params appended to the
+/// instrument since the save, e.g. the keytrack settings of b6606c216).
+#[cfg(test)]
+mod rack_slot_layout_restore_tests {
+    use crate::app::test_rig::{new_scene, Rig};
+
+    #[test]
+    fn rack_custom_slot_keeps_each_scenes_values_saved_before_keytrack_params() {
+        let mut rig = Rig::new();
+        let app = rig.app();
+        let rack = app.graph_controller().add_empty_layer_rack_track().unwrap();
+        app.add_saved_instrument_slot_to_rack_sync(rack, "factory:Synths/Digi FM").unwrap();
+        new_scene(app);
+        rig.render();
+
+        let app = rig.app();
+        let live_slot = app.state.live_rack_track_snapshot(rack).unwrap().slots[0].clone();
+        let desc = app.rack_slot_descriptor(&live_slot).expect("Digi FM descriptor").clone();
+        let keytrack = desc
+            .params
+            .iter()
+            .rev()
+            .take_while(|param| crate::instruments::voice_modulator::is_keytrack_param_name(&param.name))
+            .count();
+        assert!(keytrack > 0, "Digi FM's descriptor ends in keytrack settings");
+        let cutoff = desc.params.iter().position(|param| param.name == "cutoff").unwrap();
+
+        // What a build from before the keytrack settings saved: the layout
+        // without that tail, and a different cutoff in each scene.
+        let mut project = app.capture_project("rack-layout-restore").unwrap();
+        assert_eq!(project.patterns.len(), 2);
+        for (scene, pattern) in project.patterns.iter_mut().enumerate() {
+            let slot = &mut pattern.rack_tracks[rack].as_mut().unwrap().slots[0].instrument_slot;
+            let saved = desc.params.len() - keytrack;
+            slot.num_params = saved as u32;
+            slot.defaults.truncate(saved);
+            slot.param_node_indices.truncate(saved);
+            slot.param_node_spans.truncate(saved);
+            slot.plocks.truncate_params(saved);
+            slot.plock_param_ids.truncate_params(saved);
+            slot.defaults[cutoff] = 1000.0 * (scene + 1) as f32;
+        }
+
+        rig.reload("rack-layout-restore", project);
+        let reopened = rig.app().capture_project("rack-layout-restore").unwrap();
+        let cutoffs: Vec<f32> = reopened
+            .patterns
+            .iter()
+            .map(|pattern| {
+                let slot = &pattern.rack_tracks[rack].as_ref().unwrap().slots[0].instrument_slot;
+                assert_eq!(slot.defaults.len(), desc.params.len(), "the keytrack tail is restored");
+                slot.defaults[cutoff]
+            })
+            .collect();
+        assert_eq!(cutoffs, vec![1000.0, 2000.0], "each scene keeps its own sound");
     }
 }

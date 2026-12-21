@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Port of the Mutable Instruments Plaits macro oscillator with all 24 models (virtual-analog, FM, wavetable, formant, string, modal, noise, drum models). Very versatile; pick `model`, then shape with harmonics, timbre and morph.",
+  "tags": ["synthesis:virtual-analog", "synthesis:fm", "synthesis:wavetable", "pitched"]
+}

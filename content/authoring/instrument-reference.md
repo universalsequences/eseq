@@ -560,3 +560,30 @@ Live UI authoring & `probe-view` visualizations (Agent Pane):
   - `:view :meter` (`:orientation :vertical|:horizontal`, `:min`, `:max`, `:origin`, `:peak-hold`)
   - `:view :number` (`:decimals`, `:unit`, `:font-size`, `:align`, `:color`)
   - `:view :spectrogram` (FFT waterfall; requires `(probe sig @id "…" @view spectrogram)` in DSP)
+
+## Tags and description
+
+Give every finished instrument a one-sentence `description` and engine `tags`
+in its `instrument.json`, and give each preset in its `.presets` bank
+`role:` (and optionally `character:`) tags, so people and agents can find it
+by what it is (docs/instrument-tags-spec.md):
+
+```json
+{ "version": 1, "run_mode": "instrument",
+  "description": "Two-head tabla model; strike position and damping shape the pitch bend.",
+  "tags": ["synthesis:physical-model", "unpitched"] }
+```
+
+```json
+{ "id": "Dayan Ge", "name": "Dayan Ge", "tags": ["role:perc", "character:wooden"], ... }
+```
+
+Use only the shared vocabulary (`eseq instruments tags` prints it):
+`synthesis:` physical-model modal waveguide fm subtractive virtual-analog
+wavetable additive phase-distortion granular sample neural noise chaotic;
+`role:` bass lead pad keys pluck mallet strings brass wind voice chord arp
+sequence texture drone fx kit kick snare clap hat cymbal tom perc;
+`character:` bright dark warm airy glassy metallic wooden acoustic electronic
+gritty lofi clean punchy soft evolving static; plain: pitched unpitched mono
+poly generative. A single-purpose instrument (a kick) carries its `role:` in
+`instrument.json`. `eseq instrument check` rejects unknown tags.

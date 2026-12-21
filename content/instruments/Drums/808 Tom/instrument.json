@@ -1,6 +1,8 @@
 {
   "version": 1,
   "run_mode": "instrument",
+  "description": "TR-808 low tom identified from a sample, with tunable body, click and noise layers. Use for tonal toms and pitched-down fills; key knobs are tune, release and start_ratio (pitch sweep).",
+  "tags": ["synthesis:virtual-analog", "unpitched", "role:tom"],
   "current": 2,
   "releases": {
     "1": { "path": "versions/1", "name": "Drums/808 Tom" },

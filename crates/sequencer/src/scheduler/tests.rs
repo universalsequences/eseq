@@ -1292,6 +1292,36 @@
         assert_eq!(triggers[0].step, 0);
     }
 
+    /// A loop window (clip-edit-target spec §5.2): a 16-step pattern looping
+    /// steps 4..8 plays steps 4, 5, 6, 7, then 4 again on beat 1 — the steps
+    /// outside the window keep their notes and never sound.
+    #[test]
+    fn a_loop_window_plays_only_its_steps_and_wraps_to_its_start() {
+        let state = SequencerState::new(1, vec![default_empty_effect_chain()]);
+        state.toggle_play();
+        for step in 0..16 {
+            state.toggle_step_and_clear_plocks(0, step);
+        }
+        // The loop sits inside the 16-step length (separate from it).
+        state.pattern.track_params[0].set_num_steps(16);
+        state.pattern.track_params[0].set_loop_start(4);
+        state.pattern.track_params[0].set_loop_end(8);
+        let snapshot = state.publish_scheduler_snapshot();
+        let mut clock = SnapshotSequencerClock::new(48_000);
+        let mut fired = Vec::new();
+        while clock.total_beats < 2.0 - 1e-6 {
+            for trigger in clock.process_chunk(256, &snapshot, &state) {
+                fired.push((trigger.step, (trigger.absolute_beats * 4.0).round() as i64));
+            }
+        }
+        // The clock looks ahead past beat 2: two passes are what it settles.
+        assert_eq!(
+            fired[..8],
+            [(4, 0), (5, 1), (6, 2), (7, 3), (4, 4), (5, 5), (6, 6), (7, 7)],
+            "(step, sixteenth) pairs"
+        );
+    }
+
     /// Recording an arrangement stamps free-run phase through the pattern's
     /// REAL geometry (`PatternStepGeometry`); anchored song playback of that
     /// stamp must then reproduce the free-run performance trigger-for-trigger

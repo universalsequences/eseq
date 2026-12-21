@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Monomachine-style dynamic FM: two modulators with per-note ratio sweep envelopes, morphable parallel/serial topology and op1 feedback. Good for evolving FM bells, stabs and basses; key knobs are idx1/idx2, sweep1/sweep2 and ratio1/ratio2.",
+  "tags": ["synthesis:fm", "pitched"]
+}

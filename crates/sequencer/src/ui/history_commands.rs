@@ -354,6 +354,13 @@ pub(super) fn apply_slice2_history_host_command(
             n: map_usize(map, "value")
                 .ok_or_else(|| "track pattern length was invalid".to_string())?,
         },
+        "set-loop" => app::AppCommand::SetTrackLoopWindow {
+            track,
+            start: map_usize(map, "start")
+                .ok_or_else(|| "pattern loop start was invalid".to_string())?,
+            end: map_usize(map, "end")
+                .ok_or_else(|| "pattern loop end was invalid".to_string())?,
+        },
         "timebase-plock" => app::AppCommand::SetTimebasePlockMulti {
             track,
             steps: map_usize_list(map, "steps")

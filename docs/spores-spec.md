@@ -438,33 +438,46 @@ every stem is a session audio clip on its track
 
 ### 5.2 Warp
 
-Clips in **Beats** mode (the region player's Beats warp), fill = loop. This reproduces the
-old retrigger warp (§1.3) closely; Tones/Texture (eseq-y2cu.3) are not needed
-for parity and would be a deliberate sound change. `sample_bpm` comes from the
-analysis document. 1x/÷2/×2 and the ¼x…4x ladder multiply `sample_bpm`.
-Transpose is Beats-mode per-segment repitch, matching the old varispeed grains.
+*As built (2026-12-17):* every Spores segment clip uses **Complex** warp
+(`:warp :complex`, polyphonic phase-vocoder time-stretch with ahead-of-time
+priming), driven by per-downbeat warp markers and the segment's unrounded
+`sample_bpm`. 1x/÷2/×2 and the ¼x…4x ladder rescale `sample_bpm` and the
+clip's warp markers proportionally. Transpose is independent of tempo via
+`audio-track-pitch!`.
 
 ### 5.3 Swaps, sections and loops
 
-*As built (2026-12-05):* swaps, sections and loops are **session clip
-launches**, not `sampler-retarget`. A slot's track gets one clip per stem
-(`audio-clip-ensure`), launched with per-launch overrides:
+*As built (2026-12-17):* swaps, sections and loops are **per-segment
+session audio clips** in explicit mixer clip slots, with no launch-time
+timing overrides:
 
-```
-(audio-clip-launch track clip :start <frames> :loop (<start> <end>)
-                   :anchor <frames> :sample-bpm <bpm> :quantize :bar)
-```
-
-The launch arms on the audio thread against the render timeline and fires on
-its bar's exact frame; a stem whose decode finishes after the bar joins where
-it would have been (its anchor stays on the bar), so the stems of one song
-launched together stay sample-locked. The swap crossfades (256 frames, equal
-power). A launch identical to the one playing is skipped (no restart,
-eseq-j4q6.39). A launch is the track's current clip across Stop: Play starts
-every current clip from the top on its own, so the play edge only refreshes
-gains and pitch; Stop ramps every clip out. Pitch is `audio-track-pitch!`
-(the card transpose + key match + tape detune, independent of tempo);
-playheads read `audio-clip-status :position`.
+- When a song is loaded onto a slot's rig track(s) (Base song on A tracks,
+  Alt song on B tracks), every playable segment is eagerly created as its
+  own looping audio clip (`audio-clip-create ... :scene <next-free-slot>`)
+  with its bar-aligned start, loop bounds, anchor, unrounded segment BPM
+  and **per-downbeat warp markers** (`:warp-marker-frames`) stored directly
+  on the clip.
+- Beat `0` (`1.1.1`) of each clip sits at the segment's downbeat, and every
+  subsequent downbeat in the segment is pinned to its cumulative beat
+  (counting analysed `beats` per bar so 2-beat turnarounds, 3/4 bars, and
+  skipped downbeats never double/half-stretch, and scaled by the tempo fold
+  ratio). When a segment ends off a 4/4 bar boundary, the loop end snaps to
+  the last whole-bar marker so looping never wraps half a bar out of phase.
+- Launching a segment calls `(audio-clip-launch track clip :quantize :bar
+  :in-phase ... :from-beat <shared>)` with zero `:start`/`:loop`/`:anchor`
+  overrides — so the mixer, Clip View, scenes and arrangement all see and
+  edit the exact same clips, and multi-stem launches share one `:from-beat`
+  so they never straddle a bar boundary.
+- `÷2` / `×2` / warp ladder write `:sample-bpm` on the song's segment clips;
+  changing `:sample-bpm` on a clip with warp markers rescales its markers
+  proportionally around beat `0` in the host, keeping every downbeat locked
+  at the new speed.
+- The `Loop` toggle narrows the active segment clip to a bar-aligned 4-bar
+  loop directly on the clip (or restores its full bar-aligned segment loop).
+- Play starts every current clip from the top on its own, so the play edge
+  only refreshes gains and pitch; Stop ramps every clip out. Pitch is
+  `audio-track-pitch!` (the card transpose + key match + tape detune,
+  independent of tempo); playheads read `audio-clip-status :position`.
 
 `sampler-retarget` stays as a general tool for sampler tracks (it is
 documented and tested, and retargeting a sampler voice is still useful to

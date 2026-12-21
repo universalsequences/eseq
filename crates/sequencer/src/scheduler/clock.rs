@@ -449,7 +449,16 @@ impl SnapshotSequencerClock {
                 Some(unwound) => (unwound.step, unwound.phase.clamp(0.0, 1.0) as f32),
                 None => {
                     let idx = tc.boundaries[..num_steps + 1].partition_point(|&b| b <= pos + EPS);
-                    let step = idx.saturating_sub(1).min(num_steps - 1);
+                    // Never a step past the loop (they sit at its end).
+                    let loop_end = snapshot.tracks.get(track).map_or(num_steps, |t| {
+                        crate::sequencer::effective_loop_window(
+                            t.params.loop_start,
+                            t.params.loop_end,
+                            num_steps,
+                        )
+                        .1
+                    });
+                    let step = idx.saturating_sub(1).min(loop_end - 1);
                     let step_dur = (tc.step_ends[step] - tc.boundaries[step]).max(EPS);
                     let delay =
                         ((pos - tc.boundaries[step]).max(0.0) / step_dur).clamp(0.0, 1.0) as f32;
@@ -458,7 +467,11 @@ impl SnapshotSequencerClock {
             };
         // A hit an epsilon shy of the next boundary IS that boundary.
         if delay >= 1.0 - 1.0e-4 {
-            let next = (step + 1) % num_steps;
+            // The loop's last step is followed by its first (§5.2).
+            let (loop_start, loop_end) = snapshot.tracks.get(track).map_or((0, num_steps), |t| {
+                crate::sequencer::effective_loop_window(t.params.loop_start, t.params.loop_end, num_steps)
+            });
+            let next = if step + 1 < loop_end { step + 1 } else { loop_start };
             return (next, 0.0, (tc.step_ends[next] - tc.boundaries[next]).max(EPS));
         }
         (
@@ -698,13 +711,34 @@ impl SnapshotSequencerClock {
         const EPS: f64 = 1e-9;
         let default_tb = track_snapshot.params.timebase;
         let tc = &mut self.track_clocks[track];
+        // The loop plays [loop_start, loop_end): the steps outside it take
+        // no time, so the cycle starts on the loop start and every step
+        // index stays the pattern's own (clip-edit-target spec §5.2).
+        let (loop_start, loop_end) = crate::sequencer::effective_loop_window(
+            track_snapshot.params.loop_start,
+            track_snapshot.params.loop_end,
+            ns,
+        );
+        let loop_len = loop_end - loop_start;
 
         let mut accum = 0.0;
         for s in 0..ns {
+            if s < loop_start {
+                tc.boundaries[s] = 0.0;
+                tc.step_ends[s] = 0.0;
+                continue;
+            }
+            if s >= loop_end {
+                // Past the loop: zero-length at its end (no later step adds
+                // time, so `accum` is final), never derived.
+                tc.boundaries[s] = accum;
+                tc.step_ends[s] = accum;
+                continue;
+            }
             let tb = track_snapshot.steps[s]
                 .timebase_override
                 .unwrap_or(default_tb);
-            let step_dur = tb.step_beats(ns);
+            let step_dur = tb.step_beats(loop_len);
 
             let sync_b = sync_beats(track_snapshot.steps[s].params[StepParam::Sync.index()]);
             if sync_b > EPS {
@@ -717,7 +751,8 @@ impl SnapshotSequencerClock {
         }
         tc.boundaries[ns] = accum;
 
-        let sync0_b = sync_beats(track_snapshot.steps[0].params[StepParam::Sync.index()]);
+        let sync0_b =
+            sync_beats(track_snapshot.steps[loop_start].params[StepParam::Sync.index()]);
         tc.cycle_beats = if sync0_b > EPS {
             ceil_to_grid(accum, sync0_b).max(EPS)
         } else {

@@ -6,6 +6,7 @@
     {
       "id": "Big 24",
       "name": "Big 24",
+      "tags": ["character:acoustic", "character:dark"],
       "base_note_offset": 0.0,
       "params": {
         "tune": -39.0,
@@ -22,6 +23,7 @@
     {
       "id": "Dead",
       "name": "Dead",
+      "tags": ["character:acoustic", "character:soft", "character:static"],
       "base_note_offset": 0.0,
       "params": {
         "muffle": 1.0,
@@ -37,6 +39,7 @@
     {
       "id": "Jazz 18",
       "name": "Jazz 18",
+      "tags": ["character:acoustic", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "tune": -30.0,
@@ -53,6 +56,7 @@
     {
       "id": "Open",
       "name": "Open",
+      "tags": ["character:acoustic", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "muffle": 0.0,
@@ -66,6 +70,7 @@
     {
       "id": "Rock",
       "name": "Rock",
+      "tags": ["character:acoustic", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "muffle": 0.4,
@@ -80,12 +85,14 @@
     {
       "id": "Studio",
       "name": "Studio",
+      "tags": ["character:acoustic", "character:clean"],
       "base_note_offset": 0.0,
       "params": {}
     },
     {
       "id": "Sub",
       "name": "Sub",
+      "tags": ["character:dark", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "tune": -42.0,
@@ -103,6 +110,7 @@
     {
       "id": "Tight",
       "name": "Tight",
+      "tags": ["character:acoustic", "character:punchy"],
       "base_note_offset": 0.0,
       "params": {
         "muffle": 0.5,
@@ -116,6 +124,7 @@
     {
       "id": "Wood Beater",
       "name": "Wood Beater",
+      "tags": ["character:wooden", "character:acoustic"],
       "base_note_offset": 0.0,
       "params": {
         "beater_hard": 0.004,
@@ -128,6 +137,7 @@
     {
       "id": "tight ass kick",
       "name": "tight ass kick",
+      "tags": ["character:punchy", "character:clean"],
       "base_note_offset": 0.0,
       "params": {
         "beater_hard": 0.0029187603,
@@ -235,6 +245,7 @@
     {
       "id": "Sherman Sweep",
       "name": "Sherman Sweep",
+      "tags": ["character:gritty", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "bank": 1.0,
@@ -248,6 +259,7 @@
     {
       "id": "Sherman Crunch",
       "name": "Sherman Crunch",
+      "tags": ["character:gritty", "character:electronic"],
       "base_note_offset": 0.0,
       "params": {
         "bank": 1.0,

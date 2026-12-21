@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K FM+PAR: sine carrier with three operators in parallel, each with its own envelope; inharmonic bells and metals. Key knobs: frq1-3, env1-3, tone.",
+  "tags": ["synthesis:fm", "pitched"]
+}

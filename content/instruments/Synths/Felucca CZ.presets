@@ -6,6 +6,7 @@
     {
       "id": "Brass",
       "name": "Brass",
+      "tags": ["role:brass", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "wave": 0.0,
@@ -25,6 +26,7 @@
     {
       "id": "Organ",
       "name": "Organ",
+      "tags": ["role:keys", "character:warm"],
       "base_note_offset": 0.0,
       "params": {
         "wave": 3.0,
@@ -44,6 +46,7 @@
     {
       "id": "String",
       "name": "String",
+      "tags": ["role:strings", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "wave": 0.0,
@@ -63,6 +66,7 @@
     {
       "id": "Reso",
       "name": "Reso",
+      "tags": ["role:lead", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "wave": 5.0,
@@ -82,6 +86,7 @@
     {
       "id": "Bell",
       "name": "Bell",
+      "tags": ["role:mallet", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "wave": 6.0,
@@ -101,6 +106,7 @@
     {
       "id": "Wire",
       "name": "Wire",
+      "tags": ["role:pluck", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "wave": 4.0,

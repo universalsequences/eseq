@@ -37,8 +37,10 @@ impl TrackPatternData {
     /// stamped and resolved in (takes spec 7.1).
     pub fn step_geometry(&self) -> crate::sequencer::PatternStepGeometry {
         let num_steps = self.track_params.num_steps.max(1);
-        crate::sequencer::PatternStepGeometry::new(
+        crate::sequencer::PatternStepGeometry::with_loop_window(
             num_steps,
+            self.track_params.loop_start,
+            self.track_params.loop_end,
             self.track_params.timebase,
             |step| {
                 (
@@ -645,7 +647,10 @@ impl TrackPatternData {
         let timebase = self.track_params.timebase;
         let swing = self.track_params.swing;
         let swing_resolution = self.track_params.swing_resolution;
+        let (loop_start, loop_end) = (self.track_params.loop_start, self.track_params.loop_end);
         self.track_params = source.track_params.clone();
+        self.track_params.loop_start = loop_start;
+        self.track_params.loop_end = loop_end;
         self.track_params.num_steps = num_steps;
         self.track_params.timebase = timebase;
         self.track_params.swing = swing;
@@ -746,6 +751,8 @@ impl TrackPatternData {
         params.timebase = tp.get_timebase();
         params.swing = tp.get_swing();
         params.swing_resolution = tp.get_swing_resolution();
+        params.loop_start = tp.get_loop_start();
+        params.loop_end = tp.get_loop_end();
         restore_track_params_snapshot(tp, &params);
 
         for (slot_idx, slot_snap) in self.effect_slots.iter().enumerate() {

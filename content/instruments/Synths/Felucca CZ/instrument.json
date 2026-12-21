@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Casio CZ-style phase-distortion voice (Felucca PHASE engine): bent cosine read via DCW with paired waveforms, detuned second line and sub. Good for resonant leads, organs and brassy tones. Key knobs: DCW, wave/wave2, env amount.",
+  "tags": ["synthesis:phase-distortion", "pitched"]
+}

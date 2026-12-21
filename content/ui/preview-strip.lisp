@@ -62,7 +62,7 @@
       (stop-preview))
     (do
       (set! p.auto true)
-      (if p.buffer
+      (if (or p.buffer (and (string? p.path) (> (len p.path) 0)))
         (host-command "preview-sample" (dict :path p.path))
         nil)))
   p.auto)

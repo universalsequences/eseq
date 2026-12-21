@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K DRM-KICK: swept drum voice with pitch drop (pdep, pdec), FM, snap and click. Covers 808 booms, punchy kicks, toms and gabber. Key knobs: pdep, pdec, fm, snap.",
+  "tags": ["synthesis:fm", "unpitched", "role:kick"]
+}

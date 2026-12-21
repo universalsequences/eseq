@@ -90,12 +90,14 @@
         clip-pad-context-menu
         clip-pad-menu
         clip-slot-selection
-        clip-arrangement-strip
         track-arrangement-spans
         audio-clip-context-menu
         audio-clip-menu
         audio-clip-menu-action
         clip-slot-rows
+        clip-slots-scroll-group
+        scene-scroll-hook
+        reveal-scene-clips!
         copy-audio-clip
         paste-audio-clip
         duplicate-audio-clip
@@ -110,6 +112,7 @@
         rename-audio-clip
         clip-pad-menu-action
         delete-track-pattern-cell
+        pattern-clip-click
         copy-track-pattern-cell
         paste-pattern-clip
         duplicate-pattern-clip
@@ -238,6 +241,7 @@
 (def mx-clips? (mx) (if (and mx (get mx :clips)) true false))
 (def mx-devices? (mx) (if (and mx (get mx :devices)) true false))
 (def mx-has-slot? (mx) (or (mx-clips? mx) (mx-devices? mx)))
+(def mx-scroll-group (mx) (or (and mx (get mx :scroll-group)) clip-slots-scroll-group))
 
 ;; ── View state ──
 
@@ -1021,6 +1025,7 @@
 (def track-fill-slot (t mx)
   (let ((clips (mx-clips? mx))
         (devices (mx-devices? mx))
+        (sg (mx-scroll-group mx))
         (depth (track-nesting-depth t))
         (max-depth (mixer-max-group-depth)))
     (if clips
@@ -1029,7 +1034,7 @@
           (v-stack :gap 0 :width :fill :height :fill
             (box :width :fill :flex 1 :shrink 1 :bg :transparent
               (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
-                (track-pattern-cell-grid t :fill)))
+                (track-pattern-cell-grid t :fill sg)))
             (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
               (track-clip-stop-bar t 1.0)))
           (track-device-list t mx)
@@ -1038,7 +1043,7 @@
           (v-stack :gap 0 :width :fill :height :fill
             (box :width :fill :flex 1 :shrink 1 :bg :transparent
               (subtree :key (str "mixer-v2-track-pattern-grid-" t.index)
-                (track-pattern-cell-grid t :fill)))
+                (track-pattern-cell-grid t :fill sg)))
             (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
               (track-clip-stop-bar t 1.0)))))
       (if devices
@@ -1122,76 +1127,22 @@
         (stop-track-cell! t)))
     rows
     (lambda (h)
-      ;; Its own subtree: t.session-progress (once a pass), t.latched, or
-      ;; arrangement edits re-render this status slot alone; the pie phase
-      ;; and arrangement playhead bind straight to the GPU.
+      ;; Its own subtree: arrangement edits or color changes re-render this
+      ;; status slot alone; play/stop, loop pass wraps, pie phase, latching,
+      ;; and arrangement playhead all bind straight to `clip-status` so steady-
+      ;; state playback and transitions never re-render or relayout.
       (subtree :key (str "mixer-clip-progress-" t.index)
         (track-clip-status t h)))))
 
 ;; ── Track playback status in the clip-stop row ──
-;; Ableton's track status beside the stop square:
+;; Ableton's track status beside the stop square (`clip-status` widget):
 ;;  - Session clip playing (audio or MIDI): pass count, live pie progress, and
-;;    loop length in bars.
-;;  - Arrangement / timeline playing (or ready on an unlatched track with
-;;    arrangement clips): mini-timeline bar in the track's colour with clip
-;;    boundary seams, bar notches, and a live white playhead (`#'song.position`).
-(defwidget clip-progress-pie
-  :width 1 :height 1
-  :state (phase cr cg cb)
-  :shader
-  (let ((r (length (vec2 x y)))
-        (aa (max (fwidth r) 0.0015))
-        ;; Clockwise from 12 o'clock, 0..1.
-        (turn (/ (mod (+ (atan2 x (* -1.0 y)) 6.2831853) 6.2831853) 6.2831853))
-        (turn-aa (/ aa (max (* r 6.2831853) 0.01)))
-        (disc (smoothstep aa (* -1.0 aa) (- r 0.8)))
-        (wedge (* (if (> phase 0.0) 1.0 0.0)
-                  (- 1.0 (smoothstep (- phase turn-aa) (+ phase turn-aa) turn))))
-        (lit (rgba cr cg cb 1))
-        (dim (rgba (* cr 0.35) (* cg 0.35) (* cb 0.35) 1))
-        (colour (mix dim lit wedge)))
-    (mix (rgba 0 0 0 0) colour disc)))
-
-(defwidget clip-arrangement-strip
-  :width 1 :height 1
-  :state (pos total playing bars cr cg cb (spans :floats 128))
-  :shader
-  (let ((u (+ 0.5 (* 0.5 (/ x (max width 0.001)))))
-        (v (+ 0.5 (* 0.5 (/ y (max height 0.001)))))
-        (px (max (fwidth u) 0.004))
-        (count (floor (/ (size spans) 2.0)))
-        (hit (sdf/fold (i count 64) (acc (vec2 0.0 0.0))
-               (let ((s0 (spans (* i 2.0)))
-                     (s1 (spans (+ (* i 2.0) 1.0))))
-                 (let ((inside (* (if (>= u s0) 1.0 0.0) (if (<= u s1) 1.0 0.0)))
-                       (edge (* inside
-                                (max (if (< (- u s0) (* 1.3 px)) 1.0 0.0)
-                                     (if (< (- s1 u) (* 1.3 px)) 1.0 0.0)))))
-                   (vec2 (max acc.x inside) (max acc.y edge))))))
-        (in-clip hit.x)
-        (on-seam hit.y)
-        (b (* u bars))
-        (bf (- b (floor b)))
-        (bar-dist (min bf (- 1.0 bf)))
-        (notch (* in-clip
-                  (if (> bars 1.0) 1.0 0.0)
-                  (if (<= bars 32.0) 1.0 0.0)
-                  (max (if (< v 0.22) 1.0 0.0) (if (> v 0.78) 1.0 0.0))
-                  (if (< bar-dist (* 1.1 px bars)) 1.0 0.0)))
-        (well (rgba 0.08 0.085 0.10 0.92))
-        (tone (if (> playing 0.5) 1.0 0.65))
-        (clip-col (rgba (* cr tone) (* cg tone) (* cb tone) 1.0))
-        (seam-col (rgba (* cr 0.22) (* cg 0.22) (* cb 0.22) 1.0))
-        (base (if (> in-clip 0.5)
-                (if (> (max on-seam notch) 0.5) seam-col clip-col)
-                well))
-        (ph-u (clamp (/ pos (max total 0.001)) 0.0 1.0))
-        (on-ph (* (if (> total 0.0) 1.0 0.0)
-                  (if (< (abs (- u ph-u)) (* 1.35 px)) 1.0 0.0)))
-        (ph-col (if (> playing 0.5)
-                  (rgba 0.96 0.97 1.0 1.0)
-                  (rgba 0.78 0.80 0.86 0.75))))
-    (mix base ph-col on-ph)))
+;;    loop length in bars, bound via `#'t.session-beats` / `#'t.session-passes`
+;;    / `#'t.session-phase` / `#'t.session-looping`.
+;;  - Arrangement / timeline (unlatched track with arrangement clips while no
+;;    session clip plays): mini-timeline bar in the track's colour with clip
+;;    boundary seams, bar notches, and a live white playhead (`#'song.position`,
+;;    `#'tr.playing`, `#'t.latched`).
 
 ;; Normalized [s0 e0 s1 e1 ...] arrangement clip/region spans for track t
 ;; across [0, total] beats (up to 64 spans).
@@ -1213,52 +1164,35 @@
         (list)
         (or t.clips (list))))))
 
-;; A pass of `beats` beats (rounded to whole beats, 4 a bar) as bars, or
-;; bars.beats when it is not whole.
-(def clip-progress-length (beats)
-  (let ((whole (round beats))
-        (bars (floor (/ whole 4)))
-        (rest (- whole (* bars 4))))
-    (if (= rest 0) (str bars) (str bars "." rest))))
-
-(def audio-clip-progress (t h)
-  (let ((p t.session-progress)
-        (k (clip-cell-scale))
-        (c (clip-pad-rgb t.color 1.0 0.0)))
-    (if p
-      (h-stack :width :fill :height h :gap (* 0.3 k) :align :center
-        (box :width 0 :flex 1 :height h)
-        (if p.looping
-          (label (str (+ p.passes 1)) :height h :v-align :center :font-size (* 10.5 k)
-            :bg :transparent :color :fg)
-          nil)
-        ;; Bound: the pie turns without re-rendering the row.
-        (clip-progress-pie :width (* 1.6 k) :height (* 0.8 h)
-          :phase #'t.session-phase :cr (nth c 0) :cg (nth c 1) :cb (nth c 2))
-        (label (clip-progress-length p.beats) :height h :v-align :center :font-size (* 10.5 k)
-          :bg :transparent :color :fg)
-        (box :width 0 :flex 1 :height h))
-      (box :width :fill :height h))))
-
 (def track-clip-status (t h)
-  (let ((p t.session-progress))
-    (if p
-      (audio-clip-progress t h)
-      (if (not t.latched)
-        (let ((total (max 4.0 (or song.end 0.0)))
-              (spans (track-arrangement-spans t total)))
-          (if (> (len spans) 0)
-            (let ((c (clip-pad-rgb t.color 1.0 0.0))
-                  (playing (if (not (= song.mode "stopped")) 1.0 0.0)))
-              (box :key (str "mixer-clip-arrangement-" t.index)
-                :debug-name "mixer-clip-arrangement-strip"
-                :width :fill :height h :padding 0.06
-                :on-click (lambda (event) (eseq.seq-panels/seq-open-arrangement))
-                (clip-arrangement-strip :width :fill :height :fill
-                  :pos #'song.position :total total :playing playing :bars (/ total 4.0)
-                  :cr (nth c 0) :cg (nth c 1) :cb (nth c 2) :spans spans)))
-            (box :width :fill :height h)))
-        (box :width :fill :height h)))))
+  (let ((tr eseq.kinds/transport)
+        (k (clip-cell-scale))
+        (c (clip-pad-rgb t.color 1.0 0.0))
+        (total (max 4.0 (or song.end 0.0)))
+        (spans (track-arrangement-spans t total)))
+    (clip-status
+      :key (str "mixer-clip-status-" t.index)
+      :debug-name "mixer-clip-status"
+      :width :fill :height h
+      :padding 0.06
+      :font-size (* 10.5 k)
+      :color :fg
+      :pattern-color :dim
+      :pattern-number #'t.active-pattern
+      :pie-width (* 1.6 k)
+      :gap (* 0.3 k)
+      :cr (nth c 0) :cg (nth c 1) :cb (nth c 2)
+      :beats #'t.session-beats
+      :phase #'t.session-phase
+      :passes #'t.session-passes
+      :looping #'t.session-looping
+      :latched #'t.latched
+      :pos #'song.position
+      :playing #'tr.playing
+      :total total
+      :bars (/ total 4.0)
+      :spans spans
+      :on-click (lambda (event) (eseq.seq-panels/seq-open-arrangement)))))
 
 ;; ── Clip pads ──
 ;; A clip's launch pad, flat like the transport's scene pads: its colour
@@ -1499,8 +1433,15 @@
                     (set! clip-pad-menu.open false)
                     (paste-pattern-clip t (if (= row nil) c.slot row))))
                 (menu-separator :key "clip-pad-menu-sep")
-                (menu-item "Delete" :key "clip-pad-menu-delete"
-                  :on-select (clip-pad-menu-action delete-track-pattern-cell delete-rack-clip!))))
+                ;; On a clip of a multi-selection: every selected clip.
+                (let ((many (if c.selected (selected-pattern-clip-cells) (list))))
+                  (if (> (len many) 1)
+                    (menu-item (str "Delete " (len many) " clips") :key "clip-pad-menu-delete"
+                      :on-select (lambda (event)
+                        (set! clip-pad-menu.open false)
+                        (host-command "delete-track-patterns" (dict :cells many))))
+                    (menu-item "Delete" :key "clip-pad-menu-delete"
+                      :on-select (clip-pad-menu-action delete-track-pattern-cell delete-rack-clip!))))))
             (else
               (append
                 (if (and t (not (= t.instrument-type "audio")))
@@ -1518,10 +1459,10 @@
                       (paste-pattern-clip t row))))))))
         (list)))))
 
-(def track-pattern-cell-grid (t &optional (height nil))
+(def track-pattern-cell-grid (t &optional (height nil) (scroll-group clip-slots-scroll-group))
   (if (= t.instrument-type "audio")
-    (audio-clip-slot-list t height)
-    (pattern-clip-slot-list t height)))
+    (audio-clip-slot-list t height scroll-group)
+    (pattern-clip-slot-list t height scroll-group)))
 
 ;; ── Unified Ableton-style clip slot list (audio & MIDI/instrument tracks) ──
 ;; Every track renders the same vertical column of clip slots sharing one
@@ -1674,11 +1615,12 @@
 ;; MIDI/instrument tracks: a thin rounded frame holding a launch square (▶)
 ;; with bound `:active` / `:sel` refs and a draggable name pill.
 (def clip-slot-row (t key launch-key name-key k frame-bg active queued frame-selected launch-sel title
-                      drag-type drag-payload drop-props
-                      on-launch on-select on-open on-right-click)
+    drag-type drag-payload drop-props
+    on-launch on-select on-open on-right-click
+    &optional (notes nil) (preview false))
   (let ((h (* audio-slot-height k))
-        (c (clip-pad-rgb t.color 1.0 0.0))
-        (colour (audio-slot-rgba t 1 1)))
+      (c (clip-pad-rgb t.color 1.0 0.0))
+      (colour (audio-slot-rgba t 1 1)))
     (apply box
       (append
         (list :key key
@@ -1710,9 +1652,44 @@
               :style mixer-slot-style
               :on-click on-select
               :on-double-click on-open
-              (label (str " " title) :truncate true :width :fill :height :fill :v-align :center
-                :font-size (* 10.5 k) :bg :transparent
-                :color '(rgba 0 0 0 0.88)))))))))
+              ;; A pattern clip (`preview`) shows its notes as a mini piano
+              ;; roll, never its name: "Pattern 7" says nothing a glance can
+              ;; use. An empty pattern is a plain pill.
+              (if preview
+                (box :key (str name-key "-notes")
+                  :width :fill :height :fill
+                  :active active
+                  :background "clip-note-preview" :notes (or notes (list)))
+                (label (str " " title) :truncate true :width :fill :height :fill :v-align :center
+                  :font-size (* 10.5 k) :bg :transparent
+                  :color '(rgba 0 0 0 0.88))))))))))
+
+;; A pattern clip's notes as a mini piano roll: `notes` is the host's flat
+;; [offset value width ...] (cell.note-dots, at most 48 notes, offset and
+;; width as fractions of one cycle, value the pitch spread over the
+;; pattern's own range). Dark bars over the clip's colour, inset from the
+;; pill's rounded ends.
+(defwidget clip-note-preview
+  :width 1 :height 1
+  :state ((notes :floats 144) active)
+  :shader
+  (let ((u (+ 0.5 (* 0.5 (/ x (max width 0.001)))))
+      (v (+ 0.5 (* 0.5 (/ y (max height 0.001)))))
+      (inset 0.07)
+      (nu (/ (- u inset) (- 1.0 (* 2.0 inset))))
+      (px (max (fwidth nu) 0.002))
+      (count (floor (/ (size notes) 3.0)))
+      (half 0.075)
+      (hit (sdf/fold (i count 48) (acc 0.0)
+          (let ((o (notes (* i 3.0)))
+              (val (notes (+ (* i 3.0) 1.0)))
+              (w (max (notes (+ (* i 3.0) 2.0)) (* 2.5 px)))
+              (cy (- 1.0 val)))
+            (max acc
+              (* (if (>= nu o) 1.0 0.0)
+                (if (<= nu (- (+ o w) px)) 1.0 0.0)
+                (if (< (abs (- v cy)) half) 1.0 0.0)))))))
+    (rgba 0 0 0 (* (if (= active 1) 0.8 0.22 ) hit))))
 
 (def audio-empty-slot (t row k)
   (let ((picking resample-pick.active)
@@ -1841,7 +1818,7 @@
     (let ((tr (tile-rows "*mixer*")))
       (if tr (max 12.0 (- tr 10.0)) 16.0))))
 
-(def audio-clip-slot-list (t height)
+(def audio-clip-slot-list (t height &optional (scroll-group clip-slots-scroll-group))
   (let ((clips (audio-session-clips t))
       (h (if height height (clip-area-height)))
       (rows-h (clip-list-rows-height h))
@@ -1850,9 +1827,9 @@
       (k (clip-cell-scale)))
     (let ((rows (clip-slot-rows rows-h k local-used)))
       (box :width :fill :height h :align :top
-        :background-color :buffer-bg
-        ;; Shared scroll group across all tracks (audio + MIDI/instrument).
-        (scroll :key (str "audio-clip-slots-" t.index) :scroll-group clip-slots-scroll-group
+          :background-color :mixer-strip-selected-bg
+        ;; Shared scroll group across tracks in this mixer panel (audio + MIDI/instrument).
+        (scroll :key (str "audio-clip-slots-" t.index) :scroll-group scroll-group
           :width :fill :height :fill :edge-fade false :scrollbar :auto
           (v-stack :gap (* audio-slot-gap k) :width :fill
             (each rows |row|
@@ -1971,6 +1948,95 @@
       (dict :track c.track.index :pattern-id c.pid))
     (eseq.seq-panels/seq-open-piano-roll-bottom-for-track c.track.index)))
 
+;; ── Selecting several MIDI clips ──
+;; Shift-click a clip's name: select the rectangle from the anchor (the
+;; last plain- or Cmd-clicked clip) to it, rows by slot and tracks in the
+;; mixer's order. Cmd-click (Alt on Linux): add or remove the one clip.
+;; The selection is the host's delete target (`:track-patterns` with two or
+;; more), so each cell's `selected` lights from it and BS deletes them all
+;; as one undo step. The right-click menu's Delete does the same when the
+;; clicked clip is in the selection.
+
+;; (track row) of the last plain- or Cmd-clicked clip; nil for none.
+(defstate clip-select-anchor nil)
+
+;; The selected MIDI clips as ((track-index pid) ...).
+(def selected-pattern-clip-cells ()
+  (reduce |acc t|
+    (if (= t.instrument-type "audio")
+      acc
+      (reduce |inner c| (if c.selected (append inner (list (list t.index c.pid))) inner)
+        acc t.cells))
+    (list) (tracks)))
+
+(def same-clip-cell? (a b)
+  (and (= (nth a 0) (nth b 0)) (= (nth a 1) (nth b 1))))
+
+;; Make `cells` ((track pid) ...) the delete target: none clears it, one is
+;; the plain one-clip target.
+;; Escape in the mixer: drop every selected clip (MIDI, one or many, and the
+;; selected audio clip). True when there was one to drop.
+(def deselect-all-clips! ()
+  (let ((kind (seq-active-delete-target-kind))
+        (audio (selected-audio-clip)))
+    (let ((midi (or (= kind "track-pattern") (= kind "track-patterns"))))
+      (when midi (seq-clear-delete-target))
+      (when audio (deselect-any-audio-clip!))
+      (set! clip-select-anchor nil)
+      (clear-clip-slot-selection!)
+      (if (or midi audio) true false))))
+
+(def set-pattern-clip-selection! (cells)
+  (cond
+    ((= (len cells) 0) (seq-clear-delete-target))
+    ((= (len cells) 1)
+     (seq-set-delete-target :track-pattern
+       (dict :track (nth (first cells) 0) :pattern-id (nth (first cells) 1))))
+    (else (seq-set-delete-target :track-patterns (dict :cells cells)))))
+
+(def toggle-pattern-clip-selected! (t row cell)
+  (let ((me (list t.index cell.pid))
+        (cur (selected-pattern-clip-cells)))
+    (set! clip-select-anchor (list t row))
+    (set-pattern-clip-selection!
+      (if (find |x| (same-clip-cell? x me) cur)
+        (filter |x| (not (same-clip-cell? x me)) cur)
+        (append cur (list me))))))
+
+;; The MIDI clips of the tracks from the anchor's to t (mixer order) whose
+;; slot row lies between the anchor's and `row`.
+(def range-select-pattern-clips! (t row cell)
+  (let ((anchor clip-select-anchor))
+    (if (or (not anchor) (= row nil) (= (nth anchor 1) nil)
+            (not (listed? (nth anchor 0) (tracks))))
+      (toggle-pattern-clip-selected! t row cell)
+      (let ((lo (min row (nth anchor 1)))
+            (hi (max row (nth anchor 1)))
+            (span (eseq.seq-core-state/track-range-in-order
+                    (eseq.drum-rack-v2/mixer-visible-track-order) (nth anchor 0) t)))
+        (set-pattern-clip-selection!
+          (reduce |acc tr|
+            (if (= tr.instrument-type "audio")
+              acc
+              (reduce |inner pair|
+                (let ((r (nth pair 0))
+                      (c (nth pair 1)))
+                  (if (and (number? r) (>= r lo) (<= r hi))
+                    (append inner (list (list tr.index c.pid)))
+                    inner))
+                acc
+                (pattern-cell-resolved-pairs (viewed-bank-track-pattern-cells tr))))
+            (list) span))))))
+
+;; A click on a MIDI clip's name: Shift ranges, Cmd toggles, plain selects
+;; it alone (and points the piano roll at it).
+(def pattern-clip-click (event t row cell)
+  (cond
+    (event.shift (range-select-pattern-clips! t row cell))
+    ((multi-select-click? event) (toggle-pattern-clip-selected! t row cell))
+    (else (do (set! clip-select-anchor (list t row))
+              (select-pattern-clip! t row cell)))))
+
 (def select-pattern-clip! (t row cell)
   (unless (= eseq.seq-core-state/selected-bus -1)
     (set! eseq.seq-core-state/selected-bus -1))
@@ -2046,11 +2112,13 @@
       (dict :track t.index :track-id t.tid :pattern-id cell.pid :label title)
       (pattern-slot-drop-props t row)
       (lambda (event) (launch-pattern-clip-slot! t row cell))
-      (lambda (event) (select-pattern-clip! t row cell))
+      (lambda (event) (pattern-clip-click event t row cell))
       (lambda (event) (open-pattern-clip-editor cell row))
-      (lambda (event) (open-clip-pad-menu event cell nil t row)))))
+      (lambda (event) (open-clip-pad-menu event cell nil t row))
+      cell.note-dots
+      true)))
 
-(def pattern-clip-slot-list (t height)
+(def pattern-clip-slot-list (t height &optional (scroll-group clip-slots-scroll-group))
   (let ((cells (viewed-bank-track-pattern-cells t))
       (pairs (pattern-cell-resolved-pairs cells))
       (local-used (reduce |m pair| (max m (+ (nth pair 0) 1)) 0 pairs))
@@ -2060,10 +2128,10 @@
     (let ((rows (clip-slot-rows rows-h k local-used)))
       (let ((loose (filter |pair| (not (listed? (nth pair 0) rows)) pairs)))
         (box :width :fill :height h :align :top
-          :background-color :buffer-bg
-          ;; Shares `clip-slots-scroll-group` with audio tracks so row N stays
-          ;; level across audio and MIDI/instrument tracks as you scroll.
-          (scroll :key (str "pattern-clip-slots-" t.index) :scroll-group clip-slots-scroll-group
+          :background-color :mixer-strip-selected-bg
+          ;; Shares `scroll-group` with audio tracks in this mixer panel so row N
+          ;; stays level across audio and MIDI/instrument tracks as you scroll.
+          (scroll :key (str "pattern-clip-slots-" t.index) :scroll-group scroll-group
             :width :fill :height :fill :edge-fade false :scrollbar :auto
             (v-stack :gap (* audio-slot-gap k) :width :fill
               (each rows |row|
@@ -2174,7 +2242,7 @@
 ;; Minimum meter height in rows: a fader's compact travel. When a mixer tile
 ;; grows taller, the meter and fader grow with it via :height :fill.
 (def fader-rows 4.55)
-(def fader-width 6.10)
+(def fader-width 5.20)
 (def compact-fader-width 4.75)
 
 ;; NOTE: never branch on `value` (e.g. `(if value ...)` or `prop-if`): `value`
@@ -3185,16 +3253,18 @@
       _ nil)))
 
 ;; `extra`, when given, returns menu items to add after the strip's own (a
-;; mixer panel's settings).
+;; mixer panel's settings). Isolated in its own subtree so right-clicking a
+;; strip never re-evaluates `mixer-body`.
 (def track-context-menu (&optional (extra nil))
-  ;; Build the items only while the menu is open: a closed menu must not
-  ;; pay for its rows on every mixer render.
-  (apply menu-of strip-menu
-    (if strip-menu.open
-      (append
-        (each (track-menu-rows (track-context-menu-actions) nil) |row| row)
-        (if extra (cons (menu-separator :key "strip-menu-extra-sep") (extra)) (list)))
-      (list))))
+  (subtree :key "mixer-track-context-menu"
+    ;; Build the items only while the menu is open: a closed menu must not
+    ;; pay for its rows on every mixer render.
+    (apply menu-of strip-menu
+      (if strip-menu.open
+        (append
+          (each (track-menu-rows (track-context-menu-actions) nil) |row| row)
+          (if extra (cons (menu-separator :key "strip-menu-extra-sep") (extra)) (list)))
+        (list)))))
 
 ;; The menu's sections, in the order the actions list them: naming and
 ;; clips, the modules a rack could own, its kit, grouping, colour. A rule
@@ -3438,7 +3508,10 @@
 
 (def handle-key (key text)
   (match key
-    "ESC" (if resample-pick.active (do (cancel-group-resample-pick!) true) false)
+    "ESC" (cond
+            (resample-pick.active (do (cancel-group-resample-pick!) true))
+            ((deselect-all-clips!) true)
+            (else false))
     "LEFT" (select-prev-channel)
     "RIGHT" (select-next-channel)
     "BS" (delete-key)
@@ -3633,6 +3706,30 @@
 ;; while the current scene plays no clip of it.
 ;; `height` (a styled strip with its devices under the clips): the pads at
 ;; that height instead of filling.
+;; Clip-stop bar for a clip-bearing drum rack: stop button lit while a rack
+;; clip plays, with the active 1-based clip number dimmed beside it via
+;; `clip-status`. Both bind `#'g.rack-clip-number` so switching or silencing
+;; rack clips repaints in place without relayout.
+(def rack-clip-stop-bar (g &optional (rows nil))
+  (let ((k (clip-cell-scale)))
+    (clip-stop-bar (str "rack-clip-stop-" g.gid)
+      #'g.rack-clip-number
+      (lambda ()
+        (when g.rack-clip
+          (activate-track-control)
+          (silence-rack! g)))
+      rows
+      (lambda (h)
+        (clip-status
+          :key (str "mixer-rack-clip-status-" g.gid)
+          :debug-name "mixer-rack-clip-status"
+          :width :fill :height h
+          :font-size (* 10.5 k)
+          :color :fg
+          :pattern-color :dim
+          :gap (* 0.3 k)
+          :pattern-number #'g.rack-clip-number)))))
+
 (def rack-clip-area (g &optional (mx nil) (height nil))
   (v-stack :gap 0 :width :fill :height (if (and mx (not height)) :fill nil)
     (if mx
@@ -3641,12 +3738,7 @@
         (fill-slot (rack-clip-column g mx)))
       (rack-clip-column g))
     (subtree :key (str "mixer-rack-clip-stop-" g.gid)
-      (clip-stop-bar (str "rack-clip-stop-" g.gid) (not (= g.rack-clip nil))
-        (lambda ()
-          (when g.rack-clip
-            (activate-track-control)
-            (silence-rack! g)))
-        (if mx 1.0 nil)))))
+      (rack-clip-stop-bar g (if mx 1.0 nil)))))
 
 (def rack-clip-cols 5)
 
@@ -3659,8 +3751,9 @@
         :background-color :mixer-strip-bg
         :width :fill :height (if mx :fill (- (clip-area-height) 0.1)) :align :top :padding 0.15
         (scroll :key (str "rack-clip-scroll-" g.gid) :width :fill :height :fill
-          :center-row (if playing (* (floor (/ playing.index rack-clip-cols)) k) -1)
-          :center-span k
+          :edge-fade false :scrollbar :auto
+          :center-row (if playing (* (floor (/ playing.index rack-clip-cols)) 1.1 k) -1)
+          :center-span (* 1.1 k)
           (grid :cols rack-clip-cols :col-width (* 2.3 k) :row-height (* 1.1 k) :align :center
             :row-gap 0
             (each g.clips |rc|
@@ -3737,12 +3830,7 @@
           (if show-clips
             (box :width :fill :min-container-height (clip-stop-min-strip-h depth max-depth)
               (subtree :key (str "mixer-rack-clip-stop-" g.gid)
-                (clip-stop-bar (str "rack-clip-stop-" g.gid) (not (= g.rack-clip nil))
-                  (lambda ()
-                    (when g.rack-clip
-                      (activate-track-control)
-                      (silence-rack! g)))
-                  0.95)))
+                (rack-clip-stop-bar g 0.95)))
             (box :width :fill :height 0.95 :bg :transparent
               :min-container-height (clip-stop-min-strip-h depth max-depth))))
         (or (spaced-band (sends-min-strip-h-in mx clips? depth max-depth true) sends-section-height
@@ -4188,45 +4276,60 @@
               (let ((active (find (lambda (c) c.active) t.cells)))
                 (when active
                   (copy-track-pattern-cell active))))))))))
-;; Auto-scroll the shared mixer clip slot group (`clip-slots-scroll-group`)
-;; when the active scene (or viewed bank) changes so the maximum number of the
-;; scene's visible clips become fully viewable with the least possible scrolling
-;; (no-op when all are already viewable).
+;; Auto-scroll mixer clip slot groups when the active scene (or viewed bank)
+;; changes so the maximum number of the scene's visible clips become fully
+;; viewable with the least possible scrolling (no-op when all are already
+;; viewable). Added mixer panels (e.g. `alez.mixer`) subscribe to
+;; `scene-scroll-hook` and call `reveal-scene-clips!` for their own buffer,
+;; scroll group, and track scope.
 (defstate mixer-scene-scroll-seen nil)
+(def scene-scroll-hook "eseq.mixer/scene-scroll-hook")
+
+(def scene-active-clip-keys-for (tracks)
+  (let ((track-keys (lambda (t pred)
+                      (if (and t.group t.group.collapsed)
+                        (list)
+                        (if (= t.instrument-type "audio")
+                          (reduce (lambda (inner c)
+                            (if (pred c)
+                              (let ((loose (str "audio-clip-slot-" t.index "-x" c.pid)))
+                                (if (number? c.slot)
+                                  (append inner (list (str "audio-clip-slot-" t.index "-" c.slot) loose))
+                                  (append inner (list loose))))
+                              inner))
+                            (list)
+                            t.cells)
+                          (let ((pairs (pattern-cell-resolved-pairs (viewed-bank-track-pattern-cells t))))
+                            (reduce (lambda (inner pair)
+                              (let ((row (nth pair 0))
+                                    (c (nth pair 1)))
+                                (if (pred c)
+                                  (append inner
+                                    (list (pattern-slot-key t row c)
+                                          (pattern-slot-key t nil c)))
+                                  inner)))
+                              (list)
+                              pairs)))))))
+    (reduce (lambda (acc t)
+              (let ((assigned (track-keys t (lambda (c) c.assigned))))
+                (append acc (if (> (len assigned) 0)
+                              assigned
+                              (track-keys t (lambda (c) c.active))))))
+      (list)
+      tracks)))
 
 (def scene-active-clip-keys ()
-  (let ((tracks (bank-tracks (scene-viewed-bank) (list))))
-    (let ((collect-by (lambda (pred)
-                        (reduce (lambda (acc t)
-                          (if (and t.group t.group.collapsed)
-                            acc
-                            (if (= t.instrument-type "audio")
-                              (reduce (lambda (inner c)
-                                (if (pred c)
-                                  (let ((loose (str "audio-clip-slot-" t.index "-x" c.pid)))
-                                    (if (number? c.slot)
-                                      (append inner (list (str "audio-clip-slot-" t.index "-" c.slot) loose))
-                                      (append inner (list loose))))
-                                  inner))
-                                acc
-                                t.cells)
-                              (let ((pairs (pattern-cell-resolved-pairs (viewed-bank-track-pattern-cells t))))
-                                (reduce (lambda (inner pair)
-                                  (let ((row (nth pair 0))
-                                        (c (nth pair 1)))
-                                    (if (pred c)
-                                      (append inner
-                                        (list (pattern-slot-key t row c)
-                                              (pattern-slot-key t nil c)))
-                                      inner)))
-                                  acc
-                                  pairs)))))
-                          (list)
-                          tracks))))
-      (let ((assigned (collect-by (lambda (c) c.assigned))))
-        (if (> (len assigned) 0)
-          assigned
-          (collect-by (lambda (c) c.active)))))))
+  (scene-active-clip-keys-for (bank-tracks (scene-viewed-bank) (list))))
+
+(def reveal-scene-clips! (&optional (buffer "*mixer*") (scroll-group clip-slots-scroll-group) (tracks nil))
+  (when (and (string? buffer) (> (len buffer) 0))
+    (let ((keys (scene-active-clip-keys-for (or tracks (bank-tracks (scene-viewed-bank) (list))))))
+      (when (> (len keys) 0)
+        (scroll-group-reveal-keys! buffer scroll-group keys)))))
+
+(add-hook "eseq.views/view-shown-hook" "eseq.mixer-scroll"
+  (lambda (shown)
+    (reveal-scene-clips! "*mixer*" clip-slots-scroll-group)))
 
 (effect-buffer "*mixer-clip-scroll-sync*"
   (let ((tr eseq.kinds/transport)
@@ -4239,9 +4342,8 @@
               (set! mixer-scene-scroll-seen sig)
               ;; Skip initial boot; only auto-scroll on actual scene/bank changes.
               (when prev
-                (let ((keys (scene-active-clip-keys)))
-                  (when (> (len keys) 0)
-                    (scroll-group-reveal-keys! "*mixer*" clip-slots-scroll-group keys))))))))))
+                (reveal-scene-clips! "*mixer*" clip-slots-scroll-group)
+                (run-hook scene-scroll-hook scene bank))))))))
   nil)
 
 (mode-bind-key "seq-mixer-mode" "LEFT" "select-prev-channel")

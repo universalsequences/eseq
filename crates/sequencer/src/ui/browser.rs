@@ -24,6 +24,10 @@ pub(crate) struct SampleTreeNode {
     origins: Vec<String>,
     available: bool,
     children: Vec<SampleTreeNode>,
+    /// Nested stem leaves `(role, path)` when this sample is a split song.
+    /// Kept separate from `children` so the song row preserves its leaf
+    /// waveform icon, collection swatch, and activate-parent behavior.
+    stems: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -122,6 +126,7 @@ pub(crate) fn build_sample_tree_node(dir: &std::path::Path) -> Vec<SampleTreeNod
             origins: Vec::new(),
             available: true,
             children,
+            stems: Vec::new(),
         });
     }
 
@@ -133,6 +138,7 @@ pub(crate) fn build_sample_tree_node(dir: &std::path::Path) -> Vec<SampleTreeNod
             origins: Vec::new(),
             available: true,
             children: Vec::new(),
+            stems: Vec::new(),
         });
     }
 
@@ -316,13 +322,14 @@ fn sample_color_rgb_value(palette: &[[f32; 3]], color: u8) -> Option<Value> {
 }
 
 pub(crate) fn sample_tree_nodes_to_value(items: &[SampleTreeNode]) -> Value {
-    sample_tree_nodes_to_value_with_colors(items, &[], |_| None)
+    sample_tree_nodes_to_value_with_colors(items, &[], |_| None, |_| None)
 }
 
-fn sample_tree_nodes_to_value_with_colors(
+fn sample_tree_nodes_to_value_with_colors<'a>(
     items: &[SampleTreeNode],
     palette: &[[f32; 3]],
     color_for_path: impl Fn(&str) -> Option<u8> + Copy,
+    job_detail_for_path: impl Fn(&str) -> Option<&'a str> + Copy,
 ) -> Value {
     Value::List(
         items
@@ -363,10 +370,32 @@ fn sample_tree_nodes_to_value_with_colors(
                             &item.children,
                             palette,
                             color_for_path,
+                            job_detail_for_path,
                         ))),
                     );
+                } else if !item.stems.is_empty() {
+                    let stem_children = list_value(item.stems.iter().map(|(role, path)| {
+                        map_value([
+                            ("label", Value::String(role.clone())),
+                            ("path", Value::String(path.clone())),
+                            ("role", Value::String(role.clone())),
+                            ("icon", Value::Keyword("waveform".into())),
+                        ])
+                    }));
+                    map.insert("children".to_string(), Rc::new(RefCell::new(stem_children)));
+                    map.insert("activate-parent".to_string(), Rc::new(RefCell::new(Value::Bool(true))));
+                    map.insert("auto-expand".to_string(), Rc::new(RefCell::new(Value::Bool(false))));
+                    map.insert(
+                        "tags".to_string(),
+                        Rc::new(RefCell::new(list_value([Value::String("stems".to_string())]))),
+                    );
                 }
-                if !item.available {
+                if let Some(job_detail) = item.path.as_deref().and_then(job_detail_for_path) {
+                    map.insert(
+                        "detail".to_string(),
+                        Rc::new(RefCell::new(Value::String(job_detail.to_string()))),
+                    );
+                } else if !item.available {
                     map.insert(
                         "detail".to_string(),
                         Rc::new(RefCell::new(Value::String("Unavailable".to_string()))),
@@ -469,6 +498,7 @@ fn collection_sample_nodes_from(
                 origins: Vec::new(),
                 available,
                 children: Vec::new(),
+                stems: Vec::new(),
             })
         })
         .collect();
@@ -556,7 +586,7 @@ struct SampleBrowserData {
 }
 
 impl SampleBrowserData {
-    fn to_value(&self, palette: &[[f32; 3]]) -> Value {
+    fn to_value(&self, palette: &[[f32; 3]], stem_jobs: &HashMap<String, String>) -> Value {
         let categories = vec![
             map_value([
                 ("name", Value::String("library".into())),
@@ -599,9 +629,12 @@ impl SampleBrowserData {
             ("categories", list_value(categories)),
             (
                 "items",
-                sample_tree_nodes_to_value_with_colors(&self.items, palette, |path| {
-                    super::collections::color_of(&format!("sample:{path}"))
-                }),
+                sample_tree_nodes_to_value_with_colors(
+                    &self.items,
+                    palette,
+                    |path| super::collections::color_of(&format!("sample:{path}")),
+                    |path| stem_jobs.get(path).map(String::as_str),
+                ),
             ),
             ("loading", Value::Bool(false)),
         ])
@@ -609,8 +642,29 @@ impl SampleBrowserData {
 
     fn into_value(self) -> Value {
         let palette = current_track_palette_rgb();
-        self.to_value(&palette)
+        let (_, stem_jobs) = live_stem_job_details();
+        self.to_value(&palette, &stem_jobs)
     }
+}
+
+fn live_stem_job_details() -> (u64, HashMap<String, String>) {
+    let Some(host) = sequencer::stem_jobs::try_host() else {
+        return (0, HashMap::new());
+    };
+    let generation = host.generation();
+    let mut details = HashMap::new();
+    for job in host.jobs() {
+        let text = match job.state.status {
+            sequencer::stem_jobs::JobStatus::Running => {
+                format!("splitting {}%", (job.state.progress.clamp(0.0, 1.0) * 100.0).round() as i64)
+            }
+            sequencer::stem_jobs::JobStatus::Queued => "queued for stems".to_string(),
+            sequencer::stem_jobs::JobStatus::Failed => "stems failed".to_string(),
+            sequencer::stem_jobs::JobStatus::Done => continue,
+        };
+        details.insert(format!("samples/{}.wav", job.request.song), text);
+    }
+    (generation, details)
 }
 
 fn query_sample_browser(
@@ -643,7 +697,23 @@ fn query_sample_browser(
         SAMPLE_BROWSER_MAX_RESULTS,
         sort,
     )?;
-    let items = browser_rows_to_flat_nodes(rows, sort);
+    let mut items = browser_rows_to_flat_nodes(rows, sort);
+    let song_stems = db.all_current_song_stems()?;
+    if !song_stems.is_empty() {
+        for item in &mut items {
+            if let Some(stems) = item
+                .path
+                .as_deref()
+                .and_then(sample_path_hash)
+                .and_then(|hash| song_stems.get(hash))
+            {
+                item.stems = stems
+                    .iter()
+                    .map(|stem| (stem.role.clone(), format!("samples/{}.wav", stem.hash)))
+                    .collect();
+            }
+        }
+    }
     let selected_origin_names: HashSet<_> = selected_origins
         .iter()
         .map(|origin| origin.to_lowercase())
@@ -725,11 +795,13 @@ impl SampleBrowserRequest {
 pub(crate) struct DebouncedSampleBrowser {
     debounce: Duration,
     last_requested: Option<SampleBrowserRequest>,
+    last_stem_library_version: u64,
     generation: u64,
     pending: bool,
     has_loaded: bool,
     cached_data: Option<SampleBrowserData>,
     cached_collections_epoch: u64,
+    cached_stem_jobs_generation: u64,
     cached_palette: Vec<[f32; 3]>,
     cached_value: Value,
     waker: Arc<Mutex<Option<eseqlisp::backend::EventLoopWaker>>>,
@@ -759,9 +831,12 @@ pub(crate) fn build_sample_pack_tree_value(db: &SampleDb, query: &str) -> rusqli
                 continue;
             }
         }
-        let child_values = sample_tree_nodes_to_value_with_colors(&children, &palette, |path| {
-            super::collections::color_of(&format!("sample:{path}"))
-        });
+        let child_values = sample_tree_nodes_to_value_with_colors(
+            &children,
+            &palette,
+            |path| super::collections::color_of(&format!("sample:{path}")),
+            |_| None,
+        );
         folders.push(map_value([
             ("kind", Value::String("pack".into())),
             ("label", Value::String(name.clone())),
@@ -779,6 +854,27 @@ pub(crate) fn register_sample_browser_native(
 ) {
     runtime.register_reactive("SAMPLE_BROWSER", vec![("generation", Value::Number(0.0))], false);
     runtime.register_native("seq-sample-browser", move |args, ctx| {
+        if args.is_empty() {
+            ctx.track_reactive_read("SAMPLE_BROWSER", "generation");
+            return Ok(browser.borrow_mut().current_value());
+        }
+        if matches!(args.first(), Some(Value::Keyword(k)) if k == "request") {
+            let query = match args.get(1) { Some(Value::String(s)) => s.as_str(), _ => "" };
+            let tags = super::natives::value_string_list(args.get(2));
+            let origins = super::natives::value_string_list(args.get(3));
+            let sort = match args.get(4) {
+                Some(Value::String(sort)) => SampleSort::parse(sort),
+                _ => SampleSort::default(),
+            };
+            browser.borrow_mut().submit_request(
+                query,
+                &tags.iter().map(String::as_str).collect::<Vec<_>>(),
+                &origins.iter().map(String::as_str).collect::<Vec<_>>(),
+                sort,
+                Instant::now(),
+            )?;
+            return Ok(Value::Nil);
+        }
         ctx.track_reactive_read("SAMPLE_BROWSER", "generation");
         let query = match args.first() { Some(Value::String(s)) => s.as_str(), _ => "" };
         let tags = super::natives::value_string_list(args.get(1));
@@ -874,11 +970,13 @@ impl DebouncedSampleBrowser {
         Self {
             debounce,
             last_requested: None,
+            last_stem_library_version: crate::sample_import_ui::stems::stem_library_version(),
             generation: 0,
             pending: false,
             has_loaded: false,
             cached_data: None,
             cached_collections_epoch: 0,
+            cached_stem_jobs_generation: 0,
             cached_palette: Vec::new(),
             cached_value: empty_sample_browser_value(),
             waker,
@@ -925,8 +1023,10 @@ impl DebouncedSampleBrowser {
     fn store_data(&mut self, data: SampleBrowserData) {
         let epoch = super::collections::epoch();
         let palette = current_track_palette_rgb();
-        self.cached_value = data.to_value(&palette);
+        let (stem_jobs_gen, stem_jobs) = live_stem_job_details();
+        self.cached_value = data.to_value(&palette, &stem_jobs);
         self.cached_collections_epoch = epoch;
+        self.cached_stem_jobs_generation = stem_jobs_gen;
         self.cached_palette = palette;
         self.cached_data = Some(data);
         self.has_loaded = true;
@@ -938,9 +1038,15 @@ impl DebouncedSampleBrowser {
         };
         let epoch = super::collections::epoch();
         let palette = current_track_palette_rgb();
-        if epoch != self.cached_collections_epoch || palette != self.cached_palette {
-            self.cached_value = data.to_value(&palette);
+        let stem_jobs_gen = sequencer::stem_jobs::try_host().map_or(0, |host| host.generation());
+        if epoch != self.cached_collections_epoch
+            || palette != self.cached_palette
+            || stem_jobs_gen != self.cached_stem_jobs_generation
+        {
+            let (gen, stem_jobs) = live_stem_job_details();
+            self.cached_value = data.to_value(&palette, &stem_jobs);
             self.cached_collections_epoch = epoch;
+            self.cached_stem_jobs_generation = gen;
             self.cached_palette = palette;
         }
     }
@@ -994,6 +1100,44 @@ impl DebouncedSampleBrowser {
 
     pub(crate) fn is_pending(&self) -> bool { self.pending }
 
+    pub(crate) fn current_value(&mut self) -> Value {
+        if self.last_requested.is_none() {
+            self.prefetch_default();
+        }
+        self.refresh_cached_collections();
+        self.cached_value.clone()
+    }
+
+    pub(crate) fn submit_request(
+        &mut self,
+        query: &str,
+        selected_tags: &[&str],
+        selected_origins: &[&str],
+        sort: SampleSort,
+        now: Instant,
+    ) -> Result<(), String> {
+        let request = SampleBrowserRequest::new(query, selected_tags, selected_origins, sort);
+        let stem_library_version = crate::sample_import_ui::stems::stem_library_version();
+        if self.last_requested.as_ref() != Some(&request)
+            || self.last_stem_library_version != stem_library_version
+        {
+            let text_edit = self.last_stem_library_version == stem_library_version
+                && self.last_requested.as_ref().is_some_and(|previous| {
+                    previous.query != request.query && !request.query.is_empty()
+                });
+            self.generation += 1;
+            self.requests.send(SampleBrowserWork {
+                generation: self.generation,
+                ready_at: now + if text_edit { self.debounce } else { Duration::ZERO },
+                request: request.clone(),
+            }).map_err(|_| "sample browser worker stopped".to_string())?;
+            self.last_requested = Some(request);
+            self.last_stem_library_version = stem_library_version;
+            self.pending = true;
+        }
+        Ok(())
+    }
+
     fn query_at(
         &mut self,
         query: &str,
@@ -1002,24 +1146,8 @@ impl DebouncedSampleBrowser {
         sort: SampleSort,
         now: Instant,
     ) -> Result<Value, String> {
-        let request = SampleBrowserRequest::new(query, selected_tags, selected_origins, sort);
-        if self.last_requested.as_ref() != Some(&request) {
-            let text_edit = self.last_requested.as_ref().is_some_and(|previous|
-                previous.query != request.query && !request.query.is_empty());
-            self.generation += 1;
-            self.requests.send(SampleBrowserWork {
-                generation: self.generation,
-                ready_at: now + if text_edit { self.debounce } else { Duration::ZERO },
-                request: request.clone(),
-            }).map_err(|_| "sample browser worker stopped".to_string())?;
-            self.last_requested = Some(request);
-            self.pending = true;
-        }
-        self.refresh_cached_collections();
-        // `cached_value` is immutable query output; shallow-cloning preserves
-        // Rc cell identities so downstream widget caches (e.g. tree ROW_CACHE)
-        // hit instead of re-flattening 2,000 rows on every reactive render.
-        Ok(self.cached_value.clone())
+        self.submit_request(query, selected_tags, selected_origins, sort, now)?;
+        Ok(self.current_value())
     }
 }
 
@@ -1103,6 +1231,7 @@ fn browser_rows_to_flat_nodes(rows: Vec<BrowserSampleRow>, sort: SampleSort) -> 
                 origins: row.origins,
                 available: row.available,
                 children: Vec::new(),
+                stems: Vec::new(),
             }
         })
         .collect();
@@ -1135,6 +1264,7 @@ fn sample_row_to_leaf(row: SampleRow) -> (String, SampleTreeNode) {
         origins: row.origins,
         available: row.available,
         children: Vec::new(),
+        stems: Vec::new(),
     };
     (category.to_string(), node)
 }
@@ -1170,6 +1300,7 @@ fn sample_rows_to_tree_nodes(rows: Vec<SampleRow>, grouped: bool) -> Vec<SampleT
             origins: Vec::new(),
             available: true,
             children,
+            stems: Vec::new(),
         });
     }
     grouped_nodes
@@ -1691,6 +1822,9 @@ fn retain_favorite_instrument_nodes(
 struct CatalogPreset {
     name: String,
     name_lower: String,
+    /// Effective tags (instrument ∪ preset, overlaid) with implications
+    /// expanded, for tag filtering (docs/instrument-tags-spec.md).
+    tags: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -1704,6 +1838,11 @@ struct CatalogInstrumentNode {
     canonical_id: Option<String>,
     folder: Option<String>,
     deprecated: bool,
+    /// The `instrument.json` this leaf reads its tags from.
+    metadata_path: Option<std::path::PathBuf>,
+    /// Effective instrument tags, implications expanded.
+    tags: std::collections::BTreeSet<String>,
+    description: Option<String>,
     /// Dense index into the thread-local preset row cache for this catalog
     /// generation, assigned to instrument leaves with at least one preset.
     preset_slot: Option<usize>,
@@ -1720,6 +1859,7 @@ struct InstrumentCatalogKey {
     lisp_library_epoch: Option<(u64, u64)>,
     resolution_generation: u64,
     preset_index_generation: u64,
+    tag_overlay_epoch: u64,
 }
 
 struct InstrumentCatalog {
@@ -1785,6 +1925,7 @@ fn cached_preset_children_value(
     node: &CatalogInstrumentNode,
     query_lower: &str,
     found_by_name: bool,
+    tag_filter: &[String],
 ) -> Option<Rc<RefCell<Value>>> {
     let slot = node.preset_slot?;
     let name = node.name.as_deref()?;
@@ -1804,14 +1945,15 @@ fn cached_preset_children_value(
             let all_list = Rc::new(RefCell::new(Value::List(rows.clone())));
             CachedPresetRows { rows, all_list }
         });
-        if found_by_name {
+        if found_by_name && tag_filter.is_empty() {
             Some(Rc::clone(&entry.all_list))
         } else {
             let matching: Vec<Rc<RefCell<Value>>> = node
                 .presets
                 .iter()
                 .enumerate()
-                .filter(|(_, preset)| preset.name_lower.contains(query_lower))
+                .filter(|(_, preset)| found_by_name || preset.name_lower.contains(query_lower))
+                .filter(|(_, preset)| tag_filter.iter().all(|tag| preset.tags.contains(tag)))
                 .map(|(i, _)| Rc::clone(&entry.rows[i]))
                 .collect();
             (!matching.is_empty()).then(|| Rc::new(RefCell::new(Value::List(matching))))
@@ -1822,6 +1964,7 @@ fn cached_preset_children_value(
 fn convert_tree_nodes_to_catalog(
     nodes: Vec<InstrumentTreeNode>,
     tier: &sequencer::app_paths::ContentTier,
+    root: &std::path::Path,
     canonical_ids: &mut Vec<String>,
 ) -> Vec<CatalogInstrumentNode> {
     nodes
@@ -1836,7 +1979,20 @@ fn convert_tree_nodes_to_catalog(
                 }
                 None => (String::new(), None),
             };
-            let children = convert_tree_nodes_to_catalog(item.children, tier, canonical_ids);
+            let children = convert_tree_nodes_to_catalog(item.children, tier, root, canonical_ids);
+            let metadata_path = item.name.as_deref().map(|name| {
+                let logical = sequencer::app_paths::ContentTier::parse_id(name)
+                    .ok()
+                    .flatten()
+                    .map(|(_, path)| path)
+                    .unwrap_or(name);
+                let bare = logical.trim_end_matches('/');
+                if root.join(bare).join("dsp.lisp").is_file() {
+                    root.join(bare).join("instrument.json")
+                } else {
+                    root.join(format!("{bare}.instrument.json"))
+                }
+            });
             CatalogInstrumentNode {
                 label: item.label,
                 label_lower,
@@ -1845,6 +2001,9 @@ fn convert_tree_nodes_to_catalog(
                 canonical_id,
                 folder: item.folder,
                 deprecated: item.deprecated,
+                metadata_path,
+                tags: std::collections::BTreeSet::new(),
+                description: None,
                 preset_slot: None,
                 presets: Vec::new(),
                 children,
@@ -1858,17 +2017,58 @@ fn populate_catalog_presets(
     preset_lists: &[Arc<Vec<String>>],
     cursor: &mut usize,
     next_slot: &mut usize,
+    overlay: &sequencer::instrument_tags::TagOverlayStore,
 ) {
+    use sequencer::instrument_tags as tags;
     for node in nodes {
-        if node.canonical_id.is_some() {
+        if let Some(canonical_id) = node.canonical_id.clone() {
             let raw = &preset_lists[*cursor];
             *cursor += 1;
+            let info = node
+                .metadata_path
+                .as_deref()
+                .and_then(|path| sequencer::lisp_host::read_instrument_tag_info(path).ok())
+                .unwrap_or_default();
+            let logical = node.name.as_deref().map(|name| {
+                sequencer::app_paths::ContentTier::parse_id(name)
+                    .ok()
+                    .flatten()
+                    .map(|(_, path)| path.to_string())
+                    .unwrap_or_else(|| name.to_string())
+            });
+            let instrument_tags = tags::instrument_effective_tags(
+                overlay,
+                &canonical_id,
+                logical.as_deref().unwrap_or_default(),
+                &info.tags,
+            );
+            node.tags = tags::expand(&instrument_tags);
+            node.description = info.description;
             if !raw.is_empty() {
+                // The bank is warm once the name index has listed it, so this
+                // is an Arc clone, not a parse.
+                let shipped: HashMap<String, Vec<String>> =
+                    sequencer::lisp_host::load_instrument_presets_shared(&canonical_id)
+                        .map(|presets| {
+                            presets
+                                .iter()
+                                .filter(|preset| !preset.tags.is_empty())
+                                .map(|preset| (preset.name.clone(), preset.tags.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
                 let mut presets: Vec<CatalogPreset> = raw
                     .iter()
                     .map(|name| CatalogPreset {
                         name: name.clone(),
                         name_lower: name.to_lowercase(),
+                        tags: tags::expand(&tags::preset_effective_tags(
+                            overlay,
+                            &canonical_id,
+                            name,
+                            &instrument_tags,
+                            shipped.get(name).map(Vec::as_slice).unwrap_or_default(),
+                        )),
                     })
                     .collect();
                 presets.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
@@ -1877,7 +2077,7 @@ fn populate_catalog_presets(
                 node.presets = presets;
             }
         }
-        populate_catalog_presets(&mut node.children, preset_lists, cursor, next_slot);
+        populate_catalog_presets(&mut node.children, preset_lists, cursor, next_slot, overlay);
     }
 }
 
@@ -1904,6 +2104,7 @@ fn load_or_build_instrument_catalog(
         lisp_library_epoch,
         resolution_generation: sequencer::lisp_host::instrument_resolution_generation(),
         preset_index_generation: sequencer::lisp_host::preset_name_index_generation(),
+        tag_overlay_epoch: sequencer::instrument_tags::overlay_epoch(),
     };
     {
         let guard = instrument_catalog_cache().lock().unwrap();
@@ -1927,7 +2128,7 @@ fn load_or_build_instrument_catalog(
         if let Some(tier) = qualify {
             qualify_instrument_tree_names(&mut nodes, tier);
         }
-        Ok(convert_tree_nodes_to_catalog(nodes, tier, canonical_ids))
+        Ok(convert_tree_nodes_to_catalog(nodes, tier, root, canonical_ids))
     };
 
     let mut canonical_ids = Vec::new();
@@ -1955,10 +2156,11 @@ fn load_or_build_instrument_catalog(
     let preset_lists = sequencer::lisp_host::indexed_instrument_preset_names_batch(&id_refs);
     let mut cursor = 0usize;
     let mut next_slot = 0usize;
-    populate_catalog_presets(&mut factory, &preset_lists, &mut cursor, &mut next_slot);
-    populate_catalog_presets(&mut library, &preset_lists, &mut cursor, &mut next_slot);
+    let overlay = sequencer::instrument_tags::overlay();
+    populate_catalog_presets(&mut factory, &preset_lists, &mut cursor, &mut next_slot, &overlay);
+    populate_catalog_presets(&mut library, &preset_lists, &mut cursor, &mut next_slot, &overlay);
     for (_, nodes) in &mut packages {
-        populate_catalog_presets(nodes, &preset_lists, &mut cursor, &mut next_slot);
+        populate_catalog_presets(nodes, &preset_lists, &mut cursor, &mut next_slot, &overlay);
     }
 
     let generation = NEXT_CATALOG_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1984,6 +2186,7 @@ fn filter_catalog_nodes_to_values(
     ancestor_matched: bool,
     favorites: &std::collections::BTreeSet<String>,
     favorites_only: bool,
+    tag_filter: &[String],
 ) -> Vec<Value> {
     let cell = |value: Value| Rc::new(RefCell::new(value));
     let mut out = Vec::new();
@@ -1996,12 +2199,21 @@ fn filter_catalog_nodes_to_values(
             let label_matches = !query_lower.is_empty() && node.label_lower.contains(query_lower);
             let name_matches = !query_lower.is_empty() && node.name_lower.contains(query_lower);
             let found_by_name = query_lower.is_empty() || label_matches || name_matches;
-            let preset_children = if found_by_name {
-                cached_preset_children_value(catalog, node, query_lower, true)
-            } else {
-                cached_preset_children_value(catalog, node, query_lower, false)
-            };
-            if !ancestor_matched && !found_by_name && preset_children.is_none() {
+            let preset_children =
+                cached_preset_children_value(catalog, node, query_lower, found_by_name, tag_filter);
+            if !tag_filter.is_empty() {
+                // A tag filter lists the presets it matched; an instrument
+                // with no presets stands for itself.
+                let matched = if node.presets.is_empty() {
+                    (found_by_name || ancestor_matched)
+                        && tag_filter.iter().all(|tag| node.tags.contains(tag))
+                } else {
+                    preset_children.is_some()
+                };
+                if !matched {
+                    continue;
+                }
+            } else if !ancestor_matched && !found_by_name && preset_children.is_none() {
                 continue;
             }
             let label = if node.deprecated {
@@ -2019,10 +2231,13 @@ fn filter_catalog_nodes_to_values(
             }
             map.insert("instrument-id".to_string(), cell(Value::String(canonical_id.clone())));
             map.insert("favorite-id".to_string(), cell(Value::String(canonical_id.clone())));
+            if let Some(description) = &node.description {
+                map.insert("description".to_string(), cell(Value::String(description.clone())));
+            }
             if let Some(children) = preset_children {
                 map.insert("children".to_string(), children);
                 map.insert("activate-parent".to_string(), cell(Value::Bool(true)));
-                if found_by_name {
+                if found_by_name && tag_filter.is_empty() {
                     map.insert("auto-expand".to_string(), cell(Value::Bool(false)));
                 }
             }
@@ -2036,6 +2251,7 @@ fn filter_catalog_nodes_to_values(
                 ancestor_matched || folder_matches,
                 favorites,
                 favorites_only,
+                tag_filter,
             );
             if !node.children.is_empty() && children.is_empty() {
                 continue;
@@ -2150,6 +2366,7 @@ pub(crate) fn build_instrument_tree_value_with_favorites(
         favorites,
         favorites_only,
         None,
+        &[],
     )
 }
 
@@ -2160,8 +2377,11 @@ pub(crate) fn build_instrument_tree_value_for_epoch(
     favorites: &std::collections::BTreeSet<String>,
     favorites_only: bool,
     lisp_library_epoch: Option<(u64, u64)>,
+    tag_filter: &[String],
 ) -> Result<Value, String> {
     let query_lower = query.trim().to_lowercase();
+    let tag_filter = sequencer::instrument_tags::normalize_tags(tag_filter.iter().map(String::as_str));
+    let tag_filter = tag_filter.as_slice();
     let catalog = load_or_build_instrument_catalog(lisp_library_epoch)?;
 
     let factory = if instrument_origin_visible(origin_filter, "factory") {
@@ -2172,6 +2392,7 @@ pub(crate) fn build_instrument_tree_value_for_epoch(
             false,
             favorites,
             favorites_only,
+            tag_filter,
         )
     } else {
         Vec::new()
@@ -2184,6 +2405,7 @@ pub(crate) fn build_instrument_tree_value_for_epoch(
             false,
             favorites,
             favorites_only,
+            tag_filter,
         )
     } else {
         Vec::new()
@@ -2198,16 +2420,22 @@ pub(crate) fn build_instrument_tree_value_for_epoch(
                 false,
                 favorites,
                 favorites_only,
+                tag_filter,
             );
             packages.push((label.clone(), items));
         }
     }
-    let builtin = if favorites_only {
+    // Builtins and project engines carry no tags: a tag filter hides them.
+    let builtin = if favorites_only || !tag_filter.is_empty() {
         Vec::new()
     } else {
         builtin_instrument_values(&query_lower)
     };
-    let engines = build_project_engine_values(project_engines, &query_lower, favorites, favorites_only);
+    let engines = if tag_filter.is_empty() {
+        build_project_engine_values(project_engines, &query_lower, favorites, favorites_only)
+    } else {
+        Vec::new()
+    };
 
     let mut items = Vec::new();
     if query_lower.is_empty() {
@@ -2228,6 +2456,189 @@ pub(crate) fn build_instrument_tree_value_for_epoch(
         }
     }
     Ok(list_value(items))
+}
+
+/// The Instruments tab's tag accordions, `{:facets [...] :matches n}`: one
+/// facet per vocabulary facet (`{:name "role" :label "Role" :tags [...]}`)
+/// plus a trailing "Tags" facet for plain and user tags; `matches` counts
+/// presets (and preset-less instruments) carrying every selected tag. Each tag row is
+/// `{:name "role:bass" :label "bass" :count n :selected bool}`, where `count`
+/// is how many presets (or preset-less instruments) would match with the tag
+/// added to `selected`; tags that would match nothing are left out unless
+/// selected, so the chips narrow as filters stack (Ableton-style).
+pub(crate) fn instrument_tag_facets_value(
+    selected: &[String],
+    origin_filter: &str,
+    lisp_library_epoch: Option<(u64, u64)>,
+) -> Result<Value, String> {
+    use sequencer::instrument_tags as tags;
+    let selected = tags::normalize_tags(selected.iter().map(String::as_str));
+    let catalog = load_or_build_instrument_catalog(lisp_library_epoch)?;
+    // `counts[""]` is how many items match `selected` itself.
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    fn walk(
+        nodes: &[CatalogInstrumentNode],
+        selected: &[String],
+        counts: &mut std::collections::BTreeMap<String, usize>,
+    ) {
+        fn tally(
+            set: &std::collections::BTreeSet<String>,
+            selected: &[String],
+            counts: &mut std::collections::BTreeMap<String, usize>,
+        ) {
+            if selected.iter().all(|tag| set.contains(tag)) {
+                *counts.entry(String::new()).or_insert(0) += 1;
+                for tag in set {
+                    *counts.entry(tag.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        for node in nodes {
+            if node.canonical_id.is_some() && !node.deprecated {
+                if node.presets.is_empty() {
+                    tally(&node.tags, selected, counts);
+                } else {
+                    for preset in &node.presets {
+                        tally(&preset.tags, selected, counts);
+                    }
+                }
+            }
+            walk(&node.children, selected, counts);
+        }
+    }
+    if instrument_origin_visible(origin_filter, "factory") {
+        walk(&catalog.factory, &selected, &mut counts);
+    }
+    if instrument_origin_visible(origin_filter, "user") {
+        walk(&catalog.library, &selected, &mut counts);
+    }
+    if instrument_origin_visible(origin_filter, "pkg") {
+        for (_, nodes) in &catalog.packages {
+            walk(nodes, &selected, &mut counts);
+        }
+    }
+    let cell = |value: Value| Rc::new(RefCell::new(value));
+    let chip = |name: &str, label: &str| -> Option<Rc<RefCell<Value>>> {
+        let is_selected = selected.iter().any(|tag| tag == name);
+        let count = counts.get(name).copied().unwrap_or(0);
+        if count == 0 && !is_selected {
+            return None;
+        }
+        let mut map = HashMap::with_capacity(4);
+        map.insert("name".to_string(), cell(Value::String(name.to_string())));
+        map.insert("label".to_string(), cell(Value::String(label.to_string())));
+        map.insert("count".to_string(), cell(Value::Number(count as f64)));
+        map.insert("selected".to_string(), cell(Value::Bool(is_selected)));
+        Some(cell(Value::Map(map)))
+    };
+    let facet = |name: &str, label: &str, chips: Vec<Rc<RefCell<Value>>>| -> Value {
+        let mut map = HashMap::with_capacity(3);
+        map.insert("name".to_string(), cell(Value::String(name.to_string())));
+        map.insert("label".to_string(), cell(Value::String(label.to_string())));
+        map.insert("tags".to_string(), cell(Value::List(chips)));
+        Value::Map(map)
+    };
+    let mut out = Vec::new();
+    for spec in tags::FACETS {
+        let chips: Vec<_> = spec
+            .values
+            .iter()
+            .filter_map(|value| chip(&format!("{}:{value}", spec.name), value))
+            .collect();
+        out.push(facet(spec.name, spec.label, chips));
+    }
+    // Everything else but folders (the tree already shows those): plain
+    // capability tags first, then user tags A–Z.
+    let mut rest: Vec<String> = tags::vocabulary::PLAIN.iter().map(|tag| tag.to_string()).collect();
+    for tag in counts.keys().chain(selected.iter()) {
+        if tag.is_empty() || tag.starts_with("folder:") || tags::facet_of(tag).is_some() || rest.contains(tag) {
+            continue;
+        }
+        rest.push(tag.clone());
+    }
+    let chips: Vec<_> = rest.iter().filter_map(|tag| chip(tag, tag)).collect();
+    out.push(facet("tags", "Tags", chips));
+    let mut result = HashMap::with_capacity(2);
+    result.insert("facets".to_string(), cell(list_value(out)));
+    result.insert(
+        "matches".to_string(),
+        cell(Value::Number(counts.get("").copied().unwrap_or(0) as f64)),
+    );
+    Ok(Value::Map(result))
+}
+
+struct TagEditTarget {
+    /// Overlay key: the instrument id, or `<id>#<preset>`.
+    key: String,
+    /// Tags the source ships (before the user overlay).
+    shipped: Vec<String>,
+    /// For a preset, the instrument's effective tags it inherits.
+    inherited: Vec<String>,
+    description: Option<String>,
+}
+
+fn tag_edit_target(instrument_id: &str, preset: Option<&str>) -> TagEditTarget {
+    use sequencer::instrument_tags as tags;
+    let info = sequencer::lisp_host::load_instrument_tag_info(instrument_id).unwrap_or_default();
+    let shipped_instrument = tags::normalize_tags(info.tags.iter().map(String::as_str));
+    let instrument_key = instrument_id.trim_end_matches('/').to_string();
+    match preset {
+        Some(preset) => {
+            let own = sequencer::lisp_host::load_instrument_presets_shared(instrument_id)
+                .ok()
+                .and_then(|presets| presets.iter().find(|p| p.name == preset).map(|p| p.tags.clone()))
+                .unwrap_or_default();
+            TagEditTarget {
+                key: tags::preset_key(instrument_id, preset),
+                shipped: tags::normalize_tags(own.iter().map(String::as_str)),
+                inherited: tags::overlay().apply(&instrument_key, shipped_instrument),
+                description: info.description,
+            }
+        }
+        None => TagEditTarget {
+            key: instrument_key,
+            shipped: shipped_instrument,
+            inherited: Vec::new(),
+            description: info.description,
+        },
+    }
+}
+
+/// One instrument's or preset's tags for the tag editor:
+/// `{:key :shipped :tags :inherited [:description]}`, folders left out.
+pub(crate) fn instrument_tag_editor_value(instrument_id: &str, preset: Option<&str>) -> Value {
+    let target = tag_edit_target(instrument_id, preset);
+    let effective = sequencer::instrument_tags::overlay().apply(&target.key, target.shipped.clone());
+    let cell = |value: Value| Rc::new(RefCell::new(value));
+    let strings = |list: &[String]| {
+        cell(Value::List(list.iter().map(|tag| cell(Value::String(tag.clone()))).collect()))
+    };
+    let mut map = HashMap::with_capacity(5);
+    map.insert("key".to_string(), cell(Value::String(target.key)));
+    map.insert("shipped".to_string(), strings(&target.shipped));
+    map.insert("tags".to_string(), strings(&effective));
+    map.insert("inherited".to_string(), strings(&target.inherited));
+    if let Some(description) = target.description {
+        map.insert("description".to_string(), cell(Value::String(description)));
+    }
+    Value::Map(map)
+}
+
+/// Adds (`add` true) or removes a user tag on an instrument or preset.
+pub(crate) fn edit_instrument_tag(
+    instrument_id: &str,
+    preset: Option<&str>,
+    tag: &str,
+    add: bool,
+) -> Result<(), String> {
+    let target = tag_edit_target(instrument_id, preset);
+    sequencer::instrument_tags::edit_overlay(|store| {
+        if add {
+            store.add(&target.key, tag, &target.shipped);
+        } else {
+            store.remove(&target.key, tag, &target.shipped);
+        }
+    })
 }
 
 pub(crate) fn project_instrument_engine_names(app: &app::App) -> Vec<String> {
@@ -2425,6 +2836,7 @@ pub(crate) fn filter_sample_tree_nodes(
                 origins: Vec::new(),
                 available: true,
                 children,
+                stems: Vec::new(),
             });
         }
     }
@@ -2432,26 +2844,143 @@ pub(crate) fn filter_sample_tree_nodes(
 }
 
 pub(crate) fn build_project_tree(query: &str) -> Value {
+    let entries = sequencer::project::list_project_entries().unwrap_or_default();
+    let meta = super::project_meta::snapshot();
+    let Value::Map(map) = build_project_browser_from_entries(entries, &meta, query, false, &[]) else {
+        return Value::List(Vec::new());
+    };
+    map.get("items")
+        .map(|items| items.borrow().clone())
+        .unwrap_or_else(|| Value::List(Vec::new()))
+}
+
+pub(crate) fn build_project_browser(
+    query: &str,
+    starred_only: bool,
+    selected_tags: &[String],
+) -> Value {
+    let entries = sequencer::project::list_project_entries().unwrap_or_default();
+    let meta = super::project_meta::snapshot();
+    build_project_browser_from_entries(entries, &meta, query, starred_only, selected_tags)
+}
+
+pub(crate) fn build_project_browser_from_entries(
+    mut entries: Vec<sequencer::project::ProjectListEntry>,
+    meta: &super::project_meta::ProjectMetaStore,
+    query: &str,
+    starred_only: bool,
+    selected_tags: &[String],
+) -> Value {
     let query = query.trim().to_lowercase();
-    let mut items = sequencer::project::list_project_entries().unwrap_or_default();
-    items.sort_by(|a, b| {
+    let selected_norm = eseqlisp::package::normalize_tags(selected_tags.iter().map(String::as_str));
+
+    entries.sort_by(|a, b| {
         b.modified_at
             .cmp(&a.modified_at)
             .then_with(|| a.name.cmp(&b.name))
     });
-    if !query.is_empty() {
-        items.retain(|item| item.name.to_lowercase().contains(&query));
+
+    let annotated: Vec<(sequencer::project::ProjectListEntry, bool, Vec<String>)> = entries
+        .into_iter()
+        .map(|item| {
+            let starred = meta.is_starred(&item.name);
+            let tags = meta.tags_of(&item.name);
+            (item, starred, tags)
+        })
+        .collect();
+
+    let starred_count = annotated.iter().filter(|(_, starred, _)| *starred).count();
+
+    let mut all_tags = eseqlisp::package::normalize_tags(
+        annotated
+            .iter()
+            .flat_map(|(_, _, tags)| tags.iter().map(String::as_str)),
+    );
+    all_tags.sort();
+
+    let matching_base: Vec<&(sequencer::project::ProjectListEntry, bool, Vec<String>)> = annotated
+        .iter()
+        .filter(|(item, starred, tags)| {
+            if starred_only && !*starred {
+                return false;
+            }
+            if !query.is_empty() {
+                let name_matches = item.name.to_lowercase().contains(&query);
+                let tag_matches = tags.iter().any(|tag| tag.contains(&query));
+                if !name_matches && !tag_matches {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    let mut facet_counts: HashMap<String, usize> = HashMap::new();
+    for (_, _, tags) in &matching_base {
+        let matches_selected = selected_norm
+            .iter()
+            .all(|wanted| tags.iter().any(|tag| tag.eq_ignore_ascii_case(wanted)));
+        if !matches_selected {
+            continue;
+        }
+        for tag in tags {
+            *facet_counts.entry(tag.clone()).or_insert(0) += 1;
+        }
     }
-    list_value(items.into_iter().map(|item| {
+    for tag in &selected_norm {
+        facet_counts.entry(tag.clone()).or_insert(0);
+    }
+    let mut facets: Vec<(String, usize, bool)> = facet_counts
+        .into_iter()
+        .map(|(name, count)| {
+            let is_selected = selected_norm.iter().any(|s| s.eq_ignore_ascii_case(&name));
+            (name, count, is_selected)
+        })
+        .collect();
+    facets.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let items = list_value(
+        matching_base
+            .into_iter()
+            .filter(|(_, _, tags)| {
+                selected_norm
+                    .iter()
+                    .all(|wanted| tags.iter().any(|tag| tag.eq_ignore_ascii_case(wanted)))
+            })
+            .map(|(item, starred, tags)| {
+                let mut fields: Vec<(&str, Value)> = vec![
+                    ("label", Value::String(item.name.clone())),
+                    ("icon", Value::Keyword("project".to_string())),
+                    ("detail", Value::String(format_project_recency(item.modified_at))),
+                    ("starred", Value::Bool(*starred)),
+                    ("tags", list_value(tags.iter().cloned().map(Value::String))),
+                ];
+                if *starred {
+                    fields.push(("status-icon", Value::Keyword("star".to_string())));
+                }
+                map_value(fields)
+            }),
+    );
+
+    let tags_value = list_value(facets.into_iter().map(|(name, count, selected)| {
         map_value([
-            ("label", Value::String(item.name)),
-            ("icon", Value::Keyword("project".to_string())),
-            (
-                "detail",
-                Value::String(format_project_recency(item.modified_at)),
-            ),
+            ("name", Value::String(name)),
+            ("count", Value::Number(count as f64)),
+            ("selected", Value::Bool(selected)),
         ])
-    }))
+    }));
+    let all_tags_value = list_value(all_tags.into_iter().map(Value::String));
+
+    map_value([
+        ("items", items),
+        ("tags", tags_value),
+        ("all-tags", all_tags_value),
+        ("starred-count", Value::Number(starred_count as f64)),
+    ])
 }
 
 fn format_project_recency(modified_at: Option<SystemTime>) -> String {
@@ -4023,6 +4552,7 @@ mod tests {
             &nodes,
             &palette,
             |path| (path == p2).then_some(1),
+            |_| None,
         ) else {
             panic!("list");
         };
@@ -4034,5 +4564,86 @@ mod tests {
         assert!(!second.contains_key("swatch"));
         assert_eq!(second["icon"].borrow().clone(), Value::Keyword("waveform".into()));
         assert_eq!(second["collection"].borrow().clone(), Value::Number(-1.0));
+    }
+
+    #[test]
+    fn project_browser_filters_by_stars_tags_and_query_and_emits_badges() {
+        let now = SystemTime::now();
+        let entry = |name: &str, secs_ago: u64| sequencer::project::ProjectListEntry {
+            name: name.to_string(),
+            modified_at: Some(now - Duration::from_secs(secs_ago)),
+        };
+        let entries = vec![
+            entry("asdf-1", 60),
+            entry("untitled-99", 120),
+            entry("club-sketch", 180),
+        ];
+
+        let mut meta = super::super::project_meta::ProjectMetaStore::default();
+        meta.toggle_star("asdf-1");
+        meta.toggle_star("club-sketch");
+        meta.add_tags_from_input("asdf-1", "techno, 130bpm");
+        meta.add_tags_from_input("untitled-99", "ambient");
+        meta.add_tags_from_input("club-sketch", "techno, live");
+
+        let labels_of = |value: &Value| -> Vec<String> {
+            let Value::Map(map) = value else { panic!("browser map") };
+            let Value::List(items) = &*map["items"].borrow() else { panic!("items list") };
+            items
+                .iter()
+                .map(|row| match &*row.borrow() {
+                    Value::Map(m) => match &*m["label"].borrow() {
+                        Value::String(s) => s.clone(),
+                        other => panic!("label {other:?}"),
+                    },
+                    other => panic!("row {other:?}"),
+                })
+                .collect()
+        };
+
+        // All projects: recency order, star status-icon only on starred rows, tags attached.
+        let all = build_project_browser_from_entries(entries.clone(), &meta, "", false, &[]);
+        assert_eq!(labels_of(&all), vec!["asdf-1", "untitled-99", "club-sketch"]);
+        let Value::Map(all_map) = &all else { panic!("map") };
+        assert_eq!(all_map["starred-count"].borrow().clone(), Value::Number(2.0));
+        let Value::List(rows) = &*all_map["items"].borrow() else { panic!("list") };
+        let Value::Map(row0) = &*rows[0].borrow() else { panic!("row0") };
+        let Value::Map(row1) = &*rows[1].borrow() else { panic!("row1") };
+        assert_eq!(row0["starred"].borrow().clone(), Value::Bool(true));
+        assert_eq!(row0["status-icon"].borrow().clone(), Value::Keyword("star".into()));
+        assert_eq!(
+            row0["tags"].borrow().clone(),
+            list_value([Value::String("techno".into()), Value::String("130bpm".into())])
+        );
+        assert_eq!(row1["starred"].borrow().clone(), Value::Bool(false));
+        assert!(!row1.contains_key("status-icon"));
+
+        // Filter by starred only.
+        let starred = build_project_browser_from_entries(entries.clone(), &meta, "", true, &[]);
+        assert_eq!(labels_of(&starred), vec!["asdf-1", "club-sketch"]);
+
+        // Filter by tag.
+        let techno = build_project_browser_from_entries(
+            entries.clone(),
+            &meta,
+            "",
+            false,
+            &["techno".to_string()],
+        );
+        assert_eq!(labels_of(&techno), vec!["asdf-1", "club-sketch"]);
+
+        // Filter by starred + multiple tags.
+        let starred_live = build_project_browser_from_entries(
+            entries.clone(),
+            &meta,
+            "",
+            true,
+            &["techno".to_string(), "live".to_string()],
+        );
+        assert_eq!(labels_of(&starred_live), vec!["club-sketch"]);
+
+        // Search query matches tag names as well as project names.
+        let by_tag_query = build_project_browser_from_entries(entries, &meta, "ambient", false, &[]);
+        assert_eq!(labels_of(&by_tag_query), vec!["untitled-99"]);
     }
 }

@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Neural-physical 3-D finite-element modal synth (Modalys-style) with mallet, felt and bow excitation plus a closed-loop KV cache for freeze/reverse/scatter. Bells, bowls, gongs, drums and bowed plates, plus glitchy morphing textures; material/object choice, excitation and KV controls matter most.",
+  "tags": ["synthesis:modal", "synthesis:neural", "pitched"]
+}

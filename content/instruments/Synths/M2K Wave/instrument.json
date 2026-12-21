@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K DIGI-WAV wavetable voice: single-cycle waves scanned by an envelope (scan, stim), with sync and bit reduction. Plucks, pads, organs; key knobs: wave, scan, stim, bits.",
+  "tags": ["synthesis:wavetable", "pitched"]
+}

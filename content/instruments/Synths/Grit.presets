@@ -6,6 +6,7 @@
     {
       "id": "C64 Lead",
       "name": "C64 Lead",
+      "tags": ["role:lead", "character:lofi", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "osc_wave": 2.0,
@@ -45,6 +46,7 @@
     {
       "id": "Ring Bell",
       "name": "Ring Bell",
+      "tags": ["role:mallet", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "osc_wave": 0.0,
@@ -84,6 +86,7 @@
     {
       "id": "Sync Scream",
       "name": "Sync Scream",
+      "tags": ["role:lead", "character:gritty", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "osc_wave": 1.0,
@@ -123,6 +126,7 @@
     {
       "id": "Acid Gulp",
       "name": "Acid Gulp",
+      "tags": ["role:bass", "character:gritty"],
       "base_note_offset": -12.0,
       "params": {
         "osc_wave": 1.0,
@@ -162,6 +166,7 @@
     {
       "id": "Interlace Stutter",
       "name": "Interlace Stutter",
+      "tags": ["role:sequence", "character:gritty", "character:lofi"],
       "base_note_offset": 0.0,
       "params": {
         "osc_wave": 2.0,
@@ -201,6 +206,7 @@
     {
       "id": "LFSR Hat Pitch",
       "name": "LFSR Hat Pitch",
+      "tags": ["role:hat", "character:gritty"],
       "base_note_offset": 12.0,
       "params": {
         "osc_wave": 4.0,
@@ -240,6 +246,7 @@
     {
       "id": "Detuned Menace",
       "name": "Detuned Menace",
+      "tags": ["role:bass", "character:dark", "character:gritty"],
       "base_note_offset": -12.0,
       "params": {
         "osc_wave": 3.0,
@@ -279,6 +286,7 @@
     {
       "id": "Arp Fodder",
       "name": "Arp Fodder",
+      "tags": ["role:arp", "character:lofi"],
       "base_note_offset": 0.0,
       "params": {
         "osc_wave": 2.0,

@@ -386,7 +386,17 @@ pub(crate) fn handle_macro_host_command(
             let Some(id) = map_u32(map, "id") else {
                 return Ignored;
             };
-            if let Some(bus_id) = map_number(map, "bus-id").filter(|v| v.is_finite() && *v >= 0.0) {
+            let kind = map_string(map, "kind");
+            let is_bus_effect = kind.as_deref() == Some("bus-effect")
+                || (kind.as_deref() != Some("bus-send")
+                    && !map.contains_key("track")
+                    && map.contains_key("bus-id"));
+            let bus_effect_id = if is_bus_effect {
+                map_number(map, "bus-id").filter(|v| v.is_finite() && *v >= 0.0)
+            } else {
+                None
+            };
+            if let Some(bus_id) = bus_effect_id {
                 let Some(slot) = map_usize(map, "slot-idx").or_else(|| map_usize(map, "slot"))
                 else {
                     eprintln!("macro-map-param failed: bus-effect target must include :slot-idx");

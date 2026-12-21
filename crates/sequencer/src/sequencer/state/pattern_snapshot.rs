@@ -1293,6 +1293,8 @@ impl PatternSnapshot {
         device_params.timebase = params.timebase;
         device_params.swing = params.swing;
         device_params.swing_resolution = params.swing_resolution;
+        device_params.loop_start = params.loop_start;
+        device_params.loop_end = params.loop_end;
         *params = device_params;
         if let Some(slots) = self.effect_slots.get_mut(track) {
             *slots = data.effect_slots.clone();

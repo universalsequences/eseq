@@ -7618,6 +7618,65 @@ fn active_widget_drag_exposes_sample_payload_and_cancels_cleanly() {
     );
 }
 
+/// A sample drag handed to the OS (drag-out) keeps its in-app gesture; when
+/// the OS drag comes back and is released over the window, the host replays a
+/// drag + release at the drop point and it lands on the internal drop target
+/// (not the external-file importer).
+#[test]
+fn handed_off_sample_drag_released_back_in_window_drops_internally() {
+    let source = r#"
+        (def dropped (state ""))
+        (effect
+          (h-stack :width 48 :height 4
+            (tree
+              :key "sample-tree"
+              :width 20
+              :row-height 1.0
+              :drag-type "sample"
+              :items '((:label "808 Kick" :path "samples/kick.wav")))
+            (box
+              :key "drop-target"
+              :width 20
+              :height 4
+              :drop-types (list "sample")
+              :on-drop (lambda (event)
+                (set! dropped (get (get event :payload) :path))))))
+    "#;
+
+    let runtime = Runtime::new();
+    let mut editor = Editor::new(runtime, EditorConfig::default());
+    editor.set_layout_viewport(60, 8);
+    editor.runtime.eval_str(source).unwrap();
+    editor.set_layout_viewport(60, 8);
+
+    let press = |editor: &mut Editor, kind, col: f32, row: f32| {
+        editor.handle_mouse_precise(
+            mouse_event(kind, col as u16, row as u16),
+            0,
+            0,
+            60,
+            8,
+            col,
+            row,
+        );
+    };
+    press(&mut editor, MouseEventKind::Down(MouseButton::Left), 2.0, 0.5);
+    // Drag far enough to start the drag, then (pointer leaves the window, the
+    // OS owns the pointer: no events) the host leaves the gesture alone.
+    press(&mut editor, MouseEventKind::Drag(MouseButton::Left), 10.0, 2.5);
+    assert!(editor.active_widget_drag().is_some());
+
+    // OS drag released back over the drop target: the host's replay.
+    press(&mut editor, MouseEventKind::Drag(MouseButton::Left), 26.0, 1.5);
+    press(&mut editor, MouseEventKind::Up(MouseButton::Left), 26.0, 1.5);
+
+    assert!(editor.active_widget_drag().is_none());
+    assert_eq!(
+        editor.runtime.eval_str("dropped").unwrap().unwrap(),
+        Value::String("samples/kick.wav".to_string())
+    );
+}
+
 #[test]
 fn tiled_mouse_hit_testing_uses_fractional_tile_origin() {
     let runtime = Runtime::new();
@@ -16261,6 +16320,50 @@ fn modal_click_inside_hits_a_modal_child_not_the_tile_below() {
     assert!(
         eval_bool(&mut editor, "modal-open"),
         "inside click must not close the modal"
+    );
+}
+
+/// Double-clicking a text field inside a modal selects its whole value, and
+/// the release that ends the double-click keeps that selection. Modal
+/// pointer events skip the normal double-click detection, so this needs its
+/// own path.
+#[test]
+fn modal_text_input_double_click_selects_all() {
+    let _overlay_guard = OverlayClearGuard;
+    let mut editor = modal_two_tile_editor(
+        r#"
+    (modal :is-open modal-open
+           :on-close (lambda () (set! modal-open false))
+      (v-stack
+        (text-input :key "name" :width 30 :height 1.35 :value "kick drum"
+          :on-change (lambda (v) nil))))
+"#,
+    );
+    register_active_layout_overlays(&mut editor);
+    let layout = editor.runtime.current_layout.clone().expect("panel layout");
+    let input = find_widget_of_type(&layout, "text-input").expect("modal text input").clone();
+    let click_col = input.rect.col + input.rect.width * 0.5;
+    let click_row = input.rect.row + input.rect.height * 0.5;
+    for _ in 0..2 {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            editor.handle_tiled_mouse_precise(
+                mouse_event(kind, click_col.floor() as u16, click_row.floor() as u16),
+                click_col,
+                click_row,
+                0,
+            );
+        }
+    }
+    let layout = editor.runtime.current_layout.clone().expect("panel layout");
+    let input = find_widget_of_type(&layout, "text-input").expect("modal text input");
+    let state = crate::widget_render::text_input::get_state(input.widget_id);
+    assert_eq!(
+        crate::widget_render::text_input::selection_range(&state),
+        Some((0, "kick drum".chars().count())),
+        "double-click selects the whole value; got {state:?}"
     );
 }
 

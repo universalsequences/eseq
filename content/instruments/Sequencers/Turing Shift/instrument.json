@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Turing-machine style 8-stage looping shift register; lock freezes melody and rhythm, lowering it lets mutations in. Key knobs: lock, length.",
+  "tags": ["unpitched", "generative"]
+}

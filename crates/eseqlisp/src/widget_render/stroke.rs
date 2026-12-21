@@ -461,6 +461,47 @@ impl ShadedMesh {
         self.disc_px_steps(center, radius_px, DISC_SEGMENTS, color, viewport);
     }
 
+    /// Anti-aliased pie disc with a clockwise progress wedge from 12 o'clock
+    /// (`phase` in `0..=1`, radius in device pixels). Draws `dim` for the full
+    /// disc and `lit` for the swept wedge in one mesh.
+    pub fn push_pie_px(
+        &mut self,
+        center: [f32; 2],
+        radius_px: f32,
+        phase: f32,
+        dim: Color,
+        lit: Color,
+        viewport: WidgetViewport,
+    ) {
+        if radius_px <= 0.0 {
+            return;
+        }
+        let phase = phase.clamp(0.0, 1.0);
+        let cell_w = viewport.cell_w.max(1.0);
+        let cell_h = viewport.cell_h.max(1.0);
+        let center_px = [center[0] * cell_w, center[1] * cell_h];
+        let fringe_px = super::ui_design_px(FRINGE_PX).max(0.5);
+        let inner = (radius_px - fringe_px * 0.5).max(radius_px * 0.35);
+        let outer = inner + fringe_px;
+        let full_steps = ((TAU * outer / 2.0).ceil() as usize).clamp(24, 48);
+        if phase >= 1.0 - 1.0e-4 {
+            if lit.a > 0.0 {
+                self.arc(center_px, cell_w, cell_h, 0.0, TAU, full_steps, inner, outer, lit);
+            }
+            return;
+        }
+        if dim.a > 0.0 {
+            self.arc(center_px, cell_w, cell_h, 0.0, TAU, full_steps, inner, outer, dim);
+        }
+        if phase <= 1.0e-4 || lit.a <= 0.0 {
+            return;
+        }
+        let sweep = phase * TAU;
+        let start = -std::f32::consts::FRAC_PI_2;
+        let wedge_steps = ((sweep / TAU * full_steps as f32).ceil() as usize).clamp(2, full_steps);
+        self.arc(center_px, cell_w, cell_h, start, sweep, wedge_steps, inner, outer, lit);
+    }
+
     /// [`Self::push_disc_px`] with an explicit facet count.
     fn disc_px_steps(
         &mut self,

@@ -1220,8 +1220,13 @@ impl Editor {
             entry.swatch = choice.swatch;
             entry
         });
-        let action_rows =
-            prompt.actions.iter().map(|(label, _)| PaletteEntry::new(label.clone(), String::new(), true));
+        let action_rows = prompt.actions.iter().map(|action| {
+            let mut entry = PaletteEntry::new(action.label.clone(), String::new(), true);
+            entry.detail = action.detail.clone();
+            entry.icon = action.icon.clone();
+            entry.checked = action.checked;
+            entry
+        });
         let submit_row = prompt.submit_label.iter().map(|label| {
             let mut entry = PaletteEntry::new(label.clone(), String::new(), true);
             entry.shortcut = Some("⏎".to_string());
@@ -1232,7 +1237,7 @@ impl Editor {
             title: prompt.title,
             placeholder: prompt.placeholder,
             on_submit: prompt.on_submit,
-            actions: prompt.actions.into_iter().map(|(_, action)| action).collect(),
+            actions: prompt.actions.into_iter().map(|action| action.on_select).collect(),
             choices: prompt.choices.into_iter().map(|choice| choice.value).collect(),
             submit_row: prompt.submit_label.is_some(),
         };
@@ -1672,6 +1677,57 @@ mod tests {
         editor.handle_key(key(KeyCode::Down));
         editor.handle_key(key(KeyCode::Enter));
         assert_eq!(ran(&editor), Some(Value::String("over".into())));
+    }
+
+    #[test]
+    fn palette_prompt_actions_carry_detail_icon_checked_and_can_reopen_in_place() {
+        let mut editor = palette_editor();
+        editor
+            .runtime_mut()
+            .eval_str(
+                r#"(defstate tag-on true)
+                   (def open-tags ()
+                     (palette-prompt "Edit Tags" :placeholder "Add tag..." :submit-label "Add Tag"
+                       :on-submit (lambda (text)
+                                    (when (not (= text ""))
+                                      (set! ran (str "add:" text))
+                                      (open-tags)))
+                       :actions (list (dict :label "techno"
+                                            :detail (if tag-on "Remove" "Add")
+                                            :icon :star
+                                            :checked tag-on
+                                            :on-select (lambda ()
+                                                         (set! tag-on (not tag-on))
+                                                         (open-tags))))))
+                   (open-tags)"#,
+            )
+            .unwrap();
+        editor.refresh_runtime_side_effects();
+
+        let frame = editor.palette_frame().expect("palette open");
+        assert_eq!(frame.badge.as_deref(), Some("Edit Tags"));
+        assert_eq!(labels(&editor), ["Add Tag", "techno"]);
+        assert!(frame.rows[1].checked);
+        assert_eq!(frame.rows[1].detail.as_deref(), Some("Remove"));
+        assert_eq!(frame.rows[1].icon.as_deref(), Some("star"));
+
+        // Selecting the checked action toggles state and seamlessly reopens.
+        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Enter));
+        let frame = editor.palette_frame().expect("palette stayed open");
+        assert!(!frame.rows[1].checked);
+        assert_eq!(frame.rows[1].detail.as_deref(), Some("Add"));
+
+        // Submitting text runs on-submit and reopens with empty input.
+        type_text(&mut editor, "acid");
+        editor.handle_key(key(KeyCode::Enter));
+        assert_eq!(ran(&editor), Some(Value::String("add:acid".into())));
+        let frame = editor.palette_frame().expect("palette stayed open after submit");
+        assert_eq!(frame.input, "");
+
+        // Submitting empty input closes the palette cleanly.
+        editor.handle_key(key(KeyCode::Enter));
+        assert!(editor.palette_frame().is_none());
     }
 
     #[test]

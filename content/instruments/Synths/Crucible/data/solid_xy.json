@@ -1,0 +1,85 @@
+{
+  "solids": [
+    {
+      "id": 0,
+      "slug": "bronze_bell",
+      "name": "Bronze Bell",
+      "xy": [
+        -0.2443,
+        0.0268
+      ],
+      "size": 0.0298
+    },
+    {
+      "id": 1,
+      "slug": "tam_tam_gong",
+      "name": "Tam-Tam Gong",
+      "xy": [
+        0.82,
+        -0.4908
+      ],
+      "size": 1.2
+    },
+    {
+      "id": 2,
+      "slug": "crash_cymbal",
+      "name": "Crash Cymbal",
+      "xy": [
+        0.3313,
+        -0.1222
+      ],
+      "size": 0.1265
+    },
+    {
+      "id": 3,
+      "slug": "wind_chimes",
+      "name": "Wind Chimes",
+      "xy": [
+        -0.4269,
+        -0.6608
+      ],
+      "size": 0.3683
+    },
+    {
+      "id": 4,
+      "slug": "glockenspiel",
+      "name": "Glockenspiel",
+      "xy": [
+        -0.3461,
+        0.3721
+      ],
+      "size": -0.6396
+    },
+    {
+      "id": 5,
+      "slug": "marimba_bar",
+      "name": "Marimba Bar",
+      "xy": [
+        0.2325,
+        0.82
+      ],
+      "size": -0.5658
+    },
+    {
+      "id": 6,
+      "slug": "triangle_ring",
+      "name": "Steel Triangle",
+      "xy": [
+        -0.389,
+        -0.3028
+      ],
+      "size": 0.2691
+    },
+    {
+      "id": 7,
+      "slug": "anvil_clang",
+      "name": "Anvil & Brake",
+      "xy": [
+        0.0225,
+        0.3577
+      ],
+      "size": -0.7882
+    }
+  ],
+  "plot_scale": 1.65
+}

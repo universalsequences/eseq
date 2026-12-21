@@ -1,6 +1,8 @@
 {
   "version": 1,
   "run_mode": "instrument",
+  "description": "TR-909 bass drum identified from a sample, with body, click, noise and filterbank layers. Punchy club/techno kick; key knobs are tune, release, drive and click_amp.",
+  "tags": ["synthesis:virtual-analog", "unpitched", "role:kick"],
   "current": 2,
   "releases": {
     "1": { "path": "versions/1", "name": "Drums/909 Kick" },

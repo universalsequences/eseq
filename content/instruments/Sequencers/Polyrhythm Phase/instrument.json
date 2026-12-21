@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Two coupled clock streams that drift apart (Reich-style phasing) with flam bursts on coincidence. Key knobs: div_a, div_b, drift, interval.",
+  "tags": ["unpitched", "generative"]
+}

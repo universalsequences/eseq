@@ -6,6 +6,7 @@
     {
       "id": "reference",
       "name": "Recorded",
+      "tags": ["character:acoustic", "character:clean"],
       "base_note_offset": 0,
       "params": {
         "stick.hardness": 0.5,
@@ -27,6 +28,7 @@
     {
       "id": "wide",
       "name": "Wide Ride",
+      "tags": ["character:airy", "character:acoustic"],
       "base_note_offset": 0,
       "params": {
         "stick.hardness": 0.5,
@@ -48,6 +50,7 @@
     {
       "id": "dry",
       "name": "Taped",
+      "tags": ["character:lofi", "character:warm"],
       "base_note_offset": 0,
       "params": {
         "stick.hardness": 0.5,
@@ -69,6 +72,7 @@
     {
       "id": "dark",
       "name": "Dark Stick",
+      "tags": ["character:dark", "character:acoustic"],
       "base_note_offset": 0,
       "params": {
         "stick.hardness": 0.2,
@@ -90,6 +94,7 @@
     {
       "id": "bright",
       "name": "Bright Stick",
+      "tags": ["character:bright", "character:metallic"],
       "base_note_offset": 0,
       "params": {
         "stick.hardness": 0.85,
@@ -111,6 +116,7 @@
     {
       "id": "choke",
       "name": "Grab",
+      "tags": ["character:punchy", "character:acoustic"],
       "base_note_offset": 0,
       "params": {
         "stick.hardness": 0.5,
@@ -132,6 +138,7 @@
     {
       "id": "dusty",
       "name": "Dusty Record",
+      "tags": ["character:lofi", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "stick.hardness": 0.5,

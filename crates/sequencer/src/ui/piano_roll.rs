@@ -913,6 +913,7 @@ pub(crate) fn piano_roll_action_mutates_pattern(action: &Value) -> bool {
                 | "resize-item-absolute"
                 | "stretch-items"
                 | "quantize-items"
+                | "transform-items"
                 | "paste-items"
                 | "finish-create-item"
         )
@@ -1159,6 +1160,17 @@ pub(crate) fn piano_roll_history_plan(
                 affected_steps.push(dest_step);
             }
             ("Quantize piano-roll notes", affected_steps)
+        }
+        "transform-items" => {
+            let num_steps = lanes.num_steps();
+            let op = parse_transform_op(&map)?;
+            let ids = resolve_quantize_ids(lanes, num_steps, &map).0;
+            let targets = transform_targets(lanes, num_steps, &ids, op)?;
+            let affected_steps = targets
+                .iter()
+                .flat_map(|t| [t.step, t.dest_step])
+                .collect();
+            (op.history_label(), affected_steps)
         }
         _ => return Ok(None),
     };
@@ -1464,6 +1476,22 @@ pub(crate) fn apply_piano_roll_action_with_clipboard(
                 Ok(sequencer::quantize::quantize_summary(moved_count, grid, amount))
             }
         }
+        "transform-items" => {
+            *move_state.lock().unwrap() = None;
+            let op = parse_transform_op(&action)?;
+            let (ids, had_selection) = resolve_quantize_ids(lanes, num_steps, &action);
+            if ids.is_empty() {
+                return Ok("no notes to transform".to_string());
+            }
+            let targets = transform_targets(lanes, num_steps, &ids, op)?;
+            let next_ids = rewrite_piano_roll_notes(lanes, &targets);
+            if had_selection {
+                let mut selected = selection.lock().unwrap();
+                selected.clear();
+                selected.extend(next_ids);
+            }
+            Ok(format!("{} {} note(s)", op.status_verb(), targets.len()))
+        }
         "set-cursor" => Ok("piano roll cursor".to_string()),
         "scroll-view" | "zoom-view" | "set-tool" => Ok("piano roll view".to_string()),
         other => Ok(format!("ignored piano roll action {other}")),
@@ -1674,6 +1702,223 @@ fn quantize_piano_roll_items(
         }
     }
     (moved_count, next_ids)
+}
+
+/// A one-shot note transform from the clip panel's Notes section
+/// (`:type :transform-items :op …`): on the selected notes, or every note
+/// when `:ids` is empty. One undo entry each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PianoRollTransform {
+    /// Move every note by `:amount` semitones (clamped to the roll's range).
+    Transpose(i32),
+    /// Mirror the notes in time across their span: the first onset and the
+    /// last end trade places.
+    Reverse,
+    /// Mirror the pitches across their range: the highest and lowest trade.
+    Invert,
+    /// Each note lasts until the next later onset; the last one to the
+    /// source's end.
+    Legato,
+    /// Scale onsets (from the earliest) and lengths by `:factor` (÷2 / ×2).
+    ScaleTime(f64),
+}
+
+impl PianoRollTransform {
+    fn history_label(self) -> &'static str {
+        match self {
+            Self::Transpose(_) => "Transpose piano-roll notes",
+            Self::Reverse => "Reverse piano-roll notes",
+            Self::Invert => "Invert piano-roll notes",
+            Self::Legato => "Legato piano-roll notes",
+            Self::ScaleTime(_) => "Scale piano-roll note timing",
+        }
+    }
+
+    fn status_verb(self) -> &'static str {
+        match self {
+            Self::Transpose(_) => "transposed",
+            Self::Reverse => "reversed",
+            Self::Invert => "inverted",
+            Self::Legato => "made legato",
+            Self::ScaleTime(_) => "rescaled",
+        }
+    }
+}
+
+fn parse_transform_op(map: &HashMap<String, Value>) -> Result<PianoRollTransform, String> {
+    let op = value_as_keyword_or_string(map.get("op"))
+        .ok_or_else(|| "transform-items missing :op".to_string())?;
+    match op.as_str() {
+        "transpose" => {
+            let amount = value_as_number(map.get("amount"))
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| "transform-items :transpose needs :amount".to_string())?;
+            Ok(PianoRollTransform::Transpose(amount.round() as i32))
+        }
+        "reverse" => Ok(PianoRollTransform::Reverse),
+        "invert" => Ok(PianoRollTransform::Invert),
+        "legato" => Ok(PianoRollTransform::Legato),
+        "scale-time" => {
+            let factor = value_as_number(map.get("factor"))
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .ok_or_else(|| "transform-items :scale-time needs a positive :factor".to_string())?;
+            Ok(PianoRollTransform::ScaleTime(factor))
+        }
+        other => Err(format!("unknown piano roll transform '{other}'")),
+    }
+}
+
+/// A note a transform moves: where it is (to lift it) and where it goes.
+#[derive(Clone, Debug)]
+struct PianoRollTransformTarget {
+    step: usize,
+    voice_idx: usize,
+    note_id: NoteId,
+    variant: f32,
+    dest_step: usize,
+    dest_delay: f32,
+    transpose: f32,
+    duration: f32,
+}
+
+/// Where each of `ids` lands under `op`. Pure: the history plan and the
+/// apply both call it, so the undo snapshot covers exactly the steps the
+/// apply writes. A time scale that would push a note past the source's end
+/// is refused rather than piling notes on the last step.
+fn transform_targets(
+    lanes: &PianoRollLanes,
+    num_steps: usize,
+    ids: &[u64],
+    op: PianoRollTransform,
+) -> Result<Vec<PianoRollTransformTarget>, String> {
+    struct Original {
+        step: usize,
+        voice_idx: usize,
+        note: PianoRollNote,
+        variant: f32,
+        start: f64,
+    }
+    let originals = ids
+        .iter()
+        .filter_map(|&id| {
+            let (step, voice_idx) = lanes.item_parts(id)?;
+            let note = lanes.note_entries(step).get(voice_idx).copied()?;
+            Some(Original {
+                step,
+                voice_idx,
+                note,
+                variant: lanes.step_param(step, StepParam::Variant),
+                start: step as f64 + note.delay as f64,
+            })
+        })
+        .collect::<Vec<_>>();
+    if originals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_duration = StepParam::Duration.max();
+    let first_start = originals.iter().map(|o| o.start).fold(f64::INFINITY, f64::min);
+    let last_end = originals
+        .iter()
+        .map(|o| o.start + o.note.duration as f64)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let (low, high) = originals.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), o| {
+        (lo.min(o.note.transpose), hi.max(o.note.transpose))
+    });
+    let mut onsets = originals.iter().map(|o| o.start).collect::<Vec<_>>();
+    onsets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    onsets.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
+
+    let mut targets = Vec::with_capacity(originals.len());
+    for o in &originals {
+        let mut start = o.start;
+        let mut transpose = o.note.transpose;
+        let mut duration = o.note.duration as f64;
+        match op {
+            PianoRollTransform::Transpose(semitones) => {
+                transpose = (transpose + semitones as f32)
+                    .clamp(PIANO_ROLL_MIN_TRANSPOSE as f32, PIANO_ROLL_MAX_TRANSPOSE as f32);
+            }
+            PianoRollTransform::Reverse => {
+                start = first_start + last_end - (o.start + duration);
+            }
+            PianoRollTransform::Invert => {
+                transpose = low + high - transpose;
+            }
+            PianoRollTransform::Legato => {
+                let next = onsets
+                    .iter()
+                    .copied()
+                    .find(|onset| *onset > o.start + 1.0e-6)
+                    .unwrap_or(num_steps as f64);
+                duration = next - o.start;
+            }
+            PianoRollTransform::ScaleTime(factor) => {
+                start = first_start + (o.start - first_start) * factor;
+                duration *= factor;
+            }
+        }
+        if start < -1.0e-6 || start >= num_steps as f64 - 1.0e-6 {
+            return Err(format!(
+                "the notes do not fit in {num_steps} steps: lengthen the pattern first"
+            ));
+        }
+        let (dest_step, dest_delay) = piano_roll_time_to_step_delay(start.max(0.0), num_steps);
+        targets.push(PianoRollTransformTarget {
+            step: o.step,
+            voice_idx: o.voice_idx,
+            note_id: o.note.id,
+            variant: o.variant,
+            dest_step,
+            dest_delay,
+            transpose,
+            duration: piano_roll_sanitize_duration((duration as f32).min(max_duration)),
+        });
+    }
+    Ok(targets)
+}
+
+/// Lift every target from its step, then write it where it lands (keeping
+/// its note id and pad variant). The ids of the notes where they now are.
+fn rewrite_piano_roll_notes(
+    lanes: &PianoRollLanes,
+    targets: &[PianoRollTransformTarget],
+) -> Vec<u64> {
+    let mut removals_by_step: HashMap<usize, Vec<usize>> = HashMap::new();
+    for t in targets {
+        removals_by_step.entry(t.step).or_default().push(t.voice_idx);
+    }
+    for (step, mut voice_indices) in removals_by_step {
+        voice_indices.sort_unstable();
+        voice_indices.dedup();
+        let notes = lanes
+            .note_entries(step)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, note)| (voice_indices.binary_search(&idx).is_err()).then_some(note))
+            .collect::<Vec<_>>();
+        lanes.set_note_entries(step, &notes);
+        if notes.is_empty() {
+            lanes.set_step_param(step, StepParam::Variant, 0.0);
+        }
+    }
+    let mut next_ids = Vec::with_capacity(targets.len());
+    for t in targets {
+        let mut notes = lanes.note_entries(t.dest_step);
+        notes.push(PianoRollNote {
+            transpose: t.transpose,
+            duration: t.duration,
+            delay: t.dest_delay,
+            id: t.note_id,
+        });
+        lanes.set_note_entries(t.dest_step, &notes);
+        carry_pad_variant(lanes, t.dest_step, t.variant);
+        if let Some(idx) =
+            piano_roll_find_note_index(lanes, t.dest_step, t.transpose, t.duration, t.dest_delay)
+        {
+            next_ids.push(piano_roll_item_id(t.dest_step, idx));
+        }
+    }
+    next_ids
 }
 
 fn resize_piano_roll_items_absolute(
@@ -2104,6 +2349,70 @@ mod resize_tests {
                 assert_eq!(other[0].delay, 0.25);
             }
         }
+    }
+
+    /// Three notes (step, pitch, length): (0, 0, 1), (4, 7, 2), (8, 3, 1) on a
+    /// 16-step live pattern, then `op` applied to every note (empty :ids).
+    fn transformed(op: &[(&'static str, Value)]) -> Result<Vec<(f32, f32, f32)>, String> {
+        let state = Arc::new(SequencerState::new(1, vec![]));
+        let lanes = PianoRollLanes::live(&state, 0);
+        assert_eq!(lanes.num_steps(), 16);
+        let selection = Arc::new(Mutex::new(HashSet::new()));
+        let move_state = Arc::new(Mutex::new(None));
+        for (step, transpose, duration) in [(0, 0.0, 1.0), (4, 7.0, 2.0), (8, 3.0, 1.0)] {
+            lanes.set_note_entries(step, &[PianoRollNote { transpose, duration, delay: 0.0, id: 0 }]);
+        }
+        let mut fields = vec![("type", Value::Keyword("transform-items".to_string()))];
+        fields.extend(op.iter().cloned());
+        let action = map_value(fields);
+        let clipboard = new_piano_roll_clipboard();
+        let plan = piano_roll_history_plan(&lanes, &action, &clipboard)?.expect("recordable");
+        apply_piano_roll_action(&lanes, &selection, &move_state, &action)?;
+        let mut notes = Vec::new();
+        for step in 0..16 {
+            for n in lanes.note_entries(step) {
+                assert!(plan.steps.contains(&step), "the undo snapshot covers step {step}");
+                notes.push((step as f32 + n.delay, n.transpose, n.duration));
+            }
+        }
+        Ok(notes)
+    }
+
+    fn op(name: &str) -> (&'static str, Value) {
+        ("op", Value::Keyword(name.to_string()))
+    }
+
+    #[test]
+    fn transform_items_transposes_reverses_inverts_and_legatos() {
+        assert_eq!(
+            transformed(&[op("transpose"), ("amount", Value::Number(12.0))]).unwrap(),
+            vec![(0.0, 12.0, 1.0), (4.0, 19.0, 2.0), (8.0, 15.0, 1.0)]
+        );
+        // The span is 0..9: the last note's end becomes the first onset.
+        assert_eq!(
+            transformed(&[op("reverse")]).unwrap(),
+            vec![(0.0, 3.0, 1.0), (3.0, 7.0, 2.0), (8.0, 0.0, 1.0)]
+        );
+        assert_eq!(
+            transformed(&[op("invert")]).unwrap(),
+            vec![(0.0, 7.0, 1.0), (4.0, 0.0, 2.0), (8.0, 4.0, 1.0)]
+        );
+        // Each note runs to the next onset; the last to the pattern's end.
+        assert_eq!(
+            transformed(&[op("legato")]).unwrap(),
+            vec![(0.0, 0.0, 4.0), (4.0, 7.0, 4.0), (8.0, 3.0, 8.0)]
+        );
+    }
+
+    #[test]
+    fn transform_items_scales_time_and_refuses_what_does_not_fit() {
+        assert_eq!(
+            transformed(&[op("scale-time"), ("factor", Value::Number(0.5))]).unwrap(),
+            vec![(0.0, 0.0, 0.5), (2.0, 7.0, 1.0), (4.0, 3.0, 0.5)]
+        );
+        // ×2 would put the last onset on step 16 of a 16-step pattern.
+        let error = transformed(&[op("scale-time"), ("factor", Value::Number(2.0))]).unwrap_err();
+        assert!(error.contains("do not fit"), "{error}");
     }
 
     #[test]

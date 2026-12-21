@@ -217,6 +217,30 @@ impl SequencerState {
             .ok_or_else(|| "Track Pattern target no longer exists".to_string())
     }
 
+    /// The pattern's loop `(loop_start, loop_end)` as stored (clip-edit-
+    /// target spec §5.2; `loop_end` 0 = its length).
+    pub(crate) fn capture_pattern_loop(
+        &self,
+        track: usize,
+        pattern_id: PatternId,
+    ) -> Result<(usize, usize), String> {
+        let scenes = self.pattern.scenes.lock().unwrap();
+        if scenes.effective_pattern_id(track) == Some(pattern_id) {
+            return self
+                .pattern
+                .track_params
+                .get(track)
+                .map(|params| (params.get_loop_start(), params.get_loop_end()))
+                .ok_or_else(|| "live track target no longer exists".to_string());
+        }
+        scenes
+            .track_pools
+            .get(track)
+            .and_then(|pool| pool.get(pattern_id))
+            .map(|data| (data.track_params.loop_start, data.track_params.loop_end))
+            .ok_or_else(|| "Track Pattern target no longer exists".to_string())
+    }
+
     pub(crate) fn capture_pattern_track_params(
         &self,
         track: usize,
@@ -251,6 +275,8 @@ impl SequencerState {
             merged.timebase = params.timebase.clone();
             merged.swing = params.swing;
             merged.swing_resolution = params.swing_resolution;
+            merged.loop_start = params.loop_start;
+            merged.loop_end = params.loop_end;
             return Ok(merged);
         }
         pool.get(pattern_id)
@@ -523,8 +549,8 @@ impl SequencerState {
             .get(track)
             .ok_or_else(|| format!("Track {} has no pattern pool", track + 1))?;
         let effective = scenes
-            .effective_pattern_id(track)
-            .ok_or_else(|| format!("Track {} has no effective pattern", track + 1))?;
+            .live_device_pattern_id(track)
+            .ok_or_else(|| format!("Track {} has no effective pattern or track sound", track + 1))?;
         pool.patterns
             .iter()
             .map(|(pattern, stored)| {
@@ -568,8 +594,8 @@ impl SequencerState {
         }
         let mut scenes = self.pattern.scenes.lock().unwrap();
         let effective = scenes
-            .effective_pattern_id(track)
-            .ok_or_else(|| format!("Track {} has no effective pattern", track + 1))?;
+            .live_device_pattern_id(track)
+            .ok_or_else(|| format!("Track {} has no effective pattern or track sound", track + 1))?;
         let pool = scenes
             .track_pools
             .get_mut(track)
@@ -652,8 +678,8 @@ impl SequencerState {
             .get(track)
             .ok_or_else(|| format!("Track {} has no pattern pool", track + 1))?;
         let effective = scenes
-            .effective_pattern_id(track)
-            .ok_or_else(|| format!("Track {} has no effective pattern", track + 1))?;
+            .live_device_pattern_id(track)
+            .ok_or_else(|| format!("Track {} has no effective pattern or track sound", track + 1))?;
         let live_chain = self
             .pattern
             .process_chains
@@ -848,8 +874,8 @@ impl SequencerState {
     ) -> Result<(), String> {
         let mut scenes = self.pattern.scenes.lock().unwrap();
         let effective = scenes
-            .effective_pattern_id(track)
-            .ok_or_else(|| format!("Track {} has no effective pattern", track + 1))?;
+            .live_device_pattern_id(track)
+            .ok_or_else(|| format!("Track {} has no effective pattern or track sound", track + 1))?;
         let pool = scenes
             .track_pools
             .get_mut(track)
@@ -1013,8 +1039,8 @@ impl SequencerState {
             .get(track)
             .ok_or_else(|| format!("Track {} has no pattern pool", track + 1))?;
         let effective = scenes
-            .effective_pattern_id(track)
-            .ok_or_else(|| format!("Track {} has no effective pattern", track + 1))?;
+            .live_device_pattern_id(track)
+            .ok_or_else(|| format!("Track {} has no effective pattern or track sound", track + 1))?;
         pool.patterns
             .iter()
             .map(|(pattern, stored)| {
@@ -1053,8 +1079,8 @@ impl SequencerState {
         }
         let mut scenes = self.pattern.scenes.lock().unwrap();
         let effective = scenes
-            .effective_pattern_id(track)
-            .ok_or_else(|| format!("Track {} has no effective pattern", track + 1))?;
+            .live_device_pattern_id(track)
+            .ok_or_else(|| format!("Track {} has no effective pattern or track sound", track + 1))?;
         let pool = scenes
             .track_pools
             .get_mut(track)
@@ -1165,8 +1191,8 @@ impl SequencerState {
             .get(track)
             .ok_or_else(|| format!("Track {} has no pattern pool", track + 1))?;
         let effective = scenes
-            .effective_pattern_id(track)
-            .ok_or_else(|| format!("Track {} has no effective pattern", track + 1))?;
+            .live_device_pattern_id(track)
+            .ok_or_else(|| format!("Track {} has no effective pattern or track sound", track + 1))?;
         let live = self
             .pattern
             .process_chains
@@ -1202,8 +1228,8 @@ impl SequencerState {
     ) -> Result<(), String> {
         let mut scenes = self.pattern.scenes.lock().unwrap();
         let effective = scenes
-            .effective_pattern_id(track)
-            .ok_or_else(|| format!("Track {} has no effective pattern", track + 1))?;
+            .live_device_pattern_id(track)
+            .ok_or_else(|| format!("Track {} has no effective pattern or track sound", track + 1))?;
         let pool = scenes
             .track_pools
             .get_mut(track)
@@ -1467,6 +1493,19 @@ impl SequencerState {
         pattern_id: PatternId,
         num_steps: usize,
     ) -> Result<bool, String> {
+        let loop_window = self.capture_pattern_loop(track, pattern_id)?;
+        self.restore_pattern_loop_window_no_publish(track, pattern_id, loop_window, num_steps)
+    }
+
+    /// Restore a pattern's loop window `[loop_start, num_steps)` without
+    /// publishing: the pool always, the live mirror while it is effective.
+    pub(crate) fn restore_pattern_loop_window_no_publish(
+        &self,
+        track: usize,
+        pattern_id: PatternId,
+        (loop_start, loop_end): (usize, usize),
+        num_steps: usize,
+    ) -> Result<bool, String> {
         let num_steps = num_steps.clamp(1, MAX_STEPS);
         let mut scenes = self.pattern.scenes.lock().unwrap();
         let is_effective = scenes.effective_pattern_id(track) == Some(pattern_id);
@@ -1476,12 +1515,17 @@ impl SequencerState {
             .and_then(|pool| pool.patterns.get_mut(&pattern_id).map(Arc::make_mut))
             .ok_or_else(|| "Track Pattern target no longer exists".to_string())?;
         stored.seq.params.num_steps = num_steps;
+        stored.seq.params.loop_start = loop_start;
+        stored.seq.params.loop_end = loop_end;
         if is_effective {
-            self.pattern
+            let params = self
+                .pattern
                 .track_params
                 .get(track)
-                .ok_or_else(|| "live track target no longer exists".to_string())?
-                .set_num_steps(num_steps);
+                .ok_or_else(|| "live track target no longer exists".to_string())?;
+            params.set_num_steps(num_steps);
+            params.set_loop_start(loop_start);
+            params.set_loop_end(loop_end);
         }
         // The lane dots project pool content, so a length change has to move
         // the pool-content revision (spec 5.2) — nothing else the commit

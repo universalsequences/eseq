@@ -33,6 +33,10 @@
 //!   with the legacy `track-pattern-cell-*` fields): the scenes revision,
 //!   current scene, pattern epoch, song-row mirror epoch, track generation,
 //!   take-lane and silenced masks and the track and bank instances.
+//! - Cell notes (`note-dots` on pattern cells, the mixer clip slot's mini
+//!   piano roll, [`cell_note_floats`]): the cell set, the pattern epoch and
+//!   the pool content revision; while recording, the playing cells read the
+//!   live mirror every tick. A cell is re-pushed only when its notes changed.
 //! - The song's mode, cursor, errors, bound clip and region are `App` state
 //!   no counter tracks: compared every tick with what was last pushed
 //!   ([`SongPushed`], reset when the singletons are re-registered),
@@ -110,6 +114,14 @@ pub(super) struct SongState {
     cells_generation: u64,
     /// Every cell instance, and the observed ones per observer epoch.
     cells: Vec<InstanceId>,
+    /// The pattern cells with their (track, pattern id, playing), for the
+    /// notes feed.
+    pattern_cells: Vec<(InstanceId, usize, u64, bool)>,
+    /// (cells generation, pattern epoch, pool content revision, recording)
+    /// the cells' notes were last pushed under.
+    cell_notes_key: Option<(u64, u64, u64, bool)>,
+    /// Each pattern cell's notes as last pushed.
+    cell_notes: HashMap<InstanceId, Vec<f64>>,
     cell_observed: ObservedList,
     pushed: SongPushed,
     governed: Option<GovernKey>,
@@ -136,6 +148,8 @@ pub(super) struct SongState {
     shown_onsets_cache: Option<(u64, usize, usize, u32, Value)>,
     /// Each track's `session-position` as last pushed (`None`: nil).
     session_positions: Vec<Option<f64>>,
+    /// Each track's `shown-session-position` as last pushed (`None`: uninitialized).
+    shown_session_positions: Vec<Option<f64>>,
     /// Each track's `session-progress` as last pushed (`None`: nil).
     session_progress: Vec<Option<SessionProgress>>,
     /// Each track's `session-phase` as last pushed, in `SESSION_PHASE_STEPS`.
@@ -178,6 +192,8 @@ impl SongState {
         self.take_dots.clear();
         self.dots_key = None;
         self.cells_key = None;
+        self.cell_notes_key = None;
+        self.cell_notes.clear();
         self.cell_observed.reset();
         self.pushed = SongPushed::default();
         self.governed = None;
@@ -218,23 +234,17 @@ struct CellKey {
 
 /// What the tracks' `audio-session` depends on: the clip store revision,
 /// the App's Clip View revision (decodes, the selected clip), the tempo
-/// (the effective sample BPM of a clip with none), each track's playing
-/// clip, and the track instances.
-type AudioSessionKey = (u64, u64, u32, Vec<u64>, Vec<Option<InstanceId>>);
+/// (the effective sample BPM of a clip with none), and the track instances.
+/// Live playback state is NOT part of this key — clip play buttons bind
+/// `#'cell.active` and the Clip View waveform binds `#'t.shown-session-position`
+/// so Play/Stop never re-renders audio clip grids.
+type AudioSessionKey = (u64, u64, u32, Vec<Option<InstanceId>>);
 
 fn audio_session_key(app: &app::App, track_ids: &[Option<InstanceId>]) -> AudioSessionKey {
-    let board = &app.state.audio_player_slots().board;
-    let tracks = (0..track_ids.len())
-        .map(|track| match app.is_audio_track(track) {
-            true => board.status(track).playing_clip,
-            false => 0,
-        })
-        .collect();
     (
         app.audio_clip_store().revision(),
         app.audio_clip_view_revision(),
         app.state.transport.bpm.load(Ordering::Relaxed),
-        tracks,
         track_ids.to_vec(),
     )
 }
@@ -389,6 +399,20 @@ impl SourceContent {
 /// Dots per item at most (`windowed_dots`).
 const DOT_CAP: f64 = 256.0;
 
+/// Notes a mixer clip slot's preview draws at most (`clip-note-preview`'s
+/// float array holds three per note).
+const CELL_NOTE_CAP: f64 = 48.0;
+
+/// One pattern cycle's notes as the mixer clip slot's mini piano roll: a
+/// flat `[offset value width ...]` list, at most [`CELL_NOTE_CAP`] notes,
+/// placed as the arrangement's dots are ([`windowed_dots`]).
+pub(crate) fn cell_note_floats(notes: &[(f64, f64, f64, f64)], num_steps: f64) -> Vec<f64> {
+    flat_dots(notes, 0.0, num_steps.max(1.0), CELL_NOTE_CAP)
+        .into_iter()
+        .flat_map(|(offset, value, width)| [offset, value, width])
+        .collect()
+}
+
 /// A clip's notes as the timeline's dots (arrangement timeline spec 7.1),
 /// the Lisp view's `clip-content` before it moved here: a pattern clip shows
 /// its source's whole cycle (the widget tiles and phases it); a take clip the
@@ -416,12 +440,29 @@ pub(crate) fn clip_note_dots(
 /// The same arithmetic as the view's `windowed-dots` (the provisional items
 /// still flatten there), so both draw alike.
 fn windowed_dots(notes: &[(f64, f64, f64, f64)], from: f64, span: f64) -> Value {
+    list_value(flat_dots(notes, from, span, DOT_CAP).into_iter().map(|(offset, value, width)| {
+        map_value([
+            ("offset", number(offset)),
+            ("value", number(value)),
+            ("width", number(width)),
+        ])
+    }))
+}
+
+/// [`windowed_dots`]' arithmetic, `cap` buckets wide, as (offset, value,
+/// width) triples.
+fn flat_dots(
+    notes: &[(f64, f64, f64, f64)],
+    from: f64,
+    span: f64,
+    cap: f64,
+) -> Vec<(f64, f64, f64)> {
     let inside: Vec<_> = notes
         .iter()
         .filter(|(time, ..)| *time >= from && *time < from + span)
         .collect();
     let Some(first) = inside.first() else {
-        return list_value(Vec::<Value>::new());
+        return Vec::new();
     };
     let (lo, hi) = inside.iter().fold((first.1, first.1), |(lo, hi), note| {
         (lo.min(note.1), hi.max(note.1))
@@ -430,7 +471,7 @@ fn windowed_dots(notes: &[(f64, f64, f64, f64)], from: f64, span: f64) -> Value 
     let mut dots = Vec::new();
     for (time, note, _, duration) in inside {
         let offset = ((time - from) / span).min(0.999).max(0.0);
-        let bucket = (offset * DOT_CAP).floor();
+        let bucket = (offset * cap).floor();
         if bucket == last {
             continue;
         }
@@ -441,13 +482,9 @@ fn windowed_dots(notes: &[(f64, f64, f64, f64)], from: f64, span: f64) -> Value 
             0.15 + 0.7 * ((note - lo) / (hi - lo))
         };
         let width = (duration.max(0.0) / span).min(1.0 - offset).max(0.0);
-        dots.push(map_value([
-            ("offset", number(offset)),
-            ("value", number(value)),
-            ("width", number(width)),
-        ]));
+        dots.push((offset, value, width));
     }
-    list_value(dots)
+    dots
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -674,6 +711,7 @@ impl HostKinds {
         let key = CellKey::read(app, tracks, banks);
         let tracks = app.state.tracks_pattern_cells(self.track_ids.len());
         let mut all = Vec::new();
+        let mut pattern_cells = Vec::new();
         let mut max_clip_slot: usize = 0;
         for (track, (cells, memberships)) in tracks.iter().enumerate() {
             let Some(track_id) = self.track_ids[track] else {
@@ -708,12 +746,17 @@ impl HostKinds {
                     cell.slot.map_or(Value::Nil, |slot| number(slot as f64)),
                 );
                 pusher.push(id, f::CELL_NAME, Value::String(cell.name.clone()));
+                pattern_cells.push((id, track, cell.pattern_id.0, cell.active_effective));
                 all.push(id);
             }
             let list = instance_list(all[first..].iter().copied());
             pusher.push(track_id, f::TRACK_CELLS, list);
-            let playing = cells.iter().any(|cell| cell.active_effective);
-            pusher.push(track_id, f::TRACK_CLIP_PLAYING, Value::Bool(playing));
+            let active_pattern = cells
+                .iter()
+                .find(|cell| cell.active_effective)
+                .map_or(0, |cell| cell.pattern_id.0);
+            pusher.push(track_id, f::TRACK_CLIP_PLAYING, Value::Bool(active_pattern != 0));
+            pusher.push(track_id, f::TRACK_ACTIVE_PATTERN, number(active_pattern as f64));
         }
         if let Some(project) = pusher.singleton(PROJECT) {
             pusher.push(project, f::PROJECT_MAX_CLIP_SLOT, number(max_clip_slot as f64));
@@ -723,7 +766,70 @@ impl HostKinds {
             self.song.cells = all;
             self.song.cells_generation += 1;
         }
+        self.song.pattern_cells = pattern_cells;
         self.song.cells_key = Some(key);
+    }
+
+    /// The pattern cells' `note-dots` ([`cell_note_floats`]), when the cell
+    /// set or the pool content moved; each cell only when its notes changed.
+    /// While recording, the playing cells read the live mirror every tick:
+    /// recorded notes reach the pool only at the save-back (pause or stop),
+    /// and the preview should grow as they are played.
+    pub(super) fn sync_cell_notes(&mut self, pusher: &mut Pusher<'_>, app: &app::App) {
+        let state = &app.state;
+        let recording = app.ui.recording;
+        let key = (
+            self.song.cells_generation,
+            state.transport.pattern_epoch.load(Ordering::Relaxed),
+            state.pool_content_revision(),
+            recording,
+        );
+        let all = self.song.cell_notes_key != Some(key);
+        if !all && !recording {
+            return;
+        }
+        let song = &mut self.song;
+        let live_floats = |track: usize| {
+            live_pattern_events(state, track).map_or_else(Vec::new, |(steps, events)| {
+                cell_note_floats(&events, steps as f64)
+            })
+        };
+        let notes: Vec<(InstanceId, Vec<f64>)> = if all {
+            state.with_project_scenes(|scenes| {
+                song.pattern_cells
+                    .iter()
+                    .map(|&(id, track, pattern, playing)| {
+                        if recording && playing {
+                            return (id, live_floats(track));
+                        }
+                        let entry = arrangement_pattern_preview(scenes, track, PatternId(pattern));
+                        let floats = entry.map_or_else(Vec::new, |entry| {
+                            cell_note_floats(&entry.events, entry.num_steps as f64)
+                        });
+                        (id, floats)
+                    })
+                    .collect()
+            })
+        } else {
+            song.pattern_cells
+                .iter()
+                .filter(|cell| cell.3)
+                .map(|&(id, track, ..)| (id, live_floats(track)))
+                .collect()
+        };
+        if all {
+            let live: HashSet<InstanceId> = notes.iter().map(|(id, _)| *id).collect();
+            song.cell_notes.retain(|id, _| live.contains(id));
+        }
+        for (id, floats) in notes {
+            if song.cell_notes.get(&id) == Some(&floats) {
+                continue;
+            }
+            let value = list_value(floats.iter().map(|v| number(*v)));
+            pusher.push(id, f::CELL_NOTE_DOTS, value);
+            song.cell_notes.insert(id, floats);
+        }
+        song.cell_notes_key = Some(key);
     }
 
     /// An audio track's cells are its session clips
@@ -788,6 +894,7 @@ impl HostKinds {
         }
         pusher.push(track_id, f::TRACK_CELLS, instance_list(all[first..].iter().copied()));
         pusher.push(track_id, f::TRACK_CLIP_PLAYING, Value::Bool(playing != 0));
+        pusher.push(track_id, f::TRACK_ACTIVE_PATTERN, number(playing as f64));
         max_slot
     }
 
@@ -925,7 +1032,6 @@ impl HostKinds {
                 let value = match app.audio_clip_track_id(track) {
                     Some(stable) => {
                         let shown = app.audio_clip_shown(track).map_or(0, |id| id.0);
-                        let playing = key.3[track];
                         let clips = app.audio_clip_store().clips(stable).iter().map(|clip| {
                             let info = app.audio_clip_effective_info(clip);
                             let rate = info.map_or(48_000.0, |(rate, _)| f64::from(rate.max(1)));
@@ -1058,7 +1164,6 @@ impl HostKinds {
                                 ("onsets", onsets_value),
                                 ("transpose", number(f64::from(clip.transpose))),
                                 ("gain", number(f64::from(clip.gain_db))),
-                                ("playing", Value::Bool(clip.id.0 == playing)),
                                 ("scene", clip.slot.map_or(Value::Nil, |row| number(row as f64))),
                                 ("edits", edits_value),
                                 ("edit-count", number(clip.edits.len() as f64)),
@@ -1069,7 +1174,6 @@ impl HostKinds {
                         crate::values::map_value([
                             ("clips", crate::values::list_value(clips)),
                             ("shown", if shown == 0 { Value::Nil } else { number(shown as f64) }),
-                            ("playing", if playing == 0 { Value::Nil } else { number(playing as f64) }),
                         ])
                     }
                     None => Value::Nil,
@@ -1090,6 +1194,9 @@ impl HostKinds {
             .session_positions
             .resize(self.track_ids.len(), None);
         self.song
+            .shown_session_positions
+            .resize(self.track_ids.len(), None);
+        self.song
             .session_progress
             .resize(self.track_ids.len(), None);
         self.song.session_phases.resize(self.track_ids.len(), 0);
@@ -1104,6 +1211,18 @@ impl HostKinds {
             if self.song.session_positions[track] != position {
                 self.song.session_positions[track] = position;
                 pusher.push(track_id, f::TRACK_SESSION_POSITION, position.map_or(Value::Nil, number));
+            }
+            let shown_position = if is_audio {
+                let shown = app.audio_clip_shown(track).map_or(0, |id| id.0);
+                status
+                    .filter(|s| shown != 0 && s.playing_clip == shown)
+                    .map_or(-1.0, |s| s.position_frame / f64::from(s.source_rate))
+            } else {
+                -1.0
+            };
+            if self.song.shown_session_positions[track] != Some(shown_position) {
+                self.song.shown_session_positions[track] = Some(shown_position);
+                pusher.push(track_id, f::TRACK_SHOWN_SESSION_POSITION, number(shown_position));
             }
             let progress = if is_audio {
                 status
@@ -1121,16 +1240,24 @@ impl HostKinds {
                         .is_some()
                 {
                     app.state.pattern.track_params.get(track).and_then(|params| {
+                        // One pass of the pattern's loop (clip-edit-target
+                        // spec §5.2): `[loop_start, loop_end)`.
                         let num_steps = params.get_num_steps().clamp(1, sequencer::sequencer::MAX_STEPS);
-                        let step_beats = params.get_timebase().step_beats(num_steps);
-                        let cycle_beats = step_beats * num_steps as f64;
+                        let (loop_start, loop_end) = sequencer::sequencer::effective_loop_window(
+                            params.get_loop_start(),
+                            params.get_loop_end(),
+                            num_steps,
+                        );
+                        let loop_len = loop_end - loop_start;
+                        let step_beats = params.get_timebase().step_beats(loop_len);
+                        let cycle_beats = step_beats * loop_len as f64;
                         if !(cycle_beats > 0.0) {
                             return None;
                         }
                         let beats = if clock.playing && clock.block_beat.is_finite() {
                             clock.block_beat.max(0.0)
                         } else {
-                            app.state.track_step(track) as f64 * step_beats
+                            (app.state.track_step(track).saturating_sub(loop_start)) as f64 * step_beats
                         };
                         Some(sequencer::audio_track::ClipProgress {
                             looping: true,
@@ -1149,12 +1276,40 @@ impl HostKinds {
             });
             let progress = progress.map(SessionProgress::new);
             if self.song.session_progress[track] != progress {
+                let prev = self.song.session_progress[track];
                 self.song.session_progress[track] = progress;
                 pusher.push(
                     track_id,
                     f::TRACK_SESSION_PROGRESS,
                     progress.map_or(Value::Nil, SessionProgress::value),
                 );
+                let prev_beats = prev.map_or(0, |p| p.beats);
+                let next_beats = progress.map_or(0, |p| p.beats);
+                if prev_beats != next_beats {
+                    pusher.push(
+                        track_id,
+                        f::TRACK_SESSION_BEATS,
+                        number(f64::from(next_beats) / 64.0),
+                    );
+                }
+                let prev_passes = prev.map_or(0, |p| p.passes);
+                let next_passes = progress.map_or(0, |p| p.passes);
+                if prev_passes != next_passes {
+                    pusher.push(
+                        track_id,
+                        f::TRACK_SESSION_PASSES,
+                        number(f64::from(next_passes)),
+                    );
+                }
+                let prev_looping = prev.is_some_and(|p| p.looping);
+                let next_looping = progress.is_some_and(|p| p.looping);
+                if prev_looping != next_looping {
+                    pusher.push(
+                        track_id,
+                        f::TRACK_SESSION_LOOPING,
+                        Value::Bool(next_looping),
+                    );
+                }
             }
             if self.song.session_phases[track] != phase {
                 self.song.session_phases[track] = phase;

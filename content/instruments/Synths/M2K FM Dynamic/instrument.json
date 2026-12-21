@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K FM+DYN: sine carrier with two operators whose pitch (fen1) and depth (ven1) move with envelopes. Strong for basses, zaps and plucks; key knobs: frq1/frq2, fen1, fb2.",
+  "tags": ["synthesis:fm", "pitched"]
+}

@@ -6,6 +6,7 @@
     {
       "id": "Kick",
       "name": "Kick",
+      "tags": ["role:kick"],
       "base_note_offset": 0,
       "params": {
         "drum": 0.0,
@@ -19,6 +20,7 @@
     {
       "id": "Punchy Kick",
       "name": "Punchy Kick",
+      "tags": ["role:kick", "character:punchy"],
       "base_note_offset": 0,
       "params": {
         "drum": 0.0,
@@ -32,6 +34,7 @@
     {
       "id": "Soft Kick",
       "name": "Soft Kick",
+      "tags": ["role:kick", "character:soft"],
       "base_note_offset": 0,
       "params": {
         "drum": 0.0,
@@ -45,6 +48,7 @@
     {
       "id": "Snare",
       "name": "Snare",
+      "tags": ["role:snare"],
       "base_note_offset": 0,
       "params": {
         "drum": 1.0,
@@ -58,6 +62,7 @@
     {
       "id": "Noisy Snare",
       "name": "Noisy Snare",
+      "tags": ["role:snare", "character:gritty"],
       "base_note_offset": 0,
       "params": {
         "drum": 1.0,
@@ -71,6 +76,7 @@
     {
       "id": "Closed Hat",
       "name": "Closed Hat",
+      "tags": ["role:hat", "character:clean"],
       "base_note_offset": 0,
       "params": {
         "drum": 2.0,
@@ -84,6 +90,7 @@
     {
       "id": "Open Hat",
       "name": "Open Hat",
+      "tags": ["role:hat", "character:airy"],
       "base_note_offset": 0,
       "params": {
         "drum": 2.0,

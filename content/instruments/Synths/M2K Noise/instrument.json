@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "MONO2K GND-NOIS noise generator you play: white-to-pink-to-red colour (red), mono-to-wide stereo (st), filterable. Good for winds, whooshes, shakers; key knobs: red, st, tune, filter.",
+  "tags": ["synthesis:noise", "unpitched"]
+}

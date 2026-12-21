@@ -42,6 +42,7 @@
         preset-save
         package-menu
         instrument-menu
+        project-menu
         package-draft
         instance-rename
         show-loading!
@@ -127,7 +128,13 @@
         clear-package-tags
         open-package-menu
         package-menu-actions
-        select-package-menu-action)
+        select-package-menu-action
+        set-project-filter
+        toggle-project-tag
+        clear-project-tags
+        toggle-project-star
+        open-project-menu
+        open-project-tags-palette)
 
 ;; ── The lists' look ──
 ;; Every tree of the browser: tight rows, the theme's zebra stripe, and names
@@ -173,6 +180,13 @@
           ;; Bumped when the user adds or removes a package/module tag so the
           ;; listing reads `package_tags.json` again.
           (package-tags-epoch 0)
+          ;; What the Projects tab lists: "all" or "starred".
+          (project-filter "all")
+          ;; Selected tag filters in the Projects tab.
+          (project-tags (list))
+          ;; Bumped when a project's star or tags change so the listing
+          ;; reads `project_meta.json` again.
+          (projects-meta-epoch 0)
           ;; Panels provider set by ui/views.lisp: (dict :count fn :render fn).
           (packages-panels :any :default nil)
           (revision 0)))
@@ -238,7 +252,15 @@
           (favorites-epoch 0)
           (instrument "")
           (audio-effect "")
-          (loading "")))
+          (loading "")
+          ;; Selected tag filters (all-of; docs/instrument-tags-spec.md) and
+          ;; which tag accordions are open ("role", "synthesis",
+          ;; "character", "tags").
+          (tags '())
+          (drawers '("role"))
+          ;; Bumped when the user adds or removes an instrument/preset tag
+          ;; so the tree and the accordions list again.
+          (tags-epoch 0)))
 
 ;; The instrument / effect editor's Save-as name.
 (def-kind editor-draft
@@ -295,6 +317,12 @@
           (item :any :default nil)))
 
 (def-kind instrument-menu
+  :key ()
+  :state ((open false)
+          (at :point :default nil)
+          (item :any :default nil)))
+
+(def-kind project-menu
   :key ()
   :state ((open false)
           (at :point :default nil)
@@ -990,7 +1018,8 @@
     (set! sample-pick.tags (append sample-pick.tags (list tag)))))
 
 (def clear-tags ()
-  (set! sample-pick.tags (list)))
+  (when (> (len sample-pick.tags) 0)
+    (set! sample-pick.tags (list))))
 
 (def pack-origin? (origin)
   (and (string? origin) (string-starts-with? origin "pack/")))
@@ -1567,11 +1596,12 @@
 (def create-items ()
   (do
     instrument-pick.favorites-epoch
+    instrument-pick.tags-epoch
     ;; Bumped by the host when an instrument/effect folder changes on disk, so
     ;; a folder a coding agent just wrote lists without a restart.
     (seq-saved-instrument-tree browser-view.search browser.engines
       instrument-pick.origin instrument-pick.favorites-only
-      browser.library-epoch browser-view.revision)))
+      browser.library-epoch browser-view.revision instrument-pick.tags)))
 
 (def toggle-instrument-favorite (item)
   (let ((now (seq-toggle-favorite-instrument (get item :favorite-id))))
@@ -1580,28 +1610,105 @@
       (status (str (if now "Added to favorites: " "Removed from favorites: ")
                    (get item :label))))))
 
-;; Only saved instruments (Factory / Library / package / Engines rows) can be
-;; hearted: builtins, headers and folders open no menu.
+;; Only saved instruments (Factory / Library / package / Engines rows) and
+;; their presets have a menu: builtins, headers and folders open none.
 (def open-instrument-menu (event)
   (let ((item (get event :item)))
-    (if (and (not (= item nil)) (= (get item :kind) "instrument") (get item :favorite-id))
+    (if (and (not (= item nil))
+             (or (and (= (get item :kind) "instrument") (get item :favorite-id))
+                 (= (get item :kind) "instrument-preset")))
       (do
         (set! instrument-menu.item item)
         (open-menu! instrument-menu event))
       nil)))
 
+;; Tags (docs/instrument-tags-spec.md): a menu row is an instrument (tagged by
+;; its id) or a preset (by its instrument's id and its name).
+(def tag-target-instrument (item)
+  (if (= (get item :kind) "instrument-preset") (get item :instrument) (get item :instrument-id)))
+
+(def tag-target-preset (item)
+  (if (= (get item :kind) "instrument-preset") (get item :preset) ""))
+
+(def tag-target-label (item)
+  (if (= (get item :kind) "instrument-preset") (get item :preset) (get item :label)))
+
+(def item-tags (item)
+  (seq-instrument-tags (tag-target-instrument item) (tag-target-preset item)))
+
+(def bump-instrument-tags! ()
+  (set! instrument-pick.tags-epoch (+ instrument-pick.tags-epoch 1)))
+
+;; `text` may hold several tags, comma-separated.
+(def add-instrument-tags! (item text)
+  (let ((tags (filter (lambda (tag) (not (= tag "")))
+                (map (lambda (tag) (string-trim tag)) (string-split text ",")))))
+    (when (> (len tags) 0)
+      (map (lambda (tag)
+             (seq-edit-instrument-tag (tag-target-instrument item) (tag-target-preset item) tag true))
+           tags)
+      (bump-instrument-tags!)
+      (status (str "Tagged " (tag-target-label item) ": " (join-tags tags))))))
+
+(def remove-instrument-tag! (item tag)
+  (seq-edit-instrument-tag (tag-target-instrument item) (tag-target-preset item) tag false)
+  (bump-instrument-tags!)
+  (status (str "Removed tag '" tag "' from " (tag-target-label item))))
+
+;; The shared vocabulary, minus what the row already has, offered as
+;; one-click picks under the prompt.
+(def instrument-tag-suggestions (current)
+  (let ((facets (get (seq-instrument-tag-facets (list) "") :facets)))
+    (filter (lambda (tag) (not (listed? tag current)))
+      (reduce (lambda (acc facet) (append acc (map (lambda (tag) (get tag :name)) (get facet :tags))))
+              (list) facets))))
+
+(def prompt-add-instrument-tag (item)
+  (let ((info (item-tags item)))
+    (let ((current (append (get info :tags) (get info :inherited))))
+      (palette-prompt (str "Add Tag to " (tag-target-label item))
+        :placeholder "role:bass, character:dark or any word (comma-separated)..."
+        :submit-label "Add Tag"
+        :on-submit (lambda (text) (add-instrument-tags! item text))
+        :actions (map (lambda (tag)
+                        (dict :label tag
+                              :on-select (lambda () (add-instrument-tags! item tag))))
+                   (instrument-tag-suggestions current))))))
+
 (def instrument-context-menu ()
-  (menu-of instrument-menu
-    (menu-item
-      (if (and instrument-menu.item
-               (seq-favorite-instrument? (get instrument-menu.item :favorite-id)))
-        "Remove from Favorites"
-        "Add to Favorites")
-      :key "instrument-menu-favorite"
-      :on-select (lambda (event)
-        (do
-          (set! instrument-menu.open false)
-          (toggle-instrument-favorite instrument-menu.item))))))
+  (let ((item instrument-menu.item))
+    (let ((preset? (and item (= (get item :kind) "instrument-preset")))
+          (own (if (and item instrument-menu.open) (get (item-tags item) :tags) (list))))
+      (apply menu-of instrument-menu
+        (append
+          (if preset?
+            (list)
+            (list
+              (menu-item
+                (if (and item (seq-favorite-instrument? (get item :favorite-id)))
+                  "Remove from Favorites"
+                  "Add to Favorites")
+                :key "instrument-menu-favorite"
+                :on-select (lambda (event)
+                  (do
+                    (set! instrument-menu.open false)
+                    (toggle-instrument-favorite item))))
+              (menu-separator :key "instrument-menu-sep-tags")))
+          (list
+            (menu-item "Add Tag…"
+              :key "instrument-menu-add-tag"
+              :on-select (lambda (event)
+                (do
+                  (set! instrument-menu.open false)
+                  (prompt-add-instrument-tag item)))))
+          (map (lambda (tag)
+                 (menu-item (str "Remove Tag: " tag)
+                   :key (str "instrument-menu-remove-tag-" tag)
+                   :on-select (lambda (event)
+                     (do
+                       (set! instrument-menu.open false)
+                       (remove-instrument-tag! item tag)))))
+               own))))))
 
 (def enter-new-instrument-editor ()
   :doc "Open the editor on a new custom instrument."
@@ -2695,15 +2802,31 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
            (merge cat :selected (= sample-pick.category (get cat :name))))
          cats)))
 
+;; Submit sample search queries outside `samples-panel-with-activation` so
+;; typing in the search box only re-renders `browser-search-header` while the
+;; worker debounces. `samples-panel-with-activation` reads `(seq-sample-browser)`
+;; and only re-renders when `SAMPLE_BROWSER.generation` advances with new results.
+(observe
+  browser-view.tab
+  stem-jobs-epoch
+  (seq-sample-browser :request
+    browser-view.search
+    sample-pick.tags
+    (sample-query-origins)
+    sample-pick.sort))
+
 (def samples-panel-with-activation (tree-key activation)
   browser-view.collections-epoch
-  (let ((query-origins (sample-query-origins)))
-    (let ((listing (seq-sample-browser browser-view.search sample-pick.tags query-origins sample-pick.sort)))
+  stem-jobs-epoch
+  (let ((listing (seq-sample-browser)))
       (let ((tags (get listing :tags))
           (origins (get listing :origins))
           (packs (if (get listing :packs) (get listing :packs) (list)))
           (type-facets (sample-type-facets (if (get listing :categories) (get listing :categories) (list))))
-          (items (nest-song-stems (get listing :items)))
+          ;; Stems and active stem-job details are attached in Rust inside
+          ;; `seq-sample-browser` so `Rc` cell identities stay intact across
+          ;; keystrokes and `tree` hits its row cache without re-mapping rows.
+          (items (get listing :items))
           (loading (if (get listing :loading) true false))
           (library-cat? (= sample-pick.category "library")))
         ;; :shrink lets the tab column take the search header's height back:
@@ -2765,7 +2888,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
           ;; The preview belongs to the list's selection. The covers have no
           ;; selection, and their room is better spent on covers.
           (if (= sample-pick.view "list") (sample-preview-strip))
-          (if (= sample-pick.view "list") (sample-sort-menu-view) (cover-sort-menu-view)))))))
+          (if (= sample-pick.view "list") (sample-sort-menu-view) (cover-sort-menu-view))))))
 
 ;; Dedicated Packs tab (Ableton-style): one collapsible folder per sample pack.
 (def packs-panel ()
@@ -2820,10 +2943,11 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
   (if samples-only
     (if (= target-path "")
       (v-stack :key "learn-target-picker" :width :fill :height :fill :gap 0.15 :flex 1
-        (search-header)
-        (samples-panel-with-activation
-          "learn-target-samples-tree"
-          (lambda (item) (choose-learn-target item)))
+        (subtree :key "learn-target-search-header" (search-header))
+        (subtree :key "learn-target-samples-panel"
+          (samples-panel-with-activation
+            "learn-target-samples-tree"
+            (lambda (item) (choose-learn-target item))))
         (sample-context-menu))
       (box :key "learn-target-row" :width :fill :height 3.2
         :background-color :buffer-bg :corner-radius 8 :padding 0.35
@@ -2860,33 +2984,146 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
   (h-stack :key "instruments-filter-row" :width :fill :gap 0.25 :align :center
     (instrument-favorites-chip)))
 
+;; ── The instruments' tag filters: the same Ableton-style accordions as the
+;; samples' (docs/instrument-tags-spec.md). Facets come from
+;; `seq-instrument-tag-facets`, which counts each tag against the current
+;; selection and leaves out tags that would match nothing, so the chips
+;; narrow as filters stack.
+
+(def instrument-drawer-open? (name)
+  (listed? name instrument-pick.drawers))
+
+(def toggle-instrument-drawer (name)
+  (set! instrument-pick.drawers
+    (if (instrument-drawer-open? name)
+      (list-remove instrument-pick.drawers name)
+      (append instrument-pick.drawers (list name)))))
+
+(def toggle-instrument-tag (tag)
+  (if (listed? tag instrument-pick.tags)
+    (set! instrument-pick.tags (list-remove instrument-pick.tags tag))
+    (set! instrument-pick.tags (append instrument-pick.tags (list tag)))))
+
+(def clear-instrument-tags ()
+  (set! instrument-pick.tags (list)))
+
+(def instrument-tag-chip (tag)
+  (let ((name (get tag :name))
+        (selected (get tag :selected)))
+    (button (get tag :label)
+      :key (str "instrument-tag-" name)
+      :debug-name (str "instrument-tag-" name)
+      :variant :ghost
+      :background-color (if selected :cyan :mixer-control-bg)
+      :color (if selected :black :widget-label-fg)
+      :border-color (if selected :dim :none)
+      :height 0.88
+      :padding 0.55
+      :font-size 11.0
+      :corner-radius 10
+      :on-click |x y r| (toggle-instrument-tag name))))
+
+;; The sample accordion's look, on the instruments' own drawer state. Closed,
+;; its selected chips stay visible so an active filter never hides.
+(def instrument-accordion (facet)
+  (let ((name (get facet :name))
+        (open (instrument-drawer-open? (get facet :name))))
+    (let ((shown (if open (get facet :tags) (filter (lambda (tag) (get tag :selected)) (get facet :tags)))))
+      (v-stack :key (str "instrument-drawer-" name) :width :fill :gap 0
+        (box :width :fill :padding 0.35 :bg :transparent
+          (v-stack :width :fill :gap 0.25
+            (box :key (str "instrument-drawer-" name "-title")
+              :debug-name (str "instrument-drawer-" name "-title")
+              :width :fill :bg :transparent
+              :on-click (lambda (event) (toggle-instrument-drawer name))
+              (h-stack :width :fill :gap 0.35 :align :center
+                (label (get facet :label)
+                  :font-size 11.5 :color :widget-label-fg :hover-color :fg :wrap false :bg :transparent)
+                (accordion-arrow
+                  :key (str "instrument-drawer-" name "-arrow")
+                  :open (if open 1 0))))
+            (when (> (len shown) 0)
+              (wrap :width :fill :gap 0.22 :row-gap 0.18 :align :center
+                (each (range 0 (len shown)) |i|
+                  (instrument-tag-chip (nth shown i)))))))
+        (sample-accordion-separator)))))
+
+(def instrument-results-bar (matches)
+  (let ((filters (len instrument-pick.tags)))
+    (v-stack :width :fill :gap 0
+      (box :height 0.08 :width 0)
+      (box :key "instrument-results-bar" :width :fill :padding 0.25 :corner-radius 10
+        :background-color :cyan
+        (h-stack :width :fill :gap 0.4 :align :center
+          (box :width 0.2)
+          (label (str matches (if (= matches 1) " sound" " sounds"))
+            :font-size 10.5 :color :bg :wrap false :bg :transparent)
+          (label (if (= filters 1)
+                   (nth instrument-pick.tags 0)
+                   (str filters " filters"))
+            :key "instrument-results-filter"
+            :font-size 10.5 :color :black :width 0 :flex 1 :truncate true :bg :transparent)
+          (button "Clear"
+            :key "instrument-filters-clear"
+            :variant :ghost
+            :height 0.95
+            :padding 0.65
+            :font-size 10.0
+            :corner-radius 14
+            :background-color :dropdown-bg
+            :border-color :none
+            :color :fg
+            :on-click |x y r| (clear-instrument-tags))))
+      (box :height 0.1 :width 0))))
+
+(def instrument-tag-filters ()
+  instrument-pick.tags-epoch
+  (let ((listing (seq-instrument-tag-facets instrument-pick.tags instrument-pick.origin
+                   browser.library-epoch browser-view.revision)))
+    (let ((facets (filter (lambda (facet) (> (len (get facet :tags)) 0)) (get listing :facets))))
+      (v-stack :key "instrument-tag-filters" :width :fill :gap 0 :shrink 1
+        (when (> (len facets) 0)
+          (box :key "instrument-tag-filter" :width :fill :background-color :buffer-bg :shrink 1
+            :padding 0.5
+            (scroll :key "instrument-tag-filter-scroll" :width :fill :fit-content true
+              (v-stack :width :fill :gap 0
+                (each facets |facet| (instrument-accordion facet))))))
+        (when (> (len instrument-pick.tags) 0)
+          (instrument-results-bar (get listing :matches)))))))
+
 (def instruments-panel ()
-  (let ((items (create-items)))
-   (v-stack :key "instrument-tab-panel" :width :fill :gap 0.1 :flex 1
-;;    (instruments-filter-row)
-    (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
-     (if (and instrument-pick.favorites-only (= (len items) 0))
-      (empty-message "No favorites yet. Right-click an instrument to add it.")
-      (scroll :key "instruments-tab-scroll" :width :fill :flex 1
-        (tree
-          :key "instruments-tab-tree"
-          :width :fill
-          :background-color :buffer-bg
-          :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
-          :items items
-          :font-size browser-row-font
-          :expand-all (if instrument-pick.favorites-only true (not (= browser-view.search "")))
-          :focusable true
-          :drag-type "instrument"
-          :drop-types (list "instrument")
-          :on-drop (lambda (event) (drop-instrument-on-folder event))
-          :on-select (lambda (item) (focus-create-item item))
-          :on-activate (lambda (item) (select-create-item item))
-          :on-modified-activate (lambda (item) (select-create-item item))
-          :on-right-click (lambda (event) (open-instrument-menu event))
-          :current-key "instrument-id"
-          :current-value (current-track-instrument-id)
-          :loading-value instrument-pick.loading)))))))
+  (let ((items (create-items))
+      (tagged (> (len instrument-pick.tags) 0)))
+    (v-stack :key "instrument-tab-panel" :width :fill :gap 0.1 :flex 1 :shrink 1
+      ;;    (instruments-filter-row)
+      (instrument-tag-filters)
+      (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
+        (if (and instrument-pick.favorites-only (= (len items) 0))
+          (empty-message "No favorites yet. Right-click an instrument to add it.")
+          (if (and tagged (= (len items) 0))
+            (empty-message "No sounds have every selected tag.")
+            (scroll 
+              :scrollbar :auto
+              :key "instruments-tab-scroll" :width :fill :flex 1
+              (tree
+                :key "instruments-tab-tree"
+                :width :fill
+                :background-color :buffer-bg
+                :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
+                :items items
+                :font-size browser-row-font
+                :expand-all (if (or instrument-pick.favorites-only tagged) true (not (= browser-view.search "")))
+                :focusable true
+                :drag-type "instrument"
+                :drop-types (list "instrument")
+                :on-drop (lambda (event) (drop-instrument-on-folder event))
+                :on-select (lambda (item) (focus-create-item item))
+                :on-activate (lambda (item) (select-create-item item))
+                :on-modified-activate (lambda (item) (select-create-item item))
+                :on-right-click (lambda (event) (open-instrument-menu event))
+                :current-key "instrument-id"
+                :current-value (current-track-instrument-id)
+                :loading-value instrument-pick.loading))))))))
 
 (def audio-fx-toolbar ()
   (box :width :fill :padding 0.25
@@ -2915,7 +3152,9 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
       (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
         (if (= (len items) 0)
           (empty-message "No audio effects found.")
-          (scroll :key "audio-fx-tab-scroll" :width :fill :flex 1
+          (scroll 
+            :scrollbar :auto
+            :key "audio-fx-tab-scroll" :width :fill :flex 1
             (tree
               :key "audio-fx-tab-tree"
               :width :fill
@@ -3619,36 +3858,195 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
     (peek-project! (get item :label))
     (load-project (get item :label))))
 
+(def project-filters ()
+  (list (dict :name "all" :label "All" :flex 1)
+        (dict :name "starred" :label "Starred" :flex 1)))
+
+(def set-project-filter (name)
+  (when (not (= browser-view.project-filter name))
+    (set! browser-view.project-filter name)))
+
+(def project-filter-row ()
+  (v-stack :width :fill :gap 0 :padding 0.5
+    (pill-segmented-control "project-filter-row" "project-filter-"
+      (project-filters) browser-view.project-filter
+      (lambda (name) (set-project-filter name))
+      9.5)
+    (box :height 0.12 :width 0)))
+
+(def toggle-project-tag (tag)
+  (if (listed? tag browser-view.project-tags)
+    (set! browser-view.project-tags (list-remove browser-view.project-tags tag))
+    (set! browser-view.project-tags (append browser-view.project-tags (list tag)))))
+
+(def clear-project-tags ()
+  (set! browser-view.project-tags (list)))
+
+(def project-tag-chip (tag)
+  (let ((name (get tag :name))
+        (selected (get tag :selected)))
+    (button name
+      :key (str "project-tag-" name)
+      :debug-name (str "project-tag-" name)
+      :variant :ghost
+      :background-color (if selected :button-primary-bg :button-ghost-bg)
+      :color (if selected :button-primary-fg :fg-muted)
+      :border-color :none
+      :height 0.92
+      :padding 0.65
+      :font-size 10.5
+      :corner-radius 14
+      :on-click |x y r| (toggle-project-tag name))))
+
+(def project-tag-filter-row (tags)
+  (if (= (len tags) 0)
+    (nothing)
+    (box :key "project-tag-filter" :width :fill :padding 0.12 :bg :transparent
+      (wrap :width :fill :gap 0.26 :row-gap 0.22 :align :center
+        (each (range 0 (len tags)) |i|
+          (project-tag-chip (nth tags i)))
+        (if (> (len browser-view.project-tags) 0)
+          (button "Clear"
+            :key "project-tags-clear"
+            :debug-name "project-tags-clear"
+            :variant :ghost
+            :background-color :transparent
+            :color :fg-muted
+            :border-color :none
+            :height 0.92
+            :padding 0.45
+            :font-size 10.0
+            :corner-radius 14
+            :on-click |x y r| (clear-project-tags))
+          (nothing))))))
+
+(def toggle-project-star (name)
+  (when (and (string? name) (not (= name "")))
+    (let ((now (seq-project-toggle-star name)))
+      (set! browser-view.projects-meta-epoch (+ browser-view.projects-meta-epoch 1))
+      (status (str (if now "Starred " "Unstarred ") name)))))
+
+(def apply-project-tags! (name tags-text)
+  (when (and (string? name) (not (= name "")) (not (= tags-text "")))
+    (let ((added (seq-project-add-tags name tags-text)))
+      (when (and added (> (len added) 0))
+        (set! browser-view.projects-meta-epoch (+ browser-view.projects-meta-epoch 1))
+        (status (str "Tagged " name ": " (join-tags added)))))))
+
+(def remove-project-tag! (name tag)
+  (when (and (string? name) (not (= name "")))
+    (when (seq-project-remove-tag name tag)
+      (set! browser-view.projects-meta-epoch (+ browser-view.projects-meta-epoch 1))
+      (status (str "Removed tag '" tag "' from " name)))))
+
+;; Edit tags for `name` in the command palette: type new (or comma-separated)
+;; tags and press Enter to add, or select any listed tag to remove/add it.
+;; Stays open after each edit so multiple tags can be managed in one flow;
+;; Esc, clicking outside, or Enter on an empty field closes it.
+(def open-project-tags-palette (name)
+  (when (and (string? name) (not (= name "")))
+    (let ((current (or (seq-project-tags name) (list)))
+          (all-tags (or (seq-project-all-tags) (list))))
+      (let ((suggestions (filter (lambda (tag) (not (listed? tag current))) all-tags)))
+        (let ((remove-actions
+                (map (lambda (tag)
+                       (dict :label tag
+                             :checked true
+                             :detail "Remove"
+                             :on-select (lambda ()
+                                          (remove-project-tag! name tag)
+                                          (open-project-tags-palette name))))
+                     current))
+              (add-actions
+                (map (lambda (tag)
+                       (dict :label tag
+                             :checked false
+                             :detail "Add"
+                             :on-select (lambda ()
+                                          (apply-project-tags! name tag)
+                                          (open-project-tags-palette name))))
+                     suggestions)))
+          (palette-prompt "Edit Tags"
+            :placeholder (str "Add tag for " name " (comma-separated)...")
+            :submit-label "Add Tag"
+            :on-submit (lambda (text)
+                         (when (not (= text ""))
+                           (apply-project-tags! name text)
+                           (open-project-tags-palette name)))
+            :actions (append remove-actions add-actions)))))))
+
+(def open-project-menu (event)
+  (let ((item (get event :item)))
+    (when (and (not (= item nil)) (get item :label))
+      (set! project-menu.item item)
+      (open-menu! project-menu event))))
+
+(def project-context-menu ()
+  (let ((name (if project-menu.item (get project-menu.item :label) "")))
+    (let ((starred (and (not (= name "")) (seq-project-starred? name))))
+      (menu-of project-menu
+        (menu-item (if starred "Unstar Project" "Star Project")
+          :key "project-menu-star"
+          :icon :star
+          :on-select (lambda (event)
+                       (set! project-menu.open false)
+                       (toggle-project-star name)))
+        (menu-item "Edit Tags…"
+          :key "project-menu-edit-tags"
+          :icon :pencil
+          :on-select (lambda (event)
+                       (set! project-menu.open false)
+                       (open-project-tags-palette name)))))))
+
 (def projects-list-panel ()
-  (let ((items (seq-project-tree browser-view.search)))
-    (v-stack :key "projects-tab-panel" :width :fill :gap 0.5 :flex 1
-      (box :width :fill :padding 0.25
-        (h-stack :width :fill :gap 0.5 :align :center
-          (button "New Project"
-            :key "project-new-button"
-            :variant :secondary
-            :flex 1
-            :height 1.3
-            :font-size 10.5
-            :on-click |x y r| (new-project)
-            :color :white)
-          (peek-mode-button)))
-      (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
-        (if (= (len items) 0)
-          (empty-message "No projects found.")
-          (scroll :key "projects-tab-scroll" :width :fill :flex 1
-            (tree
-              :key "projects-tab-tree"
-              :width :fill
-              :background-color :buffer-bg
-              :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
-              :items items
-              :font-size browser-row-font
-              :selected-label project.name
-              :expand-all false
-              :focusable true
-              :on-select (lambda (item) (activate-project-row item))
-              :on-activate (lambda (item) (activate-project-row item)))))))))
+  (do
+    browser-view.projects-meta-epoch
+    (let ((starred-only (= browser-view.project-filter "starred"))
+          (has-tags (> (len browser-view.project-tags) 0))
+          (listing (seq-project-browser browser-view.search
+                     (= browser-view.project-filter "starred")
+                     browser-view.project-tags)))
+      (let ((items (or (get listing :items) (list)))
+            (tags (or (get listing :tags) (list))))
+        (v-stack :key "projects-tab-panel" :width :fill :gap 0.35 :flex 1
+          ;(box :width :fill :padding 0.25
+          ;  (h-stack :width :fill :gap 0.5 :align :center
+          ;    (button "New Project"
+          ;      :key "project-new-button"
+          ;      :variant :secondary
+          ;      :flex 1
+          ;      :height 1.3
+          ;      :font-size 10.5
+          ;      :on-click |x y r| (new-project)
+          ;      :color :white)
+          ;    (peek-mode-button)))
+          (project-filter-row)
+          (project-tag-filter-row tags)
+          (box :width :fill :background-color :buffer-bg :corner-radius 8 :padding 0 :flex 1
+            (if (= (len items) 0)
+              (empty-message
+                (if (and starred-only has-tags)
+                  "No starred projects match these tags."
+                  (if starred-only
+                    "No starred projects yet. Right-click a project to star it."
+                    (if has-tags
+                      "No projects match these tags."
+                      "No projects found."))))
+              (scroll :key "projects-tab-scroll" :width :fill :flex 1
+                (tree
+                  :key "projects-tab-tree"
+                  :width :fill
+                  :background-color :buffer-bg
+                  :row-height browser-row-height :row-bg-alt browser-row-alt :file-color browser-row-fg
+                  :items items
+                  :font-size browser-row-font
+                  :selected-label project.name
+                  :detail-yields true
+                  :expand-all false
+                  :focusable true
+                  :on-select (lambda (item) (activate-project-row item))
+                  :on-activate (lambda (item) (activate-project-row item))
+                  :on-right-click (lambda (event) (open-project-menu event)))))))))))
 
 (def projects-tab-panel ()
   (if (peek-open?)
@@ -3753,7 +4151,8 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
     (box :height 0.2 :width 0)
     (h-stack :key "narrow-search-row" :width :fill :gap 0 :align :center
       (box :width 0.45 :height 0)
-      (box :width 0 :flex 1 :padding 0 (search-header))
+      (box :width 0 :flex 1 :padding 0
+        (subtree :key "browser-search-header" (search-header)))
       (box :width 0.25 :height 0))
     (box :height 0.25 :width 0)
     (sidebar-hairline "sidebar-search-separator")
@@ -3763,9 +4162,11 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
       (box :width 0.55 :height 0)
       (rail-tab-column)
       (box :key "active-tab-panel" :width 0 :flex 1 :height :fill :padding 0
-        (v-stack :key "active-tab-column" :width :fill :height :fill :gap 0.15
-          (active-tab-panel)))
-      (box :width 0.5 :height 0))))
+        (subtree :key "browser-active-tab-panel"
+          (v-stack :key "active-tab-column" :width :fill :height :fill :gap 0.15
+            (active-tab-panel))))
+      ;(box :width 0.5 :height 0)
+      )))
 
 (def tabbed-content ()
   (if layout/views-rail
@@ -3774,7 +4175,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 
 (def wide-tabbed-content ()
   (v-stack :key "tabbed-browser-column" :width :fill :height :fill :gap 0.15 :flex 1
-    (search-header)
+    (subtree :key "browser-search-header" (search-header))
     (h-stack :key "tabbed-content" :width :fill :gap 0.5 :flex 1 :align :stretch 
       (tab-rail)
       (box
@@ -3784,9 +4185,10 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
         )
       (box
         :key "active-tab-panel" :width 0 :flex 1 :padding 0 :height :fill
-        (v-stack
-          :key "active-tab-column" :width :fill :height :fill :gap 0.15 :flex 1
-          (active-tab-panel))))))
+        (subtree :key "browser-active-tab-panel"
+          (v-stack
+            :key "active-tab-column" :width :fill :height :fill :gap 0.15 :flex 1
+            (active-tab-panel)))))))
 
 (def main-panel ()
   (v-stack :key "tabbed-browser" :width :fill :height :fill :gap 0.45 :flex 1
@@ -3902,7 +4304,8 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
         (package-context-menu)
         (preset-context-menu)
         (sample-context-menu)
-        (instrument-context-menu))))
+        (instrument-context-menu)
+        (project-context-menu))))
 
 ;; Host commands call this after the files behind a tree change. It re-runs
 ;; the `effect-buffer` below rather than rendering the tree a second way: a

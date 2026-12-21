@@ -181,6 +181,82 @@ impl SampleDb {
         stems_of(&self.conn, parent_hash.trim(), &recipe)
     }
 
+    /// The current stem set of every song with stems, keyed by `parent_hash`,
+    /// in a single SQL query (canonical roles first, matching `song_stems`).
+    pub fn all_current_song_stems(&self) -> Result<std::collections::HashMap<String, Vec<StemRow>>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT d.parent_hash, COALESCE(d.role, ''), s.hash, d.recipe, s.id, \
+             (p.recipe IS NOT NULL) \
+             FROM sample_derivations d \
+             JOIN samples s ON s.id = d.sample_id \
+             LEFT JOIN stem_set_prefs p ON p.parent_hash = d.parent_hash AND p.recipe = d.recipe \
+             WHERE d.method = ? AND d.parent_hash IS NOT NULL AND d.recipe IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map(params![STEM_METHOD], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, bool>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>>>()?;
+
+        // Pick each song's winning recipe with the same ordering as `stem_recipes`:
+        // user-preferred recipe first, then newest sample id.
+        let mut recipe_rank: std::collections::HashMap<(&str, &str), (bool, i64)> =
+            std::collections::HashMap::new();
+        for (parent, _, _, recipe, sample_id, preferred) in &rows {
+            let entry = recipe_rank
+                .entry((parent.as_str(), recipe.as_str()))
+                .or_insert((*preferred, *sample_id));
+            entry.0 |= *preferred;
+            if *sample_id > entry.1 {
+                entry.1 = *sample_id;
+            }
+        }
+        let mut winning_recipe: std::collections::HashMap<&str, (&str, (bool, i64))> =
+            std::collections::HashMap::new();
+        for ((parent, recipe), rank) in recipe_rank {
+            winning_recipe
+                .entry(parent)
+                .and_modify(|current| {
+                    if rank > current.1 {
+                        *current = (recipe, rank);
+                    }
+                })
+                .or_insert((recipe, rank));
+        }
+
+        let mut by_song: std::collections::HashMap<String, Vec<StemRow>> =
+            std::collections::HashMap::new();
+        for (parent, role, hash, recipe, _, _) in &rows {
+            if winning_recipe
+                .get(parent.as_str())
+                .is_some_and(|(winner, _)| *winner == recipe.as_str())
+            {
+                by_song.entry(parent.clone()).or_default().push(StemRow {
+                    role: role.clone(),
+                    hash: hash.clone(),
+                    recipe: recipe.clone(),
+                });
+            }
+        }
+        for stems in by_song.values_mut() {
+            stems.sort_by_key(|stem| {
+                let rank = CANONICAL_STEM_ROLES
+                    .iter()
+                    .position(|role| *role == stem.role)
+                    .unwrap_or(usize::MAX);
+                (rank, stem.role.clone(), stem.hash.clone())
+            });
+        }
+        Ok(by_song)
+    }
+
     /// Songs with stems, by title, optionally narrowed to titles containing
     /// `query`, with what the browser and Spores sort and filter on.
     pub fn songs_with_stems(&self, query: Option<&str>) -> Result<Vec<SongRow>> {

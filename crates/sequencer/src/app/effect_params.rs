@@ -1159,6 +1159,60 @@ impl App {
                     let value = self.macro_engine.effective_value(&key, base);
                     self.send_transient_rack_macro_value(track, id, value);
                 }
+                (
+                    crate::macro_engine::ParamScope::Track(track),
+                    crate::process::ParamTarget::BusSend { bus },
+                ) => {
+                    let destination = crate::sequencer::BusId(bus);
+                    let base = self
+                        .state
+                        .pattern
+                        .track_params
+                        .get(track)
+                        .and_then(|tp| {
+                            tp.sends()
+                                .into_iter()
+                                .find(|send| send.destination == destination)
+                                .map(|send| send.amount)
+                        })
+                        .unwrap_or(0.0);
+                    let key = crate::macro_engine::MacroParamKey::for_bus_send(track, destination);
+                    let value = self.macro_engine.effective_value(&key, base).clamp(0.0, 1.0);
+                    let send_nodes = self
+                        .graph
+                        .track_node_ids
+                        .get(track)
+                        .and_then(|nodes| {
+                            nodes
+                                .bus_send_ids
+                                .iter()
+                                .find(|send| send.destination == destination)
+                        })
+                        .cloned();
+                    if let Some(send_nodes) = send_nodes {
+                        let lg = self.graph.lg.0;
+                        unsafe {
+                            crate::audiograph::params_push_wrapper(
+                                lg,
+                                crate::audiograph::ParamMsg {
+                                    idx: 0,
+                                    logical_id: send_nodes.left_id as u64,
+                                    fvalue: value,
+                                },
+                            );
+                            crate::audiograph::params_push_wrapper(
+                                lg,
+                                crate::audiograph::ParamMsg {
+                                    idx: 0,
+                                    logical_id: send_nodes.right_id as u64,
+                                    fvalue: value,
+                                },
+                            );
+                        }
+                    } else {
+                        self.graph_controller().apply_track_bus_sends(track);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1303,9 +1357,22 @@ impl App {
                     param_descriptor.max,
                 )
             }
+            (
+                crate::macro_engine::ParamScope::Track(track),
+                crate::process::ParamTarget::BusSend { bus },
+            ) => {
+                let destination = crate::sequencer::BusId(bus);
+                if track >= self.tracks.len()
+                    || !self.buses.iter().any(|entry| entry.id == destination)
+                {
+                    return Err(crate::macro_engine::MacroEngineError::UnsupportedTarget);
+                }
+                (crate::process::ParamTarget::BusSend { bus }, 0, 0.0, 1.0)
+            }
             _ => return Err(crate::macro_engine::MacroEngineError::UnsupportedTarget),
         };
         let resend_target = target.clone();
+        let is_bus_send = matches!(resend_target, crate::process::ParamTarget::BusSend { .. });
         let mapping = crate::macro_engine::MacroMapping::new_resolved(
             scope,
             target,
@@ -1315,6 +1382,11 @@ impl App {
             crate::macro_engine::MacroCurve::Linear,
         )?;
         self.macro_engine.add_mapping(id, mapping)?;
+        if is_bus_send {
+            if let crate::macro_engine::ParamScope::Track(track) = scope {
+                self.graph_controller().apply_track_bus_sends(track);
+            }
+        }
         let engaged = self.macro_engine.is_engaged(id);
         if engaged {
             self.send_macro_targets(vec![(scope, resend_target)]);

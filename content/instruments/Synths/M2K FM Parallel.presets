@@ -6,6 +6,7 @@
     {
       "id": "Gong Bell",
       "name": "Gong Bell",
+      "tags": ["role:mallet", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "frq1": 22.0,
@@ -79,6 +80,7 @@
     {
       "id": "Kalimba",
       "name": "Kalimba",
+      "tags": ["role:mallet", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "frq1": 23.0,
@@ -152,6 +154,7 @@
     {
       "id": "Clang",
       "name": "Clang",
+      "tags": ["role:perc", "character:metallic"],
       "base_note_offset": 0.0,
       "params": {
         "frq1": 21.0,
@@ -225,6 +228,7 @@
     {
       "id": "FMHAT",
       "name": "FMHAT",
+      "tags": ["role:hat", "character:metallic"],
       "base_note_offset": 12.0,
       "params": {
         "frq1": 22.0,
@@ -298,6 +302,7 @@
     {
       "id": "COWBELL",
       "name": "COWBELL",
+      "tags": ["role:perc", "character:metallic"],
       "base_note_offset": 17.0,
       "params": {
         "frq1": 17.0,
@@ -371,6 +376,7 @@
     {
       "id": "TING",
       "name": "TING",
+      "tags": ["role:mallet", "character:bright", "character:glassy"],
       "base_note_offset": 31.0,
       "params": {
         "frq1": 23.0,
@@ -444,6 +450,7 @@
     {
       "id": "GLASSKY",
       "name": "GLASSKY",
+      "tags": ["role:keys", "character:glassy"],
       "base_note_offset": 12.0,
       "params": {
         "frq1": 19.0,
@@ -517,6 +524,7 @@
     {
       "id": "GLASPAD",
       "name": "GLASPAD",
+      "tags": ["role:pad", "character:glassy", "character:airy"],
       "base_note_offset": 12.0,
       "params": {
         "frq1": 19.0,

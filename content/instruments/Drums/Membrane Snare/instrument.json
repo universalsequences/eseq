@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Physical-model snare with two FDTD drum heads, collision-modelled snare wires and a metal hoop; stroke/press morph covers rimshots and cross-sticks. Expressive acoustic snare; heavy CPU.",
+  "tags": ["synthesis:physical-model", "unpitched", "role:snare"]
+}

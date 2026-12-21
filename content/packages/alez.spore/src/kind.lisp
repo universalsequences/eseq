@@ -15,7 +15,7 @@
 
 (module alez.spore.kind)
 
-(import alez.spore.orb :refer (spore-orb frame-half))
+(import alez.spore.orb)
 (import eseq.kinds :refer (macros))
 (import eseq.macro-state :refer (clear-mapping-arm))
 (import eseq.macros :refer (macro-ensure-owned macro-armed? macro-toggle-inline-arm macro-inline-mapping-list))
@@ -70,12 +70,15 @@
 ;; two pulls, so the pin keeps its quadrant on while the orb drives another.
 ;; Only changed values are written.
 (def drive-quadrants! (self x y pinned px py)
-  (map (lambda (q)
-         (let ((m (quadrant-macro self q.n))
-               (v (max (pull q.n x y) (if pinned (pull q.n px py) 0))))
-           (when (and (not (= m nil)) (not (= m.value v)))
-             (set! m.value v))))
-       quadrants))
+  (let ((ms (quadrant-macros self)))
+    (when (not (empty? ms))
+      (map (lambda (q)
+             (let ((key (slot-key self.id q.n))
+                   (m (first (filter (lambda (x) (= x.script-key key)) ms)))
+                   (v (max (pull q.n x y) (if pinned (pull q.n px py) 0))))
+               (when (and (not (= m nil)) (not (= m.value v)))
+                 (set! m.value v))))
+           quadrants))))
 
 ;; ── Release spring ─────────────────────────────────────────────────────────
 
@@ -106,22 +109,26 @@
 ;; :on-tick — once let go, step the spring and drive the quadrants; asleep
 ;; (falsy) once the orb rests at the centre. Held, it idles awake: a
 ;; release written this frame may only be readable next frame.
-(def spore-tick (self dt)
-  (if (= self.press 1)
-    true
-    (let ((s (spring-advance self.orb-x self.orb-y self.vel-x self.vel-y (min dt 0.1)))
-          (x (nth s 0)) (y (nth s 1)) (vx (nth s 2)) (vy (nth s 3))
-          (rest (and (< (abs x) spring-rest) (< (abs y) spring-rest)
-                     (< (abs vx) (* 20 spring-rest)) (< (abs vy) (* 20 spring-rest)))))
-      (if rest
-        (do (set! self.orb-x 0) (set! self.orb-y 0)
-            (set! self.vel-x 0) (set! self.vel-y 0)
-            (drive-quadrants! self 0 0 false 0 0)
-            false)
-        (do (set! self.orb-x x) (set! self.orb-y y)
-            (set! self.vel-x vx) (set! self.vel-y vy)
-            (drive-quadrants! self x y false 0 0)
-            true)))))
+(def spore-tick (self dt &optional (drive true))
+  (cond
+    ((= self.press 1) true)
+    ;; Already resting at the origin: skip spring integration, redundant
+    ;; field writes, and macro scans.
+    ((and (= self.orb-x 0) (= self.orb-y 0) (= self.vel-x 0) (= self.vel-y 0)) false)
+    (else
+      (let ((s (spring-advance self.orb-x self.orb-y self.vel-x self.vel-y (min dt 0.1)))
+            (x (nth s 0)) (y (nth s 1)) (vx (nth s 2)) (vy (nth s 3))
+            (rest (and (< (abs x) spring-rest) (< (abs y) spring-rest)
+                       (< (abs vx) (* 20 spring-rest)) (< (abs vy) (* 20 spring-rest)))))
+        (if rest
+          (do (set! self.orb-x 0) (set! self.orb-y 0)
+              (set! self.vel-x 0) (set! self.vel-y 0)
+              (when drive (drive-quadrants! self 0 0 false 0 0))
+              false)
+          (do (set! self.orb-x x) (set! self.orb-y y)
+              (set! self.vel-x vx) (set! self.vel-y vy)
+              (when drive (drive-quadrants! self x y false 0 0))
+              true))))))
 
 ;; ── Gesture ────────────────────────────────────────────────────────────────
 
@@ -149,8 +156,8 @@
 ;; shader wants it) lights the gummy ring where the orb was grabbed. Shift
 ;; while holding pins the current spot (see follow-shift!); letting go
 ;; returns the orb to the centre and every quadrant to 0.
-(def spore-pointer (self p)
-  (let ((half (frame-half))
+(def spore-pointer (self p &optional (drive true))
+  (let ((half (alez.spore.orb/frame-half))
         (holding (= self.press 1)))
     (cond
       ((= p.phase :down)
@@ -169,7 +176,8 @@
       ((= p.phase :modifiers)
        (when holding
          (let ((pin (follow-shift! self p.shift self.orb-x self.orb-y)))
-           (drive-quadrants! self self.orb-x self.orb-y (nth pin 0) (nth pin 1) (nth pin 2)))))
+           (when drive
+             (drive-quadrants! self self.orb-x self.orb-y (nth pin 0) (nth pin 1) (nth pin 2))))))
       ((= p.phase :drag)
        (let ((px (* p.x half))
              (py (* (- 0 p.y) half))
@@ -183,14 +191,15 @@
          ;; it); moving never changes it, whatever was held at the press.
          (do (set! self.orb-x ox)
              (set! self.orb-y oy)
-             (drive-quadrants! self ox oy (= self.pin 1) self.pin-x self.pin-y))))
+             (when drive
+               (drive-quadrants! self ox oy (= self.pin 1) self.pin-x self.pin-y)))))
       ;; Letting go hands the orb to the release spring (spore-tick).
       ((= p.phase :up)
        (do (set! self.press 0)
            (set! self.pin 0)
            (set! self.vel-x 0)
            (set! self.vel-y 0)
-           (drive-quadrants! self self.orb-x self.orb-y false 0 0)
+           (when drive (drive-quadrants! self self.orb-x self.orb-y false 0 0))
            (instance-tick-wake self)))
       (else nil))))
 
@@ -289,7 +298,7 @@
       (controls-toggle self))))
 
 (def orb-view (self height)
-  (spore-orb :key (str "spore-orb-" self.id)
+  (alez.spore.orb/spore-orb :key (str "spore-orb-" self.id)
     :debug-name "spore-orb"
     :width :fill :height height :flex 1
     :orb-x #'self.orb-x :orb-y #'self.orb-y

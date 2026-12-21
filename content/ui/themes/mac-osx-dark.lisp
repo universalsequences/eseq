@@ -184,7 +184,7 @@
       :fg-match-paren '(1.00 1.00 1.00)     ;
       
       ;; Buffer/panel surfaces
-      :buffer-bg        '(0.12 0.12 0.145 1.0)  ; Main rounded buffer surface
+      :buffer-bg        '(0.113 0.113 0.126 1.0)  ; Main rounded buffer surface
       :buffer-tab-bar-bg '(0.14 0.14 0.15)
       :buffer-tab-selected-bg '(0.298 0.298 0.337 1.0)
       :buffer-tab-selected-border '(0.757 0.757 0.81 1.0)
@@ -211,7 +211,7 @@
       
       ;; Tile borders
       :border-active   '(0.229 0.227 0.269 1.0)     ; Lighter gray for active tile
-      :border-inactive '(0.141 0.137 0.167 1.0)    ; Match buffer background
+      :border-inactive '(0.17 0.165 0.202 1.0)    ; Match buffer background
       
       :list-selected-fg '(0.9 0.9 0.9)
       ;; Browser tree icons (solid colored silhouettes; the rail keeps white strokes)
@@ -225,20 +225,20 @@
       :list-icon-preset     '(0.96 0.79 0.10)
       :list-icon-lfo        '(0.89 0.15 0.53)
       :list-icon-misc       '(0.56 0.56 0.58)
-      :tree-row-alt-bg '(0.145 0.15 0.179 1.0)   ; Subtle tree zebra stripe
+      :tree-row-alt-bg '(0.124 0.126 0.135 1.0)   ; Subtle tree zebra stripe
       
       ;; Sequencer panels
-      :fx-panel-bg       '(0.204 0.204 0.214 1.0)
-      :fx-inner-panel-bg '(0.176 0.176 0.176 1.0)
+      :fx-panel-bg       '(0.227 0.227 0.235 1.0)
+      :fx-inner-panel-bg '(0.203 0.203 0.213 1.0)
       :fx-panel-selected-bg '(0.17 0.17 0.17)
       :fx-panel-header-bg '(0.228 0.228 0.236 1.0)
       :fx-panel-header-selected-bg '(0.77 1.0 0.972 1.0)
       :fx-panel-border   '(0.26 0.26 0.27)
-      :instrument-panel-bg '(0.195 0.195 0.206 1.0)
+      :instrument-panel-bg '(0.227 0.227 0.235 1.0)
       :instrument-control-bg '(0.04 0.04 0.045)
-      :instrument-group-bg '(0.155 0.155 0.155 1.0)
+      :instrument-group-bg '(0.204 0.204 0.212 1.0)
       :instrument-group-selected-bg '(0.11 0.115 0.11)
-      :mixer-strip-bg    '(0.184 0.184 0.206 1.0)
+      :mixer-strip-bg    '(0.187 0.187 0.208 1.0)
       :mixer-strip-selected-bg '(0.271 0.271 0.29 1.0)
       :mixer-strip-muted-bg '(0.095 0.095 0.10)
       :mixer-strip-border '(0.252 0.252 0.276 1.0)

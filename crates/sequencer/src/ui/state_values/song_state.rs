@@ -167,9 +167,7 @@ fn build_pending_content(
             .iter()
             .filter_map(|(start_beat, track, pattern)| {
                 let data = scenes.track_pools.get(*track)?.get(*pattern)?;
-                let num_steps = data.track_params.num_steps.max(1);
-                let mut events = Vec::new();
-                flatten_pattern_events(&data, 0.0, num_steps, &mut events);
+                let (num_steps, mut events) = flatten_pattern_loop(&data);
                 events.truncate(LANE_PATTERN_EVENT_CAP);
                 Some(PendingTrackEventContent {
                     track: *track,
@@ -227,7 +225,28 @@ fn flatten_pattern_events(
     step_limit: usize,
     events: &mut Vec<(f64, f64, f64, f64)>,
 ) {
-    for step in 0..step_limit.min(data.step_data.len()) {
+    flatten_pattern_steps(data, base_step, 0, step_limit, events);
+}
+
+/// A pattern's loop as preview events, from its loop start (clip-edit-target
+/// spec §5.2): `(loop length, events)` with times relative to the loop start.
+fn flatten_pattern_loop(
+    data: &sequencer::sequencer::TrackPatternData,
+) -> (usize, Vec<(f64, f64, f64, f64)>) {
+    let (start, end) = data.track_params.loop_window();
+    let mut events = Vec::new();
+    flatten_pattern_steps(data, -(start as f64), start, end, &mut events);
+    ((end - start).max(1), events)
+}
+
+fn flatten_pattern_steps(
+    data: &sequencer::sequencer::TrackPatternData,
+    base_step: f64,
+    first_step: usize,
+    step_limit: usize,
+    events: &mut Vec<(f64, f64, f64, f64)>,
+) {
+    for step in first_step..step_limit.min(data.step_data.len()) {
         if events.len() >= LANE_PATTERN_EVENT_CAP {
             break;
         }
@@ -282,6 +301,54 @@ fn flatten_pattern_events(
     }
 }
 
+/// The live mirror's pattern on `track` (what plays, and what live
+/// recording writes before the pool's save-back) as `(num_steps, events)`,
+/// flattened as [`flatten_pattern_events`] flattens a pool pattern.
+pub(crate) fn live_pattern_events(
+    state: &SequencerState,
+    track: usize,
+) -> Option<(usize, Vec<(f64, f64, f64, f64)>)> {
+    let live = &state.pattern;
+    let (bits, steps, chords) = (
+        live.patterns.get(track)?,
+        live.step_data.get(track)?,
+        live.chord_data.get(track)?,
+    );
+    let num_steps = live.track_params.get(track)?.get_num_steps().max(1);
+    let mut events = Vec::new();
+    for step in 0..num_steps.min(sequencer::sequencer::MAX_STEPS) {
+        if events.len() >= LANE_PATTERN_EVENT_CAP {
+            break;
+        }
+        let velocity = f64::from(steps.get(step, StepParam::Velocity));
+        let step_duration =
+            f64::from(steps.get(step, StepParam::Duration)).max(LANE_MIN_NOTE_DURATION);
+        let count = chords.count(step);
+        if count > 0 {
+            for voice in 0..count {
+                let duration = Some(f64::from(chords.get_duration(step, voice)))
+                    .filter(|duration| *duration > 0.0)
+                    .unwrap_or(step_duration)
+                    .max(LANE_MIN_NOTE_DURATION);
+                events.push((
+                    step as f64 + f64::from(chords.get_delay(step, voice)),
+                    f64::from(chords.get(step, voice)),
+                    velocity,
+                    duration,
+                ));
+            }
+        } else if bits.is_active(step) {
+            events.push((
+                step as f64 + f64::from(steps.get(step, StepParam::Delay)),
+                f64::from(steps.get(step, StepParam::Transpose)),
+                velocity,
+                step_duration,
+            ));
+        }
+    }
+    Some((num_steps, events))
+}
+
 /// Bound on published events per pattern so a pathological pattern cannot
 /// bloat the reactive value; the view additionally caps dots per item.
 const LANE_PATTERN_EVENT_CAP: usize = 1024;
@@ -294,9 +361,7 @@ pub(crate) fn arrangement_pattern_preview(
     id: PatternId,
 ) -> Option<LanePatternEvents> {
     let data = scenes.track_pools.get(track)?.get(id)?;
-    let num_steps = data.track_params.num_steps.max(1);
-    let mut events = Vec::new();
-    flatten_pattern_events(&data, 0.0, num_steps, &mut events);
+    let (num_steps, mut events) = flatten_pattern_loop(&data);
     events.truncate(LANE_PATTERN_EVENT_CAP);
     Some(LanePatternEvents {
         pattern_id: id.0,

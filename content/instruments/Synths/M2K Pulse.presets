@@ -6,6 +6,7 @@
     {
       "id": "Reed Lead",
       "name": "Reed Lead",
+      "tags": ["role:lead", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "unil": 0.0,
@@ -79,6 +80,7 @@
     {
       "id": "PWM Pad",
       "name": "PWM Pad",
+      "tags": ["role:pad", "character:warm", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "unil": 80.0,
@@ -152,6 +154,7 @@
     {
       "id": "Square Bass",
       "name": "Square Bass",
+      "tags": ["role:bass", "character:warm"],
       "base_note_offset": -12.0,
       "params": {
         "unil": 0.0,
@@ -225,6 +228,7 @@
     {
       "id": "PWMBASS",
       "name": "PWMBASS",
+      "tags": ["role:bass", "character:evolving"],
       "base_note_offset": -24.0,
       "params": {
         "unil": 70.0,
@@ -298,6 +302,7 @@
     {
       "id": "SQUARE",
       "name": "SQUARE",
+      "tags": ["role:lead", "character:electronic"],
       "base_note_offset": 12.0,
       "params": {
         "unil": 0.0,
@@ -371,6 +376,7 @@
     {
       "id": "PWMPAD",
       "name": "PWMPAD",
+      "tags": ["role:pad", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "unil": 80.0,

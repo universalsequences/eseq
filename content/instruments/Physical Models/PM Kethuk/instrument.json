@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Identified kethuk gamelan gong model (modal resonator, mallet and damper). Short timekeeping tones; key knobs are mallet.hardness, body.decay and damper.touch.",
+  "tags": ["synthesis:modal", "pitched"]
+}

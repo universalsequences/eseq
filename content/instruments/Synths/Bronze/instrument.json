@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Neural modal synth for struck and bowed metallic solids (bells, gongs, cymbals, chimes, anvil) with a KV-cache gesture layer for rolls and scrapes. Key knobs: body/body_b morph, strike/gesture mode, damping.",
+  "tags": ["synthesis:modal", "synthesis:neural", "pitched"]
+}

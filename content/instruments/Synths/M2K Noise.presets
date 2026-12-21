@@ -6,6 +6,7 @@
     {
       "id": "Wind",
       "name": "Wind",
+      "tags": ["role:texture", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "st": 64.0,
@@ -75,6 +76,7 @@
     {
       "id": "Sea",
       "name": "Sea",
+      "tags": ["role:texture", "character:soft", "character:evolving"],
       "base_note_offset": 0.0,
       "params": {
         "st": 127.0,
@@ -144,6 +146,7 @@
     {
       "id": "Breath",
       "name": "Breath",
+      "tags": ["role:wind", "character:airy", "character:soft"],
       "base_note_offset": 0.0,
       "params": {
         "st": 40.0,
@@ -213,6 +216,7 @@
     {
       "id": "WHITE",
       "name": "WHITE",
+      "tags": ["role:texture", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "st": 0.0,
@@ -282,6 +286,7 @@
     {
       "id": "NOISHAT",
       "name": "NOISHAT",
+      "tags": ["role:hat", "character:bright"],
       "base_note_offset": 0.0,
       "params": {
         "st": 0.0,
@@ -351,6 +356,7 @@
     {
       "id": "SHAKER",
       "name": "SHAKER",
+      "tags": ["role:perc", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "st": 0.0,
@@ -420,6 +426,7 @@
     {
       "id": "WINDPAD",
       "name": "WINDPAD",
+      "tags": ["role:pad", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "st": 0.0,
@@ -489,6 +496,7 @@
     {
       "id": "WHOOSH",
       "name": "WHOOSH",
+      "tags": ["role:fx", "character:airy"],
       "base_note_offset": 0.0,
       "params": {
         "st": 0.0,

@@ -26,7 +26,11 @@
         region-paste-key region-paste-mix-key region-lift-key region-duplicate-key
         drop-sample-on-waveform set-paste-cursor! focus-key
         clip-beat beat-seconds clip-sixteenths sixteenths-seconds moved-loop-end
-        clip-view-duration clip-view-start shown-markers adopt-clip-view!)
+        clip-view-duration clip-view-start shown-markers adopt-clip-view!
+        ;; The session sidebar's kit, which the piano roll's clip panel
+        ;; shares so the two editors' sidebars look alike.
+        fold-header section-body section-label bbs-field warp-dropdown
+        session-panel-width session-column)
 
 ;; The bound region (track position and region id, -1 for none), the marker
 ;; window a drag is previewing (nil when none), the range a body drag selects
@@ -1484,7 +1488,7 @@
 (def session-snap-control ()
   (h-stack :gap 0.3 :align :center
     (label "Snap" :font-size 9.5 :color :dim :bg :transparent)
-    (dropdown :key "audio-clip-snap-mode" :width 9.3 :height 1.05 :font-size 9.5
+    (dropdown :key "audio-clip-snap-mode" :width 9.3 :height 0.9 :font-size 9.5
       :value (snap-mode-label audio-clip.snap-mode)
       :options snap-mode-options
       :badge-color :transparent
@@ -1499,7 +1503,7 @@
 (def session-waveform-toolbar (c)
   (let ((st c.stamp)
         (range (active-session-range c)))
-    (box :key "audio-clip-toolbar" :width :fill :height 1.55
+    (box :key "audio-clip-toolbar" :width :fill :height 1.1
       :background-color (if st '(rgba 0.10 0.30 0.36 0.65) '(rgba 1 1 1 0.03))
       (if st
         (let ((rev? (= (get st :reversed) true)))
@@ -1700,7 +1704,7 @@
             ;; The click/paste cursor stays visible while playing so you always
             ;; see where Cmd+Shift+V / Paste Mix will land.
             :cursor-time (when (= audio-clip.view-clip c.id) audio-clip.cursor)
-            :playhead-time (if c.playing t.session-position nil)
+            :playhead-time #'t.shown-session-position
             :playhead-slice false
             :selection-start (window-start c)
             :selection-end (window-end c)

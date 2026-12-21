@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "run_mode": "instrument",
+  "description": "Re-triggers after each step at a given rate, stepping pitch and decaying velocity; classic ratchet rolls. Key knobs: rate, pitch_step.",
+  "tags": ["unpitched", "generative"]
+}
